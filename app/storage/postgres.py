@@ -18,7 +18,7 @@ import uuid as _uuid
 
 import sqlalchemy as sa
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import joinedload, selectinload
 
 from ..extensions import db
 from ..idempotency import lookup_idempotent, store_idempotent
@@ -83,6 +83,10 @@ from .errors import BackendUnavailable, Conflict, NotFound, VersionConflict
 # Format marker stamped on / accepted by the full-fidelity JSON document (PORT-8).
 _EXPORT_FORMAT = "spec-server-full/v1"
 
+# Keyset batch size for the cursor iterators (iter_tasks / iter_project_notes):
+# each batch is one indexed ``id > last`` query, so the whole pass is O(n).
+_ITER_BATCH = 500
+
 
 # --------------------------------------------------------------------------- #
 # ORM -> DTO converters
@@ -136,6 +140,24 @@ def _task_dto(t: Task) -> TaskDTO:
         tags=[tag.key for tag in t.tags],
         commits=[_commit_dto(c) for c in t.commits],
         notes=[_note_dto(n) for n in t.notes],
+        created_at=t.created_at, updated_at=t.updated_at, completed_at=t.completed_at,
+    )
+
+
+def _task_core_dto(t: Task) -> TaskDTO:
+    """Like ``_task_dto`` but WITHOUT the per-task ``commits``/``notes`` fan-out.
+    For the ``iter_tasks`` cursor pass, which populates scalar fields + ``tags``
+    (both loaded eagerly by the caller) but leaves the two note/commit collections
+    empty — see the ``iter_tasks`` Protocol contract."""
+    return TaskDTO(
+        public_id=t.public_id, display_id=t.display_id, key=t.key,
+        epic_key=t.epic.key if t.epic else None,
+        title=t.title, description=t.description, status=t.status, priority=t.priority,
+        component=t.component, proof_cmd=t.proof_cmd, status_note=t.status_note,
+        section=t.section, owner=t.owner, lease_expires_at=t.lease_expires_at,
+        position=t.position, version=t.version,
+        jira_issue_key=t.jira_issue_key, jira_sync_error=t.jira_sync_error,
+        tags=[tag.key for tag in t.tags], commits=[], notes=[],
         created_at=t.created_at, updated_at=t.updated_at, completed_at=t.completed_at,
     )
 
@@ -496,6 +518,29 @@ class PostgresBackend:
         )
         rows = db.session.execute(query).scalars().all()
         return [_task_dto(t) for t in rows]
+
+    def iter_tasks(self, slug: str):
+        """Single O(n) keyset pass over every task (``id > last``). Eager-loads
+        ``tags`` (selectinload, one extra query per batch) and ``epic``
+        (joinedload) so ``_task_core_dto`` fires no per-row query; ``commits`` and
+        ``notes`` are deliberately not touched (empty in the result)."""
+        project = self._project(slug)
+        last_id = 0
+        while True:
+            rows = db.session.execute(
+                sa.select(Task)
+                .options(selectinload(Task.tags), joinedload(Task.epic))
+                .where(Task.project_id == project.id, Task.id > last_id)
+                .order_by(Task.id)
+                .limit(_ITER_BATCH)
+            ).scalars().all()
+            if not rows:
+                return
+            for t in rows:
+                yield _task_core_dto(t)
+            if len(rows) < _ITER_BATCH:
+                return
+            last_id = rows[-1].id
 
     def create_task(self, slug: str, data: dict) -> TaskDTO:
         project = self._project(slug)
@@ -882,6 +927,56 @@ class PostgresBackend:
 
         rows.sort(key=lambda r: r.created_at, reverse=True)
         return rows[flt["offset"]: flt["offset"] + flt["limit"]]
+
+    def iter_project_notes(self, slug: str, scope: str):
+        """Single O(n) keyset pass over the merged note feed for ``scope``. Each
+        feed (task-notes, epic-notes) is walked by its own ``id > last`` cursor;
+        order across the two feeds is unspecified (aggregation callers only)."""
+        project = self._project(slug)
+        want_task = scope in ("task", "all")
+        want_epic = scope in ("epic", "all")
+
+        if want_task:
+            last_id = 0
+            while True:
+                batch = db.session.execute(
+                    sa.select(TaskNote, Task.key, Task.public_id)
+                    .join(Task, Task.id == TaskNote.task_id)
+                    .where(Task.project_id == project.id, TaskNote.id > last_id)
+                    .order_by(TaskNote.id)
+                    .limit(_ITER_BATCH)
+                ).all()
+                if not batch:
+                    break
+                for n, key, pub in batch:
+                    yield ProjectNoteDTO(
+                        scope="task", task=key or pub, epic=None,
+                        author=n.author, body=n.body, created_at=n.created_at,
+                    )
+                if len(batch) < _ITER_BATCH:
+                    break
+                last_id = batch[-1][0].id
+
+        if want_epic:
+            last_id = 0
+            while True:
+                batch = db.session.execute(
+                    sa.select(EpicNote, Epic.key)
+                    .join(Epic, Epic.id == EpicNote.epic_id)
+                    .where(Epic.project_id == project.id, EpicNote.id > last_id)
+                    .order_by(EpicNote.id)
+                    .limit(_ITER_BATCH)
+                ).all()
+                if not batch:
+                    break
+                for n, key in batch:
+                    yield ProjectNoteDTO(
+                        scope="epic", task=None, epic=key,
+                        author=n.author, body=n.body, created_at=n.created_at,
+                    )
+                if len(batch) < _ITER_BATCH:
+                    break
+                last_id = batch[-1][0].id
 
     def list_decisions(self, slug: str) -> list[DecisionDTO]:
         project = self._project(slug)

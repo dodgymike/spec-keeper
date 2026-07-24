@@ -1,12 +1,18 @@
 """Admin AGENT stats tests (AUTH-11): GET /api/v1/admin/agents/stats.
 
 Backend-parity-subject: the stats path reads through the storage port
-(list_projects / list_tasks / list_project_notes), so this suite runs on BOTH
+(list_projects / iter_tasks / iter_project_notes), so this suite runs on BOTH
 backends via the parametrised ``app`` fixture (TEST_BACKENDS=postgres,dynamodb).
 Cognito + the enrollments table are faked; tasks/notes are seeded through the
-HTTP API so the aggregation reads real storage. Full-pagination is proved by
-shrinking ``admin._STATS_PAGE`` below the seeded row count and asserting the
-aggregate still counts every row (no FETCH_LIMIT-style truncation).
+HTTP API so the aggregation reads real storage. Completeness is proved by seeding
+more rows than any single storage page and asserting the aggregate still counts
+every row (no FETCH_LIMIT-style truncation).
+
+AUTH-11-FIX: the prod-scale regression (offset-paged _page_all →
+O(n^2) → Lambda timeout) is guarded by ``test_stats_scales_linearly_no_offset_rereads``,
+which seeds >1500 tasks + a comparable number of notes and proves the aggregation
+is a single O(n) cursor pass (iter_tasks/iter_project_notes called once per
+project, offset-paged list_* never called, each row materialised exactly once).
 """
 from __future__ import annotations
 
@@ -68,8 +74,7 @@ def _wire(app, monkeypatch, *, enrollments=None):
     monkeypatch.setattr(admin_bp, "_cognito_client", lambda cfg: fake)
     monkeypatch.setattr(admin_bp, "_enrollments_table",
                         lambda cfg: FakeEnrollTable(enrollments or []))
-    # Force full-pagination to walk multiple pages for the seeded volume.
-    monkeypatch.setattr(admin_bp, "_STATS_PAGE", 3)
+    return fake
 
 
 def _mk_task(client, slug, key, **over):
@@ -98,7 +103,7 @@ def _seed(client, slug):
                   notes -> proves dedup)
       tokens    = 100 + 1234 + 15 + 0 + 1 = 1350
     Plus non-agent activity (a human-owned active task + a human note on a done
-    task) that MUST be excluded. All counts exceed _STATS_PAGE (=3)."""
+    task) that MUST be excluded."""
     # 5 active tasks owned by the agent.
     for i in range(5):
         t = _mk_task(client, slug, f"ACT-{i}")
@@ -137,7 +142,7 @@ def test_stats_aggregation_full_pagination(app, client, project, monkeypatch):
     a = agents[AGENT]
     assert a["username"] == AGENT_USER
     assert a["enabled"] is True
-    assert a["active"] == 5                 # every page counted (5 > _STATS_PAGE)
+    assert a["active"] == 5                 # every row counted (no truncation)
     assert a["completed"] == 4              # distinct done tasks; dedup held
     assert a["tokens"] == 1350              # human's 999999 note NOT summed
     assert a["last_active"] is not None
@@ -173,3 +178,99 @@ def test_stats_admin_gated_pool_required(app, client, monkeypatch):
     # No pool configured -> 501 (mirrors the other admin surfaces).
     monkeypatch.setattr(admin_bp, "_cognito_client", lambda cfg: None)
     assert client.get("/api/v1/admin/agents/stats").status_code == 501
+
+
+# Prod-scale volumes: >1500 tasks + a comparable note count (bird-song-sized).
+_SCALE_ACTIVE = 200          # agent-owned in_progress  -> active
+_SCALE_DONE = 1400           # done tasks, 1 agent note each -> completed + tokens
+_SCALE_NOTES = _SCALE_DONE   # 1400 notes of {"tokens": 1}
+_SCALE_TASKS = _SCALE_ACTIVE + _SCALE_DONE   # 1600 (> 1500)
+
+
+def _seed_at_scale(app, slug):
+    """Seed >1500 tasks + a comparable note count straight through the storage
+    port (per-row HTTP would dominate the test). Deterministic aggregates:
+      active    = _SCALE_ACTIVE agent-owned in_progress tasks
+      completed = _SCALE_DONE distinct done tasks the agent noted on
+      tokens    = _SCALE_NOTES notes of ``{"tokens": 1}`` -> _SCALE_NOTES
+
+    Owner is set via ``update_task`` (not ``create_task``, whose owner is
+    server-controlled to None on both backends) so the seed holds on Postgres AND
+    DynamoDB — parity applies to the seed too.
+    """
+    st = app.storage
+    with app.app_context():
+        for i in range(_SCALE_ACTIVE):
+            key = f"A-{i}"
+            st.create_task(slug, {"title": f"A{i}", "key": key})
+            st.update_task(slug, key, {"status": "in_progress", "owner": AGENT}, None)
+        for i in range(_SCALE_DONE):
+            key = f"D-{i}"
+            st.create_task(slug, {"title": f"D{i}", "key": key, "status": "done"})
+            st.append_task_note(slug, key, {"author": AGENT, "body": '{"tokens": 1}'})
+
+
+def test_stats_scales_linearly_no_offset_rereads(app, client, project, monkeypatch):
+    """AUTH-11-FIX regression guard (BOTH backends).
+
+    At prod scale the aggregation must be a single O(n) cursor pass, NOT the
+    offset-paged O(n^2) walk that timed the Lambda out. We seed >1500 tasks +
+    ~1600 notes and assert:
+      * 200 with correct aggregates over every seeded row (no truncation);
+      * iter_tasks / iter_project_notes are each called EXACTLY once per project;
+      * the offset-paged list_tasks / list_project_notes are NEVER called;
+      * each task/note is materialised EXACTLY once (total yielded == n), i.e. no
+        page is re-read — the O(n^2) signature is gone.
+    """
+    _wire(app, monkeypatch)
+    _seed_at_scale(app, project)
+
+    storage = app.storage
+    counts = {"iter_tasks": 0, "iter_notes": 0, "list_tasks": 0,
+              "list_notes": 0, "tasks_yielded": 0, "notes_yielded": 0}
+    real_iter_tasks = storage.iter_tasks
+    real_iter_notes = storage.iter_project_notes
+    real_list_tasks = storage.list_tasks
+    real_list_notes = storage.list_project_notes
+
+    def spy_iter_tasks(slug):
+        counts["iter_tasks"] += 1
+        for t in real_iter_tasks(slug):
+            counts["tasks_yielded"] += 1
+            yield t
+
+    def spy_iter_notes(slug, scope):
+        counts["iter_notes"] += 1
+        for n in real_iter_notes(slug, scope):
+            counts["notes_yielded"] += 1
+            yield n
+
+    def spy_list_tasks(slug, flt):
+        counts["list_tasks"] += 1
+        return real_list_tasks(slug, flt)
+
+    def spy_list_notes(slug, flt):
+        counts["list_notes"] += 1
+        return real_list_notes(slug, flt)
+
+    monkeypatch.setattr(storage, "iter_tasks", spy_iter_tasks)
+    monkeypatch.setattr(storage, "iter_project_notes", spy_iter_notes)
+    monkeypatch.setattr(storage, "list_tasks", spy_list_tasks)
+    monkeypatch.setattr(storage, "list_project_notes", spy_list_notes)
+
+    r = client.get("/api/v1/admin/agents/stats")
+    assert r.status_code == 200, r.get_json()
+    a = {x["slug"]: x for x in r.get_json()["agents"]}[AGENT]
+    assert a["active"] == _SCALE_ACTIVE
+    assert a["completed"] == _SCALE_DONE
+    assert a["tokens"] == _SCALE_NOTES
+
+    # Single O(n) cursor pass per entity set, once per project (one project here).
+    assert counts["iter_tasks"] == 1
+    assert counts["iter_notes"] == 1
+    # The offset-paged O(n^2) path is gone entirely.
+    assert counts["list_tasks"] == 0
+    assert counts["list_notes"] == 0
+    # Every row read EXACTLY once (== n): no page re-read, so not O(n^2).
+    assert counts["tasks_yielded"] == _SCALE_TASKS
+    assert counts["notes_yielded"] == _SCALE_NOTES

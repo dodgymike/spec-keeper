@@ -94,6 +94,7 @@ interface (§2).
 
 **Tasks** (`tasks.py`) — the concurrency-critical surface
 14. `list_tasks(project, {status, owner, priority, epic, tag, q, limit, offset})` — ordered by (position, id)
+14b. `iter_tasks(project)` — single O(n) cursor pass over EVERY task (Postgres keyset `id>last` / DynamoDB `ExclusiveStartKey`); scalar fields + tags, no per-task commits/notes; order unspecified. The scalable whole-project read for aggregation (AUTH-11-FIX) — never offset-page `list_tasks` to completion (O(n²) on DynamoDB).
 15. `create_task` — 409 on duplicate key; attach tags; resolve epic_key
 16. `get_task(project, ident)` — by key then public_id; returns ETag (`version`)
 17. `update_task(project, ident, patch, expected_version)` — **If-Match → 412**; bumps version
@@ -115,6 +116,7 @@ interface (§2).
 29. `log_event(project, type, agent, task, message, payload)` — auto-emitted on claim/complete/reserve/note/decision
 30. `list_events(project, {event_type, agent, task, limit, offset})` — newest first
 31. `list_project_notes(project, {scope, author, task, epic, since, limit, offset})` — merged task+epic feed, newest first
+31b. `iter_project_notes(project, scope)` — single O(n) cursor pass over EVERY note in the merged feed for `scope` (task/epic/all); order unspecified. Same rationale as `iter_tasks` (AUTH-11-FIX): the scalable whole-project note read, replacing offset-paging `list_project_notes` to completion.
 32. `list_decisions(project)` / `create_decision(project, ...)`
 
 **Chains** (`chains.py`)
@@ -199,6 +201,7 @@ class StorageBackend(Protocol):
     # --- tasks: CRUD + optimistic lock ---
     def get_task(self, slug: str, ident: str) -> TaskDTO: ...      # by key|public_id
     def list_tasks(self, slug: str, flt: TaskFilter) -> list[TaskDTO]: ...
+    def iter_tasks(self, slug: str) -> Iterator[TaskDTO]: ...       # O(n) cursor pass (AUTH-11-FIX)
     def create_task(self, slug: str, data: dict) -> TaskDTO: ...
     def update_task(self, slug: str, ident: str, patch: dict,
                     expected_version: int | None) -> TaskDTO: ...  # raises VersionConflict
@@ -226,6 +229,7 @@ class StorageBackend(Protocol):
     def log_event(self, slug, event_type, **kw) -> EventDTO: ...
     def list_events(self, slug, flt) -> list[EventDTO]: ...
     def list_project_notes(self, slug, flt) -> list[ProjectNoteDTO]: ...
+    def iter_project_notes(self, slug, scope) -> Iterator[ProjectNoteDTO]: ...  # O(n) cursor pass (AUTH-11-FIX)
     def create_decision(self, slug, data) -> DecisionDTO: ...
     def list_decisions(self, slug) -> list[DecisionDTO]: ...
 

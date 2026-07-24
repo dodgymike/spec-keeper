@@ -15,7 +15,7 @@ blueprint (see ``STORAGE_ABSTRACTION_DEEPDIVE.md`` §1.2).
 """
 from __future__ import annotations
 
-from typing import Protocol, runtime_checkable
+from typing import Iterator, Protocol, runtime_checkable
 
 from .dto import (
     AgentDTO,
@@ -78,6 +78,15 @@ class StorageBackend(Protocol):
 
     # --- tasks: CRUD ----------------------------------------------------
     def list_tasks(self, slug: str, flt: dict) -> list[TaskDTO]: ...
+    def iter_tasks(self, slug: str) -> Iterator[TaskDTO]: ...                  # NotFound (project)
+    """Yield EVERY task in the project in a single O(n) cursor pass (Postgres
+    keyset ``id > last`` / DynamoDB ``ExclusiveStartKey``) — the scalable read for
+    whole-project aggregation. Use this instead of offset-paging ``list_tasks`` to
+    completion, which is O(n^2) on DynamoDB (offset re-reads from the start each
+    page). Order is unspecified. The per-task nested COLLECTIONS
+    (``commits``/``notes``) are NOT populated — they are the expensive per-task
+    fan-out and aggregation callers don't need them; scalar fields and ``tags`` are
+    populated. Identical contract on both backends."""
     def create_task(self, slug: str, data: dict) -> TaskDTO: ...             # Conflict/NotFound
     def get_task(self, slug: str, ident: str) -> TaskDTO: ...                # NotFound
     def update_task(self, slug: str, ident: str, patch: dict,
@@ -115,6 +124,13 @@ class StorageBackend(Protocol):
     def create_event(self, slug: str, data: dict) -> EventDTO: ...
     def list_events(self, slug: str, flt: dict) -> list[EventDTO]: ...
     def list_project_notes(self, slug: str, flt: dict) -> list[ProjectNoteDTO]: ...
+    def iter_project_notes(self, slug: str,
+                           scope: str) -> Iterator[ProjectNoteDTO]: ...        # NotFound (project)
+    """Yield EVERY note in the merged project feed for ``scope`` (``task``/``epic``/
+    ``all``) in a single O(n) cursor pass — the scalable read for whole-project
+    aggregation. Same rationale as ``iter_tasks``: replaces offset-paging
+    ``list_project_notes`` to completion (O(n^2) on DynamoDB). Order is
+    unspecified. Identical contract on both backends."""
     def list_decisions(self, slug: str) -> list[DecisionDTO]: ...
     def create_decision(self, slug: str, data: dict) -> DecisionDTO: ...
 

@@ -812,13 +812,14 @@ class DemoteUser(MethodView):
 # surface: it lists/aggregates and NEVER disables/deletes (lifecycle stays with
 # HA-5 block/unblock/delete + ONBOARD-4 revoke). No token/password/enrolment
 # secret is ever surfaced — only identity, status, and counts. The stats path
-# reads through the storage port (list_projects / list_tasks / list_project_notes)
+# reads through the storage port (list_projects / iter_tasks / iter_project_notes)
 # so it is backend-parity-subject and behaves identically on Postgres + DynamoDB.
 # =========================================================================== #
-# Full-pagination page size for the storage-port reads: the aggregation pages to
-# completion (no client FETCH_LIMIT truncation). Module-level so tests can shrink
-# it and prove the loop walks every page.
-_STATS_PAGE = 500
+# The aggregation walks EVERY task and note per project via the storage port's
+# cursor iterators (iter_tasks / iter_project_notes): a single O(n) keyset /
+# LastEvaluatedKey pass per entity set. This replaces the earlier offset-paged
+# _page_all walk, which re-read from the start each page (O(n^2) on DynamoDB) and
+# timed the Lambda out at prod scale (AUTH-11-FIX).
 
 
 def _agent_email_domain(cfg) -> str:
@@ -926,20 +927,6 @@ def _parse_model_tokens(body: str | None) -> int:
     return int(m.group(1).replace(",", "")) if m else 0
 
 
-def _page_all(fn, slug: str, base_flt: dict) -> list:
-    """Read a storage-port list method to COMPLETION (no truncation), paging by
-    ``_STATS_PAGE`` until a short page. Both backends read ``offset``/``limit``."""
-    out: list = []
-    offset = 0
-    while True:
-        batch = fn(slug, dict(base_flt, offset=offset, limit=_STATS_PAGE))
-        out.extend(batch)
-        if len(batch) < _STATS_PAGE:
-            break
-        offset += _STATS_PAGE
-    return out
-
-
 def _agent_inventory(client, pool_id, cfg) -> list[dict]:
     """The agent inventory: pool users on the agent domain, as _user_dto rows +
     a derived ``slug``. Bounded by the same <=500-user walk as /admin/users."""
@@ -985,7 +972,9 @@ class AgentsStats(MethodView):
         consistent: active = owner-held todo/in-progress tasks; completed =
         distinct DONE tasks the agent authored notes on; tokens = summed
         model-usage notes; last_active = the agent's newest note timestamp. The
-        storage-port reads are PAGED TO COMPLETION (no FETCH_LIMIT truncation).
+        storage-port reads walk EVERY task and note per project via the cursor
+        iterators (iter_tasks / iter_project_notes) — a single O(n) pass each, so
+        the aggregation scales to prod-size projects (AUTH-11-FIX; no truncation).
         Adds totals the fan-out can't cheaply produce: total/enabled/disabled
         agents, active-vs-revoked enrolments, and a per-project rollup. Reads the
         storage port only, so it is identical on Postgres + DynamoDB."""
@@ -1011,7 +1000,7 @@ class AgentsStats(MethodView):
             roll = {"active": 0, "completed": 0, "tokens": 0}
 
             done_keys: set[str] = set()
-            for t in _page_all(storage.list_tasks, pslug, {}):
+            for t in storage.iter_tasks(pslug):
                 # ProjectNote.task correlates on key-or-public_id (see
                 # list_project_notes), so key keyless done tasks by public_id.
                 if t.status == "done":
@@ -1023,7 +1012,7 @@ class AgentsStats(MethodView):
                     roll["active"] += 1
 
             seen_pairs: set[tuple[str, str]] = set()
-            for n in _page_all(storage.list_project_notes, pslug, {"scope": "all"}):
+            for n in storage.iter_project_notes(pslug, "all"):
                 author = (n.author or "").lower()
                 if author not in agent_slugs:
                     continue

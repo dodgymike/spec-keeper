@@ -1464,3 +1464,51 @@ to the server's `/events` endpoint.
   styles); a11y — `scope="col"` rollup table, `aria-label` on totals, `aria-busy` skeleton,
   `role="status"` stats-error banner; loading/empty/error states for both fetches; operator-facing
   copy, past-tense action messages preserved.
+
+## 2026-07-24 — AUTH-11-FIX: /admin/agents/stats prod-scale timeout (500)
+- **Task:** `spec-server` / epic AUTH / **P1** — `AUTH-11-FIX` (public_id `620e74c7-064e-41dc-ad18-c6782983141d`).
+  Claimed via the cloud API (spec-keeper Cognito token).
+- **Regression:** `GET /api/v1/admin/agents/stats` (AUTH-11) timed out → 500 in prod. Root cause:
+  `AgentsStats.get` looped every project and, per project, offset-paged ALL tasks and ALL notes to
+  completion via `_page_all` (`_STATS_PAGE=500`). On DynamoDB offset paging re-reads from the start
+  each page (O(n²)); the all-projects × all-tasks × all-notes synchronous walk blew the Lambda 15s
+  timeout on prod-size projects (e.g. `bird-song` 1000+ tasks).
+- **Fix (chosen: eliminate offset re-reads, no bound/budget needed):** added two cursor iterators to
+  the storage port and switched the aggregation to them — a single **O(n)** pass per entity set:
+  - `iter_tasks(slug)` — Postgres keyset (`id>last`, selectinload tags + joinedload epic, no
+    commits/notes fan-out) / DynamoDB one `_query` `LastEvaluatedKey` walk (`_task_dto` off the base
+    item, no per-task fan-out).
+  - `iter_project_notes(slug, scope)` — Postgres keyset per feed / DynamoDB one `_query` per GSI4
+    feed partition.
+  Removed `_page_all` + `_STATS_PAGE`. **NOT** bumping the Lambda timeout (out of scope). The
+  aggregation logic (attribution/dedup/tokens/last_active) is byte-for-byte unchanged — only the
+  read path changed; order is now unspecified (aggregation is set/sum/max, order-independent).
+- **Parity (HARD rule):** both adapters implement the new methods with an identical documented
+  contract (scalar fields + tags; commits/notes not populated). No migration/index — keyset rides
+  existing PK indexes; **no reservation needed**.
+- **Files:** `app/storage/base.py` (Protocol + `Iterator` import), `app/storage/postgres.py`
+  (`_task_core_dto`, `iter_tasks`, `iter_project_notes`, `_ITER_BATCH`, `joinedload` import),
+  `app/storage/dynamo.py` (`iter_tasks`, `iter_project_notes`), `app/blueprints/admin.py`
+  (drop `_page_all`/`_STATS_PAGE`, use the iterators), `tests/test_admin_agent_stats.py`
+  (drop `_STATS_PAGE` monkeypatch + add `test_stats_scales_linearly_no_offset_rereads`),
+  `STORAGE_ABSTRACTION_DEEPDIVE.md` (method inventory + Protocol excerpt).
+- **Proof (both backends, `TEST_BACKENDS=postgres,dynamodb`):** the new at-scale test seeds **1600
+  tasks (200 active + 1400 done) + 1400 notes** and asserts 200 + correct aggregates AND that
+  `iter_tasks`/`iter_project_notes` are called exactly once per project, the offset-paged
+  `list_tasks`/`list_project_notes` are never called, and each row is materialised exactly once
+  (`tasks_yielded==1600`, `notes_yielded==1400`) — i.e. O(n), no offset re-reads.
+  `pytest tests/test_admin_agent_stats.py` → **8 passed** (4×2 backends, 74s, dominated by the
+  DynamoDB-Local scale seed — well under any timeout). `test_parity + test_admin_agents +
+  test_tasks_api + test_notes` → **87 passed** both backends.
+- **Chain:** implementer + test-engineer + reviewer + security + performance-reviewer +
+  data-reviewer + reliability-reviewer (feature-runner, solo).
+  *performance-reviewer:* offset O(n²) eliminated → single O(n) keyset/`ExclusiveStartKey` pass;
+  no per-task commit/note fan-out; DynamoDB does one continuation walk per partition.
+  *data-reviewer:* both adapters land the same method + contract in one task; DTO parity holds
+  (scalar+tags, empty collections); seed sets owner via `update_task` because `create_task` owner is
+  server-None on BOTH backends. *reliability-reviewer:* read-only path, no atomicity change; iterators
+  are project-scoped (`_project`/`_project_item` → NotFound); order-independent aggregation.
+  *reviewer:* exactly one task, no unrelated refactor. *security:* SQL stays parameterized (bound
+  `project_id`/`id>last`), DynamoDB binds via `Key(...).eq`/`Attr(...)` (no expression-string
+  interpolation), admin gating unchanged, no secrets surfaced.
+- **NOT deployed** (redeploy follows separately).

@@ -808,3 +808,37 @@ agent's prior spec-* groups (HA-5 unblock gap)"**.
 helpers), `app/schemas.py` (5 schemas), `tests/test_admin_agents.py`, `tests/test_admin_agent_stats.py`.
 Tests: 13 passed on `postgres,dynamodb`; sibling admin suites (55) unregressed. Reviewer + security
 + data-reviewer + reliability-reviewer passes recorded in `AGENT_LOG.md`.
+
+
+## AUTH-11-FIX — /admin/agents/stats prod-scale timeout (supersedes AUTH-11 decision 4 & 5)
+
+**Context.** AUTH-11 decision 4 computed the stats aggregation over the EXISTING offset/limit reads
+(`list_tasks` / `list_project_notes`) paged to completion (`_page_all`, `_STATS_PAGE=500`). In prod
+this **timed out → 500**: on DynamoDB, offset paging re-reads from the start of the partition each
+page (O(n²)), and the full all-projects × all-tasks × all-notes synchronous walk exceeded the Lambda
+15s timeout on prod-size projects (`bird-song` 1000+ tasks).
+
+**Decision.** Eliminate the offset re-reads (the *preferred* option, not a bound/budget). Add two
+cursor iterators to the storage port and aggregate over them — a single **O(n)** pass per entity set:
+`iter_tasks(slug)` (Postgres keyset `id>last`, selectinload tags + joinedload epic, **no** per-task
+commit/note fan-out; DynamoDB one `_query` `LastEvaluatedKey` walk built straight off the base item)
+and `iter_project_notes(slug, scope)` (Postgres keyset per feed; DynamoDB one `_query` per GSI4 feed
+partition). `_page_all` / `_STATS_PAGE` removed. Deliberately did **NOT** bump the Lambda timeout
+(masks the O(n²)).
+
+**Consequences.**
+- **Supersedes AUTH-11 dec. 4** ("no new storage-port method"): two new methods now exist — but they
+  are the O(n) whole-project read, landed on BOTH adapters in one task with an identical contract
+  (scalar fields + tags; commits/notes not populated). Parity proven on `postgres,dynamodb`.
+- **Supersedes AUTH-11 dec. 5** (offset-paged "documented bound"): the timestamp-boundary double-count
+  edge case is also gone — each note is now visited exactly once by cursor, no offset window.
+- **No migration / GSI / reservation:** keyset rides the existing task/note PK indexes and the
+  existing GSI4 feed; nothing numbered was allocated.
+- Order across the merged feeds is now unspecified; the aggregation is set/sum/max (order-independent),
+  so counts are unchanged.
+
+**Proof.** New `test_stats_scales_linearly_no_offset_rereads` seeds 1600 tasks + 1400 notes and asserts
+200 + correct aggregates AND a call-count/one-materialisation-per-row proof (iterators called once per
+project, offset `list_*` never called, `tasks_yielded==1600` / `notes_yielded==1400`) — O(n), not
+O(n²). `pytest tests/test_admin_agent_stats.py` → 8 passed (4×2 backends). Code + tests only; redeploy
+follows separately.

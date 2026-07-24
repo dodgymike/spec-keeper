@@ -717,6 +717,25 @@ class DynamoBackend:
         rows = rows[offset:offset + limit]
         return [self._dto_for(slug, r) for r in rows]
 
+    def iter_tasks(self, slug: str):
+        """Single O(n) pass over every task item in the project partition
+        (``_query`` follows ``LastEvaluatedKey`` to completion — one continuation
+        walk, NOT the offset re-read the offset-paged ``list_tasks`` incurs).
+        Builds the DTO straight off the base item via ``_task_dto`` (scalar fields
+        + ``tags``, no ``commits``/``notes``) so there is no per-task fan-out —
+        matching the ``iter_tasks`` Protocol contract shared with Postgres."""
+        self._project_item(slug)
+        rows = self._query(
+            KeyConditionExpression=Key("PK").eq(K.pk(slug))
+            & Key("SK").begins_with("TASK#"),
+            FilterExpression=Attr("type").eq("task"),
+        )
+        for r in rows:
+            # Guard against sub-item SKs (TASK#<id>#...) sharing the prefix.
+            if r.get("type") != "task":
+                continue
+            yield self._task_dto(r)
+
     def create_task(self, slug: str, data: dict) -> TaskDTO:
         self._project_item(slug)
         data = dict(data)
@@ -1500,6 +1519,31 @@ class DynamoBackend:
                                epic=r.get("epic"), author=r.get("author"),
                                body=r["body"], created_at=_dt(r["created_at"]))
                 for r in rows]
+
+    def iter_project_notes(self, slug: str, scope: str):
+        """Single O(n) pass over the merged note feed for ``scope``. Each GSI4 feed
+        partition is read with ONE ``_query`` continuation walk (no ``cap``/offset
+        re-read), so the whole pass is O(n) — unlike offset-paging
+        ``list_project_notes`` to completion, which grows the pushed ``Limit`` each
+        page (O(n^2))."""
+        self._project_item(slug)
+        kinds = []
+        if scope in ("task", "all"):
+            kinds.append(K.FEED_TASK_NOTE)
+        if scope in ("epic", "all"):
+            kinds.append(K.FEED_EPIC_NOTE)
+        for kind in kinds:
+            rows = self._query(
+                IndexName=K.GSI4,
+                KeyConditionExpression=Key("GSI4PK").eq(K.gsi4_feed_pk(slug, kind)),
+                ScanIndexForward=False,
+            )
+            for r in rows:
+                yield ProjectNoteDTO(
+                    scope=r["scope"], task=r.get("task"), epic=r.get("epic"),
+                    author=r.get("author"), body=r["body"],
+                    created_at=_dt(r["created_at"]),
+                )
 
     def list_decisions(self, slug: str) -> list[DecisionDTO]:
         self._project_item(slug)
