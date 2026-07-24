@@ -903,8 +903,11 @@ def _enrollments_by_username(cfg, rows: list[dict]) -> dict[str, list[dict]]:
 def _parse_model_tokens(body: str | None) -> int:
     """Best-effort token count from a model-usage note. Mirrors the UI's
     ``parseModelTokens``: a JSON body (``{tokens|total_tokens|input+output}``) or a
-    plain ``"N tokens"`` text form; anything unrecognised contributes 0."""
-    text = body or ""
+    plain ``"N tokens"`` text form; anything unrecognised contributes 0.
+
+    Defensive against malformed stored data: a non-string body (or one whose
+    ``N tokens`` group is comma-only/empty) contributes 0 rather than raising."""
+    text = body if isinstance(body, str) else ""
 
     def _num(v):
         return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
@@ -924,7 +927,30 @@ def _parse_model_tokens(body: str | None) -> int:
         if inp or out:
             return int(inp + out)
     m = re.search(r"([\d,]+)\s*tokens", text, re.IGNORECASE)
-    return int(m.group(1).replace(",", "")) if m else 0
+    if not m:
+        return 0
+    # The [\d,]+ group can be comma-only/empty (e.g. ", tokens"); after stripping
+    # commas ``int('')`` would raise ValueError and 500 the whole aggregation. A
+    # malformed token note must contribute 0, never raise.
+    digits = m.group(1).replace(",", "")
+    return int(digits) if digits.isdigit() else 0
+
+
+def _ts_is_newer(ts, current) -> bool:
+    """True when ``ts`` should replace ``current`` as the newest last_active.
+
+    Defensive against malformed/mixed-type stored timestamps: a note whose
+    ``created_at`` can't be compared with the running max (e.g. a str vs a
+    datetime, or any exotic type) is simply not treated as newer, rather than
+    raising a TypeError that would 500 the whole aggregation."""
+    if ts is None:
+        return False
+    if current is None:
+        return True
+    try:
+        return ts > current
+    except TypeError:
+        return False
 
 
 def _agent_inventory(client, pool_id, cfg) -> list[dict]:
@@ -995,36 +1021,49 @@ class AgentsStats(MethodView):
         }
         projects_rollup: list[dict] = []
 
+        # Defensive throughout: every per-record field below is derived from
+        # STORED data, which prod has shown can be malformed (empty token strings,
+        # None fields, odd shapes). A single junk task/note/project must be skipped
+        # or coerced to a safe default — never raise, never 500 the aggregation.
         for proj in storage.list_projects():
-            pslug = proj.slug
+            pslug = getattr(proj, "slug", None)
+            if not pslug:
+                continue  # a project row with no slug can't be rolled up.
             roll = {"active": 0, "completed": 0, "tokens": 0}
 
             done_keys: set[str] = set()
             for t in storage.iter_tasks(pslug):
+                if t is None:
+                    continue
                 # ProjectNote.task correlates on key-or-public_id (see
                 # list_project_notes), so key keyless done tasks by public_id.
-                if t.status == "done":
-                    done_keys.add(t.key or t.public_id)
+                if getattr(t, "status", None) == "done":
+                    dk = getattr(t, "key", None) or getattr(t, "public_id", None)
+                    if dk is not None:
+                        done_keys.add(dk)
                     continue
-                owner = (t.owner or "").lower()
+                owner = (getattr(t, "owner", None) or "").lower()
                 if owner in agent_slugs:  # owner-held todo/in-progress
                     per_slug[owner]["active"] += 1
                     roll["active"] += 1
 
             seen_pairs: set[tuple[str, str]] = set()
             for n in storage.iter_project_notes(pslug, "all"):
-                author = (n.author or "").lower()
+                if n is None:
+                    continue
+                author = (getattr(n, "author", None) or "").lower()
                 if author not in agent_slugs:
                     continue
                 s = per_slug[author]
-                tok = _parse_model_tokens(n.body)
+                tok = _parse_model_tokens(getattr(n, "body", None))
                 s["tokens"] += tok
                 roll["tokens"] += tok
-                ts = n.created_at
-                if ts is not None and (s["last_active"] is None or ts > s["last_active"]):
+                ts = getattr(n, "created_at", None)
+                if _ts_is_newer(ts, s["last_active"]):
                     s["last_active"] = ts
-                if n.task and n.task in done_keys:
-                    pair = (author, n.task)
+                task_ref = getattr(n, "task", None)
+                if task_ref and task_ref in done_keys:
+                    pair = (author, task_ref)
                     if pair not in seen_pairs:
                         seen_pairs.add(pair)
                         s["completed"] += 1
@@ -1038,9 +1077,9 @@ class AgentsStats(MethodView):
             la = s["last_active"]
             agents_out.append({
                 "slug": slug,
-                "username": dto["username"],
-                "email": dto["email"],
-                "enabled": dto["enabled"],
+                "username": dto.get("username"),
+                "email": dto.get("email"),
+                "enabled": bool(dto.get("enabled")),
                 "active": s["active"],
                 "completed": s["completed"],
                 "tokens": s["tokens"],
@@ -1048,13 +1087,17 @@ class AgentsStats(MethodView):
             })
 
         enrollments = _scan_enrollments(cfg)
-        enabled = sum(1 for d in inventory if d["enabled"])
+        # Enrolment rows are raw DynamoDB items; a malformed row (non-dict, or one
+        # missing ``status``) must not break the totals -> guard with isinstance/.get.
+        enabled = sum(1 for d in inventory if d.get("enabled"))
         totals = {
             "total_agents": len(inventory),
             "enabled": enabled,
             "disabled": len(inventory) - enabled,
-            "enrollments_active": sum(1 for e in enrollments if e.get("status") == "active"),
-            "enrollments_revoked": sum(1 for e in enrollments if e.get("status") == "revoked"),
+            "enrollments_active": sum(
+                1 for e in enrollments if isinstance(e, dict) and e.get("status") == "active"),
+            "enrollments_revoked": sum(
+                1 for e in enrollments if isinstance(e, dict) and e.get("status") == "revoked"),
         }
 
         return {"agents": agents_out, "projects": projects_rollup, "totals": totals}

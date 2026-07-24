@@ -1512,3 +1512,41 @@ to the server's `/events` endpoint.
   `project_id`/`id>last`), DynamoDB binds via `Key(...).eq`/`Attr(...)` (no expression-string
   interpolation), admin gating unchanged, no secrets surfaced.
 - **NOT deployed** (redeploy follows separately).
+
+## AUTH-11-FIX-2 — harden /admin/agents/stats against malformed stored data (500) — 2026-07-24
+- **Task (spec-server, epic AUTH, P1):** `9c73448c-4072-4d49-a89e-0263f1e71854`. Live 500 on
+  `GET /api/v1/admin/agents/stats`: `_parse_model_tokens`'s `([\d,]+)\s*tokens` regex matches a
+  comma-only group (`", tokens"`) → `int('')` → **ValueError** → whole aggregation 500s. Reachable
+  now that AUTH-11-FIX made the O(n) pass actually complete instead of timing out.
+- **Immediate fix (`app/blueprints/admin.py::_parse_model_tokens`):** guard the empty/non-numeric
+  group — `digits = m.group(1).replace(",", ""); return int(digits) if digits.isdigit() else 0`;
+  a non-string body is coerced to `""` (never fed to `re.search`). Malformed token note → 0.
+- **Whole-path hardening (`AgentsStats.get` + new `_ts_is_newer`):** every per-record field derived
+  from stored data is now skip-or-coerce, never raise: None/attr-less **project** (no `slug` →
+  skipped), None/attr-less **task** (`getattr` for `status`/`key`/`public_id`/`owner`; done task
+  with no id not added to `done_keys`), None/attr-less **note** (`getattr` for
+  `author`/`body`/`created_at`/`task`), **non-numeric/empty/non-string token bodies** → 0,
+  **malformed/None/mixed-type `created_at`** for `last_active` (`_ts_is_newer` swallows the
+  str-vs-datetime `TypeError`), **user dto** missing `username`/`email`/`enabled` (`.get`), and
+  **enrolment rows** that are non-dict or missing `status` (`isinstance(e, dict)` guard). No single
+  malformed stored record can 500 the endpoint.
+- **Scope:** stats aggregation robustness only — cursor iterators (AUTH-11-FIX), the `/admin/agents`
+  inventory endpoint, and lifecycle routes untouched.
+- **Files:** `app/blueprints/admin.py`, `tests/test_admin_agent_stats.py`.
+- **Proof (both backends, `TEST_BACKENDS=postgres,dynamodb`):** new
+  `test_stats_survives_malformed_token_notes` (empty / comma-only `", tokens"` / `"abc tokens"` /
+  no-`tokens`-substring on done tasks → 200, bad notes contribute 0, `tokens==1334`, `completed==6`)
+  and `test_stats_survives_junk_records` (None + attr-less task, done-task-with-no-id, None-owner
+  task, None note, None body, non-str body, str `created_at`, None author, non-dict + statusless
+  enrolment injected into the storage-port iterators → 200, `tokens==7`, `completed==1`,
+  `enrollments_active==1`). `pytest tests/test_admin_agent_stats.py` →
+  **12 passed** (6×2 backends, 76s); existing AUTH-11 stats + at-scale tests stay green.
+- **Chain:** implementer + test-engineer + reviewer + security + data-reviewer +
+  reliability-reviewer (feature-runner, solo). *reviewer:* exactly one task; no cursor-iterator /
+  inventory / lifecycle change; local guards not a blanket try/except. *security:* no raw SQL / no
+  secrets; `int()` bounded by `isdigit()`, `json.loads` already wrapped, admin gating unchanged.
+  *data-reviewer:* reads the storage port only → identical on Postgres + DynamoDB; both-backend
+  suite (12 passed) proves parity; no adapter divergence. *reliability-reviewer:* read-only,
+  best-effort aggregate returns 200 even when some records are junk; per-field guards make every
+  malformed task/note/enrollment/user non-fatal; last_active mixed-type compare is TypeError-safe.
+- **NOT deployed** (a redeploy follows separately).

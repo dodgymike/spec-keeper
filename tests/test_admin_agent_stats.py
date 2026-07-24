@@ -174,6 +174,94 @@ def test_stats_zeroed_for_idle_agent(app, client, project, monkeypatch):
     assert body["totals"]["enrollments_active"] == 0
 
 
+def test_stats_survives_malformed_token_notes(app, client, project, monkeypatch):
+    """AUTH-11-FIX-2 regression (BOTH backends).
+
+    Malformed model-usage note bodies must NOT 500 the aggregation. The confirmed
+    prod crash was a comma-only ``[\\d,]+`` group -> ``int('')`` ValueError; harden
+    every unrecognised/odd token string to contribute 0 while well-formed notes are
+    still summed. Seeds through the HTTP API so the aggregation reads real storage.
+    """
+    _wire(app, monkeypatch)
+
+    good = [('{"total_tokens": 100}', 100), ("used 1,234 tokens overall", 1234)]
+    # Each of these previously raised or could raise; each must now yield 0 tokens.
+    malformed = [
+        ", tokens",                # comma-only group -> int('') ValueError in prod
+        "",                        # empty body
+        "abc tokens",              # non-numeric before 'tokens'
+        "no count in this note",   # missing the 'tokens' substring entirely
+    ]
+
+    i = 0
+    for body, _ in good:
+        t = _mk_task(client, project, f"G-{i}")
+        _patch(client, project, t["key"], status="done")
+        _note(client, project, t["key"], AGENT, body)
+        i += 1
+    for body in malformed:
+        t = _mk_task(client, project, f"M-{i}")
+        _patch(client, project, t["key"], status="done")
+        _note(client, project, t["key"], AGENT, body)
+        i += 1
+
+    r = client.get("/api/v1/admin/agents/stats")
+    assert r.status_code == 200, r.get_json()
+    a = {x["slug"]: x for x in r.get_json()["agents"]}[AGENT]
+    assert a["tokens"] == 1334                              # only well-formed summed
+    assert a["completed"] == len(good) + len(malformed)     # all are notes on done tasks
+
+
+def test_stats_survives_junk_records(app, client, project, monkeypatch):
+    """AUTH-11-FIX-2 (BOTH backends): a None/odd-shaped task, note, or enrolment
+    row anywhere in the stream is skipped/coerced — never 500s the endpoint.
+
+    Injects junk directly into the storage-port iterators (the shape prod can
+    produce but the HTTP API won't accept): a wholly-None record, a record missing
+    every attribute, a None body, a non-string body, a None author, a done task
+    with no id, an in-progress task with a None owner, plus a non-dict / statusless
+    enrolment row. The real well-formed note is still counted exactly once."""
+    from types import SimpleNamespace
+
+    from app.storage.dto import ProjectNoteDTO
+
+    _wire(app, monkeypatch, enrollments=[{"status": "active"}, {}, "not-a-dict"])
+
+    t = _mk_task(client, project, "OK-0")
+    _patch(client, project, t["key"], status="done")
+    _note(client, project, t["key"], AGENT, '{"tokens": 7}')
+
+    storage = app.storage
+    real_tasks = storage.iter_tasks
+    real_notes = storage.iter_project_notes
+
+    def junk_tasks(slug):
+        yield None                                                    # missing task
+        yield SimpleNamespace()                                       # no attributes
+        yield SimpleNamespace(status="done", key=None, public_id=None)  # done, no id
+        yield SimpleNamespace(status="in_progress", owner=None)         # None owner
+        yield from real_tasks(slug)
+
+    def junk_notes(slug, scope):
+        yield None                                                    # missing note
+        yield ProjectNoteDTO("task", None, None, AGENT, None, None)   # None body/task/ts
+        yield ProjectNoteDTO("task", "x", None, AGENT, 12345, "bad")  # non-str body, str ts
+        yield ProjectNoteDTO("task", None, None, None, "", None)      # None author
+        yield from real_notes(slug, scope)
+
+    monkeypatch.setattr(storage, "iter_tasks", junk_tasks)
+    monkeypatch.setattr(storage, "iter_project_notes", junk_notes)
+
+    r = client.get("/api/v1/admin/agents/stats")
+    assert r.status_code == 200, r.get_json()
+    body = r.get_json()
+    a = {x["slug"]: x for x in body["agents"]}[AGENT]
+    assert a["tokens"] == 7            # only the real well-formed note counted
+    assert a["completed"] == 1         # only the real done task noted on
+    # The {} and "not-a-dict" enrolment rows are skipped, not fatal.
+    assert body["totals"]["enrollments_active"] == 1
+
+
 def test_stats_admin_gated_pool_required(app, client, monkeypatch):
     # No pool configured -> 501 (mirrors the other admin surfaces).
     monkeypatch.setattr(admin_bp, "_cognito_client", lambda cfg: None)
