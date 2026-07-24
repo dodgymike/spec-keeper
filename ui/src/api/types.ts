@@ -283,6 +283,81 @@ export interface Member {
   created_at: string;
 }
 
+// ---- Admin AGENT inventory + stats (AUTH-11 / UI-9) --------------------
+// Mirrors app/schemas.py: AdminAgentOut, AdminAgentStatsOut and their nested
+// shapes. The SERVER is authoritative — it joins the Cognito agent inventory to
+// the enrollment table and computes activity across every project, so the UI no
+// longer reverse-engineers agents from an email domain nor fans out per-project
+// listTasks/listNotes. Both endpoints are /api/v1/admin/*, spec-admins-gated,
+// and carry NO tokens/passwords/enrollment secrets.
+
+// app.schemas.AdminAgentEnrollmentOut — a LEFT-JOINed enrollment row (no token).
+export interface AdminAgentEnrollment {
+  project_slug: string;
+  role: string;
+  /** active | revoked (used/expired rows fold in as stored). */
+  status: string;
+  /** Epoch seconds the token was minted. */
+  created_at: number | null;
+  /** Epoch seconds the token expires (TTL). */
+  expires_at: number | null;
+}
+
+// app.schemas.AdminAgentOut — a listed AGENT: a Cognito pool user on the agent
+// domain, joined to any enrollment rows. Identity + lifecycle only, no secrets.
+export interface AdminAgent {
+  username: string;
+  email: string | null;
+  /** Attribution slug — the local part of the synthetic email (task.owner key). */
+  slug: string;
+  enabled: boolean;
+  status: AdminUserStatus;
+  groups: string[];
+  created_at: string | null;
+  enrollments: AdminAgentEnrollment[];
+}
+
+// app.schemas.AdminAgentStatOut — server-computed per-agent activity, aggregated
+// across every project (no client FETCH_LIMIT truncation).
+export interface AdminAgentStat {
+  slug: string;
+  username: string;
+  email: string | null;
+  enabled: boolean;
+  /** Tasks the agent currently holds a lease on (owner-held todo/in-progress). */
+  active: number;
+  /** Distinct DONE tasks the agent authored a note on. */
+  completed: number;
+  /** Summed model-usage tokens parsed from the agent's notes. */
+  tokens: number;
+  /** ISO-8601 timestamp of the agent's most recent note, or null. */
+  last_active: string | null;
+}
+
+// app.schemas.AdminAgentProjectRollupOut — per-project rollup of agent activity.
+export interface AdminAgentProjectRollup {
+  slug: string;
+  active: number;
+  completed: number;
+  tokens: number;
+}
+
+// app.schemas.AdminAgentStatsTotalsOut — top-level totals across the whole pool.
+export interface AdminAgentStatsTotals {
+  total_agents: number;
+  enabled: number;
+  disabled: number;
+  enrollments_active: number;
+  enrollments_revoked: number;
+}
+
+// app.schemas.AdminAgentStatsOut — the full agent-stats payload.
+export interface AdminAgentStats {
+  agents: AdminAgentStat[];
+  projects: AdminAgentProjectRollup[];
+  totals: AdminAgentStatsTotals;
+}
+
 // ---- Public agent-enrollment REDEEM (ONBOARD-3 / ONBOARD-5) ------------
 // Mirrors app/schemas.py: EnrollRedeemIn / EnrollRedeemOut. This is the ONE
 // PUBLIC (no-bearer) enrollment call: a brand-new agent posts the single-use

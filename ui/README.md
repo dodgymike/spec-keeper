@@ -110,11 +110,18 @@ Four tabs:
   block / unblock / promote / demote / delete, calling `/api/v1/admin/*`.
   Surfaces the backend's 409 self/last-admin guardrail messages (e.g.
   refusing self-demote or demoting the last remaining admin) inline.
-- **Agents** - agent Cognito users, identified by the synthetic
-  `<slug>@<VITE_AGENT_EMAIL_DOMAIN>` email, with client-side stats: active
-  (owner-held tasks), completed (done tasks the agent noted), token usage
-  (summed from model-usage notes), and last-active. Block/unblock/delete
-  reuse the same `/api/v1/admin/users/*` endpoints as the Users tab.
+- **Agents** (UI-9) - the server-authoritative agent inventory + stats. The
+  list comes from `GET /api/v1/admin/agents` (the Cognito↔enrollment join,
+  carrying `enabled`/`status`/`enrollments`), and per-agent activity from a
+  SINGLE `GET /api/v1/admin/agents/stats` call: active (owner-held tasks),
+  completed (done tasks the agent noted), token usage (summed from model-usage
+  notes), and last-active — computed server-side across every project (paged to
+  completion, no client-side per-project fan-out or truncation). The panel also
+  shows pool totals (agents, enabled vs disabled, enrollments active vs revoked)
+  and a per-project activity rollup. If the agents endpoint is unavailable the
+  list falls back to the email-domain heuristic over the pool users. Block /
+  unblock / delete reuse the same `/api/v1/admin/users/*` endpoints as the Users
+  tab.
 - **Enrollments** (ONBOARD-4) - mint a single-use agent-enrollment token
   (project, agent name, role reader/writer/admin, optional TTL); the
   one-time enrollment URL is shown once for the admin to copy. The list of

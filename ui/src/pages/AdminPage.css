@@ -222,6 +222,13 @@
 
 /* --- Agent cards --- */
 
+.admin-agents__totals {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-bottom: var(--space-4);
+}
+
 .admin-agents__grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
@@ -253,6 +260,12 @@
   display: flex;
   flex-wrap: wrap;
   gap: var(--space-2);
+  margin-bottom: var(--space-2);
+}
+
+.admin-agent-card__enroll {
+  color: var(--color-text-muted);
+  font-size: var(--font-size-xs);
   margin-bottom: var(--space-2);
 }
 

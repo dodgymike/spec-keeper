@@ -1,4 +1,6 @@
 import type {
+  AdminAgent,
+  AdminAgentStats,
   AdminApproveIn,
   AdminUser,
   AdminUsersQuery,
@@ -276,6 +278,26 @@ export function demoteUser(username: string): Promise<void> {
 /** Hard-delete a user (AdminDeleteUser). Refuses self-delete (409). */
 export function deleteUser(username: string): Promise<void> {
   return request<void>(`/api/v1/admin/users/${encodeURIComponent(username)}`, { method: "DELETE" });
+}
+
+/**
+ * List AGENTS — the server-authoritative inventory (AUTH-11): each Cognito pool
+ * user on the agent domain, LEFT-JOINed to its enrollment rows. Replaces the
+ * UI's email-domain reverse-engineering; carries no tokens/passwords. Enrollment
+ * metadata degrades to `[]` when the enrollments table is unconfigured.
+ */
+export function getAgents(): Promise<AdminAgent[]> {
+  return request<AdminAgent[]>("/api/v1/admin/agents");
+}
+
+/**
+ * Server-computed agent stats aggregated across EVERY project (AUTH-11): per-agent
+ * activity, a per-project rollup, and pool totals. Replaces the UI's per-project
+ * `listTasks` + `listProjectNotes` fan-out — the storage-port reads page to
+ * completion server-side, so there is no client FETCH_LIMIT truncation.
+ */
+export function getAgentStats(): Promise<AdminAgentStats> {
+  return request<AdminAgentStats>("/api/v1/admin/agents/stats");
 }
 
 /** List ACTIVE invites — hashes/status/expiry only, never the plaintext code. */

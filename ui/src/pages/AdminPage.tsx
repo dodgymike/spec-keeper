@@ -5,13 +5,13 @@ import {
   blockUser,
   deleteUser,
   demoteUser,
+  getAgents,
+  getAgentStats,
   listAdminUsers,
   listEnrollments,
   listInvites,
   listMembers,
-  listProjectNotes,
   listProjects,
-  listTasks,
   mintEnrollment,
   mintInvite,
   promoteUser,
@@ -20,6 +20,8 @@ import {
   unblockUser,
 } from "../api/client";
 import type {
+  AdminAgent,
+  AdminAgentStats,
   AdminUser,
   Enrollment,
   EnrollmentMint,
@@ -28,8 +30,6 @@ import type {
   Member,
   MemberRole,
   Project,
-  ProjectNote,
-  Task,
 } from "../api/types";
 import { useAuth } from "../auth/AuthContext";
 import { adminGroup, isAdminUser } from "../auth/session";
@@ -37,10 +37,9 @@ import { Badge } from "../components/Badge";
 import { Card } from "../components/Card";
 import { StatChip } from "../components/StatChip";
 import { formatRelativeTime, useLiveRefresh } from "../hooks/useLiveRefresh";
+import { agentsFromUsers, buildAgentCards } from "../lib/agentStats";
 import "./AdminPage.css";
 
-/** Same fetch cap the other pages use - the API paginates by default. */
-const FETCH_LIMIT = 1000;
 /** Admin data changes rarely; a slower background refresh than the boards. */
 const AUTO_REFRESH_MS = 60_000;
 
@@ -71,101 +70,22 @@ function agentSlug(user: AdminUser): string {
   return (at >= 0 ? source.slice(0, at) : source).toLowerCase();
 }
 
-/**
- * Best-effort token-usage parse for a model-usage note. Agents post `kind=model`
- * notes whose body carries a token count; the project notes API doesn't (yet)
- * surface the structured `kind`, so we tolerate both a JSON body
- * (`{tokens|total_tokens|input_tokens+output_tokens}`) and a plain "N tokens"
- * text form. A note with no recognisable count contributes 0.
- */
-function parseModelTokens(note: ProjectNote): number {
-  const body = note.body ?? "";
-  try {
-    const parsed = JSON.parse(body) as Record<string, unknown>;
-    if (parsed && typeof parsed === "object") {
-      const total = parsed.total_tokens ?? parsed.tokens;
-      if (typeof total === "number" && Number.isFinite(total)) return total;
-      const input = typeof parsed.input_tokens === "number" ? parsed.input_tokens : 0;
-      const output = typeof parsed.output_tokens === "number" ? parsed.output_tokens : 0;
-      if (input || output) return input + output;
-    }
-  } catch {
-    // not JSON - fall through to the text form
-  }
-  const match = body.match(/([\d,]+)\s*tokens/i);
-  return match ? Number(match[1].replace(/,/g, "")) : 0;
-}
-
-interface AgentStats {
-  /** Tasks the agent currently holds a lease on (owner === slug). */
-  active: number;
-  /** Distinct DONE tasks the agent left a note on (see computeAgentStats). */
-  completed: number;
-  /** Sum of parsed model-usage tokens across the agent's notes. */
-  tokens: number;
-  /** Latest note timestamp for the agent (epoch ms), or null. */
-  lastActiveMs: number | null;
-}
-
-/**
- * Client-side agent stats aggregated across every project. Because task
- * completion clears `owner` and the completion event records no agent, we
- * attribute:
- *   - `active`    from tasks the agent still owns (in-flight claims), and
- *   - `completed` from DONE tasks the agent left a note on - the honest
- *     client-side signal, mirroring the project notes API the task specifies.
- */
-function computeAgentStats(tasks: Task[], notes: ProjectNote[]): Map<string, AgentStats> {
-  const stats = new Map<string, AgentStats>();
-  const ensure = (slug: string): AgentStats => {
-    let s = stats.get(slug);
-    if (!s) {
-      s = { active: 0, completed: 0, tokens: 0, lastActiveMs: null };
-      stats.set(slug, s);
-    }
-    return s;
-  };
-
-  // Match the server's ProjectNote.task, which is `key or public_id` (see
-  // storage list_project_notes) - NOT display_id - so keyless done tasks still
-  // correlate with their notes.
-  const doneTaskKeys = new Set<string>();
-  for (const task of tasks) {
-    if (task.status === "done") doneTaskKeys.add(task.key ?? task.public_id);
-    if (task.owner) ensure(task.owner.toLowerCase()).active += 1;
-  }
-
-  const seen = new Set<string>();
-  for (const note of notes) {
-    const author = note.author?.toLowerCase();
-    if (!author) continue;
-    const s = ensure(author);
-    s.tokens += parseModelTokens(note);
-    const ms = new Date(note.created_at).getTime();
-    if (!Number.isNaN(ms) && (s.lastActiveMs === null || ms > s.lastActiveMs)) {
-      s.lastActiveMs = ms;
-    }
-    if (note.task && doneTaskKeys.has(note.task)) {
-      const pair = `${author} ${note.task}`;
-      if (!seen.has(pair)) {
-        seen.add(pair);
-        s.completed += 1;
-      }
-    }
-  }
-  return stats;
-}
-
 type UsersState =
   | { status: "loading" }
   | { status: "error"; error: ApiError | Error }
   | { status: "ready"; users: AdminUser[] };
 
-type StatsState =
-  | { status: "idle" }
+/** The server-authoritative agent inventory (GET /admin/agents). */
+type AgentsState =
   | { status: "loading" }
   | { status: "error"; error: ApiError | Error }
-  | { status: "ready"; stats: Map<string, AgentStats> };
+  | { status: "ready"; agents: AdminAgent[] };
+
+/** The server-computed agent stats bundle (GET /admin/agents/stats). */
+type AgentStatsState =
+  | { status: "loading" }
+  | { status: "error"; error: ApiError | Error }
+  | { status: "ready"; stats: AdminAgentStats };
 
 type InvitesState =
   | { status: "loading" }
@@ -359,7 +279,7 @@ function ActionMessage({ message }: { message: { text: string; kind: "ok" | "err
   );
 }
 
-function UserStatusBadge({ user }: { user: AdminUser }) {
+function UserStatusBadge({ user }: { user: Pick<AdminUser, "enabled" | "status"> }) {
   if (!user.enabled) return <Badge label="blocked" status="blocked" />;
   if (user.status === "active") return <Badge label="active" status="done" />;
   return <Badge label="pending" status="todo" />;
@@ -511,27 +431,42 @@ function AgentsPanel({
   now: number;
   onChanged: () => void;
 }) {
-  const [statsState, setStatsState] = useState<StatsState>({ status: "idle" });
+  const [agentsState, setAgentsState] = useState<AgentsState>({ status: "loading" });
+  const [statsState, setStatsState] = useState<AgentStatsState>({ status: "loading" });
   const { busy, message, run } = useRowAction(onChanged);
 
+  // Authoritative inventory (GET /admin/agents): the Cognito↔enrollment join,
+  // carrying enabled/status/enrollments straight from the server. Replaces the
+  // old email-domain heuristic as the primary source of the agent list.
+  useEffect(() => {
+    let cancelled = false;
+    setAgentsState({ status: "loading" });
+    getAgents()
+      .then((agents) => {
+        if (!cancelled) setAgentsState({ status: "ready", agents });
+      })
+      .catch((error: unknown) => {
+        if (!cancelled) {
+          setAgentsState({
+            status: "error",
+            error: error instanceof Error ? error : new Error(String(error)),
+          });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [reload]);
+
+  // Server-computed stats (GET /admin/agents/stats): ONE call replaces the old
+  // per-project listTasks/listProjectNotes fan-out — the storage-port reads page
+  // to completion server-side, so there is no client FETCH_LIMIT truncation.
   useEffect(() => {
     let cancelled = false;
     setStatsState({ status: "loading" });
-    listProjects()
-      .then(async (projects) => {
-        const perProject = await Promise.all(
-          projects.map(async (project) => {
-            const [tasks, notes] = await Promise.all([
-              listTasks(project.slug, { limit: FETCH_LIMIT }),
-              listProjectNotes(project.slug, { limit: FETCH_LIMIT }),
-            ]);
-            return { tasks, notes };
-          })
-        );
-        if (cancelled) return;
-        const allTasks = perProject.flatMap((p) => p.tasks);
-        const allNotes = perProject.flatMap((p) => p.notes);
-        setStatsState({ status: "ready", stats: computeAgentStats(allTasks, allNotes) });
+    getAgentStats()
+      .then((stats) => {
+        if (!cancelled) setStatsState({ status: "ready", stats });
       })
       .catch((error: unknown) => {
         if (!cancelled) {
@@ -546,63 +481,91 @@ function AgentsPanel({
     };
   }, [reload]);
 
-  if (state.status === "loading") return <PanelSkeleton label="Loading agents" />;
-  if (state.status === "error") return <PanelError message={state.error.message} />;
+  // Prefer the server inventory; fall back to the email-domain heuristic over the
+  // pool users ONLY when the agents endpoint itself failed, so a transient
+  // inventory outage still shows the roster (without enrollment metadata).
+  const agents: AdminAgent[] =
+    agentsState.status === "ready"
+      ? agentsState.agents
+      : state.status === "ready"
+        ? agentsFromUsers(state.users, isAgent, agentSlug)
+        : [];
 
-  const agents = state.users.filter(isAgent);
   const stats = statsState.status === "ready" ? statsState.stats : null;
+  const cards = useMemo(() => buildAgentCards(agents, stats), [agents, stats]);
+
+  // Only block the whole panel on the FIRST inventory load with nothing to show;
+  // a fallback roster or a later refresh keeps the cards on screen.
+  if (agentsState.status === "loading" && agents.length === 0) {
+    return <PanelSkeleton label="Loading agents" />;
+  }
+  if (agentsState.status === "error" && agents.length === 0) {
+    return <PanelError message={agentsState.error.message} />;
+  }
 
   return (
     <div className="admin-panel">
       <p className="admin-panel__note">
-        Agents are Cognito users. Stats computed client-side from tasks and notes across all projects.
+        Agents are Cognito users on the enrollment domain. Inventory and activity
+        are computed server-side across every project — no client-side fan-out.
       </p>
       <ActionMessage message={message} />
+
+      <AgentsTotals state={statsState} />
+
       {statsState.status === "error" ? (
         <p className="admin-page__action-msg admin-page__action-msg--error" role="status">
           Stats unavailable: {statsState.error.message}
         </p>
       ) : null}
-      {agents.length === 0 ? (
+
+      {cards.length === 0 ? (
         <Card>
           <p>No agent users.</p>
         </Card>
       ) : (
         <div className="admin-agents__grid">
-          {agents.map((u) => {
-            const slug = agentSlug(u);
-            const s = stats?.get(slug) ?? null;
-            const isRowBusy = busy === u.username;
+          {cards.map((c) => {
+            const s = c.stat;
+            const isRowBusy = busy === c.username;
+            const lastActiveMs = s?.last_active ? new Date(s.last_active).getTime() : null;
             return (
-              <Card key={u.username} className="admin-agent-card">
+              <Card key={c.username} className="admin-agent-card">
                 <div className="admin-agent-card__head">
-                  <h2 className="admin-agent-card__name">{slug}</h2>
-                  <UserStatusBadge user={u} />
+                  <h2 className="admin-agent-card__name">{c.slug}</h2>
+                  <UserStatusBadge user={c} />
                 </div>
-                <p className="admin-agent-card__groups">{u.groups.length ? u.groups.join(", ") : "no groups"}</p>
+                <p className="admin-agent-card__groups">{c.groups.length ? c.groups.join(", ") : "no groups"}</p>
                 <div className="admin-agent-card__stats">
                   <StatChip label="active" value={s ? s.active : "-"} status="in_progress" />
                   <StatChip label="completed" value={s ? s.completed : "-"} status="done" />
                   <StatChip label="tokens" value={s ? formatTokens(s.tokens) : "-"} />
                 </div>
+                <p className="admin-agent-card__enroll">
+                  {c.totalEnrollments === 0
+                    ? "No enrollments"
+                    : `${c.activeEnrollments} active / ${c.totalEnrollments} enrollment${
+                        c.totalEnrollments === 1 ? "" : "s"
+                      }`}
+                </p>
                 <p className="admin-agent-card__last">
-                  {s && s.lastActiveMs !== null
-                    ? `Last active ${formatRelativeTime(now - s.lastActiveMs)}`
+                  {lastActiveMs !== null && !Number.isNaN(lastActiveMs)
+                    ? `Last active ${formatRelativeTime(now - lastActiveMs)}`
                     : statsState.status === "loading"
-                      ? "Loading stats..."
+                      ? "Loading stats…"
                       : "No recent activity"}
                 </p>
                 <div className="admin-agent-card__actions">
-                  {u.enabled ? (
+                  {c.enabled ? (
                     <button
                       type="button"
                       disabled={isRowBusy}
                       onClick={() =>
                         void run(
-                          u.username,
-                          `Blocked ${slug}`,
-                          () => blockUser(u.username),
-                          `Block agent ${slug}? It can no longer authenticate.`
+                          c.username,
+                          `Blocked ${c.slug}`,
+                          () => blockUser(c.username),
+                          `Block agent ${c.slug}? It can no longer authenticate.`
                         )
                       }
                     >
@@ -612,7 +575,7 @@ function AgentsPanel({
                     <button
                       type="button"
                       disabled={isRowBusy}
-                      onClick={() => void run(u.username, `Unblocked ${slug}`, () => unblockUser(u.username))}
+                      onClick={() => void run(c.username, `Unblocked ${c.slug}`, () => unblockUser(c.username))}
                     >
                       Unblock
                     </button>
@@ -623,10 +586,10 @@ function AgentsPanel({
                     disabled={isRowBusy}
                     onClick={() =>
                       void run(
-                        u.username,
-                        `Deleted ${slug}`,
-                        () => deleteUser(u.username),
-                        `Delete agent ${slug}? This permanently removes the account.`
+                        c.username,
+                        `Deleted ${c.slug}`,
+                        () => deleteUser(c.username),
+                        `Delete agent ${c.slug}? This permanently removes the account.`
                       )
                     }
                   >
@@ -638,7 +601,65 @@ function AgentsPanel({
           })}
         </div>
       )}
+
+      <AgentsProjectRollup state={statsState} />
     </div>
+  );
+}
+
+/**
+ * Pool-wide totals the old per-project fan-out could not cheaply produce: agent
+ * counts (total / enabled / disabled) and enrollment health (active vs revoked).
+ * Rendered as reused stat chips; silent while loading or on error (the panel
+ * already surfaces the stats error banner).
+ */
+function AgentsTotals({ state }: { state: AgentStatsState }) {
+  if (state.status !== "ready") return null;
+  const t = state.stats.totals;
+  return (
+    <div className="admin-agents__totals" aria-label="Agent pool totals">
+      <StatChip label="agents" value={t.total_agents} />
+      <StatChip label="enabled" value={t.enabled} status="done" />
+      <StatChip label="disabled" value={t.disabled} status="blocked" />
+      <StatChip label="enrollments active" value={t.enrollments_active} status="in_progress" />
+      <StatChip label="enrollments revoked" value={t.enrollments_revoked} status="todo" />
+    </div>
+  );
+}
+
+/**
+ * Per-project rollup of agent activity (another total the client fan-out could
+ * not cheaply produce). Rendered from the same single stats call; hidden until
+ * ready and when there are no projects.
+ */
+function AgentsProjectRollup({ state }: { state: AgentStatsState }) {
+  if (state.status !== "ready" || state.stats.projects.length === 0) return null;
+  return (
+    <>
+      <h2 className="admin-page__section-title">Per-project activity</h2>
+      <div className="admin-table__scroll">
+        <table className="admin-table">
+          <thead>
+            <tr>
+              <th scope="col">Project</th>
+              <th scope="col">Active</th>
+              <th scope="col">Completed</th>
+              <th scope="col">Tokens</th>
+            </tr>
+          </thead>
+          <tbody>
+            {state.stats.projects.map((p) => (
+              <tr key={p.slug}>
+                <td>{p.slug}</td>
+                <td>{p.active}</td>
+                <td>{p.completed}</td>
+                <td>{formatTokens(p.tokens)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </>
   );
 }
 

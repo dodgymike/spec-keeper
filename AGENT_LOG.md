@@ -1432,3 +1432,35 @@ to the server's `/events` endpoint.
     ProjectNoteDTO unique id to dedupe on).
 - **Follow-up filed:** P3 "Re-enable should restore an agent prior spec-* groups (HA-5 unblock gap)"
   (public_id `77998c41-e432-467c-bc85-efb885f0cbc0`) — discovered gotcha, out of scope here.
+
+## 2026-07-24 — UI-9: rewire admin Agents view to the AUTH-11 server endpoints
+
+- Swapped the admin Agents tab's data source from the expensive client-side fan-out to the two
+  server-authoritative endpoints AUTH-11 added: `GET /api/v1/admin/agents` (inventory) and a SINGLE
+  `GET /api/v1/admin/agents/stats` (per-agent activity + per-project rollup + pool totals). Deleted
+  the per-project `listTasks`/`listProjectNotes` fan-out, `computeAgentStats`, `parseModelTokens`,
+  and the `FETCH_LIMIT` truncation. Agent cards now render from `stats.agents[]` joined to the
+  inventory; the email-domain heuristic (`isAgent`/`agentSlug`) is kept only as a fallback roster
+  when `getAgents()` itself fails (still used by the Users tab too). Added the new pool totals
+  (total/enabled/disabled agents, enrollments active vs revoked) and the per-project rollup the
+  fan-out couldn't cheaply produce, plus per-agent enrollment counts. Lifecycle actions
+  (block/unblock/delete) and the Enrollments/Users/Invites tabs are untouched.
+- **Files:** `ui/src/api/client.ts` (+`getAgents`/`getAgentStats`), `ui/src/api/types.ts`
+  (`AdminAgent`, `AdminAgentEnrollment`, `AdminAgentStat`, `AdminAgentProjectRollup`,
+  `AdminAgentStatsTotals`, `AdminAgentStats`), `ui/src/pages/AdminPage.tsx` (rewired `AgentsPanel` +
+  new `AgentsTotals`/`AgentsProjectRollup`, `UserStatusBadge` prop widened to `Pick<AdminUser,...>`),
+  `ui/src/pages/AdminPage.css` (`.admin-agents__totals`, `.admin-agent-card__enroll`),
+  `ui/src/lib/agentStats.ts` (pure `buildAgentCards`/`agentsFromUsers`), tests
+  `ui/src/lib/agentStats.test.ts` + `ui/src/api/client.agents.test.ts`, `ui/README.md`.
+- **Verify (node:20 container):** `npx tsc --noEmit` clean; `npx vitest run` **58 passed** (6 files,
+  incl. the 10 new UI-9 tests); `npx vite build` succeeds (dist has no inline script/style).
+- **Chain:** implementer + test-engineer + reviewer + security + ui-reviewer ran (feature-runner,
+  solo). *Reviewer:* exactly one task (data-source swap); scope is `ui/` only, no backend touched;
+  the six new TS types match `app/schemas.py` field-for-field; card lifecycle actions still key off
+  `username`; fan-out + `FETCH_LIMIT` confirmed gone. *Security:* no token/password/enrolment secret
+  rendered (inventory + stats carry none; enrollment rows carry no `token_hash`); no
+  `dangerouslySetInnerHTML`/`eval`; all values React-escaped text; admin gating unchanged (server
+  re-checks). *ui-reviewer:* CSP-clean (reused StatChip/Card/Badge, new CSS classes, zero inline
+  styles); a11y — `scope="col"` rollup table, `aria-label` on totals, `aria-busy` skeleton,
+  `role="status"` stats-error banner; loading/empty/error states for both fetches; operator-facing
+  copy, past-tense action messages preserved.
