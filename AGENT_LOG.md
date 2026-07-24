@@ -1396,3 +1396,39 @@ to the server's `/events` endpoint.
   config var registered + pinned off in TestConfig. Security: key material never logged/echoed, broad
   DecryptionError catch keeps the neutral message, SM fetch binds `SecretId` (no string-formatted
   input), fail-closed default unchanged (Jira stays prod-disabled-safe), boto3 imported lazily.
+
+## 2026-07-24 — AUTH-11: Admin agent inventory + stats (server-authoritative)
+- **Task:** AUTH-11 (project `spec-server`, epic AUTH, P2) — build the GAP in the agent access
+  admin surface: `GET /api/v1/admin/agents` (server-authoritative inventory) + `GET /api/v1/admin/
+  agents/stats` (server-computed stats). Lifecycle half (enrolment mint/list/revoke, HA-5 block/
+  unblock/delete) already existed and was left untouched.
+- **Files:** `app/blueprints/admin.py` (two routes + helpers `_agent_email_domain`/`_is_agent`/
+  `_agent_slug`/`_scan_enrollments`/`_enrollments_by_username`/`_parse_model_tokens`/`_page_all`/
+  `_agent_inventory`), `app/schemas.py` (`AdminAgentOut`, `AdminAgentEnrollmentOut`,
+  `AdminAgentStatOut`, `AdminAgentProjectRollupOut`, `AdminAgentStatsTotalsOut`, `AdminAgentStatsOut`),
+  `tests/test_admin_agents.py`, `tests/test_admin_agent_stats.py`, `AGENTS_API.md`, `DECISIONS.md`.
+- **Surface:** two READ-ONLY admin-gated endpoints. Inventory = pool users on `ENROLL_AGENT_DOMAIN`
+  LEFT-JOINed to enrolments. Stats aggregates over the storage port (`list_projects`/`list_tasks`/
+  `list_project_notes`), paged to completion; no new storage-port method/GSI/migration.
+- **Verify:** `docker compose -f docker-compose.yml -f docker-compose.dynamodb.yml run --rm`
+  `pytest tests/test_admin_agents.py tests/test_admin_agent_stats.py` — **13 passed** on
+  `TEST_BACKENDS=postgres,dynamodb` (stats runs cross-backend). Sibling admin suites (users/
+  enrollments/invites) **55 passed**, unregressed. OpenAPI builds both paths + schemas.
+- **Chain:** implementer + test-engineer + reviewer + security + data-reviewer + reliability-reviewer
+  ran (feature-runner, stats path is backend-parity-subject).
+  - *Reviewer:* exactly one task (the two-endpoint GAP); no lifecycle endpoint changed; attribution
+    mirrors the UI (active=owner-held todo/in-progress, completed=distinct done tasks with an agent
+    note deduped by (author,task), tokens=summed model notes, last_active=max note ts); pagination
+    loop terminates on a short page.
+  - *Security:* both `require_api_key(required="admin")`; Cognito calls read-only (`list_users`/
+    `admin_list_groups_for_user`) — never disable/delete; enrolment join view carries NO token_hash/
+    token/password (test asserts it); storage reads bound via flt dict (parameterized), Python-side
+    equality join (no expression formatting); PII limited to username/email that admins already see.
+  - *data-reviewer:* stats reads through the storage port only — zero new parity surface; identical
+    on both backends (proven).
+  - *reliability-reviewer:* idempotent GETs; graceful degradation (enrolments unset -> []; pool unset
+    -> 501); one documented bound — note offset-paging could mis-count `tokens` for notes sharing an
+    exact timestamp at a page boundary (completed is boundary-safe); documented, not fixed (no
+    ProjectNoteDTO unique id to dedupe on).
+- **Follow-up filed:** P3 "Re-enable should restore an agent prior spec-* groups (HA-5 unblock gap)"
+  (public_id `77998c41-e432-467c-bc85-efb885f0cbc0`) — discovered gotcha, out of scope here.

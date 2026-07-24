@@ -730,6 +730,54 @@ curl -s -H 'Authorization: Bearer <admin-token>' -X DELETE $B/admin/users/jdoe  
   self-lockout risk.
 - Configured via `COGNITO_USER_POOL_ID` (env); `AWS_REGION` is reused from the existing AWS knobs.
 
+## Admin: agent inventory + stats (AUTH-11)
+
+Two **read-only** endpoints under `/api/v1/admin`, both admin-gated (`spec-admins`) — for the
+dashboard's agent-management screen, not the agent workflow. They make the **server**
+authoritative about which Cognito users are agents (the UI no longer reverse-engineers this from an
+email-domain heuristic, nor fans out per-project `listTasks`+`listNotes` to compute stats). An
+**agent** is a pool user whose email/username lives on the agent domain (`ENROLL_AGENT_DOMAIN`,
+default `agents.spec-server.internal` — the same synthetic identity self-enrolment mints), and the
+attribution **slug** is the local part of that address (`task.owner` / `note.author`). Both return
+**501** when `COGNITO_USER_POOL_ID` is unset (mirrors the other admin surfaces). Neither ever
+surfaces a token, password, or enrolment secret. These endpoints NEVER disable/delete — lifecycle
+stays with HA-5 (`block`/`unblock`/`delete`) and ONBOARD-4 (enrolment `revoke`).
+
+**List agents** — the inventory, each LEFT-JOINed to its enrolment rows (metadata only):
+
+```bash
+curl -s -H 'Authorization: Bearer <admin-token>' $B/admin/agents
+# -> [{"username":"bot.demo.ab12@agents.spec-server.internal", "email":"...", "slug":"bot.demo.ab12",
+#      "enabled":true, "status":"active", "groups":["spec-writers"], "created_at":"2026-07-01T...",
+#      "enrollments":[{"project_slug":"demo","role":"writer","status":"active",
+#                      "created_at":1752300000,"expires_at":1752303600}]}, ...]
+```
+The enrolment join degrades to `"enrollments": []` when `AGENT_ENROLLMENTS_TABLE` is unset (the
+Cognito inventory still stands). The join key is the deterministic provisioned username each
+`(project_slug, agent_name)` enrolment redeems to — never the plaintext token, which is not stored.
+
+**Agent stats** — server-computed, aggregated across **every** project, paged to completion:
+
+```bash
+curl -s -H 'Authorization: Bearer <admin-token>' $B/admin/agents/stats
+# -> {"agents":[{"slug":"bot.demo.ab12","username":"...","email":"...","enabled":true,
+#                "active":3,"completed":12,"tokens":184320,"last_active":"2026-07-22T09:14:00+00:00"}],
+#     "projects":[{"slug":"demo","active":3,"completed":12,"tokens":184320}],
+#     "totals":{"total_agents":4,"enabled":3,"disabled":1,
+#               "enrollments_active":2,"enrollments_revoked":5}}
+```
+Attribution mirrors the UI's honest client-side signal, so behaviour is consistent: `active` =
+owner-held todo/in-progress tasks; `completed` = distinct DONE tasks the agent authored a note on;
+`tokens` = summed model-usage notes (JSON `{tokens|total_tokens|input+output}` or a plain
+`"N tokens"` body); `last_active` = the agent's newest note timestamp. Unlike the client fan-out,
+the storage reads (`list_tasks` / `list_project_notes`) are **paged to completion** — no
+`FETCH_LIMIT`-style truncation. Only activity attributed to a **current** agent is counted (human
+or deleted-agent activity is excluded). It reads through the storage port only, so the numbers are
+identical on Postgres and DynamoDB. **Bound:** note paging is by `offset`/`limit`; a set of notes
+sharing an identical timestamp exactly at a page boundary could be double-counted or skipped for
+`tokens` (the `completed` count is boundary-safe — it dedupes by `(author, task)`). With the
+default 500-row page this is astronomically unlikely; increase the page or accept the bound.
+
 ## Public signup queue (HA-7)
 
 The public request→approve human signup path (bird "Path A"): a human requests access, confirms

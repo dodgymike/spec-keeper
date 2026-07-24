@@ -827,6 +827,80 @@ class AdminUserOut(Schema):
     created_at = fields.Str(dump_only=True, allow_none=True, metadata={"description": "ISO-8601 account creation time."})
 
 
+# --------------------------------------------------------------------------- #
+# Admin AGENT inventory + stats (AUTH-11). The SERVER is authoritative here: an
+# "agent" is a Cognito pool user whose email/username lives on the agent domain
+# (ENROLL_AGENT_DOMAIN — the same synthetic identity self-enrolment mints), so
+# the UI no longer has to reverse-engineer agents from an email-domain heuristic
+# or fan out per-project listTasks/listNotes to compute stats. Both endpoints are
+# admin-gated and carry NO tokens/passwords/enrolment secrets — identity + status
+# + counts only. The token_hash surfaced under enrollments is a one-way hash (the
+# revocation id), never the plaintext token.
+# --------------------------------------------------------------------------- #
+class AdminAgentEnrollmentOut(Schema):
+    """A LEFT-JOINed enrolment row for an agent (metadata only, no plaintext token)."""
+    project_slug = fields.Str(dump_only=True)
+    role = fields.Str(dump_only=True)
+    status = fields.Str(dump_only=True, metadata={"description": "active | revoked (used/expired rows fold in as-stored)."})
+    created_at = fields.Int(dump_only=True, allow_none=True, metadata={"description": "Epoch seconds the token was minted."})
+    expires_at = fields.Int(dump_only=True, allow_none=True, metadata={"description": "Epoch seconds the token expires (TTL)."})
+
+
+class AdminAgentOut(Schema):
+    """A listed AGENT: a Cognito pool user on the agent domain, LEFT-JOINed to any
+    enrolment rows. Identity + lifecycle only — never a token/password."""
+    username = fields.Str(dump_only=True, metadata={"description": "The agent's Cognito sign-in alias (email-as-username)."})
+    email = fields.Str(dump_only=True, allow_none=True)
+    slug = fields.Str(dump_only=True, metadata={"description": "Attribution slug — the local part of the synthetic email (task.owner / note.author key)."})
+    enabled = fields.Bool(dump_only=True, metadata={"description": "False once blocked (Cognito-disabled)."})
+    status = fields.Str(dump_only=True, metadata={"description": "pending (no spec-* group) or active."})
+    groups = fields.List(fields.Str(), dump_only=True, metadata={"description": "The agent's Cognito group memberships."})
+    created_at = fields.Str(dump_only=True, allow_none=True, metadata={"description": "ISO-8601 account creation time."})
+    enrollments = fields.List(
+        fields.Nested(AdminAgentEnrollmentOut), dump_only=True,
+        metadata={"description": "Every enrolment row that provisioned this agent (may be empty)."},
+    )
+
+
+class AdminAgentStatOut(Schema):
+    """Server-computed per-agent activity, aggregated across every project."""
+    slug = fields.Str(dump_only=True)
+    username = fields.Str(dump_only=True)
+    email = fields.Str(dump_only=True, allow_none=True)
+    enabled = fields.Bool(dump_only=True)
+    active = fields.Int(dump_only=True, metadata={"description": "Tasks the agent currently holds a lease on (owner-held todo/in-progress)."})
+    completed = fields.Int(dump_only=True, metadata={"description": "Distinct DONE tasks the agent authored a note on."})
+    tokens = fields.Int(dump_only=True, metadata={"description": "Summed model-usage tokens parsed from the agent's notes."})
+    last_active = fields.Str(dump_only=True, allow_none=True, metadata={"description": "ISO-8601 timestamp of the agent's most recent note, or null."})
+
+
+class AdminAgentProjectRollupOut(Schema):
+    """Per-project rollup of agent activity (a total the client fan-out can't cheaply produce)."""
+    slug = fields.Str(dump_only=True)
+    active = fields.Int(dump_only=True)
+    completed = fields.Int(dump_only=True)
+    tokens = fields.Int(dump_only=True)
+
+
+class AdminAgentStatsTotalsOut(Schema):
+    """Top-level totals across the whole pool."""
+    total_agents = fields.Int(dump_only=True)
+    enabled = fields.Int(dump_only=True, metadata={"description": "Agents whose Cognito account is enabled."})
+    disabled = fields.Int(dump_only=True, metadata={"description": "Agents whose Cognito account is blocked/disabled."})
+    enrollments_active = fields.Int(dump_only=True)
+    enrollments_revoked = fields.Int(dump_only=True)
+
+
+class AdminAgentStatsOut(Schema):
+    """The full agent-stats payload: per-agent rows, per-project rollup, and totals.
+
+    Computed server-side over the storage port (list_tasks / list_project_notes),
+    paginated to completion — no client FETCH_LIMIT truncation."""
+    agents = fields.List(fields.Nested(AdminAgentStatOut), dump_only=True)
+    projects = fields.List(fields.Nested(AdminAgentProjectRollupOut), dump_only=True)
+    totals = fields.Nested(AdminAgentStatsTotalsOut, dump_only=True)
+
+
 class AdminApproveIn(Schema):
     group = fields.Str(
         load_default=None,

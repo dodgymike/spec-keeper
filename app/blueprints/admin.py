@@ -22,8 +22,11 @@ consumer: it hashes the presented code and atomically burns the matching row.
 from __future__ import annotations
 
 import hashlib
+import json
+import re
 import secrets
 import time
+from collections import defaultdict
 
 from flask import current_app
 from flask.views import MethodView
@@ -34,6 +37,8 @@ from .. import signup_aws  # HA-7 boto3 glue (signups table / SES)
 from ..helpers import current_identity, require_api_key, require_project_perm
 from ..storage.errors import Conflict, NotFound
 from ..schemas import (
+    AdminAgentOut,
+    AdminAgentStatsOut,
     AdminApproveIn,
     AdminRejectIn,
     AdminSignupOut,
@@ -795,6 +800,275 @@ class DemoteUser(MethodView):
             UserPoolId=pool_id, Username=username, GroupName=admin_group
         )
         return ""
+
+
+# =========================================================================== #
+# AUTH-11 — Admin AGENT inventory + stats.
+#
+# The SERVER is authoritative: an "agent" is a Cognito pool user whose email (or
+# username) lives on the agent domain (ENROLL_AGENT_DOMAIN — the synthetic
+# identity self-enrolment mints), LEFT-JOINed to the agent-enrollments table for
+# enrolment metadata. Both endpoints are spec-admins-gated. This is a READ-ONLY
+# surface: it lists/aggregates and NEVER disables/deletes (lifecycle stays with
+# HA-5 block/unblock/delete + ONBOARD-4 revoke). No token/password/enrolment
+# secret is ever surfaced — only identity, status, and counts. The stats path
+# reads through the storage port (list_projects / list_tasks / list_project_notes)
+# so it is backend-parity-subject and behaves identically on Postgres + DynamoDB.
+# =========================================================================== #
+# Full-pagination page size for the storage-port reads: the aggregation pages to
+# completion (no client FETCH_LIMIT truncation). Module-level so tests can shrink
+# it and prove the loop walks every page.
+_STATS_PAGE = 500
+
+
+def _agent_email_domain(cfg) -> str:
+    """The synthetic agent identity domain (matches the UI's VITE_AGENT_EMAIL_DOMAIN
+    and Terraform's agent_username_domain). An agent's Cognito email/username is
+    ``<slug>@<domain>``; that suffix is how agents are told apart from humans."""
+    return (cfg.get("ENROLL_AGENT_DOMAIN") or "agents.spec-server.internal").strip().lower()
+
+
+def _is_agent(dto: dict, domain: str) -> bool:
+    """True when a pool user is an AI agent (synthetic ``<slug>@<domain>`` identity).
+
+    Mirrors the UI's ``isAgent`` exactly: match the domain suffix on either the
+    email or the username (both are the synthetic alias for enrolled agents)."""
+    suffix = f"@{domain}"
+    email = (dto.get("email") or "").lower()
+    username = (dto.get("username") or "").lower()
+    return email.endswith(suffix) or username.endswith(suffix)
+
+
+def _agent_slug(dto: dict) -> str:
+    """An agent's attribution slug — the local part of its synthetic email
+    (``task.owner`` / ``note.author`` key). Mirrors the UI's ``agentSlug``."""
+    source = dto.get("email") or dto.get("username") or ""
+    at = source.find("@")
+    return (source[:at] if at >= 0 else source).lower()
+
+
+def _scan_enrollments(cfg) -> list[dict]:
+    """Return every enrolment row, or ``[]`` when the table is unconfigured.
+
+    Unlike the enrolment mint/list endpoints, the agent surface degrades to "no
+    enrolment metadata" rather than 501 when the table is unset — the Cognito
+    inventory is still meaningful on its own."""
+    table = _enrollments_table(cfg)
+    if table is None:
+        return []
+    items: list[dict] = []
+    resp = table.scan()
+    items.extend(resp.get("Items", []))
+    while resp.get("LastEvaluatedKey"):
+        resp = table.scan(ExclusiveStartKey=resp["LastEvaluatedKey"])
+        items.extend(resp.get("Items", []))
+    return items
+
+
+def _enrollment_lean(item: dict) -> dict:
+    def _int(v):
+        return int(v) if v is not None else None
+    return {
+        "project_slug": item.get("project_slug"),
+        "role": item.get("role"),
+        "status": item.get("status"),
+        "created_at": _int(item.get("created_at")),
+        "expires_at": _int(item.get("expires_at")),
+    }
+
+
+def _enrollments_by_username(cfg, rows: list[dict]) -> dict[str, list[dict]]:
+    """Map the provisioned Cognito username -> its enrolment rows (the LEFT JOIN).
+
+    An enrolment row carries ``(project_slug, agent_name)``; the deterministic
+    provisioned username those redeem to (``enroll._provisioned_username``) is the
+    authoritative join key back to the Cognito user. Imported lazily to avoid a
+    module-load import cycle (``enroll`` imports this module)."""
+    from . import enroll  # lazy: enroll imports admin at module load
+
+    out: dict[str, list[dict]] = defaultdict(list)
+    for it in rows:
+        agent_name = it.get("agent_name")
+        project_slug = it.get("project_slug")
+        if not agent_name or not project_slug:
+            continue
+        username = enroll._provisioned_username(
+            cfg, agent_name=agent_name, project_slug=project_slug
+        )
+        out[username.lower()].append(_enrollment_lean(it))
+    return out
+
+
+def _parse_model_tokens(body: str | None) -> int:
+    """Best-effort token count from a model-usage note. Mirrors the UI's
+    ``parseModelTokens``: a JSON body (``{tokens|total_tokens|input+output}``) or a
+    plain ``"N tokens"`` text form; anything unrecognised contributes 0."""
+    text = body or ""
+
+    def _num(v):
+        return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+    try:
+        parsed = json.loads(text)
+    except (ValueError, TypeError):
+        parsed = None
+    if isinstance(parsed, dict):
+        total = _num(parsed.get("total_tokens"))
+        if total is None:
+            total = _num(parsed.get("tokens"))
+        if total is not None:
+            return int(total)
+        inp = _num(parsed.get("input_tokens")) or 0
+        out = _num(parsed.get("output_tokens")) or 0
+        if inp or out:
+            return int(inp + out)
+    m = re.search(r"([\d,]+)\s*tokens", text, re.IGNORECASE)
+    return int(m.group(1).replace(",", "")) if m else 0
+
+
+def _page_all(fn, slug: str, base_flt: dict) -> list:
+    """Read a storage-port list method to COMPLETION (no truncation), paging by
+    ``_STATS_PAGE`` until a short page. Both backends read ``offset``/``limit``."""
+    out: list = []
+    offset = 0
+    while True:
+        batch = fn(slug, dict(base_flt, offset=offset, limit=_STATS_PAGE))
+        out.extend(batch)
+        if len(batch) < _STATS_PAGE:
+            break
+        offset += _STATS_PAGE
+    return out
+
+
+def _agent_inventory(client, pool_id, cfg) -> list[dict]:
+    """The agent inventory: pool users on the agent domain, as _user_dto rows +
+    a derived ``slug``. Bounded by the same <=500-user walk as /admin/users."""
+    spec_groups = _spec_groups(cfg)
+    domain = _agent_email_domain(cfg)
+    agents: list[dict] = []
+    for u in _list_users(client, pool_id):
+        dto = _user_dto(client, pool_id, u, spec_groups)
+        if _is_agent(dto, domain):
+            dto["slug"] = _agent_slug(dto)
+            agents.append(dto)
+    return agents
+
+
+@blp.route("/agents")
+class AgentsCollection(MethodView):
+    @blp.response(200, AdminAgentOut(many=True))
+    def get(self):
+        """List AGENTS — the server-authoritative inventory (replaces the UI's
+        email-domain reverse-engineering). An agent is a pool user on the agent
+        domain, LEFT-JOINed to its enrolment rows. Admin-only; carries no secrets.
+
+        Enrolment metadata degrades gracefully to an empty list when the
+        enrollments table is unconfigured (the Cognito inventory still stands)."""
+        require_api_key(required="admin")
+        cfg = current_app.config
+        client, pool_id = _require_pool(cfg)
+        by_user = _enrollments_by_username(cfg, _scan_enrollments(cfg))
+        return [
+            {**dto, "enrollments": by_user.get((dto["username"] or "").lower(), [])}
+            for dto in _agent_inventory(client, pool_id, cfg)
+        ]
+
+
+@blp.route("/agents/stats")
+class AgentsStats(MethodView):
+    @blp.response(200, AdminAgentStatsOut)
+    def get(self):
+        """Server-computed agent stats aggregated across EVERY project (replaces
+        the UI's per-project listTasks+listNotes fan-out). Admin-only.
+
+        Attribution matches the UI's honest client-side signal, so behaviour is
+        consistent: active = owner-held todo/in-progress tasks; completed =
+        distinct DONE tasks the agent authored notes on; tokens = summed
+        model-usage notes; last_active = the agent's newest note timestamp. The
+        storage-port reads are PAGED TO COMPLETION (no FETCH_LIMIT truncation).
+        Adds totals the fan-out can't cheaply produce: total/enabled/disabled
+        agents, active-vs-revoked enrolments, and a per-project rollup. Reads the
+        storage port only, so it is identical on Postgres + DynamoDB."""
+        require_api_key(required="admin")
+        cfg = current_app.config
+        client, pool_id = _require_pool(cfg)
+        storage = current_app.storage
+
+        inventory = _agent_inventory(client, pool_id, cfg)
+        # slug -> identity dto (agents are the ONLY attribution we surface, so
+        # human/deleted-agent activity is excluded — mirrors the UI).
+        by_slug = {dto["slug"]: dto for dto in inventory}
+        agent_slugs = set(by_slug)
+
+        per_slug: dict[str, dict] = {
+            s: {"active": 0, "completed": 0, "tokens": 0, "last_active": None}
+            for s in agent_slugs
+        }
+        projects_rollup: list[dict] = []
+
+        for proj in storage.list_projects():
+            pslug = proj.slug
+            roll = {"active": 0, "completed": 0, "tokens": 0}
+
+            done_keys: set[str] = set()
+            for t in _page_all(storage.list_tasks, pslug, {}):
+                # ProjectNote.task correlates on key-or-public_id (see
+                # list_project_notes), so key keyless done tasks by public_id.
+                if t.status == "done":
+                    done_keys.add(t.key or t.public_id)
+                    continue
+                owner = (t.owner or "").lower()
+                if owner in agent_slugs:  # owner-held todo/in-progress
+                    per_slug[owner]["active"] += 1
+                    roll["active"] += 1
+
+            seen_pairs: set[tuple[str, str]] = set()
+            for n in _page_all(storage.list_project_notes, pslug, {"scope": "all"}):
+                author = (n.author or "").lower()
+                if author not in agent_slugs:
+                    continue
+                s = per_slug[author]
+                tok = _parse_model_tokens(n.body)
+                s["tokens"] += tok
+                roll["tokens"] += tok
+                ts = n.created_at
+                if ts is not None and (s["last_active"] is None or ts > s["last_active"]):
+                    s["last_active"] = ts
+                if n.task and n.task in done_keys:
+                    pair = (author, n.task)
+                    if pair not in seen_pairs:
+                        seen_pairs.add(pair)
+                        s["completed"] += 1
+                        roll["completed"] += 1
+
+            projects_rollup.append({"slug": pslug, **roll})
+
+        agents_out = []
+        for slug, dto in by_slug.items():
+            s = per_slug[slug]
+            la = s["last_active"]
+            agents_out.append({
+                "slug": slug,
+                "username": dto["username"],
+                "email": dto["email"],
+                "enabled": dto["enabled"],
+                "active": s["active"],
+                "completed": s["completed"],
+                "tokens": s["tokens"],
+                "last_active": la.isoformat() if hasattr(la, "isoformat") else la,
+            })
+
+        enrollments = _scan_enrollments(cfg)
+        enabled = sum(1 for d in inventory if d["enabled"])
+        totals = {
+            "total_agents": len(inventory),
+            "enabled": enabled,
+            "disabled": len(inventory) - enabled,
+            "enrollments_active": sum(1 for e in enrollments if e.get("status") == "active"),
+            "enrollments_revoked": sum(1 for e in enrollments if e.get("status") == "revoked"),
+        }
+
+        return {"agents": agents_out, "projects": projects_rollup, "totals": totals}
 
 
 # =========================================================================== #

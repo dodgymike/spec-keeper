@@ -755,3 +755,56 @@ stub (single key + MultiFernet round-trip, ARN precedence over env, fetch-once c
 fallback), and fail-closed with neither source set. **Residual risk (accepted):** until the deferred
 terraform lands, enabling Jira in prod with only the bare env var would keep the key off the
 Secrets-Manager/CMK bar — gated procedurally by this decision + the SEC-FIX-12-TF follow-up.
+
+---
+
+## AUTH-11 — Admin agent inventory + stats (server-authoritative)
+
+**Context.** The agent access *lifecycle* half already existed (enrolment mint/list/revoke +
+HA-5 block/unblock/delete). The GAP was two READ endpoints the UI was faking client-side: agent
+inventory (reverse-engineered from an email-domain heuristic) and agent stats (an expensive
+per-project `listTasks`+`listNotes` fan-out, truncation-prone at its `FETCH_LIMIT`).
+
+**Decisions (implemented).**
+1. **Agent identity is server-authoritative.** An agent = a Cognito pool user whose email/username
+   is on the agent domain (`ENROLL_AGENT_DOMAIN`, default `agents.spec-server.internal` — the same
+   synthetic identity self-enrolment mints), matching the UI's existing `isAgent`/`agentSlug`
+   convention exactly. The attribution slug is the local part of that address. Inventory rows are
+   LEFT-JOINed to the `agent-enrollments` table; the join key is the deterministic provisioned
+   username each `(project_slug, agent_name)` redeems to (`enroll._provisioned_username`). Reused
+   the existing `_list_users` / `_user_groups` / `_enrollments_table` helpers.
+2. **Auth gate:** both endpoints `require_api_key(required="admin")` (global admin — matches the
+   all-projects audience). No `?project_slug=` scoping on `/admin/agents` for v1: the enrolment→
+   project mapping is per-row, and the task explicitly says unscoped global-admin is fine; adding a
+   half-defined project filter was avoidable surface.
+3. **Stats attribution matches the UI** (consistency): active = owner-held todo/in-progress tasks;
+   completed = distinct DONE tasks the agent authored notes on (deduped by `(author, task)`);
+   tokens = summed model-usage notes (JSON `{tokens|total_tokens|input+output}` or `"N tokens"`);
+   last_active = the agent's newest note timestamp. Only *current* agents are attributed (human /
+   deleted-agent activity is excluded). Added totals the fan-out can't cheaply produce (total /
+   enabled / disabled agents, enrolments active vs revoked) and a per-project rollup.
+4. **No new storage-port method / GSI / migration.** Aggregation is computed in the blueprint over
+   the EXISTING storage reads (`list_projects` / `list_tasks` / `list_project_notes`), which keeps
+   the endpoint backend-parity-subject with ZERO new parity surface. Proven on BOTH backends
+   (`tests/test_admin_agent_stats.py`, `TEST_BACKENDS=postgres,dynamodb`).
+5. **Full pagination, documented bound.** The storage reads page to completion by `offset`/`limit`
+   (module `_STATS_PAGE`, default 500) — no `FETCH_LIMIT` truncation. **Accepted bound:** notes are
+   offset-paged over a timestamp-sorted merge, so a set of notes sharing an identical timestamp
+   exactly at a page boundary could be double-counted or skipped for `tokens` (the `completed`
+   count is boundary-safe — deduped by `(author, task)`). At a 500-row page this is astronomically
+   unlikely; documented in `AGENTS_API.md` and the endpoint docstring rather than adding a new
+   unique-id surface to `ProjectNoteDTO`.
+6. **Graceful degradation:** `/admin/agents` degrades to `"enrollments": []` when the enrolments
+   table is unset (Cognito inventory still stands); both endpoints 501 when no pool is configured
+   (mirrors the sibling admin surfaces).
+
+**Discovered gotcha (NOT fixed here — out of scope).** HA-5 `POST /admin/users/{u}/unblock` only
+re-enables the Cognito account; it does **not** restore the `spec-*` groups that `block`/`reject`
+stripped, so a re-enabled agent/human is enabled-but-group-less (effectively `pending`) until an
+admin re-runs `/approve` or `/promote`. Filed as P3 follow-up **"Re-enable should restore an
+agent's prior spec-* groups (HA-5 unblock gap)"**.
+
+**Outcome.** Code + tests only; no deploy. Files: `app/blueprints/admin.py` (two routes +
+helpers), `app/schemas.py` (5 schemas), `tests/test_admin_agents.py`, `tests/test_admin_agent_stats.py`.
+Tests: 13 passed on `postgres,dynamodb`; sibling admin suites (55) unregressed. Reviewer + security
++ data-reviewer + reliability-reviewer passes recorded in `AGENT_LOG.md`.
