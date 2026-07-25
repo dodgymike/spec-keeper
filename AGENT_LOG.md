@@ -1550,3 +1550,29 @@ to the server's `/events` endpoint.
   best-effort aggregate returns 200 even when some records are junk; per-field guards make every
   malformed task/note/enrollment/user non-fatal; last_active mixed-type compare is TypeError-safe.
 - **NOT deployed** (a redeploy follows separately).
+## 2026-07-25 — SEC-FIX-16 (done) + SEC-FIX-13 code half (signup-abuse hardening)
+
+- **Tasks:** `SEC-FIX-16` (P2, cap the signup honeypot field) and the CODE HALF of `SEC-FIX-13`
+  (P2, the in-app signup limiter must not fail FULLY open). Epic SECURITY. Isolated worktree off
+  `main`; branch `sec-fix-16-13-signup-hardening`. NO deploy (code-only).
+- **SEC-FIX-16:** `app/schemas.py` `SignupIn.hp_website` gained `validate.Length(max=256)` so a large
+  honeypot value is rejected (422) BEFORE deserialization/honeypot logic, matching the bounded style
+  of `turnstile_token`(4096)/`display_name`(64). Marked **done** on the server.
+- **SEC-FIX-13 (code half):** `app/signup_ratelimit.py` — the per-IP limiter no longer fails fully
+  open. An UNSET table still fails open quietly (deliberate dev/edge-only disable); a DynamoDB ERROR
+  on a CONFIGURED table is now a DEGRADE that logs a `WARNING` (observable) and falls back to a weak
+  process-local best-effort soft cap (`SIGNUP_RATELIMIT_DEGRADE_MAX`, default 10x normal). Verified
+  the route ordering keeps the fail-open path Turnstile-gated (Turnstile runs AFTER the floor in
+  `blueprints/signup.py`, unchanged). NOT marked done — the infra half (SEC-FIX-14 API-GW throttle)
+  reconciles it; a task note was added to `SEC-FIX-13`. See `DECISIONS.md` DEC-11.
+- **Tests:** added to `tests/test_signup.py`: honeypot >256 → 422 (not enqueued); honeypot at 256 →
+  neutral 202 drop; limiter-degrade still Turnstile-gated + WARNING logged; degrade soft cap floors a
+  flood (429 after `SIGNUP_RATELIMIT_DEGRADE_MAX`). Ran the narrow suites in a scratch venv against
+  the Postgres `specserver_test` DB: `test_signup.py` + `test_client_ip.py` +
+  `test_customauth_ratelimit.py` → **46 passed**; `test_presignup.py` + `test_api_ratelimit.py` →
+  **16 passed**.
+- **Chain:** implementer + test-engineer + reviewer + security ran (feature-runner). Reviewer:
+  exactly two atomic scoped items, no refactor, happy path unchanged, degrade distinguishes
+  unset-vs-error. Security: honeypot now bounded (no pre-check memory amplification); limiter is
+  observable + Turnstile-gated + soft-capped (not fully open) and NOT fail-closed (no legit-user DoS
+  on a blip); `_log.warning` never echoes IP-derived secrets/tokens; soft-cap map is memory-bounded.

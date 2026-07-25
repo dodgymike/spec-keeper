@@ -5,9 +5,23 @@ primitive. Keyed on the SOURCE IP ONLY (never the email), so it adds uniform
 latency across all email values and is NOT an enumeration oracle. It complements
 (does not replace) any edge/CDN throttle.
 
-FAILS OPEN: a missing/unconfigured counter table or ANY DynamoDB error returns
-"not limited" (availability over strict limiting) — the durable edge limiter is
-the real backstop; this is the best-effort in-app floor.
+DEGRADE POSTURE (SEC-FIX-13): the durable DynamoDB counter is the primary in-app
+floor, but it must NOT fail *fully* open. Two degrade modes are distinguished:
+
+  * table UNSET (``SIGNUP_RATELIMIT_TABLE`` empty) — the limiter is DELIBERATELY
+    disabled (local dev / a deployment that leans on the edge throttle). Fail open
+    quietly; this is a config choice, not an incident.
+  * table SET but the DynamoDB call ERRORS (e.g. attacker-induced throughput
+    pressure) — the limiter is DEGRADED. We must not silently allow unbounded
+    volume: emit a WARNING (so a flood-under-DDB-failure is observable) AND apply a
+    weak process-local best-effort soft cap. This soft cap is per-Lambda-INSTANCE
+    and in-memory (resets on cold start, no cross-instance coordination) — it is
+    intentionally weak. The DETERMINISTIC backstop is SEC-FIX-14's per-route
+    API-Gateway throttle; this is app-layer defense-in-depth only.
+
+Independently, the ``/signup`` route runs Turnstile verification AFTER this floor
+(blueprints/signup ordering), so a fail-open here NEVER bypasses Turnstile: a
+bot without a valid solve is still dropped when the limiter degrades.
 
 Purity: :func:`fixed_window_incr` takes a boto3 ``Table``, so unit tests drive it
 with an in-memory fake; :func:`rate_limited` resolves the table from app config.
@@ -25,12 +39,45 @@ _log = logging.getLogger(__name__)
 _TABLE_CACHE: dict = {}
 _TABLE_FACTORY = None
 
+# Process-local best-effort soft-cap counters, engaged ONLY on the DEGRADE path
+# (durable limiter configured but erroring). Keyed by ``<prefix><ip>#<window>``.
+# Per-instance + in-memory => intentionally weak; see the module docstring and
+# SEC-FIX-14 for the deterministic edge backstop.
+_DEGRADE_COUNTS: dict = {}
+
 
 def set_table_factory(factory) -> None:
     """Test/DI hook: ``factory(cfg) -> table_or_None`` overrides table resolution."""
     global _TABLE_FACTORY
     _TABLE_FACTORY = factory
     _TABLE_CACHE.clear()
+    _DEGRADE_COUNTS.clear()
+
+
+def _degrade_soft_cap(cfg, key: str) -> bool:
+    """Best-effort process-local fixed-window counter used ONLY when the durable
+    limiter DEGRADES. Returns True iff ``key`` is over the (generous) per-instance
+    degrade budget for the current window.
+
+    Deliberately weak: it lives in this Lambda instance's memory, resets on cold
+    start, and does not coordinate across concurrent instances — so it is a coarse
+    floor, NOT the primary control. Its job is only to stop a single degraded
+    instance from allowing *unbounded* volume; the deterministic backstop is
+    SEC-FIX-14's per-route API-Gateway throttle. The default degrade budget is much
+    higher than the normal cap so a transient DynamoDB blip never falsely blocks a
+    legitimate signup burst."""
+    window_s = int(cfg.get("SIGNUP_RATELIMIT_WINDOW_S", 60))
+    normal_max = int(cfg.get("SIGNUP_RATELIMIT_MAX", 5))
+    cap = int(cfg.get("SIGNUP_RATELIMIT_DEGRADE_MAX", max(normal_max, 1) * 10))
+    now = int(time.time())
+    window = now // int(window_s)
+    slot = f"{key}#{window}"
+    # Opportunistic bound on memory: drop everything once the map grows large
+    # (stale windows are worthless anyway). Coarse but keeps the floor O(1)-ish.
+    if len(_DEGRADE_COUNTS) > 4096:
+        _DEGRADE_COUNTS.clear()
+    _DEGRADE_COUNTS[slot] = _DEGRADE_COUNTS.get(slot, 0) + 1
+    return _DEGRADE_COUNTS[slot] > cap
 
 
 def _default_table(cfg):
@@ -79,21 +126,40 @@ def rate_limited(cfg, ip: str, *, key_prefix: str = "sig#ip#") -> bool:
 
     Email-independent (keyed on the source IP only). ``key_prefix`` keeps the
     intake (``sig#ip#``) and validate (``val#ip#``) budgets independent so a
-    magic-link click never eats a submission's allowance. FAILS OPEN (returns
-    False) on a missing/unavailable counter store or any DynamoDB error."""
+    magic-link click never eats a submission's allowance.
+
+    Degrade posture (SEC-FIX-13): an UNSET table fails open quietly (limiter
+    deliberately disabled); a DynamoDB ERROR on a CONFIGURED table is a DEGRADE —
+    it logs a WARNING (observable) and falls back to a weak process-local soft cap
+    rather than silently allowing unbounded volume. Either way Turnstile still
+    gates ``/signup`` downstream, and SEC-FIX-14's edge throttle is the
+    deterministic backstop."""
     if not ip:
         return False
+    key = f"{key_prefix}{ip}"
     try:
         table = _resolve_table(cfg)
         if table is None:
-            return False  # limiter disabled -> fail open
+            return False  # limiter deliberately disabled (unset) -> fail open
         max_attempts = int(cfg.get("SIGNUP_RATELIMIT_MAX", 5))
         window_s = int(cfg.get("SIGNUP_RATELIMIT_WINDOW_S", 60))
-        count = fixed_window_incr(table, f"{key_prefix}{ip}", window_s)
+        count = fixed_window_incr(table, key, window_s)
         if count > max_attempts:
             _log.warning("signup: rate limited source IP (%d>%d)", count, max_attempts)
             return True
-    except Exception:  # noqa: BLE001 — FAIL OPEN on any DDB/infra error
-        _log.warning("signup: rate-limit store unavailable; failing open", exc_info=True)
-        return False
+    except Exception:  # noqa: BLE001 — durable limiter DEGRADED (DDB/infra error)
+        # Do NOT fail fully open: make the degrade observable (a flood under a
+        # DynamoDB failure must be visible) and apply the best-effort soft cap.
+        # Turnstile still gates /signup, and SEC-FIX-14's API-GW throttle is the
+        # deterministic backstop — this soft cap is per-instance/weak by design.
+        _log.warning(
+            "signup: rate-limit store DEGRADED; applying process-local soft cap "
+            "(Turnstile still enforced, edge throttle is the backstop)",
+            exc_info=True,
+        )
+        try:
+            return _degrade_soft_cap(cfg, key)
+        except Exception:  # noqa: BLE001 — the floor itself must never break signup
+            _log.warning("signup: degrade soft-cap failed; failing open", exc_info=True)
+            return False
     return False
