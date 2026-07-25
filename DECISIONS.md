@@ -755,3 +755,30 @@ stub (single key + MultiFernet round-trip, ARN precedence over env, fetch-once c
 fallback), and fail-closed with neither source set. **Residual risk (accepted):** until the deferred
 terraform lands, enabling Jira in prod with only the bare env var would keep the key off the
 Secrets-Manager/CMK bar — gated procedurally by this decision + the SEC-FIX-12-TF follow-up.
+
+## DEC-11 — 2026-07-25 — Signup limiter must not fail FULLY open; SEC-FIX-13 = code + edge throttle
+
+**Context.** The unauthenticated, cost-amplifying `/signup` intake is fronted by the per-IP in-app
+limiter in `app/signup_ratelimit.py`. It failed OPEN on any DynamoDB error or an unset table — so an
+attacker who can induce DynamoDB pressure (or a Turnstile-solver) faced no volumetric control from
+this layer (SEC-FIX-13).
+
+**Decision.** SEC-FIX-13 is closed by the **combination of two controls**, not one:
+1. **This code hardening (app-layer defense-in-depth).** Distinguish the two degrade modes: an UNSET
+   table stays a quiet, deliberate fail-open (dev / edge-only deployments); a DynamoDB ERROR on a
+   CONFIGURED table is a DEGRADE that (a) emits a `WARNING` so a flood-under-DDB-failure is
+   observable, and (b) falls back to a weak process-local best-effort soft cap
+   (`SIGNUP_RATELIMIT_DEGRADE_MAX`, default `10x` the normal cap) instead of allowing unbounded
+   volume. Ordering is preserved so the fail-open path is still **Turnstile-gated**: the route runs
+   Turnstile verification AFTER this floor, so a bot without a valid solve is still dropped when the
+   limiter degrades.
+2. **SEC-FIX-14 (the deterministic backstop).** A per-route API-Gateway throttle on the signup/
+   validate routes — the real, coordinated, cross-instance volumetric control. The process-local
+   soft cap above is per-Lambda-INSTANCE and in-memory (resets on cold start, no cross-instance
+   coordination) and is therefore intentionally WEAK; it is not a substitute for the edge throttle.
+
+**Consequences.** The app layer no longer fails *fully* open, but the durable guarantee lives at the
+edge (SEC-FIX-14). We deliberately did NOT fail CLOSED on every transient error — that would let a
+DynamoDB blip DoS legitimate signups. Goal achieved: **observable + Turnstile-gated + soft-capped +
+edge-backstopped**. SEC-FIX-13 is only fully done once SEC-FIX-14 lands; the orchestrator reconciles
+that (this task delivers the code half only).

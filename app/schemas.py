@@ -865,7 +865,8 @@ class SignupIn(Schema):
     )
     hp_website = fields.Str(
         load_default="",
-        metadata={"description": "Honeypot — must stay empty. A non-empty value is silently dropped as a bot."},
+        validate=validate.Length(max=256),
+        metadata={"description": "Honeypot — must stay empty (bounded <=256). A non-empty value is silently dropped as a bot."},
     )
 
 

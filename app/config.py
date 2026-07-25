@@ -118,6 +118,16 @@ class Config:
     SIGNUP_RATELIMIT_TABLE = os.environ.get("SIGNUP_RATELIMIT_TABLE") or None
     SIGNUP_RATELIMIT_MAX = int(os.environ.get("SIGNUP_RATELIMIT_MAX", "5"))
     SIGNUP_RATELIMIT_WINDOW_S = int(os.environ.get("SIGNUP_RATELIMIT_WINDOW_S", "60"))
+    # SEC-FIX-13 — degrade posture: when a CONFIGURED counter table ERRORS (DDB
+    # pressure), the limiter must not fail fully open. It logs a WARNING and falls
+    # back to a weak process-local per-instance soft cap at this budget (default
+    # 10x the normal cap). Deliberately generous so a transient blip never blocks a
+    # legit burst; the deterministic backstop is the edge/API-GW throttle
+    # (SEC-FIX-14). Unset => computed as SIGNUP_RATELIMIT_MAX * 10.
+    SIGNUP_RATELIMIT_DEGRADE_MAX = int(
+        os.environ.get("SIGNUP_RATELIMIT_DEGRADE_MAX")
+        or int(os.environ.get("SIGNUP_RATELIMIT_MAX", "5")) * 10
+    )
     # Cloudflare Turnstile server-side secret. When SET, POST /signup verifies the
     # submitted turnstile_token server-side (a failed/absent token is dropped as a
     # bot). UNSET (dev default) => the Turnstile check is skipped entirely.

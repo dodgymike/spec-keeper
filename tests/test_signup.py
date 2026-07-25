@@ -17,6 +17,7 @@ DynamoDB Local / AWS is required:
 """
 from __future__ import annotations
 
+import logging
 import time
 
 import pytest
@@ -260,6 +261,69 @@ def test_intake_turnstile_success_enqueues(signup_env, sent, monkeypatch):
     r = c.post("/api/v1/signup", json={"email": "ok@example.com", "turnstile_token": "good"})
     assert r.status_code == 202
     assert len(sent["sqs"]) == 1
+
+
+# --------------------------------------------------------------------------- #
+# SEC-FIX-16 — the honeypot field is length-bounded (a large value cannot be
+# deserialized before the honeypot check).
+# --------------------------------------------------------------------------- #
+def test_intake_honeypot_over_256_chars_is_422(signup_env, sent):
+    c = _app().test_client()
+    r = c.post("/api/v1/signup", json={"email": "bot@example.com", "hp_website": "x" * 257})
+    assert r.status_code == 422, r.get_json()  # rejected at validation
+    assert sent["sqs"] == []                    # never deserialized/enqueued
+
+
+def test_intake_honeypot_at_256_chars_still_drops_neutral_202(signup_env, sent):
+    # At the bound the field validates; the honeypot then fires -> uniform 202,
+    # silently dropped (no enqueue). Same behaviour as any filled honeypot.
+    c = _app().test_client()
+    r = c.post("/api/v1/signup", json={"email": "bot@example.com", "hp_website": "x" * 256})
+    assert r.status_code == 202
+    assert r.get_json() == signup_lib.uniform_intake_body()
+    assert sent["sqs"] == []
+
+
+# --------------------------------------------------------------------------- #
+# SEC-FIX-13 (code half) — the in-app limiter must NOT fail fully open when the
+# durable DynamoDB counter errors: it stays Turnstile-gated + observable +
+# process-local-soft-capped (the deterministic backstop is SEC-FIX-14).
+# --------------------------------------------------------------------------- #
+class _BoomTable:
+    """A rate-limit table whose atomic increment always errors (simulating
+    DynamoDB throughput pressure / an infra blip)."""
+
+    def update_item(self, **kw):
+        raise RuntimeError("throughput exceeded")
+
+
+def test_intake_limiter_degrade_is_still_turnstile_gated_and_logged(
+    signup_env, sent, monkeypatch, caplog
+):
+    # Durable limiter DEGRADES (DDB error) AND Turnstile is configured: the request
+    # is NOT silently allowed. Turnstile still gates it (bad token -> dropped, not
+    # enqueued) and the degrade is logged as a WARNING (observable).
+    signup_ratelimit.set_table_factory(lambda cfg: _BoomTable())
+    monkeypatch.setattr(signup_bp, "_verify_turnstile", lambda secret, token, ip: False)
+    c = _app(SIGNUP_RATELIMIT_TABLE="rl", TURNSTILE_SECRET="0xsecret").test_client()
+    with caplog.at_level(logging.WARNING):
+        r = c.post("/api/v1/signup",
+                   json={"email": "x@example.com", "turnstile_token": "bad"})
+    assert r.status_code == 202                       # uniform body (no oracle)
+    assert sent["sqs"] == []                          # Turnstile gated -> not enqueued
+    assert any("DEGRADED" in rec.getMessage() for rec in caplog.records)
+
+
+def test_intake_limiter_degrade_soft_cap_floors_a_flood(signup_env, sent):
+    # With Turnstile OFF, a degraded limiter must still floor volume via the weak
+    # process-local soft cap (per-instance defense-in-depth) rather than allow
+    # unbounded enqueues. A tiny degrade budget makes the cap trip deterministically.
+    signup_ratelimit.set_table_factory(lambda cfg: _BoomTable())
+    c = _app(SIGNUP_RATELIMIT_TABLE="rl", SIGNUP_RATELIMIT_DEGRADE_MAX=2).test_client()
+    codes = [c.post("/api/v1/signup", json={"email": f"u{i}@example.com"}).status_code
+             for i in range(4)]
+    assert codes == [202, 202, 429, 429]  # soft cap floors the flood under DDB failure
+    assert len(sent["sqs"]) == 2          # only the under-cap requests enqueued
 
 
 # --------------------------------------------------------------------------- #
