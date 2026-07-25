@@ -224,10 +224,35 @@ resource "aws_apigatewayv2_stage" "default" {
   }
 
   # Light, cost-bounded throttling — this is a low-RPS service; keeps a runaway
-  # client from generating surprise cost while leaving ample headroom.
+  # client from generating surprise cost while leaving ample headroom. This is
+  # the DEFAULT budget applied to the JWT-authorized /api/v1 data-plane routes.
   default_route_settings {
     throttling_burst_limit = 50
     throttling_rate_limit  = 100
+  }
+
+  # SEC-FIX-14 (P2) — isolate the PUBLIC, authorization=NONE routes onto their
+  # own, much LOWER per-route throttle so a public flood on the unauthenticated
+  # signup surface can never consume the shared default budget and throttle real
+  # (JWT-authorized) agents. These are human-facing form endpoints — a handful of
+  # requests per person — so burst 10 / rate 5 rps is ample headroom while giving
+  # API Gateway a deterministic volumetric ceiling at the edge.
+  #
+  # SEC-FIX-13 (INFRA backstop): this per-route API-GW throttle is the DETERMINISTIC
+  # volumetric backstop that closes the "in-app limiter fails open, no edge
+  # backstop" gap — it enforces at the edge regardless of the (fail-open) in-app
+  # DynamoDB rate limiter, and independent of any Cloudflare rule. See
+  # DECISIONS.md (SEC-FIX-13) for the full backstop rationale.
+  route_settings {
+    route_key              = "POST /api/v1/signup"
+    throttling_burst_limit = 10
+    throttling_rate_limit  = 5
+  }
+
+  route_settings {
+    route_key              = "GET /api/v1/validate"
+    throttling_burst_limit = 10
+    throttling_rate_limit  = 5
   }
 
   tags = local.tags

@@ -101,6 +101,54 @@ locals {
 }
 
 # ---------------------------------------------------------------------------
+# SEC-FIX-15 — customer-managed KMS CMK encrypting the signups PII table.
+#
+# The table stores the plaintext requester email (as an attribute VALUE). It was
+# previously encrypted with the shared AWS-MANAGED `aws/dynamodb` key (which is
+# what `server_side_encryption { enabled = true }` with no kms_key_arn selects).
+# A dedicated CMK gives us: an independent key policy + rotation, CloudTrail
+# visibility of every Decrypt/GenerateDataKey against THIS PII store, and the
+# ability to revoke access by disabling one key. Mirrors the agent-credentials
+# CMK pattern (cognito.tf, SEC-SECRET-1). ~$1/mo for the key + rotation.
+#
+# The key policy grants ONLY the account-root IAM delegation (the standard
+# "govern the key via IAM" statement); every actual grantee (the signup worker
+# role, the app Lambda role, and — via DynamoDB's own service grant created at
+# UpdateTable time — the DynamoDB service) reaches the key through IAM policies +
+# DynamoDB's grant, never a wildcard key-policy principal.
+#
+# CRITICAL: switching the table SSE from the AWS-managed key to this CMK is an
+# in-place DynamoDB UpdateTable (SSE key swap), NOT a table replacement — no data
+# is moved or dropped. prevent_destroy + deletion_protection back this up.
+# ---------------------------------------------------------------------------
+data "aws_iam_policy_document" "signups_kms" {
+  statement {
+    sid       = "EnableIAMRootPermissions"
+    effect    = "Allow"
+    actions   = ["kms:*"]
+    resources = ["*"]
+    principals {
+      type        = "AWS"
+      identifiers = ["arn:aws:iam::${data.aws_caller_identity.current.account_id}:root"]
+    }
+  }
+}
+
+resource "aws_kms_key" "signups" {
+  description             = "CMK encrypting the Spec Server signups PII DynamoDB table (SEC-FIX-15). Holds the plaintext requester email at rest; scoped grants only — the signup worker + app Lambda roles decrypt via IAM (kms:ViaService=dynamodb), DynamoDB via its own service grant."
+  deletion_window_in_days = 30
+  enable_key_rotation     = true
+  policy                  = data.aws_iam_policy_document.signups_kms.json
+
+  tags = local.tags
+}
+
+resource "aws_kms_alias" "signups" {
+  name          = "alias/${local.name_prefix}-signups"
+  target_key_id = aws_kms_key.signups.key_id
+}
+
+# ---------------------------------------------------------------------------
 # The signups table (dedicated; NOT the app single-table store). The plaintext
 # email lives ONLY as an SSE-KMS attribute VALUE — never a key or GSI segment;
 # the key is email_hash. GSI1 drives the admin "list by status, newest-first".
@@ -148,8 +196,12 @@ resource "aws_dynamodb_table" "signups" {
     enabled = true
   }
 
+  # SEC-FIX-15 — encrypt with the customer-managed CMK above (was the shared AWS-
+  # managed aws/dynamodb key). Adding kms_key_arn is an in-place UpdateTable (SSE
+  # key swap), NOT a table replacement — plan MUST show `~ update in-place`.
   server_side_encryption {
-    enabled = true
+    enabled     = true
+    kms_key_arn = aws_kms_key.signups.arn
   }
 
   # SEC-DATA-1 — this table holds the PII signup store (plaintext email as an
@@ -277,6 +329,25 @@ data "aws_iam_policy_document" "signup_worker_permissions" {
       aws_dynamodb_table.signups.arn,
       "${aws_dynamodb_table.signups.arn}/index/*",
     ]
+  }
+
+  # SEC-FIX-15 — decrypt/encrypt the signups table's CMK-protected items. Scoped
+  # to EXACTLY the signups CMK and further bound to kms:ViaService=dynamodb so the
+  # role can only exercise the key THROUGH DynamoDB, never as a direct KMS call.
+  # kms:Decrypt (read the plaintext email) + kms:GenerateDataKey (write a new row).
+  statement {
+    sid    = "SignupsTableCmk"
+    effect = "Allow"
+    actions = [
+      "kms:Decrypt",
+      "kms:GenerateDataKey",
+    ]
+    resources = [aws_kms_key.signups.arn]
+    condition {
+      test     = "StringEquals"
+      variable = "kms:ViaService"
+      values   = ["dynamodb.${var.aws_region}.amazonaws.com"]
+    }
   }
 
   # Cognito existence check — ListUsers filtered by email, scoped to EXACTLY the
@@ -411,6 +482,26 @@ data "aws_iam_policy_document" "app_signup_access" {
     effect    = "Allow"
     actions   = ["dynamodb:UpdateItem"]
     resources = [aws_dynamodb_table.signup_ratelimit.arn]
+  }
+
+  # SEC-FIX-15 — the app Lambda ALSO reads/writes the signups table (GET /validate
+  # redeem + the admin list/approve/reject bridge above), so once the table moves
+  # to a CMK the app role needs the same scoped kms grant or those paths break
+  # with AccessDenied. Identical scoping to the worker: only the signups CMK, only
+  # via DynamoDB.
+  statement {
+    sid    = "AppSignupsTableCmk"
+    effect = "Allow"
+    actions = [
+      "kms:Decrypt",
+      "kms:GenerateDataKey",
+    ]
+    resources = [aws_kms_key.signups.arn]
+    condition {
+      test     = "StringEquals"
+      variable = "kms:ViaService"
+      values   = ["dynamodb.${var.aws_region}.amazonaws.com"]
+    }
   }
 }
 
