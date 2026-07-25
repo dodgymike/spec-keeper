@@ -868,3 +868,40 @@ edge (SEC-FIX-14). We deliberately did NOT fail CLOSED on every transient error 
 DynamoDB blip DoS legitimate signups. Goal achieved: **observable + Turnstile-gated + soft-capped +
 edge-backstopped**. SEC-FIX-13 is only fully done once SEC-FIX-14 lands; the orchestrator reconciles
 that (this task delivers the code half only).
+## SEC-FIX-14 / SEC-FIX-15 / SEC-FIX-13 — signup-queue infra hardening (2026-07-25)
+
+**Context.** The public, `authorization=NONE` signup surface (`POST /api/v1/signup`,
+`GET /api/v1/validate`) shared the API-GW stage's single default throttle (burst 50 / rate 100)
+with the JWT-authorized `/api/v1` data-plane, so a public flood could throttle real agents
+(SEC-FIX-14). The `spec-server-dev-signups` PII table (plaintext requester email at rest) was
+encrypted with the shared AWS-managed `aws/dynamodb` key, not a dedicated CMK (SEC-FIX-15).
+SEC-FIX-13 flagged that the in-app DynamoDB rate limiter fails OPEN with no deterministic edge
+backstop.
+
+**Decision.**
+- **SEC-FIX-14:** add per-route `route_settings` on the `$default` stage for the two public routes
+  (burst 10 / rate 5 rps each — human signup-form scale), isolating their throttle budget from the
+  authed default (unchanged at 50 / 100). Applied in-place; verified live.
+- **SEC-FIX-15:** create a customer-managed KMS CMK (`alias/spec-server-dev-signups`, rotation on,
+  root-IAM-delegation key policy mirroring the SEC-SECRET-1 agent-credentials CMK) and repoint the
+  signups table SSE at it via an in-place DynamoDB `UpdateTable` (plan showed `~ update in-place`,
+  0 destroy — `prevent_destroy` + `deletion_protection_enabled` back this). Both the signup-worker
+  role AND the app-Lambda role (which also reads/writes the table on `/validate` + the admin bridge)
+  get a scoped `kms:Decrypt`/`GenerateDataKey` grant bounded by `kms:ViaService=dynamodb.<region>`.
+  DynamoDB's own service grant on the CMK (created at UpdateTable) does the at-rest crypto.
+- **SEC-FIX-13 (INFRA backstop):** the SEC-FIX-14 per-route API-GW throttle IS the deterministic
+  volumetric backstop — it enforces at the edge regardless of the fail-open in-app limiter, closing
+  the "no edge backstop" gap. Together with the parallel code-side hardening this closes SEC-FIX-13.
+
+**Cloudflare assessment.** Cloudflare is NOT terraform-managed in this repo (only Turnstile CSP
+allow-list strings in `cloudfront.tf` reference `challenges.cloudflare.com`; no `cloudflare`
+provider/resource). So no rate-limit rule was added here. **Follow-up:** add a Cloudflare dashboard
+rate-limiting rule on `/signup` + `/validate` out-of-band. Until then the API-GW per-route throttle
+(deterministic) + origin-lock-enforced fronting (SEC-EDGE-1, `origin_lock_mode=enforce`, raw
+execute-api 403'd) are the current edge backstop.
+
+**Live finding (not a change here).** `SIGNUP_PEPPER` is SET but EMPTY on the worker Lambda
+(`spec-server-dev-signup-worker`) while SET and NON-EMPTY on the API Lambda (`spec-server-dev-api`)
+— a mismatch: the worker falls back to plain SHA-256 (SEC-7's flagged empty-default) AND its hashes
+would not match the API's peppered hashes. Value never printed. Tracked as follow-up **SEC-FIX-15-PEPPER**
+(set an identical strong pepper on both Lambdas via tfvars `signup_pepper`).
