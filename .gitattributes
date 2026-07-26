@@ -1,2 +1,21 @@
+# Append-only agent-written docs. `merge=union` keeps BOTH sides of a concurrent
+# edit instead of asking for a conflict resolution that a non-interactive agent
+# resolves by picking one side — which is how a write gets silently dropped.
+#
+# LOCK-0: the original allowlist covered exactly these two files. On 2026-07-24,
+# nine minutes after it was added, merge 1a7a95c conflicted on the unlisted
+# SECURITY_DEEPDIVE.md and lost that side's write entirely
+# (`git diff --stat 1a7a95c^1 1a7a95c -- SECURITY_DEEPDIVE.md` is EMPTY). The
+# stale row it left behind survived in the repo until LOCK-0. Hence the glob.
 AGENT_LOG.md merge=union
 DECISIONS.md merge=union
+
+# Every deep dive (SECURITY_DEEPDIVE.md, STORAGE_ABSTRACTION_DEEPDIVE.md,
+# UI_DATA_LOADING_DEEPDIVE.md, ADMIN_2FA_DEEPDIVE.md, AGENT_MUTEX_DEEPDIVE.md, ...).
+#
+# CAVEAT, deliberately accepted: these are not purely append-only — they contain
+# tables that get edited in place, and union-merging a concurrently-edited table
+# row yields BOTH versions of the row rather than a clean result. That is a
+# visible, reviewable mess. The alternative failure mode is a silent lost write.
+# Prefer the mess: duplicates get caught in review, silence does not.
+*_DEEPDIVE.md merge=union
