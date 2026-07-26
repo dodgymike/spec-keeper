@@ -11,12 +11,17 @@ This guide tells an AI coding agent how to migrate a repo's `SPEC.md` workflow o
 
 ## Why migrate
 
-The flat-`SPEC.md` workflow has two races the server eliminates:
+The flat-`SPEC.md` workflow has races the server eliminates:
 
 1. **Two agents pick the same "next unchecked task."** → `POST .../tasks/claim-next` hands each
    caller a *distinct* task (`FOR UPDATE SKIP LOCKED`) or 204 when empty.
 2. **Two agents grab the same migration/table number.** → `POST .../reservations` allocates a
    unique, monotonic number atomically (`ON CONFLICT DO UPDATE RETURNING`).
+3. **Two agents step on the same resource the server doesn't own** — a deploy wave, a worktree, a
+   shared file — where neither of the above has anything to say. → `POST .../locks` grants an
+   advisory TTL'd, fenced lease over an arbitrary named resource (acquire, renew, release,
+   steal-on-expiry, admin-only force-break). See §4 below and `AGENTS_API.md` → "Take a resource
+   lease".
 
 Plus: optimistic locking (`version`/`If-Match` → 412) so concurrent edits never silently clobber,
 an append-only event log + decision records, and an `owner` field so **each agent keeps its specs
@@ -180,17 +185,26 @@ you can stop hand-editing `SPEC.md` entirely.
 
 ## 4. Parallel-agent safety (what the server does and does not enforce)
 
-The server enforces two things, and only two:
+The server enforces four things:
 - **Claim** work — two agents never get the same task. *(Enforced.)*
 - **Reserve** a number — two agents never get the same number. *(Enforced — for the number. It is
   a ticket dispenser, not a mutex: no exclusivity over the named thing, no TTL, no release.)*
 - **Owner + lease** — your in-flight tasks are yours; an abandoned task (expired lease) is
   automatically reclaimable by the next `claim-next`. *(Enforced, per task.)*
+- **Take a resource lease** (`POST .../locks`) before touching a *named resource outside the
+  server* — a deploy wave, a worktree, a shared file. *(Enforced, but ADVISORY: it stops
+  cooperating agents that call the API before touching the resource; it cannot stop one that
+  doesn't, or a paused holder that wakes after expiry and writes anyway.)* Renew every TTL/3;
+  release when done. See `AGENTS_API.md` → "Take a resource lease" and `AGENT_MUTEX_DEEPDIVE.md`
+  §4.7 for the exact boundary.
 
-**Not enforced by the server:** exclusive access to a file, a worktree, a branch, terraform state,
-or a deploy. The old "one writer at a time" convention was **not** replaced — for
-`AGENT_LOG.md`/`DECISIONS.md` it was replaced by `merge=union` in `.gitattributes`, and everywhere
-else it still rests on agent discipline. Work in your own worktree.
+**Still not enforced by the server:** anything the lease above doesn't cover because it was never
+taken. The old "one writer at a time" convention was **not** wholesale replaced — for
+`AGENT_LOG.md`/`DECISIONS.md` it was replaced by `merge=union` in `.gitattributes`; for terraform
+state it is Terraform's own S3+DynamoDB lock (`infra/terraform/backend.tf:86-105`), not this
+server, and taking a resource lease over it too is redundant (`AGENT_MUTEX_DEEPDIVE.md` §6.3);
+everywhere else — files, worktrees, branches — it rests on agent discipline unless you explicitly
+take a lease for it. Work in your own worktree.
 
 ---
 

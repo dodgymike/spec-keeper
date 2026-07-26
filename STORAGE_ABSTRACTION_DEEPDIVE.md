@@ -57,6 +57,7 @@ regressing the two atomic guarantees or the optimistic-lock/412 contract.**
 | Counter | `counters` | **composite PK `(project_id, namespace)`** | the reservation allocator |
 | Reservation | `reservations` | `UNIQUE(project_id, namespace, value)` | audit trail + backstop |
 | Lease | `leases` | **partial unique `WHERE state='active'`** (`models.py:386-395`) | one active lease/task |
+| ResourceLock *(shipped, LOCK epic)* | `resource_locks` | **composite PK `(project_id, resource)`**, mutated in place (`models.py:484-520`) | the advisory resource lease — holder/fence/state/expiry; see §4 "Advisory resource lease" and `AGENT_MUTEX_DEEPDIVE.md` §4.8 |
 | Event | `events` | append-only, `ix(project_id, created_at)` | replaces AGENT_LOG.md |
 | Decision | `decisions` | `public_id`, optional `key` | replaces DECISIONS.md |
 | ChainRun / ChainStep | `chain_runs`, `chain_steps` | `UNIQUE(run_id, step_name)` | mandated-chain audit |
@@ -512,6 +513,7 @@ async-offload alternative is filed as a follow-up.
 | **Optimistic lock** (If-Match/412) | `version` column + `check_if_match` (`helpers.py:58-73`) | `UpdateItem ConditionExpression version=:v; ADD version :one` → 412 on fail | No |
 | **Complete task** (done + commit + lease close + event) | one SQL transaction (`tasks.py:236-253`) | task flip (authoritative conditional Update) + commit Put + lease-history + event | **Yes** if strict atomicity wanted; else task-flip authoritative, rest best-effort |
 | **Supersedes** (relation + dst flip) | one transaction (`tasks.py:361-366`) | relation Put + dst-task Update | **Yes** (TransactWriteItems) |
+| **Advisory resource lease** (at most one live holder per `(project, resource)`) *(shipped, LOCK epic)* | `INSERT INTO resource_locks ... ON CONFLICT (project_id, resource) DO UPDATE ... WHERE state <> 'active' OR expires_at <= now() OR holder = :holder RETURNING` — 0 rows ⇒ held-and-live ⇒ 409 | `PutItem SK=LOCK#<resource>` with `ConditionExpression attribute_not_exists(PK) OR #state <> :active OR #exp <= :now OR #holder = :holder` → `ConditionalCheckFailedException` ⇒ 409 | No (single row/item is authoritative); the fence comes from the SAME counter primitive as reservations (namespace `lock-fence`), never `reserve_number()` and never read-max-plus-one — see `AGENT_MUTEX_DEEPDIVE.md` §4.2/§4.8 |
 | **Import spec** (bulk upsert) | one transaction (`services.py:164-219`) | `BatchWriteItem` in 25-item chunks (no conditions) | No — idempotent by key, non-atomic acceptable |
 | **Cascade delete project** | FK `ON DELETE CASCADE` | Query all `P#<slug>` items → `BatchWriteItem` delete in chunks | No (adapter-driven) |
 

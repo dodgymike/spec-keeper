@@ -2,8 +2,10 @@
 
 A local, concurrency-safe **task/spec management server for AI coding agents**. It replaces the
 fragile flat-`SPEC.md` workflow (manually picking the next unchecked box, hand-reserving migration
-numbers) with a small REST API backed by PostgreSQL. It does **not** provide file locking — see
-`AGENT_MUTEX_DEEPDIVE.md` for what it does and does not coordinate.
+numbers) with a small REST API backed by PostgreSQL. It does **not** provide file locking in the
+literal sense — for coordinating exclusive access to a named resource outside the server (a deploy
+wave, a git worktree, a shared file) it offers an advisory resource lease; see
+`AGENT_MUTEX_DEEPDIVE.md` for what the server does and does not coordinate.
 
 Built with **Python + Flask (flask-smorest) + SQLAlchemy + PostgreSQL**, runs in **Docker**, and
 auto-publishes an **OpenAPI 3** contract that agents consume directly. The storage layer is
@@ -12,13 +14,20 @@ either way — see "Architecture" below.
 
 ## Why it exists
 
-Multiple agents working one repo through a `SPEC.md` file hit two recurring races:
+Multiple agents working one repo through a `SPEC.md` file hit recurring races:
 
 1. **Two agents pick the same "next task."** Solved by `POST /tasks/claim-next` —
    `SELECT ... FOR UPDATE SKIP LOCKED` hands each caller a *distinct* task.
 2. **Two agents grab the same migration/table number** (the real "LOC-10 and FLEET-9 both grabbed
    024" bug). Solved by `POST /reservations` — an `INSERT ... ON CONFLICT DO UPDATE RETURNING`
    atomic counter, with a `UNIQUE(project, namespace, value)` backstop.
+3. **Two agents step on the same resource the server doesn't own** — a deploy wave, a preview
+   environment, a git worktree, a shared file — where neither `claim-next` (per-task) nor
+   `reservations` (per-number) has anything to say. Solved by `POST /projects/{slug}/locks` — a
+   TTL'd, fenced advisory lease over an arbitrary named resource: acquire, renew, release,
+   steal-on-expiry, admin-only force-break. **Advisory**, not physical enforcement: it stops
+   cooperating agents colliding, not a process that never calls the API. See `AGENTS_API.md` →
+   "Take a resource lease" and `AGENT_MUTEX_DEEPDIVE.md`.
 
 Plus optimistic locking (`version`/`If-Match` → 412) so concurrent edits never silently clobber.
 
@@ -87,6 +96,11 @@ same HA-7 guards) plus, for preview/redeem, the single-use-token semantics descr
 - **Tasks** — CRUD, atomic `claim-next`, `complete`, `release`, `status`, relations, commit refs;
   per-task `owner`/lease; optimistic locking (`version`/`If-Match` → 412).
 - **Atomic number reservation** — collision-proof per-namespace counters.
+- **Advisory resource leases** (`POST /projects/{slug}/locks`) — a TTL'd, fenced mutex over an
+  arbitrary *named resource outside the server* (a deploy wave, a preview environment, a worktree,
+  a file), with renew/release/steal-on-expiry and admin-only force-break. Advisory: it coordinates
+  agents that call the API, it does not physically prevent one that doesn't. See `AGENTS_API.md` →
+  "Take a resource lease" and `AGENT_MUTEX_DEEPDIVE.md`.
 - **Per-project agent registry** — each project has its own roster (two projects can both have a
   `spec-keeper`).
 - **SPEC.md round-trip** — import an existing `SPEC.md`, export the DB back to one (`app/specmd.py` +
@@ -288,6 +302,8 @@ optimistic-lock/412 contract — passes identically on both backends.
 | `SIGNUP_ALLOWED_ORIGINS` | _(empty)_ | Comma-separated exact-match origin allow-list used only when `SIGNUP_ENFORCE_ORIGIN=true`, e.g. `https://spec.elasticninja.com`. |
 | `SES_FROM_ADDRESS` / `SES_CONFIG_SET` | _(none)_ | Verified SES sender address + configuration set, reused from the HA-6 transactional-email setup, for the signup-approve join-link email. Unset ⇒ the send is skipped (logged), so approve still provisions in dev, just without an email. |
 | `LEASE_DEFAULT_TTL` | `1800` | Claimed-task lease seconds |
+| `LOCK_DEFAULT_TTL` | `900` | Default TTL (seconds) for an advisory resource lease (`POST /projects/{slug}/locks`) when the caller omits `ttl_seconds`. Deliberately shorter than `LEASE_DEFAULT_TTL`: a resource lease blocks every agent needing that resource, not just one task. |
+| `LOCK_MAX_TTL` | `3600` | Hard server-side cap on a resource lease's `ttl_seconds`. A request above it is clamped, never rejected — read the granted value back from the response. |
 | `API_KEYS` | _(empty)_ | Comma-separated bearer tokens (legacy static auth). Empty ⇒ auth off (local-only). Ignored if `COGNITO_ISSUER` is set. |
 | `COGNITO_ISSUER` | _(empty)_ | OIDC issuer for Cognito RS256 JWT auth (AUTH-2/AUTH-10). When set, takes precedence over `API_KEYS`. Authorization is by Cognito group membership (`AUTH_GROUPS_CLAIM`, `AUTH_GROUP_READ`/`WRITE`/`ADMIN`), not scopes. See `AGENTS_API.md` → "Authentication" and `.env.example` for the full `COGNITO_*`/`JWKS_*`/`AUTH_GROUP_*` knob set. |
 | `CORS_ORIGINS` | _(empty)_ | Comma-separated exact-match browser-origin allow-list for the dashboard (AUTH-7). Empty ⇒ CORS off. `*` is never honoured. |
