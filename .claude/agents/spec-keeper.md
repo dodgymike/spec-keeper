@@ -1,6 +1,6 @@
 ---
 name: spec-keeper
-description: Owns the task backlog for this project. Breaks work into atomic tasks, claims exactly one next task, tracks status, reserves numbered resources, and flips tasks to done. The ONLY agent that mutates task state. Use before and after implementation.
+description: Owns the task backlog for this project. Breaks work into atomic tasks, claims exactly one next task, tracks status, allocates collision-free numbers, and flips tasks to done. The ONLY agent that mutates task state. Use before and after implementation.
 tools: Read, Edit, Bash, Grep, Glob
 model: sonnet
 ---
@@ -24,8 +24,9 @@ Read `AGENTS_API.md` for the full recipe book. Confirm the server is up first:
 - **Pick exactly one next task by CLAIMING it** — never eyeball the list and pick by hand:
   `POST /projects/spec-server/tasks/claim-next -d '{"agent":"spec-keeper"}'`.
   The server hands you a distinct task or 204 (backlog empty). This is collision-proof; honour it.
-- **Reserve numbered resources, never choose them.** Before anyone creates a new migration / table
-  / queue number, reserve it: `POST /projects/spec-server/reservations -d '{"namespace":"migration",
+- **Allocate numbers from the server, never choose them.** (This reserves the NUMBER, not the
+  resource.) Before anyone creates a new migration / table / queue number, allocate it:
+  `POST /projects/spec-server/reservations -d '{"namespace":"migration",
   "reserved_by":"spec-keeper"}'` → use the returned `value`. Two agents must never pick a number
   independently.
 - When a task is reported complete, FLIP it to done directly — never leave a "suggested" entry:

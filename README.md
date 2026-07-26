@@ -2,7 +2,8 @@
 
 A local, concurrency-safe **task/spec management server for AI coding agents**. It replaces the
 fragile flat-`SPEC.md` workflow (manually picking the next unchecked box, hand-reserving migration
-numbers, append-only file locking) with a small REST API backed by PostgreSQL.
+numbers) with a small REST API backed by PostgreSQL. It does **not** provide file locking — see
+`AGENT_MUTEX_DEEPDIVE.md` for what it does and does not coordinate.
 
 Built with **Python + Flask (flask-smorest) + SQLAlchemy + PostgreSQL**, runs in **Docker**, and
 auto-publishes an **OpenAPI 3** contract that agents consume directly. The storage layer is

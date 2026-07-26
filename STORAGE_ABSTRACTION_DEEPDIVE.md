@@ -562,9 +562,10 @@ Dynamo table creation is Terraform (`infra`) or a `create-table` helper against 
 
 ## 6. Refined SPEC task breakdown (SLS-2..SLS-11 + recommended additions)
 
-Existing backlog maps well. **Reserve every migration number and every DynamoDB GSI/table
-identifier via spec-keeper `POST /reservations` (namespaces `migration` and, new, `dynamo-gsi`)
-— never pick them by reading max+1.** Note there is a live Alembic chain
+Existing backlog maps well. **Allocate the migration number and the GSI index number via
+spec-keeper `POST /reservations` (namespaces `migration` and, new, `dynamo-gsi`) so the *names*
+never collide — never pick them by reading max+1.** (This allocates the number only; it grants no
+exclusive access to the table, index, or migration file itself.) Note there is a live Alembic chain
 (`migrations/versions/`) so a schema-touching Postgres task (e.g. any new column) needs a
 reserved migration number.
 
@@ -573,7 +574,7 @@ reserved migration number.
 | **SLS-2** Extract StorageBackend + Postgres adapter | keep | verbatim behaviour lift; wire `app.storage` + `current_app.storage` in blueprints |
 | **SLS-2.1** *(ADD / SPLIT)* Backend-neutral DTOs + errors | **add** | frozen DTOs replacing ORM dumps in `schemas.py`; `NotFound/Conflict/VersionConflict/BackendUnavailable` + error handlers. **Prerequisite** for both adapters; touches every `*Out` schema. Do before SLS-3. |
 | **SLS-11** Config plumbing + factory | keep, **sequence after SLS-2** | factory + `STORAGE_BACKEND`; default postgres. Lands before any dynamo code is reachable. |
-| **SLS-3.0** *(ADD / SPLIT from SLS-3)* Provision Dynamo table + GSIs | **add** | `infra/terraform/dynamodb.tf` (on-demand, PITR) + local `create-table` helper. **Reserve GSI index names via `reservations` namespace `dynamo-gsi`.** |
+| **SLS-3.0** *(ADD / SPLIT from SLS-3)* Provision Dynamo table + GSIs | **add** | `infra/terraform/dynamodb.tf` (on-demand, PITR) + local `create-table` helper. **Allocate GSI index numbers via `reservations` namespace `dynamo-gsi`** (names the index; does not lock the table). |
 | **SLS-3** Dynamo adapter: tasks + claim-next | keep | GSI1 candidate query + conditional UpdateItem retry (§3.3) |
 | **SLS-4** Dynamo adapter: reservations | keep | atomic `ADD` + conditional-put backstop; **call out TransactWriteItems for contiguity+audit** |
 | **SLS-5** Dynamo adapter: optimistic-lock parity | keep | `version` ConditionExpression → 412 |

@@ -20,10 +20,14 @@ completes only it, and do not batch or refactor unless the task asks.
 - Work on a feature branch. Stage every file you created or changed (including those changed outside
   the Edit tool) and leave no untracked scratch (use `/tmp` or an ignored `/scratch/`).
 
-## Parallel safety — rely on the server, not file locks
-- Claim your task via `claim-next` (you get a distinct task; no two agents collide).
-- Reserve any new migration/table/queue number via `POST /reservations` — never choose one.
+## Parallel safety — what the server gives you, and what it does not
+- Claim your task via `claim-next` (you get a distinct task; no two agents collide). *(Enforced.)*
+- Reserve any new migration/table/queue number via `POST /reservations` — never choose one. This
+  allocates a **number**; it does **not** give you exclusive access to any file or resource.
 - Keep your in-flight specs under your own `owner`; hand off by release/complete.
+- **The server does NOT lock files.** Work in your OWN git worktree — never edit in a tree a
+  parallel agent is using. If you must share a tree, touch only the files in your task's scope and
+  list them under FILES FOR COORDINATED COMMIT; leave every other dirty/untracked file alone.
 
 ## Standing invariants (bake into every change)
 - Optimistic locking: `tasks.version` is the ETag; mutations increment it; honour `If-Match` → 412.

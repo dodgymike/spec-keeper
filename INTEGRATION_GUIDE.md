@@ -178,14 +178,19 @@ you can stop hand-editing `SPEC.md` entirely.
 
 ---
 
-## 4. Parallel-agent safety (now enforced by the server)
+## 4. Parallel-agent safety (what the server does and does not enforce)
 
-The old "append-only shared file, one writer at a time" convention is replaced by DB guarantees:
-- **Claim** work — two agents never get the same task.
-- **Reserve** shared identifiers — two agents never get the same number.
+The server enforces two things, and only two:
+- **Claim** work — two agents never get the same task. *(Enforced.)*
+- **Reserve** a number — two agents never get the same number. *(Enforced — for the number. It is
+  a ticket dispenser, not a mutex: no exclusivity over the named thing, no TTL, no release.)*
 - **Owner + lease** — your in-flight tasks are yours; an abandoned task (expired lease) is
-  automatically reclaimable by the next `claim-next`.
-- **Events/decisions** are append-only and concurrent-safe — no file-lock dance.
+  automatically reclaimable by the next `claim-next`. *(Enforced, per task.)*
+
+**Not enforced by the server:** exclusive access to a file, a worktree, a branch, terraform state,
+or a deploy. The old "one writer at a time" convention was **not** replaced — for
+`AGENT_LOG.md`/`DECISIONS.md` it was replaced by `merge=union` in `.gitattributes`, and everywhere
+else it still rests on agent discipline. Work in your own worktree.
 
 ---
 
