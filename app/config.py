@@ -306,6 +306,23 @@ class Config:
         "CORS_ALLOW_METHODS", "GET, HEAD, POST, PATCH, PUT, DELETE, OPTIONS"
     )
 
+    # --- Advisory resource leases (LOCK-3) ------------------------------
+    # TTL knobs for POST /projects/{slug}/locks — mutual exclusion over a NAMED
+    # resource outside the server (a deploy wave, a preview env, a worktree).
+    # Distinct from LEASE_DEFAULT_TTL above, which is the per-TASK lease.
+    #
+    # The default is deliberately SHORTER than the task lease's 1800 s: a task
+    # lease blocks only that task, a resource lease blocks EVERY agent that needs
+    # that resource, so a short default plus a heartbeat (renew every TTL/3) beats
+    # a long default. LOCK_MAX_TTL is a hard server-side cap that stops one
+    # runaway agent parking `deploy:prod` for a day; a larger request is CLAMPED,
+    # never rejected, and the granted ttl_seconds is reported back.
+    #
+    # The DynamoDB adapter reads these same two names from os.environ (as it does
+    # for every setting), so both backends clamp identically.
+    LOCK_DEFAULT_TTL = int(os.environ.get("LOCK_DEFAULT_TTL", "900"))    # 15 min
+    LOCK_MAX_TTL = int(os.environ.get("LOCK_MAX_TTL", "3600"))           # 1 h
+
     # --- flask-smorest / OpenAPI ---------------------------------------
     API_TITLE = "Spec Server"
     API_VERSION = "v1"

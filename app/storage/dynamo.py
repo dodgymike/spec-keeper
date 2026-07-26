@@ -46,6 +46,7 @@ from ..models import (
     TaskStatus,
 )
 from . import keys as K
+from . import locks as L
 from .changelog import CHANGELOG_NAMESPACE, epic_snapshot, task_snapshot
 from .dto import (
     AgentDTO,
@@ -59,6 +60,7 @@ from .dto import (
     EventDTO,
     IdempotentOutcome,
     JiraConfigDTO,
+    LockDTO,
     MemberDTO,
     NoteDTO,
     ProjectDTO,
@@ -66,9 +68,23 @@ from .dto import (
     ReservationDTO,
     TaskDTO,
 )
-from .errors import BackendUnavailable, Conflict, NotFound, VersionConflict
+from .errors import (
+    BackendUnavailable,
+    Conflict,
+    LockHeld,
+    LockNotHeld,
+    NotFound,
+    VersionConflict,
+)
+from .locks import LOCK_FENCE_NAMESPACE
 
 _DEFAULT_LEASE_TTL = int(os.environ.get("LEASE_DEFAULT_TTL", "1800"))
+# Advisory resource-lease TTLs (LOCK-3). Read from os.environ like every other
+# setting in this adapter, and using the SAME env names app/config.py exposes as
+# LOCK_DEFAULT_TTL / LOCK_MAX_TTL, so both backends clamp identically.
+_LOCK_DEFAULT_TTL = int(os.environ.get("LOCK_DEFAULT_TTL",
+                                       str(L.DEFAULT_TTL_SECONDS)))
+_LOCK_MAX_TTL = int(os.environ.get("LOCK_MAX_TTL", str(L.MAX_TTL_SECONDS)))
 _CLAIMABLE = {s.value for s in CLAIMABLE_STATUSES}
 _ser = TypeSerializer()
 
@@ -1302,6 +1318,299 @@ class DynamoBackend:
                for r in rows]
         out.sort(key=lambda c: c.namespace)
         return out
+
+    # ----- resource leases (LOCK-3) ------------------------------------- #
+    #
+    # The exact twin of the Postgres ``resource_locks`` row: ONE item per
+    # (project, resource) at PK=P#<slug>, SK=LOCK#<resource>, mutated in place by
+    # conditional writes. One row <-> one item, one conditional statement <-> one
+    # conditional API call — which is what makes parity nearly free here.
+    #
+    # No expression string is ever built from user input: ``resource`` reaches
+    # DynamoDB only as a key VALUE, every attribute name goes through a #alias and
+    # every value through ExpressionAttributeValues.
+    #
+    # `state` and `ttl` are DynamoDB reserved words, so every attribute name in
+    # every lock expression goes through a #alias.
+
+    def _next_lock_fence(self, slug: str) -> int:
+        """Allocate the next monotonic fence via the SAME atomic per-item ``ADD``
+        that backs collision-proof reservation, under namespace ``lock-fence``.
+
+        The ADD is serialised by DynamoDB per item, so every caller reads back a
+        distinct, strictly increasing integer. Deliberately NOT ``reserve_number``:
+        that writes an audit row + an event per call (polluting GET /reservations
+        and costing 2 extra WCU on every acquire) and inherits its contiguity gap.
+        Never read-max-plus-one."""
+        try:
+            resp = self.table.update_item(
+                Key={"PK": K.pk(slug), "SK": K.counter_sk(LOCK_FENCE_NAMESPACE)},
+                UpdateExpression="ADD current_value :one",
+                ExpressionAttributeValues=_ddbify({":one": 1}),
+                ReturnValues="UPDATED_NEW",
+            )
+        except (ClientError, BotoCoreError) as exc:  # pragma: no cover - infra
+            raise BackendUnavailable(str(exc)) from exc
+        return int(_pyify(resp["Attributes"]["current_value"]))
+
+    def _lock_item(self, slug: str, resource: str):
+        # ConsistentRead: an acquire that just lost a race must read the WINNER,
+        # not a stale replica, or the 409 would name the wrong holder.
+        return self._get(K.pk(slug), K.lock_sk(resource), consistent=True)
+
+    def _lock_dto(self, it, *, now=None, is_new: bool = True) -> LockDTO:
+        expires_at = _dt(it["expires_at"])
+        return LockDTO(
+            resource=it["resource"],
+            holder=it["holder"],
+            fence=int(_pyify(it["fence"])),
+            state=L.effective_state(it["state"], expires_at, now),
+            acquired_at=_dt(it["acquired_at"]),
+            expires_at=expires_at,
+            ttl_seconds=int(_pyify(it["ttl_seconds"])),
+            released_at=_dt(it.get("released_at")),
+            note=it.get("note"),
+            is_new=is_new,
+        )
+
+    def acquire_lock(self, slug: str, resource: str, *, holder: str,
+                     ttl_seconds=None, note=None, idempotency_key=None,
+                     serialize=None) -> IdempotentOutcome:
+        self._project_item(slug)
+        if idempotency_key:
+            stored = self._lookup_idem(slug, "lock-acquire", idempotency_key)
+            if stored is not None:
+                return IdempotentOutcome(replay_body=stored["response_json"],
+                                         replay_status=int(stored["status_code"]))
+        ttl = L.clamp_ttl(ttl_seconds, default=_LOCK_DEFAULT_TTL,
+                          maximum=_LOCK_MAX_TTL)
+        now = _now()
+        now_iso = now.isoformat()
+        expires = now + timedelta(seconds=ttl)
+        exp_iso = expires.isoformat()
+
+        # §4.3: a re-acquire by the SAME holder while the lease is still live must
+        # return the SAME fence with an extended expiry — so read first, and only
+        # burn a new fence when this will be a fresh acquire or a steal. The read
+        # is an OPTIMISATION, never the safety mechanism: the conditional write
+        # below is authoritative, so a racing change between the read and the
+        # write can only turn this into a lost acquire (409), never a double win.
+        prior = self._lock_item(slug, resource)
+        reacquire = bool(
+            prior is not None
+            and prior.get("holder") == holder
+            and L.is_live(prior.get("state", ""), _dt(prior.get("expires_at")), now)
+        )
+        if reacquire:
+            fence = int(_pyify(prior["fence"]))
+            acquired_at = prior["acquired_at"]
+        else:
+            fence = self._next_lock_fence(slug)
+            acquired_at = now_iso
+
+        item = {
+            "PK": K.pk(slug), "SK": K.lock_sk(resource), "type": "lock",
+            "resource": resource, "holder": holder, "fence": fence,
+            "state": L.LOCK_ACTIVE, "acquired_at": acquired_at,
+            "expires_at": exp_iso, "released_at": None,
+            "ttl_seconds": ttl, "note": note if note is not None
+            else (prior.get("note") if prior else None),
+            # GC ONLY (dynamodb.tf:196-203). Reclaim is done INLINE by the
+            # condition below; TTL deletion lags up to ~48 h and must never be
+            # depended on for correctness.
+            "ttl": L.expiry_epoch(expires),
+        }
+        # THE atomic acquire, exactly mirroring the Postgres ON CONFLICT WHERE:
+        # win only if the item is absent, or not active, or expired, or already
+        # ours. Of N racing callers exactly one PutItem satisfies it.
+        condition = ("attribute_not_exists(PK) OR #state <> :active "
+                     "OR #exp <= :now OR #holder = :holder")
+        try:
+            self.table.put_item(
+                Item=_strip_none(_ddbify(item)),
+                ConditionExpression=condition,
+                ExpressionAttributeNames={"#state": "state", "#exp": "expires_at",
+                                          "#holder": "holder"},
+                ExpressionAttributeValues=_ddbify(
+                    {":active": L.LOCK_ACTIVE, ":now": now_iso, ":holder": holder}),
+            )
+        except ClientError as exc:
+            if _is_conditional(exc):
+                cur = self._lock_item(slug, resource)
+                raise LockHeld(
+                    resource,
+                    holder=cur.get("holder") if cur else None,
+                    expires_at=_dt(cur.get("expires_at")) if cur else None,
+                    fence=int(_pyify(cur["fence"])) if cur else None,
+                ) from exc
+            raise BackendUnavailable(str(exc)) from exc  # pragma: no cover
+        except BotoCoreError as exc:  # pragma: no cover - infra
+            raise BackendUnavailable(str(exc)) from exc
+
+        dto = self._lock_dto(item, now=now, is_new=not reacquire)
+        if idempotency_key and serialize is not None:
+            self._store_idem(slug, "lock-acquire", idempotency_key,
+                             serialize(dto), 201 if dto.is_new else 200)
+        return IdempotentOutcome(result=dto)
+
+    def renew_lock(self, slug: str, resource: str, *, holder: str, fence: int,
+                   ttl_seconds=None) -> LockDTO:
+        self._project_item(slug)
+        ttl = L.clamp_ttl(ttl_seconds, default=_LOCK_DEFAULT_TTL,
+                          maximum=_LOCK_MAX_TTL)
+        now = _now()
+        expires = now + timedelta(seconds=ttl)
+        exp_iso = expires.isoformat()
+        # ``#exp > :now`` is what stops a renew RESURRECTING an expired lease.
+        try:
+            resp = self.table.update_item(
+                Key={"PK": K.pk(slug), "SK": K.lock_sk(resource)},
+                UpdateExpression="SET #exp = :exp, #ttl = :ttl, #gc = :gc",
+                ConditionExpression=("#holder = :holder AND #fence = :fence "
+                                     "AND #state = :active AND #exp > :now"),
+                ExpressionAttributeNames={"#exp": "expires_at", "#ttl": "ttl_seconds",
+                                          "#holder": "holder", "#fence": "fence",
+                                          "#state": "state", "#gc": "ttl"},
+                ExpressionAttributeValues=_ddbify({
+                    ":exp": exp_iso, ":ttl": ttl, ":holder": holder,
+                    ":fence": int(fence), ":active": L.LOCK_ACTIVE,
+                    ":now": now.isoformat(), ":gc": L.expiry_epoch(expires),
+                }),
+                ReturnValues="ALL_NEW",
+            )
+        except ClientError as exc:
+            if _is_conditional(exc):
+                raise LockNotHeld(resource) from exc
+            raise BackendUnavailable(str(exc)) from exc  # pragma: no cover
+        except BotoCoreError as exc:  # pragma: no cover - infra
+            raise BackendUnavailable(str(exc)) from exc
+        return self._lock_dto(_pyify(resp["Attributes"]), now=now)
+
+    def release_lock(self, slug: str, resource: str, *, holder: str,
+                     fence: int) -> None:
+        self._project_item(slug)
+        now = _now()
+        # Holder AND fence must match, so a stale acquisition cannot drop the
+        # lease its successor now owns. Expiry deliberately not in the condition:
+        # releasing your own already-expired lease is a harmless no-op success.
+        try:
+            self.table.update_item(
+                Key={"PK": K.pk(slug), "SK": K.lock_sk(resource)},
+                UpdateExpression="SET #state = :released, #rel = :now",
+                ConditionExpression=("#holder = :holder AND #fence = :fence "
+                                     "AND #state = :active"),
+                ExpressionAttributeNames={"#state": "state", "#rel": "released_at",
+                                          "#holder": "holder", "#fence": "fence"},
+                ExpressionAttributeValues=_ddbify({
+                    ":released": L.LOCK_RELEASED, ":now": now.isoformat(),
+                    ":holder": holder, ":fence": int(fence),
+                    ":active": L.LOCK_ACTIVE,
+                }),
+            )
+            return
+        except ClientError as exc:
+            if not _is_conditional(exc):
+                raise BackendUnavailable(str(exc)) from exc  # pragma: no cover
+        except BotoCoreError as exc:  # pragma: no cover - infra
+            raise BackendUnavailable(str(exc)) from exc
+        # Condition failed: idempotent success UNLESS the resource is currently
+        # held live by somebody else (or by a later acquisition of ours).
+        cur = self._lock_item(slug, resource)
+        if cur is not None and L.is_live(cur.get("state", ""),
+                                         _dt(cur.get("expires_at")), now):
+            raise LockNotHeld(resource)
+        return
+
+    def break_lock(self, slug: str, resource: str, *, broken_by: str,
+                   reason=None) -> None:
+        self._project_item(slug)
+        now = _now()
+        values = {":broken": L.LOCK_BROKEN, ":now": now.isoformat()}
+        upd = "SET #state = :broken, #rel = :now"
+        names = {"#state": "state", "#rel": "released_at"}
+        if reason is not None:
+            upd += ", #note = :reason"
+            names["#note"] = "note"
+            values[":reason"] = reason
+        # Unconditional apart from existence — the admin escape hatch.
+        try:
+            self.table.update_item(
+                Key={"PK": K.pk(slug), "SK": K.lock_sk(resource)},
+                UpdateExpression=upd,
+                ConditionExpression="attribute_exists(PK)",
+                ExpressionAttributeNames=names,
+                ExpressionAttributeValues=_ddbify(values),
+            )
+        except ClientError as exc:
+            if _is_conditional(exc):
+                raise NotFound(f"No resource lease for '{resource}'.") from exc
+            raise BackendUnavailable(str(exc)) from exc  # pragma: no cover
+        except BotoCoreError as exc:  # pragma: no cover - infra
+            raise BackendUnavailable(str(exc)) from exc
+
+    def get_lock(self, slug: str, resource: str) -> LockDTO | None:
+        self._project_item(slug)
+        it = self._lock_item(slug, resource)
+        return None if it is None else self._lock_dto(_pyify(it))
+
+    def list_locks(self, slug: str, *, holder=None,
+                   include_expired: bool = False) -> list[LockDTO]:
+        self._project_item(slug)
+        now = _now()
+        # NO GSI: a project's leases are a low-cardinality begins_with range read
+        # on the base partition. Holder/liveness filtering is client-side, using
+        # the SAME predicate the Postgres WHERE clause pushes into SQL.
+        rows = self._query(
+            KeyConditionExpression=Key("PK").eq(K.pk(slug))
+            & Key("SK").begins_with(K.lock_prefix())
+        )
+        out = []
+        for r in rows:
+            it = _pyify(r)
+            if holder is not None and it.get("holder") != holder:
+                continue
+            if not include_expired and not L.is_live(
+                    it["state"], _dt(it["expires_at"]), now):
+                continue
+            out.append(self._lock_dto(it, now=now))
+        out.sort(key=lambda d: d.resource)
+        return out
+
+    def reap_locks(self, slug: str, *, now=None) -> int:
+        self._project_item(slug)
+        now = L.as_utc(now) or _now()
+        now_iso = now.isoformat()
+        rows = self._query(
+            KeyConditionExpression=Key("PK").eq(K.pk(slug))
+            & Key("SK").begins_with(K.lock_prefix())
+        )
+        reaped = 0
+        for r in rows:
+            it = _pyify(r)
+            if it.get("state") != L.LOCK_ACTIVE:
+                continue
+            if _dt(it["expires_at"]) > now:
+                continue
+            # Conditional so a lease re-acquired between the Query and this write
+            # is never clobbered back to `expired`.
+            try:
+                self.table.update_item(
+                    Key={"PK": K.pk(slug), "SK": K.lock_sk(it["resource"])},
+                    UpdateExpression="SET #state = :expired",
+                    ConditionExpression="#state = :active AND #exp <= :now",
+                    ExpressionAttributeNames={"#state": "state", "#exp": "expires_at"},
+                    ExpressionAttributeValues=_ddbify({
+                        ":expired": L.LOCK_EXPIRED, ":active": L.LOCK_ACTIVE,
+                        ":now": now_iso}),
+                )
+                reaped += 1
+            except ClientError as exc:
+                if _is_conditional(exc):
+                    continue
+                raise BackendUnavailable(str(exc)) from exc  # pragma: no cover
+            except BotoCoreError as exc:  # pragma: no cover - infra
+                raise BackendUnavailable(str(exc)) from exc
+        return reaped
 
     # ----- change-log (UI-DELTA) --------------------------------------- #
     def _next_change_seq(self, slug: str) -> int:

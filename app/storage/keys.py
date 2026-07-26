@@ -138,6 +138,23 @@ def reservation_prefix(namespace: str | None = None) -> str:
     return "RES#" if namespace is None else f"RES#{namespace}#"
 
 
+# Advisory resource lease (LOCK-3). ONE item per (project, resource) at a fixed
+# SK, mutated in place by conditional writes — the exact twin of the Postgres
+# ``resource_locks`` row keyed (project_id, resource). ``resource`` is
+# caller-controlled text and lands here as a key *value* only; it is bound via
+# ExpressionAttributeValues / the resource layer and is NEVER interpolated into a
+# condition or update expression (see the module docstring). No GSI is needed:
+# a project's leases are a low-cardinality ``begins_with(SK, 'LOCK#')`` range read
+# on the base partition.
+def lock_sk(resource: str) -> str:
+    return f"LOCK#{resource}"
+
+
+def lock_prefix() -> str:
+    """begins_with prefix returning a project's resource-lease item collection."""
+    return "LOCK#"
+
+
 def event_sk(ts: str, uid: str) -> str:
     return f"EVT#{ts}#{uid}"
 

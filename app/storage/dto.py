@@ -130,6 +130,48 @@ class CounterDTO:
 
 
 @dataclass(frozen=True)
+class LockDTO:
+    """An advisory lease over a caller-named resource OUTSIDE the server (LOCK-2).
+
+    Not to be confused with either of the server's two existing exclusivity
+    mechanisms: ``If-Match``/``version`` optimistic locking (per task, -> 412), and
+    the per-task ``Lease`` behind ``claim-next``. This one keys on an arbitrary
+    string — ``deploy:prod``, ``preview-env:<branch>``, ``worktree:<abs-path>`` —
+    naming something the server does not own.
+
+    ``holder`` is a SERVER-DERIVED identity. It must never be echoed from a
+    request body: a client-supplied holder would let any writer renew or release
+    anybody else's lease (``AGENT_MUTEX_DEEPDIVE.md`` §4.9.1). ``fence`` is the
+    monotonic fencing token from the ``lock-fence`` counter; it is what makes a
+    *stale* holder's renew/release fail loudly instead of stomping the agent that
+    legitimately stole the resource after expiry.
+
+    ``state`` is the EFFECTIVE state (``storage.locks.effective_state``): an
+    expired-but-not-yet-reaped lease reports ``expired`` on both backends, so
+    what a caller sees never depends on whether a sweep has run.
+
+    ``ttl_seconds`` is the GRANTED TTL after clamping to ``LOCK_MAX_TTL`` — which
+    may be less than the caller asked for. ``expires_at`` is server-authoritative;
+    holders must re-read it from every renew response and never compute it locally.
+    """
+    resource: str
+    holder: str
+    fence: int
+    state: str
+    acquired_at: datetime
+    expires_at: datetime
+    ttl_seconds: int
+    released_at: datetime | None
+    note: str | None
+    # Transport-only discriminator, NOT persisted and not part of the serialised
+    # lock representation: True when this acquire created or STOLE the lease
+    # (-> HTTP 201), False when it was an idempotent re-acquire by the holder that
+    # already had it (-> HTTP 200 with the SAME fence and an extended expires_at,
+    # §4.3). Only ``acquire_lock`` sets it; every read path leaves the default.
+    is_new: bool = True
+
+
+@dataclass(frozen=True)
 class EventDTO:
     event_type: str
     agent: str | None

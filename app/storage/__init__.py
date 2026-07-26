@@ -12,6 +12,8 @@ from .base import StorageBackend
 from .errors import (
     BackendUnavailable,
     Conflict,
+    LockHeld,
+    LockNotHeld,
     NotFound,
     StorageError,
     VersionConflict,
@@ -23,6 +25,8 @@ __all__ = [
     "StorageError",
     "NotFound",
     "Conflict",
+    "LockHeld",
+    "LockNotHeld",
     "VersionConflict",
     "BackendUnavailable",
 ]
