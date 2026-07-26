@@ -21,6 +21,9 @@ deterministically.
 """
 from __future__ import annotations
 
+import functools
+import json
+import logging
 from datetime import datetime, timedelta, timezone
 
 from ..models import (
@@ -45,6 +48,15 @@ __all__ = [
     "effective_state",
     "is_live",
     "expiry_epoch",
+    "LOCK_EVENT_LEVELS",
+    "acquire_event",
+    "log_lock_event",
+    "log_acquire",
+    "log_renew",
+    "log_release",
+    "log_break",
+    "log_expired",
+    "log_reaped",
 ]
 
 # The counter namespace the monotonic fence is allocated from (§4.2).
@@ -144,3 +156,312 @@ _TTL_GRACE = timedelta(days=7)
 def expiry_epoch(expires_at: datetime) -> int:
     """Unix epoch seconds for the DynamoDB ``ttl`` attribute (expiry + grace)."""
     return int((as_utc(expires_at) + _TTL_GRACE).timestamp())
+
+
+# --------------------------------------------------------------------------- #
+# Observability (LOCK-7)
+# --------------------------------------------------------------------------- #
+#
+# WHY THIS LIVES HERE, next to the semantics rather than in either adapter: a lock
+# transition is only *classifiable* in the storage layer (only it can see the lease
+# that a steal displaced), but a log line that differs between the two backends is
+# the same class of parity bug as a behaviour that differs. One formatter and one
+# classifier, called by both adapters, makes divergence impossible by construction
+# rather than by review.
+#
+# WHAT THIS IS NOT: it is not an audit trail and nothing depends on it. These lines
+# are emitted AFTER the authoritative conditional write has already committed, they
+# are never awaited, and a logging failure cannot change the outcome of an acquire.
+# The durable record of a lease is the row/item itself (holder + fence + state);
+# the durable record of a force-break is task 47cf218b's job, not this one.
+_log = logging.getLogger(__name__)
+
+#: The lease-lifecycle taxonomy and the level each transition is worth.
+#:
+#: The levels ARE the design. Only two transitions mean something went wrong, and
+#: they are the only two above INFO:
+#:
+#:  * ``lock_stolen``  — a DIFFERENT holder took over a lease whose TTL had already
+#:    run out. Someone died, hung, or stopped heartbeating while holding the
+#:    resource; a second agent has now started work the first may believe it is
+#:    still doing. Note ``lock_recovered`` (same holder re-taking its own lapsed
+#:    lease) is deliberately NOT this: see ``acquire_event``.
+#:  * ``lock_broken``  — a human overrode a lease with the admin escape hatch.
+#:    Privileged, rare, and the one transition an agent must never cause.
+#:
+#: ``lock_expired`` (found stale by the sweep) sits at WARNING too, one notch of
+#: nuance below: it means a holder never released, but nobody has collided with it.
+#:
+#: Heartbeats are DEBUG on purpose: a renew fires every TTL/3 for the whole life of
+#: a deploy wave, so at INFO it would drown the two lines that matter. Likewise an
+#: idempotent re-acquire, which is just a heartbeat by another route. A normal
+#: acquire/release pair stays at INFO — rare enough to be a useful timeline, quiet
+#: enough not to be noise.
+#:
+#: Consequence worth knowing before hunting for missing lines: nothing in ``app/``
+#: configures a log level, so under the deployed Lambda's default the DEBUG
+#: transitions (``lock_renewed``, ``lock_reacquired``) are NOT emitted at all. That
+#: is the intent — they exist for a local run or a deliberately lowered level, not
+#: for production log volume.
+LOCK_EVENT_LEVELS = {
+    "lock_acquired": logging.INFO,
+    "lock_reacquired": logging.DEBUG,
+    "lock_recovered": logging.INFO,
+    "lock_stolen": logging.WARNING,
+    "lock_renewed": logging.DEBUG,
+    "lock_released": logging.INFO,
+    "lock_broken": logging.WARNING,
+    "lock_expired": logging.WARNING,
+    "lock_reaped": logging.INFO,
+}
+
+
+#: Cap on any single logged string value. ``reason`` (force-break) and ``note``
+#: accept up to ``MAX_TEXT_LEN`` = 16 KiB, and a 16 KiB WARNING is log-ingestion
+#: cost and an unreadable record, not observability. Chosen ABOVE
+#: ``LOCK_RESOURCE_MAX_LEN`` (500) and ``LOCK_HOLDER_MAX_LEN`` (200) on purpose, so
+#: the two fields a human uses to identify *which* lease this was are never
+#: truncated — two resources sharing a truncated prefix would be indistinguishable
+#: in the log, which is a forensic own-goal. In practice only ``reason`` is ever cut.
+_VALUE_MAX_CHARS = 512
+
+
+def _value(value):
+    """Coerce one field to a bounded, JSON-serialisable value.
+
+    Ints and bools pass through as JSON numbers/booleans, so a consumer can compare
+    them numerically instead of parsing text. Timestamps become aware-UTC ISO
+    strings. Everything else becomes a string, truncated to ``_VALUE_MAX_CHARS``."""
+    if value is None or isinstance(value, (bool, int)):
+        return value
+    if isinstance(value, datetime):
+        return as_utc(value).isoformat()
+    text = str(value)
+    if len(text) > _VALUE_MAX_CHARS:
+        text = text[:_VALUE_MAX_CHARS] + "...[truncated]"
+    return text
+
+
+def _as_int(value):
+    """``int`` or ``None`` — coercion belongs INSIDE the contained helpers, never at
+    a call site, where an odd value would raise after the write has committed.
+    Accepts a DynamoDB ``Decimal`` as readily as an ``int``."""
+    return None if value is None else int(value)
+
+
+def _ts(value):
+    """A datetime or ``None``, from either adapter's raw representation.
+
+    Postgres hands back a ``datetime``; DynamoDB stores an ISO-8601 string. Parsing
+    the string HERE rather than at the call site keeps the coercion inside the
+    containment guard — a malformed stored timestamp (a console edit, a restore, a
+    future importer) then costs one log line instead of turning a committed acquire
+    into a 500 for a caller that actually holds the lease."""
+    if value is None or isinstance(value, datetime):
+        return as_utc(value)
+    return as_utc(datetime.fromisoformat(str(value)))
+
+
+def _never_raises(fn):
+    """Contain a telemetry helper so it can lose a line but never a lease.
+
+    Every one of these runs AFTER its caller's authoritative conditional write has
+    committed. An exception escaping would hand the caller a 500 for a lease it
+    actually HOLDS — and a holder that believes its acquire failed never releases,
+    wedging the resource for a full TTL. That is precisely the failure this whole
+    primitive exists to prevent, so it must not be reachable from a log line. The
+    guard wraps the classification and coercion too, not just the emit: those run on
+    values read back from a row/item and are the likelier thing to surprise us."""
+    @functools.wraps(fn)
+    def guarded(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except Exception:  # noqa: BLE001 — telemetry may lose a line, never a lease
+            try:
+                _log.exception("lock telemetry failed in %s", fn.__name__)
+            except Exception:  # noqa: BLE001 — logging itself failed; nothing left
+                pass
+        return None
+    return guarded
+
+
+@_never_raises
+def log_lock_event(event: str, *, project: str, **fields) -> None:
+    """Emit ONE line for a lease transition, as a single JSON object.
+
+    Shape: ``{"lock_event": "lock_stolen", "project": "spec-server", "resource":
+    ..., ...}``, with ``lock_event`` always first and ``None`` fields dropped so a
+    record carries only what applies to its event.
+
+    JSON rather than ``key=value``, for one security reason that outweighs
+    greppability: `resource`, `holder` and `reason` are all caller-supplied text,
+    and `LOCK_RESOURCE_PATTERN` permits ``=``. In a ``key=value`` line a caller
+    could name a resource ``lock_event=lock_stolen`` and manufacture a spurious
+    steal alarm — or flood them until the operator stops trusting the one signal
+    this task exists to deliver. Encoded as JSON, a value's own quotes come back
+    escaped (``\\"``), so no field value can ever produce the byte sequence that
+    identifies a real field, and ``$.lock_event`` matches the field and only the
+    field. ``ensure_ascii`` (the default) additionally escapes every non-ASCII
+    character, which is what neutralises U+2028/U+2029 — line terminators some log
+    viewers split on that a bare "escape control characters" pass would miss.
+
+    ALERTING CONTRACT: match on the ``lock_event`` FIELD (a JSON metric filter, or
+    ``parse``/``fields`` in Logs Insights). Do NOT alarm on a bare substring: a
+    substring filter is not anchored to a field and, unlike this encoding, reads
+    caller-controlled text as if it were one. The field name is a stable external
+    contract — renaming it silently breaks alerting that lives outside this repo."""
+    record = {"lock_event": event, "project": _value(project)}
+    for key, value in fields.items():
+        if value is not None:
+            record[key] = _value(value)
+    _log.log(LOCK_EVENT_LEVELS.get(event, logging.INFO), "%s", json.dumps(record))
+
+
+def acquire_event(*, is_new: bool, holder: str | None = None,
+                  prior_holder: str | None = None, prior_state: str | None = None,
+                  prior_expires_at: datetime | None = None,
+                  now: datetime | None = None) -> str:
+    """Classify a SUCCESSFUL acquire as fresh / re-acquire / recovery / steal.
+
+    This function is the only thing standing between an operator and alert fatigue,
+    so it separates three things a cruder "did it take over an expired lease?" test
+    would lump together as one WARNING:
+
+    * ``lock_stolen`` — a DIFFERENT holder took over an expired lease. Two agents
+      were candidates for the same resource and the first one is unaccounted for:
+      the collision case, and the only one worth paging on.
+    * ``lock_recovered`` — the SAME holder re-took its OWN lapsed lease. Protocol
+      sloppiness (work outran the TTL and the heartbeat was missed) but nothing
+      collided, and it is the commonest benign way a lease expires. Paging on this
+      would train the operator to ignore ``lock_stolen``, which is the one signal
+      this whole feature exists to deliver — so it is INFO.
+    * ``lock_acquired`` — free, or the prior lease was ``released``/``broken``,
+      i.e. its holder gave it up on purpose. Nothing to see.
+
+    Deliberately keyed on the EFFECTIVE prior state, not the persisted one, so the
+    classification cannot depend on whether a reaper happened to have flipped the
+    row to ``expired`` first — otherwise the same steal would log ``lock_stolen``
+    on an unswept backend and ``lock_acquired`` on a swept one, which is exactly
+    the parity trap ``effective_state`` exists to close."""
+    if not is_new:
+        return "lock_reacquired"
+    if prior_state is None:
+        return "lock_acquired"
+    if effective_state(prior_state, prior_expires_at, now) != LOCK_EXPIRED:
+        return "lock_acquired"
+    return "lock_recovered" if prior_holder == holder else "lock_stolen"
+
+
+@_never_raises
+def log_acquire(project: str, lock, *, prior_holder: str | None = None,
+                prior_fence=None, prior_state: str | None = None,
+                prior_expires_at: datetime | None = None,
+                now: datetime | None = None) -> None:
+    """Log the outcome of a successful acquire (``lock`` is the resulting DTO).
+
+    A steal or a self-recovery additionally carries the displaced holder, BOTH
+    fences and ``overdue_seconds`` — how long the dead lease had been past its TTL.
+    That number is the one an operator actually needs: a few seconds overdue means
+    the TTL is too short for the work (raise it, or heartbeat faster), while minutes
+    or hours overdue means the holder is wedged or gone.
+
+    Raw values are welcome — the timestamp and integer coercions happen HERE, inside
+    the containment guard, because they run on values read back from a row/item and
+    a surprise in one of them must not reach a caller that already holds the lease."""
+    prior_expires_at = _ts(prior_expires_at)
+    event = acquire_event(is_new=lock.is_new, holder=lock.holder,
+                          prior_holder=prior_holder, prior_state=prior_state,
+                          prior_expires_at=prior_expires_at, now=now)
+    fields = {
+        "resource": lock.resource,
+        "holder": lock.holder,
+        "fence": lock.fence,
+        "ttl_seconds": lock.ttl_seconds,
+        "expires_at": lock.expires_at,
+    }
+    if event in ("lock_stolen", "lock_recovered"):
+        fields["previous_holder"] = prior_holder
+        fields["previous_fence"] = _as_int(prior_fence)
+        fields["overdue_seconds"] = _overdue_seconds(prior_expires_at, now)
+    log_lock_event(event, project=project, **fields)
+
+
+def _overdue_seconds(expires_at: datetime | None,
+                     now: datetime | None = None) -> int | None:
+    """Whole seconds a lease is past its expiry, or ``None`` if it is not."""
+    exp = as_utc(expires_at)
+    if exp is None:
+        return None
+    ref = as_utc(now) or datetime.now(timezone.utc)
+    overdue = (ref - exp).total_seconds()
+    return int(overdue) if overdue >= 0 else None
+
+
+@_never_raises
+def log_renew(project: str, lock) -> None:
+    """Log a heartbeat (DEBUG — one per TTL/3 for the life of the lease)."""
+    log_lock_event("lock_renewed", project=project, resource=lock.resource,
+                   holder=lock.holder, fence=lock.fence,
+                   ttl_seconds=lock.ttl_seconds, expires_at=lock.expires_at)
+
+
+@_never_raises
+def log_release(project: str, resource: str, *, holder: str, fence) -> None:
+    """Log a clean release. Only the path that actually flipped a live lease logs;
+    the idempotent no-op (already gone) is not a transition and stays silent."""
+    log_lock_event("lock_released", project=project, resource=resource,
+                   holder=holder, fence=_as_int(fence))
+
+
+@_never_raises
+def log_break(project: str, resource: str, *, broken_by: str,
+              previous_holder: str | None = None, previous_fence=None,
+              previous_state: str | None = None,
+              previous_expires_at: datetime | None = None,
+              reason: str | None = None, now: datetime | None = None) -> None:
+    """Log a force-break: WHO broke it, WHOSE lease it was, and what state that
+    lease was in.
+
+    ``previous_state`` is the distinction that matters when reading this later:
+    breaking an already-expired or already-RELEASED lease is harmless tidying, while
+    breaking a live one yanks a resource out from under an agent that is still
+    working and still believes it holds the lease (its next renew will 409 — §4.7).
+    So it is the victim's REAL stored state, decayed through ``effective_state`` —
+    never assumed to be ``active``. Force-break is unconditional apart from
+    existence, so a released-but-not-yet-expired lease is a perfectly ordinary
+    victim, and reporting that one as ``active`` would send an operator hunting for
+    an agent that had already finished.
+
+    Until task 47cf218b persists ``broken_by`` on the row/item, this line and the
+    blueprint's ``lock_broken`` event are the ONLY records of who broke a lease.
+    Neither is durable-by-construction; that task, not this one, fixes that."""
+    previous_expires_at = _ts(previous_expires_at)
+    log_lock_event(
+        "lock_broken", project=project, resource=resource, broken_by=broken_by,
+        previous_holder=previous_holder, previous_fence=_as_int(previous_fence),
+        previous_state=(effective_state(previous_state or LOCK_ACTIVE,
+                                        previous_expires_at, now)
+                        if previous_holder is not None else None),
+        reason=reason,
+    )
+
+
+@_never_raises
+def log_expired(project: str, resource: str, *, holder: str, fence,
+                expires_at: datetime | None, now: datetime | None = None) -> None:
+    """Log one stale lease found by the sweep: a holder that never released.
+
+    WARNING, because a lease reaching this point means an agent finished (or died)
+    without releasing — the wedged-holder-nobody-noticed failure mode this is here
+    to surface. It cannot alarm-storm: the sweep flips the row to ``expired``, so
+    the same stale lease is only ever reported once."""
+    expires_at = _ts(expires_at)
+    log_lock_event("lock_expired", project=project, resource=resource,
+                   holder=holder, fence=_as_int(fence), expires_at=expires_at,
+                   overdue_seconds=_overdue_seconds(expires_at, now))
+
+
+@_never_raises
+def log_reaped(project: str, *, reaped: int) -> None:
+    """Log the sweep summary (also the CLI's machine-readable receipt)."""
+    log_lock_event("lock_reaped", project=project, reaped=int(reaped))

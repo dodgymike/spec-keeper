@@ -928,32 +928,64 @@ class PostgresBackend:
         #
         # Values are BOUND (:res, :holder, ...) — never formatted in. ``resource``
         # is caller-controlled text.
+        #
+        # The ``prior`` CTE is LOCK-7 observability: it reads the lease this
+        # acquire is about to overwrite, so the log line can name the holder a
+        # steal displaced. Deliberately a CTE rather than a preceding SELECT, for
+        # three reasons: acquire stays ONE round trip and ONE statement (the
+        # parity story in §4.8 is "one statement <-> one conditional API call");
+        # every CTE shares the statement-start snapshot, so ``prior`` cannot see
+        # this statement's own write; and no ``ResourceLock`` ORM instance is
+        # loaded into the session, which a plain SELECT would leave behind stale
+        # (the raw UPDATE below bypasses the identity map).
+        #
+        # It changes NOTHING about the guarantee: the ``ON CONFLICT ... WHERE``
+        # still re-reads the latest committed row on its own, so exactly one of N
+        # racers wins. ``prior`` is advisory text for a log line and is never
+        # consulted for a decision. Two accepted inaccuracies, both needing a racer
+        # to commit inside this statement's window: the logged ``previous_holder``
+        # can be one generation stale; and if the row did not exist at the snapshot
+        # but existed and was already non-live when ON CONFLICT resolved, ``prior``
+        # is empty and a genuine steal is logged as a plain ``lock_acquired`` — the
+        # WARNING is lost, not wrong. Vanishingly rare, and observability-only.
         mine = ("resource_locks.state = :active "
                 "AND resource_locks.expires_at > :now "
                 "AND resource_locks.holder = :holder")
         stmt = sa.text(
             f"""
-            INSERT INTO resource_locks (project_id, resource, holder, fence,
-                                        state, acquired_at, expires_at,
-                                        released_at, ttl_seconds, note)
-            VALUES (:pid, :res, :holder, :fence, :active, :now, :exp,
-                    NULL, :ttl, :note)
-            ON CONFLICT (project_id, resource) DO UPDATE SET
-                holder      = :holder,
-                fence       = CASE WHEN {mine} THEN resource_locks.fence
-                                   ELSE :fence END,
-                state       = :active,
-                acquired_at = CASE WHEN {mine} THEN resource_locks.acquired_at
-                                   ELSE :now END,
-                expires_at  = :exp,
-                released_at = NULL,
-                ttl_seconds = :ttl,
-                note        = COALESCE(:note, resource_locks.note)
-            WHERE resource_locks.state <> :active
-               OR resource_locks.expires_at <= :now
-               OR resource_locks.holder = :holder
-            RETURNING holder, fence, state, acquired_at, expires_at,
-                      released_at, ttl_seconds, note
+            WITH prior AS (
+                SELECT holder      AS prior_holder,
+                       fence       AS prior_fence,
+                       state       AS prior_state,
+                       expires_at  AS prior_expires_at
+                  FROM resource_locks
+                 WHERE project_id = :pid AND resource = :res
+            ), upsert AS (
+                INSERT INTO resource_locks (project_id, resource, holder, fence,
+                                            state, acquired_at, expires_at,
+                                            released_at, ttl_seconds, note)
+                VALUES (:pid, :res, :holder, :fence, :active, :now, :exp,
+                        NULL, :ttl, :note)
+                ON CONFLICT (project_id, resource) DO UPDATE SET
+                    holder      = :holder,
+                    fence       = CASE WHEN {mine} THEN resource_locks.fence
+                                       ELSE :fence END,
+                    state       = :active,
+                    acquired_at = CASE WHEN {mine} THEN resource_locks.acquired_at
+                                       ELSE :now END,
+                    expires_at  = :exp,
+                    released_at = NULL,
+                    ttl_seconds = :ttl,
+                    note        = COALESCE(:note, resource_locks.note)
+                WHERE resource_locks.state <> :active
+                   OR resource_locks.expires_at <= :now
+                   OR resource_locks.holder = :holder
+                RETURNING holder, fence, state, acquired_at, expires_at,
+                          released_at, ttl_seconds, note
+            )
+            SELECT upsert.*, prior.prior_holder, prior.prior_fence,
+                   prior.prior_state, prior.prior_expires_at
+              FROM upsert LEFT JOIN prior ON TRUE
             """
         ).bindparams(pid=pid, res=resource, holder=holder, fence=fence,
                      active=L.LOCK_ACTIVE, now=now, exp=expires, ttl=ttl, note=note)
@@ -977,6 +1009,12 @@ class PostgresBackend:
             store_idempotent(pid, "lock-acquire", idempotency_key,
                              serialize(dto), 201 if dto.is_new else 200)
         db.session.commit()
+        # After the commit: the lease is held whatever logging does next. Raw row
+        # values — every coercion happens inside the contained helper.
+        L.log_acquire(slug, dto, prior_holder=row["prior_holder"],
+                      prior_fence=row["prior_fence"],
+                      prior_state=row["prior_state"],
+                      prior_expires_at=row["prior_expires_at"], now=now)
         return IdempotentOutcome(result=dto)
 
     def renew_lock(self, slug: str, resource: str, *, holder: str, fence: int,
@@ -1007,6 +1045,7 @@ class PostgresBackend:
             raise LockNotHeld(resource)
         dto = _lock_dto(resource, row, now=now)
         db.session.commit()
+        L.log_renew(slug, dto)
         return dto
 
     def release_lock(self, slug: str, resource: str, *, holder: str,
@@ -1029,6 +1068,7 @@ class PostgresBackend:
                      active=L.LOCK_ACTIVE, released=L.LOCK_RELEASED, now=now)
         if db.session.execute(stmt).first() is not None:
             db.session.commit()
+            L.log_release(slug, resource, holder=holder, fence=fence)
             return
         # Nothing updated: idempotent success UNLESS the resource is currently
         # held live by somebody else (or by a later acquisition of ours), which
@@ -1044,20 +1084,53 @@ class PostgresBackend:
         project = self._project(slug)
         now = utcnow()
         # Unconditional by design — the admin escape hatch for a wedged holder.
+        #
+        # The ``prior`` CTE is a true PRE-image of the victim, for the LOCK-7 audit
+        # log line: whose lease this was, which fence, and what state it was in.
+        # Deliberately NOT read from the UPDATE's own ``RETURNING``: that is a
+        # POST-image, correct today only because the SET clause happens not to touch
+        # holder/fence/state — and task 47cf218b is going to edit exactly this SET
+        # clause. A post-image read would then start misreporting on Postgres while
+        # the DynamoDB adapter (``ReturnValues="ALL_OLD"``, a real pre-image) kept
+        # reporting correctly: a one-backend divergence, which is a bug and not a
+        # "backend difference". Structure beats a comment nobody re-reads.
+        #
+        # LEFT JOIN (not INNER): if the row did not exist at the statement snapshot
+        # but did when the UPDATE ran, the break still succeeds and simply logs
+        # without a victim, rather than 404-ing a break that happened.
         stmt = sa.text(
             """
-            UPDATE resource_locks
-               SET state = :broken, released_at = :now,
-                   note = COALESCE(:reason, note)
-             WHERE project_id = :pid AND resource = :res
-            RETURNING 1
+            WITH prior AS (
+                SELECT holder     AS prior_holder,
+                       fence      AS prior_fence,
+                       state      AS prior_state,
+                       expires_at AS prior_expires_at
+                  FROM resource_locks
+                 WHERE project_id = :pid AND resource = :res
+            ), broken AS (
+                UPDATE resource_locks
+                   SET state = :broken, released_at = :now,
+                       note = COALESCE(:reason, note)
+                 WHERE project_id = :pid AND resource = :res
+                RETURNING 1 AS hit
+            )
+            SELECT broken.hit, prior.prior_holder, prior.prior_fence,
+                   prior.prior_state, prior.prior_expires_at
+              FROM broken LEFT JOIN prior ON TRUE
             """
         ).bindparams(pid=project.id, res=resource, broken=L.LOCK_BROKEN,
                      now=now, reason=reason)
-        if db.session.execute(stmt).first() is None:
+        victim = db.session.execute(stmt).mappings().first()
+        if victim is None:
             db.session.rollback()
             raise NotFound(f"No resource lease for '{resource}'.")
         db.session.commit()
+        L.log_break(slug, resource, broken_by=broken_by,
+                    previous_holder=victim["prior_holder"],
+                    previous_fence=victim["prior_fence"],
+                    previous_state=victim["prior_state"],
+                    previous_expires_at=victim["prior_expires_at"],
+                    reason=reason, now=now)
 
     def get_lock(self, slug: str, resource: str) -> LockDTO | None:
         project = self._project(slug)
@@ -1085,17 +1158,28 @@ class PostgresBackend:
         now = L.as_utc(now) or utcnow()
         # Hygiene only. Reclaim already happened inline in acquire and every read
         # path reports the effective state, so this changes nothing observable.
+        #
+        # RETURNING (LOCK-7) makes the sweep a REPORT as well as a tidy-up: every
+        # row it flips is a lease whose holder never released, logged individually
+        # so the resource and the holder are named. Same information the DynamoDB
+        # sweep has from its per-item loop, so both backends log the same lines.
         stmt = sa.text(
             """
             UPDATE resource_locks
                SET state = :expired
              WHERE project_id = :pid AND state = :active AND expires_at <= :now
+            RETURNING resource, holder, fence, expires_at
             """
         ).bindparams(pid=project.id, active=L.LOCK_ACTIVE,
                      expired=L.LOCK_EXPIRED, now=now)
-        count = db.session.execute(stmt).rowcount
+        stale = db.session.execute(stmt).mappings().all()
         db.session.commit()
-        return int(count)
+        for row in sorted(stale, key=lambda r: r["resource"]):
+            L.log_expired(slug, row["resource"], holder=row["holder"],
+                          fence=row["fence"],
+                          expires_at=row["expires_at"], now=now)
+        L.log_reaped(slug, reaped=len(stale))
+        return len(stale)
 
     # ----- events / notes-feed / decisions -----------------------------
     def create_event(self, slug: str, data: dict) -> EventDTO:

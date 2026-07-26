@@ -1451,6 +1451,19 @@ class DynamoBackend:
         if idempotency_key and serialize is not None:
             self._store_idem(slug, "lock-acquire", idempotency_key,
                              serialize(dto), 201 if dto.is_new else 200)
+        # After the authoritative write: the lease is held whatever logging does.
+        # ``prior`` is the SAME advisory read the reacquire test above used — the
+        # conditional write, not this, decided the outcome (LOCK-7).
+        # Raw item values: the helper coerces them inside its containment guard, so
+        # a malformed stored fence/timestamp costs a log line, never this lease.
+        L.log_acquire(
+            slug, dto,
+            prior_holder=(prior.get("holder") if prior else None),
+            prior_fence=(prior.get("fence") if prior else None),
+            prior_state=(prior.get("state") if prior else None),
+            prior_expires_at=(prior.get("expires_at") if prior else None),
+            now=now,
+        )
         return IdempotentOutcome(result=dto)
 
     def renew_lock(self, slug: str, resource: str, *, holder: str, fence: int,
@@ -1484,7 +1497,9 @@ class DynamoBackend:
             raise BackendUnavailable(str(exc)) from exc  # pragma: no cover
         except BotoCoreError as exc:  # pragma: no cover - infra
             raise BackendUnavailable(str(exc)) from exc
-        return self._lock_dto(_pyify(resp["Attributes"]), now=now)
+        dto = self._lock_dto(_pyify(resp["Attributes"]), now=now)
+        L.log_renew(slug, dto)
+        return dto
 
     def release_lock(self, slug: str, resource: str, *, holder: str,
                      fence: int) -> None:
@@ -1507,6 +1522,7 @@ class DynamoBackend:
                     ":active": L.LOCK_ACTIVE,
                 }),
             )
+            L.log_release(slug, resource, holder=holder, fence=fence)
             return
         except ClientError as exc:
             if not _is_conditional(exc):
@@ -1533,13 +1549,19 @@ class DynamoBackend:
             names["#note"] = "note"
             values[":reason"] = reason
         # Unconditional apart from existence — the admin escape hatch.
+        #
+        # ALL_OLD (LOCK-7) yields the VICTIM's holder/fence/expires_at for free — no
+        # extra GetItem — which is the same information the Postgres RETURNING gives,
+        # so both backends log the identical force-break line. It is NOT a substitute
+        # for persisting ``broken_by`` on the item (task 47cf218b).
         try:
-            self.table.update_item(
+            resp = self.table.update_item(
                 Key={"PK": K.pk(slug), "SK": K.lock_sk(resource)},
                 UpdateExpression=upd,
                 ConditionExpression="attribute_exists(PK)",
                 ExpressionAttributeNames=names,
                 ExpressionAttributeValues=_ddbify(values),
+                ReturnValues="ALL_OLD",
             )
         except ClientError as exc:
             if _is_conditional(exc):
@@ -1547,6 +1569,13 @@ class DynamoBackend:
             raise BackendUnavailable(str(exc)) from exc  # pragma: no cover
         except BotoCoreError as exc:  # pragma: no cover - infra
             raise BackendUnavailable(str(exc)) from exc
+        victim = _pyify(resp.get("Attributes") or {})
+        L.log_break(slug, resource, broken_by=broken_by,
+                    previous_holder=victim.get("holder"),
+                    previous_fence=victim.get("fence"),
+                    previous_state=victim.get("state"),
+                    previous_expires_at=victim.get("expires_at"),
+                    reason=reason, now=now)
 
     def get_lock(self, slug: str, resource: str) -> LockDTO | None:
         self._project_item(slug)
@@ -1585,31 +1614,48 @@ class DynamoBackend:
             & Key("SK").begins_with(K.lock_prefix())
         )
         reaped = 0
-        for r in rows:
-            it = _pyify(r)
-            if it.get("state") != L.LOCK_ACTIVE:
-                continue
-            if _dt(it["expires_at"]) > now:
-                continue
-            # Conditional so a lease re-acquired between the Query and this write
-            # is never clobbered back to `expired`.
-            try:
-                self.table.update_item(
-                    Key={"PK": K.pk(slug), "SK": K.lock_sk(it["resource"])},
-                    UpdateExpression="SET #state = :expired",
-                    ConditionExpression="#state = :active AND #exp <= :now",
-                    ExpressionAttributeNames={"#state": "state", "#exp": "expires_at"},
-                    ExpressionAttributeValues=_ddbify({
-                        ":expired": L.LOCK_EXPIRED, ":active": L.LOCK_ACTIVE,
-                        ":now": now_iso}),
-                )
-                reaped += 1
-            except ClientError as exc:
-                if _is_conditional(exc):
+        # ``finally``: unlike the Postgres sweep (one all-or-nothing UPDATE), this is
+        # N independent conditional writes, so a backend fault mid-loop leaves the
+        # project half-swept. Reporting the partial count is what keeps the two
+        # backends' observable output comparable — and the sweep is idempotent, so a
+        # re-run simply finishes the job.
+        try:
+            # ``.get`` in the key: the sort now touches every LOCK# item before the
+            # state/expiry filters below can skip it, and a hygiene sweep must not
+            # KeyError on a partial/legacy item.
+            for it in sorted((_pyify(r) for r in rows),
+                             key=lambda i: i.get("resource", "")):
+                if it.get("state") != L.LOCK_ACTIVE:
                     continue
-                raise BackendUnavailable(str(exc)) from exc  # pragma: no cover
-            except BotoCoreError as exc:  # pragma: no cover - infra
-                raise BackendUnavailable(str(exc)) from exc
+                if _dt(it["expires_at"]) > now:
+                    continue
+                # Conditional so a lease re-acquired between the Query and this write
+                # is never clobbered back to `expired`.
+                try:
+                    self.table.update_item(
+                        Key={"PK": K.pk(slug), "SK": K.lock_sk(it["resource"])},
+                        UpdateExpression="SET #state = :expired",
+                        ConditionExpression="#state = :active AND #exp <= :now",
+                        ExpressionAttributeNames={"#state": "state",
+                                                  "#exp": "expires_at"},
+                        ExpressionAttributeValues=_ddbify({
+                            ":expired": L.LOCK_EXPIRED, ":active": L.LOCK_ACTIVE,
+                            ":now": now_iso}),
+                    )
+                    reaped += 1
+                except ClientError as exc:
+                    if _is_conditional(exc):
+                        continue
+                    raise BackendUnavailable(str(exc)) from exc  # pragma: no cover
+                except BotoCoreError as exc:  # pragma: no cover - infra
+                    raise BackendUnavailable(str(exc)) from exc
+                # Logged only for a lease this sweep actually flipped (LOCK-7), so a
+                # lease re-acquired mid-sweep is never reported as stale.
+                L.log_expired(slug, it["resource"], holder=it["holder"],
+                              fence=it["fence"],
+                              expires_at=it["expires_at"], now=now)
+        finally:
+            L.log_reaped(slug, reaped=reaped)
         return reaped
 
     # ----- change-log (UI-DELTA) --------------------------------------- #

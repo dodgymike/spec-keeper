@@ -2425,4 +2425,117 @@ Claude-Session: https://claude.ai/code/session_01MZTZvvdGZHimCTEj1KJmEd
   (`spec-keeper-lock-agentlog`, based on `main`) created solely to carry this append.
 
 Co-Authored-By: Claude Sonnet 5 <noreply@anthropic.com>
+
+---
+
+## LOCK-7 — stale-lease observability + hygiene reaper (`31f7f38e`)
+
+**Chain:** spec-keeper (claim: `owner=feature-runner`, `status=in_progress`, `If-Match: "v1"` → v2) →
+implementer → test-engineer → reviewer + security + reliability-reviewer → documentation (deferred to
+follow-ups; see below).
+
+**The task split honestly.** Half A (observability) is where the value is, so it got the work: a wedged
+holder is only a problem if nobody notices. Half B (the reaper) is small on purpose, because the reaper
+is not on the correctness path — expiry is enforced INLINE by every acquire's conditional write and
+every read path reports `effective_state`, so a stale lease reads `expired` and is stealable whether or
+not a sweep ever runs (`AGENT_MUTEX_DEEPDIVE.md` §4.6; DynamoDB `ttl` is GC-only). **Nothing in this
+change makes the reaper load-bearing**, and `test_reaping_is_not_load_bearing_for_a_steal` asserts the
+opposite property directly: a lease that lapsed and was NEVER swept is stolen identically to one that
+was — same `is_new`, same strictly-greater fence, same classification — because the classifier keys on
+the EFFECTIVE prior state, not the stored one.
+
+**A — observability.** One line per lease transition, emitted as a single JSON object by ONE shared
+formatter in `app/storage/locks.py` that both adapters call (a log line that differs between backends
+is the same class of parity bug as a behaviour that differs). The levels are the alerting contract:
+only `lock_stolen` (took over a lease past its TTL — a holder died or stopped heartbeating),
+`lock_broken` (a human overrode a lease) and `lock_expired` (the sweep found a lease nobody released)
+sit above INFO; heartbeats (`lock_renewed`, `lock_reacquired`) are DEBUG so they cannot bury the lines
+that matter; a refused acquire logs nothing, so a poller cannot flood the stream it is meant to alarm
+on. A steal carries the displaced holder, BOTH fences and `overdue_seconds`. No endpoint was added —
+`GET /locks?include_expired=1` (LOCK-4) already answers "what is held, by whom, how far past its TTL".
+
+**B — the reaper is `flask reap-locks [SLUG]`, not EventBridge + Lambda.** Argued in `DECISIONS.md`
+rather than defaulted: the teardown reaper is scheduled because nothing else deletes an expired preview
+stack, so its schedule is load-bearing; this one changes a stored `state` string that no caller can
+observe, on a table holding single-digit rows, on a $20/month budget at $0.27 MTD. A schedule would add
+an IAM role, a Lambda, a log group and a permanent terraform surface for zero observable behaviour.
+Zero terraform was written, so there is no plan to approve and no interaction with the unapplied change
+pending on `fix/email-link-base-urls`.
+
+**Did NOT fold in `47cf218b`** (persist `broken_by`, make the force-break audit atomic). They share one
+event name and nothing else: LOCK-7 makes a break *visible* (a WARNING naming who broke it, whose lease
+it was, and — from a true pre-image on both backends — what state that lease was really in); making the
+audit *durable* changes what the row/item stores and turns break+event into one transaction. Folding
+storage-schema work into an observability task would make neither half reviewable. That task stays open
+and is now the sole owner of the gap; the stale "left to LOCK-7" comment in `app/blueprints/locks.py`
+was corrected to point at it.
+
+**Review findings, all fixed in this commit rather than deferred:**
+- *security P1* — with `key=value` lines the `lock_event=` sentinel was FORGEABLE: `LOCK_RESOURCE_PATTERN`
+  permits `=`, so any writer could name a resource `lock_event=lock_stolen` and manufacture (or flood)
+  steal alarms. Fixed by emitting one JSON object per line: a value's quotes come back escaped, so no
+  value can produce the byte sequence that identifies a real field. The documented alerting rule is now
+  "match the `lock_event` FIELD, never a bare substring", which is also the only form that actually
+  matches what is emitted.
+- *security P2 / reliability* — exception containment was narrower than its own docstring claimed
+  (classification and `int()` coercions ran outside the guard). Every helper is now wrapped, coercion
+  moved inside, and the test is parametrised over formatter / classifier / arithmetic. Telemetry may
+  lose a line; it can never lose a lease.
+- *reviewer P2* — `previous_state` on a force-break was hardcoded `active`, so breaking a cleanly
+  RELEASED lease logged a WARNING claiming a live lease had been yanked from an agent that had already
+  finished. Now read from the victim's real state, on both backends, with a test.
+- *reviewer P2* — Postgres `break_lock` read a POST-image (correct only because the `SET` clause happens
+  not to touch those columns — and `47cf218b` is about to edit that clause). Made structurally a
+  pre-image via the same CTE as acquire, so it cannot silently diverge from DynamoDB's `ALL_OLD`.
+- *reviewer P2* — the tests could not see a quoted-vs-bare numeric divergence; they now assert JSON
+  number types, which is also the guard against a DynamoDB `Decimal` escaping the adapter.
+- Plus: value truncation raised above the `resource`/`holder` schema maxima so identifying fields are
+  never cut; `.get("resource", "")` in the Dynamo sweep's sort key; honesty clauses on the two accepted
+  inaccuracies of the `prior` CTE.
+
+**reliability-reviewer verdict: CHANGES-REQUESTED, and it earned it — it falsified one of my own
+claims.** It brought up both backends and ran a 12-thread steal race, 6-acquirers-vs-5-sweeps, and an
+11-transition lifecycle diffed byte-for-byte across backends; the CTE rewrite, the containment guard,
+the sweep's race-safety and adapter parity all held. What did NOT hold was the received wisdom that a
+sweep "changes nothing observable": `release_lock`'s predicate requires `state = 'active'`, so a holder
+whose work outran its TTL and then released cleanly is recorded as `expired` with a NULL `released_at`
+if a sweep got there first — same caller actions, different terminal state, and (since this task) a
+`lock_released` line that depends on sweep timing. That is pre-existing LOCK-3 behaviour, and fixing it
+changes release semantics on both adapters with its own parity tests, so it is **filed as a follow-up
+and the false claim corrected** in `DECISIONS.md` and on the `state` column in `app/models.py` rather
+than papered over. It also supplies an argument for the on-demand reaper that was not in my original
+reasoning: a 15-minute scheduled sweep would emit that false "holder never released" WARNING
+continuously. Fixed here from the same review: `lock_stolen` no longer fires when an agent recovers its
+OWN lapsed lease (now `lock_recovered` at INFO — the commonest benign expiry, and the fastest route to
+alert fatigue on the one channel meant to page); the remaining timestamp/int coercions moved inside the
+guard via `_ts`, so a malformed stored timestamp costs a line and not a lease; the DynamoDB sweep
+reports its count from a `finally` so a partial sweep still has a receipt; and the CLI now isolates a
+per-project failure and exits non-zero instead of aborting the rest. Deliberately NOT fixed here, and
+filed instead: no CloudWatch metric filter/alarm consumes these lines yet (terraform — `aws-infra`
+territory, and an unrelated apply is already pending approval on `fix/email-link-base-urls`), and
+nothing in `app/` configures a log level, so in a stock process the INFO lines are dropped and only the
+three WARNINGs reach CloudWatch via `logging.lastResort`. Those two are the gap between "the signal
+exists" and "somebody is paged", and they are the most important follow-ups this task produced.
+
+**Postgres `acquire_lock` is now one statement with a `prior` CTE** (`WITH prior AS (SELECT …), upsert AS
+(INSERT … ON CONFLICT … WHERE …) SELECT upsert.*, prior.* FROM upsert LEFT JOIN prior ON TRUE`) so the
+displaced lease can be named in the log line without a second round trip, a second snapshot, or an ORM
+instance the raw UPDATE would leave stale. The exactly-one-winner guarantee is untouched — `ON CONFLICT
+… WHERE` still re-reads the latest committed row — and `upsert` on the LEFT of the join is what keeps
+the 409 path returning zero rows.
+
+**Proof (both backends, Postgres + DynamoDB Local):**
+`TEST_BACKENDS=postgres,dynamodb pytest -q tests/test_locks_observability.py tests/test_locks_storage.py
+tests/test_locks_api.py` → **207 passed, 1 skipped** (the skip is the `postgres_only` ORM-internals test
+on the DynamoDB param). Whole suite → see the commit message; the pristine base commit 2555d6d measures
+833 passed / 76 skipped on this box, verified by running it from a clean `git archive` extract.
+(`tests/test_locks_parity.py` does not exist on this branch — LOCK-5 owns it — so the task's stated
+proof command was run against the equivalent existing suites.)
+
+**Follow-ups filed rather than smuggled in:** document `flask reap-locks` + the log-event taxonomy in
+README/`AGENTS_API.md` (both owned by in-flight LOCK-8/LOCK-10 agents right now), and decide whether a
+steal deserves a durable record — today it is answerable only from logs and from the fence gap on the
+row.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01MZTZvvdGZHimCTEj1KJmEd

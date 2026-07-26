@@ -1175,3 +1175,118 @@ validator should be derived from those config knobs. The UI call site carries an
   wins, the Cognito branch fails closed with 401, and the body is reached only when no per-principal
   identity exists at all. The original defect here was the comments claiming otherwise; they now say
   what the code does.
+
+- **LOCK-7: the reaper is an on-demand `flask reap-locks` command, NOT a scheduled EventBridge +
+  Lambda.** The task text proposed reusing the `infra/terraform/reaper.tf:41-44` Scheduler pattern, and
+  it was rejected on its own merits. The teardown reaper is scheduled because *nothing else* deletes an
+  expired preview stack — it is the only mechanism, so its schedule is load-bearing. The lock reaper is
+  the opposite: expiry is enforced INLINE by every acquire's conditional write, and every read path
+  reports `effective_state`, so a stale lease reads `expired` and is stealable whether or not a sweep
+  ever runs (`AGENT_MUTEX_DEEPDIVE.md` §4.6). On the deployed backend the DynamoDB `ttl` attribute
+  already GCs dead items for free. A scheduled sweep would therefore add an IAM role, a Lambda, a log
+  group, a schedule, and a permanent terraform surface to change a stored `state` string that no caller
+  can observe — recurring cost and maintenance for zero observable behaviour, against a $20/month
+  budget at $0.27 month-to-date. The `resource_locks` table holds single digits of rows. `flask
+  reap-locks [SLUG]` costs nothing, needs no infra, runs on both backends, is testable in-process, and
+  prints the count — so it doubles as the "how much lease litter is there?" probe. **Nothing waits on
+  it; if it never runs again, no guarantee weakens.** Revisit only if lease volume ever makes manual
+  hygiene impractical, and note the trigger would be volume, never correctness.
+
+  **Correction to the received wisdom that a sweep "changes nothing observable" (found by
+  reliability-reviewer during LOCK-7, reproduced over HTTP on both backends).** It changes exactly one
+  thing, and it is not a guarantee: `release_lock`'s predicate requires `state = 'active'`, so a holder
+  whose work outran its TTL and then released cleanly is recorded as `expired` with a NULL `released_at`
+  if a sweep got there first, and as `released` if it did not. Same caller actions, different terminal
+  state — and, since LOCK-7, a `lock_released` line that is emitted or not depending on sweep timing.
+  No guarantee weakens (the resource is free either way, the fence still increases, a steal still
+  works), but "released late" is silently converted into "never released" and the forensic
+  `released_at` is lost. This is pre-existing LOCK-3 behaviour, not something LOCK-7 introduced, and
+  fixing it means changing release semantics on both adapters with its own parity tests — so it is
+  filed as a follow-up rather than smuggled into an observability task. It does, however, add a real
+  argument to the decision above that was not in the original reasoning: **a 15-minute scheduled sweep
+  would generate this false "holder never released" WARNING continuously**, whereas an on-demand sweep
+  produces it only when a human asks. The cheap option is not merely adequate here, it is safer.
+
+- **LOCK-7: observability is structured LOG LINES, not new persisted events.** The value of this task
+  is that a wedged holder gets noticed, and the cheap way to do that is one line per transition —
+  a single JSON object, `{"lock_event": "lock_stolen", "project": …, …}` — from one shared formatter in
+  `app/storage/locks.py`, called by
+  both adapters (so a log-line divergence is impossible by construction, the same way `effective_state`
+  makes a state divergence impossible). Accepted consequence, stated plainly: **there is now no durable
+  record of a steal anywhere.** A force-break at least leaves the blueprint's `lock_broken` event row;
+  "was this resource ever stolen?" is answerable only from logs (and indirectly from the fence gap on
+  the row). That is deliberate for a P2 hygiene task — the alternative is the write-amplification and
+  atomicity problems below — and is flagged as a follow-up rather than left to be discovered by LOCK-9's
+  dashboard. Persisting an *event row* per acquire/renew/release was
+  considered and rejected: a renew fires every TTL/3, so eventing the lifecycle writes unbounded audit
+  rows for heartbeats, and — decisively — making a `lock_stolen` event atomic with the acquire would
+  mean converting the DynamoDB acquire from a single conditional `PutItem` into `TransactWriteItems`.
+  That is the one write in this feature whose exactly-one-winner property is the whole point, and under
+  N-way contention transactions add `TransactionConflict` cancellations where a plain conditional write
+  has a deterministic winner. Trading a hardened correctness path for hygiene telemetry is the wrong
+  way round. The log lines are emitted strictly AFTER the authoritative write commits and are never
+  consulted for a decision.
+
+- **LOCK-7: the levels are the alerting contract — exactly three transitions sit above INFO.**
+  `lock_stolen` (a DIFFERENT holder took over a lease past its TTL: someone died or stopped
+  heartbeating while holding the resource, and two agents were candidates for it), `lock_broken` (a
+  human used the admin override), and `lock_expired` (the sweep found a lease whose holder never
+  released). Crucially, an agent re-taking its OWN lapsed lease is classified `lock_recovered` at INFO,
+  not `lock_stolen`: it is the commonest benign way a lease expires (work outran the TTL, heartbeat
+  missed) and nothing collided, so paging on it would train the operator to ignore the one signal this
+  feature exists to deliver. The same reasoning as "a refused acquire logs nothing" — the value of the
+  WARNING channel is entirely in what is kept OUT of it. Everything else is INFO or below, and
+  heartbeats
+  (`lock_renewed`, and `lock_reacquired`, which is a heartbeat by another route) are DEBUG on purpose:
+  at INFO they would bury the lines that matter. `lock_stolen` carries the displaced holder, BOTH
+  fences, and `overdue_seconds` — that last number is the one an operator needs, because seconds
+  overdue means the TTL is too short for the work while hours overdue means the holder is gone. A
+  refused acquire (409) logs NOTHING, so a loser polling every 5 s cannot fill the stream it is
+  supposed to be alerting on. The `lock_event` FIELD NAME is the stable external contract: a CloudWatch
+  metric filter can be added later without touching code, which is why none is added here (it would be
+  unapplied terraform on a branch where an unrelated apply is already pending approval). Note also that
+  nothing in `app/` configures a log level, so under the deployed Lambda's default the two DEBUG
+  transitions are not emitted at all — intended, and recorded here so nobody hunts for missing
+  heartbeat lines.
+
+- **LOCK-7: each line is ONE JSON object, not `key=value`, because a value must never be able to
+  impersonate a field.** `resource`, `holder` and `reason` are all caller-supplied, and
+  `LOCK_RESOURCE_PATTERN` permits `=`. In a `key=value` line any writer could name a resource
+  `lock_event=lock_stolen` and manufacture a steal alarm — or flood them until the operator stops
+  trusting the one signal this task delivers, which is worse than having no signal. Encoded as JSON a
+  value's own quotes come back escaped, so no value can produce the byte sequence that identifies a
+  real field, and `$.lock_event` matches the field and only the field; the alerting rule is therefore
+  "match the field, never a bare substring". Three supporting details: `json.dumps`'s default
+  `ensure_ascii` escapes non-ASCII, which is what neutralises U+2028/U+2029 (line terminators that a
+  "escape the control characters" pass would miss); values are truncated to 512 chars — above the
+  schema maxima for `resource` (500) and `holder` (200) so the identifying fields are never cut, which
+  in practice means only a 16 KiB force-break `reason` is ever abbreviated (with an explicit
+  `...[truncated]` marker); and ints stay JSON numbers so a filter can compare them numerically. This
+  is the log-stream twin of the "never format user input into SQL / a DynamoDB expression" rule.
+
+- **LOCK-7: telemetry may lose a line, never a lease.** Every log helper is wrapped so nothing it does
+  — formatting, classification, or the `int()` coercions, all of which run on values read back from a
+  row/item — can raise. These calls happen AFTER the authoritative conditional write has committed, so
+  an escaping exception would hand the caller a 500 for a lease it actually HOLDS; a holder that
+  believes its acquire failed never releases, wedging the resource for a full TTL. That is precisely
+  the failure this primitive exists to prevent, so it must not be reachable from a log line. Tested by
+  breaking the formatter, the classifier and the arithmetic in turn and asserting the mutations still
+  complete.
+
+- **LOCK-7 did NOT fold in task 47cf218b (persist `broken_by`, make the force-break audit atomic).**
+  They overlap on one event name and nothing else. LOCK-7 makes a force-break *visible* immediately —
+  a WARNING naming who broke it, whose lease it was, and whether that lease was still live — and it
+  gets the victim's holder/fence for free, from the Postgres `RETURNING` and a DynamoDB
+  `ReturnValues=ALL_OLD` on writes that were already happening. Making the audit *durable* is a
+  different change in a different layer: it alters what the row/item stores and turns break+event into
+  one transaction / one `TransactWriteItems`. Folding storage-schema and transaction work into an
+  observability task would make neither reviewable. 47cf218b stays open and is now the only owner of
+  that gap; the stale "left to LOCK-7" comment in `app/blueprints/locks.py` was corrected to point at
+  it.
+
+- **LOCK-7 added no endpoint.** `GET /locks?include_expired=1` (LOCK-4) already answers "what is held,
+  by whom, and how far past its TTL": it returns every lease with `holder`, `fence`, `state` (the
+  effective one, so a stale lease reads `expired` on both backends) and `expires_at`, and `?holder=`
+  narrows it. `overdue_seconds` is `now - expires_at` and was deliberately not added to `LockOut` — a
+  derived field in the wire schema would need matching work in the OpenAPI doc and the LOCK-9
+  dashboard for arithmetic the caller can already do.
