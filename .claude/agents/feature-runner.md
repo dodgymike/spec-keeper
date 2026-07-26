@@ -29,6 +29,60 @@ completes only it, and do not batch or refactor unless the task asks.
   parallel agent is using. If you must share a tree, touch only the files in your task's scope and
   list them under FILES FOR COORDINATED COMMIT; leave every other dirty/untracked file alone.
 
+## Resource leases — partition first; a lease is the LAST resort
+
+There is a resource-lease primitive (`POST /api/v1/projects/spec-server/locks`), and for you it is
+almost always the **wrong** tool. **Partition first, idempotency second, queue third, lease last.**
+
+- **Do NOT lease file paths.** Per-file locks are high-cardinality, deadlock-prone (you need A then B,
+  another agent needs B then A) and *unsound*: a `git checkout` or `git stash` touches every file at
+  once, so a per-file lease gives false confidence. The correct answer is the one above —
+  **one git worktree per agent**. That is partitioning, and it removes the conflict instead of
+  serialising it.
+- **Do NOT lease** the backlog (`claim-next` already gives exactly one winner), a single task edit
+  (`If-Match` → 412 already covers it), a data migration or backfill (write it idempotently — that
+  survives a crash mid-run, which a lease does not), terraform state (already mutex'd by Terraform's
+  own S3 + DynamoDB state lock, `infra/terraform/backend.tf:86-105`), or `AGENT_LOG.md` /
+  `DECISIONS.md` / `*_DEEPDIVE.md` (`.gitattributes` `merge=union` makes concurrent appends
+  commutative — a lease would serialise every agent's final write for zero gain).
+- **Take a lease only where a worktree cannot partition the resource.** The honest cases: you are
+  genuinely forced to share one working tree (`worktree:/abs/path`, 900 s, renew @300 s), or you must
+  share a single local stack / test database with another agent instead of using your own database name
+  and port. Even then, try to partition first; the lease is the stopgap you use when you cannot.
+
+If you do take one, these rules are not optional:
+
+1. **It is ADVISORY.** It stops *cooperating* agents — ones that call the API before touching the
+   resource — from starting on it at the same time. It cannot stop an agent that never calls the API,
+   and it cannot stop a paused holder that resumes after expiry and writes anyway; nothing intercepts
+   an `Edit` call or a `git commit`. Holding it means "you may proceed", never "this is safe".
+2. **Hold at most ONE at a time** — then deadlock is impossible. If two are unavoidable, acquire in
+   ascending rank (`deploy` 0 · `infra` 1 · `migration` 2 · `worktree` 3 · `path` 4) and release in
+   descending; that ordering is a convention, not server-enforced.
+3. **Heartbeat at TTL/3** (default TTL 900 s; the server **clamps** above `LOCK_MAX_TTL` 3600 s rather
+   than rejecting), sending the `fence` from your acquire response. Never compute `expires_at` locally
+   — re-read it from every response. A **409 on renew means you lost the lease**: stop touching the
+   resource and report, do not re-acquire and carry on. Release in a finally-equivalent path, and never
+   hold a lease across an interactive or human-review pause; after any pause re-read the lease
+   (`GET .../locks/<resource>`) and if it expired or moved to another holder, STOP and re-check the
+   resource's real state before touching it.
+4. **`holder` is derived server-side from your token** — you do not send it, so on the deployed server
+   you cannot act as another agent and no one can act as you. (A body `holder` is required, as a
+   fallback, only where there is no per-principal identity at all: auth off locally, or
+   shared-`API_KEYS` mode. `201` on a fresh acquire or a steal; `200` — same fence, later
+   `expires_at` — if you already held it, which is also success.)
+5. **On 409 `lock_held`: fail fast.** Log `{holder, expires_at, fence}`; retry once immediately if
+   `expires_at` is already past (you will steal it); otherwise honour `Retry-After`, else jittered
+   exponential from 5 s capped at 60 s, never polling faster than once per 5 s, for at most
+   `min(time until expires_at, 10 minutes)`. **Never call `DELETE .../locks/<resource>`** — force-break
+   is admin-only and a HUMAN decision. Never proceed unleased "just this once". On timeout, ask
+   spec-keeper to mark the task `blocked` (or release it) and report
+   ``BLOCKED on resource lease `<resource>`, held by `<holder>` until `<expires_at>`.``
+6. **If `/locks` genuinely does not exist** on the server you are pointed at — proven by
+   `curl -s "$API/openapi.json" | grep -q '/locks'`, NOT by a 404 from the call itself, which far more
+   likely means a wrong project slug or base URL — then there is no lease to take: partition as above
+   and say in your report that you worked **unleased**.
+
 ## Standing invariants (bake into every change)
 - Optimistic locking: `tasks.version` is the ETag; mutations increment it; honour `If-Match` → 412.
 - Atomic claim stays `FOR UPDATE SKIP LOCKED`; atomic reservation stays `ON CONFLICT DO UPDATE

@@ -2251,3 +2251,79 @@ primitive, which was already merged at `40aca19` and is untouched here.
   `test_locks_storage.py` and the future `test_locks_parity.py` (LOCK-5).
 - **Not in scope, untouched:** LOCK-5 (the 8-case threaded parity matrix — still the merge gate),
   LOCK-6 (agent prompts), LOCK-7 (reaper), LOCK-8 (docs). Nothing deployed.
+
+## 2026-07-26 — feature-runner — LOCK-6 (agent-prompt integration for resource leases)
+
+**Task:** `16c10a1f-514b-4562-9594-ee9568b68924` (epic `LOCK`, P1). Teach the agent roster to use the
+advisory resource-lease primitive. Prompt text only — no `app/`, `tests/` or `infra/` change, and
+none of LOCK-8's docs (`CLAUDE.md`, `README.md`, `AGENTS_API.md`, `INTEGRATION_GUIDE.md`,
+`STORAGE_ABSTRACTION_DEEPDIVE.md`) touched.
+
+**Files (all under `.claude/agents/`):** `deploy-coordinator.md` (takes `deploy:prod`,
+`ttl_seconds=1800`, acquired at step 1 / released at the new step 9), `aws-infra.md` (takes
+`preview-env:<branch>`; explicitly does NOT lease terraform state — `backend.tf:86-105` already
+provides a real distributed mutex, so a lease there would be coordination and visibility only),
+`spec-keeper.md` (takes `sweep:backlog-reconcile` / `render:SPEC.md` for the whole-backlog
+read-modify-write, and explicitly does not lease the backlog itself), `report-writer.md` (takes
+`file:report/report.html` per §6.1), `feature-runner.md` (partitioning first — one git worktree per
+agent; explicitly NOT told to lock file paths), `aws-teardown-enforcer.md` (takes NONE, by design;
+observes aws-infra's lease before deleting a preview env).
+
+**Every lease-taking prompt carries, non-negotiably:** the lease is ADVISORY (it cannot stop an agent
+that never calls the API, nor a paused holder that resumes after expiry and writes) · partition first,
+idempotency second, queue third, lease last · hold at most ONE lease (advisory rank order `deploy` 0 ·
+`infra` 1 · `migration` 2 · `worktree` 3 · `path` 4, not server-enforced) · heartbeat at TTL/3 with the
+`fence` (default 900 s, `LOCK_MAX_TTL` 3600 s is CLAMPED not rejected) · the §6.4 409 protocol
+(fail fast, honour `Retry-After`, 5 s floor, never force-break — `DELETE` is admin-only and a human
+decision, never proceed unleased) · `holder` derived server-side from the token.
+
+**Deviation from the LOCK-6 acceptance grep, recorded deliberately:** §7 says
+`grep -rln "projects/spec-server/locks" .claude/agents/` should return "exactly those 4 files"; it
+returns 5. §6.1 — the normative table — assigns `report-writer` a lease ("YES (light)",
+`file:report/report.html`, 600 s, "Genuine last-writer-wins hazard"), so §7 is the narrower and
+inconsistent restatement. Followed §6.1.
+
+**Judged out, on §6.3 grounds:** no lease for `test-engineer` over the shared `specserver_test`
+database. It is partitionable (own DB name / port), there is no incident in the record, and
+"partition first, lease last" governs. Also declined per-file leases anywhere (§6.3.1) and any lease
+over data migrations (idempotency dominates), terraform state, the append-only logs (`merge=union`,
+glob extended to `*_DEEPDIVE.md` by LOCK-0) and the backlog (`claim-next`).
+
+**Chain:** implementer (this run) → reviewer → security. No test-engineer: prompt text has no
+executable surface, so there is nothing to test — the proof is the quoted sections plus the two greps.
+
+**Reviewer P1 fixed:** `aws-infra.md` told the agent to mark its own task `blocked`, contradicting
+"spec-keeper is the ONLY agent that mutates task state" — reworded to "ask spec-keeper". Reviewer P2s
+fixed: `feature-runner.md` gained the not-deployed fallback; every snippet now states the `200`
+idempotent re-acquire is also success; `report-writer.md` no longer claims the lease is "the ONE
+exception" to its only-touch-`report/` rule.
+
+**Security P1s fixed (no P0, no block):** (1) every acquire snippet omitted `holder` and would have
+422'd against the default local target, where auth is off and `_holder_for_mutation` requires it —
+added, with the clarifying note that it is ignored when auth is on; (2) the 404 fallback fired on
+conditions that are not "not deployed" (wrong slug, isolation-denied read, stale base URL) — the test
+is now the positive `openapi.json \| grep -q '/locks'`, and a bare 404 is explicitly NOT permission to
+work unleased; (3) `report-writer`'s lease cannot close the hazard it was sold as closing, because
+report-writer never commits, so the exposure window outlasts the lease — the prompt now states that it
+protects only within one working tree and that the orchestrator's commit is the real protection;
+(4) "never hold a lease across an interactive pause" (§6.4.8) was in one file of five — now in all,
+with a mandatory re-read of the lease before resuming. Security P2s fixed: the unexecutable
+`$TOKEN`-into-bash recipe (which would have induced an agent to print a live token into its transcript
+and argv) replaced with the sanctioned in-process `authorized_request` helper; the body-`holder`
+fallback correctly scoped to include shared-`API_KEYS` mode; `aws-infra`'s "adds no locking Terraform
+lacks" scoped to terraform state; `aws-teardown-enforcer` told to observe the lease before deleting
+and never to force-break; deploy-coordinator told to leave a machine-readable task note before
+releasing `deploy:prod` after a failed wave.
+
+**Open, for LOCK-8 (flagged, not fixed here):** the deepdive uses two prefixes for the same rank-4
+class — `file:report/report.html` in §6.1 vs `path:app/blueprints/tasks.py` in §4.4. Two agents
+leasing one file under two keys would both win. Low blast radius today (only report-writer leases a
+file, everyone else is told not to), but one canonical prefix should be chosen in the docs task.
+
+**Proof (no pytest — prompt text has no executable surface):** `git diff --name-only` lists only
+`.claude/agents/` files (the `AGENT_LOG.md` append in this same commit is the mandated log entry, not
+part of the change surface); `grep -rln "projects/spec-server/locks" .claude/agents/` → the 5
+lease-taking prompts.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01MZTZvvdGZHimCTEj1KJmEd
