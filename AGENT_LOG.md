@@ -1770,3 +1770,32 @@ Pre-change values, captured verbatim: domain `spec-server-auth-cq2fvv` (pool `$C
 - **Chain:** aws-infra authored + applied; `terraform fmt`/`validate` clean. reviewer/security are
   not spawnable from inside a sub-agent — recommended to the orchestrator (justification per
   CLAUDE.md).
+
+## 2026-07-26 — aws-infra — SEC-FIX-12-TF / cf578952 (VERIFY ONLY — Jira gate re-confirmed CLOSED)
+
+- **Task:** `cf578952-7383-4b6a-96b2-3030e22b7fbb` (`SEC-FIX-12-TF`, P2, INFRA). The task itself
+  says "Do NOT provision while Jira is prod-disabled". **Nothing was provisioned.** The task stays
+  `todo`; this entry + a Spec Server note document the gate so it is not re-litigated.
+- **Verification date:** 2026-07-26, against account $AWS_ACCOUNT_ID / eu-west-1 (`spec-server-dev`).
+- **Evidence that Jira is prod-DISABLED (four independent sources, all read-only):**
+  1. **API Lambda env** (`spec-server-dev-api`): 29 environment variables, **zero** beginning
+     `JIRA`. Neither `JIRA_TOKEN_ENCRYPTION_KEY_SECRET_ARN` nor `JIRA_TOKEN_ENCRYPTION_KEY` is set;
+     the only secret-ish keys present are `ORIGIN_LOCK_SECRET` and `TURNSTILE_SECRET`.
+  2. **Terraform**: `grep -rni jira infra/terraform/*.tf infra/terraform/terraform.tfvars` -> **no
+     matches**. No Jira secret, no IAM grant, no env wiring exists to drift from.
+  3. **Prod data**: full scan of `spec-server-dev-app` — **5,429 items scanned, 0** with an `sk`
+     beginning `JIRA` (the per-project singleton SK is the literal `JIRACFG`, `app/storage/keys.py:
+     jira_config_sk`). No project has ever been configured, so no encrypted token exists.
+  4. **Live API**: `GET /api/v1/projects/{slug}/jira-config` -> **404 "Jira config not found"** for
+     **all three** projects in the deployment (`spec-server`, `bird-song`, `microphone-array`).
+  - Corroborating: Secrets Manager holds exactly one spec-server secret,
+    `spec-server-dev/agent-credentials` (CMK `fa2fe621-…`). There is no Jira key secret to grant
+    access to.
+- **The gate is fail-closed, not merely unused.** `app/crypto.py` raises `EncryptionKeyMissing`
+  when neither the ARN nor a direct key is configured, and `app/blueprints/jira_config.py`
+  `encrypt()`s the token *before* storage ever sees it. With no key in prod, a Jira config carrying
+  an API token cannot be written at all — there is no path by which a plaintext token reaches the
+  table while this task is unprovisioned. Leaving it `todo` is therefore safe, not a latent hole.
+- **Trigger to revisit:** the first time `JIRA_*` appears in the app Lambda env, or a `JIRACFG`
+  item appears in the table, this task becomes blocking and must be done BEFORE Jira is enabled.
+- **Chain:** aws-infra only (read-only verification; no code, no infra, no terraform run).
