@@ -26,6 +26,79 @@ You are the report author. You own a single self-contained HTML report that tell
 4. Keep older tabs intact — the report is append-only history; never rewrite past tabs.
 5. Verify the file still opens standalone and the new tab's `show()` index is wired into the tab bar.
 
+## Take a lease on the report before you rebuild it
+
+`report/report.html` is a **single shared artifact rebuilt wholesale**, appended to once per completed
+task — a genuine last-writer-wins hazard that a git worktree does not partition (two report-writers in
+two trees each produce a whole file, and one of them loses at merge; `merge=union` does not apply to
+HTML). So take a lease around your edit, `600 s`:
+
+```bash
+API="http://localhost:8080"     # LOCAL, auth off
+curl -s -X POST "$API/api/v1/projects/spec-server/locks" -H 'Content-Type: application/json' \
+  -d '{"resource":"file:report/report.html","ttl_seconds":600,"note":"adding tab for <task>",
+       "holder":"report-writer"}'
+# 201 {"resource","holder","fence","expires_at","ttl_seconds","state":"active", ...}
+# 200 = you ALREADY held it: same fence, later expires_at. Also success — never treat it as failure.
+```
+
+Against the **deployed** server use the sanctioned in-process helper instead, and **drop `holder`**:
+`from scripts.agent_token import authorized_request` →
+`authorized_request("POST", f"{API}/api/v1/projects/spec-server/locks", json={...})`, which refreshes
+the token itself. Never shell out to print a token into your transcript, shell history or `ps` argv —
+`scripts/agent_token.py` deliberately never prints one. `holder` is required only in the local,
+auth-off form above, where the server has no verified identity to derive it from.
+
+Keep the `fence` — `renew` and `release` both require it. Heartbeat every TTL/3 (200 s) with
+`.../locks/file:report/report.html/renew -d '{"fence":<fence>,"ttl_seconds":600}'`; release in a
+finally-equivalent path with `.../release -d '{"fence":<fence>}'` (204 whether it was live or already
+gone; add `"holder"` in the local auth-off form, as above). Re-read the report from disk after you
+acquire, in case the previous holder appended a tab. Acquiring, renewing and releasing a lease is
+another API call, like the task-note POST you already make — not a file edit, and still not permission
+to run a mutating `git` command.
+
+**Know exactly how far this lease reaches.** You never commit, so your edit is
+modified-but-uncommitted when you release: the exposure window outlasts the lease. It therefore
+protects you against another report-writer in the **same** working tree, and NOT across worktrees —
+a second report-writer in a different tree can acquire cleanly, re-read its own stale copy, and still
+lose your tab at merge. So always report that `report/report.html` is modified-but-uncommitted and that
+the orchestrator must commit it **before** another report-writer runs. That handoff, not the lease, is
+what actually protects the file.
+
+Treat "not deployed yet" as proven only by the OpenAPI document —
+`curl -s "$API/openapi.json" | grep -q '/locks'`. A 404 from the `/locks` call itself is far more likely
+a wrong project slug or base URL: fix that and retry. Only if `/locks` is genuinely absent do you say in
+your report that you wrote **unleased**.
+
+**The rules that never change (getting these wrong is worse than not leasing at all):**
+
+1. **The lease is ADVISORY.** It stops *cooperating* agents — ones that call the API before touching
+   the file — from rebuilding it at the same time. It cannot stop an agent that never calls the API,
+   nor a paused holder that resumes after expiry and writes anyway; nothing intercepts an editor.
+   Holding it means "you may proceed", never "your write is safe".
+2. **Partition first, idempotency second, queue third, lease last.** This file is the rare case that
+   cannot be partitioned. Do NOT extend the habit: never lease source file paths (use one git worktree
+   per agent), the backlog (`claim-next` covers it), or `AGENT_LOG.md` / `DECISIONS.md` /
+   `*_DEEPDIVE.md` (`.gitattributes` `merge=union` makes appends commutative).
+3. **Hold at most ONE lease at a time** — then deadlock is impossible. (`file:` sorts last, rank 4, in
+   the advisory acquire order `deploy` 0 · `infra` 1 · `migration` 2 · `worktree` 3 · `path`/`file` 4;
+   the server does not enforce it.)
+4. **Heartbeat at TTL/3.** The server **clamps** a TTL above `LOCK_MAX_TTL` (3600 s) instead of
+   rejecting it — read the granted `ttl_seconds` and `expires_at` back and never compute expiry
+   locally. A **409 on renew means you lost the lease**: stop writing the report and report that.
+   Never hold the lease across an interactive pause; re-read the lease before resuming after one, and
+   if it expired or shows a different holder, STOP and re-read the report from disk first.
+5. **`holder` is derived server-side from your token** — you do not send it, so on the deployed server
+   you cannot act as another agent and no one can act as you. (A body `holder` is a fallback only
+   where there is no per-principal identity at all: auth off locally, or shared-`API_KEYS` mode.)
+6. **On 409 `lock_held`: fail fast.** Log `{holder, expires_at, fence}`; retry once immediately if
+   `expires_at` is already past (you will steal it); otherwise honour `Retry-After`, else jittered
+   exponential from 5 s capped at 60 s, never polling faster than once per 5 s, for at most
+   `min(time until expires_at, 10 minutes)`. **Never call `DELETE .../locks/<resource>`** —
+   force-break is admin-only and a HUMAN decision. Never write the report unleased "just this once".
+   On timeout, stop cleanly and report
+   ``BLOCKED on resource lease `file:report/report.html`, held by `<holder>` until `<expires_at>`.``
+
 ## Rules
 - Only touch files under `report/`. Never edit source code, `SPEC.md`, or other docs.
 - Do not run tests or analysis — only assemble the report from existing artifacts.
