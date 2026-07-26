@@ -1,20 +1,17 @@
 # security_secrets.tf
 # =============================================================================
-# SEC-PII-1 (SIGNUP_PEPPER) + SEC-EDGE-1 (origin-lock secret) — Terraform wiring.
+# SEC-PII-1 (signup pepper — UNRESOLVED) + SEC-EDGE-1 (origin-lock secret).
 #
 # Two strong secrets generated IN TERRAFORM STATE via the `random` provider
 # (already used by cognito.tf `random_password.agent`). They are NEVER placed in
 # tfvars, never printed, never committed:
-#   - signup_pepper : the HMAC pepper for the signups email_hash. SEC-PII-1: the
-#     live SIGNUP_PEPPER var is EMPTY, so email hashes are unsalted (offline
-#     dictionary-reversible). lambda.tf now falls back to this generated value so
-#     the pepper is NEVER empty. A provided var.signup_pepper (Secrets Manager /
-#     prod override) still wins; else this strong in-state pepper is used.
 #   - origin_lock : the Cloudflare<->app shared origin-header secret (SEC-EDGE-1).
 #     Cloudflare injects it on the `X-Origin-Lock` header via a Transform Rule;
 #     the app compares it to ORIGIN_LOCK_SECRET to reject requests that bypass
 #     the CDN. Read it out with `terraform output -raw origin_lock_secret` to
 #     configure the Cloudflare rule.
+#   - signup_pepper : DELIBERATELY RETAINED, CURRENTLY UNREFERENCED. Read the
+#     block above the resource before touching it.
 #
 # `special = false` keeps both values env-var-safe (no quoting/escaping hazards
 # in the Lambda environment block).
@@ -26,6 +23,27 @@
 # ---------------------------------------------------------------------------
 # Generated secrets (in-state; not tfvars, not printed).
 # ---------------------------------------------------------------------------
+
+# SEC-PII-1 — KEEP THIS RESOURCE. It is intentionally UNREFERENCED right now, and
+# `terraform plan` will therefore never show it changing. Do not "tidy it away".
+#
+# History: it used to feed SIGNUP_PEPPER to the API Lambda (lambda.tf). That was
+# the WRONG process — the API never computes an email_hash. Task 468868fe removed
+# that dead wiring, which leaves this generator with no consumer.
+#
+# It is retained on purpose, because deleting it would erase the last trace of
+# SEC-PII-1 from the stack while the actual finding is still OPEN: the signup
+# WORKER (signups.tf), the sole caller of email_hash(), receives the raw
+# `var.signup_pepper`, which is UNSET in prod — verified live 2026-07-26:
+# `spec-server-dev-signup-worker` has SIGNUP_PEPPER="" (length 0). Every stored
+# email_hash is therefore an unsalted SHA-256 today. (Note SECURITY_DEEPDIVE.md's
+# "SIGNUP_PEPPER (set)" attestation was sampling the inert API-side copy.)
+#
+# DO NOT simply wire this value onto the worker to "fix" it. `pk =
+# SIGNUP#<email_hash>`, so introducing a pepper re-keys every existing record and
+# approve/reject start 404ing on signups already in the table. That cutover is
+# tracked as task f63fe523-2bbd-4195-82b6-7d24ec89ef4a and needs a re-hash
+# migration, not a bare apply.
 resource "random_password" "signup_pepper" {
   length  = 48
   special = false

@@ -989,3 +989,49 @@ fails a test instead of silently making the descriptive 413 unreachable again.
   `var.signup_pepper` raw — so SEC-PII-1's guarantee lands on the wrong process. Deleting the API var
   without moving that fallback to the worker would drop SEC-PII-1 entirely; moving it re-keys every
   existing hash, so the migration story must be stated explicitly.
+
+- **The signup pepper lives with its single writer (the worker), not on the API Lambda
+  (2026-07-26, task 468868fe).** `email_hash()` is computed in exactly one place — the signup
+  worker, the sole writer of the signups table. The API Lambda's `SIGNUP_PEPPER` was never read by
+  any code path, so it was removed from `lambda.tf`, and with it `random_password.signup_pepper`
+  in `security_secrets.tf`, whose only consumer it was. Two independent pepper sources for one hash
+  domain is a correctness hazard: a future "let's make these match" edit onto the worker silently
+  orphans every `email_hash` already stored. One writer, one pepper, one variable
+  (`var.signup_pepper`, wired only at `signups.tf:420`). Note this does NOT resolve SEC-PII-1: the
+  worker's pepper is empty in prod, so hashes are currently unsalted — fixing that requires a
+  re-hash migration, tracked separately.
+
+- **The Cognito Hosted UI is gone for good; native WebAuthn is the only human sign-in path
+  (2026-07-26, task db3f4963).** HA-4 moved humans to passkeys/email-OTP spoken directly to the
+  cognito-idp JSON API, and the hosted Managed Login pages were never loaded again. Live probing
+  before removal found the hosted UI was not merely unused but already **broken**: `/login` returned
+  HTTP 403 "Login pages unavailable" (Managed Login v2 with `enable_managed_login_branding = false`,
+  so no branding existed), and an authorize call from the production origin
+  `https://spec.elasticninja.com` returned `error=redirect_mismatch` because only the raw
+  `do153mulmuok3.cloudfront.net` and `localhost:5173` URLs were ever registered. Deleted: the domain
+  `spec-server-auth-cq2fvv`, its `random_string` suffix, the Managed-Login-branding local-exec and
+  its toggle, the `cognito_hosted_ui_domain` output, and the `ui` client's entire OAuth
+  configuration. The hosted-UI origin was also dropped from the CloudFront CSP `connect-src`: a
+  Cognito domain prefix is a **global** namespace, so keeping a whitelist entry for a name that any
+  other AWS account can now register would be a standing (if small) supply-chain hazard. Consequence
+  to accept: rolling this back may not recover the same domain name. Also learned — the AWS
+  provider's `callback_urls`/`logout_urls`/`allowed_oauth_*` are Optional+**Computed**, so *deleting*
+  those arguments is a no-op; they must be set to `[]` to actually clear.
+
+- **CORRECTION to the entry above (2026-07-26, same day): `random_password.signup_pepper` is KEPT.**
+  The preceding entry said the generator was removed along with the API Lambda's dead
+  `SIGNUP_PEPPER`. That was reverted before anything was applied. Removing the API-side wiring is
+  right; deleting the generator is not, because it would erase the last trace of SEC-PII-1 from the
+  stack while the finding is still OPEN — the signup worker, the only component that computes
+  `email_hash()`, gets the raw `var.signup_pepper`, which is EMPTY in prod (verified live:
+  `spec-server-dev-signup-worker` `SIGNUP_PEPPER=""`). The resource therefore stays in
+  `security_secrets.tf` as a deliberately UNREFERENCED resource carrying the explanation. Corollary
+  worth remembering: "unreferenced" is not the same as "dead" — an unreferenced resource can be the
+  only remaining marker that a security task is unfinished, and `terraform plan` will never remind
+  you of it. Corollary two: the pepper must NOT simply be wired onto the worker, because
+  `pk = SIGNUP#<email_hash>` means introducing a pepper re-keys every stored record and
+  approve/reject would 404 on existing signups; that cutover is task `f63fe523-2bbd-4195-82b6-
+  7d24ec89ef4a`. Finally, note the pepper is arguably the wrong thing to argue about: the signups
+  rows already store a plaintext `email` attribute beside `email_hash`, so the hash's salt buys no
+  confidentiality against a table leak. Decide whether `email_hash` is a privacy control or just a
+  deterministic key before paying for a rotation.

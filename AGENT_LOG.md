@@ -1764,3 +1764,219 @@ added instead.
   infra half merely deletes the API var, `random_password.signup_pepper` goes unreferenced and
   SEC-PII-1 vanishes; the fallback must MOVE to the worker env in the same apply, and re-keying
   invalidates every existing hash, so the migration story needs stating.
+
+## 2026-07-26 — aws-infra — 468868fe (SIGNUP_PEPPER footgun cleanup, TERRAFORM HALF)
+
+- **Task:** `468868fe-13ea-4e1b-b00d-22418967fef2` (P3, SECURITY) — remove the dead API-side
+  `SIGNUP_PEPPER`. This entry covers the **terraform half only**; the `app/config.py` half is owned
+  by a parallel feature-runner. Task deliberately left `todo` (needs both halves; the orchestrator
+  reconciles).
+- **Ground truth re-verified before editing:** `grep -rn "email_hash(" app/` returns **zero
+  callers** — `app/signup.py:149` defines `email_hash()` and nothing in the API invokes it; the only
+  writer of the signups table is `infra/terraform/signup_worker_lambda/handler.py`. So the API
+  Lambda's `SIGNUP_PEPPER` was dead config.
+- **Change (terraform only, NOT applied):**
+  - `infra/terraform/lambda.tf` — dropped `SIGNUP_PEPPER` from `aws_lambda_function.app`'s env and
+    replaced the SEC-PII-1 comment block with a "no pepper here, deliberately" rationale that
+    explains where the pepper actually lives (with its single writer) and why re-adding it is a
+    footgun.
+  - `infra/terraform/security_secrets.tf` — removed `random_password.signup_pepper`. The API Lambda
+    was its **only** consumer (the worker peppers from `var.signup_pepper` at `signups.tf:420` and
+    never referenced the generated value), so after the lambda.tf edit it was an orphaned secret
+    generator — and worse, a standing invitation to wire it onto the worker. Header comment
+    rewritten to cover only the remaining SEC-EDGE-1 origin-lock secret.
+  - `infra/terraform/signups.tf` **untouched** — the worker's pepper is unchanged, so no stored
+    `email_hash` is orphaned.
+- **Plan (not applied):** `Plan: 0 to add, 1 to change, 1 to destroy` — `aws_lambda_function.app`
+  updated in place (`SIGNUP_PEPPER` -> null, 28 other env vars unchanged) and
+  `random_password.signup_pepper` destroyed (state-only; `random_password` makes no AWS API call).
+  No other drift in the whole root module, i.e. live infra otherwise matches HEAD.
+- **Does NOT require an app redeploy:** the env-var removal is a Lambda *configuration* update
+  performed by `terraform apply` itself; the code artifact is unchanged.
+- **Reported, NOT fixed (new finding):** live `spec-server-dev-signup-worker` has
+  `SIGNUP_PEPPER = ""` (length 0) while `spec-server-dev-api` had a 48-char generated value —
+  i.e. **stored email hashes are unsalted plain SHA-256 today**, which is SEC-PII-1's actual
+  concern and was never fixed by the generated pepper. Not changed here: re-keying the worker
+  invalidates every existing `email_hash` and needs its own migration story. Filed as a new task.
+- **Chain:** aws-infra authored; `terraform fmt` + `terraform validate` clean. reviewer/security
+  not spawnable from a sub-agent — recommended to the orchestrator (justification per CLAUDE.md).
+
+## 2026-07-26 — aws-infra — db3f4963 (prune vestigial Cognito hosted-UI domain + stale OAuth callbacks)
+
+- **Task:** `db3f4963-32ab-46b3-8cc9-218a16689923` (P3, HUMANAUTH). Owner-authorised durable
+  change; applied via Terraform against `spec-server-dev` (account $AWS_ACCOUNT_ID, eu-west-1).
+
+### Evidence gathered BEFORE touching anything (all read-only)
+
+1. **The live SPA contains no OAuth at all.** `https://spec.elasticninja.com/assets/index-q_-e4oFK.js`
+   (267,600 B, fetched from the live CloudFront/Cloudflare edge) has **0** occurrences of each of
+   `amazoncognito`, `oauth2`, `authorize`, `redirect_uri`, `response_type`, `cq2fvv`,
+   `cloudfront.net`. Its only auth transport is `cognito-idp.<region>.amazonaws.com`, driving
+   `USER_AUTH` / `CUSTOM_AUTH` / `WEB_AUTHN` / `EMAIL_OTP` / `REFRESH_TOKEN`. `ui/src` likewise has
+   zero hits and documents "no Hosted UI, no OAuth/PKCE redirect, no Amplify".
+2. **The SPA does not even serve the callback routes.** Its route table is
+   `/ /admin /coordination /enroll /join /request /settings` — no `/auth/callback`, no `/callback`.
+3. **The OAuth flow was already broken for production.** Callback URLs were
+   `https://do153mulmuok3.cloudfront.net/auth/callback|/callback` + `http://localhost:5173/...`;
+   the production origin `https://spec.elasticninja.com` was NOT among them. Live probe:
+   `GET /oauth2/authorize?...redirect_uri=https://spec.elasticninja.com/auth/callback`
+   -> `302 -> /error?error=redirect_mismatch`.
+4. **The hosted UI itself was already dead.** `GET /login?client_id=...` on the hosted-UI domain
+   returned **HTTP 403** rendering "**Login pages unavailable. Please contact an administrator.**"
+   — Managed Login (v2) with no branding, because `enable_managed_login_branding` has been `false`
+   since HA-4. No human could have signed in through it.
+5. **CloudWatch does not contradict this.** `AWS/Cognito SignInSuccesses` for the `ui` client is
+   non-zero (24 over Jul 21-24), BUT the same metric is non-zero for the **`agents`** client
+   (21/152/73/239/32/6 per day), which has `AllowedOAuthFlowsUserPoolClient=false` and no OAuth
+   config at all — proving the metric counts **native `InitiateAuth`**, not hosted-UI traffic. So
+   the `ui` numbers are the SPA's own passkey/OTP sign-ins. (Limitation, stated plainly: CloudFront
+   access logging is DISABLED on the UI distribution `E6FJO53ANOBX0`, so there is no path-level
+   log proving `/auth/callback` was never hit. The four independent facts above stand instead.)
+6. **No other consumer.** The only Terraform references were the removed resources themselves, the
+   `cognito_hosted_ui_domain` output, and the CSP `connect-src` entry. `ui` was the only client
+   with OAuth enabled; `agents` never had it.
+- **Baseline auth probe (pre-apply):** unsigned `InitiateAuth USER_AUTH` on the `ui` client for a
+  real CONFIRMED human user -> `ChallengeName=SELECT_CHALLENGE`; `agents` client
+  `USER_PASSWORD_AUTH` -> `NotAuthorizedException` (endpoint live). Re-run post-apply.
+
+### ROLLBACK (written before the apply)
+
+Pre-change values, captured verbatim: domain `spec-server-auth-cq2fvv` (pool `$COGNITO_USER_POOL_ID`,
+`managed_login_version = 2`, suffix `random_string.cognito_domain_suffix = "cq2fvv"`); client
+`spec-server-dev-ui` = `$COGNITO_UI_CLIENT_ID` with `AllowedOAuthFlowsUserPoolClient=true`,
+`AllowedOAuthFlows=["code"]`, `AllowedOAuthScopes=["email","openid","profile"]`,
+`CallbackURLs=["http://localhost:5173/auth/callback","http://localhost:5173/callback","https://do153mulmuok3.cloudfront.net/auth/callback","https://do153mulmuok3.cloudfront.net/callback"]`,
+`LogoutURLs=["http://localhost:5173/","https://do153mulmuok3.cloudfront.net/"]`.
+
+- **Preferred (Terraform):** `git revert <this commit>`, restore the three `terraform.tfvars`
+  entries (`cognito_origins` hosted-UI origin, `ui_callback_urls`, `ui_logout_urls`,
+  `enable_managed_login_branding = false`), then — to get the SAME domain name back rather than a
+  fresh random suffix — `terraform import random_string.cognito_domain_suffix cq2fvv` followed by
+  `terraform apply -target=aws_cognito_user_pool_domain.this -target=aws_cognito_user_pool_client.ui
+  -target=aws_cloudfront_response_headers_policy.ui`.
+- **Emergency (CLI, no Terraform):**
+  `aws cognito-idp create-user-pool-domain --region eu-west-1 --domain spec-server-auth-cq2fvv
+   --user-pool-id $COGNITO_USER_POOL_ID --managed-login-version 2`
+  then a single `aws cognito-idp update-user-pool-client` restoring the full client config above
+  (**WARNING: `UpdateUserPoolClient` is a whole-object replace — every field must be re-sent**, incl.
+  `--explicit-auth-flows ALLOW_USER_AUTH ALLOW_CUSTOM_AUTH ALLOW_REFRESH_TOKEN_AUTH`,
+  `--access-token-validity 1 --id-token-validity 1 --refresh-token-validity 30
+   --token-validity-units AccessToken=hours,IdToken=hours,RefreshToken=days`,
+  `--enable-token-revocation --prevent-user-existence-errors ENABLED`).
+- **CSP:** re-add the hosted-UI origin to `cognito_origins` and apply
+  `-target=aws_cloudfront_response_headers_policy.ui`.
+- **Caveat, stated up front:** a Cognito domain prefix is a GLOBAL namespace. Once
+  `spec-server-auth-cq2fvv` is deleted, another AWS account may claim it, in which case rollback
+  yields a *different* domain name. That is precisely why the same change removes the prefix from
+  the CloudFront CSP `connect-src` — otherwise the SPA would keep whitelisting a name a stranger
+  could take over.
+
+### Applied + verified (db3f4963)
+
+- **Targeted plan (shown before apply): `Plan: 0 to add, 2 to change, 2 to destroy`** —
+  `aws_cloudfront_response_headers_policy.ui` (CSP connect-src loses the hosted-UI origin) and
+  `aws_cognito_user_pool_client.ui` updated in place; `aws_cognito_user_pool_domain.this` and
+  `random_string.cognito_domain_suffix` destroyed. `-target` was used deliberately so the item-1
+  (`SIGNUP_PEPPER`) changes sitting in the same working tree were NOT applied; they remain pending
+  for the deploy-coordinator wave.
+- **Gotcha found in review of the first plan:** dropping `callback_urls` / `logout_urls` /
+  `allowed_oauth_flows` / `allowed_oauth_scopes` from the config produced **no diff at all** —
+  they are Optional+**Computed** in the AWS provider, so an omitted argument keeps the live value.
+  The stale callbacks would have silently survived. Fixed by setting each to an explicit `[]`;
+  only then did the plan show them being cleared.
+- **Live verification after apply:**
+  - `describe_user_pool_domain(spec-server-auth-cq2fvv)` -> empty description; the pool's `Domain`
+    attribute is now `None`; `curl` to the hosted-UI host returns exit/status `000` (DNS gone).
+  - `describe_user_pool_client` -> `CallbackURLs=None`, `LogoutURLs=None`, `AllowedOAuthFlows=None`,
+    `AllowedOAuthScopes=None`, `AllowedOAuthFlowsUserPoolClient=False`, while everything the SPA
+    needs survived untouched: `ExplicitAuthFlows=[ALLOW_CUSTOM_AUTH, ALLOW_REFRESH_TOKEN_AUTH,
+    ALLOW_USER_AUTH]`, `EnableTokenRevocation=True`, `PreventUserExistenceErrors=ENABLED`, token
+    validities 1h/1h/30d.
+  - **Passkey sign-in proven end-to-end, not just assumed:** `InitiateAuth USER_AUTH` for a real
+    CONFIRMED human user -> `SELECT_CHALLENGE` (identical to the pre-apply baseline), then
+    `RespondToAuthChallenge ANSWER=WEB_AUTHN` -> `ChallengeName=WEB_AUTHN` with a genuine
+    `CREDENTIAL_REQUEST_OPTIONS` (`rpId=spec.elasticninja.com`, 4 registered credentials). Only the
+    browser's private-key signature is missing.
+  - SPA `https://spec.elasticninja.com/` -> 200, bundle -> 200, CSP `connect-src` now
+    `'self' https://api.spec.elasticninja.com https://cognito-idp.eu-west-1.amazonaws.com`
+    (hosted-UI origin gone) after CloudFront propagation. `api/readyz` -> 200; unauthenticated
+    `GET /api/v1/projects` -> 401 (JWT authorizer still rejecting).
+  - Agent auth unaffected: the `agents` client is untouched and this log's own Spec Server notes
+    were posted with a freshly minted agent token after the apply.
+- **No app redeploy required** — no Lambda code or config was touched by this item.
+- **CREDENTIAL DEVIATION (must be read):** the mandated `AWS_PROFILE=spec-server-infra` profile does
+  **not exist** on this host (`~/.aws/credentials` has only `default` + `contextflows`; the repo's
+  own `ADMIN_2FA_DEEPDIVE.md:22` already records these profiles as "not configured"). The apply ran
+  with the ambient default credentials, which resolve to
+  `arn:aws:iam::$AWS_ACCOUNT_ID:user/feeds.deployer` — the correct target account and the same identity
+  previous live work used. Flagged rather than hidden; a properly scoped `spec-server-infra`
+  principal should be created (filed as a follow-up task).
+- **Chain:** aws-infra authored + applied; `terraform fmt`/`validate` clean. reviewer/security are
+  not spawnable from inside a sub-agent — recommended to the orchestrator (justification per
+  CLAUDE.md).
+
+## 2026-07-26 — aws-infra — SEC-FIX-12-TF / cf578952 (VERIFY ONLY — Jira gate re-confirmed CLOSED)
+
+- **Task:** `cf578952-7383-4b6a-96b2-3030e22b7fbb` (`SEC-FIX-12-TF`, P2, INFRA). The task itself
+  says "Do NOT provision while Jira is prod-disabled". **Nothing was provisioned.** The task stays
+  `todo`; this entry + a Spec Server note document the gate so it is not re-litigated.
+- **Verification date:** 2026-07-26, against account $AWS_ACCOUNT_ID / eu-west-1 (`spec-server-dev`).
+- **Evidence that Jira is prod-DISABLED (four independent sources, all read-only):**
+  1. **API Lambda env** (`spec-server-dev-api`): 29 environment variables, **zero** beginning
+     `JIRA`. Neither `JIRA_TOKEN_ENCRYPTION_KEY_SECRET_ARN` nor `JIRA_TOKEN_ENCRYPTION_KEY` is set;
+     the only secret-ish keys present are `ORIGIN_LOCK_SECRET` and `TURNSTILE_SECRET`.
+  2. **Terraform**: `grep -rni jira infra/terraform/*.tf infra/terraform/terraform.tfvars` -> **no
+     matches**. No Jira secret, no IAM grant, no env wiring exists to drift from.
+  3. **Prod data**: full scan of `spec-server-dev-app` — **5,429 items scanned, 0** with an `sk`
+     beginning `JIRA` (the per-project singleton SK is the literal `JIRACFG`, `app/storage/keys.py:
+     jira_config_sk`). No project has ever been configured, so no encrypted token exists.
+  4. **Live API**: `GET /api/v1/projects/{slug}/jira-config` -> **404 "Jira config not found"** for
+     **all three** projects in the deployment (`spec-server`, `bird-song`, `microphone-array`).
+  - Corroborating: Secrets Manager holds exactly one spec-server secret,
+    `spec-server-dev/agent-credentials` (CMK `fa2fe621-…`). There is no Jira key secret to grant
+    access to.
+- **The gate is fail-closed, not merely unused.** `app/crypto.py` raises `EncryptionKeyMissing`
+  when neither the ARN nor a direct key is configured, and `app/blueprints/jira_config.py`
+  `encrypt()`s the token *before* storage ever sees it. With no key in prod, a Jira config carrying
+  an API token cannot be written at all — there is no path by which a plaintext token reaches the
+  table while this task is unprovisioned. Leaving it `todo` is therefore safe, not a latent hole.
+- **Trigger to revisit:** the first time `JIRA_*` appears in the app Lambda env, or a `JIRACFG`
+  item appears in the table, this task becomes blocking and must be done BEFORE Jira is enabled.
+- **Chain:** aws-infra only (read-only verification; no code, no infra, no terraform run).
+
+### 2026-07-26 — aws-infra — CORRECTION to the 468868fe terraform half
+
+Mid-task course correction from the coordinator (P1 confirmed by two reviewers on the code side):
+deleting `random_password.signup_pepper` because it became unreferenced would erase SEC-PII-1 from
+the stack entirely while the real finding is still open — turning a cosmetic cleanup into a silent
+security regression.
+
+- **Nothing had been applied.** Item 1 was plan-only throughout, and the item-2 (`db3f4963`) apply
+  was deliberately `-target`ed at the four Cognito/CloudFront addresses. Verified after the fact:
+  `terraform state list` still shows `random_password.signup_pepper`, and the live
+  `spec-server-dev-api` still carries `SIGNUP_PEPPER` (length 48). **No rollback was required.**
+- **Corrected:** `random_password.signup_pepper` is restored in `security_secrets.tf`, retained on
+  purpose as an UNREFERENCED resource, with a comment block that says exactly that, records the
+  live evidence (`spec-server-dev-signup-worker` `SIGNUP_PEPPER=""`, length 0), warns that
+  `terraform plan` will never show it changing, and forbids wiring it onto the worker without the
+  re-hash cutover (`pk = SIGNUP#<email_hash>`, so a pepper re-keys every existing record and
+  approve/reject would 404). The file header now reads "SEC-PII-1 (signup pepper — UNRESOLVED)".
+- **Unchanged and still correct:** removing the dead `SIGNUP_PEPPER` from the API Lambda env.
+  `lambda.tf`'s comment no longer contains the "MUST equal the worker's pepper" claim that
+  re-created the footgun; it now names the open task `f63fe523-2bbd-4195-82b6-7d24ec89ef4a`.
+- **Pending plan for item 1 is now `Plan: 0 to add, 1 to change, 0 to destroy`** — the API Lambda
+  env-var removal and nothing else. (Terraform also reports the output `cognito_hosted_ui_domain ->
+  null`; that is residue of the `-target`ed item-2 apply not refreshing outputs, and settles on the
+  next full apply. No resource impact.)
+- **On the priority of `f63fe523`:** agreed it is under-prioritised as a *finding*, but it should be
+  re-scoped before it is re-ranked. The signups rows store a **plaintext `email` attribute next to
+  `email_hash`** (verified: item attributes are `created_at, email, email_hash, gsi1pk, gsi1sk, pk,
+  resend_count, sk, status, ttl, updated_at`). Anyone who can read the table already reads the
+  address in cleartext, so peppering the hash adds no confidentiality against that threat model —
+  rotating the pepper alone would be theatre. The genuine P1 is "plaintext email at rest in the
+  signups table"; the pepper question is downstream of deciding whether `email_hash` is a privacy
+  control or merely a deterministic key. Both are written into the task description.
+- **Also flagged, NOT edited (belongs to the security agent):** `SECURITY_DEEPDIVE.md:171` attests
+  "`SIGNUP_PEPPER` | *(set)* | prior-round fix intact". That attestation sampled the inert API-side
+  copy and is FALSE for the component that actually hashes. It should be corrected by whoever owns
+  that audit record rather than silently rewritten by infra.

@@ -102,8 +102,10 @@ silently.
 
 ## Prod hardening (AUTH-8): Cognito MFA + advanced security
 
-The human sign-in path (Cognito Hosted UI, Authorization Code + PKCE) can be
-hardened for prod via a single toggle. In the **prod** `terraform.tfvars`:
+The human sign-in path (native WebAuthn passkeys / email-OTP spoken straight to
+the cognito-idp JSON API — the Hosted UI and the OAuth Authorization-Code flow
+were removed in db3f4963) can be hardened for prod via a single toggle. In the
+**prod** `terraform.tfvars`:
 
 ```hcl
 enable_mfa = true

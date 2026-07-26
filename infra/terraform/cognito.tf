@@ -54,16 +54,11 @@
 # Variables (scoped to AUTH-1/AUTH-9; kept in this file on purpose)
 # ---------------------------------------------------------------------------
 
-variable "cognito_domain_prefix" {
-  description = "Prefix for the Cognito Hosted-UI domain (https://<prefix>-<suffix>.auth.<region>.amazoncognito.com). Must be DNS-safe: lowercase letters, digits, hyphens. A short random suffix is appended for global uniqueness."
-  type        = string
-  default     = "spec-server-auth"
-
-  validation {
-    condition     = can(regex("^[a-z0-9][a-z0-9-]{0,40}$", var.cognito_domain_prefix))
-    error_message = "cognito_domain_prefix must be lowercase alphanumeric/hyphen, start alphanumeric, <= 41 chars."
-  }
-}
+# NOTE (db3f4963, 2026-07-26): `cognito_domain_prefix` was REMOVED along with the
+# Cognito Hosted-UI domain it named. HA-4 moved humans to native WebAuthn
+# passkeys / email-OTP driven straight against the cognito-idp JSON API, so the
+# hosted Managed Login pages were never loaded again. See the removed-resource
+# note above `aws_cognito_user_pool_client.ui` for the full rationale + rollback.
 
 variable "agent_clients" {
   description = "AI-agent USERS created in the pool. One Cognito user (with a strong generated permanent password) is created per name; all share the single public `agents` app client and are authorized by GROUP membership. `spec-keeper` and `aws-infra` are placed in spec-admins; every other agent in spec-writers."
@@ -83,23 +78,10 @@ variable "agent_username_domain" {
   default     = "agents.spec-server.internal"
 }
 
-variable "ui_callback_urls" {
-  description = "Allowed OAuth redirect (callback) URLs for the human React SPA Authorization Code + PKCE flow. Localhost for dev + a prod placeholder."
-  type        = list(string)
-  default = [
-    "http://localhost:5173/auth/callback",
-    "https://app.spec-server.example.com/auth/callback",
-  ]
-}
-
-variable "ui_logout_urls" {
-  description = "Allowed sign-out redirect URLs for the human React SPA."
-  type        = list(string)
-  default = [
-    "http://localhost:5173/",
-    "https://app.spec-server.example.com/",
-  ]
-}
+# NOTE (db3f4963, 2026-07-26): `ui_callback_urls` / `ui_logout_urls` were REMOVED
+# with the OAuth Authorization-Code flow they configured. The SPA performs no
+# redirect-based sign-in, so these were unreachable redirect targets pointing at
+# routes the SPA does not even serve.
 
 # AUTH-8 — prod hardening toggle for the HUMAN sign-in path.
 #
@@ -177,16 +159,12 @@ variable "custom_message_lambda_arn" {
   default     = ""
 }
 
-# HA-1 — Managed Login (v2) branding. The AWS provider (~> 5.0, pinned 5.100)
-# does NOT yet expose `aws_cognito_managed_login_branding`, so the default
-# Cognito-provided branding is created via the CLI in a terraform_data local-
-# exec (idempotent). Toggle off where the apply environment has no cognito-idp
-# CLI access; the pool + WebAuthn config still stand up without it.
-variable "enable_managed_login_branding" {
-  description = "Create the default Managed Login (v2) branding for the human `ui` client via the AWS CLI (provider lacks the resource in 5.x). Requires cognito-idp:CreateManagedLoginBranding + a recent AWS CLI. Default false: the SPA uses NATIVE WebAuthn via the cognito-idp API, not the hosted Managed Login UI, so branding is unused (and older AWS CLIs reject the command)."
-  type        = bool
-  default     = false
-}
+# NOTE (db3f4963, 2026-07-26): `enable_managed_login_branding` and the
+# `terraform_data.ui_managed_login_branding` local-exec that consumed it were
+# REMOVED. Managed Login (v2) branding only skins the hosted Managed Login pages,
+# which are served from the Hosted-UI domain — now deleted. The toggle had been
+# `false` since HA-4, so it never created anything; leaving it would only invite
+# someone to flip it and get an opaque failure with no domain to brand.
 
 # ---------------------------------------------------------------------------
 # Locals
@@ -229,18 +207,6 @@ locals {
     aws_cognito_user_pool_client.agents.id,
     aws_cognito_user_pool_client.ui.id,
   ]
-}
-
-# ---------------------------------------------------------------------------
-# Global-uniqueness suffix for the Hosted-UI domain (Cognito domain prefixes
-# share one global namespace, like S3 bucket names).
-# ---------------------------------------------------------------------------
-resource "random_string" "cognito_domain_suffix" {
-  length  = 6
-  lower   = true
-  upper   = false
-  numeric = true
-  special = false
 }
 
 # ---------------------------------------------------------------------------
@@ -362,61 +328,20 @@ resource "aws_cognito_user_pool" "this" {
   tags = local.tags
 }
 
-# Hosted-UI domain (backs the human Authorization-Code flow). Agents do NOT use
-# the hosted UI or the /oauth2/token endpoint — they call InitiateAuth directly.
-resource "aws_cognito_user_pool_domain" "this" {
-  domain       = "${var.cognito_domain_prefix}-${random_string.cognito_domain_suffix.result}"
-  user_pool_id = aws_cognito_user_pool.this.id
-
-  # HA-1 — serve the Managed Login (v2) experience, which renders the native
-  # passkey / choice-based sign-in pages. Setting the version is an in-place
-  # UpdateUserPoolDomain (the `domain` string is unchanged, so the domain is not
-  # recreated); confirm this in the plan before applying to the live pool.
-  managed_login_version = 2
-}
-
 # ---------------------------------------------------------------------------
-# HA-1 — Managed Login (v2) branding for the human `ui` client.
-#
-# The AWS provider (5.100) has no `aws_cognito_managed_login_branding`
-# resource, so the DEFAULT Cognito-provided branding is created out-of-band via
-# the CLI. This is the documented fallback pattern. The call is idempotent: it
-# only creates branding when none exists for the client, so re-applies are
-# no-ops. terraform_data (a built-in) is used instead of null_resource to avoid
-# pulling in the null provider (versions.tf is owned elsewhere).
+# REMOVED (db3f4963, 2026-07-26): the Hosted-UI domain
+# (`spec-server-auth-cq2fvv.auth.eu-west-1.amazoncognito.com`), its
+# `random_string.cognito_domain_suffix`, and the Managed Login (v2) branding
+# local-exec. HA-4 replaced the hosted Authorization-Code/PKCE flow with native
+# WebAuthn passkeys + email-OTP spoken directly to the cognito-idp JSON API, so
+# the hosted pages became unreachable dead infra. Evidence recorded at removal
+# time: the LIVE SPA bundle contains zero occurrences of `amazoncognito`,
+# `oauth2`, `authorize`, `redirect_uri` or `response_type`; the SPA serves no
+# `/auth/callback` route; and the only client with OAuth enabled was `ui`.
+# Do NOT re-add a domain without a consumer — a Cognito domain prefix is a
+# GLOBAL namespace, and the deleted `spec-server-auth-cq2fvv` prefix is now
+# claimable by any AWS account, so re-creating it may yield a different name.
 # ---------------------------------------------------------------------------
-resource "terraform_data" "ui_managed_login_branding" {
-  count = var.enable_managed_login_branding ? 1 : 0
-
-  # Re-run if the pool or client identity changes.
-  triggers_replace = [
-    aws_cognito_user_pool.this.id,
-    aws_cognito_user_pool_client.ui.id,
-  ]
-
-  provisioner "local-exec" {
-    interpreter = ["/bin/bash", "-c"]
-    environment = {
-      POOL_ID   = aws_cognito_user_pool.this.id
-      CLIENT_ID = aws_cognito_user_pool_client.ui.id
-      REGION    = var.aws_region
-    }
-    command = <<-EOT
-      set -euo pipefail
-      existing="$(aws cognito-idp describe-managed-login-branding-by-client \
-        --region "$REGION" --user-pool-id "$POOL_ID" --client-id "$CLIENT_ID" \
-        --query 'ManagedLoginBranding.ManagedLoginBrandingId' --output text 2>/dev/null || true)"
-      if [ -z "$existing" ] || [ "$existing" = "None" ]; then
-        aws cognito-idp create-managed-login-branding \
-          --region "$REGION" --user-pool-id "$POOL_ID" --client-id "$CLIENT_ID" \
-          --use-cognito-provided-values >/dev/null
-        echo "created default Managed Login branding for client $CLIENT_ID"
-      else
-        echo "Managed Login branding already present ($existing); leaving as-is"
-      fi
-    EOT
-  }
-}
 
 # ---------------------------------------------------------------------------
 # Groups — the authorization vocabulary carried in the `cognito:groups` JWT
@@ -473,23 +398,37 @@ resource "aws_cognito_user_pool_client" "agents" {
 
 # ---------------------------------------------------------------------------
 # Human SPA client — reworked by HA-1 for the NATIVE WebAuthn / choice-based
-# sign-in path. Still a PUBLIC client (no secret). The OAuth code flow is kept
-# so the Managed Login (v2) hosted pages can drive passkey / email-OTP sign-in;
-# HA-4 reworks the UI to match. There are no human users yet, so changing the
-# human flow from hosted-UI PKCE/SRP to native WebAuthn breaks nobody.
+# sign-in path, and by HA-4 for the SPA that actually shipped. PUBLIC client
+# (no secret), NO OAuth: the SPA calls the cognito-idp JSON API directly
+# (InitiateAuth USER_AUTH -> WEB_AUTHN / EMAIL_OTP, RespondToAuthChallenge,
+# RefreshToken) and never performs a browser redirect.
+#
+# db3f4963 (2026-07-26) turned the OAuth code flow OFF and dropped the callback/
+# logout URL lists. They pointed at `https://do153mulmuok3.cloudfront.net/auth/
+# callback|/callback` and `http://localhost:5173/...` — note the PRODUCTION
+# origin `https://spec.elasticninja.com` was never in the list, so an
+# Authorization-Code flow from production could only ever have failed
+# `redirect_mismatch`. The flow was not merely unused, it was non-functional.
+# Re-enabling means: set allowed_oauth_flows_user_pool_client = true, restore
+# allowed_oauth_flows/scopes, add callback_urls/logout_urls, AND re-create a
+# Hosted-UI domain (deleted in the same change).
 # ---------------------------------------------------------------------------
 resource "aws_cognito_user_pool_client" "ui" {
   name         = "${local.name_prefix}-ui"
   user_pool_id = aws_cognito_user_pool.this.id
 
   generate_secret                      = false
-  allowed_oauth_flows_user_pool_client = true
-  allowed_oauth_flows                  = ["code"]
-  allowed_oauth_scopes                 = ["openid", "email", "profile"]
+  allowed_oauth_flows_user_pool_client = false
   supported_identity_providers         = ["COGNITO"]
 
-  callback_urls = var.ui_callback_urls
-  logout_urls   = var.ui_logout_urls
+  # Explicit EMPTY lists, not omitted arguments. These are Optional+Computed in
+  # the AWS provider, so simply deleting the arguments produces NO diff and the
+  # stale callback/logout URLs would survive in Cognito forever. Setting them to
+  # [] is what actually clears them.
+  allowed_oauth_flows  = []
+  allowed_oauth_scopes = []
+  callback_urls        = []
+  logout_urls          = []
 
   # HA-1 — native auth flows for humans:
   #   ALLOW_USER_AUTH          -> choice-based sign-in (WEB_AUTHN passkeys, and
@@ -757,7 +696,6 @@ output "cognito_agent_credentials_secret_arn" {
   value       = aws_secretsmanager_secret.agent_credentials.arn
 }
 
-output "cognito_hosted_ui_domain" {
-  description = "Hosted-UI base URL for the human SPA OAuth authorize/logout endpoints. (Agents do not use the hosted UI.)"
-  value       = "https://${aws_cognito_user_pool_domain.this.domain}.auth.${var.aws_region}.amazoncognito.com"
-}
+# REMOVED (db3f4963, 2026-07-26): output "cognito_hosted_ui_domain" — the
+# Hosted-UI domain it exposed no longer exists. Nothing consumed it: the SPA
+# talks to `https://cognito-idp.${var.aws_region}.amazonaws.com` directly.

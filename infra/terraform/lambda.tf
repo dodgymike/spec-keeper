@@ -178,25 +178,32 @@ resource "aws_lambda_function" "app" {
       # HA-7 — public request->approve signup queue (signups.tf). The public
       # POST /api/v1/signup enqueues to SQS; GET /api/v1/validate + the admin
       # signups bridge read/write the signups table; the per-IP limiter uses the
-      # ratelimit counter. TURNSTILE_SECRET/SIGNUP_PEPPER are optional (see
-      # signups.tf vars). SES_* let the approve step email the join link (HA-6).
+      # ratelimit counter. TURNSTILE_SECRET is optional (see signups.tf vars).
+      # SES_* let the approve step email the join link (HA-6).
+      #
+      # NO SIGNUP_PEPPER HERE, DELIBERATELY. `email_hash()` is computed in exactly
+      # ONE place — the signup worker (signup_worker_lambda/handler.py), the sole
+      # writer of the signups table — which reads its own SIGNUP_PEPPER from
+      # signups.tf. No API-Lambda code path calls email_hash(), so a pepper on
+      # this function was dead config AND a footgun: a non-empty value here
+      # invites someone to "align" the worker onto it, which would silently
+      # orphan every email_hash already stored in the signups table. The pepper
+      # lives with its single writer. Do not re-add it here.
+      # (SEC-PII-1's real concern — the WORKER's pepper being empty in prod, i.e.
+      # unsalted hashes — is OPEN and tracked as task f63fe523-2bbd-4195-82b6-
+      # 7d24ec89ef4a. Fixing it needs a re-hash migration, because pk =
+      # SIGNUP#<email_hash>, not a second copy of the variable here.)
       SIGNUPS_TABLE             = aws_dynamodb_table.signups.name
       SIGNUP_INTAKE_QUEUE_URL   = aws_sqs_queue.signup_intake.url
       SIGNUP_RATELIMIT_TABLE    = aws_dynamodb_table.signup_ratelimit.name
       SIGNUP_RATELIMIT_MAX      = tostring(var.signup_ratelimit_max)
       SIGNUP_RATELIMIT_WINDOW_S = tostring(var.signup_ratelimit_window_seconds)
       TURNSTILE_SECRET          = var.turnstile_secret
-      # SEC-PII-1 — SIGNUP_PEPPER must NEVER be empty (unsalted email hashes are
-      # offline dictionary-reversible). A provided var wins (Secrets Manager/prod
-      # override); otherwise fall back to the strong in-state pepper generated in
-      # security_secrets.tf. NOTE: this MUST equal the signup worker's pepper —
-      # apply the same fallback in signups.tf if/when the worker is re-keyed.
-      SIGNUP_PEPPER            = var.signup_pepper != "" ? var.signup_pepper : random_password.signup_pepper.result
-      SIGNUP_VALIDATE_BASE_URL = var.signup_validate_base_url
-      SIGNUP_ENFORCE_ORIGIN    = tostring(var.signup_enforce_origin)
-      SIGNUP_ALLOWED_ORIGINS   = var.signup_allowed_origins
-      SES_FROM_ADDRESS         = var.ses_from_address
-      SES_CONFIG_SET           = aws_sesv2_configuration_set.auth.configuration_set_name
+      SIGNUP_VALIDATE_BASE_URL  = var.signup_validate_base_url
+      SIGNUP_ENFORCE_ORIGIN     = tostring(var.signup_enforce_origin)
+      SIGNUP_ALLOWED_ORIGINS    = var.signup_allowed_origins
+      SES_FROM_ADDRESS          = var.ses_from_address
+      SES_CONFIG_SET            = aws_sesv2_configuration_set.auth.configuration_set_name
 
       # SEC-DOS-2 — per-authenticated-principal (per `sub`) API throttle. Keyed
       # on the VERIFIED token `sub`, enforced after auth on the /api/v1 data
