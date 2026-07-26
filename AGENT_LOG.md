@@ -1616,3 +1616,47 @@ to the server's `/events` endpoint.
   step). Worked in this dedicated worktree (`lock-0-merge-union`, under the session scratchpad) per
   instruction, since the main checkout (`infra-backlog-cleanup-2026-07-26`) had an aws-infra agent
   actively editing terraform in it — no `git checkout`/`commit`/branch-switch was run there.
+
+---
+
+## UI-DELTA-11 — adjudicated DEFERRED (spec-keeper, 2026-07-26)
+
+- **Task:** `612faa37-f997-404a-b75e-b04fa7a9d1f1` / key `UI-DELTA-11`, P3, `todo`. Its own
+  description gated implementation on UI-DELTA-12's measured numbers ("only implement if
+  large-project resync cost justifies it") and its third acceptance criterion explicitly permits
+  closure-by-deferral with a one-line justification. This was a decision + bookkeeping task, not an
+  implementation task — no `app/`, `infra/`, or `dynamo-gsi` reservation touched.
+- **Evidence gathered:**
+  - `UI_DATA_LOADING_DEEPDIVE.md` §3 Option 2, §5.1 point 5, §7 item 11, §9 residual unknowns, §10
+    "UI-DELTA-12 — Measured results".
+  - `AGENT_LOG.md` UI-DELTA-12 entry (line ~811, this file) — measurement task, branch
+    `ui-delta-12-measurement` off `main` @ `0ab85e0`, tip commit `35cb45e` ("UI-DELTA-12: local
+    measurement proof for the delta-loading epic") also present on `worktree-agent-a1b95aa696aeedbbb`.
+  - **Merge check:** `git merge-base --is-ancestor 35cb45e main` → **merged**. `UI_DATA_LOADING_
+    DEEPDIVE.md` §10 and the AGENT_LOG UI-DELTA-12 entry are both present on `main` — the
+    measurements are NOT stranded on an unmerged branch (this was a real risk flagged in the task
+    brief; verified false).
+  - **Measured numbers (verbatim, `tests/test_delta_measurement.py`, run 2026-07-24, 120-task seed
+    project):** baseline full refetch 239,818 B (234.2 KB); idle head-poll 36 B = 0.015% of baseline
+    (6,662x smaller); single-change delta 2,271 B = 0.95% of baseline (106x smaller). §10 also notes
+    a production backlog (119 tasks) measured ~374 KB baseline — same order of magnitude.
+  - An existing task note (2026-07-24) had already reasoned the task redundant under the chosen
+    snapshot-in-changelog design (§5.1) — re-verified that reasoning against the actual numbers
+    (not available/cited when that note was written) and found it still holds, now with evidence:
+    the dominant per-tick cost is already killed by the shipped delta feed (UI-DELTA-3/5/6/7/8/9/10);
+    the only residual case `?updated_after` + a new `updated_at` GSI would help — a full resync past
+    `min_retained_seq` — is rare and already covered by UI-DELTA-9's capture-head-before-paginate
+    fallback. A permanent per-write DynamoDB GSI write-amplification cost is not justified to shave a
+    rare, already-mitigated read path.
+- **Decision:** DEFERRED, not implemented. Full reasoning in `DECISIONS.md` → "UI-DELTA-11 —
+  adjudicated DEFERRED against UI-DELTA-12's measured numbers (2026-07-26)".
+- **Backlog:** `POST /projects/spec-server/tasks/612faa37.../status {"status":"deferred", "note":
+  "..."}` with `If-Match: "v1"` → 200, `status=deferred`, `version=2`. Added a matching note via
+  `POST .../tasks/UI-DELTA-11/notes` for the task's note journal (report-writer assembly). Did NOT
+  mark `done` (no code/infra changed) and did NOT reserve a `dynamo-gsi` number.
+- **Chain:** spec-keeper only (adjudication task, explicitly no implementer/reviewer/security per
+  the task brief — "this is a decision + bookkeeping task, not an implementation task"; the mandated
+  code chain does not apply because no code/infra was touched).
+- **Proof:** `curl -sH "Authorization: Bearer $TOK" https://api.spec.elasticninja.com/api/v1/
+  projects/spec-server/tasks/612faa37-f997-404a-b75e-b04fa7a9d1f1` → `"status":"deferred"`,
+  `status_note` cites the measured numbers, `version: 2`.
