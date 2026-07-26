@@ -307,8 +307,12 @@ structured so an agent can self-verify:
 - A malformed individual task (e.g. an empty title) is reported in `failed`
   (`[{"task_key_or_line","error"}]`) and the request returns **207 Multi-Status** — the other tasks
   still import. Only a genuine backend fault returns 5xx.
-- An oversize body returns **413** with the byte limit in the message (default 8 MiB ≈ 2,000+
-  tasks; raise `MAX_CONTENT_LENGTH_BYTES` on the server if you need more), never a 500.
+- An oversize body returns **413** with the byte limit in the message (default 4 MiB; the message
+  quotes a deliberately conservative task-count equivalent at 4 KB/task, and a real task line
+  averages ~350 B). Raise `MAX_CONTENT_LENGTH_BYTES` on the server if you need more — but on the
+  deployed stack, raising it past ~4.5 MB doesn't help, since Lambda's 6 MB synchronous invocation
+  payload cap binds first. Never a 500. (ONBOARD-10 lowered this default from 8 MiB; it applies to
+  the deployed API only after the next Lambda redeploy.)
 - The redeem/enrollment bearer is reusable for ~1 hour, so a transient import failure can be retried
   with the **same** token — no fresh enrollment needed.
 
@@ -355,7 +359,7 @@ curl -s -X POST $B/projects/corsearch/import \
   (nothing is persisted), distinct from the per-row **207** used for structural task faults.
 
 **Free-text length caps (SEC-FIX-8).** Every write schema bounds its large free-text fields well
-under the 8 MiB body cap: `title` ≤ 512 characters; `description`, note `body`, `status_note` and a
+under the 4 MiB body cap: `title` ≤ 512 characters; `description`, note `body`, `status_note` and a
 decision's `decision`/`context`/`consequences` ≤ 16384 characters. `section` is restricted to
 `backlog` / `to_do` / `in_progress` / `completed` on tasks and epics. An over-cap or out-of-range
 value is a **422** (the OpenAPI document carries these bounds, so clients see them in `/openapi.json`).

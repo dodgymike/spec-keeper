@@ -940,3 +940,38 @@ Task `UI-DELTA-11` (`612faa37-f997-404a-b75e-b04fa7a9d1f1`) flipped `todo` → `
 Spec Server status endpoint (not `done` — no code/infra was touched, no `dynamo-gsi` reservation was
 taken, per its own acceptance criterion permitting closure-by-deferral). If a future access pattern
 needs a raw `updated_at` range scan independent of the changelog, revisit with fresh numbers.
+## ONBOARD-10 — request-body cap defaults to 4 MiB, not 5 MiB, because Lambda (not API GW) binds (2026-07-26)
+
+**Context.** `MAX_CONTENT_LENGTH_BYTES` (default 8 MiB, `app/config.py`) exists to return a clean,
+descriptive 413 on an oversize `/import` body (PORT-6). Deployed, the app is a Lambda behind an API
+Gateway **HTTP API** (`aws_apigatewayv2_api`, payload format 2.0) with a Lambda proxy integration
+(Mangum + a2wsgi). The app's limit sat ABOVE the platform's, so a body in the gap never reached the
+app and the caller got the platform's generic payload error instead.
+
+**Decision.** Lower the DEFAULT to **4 MiB (4194304)** — not the 5 MiB the ticket suggested.
+
+**Why 4 MiB.** The binding cap is **not** API Gateway's 10 MB body limit; it is **Lambda's 6 MB
+synchronous invocation payload limit**, because the ENTIRE proxy event (body + headers +
+requestContext) must fit, and a body API Gateway marks binary is base64-expanded x4/3 first. So the
+safe raw-body ceiling is ~6 MB * 3/4 = ~4.5 MB (~4.3 MiB). 4 MiB expands to ~5.6 MB worst case —
+comfortably inside. **5 MiB would expand to ~7 MB and would NOT fit**, i.e. it would not have fixed
+the bug. (The two content types `/import` accepts — `text/markdown`, `application/json` — are text
+and are not base64-expanded today; the x4/3 is deliberate headroom, not an observed expansion.)
+
+**Code-only, no terraform.** `MAX_CONTENT_LENGTH_BYTES` is NOT set in the live `spec-server-dev-api`
+Lambda environment and is NOT wired in `infra/terraform/lambda.tf`, so the code default IS the
+effective deployed value — verified before relying on it. Nothing under `infra/` was touched.
+**This takes effect on the deployed API only after the next Lambda redeploy.**
+
+**Capacity.** 4 MiB still holds many thousands of tasks (the in-repo `SPEC.md` averages ~350 B/task);
+the SEC-FIX-8 free-text bounds (`title` <= 512, prose <= 16384) remain ~256x under the new cap, so
+the "bounded well under MAX_CONTENT_LENGTH" claim in `app/schemas.py` still holds.
+
+**Regression guard.** `tests/test_ports.py::test_default_max_content_length_stays_under_lambda_payload_cap`
+asserts the limit as an UPPER bound (lowering it only strengthens the invariant) and that the
+base64-expanded worst case stays under 6,000,000 — so a future bump back above the platform cap
+fails a test instead of silently making the descriptive 413 unreachable again.
+
+**Known nit, deliberately NOT changed here (out of scope).** The 413 handler's capacity hint
+(`app/__init__.py`, `limit // 4096`) uses a conservative 4 KB/task basis, so the message now says
+"~1024 tasks". Docs were reworded to quote that basis rather than change the handler.

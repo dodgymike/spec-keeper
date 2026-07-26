@@ -1660,3 +1660,42 @@ to the server's `/events` endpoint.
 - **Proof:** `curl -sH "Authorization: Bearer $TOK" https://api.spec.elasticninja.com/api/v1/
   projects/spec-server/tasks/612faa37-f997-404a-b75e-b04fa7a9d1f1` → `"status":"deferred"`,
   `status_note` cites the measured numbers, `version: 2`.
+## 2026-07-26 — ONBOARD-10: request-body cap 8 MiB -> 4 MiB so the app's descriptive 413 is reachable
+- **Task:** ONBOARD-10 (P3) "Import 413: descriptive message unreachable (API Gateway ~6MB cap binds
+  below the app's 8MiB MAX_CONTENT_LENGTH)". Ran via feature-runner on branch
+  `worktree-agent-a60c937f80c8ce38d`.
+- **Premise verified before coding (not re-derived):** `MAX_CONTENT_LENGTH_BYTES` is NOT in the live
+  `spec-server-dev-api` Lambda env (`aws lambda get-function-configuration`) and NOT wired in
+  `infra/terraform/lambda.tf` -> the `app/config.py` default IS the deployed value => code-only fix.
+- **Binding limit corrected:** the cap that binds is **Lambda's 6 MB synchronous invocation payload
+  limit** (whole proxy event, base64 x4/3 worst case), NOT API Gateway HTTP API's 10 MB. Safe raw
+  ceiling ~4.5 MB (~4.3 MiB). Chose **4 MiB** (~5.6 MB expanded); the ticket's suggested 5 MiB would
+  be ~7 MB and would NOT have fixed the bug. Recorded in `DECISIONS.md`.
+- **Changed:** `app/config.py` (default 8*1024*1024 -> 4*1024*1024 + rewritten rationale comment);
+  `tests/test_ports.py` (new DB-free guard `test_default_max_content_length_stays_under_lambda_payload_cap`);
+  docs `.env.example`, `AGENTS_API.md`, `app/schemas.py` (comment-only). `infra/` deliberately
+  untouched (a parallel aws-infra agent owns terraform).
+- **Tests — PARTIALLY VERIFIED, and said plainly.** The local docker stack is broken on this host
+  (`docker ps` -> `cannot create user data directory: /home/mike/snap/docker/3505: Not a directory`)
+  and Postgres :5432 is `Connection refused`, so no DB-backed test could run. Ran the suite in a
+  throwaway venv with the project requirements:
+  - `pytest tests/test_ports.py -k test_default_max_content_length_stays_under_lambda_payload_cap -q`
+    -> **1 passed, 16 deselected** (GREEN, actually executed).
+  - `pytest tests/test_ports.py -q` -> **3 passed, 14 errors**, every error a fixture-setup
+    `psycopg.OperationalError: connection to server at "127.0.0.1", port 5432 failed: Connection
+    refused` — including the pre-existing `test_import_oversize_body_is_413[postgres]`, which is
+    therefore **UNVERIFIED** in this run (it was untouched by this change). Re-run it once Postgres
+    is back.
+- **Chain:** implementer -> test-engineer -> reviewer -> security -> documentation all ran.
+  Reviewer: approve-with-nits (arithmetic correct; scope clean; `infra/` untouched). Security:
+  pass-with-notes (lowering the cap TIGHTENS the oversize-payload/log-amplification bound; the 413
+  discloses only the documented env-knob name + integer, already public in the OpenAPI doc; no
+  secret in the diff). All P2 nits were FIXED in-place before commit: MiB/MB slip (~4.5 MB, not
+  MiB), "truncated" -> "rejected outright", base64 worst-case wording, the 20,000-task claim
+  reconciled with the handler's own 4 KB/task basis, and the test's `==` relaxed to `<=`.
+- **DEPLOY REQUIRED:** this is source-only. The deployed API keeps the 8 MiB behaviour until a
+  deploy-coordinator wave redeploys the Lambda. Not deployed by this agent.
+- **Follow-ups found (not fixed here):** (1) `MAX_CONTENT_LENGTH_BYTES` is documented in
+  `.env.example` but not forwarded to the app container in `docker-compose.yml`, so the knob is inert
+  on the local stack; (2) the knob is unvalidated (`int(...)`, so `0`/negative is a self-inflicted
+  outage); (3) the 413 handler's `limit // 4096` capacity hint is a crude basis worth grounding.
