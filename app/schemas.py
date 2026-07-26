@@ -43,7 +43,7 @@ ROLE_VALUES = ["reader", "writer", "admin"]  # project-membership roles (ISO-1)
 # NOWHERE on tasks or the full-fidelity import path.
 SECTION_VALUES = ["backlog", "to_do", "in_progress", "completed"]
 # SEC-FIX-8: length caps on free-text fields. Generous enough for real usage but
-# bounded well under MAX_CONTENT_LENGTH (8 MiB) to stop oversized-payload / storage
+# bounded well under MAX_CONTENT_LENGTH (4 MiB) to stop oversized-payload / storage
 # bloat / log-amplification. ``TITLE`` for one-line headings, ``TEXT`` for prose bodies.
 MAX_TITLE_LEN = 512
 MAX_TEXT_LEN = 16384

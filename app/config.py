@@ -32,13 +32,29 @@ class Config:
     # Default lease TTL (seconds) for a claimed task.
     LEASE_DEFAULT_TTL = int(os.environ.get("LEASE_DEFAULT_TTL", "1800"))
 
-    # --- Request body size (PORT-6) -------------------------------------
-    # Global max request body in bytes. Flask returns a clean 413 above this
-    # instead of a bare 500 mid-read. The SPEC.md import is the only large body;
-    # 8 MiB comfortably fits well over 2,000 tasks (a fat task line is ~200 B, so
-    # 2,000 tasks with proofs+descriptions is < 1 MiB). Raise via env if needed.
+    # --- Request body size (PORT-6, ONBOARD-10) --------------------------
+    # Global max request body in bytes. Flask returns a clean, descriptive 413
+    # (see the RequestEntityTooLarge handler in app/__init__.py) above this
+    # instead of a bare 500 mid-read — but that descriptive 413 only wins if
+    # this limit sits BELOW the deployed platform's own cap. Deployed, the app
+    # runs as a Lambda behind an API Gateway HTTP API (Mangum + a2wsgi); the
+    # binding cap on that path is Lambda's 6 MB synchronous invocation payload
+    # limit, since the ENTIRE proxy event (body + headers + requestContext) has
+    # to fit in 6 MB, and a body API Gateway *would* mark binary is base64-
+    # expanded x4/3 before it counts against that limit — budget for that worst
+    # case even though the two content types /import accepts (text/markdown,
+    # application/json) are text and are not expanded today. The previous
+    # default (8 MiB) sat ABOVE the effective ~4.5 MB (~4.3 MiB) raw-body
+    # ceiling implied by that 6 MB cap, so an import in that band would be
+    # rejected outright by Lambda (RequestEntityTooLarge) and surface as the
+    # platform's generic error, never reaching this handler's message. 4 MiB
+    # raw keeps the base64 worst case (~5.6 MB) safely under 6 MB and still
+    # fits many thousands of tasks (the in-repo SPEC.md averages ~350 B/task;
+    # the 413 message itself quotes a deliberately conservative 4 KB/task).
+    # Only raise this via MAX_CONTENT_LENGTH_BYTES if you also raise/verify the
+    # platform cap — past ~4.5 MB the platform, not this value, binds.
     MAX_CONTENT_LENGTH = int(
-        os.environ.get("MAX_CONTENT_LENGTH_BYTES", str(8 * 1024 * 1024))
+        os.environ.get("MAX_CONTENT_LENGTH_BYTES", str(4 * 1024 * 1024))
     )
 
     # --- Per-project isolation (ISO-4) ---------------------------------

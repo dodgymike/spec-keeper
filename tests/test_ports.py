@@ -188,6 +188,26 @@ def test_import_oversize_body_is_413(client, project):
         cfg["MAX_CONTENT_LENGTH"] = original
 
 
+def test_default_max_content_length_stays_under_lambda_payload_cap():
+    """ONBOARD-10: the default MAX_CONTENT_LENGTH must stay low enough that the
+    app's own descriptive 413 (RequestEntityTooLarge handler in app/__init__.py)
+    is reachable BEFORE the deployed platform's binding cap. Deployed, requests
+    hit API Gateway HTTP API -> Lambda proxy (Mangum); Lambda enforces a 6 MB
+    synchronous invocation payload limit, and a body API Gateway marks binary is
+    base64-expanded x4/3 before it counts against that limit. So the raw-body
+    limit must sit comfortably under 6 MB * 3/4 = 4.5 MB, or an oversize import
+    is rejected outright by Lambda and the app's friendly 413 never fires.
+
+    Asserted as an upper bound, not equality: lowering the limit (or overriding
+    MAX_CONTENT_LENGTH_BYTES downwards) only strengthens the invariant."""
+    from app.config import Config
+
+    assert Config.MAX_CONTENT_LENGTH <= 4 * 1024 * 1024
+
+    worst_case_base64_bytes = Config.MAX_CONTENT_LENGTH * 4 / 3
+    assert worst_case_base64_bytes < 6_000_000
+
+
 # --------------------------------------------------------------------------- #
 # PORT-8: lossless full-fidelity JSON export/import (keyless tasks survive)
 # --------------------------------------------------------------------------- #
