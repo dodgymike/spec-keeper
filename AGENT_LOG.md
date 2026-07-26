@@ -2010,3 +2010,130 @@ Only the pending Lambda-env change remained.
   posture unchanged and healthy: `spec-server-dev-monthly` limit **$20**, month-to-date actual
   **$0.265**. No transient resources were created by any of the three items, so the reaper has
   nothing new to cover.
+## 2026-07-26 — feature-runner — HA-5 unblock gap (task 77998c41): unblock states the access it did NOT restore
+
+- **Task:** "Re-enable should restore an agent's prior `spec-*` groups (HA-5 unblock gap)" (P3).
+  `block`/`reject` disable the Cognito account AND strip its `spec-*` groups; `unblock` undid only
+  the disable, so a re-enabled agent/human came back enabled-but-group-less (effectively `pending`)
+  until an admin remembered `/approve` or `/promote`.
+- **Decision — option (b), recorded in `DECISIONS.md` -> `HA-5-UNBLOCK`.** Do NOT snapshot-and-restore
+  the stripped groups; keep unblock a pure re-enable and make the required follow-up impossible to
+  miss. Rationale: least privilege (auto-returning `spec-admins` to a previously-blocked principal
+  restores privilege without review); no natural place for a snapshot (a Cognito pool custom
+  attribute is an `infra/` schema change and is undeletable; a DynamoDB attribute means new
+  persisted authz state in BOTH adapters for a security-negative feature); and snapshot semantics
+  have no good answer (a second block snapshots an empty set and destroys the real one; a snapshot
+  goes stale; an out-of-band console block leaves none, making restore non-deterministic in an
+  authz path).
+- **Changes:**
+  - `app/schemas.py`: new `AdminUnblockOut` (`username`, `enabled`, `status`, `groups`,
+    `needs_approval`) — Marshmallow stays the single source of truth, so it lands in
+    `/openapi.json` automatically.
+  - `app/blueprints/admin.py`: `POST /admin/users/{u}/unblock` returns **200 + post-state** instead
+    of a bare 204. `status`/`needs_approval` are derived from a fresh `AdminListGroupsForUser` read
+    using the same rule as `_user_dto`, so the value is measured, never assumed. Auth ordering
+    (`require_api_key(required="admin")` first) and the 404-before-mutate contract are unchanged;
+    the docstring documents retry-safety.
+  - `ui/`: `unblockUser()` resolves to `AdminUnblockResult`; `useRowAction.run` is generic so an
+    action can build its toast from its own result; the toast now states the resulting access
+    ("Still pending — Approve to restore access." / "Active with <groups>."), and tolerates an
+    older 204 API during deploy skew rather than throwing on success. The **Agents panel gained an
+    "Approve (spec-writers)" control** — it had none, so an unblocked *agent* could not be
+    re-granted from the dashboard at all; it is gated on `enabled` so a still-blocked agent cannot
+    be handed write first.
+  - Docs: `README.md`, `AGENTS_API.md`, `ui/README.md`, `DECISIONS.md`.
+- **No storage-layer change ⇒ no backend-parity work.** Entirely in the Cognito-admin blueprint;
+  no task `version`/If-Match, claim, or reservation surface touched. `infra/` untouched.
+- **Verify.** The local docker CLI is broken (`cannot create user data directory:
+  /home/mike/snap/docker/3505: Not a directory`), but the docker *daemon* socket was reachable, so
+  a task-scoped Postgres (`specserver_test_ha5unblock`, port 55442) and a `node:20-slim` typecheck
+  container were driven through the Docker HTTP API, with deps in a throwaway venv:
+  - `pytest tests/test_admin_users.py` -> **21 passed** (18 baseline + 3 new).
+  - Wider slice `test_admin_users + test_admin_invites + test_admin_enrollments + test_auth +
+    test_health + test_harden` -> **85 passed**.
+  - `tsc --noEmit` on `ui/` -> the same 4 pre-existing `AppLayout.tsx` TS7031 errors as the
+    unmodified baseline; **zero new** errors across the 12 `run()` call sites.
+  - `/openapi.json` shows the unblock 200 -> `$ref: AdminUnblockOut`.
+- **Re-verified on the coordinator's non-docker backends** (Postgres 16.2 on 127.0.0.1:55432, DB
+  `specserver_test_ha5unblock`; DynamoDB Local on 127.0.0.1:8000), `TEST_BACKENDS=postgres,dynamodb`:
+  - `test_admin_users + test_admin_invites + test_admin_enrollments` -> **63 passed**.
+  - `test_parity + test_auth + test_harden + test_health + test_ports + test_sec_hardening` ->
+    **99 passed, 1 skipped** (a `postgres_only` param self-skipping on the dynamodb backend), 2
+    warnings — the pre-existing `postgres.py:253` SAWarning, unrelated to this change.
+  - The coordinator also asked for `tests/test_admin_agents.py` / `tests/test_admin_agent_stats.py`:
+    neither file exists on this branch (the admin suites here are users/invites/enrollments).
+- **Tests lock the DECISION, not just the shape:** `test_unblock_does_not_restore_stripped_groups`
+  blocks a `spec-admins`+`spec-writers` user and asserts that after unblock the fake pool recorded
+  **no** group-add call and the user is still group-less; a future "helpfully restore" change fails
+  it. Plus an out-of-band-disabled user (proves `needs_approval` reports real state) and the
+  documented block -> unblock -> approve recovery path.
+- **Chain:** spec-keeper + implementer + test-engineer + reviewer + security + ui-reviewer +
+  documentation all ran. Reviewer P1s fixed: the toast deref would have thrown on a *successful*
+  unblock against an older 204 API (caught by `run`'s own catch -> red toast + no list refresh), and
+  the in-code "See DECISIONS.md -> HA-5-UNBLOCK" pointer had no target. Security (no blockers) +
+  ui-reviewer P1 fixed: "Approve (spec-writers)" is hidden while the agent is blocked — otherwise
+  approve-then-unblock would have re-granted write with no warning, splitting the very outcome
+  option (b) exists to prevent across two clicks; the confirm now names the full username, since
+  the Agents tab classifies purely on an email suffix. Deferred as follow-ups (pre-existing, equally
+  true of the Users tab): focus is dropped when an Approve button unmounts on success; no
+  `aria-busy`/`:focus-visible` on the agent cards; and `/approve` has no server-side `enabled` check.
+
+## 2026-07-26 — HA-5-REBASE: re-apply the reviewed HA-5 unblock-gap change on top of UI-9
+
+- **Task (one sentence):** produce a branch off current `main` carrying the already-reviewed HA-5
+  unblock-gap change correctly layered on **UI-9's** server-authoritative Agents panel, because the
+  original branch was cut from `51f1bac` (pre-UI-9) and merging it would have resurrected the
+  pre-UI-9 panel and reverted UI-9 + AUTH-11's UI half.
+- **Method:** `git rebase --onto main 51f1bac worktree-agent-af2ee8bc0c3708b5d` (branch
+  `ha5-over-ui9`, 2 clean commits). Three files conflicted and were resolved by hand:
+  - `app/schemas.py` — kept AUTH-11's six `AdminAgent*` schemas untouched; `AdminUnblockOut` slots in
+    after `AdminUserOut`.
+  - `ui/README.md` — kept UI-9's Agents-tab paragraph verbatim; HA-5's Approve/toast sentences appended
+    to it (with `65d5659`'s corrected copy and `VITE_WRITE_GROUP` instead of a literal).
+  - `ui/src/pages/AdminPage.tsx` — the substantive re-implementation. UI-9's data flow (`getAgents`,
+    `getAgentStats`, `buildAgentCards`, `agentsFromUsers` fallback, `AgentsTotals`,
+    `AgentsProjectRollup`, `AgentCardModel`) is preserved exactly; HA-5's Approve button + unblock
+    toast were re-expressed against UI-9's card model (`c.slug`/`c.username`/`c.status`/`c.enabled`)
+    in place of the retired row model (`u`/`slug`). `UserStatusBadge` keeps UI-9's widened
+    `Pick<AdminUser, "enabled" | "status">` signature so it accepts an `AgentCardModel`.
+- **Acceptance check (the point of the task):** `git diff main HEAD` touches 13 files and every
+  deletion is HA-5's own replacement — the `204` unblock handler (5 lines), `unblockUser`'s return
+  type, the `session` import line, `run()`'s pre-generic signature, and the two old `Unblock`
+  onClick handlers. **No line UI-9 added appears as a deletion**, and UI-9's own files
+  (`ui/src/lib/agentStats.ts`, `ui/src/lib/agentStats.test.ts`, `ui/src/api/client.agents.test.ts`,
+  `ui/src/pages/AdminPage.css`, `tests/test_admin_agents.py`, `tests/test_admin_agent_stats.py`) are
+  byte-identical to `main`.
+- **Tests** (`TEST_BACKENDS=postgres,dynamodb`, real Postgres + DynamoDB Local, no docker):
+  - `tests/test_admin_users.py test_admin_invites.py test_admin_enrollments.py test_admin_agents.py
+    test_admin_agent_stats.py` -> **82 passed in 75.25s**. The last two are UI-9/AUTH-11's suites and
+    are the proof UI-9 did not regress; they did not exist on the pre-rebase branch (which is why
+    that branch's log recorded them as missing).
+  - `tests/test_admin_users.py -k unblock` -> **4 passed** (including the decision lock,
+    `test_unblock_does_not_restore_stripped_groups`).
+  - `tests/test_health.py tests/test_ports.py` -> **37 passed** (one pre-existing `postgres.py:312`
+    SAWarning, unrelated).
+  - `/openapi.json` renders: unblock now documents `200 -> AdminUnblockOut`, and all six
+    `AdminAgent*` AUTH-11 schemas are still present.
+- **TypeScript NOT typechecked:** there is no node runtime on this machine, so `tsc --noEmit` could
+  not be run — verified by inspection only (imports resolve and are alphabetised, `writeGroup` is
+  exported from `ui/src/auth/session.ts`, `AgentCardModel` supplies `status`/`enabled`/`groups`,
+  `run`'s generic accepts both the `string` and `(result) => string` label forms, no stale `u`/`slug`
+  references survive in `AgentsPanel`, brackets balance). Worth a `tsc` run in CI.
+- **One real defect found and fixed while porting:** `writeGroup()` returns `string`, but
+  `AdminApproveIn.group` is the `ApproveGroup` union — so `{ group: writeGroup() }` as written in
+  `65d5659` would **not have compiled**. It was never caught because `tsc` was never run on that
+  branch either. The call site now casts explicitly, with a comment.
+- **Follow-up (NOT fixed — out of scope for a re-base):** the server's `AdminApproveIn` hardcodes
+  `validate.OneOf(["spec-readers", "spec-writers"])`, so a pool that renamed `AUTH_GROUP_WRITE` gets
+  a **422** from validation before the config knob is read. The validator should be built from
+  `AUTH_GROUP_READ`/`AUTH_GROUP_WRITE`. Recorded in `DECISIONS.md` -> `HA-5-REBASE`.
+- **Chain:** the full chain (spec-keeper, implementer, test-engineer, reviewer, security,
+  ui-reviewer, documentation) already ran against this change on the pre-rebase branch and its
+  findings are carried across intact. This task was a **re-base of reviewed work**, not new
+  behaviour: the server diff is byte-identical to the reviewed version and the UI diff is the same
+  affordance re-expressed against UI-9's variables, so reviewer/security were not re-run for
+  unchanged content — the one new line (the `as ApproveGroup` cast) is a compile-only narrowing that
+  grants nothing the reviewed code did not.
+- **Decision recorded:** `DECISIONS.md` -> `HA-5-REBASE` (why re-base and not merge; a live instance
+  of the clobber class in `AGENT_MUTEX_DEEPDIVE.md` §2.3, where the server coordinates task claims
+  but confers no exclusivity over a file).

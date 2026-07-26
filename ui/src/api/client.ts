@@ -2,6 +2,7 @@ import type {
   AdminAgent,
   AdminAgentStats,
   AdminApproveIn,
+  AdminUnblockResult,
   AdminUser,
   AdminUsersQuery,
   ChainRun,
@@ -260,9 +261,10 @@ export function blockUser(username: string): Promise<void> {
   return request<void>(`/api/v1/admin/users/${encodeURIComponent(username)}/block`, { method: "POST" });
 }
 
-/** Re-enable a previously blocked/rejected user (groups are NOT restored). */
-export function unblockUser(username: string): Promise<void> {
-  return request<void>(`/api/v1/admin/users/${encodeURIComponent(username)}/unblock`, { method: "POST" });
+/** Re-enable a previously blocked/rejected user. Groups are NOT restored — the
+ *  result's `needs_approval` says whether an /approve is still required. */
+export function unblockUser(username: string): Promise<AdminUnblockResult> {
+  return request<AdminUnblockResult>(`/api/v1/admin/users/${encodeURIComponent(username)}/unblock`, { method: "POST" });
 }
 
 /** Promote a user to admin (adds spec-admins). */

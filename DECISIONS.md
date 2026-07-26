@@ -1035,3 +1035,99 @@ fails a test instead of silently making the descriptive 413 unreachable again.
   rows already store a plaintext `email` attribute beside `email_hash`, so the hash's salt buys no
   confidentiality against a table leak. Decide whether `email_hash` is a privacy control or just a
   deterministic key before paying for a rotation.
+## HA-5-UNBLOCK — 2026-07-26 — Unblock re-enables only; restoring `spec-*` groups stays a deliberate act
+
+**The gap.** `block`/`reject` do two things: disable the Cognito account AND strip every `spec-*`
+group. `POST /api/v1/admin/users/{u}/unblock` undid only the first, so a re-enabled agent/human came
+back **enabled but group-less** — indistinguishable from `pending`, able to authenticate but
+authorized for nothing — until an admin remembered to re-run `/approve` or `/promote`. Discovered
+during AUTH-11.
+
+**Two candidates.** (a) Snapshot the stripped groups at block/reject time and restore them on
+unblock. (b) Keep the behaviour and make the required follow-up explicit + surfaced.
+
+**DECISION — (b).** Unblock re-enables the account ONLY; it never re-grants a group. Rationale:
+
+1. **Least privilege.** Blocking is often a response to compromise or misbehaviour. Auto-restoring
+   the prior groups — `spec-admins` included — would hand privilege back to a previously-blocked
+   principal *without review*, as a side effect of a button whose meaning is "let them log in
+   again". Re-approval is the deliberate, attributable act; it should stay one.
+2. **There is no natural place for the snapshot.** Cognito has no per-user slot for it short of a
+   pool **custom attribute** — an `infra/` pool-schema change, and Cognito custom attributes can
+   never be removed from a pool once added. The alternative is a new DynamoDB item type, which under
+   this project's backend-parity rule must land in BOTH storage adapters. That is real, permanent
+   surface (new persisted authz state, a new thing to back up and reason about) bought for a feature
+   whose security delta is negative.
+3. **Snapshot semantics have no good answer.** A second `block` on an already-blocked user would
+   snapshot an *empty* group set and destroy the real snapshot. A snapshot goes stale if group
+   policy changes while the user is blocked. And a block performed out-of-band (AWS console,
+   `AdminDisableUser`) leaves no snapshot at all — so restore-on-unblock would sometimes restore and
+   sometimes not. **Non-determinism in an authz path is worse than a consistent "no".**
+
+**What ships instead — the follow-up is made impossible to miss.** "Documented" alone would not have
+closed this task:
+
+- **API.** `POST /admin/users/{u}/unblock` returns **200** with `{username, enabled, status, groups,
+  needs_approval}` instead of a bare `204`. `needs_approval: true` states outright that the account
+  is enabled but holds no `spec-*` group and still needs `/approve` (or `/promote`). `status` is
+  derived exactly as `GET /admin/users` derives it, so the two agree. Schema `AdminUnblockOut`
+  (`app/schemas.py`) carries it into the OpenAPI document, which is the agent-facing contract.
+- **UI.** The post-unblock toast reads "still pending: Approve to re-grant access" when
+  `needs_approval`. More importantly, the **Agents panel gained an Approve control** — it had none,
+  so an unblocked *agent* could not be re-granted from the dashboard at all (the Users table already
+  grows an Approve button when a row derives to `pending`). It grants `spec-writers` (what an agent
+  needs to claim/complete tasks) behind a confirm.
+
+**Costs accepted.** (i) Unblock now makes one extra Cognito call (`AdminListGroupsForUser`) to report
+the true post-state rather than asserting a guess — an admin-only, non-hot path. (ii) The `204 -> 200`
+change is a response-contract change: the only in-repo consumer is `ui/src/api/client.ts`, and an
+older client that ignores the body still works, so the UI and API may deploy independently.
+
+**No storage-layer change, therefore no backend-parity work:** this is entirely in the Cognito-admin
+blueprint. **Tests** (`tests/test_admin_users.py`) lock the decision rather than just the shape — a
+future "helpfully restore the groups" implementation fails
+`test_unblock_does_not_restore_stripped_groups`, which blocks a `spec-admins`+`spec-writers` user and
+asserts that after unblock the pool records **no** group-add call and the user is still group-less.
+
+## HA-5-REBASE — 2026-07-26 — The HA-5 branch was re-based over UI-9, not merged (merging would have clobbered it)
+
+**Situation.** The reviewed HA-5 branch (`worktree-agent-af2ee8bc0c3708b5d`, commits `0982724` +
+`65d5659`) was cut from `51f1bac`, i.e. **before `9f33175` (UI-9)**. UI-9 — together with AUTH-11,
+AUTH-11-FIX and AUTH-11-FIX-2 — replaced the admin **Agents** panel wholesale: the client-side
+`computeAgentStats` fan-out gave way to two server-authoritative endpoints
+(`GET /api/v1/admin/agents`, `GET /api/v1/admin/agents/stats`), a new render model
+(`buildAgentCards` -> `AgentCardModel`), pool totals, a per-project rollup, and a
+fallback-only `agentsFromUsers` heuristic.
+
+Both changes edit the same JSX block (`AgentsPanel`'s `admin-agent-card__actions`). HA-5's side of
+that block still referenced the retired loop variable (`u` / `slug`) from the pre-UI-9 row model.
+
+**DECISION — re-base, do not merge.** `git rebase --onto main 51f1bac`, resolving the three
+conflicting files by hand so that **UI-9's data flow is preserved verbatim** and HA-5's Approve /
+unblock-toast affordances are re-expressed against UI-9's `AgentCardModel` (`c.slug`, `c.username`,
+`c.status`, `c.enabled`). A merge — or a `-X ours`-style resolution — would have reinstated the
+pre-UI-9 panel and silently reverted UI-9 + AUTH-11's UI half, deleting a server-authoritative
+inventory in order to land a button.
+
+**Why this is worth recording.** It is a live instance of the **clobber class** documented in
+`AGENT_MUTEX_DEEPDIVE.md` §2.3: the Spec Server coordinates *task claims* and *number allocation*,
+but confers **no exclusivity over a file**. Two agents legitimately claimed two different tasks
+(HA-5 and UI-9) that happened to converge on one JSX block, in two worktrees cut from two different
+bases. Nothing in the workflow detected the overlap; the only thing standing between UI-9 and a
+silent revert was a human reading the diff. The mitigation applied here is procedural — **diff the
+result against `main` and require the change to be purely additive** — and the acceptance evidence is
+that no line UI-9 added appears as a deletion.
+
+**Two details in HA-5-UNBLOCK above were superseded by `65d5659` and are corrected here:** the
+post-unblock toast reads **"No groups — grant access with Approve/Promote."** (not "Approve to
+restore access" — the generic Users-panel Approve grants only the default read-only group, so
+"restore" overstated it), and the Approve control grants **`writeGroup()`** (`VITE_WRITE_GROUP`,
+default `spec-writers`), never a hardcoded literal, because `AUTH_GROUP_WRITE` is server-overridable
+(`app/config.py:271`).
+
+**Follow-up discovered, deliberately NOT fixed here (out of scope for a re-base):** the server's
+`AdminApproveIn.group` validator hardcodes `OneOf(["spec-readers", "spec-writers"])`
+(`app/schemas.py`), so on a pool that renamed `AUTH_GROUP_WRITE` the UI's honest `VITE_WRITE_GROUP`
+value is rejected **422** by validation before `AUTH_GROUP_READ`/`WRITE` are ever consulted. The
+validator should be derived from those config knobs. The UI call site carries an explicit
+`as ApproveGroup` cast plus a comment pointing here.

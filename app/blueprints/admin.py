@@ -43,6 +43,7 @@ from ..schemas import (
     AdminRejectIn,
     AdminSignupOut,
     AdminSignupsQuery,
+    AdminUnblockOut,
     AdminUserOut,
     AdminUsersQuery,
     EnrollmentIn,
@@ -751,16 +752,39 @@ class BlockUser(MethodView):
 
 @blp.route("/users/<username>/unblock")
 class UnblockUser(MethodView):
-    @blp.response(204)
+    @blp.response(200, AdminUnblockOut)
     def post(self, username):
         """Re-enable a previously blocked/rejected user (AdminEnableUser).
 
-        Groups are NOT restored — re-grant access via /approve or /promote."""
+        Groups are deliberately NOT restored: block/reject stripped this user's
+        ``spec-*`` groups, and silently handing them back — ``spec-admins``
+        included — would restore privilege to a previously-blocked principal
+        without review. Re-granting is a separate, deliberate act (``/approve``
+        or ``/promote``). Because that follow-up is easy to forget, the response
+        reports the resulting access state: ``needs_approval: true`` means the
+        account is enabled but still in NO ``spec-*`` group (i.e. it cannot do
+        anything yet). See DECISIONS.md -> HA-5-UNBLOCK.
+
+        Idempotent and safe to retry: it enables (already-enabled is a no-op)
+        then READS the groups. If that read fails the account is already
+        re-enabled and the call 500s — repeat it rather than assuming the
+        unblock did not happen. The groups are never guessed on failure, since
+        misreporting access state is worse than an error."""
         require_api_key(required="admin")
-        client, pool_id = _require_pool(current_app.config)
+        cfg = current_app.config
+        client, pool_id = _require_pool(cfg)
         _get_user_or_404(client, pool_id, username)
         client.admin_enable_user(UserPoolId=pool_id, Username=username)
-        return ""
+        groups = _user_groups(client, pool_id, username)
+        spec = _spec_groups(cfg)
+        active = any(g in spec for g in groups)
+        return {
+            "username": username,
+            "enabled": True,
+            "status": "active" if active else "pending",
+            "groups": groups,
+            "needs_approval": not active,
+        }
 
 
 @blp.route("/users/<username>/promote")

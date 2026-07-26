@@ -331,8 +331,11 @@ Once a human (or agent) is a Cognito user, an admin manages their access by grou
 `GET /api/v1/admin/users` lists pool users (bounded to at most 500, never an unbounded scan) with
 a derived `pending`/`active` status (`pending` = in no `spec-*` group); `approve` grants
 `spec-readers`/`spec-writers`; `promote`/`demote` add/remove `spec-admins`; `reject`/`block`
-disable the account and strip its `spec-*` groups; `unblock` re-enables it (groups are not
-restored); `DELETE` hard-deletes the user. All seven endpoints are admin-gated and need
+disable the account and strip its `spec-*` groups; `unblock` re-enables it and returns 200 with the
+post-state (`{"username", "enabled", "status", "groups", "needs_approval"}`) — groups are not
+restored, since re-granting privilege must stay a deliberate, audited act, so `needs_approval: true`
+flags that `/approve` or `/promote` is still needed; `DELETE` hard-deletes the user. All seven
+endpoints are admin-gated and need
 `COGNITO_USER_POOL_ID` — unset ⇒ 501, the same graceful-default contract as the invites table
 above. Self-lockout guards refuse to let an admin block/reject/delete/demote themselves, and
 refuse to demote the last remaining admin; those guarded mutations need the caller's verified

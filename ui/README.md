@@ -33,6 +33,7 @@ Copy `.env.example` to `.env.local` and adjust as needed:
 | `VITE_COGNITO_USER_POOL_ID` | unset | Cognito user pool ID, e.g. `eu-west-1_AbCdEfGhI`. |
 | `VITE_COGNITO_CLIENT_ID` | unset | Public **native** app client ID for the human `ui` client (no secret, no PKCE/OAuth involved). |
 | `VITE_ADMIN_GROUP` | `spec-admins` | Cognito group that gates the admin console (nav link + `/admin` route). Override to match a pool that renamed `AUTH_GROUP_ADMIN`; the server re-checks the group on every admin call regardless of this setting. |
+| `VITE_WRITE_GROUP` | `spec-writers` | Cognito group the admin console **grants** when approving an agent for write access. Override to match a pool that renamed `AUTH_GROUP_WRITE` (`app/config.py:271`). Unlike `VITE_ADMIN_GROUP` this is not a display gate — a mismatch silently grants a group the pool does not have. |
 | `VITE_AGENT_EMAIL_DOMAIN` | `agents.spec-server.internal` | DNS-style domain used to synthesize agent usernames/emails (`<slug>@<domain>`), matching Terraform's `agent_username_domain`. Used by the admin console's Agents tab to tell agent users apart from humans. |
 | `VITE_TURNSTILE_SITE_KEY` | unset | Cloudflare Turnstile site key. When set, a widget placeholder renders on the public `/request` access-request form. Loading the Turnstile script itself is a deploy follow-up (see below). |
 
@@ -121,7 +122,13 @@ Four tabs:
   and a per-project activity rollup. If the agents endpoint is unavailable the
   list falls back to the email-domain heuristic over the pool users. Block /
   unblock / delete reuse the same `/api/v1/admin/users/*` endpoints as the Users
-  tab.
+  tab. An *enabled* agent in no `spec-*` group (e.g. one just unblocked) also
+  gets a confirm-guarded "Approve (`VITE_WRITE_GROUP`)" button granting the
+  write group — it is hidden while the agent is blocked, so re-granting write
+  stays a deliberate step after unblock (HA-5). Unblock's toast reports the
+  resulting access from the response: "No groups — grant access with
+  Approve/Promote." when `needs_approval` is true, otherwise the groups the
+  account still holds.
 - **Enrollments** (ONBOARD-4) - mint a single-use agent-enrollment token
   (project, agent name, role reader/writer/admin, optional TTL); the
   one-time enrollment URL is shown once for the admin to copy. The list of
@@ -225,8 +232,10 @@ here"). It is a dependency for AUTH/INFRA work and should allow, at minimum:
 `src/api/client.ts` exports `listProjects()`, `getProject(slug)`,
 `listEpics(slug)`, `listTasks(slug, params)`, and (UI-9) the admin/invite/signup
 functions consumed by `/admin` and `/request`: `listAdminUsers(params)`,
-`approveUser(username, body?)`, `blockUser(username)`, `unblockUser(username)`,
-`promoteUser(username)`, `demoteUser(username)`, `deleteUser(username)`,
+`approveUser(username, body?)`, `blockUser(username)`, `unblockUser(username)`
+(resolves to an `AdminUnblockResult`, whose `needs_approval` the Users/Agents
+panels surface in the post-unblock toast), `promoteUser(username)`,
+`demoteUser(username)`, `deleteUser(username)`,
 `listInvites()`, `mintInvite(body)`, and `requestAccess(body)` (unauthenticated).
 (ONBOARD-4) `listEnrollments(projectSlug?)`, `mintEnrollment(body)`,
 `revokeEnrollment(tokenHash)`, `listMembers(slug)`, and

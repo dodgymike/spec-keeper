@@ -39,6 +39,19 @@ export function adminGroup(): string {
   return value && value.trim() !== "" ? value.trim() : "spec-admins";
 }
 
+/**
+ * The Cognito group that grants read+write (claim/complete tasks). Overridable
+ * via `VITE_WRITE_GROUP` to match a pool that renamed the group (backend knob
+ * `AUTH_GROUP_WRITE`, `app/config.py:271`); defaults to the project standard
+ * `spec-writers`. Mirrors {@link adminGroup} — the admin console offers to grant
+ * this group, so a hardcoded literal would silently grant a non-existent group
+ * on any deployment that customized `AUTH_GROUP_WRITE`.
+ */
+export function writeGroup(): string {
+  const value = import.meta.env.VITE_WRITE_GROUP;
+  return value && value.trim() !== "" ? value.trim() : "spec-writers";
+}
+
 /** True when `user` is in the admin group (UI gate only — server re-checks). */
 export function isAdminUser(user: AuthUser | null): boolean {
   return Boolean(user && user.groups.includes(adminGroup()));
