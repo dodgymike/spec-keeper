@@ -39,7 +39,7 @@ variable "api_origin" {
 }
 
 variable "cognito_origins" {
-  description = "Extra origins the SPA must reach for OAuth2/JWT: the Cognito Hosted-UI/token endpoint and the JWKS endpoint. Added to the CSP connect-src so login + token refresh + JWKS fetch are permitted. E.g. [\"https://spec-server-auth-xxxx.auth.us-east-1.amazoncognito.com\", \"https://cognito-idp.us-east-1.amazonaws.com\"]."
+  description = "Extra origins the SPA must reach for auth: the regional Cognito-IDP JSON endpoint (native WebAuthn / custom-auth / token refresh) and the JWKS endpoint. Added to the CSP connect-src. E.g. [\"https://cognito-idp.eu-west-1.amazonaws.com\"]. Do NOT add a Cognito Hosted-UI domain: HA-4 replaced the Hosted-UI/PKCE flow with native passkeys and the domain was deleted (db3f4963) — the prefix is globally re-claimable, so whitelisting one is a live risk, not dead config."
   type        = list(string)
   default     = []
 

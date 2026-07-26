@@ -21,8 +21,9 @@
 #
 # DEFERRED (documented, not built): the S3 WORM audit bucket + peppered ip/ua
 # fingerprints and their Secrets-Manager pepper. `SIGNUP_PEPPER` below is an
-# OPTIONAL plain var (default "") used to HMAC the email_hash; unset => the app
-# and worker fall back to a plain SHA-256 (fine for dev). Keep the SQS
+# OPTIONAL plain var (default "") used to HMAC the email_hash; unset => the
+# WORKER falls back to a plain SHA-256 (fine for dev). Only the worker hashes —
+# the API Lambda does not read this var. Keep the SQS
 # decoupling + Turnstile + rate-limit + magic-link — the core of "the queue".
 # =============================================================================
 
@@ -37,7 +38,7 @@ variable "turnstile_secret" {
 }
 
 variable "signup_pepper" {
-  description = "Optional pepper for the email_hash HMAC (defeats offline dictionary reversal of a leaked table). MUST be identical for the app Lambda and the worker (both read this var). Empty (default) => a plain SHA-256 hash (acceptable for dev; set a strong random value in prod). Sensitive."
+  description = "Optional pepper for the email_hash HMAC. WORKER-ONLY: the signup worker is the sole component that computes email_hash() and the sole writer of the signups table; the API Lambda neither receives nor reads this var (see the 'NO SIGNUP_PEPPER HERE, DELIBERATELY' block in lambda.tf and the rationale in security_secrets.tf). Do NOT 'align' it onto the API Lambda. Empty (default) => a plain SHA-256 hash. NOTE: it is empty in prod today, so live hashes are unsalted — changing it re-keys every stored hash (pk = SIGNUP#<email_hash>) and needs a cutover, not a bare apply; tracked as task f63fe523. Sensitive."
   type        = string
   default     = ""
   sensitive   = true
