@@ -22,6 +22,7 @@ import {
 import type {
   AdminAgent,
   AdminAgentStats,
+  AdminUnblockResult,
   AdminUser,
   Enrollment,
   EnrollmentMint,
@@ -237,13 +238,19 @@ function useRowAction(onChanged: () => void) {
   const [message, setMessage] = useState<{ text: string; kind: "ok" | "error" } | null>(null);
 
   const run = useCallback(
-    async (id: string, label: string, action: () => Promise<void>, confirmText?: string) => {
+    async <T,>(
+      id: string,
+      label: string | ((result: T) => string),
+      action: () => Promise<T>,
+      confirmText?: string
+    ) => {
       if (confirmText && !window.confirm(confirmText)) return;
       setBusy(id);
       setMessage(null);
       try {
-        await action();
-        setMessage({ text: `${label}.`, kind: "ok" });
+        const result = await action();
+        const text = typeof label === "function" ? label(result) : `${label}.`;
+        setMessage({ text, kind: "ok" });
         onChanged();
       } catch (error) {
         const text =
@@ -277,6 +284,20 @@ function ActionMessage({ message }: { message: { text: string; kind: "ok" | "err
       {message?.text ?? ""}
     </p>
   );
+}
+
+/**
+ * Post-unblock toast (HA-5-UNBLOCK). Unblock re-enables the account but
+ * deliberately does NOT restore the `spec-*` groups block/reject stripped, so
+ * say what access the user actually has now rather than implying they are back:
+ * `needs_approval` means enabled-but-authorized-for-nothing until an admin
+ * approves. `undefined` covers an older API still answering 204 during a deploy
+ * skew — report only what we know instead of throwing on a successful call.
+ */
+function unblockMessage(name: string, result: AdminUnblockResult | undefined): string {
+  if (!result) return `Unblocked ${name}.`;
+  if (result.needs_approval) return `Unblocked ${name}. Still pending — Approve to restore access.`;
+  return `Unblocked ${name}. Active with ${result.groups.join(", ")}.`;
 }
 
 function UserStatusBadge({ user }: { user: Pick<AdminUser, "enabled" | "status"> }) {
@@ -367,7 +388,13 @@ function UsersPanel({ state, onChanged }: { state: UsersState; onChanged: () => 
                         <button
                           type="button"
                           disabled={isRowBusy}
-                          onClick={() => void run(u.username, `Unblocked ${u.username}`, () => unblockUser(u.username))}
+                          onClick={() =>
+                            void run(
+                              u.username,
+                              (res: AdminUnblockResult | undefined) => unblockMessage(u.username, res),
+                              () => unblockUser(u.username)
+                            )
+                          }
                         >
                           Unblock
                         </button>
@@ -556,6 +583,26 @@ function AgentsPanel({
                       : "No recent activity"}
                 </p>
                 <div className="admin-agent-card__actions">
+                  {/* Re-grant for a group-less agent — the state block/reject leaves it in, and
+                      where an unblocked agent lands (unblock never restores groups). Gated on
+                      `enabled` so a still-BLOCKED agent can't be handed write access first:
+                      unblock, then approve, keeps the privilege re-grant a deliberate last step. */}
+                  {c.status === "pending" && c.enabled ? (
+                    <button
+                      type="button"
+                      disabled={isRowBusy}
+                      onClick={() =>
+                        void run(
+                          c.username,
+                          `Approved ${c.slug}`,
+                          () => approveUser(c.username, { group: "spec-writers" }),
+                          `Approve agent ${c.slug} (${c.username})? Grants spec-writers — it can claim and complete tasks.`
+                        )
+                      }
+                    >
+                      Approve (spec-writers)
+                    </button>
+                  ) : null}
                   {c.enabled ? (
                     <button
                       type="button"
@@ -575,7 +622,13 @@ function AgentsPanel({
                     <button
                       type="button"
                       disabled={isRowBusy}
-                      onClick={() => void run(c.username, `Unblocked ${c.slug}`, () => unblockUser(c.username))}
+                      onClick={() =>
+                        void run(
+                          c.username,
+                          (res: AdminUnblockResult | undefined) => unblockMessage(c.slug, res),
+                          () => unblockUser(c.username)
+                        )
+                      }
                     >
                       Unblock
                     </button>

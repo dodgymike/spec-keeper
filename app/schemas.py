@@ -827,6 +827,25 @@ class AdminUserOut(Schema):
     created_at = fields.Str(dump_only=True, allow_none=True, metadata={"description": "ISO-8601 account creation time."})
 
 
+class AdminUnblockOut(Schema):
+    """Post-state of a re-enabled user (HA-5 unblock gap).
+
+    Unblock re-enables the Cognito account ONLY: the ``spec-*`` groups that
+    block/reject stripped are deliberately NOT restored (re-granting privilege
+    must be a deliberate, audited admin act). This body makes that explicit so a
+    caller never assumes access came back — ``needs_approval`` is True while the
+    user sits in NO ``spec-*`` group and still needs ``/approve`` (or
+    ``/promote``). Carries identity + group state only; never a token."""
+    username = fields.Str(dump_only=True)
+    enabled = fields.Bool(dump_only=True, metadata={"description": "True once re-enabled (AdminEnableUser succeeded)."})
+    status = fields.Str(dump_only=True, metadata={"description": "Derived: 'pending' (no spec-* group) or 'active'."})
+    groups = fields.List(fields.Str(), dump_only=True, metadata={"description": "Group memberships AFTER the re-enable — unblock adds none."})
+    needs_approval = fields.Bool(dump_only=True, metadata={"description": (
+        "True when the re-enabled user holds no spec-* group and therefore still "
+        "has no access: an admin must call /approve (or /promote) to re-grant it."
+    )})
+
+
 # --------------------------------------------------------------------------- #
 # Admin AGENT inventory + stats (AUTH-11). The SERVER is authoritative here: an
 # "agent" is a Cognito pool user whose email/username lives on the agent domain

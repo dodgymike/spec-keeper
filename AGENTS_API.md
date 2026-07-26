@@ -702,12 +702,17 @@ curl -s -H 'Authorization: Bearer <admin-token>' -X POST $B/admin/users/jdoe/rej
 curl -s -H 'Authorization: Bearer <admin-token>' -X POST $B/admin/users/jdoe/block    # -> 204
 ```
 
-**Unblock** — re-enable the account. Groups are **not** restored; re-grant with `/approve` or
-`/promote`:
+**Unblock** — re-enable the account. Groups are **not** restored — re-granting privilege must stay a
+deliberate, audited act, not something `unblock` does silently — so the response states the
+resulting access; `needs_approval: true` means an `/approve` or `/promote` is still required:
 
 ```bash
-curl -s -H 'Authorization: Bearer <admin-token>' -X POST $B/admin/users/jdoe/unblock  # -> 204
+curl -s -H 'Authorization: Bearer <admin-token>' -X POST $B/admin/users/jdoe/unblock  # -> 200
+{"username": "jdoe", "enabled": true, "status": "pending", "groups": [], "needs_approval": true}
 ```
+
+Idempotent — it enables, then reads back the groups; on a 5xx the account may already be enabled,
+so just retry.
 
 **Promote / demote** — add/remove `spec-admins`:
 

@@ -184,6 +184,17 @@ export interface AdminUser {
   created_at: string | null;
 }
 
+/** Post-state returned by `POST /admin/users/{u}/unblock` (HA-5 unblock gap):
+ *  re-enabling does NOT restore stripped `spec-*` groups, so `needs_approval`
+ *  tells the caller an /approve (or /promote) is still required. */
+export interface AdminUnblockResult {
+  username: string;
+  enabled: boolean;
+  status: AdminUserStatus;
+  groups: string[];
+  needs_approval: boolean;
+}
+
 export interface AdminUsersQuery {
   status?: AdminUserStatus;
 }

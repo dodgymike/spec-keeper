@@ -121,7 +121,14 @@ Four tabs:
   and a per-project activity rollup. If the agents endpoint is unavailable the
   list falls back to the email-domain heuristic over the pool users. Block /
   unblock / delete reuse the same `/api/v1/admin/users/*` endpoints as the Users
-  tab.
+  tab. An *enabled* agent in no `spec-*` group (e.g. one just unblocked) also
+  gets a confirm-guarded "Approve (`VITE_WRITE_GROUP`)" button granting the
+  write group — it is hidden while the agent is blocked, so re-granting write
+  stays a deliberate step after unblock (HA-5). Unblock's toast reports the
+  resulting access from the response: "No groups — grant access with
+  Approve/Promote." when `needs_approval` is true, otherwise the groups the
+  account still holds.
+
 - **Enrollments** (ONBOARD-4) - mint a single-use agent-enrollment token
   (project, agent name, role reader/writer/admin, optional TTL); the
   one-time enrollment URL is shown once for the admin to copy. The list of
@@ -225,8 +232,10 @@ here"). It is a dependency for AUTH/INFRA work and should allow, at minimum:
 `src/api/client.ts` exports `listProjects()`, `getProject(slug)`,
 `listEpics(slug)`, `listTasks(slug, params)`, and (UI-9) the admin/invite/signup
 functions consumed by `/admin` and `/request`: `listAdminUsers(params)`,
-`approveUser(username, body?)`, `blockUser(username)`, `unblockUser(username)`,
-`promoteUser(username)`, `demoteUser(username)`, `deleteUser(username)`,
+`approveUser(username, body?)`, `blockUser(username)`, `unblockUser(username)`
+(resolves to an `AdminUnblockResult`, whose `needs_approval` the Users/Agents
+panels surface in the post-unblock toast), `promoteUser(username)`,
+`demoteUser(username)`, `deleteUser(username)`,
 `listInvites()`, `mintInvite(body)`, and `requestAccess(body)` (unauthenticated).
 (ONBOARD-4) `listEnrollments(projectSlug?)`, `mintEnrollment(body)`,
 `revokeEnrollment(tokenHash)`, `listMembers(slug)`, and

@@ -173,8 +173,85 @@ def test_unblock_reenables(fake_cognito):
     fake_cognito.add_user("u@x.io", email="u@x.io", groups=[], enabled=False)
     app = _app(COGNITO_USER_POOL_ID=POOL_ID)
     r = app.test_client().post("/api/v1/admin/users/u@x.io/unblock", json={})
-    assert r.status_code == 204
+    assert r.status_code == 200
+    body = r.get_json()
     assert fake_cognito.users["u@x.io"]["enabled"] is True
+    assert body == {
+        "username": "u@x.io",
+        "enabled": True,
+        "status": "pending",
+        "groups": [],
+        "needs_approval": True,
+    }
+
+
+def test_unblock_does_not_restore_stripped_groups(fake_cognito):
+    # DECISION (HA-5-UNBLOCK): unblock re-enables the Cognito account ONLY. The
+    # spec-* groups stripped by block/reject are NOT silently restored — that
+    # would hand privilege (spec-admins included) back to a previously-blocked
+    # principal without review. Re-granting is a separate, deliberate act via
+    # /approve or /promote. This test locks that contract in end to end: block
+    # then unblock must never re-add the caller's original groups.
+    fake_cognito.add_user("u@x.io", email="u@x.io",
+                           groups=["spec-admins", "spec-writers"])
+    app = _app(COGNITO_USER_POOL_ID=POOL_ID)
+    c = app.test_client()
+
+    r = c.post("/api/v1/admin/users/u@x.io/block", json={})
+    assert r.status_code == 204
+
+    r = c.post("/api/v1/admin/users/u@x.io/unblock", json={})
+    assert r.status_code == 200
+    body = r.get_json()
+    assert body["needs_approval"] is True
+    assert body["groups"] == []
+    assert body["status"] == "pending"
+
+    u = fake_cognito.users["u@x.io"]
+    assert u["enabled"] is True
+    assert u["groups"] == set()  # still no group — NOT re-granted spec-admins
+
+    # No add-to-group call was ever made for the unblock request.
+    assert not any(call[0] == "add" for call in fake_cognito.calls)
+
+
+def test_unblock_reports_real_access_state_for_out_of_band_group(fake_cognito):
+    # A user disabled outside the block/reject flow while still holding a
+    # spec-* group (e.g. disabled directly in the Cognito console) should NOT
+    # be flagged needs_approval — the flag reflects actual group membership,
+    # not a hardcoded "always true after unblock" assumption.
+    fake_cognito.add_user("u@x.io", email="u@x.io", groups=["spec-readers"],
+                           enabled=False)
+    app = _app(COGNITO_USER_POOL_ID=POOL_ID)
+    r = app.test_client().post("/api/v1/admin/users/u@x.io/unblock", json={})
+    assert r.status_code == 200
+    body = r.get_json()
+    assert body["needs_approval"] is False
+    assert body["status"] == "active"
+    assert body["groups"] == ["spec-readers"]
+
+
+def test_unblock_then_approve_recovery_path(fake_cognito):
+    # The documented recovery path: block -> unblock (needs_approval) -> the
+    # required /approve follow-up restores real access.
+    fake_cognito.add_user("u@x.io", email="u@x.io", groups=["spec-writers"])
+    app = _app(COGNITO_USER_POOL_ID=POOL_ID)
+    c = app.test_client()
+
+    assert c.post("/api/v1/admin/users/u@x.io/block", json={}).status_code == 204
+
+    r = c.post("/api/v1/admin/users/u@x.io/unblock", json={})
+    assert r.status_code == 200
+    assert r.get_json()["needs_approval"] is True
+
+    r = c.post("/api/v1/admin/users/u@x.io/approve",
+               json={"group": "spec-writers"})
+    assert r.status_code == 204
+
+    listing = c.get("/api/v1/admin/users").get_json()
+    u = next(x for x in listing if x["username"] == "u@x.io")
+    assert u["status"] == "active"
+    assert "spec-writers" in u["groups"]
 
 
 def test_promote_adds_admins(fake_cognito):

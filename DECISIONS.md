@@ -1035,3 +1035,56 @@ fails a test instead of silently making the descriptive 413 unreachable again.
   rows already store a plaintext `email` attribute beside `email_hash`, so the hash's salt buys no
   confidentiality against a table leak. Decide whether `email_hash` is a privacy control or just a
   deterministic key before paying for a rotation.
+## HA-5-UNBLOCK — 2026-07-26 — Unblock re-enables only; restoring `spec-*` groups stays a deliberate act
+
+**The gap.** `block`/`reject` do two things: disable the Cognito account AND strip every `spec-*`
+group. `POST /api/v1/admin/users/{u}/unblock` undid only the first, so a re-enabled agent/human came
+back **enabled but group-less** — indistinguishable from `pending`, able to authenticate but
+authorized for nothing — until an admin remembered to re-run `/approve` or `/promote`. Discovered
+during AUTH-11.
+
+**Two candidates.** (a) Snapshot the stripped groups at block/reject time and restore them on
+unblock. (b) Keep the behaviour and make the required follow-up explicit + surfaced.
+
+**DECISION — (b).** Unblock re-enables the account ONLY; it never re-grants a group. Rationale:
+
+1. **Least privilege.** Blocking is often a response to compromise or misbehaviour. Auto-restoring
+   the prior groups — `spec-admins` included — would hand privilege back to a previously-blocked
+   principal *without review*, as a side effect of a button whose meaning is "let them log in
+   again". Re-approval is the deliberate, attributable act; it should stay one.
+2. **There is no natural place for the snapshot.** Cognito has no per-user slot for it short of a
+   pool **custom attribute** — an `infra/` pool-schema change, and Cognito custom attributes can
+   never be removed from a pool once added. The alternative is a new DynamoDB item type, which under
+   this project's backend-parity rule must land in BOTH storage adapters. That is real, permanent
+   surface (new persisted authz state, a new thing to back up and reason about) bought for a feature
+   whose security delta is negative.
+3. **Snapshot semantics have no good answer.** A second `block` on an already-blocked user would
+   snapshot an *empty* group set and destroy the real snapshot. A snapshot goes stale if group
+   policy changes while the user is blocked. And a block performed out-of-band (AWS console,
+   `AdminDisableUser`) leaves no snapshot at all — so restore-on-unblock would sometimes restore and
+   sometimes not. **Non-determinism in an authz path is worse than a consistent "no".**
+
+**What ships instead — the follow-up is made impossible to miss.** "Documented" alone would not have
+closed this task:
+
+- **API.** `POST /admin/users/{u}/unblock` returns **200** with `{username, enabled, status, groups,
+  needs_approval}` instead of a bare `204`. `needs_approval: true` states outright that the account
+  is enabled but holds no `spec-*` group and still needs `/approve` (or `/promote`). `status` is
+  derived exactly as `GET /admin/users` derives it, so the two agree. Schema `AdminUnblockOut`
+  (`app/schemas.py`) carries it into the OpenAPI document, which is the agent-facing contract.
+- **UI.** The post-unblock toast reads "still pending: Approve to re-grant access" when
+  `needs_approval`. More importantly, the **Agents panel gained an Approve control** — it had none,
+  so an unblocked *agent* could not be re-granted from the dashboard at all (the Users table already
+  grows an Approve button when a row derives to `pending`). It grants `spec-writers` (what an agent
+  needs to claim/complete tasks) behind a confirm.
+
+**Costs accepted.** (i) Unblock now makes one extra Cognito call (`AdminListGroupsForUser`) to report
+the true post-state rather than asserting a guess — an admin-only, non-hot path. (ii) The `204 -> 200`
+change is a response-contract change: the only in-repo consumer is `ui/src/api/client.ts`, and an
+older client that ignores the body still works, so the UI and API may deploy independently.
+
+**No storage-layer change, therefore no backend-parity work:** this is entirely in the Cognito-admin
+blueprint. **Tests** (`tests/test_admin_users.py`) lock the decision rather than just the shape — a
+future "helpfully restore the groups" implementation fails
+`test_unblock_does_not_restore_stripped_groups`, which blocks a `spec-admins`+`spec-writers` user and
+asserts that after unblock the pool records **no** group-add call and the user is still group-less.
