@@ -282,7 +282,6 @@ optimistic-lock/412 contract — passes identically on both backends.
 | `SIGNUP_RATELIMIT_MAX` | `5` | Max requests per source IP per window before a 429, for `POST /signup` and (independently) `GET /validate`. |
 | `SIGNUP_RATELIMIT_WINDOW_S` | `60` | The fixed per-IP rate-limit window, in seconds. |
 | `TURNSTILE_SECRET` | _(none)_ | Cloudflare Turnstile server-side secret. Set ⇒ `POST /signup` verifies the submitted `turnstile_token` server-side (a failed/absent token is silently dropped as a bot, still returning the uniform 202). Unset (dev default) ⇒ the Turnstile check is skipped entirely. |
-| `SIGNUP_PEPPER` | _(none)_ | Optional pepper for `email_hash` (`HMAC-SHA256(pepper, email)` instead of a plain `SHA-256`), defeating offline dictionary reversal of a leaked signups table. Must match between the app and the signup worker Lambda. Unset ⇒ a plain SHA-256 hash (fine for local dev). |
 | `SIGNUP_VALIDATE_BASE_URL` | _(empty)_ | Base URL the signup worker prefixes to the magic-link validation URL it emails (e.g. `https://spec.elasticninja.com/validate?token=...`); empty ⇒ a relative link. |
 | `SIGNUP_ENFORCE_ORIGIN` | `false` | When `true` AND `SIGNUP_ALLOWED_ORIGINS` is non-empty, `POST /signup` requires the `Origin` (or `Referer` host) to match one of the allowed origins, else 403. Off by default (dev). |
 | `SIGNUP_ALLOWED_ORIGINS` | _(empty)_ | Comma-separated exact-match origin allow-list used only when `SIGNUP_ENFORCE_ORIGIN=true`, e.g. `https://spec.elasticninja.com`. |
@@ -292,6 +291,9 @@ optimistic-lock/412 contract — passes identically on both backends.
 | `COGNITO_ISSUER` | _(empty)_ | OIDC issuer for Cognito RS256 JWT auth (AUTH-2/AUTH-10). When set, takes precedence over `API_KEYS`. Authorization is by Cognito group membership (`AUTH_GROUPS_CLAIM`, `AUTH_GROUP_READ`/`WRITE`/`ADMIN`), not scopes. See `AGENTS_API.md` → "Authentication" and `.env.example` for the full `COGNITO_*`/`JWKS_*`/`AUTH_GROUP_*` knob set. |
 | `CORS_ORIGINS` | _(empty)_ | Comma-separated exact-match browser-origin allow-list for the dashboard (AUTH-7). Empty ⇒ CORS off. `*` is never honoured. |
 | `AGENT_CREDENTIALS_SECRET_ARN` | _(empty)_ | **Agent-side, not server.** Secrets Manager ARN holding the `agent-credentials` secret (pool id, client id, region, and a map of agent usernames to passwords/groups); read by `scripts/agent_token.py` to authenticate an agent user against a deployed server. Prefer this over the inline `AGENT_*` fields. |
+
+Note: the `email_hash` pepper (`SIGNUP_PEPPER`) is **not** an API knob — it's a signup worker Lambda
+env var only, managed by terraform (`infra/terraform/signups.tf`); the API never reads it.
 
 ### Secrets & tokens
 

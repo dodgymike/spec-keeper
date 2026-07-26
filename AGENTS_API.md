@@ -875,13 +875,14 @@ rejected row is a no-op that returns the current row.
 
 **Configuration knobs** (all unset by default so a local run degrades gracefully — see
 `.env.example` for the full set): `SIGNUPS_TABLE`, `SIGNUP_INTAKE_QUEUE_URL`,
-`SIGNUP_RATELIMIT_TABLE`/`MAX`/`WINDOW_S`, `TURNSTILE_SECRET`, `SIGNUP_PEPPER` (optional HMAC
-pepper for `email_hash`; falls back to a plain SHA-256), `SIGNUP_VALIDATE_BASE_URL`,
+`SIGNUP_RATELIMIT_TABLE`/`MAX`/`WINDOW_S`, `TURNSTILE_SECRET`, `SIGNUP_VALIDATE_BASE_URL`,
 `SIGNUP_ENFORCE_ORIGIN`/`SIGNUP_ALLOWED_ORIGINS`, `SES_FROM_ADDRESS`/`SES_CONFIG_SET` (reused
 from the HA-6 SES setup). Infra: `infra/terraform/signups.tf` + `signup_worker_lambda/` — the
 signups DynamoDB table, the rate-limit counter table, the SQS intake queue + DLQ, and the async
-signup worker Lambda. **Deferred, not shipped:** an S3 WORM audit bucket and peppered ip/ua
-fingerprints (documented as a follow-up, not built).
+signup worker Lambda, which holds its own worker-only `SIGNUP_PEPPER` (optional HMAC pepper for
+`email_hash`; falls back to a plain SHA-256) — the API process never reads it. **Deferred, not
+shipped:** an S3 WORM audit bucket and peppered ip/ua fingerprints (documented as a follow-up,
+not built).
 ## Jira integration (per-project, optional)
 
 The server can push task lifecycle events to Jira Cloud. Sync fires automatically on task create

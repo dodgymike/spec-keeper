@@ -1576,3 +1576,68 @@ to the server's `/events` endpoint.
   unset-vs-error. Security: honeypot now bounded (no pre-check memory amplification); limiter is
   observable + Turnstile-gated + soft-capped (not fully open) and NOT fail-closed (no legit-user DoS
   on a blip); `_log.warning` never echoes IP-derived secrets/tokens; soft-cap map is memory-bounded.
+## SIGNUP-PEPPER-DEADCFG — clear dead API-side `SIGNUP_PEPPER` config, CODE HALF (2026-07-26)
+
+Task `468868fe-13ea-4e1b-b00d-22418967fef2` (P3), **code half only** — the terraform half (removing
+the var from the API Lambda env in `lambda.tf`) is owned by a parallel aws-infra agent and was NOT
+touched here. Task deliberately left NOT-done on the Spec Server pending both halves; a note was
+added instead.
+
+- **Premise proven before deleting anything.** `grep -rn SIGNUP_PEPPER app/ tests/ scripts/ ui/`
+  returned ONLY the two config lines plus two docstring mentions in `app/signup.py`. The hashing
+  function `app/signup.py::email_hash()` has ZERO non-test call sites in `app/`; the only real caller
+  is the signup WORKER (`signup_worker_lambda/handler.py:189`, the sole writer of the signups table).
+  Every `email_hash` occurrence in `app/blueprints/signup.py` and `app/blueprints/admin.py` is a local
+  variable read off a DynamoDB row the worker already hashed. The API config was inert.
+- **Changed:** `app/config.py` (dropped `Config.SIGNUP_PEPPER` + its 3-line comment and the
+  `TestConfig.SIGNUP_PEPPER = None` baseline line); `.env.example` (the assignable `SIGNUP_PEPPER=`
+  slot replaced by a comment-only note — removing a slot a dev might paste the PROD worker pepper
+  into); `README.md` (row dropped from the API knob table + a clarifying note); `AGENTS_API.md`
+  (moved out of the API-knob enumeration into the infra sentence); `DECISIONS.md` (append-only
+  superseding entry).
+- **Deliberately NOT touched:** `app/signup.py` — it is the byte-identical vendored source of
+  `infra/terraform/signup_worker_lambda/signup.py` (which carries a "VENDORED COPY — keep in sync"
+  header); editing it would desync live worker hashing code. Also untouched: all of `infra/`,
+  `signup_worker_lambda/`, and the historical records `AGENT_LOG.md:327,1214` /
+  `SECURITY_DEEPDIVE.md:12,61,171` (dated audit snapshots, accurate when written).
+- **Tests — GREEN, executed on BOTH backends.** Docker is still broken here
+  (`cannot create user data directory: /home/mike/snap/docker/3505: Not a directory`), so the
+  coordinator stood the backends up without it: Postgres 16.2 on `127.0.0.1:55432` (dedicated DB
+  `specserver_test_pepper`, not shared with the other parallel agents) + DynamoDB Local on
+  `127.0.0.1:8000`. With `TEST_BACKENDS=postgres,dynamodb`:
+  - `pytest -q tests/test_signup.py tests/test_presignup.py` → **30 passed in 2.81s**. These are the
+    suites that would fail if the API-side pepper were NOT dead, so this is the real evidence for the
+    deletion.
+  - Widened to `+ tests/test_customauth_ratelimit.py tests/test_sec_hardening.py tests/test_auth.py`
+    → **75 passed in 6.72s**.
+  - `import app.config` succeeds with `hasattr(Config,'SIGNUP_PEPPER')` and
+    `hasattr(TestConfig,'SIGNUP_PEPPER')` both `False`.
+  (An earlier run before the backends came up was environment-blocked with
+  `OperationalError: ... port 5432 failed: Connection refused`; superseded by the green run above.)
+- **Chain:** implementer + test-engineer + reviewer + security ran (feature-runner).
+- **Reviewer: APPROVE-WITH-NITS** — premise independently re-verified by grep, atomic, boundaries
+  respected, markdown table intact; nits (AGENTS_API re-flow, DECISIONS append) applied.
+- **Security: PASS-WITH-NOTES**, no P0. Confirmed inertness at the PRE-diff `HEAD` too (only the two
+  removed assignments; zero readers — write-only dead config from the day it landed), so this is not
+  "deleted the consumer then called it dead". The API has no lookup-by-email access pattern at all:
+  `POST /signup` enqueues the PLAINTEXT normalized email to SQS (`app/blueprints/signup.py:157-163`)
+  and lets the worker hash it; validate is token-keyed; the admin bridge is `email_hash`-path-keyed.
+  Removing the assignable `.env.example` slot judged a net improvement (it invited pasting the PROD
+  worker pepper into a shared dev file). Additional P2s for later, all pre-existing and out of scope:
+  (a) `infra/terraform/lambda.tf:189-194` comment still claims the API pepper "MUST equal" the
+  worker's — stale and re-creates the footgun; the infra half must delete it. (b)
+  `SECURITY_DEEPDIVE.md:171` should record that the sampled value was the inert API-side copy, so the
+  P1 is not re-closed on stale evidence. (c) `app/blueprints/admin.py:919`/`:169` store an unpeppered
+  SHA-256 `email_binding` of a real email — the `_hash` docstring's "128 bits of entropy" rationale
+  holds for the invite CODE but not for an email's small enumerable keyspace; same threat class as
+  SEC-PII-1 on a different table. Worth its own task.
+- **P1 FOLLOW-UP RAISED FOR THE INFRA HALF (do not lose this).** SEC-PII-1's empty-pepper fallback is
+  wired to the WRONG process: `infra/terraform/lambda.tf:194` gives the API Lambda
+  `var.signup_pepper != "" ? var.signup_pepper : random_password.signup_pepper.result`, while the
+  worker — the only component that hashes — gets `var.signup_pepper` raw at
+  `infra/terraform/signups.tf:349`, and `security_secrets.tf:9` records the live var as EMPTY. So live
+  signup email hashes are likely UNSALTED SHA-256 today, even though `SECURITY_DEEPDIVE.md:171`
+  reports the fix "intact" (that audit read the API Lambda's env — precisely the inert copy). If the
+  infra half merely deletes the API var, `random_password.signup_pepper` goes unreferenced and
+  SEC-PII-1 vanishes; the fallback must MOVE to the worker env in the same apply, and re-keying
+  invalidates every existing hash, so the migration story needs stating.
