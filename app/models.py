@@ -74,6 +74,15 @@ class LeaseState(str, enum.Enum):
 # Open statuses that are eligible to be claimed by claim-next.
 CLAIMABLE_STATUSES = (TaskStatus.todo,)
 
+#: Statuses after which a task is FINISHED, so its lease must not be extendable
+#: (LOCK-10). ``complete`` clears ``owner``/``lease_expires_at`` outright, but
+#: ``POST /tasks/{id}/status`` does NOT — it only moves ``status`` — so without
+#: this set a task set ``done`` that way would keep a live, indefinitely
+#: heartbeat-able lease and go on showing up as in-flight work. ``blocked`` and
+#: ``deferred`` are deliberately NOT terminal: an agent can still hold, and keep
+#: beating on, a task it has parked.
+TERMINAL_STATUSES = (TaskStatus.done, TaskStatus.superseded, TaskStatus.cancelled)
+
 
 # --------------------------------------------------------------------------- #
 # Core tables

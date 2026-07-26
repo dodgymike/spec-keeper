@@ -12,6 +12,7 @@ from flask.views import MethodView
 from flask_smorest import Blueprint, abort
 
 from ..helpers import (
+    current_identity,
     etag_headers,
     expected_version_from_request,
     require_project_perm,
@@ -33,6 +34,7 @@ from ..schemas import (
     TaskOut,
     TaskPatch,
     TaskQuery,
+    TaskRenewIn,
 )
 
 blp = Blueprint(
@@ -150,6 +152,75 @@ class TaskRelease(MethodView):
         """Release a claimed task without completing it (back to todo)."""
         require_project_perm(slug, "write")
         task = current_app.storage.release_task(slug, ident, data["reset_to"])
+        return task, 200, etag_headers(task)
+
+
+def _renew_agent(data: dict) -> str:
+    """Resolve who the renew is FOR — an OWNERSHIP check, not an identity one.
+
+    This deliberately differs from ``locks.py::_holder_for_mutation``, which
+    lets the VERIFIED identity always outrank the request body. It cannot do
+    that here: a task lease's holder is ``tasks.owner``, an agent SLUG this
+    system never authenticates. ``claim-next`` takes that slug straight from
+    the request body (``ClaimNextIn.agent``) and ``PATCH /tasks/{id}`` can set
+    ``owner`` outright — there is no verified principal to derive it from. A
+    Cognito agent's ``username`` is a project-namespaced email alias
+    (``app/blueprints/enroll.py::_provisioned_username``), not the slug, so it
+    cannot be trusted to equal ``owner`` either.
+
+    So renew checks that the CALLER'S ASSERTED agent equals the task's stored
+    ``owner`` (enforced by ``renew_task_lease``'s guarded write, not here); the
+    verified identity is used only as a convenience DEFAULT when the body omits
+    ``agent``, exactly like a client that already knows its own slug would.
+
+    Residual risk, and its bound: a project WRITER can extend another agent's
+    task lease by naming it in the body, which can only DELAY that task's
+    automatic reclaim by claim-next — it can never let the writer take the
+    task. The same writer can already release/complete/re-own ANY task today
+    with no identity check at all, so this adds no new capability. The proper
+    fix — binding agent slugs to verified principals across claim/patch-owner/
+    renew — is filed as a follow-up and belongs to the whole task surface, not
+    to this one route."""
+    asserted = (data.get("agent") or "").strip()
+    if asserted:
+        return asserted
+    identity = current_identity() or {}
+    inferred = identity.get("username") or identity.get("sub")
+    if inferred:
+        return str(inferred)
+    abort(422, message=(
+        "'agent' is required: the server has no verified caller identity to "
+        "infer the lease holder from."
+    ))
+
+
+@blp.route("/<ident>/renew")
+class TaskRenew(MethodView):
+    @blp.arguments(TaskRenewIn)
+    @blp.response(200, TaskOut)
+    @blp.alt_response(409, description=(
+        "code=lease_not_held — not the owner, no lease, or already expired."))
+    def post(self, data, slug, ident):
+        """Heartbeat: extend your claimed task's lease.
+
+        Call this at least every ``LEASE_DEFAULT_TTL / 3`` while you work a
+        claimed task. 200 returns the task with its extended
+        ``lease_expires_at``. 409 (``lease_not_held``) means you are not the
+        owner, there is no active lease, or it already expired — on 409 STOP
+        working the task and re-claim it via ``claim-next`` rather than
+        assuming you still hold it.
+
+        Deliberately does NOT honour ``If-Match`` and does NOT bump
+        ``version`` (unlike ``patch``/``complete``/``status``): the heartbeat
+        does not change the task's versioned semantic state, and bumping it on
+        every renew would invalidate every agent's cached ETag. Its
+        concurrency control is the owner+liveness guard in the storage layer,
+        not optimistic locking. The ETag header is still returned (unchanged)
+        so callers can keep treating the response like any other task
+        response."""
+        require_project_perm(slug, "write")
+        task = current_app.storage.renew_task_lease(
+            slug, ident, agent=_renew_agent(data), lease_ttl=data.get("lease_ttl"))
         return task, 200, etag_headers(task)
 
 

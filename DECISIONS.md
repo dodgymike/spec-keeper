@@ -1175,3 +1175,103 @@ validator should be derived from those config knobs. The UI call site carries an
   wins, the Cognito branch fails closed with 401, and the body is reached only when no per-principal
   identity exists at all. The original defect here was the comments claiming otherwise; they now say
   what the code does.
+
+## LOCK-10 — 2026-07-26 — The task-lease heartbeat (`POST /tasks/{id}/renew`)
+
+- **A heartbeat does NOT bump `tasks.version`** (and writes no change-log entry, and does not touch
+  `updated_at`). `version` is the ETag behind `If-Match`, and a beat lands every
+  `LEASE_DEFAULT_TTL / 3` per in-flight task: bumping it would invalidate every agent's cached ETag
+  several times an hour and turn the next honest `PATCH`/`complete` into a spurious 412, and writing
+  a change entry per beat would flood the UI delta feed with churn that changes nothing a human
+  reads. Extending a lease is a LIVENESS signal, not a change to the task's versioned semantic
+  state. This is the same carve-out `record_jira_sync` already has (D2), applied for the same
+  reason, and it is why renew also does not honour `If-Match`: its concurrency control is the
+  owner+liveness guard inside the single guarded write, not optimistic locking. The ETag is still
+  returned on the 200 — unchanged — so the response stays interchangeable with every other task
+  response.
+
+  Consequence accepted, stated precisely (an earlier draft of this entry said "nothing in the UI
+  acts on that field", which the reviewer correctly showed is FALSE): `lease_expires_at` IS in the
+  delta snapshot (`app/storage/changelog.py`), and three views do render lease state —
+  `ProjectsPage`'s `countStalled` ("an agent grabbed it and went silent") keys entirely on an
+  expired lease, and `CoordinationPage`/`ProjectDetailPage` show a lease countdown. What makes the
+  carve-out safe is narrower: all three of those use `useLiveRefresh` (a full refetch), and the only
+  `useDeltaRefresh` consumer, `ProgressPage`, renders no lease state. So a delta-rebuilt view would
+  show a stale `lease_expires_at` until the task's next real mutation — meaning the first person to
+  move a lease-rendering view onto the delta feed will see a false "stalled" badge on a healthily
+  heartbeating task, and must add the lease to that view's refresh path. Note also the disanalogy
+  with `record_jira_sync`: its two fields are NOT in `task_snapshot`, so its carve-out loses nothing,
+  whereas renew's does mutate a snapshot field. The alternative — a change entry per beat — was
+  worse.
+
+- **An expired lease is 409, never re-established.** Renew's guard is `owner = :agent AND
+  lease_expires_at > now`, so a beat that arrives late fails instead of pushing the expiry out. This
+  is the whole point of the task: once the lease has expired, `claim-next` may ALREADY have handed
+  the task to another agent, and a renew that silently revived it would leave two agents both
+  believing they hold it — exactly the double-work LOCK-10 exists to prevent. The paused agent is
+  told to stop and re-claim. The same reasoning as the resource-lease renew (LOCK-4), and the two
+  are deliberately implemented as twins.
+
+- **Renew's `agent` is an OWNERSHIP assertion, checked against `tasks.owner` — the opposite
+  body-vs-identity precedence to `locks.py::_holder_for_mutation`, on purpose.** A resource lease's
+  `holder` is derived from the verified token because it can be: the lease is created by the same
+  authenticated call. A TASK lease's holder cannot be, because `tasks.owner` is an agent SLUG that
+  this system never authenticates — `claim-next` takes it straight from the request body
+  (`ClaimNextIn.agent`), `PATCH /tasks/{id}` can set `owner` outright, and a Cognito agent's
+  `username` is a project-namespaced email alias (`enroll.py::_provisioned_username`), not the slug.
+  Deriving the holder from the token would therefore reject the heartbeat for essentially every real
+  agent whose credential name differs from the slug it claims under — a heartbeat that always 409s
+  is worse than none. So renew checks the caller's asserted `agent` against the stored `owner`
+  (inside the guarded write), and uses the verified identity only as the default when the body omits
+  `agent`. Residual risk, stated plainly: a project WRITER can extend another agent's task lease by
+  naming it, which can only DELAY that task's automatic reclaim — it cannot take the task, and that
+  same writer can already `release`, `complete` or re-`owner` ANY task with no identity check at all.
+  This route adds no capability that the task surface did not already grant. The real fix — binding
+  agent slugs to verified principals across `claim-next`, `PATCH owner` and `renew` together — is
+  filed as a follow-up, because doing it for renew alone would buy nothing.
+
+- **LOCK-10: the heartbeat TTL is CLAMPED to `LEASE_MAX_TTL` (new, 3600 s), not merely validated.**
+  Three reviewers independently found the same P1: `lease_ttl` had only `Range(min=1)`, so a
+  schema-valid `10**12` reached `timedelta(seconds=...)` and raised `OverflowError` — an unhandled
+  **500 from valid-per-schema input** — while a merely large value (`10**11`) succeeded and pushed a
+  task's lease to the year 5195. That is worse than a crash: `claim-next`'s expired-lease reclaim is
+  the ONLY thing that returns an abandoned task to the pool, so an uncapped renew lets any project
+  writer switch the safety net off permanently, on the one route agents call in a LOOP. Fixed by
+  clamping (not rejecting) through the existing `locks.clamp_ttl` in BOTH adapters against a new
+  `LEASE_MAX_TTL` — the task-lease twin of `LOCK_MAX_TTL`, and the same clamp-don't-reject contract.
+  `ClaimNextIn.lease_ttl` has the identical unbounded hole and is *worse* (no validation at all); it
+  is pre-existing, deliberately left alone here, and filed as a follow-up rather than fixed in a
+  task that is supposed to add one endpoint.
+
+- **LOCK-10: renew returns `lease_expires_at` as AWARE UTC on both backends, even though the rest of
+  the task surface does not.** `tasks.lease_expires_at` is `TIMESTAMP WITHOUT TIME ZONE`
+  (`app/models.py`), so a value re-read from Postgres serialises as `...T12:35:00` while DynamoDB
+  serialises `...T12:35:00+00:00`. For most fields that is a cosmetic pre-existing wart; on THIS
+  endpoint it is a functional parity break, because the canonical heartbeat client computes
+  `fromisoformat(lease_expires_at) - now(timezone.utc)` to schedule its next beat — which raises
+  `TypeError` on one backend and works on the other. The Postgres adapter therefore normalises the
+  `RETURNING` value through `locks.as_utc` before returning the DTO. The whole-surface fix (making
+  the column `timezone=True`, which also fixes `GET /tasks`) needs a migration and is filed as a
+  follow-up — and that Alembic revision MUST be reserved via `POST /reservations`, never
+  read-max-plus-one.
+
+- **LOCK-10: renew writes no audit event, and that is a deliberate, contested trade.** Every
+  adjacent lease transition emits one (`claimed`, `completed`), so renew is now the only lease-state
+  change with no trace — which is precisely what makes the "a writer can pin someone else's lease"
+  residual risk hard to detect. It is left out because the obvious fix is worse: DynamoDB event items
+  carry no `ttl` attribute, so they are retained forever in the project's partition, and one event
+  per in-flight task per `TTL/3` is unbounded item growth on an already-hot PK. Filed as a follow-up
+  with the cheap targeted alternative the security review proposed: emit `lease_renewed` ONLY when
+  the asserted `agent` differs from the verified identity (i.e. only the anomaly), or only on the
+  409.
+
+- **LOCK-10: a FINISHED task's lease cannot be renewed — `TERMINAL_STATUSES` is a term in both
+  guards.** `complete_task` clears `owner` and `lease_expires_at`, but `POST /tasks/{id}/status
+  {"status":"done"}` moves only `status` — so before this term, a task set done that way kept a live
+  lease that its owner could heartbeat forever, and it went on looking like in-flight work to
+  `GET /tasks?owner=me` and the Coordination view (the reliability review reproduced the 200 on both
+  backends). `done`/`superseded`/`cancelled` are terminal; `blocked` and `deferred` deliberately are
+  NOT — parking a task does not release it, and an agent holding a blocked task must still be able
+  to beat. The alternative fix (make `set_status` close the lease for terminal statuses, so the
+  existing guard would suffice) is the tidier one but changes an existing endpoint's behaviour, so it
+  was left as a follow-up: this task adds a guard term, it does not redefine `set_status`.
