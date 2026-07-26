@@ -940,3 +940,14 @@ Task `UI-DELTA-11` (`612faa37-f997-404a-b75e-b04fa7a9d1f1`) flipped `todo` → `
 Spec Server status endpoint (not `done` — no code/infra was touched, no `dynamo-gsi` reservation was
 taken, per its own acceptance criterion permitting closure-by-deferral). If a future access pattern
 needs a raw `updated_at` range scan independent of the changelog, revisit with fresh numbers.
+
+- **The signup pepper lives with its single writer (the worker), not on the API Lambda
+  (2026-07-26, task 468868fe).** `email_hash()` is computed in exactly one place — the signup
+  worker, the sole writer of the signups table. The API Lambda's `SIGNUP_PEPPER` was never read by
+  any code path, so it was removed from `lambda.tf`, and with it `random_password.signup_pepper`
+  in `security_secrets.tf`, whose only consumer it was. Two independent pepper sources for one hash
+  domain is a correctness hazard: a future "let's make these match" edit onto the worker silently
+  orphans every `email_hash` already stored. One writer, one pepper, one variable
+  (`var.signup_pepper`, wired only at `signups.tf:420`). Note this does NOT resolve SEC-PII-1: the
+  worker's pepper is empty in prod, so hashes are currently unsalted — fixing that requires a
+  re-hash migration, tracked separately.

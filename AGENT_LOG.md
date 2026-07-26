@@ -1620,3 +1620,39 @@ to the server's `/events` endpoint.
 - **Proof:** `curl -sH "Authorization: Bearer $TOK" https://api.spec.elasticninja.com/api/v1/
   projects/spec-server/tasks/612faa37-f997-404a-b75e-b04fa7a9d1f1` → `"status":"deferred"`,
   `status_note` cites the measured numbers, `version: 2`.
+
+## 2026-07-26 — aws-infra — 468868fe (SIGNUP_PEPPER footgun cleanup, TERRAFORM HALF)
+
+- **Task:** `468868fe-13ea-4e1b-b00d-22418967fef2` (P3, SECURITY) — remove the dead API-side
+  `SIGNUP_PEPPER`. This entry covers the **terraform half only**; the `app/config.py` half is owned
+  by a parallel feature-runner. Task deliberately left `todo` (needs both halves; the orchestrator
+  reconciles).
+- **Ground truth re-verified before editing:** `grep -rn "email_hash(" app/` returns **zero
+  callers** — `app/signup.py:149` defines `email_hash()` and nothing in the API invokes it; the only
+  writer of the signups table is `infra/terraform/signup_worker_lambda/handler.py`. So the API
+  Lambda's `SIGNUP_PEPPER` was dead config.
+- **Change (terraform only, NOT applied):**
+  - `infra/terraform/lambda.tf` — dropped `SIGNUP_PEPPER` from `aws_lambda_function.app`'s env and
+    replaced the SEC-PII-1 comment block with a "no pepper here, deliberately" rationale that
+    explains where the pepper actually lives (with its single writer) and why re-adding it is a
+    footgun.
+  - `infra/terraform/security_secrets.tf` — removed `random_password.signup_pepper`. The API Lambda
+    was its **only** consumer (the worker peppers from `var.signup_pepper` at `signups.tf:420` and
+    never referenced the generated value), so after the lambda.tf edit it was an orphaned secret
+    generator — and worse, a standing invitation to wire it onto the worker. Header comment
+    rewritten to cover only the remaining SEC-EDGE-1 origin-lock secret.
+  - `infra/terraform/signups.tf` **untouched** — the worker's pepper is unchanged, so no stored
+    `email_hash` is orphaned.
+- **Plan (not applied):** `Plan: 0 to add, 1 to change, 1 to destroy` — `aws_lambda_function.app`
+  updated in place (`SIGNUP_PEPPER` -> null, 28 other env vars unchanged) and
+  `random_password.signup_pepper` destroyed (state-only; `random_password` makes no AWS API call).
+  No other drift in the whole root module, i.e. live infra otherwise matches HEAD.
+- **Does NOT require an app redeploy:** the env-var removal is a Lambda *configuration* update
+  performed by `terraform apply` itself; the code artifact is unchanged.
+- **Reported, NOT fixed (new finding):** live `spec-server-dev-signup-worker` has
+  `SIGNUP_PEPPER = ""` (length 0) while `spec-server-dev-api` had a 48-char generated value —
+  i.e. **stored email hashes are unsalted plain SHA-256 today**, which is SEC-PII-1's actual
+  concern and was never fixed by the generated pepper. Not changed here: re-keying the worker
+  invalidates every existing `email_hash` and needs its own migration story. Filed as a new task.
+- **Chain:** aws-infra authored; `terraform fmt` + `terraform validate` clean. reviewer/security
+  not spawnable from a sub-agent — recommended to the orchestrator (justification per CLAUDE.md).

@@ -1,22 +1,27 @@
 # security_secrets.tf
 # =============================================================================
-# SEC-PII-1 (SIGNUP_PEPPER) + SEC-EDGE-1 (origin-lock secret) — Terraform wiring.
+# SEC-EDGE-1 (origin-lock secret) — Terraform wiring.
 #
-# Two strong secrets generated IN TERRAFORM STATE via the `random` provider
-# (already used by cognito.tf `random_password.agent`). They are NEVER placed in
+# A strong secret generated IN TERRAFORM STATE via the `random` provider
+# (already used by cognito.tf `random_password.agent`). It is NEVER placed in
 # tfvars, never printed, never committed:
-#   - signup_pepper : the HMAC pepper for the signups email_hash. SEC-PII-1: the
-#     live SIGNUP_PEPPER var is EMPTY, so email hashes are unsalted (offline
-#     dictionary-reversible). lambda.tf now falls back to this generated value so
-#     the pepper is NEVER empty. A provided var.signup_pepper (Secrets Manager /
-#     prod override) still wins; else this strong in-state pepper is used.
 #   - origin_lock : the Cloudflare<->app shared origin-header secret (SEC-EDGE-1).
 #     Cloudflare injects it on the `X-Origin-Lock` header via a Transform Rule;
 #     the app compares it to ORIGIN_LOCK_SECRET to reject requests that bypass
 #     the CDN. Read it out with `terraform output -raw origin_lock_secret` to
 #     configure the Cloudflare rule.
 #
-# `special = false` keeps both values env-var-safe (no quoting/escaping hazards
+# REMOVED: `random_password.signup_pepper` (was SEC-PII-1). It existed solely to
+# feed SIGNUP_PEPPER to the API Lambda, but no API code path computes an
+# email_hash — that happens only in the signup worker, the sole writer of the
+# signups table, which peppers from `var.signup_pepper` in signups.tf. A second,
+# differently-valued pepper generator was dead config and a footgun (aligning the
+# worker onto it would orphan every stored email_hash). SEC-PII-1's substantive
+# concern — `var.signup_pepper` being empty on the WORKER, i.e. unsalted hashes —
+# is NOT solved by this generator and is tracked as its own task, because
+# re-keying the worker requires a re-hash/migration plan.
+#
+# `special = false` keeps the value env-var-safe (no quoting/escaping hazards
 # in the Lambda environment block).
 #
 # SELF-CONTAINED on purpose (its own variable + output), so it stays merge-
@@ -24,13 +29,8 @@
 # =============================================================================
 
 # ---------------------------------------------------------------------------
-# Generated secrets (in-state; not tfvars, not printed).
+# Generated secret (in-state; not tfvars, not printed).
 # ---------------------------------------------------------------------------
-resource "random_password" "signup_pepper" {
-  length  = 48
-  special = false
-}
-
 resource "random_password" "origin_lock" {
   length  = 48
   special = false
