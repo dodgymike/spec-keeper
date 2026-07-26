@@ -95,6 +95,55 @@ Cognito-IDP JSON API directly via `fetch`, `connect-src` must include
 `https://cognito-idp.eu-west-1.amazonaws.com`). There is no separate Hosted-UI
 domain and no top-level navigation to Cognito.
 
+### Coordination view (LOCK-9)
+
+`/coordination` (`src/pages/CoordinationPage.tsx`) shows the exclusivity
+primitives the server exists to provide, across every project. It needs only
+`read` access and is deliberately NOT admin-gated — an operator who cannot see
+what is held cannot coordinate around it. Three sections:
+
+- **Task leases** — `in_progress` claims: which agent holds which task, and how
+  much of its lease is left.
+- **Resource leases** (LOCK-9) — advisory TTL locks on things *outside* the
+  server (`deploy:prod`, `worktree:/abs/path`, `path:app/...`), from
+  `GET /api/v1/projects/{slug}/locks`. Per row: resource, holder, a live
+  countdown, the granted `ttl_seconds`, `acquired_at`, the `fence` (the forensic
+  "which acquisition wrote this?" handle), the server's `state`, and the note.
+- **Reservations & counters** — the current collision-proof counter value per
+  namespace.
+
+Two deliberate choices in the resource-lease panel:
+
+- It lists with `include_expired=true` and filters the terminal
+  `released`/`broken` rows out client-side, keeping `active` + `expired`. The
+  server's default
+  live-only filter drops `expires_at <= now` — i.e. exactly the lapsed rows an
+  operator is looking for. The countdown is re-derived from `expires_at` against
+  the browser clock on every one-second tick, so it keeps counting down between
+  the 30s refetches.
+- An overdue lease is styled muted/inert, **never** as an error. Expiry is
+  enforced inline when the next caller acquires, so an unreaped row is hygiene,
+  not breakage; painting it red would train operators to ignore the colour that
+  should mean something.
+
+The per-row **Break** force-break (`DELETE .../locks/{resource}`) is shown only
+to `VITE_ADMIN_GROUP` members and only on a lease that is still held (breaking a
+lapsed one changes nothing — it is already acquirable, though the server's own
+`state=active` verdict also enables it, so clock skew cannot hide the escape
+hatch). It prompts for a reason, which is recorded in the audit event, and shows
+the `fence` so the acquisition being broken is identified by a plain integer even
+if the resource name renders deceptively. As everywhere else, the client-side gate
+is convenience only: the server re-checks the admin group on every break.
+
+One deliberate limitation: the client **refuses** to address a lease whose
+resource name contains a `.`-only path segment (`a/../x`). Such a name is
+acquirable server-side, but `new URL()` folds `.`/`..` segments away, so sending
+it could walk the admin's `DELETE` off the locks route entirely — and
+percent-encoding does not help, since the URL standard treats `%2e` as a dot for
+that check. Break such a lease with `curl` (which does not normalise), or just let
+its TTL expire. See `lockResourcePath`/`lockItemPath` in `src/api/client.ts` and
+the tests in `src/api/client.locks.test.ts`.
+
 ### Admin console (UI-9 / HA-5-UI)
 
 `/admin` is a signed-in-only route, gated client-side on the `VITE_ADMIN_GROUP`
