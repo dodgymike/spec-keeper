@@ -905,3 +905,38 @@ execute-api 403'd) are the current edge backstop.
 — a mismatch: the worker falls back to plain SHA-256 (SEC-7's flagged empty-default) AND its hashes
 would not match the API's peppered hashes. Value never printed. Tracked as follow-up **SEC-FIX-15-PEPPER**
 (set an identical strong pepper on both Lambdas via tfvars `signup_pepper`).
+
+## UI-DELTA-11 — adjudicated DEFERRED against UI-DELTA-12's measured numbers (2026-07-26)
+
+**Context.** UI-DELTA-11 (`?updated_after` on `list_tasks`/`list_epics` + a new DynamoDB
+`updated_at` GSI, `UI_DATA_LOADING_DEEPDIVE.md` §3 Option 2 / §7 item 11) was explicitly
+conditional on UI-DELTA-12's real payload measurements: "only implement if large-project resync
+cost justifies it." A prior task note (2026-07-24) had already reasoned it redundant under the
+chosen snapshot-in-changelog design (§5.1), but that reasoning predated the actual numbers being
+recorded in the deep dive.
+
+**Verification.** UI-DELTA-12's measurement commit (`35cb45e`, on `worktree-agent-a1b95aa696aeedbbb`)
+**is** merged into `main` (ancestor check confirmed; `UI_DATA_LOADING_DEEPDIVE.md` §10 and the
+`AGENT_LOG.md` UI-DELTA-12 entry are both present on `main`) — the measurements are not stranded on
+an unmerged branch. Verbatim local numbers (120-task seed project, `tests/test_delta_measurement.py`,
+run 2026-07-24): baseline full refetch 239,818 B (234.2 KB); idle head-poll 36 B = **0.015% of
+baseline (6,662x smaller)**; single-change delta 2,271 B = **0.95% of baseline (106x smaller)**.
+§10 also notes a production backlog (119 tasks) measured ~374 KB baseline — same order of magnitude,
+confirming the model transfers from the local harness.
+
+**Decision — DEFERRED, not implemented.** The measured numbers do not justify UI-DELTA-11:
+- The dominant cost this epic set out to kill — repeated full-payload polling, idle or not — is
+  already eliminated by the shipped changelog/delta design (UI-DELTA-3/5/6 delta feed, UI-DELTA-7/
+  8/9 client cache + checkpoint, UI-DELTA-10 batched head poll): idle ticks cost 36 B and mutated
+  ticks cost ~2.3 KB, independent of backlog size.
+- The only remaining case `?updated_after` + an `updated_at` GSI would help is a **full resync**
+  after a client's cursor falls behind `min_retained_seq` (long-offline tab / TTL pruning) — already
+  a rare, bounded event, and already handled by UI-DELTA-9's capture-head-before-paginate fallback.
+- Paying a **permanent** DynamoDB write-amplification cost (an extra GSI write on every task
+  mutation, forever) to shave a **rare, already-mitigated** read path is not justified by these
+  numbers.
+
+Task `UI-DELTA-11` (`612faa37-f997-404a-b75e-b04fa7a9d1f1`) flipped `todo` → `deferred` via the
+Spec Server status endpoint (not `done` — no code/infra was touched, no `dynamo-gsi` reservation was
+taken, per its own acceptance criterion permitting closure-by-deferral). If a future access pattern
+needs a raw `updated_at` range scan independent of the changelog, revisit with fresh numbers.
