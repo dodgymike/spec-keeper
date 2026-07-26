@@ -2327,3 +2327,53 @@ lease-taking prompts.
 
 Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01MZTZvvdGZHimCTEj1KJmEd
+## 2026-07-26 — test-engineer — LOCK-5: the adapter-parity suite for resource leases (task
+`5335ab9b-5901-4342-801b-b71077023059`, P0-for-merge)
+
+- **What:** `tests/test_locks_parity.py` (new) — the eight required cases from
+  `AGENT_MUTEX_DEEPDIVE.md` §4.8's numbered list, driven THROUGH THE HTTP API ONLY (never
+  `current_app.storage` directly) so the parametrised `app` fixture (`tests/conftest.py`) runs
+  every one against BOTH the Postgres and DynamoDB adapters, plus a `@pytest.mark.postgres_only`
+  pure-ORM concurrency test mirroring `tests/test_claim.py` (reaches past the storage port into
+  `db.session`/`ResourceLock` directly). Two extra regression-lockdown cases cover the LOCK-4
+  reviewer's findings (leading-`/` 308-redirect trap; one `Idempotency-Key` reused across two
+  different resources).
+- **Forcing genuine thread overlap (case 1, the headline guarantee):** `test_single_winner_acquire_across_threads`
+  uses a `threading.Barrier(8)` — every worker thread opens its OWN `app.test_client()` (a shared
+  client is not thread-safe) and blocks on `start.wait()` until all 8 have arrived, so all 8 `POST
+  /locks` calls are released in the same instant instead of trickling in one at a time. A
+  read-then-write (non-atomic) acquire would let more than one thread observe "free" under that
+  simultaneous release and either double-win or report inconsistent holders in the losers' 409
+  bodies; the test asserts exactly one 201, seven 409s, and that ALL seven 409 bodies name the
+  SAME holder+fence as the one winner. The same barrier pattern is reused for the postgres_only
+  ORM-level test.
+- **Result — both backends, exactly the required matrix:**
+  `TEST_BACKENDS=postgres,dynamodb DYNAMODB_ENDPOINT_URL=http://127.0.0.1:8001 pytest -q
+  tests/test_locks_parity.py` → **21 passed, 1 skipped** (the skip is the postgres_only test's
+  DynamoDB param, correctly self-skipped by `_backend_guard`) — repeated 3x back-to-back with no
+  flakiness. Full suite (`pytest -q tests/`) → **854 passed, 77 skipped**, i.e. exactly the
+  pre-existing baseline (**833 passed, 76 skipped**, measured on this checkout with
+  `--ignore=tests/test_locks_parity.py`; close to but not identical to the deepdive's stated `830/76`,
+  most likely upstream drift from other parallel agents' merges — not a regression caused by this
+  task) **plus** this file's 21 passed + 1 skipped, with zero collateral failures elsewhere.
+- **No divergence found between the adapters.** Every one of the eight required cases plus both
+  regression cases passed identically on Postgres and DynamoDB Local on the first attempt — the
+  storage layer landed at `40aca19`/LOCK-3 and the HTTP surface at LOCK-4 already honour the parity
+  rule; this suite is the proof, not a bug hunt that found something to fix.
+  One test (`test_force_break_requires_admin`) needed a fix mid-development: the initial draft left
+  `COGNITO_ISSUER` set for the post-force-break renew call, so the body-supplied `holder` was
+  correctly ignored (401, "no verified caller identity") rather than reaching the intended
+  `409 lock_not_held` assertion — a test bug in my first draft, not a product bug. Fixed by
+  restoring `COGNITO_ISSUER` to `None` before that renew call, isolating the assertion to "the
+  broken lease correctly refuses its old holder" rather than mixing in a second, already-covered
+  concern (auth mode).
+- **All eight required cases implemented; none skipped or watered down.** No case revealed a
+  behaviour that only holds on one backend.
+- **Files:** `tests/test_locks_parity.py` (new, 12 test functions × up to 2 backend params = 22
+  collected items). No production code touched — `AGENT_MUTEX_DEEPDIVE.md` says everything under
+  test (storage layer + HTTP surface) was already on `main` before this task.
+- **Chain:** test-engineer only, per the task description (a pure test-authoring task against
+  already-merged code). Reviewer/security were not separately invoked for this test-only change;
+  recording that here as the one-line justification the protocol requires for a variant chain.
+- **Not in scope, untouched:** LOCK-6 (agent prompts), LOCK-7 (reaper), LOCK-8 (docs). Nothing
+  deployed.
