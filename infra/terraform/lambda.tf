@@ -189,9 +189,10 @@ resource "aws_lambda_function" "app" {
       # invites someone to "align" the worker onto it, which would silently
       # orphan every email_hash already stored in the signups table. The pepper
       # lives with its single writer. Do not re-add it here.
-      # (SEC-PII-1's real concern — the WORKER's pepper being empty, i.e.
-      # unsalted hashes — is tracked separately; fixing it needs a re-hash
-      # migration story, not a second copy of the variable.)
+      # (SEC-PII-1's real concern — the WORKER's pepper being empty in prod, i.e.
+      # unsalted hashes — is OPEN and tracked as task f63fe523-2bbd-4195-82b6-
+      # 7d24ec89ef4a. Fixing it needs a re-hash migration, because pk =
+      # SIGNUP#<email_hash>, not a second copy of the variable here.)
       SIGNUPS_TABLE             = aws_dynamodb_table.signups.name
       SIGNUP_INTAKE_QUEUE_URL   = aws_sqs_queue.signup_intake.url
       SIGNUP_RATELIMIT_TABLE    = aws_dynamodb_table.signup_ratelimit.name

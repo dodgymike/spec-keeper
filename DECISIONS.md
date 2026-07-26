@@ -968,3 +968,21 @@ needs a raw `updated_at` range scan independent of the changelog, revisit with f
   to accept: rolling this back may not recover the same domain name. Also learned — the AWS
   provider's `callback_urls`/`logout_urls`/`allowed_oauth_*` are Optional+**Computed**, so *deleting*
   those arguments is a no-op; they must be set to `[]` to actually clear.
+
+- **CORRECTION to the entry above (2026-07-26, same day): `random_password.signup_pepper` is KEPT.**
+  The preceding entry said the generator was removed along with the API Lambda's dead
+  `SIGNUP_PEPPER`. That was reverted before anything was applied. Removing the API-side wiring is
+  right; deleting the generator is not, because it would erase the last trace of SEC-PII-1 from the
+  stack while the finding is still OPEN — the signup worker, the only component that computes
+  `email_hash()`, gets the raw `var.signup_pepper`, which is EMPTY in prod (verified live:
+  `spec-server-dev-signup-worker` `SIGNUP_PEPPER=""`). The resource therefore stays in
+  `security_secrets.tf` as a deliberately UNREFERENCED resource carrying the explanation. Corollary
+  worth remembering: "unreferenced" is not the same as "dead" — an unreferenced resource can be the
+  only remaining marker that a security task is unfinished, and `terraform plan` will never remind
+  you of it. Corollary two: the pepper must NOT simply be wired onto the worker, because
+  `pk = SIGNUP#<email_hash>` means introducing a pepper re-keys every stored record and
+  approve/reject would 404 on existing signups; that cutover is task `f63fe523-2bbd-4195-82b6-
+  7d24ec89ef4a`. Finally, note the pepper is arguably the wrong thing to argue about: the signups
+  rows already store a plaintext `email` attribute beside `email_hash`, so the hash's salt buys no
+  confidentiality against a table leak. Decide whether `email_hash` is a privacy control or just a
+  deterministic key before paying for a rotation.

@@ -1799,3 +1799,40 @@ Pre-change values, captured verbatim: domain `spec-server-auth-cq2fvv` (pool `$C
 - **Trigger to revisit:** the first time `JIRA_*` appears in the app Lambda env, or a `JIRACFG`
   item appears in the table, this task becomes blocking and must be done BEFORE Jira is enabled.
 - **Chain:** aws-infra only (read-only verification; no code, no infra, no terraform run).
+
+### 2026-07-26 — aws-infra — CORRECTION to the 468868fe terraform half
+
+Mid-task course correction from the coordinator (P1 confirmed by two reviewers on the code side):
+deleting `random_password.signup_pepper` because it became unreferenced would erase SEC-PII-1 from
+the stack entirely while the real finding is still open — turning a cosmetic cleanup into a silent
+security regression.
+
+- **Nothing had been applied.** Item 1 was plan-only throughout, and the item-2 (`db3f4963`) apply
+  was deliberately `-target`ed at the four Cognito/CloudFront addresses. Verified after the fact:
+  `terraform state list` still shows `random_password.signup_pepper`, and the live
+  `spec-server-dev-api` still carries `SIGNUP_PEPPER` (length 48). **No rollback was required.**
+- **Corrected:** `random_password.signup_pepper` is restored in `security_secrets.tf`, retained on
+  purpose as an UNREFERENCED resource, with a comment block that says exactly that, records the
+  live evidence (`spec-server-dev-signup-worker` `SIGNUP_PEPPER=""`, length 0), warns that
+  `terraform plan` will never show it changing, and forbids wiring it onto the worker without the
+  re-hash cutover (`pk = SIGNUP#<email_hash>`, so a pepper re-keys every existing record and
+  approve/reject would 404). The file header now reads "SEC-PII-1 (signup pepper — UNRESOLVED)".
+- **Unchanged and still correct:** removing the dead `SIGNUP_PEPPER` from the API Lambda env.
+  `lambda.tf`'s comment no longer contains the "MUST equal the worker's pepper" claim that
+  re-created the footgun; it now names the open task `f63fe523-2bbd-4195-82b6-7d24ec89ef4a`.
+- **Pending plan for item 1 is now `Plan: 0 to add, 1 to change, 0 to destroy`** — the API Lambda
+  env-var removal and nothing else. (Terraform also reports the output `cognito_hosted_ui_domain ->
+  null`; that is residue of the `-target`ed item-2 apply not refreshing outputs, and settles on the
+  next full apply. No resource impact.)
+- **On the priority of `f63fe523`:** agreed it is under-prioritised as a *finding*, but it should be
+  re-scoped before it is re-ranked. The signups rows store a **plaintext `email` attribute next to
+  `email_hash`** (verified: item attributes are `created_at, email, email_hash, gsi1pk, gsi1sk, pk,
+  resend_count, sk, status, ttl, updated_at`). Anyone who can read the table already reads the
+  address in cleartext, so peppering the hash adds no confidentiality against that threat model —
+  rotating the pepper alone would be theatre. The genuine P1 is "plaintext email at rest in the
+  signups table"; the pepper question is downstream of deciding whether `email_hash` is a privacy
+  control or merely a deterministic key. Both are written into the task description.
+- **Also flagged, NOT edited (belongs to the security agent):** `SECURITY_DEEPDIVE.md:171` attests
+  "`SIGNUP_PEPPER` | *(set)* | prior-round fix intact". That attestation sampled the inert API-side
+  copy and is FALSE for the component that actually hashes. It should be corrected by whoever owns
+  that audit record rather than silently rewritten by infra.
