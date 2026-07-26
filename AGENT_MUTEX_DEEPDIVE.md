@@ -466,6 +466,27 @@ Where two are genuinely unavoidable, acquire in **ascending rank** and release i
 | 3 | `worktree` | `worktree:/abs/path` |
 | 4 | `path` | `path:app/blueprints/tasks.py` |
 
+**The resource key IS the lock identity — canonicalise it, or two spellings of the same resource
+become two different locks.** The lease is keyed on the literal `resource` string with no
+normalisation on the server side (it is an opaque `Text` column / DynamoDB sort-key suffix, matched
+exactly). `file:report/report.html` and `path:report/report.html` are therefore two *unrelated*
+locks over the *same* file: two agents each believing they hold "the lock" on that file would both
+win, silently — precisely the collision this primitive exists to prevent, reintroduced by a naming
+inconsistency rather than a missing acquire. (An earlier draft of this document had exactly this
+bug — §6.1's report-writer row said `file:report/report.html` against this table's `path:` class;
+corrected below.) The rule, stated once so it does not drift again:
+
+- **One prefix per class, taken from this table** (`deploy` · `infra` · `migration` · `worktree` ·
+  `path`) — never invent a synonym (`file:`, `res:`, `resource:`, …) for a class that already has a
+  name here.
+- **Keys are lowercase.** `Deploy:Prod` and `deploy:prod` are, again, two different locks.
+- **Paths are canonical, and the convention differs deliberately by class:** `worktree:` keys are
+  the **absolute** path (a worktree has no meaningful project-relative form — it may not even be
+  inside this repo's checkout); `path:` keys are the **repo-relative** path with no leading `/`
+  (matching the resource-name validator's rejection of a leading `/`, `app/schemas.py`
+  `LOCK_RESOURCE_VALIDATORS`). Never mix the two conventions for the same class, and never lease
+  the same file under both a relative and an absolute spelling.
+
 **Enforcement: advisory (documented in the agent prompts), not server-enforced — for now.** The
 server *could* reject an out-of-order acquire (it can list a holder's current leases in one query),
 but that adds state and a new 409 class for a deadlock that has never occurred in this repo.
@@ -827,7 +848,7 @@ paragraph from §5A with:
 | **aws-infra** | **NO for terraform state** (redundant — Terraform already locks it, `backend.tf:86-105`); **YES for the transient path** | `preview-env:<branch>` | 900 s | The transient preview-env path is explicitly **CLI/boto3, NOT Terraform** (`aws-infra.md:17`) and therefore has no state lock whatsoever. |
 | **spec-keeper** | **YES** | `sweep:backlog-reconcile`, `render:SPEC.md` | 300 s | A backlog reconciliation / `SPEC.md` regeneration is a read-modify-write over the **whole** backlog. **No per-task lease covers it** — that is the crisp illustration of §6.2. |
 | **feature-runner** | **CONDITIONAL** | `worktree:<abs-path>` | 900 s, renew @300 s | Only when agents share a tree. **The correct fix is partitioning — one git worktree per task** (§6.3). Where sharing is unavoidable (as in Incident C), a coarse worktree lease is the honest stopgap. |
-| **report-writer** | **YES (light)** | `file:report/report.html` | 600 s | A single shared file rebuilt wholesale, appended to once per completed task. Genuine last-writer-wins hazard. |
+| **report-writer** | **YES (light)** | `path:report/report.html` | 600 s | A single shared file rebuilt wholesale, appended to once per completed task. Genuine last-writer-wins hazard. **Key corrected to the `path:` class (§4.4)** — an earlier draft used `file:`, which would have been a silently different, unrelated lock from every other `path:`-keyed file lease. |
 | **aws-teardown-enforcer** | **NO** | — | — | Already a scheduled singleton (EventBridge Scheduler, `infra/terraform/reaper.tf:41-44`) and idempotent. Adding a lease adds a failure mode and no safety. |
 | **data migrations / backfills** | **NO** | — | — | `scripts/backfill_relation_mirrors.py:28-29` and `scripts/backfill_memberships.py:25-26` are explicitly idempotent conditional writes. **Idempotency strictly dominates a lease** here: it survives crashes, retries, and partial runs, which a lease does not. |
 | **`AGENT_LOG.md` / `DECISIONS.md`** | **NO** | — | — | Already solved correctly by `.gitattributes:1-2` `merge=union`. A lease would serialise every agent's final log write for zero gain. **Do extend the allowlist** to `SECURITY_DEEPDIVE.md` and the other `*_DEEPDIVE.md` files — that is Incident B's real fix (§7, LOCK-0). |

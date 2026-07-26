@@ -18,9 +18,13 @@ single-use-token burn semantics described below.
 
 **Storage backend is transparent.** `STORAGE_BACKEND` selects Postgres (default) or DynamoDB; the
 HTTP API — every route, status code, and concurrency guarantee (atomic claim, collision-proof
-reservation, `If-Match`/412 optimistic locking, lease semantics, idempotency) — is **identical on
-both**. Parity is enforced by `tests/test_parity.py`, which runs the same behaviour suite against
-both backends. Agents never need to know which backend is live.
+reservation, advisory resource leases, `If-Match`/412 optimistic locking, task-lease semantics,
+idempotency) — is **identical on both**. Parity is enforced by `tests/test_parity.py` for
+claim/reservation/optimistic-lock, and by `tests/test_locks_api.py`/`tests/test_locks_storage.py`
+for the resource-lease HTTP surface and storage layer (also parametrised over both backends) —
+*divergence note:* the dedicated multi-thread no-collision race suite for the lease primitive
+(mirroring what `tests/test_parity.py` proves for claim/reservation) is a separate, not-yet-landed
+task; see "Take a resource lease" below. Agents never need to know which backend is live.
 
 ## Authentication
 
@@ -124,6 +128,7 @@ token-expiry case.
 | Restate / inspect a task | `GET /projects/{slug}/tasks/{id}` (returns `ETag`) |
 | Record a discovered follow-up | `POST /projects/{slug}/tasks` |
 | Reserve a migration/table/queue number | `POST /projects/{slug}/reservations` |
+| Take a lease on a resource the server doesn't own (deploy wave, worktree, file) | `POST /projects/{slug}/locks` |
 | Attach a commit / test result | `POST /projects/{slug}/tasks/{id}/commits` |
 | Block / defer / supersede | `POST /projects/{slug}/tasks/{id}/status` |
 | **Flip the checkbox to done** | `POST /projects/{slug}/tasks/{id}/complete` |
@@ -169,6 +174,134 @@ Each call to the same `namespace` returns the next distinct value — **no two a
 same number**, even under concurrency. Use the returned `value` to name your resource (e.g.
 `migration 024`). Namespaces are independent (`migration`, `table`, `queue`, …).
 Inspect: `GET /projects/{slug}/reservations?namespace=migration` · `GET /projects/{slug}/counters`.
+
+## Take a resource lease (advisory mutex over a named resource outside the server)
+
+`claim-next` hands you WORK and `POST /reservations` hands you a NAME; `POST /projects/{slug}/locks`
+hands you PERMISSION to touch something the server does not own — a deploy wave, a preview
+environment, a git worktree, a shared file path. Six routes, all under
+`/api/v1/projects/{slug}/locks`:
+
+| Verb | Path | What it does |
+|---|---|---|
+| `POST` | `/locks` | Acquire — or steal an expired lease. `201` fresh/steal, `200` idempotent re-acquire by the current holder, `409` held by someone else. |
+| `GET` | `/locks` | List (`?holder=`, `?include_expired=1`; live only by default). |
+| `GET` | `/locks/{resource}` | Read one. `404` if never leased. |
+| `POST` | `/locks/{resource}/renew` | Heartbeat: push `expires_at` out. |
+| `POST` | `/locks/{resource}/release` | Release. Idempotent. |
+| `DELETE` | `/locks/{resource}` | Force-break — **admin only**; agents must never call this. |
+
+**Before you reach for a lease at all — partition first, idempotency second, queue third, lease
+last.** A lease over a resource you could instead give yourself exclusive ownership of (your own
+git worktree), or a write you could instead make idempotent (a conditional put that no-ops on
+retry), is the wrong tool — see `AGENT_MUTEX_DEEPDIVE.md` §6.3 for the full list of where a lease
+is the wrong answer (per-file locks, data migrations/backfills, terraform state, append-only logs,
+the task backlog itself).
+
+**Spell your `resource` string canonically — the server does NOT normalise it.** The key IS the
+lock identity: `path:report/report.html` and `file:report/report.html` are two *different*,
+unrelated locks over the same file, so a typo'd prefix or casing silently defeats the whole point.
+Follow the classes and examples in `AGENT_MUTEX_DEEPDIVE.md` §4.4 (`deploy` · `infra` · `migration`
+· `worktree` · `path`): lowercase, one prefix per class, `worktree:` keys are the **absolute**
+path, `path:` keys are **repo-relative** with no leading `/` (a leading `/` is rejected anyway —
+see the validation rules above).
+
+**Acquire, heartbeat, release:**
+
+```bash
+# Acquire (resource is any string naming something outside the server; must be
+# URL-addressable — no leading '/', no whitespace/'?'/'#'/control characters):
+curl -s -H 'Content-Type: application/json' \
+  -X POST $B/projects/corsearch/locks \
+  -d '{"resource":"deploy:prod","ttl_seconds":1800,"note":"SEC-FIX wave"}'
+# -> 201 {"resource":"deploy:prod","holder":"deploy-coordinator","fence":42,
+#         "state":"active","acquired_at":"...","expires_at":"...",
+#         "ttl_seconds":1800,"released_at":null,"note":"SEC-FIX wave"}
+
+# While you work, renew at roughly TTL/3 (never let it lapse):
+curl -s -H 'Content-Type: application/json' \
+  -X POST $B/projects/corsearch/locks/deploy:prod/renew \
+  -d '{"fence":42,"ttl_seconds":1800}'
+# -> 200 {..., "fence":42, "expires_at":"<pushed out>"}
+
+# Release when done:
+curl -s -H 'Content-Type: application/json' \
+  -X POST $B/projects/corsearch/locks/deploy:prod/release -d '{"fence":42}'
+# -> 204, whether it was live or already gone
+```
+
+- `ttl_seconds` is optional (default `LOCK_DEFAULT_TTL`, 900s) and **clamped, never rejected**, to
+  `LOCK_MAX_TTL` (3600s) — read the granted value back from the response, never assume what you
+  asked for.
+- `fence` is a monotonic integer stamped on every acquire/steal; `renew` and `release` both require
+  it, and a stale fence is rejected (`409 lock_not_held`) rather than silently accepted — that is
+  what stops a paused holder from touching a lease another agent has since taken.
+- **A re-acquire by the SAME holder before expiry is idempotent**: `200`, the SAME fence, an
+  extended `expires_at`. It is not reentrant (no depth counter) — treat "acquire while you already
+  hold it" as a safe retry, not a nested lock.
+- **`holder` is never taken from your request body when the server has a verified identity for
+  you** (Cognito auth on) — it is derived from your access token (`current_identity()`), so you
+  cannot release or renew another agent's lease by naming them, and another agent cannot release or
+  renew yours. The body `holder` field exists only as a fallback for auth-disabled local dev and
+  the legacy shared `API_KEYS` mode (every caller shares one credential there, so there is no
+  principal to impersonate); it is ignored whenever Cognito auth is configured.
+- **Force-break is admin-only.** `DELETE /projects/{slug}/locks/{resource}` requires the platform
+  admin group; agents must never call it — a wedged holder is already handled by TTL +
+  steal-on-expiry, and force-breaking someone else's live lease is a human decision.
+
+**A held lease — `409`:**
+
+```json
+{
+  "code": "lock_held",
+  "status": "Conflict",
+  "message": "Resource 'deploy:prod' is held.",
+  "resource": "deploy:prod",
+  "holder": "deploy-coordinator",
+  "expires_at": "2026-07-26T18:04:00+00:00",
+  "fence": 42
+}
+```
+plus a `Retry-After` header (seconds until the current lease's remaining life). A `renew`/`release`
+conflict instead returns `"code": "lock_not_held"` — you are not the holder, your fence is stale, or
+the lease already expired (a renew **never** resurrects an expired lease).
+
+**What to do on a `409` (never proceed anyway):**
+
+1. Log the body — `holder`/`expires_at`/`fence` are the observability win.
+2. If `expires_at` is already in the past, retry once immediately — you will steal it.
+3. Otherwise back off: honour `Retry-After` if present, else jittered exponential starting at 5s
+   capped at 60s — never poll faster than once per 5s (the per-principal throttle is 120 req/10s,
+   and polling must not starve another agent's budget). Give up after `min(time until expires_at,
+   10 minutes)`.
+4. **Do not force-break** (`DELETE .../locks/{resource}`) — that is admin-only and a human decision.
+5. On timeout, stop cleanly: mark your task `blocked` (or release it) with a note naming the
+   resource, the current holder, and `expires_at`.
+6. While you hold a lease, treat a `409` on `renew` as "you lost it" — stop touching the resource
+   and report; do not re-acquire and continue as if nothing happened.
+7. Release before an interactive pause or a human-review step — never hold a lease across one.
+
+**The advisory disclaimer — read this before you rely on a lease for anything.** A resource lease is
+**advisory coordination between agents that call the API, not a distributed-systems safety
+guarantee.** It DOES stop two cooperating agents — both of which acquire before touching the
+resource — colliding, and it DOES stop a crashed/abandoned holder wedging a resource forever (TTL +
+steal-on-expiry). It does **NOT** stop an agent that never calls the API at all — nothing intercepts
+a stray `terraform apply`, `git commit`, or `Edit` call, so "only deploy-coordinator deploys" is
+still a prompt convention, not something the lease enforces on a non-participating process. It also
+does **NOT** stop a paused holder that resumes after expiry and writes anyway: the second holder has
+the lease, but the first still has open file handles and live AWS credentials — closing that
+requires the *protected resource itself* to check the fence, and `terraform apply`, `aws s3 sync`,
+a CloudFront invalidation, a git worktree, and a Markdown file cannot check one. What the fence
+actually buys is (a) rejecting a stale holder's own `renew`/`release` and (b) forensics — every
+lease event carries the fence, so "which acquisition wrote this?" is a query, not an archaeology
+session. See `AGENT_MUTEX_DEEPDIVE.md` §4.7 for the full list of what a lease does and does not
+protect.
+
+*Divergence note:* the dedicated multi-thread no-collision race suite for this primitive
+(exercising N racing acquirers against both backends) is a separate task, not yet landed as of this
+writing — the HTTP/storage behaviour above is proven by `tests/test_locks_api.py` and
+`tests/test_locks_storage.py` (parametrised over both backends), but the concurrency race itself is
+not yet independently re-verified the way `tests/test_parity.py` proves it for claim/reservation.
 
 ## Create a task
 
@@ -451,7 +584,9 @@ curl -s $B/projects/corsearch/tasks/RULEPERF-1/chain-runs
 
 If a network blip makes you unsure whether a `claim-next` or `reservations` POST landed, retry it
 with the same `Idempotency-Key` header — the server replays the original result instead of claiming
-a second task or burning a second number.
+a second task or burning a second number. A resource-lease acquire (`POST .../locks`) honours the
+same header too, scoped internally to `(holder, resource, key)` so a reused key can only ever
+replay YOUR lease on the resource you actually asked for, never hand you a foreign holder's lease.
 
 ```bash
 curl -s -X POST $B/projects/corsearch/tasks/claim-next \
@@ -1025,5 +1160,9 @@ These are dump-only (never settable via POST/PATCH).
   lease activity.
 - Allocate shared numbers from the server; never choose them. (The number is yours — the resource
   is not locked.)
+- Take a resource lease (`POST /projects/{slug}/locks`) before touching a named resource the
+  server doesn't own — a deploy wave, a worktree, a shared file — and only after partitioning and
+  idempotency don't already solve it (`AGENT_MUTEX_DEEPDIVE.md` §6.3). Renew it while you work,
+  release it when done. **Never force-break** (`DELETE .../locks/{resource}`) — that is admin-only.
 - Record a `proof_cmd` and a `commit_sha` on completion (definition-of-done).
 - Keep your in-flight work under your own `owner`.

@@ -83,6 +83,13 @@ hard problems it solves — and which every agent must rely on rather than work 
    RETURNING`). It guarantees the **number** is yours. It does **not** reserve, lock, or give you
    exclusive access to the resource you name with it.
 
+A third primitive, the **advisory resource lease** (`POST /projects/{slug}/locks`), closes that gap
+for a *named resource outside the server* (a deploy wave, a preview environment, a worktree, a
+shared file): acquire, renew, release, steal-on-expiry, admin-only force-break. It is **advisory**
+— it coordinates agents that call the API, it does not physically stop one that doesn't. See
+"Concurrency invariants" and "Parallel-agent coordination" below, `AGENTS_API.md` → "Take a
+resource lease", and `AGENT_MUTEX_DEEPDIVE.md` for the full design.
+
 See `AGENTS_API.md` for the full recipe book and `README.md` for how to run the server.
 
 ## Each agent keeps its specs separate
@@ -135,12 +142,16 @@ their interface contract.
 Layout:
 - `app/__init__.py` — the `create_app()` factory and CLI (`flask init-db`).
 - `app/models.py` — SQLAlchemy schema (projects, agents, epics, tasks, tags, relations,
-  commit refs, counters, reservations, leases).
+  commit refs, counters, reservations, leases, resource locks).
 - `app/schemas.py` — Marshmallow schemas; the single source of truth for validation AND OpenAPI.
-- `app/services.py` — the two atomic operations: `claim_next_task` (skip-locked dequeue) and
-  `reserve_number` (on-conflict upsert).
+- `app/services.py` — the atomic operations: `claim_next_task` (skip-locked dequeue),
+  `reserve_number` (on-conflict upsert), and `_next_lock_fence` (the same counter upsert under
+  namespace `lock-fence`, backing the resource lease's fencing token).
+- `app/storage/locks.py` — the resource-lease storage helpers shared by both adapters (effective
+  state, TTL clamping, the `lock-fence` namespace constant); `app/blueprints/locks.py` — its HTTP
+  surface.
 - `app/blueprints/` — one flask-smorest Blueprint per resource (projects, agents, epics, tasks,
-  reservations) plus plain health probes.
+  reservations, locks) plus plain health probes.
 - `tests/` — pytest, including the concurrency tests that prove no-collision claiming and
   collision-proof reservation. **Tests require a real PostgreSQL** (the guarantees are
   Postgres-specific): point `TEST_DATABASE_URL` at a throwaway database.
@@ -156,15 +167,16 @@ Layout:
 
 ## Concurrency invariants (do not regress these)
 
-Three guarantees hold on **both** backends (`STORAGE_BACKEND=postgres|dynamodb`) with identical
+Four guarantees hold on **both** backends (`STORAGE_BACKEND=postgres|dynamodb`) with identical
 observable behaviour. Each is realised by a backend-specific primitive — the Postgres reference and
 its DynamoDB equivalent are listed side by side. Never downgrade either to a read-then-write.
 See `STORAGE_ABSTRACTION_DEEPDIVE.md` §4 for the full mapping and the "Backend parity (hard rule)"
 section below for why divergence is a bug, not a "backend difference".
 
-These three are the ONLY concurrency guarantees the server makes. In particular there is **no
-mutual exclusion over a named resource** (file, worktree, branch, terraform state, deploy wave);
-see `AGENT_MUTEX_DEEPDIVE.md`.
+These four are the ONLY concurrency guarantees the server makes. The fourth (the resource lease) is
+**advisory**: it coordinates agents that call the API before touching a resource; it cannot stop a
+process that never calls it, or a paused holder that wakes after expiry and writes anyway. See
+`AGENT_MUTEX_DEEPDIVE.md` §4.7 for exactly what it does and does not protect.
 
 - **Optimistic locking on tasks.** `tasks.version` is the ETag; `If-Match: "v<n>"` on a mutation
   returns **412** on mismatch, and every task mutation increments `version`.
@@ -183,6 +195,32 @@ see `AGENT_MUTEX_DEEPDIVE.md`.
   - *DynamoDB:* a per-item atomic `ADD current_value :1` on the counter item, backstopped by a
     conditional `PutItem` on a `UNIQUE(namespace, value)` guard item.
   - Do not replace either with read-max-plus-one.
+- **Advisory resource lease (named-resource mutual exclusion).** `POST /projects/{slug}/locks`
+  grants at most one live holder per `(project, resource)` with a TTL, a monotonic fence, renew,
+  release, steal-on-expiry, and admin-only force-break. It is the third exclusivity primitive,
+  distinct from both of the above: `claim-next` hands you WORK, `reserve_number` hands you a NAME,
+  this hands you PERMISSION to touch something the server does not own (a deploy wave, a preview
+  environment, a git worktree, a shared file). It is **advisory**: it coordinates cooperating
+  agents that call the API before touching the resource; it does **not** physically prevent a
+  non-participating process — a stray `terraform apply`, `git commit`, or editor session — from
+  touching the resource anyway (`AGENT_MUTEX_DEEPDIVE.md` §4.7).
+  - *Postgres:* one `resource_locks` row per `(project, resource)`, mutated in place —
+    `INSERT ... ON CONFLICT (project_id, resource) DO UPDATE ... WHERE resource_locks.state <>
+    'active' OR resource_locks.expires_at <= now() OR resource_locks.holder = :holder RETURNING` —
+    zero rows returned ⇒ held-and-live ⇒ 409.
+  - *DynamoDB:* a `PutItem` on `SK=LOCK#<resource>` with `ConditionExpression
+    attribute_not_exists(PK) OR #state <> :active OR #exp <= :now OR #holder = :holder`; a
+    `ConditionalCheckFailedException` → `Conflict` → 409.
+  - The fence is a monotonic integer allocated from the SAME atomic counter primitive as
+    reservations (namespace `lock-fence`, `app/services.py:_next_lock_fence`) — the same
+    `_next_change_seq` upsert pattern, **never via `reserve_number()` itself** (that writes a
+    `Reservation` audit row + an `Event` per call, which would pollute `GET /reservations` on
+    every acquire) and **never read-max-plus-one**. Expiry is enforced INLINE by the conditional
+    write on every acquire (steal-on-expiry); DynamoDB's `ttl` attribute is garbage-collection
+    only, never the correctness mechanism (deletion can lag up to ~48h).
+  - `holder` is derived server-side from the verified caller identity — never trusted from the
+    request body when auth is on — so one agent can never release or renew another's lease by
+    naming it. See `AGENTS_API.md` → "Take a resource lease" and `AGENT_MUTEX_DEEPDIVE.md` §4.
 
 **Multi-item atomicity:** where Postgres relies on a single transaction to write several rows at
 once — `complete` (task + commit + lease + event), `supersedes` (relation + destination-task flip) —
@@ -195,10 +233,10 @@ The storage backend is **switchable** (`STORAGE_BACKEND=postgres|dynamodb`), and
 MUST always have **feature parity and identical observable behaviour**. This is non-negotiable:
 
 - Every access pattern and every guarantee above (atomic claim, collision-proof reservation,
-  optimistic locking / 412, lease semantics, idempotency, notes/relations/commits, import/export)
-  must behave the **same** on both backends — same inputs → same outputs, same status codes, same
-  error semantics. A behaviour that holds on one backend but not the other is a **bug**, not a
-  backend "difference".
+  optimistic locking / 412, task-lease semantics, advisory resource-lease semantics, idempotency,
+  notes/relations/commits, import/export) must behave the **same** on both backends — same inputs →
+  same outputs, same status codes, same error semantics. A behaviour that holds on one backend but
+  not the other is a **bug**, not a backend "difference".
 - **No feature lands on one backend only.** If you add or change anything in the storage layer,
   implement it in BOTH adapters (Postgres reference + DynamoDB) in the same task, or the task is
   not done.
@@ -229,7 +267,7 @@ MUST always have **feature parity and identical observable behaviour**. This is 
 
 ## Parallel-agent coordination
 
-The server coordinates **two** things, and it is important to know which two:
+The server coordinates **three** things, and it is important to know which three:
 - **Claim work** with `claim-next` — no two agents get the same task. (A real exclusivity
   guarantee, over a task.)
 - **Allocate names** with `POST /reservations` — no two agents get the same number. This is a
@@ -237,15 +275,20 @@ The server coordinates **two** things, and it is important to know which two:
   exclusivity over the thing you name with it**, has **no TTL**, and has **no release**. Holding
   reservation `migration 25` does not stop another agent editing your file, running `terraform
   apply`, or deploying.
+- **Take a resource lease** with `POST /projects/{slug}/locks` before touching a *named resource
+  outside the server* — a deploy wave, a preview environment, a worktree, a shared file. Renew it
+  while you work; release it when done. It is **advisory**: it stops cooperating agents from
+  colliding; it cannot stop an agent that never calls the API. Prefer partitioning (your own
+  worktree) or idempotency over a lease wherever you can — see `AGENT_MUTEX_DEEPDIVE.md` §6.3 for
+  where a lease is the WRONG answer.
 - **Keep your in-flight specs separate** via the `owner` field; hand off by release/complete.
 
-**What the server does NOT yet coordinate:** exclusive access to a *named resource outside the
-server* — a file path, a git worktree, a branch, terraform state, a deploy wave, a migration run.
-There is no lock over those. Until the resource-lease primitive ships (epic `LOCK`, see
-`AGENT_MUTEX_DEEPDIVE.md`), that exclusivity rests on convention only:
-- Work in your OWN git worktree; never share a working tree with a parallel agent.
-- Declare the files you own in your task report and touch nothing else.
+Even with the lease, the following remain conventions the server does not enforce mechanically:
+- Work in your OWN git worktree; never share a working tree with a parallel agent unless you also
+  take a `worktree:<abs-path>` lease for it.
 - `terraform apply` is genuinely mutex'd — by Terraform's own S3+DynamoDB state lock
-  (`infra/terraform/backend.tf:86-105`), not by this server.
+  (`infra/terraform/backend.tf:86-105`), not by this server; do not also take a resource lease over
+  terraform state (redundant, see `AGENT_MUTEX_DEEPDIVE.md` §6.3).
 - `DECISIONS.md` and `AGENT_LOG.md` remain append-only local files; concurrent appends are made
-  commutative by `merge=union` (`.gitattributes`), not serialised.
+  commutative by `merge=union` (`.gitattributes`), not serialised — a lease over an append-only log
+  would serialise every agent's final write for zero gain.
