@@ -98,6 +98,7 @@
 }
 
 .lease-board__scroll,
+.resource-leases__scroll,
 .counter-table__scroll {
   overflow-x: auto;
   border: 1px solid var(--color-border);
@@ -106,6 +107,7 @@
 }
 
 .lease-board__table,
+.resource-leases__table,
 .counter-table__table {
   width: 100%;
   border-collapse: collapse;
@@ -115,6 +117,8 @@
 
 .lease-board__table th,
 .lease-board__table td,
+.resource-leases__table th,
+.resource-leases__table td,
 .counter-table__table th,
 .counter-table__table td {
   text-align: left;
@@ -123,6 +127,7 @@
 }
 
 .lease-board__table thead th,
+.resource-leases__table thead th,
 .counter-table__table thead th {
   color: var(--color-text-muted);
   font-size: var(--font-size-xs);
@@ -132,6 +137,7 @@
 }
 
 .lease-board__table tbody tr:last-child td,
+.resource-leases__table tbody tr:last-child td,
 .counter-table__table tbody tr:last-child td {
   border-bottom: none;
 }
@@ -145,6 +151,144 @@
 .lease-board__cell-title {
   white-space: normal;
   min-width: 220px;
+}
+
+/* --- Resource leases (LOCK-9) --- */
+
+.resource-leases {
+  margin-bottom: var(--space-6);
+}
+
+.resource-leases__intro {
+  color: var(--color-text-muted);
+  font-size: var(--font-size-sm);
+  max-width: 76ch;
+  margin-bottom: var(--space-3);
+}
+
+.resource-leases__summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-bottom: var(--space-3);
+}
+
+.resource-leases__notice {
+  font-size: var(--font-size-sm);
+  color: var(--color-text-muted);
+  margin-bottom: var(--space-2);
+}
+
+/* Reserves its line so an action result appearing/clearing never reflows the
+   table underneath it (same reason as the admin console's action message). */
+.resource-leases__action-msg {
+  min-height: var(--space-5);
+  font-size: var(--font-size-sm);
+  color: var(--color-text-muted);
+}
+
+.resource-leases__action-msg--error {
+  color: var(--color-status-blocked);
+}
+
+/*
+ * A lapsed lease is INERT, not broken: muted, never red. Expiry is enforced
+ * inline at acquire time, so an unreaped row is hygiene - colouring it like an
+ * error would teach operators to ignore the colour that should mean something.
+ * Opacity alone would also dim the row's link below contrast minimums, so this
+ * only mutes the text colour and leaves the link to its own token.
+ */
+.resource-leases__row--lapsed td {
+  color: var(--color-text-muted);
+}
+
+/* The countdown pill. Colour is applied through a `data-` attribute selector,
+   never an inline style (CSP: no `style-src 'unsafe-inline'`) - the same
+   mechanism Badge and StatChip use. The label itself says "expires in" vs
+   "overdue by", so the state is never conveyed by colour alone. */
+.resource-leases__clock {
+  display: inline-block;
+  padding: 2px var(--space-2);
+  border-radius: var(--radius-pill);
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.resource-leases__clock[data-lease-life="held"] {
+  color: var(--color-status-in_progress);
+  background: var(--color-status-in_progress-bg);
+}
+
+/*
+ * `--color-text-muted`, NOT `--color-status-superseded`: the latter is the
+ * obvious "inert" token but measures only 4.23:1 on its own paired background in
+ * the light theme, under the 4.5:1 AA floor for normal text (the pre-existing
+ * shared-token bug is filed separately; this panel must not ship a new instance
+ * of it). `--color-text-muted` carries the same visual meaning at 5.24:1 light /
+ * 5.64:1 dark.
+ */
+.resource-leases__clock[data-lease-life="lapsed"] {
+  color: var(--color-text-muted);
+  background: var(--color-status-superseded-bg);
+}
+
+.resource-leases__ttl {
+  display: block;
+  margin-top: 2px;
+  font-size: var(--font-size-xs);
+  color: var(--color-text-muted);
+  font-family: var(--font-family-mono);
+}
+
+.resource-leases__cell-mono,
+.resource-leases__cell-resource,
+.resource-leases__cell-when {
+  font-family: var(--font-family-mono);
+}
+
+/* Resource names are long by nature (`worktree:/abs/path`), so this is the one
+   column allowed to wrap rather than widen the table indefinitely. */
+.resource-leases__cell-resource {
+  white-space: normal;
+  min-width: 200px;
+  max-width: 320px;
+  word-break: break-word;
+}
+
+.resource-leases__cell-note {
+  white-space: normal;
+  min-width: 180px;
+  max-width: 280px;
+  color: var(--color-text-muted);
+  font-size: var(--font-size-xs);
+}
+
+.resource-leases__break-button {
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-raised);
+  color: var(--color-status-blocked);
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.resource-leases__break-button:hover:not(:disabled) {
+  border-color: var(--color-status-blocked);
+}
+
+/* Pinned explicitly, matching `.admin-page__tab` — a destructive control must
+   have an unmistakable keyboard focus ring rather than the UA default. */
+.resource-leases__break-button:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
+.resource-leases__break-button:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
 }
 
 /* --- Counter table --- */

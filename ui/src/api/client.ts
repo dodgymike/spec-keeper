@@ -19,12 +19,14 @@ import type {
   Invite,
   InviteIn,
   InviteMint,
+  LockListParams,
   Member,
   Project,
   ProjectEvent,
   ProjectHeads,
   ProjectNote,
   ProjectNoteListParams,
+  ResourceLock,
   SignupRequestIn,
   Task,
   TaskListParams,
@@ -166,6 +168,107 @@ export function listTasks(slug: string, params?: TaskListParams): Promise<Task[]
 /** Current reservation-counter value per namespace (e.g. `dynamo-gsi -> 5`). */
 export function listCounters(slug: string): Promise<Counter[]> {
   return request<Counter[]>(`/api/v1/projects/${encodeURIComponent(slug)}/counters`);
+}
+
+/**
+ * Advisory resource leases (`app/blueprints/locks.py`). Needs only `read`
+ * permission, so any signed-in user can see what is held.
+ *
+ * NOTE the default is LIVE-ONLY: the server filters `state = active AND
+ * expires_at > now` at its own clock. Pass `include_expired` to also see
+ * expired / released / broken leases - which the dashboard does, because a
+ * lease that has lapsed unnoticed is precisely what an operator is looking for
+ * and the live-only filter hides exactly those rows.
+ */
+export function listLocks(slug: string, params?: LockListParams): Promise<ResourceLock[]> {
+  return request<ResourceLock[]>(`/api/v1/projects/${encodeURIComponent(slug)}/locks`, { params });
+}
+
+/**
+ * Encode a lease resource for the `<path:resource>` URL segment that the four
+ * per-resource lease routes carry.
+ *
+ * `encodeURIComponent` over the WHOLE name would turn every `/` into `%2F`, but
+ * the server's route deliberately wants REAL slashes - `app/schemas.py`:
+ * "Slashes and colons elsewhere are explicitly fine - `deploy:prod`,
+ * `worktree:/abs/path` and `path:app/blueprints/tasks.py` all round-trip" - and
+ * `%2F` is exactly what proxies in front of the API normalise inconsistently.
+ * So: encode per segment and rejoin on `/`. Every other risky character (`%`,
+ * `:`, `?`, `#`) is still escaped, and the path converter still sees the
+ * slashes it was written for.
+ *
+ * The dot-segment guard is a security boundary, not tidiness. `buildUrl` resolves
+ * the path through `new URL()`, which strips `.` and `..` segments (and, per the
+ * WHATWG URL spec, treats `%2e` as a dot for that check - so percent-encoding
+ * them does NOT help). A resource name is chosen by whoever acquired the lease,
+ * so without this a hostile name carrying enough `..` segments to pop back past
+ * `api/v1/projects/<slug>/locks/` could walk an admin's "Break" click OFF the
+ * locks route and fire its DELETE at an unrelated endpoint (e.g.
+ * `/api/v1/admin/users/<victim>`). Such a name is pathological, so refusing to
+ * address it is the right trade: it costs the ability to break a lease nobody
+ * sane created, and it makes the traversal unreachable.
+ *
+ * `/^\.+$/` is deliberately BROADER than the spec's definition (which is only
+ * `.`/`..` and their `%2e` spellings): `...` is a harmless name that this also
+ * refuses. Over-approximating in the safe direction costs nothing and leaves no
+ * room for a proxy with its own idea of dot-segment folding.
+ */
+function lockResourcePath(resource: string): string {
+  return resource
+    .split("/")
+    .map((segment) => {
+      if (/^\.+$/.test(segment)) {
+        throw new ApiError(0, `Refusing to address a lease resource containing a '${segment}' path segment.`, {
+          resource,
+        });
+      }
+      return encodeURIComponent(segment);
+    })
+    .join("/");
+}
+
+/**
+ * The path for one lease's item routes, with the locks prefix VERIFIED to have
+ * survived URL normalisation.
+ *
+ * `lockResourcePath` blocks the known dot-segment vector on the way in; this is
+ * the backstop on the way out, and it is a whitelist on the RESULT rather than a
+ * blacklist on the input. It re-runs the same `new URL()` normalisation that
+ * `buildUrl` will apply and refuses the call if the request no longer points
+ * inside `/locks/` — so a normalisation quirk we did not predict (or a proxy that
+ * percent-decodes twice and recovers a `..` from `%252e`) still cannot redirect
+ * an admin's DELETE onto an unrelated route.
+ *
+ * Resolved against a bare root so the check is about the relative path's own
+ * traversal, independent of whatever path prefix `API_BASE` carries.
+ */
+function lockItemPath(slug: string, resource: string): string {
+  const prefix = `/api/v1/projects/${encodeURIComponent(slug)}/locks/`;
+  const path = `${prefix}${lockResourcePath(resource)}`;
+  if (!new URL(path, "https://spec-server.invalid/").pathname.startsWith(prefix)) {
+    throw new ApiError(0, "Refusing to address a lease resource that escapes the locks path.", {
+      resource,
+    });
+  }
+  return path;
+}
+
+/**
+ * Force-break a lease - ADMIN ONLY (`spec-admins`; the server re-checks the
+ * group, this client is never the boundary) and strictly the human escape
+ * hatch. Agents must never call it: a wedged holder is already handled by TTL +
+ * steal-on-expiry. Always audited as a `lock_broken` event naming who broke it,
+ * whose lease it was, its fence, and `reason`.
+ *
+ * `async` so the `lockResourcePath` guard surfaces as a REJECTION rather than a
+ * synchronous throw - a caller doing `breakLock(...).catch(...)` must not be
+ * bypassed by it.
+ */
+export async function breakLock(slug: string, resource: string, reason?: string): Promise<void> {
+  return request<void>(lockItemPath(slug, resource), {
+    method: "DELETE",
+    params: reason ? { reason } : undefined,
+  });
 }
 
 /** Project-wide notes feed (`app/blueprints/log.py`), newest first, tagged by scope. */

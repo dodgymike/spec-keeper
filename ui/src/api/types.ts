@@ -80,6 +80,50 @@ export interface Counter {
   current_value: number;
 }
 
+/**
+ * app.models.LOCK_STATES - the EFFECTIVE state the API reports. An
+ * expired-but-unreaped lease reads `expired` on BOTH backends, so what the UI
+ * sees never depends on whether a hygiene sweep has run. `released`/`broken`
+ * are terminal.
+ */
+export type LockState = "active" | "expired" | "released" | "broken";
+
+/**
+ * app.schemas.LockOut - one advisory TTL lease over a resource OUTSIDE the
+ * server (`app/blueprints/locks.py`): the third exclusivity primitive, beside
+ * `claim-next` (which hands out WORK) and `/reservations` (which hands out
+ * NAMES). Listing needs only `read` permission.
+ */
+export interface ResourceLock {
+  /** Name of the leased thing, e.g. `deploy:prod`, `worktree:/abs/path`. */
+  resource: string;
+  /** Server-derived holder identity (never client-supplied when auth is on). */
+  holder: string;
+  /**
+   * Monotonic fencing token, required by renew/release. The forensic handle for
+   * "which acquisition wrote this?" - strictly greater on a fresh acquire or a
+   * steal-on-expiry, unchanged by an idempotent re-acquire.
+   */
+  fence: number;
+  state: LockState;
+  acquired_at: string;
+  /** Server-authoritative. Never recompute it locally (clock skew). */
+  expires_at: string;
+  /** The GRANTED TTL, after server-side clamping to LOCK_MAX_TTL. */
+  ttl_seconds: number;
+  /** Set only for a `released`/`broken` lease. */
+  released_at: string | null;
+  note: string | null;
+}
+
+/** app.schemas.LockQuery - query params for listing leases. */
+export interface LockListParams {
+  /** Only leases held by this holder. */
+  holder?: string;
+  /** Also return expired / released / broken leases (default: live only). */
+  include_expired?: boolean;
+}
+
 export interface TaskListParams {
   status?: TaskStatus;
   owner?: string;

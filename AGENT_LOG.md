@@ -2377,3 +2377,73 @@ Claude-Session: https://claude.ai/code/session_01MZTZvvdGZHimCTEj1KJmEd
   recording that here as the one-line justification the protocol requires for a variant chain.
 - **Not in scope, untouched:** LOCK-6 (agent prompts), LOCK-7 (reaper), LOCK-8 (docs). Nothing
   deployed.
+
+## 2026-07-26 — feature-runner — LOCK-9 (dashboard: active resource-leases panel)
+
+- **Task** (`181300c0`, epic LOCK, P3): "Show active leases with holder / countdown to
+  `expires_at` / fence; admin-only break button; CSP-clean." Claimed `in_progress` on the deployed
+  Spec Server before any edit. **Left `in_progress` on purpose — see "Not done" below.**
+- **Placement — a third section on the EXISTING `/coordination` page, not a fifth admin tab.**
+  That page already exists to make the server's exclusivity primitives visible (task leases +
+  reservation counters), and `app/blueprints/locks.py` calls resource leases "the server's third
+  exclusivity primitive, sitting beside the two it already had" — so it belongs beside them.
+  Decisive argument against the admin console: `GET .../locks` requires only `read`
+  (`require_project_perm(slug, "read")`), while `AdminPage` refuses to render for anyone outside
+  `spec-admins`. Filing leases there would have hidden operational data from every non-admin who
+  legitimately has read access. Only the destructive force-break is admin-gated, per row.
+- **Rendered `LockOut` fields:** `resource`, `holder`, `expires_at` (as a live countdown),
+  `ttl_seconds`, `acquired_at`, `fence`, `state`, `note`. `released_at` is deliberately not shown —
+  the panel filters the terminal `released`/`broken` rows out, so it would always be null.
+- **Overdue-ness.** Listed with `include_expired=true`, because the server's default filter is
+  `state = active AND expires_at > now` — i.e. it hides exactly the lapsed rows an operator is
+  hunting for. The countdown is re-derived from `expires_at` against the browser clock on every
+  `useLiveRefresh` tick, so it keeps counting down between the 30 s refetches and reads
+  "expires in 4m" / "overdue by 12m". Overdue is muted, NEVER red: expiry is enforced inline at
+  acquire time, so an unreaped row is hygiene, not breakage, and colouring it like an error would
+  train operators to ignore the colour that should mean something.
+- **Chain: spec-keeper → implementer → test-engineer → reviewer → security → ui-reviewer →
+  documentation.** All ran; nothing skipped. reviewer + security + ui-reviewer all landed
+  APPROVE-WITH-NITS / no-P0, and every P1 they raised was fixed:
+  - *reviewer P1* — a real defect: the success confirmation was destroyed by the refetch it
+    triggered (`onChanged()` → `refresh()` → `setState({status:"loading"})` unmounts the panel and
+    discards its local state). Fixed by hoisting the message to `CoordinationPage`. An error
+    deliberately does NOT refetch, so a failure stays on screen.
+  - *security P1 / reviewer P1* — the traversal guard had no coverage; added
+    `ui/src/api/client.locks.test.ts` (9 cases).
+  - *ui-reviewer P1* — `--color-status-superseded` measures **4.23:1** on its own paired background
+    in the light theme, under the 4.5:1 AA floor. Rather than mutate a shared token that also
+    drives real `superseded`/`cancelled` task badges (out of scope), this panel now uses
+    `--color-text-muted` (5.24:1 light / 5.64:1 dark) and the "overdue" chip takes no `status`.
+    The shared-token bug is filed as its own task.
+- **Security finding of my own, closed in this change.** `breakLock` puts an attacker-influenced
+  value — a lease `resource`, named by whoever acquired it — into the path of an
+  admin-credentialed DELETE, and `buildUrl` resolves that path through `new URL()`, which folds
+  `.`/`..` segments away. A name carrying enough `..` could therefore have walked an admin's Break
+  click off `/locks/` and onto e.g. `/api/v1/admin/users/<victim>` (a live hard delete). Percent-
+  encoding does NOT fix this: the WHATWG URL standard treats `%2e` as a dot when detecting dot
+  segments. `lockResourcePath` refuses dot-only segments on the way in; `lockItemPath` re-runs the
+  same normalisation and asserts the `/locks/` prefix survived on the way out (a whitelist on the
+  RESULT, so an unforeseen quirk or a double-decoding proxy still cannot redirect the request).
+  security independently confirmed the guard closes it, and confirmed the threat is real rather
+  than theoretical: `LOCK_RESOURCE_PATTERN` permits `..`, `\` and `%` anywhere non-leading.
+- **NOT DONE / why this task stays `in_progress`: nothing was compiled.** There is no node runtime
+  on this machine — `node`, `npm`, `npx`, `bun`, `deno`, `esbuild` and `tsc` are all absent — so
+  `npm run build` (`tsc --noEmit && vite build`), which is half of this task's own recorded
+  `proof_cmd`, could not run, and the new vitest file has **never been executed**. This is not a
+  formality: I hit **two** genuine compile errors during this task that only hand re-reading
+  caught — a mismatched `</div>` after changing the panel root to `<section>`, and a duplicate
+  `now: number` introduced while hoisting the message prop. Hand inspection is demonstrably
+  fallible here, so the honest status is "written and reviewed, not verified".
+  Compensating checks actually performed: a JSX tag-balance checker written for the purpose and
+  **validated against five untouched known-good files** before being trusted; usage counts for all
+  ~40 imported/declared identifiers (`noUnusedLocals` + `noUnusedParameters` are both on); every
+  prop checked against its declaration (notably `Badge`/`StatChip` take `status?: TaskStatus`, and
+  `LockState` is NOT a `TaskStatus` — `label={lock.state}` is used, not `status=`); all 9
+  `ResourceLock` fields checked against `LockOut`; all 18 CSS custom properties checked to exist;
+  CSS braces balanced; contrast ratios computed rather than eyeballed.
+  **Remaining to close this task:** run `npm run typecheck && npm test` in `ui/` on a box with node,
+  fix anything they surface, then mark done.
+- **Files:** `ui/src/pages/CoordinationPage.tsx`, `ui/src/pages/CoordinationPage.css`,
+  `ui/src/api/client.ts`, `ui/src/api/types.ts`, `ui/src/api/client.locks.test.ts` (new),
+  `ui/README.md`. Nothing under `app/`, `tests/`, `infra/` was touched — the panel is pure UI over
+  the LOCK-4 HTTP surface.
