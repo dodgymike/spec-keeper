@@ -71,7 +71,7 @@ agents + UI client ids; `TURNSTILE_SECRET` and `SIGNUP_PEPPER` are set; `STORAGE
 |---|---------|-----|----------|--------|-----|
 | 1a | `COGNITO_AUDIENCE` empty → audience check **fails open** | P2 | `app/helpers.py:242`, `app/config.py:203` | Access tokens from an unintended client id would be accepted if the allow-list is empty. Mitigated in prod (live env sets both client ids). | Keep pinned to the agents + UI client ids in prod; add a startup/deploy assertion that fails closed when `COGNITO_ISSUER` is set but the audience list is empty. |
 | 1b | `AUTH_LEEWAY = 0` clock-skew intolerance | P2 | `app/config.py:213` | A just-minted token can be rejected on minor Cognito↔Lambda clock skew (exp/nbf/iat). | Set `AUTH_LEEWAY` to 30–60 s. |
-| 1c | Signup/enroll per-IP limiter trusts spoofable headers | P2 | `app/blueprints/signup.py:61` | `_client_ip()` reads `CF-Connecting-IP` / `X-Forwarded-For` directly; forgeable on the raw path → limiter defeatable. | Trust those headers only when origin-lock proves a Cloudflare origin; else use the peer address. *(Same finding as SEC-2c; filed once.)* |
+| 1c | ~~Signup/enroll per-IP limiter trusts spoofable headers~~ **REMEDIATED (SEC-FIX-5)** | P2 | was `app/blueprints/signup.py:61`; now `app/client_ip.py:33` | `_client_ip()` read `CF-Connecting-IP` / `X-Forwarded-For` directly; forgeable on the raw path → limiter defeatable. | **Fixed.** `client_ip()` trusts `CF-Connecting-IP` only when origin-lock is effectively enforcing (`ORIGIN_LOCK_MODE == "enforce"` AND a non-empty secret, `app/client_ip.py:23-30`); otherwise it keys on `request.remote_addr`. `X-Forwarded-For` is never consulted (client-appendable list). `signup._client_ip` is now a thin delegate so signup + enroll share ONE policy. *(Same finding as SEC-2c; filed once.)* |
 
 ### SEC-2 — API & edge  (P1 = JIRA IDOR + SSRF → SEC-FIX-1, in progress)
 
@@ -82,7 +82,7 @@ are **being remediated under `SEC-FIX-1`** and are **not** re-filed here.
 |---|---------|-----|----------|--------|-----|
 | 2a | Backend exception strings leaked to clients | P2 | `app/blueprints/health.py:31` (`/readyz` echoes `str(exc)`); generic handler `app/__init__.py:159` renders raw `BackendUnavailable(str(exc))` sourced from many `app/storage/*` sites | Internal error detail (backend/driver strings) exposed to unauthenticated callers. | Return a neutral, stable string; log detail server-side only. *(Distinct from the JIRA-error-text leak, which is SEC-FIX-1.)* |
 | 2b | Full-fidelity import skips enum/length validation | P2 | `app/schemas.py:362` (`ExportTaskOut`) | `ExportTaskOut` omits the `OneOf` enum checks `TaskIn` enforces (status/priority); `section` is validated nowhere → a crafted import injects out-of-range or oversized values. | Apply the same `OneOf` validators + length caps (incl. `section`) on the import schema. |
-| 2c | Signup/enroll rate-limit spoofable headers | P2 | `app/blueprints/signup.py:61` | Same as SEC-1c. | Same as SEC-1c (filed once, SEC-FIX-5). |
+| 2c | ~~Signup/enroll rate-limit spoofable headers~~ **REMEDIATED (SEC-FIX-5)** | P2 | was `app/blueprints/signup.py:61`; now `app/client_ip.py:33` | Same as SEC-1c. | Same as SEC-1c — fixed, filed once (SEC-FIX-5, commit `fd375cf`). |
 | 2d | No `validate.Length(max=)` on free-text fields | P2 | `app/schemas.py` (title/description/body/notes) | Oversized-payload request/storage bloat + log amplification. | Add reasonable max-length validators. |
 
 ### SEC-3 — Access control & IAM  (P0 = JIRA IDOR → SEC-FIX-1, in progress)

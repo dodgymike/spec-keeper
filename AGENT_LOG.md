@@ -1576,3 +1576,43 @@ to the server's `/events` endpoint.
   unset-vs-error. Security: honeypot now bounded (no pre-check memory amplification); limiter is
   observable + Turnstile-gated + soft-capped (not fully open) and NOT fail-closed (no legit-user DoS
   on a blip); `_log.warning` never echoes IP-derived secrets/tokens; soft-cap map is memory-bounded.
+## 2026-07-26 — spec-keeper: file epic `LOCK` (advisory resource leases) + LOCK-0..LOCK-10
+
+- **Task:** backlog-only, no code/doc-under-`app/`/`tests/`/`infra/` change. Filed epic `LOCK` and
+  tasks `LOCK-0`..`LOCK-10` on the deployed Spec Server (`https://api.spec.elasticninja.com`,
+  project `spec-server`), verbatim from `AGENT_MUTEX_DEEPDIVE.md` §7's SPEC-ready table (the
+  deep-diver's completed investigation into why `POST /reservations` is a ticket dispenser, not a
+  mutex, and the design for the missing resource-lease primitive).
+- **Epic `LOCK`** (`public_id 1dc137d6-667f-4cd1-9fe7-ef28194a4b1a`) created with a description
+  stating the corrected doctrine: the server has a dequeue (`claim-next`) and a ticket dispenser
+  (`reserve_number`); it has never had a mutex over a named resource; this epic adds one.
+- **`LOCK-0`** (`3f7a7e18-3f05-437b-bd69-62318158dbf9`) filed then immediately flipped to **done** —
+  it had already landed as commit `acb9aa4` on branch `lock-0-merge-union` (this worktree, one
+  commit below this entry). `test_summary`/`proof_cmd` recorded via `POST .../complete`, including
+  an explicit note on the one deviation from the deep dive's stated proof: the deep dive proposed
+  `grep -c "app/blueprints/signup.py:61" SECURITY_DEEPDIVE.md` → 0, but the landed fix deliberately
+  keeps the old location in a "was X; now Y" form (better documentation than erasing history), so
+  that exact grep returns 2, not 0 — the recorded `proof_cmd` (`git check-attr merge --
+  SECURITY_DEEPDIVE.md`) is the one that actually passes.
+- **`LOCK-1`..`LOCK-10`** filed as `todo`, each with the §7 table's priority/acceptance-criterion/
+  proof-command and the dependency ordering from §7's "Ordering" note preserved in its description
+  (LOCK-2→3→4→5 strictly sequential and LOCK-5 gates merge; LOCK-6/7/8 after LOCK-5; LOCK-9/10
+  independent). `LOCK-3`'s description explicitly defers its `migration` reservation and the
+  `lock-fence` namespace registration to the implementer at implementation time — not pre-reserved
+  now, to avoid leaking a number if the task slips.
+- **Notes attached:** two epic-level notes on `LOCK` on the deep-diver's behalf (it had no task id
+  and no mintable token to post its own) — a `kind=report` summarising the investigation and a
+  `kind=model` recording `model=claude-opus-5[1m]`. One `kind=correction` note on `LOCK-1`: the deep
+  dive's Incident A evidence (`git diff --stat 097130f^2 097130f` → "4 files, 565+/377−") does not
+  reproduce exactly — the real full diff is 193 files/38843+/819−, and restricted to the 4 named
+  paths it is 3 files/537+/307− (`app/blueprints/chains.py` was never present in parent-2 at all).
+  The finding's *direction* is unaffected (`app/blueprints/tasks.py` lost 326 lines; the merge body
+  itself admits the JIRA autosync parity break SLS-J1..J6 remediated) — only the deep dive's cited
+  figures are wrong. Incident B's evidence reproduced exactly and is now fixed by `LOCK-0`.
+- **Not done, deliberately:** no `migration` or `lock-fence` reservation was made — `LOCK-3` needs
+  one, but it is the implementer's call to make at implementation time, per the task instructions.
+- **Chain:** spec-keeper only (backlog administration, no code touched; the mandated
+  implementer→reviewer→security chain applies once `LOCK-1`.. are implemented, not to this filing
+  step). Worked in this dedicated worktree (`lock-0-merge-union`, under the session scratchpad) per
+  instruction, since the main checkout (`infra-backlog-cleanup-2026-07-26`) had an aws-infra agent
+  actively editing terraform in it — no `git checkout`/`commit`/branch-switch was run there.
