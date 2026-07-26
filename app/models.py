@@ -503,6 +503,17 @@ class ResourceLock(Base):
     ``storage.locks.effective_state`` so an un-reaped row and a reaped one look
     identical to callers (and to the other backend).
 
+    **NEVER filter on ``state`` alone** — a long-dead lease sits at ``'active'``
+    until something sweeps it, which may be never. Always compare ``expires_at``
+    too, or go through ``effective_state``. A partial index or query predicated on
+    ``state = 'active'`` (idiomatic elsewhere in this file — see
+    ``uq_one_active_lease``) would silently treat expired leases as held. Two known
+    consequences of the same drift, both filed as follow-ups rather than papered
+    over here: an operator reading this table directly sees ``'active'`` on a dead
+    lease, and a release arriving AFTER a sweep has flipped the row records the
+    lease as ``expired`` with a NULL ``released_at`` rather than ``released``,
+    because ``release_lock``'s predicate requires ``state = 'active'``.
+
     Timestamps are ``TIMESTAMPTZ`` so Postgres round-trips them as *aware* UTC
     datetimes, matching the offset-carrying ISO strings the DynamoDB adapter
     stores. Without this the two backends would serialise the same instant with

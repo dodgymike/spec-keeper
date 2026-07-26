@@ -340,3 +340,49 @@ def _register_cli(app: Flask) -> None:
         """Drop all tables. Destructive — dev only."""
         db.drop_all()
         click.echo("Dropped all tables.")
+
+    @app.cli.command("reap-locks")
+    @click.argument("slug", required=False)
+    def reap_locks(slug: str | None) -> None:
+        """Sweep stale advisory resource leases (LOCK-7). One project, or all.
+
+        HYGIENE AND VISIBILITY ONLY — never correctness. An expired lease is
+        already reclaimed INLINE by the next acquire's conditional write, and every
+        read path reports the EFFECTIVE state, so an expired lease reads `expired`
+        whether or not this ever runs (AGENT_MUTEX_DEEPDIVE.md 4.6). What this adds
+        is a tidy stored `state` and, more usefully, one WARNING log line per lease
+        whose holder never released it — the wedged-holder-nobody-noticed signal.
+
+        Deliberately on-demand rather than a scheduled EventBridge+Lambda reaper
+        (see DECISIONS.md): nothing waits on it, so paying for infra to run it
+        every 15 minutes would buy no observable behaviour. Run it from a shell, or
+        from a cron/scheduler later if the volume ever justifies one:
+
+            flask reap-locks              # every project
+            flask reap-locks spec-server  # one project
+
+        Against the DEPLOYED table this needs prod credentials plus
+        STORAGE_BACKEND=dynamodb and DYNAMODB_TABLE=<table> in the environment —
+        which makes it aws-infra / deploy-coordinator territory, not a routine
+        agent action. It is always safe to re-run: the sweep is idempotent.
+        """
+        store = app.storage
+        slugs = [slug] if slug else [p.slug for p in store.list_projects()]
+        total, failed = 0, []
+        for one in slugs:
+            try:
+                count = store.reap_locks(one)
+            except NotFound:
+                raise click.ClickException(f"No such project: {one}") from None
+            except Exception as exc:  # noqa: BLE001 — one bad project must not
+                # abort the sweep of the others; report and carry on, then exit
+                # non-zero so a caller (or a future cron) still sees the failure.
+                failed.append(one)
+                click.echo(f"{one}: FAILED ({exc})", err=True)
+                continue
+            total += count
+            click.echo(f"{one}: {count} stale lease(s) marked expired")
+        click.echo(f"total: {total} stale lease(s) across {len(slugs)} project(s)")
+        if failed:
+            raise click.ClickException(
+                f"{len(failed)} project(s) could not be swept: {', '.join(failed)}")

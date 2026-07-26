@@ -280,7 +280,10 @@ class LockItem(MethodView):
         # Read the victim FIRST so the audit event can name the holder and fence
         # that were broken; break_lock itself overwrites them.
         #
-        # KNOWN GAP, deliberately left to LOCK-7 rather than bodged here: this is
+        # KNOWN GAP, owned by task 47cf218b. LOCK-7 did NOT close it: it added a
+        # `lock_broken` WARNING log line (which the adapters emit from a true
+        # pre-image of the victim, so it is accurate) but deliberately left the
+        # DURABILITY of the audit alone. The gap is that this is
         # get -> break -> event as three separate writes, so (a) the read is racy,
         # making previous_holder/fence best-effort, and (b) if create_event fails
         # the break stands unaudited (it is at least logged, via the 503 handler).
