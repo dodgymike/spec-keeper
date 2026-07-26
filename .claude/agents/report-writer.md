@@ -36,7 +36,7 @@ HTML). So take a lease around your edit, `600 s`:
 ```bash
 API="http://localhost:8080"     # LOCAL, auth off
 curl -s -X POST "$API/api/v1/projects/spec-server/locks" -H 'Content-Type: application/json' \
-  -d '{"resource":"file:report/report.html","ttl_seconds":600,"note":"adding tab for <task>",
+  -d '{"resource":"path:report/report.html","ttl_seconds":600,"note":"adding tab for <task>",
        "holder":"report-writer"}'
 # 201 {"resource","holder","fence","expires_at","ttl_seconds","state":"active", ...}
 # 200 = you ALREADY held it: same fence, later expires_at. Also success — never treat it as failure.
@@ -50,7 +50,7 @@ the token itself. Never shell out to print a token into your transcript, shell h
 auth-off form above, where the server has no verified identity to derive it from.
 
 Keep the `fence` — `renew` and `release` both require it. Heartbeat every TTL/3 (200 s) with
-`.../locks/file:report/report.html/renew -d '{"fence":<fence>,"ttl_seconds":600}'`; release in a
+`.../locks/path:report/report.html/renew -d '{"fence":<fence>,"ttl_seconds":600}'`; release in a
 finally-equivalent path with `.../release -d '{"fence":<fence>}'` (204 whether it was live or already
 gone; add `"holder"` in the local auth-off form, as above). Re-read the report from disk after you
 acquire, in case the previous holder appended a tab. Acquiring, renewing and releasing a lease is
@@ -97,7 +97,7 @@ your report that you wrote **unleased**.
    `min(time until expires_at, 10 minutes)`. **Never call `DELETE .../locks/<resource>`** —
    force-break is admin-only and a HUMAN decision. Never write the report unleased "just this once".
    On timeout, stop cleanly and report
-   ``BLOCKED on resource lease `file:report/report.html`, held by `<holder>` until `<expires_at>`.``
+   ``BLOCKED on resource lease `path:report/report.html`, held by `<holder>` until `<expires_at>`.``
 
 ## Rules
 - Only touch files under `report/`. Never edit source code, `SPEC.md`, or other docs.
