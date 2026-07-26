@@ -1836,3 +1836,33 @@ security regression.
   "`SIGNUP_PEPPER` | *(set)* | prior-round fix intact". That attestation sampled the inert API-side
   copy and is FALSE for the component that actually hashes. It should be corrected by whoever owns
   that audit record rather than silently rewritten by infra.
+
+### 2026-07-26 — aws-infra — 468868fe terraform half APPLIED
+
+Resumed after a session-limit termination; the coordinator had merged the four commits to `main`.
+Only the pending Lambda-env change remained.
+
+- **Plan shown before apply: `Plan: 0 to add, 1 to change, 0 to destroy`** — `aws_lambda_function.app`
+  updated in place, `SIGNUP_PEPPER -> null`, 28 other env vars untouched. **No destroys.** No
+  `filename` / `source_code_hash` diff, so this was an `UpdateFunctionConfiguration`, **not** an
+  application code deploy (the deploy-coordinator wave is still the only thing that ships code).
+  Terraform also cleared the stale `cognito_hosted_ui_domain` output left by the earlier `-target`ed
+  apply — output-only, no resource impact.
+- **Apply result:** `Apply complete! Resources: 0 added, 1 changed, 0 destroyed`
+  (`aws_lambda_function.app` modified in 6s).
+- **Post-apply verification (the three asked-for checks, plus health):**
+  - `spec-server-dev-api`: `SIGNUP_PEPPER` **ABSENT**; env key count 28 (was 29); `CodeSha256`
+    unchanged at `DInhQqXkWNpG` — proof the code artifact was not redeployed.
+  - `spec-server-dev-signup-worker`: `SIGNUP_PEPPER` **still present** (length 0) and
+    `LastModified` still `2026-07-22T06:05:14Z` — the worker was not touched, so **not one stored
+    `email_hash` was re-keyed**.
+  - `random_password.signup_pepper`: **still in state** (`terraform state list` exact match, count 1).
+  - `api /readyz` 200; unauthenticated `GET /api/v1/projects` 401; SPA 200; authorized JWT calls
+    working (the Spec Server notes for this task were posted through them).
+- **Jira gate re-confirmed after the apply** (`SEC-FIX-12-TF` left `todo`, as required): the app
+  Lambda's 28 remaining env vars contain **zero** `JIRA*` keys, so `POST /jira-config` still fails
+  closed via `app/crypto.py`'s `EncryptionKeyMissing`. Nothing provisioned.
+- **Cost impact: none.** This change only removes an env var; item 2 only deleted resources. Budget
+  posture unchanged and healthy: `spec-server-dev-monthly` limit **$20**, month-to-date actual
+  **$0.265**. No transient resources were created by any of the three items, so the reaper has
+  nothing new to cover.
