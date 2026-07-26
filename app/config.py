@@ -155,10 +155,6 @@ class Config:
         o.strip() for o in os.environ.get("SIGNUP_ALLOWED_ORIGINS", "").split(",") if o.strip()
     ]
     SIGNUP_ENFORCE_ORIGIN = _bool("SIGNUP_ENFORCE_ORIGIN", False)
-    # Optional pepper for email_hash (HMAC-SHA256). Recommended in production so a
-    # leaked table cannot be dictionary-reversed; UNSET => a plain SHA-256 hash
-    # (fine for local dev). MUST match between the app Lambda and the worker.
-    SIGNUP_PEPPER = os.environ.get("SIGNUP_PEPPER") or None
     # Base URL the magic-link validation link is built from (e.g.
     # https://spec.elasticninja.com). The worker appends /validate?token=<link>.
     SIGNUP_VALIDATE_BASE_URL = os.environ.get("SIGNUP_VALIDATE_BASE_URL", "")
@@ -364,7 +360,6 @@ class TestConfig(Config):
     TURNSTILE_SECRET = None
     SIGNUP_ALLOWED_ORIGINS = []
     SIGNUP_ENFORCE_ORIGIN = False
-    SIGNUP_PEPPER = None
     SES_FROM_ADDRESS = None
     SES_CONFIG_SET = None
     # Origin lock (SEC-EDGE-1) OFF by default so a stray ORIGIN_LOCK_* env var

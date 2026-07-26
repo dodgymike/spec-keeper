@@ -975,3 +975,17 @@ fails a test instead of silently making the descriptive 413 unreachable again.
 **Known nit, deliberately NOT changed here (out of scope).** The 413 handler's capacity hint
 (`app/__init__.py`, `limit // 4096`) uses a conservative 4 KB/task basis, so the message now says
 "~1024 tasks". Docs were reworded to quote that basis rather than change the handler.
+- **The signup email pepper is WORKER-ONLY; the inert API-side copy was removed (supersedes the
+  "email_hash uses an OPTIONAL pepper" entry above).** That earlier entry says the pepper was "wired
+  identically to the app + worker Lambdas". The app half was never load-bearing: `email_hash()` is
+  computed in exactly ONE place — the signup worker (`signup_worker_lambda/handler.py`, the sole
+  writer of the signups table) — and no API code path ever read `Config.SIGNUP_PEPPER`. Keeping an
+  inert copy on the API was a **footgun**: a future maintainer "aligning" the two values would change
+  the hash inputs for the component that actually hashes, orphaning or duplicating every existing
+  signup record. So the API-side config wiring (`app/config.py`) and its docs were deleted; the
+  worker's pepper and `app/signup.py::email_hash()` (the vendored source of the worker's copy) are
+  untouched. **Follow-up (infra half, NOT this change):** the `random_password` fallback for an empty
+  pepper currently sits on the API Lambda env (`lambda.tf`), while the worker (`signups.tf`) gets
+  `var.signup_pepper` raw — so SEC-PII-1's guarantee lands on the wrong process. Deleting the API var
+  without moving that fallback to the worker would drop SEC-PII-1 entirely; moving it re-keys every
+  existing hash, so the migration story must be stated explicitly.
