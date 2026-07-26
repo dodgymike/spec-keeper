@@ -37,6 +37,7 @@ from .models import (
 )
 from .specmd import ParsedSpec, validate_doc_task, validate_parsed_task
 from .storage.changelog import CHANGELOG_NAMESPACE
+from .storage.locks import LOCK_FENCE_NAMESPACE
 
 
 def log_event(project_id: int, event_type: str, agent=None, task_id=None,
@@ -65,6 +66,34 @@ def _next_change_seq(project_id: int) -> int:
             """
         )
         .bindparams(pid=project_id, ns=CHANGELOG_NAMESPACE)
+    )
+    return int(db.session.execute(stmt).scalar_one())
+
+
+def _next_lock_fence(project_id: int) -> int:
+    """Allocate the next monotonic resource-lease fence via the SAME atomic counter
+    upsert (namespace ``lock-fence``) — the ``_next_change_seq`` pattern, verbatim.
+
+    Deliberately NOT ``reserve_number()``: that writes a Reservation audit row and
+    an Event per call, so every acquire (including every failed retry) would
+    pollute ``GET /reservations``. Runs in the caller's transaction, so a lost
+    acquire rolls the bump back. Never read-max-plus-one.
+
+    Fences are monotonic but not dense per resource — the counter is
+    project-global, and a lost acquire or an idempotent re-acquire consumes a
+    value it does not use. That is fine: fencing only needs the fence to strictly
+    INCREASE across successive acquisitions of the same resource."""
+    stmt = (
+        sa.text(
+            """
+            INSERT INTO counters (project_id, namespace, current_value)
+            VALUES (:pid, :ns, 1)
+            ON CONFLICT (project_id, namespace)
+            DO UPDATE SET current_value = counters.current_value + 1
+            RETURNING current_value
+            """
+        )
+        .bindparams(pid=project_id, ns=LOCK_FENCE_NAMESPACE)
     )
     return int(db.session.execute(stmt).scalar_one())
 

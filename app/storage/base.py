@@ -28,6 +28,7 @@ from .dto import (
     EventDTO,
     IdempotentOutcome,
     JiraConfigDTO,
+    LockDTO,
     MemberDTO,
     NoteDTO,
     ProjectDTO,
@@ -110,6 +111,80 @@ class StorageBackend(Protocol):
                        serialize=None) -> IdempotentOutcome: ...
     def list_reservations(self, slug: str, namespace: str | None) -> list[ReservationDTO]: ...
     def list_counters(self, slug: str) -> list[CounterDTO]: ...
+
+    # --- resource leases (advisory named-resource mutual exclusion) -----
+    # The FOURTH concurrency guarantee: at most one live holder per
+    # ``(project, resource)``, with a TTL, a monotonic fence, renew, release,
+    # steal-on-expiry and admin force-break. Distinct from the other three —
+    # ``claim-next`` hands you WORK, ``reserve_number`` hands you a NAME, this
+    # hands you PERMISSION to touch something outside the server.
+    #
+    #   Postgres:  INSERT ... ON CONFLICT (project_id, resource) DO UPDATE ...
+    #              WHERE state <> 'active' OR expires_at <= :now OR holder = :h
+    #              RETURNING   -- zero rows => held-and-live => LockHeld (409)
+    #   DynamoDB:  conditional PutItem on PK=P#<slug>, SK=LOCK#<resource> with
+    #              attribute_not_exists(PK) OR #state <> :active
+    #              OR expires_at <= :now OR holder = :holder
+    #              -- ConditionalCheckFailedException => LockHeld (409)
+    #
+    # It is ADVISORY: it coordinates agents that call the API before touching the
+    # resource; nothing intercepts `terraform apply`, `git commit`, or an editor.
+    #
+    # ``holder`` is keyword-ONLY and REQUIRED on every method that mutates a
+    # lease, so a blueprint physically cannot forget to pass one and fall back to
+    # a body field. It MUST be the server-verified identity (``current_identity()``),
+    # NEVER echoed from the request body the way ``reserve_number``'s purely
+    # informational ``reserved_by`` is — for a lease, trusting the body would let
+    # any writer renew or release anybody else's lease (§4.9.1).
+    #
+    # Expiry is enforced INLINE by the conditional write on every acquire, never
+    # by a sweep: DynamoDB's ``ttl`` attribute is GC-only (deletion lags up to
+    # ~48 h) and ``reap_locks`` is hygiene. Errors are ``Conflict`` subclasses
+    # (409) — deliberately never 412, which stays reserved for If-Match.
+    def acquire_lock(self, slug: str, resource: str, *, holder: str,
+                     ttl_seconds: int | None = None, note: str | None = None,
+                     idempotency_key: str | None = None,
+                     serialize=None) -> IdempotentOutcome: ...
+    """Take (or steal an expired) lease. ``result`` is a LockDTO whose ``is_new``
+    is True for a fresh acquire/steal and False for an idempotent re-acquire by
+    the holder that already had it (SAME fence, extended ``expires_at``; not
+    reentrant, no depth counter). ``ttl_seconds`` is clamped to LOCK_MAX_TTL, not
+    rejected. Raises NotFound (project) / LockHeld (held by a live other)."""
+
+    def renew_lock(self, slug: str, resource: str, *, holder: str, fence: int,
+                   ttl_seconds: int | None = None) -> LockDTO: ...
+    """Heartbeat: extend ``expires_at``. Raises LockNotHeld if the caller is not
+    the holder, the fence is stale, or the lease already expired — a renew NEVER
+    resurrects an expired lease, or a paused holder could silently reclaim a
+    resource another agent has already taken."""
+
+    def release_lock(self, slug: str, resource: str, *, holder: str,
+                     fence: int) -> None: ...
+    """Idempotent release: returns None whether the lease was active or already
+    gone. Raises LockNotHeld when the resource is currently held LIVE by someone
+    else (or by a later acquisition) — releasing another agent's lease must fail
+    loudly, never succeed silently."""
+
+    def break_lock(self, slug: str, resource: str, *, broken_by: str,
+                   reason: str | None = None) -> None: ...
+    """Admin force-break (the human escape hatch; agents must never call it).
+    Unconditional. Raises NotFound when no lease row/item exists."""
+
+    def get_lock(self, slug: str, resource: str) -> LockDTO | None: ...
+    """Read one lease, or None if the resource has never been leased. Raises
+    NotFound only for an unknown project."""
+
+    def list_locks(self, slug: str, *, holder: str | None = None,
+                   include_expired: bool = False) -> list[LockDTO]: ...
+    """Leases for a project, ordered by ``resource``. Default: only LIVE ones
+    (effective state ``active``). ``include_expired`` also returns expired /
+    released / broken ones."""
+
+    def reap_locks(self, slug: str, *, now=None) -> int: ...
+    """Hygiene sweep: flip stored state ``active`` -> ``expired`` for leases past
+    ``expires_at``; returns how many. Purely cosmetic — reclaim already happens
+    inline in acquire, and every read path reports the effective state, so
+    running this NEVER changes observable behaviour."""
 
     # --- events / notes-feed / decisions -------------------------------
     def create_event(self, slug: str, data: dict) -> EventDTO: ...

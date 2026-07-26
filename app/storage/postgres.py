@@ -15,8 +15,11 @@ returned DTO carries server-populated defaults (public_id, timestamps, version).
 from __future__ import annotations
 
 import uuid as _uuid
+from collections.abc import Mapping
+from datetime import timedelta
 
 import sqlalchemy as sa
+from flask import current_app, has_app_context
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload
 
@@ -40,6 +43,7 @@ from ..models import (
     ProjectMember,
     RelationKind,
     Reservation,
+    ResourceLock,
     Tag,
     Task,
     TaskNote,
@@ -48,6 +52,7 @@ from ..models import (
     utcnow,
 )
 from ..services import (
+    _next_lock_fence,
     claim_next_task,
     close_active_lease,
     import_doc as _import_doc_svc,
@@ -57,6 +62,7 @@ from ..services import (
     reserve_number as _reserve_number_svc,
 )
 from ..specmd import render_spec
+from . import locks as L
 from .changelog import epic_snapshot, task_snapshot
 from .dto import (
     AgentDTO,
@@ -70,6 +76,7 @@ from .dto import (
     EventDTO,
     IdempotentOutcome,
     JiraConfigDTO,
+    LockDTO,
     MemberDTO,
     NoteDTO,
     ProjectDTO,
@@ -77,7 +84,14 @@ from .dto import (
     ReservationDTO,
     TaskDTO,
 )
-from .errors import BackendUnavailable, Conflict, NotFound, VersionConflict
+from .errors import (
+    BackendUnavailable,
+    Conflict,
+    LockHeld,
+    LockNotHeld,
+    NotFound,
+    VersionConflict,
+)
 
 
 # Format marker stamped on / accepted by the full-fidelity JSON document (PORT-8).
@@ -147,6 +161,29 @@ def _reservation_dto(r: Reservation) -> ReservationDTO:
 
 def _counter_dto(c: Counter) -> CounterDTO:
     return CounterDTO(namespace=c.namespace, current_value=c.current_value)
+
+
+def _lock_dto(resource: str, src, *, now=None, is_new: bool = True) -> LockDTO:
+    """Build a LockDTO from either a ``ResourceLock`` ORM row or the ``RETURNING``
+    RowMapping of a conditional write, so the read and write paths cannot drift.
+
+    Two normalisations make this byte-comparable with the DynamoDB adapter's DTO:
+    timestamps are forced to aware UTC, and ``state`` is the EFFECTIVE state, so
+    an expired lease reads ``expired`` whether or not a reaper has run."""
+    get = src.__getitem__ if isinstance(src, Mapping) else lambda k: getattr(src, k)
+    expires_at = L.as_utc(get("expires_at"))
+    return LockDTO(
+        resource=resource,
+        holder=get("holder"),
+        fence=int(get("fence")),
+        state=L.effective_state(get("state"), expires_at, now),
+        acquired_at=L.as_utc(get("acquired_at")),
+        expires_at=expires_at,
+        ttl_seconds=int(get("ttl_seconds")),
+        released_at=L.as_utc(get("released_at")),
+        note=get("note"),
+        is_new=is_new,
+    )
 
 
 def _event_dto(e: Event) -> EventDTO:
@@ -798,6 +835,222 @@ class PostgresBackend:
             .order_by(Counter.namespace)
         ).scalars().all()
         return [_counter_dto(c) for c in rows]
+
+    # ----- resource leases (LOCK-3) ------------------------------------- #
+    def _lock_ttls(self):
+        """(default, max) TTL from the live Flask config, falling back to the
+        shared constants so both backends clamp identically."""
+        cfg = current_app.config if has_app_context() else {}
+        return (int(cfg.get("LOCK_DEFAULT_TTL", L.DEFAULT_TTL_SECONDS)),
+                int(cfg.get("LOCK_MAX_TTL", L.MAX_TTL_SECONDS)))
+
+    def _lock_row(self, project_id: int, resource: str):
+        return db.session.execute(
+            sa.select(ResourceLock)
+            .where(ResourceLock.project_id == project_id)
+            .where(ResourceLock.resource == resource)
+        ).scalar_one_or_none()
+
+    def acquire_lock(self, slug: str, resource: str, *, holder: str,
+                     ttl_seconds=None, note=None, idempotency_key=None,
+                     serialize=None) -> IdempotentOutcome:
+        project = self._project(slug)
+        # Capture the id up front: the LockHeld path rolls back, which EXPIRES
+        # every ORM object in the session, so touching project.id afterwards
+        # would silently re-issue a SELECT.
+        pid = project.id
+        if idempotency_key:
+            existing = lookup_idempotent(pid, "lock-acquire", idempotency_key)
+            if existing is not None:
+                return IdempotentOutcome(replay_body=existing.response_json,
+                                         replay_status=existing.status_code)
+        default_ttl, max_ttl = self._lock_ttls()
+        ttl = L.clamp_ttl(ttl_seconds, default=default_ttl, maximum=max_ttl)
+        now = utcnow()
+        expires = now + timedelta(seconds=ttl)
+        fence = _next_lock_fence(pid)
+
+        # THE atomic acquire. One statement, so there is no read-then-write gap:
+        # ON CONFLICT DO UPDATE takes the row lock and re-reads the LATEST
+        # committed row version before evaluating its WHERE, so of N racing
+        # callers exactly one can satisfy "free, expired, or already mine".
+        #
+        # The CASE arms implement §4.3 (not reentrant, but idempotent): a
+        # re-acquire by the SAME holder while the lease is still live keeps the
+        # existing fence and acquired_at and only pushes expires_at out; a fresh
+        # acquire or a steal-on-expiry takes the newly allocated, strictly greater
+        # fence. ``is_reacquire`` below reads that back rather than re-deriving it.
+        #
+        # Values are BOUND (:res, :holder, ...) — never formatted in. ``resource``
+        # is caller-controlled text.
+        mine = ("resource_locks.state = :active "
+                "AND resource_locks.expires_at > :now "
+                "AND resource_locks.holder = :holder")
+        stmt = sa.text(
+            f"""
+            INSERT INTO resource_locks (project_id, resource, holder, fence,
+                                        state, acquired_at, expires_at,
+                                        released_at, ttl_seconds, note)
+            VALUES (:pid, :res, :holder, :fence, :active, :now, :exp,
+                    NULL, :ttl, :note)
+            ON CONFLICT (project_id, resource) DO UPDATE SET
+                holder      = :holder,
+                fence       = CASE WHEN {mine} THEN resource_locks.fence
+                                   ELSE :fence END,
+                state       = :active,
+                acquired_at = CASE WHEN {mine} THEN resource_locks.acquired_at
+                                   ELSE :now END,
+                expires_at  = :exp,
+                released_at = NULL,
+                ttl_seconds = :ttl,
+                note        = COALESCE(:note, resource_locks.note)
+            WHERE resource_locks.state <> :active
+               OR resource_locks.expires_at <= :now
+               OR resource_locks.holder = :holder
+            RETURNING holder, fence, state, acquired_at, expires_at,
+                      released_at, ttl_seconds, note
+            """
+        ).bindparams(pid=pid, res=resource, holder=holder, fence=fence,
+                     active=L.LOCK_ACTIVE, now=now, exp=expires, ttl=ttl, note=note)
+        row = db.session.execute(stmt).mappings().first()
+
+        if row is None:
+            # Zero rows == held-and-live by someone else. Roll back so the
+            # unused fence bump is not committed, then read the winner to build
+            # an actionable 409 (who holds it, until when).
+            db.session.rollback()
+            cur = self._lock_row(pid, resource)
+            raise LockHeld(
+                resource,
+                holder=cur.holder if cur else None,
+                expires_at=L.as_utc(cur.expires_at) if cur else None,
+                fence=int(cur.fence) if cur else None,
+            )
+
+        dto = _lock_dto(resource, row, now=now, is_new=int(row["fence"]) == fence)
+        if idempotency_key and serialize is not None:
+            store_idempotent(pid, "lock-acquire", idempotency_key,
+                             serialize(dto), 201 if dto.is_new else 200)
+        db.session.commit()
+        return IdempotentOutcome(result=dto)
+
+    def renew_lock(self, slug: str, resource: str, *, holder: str, fence: int,
+                   ttl_seconds=None) -> LockDTO:
+        project = self._project(slug)
+        default_ttl, max_ttl = self._lock_ttls()
+        ttl = L.clamp_ttl(ttl_seconds, default=default_ttl, maximum=max_ttl)
+        now = utcnow()
+        expires = now + timedelta(seconds=ttl)
+        # ``expires_at > :now`` is what stops a renew RESURRECTING an expired
+        # lease: a paused holder must not silently reclaim a resource another
+        # agent has already stolen. Zero rows -> 409, never a 412.
+        stmt = sa.text(
+            """
+            UPDATE resource_locks
+               SET expires_at = :exp, ttl_seconds = :ttl
+             WHERE project_id = :pid AND resource = :res
+               AND holder = :holder AND fence = :fence
+               AND state = :active AND expires_at > :now
+            RETURNING holder, fence, state, acquired_at, expires_at,
+                      released_at, ttl_seconds, note
+            """
+        ).bindparams(pid=project.id, res=resource, holder=holder, fence=fence,
+                     active=L.LOCK_ACTIVE, now=now, exp=expires, ttl=ttl)
+        row = db.session.execute(stmt).mappings().first()
+        if row is None:
+            db.session.rollback()
+            raise LockNotHeld(resource)
+        dto = _lock_dto(resource, row, now=now)
+        db.session.commit()
+        return dto
+
+    def release_lock(self, slug: str, resource: str, *, holder: str,
+                     fence: int) -> None:
+        project = self._project(slug)
+        pid = project.id   # see acquire_lock: the 409 path rolls back
+        now = utcnow()
+        # Holder AND fence must match, so a stale acquisition cannot drop the
+        # lease its successor now owns. Expiry is deliberately NOT in the WHERE:
+        # releasing your own already-expired lease is a harmless no-op success.
+        stmt = sa.text(
+            """
+            UPDATE resource_locks
+               SET state = :released, released_at = :now
+             WHERE project_id = :pid AND resource = :res
+               AND holder = :holder AND fence = :fence AND state = :active
+            RETURNING 1
+            """
+        ).bindparams(pid=pid, res=resource, holder=holder, fence=fence,
+                     active=L.LOCK_ACTIVE, released=L.LOCK_RELEASED, now=now)
+        if db.session.execute(stmt).first() is not None:
+            db.session.commit()
+            return
+        # Nothing updated: idempotent success UNLESS the resource is currently
+        # held live by somebody else (or by a later acquisition of ours), which
+        # must fail loudly rather than silently no-op.
+        db.session.rollback()
+        cur = self._lock_row(pid, resource)
+        if cur is not None and L.is_live(cur.state, cur.expires_at, now):
+            raise LockNotHeld(resource)
+        return
+
+    def break_lock(self, slug: str, resource: str, *, broken_by: str,
+                   reason=None) -> None:
+        project = self._project(slug)
+        now = utcnow()
+        # Unconditional by design — the admin escape hatch for a wedged holder.
+        stmt = sa.text(
+            """
+            UPDATE resource_locks
+               SET state = :broken, released_at = :now,
+                   note = COALESCE(:reason, note)
+             WHERE project_id = :pid AND resource = :res
+            RETURNING 1
+            """
+        ).bindparams(pid=project.id, res=resource, broken=L.LOCK_BROKEN,
+                     now=now, reason=reason)
+        if db.session.execute(stmt).first() is None:
+            db.session.rollback()
+            raise NotFound(f"No resource lease for '{resource}'.")
+        db.session.commit()
+
+    def get_lock(self, slug: str, resource: str) -> LockDTO | None:
+        project = self._project(slug)
+        row = self._lock_row(project.id, resource)
+        return None if row is None else _lock_dto(resource, row)
+
+    def list_locks(self, slug: str, *, holder=None,
+                   include_expired: bool = False) -> list[LockDTO]:
+        project = self._project(slug)
+        now = utcnow()
+        query = sa.select(ResourceLock).where(
+            ResourceLock.project_id == project.id)
+        if holder is not None:
+            query = query.where(ResourceLock.holder == holder)
+        if not include_expired:
+            # The "live" predicate, identical to L.is_live, pushed into SQL.
+            query = query.where(ResourceLock.state == L.LOCK_ACTIVE)
+            query = query.where(ResourceLock.expires_at > now)
+        rows = db.session.execute(
+            query.order_by(ResourceLock.resource)).scalars().all()
+        return [_lock_dto(r.resource, r, now=now) for r in rows]
+
+    def reap_locks(self, slug: str, *, now=None) -> int:
+        project = self._project(slug)
+        now = L.as_utc(now) or utcnow()
+        # Hygiene only. Reclaim already happened inline in acquire and every read
+        # path reports the effective state, so this changes nothing observable.
+        stmt = sa.text(
+            """
+            UPDATE resource_locks
+               SET state = :expired
+             WHERE project_id = :pid AND state = :active AND expires_at <= :now
+            """
+        ).bindparams(pid=project.id, active=L.LOCK_ACTIVE,
+                     expired=L.LOCK_EXPIRED, now=now)
+        count = db.session.execute(stmt).rowcount
+        db.session.commit()
+        return int(count)
 
     # ----- events / notes-feed / decisions -----------------------------
     def create_event(self, slug: str, data: dict) -> EventDTO:

@@ -465,6 +465,90 @@ class Lease(Base):
 
 
 # --------------------------------------------------------------------------- #
+# Advisory resource leases (LOCK-3) — mutual exclusion over a NAMED resource
+# that lives OUTSIDE the server (a deploy wave, a preview env, a worktree, a
+# shared file). Orthogonal to ``Lease`` above, which keys on a task the server
+# owns; this keys on an arbitrary caller-supplied string.
+# --------------------------------------------------------------------------- #
+# State vocabulary. Deliberately plain TEXT + a CHECK constraint rather than a
+# Postgres ENUM: the stored value is then byte-identical to the string carried on
+# the DynamoDB item (parity — same value, same JSON, no enum<->str conversion to
+# get wrong), and adding a state later is a data migration, not a type migration.
+LOCK_ACTIVE = "active"
+LOCK_RELEASED = "released"
+LOCK_EXPIRED = "expired"
+LOCK_BROKEN = "broken"
+LOCK_STATES = (LOCK_ACTIVE, LOCK_RELEASED, LOCK_EXPIRED, LOCK_BROKEN)
+
+
+class ResourceLock(Base):
+    """One advisory lease per ``(project, resource)``, MUTATED IN PLACE.
+
+    Schema Option A1 (``AGENT_MUTEX_DEEPDIVE.md`` §4.8). One row per resource is
+    *isomorphic to the DynamoDB single-item conditional write* — one row <-> one
+    item, one conditional statement <-> one conditional API call — which is what
+    makes backend parity nearly free. Option A2 (append history rows + a partial
+    unique index, mirroring ``uq_one_active_lease``) was rejected because its
+    steal-on-expiry path needs TWO statements where DynamoDB needs one, and that
+    asymmetry is exactly how parity bugs are born. ``pg_advisory_lock`` (Option B)
+    was rejected outright: session-scoped (dies with the request under the pooled
+    Lambda deployment), no TTL/holder/fence/force-break, and no DynamoDB analogue.
+
+    History is NOT kept here — it belongs in the ``events`` stream (LOCK-7).
+
+    ``expires_at`` is enforced INLINE by the conditional write on every acquire
+    (steal-on-expiry), never by a reaper: a wedged holder cannot park a resource,
+    and correctness never depends on a sweep having run. ``state`` is therefore
+    only ever *hygiene* — readers derive the EFFECTIVE state from
+    ``storage.locks.effective_state`` so an un-reaped row and a reaped one look
+    identical to callers (and to the other backend).
+
+    Timestamps are ``TIMESTAMPTZ`` so Postgres round-trips them as *aware* UTC
+    datetimes, matching the offset-carrying ISO strings the DynamoDB adapter
+    stores. Without this the two backends would serialise the same instant with
+    and without an offset — an observable parity divergence.
+    """
+
+    __tablename__ = "resource_locks"
+    __table_args__ = (
+        CheckConstraint(
+            "state IN ('active', 'released', 'expired', 'broken')",
+            name="ck_resource_lock_state",
+        ),
+        CheckConstraint("ttl_seconds > 0", name="ck_resource_lock_ttl_positive"),
+        Index("ix_resource_locks_project_state", "project_id", "state"),
+    )
+
+    # Composite PK == the DynamoDB item key (PK=P#<slug>, SK=LOCK#<resource>).
+    # It is what serialises concurrent acquires: ON CONFLICT DO UPDATE re-reads
+    # the latest committed row version before evaluating its WHERE, so exactly
+    # one of N racing callers can satisfy "free, expired, or mine".
+    project_id: Mapped[int] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"), primary_key=True
+    )
+    resource: Mapped[str] = mapped_column(sa.Text, primary_key=True)
+
+    # Server-derived identity of the holder. NEVER read from a request body —
+    # the blueprint (LOCK-4) must supply current_identity(); a client-supplied
+    # holder would let any writer renew or release anybody else's lease.
+    holder: Mapped[str] = mapped_column(sa.Text, nullable=False)
+    # Monotonic fencing token from the atomic counter (namespace ``lock-fence``).
+    fence: Mapped[int] = mapped_column(sa.BigInteger, nullable=False)
+    state: Mapped[str] = mapped_column(
+        sa.Text, default=LOCK_ACTIVE, nullable=False
+    )
+    acquired_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), default=utcnow, nullable=False
+    )
+    expires_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False
+    )
+    released_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
+    ttl_seconds: Mapped[int] = mapped_column(nullable=False)
+    note: Mapped[str | None] = mapped_column(sa.Text)
+
+
+# --------------------------------------------------------------------------- #
 # Append-only log (replaces AGENT_LOG.md) and decision records (DECISIONS.md)
 # --------------------------------------------------------------------------- #
 class Event(Base):
