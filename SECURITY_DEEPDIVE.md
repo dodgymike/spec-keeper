@@ -8,12 +8,13 @@ access/IAM, SEC-4 UI, SEC-5 data/secrets), synthesized here under SEC-6. Live AW
 sampled with `boto3`/`AWS_PROFILE=default` to confirm the deployed posture (read-only; nothing
 changed).
 
-> This is a **second review round**. The first round's findings (passkey/ESSENTIALS drift, raw
-> `execute-api` bypass, signup DoS, `SIGNUP_PEPPER`, deletion-protection, agent-creds CMK, HSTS,
-> per-tenant throttle, OTP cross-session cap) are all **remediated** — see the `done` `SEC-DRIFT-1`
-> / `SEC-EDGE-*` / `SEC-DOS-*` / `SEC-PII-1` / `SEC-DATA-1` / `SEC-SECRET-1` / `SEC-IAM-1` /
-> `SEC-AUTH-2` tasks in the `SECURITY` epic. This round audits the **merged JIRA config surface**
-> and remaining **edge/config hardening**.
+> This is a **second review round**. Most of the first round's findings (passkey/ESSENTIALS drift,
+> raw `execute-api` bypass, signup DoS, deletion-protection, agent-creds CMK, HSTS, per-tenant
+> throttle, OTP cross-session cap) are **remediated** — see the `done` `SEC-DRIFT-1` /
+> `SEC-EDGE-*` / `SEC-DOS-*` / `SEC-DATA-1` / `SEC-SECRET-1` / `SEC-IAM-1` / `SEC-AUTH-2` tasks in
+> the `SECURITY` epic. **`SEC-PII-1` (signup email PII) is NOT remediated** — its prior "fix"
+> peppered the wrong process; see the appendix note (verified live 2026-07-26). This round audits
+> the **merged JIRA config surface** and remaining **edge/config hardening**.
 
 ## Executive summary
 
@@ -57,9 +58,13 @@ SEC-FIX-5) are only sound *because* origin-lock proves a request actually transi
 - **Remaining work (`SEC-FIX-2`, P1):** add a deploy-time / post-apply assertion so a future
   deploy cannot silently regress `ORIGIN_LOCK_MODE` back to `off`/`warn` or blank the secret.
 
-*(Also observed live and consistent with prod being hardened: `COGNITO_AUDIENCE` is set to the
-agents + UI client ids; `TURNSTILE_SECRET` and `SIGNUP_PEPPER` are set; `STORAGE_BACKEND=dynamodb`.
-`AUTH_LEEWAY` is unset, i.e. the `0` default — see SEC-FIX-4.)*
+*(Also observed live and consistent with prod being hardened: `COGNITO_AUDIENCE` is pinned to the
+agents + UI client ids — verified 2026-07-26 as exactly the two client ids that exist in the pool;
+`TURNSTILE_SECRET` is set (length 35) on the app Lambda, which is the component that calls
+siteverify (`app/blueprints/signup.py:88-108`, fail-closed) — note "set" is NOT proof the gate
+passes, only that it is configured; `STORAGE_BACKEND=dynamodb`. `AUTH_LEEWAY` is unset, i.e. the `0`
+default — see SEC-FIX-4. `SIGNUP_PEPPER` is deliberately absent here and EMPTY on the worker that
+actually hashes — see the appendix and SEC-PII-1, which is OPEN.)*
 
 ---
 
@@ -157,7 +162,15 @@ All new tasks are in the `SECURITY` epic of project `spec-server`.
 
 ---
 
-## Appendix — live posture sampled (read-only, 2026-07-24)
+## Appendix — live posture sampled (read-only; API Lambda re-sampled 2026-07-26)
+
+**Method, and its limits.** Rows below were read from the `spec-server-dev-api` Lambda's environment.
+That proves only that a value is **present on that one function**. It does NOT prove the control is
+effective, and it says NOTHING about a control enforced by a DIFFERENT component (the signup worker,
+the presignup/customauth Lambdas, CloudFront, or Cloudflare). The `SIGNUP_PEPPER` row below is the
+worked example of that failure. Rule for future rows: name the **enforcing component**, and state
+whether the row was verified by **presence** or by **behaviour**. Presence alone must never be
+written as "intact" or "ON".
 
 `spec-server-dev-api` Lambda environment (secrets redacted):
 
@@ -168,8 +181,35 @@ All new tasks are in the `SECURITY` epic of project `spec-server`.
 | `COGNITO_AUDIENCE` | agents + UI client ids | SEC-1a mitigated in prod |
 | `AUTH_LEEWAY` | *(unset → `0`)* | SEC-1b applies |
 | `TURNSTILE_SECRET` | *(set)* | bot gate ON |
-| `SIGNUP_PEPPER` | *(set)* | prior-round fix intact |
+| `SIGNUP_PEPPER` | **ABSENT (removed 2026-07-26)** | **NOT a control on this function, and never was.** No `app/` code path calls `email_hash()` (zero callers; only `tests/test_signup.py`), so this var never fed a hash. Removed from the API Lambda by `fb83a7b`+`7db6f5c` (tf) / `5116e19` (applied) and from `app/config.py` by `e13c2ed`. The component that DOES hash — `spec-server-dev-signup-worker`, sole caller of `email_hash()` (`infra/terraform/signup_worker_lambda/handler.py:189`) and sole writer of the signups table — has `SIGNUP_PEPPER` **set but EMPTY (length 0)**, verified live 2026-07-26 (`aws lambda get-function-configuration --function-name spec-server-dev-signup-worker`). **Every stored `email_hash` is therefore an unsalted SHA-256 today.** See the note below this table. |
 | `STORAGE_BACKEND` | `dynamodb` | prod backend |
+
+**SEC-PII-1 is OPEN, and it is mis-scoped (recorded 2026-07-26).** A prior edition of this appendix
+attested "`SIGNUP_PEPPER` | *(set)* | prior-round fix intact". That was **false**: it sampled the API
+Lambda's inert copy of the variable, not the signup worker — the only component that computes
+`email_hash()`. The worker's pepper is empty in prod, so the hashes are unsalted.
+
+The finding's **scope** was also wrong. `infra/terraform/signup_worker_lambda/signup.py:262` writes
+`"email": email` — the plaintext address — into the same item as `email_hash` (the code says so at
+`:251`). A pepper therefore buys **zero** confidentiality against any adversary who can read the
+table, because the cleartext address sits beside the hash. Introducing a pepper would also re-key
+every record (`pk = SIGNUP#<email_hash>`, `signup_worker_lambda/signup.py:230`) and break
+approve/reject on live rows. The same unsalted `sha256(email)` also exists as `email_binding` in the
+**invites** table (`app/blueprints/admin.py:174`, `:1225`), which uses the AWS-managed SSE key, not
+the SEC-FIX-15 CMK (`infra/terraform/invites.tf:84-86`).
+
+Correct scope: **plaintext email + unsalted hash at rest across the signup/invite pipeline.** The
+pepper survives only as a narrow sub-finding covering hash-**only** leak paths (the worker logs
+`eh=<hash>` deliberately: `signup_worker_lambda/handler.py:196`, `:206`). Live posture and bounds,
+verified read-only 2026-07-26: `spec-server-dev-signups` `ItemCount = 3`, `TableSizeBytes = 868`,
+SSE-KMS with the dedicated CMK `4d43b250-6ea4-4a5f-8568-c71e73e9b253`, deletion protection on, PITR
+on; read access is limited to the app + worker Lambda roles, gated by `kms:ViaService=dynamodb`
+(`infra/terraform/signups.tf:334-352`, `:487-505`); every profile row self-deletes ~7 days after
+creation (`app/signup.py:54`, `:264` — the `ttl` is never cleared by any transition, so this covers
+`provisioned` rows too), though PITR retains the plaintext for up to 35 days beyond that. Tracked as
+`f63fe523-2bbd-4195-82b6-7d24ec89ef4a`, **pending re-scope and a severity re-rating** (currently P2;
+the residual data risk is bounded by `ItemCount = 3`, the mis-scoping and the false attestation are
+not).
 
 Nothing was modified. Origin-lock mode was read only, not changed, per the review's read-only
 mandate.
