@@ -44,6 +44,30 @@ variable "invite_log_retention_days" {
   default     = 30
 }
 
+variable "invite_join_base_url" {
+  description = <<-EOT
+    Base URL the single-use invite JOIN link is built from. The API Lambda appends
+    the literal path `/join?code=<code>` in two places — the admin invite-mint
+    response (app/blueprints/admin.py:180) and the approve-a-signup email
+    (app/blueprints/admin.py:1229).
+
+    This one IS the SPA origin: /join is a real client-side route that renders
+    outside the auth gate (ui/src/App.tsx:106 -> pages/JoinPage.tsx, which reads
+    ?code at JoinPage.tsx:33), and CloudFront maps 404/403 -> /index.html
+    (cloudfront.tf:301-304) so the deep link boots the SPA. Verified live
+    2026-07-26: https://spec.elasticninja.com/join?code=... => 200 text/html.
+
+    APP LAMBDA ONLY — the signup worker never reads this var (it does not build
+    join links), so it is deliberately absent from signups.tf's worker env.
+
+    Empty => the approve email carries an UNCLICKABLE relative link
+    (`/join?code=`), which is the outage this default fixes. It was previously not
+    wired in Terraform AT ALL, so app/config.py's ""-default was live in prod.
+  EOT
+  type        = string
+  default     = "https://spec.elasticninja.com"
+}
+
 # ---------------------------------------------------------------------------
 # Locals
 # ---------------------------------------------------------------------------

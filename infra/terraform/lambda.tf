@@ -158,6 +158,15 @@ resource "aws_lambda_function" "app" {
       # PreSignUp burn Lambda reads the same table). Unset => the endpoints 501.
       INVITES_TABLE = aws_dynamodb_table.invites.name
 
+      # HA-2/HA-6 — the SPA origin the single-use JOIN link is built on
+      # (`<base>/join?code=...`), used by the admin invite-mint response
+      # (admin.py:180) and the approve-a-signup email (admin.py:1229). This was
+      # NEVER wired in Terraform, so app/config.py's ""-default was live and every
+      # approve email shipped an unclickable RELATIVE `/join?code=...` link. Var +
+      # rationale (and why it is the SPA origin, not the API) in invites.tf.
+      # App-Lambda only: the signup worker builds no join links.
+      INVITE_JOIN_BASE_URL = var.invite_join_base_url
+
       # ONBOARD-1 — the agent-enrollments table backing the single-use enrollment
       # tokens (ONBOARD-2 mints, ONBOARD-3 redeems). IAM (PutItem/GetItem/
       # UpdateItem/DeleteItem scoped to this table ARN) is in iam.tf.
@@ -199,11 +208,21 @@ resource "aws_lambda_function" "app" {
       SIGNUP_RATELIMIT_MAX      = tostring(var.signup_ratelimit_max)
       SIGNUP_RATELIMIT_WINDOW_S = tostring(var.signup_ratelimit_window_seconds)
       TURNSTILE_SECRET          = var.turnstile_secret
-      SIGNUP_VALIDATE_BASE_URL  = var.signup_validate_base_url
-      SIGNUP_ENFORCE_ORIGIN     = tostring(var.signup_enforce_origin)
-      SIGNUP_ALLOWED_ORIGINS    = var.signup_allowed_origins
-      SES_FROM_ADDRESS          = var.ses_from_address
-      SES_CONFIG_SET            = aws_sesv2_configuration_set.auth.configuration_set_name
+
+      # DEAD-BUT-HARMLESS on this function. app/config.py:148 declares
+      # SIGNUP_VALIDATE_BASE_URL but NO app code path reads the config key — the
+      # magic link is built solely by the worker (signup_worker_lambda/
+      # handler.py:96,131), which gets the same var from signups.tf. Kept wired to
+      # the SAME variable so the two copies can never disagree; unlike
+      # SIGNUP_PEPPER a URL has no stored-data cutover hazard, so there is no
+      # footgun in leaving it. Removing it is pure hygiene — deliberately NOT
+      # bundled into the outage fix.
+      SIGNUP_VALIDATE_BASE_URL = var.signup_validate_base_url
+
+      SIGNUP_ENFORCE_ORIGIN  = tostring(var.signup_enforce_origin)
+      SIGNUP_ALLOWED_ORIGINS = var.signup_allowed_origins
+      SES_FROM_ADDRESS       = var.ses_from_address
+      SES_CONFIG_SET         = aws_sesv2_configuration_set.auth.configuration_set_name
 
       # SEC-DOS-2 — per-authenticated-principal (per `sub`) API throttle. Keyed
       # on the VERIFIED token `sub`, enforced after auth on the /api/v1 data

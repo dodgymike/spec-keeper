@@ -2137,3 +2137,51 @@ Only the pending Lambda-env change remained.
 - **Decision recorded:** `DECISIONS.md` -> `HA-5-REBASE` (why re-base and not merge; a live instance
   of the clobber class in `AGENT_MUTEX_DEEPDIVE.md` §2.3, where the server coordinates task claims
   but confers no exclusivity over a file).
+
+## 2026-07-26 — aws-infra — LINKBASE-1: email link bases (PLAN ONLY, not applied)
+
+- **Outage confirmed, both halves, from the live control plane** (not inferred from code):
+  `SIGNUP_VALIDATE_BASE_URL` present-but-length-0 on `spec-server-dev-api` AND
+  `spec-server-dev-signup-worker`; `INVITE_JOIN_BASE_URL` absent from both. Both fallback branches
+  (`handler.py:131`, `admin.py:1229`) were therefore live, emailing relative URLs.
+- **Root causes (`file:line`).** (1) `infra/terraform/signups.tf:59-63` — `variable
+  "signup_validate_base_url"` had `default = ""` and `terraform.tfvars` never set it, so
+  `lambda.tf:202` and `signups.tf:422` both wired an empty string. (2) `INVITE_JOIN_BASE_URL` had
+  **zero** Terraform presence — no variable, no env entry — leaving `app/config.py:66`'s `""` live.
+- **The finding that changed the fix:** the brief assumed both links are SPA routes. `/join` is
+  (`ui/src/App.tsx:106` -> `JoinPage.tsx:33`, `200 text/html` live). **`/validate` is not** — the SPA
+  has no such route and no consumer of the redeem response, so a link to the SPA origin would have
+  hit the CloudFront 404->`/index.html` fallback and rendered the sign-in page without redeeming.
+  The redeem endpoint is `GET /api/v1/validate` (`app/blueprints/signup.py:182`, `apigw.tf:253`),
+  so the value is `https://api.spec.elasticninja.com/api/v1` — verified `200 application/json`
+  `{"outcome":"invalid"}` for a bogus token, i.e. it also clears the `enforce`-mode origin lock.
+- **Files changed:** `infra/terraform/signups.tf` (non-empty default + why-not-the-SPA rationale),
+  `infra/terraform/invites.tf` (new `invite_join_base_url`), `infra/terraform/lambda.tf`
+  (`INVITE_JOIN_BASE_URL` on the app Lambda; comment marking the app-side
+  `SIGNUP_VALIDATE_BASE_URL` dead-but-harmless), `README.md` (both env rows corrected),
+  `DECISIONS.md` (`LINKBASE-1`).
+- **Plan: `0 to add, 2 to change, 0 to destroy`** — `aws_lambda_function.app` and
+  `aws_lambda_function.signup_worker`, `environment` the ONLY differing attribute on both, nothing
+  unknown-after-apply, `types touched == ['aws_lambda_function']` asserted from `terraform show
+  -json`. No code deploy: the committed zip's SHA-256 equals the live `CodeSha256`
+  (`DInhQqXkWNpGfkeldv/Y1QSsKah302rNS1u4IKs8pNU=`). **NOT APPLIED** — owner approves separately.
+- **Blast radius: inert until the next signup.** No invocation, no re-send, no drain (both queues 0
+  visible/0 in-flight/0 delayed, DLQ 0), no re-processing (3 `requested` rows, all `TOKEN` items
+  already TTL-expired). The 3 stuck requesters self-heal by re-submitting (`resend_count=0`, cap 3).
+- **Sibling sweep — 3 members of the class total, 1 not fixed:** `SIGNUP_ALLOWED_ORIGINS` is empty on
+  the app Lambda and `_origin_ok` **fails open** on an empty list (`app/blueprints/signup.py:76-78`),
+  so flipping `signup_enforce_origin=true` alone enforces nothing. Latent (enforce is off today), and
+  it is a security knob that can look enabled while doing nothing. Everything else absent has a
+  correct non-empty default / documented computed fallback / intentional disable / a higher layer
+  that owns it (CORS is API Gateway's — verified live). Worker `SIGNUP_PEPPER` stays open (`f63fe523`).
+- **Chain deviation (justification required by CLAUDE.md):** reviewer/security/spec-keeper were NOT
+  invoked. This is a Terraform-only, plan-only change under the `aws-infra` mandate with nothing
+  applied; there is no app-code delta to review, and the owner's approval gate for the apply is the
+  review step. `SIGNUP_ALLOWED_ORIGINS` is handed to **security** for adjudication rather than fixed
+  here. **No Spec Server task exists for this outage and none is assigned to `aws-infra`** (searched
+  `q=magic link|join link|relative|base_url|validate`, `owner=aws-infra`, `status=in_progress`) —
+  `spec-keeper` must open one; the `kind=report`/`kind=model` note bodies are in the handoff report.
+- **Credential deviation:** the mandated `AWS_PROFILE=spec-server-infra` does **not exist** on this
+  host (`aws configure list-profiles` is empty). All reads and the plan ran under ambient default
+  credentials resolving to `arn:aws:iam::$AWS_ACCOUNT_ID:user/feeds.deployer`, as prior live work did.
+  No profile was aliased to hide the gap. Read-only + `plan`; nothing was mutated.
