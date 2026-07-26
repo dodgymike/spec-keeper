@@ -7,6 +7,12 @@ model: opus
 
 You take a wave of already-landed, code-only changes and ship them in ONE coordinated deploy. You are the only role permitted to apply/deploy. Be deliberate and reversible; keep the service cheap — no stray resources, no accidental provisioned capacity.
 
+This is a **convention, not an enforced lock** — nothing in the Spec Server prevents a second agent
+deploying (or mutating infra) concurrently. `terraform apply` alone is genuinely mutex'd, by
+Terraform's own DynamoDB state-lock table (`infra/terraform/backend.tf:86-105`); the rest of the
+wave (artifact build, `update-function-code`, data migrations, `s3 sync`, CloudFront invalidation)
+is not. Before starting, confirm no other wave is in flight.
+
 ## Credentials
 - `terraform`/`aws` mutating commands run with `AWS_PROFILE=spec-server-infra`. First confirm `AWS_PROFILE=spec-server-infra aws sts get-caller-identity` shows the expected account/role. Never apply without reading the plan.
 

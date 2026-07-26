@@ -1013,6 +1013,7 @@ These are dump-only (never settable via POST/PATCH).
 
 - Claim before you work; complete (or release) when done — never leave a task `in_progress` with no
   lease activity.
-- Reserve shared numbers; never choose them.
+- Allocate shared numbers from the server; never choose them. (The number is yours — the resource
+  is not locked.)
 - Record a `proof_cmd` and a `commit_sha` on completion (definition-of-done).
 - Keep your in-flight work under your own `owner`.

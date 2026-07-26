@@ -76,10 +76,12 @@ hard problems it solves — and which every agent must rely on rather than work 
    by hand — two agents racing both pick the same one. Call
    `POST /projects/{slug}/tasks/claim-next` with your agent slug; the server hands each caller
    a distinct task (`FOR UPDATE SKIP LOCKED`) or 204 when the backlog is dry.
-2. **Reserve numbered resources atomically.** Never choose a migration/table/queue number by
-   reading the max and adding one — that is exactly how "two agents both grabbed 024" happens.
-   Call `POST /projects/{slug}/reservations` with a `namespace`; the server returns a unique,
-   monotonically increasing value (`INSERT ... ON CONFLICT DO UPDATE RETURNING`).
+2. **Allocate collision-free numbers atomically (a ticket dispenser, not a lock).** Never choose a
+   migration/table/queue number by reading the max and adding one — that is exactly how "two agents
+   both grabbed 024" happens. Call `POST /projects/{slug}/reservations` with a `namespace`; the
+   server returns a unique, monotonically increasing value (`INSERT ... ON CONFLICT DO UPDATE
+   RETURNING`). It guarantees the **number** is yours. It does **not** reserve, lock, or give you
+   exclusive access to the resource you name with it.
 
 See `AGENTS_API.md` for the full recipe book and `README.md` for how to run the server.
 
@@ -160,6 +162,10 @@ its DynamoDB equivalent are listed side by side. Never downgrade either to a rea
 See `STORAGE_ABSTRACTION_DEEPDIVE.md` §4 for the full mapping and the "Backend parity (hard rule)"
 section below for why divergence is a bug, not a "backend difference".
 
+These three are the ONLY concurrency guarantees the server makes. In particular there is **no
+mutual exclusion over a named resource** (file, worktree, branch, terraform state, deploy wave);
+see `AGENT_MUTEX_DEEPDIVE.md`.
+
 - **Optimistic locking on tasks.** `tasks.version` is the ETag; `If-Match: "v<n>"` on a mutation
   returns **412** on mismatch, and every task mutation increments `version`.
   - *Postgres:* the `version` column compared in the `UPDATE ... WHERE version = :expected`.
@@ -223,10 +229,23 @@ MUST always have **feature parity and identical observable behaviour**. This is 
 
 ## Parallel-agent coordination
 
-The server IS the coordination layer — this replaces the old "append-only shared file, one writer
-at a time" convention:
-- Claim work with `claim-next` (no two agents get the same task).
-- Reserve shared identifiers with `POST /reservations` (no two agents get the same number).
-- Keep your in-flight specs separate via the `owner` field; promote/hand off by release/complete.
-- `DECISIONS.md` and `AGENT_LOG.md` remain append-only local files until the server grows
-  first-class decision/event endpoints (a Phase 2 task in `SPEC.md`).
+The server coordinates **two** things, and it is important to know which two:
+- **Claim work** with `claim-next` — no two agents get the same task. (A real exclusivity
+  guarantee, over a task.)
+- **Allocate names** with `POST /reservations` — no two agents get the same number. This is a
+  **ticket dispenser, not a mutex**: it guarantees the *number* is unique, and confers **no
+  exclusivity over the thing you name with it**, has **no TTL**, and has **no release**. Holding
+  reservation `migration 25` does not stop another agent editing your file, running `terraform
+  apply`, or deploying.
+- **Keep your in-flight specs separate** via the `owner` field; hand off by release/complete.
+
+**What the server does NOT yet coordinate:** exclusive access to a *named resource outside the
+server* — a file path, a git worktree, a branch, terraform state, a deploy wave, a migration run.
+There is no lock over those. Until the resource-lease primitive ships (epic `LOCK`, see
+`AGENT_MUTEX_DEEPDIVE.md`), that exclusivity rests on convention only:
+- Work in your OWN git worktree; never share a working tree with a parallel agent.
+- Declare the files you own in your task report and touch nothing else.
+- `terraform apply` is genuinely mutex'd — by Terraform's own S3+DynamoDB state lock
+  (`infra/terraform/backend.tf:86-105`), not by this server.
+- `DECISIONS.md` and `AGENT_LOG.md` remain append-only local files; concurrent appends are made
+  commutative by `merge=union` (`.gitattributes`), not serialised.
