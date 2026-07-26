@@ -1980,3 +1980,47 @@ security regression.
   "`SIGNUP_PEPPER` | *(set)* | prior-round fix intact". That attestation sampled the inert API-side
   copy and is FALSE for the component that actually hashes. It should be corrected by whoever owns
   that audit record rather than silently rewritten by infra.
+
+### 2026-07-26 — feature-runner — LOCK-4: the HTTP surface for resource leases
+
+Task `686b4d84-e4e4-4bd9-bb1a-c10884771c6b` (epic `LOCK`). Six routes over the LOCK-2/LOCK-3 storage
+primitive, which was already merged at `40aca19` and is untouched here.
+
+- **Files:** `app/blueprints/locks.py` (new), `app/schemas.py` (the `Lock*` block), `app/__init__.py`
+  (registration + a `LockHeld`/`LockNotHeld` 409 handler + `_retry_after_seconds`),
+  `tests/test_locks_api.py` (new, 38 tests × 2 backends).
+- **Status codes:** acquire `201` fresh/stolen · `200` idempotent re-acquire (same fence, later
+  expiry) · `409 lock_held` + `Retry-After`; list `200`; get one `200`/`404`; renew `200`/`409
+  lock_not_held`; release `204` (idempotent) / `409` when held by someone else; force-break `204` /
+  `403` / `404`. No lease conflict is ever a `412` — that stays reserved for `If-Match`.
+- **`holder` (the §4.9.1 landmine) is derived server-side** from the verified token via
+  `current_identity()`, consulted FIRST so no request can make the body outrank it; the Cognito
+  branch fails closed with `401`. Force-break is gated twice: `require_project_perm(slug, "admin")`
+  (an explicit override — this blueprint's other mutations need only `write`) plus
+  `caller_is_global_admin()`.
+- **Chain:** implementer (me) → test-engineer → reviewer → security. Reviewer returned BLOCK and
+  security PASS-with-findings; both are addressed below. **`documentation` was deliberately NOT run:**
+  LOCK-8 explicitly owns the prose (`AGENTS_API.md` recipe, the `CLAUDE.md` fourth invariant,
+  `README.md`, `.env.example`), and LOCK-4's own doc obligation is the auto-generated OpenAPI, which
+  is asserted by a test. Running documentation here would collide with LOCK-8.
+- **Fixed from review** (all with regression tests): the `holder` fallback was reachable in
+  shared-`API_KEYS` mode while the comments claimed it was not (made identity-driven, comments made
+  honest); resource names that do not survive URL parsing were accepted and produced unreleasable
+  leases (leading `/` → a 308 redirect to a *different* key); the character cap did not imply the
+  DynamoDB sort key's **byte** cap; the path-segment `resource` was unvalidated on four routes;
+  `Retry-After` was being sent on the non-retryable `lock_not_held`; `note`/`reason`/`holder` had no
+  length caps and `fence` no range, each a 201-vs-503/500 parity split between the backends; and one
+  `Idempotency-Key` reused across two resources replayed the first lease as a `201` for the second —
+  a silent mutual-exclusion break, now closed by binding the key to `(holder, resource)`.
+- **Known gap left in place, by design:** force-break is get → break → event as three writes, so the
+  audit is best-effort and `previous_holder` is racy. `break_lock(broken_by=...)` persists nothing in
+  either adapter, so that event is the only record of who broke a lease. The fix belongs in the
+  storage layer (§4.8 already sanctions bundling break+event into one transaction) and is filed as a
+  follow-up; a comment in the handler points at it.
+- **Tests:** `798 passed, 76 skipped` on Postgres+DynamoDB Local — exactly the `754 passed, 76
+  skipped` baseline plus the 44 new cross-backend cases (then 76 lock-API cases after the
+  review-driven additions). Note the recorded proof command in the deepdive says
+  `tests/test_locks.py`; the file actually landed as `tests/test_locks_api.py`, alongside the existing
+  `test_locks_storage.py` and the future `test_locks_parity.py` (LOCK-5).
+- **Not in scope, untouched:** LOCK-5 (the 8-case threaded parity matrix — still the merge gate),
+  LOCK-6 (agent prompts), LOCK-7 (reaper), LOCK-8 (docs). Nothing deployed.

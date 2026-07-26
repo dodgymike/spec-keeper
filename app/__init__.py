@@ -7,7 +7,14 @@ from flask import Flask
 from .config import Config
 from .extensions import api, db
 from .storage import make_storage
-from .storage.errors import BackendUnavailable, Conflict, NotFound, VersionConflict
+from .storage.errors import (
+    BackendUnavailable,
+    Conflict,
+    LockHeld,
+    LockNotHeld,
+    NotFound,
+    VersionConflict,
+)
 
 
 def create_app(config_object: type = Config) -> Flask:
@@ -41,6 +48,7 @@ def create_app(config_object: type = Config) -> Flask:
     from .blueprints.epics import blp as epics_blp
     from .blueprints.jira_config import blp as jira_config_blp  # JIRA-5
     from .blueprints.jira_sync_retry import blp as jira_sync_retry_blp  # JIRA-11
+    from .blueprints.locks import blp as locks_blp  # LOCK-4
     from .blueprints.log import blp as log_blp
     from .blueprints.members import blp as members_blp  # ISO-3
     from .blueprints.ports import blp as ports_blp
@@ -55,6 +63,7 @@ def create_app(config_object: type = Config) -> Flask:
     api.register_blueprint(members_blp)  # ISO-3 project-membership management
     api.register_blueprint(tasks_blp)
     api.register_blueprint(reservations_blp)
+    api.register_blueprint(locks_blp)  # LOCK-4 advisory resource leases
     api.register_blueprint(ports_blp)
     api.register_blueprint(log_blp)
     api.register_blueprint(chains_blp)
@@ -177,6 +186,29 @@ def _register_origin_lock(app: Flask) -> None:
         abort(403, message="Forbidden.")
 
 
+#: Floor for the ``Retry-After`` on a lease 409 (LOCK-4). The honest answer is
+#: "when the current lease expires", but never less than this: the per-principal
+#: throttle allows 120 requests / 10 s (``API_RATELIMIT_MAX``), so a client that
+#: obeys a sub-second Retry-After would spend its whole budget spinning on a lock.
+#: Matches the agent-side back-off floor in ``AGENT_MUTEX_DEEPDIVE.md`` §6.4.
+_LOCK_RETRY_AFTER_FLOOR = 5
+
+
+def _retry_after_seconds(expires_at) -> int:
+    """Whole seconds until ``expires_at`` (a lease 409's Retry-After), floored.
+
+    ``None`` (a ``lock_not_held``, which has no expiry to report) -> the floor."""
+    import math
+    from datetime import datetime, timezone
+
+    if expires_at is None:
+        return _LOCK_RETRY_AFTER_FLOOR
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    remaining = (expires_at - datetime.now(timezone.utc)).total_seconds()
+    return max(_LOCK_RETRY_AFTER_FLOOR, int(math.ceil(remaining)))
+
+
 def _register_error_handlers(app: Flask) -> None:
     """Map backend-neutral storage errors to the HTTP status codes the API used
     before the storage abstraction. The body matches the flask-smorest error
@@ -208,8 +240,45 @@ def _register_error_handlers(app: Flask) -> None:
             message="Backend temporarily unavailable.",
         ), 503
 
+    def _lock_conflict(err):
+        """The 409 for both resource-lease conflicts (LOCK-4).
+
+        Registered for the ``LockHeld``/``LockNotHeld`` SUBCLASSES of ``Conflict``
+        (Flask picks the most specific registered handler on the MRO), so the
+        status code is the SAME 409 the generic handler would give — no new status
+        code enters the contract, and 412 stays reserved for ``If-Match``.
+
+        The only difference is the body: ``code`` carries the machine-readable
+        discriminator (``lock_held`` / ``lock_not_held``) instead of the numeric
+        status, because "who holds it and until when" is the one question the loser
+        actually has. (It is therefore the one field in the error contract whose
+        TYPE varies — a string here, an int everywhere else.)
+
+        ``Retry-After`` is attached to ``lock_held`` ONLY. There, retrying is the
+        correct response — acquire deliberately never blocks, so the caller backs
+        off, and polling sooner than the current lease's expiry cannot succeed. A
+        ``lock_not_held`` is NOT retryable: the caller is not the holder, so it must
+        stop touching the resource, and a Retry-After would invite a loop that can
+        never succeed."""
+        body = {
+            "code": err.code,
+            "status": HTTP_STATUS_CODES.get(409, "Conflict"),
+            "message": str(err),
+            "resource": err.resource,
+        }
+        if not isinstance(err, LockHeld):
+            return jsonify(body), 409
+        body["holder"] = err.holder
+        body["expires_at"] = err.expires_at.isoformat() if err.expires_at else None
+        body["fence"] = err.fence
+        return jsonify(body), 409, {
+            "Retry-After": str(_retry_after_seconds(err.expires_at)),
+        }
+
     app.register_error_handler(NotFound, _handler(404))
     app.register_error_handler(Conflict, _handler(409))
+    app.register_error_handler(LockHeld, _lock_conflict)
+    app.register_error_handler(LockNotHeld, _lock_conflict)
     app.register_error_handler(VersionConflict, _handler(412))
     app.register_error_handler(BackendUnavailable, _backend_unavailable)
 
