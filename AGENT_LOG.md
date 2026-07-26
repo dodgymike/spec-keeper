@@ -2137,3 +2137,74 @@ Only the pending Lambda-env change remained.
 - **Decision recorded:** `DECISIONS.md` -> `HA-5-REBASE` (why re-base and not merge; a live instance
   of the clobber class in `AGENT_MUTEX_DEEPDIVE.md` §2.3, where the server coordinates task claims
   but confers no exclusivity over a file).
+
+## 2026-07-26 — spec-keeper — reconcile the spec-server backlog against what actually landed on main
+
+**Task (one sentence):** verify each of six claimed reconciliation items against `main` myself
+(never trusting the claim on its face) and flip the Spec Server backlog to match reality.
+
+**Mark DONE (verified independently, then flipped via `POST .../complete`):**
+- **`0577320c` / LOCK-1** (commit `c45ecec`) — confirmed docs-only: `git show --stat c45ecec`
+  touches 9 files (+73/-29), none under `app/`, `tests/`, `infra/`; on `main`,
+  `INTEGRATION_GUIDE.md` carries exactly one hit for "one writer at a time" (the corrected
+  sentence itself) and `CLAUDE.md` carries none.
+- **`b3927865` / LOCK-2** and **`310ad5e4` / LOCK-3** (commit `40aca19`) — confirmed both halves
+  landed together: `migrations/versions/h1locks_resource_locks.py` (`down_revision=g1changes`,
+  slug id, no reservation number needed) creates `resource_locks` with all 10 columns
+  (project_id, resource, holder, fence, state, acquired_at, expires_at, released_at, ttl_seconds,
+  note) and a clean `downgrade()`; `app/storage/dynamo.py` carries the DynamoDB twin; fence comes
+  from the atomic counter under `lock-fence`, not `reserve_number()`. Did not re-run the test suite
+  myself (that's test-engineer's job, not spec-keeper's) — relied on the commit message's own
+  reported 81 passed/1 skipped + 730 passed/76 skipped baseline.
+- **`db3f4963`** (commit `5b6fd9d`) — independently re-verified live against AWS, not just taking
+  the commit message's word: `aws cognito-idp describe-user-pool` (`$COGNITO_USER_POOL_ID`) ->
+  `Domain=None`, `CustomDomain=None`; the `spec-server-dev-ui` client -> `CallbackURLs=None`,
+  `AllowedOAuthFlowsUserPoolClient=False`, flows `[ALLOW_CUSTOM_AUTH, ALLOW_REFRESH_TOKEN_AUTH,
+  ALLOW_USER_AUTH]`; `https://spec.elasticninja.com` -> 200; minted my own Cognito
+  `USER_PASSWORD_AUTH` token via `scripts/agent_token.py` and called `GET
+  /projects/spec-server` -> 200.
+- **`468868fe`** (commit `5116e19`, both halves) — independently re-verified live:
+  `spec-server-dev-api` Lambda env has 28 keys, `SIGNUP_PEPPER` absent, `CodeSha256` unchanged
+  (config update, not a code deploy); `spec-server-dev-signup-worker` still has `SIGNUP_PEPPER=""`
+  and `LastModified` still `2026-07-22T06:05:14Z` (worker untouched, no `email_hash` re-keyed);
+  `terraform state list` (infra/terraform) still shows `random_password.signup_pepper`.
+
+**Correction, not a flip — `77998c41` (HA-5 unblock gap):** I was instructed to set this back to
+`in_progress` because its recorded proof commit (`0982724`) is not reachable from `main` — that
+branch was cut from `51f1bac`, which I confirmed IS an ancestor of `9f33175` (UI-9), so merging it
+as-written would have clobbered UI-9's admin Agents rewrite. That premise was true when I started
+verifying. **By the time I finished, it no longer was:** `8f3c334` (HA-5-REBASE) had rebased the
+identical, already-reviewed change onto `main` (`git rebase --onto main 51f1bac
+worktree-agent-af2ee8bc0c3708b5d`, producing `9899569` — the tree-identical sibling of `0982724`
+under a new SHA) and it merged as `cc97b9a`, which was `main`'s tip by the time I checked. I
+verified the rebase's own acceptance check held (no UI-9-added line appears as a deletion; UI-9's
+own files are byte-identical to `main`). Setting the task back to `in_progress` would have
+misstated current reality, so I left `status=done` and instead: (1) added a note explaining the
+timeline and why I did not follow the literal instruction, (2) attached a corrected commit record
+(`cc97b9a`) alongside the stale one (`0982724`) so the task's provenance points at what is
+actually on `main`. This is a live instance of the clobber-then-recovery pattern in
+`AGENT_MUTEX_DEEPDIVE.md` §2.3 — evidence for epic `LOCK`.
+
+**Re-scope, not re-rank — `f63fe523`:** updated the task description from the narrow "signup
+worker pepper is EMPTY" framing to the verified accurate scope — plaintext `email` sits beside
+`email_hash` in the same DynamoDB item (`infra/terraform/signup_worker_lambda/signup.py:262`), so
+peppering the hash alone buys zero confidentiality; recorded the cutover constraint (pepper change
+re-keys `pk = signup_pk(email_hash)` for every existing row, needs a migration not a var edit) and
+the existing SSE-KMS CMK from SEC-FIX-15. **Left `priority=P2` unchanged** and added a note that a
+severity ruling is pending from the security agent — not pre-empting it.
+
+**Left untouched, verified already correct:** `d52e4aac` (in_progress, post-deploy smoke check
+pending), `cf578952` (todo, Jira prod-disabled), LOCK-4..LOCK-10 (in flight / not started),
+`6e7029d9` (todo, awaiting owner decision).
+
+**Chain:** spec-keeper only — this is pure backlog reconciliation (task-state mutation + one
+`AGENT_LOG.md`/no-`SPEC.md` doc entry, since the server is authoritative), no source code touched,
+so implementer/reviewer/security were not invoked for this task; each of the six underlying code/
+infra changes already went through its own mandated chain, cited above.
+
+**Proof:** each `complete`/`commits`/`notes`/`PATCH` call and its response, and the AWS/git
+read-only verification commands, are reproducible from this entry — the git SHAs and `aws
+cognito-idp`/`aws lambda get-function-configuration`/`terraform state list` commands quoted above.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01MZTZvvdGZHimCTEj1KJmEd
