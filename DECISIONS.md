@@ -1131,3 +1131,47 @@ default `spec-writers`), never a hardcoded literal, because `AUTH_GROUP_WRITE` i
 value is rejected **422** by validation before `AUTH_GROUP_READ`/`WRITE` are ever consulted. The
 validator should be derived from those config knobs. The UI call site carries an explicit
 `as ApproveGroup` cast plus a comment pointing here.
+
+- **LOCK-4: `Idempotency-Key` on lock-acquire is bound to `(holder, resource)`, in the blueprint.**
+  The stored replay is keyed on `(project, endpoint, key)` only. That is harmless for
+  `reserve_number` — a replay just re-hands the same number — but for a **mutex** it silently breaks
+  the guarantee: one agent reusing a single `Idempotency-Key` across two different resources would
+  get the FIRST lease's `201` replayed and walk away believing it held a lease on the second resource
+  that it never acquired, which is precisely the failure the epic exists to prevent. A second agent
+  reusing the key would be handed a `201` naming a foreign `holder`/`fence`. The proper fix is
+  per-endpoint scoping inside both adapters (`endpoint=f"lock-acquire:{holder}:{resource}"`), but
+  that is a storage-layer change and LOCK-4 is the HTTP layer, so the blueprint instead mixes holder
+  + resource + client key into a SHA-256 and passes that as the key. Hashed rather than concatenated
+  because the DynamoDB item's sort key is `IDEM#lock-acquire#<key>` and sort keys cap at 1024 bytes,
+  which a 500-char resource name plus a client key could breach. Follow-up task filed to move the
+  scoping into the adapters, where it belongs.
+
+- **LOCK-4: a resource name must be URL-ADDRESSABLE, and that is enforced as validation, not
+  convention.** Four of the six lease routes carry the name as a `<path:resource>` URL segment, so
+  any name that changes under URL parsing produces an unreleasable lease. Concretely: a LEADING `/`
+  makes `/locks//abs/path` a double slash, which Werkzeug 308-redirects to `/locks/abs/path` — a
+  *different* key — so the real lease survives until its TTL with no way to renew or release it.
+  `?` and `#` truncate the name; whitespace is ambiguous; a NUL is a psycopg error (500) on Postgres
+  but stores fine on DynamoDB. Hence `LOCK_RESOURCE_PATTERN` (no leading `/`; no whitespace, `?`,
+  `#`, or control characters anywhere) plus **two** length caps: characters, for the OpenAPI
+  `maxLength`, and UTF-8 **bytes**, because the name is the tail of the DynamoDB sort key `LOCK#…`
+  and 500 multi-byte characters is up to 2000 bytes — a 503-vs-201 parity divergence that a character
+  count cannot catch. The same validators are applied to the path segment on the other four routes;
+  validating only the body would have left them handing unbounded text to the adapters.
+
+- **LOCK-4: `Retry-After` is attached to `lock_held` only, never `lock_not_held`.** Both are 409, but
+  they mean opposite things to a client. `lock_held` is retryable and the honest wait is "until the
+  current lease expires" (floored at 5 s, because the per-principal throttle allows 120 requests per
+  10 s and a client obeying a sub-second Retry-After would spend its whole budget spinning on a
+  lock). `lock_not_held` is NOT retryable: the caller is not the holder, so it must stop touching the
+  resource — advertising a retry there invites a loop that can never succeed.
+
+- **LOCK-4: the body `holder` fallback deliberately survives in shared-`API_KEYS` mode.** The auth
+  ladder has three rungs, not two, and `API_KEYS`-only means auth is ON while
+  `current_identity()` is `None`. Refusing there would brick leases for that deployment shape;
+  trusting the body there is not a spoofing hole because every API-key caller presents the *same*
+  credential, so there is no principal boundary for a forged holder to cross. Resolved by making the
+  code identity-driven rather than config-driven — verified identity is consulted FIRST and always
+  wins, the Cognito branch fails closed with 401, and the body is reached only when no per-principal
+  identity exists at all. The original defect here was the comments claiming otherwise; they now say
+  what the code does.

@@ -335,6 +335,206 @@ class CounterOut(Schema):
     current_value = fields.Int()
 
 
+# --------------------------------------------------------------------------- #
+# Advisory resource leases (LOCK-4) — the HTTP surface over the LOCK-2/LOCK-3
+# storage primitive. See AGENT_MUTEX_DEEPDIVE.md §4.1 (shape) and §4.7 (what a
+# TTL lease does and does NOT protect: it is advisory coordination between agents
+# that call the API, never a distributed-systems safety guarantee).
+#
+# THE SECURITY-CRITICAL FIELD IS THE ONE THAT IS *NOT* HERE: ``holder`` is
+# derived SERVER-SIDE from the verified token (``current_identity()``), never
+# taken from the request body when auth is on (§4.9.1). ``holder`` below exists
+# ONLY as the local-dev fallback for when Cognito auth is disabled and the server
+# has no verified identity to derive from; the blueprint ignores it entirely
+# whenever ``COGNITO_ISSUER`` is configured. Contrast ``ReservationIn``'s
+# ``reserved_by``, which IS client-supplied — harmless for an audit field on a
+# number dispenser, catastrophic for a lease (any writer could then renew or
+# release anybody else's).
+# --------------------------------------------------------------------------- #
+#: Cap on caller-supplied resource names, in CHARACTERS (what OpenAPI can
+#: express as ``maxLength``). Generous enough for a
+#: ``worktree:/very/long/absolute/path``.
+LOCK_RESOURCE_MAX_LEN = 500
+
+#: The same cap in BYTES, which is the one that actually matters and which a
+#: character count does NOT imply: the resource is the tail of the DynamoDB sort
+#: key ``LOCK#<resource>``, and a sort key is limited to 1024 BYTES. 500
+#: multi-byte characters is up to 2000 bytes, which DynamoDB rejects while
+#: Postgres (``sa.Text``) accepts — i.e. a 503-vs-201 parity divergence created by
+#: a missing validator. Enforced on the UTF-8 encoding, on both backends.
+LOCK_RESOURCE_MAX_BYTES = 1024 - len("LOCK#")
+
+#: A resource name must be URL-ADDRESSABLE, because four of the six lease routes
+#: carry it as a ``<path:resource>`` URL segment. Anything that changes under URL
+#: parsing would let a caller acquire a lease it can then never renew or release:
+#:
+#:  * a LEADING ``/`` makes ``/locks//abs/path`` a double slash, which Werkzeug
+#:    308-redirects to ``/locks/abs/path`` — a DIFFERENT resource key, so the real
+#:    lease is unaddressable until its TTL runs out;
+#:  * ``?`` and ``#`` start a query string / fragment and truncate the name;
+#:  * whitespace and C0/C7F control characters are ambiguous in a URL, and a NUL
+#:    is a psycopg error (500) on Postgres while DynamoDB stores it happily —
+#:    another parity split.
+#:
+#: So: no leading ``/``, and no whitespace, ``?``, ``#`` or control characters
+#: anywhere. Slashes and colons elsewhere are explicitly fine — ``deploy:prod``,
+#: ``worktree:/abs/path`` and ``path:app/blueprints/tasks.py`` all round-trip.
+LOCK_RESOURCE_PATTERN = r"^[^/\s?#\x00-\x1f\x7f][^\s?#\x00-\x1f\x7f]*$"
+
+
+def _lock_resource_byte_length(value: str) -> None:
+    """Validator: the UTF-8 encoding fits DynamoDB's sort-key budget."""
+    if len(value.encode("utf-8")) > LOCK_RESOURCE_MAX_BYTES:
+        raise ValidationError(
+            f"Resource name must be at most {LOCK_RESOURCE_MAX_BYTES} bytes "
+            "when UTF-8 encoded."
+        )
+
+
+#: The full rule set, shared so the body field and the ``<path:resource>`` URL
+#: segment cannot drift apart — validating only the body would leave GET / renew /
+#: release / force-break handing unvalidated text to the adapters.
+LOCK_RESOURCE_VALIDATORS = [
+    validate.Length(min=1, max=LOCK_RESOURCE_MAX_LEN),
+    validate.Regexp(LOCK_RESOURCE_PATTERN),
+    _lock_resource_byte_length,
+]
+
+
+def validate_lock_resource(value: str) -> str:
+    """Apply :data:`LOCK_RESOURCE_VALIDATORS`; raise ``ValidationError`` on a
+    bad name. Used by ``LockAcquireIn.resource`` (body) and, via the blueprint,
+    by the ``<path:resource>`` URL segment on the other four routes."""
+    for check in LOCK_RESOURCE_VALIDATORS:
+        check(value)
+    return value
+
+
+#: Cap on the dev-only ``holder`` body field. Short: it names one agent, and when
+#: auth is on this field is ignored entirely.
+LOCK_HOLDER_MAX_LEN = 200
+
+#: A fence is the value of an atomic counter, so it is small — but it is compared
+#: inside a DynamoDB ``ConditionExpression``, and DynamoDB numbers carry only 38
+#: digits of precision. An absurd 40-digit fence would raise inside boto3's
+#: serializer (caught by neither ``ClientError`` nor ``BotoCoreError``) -> an
+#: unhandled 500, where Postgres simply matches no row -> 409. Bound it so both
+#: backends answer 409.
+LOCK_FENCE_MAX = 2 ** 63 - 1
+
+_HOLDER_DEV_ONLY = {
+    "description": (
+        "IGNORED whenever the server has a VERIFIED per-principal identity for "
+        "the caller (i.e. Cognito auth) — the holder is then derived from the "
+        "token. Read only in local auth-disabled mode, and in the legacy shared "
+        "API_KEYS mode where every caller presents the same credential and so "
+        "there is no principal to impersonate in the first place."
+    )
+}
+
+
+class LockAcquireIn(Schema):
+    resource = fields.Str(
+        required=True,
+        validate=LOCK_RESOURCE_VALIDATORS,
+        metadata={"description":
+                  "Arbitrary name of something OUTSIDE the server, e.g. "
+                  "'deploy:prod', 'preview-env:<branch>', 'worktree:/abs/path'. "
+                  "Must be URL-addressable: no leading '/', and no whitespace, "
+                  "'?', '#' or control characters."},
+    )
+    ttl_seconds = fields.Int(
+        allow_none=True,
+        metadata={"description":
+                  "Requested lease duration. Omit for LOCK_DEFAULT_TTL (900s). "
+                  "CLAMPED to LOCK_MAX_TTL (3600s), never rejected — read the "
+                  "granted value back from the response's ttl_seconds."},
+    )
+    note = fields.Str(allow_none=True, validate=validate.Length(max=MAX_TEXT_LEN),
+                      metadata={"description":
+                                "Free-form 'why am I holding this', shown to whoever is blocked."})
+    holder = fields.Str(allow_none=True,
+                        validate=validate.Length(max=LOCK_HOLDER_MAX_LEN),
+                        metadata=_HOLDER_DEV_ONLY)
+
+
+class LockRenewIn(Schema):
+    fence = fields.Int(required=True,
+                       validate=validate.Range(min=1, max=LOCK_FENCE_MAX),
+                       metadata={
+                           "description":
+                               "The fence from your acquire response. A stale fence is rejected "
+                               "(409 lock_not_held), which is what stops a paused holder from "
+                               "extending a lease somebody else has already taken."})
+    ttl_seconds = fields.Int(allow_none=True, metadata={
+        "description": "New TTL from now (default LOCK_DEFAULT_TTL, clamped to LOCK_MAX_TTL)."})
+    holder = fields.Str(allow_none=True,
+                        validate=validate.Length(max=LOCK_HOLDER_MAX_LEN),
+                        metadata=_HOLDER_DEV_ONLY)
+
+
+class LockReleaseIn(Schema):
+    fence = fields.Int(required=True,
+                       validate=validate.Range(min=1, max=LOCK_FENCE_MAX),
+                       metadata={"description": "The fence from your acquire response."})
+    holder = fields.Str(allow_none=True,
+                        validate=validate.Length(max=LOCK_HOLDER_MAX_LEN),
+                        metadata=_HOLDER_DEV_ONLY)
+
+
+class LockBreakQuery(Schema):
+    reason = fields.Str(allow_none=True, validate=validate.Length(max=MAX_TEXT_LEN),
+                        metadata={
+                            "description": "Recorded on the lease and in the lock_broken event."})
+
+
+class LockQuery(Schema):
+    holder = fields.Str(metadata={"description": "Only leases held by this holder."})
+    include_expired = fields.Bool(load_default=False, metadata={
+        "description": "Also return expired / released / broken leases (default: live only)."})
+
+
+class LockOut(Schema):
+    """A resource lease as the API reports it.
+
+    ``state`` is the EFFECTIVE state: an expired-but-not-yet-reaped lease reads
+    ``expired`` on BOTH backends, so what you see never depends on whether a
+    hygiene sweep has run. ``expires_at`` is server-authoritative — re-read it
+    from every renew response and never compute it locally (clock skew, §4.7)."""
+    resource = fields.Str()
+    holder = fields.Str(metadata={
+        "description": "Server-derived identity of the holder (never client-supplied when auth is on)."})
+    fence = fields.Int(metadata={
+        "description": "Monotonic fencing token; required by renew/release. "
+                       "Unchanged by an idempotent re-acquire (200), strictly "
+                       "greater on a fresh acquire or a steal-on-expiry (201)."})
+    state = fields.Str(metadata={
+        "description": "Effective state: active | expired | released | broken."})
+    acquired_at = fields.DateTime(dump_only=True)
+    expires_at = fields.DateTime(dump_only=True)
+    ttl_seconds = fields.Int(metadata={"description": "The GRANTED TTL, after clamping."})
+    released_at = fields.DateTime(dump_only=True, allow_none=True)
+    note = fields.Str(allow_none=True)
+
+
+class LockConflictOut(Schema):
+    """The 409 body shared by both lease conflicts (never a 412 — that stays
+    reserved for ``If-Match`` optimistic locking).
+
+    ``code`` is the machine-readable discriminator: ``lock_held`` (somebody else
+    holds it; ``holder``/``expires_at``/``fence`` describe them, and a
+    ``Retry-After`` header says when it is worth trying again) or
+    ``lock_not_held`` (you are not the holder, your fence is stale, or the lease
+    already expired)."""
+    code = fields.Str(metadata={"description": "'lock_held' or 'lock_not_held'."})
+    status = fields.Str()
+    message = fields.Str()
+    resource = fields.Str()
+    holder = fields.Str(allow_none=True)
+    expires_at = fields.DateTime(allow_none=True)
+    fence = fields.Int(allow_none=True)
+
+
 class MessageOut(Schema):
     message = fields.Str()
 
