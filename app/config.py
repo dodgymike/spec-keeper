@@ -31,6 +31,15 @@ class Config:
     # --- Behaviour ------------------------------------------------------
     # Default lease TTL (seconds) for a claimed task.
     LEASE_DEFAULT_TTL = int(os.environ.get("LEASE_DEFAULT_TTL", "1800"))
+    # Hard server-side cap on a task lease's life, applied to the heartbeat
+    # (LOCK-10, `POST /tasks/{id}/renew`). The task lease's twin of LOCK_MAX_TTL
+    # below, and it exists for the same reason: the expired-lease reclaim in
+    # claim-next is the ONLY thing that returns an abandoned task to the pool, so
+    # an uncapped TTL would let one caller park a task's lease years out and
+    # switch that safety net off. A larger request is CLAMPED, not rejected
+    # (same contract as LOCK_MAX_TTL) — which is also what stops an absurd value
+    # reaching `timedelta(seconds=...)` and raising OverflowError -> 500.
+    LEASE_MAX_TTL = int(os.environ.get("LEASE_MAX_TTL", "3600"))           # 1 h
 
     # --- Request body size (PORT-6, ONBOARD-10) --------------------------
     # Global max request body in bytes. Flask returns a clean, descriptive 413

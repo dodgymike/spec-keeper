@@ -48,6 +48,13 @@ SECTION_VALUES = ["backlog", "to_do", "in_progress", "completed"]
 MAX_TITLE_LEN = 512
 MAX_TEXT_LEN = 16384
 
+#: Cap on the dev-only ``holder``/``agent`` body fields (LOCK-4 resource leases,
+#: LOCK-10 task-lease renew). Short: it names one agent, and when auth is on the
+#: resource-lease field is ignored entirely. Defined here (rather than down by
+#: ``LockAcquireIn``) so ``TaskRenewIn`` above the lock schemas can reference it
+#: too — a module-level NameError at import time otherwise.
+LOCK_HOLDER_MAX_LEN = 200
+
 
 # --------------------------------------------------------------------------- #
 # Projects
@@ -301,6 +308,35 @@ class ReleaseIn(Schema):
     )
 
 
+class TaskRenewIn(Schema):
+    lease_ttl = fields.Int(
+        allow_none=True,
+        validate=validate.Range(min=1),
+        metadata={"description":
+                  "New lease life in seconds from now; defaults to "
+                  "LEASE_DEFAULT_TTL and is CLAMPED to LEASE_MAX_TTL (a larger "
+                  "value is capped, not rejected — an uncapped lease would "
+                  "switch off the expired-lease reclaim that returns abandoned "
+                  "tasks to the pool). Must be positive: a non-positive TTL "
+                  "would write an already-dead lease."},
+    )
+    agent = fields.Str(
+        allow_none=True,
+        validate=validate.Length(max=LOCK_HOLDER_MAX_LEN),
+        metadata={"description":
+                  "The agent asserted to hold the task's lease, CHECKED against "
+                  "the task's stored owner (a 409 'lease_not_held' when it does "
+                  "not match, there is no lease, or the lease already expired). "
+                  "When given, it ALWAYS wins — unlike a resource lease's "
+                  "dev-only 'holder', it is never overridden by the verified "
+                  "caller identity, because a task's owner is itself an "
+                  "unauthenticated agent slug, not a principal (see "
+                  "``_renew_agent`` in app/blueprints/tasks.py). Omit it only if "
+                  "your credential's username IS your agent slug: it then "
+                  "defaults to the verified identity (username, then sub)."},
+    )
+
+
 class RelationIn(Schema):
     target = fields.Str(required=True, metadata={"description": "Target task key or public_id."})
     kind = fields.Str(required=True, validate=validate.OneOf(RELATION_VALUES))
@@ -409,10 +445,6 @@ def validate_lock_resource(value: str) -> str:
         check(value)
     return value
 
-
-#: Cap on the dev-only ``holder`` body field. Short: it names one agent, and when
-#: auth is on this field is ignored entirely.
-LOCK_HOLDER_MAX_LEN = 200
 
 #: A fence is the value of an atomic counter, so it is small — but it is compared
 #: inside a DynamoDB ``ConditionExpression``, and DynamoDB numbers carry only 38

@@ -8,6 +8,7 @@ per type so status codes stay identical across backends:
     Conflict            -> 409
       LockHeld          -> 409   (resource lease taken;    code="lock_held")
       LockNotHeld       -> 409   (not the lease's holder;  code="lock_not_held")
+        LeaseNotHeld    -> 409   (not the TASK lease's owner/no lease/expired; code="lease_not_held")
     VersionConflict     -> 412   (optimistic-lock / If-Match mismatch)
     BackendUnavailable  -> 503   (Postgres down / DynamoDB throttle after retries)
 
@@ -67,6 +68,64 @@ class LockNotHeld(Conflict):
     def __init__(self, resource: str, message: str | None = None):
         super().__init__(message or f"Resource lease '{resource}' is not held by you.")
         self.resource = resource
+
+
+class LeaseNotHeld(LockNotHeld):
+    """Task-lease renew rejected: not the owner, no lease, or already expired (-> 409).
+
+    A ``LockNotHeld`` SUBCLASS purely so the ``_lock_conflict`` handler already
+    registered in ``create_app`` serves it unchanged (Flask walks the MRO): same
+    409, same envelope, no ``Retry-After`` (a lost task lease is not retryable —
+    re-claim via ``claim-next`` instead), and 412 stays reserved for ``If-Match``.
+    ``code`` distinguishes it from the resource-lease conflict.
+    """
+
+    code = "lease_not_held"
+
+    @classmethod
+    def for_task(cls, display: str, *, agent: str, owner: str | None,
+                 lease_expires_at, now, status: str | None = None,
+                 terminal_statuses: tuple = ()) -> "LeaseNotHeld":
+        """Build the 409 with a message that is BYTE-IDENTICAL on both backends.
+
+        Both adapters call this with their own pre-read state, so the observable
+        error body cannot drift between Postgres and DynamoDB (backend parity is a
+        hard rule). Timestamps are deliberately NOT interpolated: Postgres stores
+        the lease naive-UTC and DynamoDB stores an offset-bearing ISO string, so
+        embedding one would make the two messages differ.
+
+        Both ``lease_expires_at`` and ``now`` MUST be passed as aware-UTC (each
+        adapter normalises with ``storage.locks.as_utc``): the Postgres
+        ``tasks.lease_expires_at`` column is ``TIMESTAMP WITHOUT TIME ZONE`` and
+        reads back NAIVE, while ``models.utcnow()`` is aware, so comparing the
+        raw pair would raise ``TypeError`` instead of returning a 409.
+
+        The reason it is a diagnosis rather than a single flat message: on a 409
+        the agent has to decide whether to re-claim (expired/reclaimed) or to
+        stop entirely (never was its task), and those are opposite actions.
+        """
+        if owner != agent:
+            message = (f"Task lease for '{display}' is not held by '{agent}' "
+                       f"(owner: {owner!r}).")
+        elif status is not None and status in terminal_statuses:
+            message = (f"Task '{display}' is already '{status}' — a finished "
+                       f"task's lease cannot be renewed. Stop beating on it.")
+        elif lease_expires_at is None:
+            message = (f"Task '{display}' has no active lease — claim it with "
+                       f"claim-next before renewing.")
+        elif lease_expires_at <= now:
+            message = (f"The lease on task '{display}' has already expired — a "
+                       f"renew never revives an expired lease, because the task "
+                       f"may already have been reclaimed. Re-claim it with "
+                       f"claim-next.")
+        else:
+            # The pre-read says owner+live, yet the guarded write still lost:
+            # the row moved between the read and the write (a concurrent
+            # complete/release/re-claim). Deliberately generic — the caller's
+            # only safe move is to re-read — and identical on both backends.
+            message = (f"The lease on task '{display}' changed while renewing it "
+                       f"— re-read the task and re-claim it if you still need it.")
+        return cls(f"task:{display}", message)
 
 
 class VersionConflict(StorageError):

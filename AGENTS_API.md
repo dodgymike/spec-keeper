@@ -125,6 +125,7 @@ token-expiry case.
 |---|---|
 | Read the backlog | `GET /projects/{slug}/tasks?status=todo` |
 | **Pick exactly one task** | `POST /projects/{slug}/tasks/claim-next` |
+| Keep a long claim alive (heartbeat) | `POST /projects/{slug}/tasks/{id}/renew` |
 | Restate / inspect a task | `GET /projects/{slug}/tasks/{id}` (returns `ETag`) |
 | Record a discovered follow-up | `POST /projects/{slug}/tasks` |
 | Reserve a migration/table/queue number | `POST /projects/{slug}/reservations` |
@@ -151,6 +152,51 @@ curl -s -H 'Content-Type: application/json' \
 - Ordering: priority `P0→P3` (then unprioritized), then `position`, then age.
 - **Never** list tasks and pick one yourself — two agents would race onto the same task. `claim-next`
   uses `FOR UPDATE SKIP LOCKED`, so N simultaneous callers get N distinct tasks.
+- Expect to hold this task for more than about `LEASE_DEFAULT_TTL / 3`? See "Keep a claimed
+  task's lease alive (heartbeat)" below — beat the heartbeat or `claim-next` will hand the same
+  task to another agent once your lease expires.
+
+## Keep a claimed task's lease alive (heartbeat)
+
+A task claimed via `claim-next` carries a lease that expires after `LEASE_DEFAULT_TTL` (1800s /
+30 min). Once it expires, `claim-next` treats the task as reclaimable and can hand it to a
+**different** agent while you are still working it — two agents then duplicate the same work
+(a real incident pattern, not a hypothetical). **The rule:** if you expect to work a claimed task
+for longer than about `LEASE_DEFAULT_TTL / 3` (10 minutes at the default), beat the heartbeat
+every `LEASE_DEFAULT_TTL / 3` — two missed beats before you lose it, the same convention used by
+the advisory resource-lease renew described in the "Distinct from" bullet below.
+
+```bash
+curl -s -H 'Content-Type: application/json' \
+  -X POST $B/projects/corsearch/tasks/RULEPERF-9c/renew \
+  -d '{"agent":"alice","lease_ttl":1800}'
+```
+- Body: `agent` (your slug; must match the task's stored `owner`) — omit it only when the server
+  can infer your identity from a verified token. `lease_ttl` is optional seconds, defaults to
+  `LEASE_DEFAULT_TTL`, and must be positive.
+- **200** returns the task (same shape as any other task response) with an extended
+  `lease_expires_at` — this is SERVER-authoritative; re-read `lease_expires_at` from every renew
+  response and never compute it locally.
+- **409** `{"code":"lease_not_held"}` — you are not the task's `owner`, the task is already finished
+  (`done`/`cancelled`/`superseded`), it has no active lease, or the lease had **already expired**. A
+  renew never revives an expired lease, because the task may already have been legitimately
+  reclaimed. On a 409, STOP working the task and re-claim it via `claim-next` — do not assume you
+  still hold it. The `message` tells you which of those four it was, so you can tell "re-claim it"
+  from "stop, it was never/no longer yours". There is no `Retry-After`: retrying cannot succeed.
+- A 5xx or a timeout on a beat is NOT "you lost the lease" — only the 409 is. Retry the beat.
+- `blocked` and `deferred` tasks ARE still renewable: parking a task does not release it.
+- **404** unknown task. **422** when `agent` is omitted and the server has no verified identity
+  for you.
+- **Does NOT bump `version`** and does not change the task's `ETag`/`updated_at` — deliberate, so
+  a heartbeat never invalidates a cached ETag. Don't send `If-Match` on a renew (it is not
+  honoured) and don't expect `version` to move.
+- Only tasks claimed via `claim-next` have a lease. A task "claimed" by
+  `PATCH /tasks/{id} {"owner": ...}` has no lease — it cannot be renewed (409) and is also never
+  reclaimed, so it needs no heartbeat.
+- Distinct from the advisory **resource**-lease renew (`POST .../locks/{resource}/renew`), which
+  extends your hold on a *named resource outside the server* (a deploy wave, a git worktree, a
+  file path), not a task: its conflict code is `lock_not_held` and it requires a `fence`; this
+  task heartbeat's conflict code is `lease_not_held` and takes no `fence`.
 
 ## Complete a task (definition-of-done)
 

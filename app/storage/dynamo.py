@@ -44,6 +44,7 @@ from ..models import (
     Priority,
     RelationKind,
     TaskStatus,
+    TERMINAL_STATUSES,
 )
 from . import keys as K
 from . import locks as L
@@ -71,6 +72,7 @@ from .dto import (
 from .errors import (
     BackendUnavailable,
     Conflict,
+    LeaseNotHeld,
     LockHeld,
     LockNotHeld,
     NotFound,
@@ -79,6 +81,9 @@ from .errors import (
 from .locks import LOCK_FENCE_NAMESPACE
 
 _DEFAULT_LEASE_TTL = int(os.environ.get("LEASE_DEFAULT_TTL", "1800"))
+# Hard cap for the task-lease heartbeat (LOCK-10), read from the SAME env name
+# app/config.py exposes as LEASE_MAX_TTL so both backends clamp identically.
+_MAX_LEASE_TTL = int(os.environ.get("LEASE_MAX_TTL", "3600"))
 # Advisory resource-lease TTLs (LOCK-3). Read from os.environ like every other
 # setting in this adapter, and using the SAME env names app/config.py exposes as
 # LOCK_DEFAULT_TTL / LOCK_MAX_TTL, so both backends clamp identically.
@@ -1060,6 +1065,90 @@ class DynamoBackend:
         self._apply_task_gsi(base)
         self._put_task_versioned_with_change(slug, base, cur_v)
         return self._dto_for(slug, base, consistent=True)
+
+    def renew_task_lease(self, slug: str, ident: str, *, agent: str,
+                         lease_ttl: int | None = None) -> TaskDTO:
+        """Heartbeat: extend a claimed task's lease (LOCK-10).
+
+        Twin of ``renew_lock`` above, but for the per-task lease ``claim_next``
+        takes, not an advisory resource lease. Pre-existing asymmetry this
+        adapter does NOT try to fix here: it reads ``_DEFAULT_LEASE_TTL`` (a
+        module-level env read) while Postgres reads
+        ``current_app.config["LEASE_DEFAULT_TTL"]`` — exactly what ``claim_next``
+        already does in each adapter, so this stays consistent with it."""
+        self._project_item(slug)
+        base = self._get_task_base(slug, ident, consistent=True)      # 404
+        # CLAMPED, exactly like ``renew_lock``'s TTL and identically to the
+        # Postgres adapter: uncapped, one caller could park a task's lease years
+        # out and permanently disable the expired-lease reclaim, and a big enough
+        # value would raise OverflowError inside ``timedelta`` (an unhandled 500).
+        ttl = L.clamp_ttl(lease_ttl, default=_DEFAULT_LEASE_TTL,
+                          maximum=_MAX_LEASE_TTL)
+        now = _now()
+        exp_iso = (now + timedelta(seconds=ttl)).isoformat()
+        display = base.get("key") or base["public_id"]
+        terminal = tuple(s.value for s in TERMINAL_STATUSES)
+        # ``NOT #status IN (...)`` is the twin of Postgres'
+        # ``status::text NOT IN :terminal``: ``complete`` clears owner+lease but
+        # ``POST /status {"status": "done"}`` does not, so without this a finished
+        # task would keep a live, indefinitely extendable lease.
+        # ``blocked``/``deferred`` stay renewable on purpose.
+        terminal_values = {f":term{i}": v for i, v in enumerate(terminal)}
+        terminal_clause = ", ".join(terminal_values)   # placeholders only
+        try:
+            resp = self.table.update_item(
+                Key={"PK": K.pk(slug), "SK": K.task_sk(base["public_id"])},
+                UpdateExpression="SET #lease = :exp",
+                # ``attribute_type(#lease, :str)`` is the explicit twin of
+                # Postgres' ``IS NOT NULL``: an unclaimed/completed task stores
+                # ``lease_expires_at`` as absent-or-NULL, and the ``>`` compare
+                # alone must not be relied on to reject that case (DynamoDB
+                # comparison operators against a missing/NULL attribute simply
+                # evaluate false, but being explicit here matches the Postgres
+                # guard term-for-term and documents the intent).
+                #
+                # ``#lease > :now`` is a lexicographic compare over ISO-8601 UTC
+                # strings written by ``.isoformat()`` — the SAME representation
+                # ``_claim_candidate``'s reclaim filter already compares
+                # (``Attr("lease_expires_at").lt(now_iso)``), which is exactly
+                # why renew and reclaim can never disagree about whether a lease
+                # is live.
+                ConditionExpression=("#owner = :agent AND "
+                                     "attribute_type(#lease, :str) AND "
+                                     "#lease > :now AND "
+                                     f"NOT #status IN ({terminal_clause})"),
+                ExpressionAttributeNames={"#owner": "owner",
+                                          "#lease": "lease_expires_at",
+                                          "#status": "status"},
+                # Values bind via ExpressionAttributeValues, never formatted
+                # into the expression string. ``terminal_clause`` above
+                # interpolates only the generated ``:termN`` PLACEHOLDER names —
+                # the status values themselves are bound here, like everything
+                # else.
+                ExpressionAttributeValues=_ddbify({
+                    ":exp": exp_iso, ":agent": agent, ":str": "S",
+                    ":now": now.isoformat(), **terminal_values,
+                }),
+                ReturnValues="ALL_NEW",
+            )
+        except ClientError as exc:
+            if _is_conditional(exc):
+                # ``as_utc``: items written by this adapter carry an offset, but a
+                # doc imported from Postgres can carry a naive ISO string — and
+                # for_task compares it against ``now``, which is aware.
+                raise LeaseNotHeld.for_task(
+                    display, agent=agent, owner=base.get("owner"),
+                    lease_expires_at=L.as_utc(_dt(base.get("lease_expires_at"))),
+                    now=now, status=base.get("status"),
+                    terminal_statuses=terminal,
+                ) from exc
+            raise BackendUnavailable(str(exc)) from exc      # pragma: no cover
+        except BotoCoreError as exc:                          # pragma: no cover - infra
+            raise BackendUnavailable(str(exc)) from exc
+        # NO version bump, NO ``_next_change_seq``/change entry, NO ``updated_at``
+        # write, and NO GSI reapply (``lease_expires_at`` is not part of any key)
+        # — all deliberate, same D2-style carve-out as ``record_jira_sync``.
+        return self._dto_for(slug, _pyify(resp["Attributes"]), consistent=True)
 
     def set_status(self, slug: str, ident: str, status: str, note, has_note: bool,
                    expected_version: str | None) -> TaskDTO:

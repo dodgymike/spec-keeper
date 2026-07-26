@@ -102,6 +102,33 @@ class StorageBackend(Protocol):
     def complete_task(self, slug: str, ident: str, data: dict,
                       expected_version: str | None) -> TaskDTO: ...
     def release_task(self, slug: str, ident: str, reset_to: str) -> TaskDTO: ...
+    # Heartbeat for the PER-TASK lease that ``claim-next`` takes (LOCK-10) —
+    # distinct from the advisory resource lease's ``renew_lock`` above, which
+    # guards a caller-named resource OUTSIDE the server. One guarded write; the
+    # guard is ``owner = :agent AND lease_expires_at IS NOT NULL AND
+    # lease_expires_at > now AND status NOT IN <TERMINAL_STATUSES>`` (Postgres
+    # ``UPDATE ... WHERE ... RETURNING``, DynamoDB ``UpdateItem``
+    # ``ConditionExpression``) — never a read-then-write. The ``status`` term is
+    # needed because ``set_status`` does NOT clear owner/lease the way
+    # ``complete_task`` does, so a task set ``done`` that way would otherwise keep
+    # a live, indefinitely extendable lease.
+    # Raises NotFound (unknown project/task) and LeaseNotHeld (409) when the
+    # caller is not the owner, the task is finished, has no lease, or the lease
+    # already expired. An expired lease is NEVER revived — the task may already
+    # have been legitimately reclaimed by claim-next, and reviving it would cause
+    # exactly the double-work the heartbeat exists to prevent. (Precisely: ``now``
+    # is captured at handler entry, so a lease that expires DURING the request
+    # can still be extended if nobody has taken it — the ``owner`` term rejects
+    # the beat the instant a reclaim lands, which is what makes the guarantee
+    # safe. The property is "never revived once anyone else has taken it".)
+    # It MUST NOT bump ``tasks.version``, MUST NOT write a change-log entry, and
+    # MUST NOT touch ``updated_at`` — same carve-out and rationale as
+    # ``record_jira_sync``'s D2 rule: a heartbeat beats every TTL/3 and would
+    # otherwise invalidate every agent's cached ETag and flood the UI delta feed.
+    # ``agent`` is keyword-only and REQUIRED so a blueprint cannot forget to pass
+    # one and fall back to trusting a stale value.
+    def renew_task_lease(self, slug: str, ident: str, *, agent: str,
+                         lease_ttl: int | None = None) -> TaskDTO: ...
     def set_status(self, slug: str, ident: str, status: str, note: str | None,
                    has_note: bool, expected_version: str | None) -> TaskDTO: ...
     def add_commit(self, slug: str, ident: str, data: dict) -> TaskDTO: ...

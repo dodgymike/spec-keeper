@@ -2539,3 +2539,73 @@ row.
 
 Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01MZTZvvdGZHimCTEj1KJmEd
+## 2026-07-26 — feature-runner — LOCK-10: a heartbeat/renew for the per-TASK lease
+
+- **Task:** `c782c330-2ac8-4e51-ac86-aaa5bf5299e8` (epic `LOCK`, P2) — `POST /api/v1/projects/{slug}/
+  tasks/{id}/renew`. Claimed properly BEFORE any work (spec-keeper set `owner=feature-runner`,
+  `status=in_progress` with `If-Match: "v1"` → v2), unlike LOCK-4 which was worked while still `todo`.
+  Worktree `lock-10-task-lease-renew`, based on `7ab645a`.
+- **The bug, and it was live.** `LEASE_DEFAULT_TTL = 1800` (`app/config.py`) with no renew route
+  anywhere meant a task worked for more than 30 minutes was silently reclaimable mid-flight by
+  `claim-next`'s expired-lease path — two agents then do the same work. Multiple agents in this
+  session ran 30–56 minutes on one task. `AGENT_MUTEX_DEEPDIVE.md` §4.9 landmine 5.
+- **What shipped.** One guarded write per backend, modelled on LOCK-4's `renew_lock`: Postgres
+  `UPDATE ... WHERE owner = :agent AND lease_expires_at > :now AND status::text NOT IN :terminal
+  RETURNING`; DynamoDB the same terms as a `ConditionExpression` on a single-item `UpdateItem`. 200
+  returns the task with the new `lease_expires_at`; 409 `lease_not_held` for a non-owner, a finished
+  task, no lease, or an ALREADY-EXPIRED lease — a renew never revives an expired lease, because
+  `claim-next` may already have handed the task on. New `LeaseNotHeld(LockNotHeld)` reuses the
+  registered 409 handler (no new status code, no `Retry-After`).
+- **Chain:** spec-keeper → implementer → test-engineer → reviewer + security + data-reviewer +
+  reliability-reviewer (all four, in parallel) → test-engineer again → documentation. Verdicts:
+  security PASS; reviewer / data-reviewer / reliability-reviewer CHANGES-REQUESTED.
+- **Fixed from review (each with a test that fails without the fix):**
+  1. **P1, found independently by all four:** `lease_ttl` had only `Range(min=1)`, so `10**12` reached
+     `timedelta()` and raised `OverflowError` — a **500 from schema-valid input** — while `10**11`
+     succeeded and parked the lease in the year 5195, permanently disabling the reclaim that is the
+     only thing returning abandoned tasks to the pool. Now CLAMPED via the existing `locks.clamp_ttl`
+     in both adapters against a new `LEASE_MAX_TTL` (3600 s), the task-lease twin of `LOCK_MAX_TTL`.
+  2. **P1 (reliability):** `POST /status {"status":"done"}` does not clear owner/lease the way
+     `/complete` does, so renew returned **200 on a finished task**, forever. Added
+     `TERMINAL_STATUSES` (`done`/`superseded`/`cancelled`) as a guard term on both backends;
+     `blocked`/`deferred` stay renewable on purpose. Reproduced pre-fix as 200 on BOTH backends.
+  3. **P1 (data-reviewer):** the response's `lease_expires_at` was NAIVE on Postgres and
+     offset-bearing on DynamoDB — a functional parity break on the one endpoint whose whole payload
+     is that field, because a heartbeat client's `fromisoformat(...) - now(utc)` raises `TypeError` on
+     one backend only. Postgres now normalises the `RETURNING` value through `as_utc`.
+  4. **Reviewer P2:** my own `DECISIONS.md` rationale claimed "nothing in the UI acts on that field",
+     which is false — `ProjectsPage.countStalled` and two lease countdowns read it, and
+     `lease_expires_at` IS in the delta snapshot. Corrected to the accurate reason (every
+     lease-rendering view uses `useLiveRefresh`; the only delta consumer renders no lease state) with
+     the trap spelled out for whoever moves one onto the delta feed.
+  5. Coverage the reviews demanded: the TTL clamp, the wire-format tz-awareness, "a renew writes NO
+     change-log entry" (the only thing pinning the D2 carve-out), no `Retry-After` on the 409, a
+     NEAR-BOUNDARY renew-vs-reclaim race (the original threaded test raced an already-expired lease,
+     where 409 was forced and could not fail for the interesting reason), and a `postgres_only`
+     assertion on the `leases` history mirror, which had no coverage at all.
+- **Deliberate decisions (all three recorded in `DECISIONS.md`):** renew does NOT bump
+  `tasks.version` / write a change entry / touch `updated_at` (a beat every TTL/3 would invalidate
+  every agent's cached ETag and flood the delta feed — `record_jira_sync`'s D2 carve-out), and so
+  does not honour `If-Match`; the body's `agent` is an OWNERSHIP assertion checked against
+  `tasks.owner` rather than an identity derived from the token (the opposite precedence to
+  `locks.py`, because `tasks.owner` is an agent SLUG this system never authenticates — `claim-next`
+  takes it from the body and `PATCH` can set it outright, so identity-wins would 409 essentially
+  every real heartbeat); no audit event per beat (DynamoDB event items carry no `ttl`, so one per
+  in-flight task per TTL/3 is unbounded growth on a hot partition).
+- **NOT fixed here, filed as follow-ups** — all four are pre-existing holes outside this endpoint,
+  and two of them mean the guarantee only holds for a well-behaved, beating, 409-honouring agent:
+  reliability's **P0** that a de-leased owner's `complete`/`release`/`status` still returns 200 and
+  silently overwrites the new owner (the lease is not a fence — the real fix is a lease fence from
+  `claim-next`, and the zero-code interim is to require `If-Match` on `complete`); leaseless
+  `PATCH owner` ownership that the reclaim path never reaps; `ClaimNextIn.lease_ttl`'s identical
+  (worse — unvalidated) unbounded TTL; the naive `lease_expires_at` column across the rest of the
+  task surface (needs a migration → RESERVE the Alembic number, never read-max-plus-one).
+- **Tests:** `878 passed, 77 skipped` on Postgres + DynamoDB Local, against a baseline I measured on
+  this same worktree before the change of `833 passed, 76 skipped` — +45 passed (the new
+  cross-backend cases), +1 skipped (the one `postgres_only` case, on the DynamoDB param), zero
+  regressions. Every new test runs on BOTH backends.
+- **Docs:** `AGENTS_API.md` only — a "Keep a claimed task's lease alive (heartbeat)" recipe plus one
+  row in the workflow table, kept deliberately narrow because a parallel agent owns `CLAUDE.md` /
+  `README.md` / `INTEGRATION_GUIDE.md` / `STORAGE_ABSTRACTION_DEEPDIVE.md` / `.env.example` for
+  LOCK-8. Noted while writing it: the LOCK-4 resource-lease recipe is still absent from
+  `AGENTS_API.md` — that is LOCK-8's job, not backfilled here.

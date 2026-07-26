@@ -14,6 +14,7 @@ returned DTO carries server-populated defaults (public_id, timestamps, version).
 """
 from __future__ import annotations
 
+import dataclasses
 import uuid as _uuid
 from collections.abc import Mapping
 from datetime import timedelta
@@ -37,6 +38,7 @@ from ..models import (
     EpicNote,
     Event,
     JiraProjectConfig,
+    Lease,
     LeaseState,
     Priority,
     Project,
@@ -49,6 +51,7 @@ from ..models import (
     TaskNote,
     TaskRelation,
     TaskStatus,
+    TERMINAL_STATUSES,
     utcnow,
 )
 from ..services import (
@@ -87,6 +90,7 @@ from .dto import (
 from .errors import (
     BackendUnavailable,
     Conflict,
+    LeaseNotHeld,
     LockHeld,
     LockNotHeld,
     NotFound,
@@ -717,6 +721,99 @@ class PostgresBackend:
         dto = _task_dto(task)
         record_change(project.id, "task", task.public_id, "upsert",
                       version=task.version, snapshot=task_snapshot(dto))
+        db.session.commit()
+        return dto
+
+    def renew_task_lease(self, slug: str, ident: str, *, agent: str,
+                         lease_ttl: int | None = None) -> TaskDTO:
+        """Heartbeat: extend a claimed task's lease (LOCK-10).
+
+        Twin of ``renew_lock`` above, but for the per-task lease ``claim-next``
+        takes, not an advisory resource lease. A raw ``sa.text`` UPDATE (not
+        ``sa.update(Task)``) is deliberate: ``Task.updated_at`` carries
+        ``onupdate=utcnow`` (app/models.py), which fires on ANY ORM-issued update
+        of the row regardless of which columns changed — that would bump
+        ``updated_at`` on Postgres only (the DynamoDB heartbeat below leaves it
+        alone), a parity divergence. ``version`` is likewise NOT in the SET list
+        and ``record_change`` is NOT called (D2-style carve-out, see
+        ``record_jira_sync``): a heartbeat every TTL/3 must not perturb
+        optimistic-locking or flood the UI delta feed."""
+        project = self._project(slug)
+        task = self._task(project.id, ident)          # 404 on unknown task
+        # CLAMPED, exactly like ``renew_lock``'s TTL: uncapped, one caller could
+        # park a task's lease years out and permanently disable the expired-lease
+        # reclaim that is the only thing returning an abandoned task to the pool
+        # — and a big enough value would reach ``timedelta`` and raise
+        # OverflowError (an unhandled 500) instead of a 200.
+        ttl = L.clamp_ttl(lease_ttl,
+                          default=int(current_app.config["LEASE_DEFAULT_TTL"]),
+                          maximum=int(current_app.config["LEASE_MAX_TTL"]))
+        now = utcnow()
+        expires = now + timedelta(seconds=ttl)
+        # Capture the pre-write state for the 409 message BEFORE the UPDATE (and
+        # before a rollback expires the ORM object out from under us).
+        display, owner, current_expiry = task.display_id, task.owner, task.lease_expires_at
+        status = task.status.value
+        terminal = [s.value for s in TERMINAL_STATUSES]
+        # THE guarded heartbeat: every guard lives in the WHERE, so this is one
+        # statement with no read-then-write gap. ``lease_expires_at > :now`` is
+        # what stops a renew RESURRECTING an expired lease — the task may
+        # already have been legitimately reclaimed by claim-next.
+        #
+        # A task claimed by ``PATCH owner`` rather than ``claim-next`` has
+        # ``lease_expires_at IS NULL`` (and so no ``leases`` row) and therefore
+        # cannot be renewed here — nor is it reclaimable by claim-next, so it
+        # needs no heartbeat.
+        #
+        # The ``status`` term: ``complete`` clears owner+lease, but
+        # ``POST /status {"status": "done"}`` does NOT, so without this a
+        # finished task would keep a live, indefinitely extendable lease and go
+        # on looking like in-flight work. ``blocked``/``deferred`` stay
+        # renewable on purpose (see TERMINAL_STATUSES).
+        #
+        # All values BOUND (:tid, :agent, expanding :terminal, ...) — never
+        # f-string user input into SQL.
+        stmt = sa.text(
+            """
+            UPDATE tasks
+               SET lease_expires_at = :exp
+             WHERE id = :tid AND project_id = :pid AND owner = :agent
+               AND lease_expires_at IS NOT NULL AND lease_expires_at > :now
+               AND status::text NOT IN :terminal
+            RETURNING lease_expires_at
+            """
+        ).bindparams(
+            tid=task.id, pid=project.id, agent=agent, now=now, exp=expires,
+        ).bindparams(sa.bindparam("terminal", value=terminal, expanding=True))
+        row = db.session.execute(stmt).mappings().first()
+        if row is None:
+            db.session.rollback()
+            # ``as_utc``: the column is TIMESTAMP WITHOUT TIME ZONE, so it reads
+            # back NAIVE while ``now`` is aware — comparing the raw pair inside
+            # for_task would raise TypeError instead of returning the 409.
+            raise LeaseNotHeld.for_task(display, agent=agent, owner=owner,
+                                        lease_expires_at=L.as_utc(current_expiry),
+                                        now=now, status=status,
+                                        terminal_statuses=tuple(terminal))
+        # Keep the lease-history row in step with the base task row so the two
+        # never disagree about when the current lease dies.
+        db.session.execute(
+            sa.update(Lease).where(Lease.task_id == task.id,
+                                   Lease.state == LeaseState.active)
+            .values(expires_at=expires)
+        )
+        db.session.expire(task)   # the raw UPDATE bypassed the identity map
+        dto = _task_dto(task)
+        # Return the new expiry as AWARE UTC. The re-read above comes back NAIVE
+        # (the column is TIMESTAMP WITHOUT TIME ZONE) while the DynamoDB adapter
+        # returns an offset-bearing value, and a heartbeat client's whole job is
+        # `fromisoformat(lease_expires_at) - now(utc)` to schedule its next beat
+        # — which TypeErrors on a naive value. That divergence exists across the
+        # whole task surface today (a follow-up: the column wants
+        # `timezone=True`), but it is NOT allowed on the endpoint whose entire
+        # payload is this field. ``row`` is the authoritative RETURNING value.
+        dto = dataclasses.replace(
+            dto, lease_expires_at=L.as_utc(row["lease_expires_at"]))
         db.session.commit()
         return dto
 
