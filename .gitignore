@@ -23,6 +23,10 @@ backups/
 *.tmp
 .DS_Store
 
+# Agent worktree scratch. Parallel feature-runner/agent worktrees are created
+# under here at runtime; nothing in it is ever part of the repo.
+.claude/worktrees/
+
 # Lambda build artifacts (INFRA-4). The zip + vendored deps are produced by
 # scripts/build_lambda.sh at deploy time and consumed by terraform
 # (var.lambda_zip_path) / `aws lambda update-function-code` — never committed.
