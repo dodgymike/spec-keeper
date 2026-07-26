@@ -951,3 +951,20 @@ needs a raw `updated_at` range scan independent of the changelog, revisit with f
   (`var.signup_pepper`, wired only at `signups.tf:420`). Note this does NOT resolve SEC-PII-1: the
   worker's pepper is empty in prod, so hashes are currently unsalted — fixing that requires a
   re-hash migration, tracked separately.
+
+- **The Cognito Hosted UI is gone for good; native WebAuthn is the only human sign-in path
+  (2026-07-26, task db3f4963).** HA-4 moved humans to passkeys/email-OTP spoken directly to the
+  cognito-idp JSON API, and the hosted Managed Login pages were never loaded again. Live probing
+  before removal found the hosted UI was not merely unused but already **broken**: `/login` returned
+  HTTP 403 "Login pages unavailable" (Managed Login v2 with `enable_managed_login_branding = false`,
+  so no branding existed), and an authorize call from the production origin
+  `https://spec.elasticninja.com` returned `error=redirect_mismatch` because only the raw
+  `do153mulmuok3.cloudfront.net` and `localhost:5173` URLs were ever registered. Deleted: the domain
+  `spec-server-auth-cq2fvv`, its `random_string` suffix, the Managed-Login-branding local-exec and
+  its toggle, the `cognito_hosted_ui_domain` output, and the `ui` client's entire OAuth
+  configuration. The hosted-UI origin was also dropped from the CloudFront CSP `connect-src`: a
+  Cognito domain prefix is a **global** namespace, so keeping a whitelist entry for a name that any
+  other AWS account can now register would be a standing (if small) supply-chain hazard. Consequence
+  to accept: rolling this back may not recover the same domain name. Also learned — the AWS
+  provider's `callback_urls`/`logout_urls`/`allowed_oauth_*` are Optional+**Computed**, so *deleting*
+  those arguments is a no-op; they must be set to `[]` to actually clear.

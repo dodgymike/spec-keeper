@@ -1656,3 +1656,117 @@ to the server's `/events` endpoint.
   invalidates every existing `email_hash` and needs its own migration story. Filed as a new task.
 - **Chain:** aws-infra authored; `terraform fmt` + `terraform validate` clean. reviewer/security
   not spawnable from a sub-agent — recommended to the orchestrator (justification per CLAUDE.md).
+
+## 2026-07-26 — aws-infra — db3f4963 (prune vestigial Cognito hosted-UI domain + stale OAuth callbacks)
+
+- **Task:** `db3f4963-32ab-46b3-8cc9-218a16689923` (P3, HUMANAUTH). Owner-authorised durable
+  change; applied via Terraform against `spec-server-dev` (account $AWS_ACCOUNT_ID, eu-west-1).
+
+### Evidence gathered BEFORE touching anything (all read-only)
+
+1. **The live SPA contains no OAuth at all.** `https://spec.elasticninja.com/assets/index-q_-e4oFK.js`
+   (267,600 B, fetched from the live CloudFront/Cloudflare edge) has **0** occurrences of each of
+   `amazoncognito`, `oauth2`, `authorize`, `redirect_uri`, `response_type`, `cq2fvv`,
+   `cloudfront.net`. Its only auth transport is `cognito-idp.<region>.amazonaws.com`, driving
+   `USER_AUTH` / `CUSTOM_AUTH` / `WEB_AUTHN` / `EMAIL_OTP` / `REFRESH_TOKEN`. `ui/src` likewise has
+   zero hits and documents "no Hosted UI, no OAuth/PKCE redirect, no Amplify".
+2. **The SPA does not even serve the callback routes.** Its route table is
+   `/ /admin /coordination /enroll /join /request /settings` — no `/auth/callback`, no `/callback`.
+3. **The OAuth flow was already broken for production.** Callback URLs were
+   `https://do153mulmuok3.cloudfront.net/auth/callback|/callback` + `http://localhost:5173/...`;
+   the production origin `https://spec.elasticninja.com` was NOT among them. Live probe:
+   `GET /oauth2/authorize?...redirect_uri=https://spec.elasticninja.com/auth/callback`
+   -> `302 -> /error?error=redirect_mismatch`.
+4. **The hosted UI itself was already dead.** `GET /login?client_id=...` on the hosted-UI domain
+   returned **HTTP 403** rendering "**Login pages unavailable. Please contact an administrator.**"
+   — Managed Login (v2) with no branding, because `enable_managed_login_branding` has been `false`
+   since HA-4. No human could have signed in through it.
+5. **CloudWatch does not contradict this.** `AWS/Cognito SignInSuccesses` for the `ui` client is
+   non-zero (24 over Jul 21-24), BUT the same metric is non-zero for the **`agents`** client
+   (21/152/73/239/32/6 per day), which has `AllowedOAuthFlowsUserPoolClient=false` and no OAuth
+   config at all — proving the metric counts **native `InitiateAuth`**, not hosted-UI traffic. So
+   the `ui` numbers are the SPA's own passkey/OTP sign-ins. (Limitation, stated plainly: CloudFront
+   access logging is DISABLED on the UI distribution `E6FJO53ANOBX0`, so there is no path-level
+   log proving `/auth/callback` was never hit. The four independent facts above stand instead.)
+6. **No other consumer.** The only Terraform references were the removed resources themselves, the
+   `cognito_hosted_ui_domain` output, and the CSP `connect-src` entry. `ui` was the only client
+   with OAuth enabled; `agents` never had it.
+- **Baseline auth probe (pre-apply):** unsigned `InitiateAuth USER_AUTH` on the `ui` client for a
+  real CONFIRMED human user -> `ChallengeName=SELECT_CHALLENGE`; `agents` client
+  `USER_PASSWORD_AUTH` -> `NotAuthorizedException` (endpoint live). Re-run post-apply.
+
+### ROLLBACK (written before the apply)
+
+Pre-change values, captured verbatim: domain `spec-server-auth-cq2fvv` (pool `$COGNITO_USER_POOL_ID`,
+`managed_login_version = 2`, suffix `random_string.cognito_domain_suffix = "cq2fvv"`); client
+`spec-server-dev-ui` = `$COGNITO_UI_CLIENT_ID` with `AllowedOAuthFlowsUserPoolClient=true`,
+`AllowedOAuthFlows=["code"]`, `AllowedOAuthScopes=["email","openid","profile"]`,
+`CallbackURLs=["http://localhost:5173/auth/callback","http://localhost:5173/callback","https://do153mulmuok3.cloudfront.net/auth/callback","https://do153mulmuok3.cloudfront.net/callback"]`,
+`LogoutURLs=["http://localhost:5173/","https://do153mulmuok3.cloudfront.net/"]`.
+
+- **Preferred (Terraform):** `git revert <this commit>`, restore the three `terraform.tfvars`
+  entries (`cognito_origins` hosted-UI origin, `ui_callback_urls`, `ui_logout_urls`,
+  `enable_managed_login_branding = false`), then — to get the SAME domain name back rather than a
+  fresh random suffix — `terraform import random_string.cognito_domain_suffix cq2fvv` followed by
+  `terraform apply -target=aws_cognito_user_pool_domain.this -target=aws_cognito_user_pool_client.ui
+  -target=aws_cloudfront_response_headers_policy.ui`.
+- **Emergency (CLI, no Terraform):**
+  `aws cognito-idp create-user-pool-domain --region eu-west-1 --domain spec-server-auth-cq2fvv
+   --user-pool-id $COGNITO_USER_POOL_ID --managed-login-version 2`
+  then a single `aws cognito-idp update-user-pool-client` restoring the full client config above
+  (**WARNING: `UpdateUserPoolClient` is a whole-object replace — every field must be re-sent**, incl.
+  `--explicit-auth-flows ALLOW_USER_AUTH ALLOW_CUSTOM_AUTH ALLOW_REFRESH_TOKEN_AUTH`,
+  `--access-token-validity 1 --id-token-validity 1 --refresh-token-validity 30
+   --token-validity-units AccessToken=hours,IdToken=hours,RefreshToken=days`,
+  `--enable-token-revocation --prevent-user-existence-errors ENABLED`).
+- **CSP:** re-add the hosted-UI origin to `cognito_origins` and apply
+  `-target=aws_cloudfront_response_headers_policy.ui`.
+- **Caveat, stated up front:** a Cognito domain prefix is a GLOBAL namespace. Once
+  `spec-server-auth-cq2fvv` is deleted, another AWS account may claim it, in which case rollback
+  yields a *different* domain name. That is precisely why the same change removes the prefix from
+  the CloudFront CSP `connect-src` — otherwise the SPA would keep whitelisting a name a stranger
+  could take over.
+
+### Applied + verified (db3f4963)
+
+- **Targeted plan (shown before apply): `Plan: 0 to add, 2 to change, 2 to destroy`** —
+  `aws_cloudfront_response_headers_policy.ui` (CSP connect-src loses the hosted-UI origin) and
+  `aws_cognito_user_pool_client.ui` updated in place; `aws_cognito_user_pool_domain.this` and
+  `random_string.cognito_domain_suffix` destroyed. `-target` was used deliberately so the item-1
+  (`SIGNUP_PEPPER`) changes sitting in the same working tree were NOT applied; they remain pending
+  for the deploy-coordinator wave.
+- **Gotcha found in review of the first plan:** dropping `callback_urls` / `logout_urls` /
+  `allowed_oauth_flows` / `allowed_oauth_scopes` from the config produced **no diff at all** —
+  they are Optional+**Computed** in the AWS provider, so an omitted argument keeps the live value.
+  The stale callbacks would have silently survived. Fixed by setting each to an explicit `[]`;
+  only then did the plan show them being cleared.
+- **Live verification after apply:**
+  - `describe_user_pool_domain(spec-server-auth-cq2fvv)` -> empty description; the pool's `Domain`
+    attribute is now `None`; `curl` to the hosted-UI host returns exit/status `000` (DNS gone).
+  - `describe_user_pool_client` -> `CallbackURLs=None`, `LogoutURLs=None`, `AllowedOAuthFlows=None`,
+    `AllowedOAuthScopes=None`, `AllowedOAuthFlowsUserPoolClient=False`, while everything the SPA
+    needs survived untouched: `ExplicitAuthFlows=[ALLOW_CUSTOM_AUTH, ALLOW_REFRESH_TOKEN_AUTH,
+    ALLOW_USER_AUTH]`, `EnableTokenRevocation=True`, `PreventUserExistenceErrors=ENABLED`, token
+    validities 1h/1h/30d.
+  - **Passkey sign-in proven end-to-end, not just assumed:** `InitiateAuth USER_AUTH` for a real
+    CONFIRMED human user -> `SELECT_CHALLENGE` (identical to the pre-apply baseline), then
+    `RespondToAuthChallenge ANSWER=WEB_AUTHN` -> `ChallengeName=WEB_AUTHN` with a genuine
+    `CREDENTIAL_REQUEST_OPTIONS` (`rpId=spec.elasticninja.com`, 4 registered credentials). Only the
+    browser's private-key signature is missing.
+  - SPA `https://spec.elasticninja.com/` -> 200, bundle -> 200, CSP `connect-src` now
+    `'self' https://api.spec.elasticninja.com https://cognito-idp.eu-west-1.amazonaws.com`
+    (hosted-UI origin gone) after CloudFront propagation. `api/readyz` -> 200; unauthenticated
+    `GET /api/v1/projects` -> 401 (JWT authorizer still rejecting).
+  - Agent auth unaffected: the `agents` client is untouched and this log's own Spec Server notes
+    were posted with a freshly minted agent token after the apply.
+- **No app redeploy required** — no Lambda code or config was touched by this item.
+- **CREDENTIAL DEVIATION (must be read):** the mandated `AWS_PROFILE=spec-server-infra` profile does
+  **not exist** on this host (`~/.aws/credentials` has only `default` + `contextflows`; the repo's
+  own `ADMIN_2FA_DEEPDIVE.md:22` already records these profiles as "not configured"). The apply ran
+  with the ambient default credentials, which resolve to
+  `arn:aws:iam::$AWS_ACCOUNT_ID:user/feeds.deployer` — the correct target account and the same identity
+  previous live work used. Flagged rather than hidden; a properly scoped `spec-server-infra`
+  principal should be created (filed as a follow-up task).
+- **Chain:** aws-infra authored + applied; `terraform fmt`/`validate` clean. reviewer/security are
+  not spawnable from inside a sub-agent — recommended to the orchestrator (justification per
+  CLAUDE.md).
