@@ -24,6 +24,7 @@ import type {
   AdminAgentStats,
   AdminUnblockResult,
   AdminUser,
+  ApproveGroup,
   Enrollment,
   EnrollmentMint,
   Invite,
@@ -33,7 +34,7 @@ import type {
   Project,
 } from "../api/types";
 import { useAuth } from "../auth/AuthContext";
-import { adminGroup, isAdminUser } from "../auth/session";
+import { adminGroup, isAdminUser, writeGroup } from "../auth/session";
 import { Badge } from "../components/Badge";
 import { Card } from "../components/Card";
 import { StatChip } from "../components/StatChip";
@@ -296,8 +297,13 @@ function ActionMessage({ message }: { message: { text: string; kind: "ok" | "err
  */
 function unblockMessage(name: string, result: AdminUnblockResult | undefined): string {
   if (!result) return `Unblocked ${name}.`;
-  if (result.needs_approval) return `Unblocked ${name}. Still pending — Approve to restore access.`;
-  return `Unblocked ${name}. Active with ${result.groups.join(", ")}.`;
+  // Deliberately NOT "Approve to restore access": in the Agents panel Approve
+  // grants exactly the group an agent needs, but for a human the generic
+  // Approve grants the default read-only group only (app/blueprints/admin.py:727)
+  // — it does not return them to a prior spec-writers/spec-admins level. Saying
+  // "restore" would overstate what one click does.
+  if (result.needs_approval) return `Unblocked ${name}. No groups — grant access with Approve/Promote.`;
+  return `Unblocked ${name}. Groups: ${result.groups.join(", ")}.`;
 }
 
 function UserStatusBadge({ user }: { user: Pick<AdminUser, "enabled" | "status"> }) {
@@ -591,16 +597,22 @@ function AgentsPanel({
                     <button
                       type="button"
                       disabled={isRowBusy}
+                      aria-label={`Approve ${c.slug} for ${writeGroup()}`}
                       onClick={() =>
                         void run(
                           c.username,
                           `Approved ${c.slug}`,
-                          () => approveUser(c.username, { group: "spec-writers" }),
-                          `Approve agent ${c.slug} (${c.username})? Grants spec-writers — it can claim and complete tasks.`
+                          // `writeGroup()` is env-driven (string), while ApproveGroup is the
+                          // union of the names the SERVER's AdminApproveIn currently validates
+                          // (`OneOf(["spec-readers","spec-writers"])`, app/schemas.py). A pool
+                          // that renamed AUTH_GROUP_WRITE would be rejected 422 by that
+                          // validator, not by this cast — see AGENT_LOG.md (HA-5 follow-up).
+                          () => approveUser(c.username, { group: writeGroup() as ApproveGroup }),
+                          `Approve agent ${c.slug} (${c.username})? Grants ${writeGroup()} — it can claim and complete tasks.`
                         )
                       }
                     >
-                      Approve (spec-writers)
+                      Approve ({writeGroup()})
                     </button>
                   ) : null}
                   {c.enabled ? (

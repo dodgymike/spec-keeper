@@ -33,6 +33,7 @@ Copy `.env.example` to `.env.local` and adjust as needed:
 | `VITE_COGNITO_USER_POOL_ID` | unset | Cognito user pool ID, e.g. `eu-west-1_AbCdEfGhI`. |
 | `VITE_COGNITO_CLIENT_ID` | unset | Public **native** app client ID for the human `ui` client (no secret, no PKCE/OAuth involved). |
 | `VITE_ADMIN_GROUP` | `spec-admins` | Cognito group that gates the admin console (nav link + `/admin` route). Override to match a pool that renamed `AUTH_GROUP_ADMIN`; the server re-checks the group on every admin call regardless of this setting. |
+| `VITE_WRITE_GROUP` | `spec-writers` | Cognito group the admin console **grants** when approving an agent for write access. Override to match a pool that renamed `AUTH_GROUP_WRITE` (`app/config.py:271`). Unlike `VITE_ADMIN_GROUP` this is not a display gate — a mismatch silently grants a group the pool does not have. |
 | `VITE_AGENT_EMAIL_DOMAIN` | `agents.spec-server.internal` | DNS-style domain used to synthesize agent usernames/emails (`<slug>@<domain>`), matching Terraform's `agent_username_domain`. Used by the admin console's Agents tab to tell agent users apart from humans. |
 | `VITE_TURNSTILE_SITE_KEY` | unset | Cloudflare Turnstile site key. When set, a widget placeholder renders on the public `/request` access-request form. Loading the Turnstile script itself is a deploy follow-up (see below). |
 
