@@ -2047,3 +2047,63 @@ security regression.
   the Agents tab classifies purely on an email suffix. Deferred as follow-ups (pre-existing, equally
   true of the Users tab): focus is dropped when an Approve button unmounts on success; no
   `aria-busy`/`:focus-visible` on the agent cards; and `/approve` has no server-side `enabled` check.
+
+## 2026-07-26 — HA-5-REBASE: re-apply the reviewed HA-5 unblock-gap change on top of UI-9
+
+- **Task (one sentence):** produce a branch off current `main` carrying the already-reviewed HA-5
+  unblock-gap change correctly layered on **UI-9's** server-authoritative Agents panel, because the
+  original branch was cut from `51f1bac` (pre-UI-9) and merging it would have resurrected the
+  pre-UI-9 panel and reverted UI-9 + AUTH-11's UI half.
+- **Method:** `git rebase --onto main 51f1bac worktree-agent-af2ee8bc0c3708b5d` (branch
+  `ha5-over-ui9`, 2 clean commits). Three files conflicted and were resolved by hand:
+  - `app/schemas.py` — kept AUTH-11's six `AdminAgent*` schemas untouched; `AdminUnblockOut` slots in
+    after `AdminUserOut`.
+  - `ui/README.md` — kept UI-9's Agents-tab paragraph verbatim; HA-5's Approve/toast sentences appended
+    to it (with `65d5659`'s corrected copy and `VITE_WRITE_GROUP` instead of a literal).
+  - `ui/src/pages/AdminPage.tsx` — the substantive re-implementation. UI-9's data flow (`getAgents`,
+    `getAgentStats`, `buildAgentCards`, `agentsFromUsers` fallback, `AgentsTotals`,
+    `AgentsProjectRollup`, `AgentCardModel`) is preserved exactly; HA-5's Approve button + unblock
+    toast were re-expressed against UI-9's card model (`c.slug`/`c.username`/`c.status`/`c.enabled`)
+    in place of the retired row model (`u`/`slug`). `UserStatusBadge` keeps UI-9's widened
+    `Pick<AdminUser, "enabled" | "status">` signature so it accepts an `AgentCardModel`.
+- **Acceptance check (the point of the task):** `git diff main HEAD` touches 13 files and every
+  deletion is HA-5's own replacement — the `204` unblock handler (5 lines), `unblockUser`'s return
+  type, the `session` import line, `run()`'s pre-generic signature, and the two old `Unblock`
+  onClick handlers. **No line UI-9 added appears as a deletion**, and UI-9's own files
+  (`ui/src/lib/agentStats.ts`, `ui/src/lib/agentStats.test.ts`, `ui/src/api/client.agents.test.ts`,
+  `ui/src/pages/AdminPage.css`, `tests/test_admin_agents.py`, `tests/test_admin_agent_stats.py`) are
+  byte-identical to `main`.
+- **Tests** (`TEST_BACKENDS=postgres,dynamodb`, real Postgres + DynamoDB Local, no docker):
+  - `tests/test_admin_users.py test_admin_invites.py test_admin_enrollments.py test_admin_agents.py
+    test_admin_agent_stats.py` -> **82 passed in 75.25s**. The last two are UI-9/AUTH-11's suites and
+    are the proof UI-9 did not regress; they did not exist on the pre-rebase branch (which is why
+    that branch's log recorded them as missing).
+  - `tests/test_admin_users.py -k unblock` -> **4 passed** (including the decision lock,
+    `test_unblock_does_not_restore_stripped_groups`).
+  - `tests/test_health.py tests/test_ports.py` -> **37 passed** (one pre-existing `postgres.py:312`
+    SAWarning, unrelated).
+  - `/openapi.json` renders: unblock now documents `200 -> AdminUnblockOut`, and all six
+    `AdminAgent*` AUTH-11 schemas are still present.
+- **TypeScript NOT typechecked:** there is no node runtime on this machine, so `tsc --noEmit` could
+  not be run — verified by inspection only (imports resolve and are alphabetised, `writeGroup` is
+  exported from `ui/src/auth/session.ts`, `AgentCardModel` supplies `status`/`enabled`/`groups`,
+  `run`'s generic accepts both the `string` and `(result) => string` label forms, no stale `u`/`slug`
+  references survive in `AgentsPanel`, brackets balance). Worth a `tsc` run in CI.
+- **One real defect found and fixed while porting:** `writeGroup()` returns `string`, but
+  `AdminApproveIn.group` is the `ApproveGroup` union — so `{ group: writeGroup() }` as written in
+  `65d5659` would **not have compiled**. It was never caught because `tsc` was never run on that
+  branch either. The call site now casts explicitly, with a comment.
+- **Follow-up (NOT fixed — out of scope for a re-base):** the server's `AdminApproveIn` hardcodes
+  `validate.OneOf(["spec-readers", "spec-writers"])`, so a pool that renamed `AUTH_GROUP_WRITE` gets
+  a **422** from validation before the config knob is read. The validator should be built from
+  `AUTH_GROUP_READ`/`AUTH_GROUP_WRITE`. Recorded in `DECISIONS.md` -> `HA-5-REBASE`.
+- **Chain:** the full chain (spec-keeper, implementer, test-engineer, reviewer, security,
+  ui-reviewer, documentation) already ran against this change on the pre-rebase branch and its
+  findings are carried across intact. This task was a **re-base of reviewed work**, not new
+  behaviour: the server diff is byte-identical to the reviewed version and the UI diff is the same
+  affordance re-expressed against UI-9's variables, so reviewer/security were not re-run for
+  unchanged content — the one new line (the `as ApproveGroup` cast) is a compile-only narrowing that
+  grants nothing the reviewed code did not.
+- **Decision recorded:** `DECISIONS.md` -> `HA-5-REBASE` (why re-base and not merge; a live instance
+  of the clobber class in `AGENT_MUTEX_DEEPDIVE.md` §2.3, where the server coordinates task claims
+  but confers no exclusivity over a file).

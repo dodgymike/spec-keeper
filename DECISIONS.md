@@ -1088,3 +1088,46 @@ blueprint. **Tests** (`tests/test_admin_users.py`) lock the decision rather than
 future "helpfully restore the groups" implementation fails
 `test_unblock_does_not_restore_stripped_groups`, which blocks a `spec-admins`+`spec-writers` user and
 asserts that after unblock the pool records **no** group-add call and the user is still group-less.
+
+## HA-5-REBASE — 2026-07-26 — The HA-5 branch was re-based over UI-9, not merged (merging would have clobbered it)
+
+**Situation.** The reviewed HA-5 branch (`worktree-agent-af2ee8bc0c3708b5d`, commits `0982724` +
+`65d5659`) was cut from `51f1bac`, i.e. **before `9f33175` (UI-9)**. UI-9 — together with AUTH-11,
+AUTH-11-FIX and AUTH-11-FIX-2 — replaced the admin **Agents** panel wholesale: the client-side
+`computeAgentStats` fan-out gave way to two server-authoritative endpoints
+(`GET /api/v1/admin/agents`, `GET /api/v1/admin/agents/stats`), a new render model
+(`buildAgentCards` -> `AgentCardModel`), pool totals, a per-project rollup, and a
+fallback-only `agentsFromUsers` heuristic.
+
+Both changes edit the same JSX block (`AgentsPanel`'s `admin-agent-card__actions`). HA-5's side of
+that block still referenced the retired loop variable (`u` / `slug`) from the pre-UI-9 row model.
+
+**DECISION — re-base, do not merge.** `git rebase --onto main 51f1bac`, resolving the three
+conflicting files by hand so that **UI-9's data flow is preserved verbatim** and HA-5's Approve /
+unblock-toast affordances are re-expressed against UI-9's `AgentCardModel` (`c.slug`, `c.username`,
+`c.status`, `c.enabled`). A merge — or a `-X ours`-style resolution — would have reinstated the
+pre-UI-9 panel and silently reverted UI-9 + AUTH-11's UI half, deleting a server-authoritative
+inventory in order to land a button.
+
+**Why this is worth recording.** It is a live instance of the **clobber class** documented in
+`AGENT_MUTEX_DEEPDIVE.md` §2.3: the Spec Server coordinates *task claims* and *number allocation*,
+but confers **no exclusivity over a file**. Two agents legitimately claimed two different tasks
+(HA-5 and UI-9) that happened to converge on one JSX block, in two worktrees cut from two different
+bases. Nothing in the workflow detected the overlap; the only thing standing between UI-9 and a
+silent revert was a human reading the diff. The mitigation applied here is procedural — **diff the
+result against `main` and require the change to be purely additive** — and the acceptance evidence is
+that no line UI-9 added appears as a deletion.
+
+**Two details in HA-5-UNBLOCK above were superseded by `65d5659` and are corrected here:** the
+post-unblock toast reads **"No groups — grant access with Approve/Promote."** (not "Approve to
+restore access" — the generic Users-panel Approve grants only the default read-only group, so
+"restore" overstated it), and the Approve control grants **`writeGroup()`** (`VITE_WRITE_GROUP`,
+default `spec-writers`), never a hardcoded literal, because `AUTH_GROUP_WRITE` is server-overridable
+(`app/config.py:271`).
+
+**Follow-up discovered, deliberately NOT fixed here (out of scope for a re-base):** the server's
+`AdminApproveIn.group` validator hardcodes `OneOf(["spec-readers", "spec-writers"])`
+(`app/schemas.py`), so on a pool that renamed `AUTH_GROUP_WRITE` the UI's honest `VITE_WRITE_GROUP`
+value is rejected **422** by validation before `AUTH_GROUP_READ`/`WRITE` are ever consulted. The
+validator should be derived from those config knobs. The UI call site carries an explicit
+`as ApproveGroup` cast plus a comment pointing here.

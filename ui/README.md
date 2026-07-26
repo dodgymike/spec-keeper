@@ -129,7 +129,6 @@ Four tabs:
   resulting access from the response: "No groups — grant access with
   Approve/Promote." when `needs_approval` is true, otherwise the groups the
   account still holds.
-
 - **Enrollments** (ONBOARD-4) - mint a single-use agent-enrollment token
   (project, agent name, role reader/writer/admin, optional TTL); the
   one-time enrollment URL is shown once for the admin to copy. The list of
