@@ -21,10 +21,10 @@ HTTP API — every route, status code, and concurrency guarantee (atomic claim, 
 reservation, advisory resource leases, `If-Match`/412 optimistic locking, task-lease semantics,
 idempotency) — is **identical on both**. Parity is enforced by `tests/test_parity.py` for
 claim/reservation/optimistic-lock, and by `tests/test_locks_api.py`/`tests/test_locks_storage.py`
-for the resource-lease HTTP surface and storage layer (also parametrised over both backends) —
-*divergence note:* the dedicated multi-thread no-collision race suite for the lease primitive
-(mirroring what `tests/test_parity.py` proves for claim/reservation) is a separate, not-yet-landed
-task; see "Take a resource lease" below. Agents never need to know which backend is live.
+for the resource-lease HTTP surface and storage layer (also parametrised over both backends), and
+`tests/test_locks_parity.py` proves the multi-thread no-collision race for the lease primitive on
+both backends — the same standard `tests/test_parity.py` sets for claim/reservation. See "Take a
+resource lease" below. Agents never need to know which backend is live.
 
 ## Authentication
 
@@ -297,11 +297,19 @@ lease event carries the fence, so "which acquisition wrote this?" is a query, no
 session. See `AGENT_MUTEX_DEEPDIVE.md` §4.7 for the full list of what a lease does and does not
 protect.
 
-*Divergence note:* the dedicated multi-thread no-collision race suite for this primitive
-(exercising N racing acquirers against both backends) is a separate task, not yet landed as of this
-writing — the HTTP/storage behaviour above is proven by `tests/test_locks_api.py` and
-`tests/test_locks_storage.py` (parametrised over both backends), but the concurrency race itself is
-not yet independently re-verified the way `tests/test_parity.py` proves it for claim/reservation.
+*What is proven, and how:* the HTTP and storage behaviour above by `tests/test_locks_api.py` and
+`tests/test_locks_storage.py`, both parametrised over Postgres and DynamoDB. The **concurrency race
+itself** by `tests/test_locks_parity.py` (LOCK-5), which drives everything through the HTTP API so
+each case runs against both backends: 8 threads released simultaneously by a `threading.Barrier`
+(each on its own test client) must yield exactly one `201` and seven `409`s, and all seven losers
+must name the *same* holder and fence as the winner — an assertion a read-then-write implementation
+fails, via either a double-win or inconsistent loser bodies. Also covered there: steal-on-expiry
+yields a strictly greater fence, renew never resurrects an expired lease, release is idempotent but
+holder-scoped, fences are strictly monotonic, and the response shape is identical across backends.
+No adapter divergence was found on any case.
+
+Remember what that does *not* prove: it proves the server hands out the lease correctly under a
+race. It cannot prove an agent honoured it — the lease is advisory (see the disclaimer above).
 
 ## Create a task
 
