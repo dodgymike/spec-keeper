@@ -2377,3 +2377,52 @@ Claude-Session: https://claude.ai/code/session_01MZTZvvdGZHimCTEj1KJmEd
   recording that here as the one-line justification the protocol requires for a variant chain.
 - **Not in scope, untouched:** LOCK-6 (agent prompts), LOCK-7 (reaper), LOCK-8 (docs). Nothing
   deployed.
+
+## 2026-07-26 — spec-keeper — flip LOCK-5, LOCK-6, LOCK-8 to `done` on the deployed server
+
+- **What:** owns the backlog, not the code — this entry records flipping three already-completed
+  LOCK-epic tasks to `status=done` on the deployed Spec Server (project `spec-server`, cloud
+  DynamoDB, `api.spec.elasticninja.com`), after independently verifying each claimed commit against
+  `main` (`git merge-base --is-ancestor <sha> main`) in the read-only checkout at
+  `/mnt/sdb4/mike/mike/source/spec-keeper` — no `git checkout`, no code edit, no test run there.
+  Token minted via `scripts/agent_token.py` (`AGENT_USERNAME=spec-keeper`, `AGENT_CREDENTIALS_SECRET=
+  spec-server-dev/agent-credentials`); no password/token was ever printed — the script's own
+  contract (memory-only, prints only expiry) held.
+- **LOCK-5** (`5335ab9b-5901-4342-801b-b71077023059`): `todo` → `done`. Verified `dc580b3` and its
+  merge `910d895` are both ancestors of `main` (in fact `910d895` IS `main`'s tip, matching the
+  description "the epic's merge gate" — LOCK-6 and LOCK-8 merged BEFORE it). Verified
+  `tests/test_locks_parity.py` exists on `main` (373 lines, all 8 §4.8 cases + the postgres_only
+  ORM test present by name). Did not re-run pytest (spec-keeper never runs application tests — that's
+  test-engineer's job, already done and logged above). `commit_sha=910d895`,
+  `proof_cmd=TEST_BACKENDS=postgres,dynamodb DYNAMODB_ENDPOINT_URL=http://127.0.0.1:8001 pytest -q
+  tests/test_locks_parity.py`.
+- **LOCK-6** (`16c10a1f-514b-4562-9594-ee9568b68924`): already `done` (flipped in an earlier
+  session today, `commit=25fea55`, notes intact) — no action needed beyond confirming state.
+- **LOCK-8** (`f251c383-38cd-4386-a221-bfd41bb0057f`): `todo` → `done`. Verified `bd83063`/`759949d`
+  and the abandoned stale-base attempt `0e3ddcc` are correctly NOT-an-ancestor-of-`main` (confirms
+  it was preserved unmerged, not silently merged). Verified against `main`'s actual blob content
+  (not the stale checked-out branch, which predates the LOCK epic by ~20 commits and was a red
+  herring on first grep): `git show main:CLAUDE.md | grep -c "ticket dispenser"` → 2; "resource
+  lease" present in all four target docs. `commit_sha=759949d`,
+  `proof_cmd=grep -c "ticket dispenser" CLAUDE.md` (run against `main`).
+- **Follow-up notes added, no code/docs touched (spec-keeper doesn't edit docs):**
+  - LOCK-5 note: recorded the barrier-forcing methodology and the test-engineer's mid-development
+    self-correction (stray `COGNITO_ISSUER` bug in the force-break case) as a positive instinct
+    worth remembering.
+  - LOCK-8 note: flagged that its "race not yet proven" caveat is now stale since LOCK-5 landed;
+    filed a small P3 follow-up task (`c268130a-b767-4277-845e-b0db7f4f3582`) rather than editing
+    docs directly.
+  - `f95b08f2-8a41-4013-84e1-d9c9f6af47b0` (lease-key prefix drift): adjudicated as PARTIALLY fixed,
+    per the user's instruction — NOT closed. Verified `89ab083` on `main` does exactly what its
+    commit message claims (report-writer.md's three call sites: `file:` → `path:`; confirmed via
+    diff). Rewrote the task description to describe only the genuinely-remaining scope (§4.4's
+    rank table conflates class name with key prefix; doesn't list the `sweep:` prefix) so the next
+    claimant doesn't re-litigate the already-settled report-writer fix.
+- **Chain:** spec-keeper only — this is pure backlog bookkeeping (status flips + notes + one
+  description edit on an already-open task), not a code change; no reviewer/security step applies.
+- **Tidy-up:** no working-tree changes in `/mnt/sdb4/mike/mike/source/spec-keeper` (never
+  `git checkout`'d there); this log entry is committed from a disposable worktree/branch
+  (`spec-keeper-lock-agentlog`, based on `main`) created solely to carry this append.
+
+Co-Authored-By: Claude Sonnet 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01MZTZvvdGZHimCTEj1KJmEd
