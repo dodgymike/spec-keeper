@@ -1615,3 +1615,34 @@ boot-time assertion over an empty string that lets the service start and misbeha
   REJECTED as unimplementable without reintroducing the split: on DynamoDB the replay `GetItem`
   itself is what raises `ValidationException`, so there is no way to look for the row without
   hitting the very error the cap exists to avoid.
+
+## DEC-AGENTS-11 — the worktree pre-flight checks ANCESTRY only, never merge-tree
+
+**Decision:** `scripts/worktree_preflight.sh` answers exactly one question —
+`git merge-base --is-ancestor <base-ref> HEAD` — and deliberately does NOT attempt a conflict
+pre-check via `git merge-tree`.
+
+**Why.** The failure this task exists to prevent is not a conflict; it is the ABSENCE of one. A
+worktree created from a stale start-point merges cleanly and silently drops every commit that landed
+after that point, so the diff looks like the feature while quietly reverting other work. Ancestry is
+the property that actually rules this out: if the base is an ancestor of HEAD, a commit here can only
+add. `merge-base --is-ancestor` decides that exactly, with no false negatives.
+
+`git merge-tree` was rejected outright as a conflict pre-check: it has already cleared a merge in
+this repo that then FAILED on the real merge. A check that reports "clean" and is then contradicted
+is worse than no check, because it converts a caught problem into a trusted one. Consequently the
+script makes no claim about conflict-freedom, and `CLAUDE.md` says so explicitly, so a green
+pre-flight is never read as "the merge will be clean".
+
+**Rejected alternatives.** (1) Comparing `git rev-parse main` to the merge-base by hand — the same
+question, more string handling, more ways to invert the sense. (2) Auto-rebasing on detection — the
+script is a GATE, and silently rewriting an agent's history mid-task is precisely the class of
+invisible action that produced the original incident; it prints the two remediations and refuses.
+(3) A `pre-commit` hook instead of a script — hooks live in `.git/`, are per-worktree and untracked,
+so they cannot be shipped to the agents that need them; a checked-in script can be, and a hook can
+still call it later.
+
+**Accepted limitation, stated plainly:** this is advisory in the same sense as the resource lease —
+it only protects a commit whose author actually runs it. Nothing in git enforces it today (there is
+no committed `core.hooksPath` hook), so `CLAUDE.md` mandating it before every commit is a convention,
+not a mechanism. Wiring it into a tracked hook or CI is a sensible follow-up and is NOT done here.

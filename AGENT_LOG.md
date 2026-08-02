@@ -3104,3 +3104,74 @@ Claude-Session: https://claude.ai/code/session_01MZTZvvdGZHimCTEj1KJmEd
   worktree (`/home/mike/wt-idem`), never in the shared tree, with a private DB and DynamoDB port.
 - **Files:** `app/idempotency.py`, `app/blueprints/locks.py`, `tests/test_idempotency.py`,
   `DECISIONS.md`, `AGENT_LOG.md`.
+
+## AGENTS-11 — stale-base pre-flight for agent worktrees (`scripts/worktree_preflight.sh`)
+
+- **Task:** `f8d4c281-cf6f-4737-933b-6e0bbe6c14ad` (P1). A launched worktree's HEAD sat at an
+  ANCESTOR of `main`, so a commit from it would have been a silent partial revert wearing a feature
+  diff. Fix: a checked-in pre-flight that proves the base is current before any commit, plus the
+  documented requirement.
+- **The hazard reproduced itself while fixing it.** The worktree pre-created for THIS task
+  (`scratchpad/wt-agents-11`, branch `agent/agents-11-worktree-preflight`) was itself stale: HEAD at
+  `2368f6f`, with **22 commits** of `main` (through `f305f4f`) missing. Committing there would have
+  reverted, among others, `2fc43b1` (central Idempotency-Key bound), `41ddb67` (HA-10) and `51cc992`
+  (DynamoDB Local in CI). I abandoned it and branched `agent/agents-11-preflight` fresh off
+  `f305f4f`. The new script, run against that abandoned worktree, prints exactly that verdict — the
+  first thing it caught was the fifth instance of the bug it was written for.
+- **Check used:** `git merge-base --is-ancestor <base> HEAD`, and nothing else. `git merge-tree` is
+  deliberately NOT used as a conflict pre-check (it has cleared a merge here that then failed); the
+  script therefore asserts ancestry only and claims nothing about conflict-freedom. See DECISIONS.
+- **Exit codes are a contract:** `0` OK · `1` STALE (do not commit) · `2` could-not-check (unborn
+  HEAD, missing base ref, not a worktree) — `2` is a stop, never a pass.
+- **Review findings fixed before commit (both P1, both from `security`):** (1) `cd "$TARGET"` without
+  `--` let a directory named `-L`/`-P`/`-` be parsed by `cd` as an OPTION, landing in `$HOME` and
+  validating an unrelated tree — a FALSE PASS from the very gate this script provides; now
+  `cd -- "$TARGET"`. (2) The printed remediation interpolated `$(pwd)` inside literal single quotes
+  with no escaping, so a path containing a quote produced a copy-pasteable line that executed
+  attacker-chosen commands; now routed through a POSIX `shq()` single-quote escaper. Also applied:
+  `--end-of-options` on every `rev-parse`, rejection of a `-`-prefixed base ref, and
+  `symbolic-ref --short -q` for the branch label (`rev-parse --abbrev-ref` prints the literal
+  `HEAD` when detached, so the old fallback never fired).
+- **Tests:** `tests/test_worktree_preflight.py`, 19 tests, no database — throwaway repos under
+  pytest `tmp_path`, never inside this repo. Covers pass/ahead/on-base, stale/stale-with-work/
+  diverged, base-ref override + `origin/` fallback, unborn HEAD, non-git dir, missing dir, and
+  POSIX `sh` (`/bin/sh` is dash here, so that is a real second interpreter, not bash-as-sh).
+- **Mutation-tested rather than assumed** — each guard was reverted and the suite re-run: swapped
+  ancestry arguments → 8 failures; removed the `rc != 1` discrimination → 1 failure; removed `shq`
+  escaping → 1 failure; reverted `cd --` → 1 failure. The `cd --` test did NOT discriminate on first
+  writing (the mutant merely errored because `$HOME` is not a repo); it now points `$HOME` at a
+  deliberately NON-stale decoy worktree so the buggy version reports OK and the fix reports STALE.
+- **Chain:** implementer (self) → test-engineer (self) → reviewer → security → spec-keeper.
+  CORRECTION to the line first written here: it said `spec-keeper` could not be invoked and the
+  backlog flip was left to the launching agent. That was true when written (early attempts to mint a
+  token were refused by the local permission classifier) but was overtaken by events — `spec-keeper`
+  ran, authenticated via the documented Secrets Manager path, and flipped
+  `f8d4c281-cf6f-4737-933b-6e0bbe6c14ad` `in_progress` → `done` (version 4 → 5, `If-Match: "v4"`)
+  against the deployed server, recording commit `04a79ba`. It also filed the two follow-ups below.
+  I mutated no task state myself. Recorded because the wrong version was committed first.
+- **Follow-ups filed (NOT done here):** `dd669bbf-5102-4820-a09f-7296724cb3db` (P2) — the pre-flight
+  is documentation-only and nothing enforces it; wire it into a tracked `core.hooksPath` hook or CI.
+  `42c95469-1af5-4558-b996-22a919c86a66` (P3) — prune the stale leftover worktree `wt-agents-11` and
+  its empty branch `agent/agents-11-worktree-preflight`.
+- **INCIDENT during this task — the shared working tree was contaminated by a review probe.** The
+  first version of the test helper did `env = dict(os.environ)`, inheriting `GIT_DIR`/`GIT_WORK_TREE`.
+  The `security` audit deliberately probed that by exporting `GIT_DIR` at the real repo — and the
+  fixture repo builder then ran against the REAL repository. Result, found afterwards in
+  `/mnt/sdb4/mike/mike/source/spec-keeper`: three fixture commits `c1`/`c2`/`c3`
+  (`0ac42bd`, `ce7a679`, `9ffc5d9`) stacked on top of ANOTHER agent's branch `agent/lock9-idem-doc`
+  (task `78dc9a42`), a stray `stale-branch` ref at `0ac42bd`, and the shared tree left checked out on
+  that branch. **`main` is NOT contaminated** (`git merge-base --is-ancestor 9ffc5d9 main` → false;
+  `f305f4f` contains no `c1`), that agent's real commit `fb07add` is intact and untouched, and the
+  junk commits add only the files `c1`/`c2`/`c3` — no real file is modified. I did NOT repair another
+  agent's branch (not mine to rewrite while they may be running); reported instead. Recovery is
+  `git branch -f agent/lock9-idem-doc fb07add && git branch -D stale-branch`.
+  Fixed at the root in the shipped tests: `_clean_env()` scrubs `GIT_DIR`, `GIT_WORK_TREE`,
+  `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY`, `GIT_COMMON_DIR`, `GIT_CONFIG*` and `PREFLIGHT_BASE_REF`,
+  and EVERY subprocess now uses it (the `git clone` in `test_falls_back_to_origin_base_ref` was the
+  last one still inheriting, caught by re-running the suite under a hostile env). Verified with a
+  canary repo exposed via `GIT_DIR`: the suite is 19/19 green and the canary's HEAD, refs and
+  worktree are all byte-identical afterwards.
+- **Files:** `scripts/worktree_preflight.sh` (new, mode 100755), `tests/test_worktree_preflight.py`
+  (new), `CLAUDE.md`, `DECISIONS.md`, `AGENT_LOG.md`.
+- **Base check:** branched from `f305f4f`; `git merge-base --is-ancestor f305f4f HEAD` exited 0
+  immediately before committing — verified with the script this task adds.
