@@ -2678,3 +2678,52 @@ Claude-Session: https://claude.ai/code/session_01MZTZvvdGZHimCTEj1KJmEd
   `ui/src/api/client.ts`, `ui/src/api/types.ts`, `ui/src/api/client.locks.test.ts` (new),
   `ui/README.md`. Nothing under `app/`, `tests/`, `infra/` was touched — the panel is pure UI over
   the LOCK-4 HTTP surface.
+
+## 2026-08-02 — CI: no node job compiles or tests the dashboard (feature-runner, task `2c420187`)
+
+- **Task:** `.github/workflows/ci.yml` had a single python `test` job and no job that installs
+  node, runs `tsc --noEmit`, or runs `vitest run` for `ui/` — the exact gap the previous LOCK-9
+  session's log entry (immediately above) called out: it could not verify its own dashboard change
+  before merge because nothing in CI, or reachable on a node-less box, would catch a compile or
+  test failure.
+- **Change:** added a sibling `ui` job to `.github/workflows/ci.yml`: `actions/checkout@v4` ->
+  `actions/setup-node@v4` (node 20, `cache: npm`, `cache-dependency-path: ui/package-lock.json`) ->
+  `npm ci` -> `npm run typecheck` -> `npm test`, all under `defaults.run.working-directory: ui`. It
+  is a fully independent job from `test` (separate `runs-on`, no `needs:`), so a UI failure surfaces
+  as a `ui` job failure and cannot be mistaken for, or mask, a python failure. None of the four new
+  steps swallow a non-zero exit (no `continue-on-error`, no `|| true`), so a real `tsc` or `vitest`
+  failure fails the build. Also added a top-level `permissions: contents: read` (recommended by the
+  task itself, and by security review below); this is the one line that also touches the pre-existing
+  `test` job's effective permissions (not its body/steps/order, which are byte-for-byte unchanged) —
+  reviewer flagged this as scope creep, security independently reviewed the same line and called it
+  "correct scope, an improvement" with no behavioural change (the `test` job only checks out code and
+  runs `pytest`; it never needed write access). Kept as-is given the task's own explicit
+  recommendation + security sign-off.
+- **Base-commit correction:** this worktree's checked-out branch was stale at `51f1bac` (an ancestor
+  of, not a descendant of, the `main`-tip commit `1b7a30b` named in the task brief — confirmed via
+  `git merge-base 1b7a30b 51f1bac` == `51f1bac`). Branched `ci/ui-node-job` directly from commit
+  `1b7a30b` rather than from the stale worktree HEAD or from `agent/backlog-triage`.
+  - **HONESTY — UNVERIFIED, and why:** there is no node/npm/npx/tsc runtime on this box (confirmed:
+  `which node npm npx` all empty). `npm ci`, `tsc --noEmit`, and `vitest run` were **never actually
+  executed** — neither locally nor in CI, since `origin/main` (`51f1bac`) is ~9 days behind local
+  `main` and this branch has not been pushed. What WAS done instead: (1) `python3 -c
+  "yaml.safe_load(...)"` parsed the full resulting workflow file without error and a follow-up script
+  structurally asserted `jobs.ui.defaults.run.working-directory == 'ui'` and the exact `uses:`/`run:`
+  step sequence; (2) `git diff 1b7a30b -- .github/workflows/ci.yml` was read in full to confirm the
+  existing `test` job's steps/env/services are unchanged; (3) reviewer and security sub-agents
+  independently reviewed the diff (see below). No claim is made that the job compiles or runs
+  correctly — first real proof arrives from an actual GitHub Actions run once someone pushes this
+  branch.
+- **Reviewer:** CHANGES REQUESTED at first pass (tree uncommitted at review time — fixed by
+  committing; and the `permissions:` scope-creep note above, resolved as documented). Diff scope,
+  unchanged `test` job body, correct step sequence, and no error-swallowing were all confirmed clean.
+- **Security:** PASS. No `${{ }}` interpolation in any `run:` block (repo-wide grep for the token
+  returns zero matches); `permissions: contents: read` is least-privilege and an improvement over the
+  implicit default; triggers remain `push`/`pull_request` only (no `pull_request_target`); no secret
+  or credential introduced, none needed by `npm ci`/`tsc`/`vitest`; `actions/checkout@v4` and
+  `actions/setup-node@v4` are consistent first-party major-version pins matching the file's existing
+  convention. One P2 advisory (pin all actions to full SHAs + Dependabot), file-wide and non-blocking.
+- **Files:** `.github/workflows/ci.yml` only. Nothing under `ui/`, `app/`, `tests/`, `infra/` touched.
+- **Commit:** `562b565` on branch `ci/ui-node-job` (branched from `1b7a30b`).
+- **Not pushed** (hard stop per instructions) — `origin/main` is still `51f1bac`; the owner decides
+  when to push/merge, at which point the `ui` job's first real (green or red) result appears.
