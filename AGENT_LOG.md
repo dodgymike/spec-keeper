@@ -2940,3 +2940,58 @@ Claude-Session: https://claude.ai/code/session_01MZTZvvdGZHimCTEj1KJmEd
 - **Files:** `app/storage/locks.py`, `app/storage/postgres.py`, `app/storage/dynamo.py`,
   `app/blueprints/locks.py`, `tests/test_locks_storage.py`, `tests/test_locks_api.py`,
   `DECISIONS.md`, `AGENT_LOG.md`.
+
+## 2026-08-02 — feature-runner — LOCK: Add DynamoDB Local to CI (task `f97f62ae`, P1)
+
+- **What:** `.github/workflows/ci.yml` declared a Postgres service only, and
+  `tests/conftest.py` defaults `TEST_BACKENDS=postgres`, so every `[dynamodb]`-parametrised test
+  silently did not run in CI — the CLAUDE.md "Backend parity (hard rule)" was unenforced on every
+  PR. Added a `dynamodb-local` service (`amazon/dynamodb-local:2.5.2`, pinned by digest
+  `sha256:d7ebddeb60fa418bcda218a6c6a402a58441b2a20d54c9cb1d85fd5194341753`, resolved directly
+  against the Docker Hub registry API, not just a local pull), set job-level
+  `TEST_BACKENDS=postgres,dynamodb`, `DYNAMODB_ENDPOINT_URL=http://localhost:8000`,
+  `AWS_REGION=us-east-1`, and obvious-placeholder `AWS_ACCESS_KEY_ID=local` /
+  `AWS_SECRET_ACCESS_KEY=local` (matching `docker-compose.dynamodb.yml`'s existing convention), and
+  added a "Wait for DynamoDB Local" step that polls `$DYNAMODB_ENDPOINT_URL` (connection success,
+  not HTTP status, is the readiness signal — the root GET legitimately 400s) before `pytest` runs.
+- **Env-var names matched exactly from `tests/conftest.py`** (`TEST_BACKENDS` line 40,
+  `DYNAMODB_ENDPOINT_URL` line 124, `AWS_REGION` line 127) — a mismatched name would have left the
+  job green while still silently running Postgres-only, which is exactly the bug this task exists
+  to prevent.
+- **Verified locally (no GitHub Actions available here):** YAML parsed with `python3 -c "import
+  yaml; yaml.safe_load(...)"`. Reproduced the wiring by hand: started my OWN DynamoDB Local on host
+  port **8001** (not 8000/8002/18123 — other agents' containers) via
+  `/snap/docker/current/bin/docker run ... amazon/dynamodb-local:2.5.2@sha256:d7ebddeb...`, created
+  my OWN throwaway Postgres database `specserver_ci` on the shared `127.0.0.1:55432` instance (not
+  `specserver_test`, which another agent owns), then ran the exact env the CI job now sets:
+  `TEST_BACKENDS=postgres,dynamodb DYNAMODB_ENDPOINT_URL=http://127.0.0.1:8001 AWS_REGION=us-east-1
+  AWS_ACCESS_KEY_ID=local AWS_SECRET_ACCESS_KEY=local pytest -q tests/test_locks_parity.py
+  tests/test_parity.py tests/test_claim.py tests/test_reservations.py` → **65 passed, 3 skipped**
+  (both backends genuinely exercised; matches the known-good `test_locks_parity.py` baseline of
+  21 passed/1 skipped recorded earlier in this log). The reviewer agent independently re-ran the
+  **full** suite under the same CI env and got **976 passed, 78 skipped in 364s**, matching the
+  pre-existing baseline. Cleaned up the container and dropped `specserver_ci` after each run;
+  `git status --porcelain` in the worktree showed only `.github/workflows/ci.yml` throughout.
+- **Reviewer + security both ran, both PASS, no P0/P1.** Reviewer confirmed scope (single file,
+  purely additive, `db` service/`ui` job untouched) and re-verified the env-var/conftest mapping
+  independently. Security confirmed: the image is digest-pinned (verified against the Docker Hub
+  registry API, not trusted from a local cache); no `pull_request_target` added; the top-level
+  `permissions: contents: read` is untouched; the DynamoDB credentials are the obvious placeholder
+  `local`/`local`, never a real secret and never sourced from `secrets.*`; the new "Wait for
+  DynamoDB Local" step contains zero `${{ }}` expressions, so no untrusted PR input (title/branch/
+  body) can reach the shell. Two P2 nits from the reviews were applied before commit: the wait step
+  now polls `$DYNAMODB_ENDPOINT_URL` instead of a second hardcoded `localhost:8000` literal, and a
+  comment now documents that the service runs the image's default CMD (no `-inMemory -sharedDb`,
+  since GHA `services:` has no `command:` override) and why that's benign here (every client in the
+  job resolves the same access key/region).
+- **Base check:** branched `agent/ci-dynamodb-local` from `main`'s `614d878` explicitly (not an
+  inherited worktree state); `git merge-base --is-ancestor 614d878 <commit>` exits 0.
+- **Files:** `.github/workflows/ci.yml`, `AGENT_LOG.md`. `tests/conftest.py` and everything under
+  `app/`/`tests/` were read-only per file-ownership scope (another agent was concurrently editing
+  `app/schemas.py`/`tests/test_admin_users.py`); no change to either was needed — the existing env
+  var names conftest.py already reads were simply not being set by CI.
+- **Commit:** `51cc99242e25b7661dcd76b8172ddd7a19e68e23` on `agent/ci-dynamodb-local`, not merged to
+  `main` (per code-only / never-deploy discipline). Task `f97f62ae-aa32-4821-ad43-2a41e154dae2`
+  flipped to `done` on the deployed server (project `spec-server`) with this commit sha, the test
+  summary above, and `proof_cmd=gh workflow view ci.yml && grep -q dynamodb
+  .github/workflows/ci.yml`.
