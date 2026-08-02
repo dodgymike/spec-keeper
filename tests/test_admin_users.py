@@ -8,13 +8,21 @@ tests reuse the in-process RSA/JWKS harness (mirrors test_admin_invites).
 from __future__ import annotations
 
 import datetime as dt
+import importlib
+import json
+import os
+import pathlib
+import subprocess
+import sys
 import time
 
 import jwt
+import marshmallow
 import pytest
 from botocore.exceptions import ClientError
 from cryptography.hazmat.primitives.asymmetric import rsa
 
+import app.schemas as schemas
 from app import create_app, helpers
 from app.blueprints import admin as admin_bp
 from app.config import TestConfig
@@ -418,3 +426,174 @@ def test_self_demote_refused(cognito_app, rsa_key, _patch_jwks, fake_cognito):
     )
     assert r.status_code == 409
     assert "spec-admins" in fake_cognito.users[CALLER_USERNAME]["groups"]
+
+
+# --------------------------------------------------------------------------- #
+# HA-10 — AdminApproveIn.group's validate.OneOf(...) values are resolved from
+# AUTH_GROUP_READ / AUTH_GROUP_WRITE at MODULE IMPORT TIME (mirrors
+# app/config.py), not from a runtime-arbitrary callable, so the accepted
+# values follow a renamed deployment's groups and the enum still shows up in
+# the generated OpenAPI document (agents' interface contract).
+# --------------------------------------------------------------------------- #
+@pytest.fixture
+def reload_schemas_with_env(monkeypatch):
+    """Yield a ``reload(read=..., write=...)`` callable that patches
+    AUTH_GROUP_READ/AUTH_GROUP_WRITE and reloads app.schemas, returning the
+    freshly-reloaded module object.
+
+    The reload helper is yielded BY the fixture (rather than living at module
+    scope) so a test cannot reach it without also requesting the cleanup that
+    comes with it — that pairing is what makes the leak below impossible.
+
+    CRITICAL test hygiene: `importlib.reload` mutates the *shared* module
+    object in `sys.modules['app.schemas']` for the whole process, not just
+    this test. A leaked reload would corrupt every other test in the session
+    (including ones that ran before this file, if session-scoped caching
+    exists). This fixture therefore, in a `finally:` block that runs no
+    matter how the test exits (pass, fail, or raise), calls
+    `monkeypatch.undo()` to restore the original environment and reloads
+    `app.schemas` ONE MORE TIME so the module is left in its pristine,
+    default-env state before the next test runs.
+
+    NOTE: reloading rebinds `app.schemas.AdminApproveIn` to a NEW class
+    object. `app/blueprints/admin.py` imported the ORIGINAL `AdminApproveIn`
+    at its own module-import time and keeps that reference — it does NOT
+    see the reloaded class. So this fixture (and the tests that use it) only
+    assert against the reloaded MODULE's own attributes/classes; it does
+    NOT attempt to exercise the real HTTP /approve endpoint under an env
+    override, because that would just be testing a lie (the blueprint would
+    still validate against the pristine, un-reloaded schema).
+    """
+    def _reload(*, read=None, write=None):
+        """`None` means "unset the var" (the also-unset case); pass
+        `""`/`"   "` to test the empty/whitespace fallback, or a real string
+        to override."""
+        for var, val in (("AUTH_GROUP_READ", read), ("AUTH_GROUP_WRITE", write)):
+            if val is None:
+                monkeypatch.delenv(var, raising=False)
+            else:
+                monkeypatch.setenv(var, val)
+        return importlib.reload(schemas)
+
+    try:
+        yield _reload
+    finally:
+        monkeypatch.undo()
+        importlib.reload(schemas)
+
+
+def test_config_override_renames_not_widens(reload_schemas_with_env):
+    mod = reload_schemas_with_env(read="spec-readers", write="acme-writers")
+
+    assert mod.APPROVE_GROUP_VALUES == ("spec-readers", "acme-writers")
+
+    # The renamed value loads fine.
+    loaded = mod.AdminApproveIn().load({"group": "acme-writers"})
+    assert loaded["group"] == "acme-writers"
+
+    # The retired default write-group must NOT still be accepted...
+    with pytest.raises(marshmallow.ValidationError):
+        mod.AdminApproveIn().load({"group": "spec-writers"})
+    # ...and the set must not have silently widened to accept anything.
+    with pytest.raises(marshmallow.ValidationError):
+        mod.AdminApproveIn().load({"group": "random-group"})
+
+
+@pytest.mark.parametrize("read", [None, "", "   "])
+@pytest.mark.parametrize("write", [None, "", "   "])
+def test_unset_or_blank_env_falls_back_to_defaults(
+    reload_schemas_with_env, read, write
+):
+    mod = reload_schemas_with_env(read=read, write=write)
+
+    assert mod.APPROVE_GROUP_VALUES == ("spec-readers", "spec-writers")
+    assert mod.APPROVE_GROUP_READ == "spec-readers"
+    assert mod.APPROVE_GROUP_WRITE == "spec-writers"
+
+    # Defaults still load, and are never empty / never widened to "anything".
+    loaded = mod.AdminApproveIn().load({"group": "spec-readers"})
+    assert loaded["group"] == "spec-readers"
+    with pytest.raises(marshmallow.ValidationError):
+        mod.AdminApproveIn().load({"group": "not-a-real-group"})
+
+
+def test_both_knobs_same_group_dedupes(reload_schemas_with_env):
+    mod = reload_schemas_with_env(read="acme-all", write="acme-all")
+
+    assert mod.APPROVE_GROUP_VALUES == ("acme-all",)
+    loaded = mod.AdminApproveIn().load({"group": "acme-all"})
+    assert loaded["group"] == "acme-all"
+
+
+def test_openapi_enum_survives_for_approve_group():
+    # Deliberately does NOT use the reload fixture: this observes the
+    # PRISTINE, default-env app.schemas module (imported once at file/module
+    # collection time), proving the enum survives apispec generation under
+    # normal conditions -- a regression to a bare `fields.Str()` (no `enum`
+    # key at all) must fail this test loudly.
+    app = _app(COGNITO_USER_POOL_ID=POOL_ID)
+    spec = app.test_client().get("/openapi.json").get_json()
+
+    body_schema = (
+        spec["paths"]["/api/v1/admin/users/{username}/approve"]["post"]
+        ["requestBody"]["content"]["application/json"]["schema"]
+    )
+    ref = body_schema["$ref"]
+    assert ref.startswith("#/components/schemas/")
+    schema_name = ref.rsplit("/", 1)[-1]
+    resolved = spec["components"]["schemas"][schema_name]
+
+    group_prop = resolved["properties"]["group"]
+    assert "enum" in group_prop, (
+        "AdminApproveIn.group lost its OpenAPI enum -- agents rely on this "
+        "to discover valid /approve group values from the interface contract."
+    )
+    # load_default=None makes the field nullable, so None may ride along in
+    # the enum; filter it out before comparing against the real values.
+    enum_values = tuple(v for v in group_prop["enum"] if v is not None)
+    assert enum_values == schemas.APPROVE_GROUP_VALUES
+    assert enum_values == ("spec-readers", "spec-writers")
+
+
+# The `enum` is only worth anything if it tracks the deployment. The two tests
+# above prove (a) APPROVE_GROUP_VALUES follows the env and (b) the published
+# enum equals APPROVE_GROUP_VALUES; this one closes the composition end to end
+# for the actual regression we care about — a renamed pool publishing the OLD
+# enum. It has to run in a SUBPROCESS: the values are resolved at import time,
+# so the only honest way to observe a different environment is a fresh
+# interpreter. That also means zero reload/hygiene risk for this process.
+_ENUM_DUMP = """
+import json
+from app import create_app
+from app.config import TestConfig
+
+class C(TestConfig):
+    SQLALCHEMY_DATABASE_URI = {db!r}
+    COGNITO_USER_POOL_ID = {pool!r}
+
+spec = create_app(C).test_client().get("/openapi.json").get_json()
+ref = (spec["paths"]["/api/v1/admin/users/{{username}}/approve"]["post"]
+       ["requestBody"]["content"]["application/json"]["schema"]["$ref"])
+prop = spec["components"]["schemas"][ref.rsplit("/", 1)[-1]]["properties"]["group"]
+print(json.dumps({{"enum": prop.get("enum"), "description": prop.get("description")}}))
+"""
+
+
+def test_openapi_enum_follows_renamed_write_group():
+    repo_root = pathlib.Path(__file__).resolve().parent.parent
+    env = {**os.environ, "AUTH_GROUP_WRITE": "acme-writers"}
+    proc = subprocess.run(
+        [sys.executable, "-c", _ENUM_DUMP.format(db=TEST_DB_URL, pool=POOL_ID)],
+        capture_output=True, text=True, env=env, cwd=str(repo_root),
+    )
+    assert proc.returncode == 0, proc.stderr
+    published = json.loads(proc.stdout.strip().splitlines()[-1])
+
+    enum_values = [v for v in published["enum"] if v is not None]
+    # The renamed group is published; the retired default is gone (renamed,
+    # not widened) and the read group is untouched.
+    assert enum_values == ["spec-readers", "acme-writers"]
+    # The human-readable description tracks the rename too, so the Swagger UI
+    # and the enum can never disagree.
+    assert "acme-writers" in published["description"]
+    assert "spec-writers" not in published["description"]
