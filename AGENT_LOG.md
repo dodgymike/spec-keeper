@@ -2678,3 +2678,45 @@ Claude-Session: https://claude.ai/code/session_01MZTZvvdGZHimCTEj1KJmEd
   `ui/src/api/client.ts`, `ui/src/api/types.ts`, `ui/src/api/client.locks.test.ts` (new),
   `ui/README.md`. Nothing under `app/`, `tests/`, `infra/` was touched — the panel is pure UI over
   the LOCK-4 HTTP surface.
+
+## SEC-FIX-17 — signup/enroll origin guard now fails CLOSED (feature-runner)
+
+- **Task:** `e3f2b6b2-2e71-4dc7-b4c6-2347be07ac60` (P1). `_origin_ok` returned `True` when
+  `SIGNUP_ENFORCE_ORIGIN` was on but `SIGNUP_ALLOWED_ORIGINS` was empty — a security control that
+  enforced nothing while reporting itself enabled. Latent (the flag is off in prod) but armed.
+- **Fix:** both offered shapes, chosen deliberately (see `DECISIONS.md`). Request time: the guard
+  now returns `False` on that path (`app/blueprints/signup.py`). Boot time: a
+  `app.logger.warning` — explicitly NOT a `raise` — in `_validate_config` (`app/__init__.py`),
+  following the SEC-FIX-2/3 WARN-only precedent recorded at `app/__init__.py:98-103`, so a
+  misconfiguration can never brick a healthy boot. The docstring that documented the bug as
+  intended behaviour ("Off/empty => allow (dev)") and the matching `app/config.py` comment were
+  corrected. No default, no terraform value, no Lambda env var changed; enforcement stays OFF.
+- **Blast radius (worth knowing):** `_origin_ok` is shared — `app/blueprints/enroll.py` imports it
+  and calls it at 3 sites, so all four public routes inherit the fail-closed behaviour. Intended.
+  Unreachable today because the flag defaults false everywhere.
+- **BASE-COMMIT INCIDENT:** the worktree was handed a STALE base — `HEAD` was `51f1bac`, an ancestor
+  of `main`, and did NOT contain `1b7a30b`; `main` had also moved on to `7759458`. Working there
+  would have silently reverted `app/__init__.py` (+117) and `app/config.py` (+69) — the exact
+  partial-revert failure the task warned about. Detected by the mandated
+  `merge-base --is-ancestor` check, which FAILED. Re-branched from `1b7a30b`
+  (`agent/sec-fix-17-origin-guard`); verified `1b7a30b..main` touches only
+  `tests/test_enrol_agents.py`, so the base is clean for these files.
+- **Chain:** implementer -> test-engineer -> reviewer -> security, then a SECOND reviewer+security
+  pass over the delta after I changed code post-review (the log latch). reviewer APPROVE, security
+  PASS (no P0/P1) both times. security proved the Referer/`urlsplit` parse has no bypass
+  (`https://evil.com@allowed.example` -> DENY); reviewer proved the deny is not gated by the latch
+  via AST and by reverting only the `return False` (3 tests fail).
+- **Acted on a P2 both reviewers raised independently:** the request-time WARNING sits ahead of the
+  rate limiter on unauthenticated routes, so it is latched to once per process (deny is NOT latched).
+- **Tests:** 8 new in `tests/test_signup.py` (there were previously ZERO origin-guard tests
+  anywhere). Full suite `660 passed, 3 skipped` on Postgres. Regression proven by reintroducing the
+  bug: `return False` -> `return True` makes 3 of them fail; full revert makes 4 fail.
+  Ran against a dedicated embedded Postgres (port 55433, db `specserver_sec17`) — docker is broken
+  on this box (snap wrapper), so the standby recipe in the project memory was used.
+- **DOCS DELIBERATELY NOT UPDATED — justification (mandated-chain deviation):** `README.md:301`,
+  `.env.example:193-195` and `AGENTS_API.md:1002` still describe the OLD fail-open semantics and
+  both reviewers flagged it. They are OUTSIDE this task's exclusive file-ownership list and are
+  high-contention shared docs with three other agents running concurrently, so editing them risked
+  clobbering parallel work. Filed as a follow-up instead; `documentation` was not run for that
+  reason. `infra/terraform/signups.tf:72` carries the same stale wording and needs `aws-infra`.
+- **Files:** `app/blueprints/signup.py`, `app/__init__.py`, `app/config.py`, `tests/test_signup.py`.

@@ -159,7 +159,9 @@ class Config:
     TURNSTILE_SECRET = os.environ.get("TURNSTILE_SECRET") or None
     # Optional origin allow-list for the public routes. When SIGNUP_ENFORCE_ORIGIN
     # is on AND this is non-empty, POST /signup requires the Origin/Referer to
-    # match one of these; UNSET/off => skipped (dev). Exact-scheme+host match.
+    # match one of these; enforcement off => skipped (dev default); enforcement ON
+    # with this EMPTY => denies everything (fail closed, SEC-FIX-17). Exact-scheme
+    # +host match.
     SIGNUP_ALLOWED_ORIGINS = [
         o.strip() for o in os.environ.get("SIGNUP_ALLOWED_ORIGINS", "").split(",") if o.strip()
     ]

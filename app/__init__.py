@@ -95,6 +95,22 @@ def _validate_config(app: Flask) -> None:
             "COGNITO_ISSUER, or turn PROJECT_ISOLATION_ENFORCED off."
         )
 
+    # SEC-FIX-17: the signup/enroll origin-guard (`_origin_ok`) now fails CLOSED
+    # when SIGNUP_ENFORCE_ORIGIN is on but SIGNUP_ALLOWED_ORIGINS is empty (it used
+    # to fail open — enforcing nothing while reporting itself enabled). WARN-only,
+    # not a raise: this guard runs on every boot including ones where the operator
+    # hasn't set the allow-list yet, and a misconfig here should be loud but must
+    # not brick the whole API (same reasoning as the SEC-FIX-2/SEC-FIX-3 guards
+    # below — hard-failing boot on a misconfig would brick recovery).
+    if app.config.get("SIGNUP_ENFORCE_ORIGIN") and not app.config.get("SIGNUP_ALLOWED_ORIGINS"):
+        app.logger.warning(
+            "signup: SIGNUP_ENFORCE_ORIGIN is on but SIGNUP_ALLOWED_ORIGINS is "
+            "empty; the signup/enroll origin guard now DENIES every public "
+            "signup/enroll request (fail-closed per SEC-FIX-17). Set "
+            "SIGNUP_ALLOWED_ORIGINS to the intended origin(s), or turn "
+            "SIGNUP_ENFORCE_ORIGIN off."
+        )
+
     # Cognito ("prod") mode = COGNITO_ISSUER is set. The next two guards assert two
     # security controls that MUST hold whenever real JWT auth is active. Both are
     # WARN-only (like the origin-lock empty-secret heads-up): prod already sets both

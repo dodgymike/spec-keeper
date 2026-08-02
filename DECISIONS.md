@@ -1389,3 +1389,31 @@ validator should be derived from those config knobs. The UI call site carries an
   to beat. The alternative fix (make `set_status` close the lease for terminal statuses, so the
   existing guard would suffice) is the tidier one but changes an existing endpoint's behaviour, so it
   was left as a follow-up: this task adds a guard term, it does not redefine `set_status`.
+
+- **SEC-FIX-17: the origin guard fails CLOSED at request time AND warns (never raises) at boot —
+  both halves, deliberately.** The task offered (a) startup validation of the
+  `SIGNUP_ENFORCE_ORIGIN`/`SIGNUP_ALLOWED_ORIGINS` pair or (b) a fail-closed `_origin_ok`. Doing
+  only (a) as a `raise` was rejected: `_validate_config` runs on every boot, so a misconfiguration
+  would brick a currently-healthy API on the next deploy — a self-inflicted outage strictly worse
+  than the latent fail-open it fixes. That is not a hypothetical preference; it is this file's own
+  established precedent, written down at `app/__init__.py:98-103` for SEC-FIX-2/SEC-FIX-3: those
+  guards are WARN-only because "hard-failing boot on a misconfig would brick recovery". So (b) is
+  the real fix — the misconfigured guard now denies instead of silently allowing everything — and
+  (a) ships as a `app.logger.warning`, giving defence in depth with zero availability risk. The
+  guard can now never report itself enabled while enforcing nothing.
+- **SEC-FIX-17: the request-time warning is latched to once per process.** `_origin_ok` is step 1 of
+  the PUBLIC unauthenticated signup/enroll handlers — it runs *ahead* of the per-IP rate-limit floor,
+  and the three enroll routes carry only the default 100 rps edge throttle — so an unlatched
+  per-request WARNING would hand an unauthenticated caller a log-volume/cost amplifier in exactly the
+  state the fix is meant to make safe. Both reviewer and security raised this independently. The
+  DENY is deliberately OUTSIDE the latch: latching the `return False` would silently reintroduce the
+  fail-open bug, so it is asserted by a dedicated test (three sequential requests -> 403/403/403 with
+  exactly one warning). The check-then-set is intentionally unlocked — the worst case is a duplicate
+  log line, never a wrong authorization decision.
+- **SEC-FIX-17 changed no config default and no terraform value.** `SIGNUP_ENFORCE_ORIGIN` still
+  defaults False (`app/config.py`, and terraform `signup_enforce_origin` default `false` with no
+  `.tfvars` override), so the fail-closed branch is unreachable in production until someone
+  deliberately flips the flag. Actually enabling enforcement is a separate, owner-gated decision —
+  and it now requires setting `SIGNUP_ALLOWED_ORIGINS` in the SAME change, or every public
+  signup/enroll request 403s. Note the flag also gates three enroll routes, and a headless agent
+  (curl sends neither Origin nor Referer) will be denied once it is on.

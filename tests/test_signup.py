@@ -192,6 +192,138 @@ def _app(**overrides):
 
 
 # --------------------------------------------------------------------------- #
+# SEC-FIX-17 — origin-guard fail-closed regression tests.
+#
+# `_origin_ok` used to fail OPEN (`return True`) when SIGNUP_ENFORCE_ORIGIN was
+# on but SIGNUP_ALLOWED_ORIGINS was empty — a misconfiguration would silently
+# allow every request while presenting as an enforced control. It must now fail
+# CLOSED (`return False`), loudly (a WARNING), on that path.
+# --------------------------------------------------------------------------- #
+def test_origin_guard_enforce_on_empty_allowlist_denies_regression(
+    signup_env, sent, caplog, monkeypatch
+):
+    # THE REGRESSION: with the guard "on" but misconfigured (no allow-list), the
+    # public intake must be REJECTED, not silently allowed. This is the exact
+    # scenario SEC-FIX-17 fixes; it must fail against the old `return True`.
+    c = _app(SIGNUP_ENFORCE_ORIGIN=True, SIGNUP_ALLOWED_ORIGINS=[]).test_client()
+    # The misconfiguration WARNING is latched to once per process, so clear the
+    # latch to make this assertion independent of test-execution order.
+    # monkeypatch (not a bare assignment) so the latch is RESTORED on teardown and
+    # this test cannot perturb any later one.
+    monkeypatch.setattr(signup_bp, "_warned_empty_allowlist", False)
+    with caplog.at_level(logging.WARNING):
+        r = c.post("/api/v1/signup", json={"email": "x@example.com"})
+    assert r.status_code == 403, r.get_json()
+    assert sent["sqs"] == []  # never enqueued
+    # Specifically the REQUEST-path warning (create_app's boot warning also names
+    # SEC-FIX-17, so match on the blueprint logger to prove this one fired).
+    assert any(
+        rec.name == "app.blueprints.signup" and "SEC-FIX-17" in rec.getMessage()
+        for rec in caplog.records
+    )
+
+
+def test_origin_guard_empty_allowlist_warning_is_latched_but_still_denies(
+    signup_env, sent, caplog, monkeypatch
+):
+    # The WARNING is latched to once per process (it sits ahead of the rate-limit
+    # floor on a public route, so an unlatched log is an amplifier). The DENY,
+    # however, must never be latched — every subsequent request still 403s.
+    c = _app(SIGNUP_ENFORCE_ORIGIN=True, SIGNUP_ALLOWED_ORIGINS=[]).test_client()
+    monkeypatch.setattr(signup_bp, "_warned_empty_allowlist", False)
+    with caplog.at_level(logging.WARNING):
+        first = c.post("/api/v1/signup", json={"email": "a@example.com"})
+        second = c.post("/api/v1/signup", json={"email": "b@example.com"})
+        third = c.post("/api/v1/signup", json={"email": "c@example.com"})
+    assert [first.status_code, second.status_code, third.status_code] == [403, 403, 403]
+    assert sent["sqs"] == []
+    # Count ONLY the request-path logger: create_app also emits a one-off boot
+    # warning naming SEC-FIX-17, which would otherwise be conflated with these.
+    hits = [
+        r for r in caplog.records
+        if r.name == "app.blueprints.signup" and "SEC-FIX-17" in r.getMessage()
+    ]
+    assert len(hits) == 1, f"expected exactly one latched warning, got {len(hits)}"
+
+
+def test_origin_guard_direct_call_denies_on_empty_allowlist_regression(signup_env):
+    # Direct unit-level check of `_origin_ok` itself (not just via the route).
+    app = _app(SIGNUP_ENFORCE_ORIGIN=True, SIGNUP_ALLOWED_ORIGINS=[])
+    with app.test_request_context("/api/v1/signup", method="POST"):
+        assert signup_bp._origin_ok(app.config) is False
+
+
+def test_origin_guard_enforcement_off_empty_allowlist_is_allowed(signup_env, sent):
+    # Unchanged production default: enforcement OFF + empty allow-list -> allowed.
+    c = _app(SIGNUP_ENFORCE_ORIGIN=False, SIGNUP_ALLOWED_ORIGINS=[]).test_client()
+    r = c.post("/api/v1/signup", json={"email": "x@example.com"})
+    assert r.status_code == 202
+    assert len(sent["sqs"]) == 1
+
+
+def test_origin_guard_matching_origin_is_allowed(signup_env, sent):
+    c = _app(
+        SIGNUP_ENFORCE_ORIGIN=True,
+        SIGNUP_ALLOWED_ORIGINS=["https://example.com"],
+    ).test_client()
+    r = c.post(
+        "/api/v1/signup",
+        json={"email": "x@example.com"},
+        headers={"Origin": "https://example.com"},
+    )
+    assert r.status_code == 202
+    assert len(sent["sqs"]) == 1
+
+
+def test_origin_guard_non_matching_origin_is_denied(signup_env, sent):
+    c = _app(
+        SIGNUP_ENFORCE_ORIGIN=True,
+        SIGNUP_ALLOWED_ORIGINS=["https://example.com"],
+    ).test_client()
+    r = c.post(
+        "/api/v1/signup",
+        json={"email": "x@example.com"},
+        headers={"Origin": "https://evil.example"},
+    )
+    assert r.status_code == 403, r.get_json()
+    assert sent["sqs"] == []
+
+
+def test_origin_guard_matching_referer_fallback_is_allowed(signup_env, sent):
+    # No Origin header, but a Referer whose scheme+host matches -> still allowed.
+    c = _app(
+        SIGNUP_ENFORCE_ORIGIN=True,
+        SIGNUP_ALLOWED_ORIGINS=["https://example.com"],
+    ).test_client()
+    r = c.post(
+        "/api/v1/signup",
+        json={"email": "x@example.com"},
+        headers={"Referer": "https://example.com/signup-page"},
+    )
+    assert r.status_code == 202
+    assert len(sent["sqs"]) == 1
+
+
+def test_boot_guard_warns_but_does_not_raise_on_misconfigured_origin_guard(caplog):
+    # Safety-critical half: a misconfigured origin guard must be LOUD at boot but
+    # must NEVER prevent the app from starting (fail-closed at request time is
+    # enough; a raised exception here would brick the whole API on deploy).
+    class _Cfg(TestConfig):
+        SQLALCHEMY_DATABASE_URI = TEST_DB_URL
+        SIGNUP_ENFORCE_ORIGIN = True
+        SIGNUP_ALLOWED_ORIGINS = []
+
+    with caplog.at_level(logging.WARNING):
+        app = create_app(_Cfg)  # must not raise
+    with app.app_context():
+        db.create_all()
+    assert any(
+        "SIGNUP_ENFORCE_ORIGIN" in rec.getMessage() and "SEC-FIX-17" in rec.getMessage()
+        for rec in caplog.records
+    )
+
+
+# --------------------------------------------------------------------------- #
 # INTAKE
 # --------------------------------------------------------------------------- #
 def test_intake_returns_uniform_202_and_enqueues(signup_env, sent):
