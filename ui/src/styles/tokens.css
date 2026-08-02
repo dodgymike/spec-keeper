@@ -27,8 +27,8 @@
   --color-status-blocked: #b91c1c;
   --color-status-deferred: #6d28d9;
   --color-status-done: #15803d;
-  --color-status-superseded: #6b7280;
-  --color-status-cancelled: #6b7280;
+  --color-status-superseded: #57606d;
+  --color-status-cancelled: #57606d;
 
   --color-status-todo-bg: #eef0f3;
   --color-status-in_progress-bg: #fef3c7;

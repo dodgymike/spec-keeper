@@ -27,6 +27,13 @@
  * bold weight does not exempt it from the 4.5:1 normal-text floor (it would
  * only relax to 3:1 at >=18.66px/700 or >=24px regular), so keep these
  * text/background pairs in lockstep with Badge's tokens.
+ *
+ * All seven status pairs measure >=4.5:1 in both themes (light: superseded/
+ * cancelled #57606d on #eef0f3 = 5.58:1, darkened from the original #6b7280
+ * which measured only 4.23:1 - that shared-token bug is what this comment
+ * used to (wrongly) claim didn't exist; dark: #9aa4b2 on #262b33 = 5.64:1,
+ * unchanged). Re-verify with a WCAG 2.1 relative-luminance calculation
+ * before changing any of these tokens.
  */
 .stat-chip--status[data-status="todo"] .stat-chip__value {
   color: var(--color-status-todo);

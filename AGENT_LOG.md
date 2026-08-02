@@ -2810,3 +2810,46 @@ Claude-Session: https://claude.ai/code/session_01MZTZvvdGZHimCTEj1KJmEd
 - **Commit:** `562b565` on branch `ci/ui-node-job` (branched from `1b7a30b`).
 - **Not pushed** (hard stop per instructions) — `origin/main` is still `51f1bac`; the owner decides
   when to push/merge, at which point the `ui` job's first real (green or red) result appears.
+
+## 2026-08-02 — feature-runner — WCAG AA fix: light-theme `--color-status-superseded`/`--color-status-cancelled` (task `b4990c09-9433-4ef4-898e-906a1933405e`)
+
+- **Base verified, not assumed:** `git merge-base --is-ancestor 1b7a30b HEAD` FAILED on this
+  worktree's default branch (`worktree-agent-ab5ea3ed8fd3abffc` was at `51f1bac`, an unrelated,
+  divergent line). Per the task's explicit warning about a prior stale-base incident, branched a
+  fresh `fix/wcag-status-token-contrast` directly off commit `1b7a30b` (confirmed `main` locally
+  contains `1b7a30b` as an ancestor) rather than continuing on the checked-out branch.
+- **Bug confirmed, not trusted:** wrote a throwaway WCAG 2.1 relative-luminance python script
+  (scratch dir only, never in the repo) and measured every affected token pair, light + dark,
+  before and after. Light `--color-status-superseded`/`--color-status-cancelled` `#6b7280` on
+  `#eef0f3` = **4.23:1** (confirms the claimed pre-existing FAIL, below the 4.5:1 AA normal-text
+  floor). All 5 other light pairs already passed (todo 6.10, in_progress 5.33, blocked 5.30,
+  deferred 5.98, done 4.57). Dark theme `#9aa4b2` on `#262b33` = 5.64:1, already passing.
+- **Fix:** darkened only the light-theme `:root` values in `ui/src/styles/tokens.css` (lines
+  30-31) to `#57606d` — measured **5.58:1**, did not trust the suggested hex blindly. Left the
+  `:root[data-theme="dark"]` and `@media (prefers-color-scheme: dark)` blocks byte-identical
+  (verified via grep post-edit). Updated the `StatChip.css` comment (appended, did not delete the
+  original) with the real measured numbers for both themes so it stops contradicting reality.
+- **Chart usage checked, not skipped:** `EpicProgressChart.css` consumes the same token as an SVG
+  `fill` for the "other" segment — a non-text graphical use, so the WCAG 1.4.11 3:1 floor applies,
+  not 4.5:1. Both before (4.23:1) and after (5.58:1) clear 3:1 against the chart's
+  `--color-bg-sunken` track, so no hard WCAG failure there. Flagged, not shipped silently: raw
+  sRGB Euclidean distance between the new fill and `--color-status-todo` (`#525a67`) dropped from
+  42.7 to 9.8 — the two segments read much closer to each other now. Reviewer and ui-reviewer both
+  judged this non-blocking (chart carries `role="img"` + `aria-labelledby`, meaning isn't
+  colour-alone) but worth a follow-up; filed as task `4ecd2659-5944-4df5-9886-a0ead8441cec`.
+  `CoordinationPage.css:224-230`'s comment (owned by another agent, not touched) cites the
+  pre-fix `4.23:1` figure and now reads stale; filed as task `46d274c1-43de-4694-91ed-26f87b0f8884`.
+- **Chain run in full:** ui-reviewer (APPROVE — told explicitly no build/typecheck was possible so
+  its inspection was the only UI verification), reviewer (independently reproduced the WCAG
+  arithmetic for all 14 pairs, confirmed scope = exactly the two owned files, confirmed the dark
+  theme blocks were untouched, approved once committed), security (PASS, no findings — pure hex
+  literal + CSS comment change, checked for `url()`/`@import`/`data:`/`expression()`/secrets, found
+  none). No step skipped, no justification needed.
+- **Verification honesty:** no Node/npm/vite/vitest/tsc on this box — confirmed by all three
+  reviewers independently, none of whom claimed a build ran. Verification is WCAG 2.1 arithmetic
+  (reproduced independently by two agents) plus static-file inspection only.
+- **Files:** `ui/src/styles/tokens.css` (2 lines, light-theme block only), `ui/src/components/
+  StatChip.css` (comment addition only). Nothing under `Badge.css`, `EpicProgressChart.css`,
+  `CoordinationPage.css`, `app/`, `tests/`, `infra/` touched. Commit `31cf4b6` on
+  `fix/wcag-status-token-contrast` (local only — not merged/pushed; that is the coordinator's call).
+  Task marked `done` on the deployed cloud API by spec-keeper (version 2→3, `If-Match` clean).
