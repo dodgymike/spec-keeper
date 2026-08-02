@@ -3049,3 +3049,58 @@ Claude-Session: https://claude.ai/code/session_01MZTZvvdGZHimCTEj1KJmEd
   caller is already an admin, and the config is self-inconsistent), so excluding `AUTH_GROUP_ADMIN`
   structurally was left as a follow-up rather than smuggled in here.
 - **Files:** `app/schemas.py`, `tests/test_admin_users.py`, `DECISIONS.md`, `AGENT_LOG.md`.
+## LOCK-idem-central — bound `Idempotency-Key` centrally in `app/idempotency.py` (feature-runner)
+
+- **Task:** `74ce0f4d-0d7b-4f15-be7b-a88a94ccc2de` (P1, epic LOCK) — pre-assigned by the triage loop,
+  claimed by spec-keeper (`todo` -> `in_progress`, owner `feature-runner`, v1 -> v2) BEFORE any code
+  was written. `claim-next` was deliberately NOT called.
+- **Reproduced first, fixed second.** On unpatched `main` (614d878), an oversize `Idempotency-Key`
+  (bytes -> `claim-next` PG/DDB, `reserve` PG/DDB): 900 -> 200/200, 201/201 · **1009 -> 200/503**,
+  201/201 · **1100 -> 200/503, 201/503** · 3000 -> 200/503, 201/503. Two facts the measurement gave
+  that the backlog entry did not: the split threshold differs PER ENDPOINT (the endpoint label is
+  baked into the DynamoDB sort key `IDEM#<endpoint>#<key>`), and on Postgres the oversize request
+  did not merely survive, it PERFORMED the claim/reservation at every size up to 3000 bytes.
+  AFTER: every route, every size >255, both backends -> **422**, byte-identical body
+  `{"code":422,"message":"Idempotency-Key must be at most 255 bytes.","status":"Unprocessable Entity"}`.
+- **Change:** `MAX_IDEMPOTENCY_KEY_BYTES = 255` and the check now live in
+  `idempotency_key_from_request()` (`app/idempotency.py`) — the one place all three guarded routes
+  already read the header, so `claim-next`, `reservations` and `locks` are covered by one constant
+  and one check, measured in UTF-8 BYTES. `app/blueprints/locks.py` re-exports the constant instead
+  of owning it; its 255 value and exact 422 body are unchanged, so the lock contract does not move.
+- **Chain:** spec-keeper -> implementer (me) -> test-engineer -> reviewer + security (opus) +
+  reliability-reviewer, all three over the diff. reviewer **APPROVE** (no P0/P1); security
+  **NO-BLOCK** (no P0/P1; confirmed check runs AFTER authz on all three routes, no input reflected
+  in the error body, key stays parameterized/bound on both backends, no truncation-collision since
+  oversize is rejected not clipped); reliability **PASS**, and it caught a real error in my first
+  `DECISIONS.md` caveat — corrected in the same commit (see below).
+  **documentation NOT invoked, deliberately:** the client-visible cap belongs in `AGENTS_API.md`,
+  which is task `78dc9a42` and another agent's file while three of us run concurrently.
+- **Tests (mine, run on BOTH backends — Postgres 16 @55432 db `specserver_idem`, DynamoDB Local
+  2.5.2 @8002, `TEST_BACKENDS=postgres,dynamodb`):** `tests/test_idempotency.py` **14 passed**
+  (7 postgres + 7 dynamodb), of which 10 are the 5 new `length_bound` tests. Full suite compared
+  against a pristine `main` worktree on the SAME resources: Postgres **675 -> 680 passed, 3 skipped**;
+  DynamoDB **603 -> 608 passed, 75 skipped**. The +5 on each side is exactly the new tests; no
+  pre-existing test changed state.
+  **Honest note on a scary intermediate result:** a first full run reported `23 failed, 610 errors`.
+  That was MY harness, not the change — I had started DynamoDB Local from `amazon/dynamodb-local:latest`
+  instead of the `2.5.2` the project pins. Re-running on 2.5.2 is the clean result above, and the
+  pristine-main baseline confirms it.
+- **Correction made after review:** my first `DECISIONS.md` caveat claimed a >255-byte key "could
+  never have been written" on DynamoDB. That contradicts my own table (900 bytes -> stored on DDB);
+  the exposed band is 256 bytes up to the per-endpoint 503 threshold. Rewritten with the real
+  reasoning. Recording it here because the wrong version was written first.
+- **Follow-ups discovered (NOT done here):** (1) **CI is Postgres-only** (`.github/workflows/ci.yml`),
+  so every `[dynamodb]` param — including all 5 new tests — silently SKIPS in CI and the hard parity
+  rule is unenforced; this is the largest remaining hole and it is pre-existing. (2) An EMPTY
+  `Idempotency-Key` passes the bound and is then treated as absent by both adapters, so a client with
+  a buggy key generator gets zero retry protection and no 422 (probe-confirmed identical on both
+  backends). (3) No assert pins the DynamoDB endpoint-label budget (`763` bytes with the key at 255)
+  — a future label built from caller input could blow it again. (4) Stored idempotency rows never
+  expire on either backend (DDB item written with no `ttl` despite the table having TTL enabled).
+  (5) `alt_response(422)` is not declared on the three routes. (6) Once `AGENTS_API.md` is updated,
+  point `tests/test_locks_api.py` at `app.idempotency` and delete the locks re-export shim.
+- **Base check:** branched from `614d878`; `git merge-base --is-ancestor 614d878 agent/idem-key-bound`
+  exited 0 both before writing code and immediately before committing. Worked in a dedicated
+  worktree (`/home/mike/wt-idem`), never in the shared tree, with a private DB and DynamoDB port.
+- **Files:** `app/idempotency.py`, `app/blueprints/locks.py`, `tests/test_idempotency.py`,
+  `DECISIONS.md`, `AGENT_LOG.md`.

@@ -1579,3 +1579,39 @@ boot-time assertion over an empty string that lets the service start and misbeha
   off", so the fallback loses nothing and removes a nonsense enum member. The invariant these two
   preserve is that the change can only ever RENAME the accepted values: never widen the set, never empty
   it, never make `OneOf` vacuous.
+- **LOCK-idem-central: the cap moved from the locks route to `app/idempotency.py`, unchanged in
+  value and behaviour, because the divergence was REPRODUCED on the other two endpoints.** The
+  previous entry deferred this deliberately; this task closes it, and only after measuring rather
+  than assuming. On unpatched `main` (614d878), key bytes -> `claim-next` Postgres/DynamoDB then
+  `reservations` Postgres/DynamoDB: 900 -> 200/200, 201/201 · **1009 -> 200/503**, 201/201 ·
+  **1100 -> 200/503, 201/503** · 3000 -> 200/503, 201/503. Two things that only a measurement
+  shows: the split threshold DIFFERS PER ENDPOINT (the endpoint label is baked into the DynamoDB
+  sort key `IDEM#<endpoint>#<key>`, so the shorter `reserve` label buys ~100 more bytes before the
+  1024-byte cap), and on Postgres the over-long request did not merely survive — it **performed the
+  operation**, claiming a task and burning a reservation number at every size up to 3000 bytes.
+  So the fix is one constant and one check inside `idempotency_key_from_request()`, the single place
+  every guarded endpoint already reads the header: three routes, one bound, byte-measured, 422
+  before any read or write. `app/blueprints/locks.py` now re-exports the constant instead of owning
+  it — the 255 value and the exact 422 body are byte-identical to what it enforced before, so the
+  lock contract does not move.
+  Rejected: enforcing per blueprint (three copies is how the drift happened in the first place);
+  and lowering/raising 255 (renegotiating the limit is not this task, and 255 already sits inside
+  the tightest per-endpoint budget). NOT fixed here, deliberately: the storage adapters still accept
+  an arbitrary-length key from a direct (non-HTTP) caller — that guard is task `c88e9406` — and the
+  cap is undocumented in `AGENTS_API.md`, which is task `78dc9a42`. Both are other agents' owned
+  files while three of us run concurrently.
+  Accepted caveat, stated accurately because the first draft of it was WRONG: a client that TODAY
+  holds a stored idempotency row keyed by a >255-byte key gets a 422 on retry instead of a replay,
+  and that row IS reachable on the deployed DynamoDB backend — this entry's own measurement shows a
+  900-byte key returning 200/201 there, i.e. stored. The 503 only begins at the per-endpoint
+  sort-key threshold (~1009 for `claim-next`, ~1100 for `reserve`), so the exposed band is 256 bytes
+  up to that threshold, not "impossible on DynamoDB" as first written (caught by the reliability
+  review, which reproduced the 422-instead-of-replay on both backends). It is accepted on the real
+  grounds: no known client generates a key anywhere near 255 bytes (the documented example is 20
+  bytes, a UUID is 36), and the window is one client retry, not the row's lifetime. The dangerous
+  reaction is a client answering the 422 by retrying WITHOUT the header — that double-executes —
+  which is why `AGENTS_API.md` must say "shorten or hash the key, never drop it" (task `78dc9a42`).
+  A replay-grace path ("accept a long key if a stored row already exists") was considered and
+  REJECTED as unimplementable without reintroducing the split: on DynamoDB the replay `GetItem`
+  itself is what raises `ValidationException`, so there is no way to look for the row without
+  hitting the very error the cap exists to avoid.

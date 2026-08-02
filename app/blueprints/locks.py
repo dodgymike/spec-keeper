@@ -44,7 +44,10 @@ from ..helpers import (
     current_identity,
     require_project_perm,
 )
-from ..idempotency import idempotency_key_from_request
+from ..idempotency import (  # noqa: F401  (MAX_... re-exported, see below)
+    MAX_IDEMPOTENCY_KEY_BYTES,
+    idempotency_key_from_request,
+)
 from ..schemas import (
     LockAcquireIn,
     LockBreakQuery,
@@ -125,52 +128,16 @@ def _holder_for_mutation(data: dict) -> str:
     return holder
 
 
-#: Cap on the client's ``Idempotency-Key`` for an acquire. The storage layer
-#: stores the response under ``(project, endpoint, key)``, and on DynamoDB that
-#: composite IS the item's sort key — ``IDEM#<endpoint>#<key>``, capped at 1024
-#: bytes. With the scoped endpoint a fixed 77 chars the budget is
-#: ``1024 - len("IDEM#") - 77 - len("#") = 941`` bytes; 255 leaves generous
-#: headroom (a UUID is 36) and matches the usual industry cap.
-MAX_IDEMPOTENCY_KEY_BYTES = 255
-
-
-def _acquire_idempotency_key() -> str | None:
-    """The caller's ``Idempotency-Key``, rejected up front if it cannot be stored.
-
-    Validating here is a PARITY requirement, not politeness. The key lands inside
-    an INDEXED key on both backends, and left unbounded the two DIVERGE:
-
-    * DynamoDB — the idempotency item's sort key is ``IDEM#<endpoint>#<key>``,
-      capped at 1024 bytes, so with the endpoint a fixed 77 chars the key may be
-      at most 941. At 942 the very FIRST thing acquire does — the replay
-      ``GetItem`` — raises ``ValidationException`` -> ``BackendUnavailable`` ->
-      503. That much is at least fail-closed: it happens before the conditional
-      lock write, so no lease is granted and no half-state is left behind.
-    * Postgres — ``endpoint``/``key`` are ``sa.Text``, so the same request sails
-      past the lookup and GRANTS THE LEASE. It fails only later, and only
-      SOMETIMES: ``store_idempotent``'s flush trips the ``uq_idempotency`` btree
-      entry limit (~2704 bytes) — but btree entries may be compressed, so a long
-      COMPRESSIBLE key stays under it and succeeds outright. Measured: a
-      3000-byte compressible key granted the lease.
-
-    So past ~941 bytes the same request 503s on DynamoDB and, depending on how
-    compressible the key is, either succeeds or 500s on Postgres — a reachable
-    parity split, which ``CLAUDE.md`` ("Backend parity") makes a bug rather than
-    a difference. It is also one this endpoint used to be immune to: the deleted
-    HTTP-layer hash happened to fix the stored key at 64 chars. Rejecting an
-    over-budget key with a 422, before anything is read or written, restores
-    identical behaviour on both.
-
-    Scoped to this blueprint deliberately: ``claim-next`` and ``reserve`` accept
-    the same unbounded header today, but that is a pre-existing exposure on a
-    different pair of endpoints. Bounding it centrally in ``app/idempotency.py``
-    is its own task, filed as a follow-up."""
-    key = idempotency_key_from_request()
-    if key is not None and len(key.encode("utf-8")) > MAX_IDEMPOTENCY_KEY_BYTES:
-        abort(422, message=(
-            f"Idempotency-Key must be at most {MAX_IDEMPOTENCY_KEY_BYTES} bytes."
-        ))
-    return key
+# The acquire's ``Idempotency-Key`` cap NO LONGER lives here. This blueprint
+# introduced the 255-byte bound, then ``claim-next``/``reserve`` were found to
+# have the same unbounded header and the same cross-backend split — so the
+# constant and its 422 moved into ``app/idempotency.py``, the one place every
+# guarded endpoint already reads the header, and every such endpoint now gets it.
+# MAX_IDEMPOTENCY_KEY_BYTES is re-exported above (unchanged in value and in
+# behaviour) so ``app.blueprints.locks.MAX_IDEMPOTENCY_KEY_BYTES`` keeps
+# resolving; the rationale is in that module's
+# ``idempotency_key_from_request`` docstring.
+_acquire_idempotency_key = idempotency_key_from_request
 
 
 def _path_resource(resource: str) -> str:
