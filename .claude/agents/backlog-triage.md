@@ -66,6 +66,34 @@ injection.
 
 ---
 
+## Log every loop to the durable log — as you go, not at the end
+
+`scripts/loop_log.sh <actor> <event> <message>` appends one line to
+`~/spec-keeper-loop/loop.md` (outside the repo, so it neither dirties the tree nor
+dies with the scratchpad). Use actor `backlog-triage`; events are `START`,
+`DISPATCH`, `MERGE`, `DECISION`, `SKIP`, `END`, `ERROR`.
+
+**Write each entry at the moment the thing happens.** Do not batch them into a
+final summary — the entire reason this exists is that runs have finished without
+their report ever reaching the orchestrator. Three did in one session: the work
+happened (branches appeared, tasks moved) but the only way to discover it was to
+go digging through `git for-each-ref` and the backlog afterwards, and one run died
+with its lease expiring unreleased. A log written at the end is worth nothing to a
+run that never reaches the end.
+
+At minimum:
+
+    scripts/loop_log.sh backlog-triage START    "lease fence=<n> acquired"
+    scripts/loop_log.sh backlog-triage DISPATCH "<task> -> <agent>/<model>, owns <paths>"
+    scripts/loop_log.sh backlog-triage SKIP     "<task> - <why not now>"
+    scripts/loop_log.sh backlog-triage END      "released lease; N dispatched, M skipped"
+
+Log the **`SKIP`s too** — "why I did not dispatch X" is the part a later reader
+cannot reconstruct from git. And if you stop early, hit a hard stop, or fail, log
+`ERROR`/`END` **before** you stop, not after.
+
+---
+
 ## FIRST ACTION EVERY LOOP — take the triage lease, or stop
 
 Before you read the backlog, before you decide anything, before you dispatch anything: establish
