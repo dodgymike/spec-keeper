@@ -109,13 +109,20 @@ def acquire_idem_endpoint(holder: str, resource: str) -> str:
     * DynamoDB — the item's sort key is ``IDEM#<endpoint>#<key>``
       (``app/storage/keys.py:idempotency_sk``) and a sort key is capped at **1024
       bytes**. A plain ``lock-acquire:<holder>:<resource>`` reaches
-      ``12 + 1 + 800 + 1 + 1019 = 1833`` bytes — note ``LOCK_HOLDER_MAX_LEN``
-      (``app/schemas.py``) bounds holder at 200 CHARACTERS with no companion
-      byte-length validator (unlike ``resource``, which has
-      ``LOCK_RESOURCE_MAX_BYTES``), so a multi-byte holder is up to 800 bytes.
-      That is over the cap before the client's key is even appended, and
-      DynamoDB rejects it with a ``ValidationException`` (a 503, not a lease).
-      This is the HARD constraint, and it is what forced hashing.
+      ``12 + 1 + 512 + 1 + 1019 = 1545`` bytes — ``LOCK_HOLDER_MAX_LEN``
+      (``app/schemas.py``) bounds holder at 200 CHARACTERS, and holder is now
+      ALSO byte-bounded by ``LOCK_HOLDER_MAX_BYTES`` (512 bytes — a POLICY bound,
+      not derived from ``resource``'s own byte cap; see that constant's docstring
+      in ``app/schemas.py``), so a multi-byte holder is now at most 512 bytes,
+      down from the 800 the character cap alone permitted. Still well over the
+      1024-byte cap before the client's key is even appended, and DynamoDB
+      rejects it with a ``ValidationException`` (a 503, not a lease). This is the
+      HARD constraint, and it is what forced hashing.
+
+      Even an EMPTY holder does not save it: ``resource`` alone accounts for
+      ``12 + 1 + 0 + 1 + 1019 = 1033 > 1024``. So hashing stays mandatory
+      regardless of what ``holder`` is bounded to — shrinking the holder cap
+      further would not let a future reader reopen this decision.
     * Postgres — ``endpoint``/``key`` are ``sa.Text``, but the
       ``uq_idempotency(project_id, endpoint, key)`` UNIQUE constraint is a btree,
       whose index entries cap near **2704 bytes** (⅓ of an 8 KiB page). This
