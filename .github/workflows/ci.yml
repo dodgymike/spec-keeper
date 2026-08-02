@@ -26,8 +26,29 @@ jobs:
           --health-timeout 3s
           --health-retries 12
 
+      # SLS-8 adapter-parity enforcement: the [dynamodb] param of every
+      # parametrised test only runs when DYNAMODB_ENDPOINT_URL is set (see
+      # tests/conftest.py); without this service it silently self-skips.
+      # Pinned by digest (immutable) alongside the human-readable tag, mirroring
+      # docker-compose.dynamodb.yml. GitHub Actions `services:` has no `command:`
+      # override, so this runs the image's default CMD (no -inMemory -sharedDb) —
+      # fine only because every client in this job resolves the SAME
+      # AWS_ACCESS_KEY_ID/AWS_REGION below, which is what DynamoDB Local
+      # namespaces tables by in non-shared mode.
+      dynamodb-local:
+        image: amazon/dynamodb-local:2.5.2@sha256:d7ebddeb60fa418bcda218a6c6a402a58441b2a20d54c9cb1d85fd5194341753
+        ports:
+          - 8000:8000
+
     env:
       TEST_DATABASE_URL: postgresql+psycopg://spec:spec@localhost:5432/specserver_test
+      # Run the parity suite against BOTH backends on every PR (CLAUDE.md "Backend
+      # parity (hard rule)"). Dummy DynamoDB Local credentials, never real AWS creds.
+      TEST_BACKENDS: postgres,dynamodb
+      DYNAMODB_ENDPOINT_URL: http://localhost:8000
+      AWS_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: local
+      AWS_SECRET_ACCESS_KEY: local
 
     steps:
       - name: Check out the repository
@@ -40,6 +61,18 @@ jobs:
 
       - name: Install dependencies
         run: pip install -r requirements.txt
+
+      - name: Wait for DynamoDB Local
+        run: |
+          for i in $(seq 1 30); do
+            if curl -s -o /dev/null "$DYNAMODB_ENDPOINT_URL"; then
+              echo "DynamoDB Local is up"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "DynamoDB Local did not become ready in time" >&2
+          exit 1
 
       - name: Run tests
         run: python -m pytest -q
