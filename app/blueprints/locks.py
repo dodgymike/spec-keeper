@@ -34,8 +34,6 @@ commit``, or an editor.
 """
 from __future__ import annotations
 
-import hashlib
-
 from flask import current_app, jsonify
 from flask.views import MethodView
 from flask_smorest import Blueprint, abort
@@ -127,33 +125,52 @@ def _holder_for_mutation(data: dict) -> str:
     return holder
 
 
-def _scoped_idempotency_key(holder: str, resource: str) -> str | None:
-    """Bind the caller's ``Idempotency-Key`` to (holder, resource) before it
-    reaches the storage layer.
+#: Cap on the client's ``Idempotency-Key`` for an acquire. The storage layer
+#: stores the response under ``(project, endpoint, key)``, and on DynamoDB that
+#: composite IS the item's sort key — ``IDEM#<endpoint>#<key>``, capped at 1024
+#: bytes. With the scoped endpoint a fixed 77 chars the budget is
+#: ``1024 - len("IDEM#") - 77 - len("#") = 941`` bytes; 255 leaves generous
+#: headroom (a UUID is 36) and matches the usual industry cap.
+MAX_IDEMPOTENCY_KEY_BYTES = 255
 
-    The stored replay is keyed on ``(project, "lock-acquire", key)`` only. For a
-    number dispenser that is fine, but for a MUTEX it is not: one agent reusing a
-    single key for two DIFFERENT resources would get the first lease's ``201``
-    replayed and walk away believing it holds a lease on the second resource that
-    it never acquired — exactly the failure this whole primitive exists to prevent.
-    A second agent reusing the same key would likewise be handed a ``201`` naming a
-    foreign holder.
 
-    Mixing both into the key makes a replay only ever able to return the caller's
-    own lease on the resource it actually asked for. It is HASHED so the composite
-    stays a fixed 64 chars: the DynamoDB item's sort key is
-    ``IDEM#lock-acquire#<key>``, and sort keys are capped at 1024 bytes, which a
-    500-char resource name plus a client key could otherwise breach.
+def _acquire_idempotency_key() -> str | None:
+    """The caller's ``Idempotency-Key``, rejected up front if it cannot be stored.
 
-    (The proper home for this is per-endpoint scoping inside both adapters; see the
-    follow-up task filed with LOCK-4.)"""
+    Validating here is a PARITY requirement, not politeness. The key lands inside
+    an INDEXED key on both backends, and left unbounded the two DIVERGE:
+
+    * DynamoDB — the idempotency item's sort key is ``IDEM#<endpoint>#<key>``,
+      capped at 1024 bytes, so with the endpoint a fixed 77 chars the key may be
+      at most 941. At 942 the very FIRST thing acquire does — the replay
+      ``GetItem`` — raises ``ValidationException`` -> ``BackendUnavailable`` ->
+      503. That much is at least fail-closed: it happens before the conditional
+      lock write, so no lease is granted and no half-state is left behind.
+    * Postgres — ``endpoint``/``key`` are ``sa.Text``, so the same request sails
+      past the lookup and GRANTS THE LEASE. It fails only later, and only
+      SOMETIMES: ``store_idempotent``'s flush trips the ``uq_idempotency`` btree
+      entry limit (~2704 bytes) — but btree entries may be compressed, so a long
+      COMPRESSIBLE key stays under it and succeeds outright. Measured: a
+      3000-byte compressible key granted the lease.
+
+    So past ~941 bytes the same request 503s on DynamoDB and, depending on how
+    compressible the key is, either succeeds or 500s on Postgres — a reachable
+    parity split, which ``CLAUDE.md`` ("Backend parity") makes a bug rather than
+    a difference. It is also one this endpoint used to be immune to: the deleted
+    HTTP-layer hash happened to fix the stored key at 64 chars. Rejecting an
+    over-budget key with a 422, before anything is read or written, restores
+    identical behaviour on both.
+
+    Scoped to this blueprint deliberately: ``claim-next`` and ``reserve`` accept
+    the same unbounded header today, but that is a pre-existing exposure on a
+    different pair of endpoints. Bounding it centrally in ``app/idempotency.py``
+    is its own task, filed as a follow-up."""
     key = idempotency_key_from_request()
-    if not key:
-        return None
-    digest = hashlib.sha256(
-        "\x00".join((holder, resource, key)).encode("utf-8")
-    ).hexdigest()
-    return digest
+    if key is not None and len(key.encode("utf-8")) > MAX_IDEMPOTENCY_KEY_BYTES:
+        abort(422, message=(
+            f"Idempotency-Key must be at most {MAX_IDEMPOTENCY_KEY_BYTES} bytes."
+        ))
+    return key
 
 
 def _path_resource(resource: str) -> str:
@@ -233,7 +250,11 @@ class LocksCollection(MethodView):
             holder=holder,
             ttl_seconds=data.get("ttl_seconds"),
             note=data.get("note"),
-            idempotency_key=_scoped_idempotency_key(holder, data["resource"]),
+            # The client's key, length-checked but NOT pre-scoped: binding it to
+            # (holder, resource) is the storage layer's job now
+            # (``app/storage/locks.py:acquire_idem_endpoint``), so both adapters
+            # get it right by construction instead of trusting this blueprint.
+            idempotency_key=_acquire_idempotency_key(),
             serialize=lambda lock: LockOut().dump(lock),
         )
         if result.replay_body is not None:

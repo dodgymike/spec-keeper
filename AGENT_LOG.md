@@ -2895,3 +2895,48 @@ Claude-Session: https://claude.ai/code/session_01MZTZvvdGZHimCTEj1KJmEd
   clobbering parallel work. Filed as a follow-up instead; `documentation` was not run for that
   reason. `infra/terraform/signups.tf:72` carries the same stale wording and needs `aws-infra`.
 - **Files:** `app/blueprints/signup.py`, `app/__init__.py`, `app/config.py`, `tests/test_signup.py`.
+
+## LOCK-idem-scope — scope lock-acquire idempotency replay to (holder, resource) inside both adapters
+- **Agent:** feature-runner. **Task:** `c0a0e5a9-640d-4ed9-b5b6-c1a1880f7375` (P1).
+- **What changed:** the stored idempotent response for lock-acquire was keyed on
+  `(project, "lock-acquire", key)` only. Harmless for a number dispenser; for a MUTEX it silently
+  breaks the guarantee. LOCK-4 mitigated it at the HTTP layer by hashing (holder, resource, key)
+  into the key; that left the STORAGE layer unsafe for any direct caller. The scope now lives in
+  `app/storage/locks.py:acquire_idem_endpoint(holder, resource)`, called by BOTH adapters, and the
+  blueprint-side `_scoped_idempotency_key` is deleted.
+- **The two judgement calls** (both recorded in `DECISIONS.md`): the scope is HASHED into the
+  endpoint, not concatenated — a plain `lock-acquire:{holder}:{resource}` reaches 1833 bytes against
+  DynamoDB's 1024-byte sort-key cap, so the task's own sketch was not implementable as written; and
+  the encoding is LENGTH-PREFIXED, not `\x00`-joined, because `holder` has no charset validator, so
+  a bare join let `("a\x00b","c")` and `("a","b\x00c")` alias onto one scope.
+- **Regression I introduced and then fixed:** removing the blueprint hash un-bounded the client
+  `Idempotency-Key` (that hash had incidentally pinned it at 64 chars). Above ~941 bytes DynamoDB
+  503s at the replay `GetItem` (fail-closed) while Postgres GRANTS THE LEASE — a parity split.
+  `MAX_IDEMPOTENCY_KEY_BYTES = 255` on the acquire route now rejects it with 422 before any read or
+  write. Found by the security review, independently reproduced by data-reviewer and reviewer.
+- **Chain:** spec-keeper (task pre-claimed) → implementer → test-engineer → reviewer → security →
+  data-reviewer → reliability-reviewer. reviewer **APPROVE** (no P0/P1); security **NO-BLOCK**;
+  data-reviewer **PASS** (verified the 77-char endpoint to the byte on DynamoDB Local); reliability
+  **CHANGES-REQUESTED** on the unbounded-key regression, which is the fix now included.
+  **documentation was NOT invoked**: the one client-visible addition (the 422 cap) belongs in
+  `AGENTS_API.md`, which is outside this task's owned-file set while three agents run concurrently —
+  filed as a follow-up instead of editing a shared file.
+- **Tests (mine, both backends — Postgres 16 @55432 + DynamoDB Local @8000, `TEST_BACKENDS=postgres,dynamodb`):**
+  lock + parity suites `268 passed, 2 skipped`; full suite `957 passed, 78 skipped`. The 2 skips are
+  the pre-existing `@pytest.mark.postgres_only` cases on the dynamodb param.
+  **Mutation-checked:** reverting `acquire_idem_endpoint` to the unscoped literal turned 10 tests RED
+  across both backends, so the acceptance tests genuinely depend on the adapter-level scoping.
+- **Follow-ups discovered (not done here):** (1) `claim-next`/`reserve` still accept an unbounded
+  `Idempotency-Key` and diverge across backends TODAY (measured: 1009-byte key → Postgres 204,
+  DynamoDB 503) — bound it centrally in `app/idempotency.py`. (2) CI is Postgres-only
+  (`.github/workflows/ci.yml`), so every `[dynamodb]` param silently does not run and the hard
+  parity rule is unenforced. (3) Idempotency records never expire on either backend, so a replay can
+  assert a lease that has since expired or been stolen. (4) `holder` has no byte-length validator to
+  match `_lock_resource_byte_length`. (5) Document the `Idempotency-Key` cap on `POST /locks` in
+  `AGENTS_API.md`. (6) The 255-byte cap is enforced at the HTTP layer only — a direct storage caller
+  can still diverge, which is the same criticism this task levels at the old design.
+- **Note on base:** the worktree HEAD (`51f1bac`) did NOT contain `1b7a30b` and was missing the whole
+  LOCK epic; working from it would have produced a partial revert. Branched from `1b7a30b` explicitly.
+- **Files:** `app/storage/locks.py`, `app/storage/postgres.py`, `app/storage/dynamo.py`,
+  `app/blueprints/locks.py`, `tests/test_locks_storage.py`, `tests/test_locks_api.py`,
+  `DECISIONS.md`, `AGENT_LOG.md`.

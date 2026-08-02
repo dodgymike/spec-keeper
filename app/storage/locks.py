@@ -22,6 +22,7 @@ deterministically.
 from __future__ import annotations
 
 import functools
+import hashlib
 import json
 import logging
 from datetime import datetime, timedelta, timezone
@@ -36,6 +37,8 @@ from ..models import (
 
 __all__ = [
     "LOCK_FENCE_NAMESPACE",
+    "LOCK_ACQUIRE_ENDPOINT",
+    "acquire_idem_endpoint",
     "LOCK_ACTIVE",
     "LOCK_RELEASED",
     "LOCK_EXPIRED",
@@ -74,6 +77,77 @@ __all__ = [
 # call and would pollute ``GET /reservations`` (and burn 2 extra WCU) on every
 # single acquire. Never read-max-plus-one on either backend.
 LOCK_FENCE_NAMESPACE = "lock-fence"
+
+# The idempotency "endpoint" discriminator for acquire, and the scoping applied
+# to it. Both adapters call ``acquire_idem_endpoint`` so the scope is derived
+# ONCE — a second re-derivation per adapter is exactly the parity bug this
+# module exists to prevent, and here it would be a silent MUTEX bug rather than
+# a cosmetic one.
+LOCK_ACQUIRE_ENDPOINT = "lock-acquire"
+
+
+def acquire_idem_endpoint(holder: str, resource: str) -> str:
+    """The idempotency endpoint for an acquire, scoped to ``(holder, resource)``.
+
+    Why scope at all
+    ----------------
+    A stored replay keyed on ``(project, "lock-acquire", key)`` alone is fine for
+    a number dispenser and BROKEN for a mutex. One agent reusing a single
+    ``Idempotency-Key`` across two different resources would be replayed the
+    first lease's ``201`` and walk away believing it holds a lease on the second
+    resource that it never acquired; a second agent reusing the same key would be
+    handed a ``201`` naming a foreign holder. Folding both into the endpoint makes
+    a replay only ever able to return the caller's OWN lease on the resource it
+    actually asked for — every other combination misses the stored row and takes
+    the real conditional write, so the 409 it deserves.
+
+    Why it is HASHED rather than concatenated
+    -----------------------------------------
+    The scope has to be bounded, because on both backends it lands inside an
+    INDEXED key, not a free text column:
+
+    * DynamoDB — the item's sort key is ``IDEM#<endpoint>#<key>``
+      (``app/storage/keys.py:idempotency_sk``) and a sort key is capped at **1024
+      bytes**. A plain ``lock-acquire:<holder>:<resource>`` reaches
+      ``12 + 1 + 800 + 1 + 1019 = 1833`` bytes — note ``LOCK_HOLDER_MAX_LEN``
+      (``app/schemas.py``) bounds holder at 200 CHARACTERS with no companion
+      byte-length validator (unlike ``resource``, which has
+      ``LOCK_RESOURCE_MAX_BYTES``), so a multi-byte holder is up to 800 bytes.
+      That is over the cap before the client's key is even appended, and
+      DynamoDB rejects it with a ``ValidationException`` (a 503, not a lease).
+      This is the HARD constraint, and it is what forced hashing.
+    * Postgres — ``endpoint``/``key`` are ``sa.Text``, but the
+      ``uq_idempotency(project_id, endpoint, key)`` UNIQUE constraint is a btree,
+      whose index entries cap near **2704 bytes** (⅓ of an 8 KiB page). This
+      bound is DATA-DEPENDENT, not a clean threshold: entries may be compressed,
+      so a long but compressible key can slip under it while an incompressible
+      one of the same length fails. Postgres was never the binding constraint —
+      but "fails only for some inputs" is a worse contract than a fixed size.
+
+    So concatenating would move the LOCK-4 length problem rather than solve it,
+    and would break the two backends at different thresholds with different
+    errors — a parity violation on its own. A SHA-256 digest keeps the endpoint a
+    fixed 77 chars (``"lock-acquire:" + 64 hex``) on both backends regardless of
+    input, which is what makes the observable behaviour identical.
+
+    The digest is a collision-resistance device, not a secret: it never leaves
+    the storage layer and is never returned to a caller.
+
+    The encoding is LENGTH-PREFIXED, not merely separator-joined, so the two
+    fields cannot alias onto one another: ``(holder="a:b", resource="c")`` and
+    ``(holder="a", resource="b:c")`` must hash differently. A bare separator
+    would only achieve that if the separator were impossible in BOTH fields, and
+    it is not — ``resource`` is charset-restricted (``LOCK_RESOURCE_PATTERN``,
+    ``app/schemas.py``) but ``holder`` is validated for LENGTH ONLY, so a holder
+    containing the separator would make the join ambiguous. Prefixing the
+    holder's length makes the encoding injective for arbitrary input, which is
+    what lets this function promise safety to any caller rather than only to the
+    HTTP layer that happens to validate its inputs today.
+    """
+    payload = f"{len(holder)}\x00{holder}\x00{resource}"
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return f"{LOCK_ACQUIRE_ENDPOINT}:{digest}"
+
 
 # §4.5 fallbacks. The Postgres adapter reads the live Flask config
 # (LOCK_DEFAULT_TTL / LOCK_MAX_TTL); the DynamoDB adapter reads os.environ, as it

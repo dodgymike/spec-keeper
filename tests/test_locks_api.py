@@ -444,3 +444,31 @@ def test_a_second_holder_reusing_a_key_is_not_handed_a_foreign_lease(client, pro
     assert resp.status_code == 409
     assert resp.get_json()["code"] == "lock_held"
     assert resp.get_json()["holder"] == "a"
+
+
+def test_an_over_long_idempotency_key_is_refused_before_any_lease_is_taken(client, project):
+    """An unstorable key must be rejected UP FRONT, identically on both backends.
+
+    Left unchecked the two DIVERGE: on DynamoDB a key over 941 bytes blows the
+    1024-byte sort-key cap on ``IDEM#<endpoint>#<key>`` and 503s at the replay
+    lookup (fail-closed, before the lock write), while on Postgres the same
+    request sails past the ``sa.Text`` lookup and GRANTS THE LEASE, only failing
+    later against the ``uq_idempotency`` btree limit (~2704 bytes). Between those
+    thresholds one backend refuses and the other succeeds -- a parity split. A
+    422 up front makes both behave the same."""
+    from app.blueprints.locks import MAX_IDEMPOTENCY_KEY_BYTES
+
+    resp = client.post(
+        LOCKS, json={"resource": "r", "holder": "a"},
+        headers={"Idempotency-Key": "k" * (MAX_IDEMPOTENCY_KEY_BYTES + 1)},
+    )
+    assert resp.status_code == 422
+    # ...and critically, NO lease was taken.
+    assert client.get(LOCKS).get_json() == []
+
+    # The boundary value itself is still accepted.
+    ok = client.post(
+        LOCKS, json={"resource": "r", "holder": "a"},
+        headers={"Idempotency-Key": "k" * MAX_IDEMPOTENCY_KEY_BYTES},
+    )
+    assert ok.status_code == 201
