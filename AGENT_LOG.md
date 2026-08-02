@@ -2724,4 +2724,40 @@ Claude-Session: https://claude.ai/code/session_01MZTZvvdGZHimCTEj1KJmEd
 - **Credential deviation:** the mandated `AWS_PROFILE=spec-server-infra` does **not exist** on this
   host (`aws configure list-profiles` is empty). All reads and the plan ran under ambient default
   credentials resolving to `arn:aws:iam::$AWS_ACCOUNT_ID:user/feeds.deployer`, as prior live work did.
+
+## 2026-08-02 — spec-keeper — post-deploy backlog reconciliation (main@7759458)
+
+- **LINKBASE-1 → `done`.** Verified independently before flipping (not just accepting the
+  deploy-coordinator report): `GET /api/v1/validate?token=probe` → 200; `https://spec.elasticninja.com
+  /join?code=probe` → 200; `aws lambda get-function-configuration` on BOTH
+  `spec-server-dev-api` (`SIGNUP_VALIDATE_BASE_URL=https://api.spec.elasticninja.com/api/v1`,
+  `INVITE_JOIN_BASE_URL=https://spec.elasticninja.com`) and `spec-server-dev-signup-worker`
+  (`SIGNUP_VALIDATE_BASE_URL` set, `INVITE_JOIN_BASE_URL` correctly absent); commit `3836929`
+  confirmed merged to `main`. Completed via `POST .../tasks/{id}/complete`
+  (`commit_sha=3836929`, `proof_cmd=curl -o /dev/null -w '%{http_code}' .../api/v1/validate?token=probe`).
+  Added a note recording that the 3 stuck signup requesters (`spec-server-dev-signups` `ItemCount=3`)
+  do **not** self-heal from this fix — their `TOKEN` rows already TTL-expired — they must resubmit
+  `/request` (`resend_count=0`, cap 3); applying was inert w.r.t. existing data.
+- **LOCK-9 → left `in_progress`, note replaced (not flipped to done).** The stale "cannot
+  typecheck/build" premise was wrong (real `docker` binary works; `node:20-slim` present) and has
+  been superseded by an actual `npm ci` / `tsc --noEmit` (0 errors) / `npm test` (67 passed/7 files)
+  / `npm run build` run producing `index-D9ottHyA.js` / `index-DcCH2OQn.css`. Code is verified. It
+  correctly stays `in_progress` for a different, now-accurate reason: **not deployed**. Verified
+  myself (not just trusted the report) via `aws s3 ls s3://spec-server-dev-ui-6yj1xt/assets/` and
+  `curl https://spec.elasticninja.com/` — both still show `index-V6L4UNsh.css` /
+  `index-q_-e4oFK.js` dated 2026-07-24, i.e. the old bundle. Opened a follow-up task
+  (`57024a24-4886-450b-a478-b5609884d40a`, P2, epic `LOCK`, owner `deploy-coordinator`) to sync
+  `ui/dist` to the bucket + CloudFront invalidation and close LOCK-9.
+- **LOCK epic note added.** Independently verified `openapi.json` is 55→60 paths with all 6 lease
+  operations + `/tasks/{ident}/renew`; ran my own throwaway acquire (201, fence) / release (204)
+  round-trip as `spec-keeper`; read back `GET /projects/spec-server/locks/deploy:prod` and confirmed
+  `fence=1`, `state=released`, note matching the deploy wave — corroborating "fence 1 was the first
+  fence ever issued in prod". The cross-identity 409 `lock_held`/`lock_not_held` claims match the
+  deploy-coordinator's own wave note verbatim; I did not re-run them with a second credential set
+  (only hold `spec-keeper`), so that portion is corroborated by document consistency, not
+  independently re-executed.
+- **`5255f262`** (P0 `complete_task` lease-check design decision) confirmed still `status=todo`,
+  `owner=null`, `version=1`, zero notes — untouched, left for the owner as instructed.
+- No code changed; all mutations were via the Spec Server API. `git status --porcelain` clean
+  throughout except this log entry.
   No profile was aliased to hide the gap. Read-only + `plan`; nothing was mutated.
