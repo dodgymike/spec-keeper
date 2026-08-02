@@ -110,6 +110,7 @@ Isolation model: a **single shared backlog per project**, with per-task **owners
 5. Run the narrowest relevant check (the affected `tests/test_*.py`, or `pytest -k <area>`).
 6. Commit with a descriptive message + short tldr.
    - Work on a feature branch; never commit directly to `main` without asking.
+   - **Run the stale-base pre-flight FIRST — it is mandatory before any commit** (see below).
 7. **Complete the task** (`POST .../complete` with `commit_sha`, `test_summary`, `proof_cmd`) —
    this is the "flip the checkbox to [x]" operation. Add any discovered follow-up tasks
    (`POST .../tasks`). Pre-migration, mark `SPEC.md` instead.
@@ -125,6 +126,27 @@ Isolation model: a **single shared backlog per project**, with per-task **owners
     - The mandated chain actually ran: reviewer AND security were invoked (or a recorded
       justification for skipping). A deferred `[SECURITY-REVIEW]` tag is NOT a substitute.
 11. Stop and report: files changed · test result · `git status` is clean · next recommended task.
+
+### Stale-base pre-flight (required before every commit)
+
+`git worktree add` resolves its start-point once, at creation. If the harness that launches an agent
+passes a ref that has since moved, the worktree's HEAD sits at an **ancestor** of `main` instead of
+its tip — and nothing looks wrong: the tree is clean, tests pass, and `git diff` shows exactly the
+feature you wrote. The commit is nonetheless missing every commit that landed after that point, so
+merging it **silently reverts them**; the diff disguises a partial revert as a feature. This has
+produced four distinct failure shapes here, including a phantom duplicate backlog task. So before
+you stage anything, prove your base is current — the check is one command and it must exit 0:
+
+```sh
+scripts/worktree_preflight.sh            # defaults to cwd; PREFLIGHT_BASE_REF overrides `main`
+```
+
+Exit `0` = `main` is an ancestor of HEAD, safe to commit; `1` = STALE, **do not commit** (rebase onto
+`main` or recreate the worktree, as the failure message spells out); `2` = the check could not run
+(not a worktree, base ref missing) — treat that as a stop, never as a pass. The script checks
+**ancestry only**, via `git merge-base --is-ancestor`. It deliberately does *not* use
+`git merge-tree` as a conflict pre-check: that is unreliable and has cleared a merge here that then
+failed, so a clean pre-flight is not a promise that the eventual merge is conflict-free.
 
 Do not batch unrelated tasks. Do not refactor unless the task explicitly asks for it.
 If the spec is wrong or incomplete, fix the spec first, then continue.
