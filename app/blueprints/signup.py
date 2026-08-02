@@ -55,6 +55,16 @@ blp = Blueprint(
 _SITEVERIFY_URL = "https://challenges.cloudflare.com/turnstile/v0/siteverify"
 _SITEVERIFY_TIMEOUT_SECONDS = 5
 
+#: Latch so the SEC-FIX-17 fail-closed misconfiguration WARNING is emitted at most
+#: ONCE per process. ``_origin_ok`` runs as step 1 of the PUBLIC unauthenticated
+#: signup/enroll handlers — ahead of the per-IP rate-limit floor — so an unlatched
+#: per-request log would hand an unauthenticated caller a log-volume amplifier
+#: (the enroll routes carry only the default 100 rps edge throttle). The condition
+#: is a static misconfiguration, so repeating it adds no diagnostic value: the
+#: first request says it, and the boot guard in ``app/__init__.py`` already reports
+#: the same state once at startup. A benign race can log it twice; that is fine.
+_warned_empty_allowlist = False
+
 
 # --------------------------------------------------------------------------- #
 # Request helpers                                                               #
@@ -69,13 +79,26 @@ def _client_ip() -> str:
 
 
 def _origin_ok(cfg) -> bool:
-    """Bounded origin-guard: when SIGNUP_ENFORCE_ORIGIN is on AND an allow-list is
-    configured, the Origin (or Referer host) must match. Off/empty => allow (dev)."""
+    """Bounded origin-guard: enforcement off => allow (dev default). Enforcement ON
+    with a configured allow-list => the Origin (or Referer host) must match one of
+    the allowed origins. Enforcement ON with an EMPTY allow-list => deny everything
+    (fail closed, SEC-FIX-17): a misconfiguration must never silently no-op as if
+    the guard were doing its job, so this is the loud, safe failure mode rather
+    than a silent allow-all. A WARNING is logged once per process on that path."""
+    global _warned_empty_allowlist
     if not cfg.get("SIGNUP_ENFORCE_ORIGIN"):
         return True
     allowed = cfg.get("SIGNUP_ALLOWED_ORIGINS") or []
     if not allowed:
-        return True
+        if not _warned_empty_allowlist:
+            _warned_empty_allowlist = True
+            _log.warning(
+                "signup: SIGNUP_ENFORCE_ORIGIN is on but SIGNUP_ALLOWED_ORIGINS is "
+                "empty; denying ALL public signup/enroll requests (fail closed, "
+                "SEC-FIX-17). Set SIGNUP_ALLOWED_ORIGINS to the intended origin(s), "
+                "or turn SIGNUP_ENFORCE_ORIGIN off. (Logged once per process.)"
+            )
+        return False
     origin = request.headers.get("Origin")
     if not origin:
         referer = request.headers.get("Referer")
