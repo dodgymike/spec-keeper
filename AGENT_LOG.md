@@ -3141,10 +3141,36 @@ Claude-Session: https://claude.ai/code/session_01MZTZvvdGZHimCTEj1KJmEd
   escaping → 1 failure; reverted `cd --` → 1 failure. The `cd --` test did NOT discriminate on first
   writing (the mutant merely errored because `$HOME` is not a repo); it now points `$HOME` at a
   deliberately NON-stale decoy worktree so the buggy version reports OK and the fix reports STALE.
-- **Chain:** implementer (self) → test-engineer (self) → reviewer → security. `spec-keeper` could not
-  be invoked: every attempt to mint a Cognito token or spawn the agent was refused by the local
-  permission classifier, so the backlog flip to `done` is left to the launching agent. Task state was
-  NOT mutated by me.
+- **Chain:** implementer (self) → test-engineer (self) → reviewer → security → spec-keeper.
+  CORRECTION to the line first written here: it said `spec-keeper` could not be invoked and the
+  backlog flip was left to the launching agent. That was true when written (early attempts to mint a
+  token were refused by the local permission classifier) but was overtaken by events — `spec-keeper`
+  ran, authenticated via the documented Secrets Manager path, and flipped
+  `f8d4c281-cf6f-4737-933b-6e0bbe6c14ad` `in_progress` → `done` (version 4 → 5, `If-Match: "v4"`)
+  against the deployed server, recording commit `04a79ba`. It also filed the two follow-ups below.
+  I mutated no task state myself. Recorded because the wrong version was committed first.
+- **Follow-ups filed (NOT done here):** `dd669bbf-5102-4820-a09f-7296724cb3db` (P2) — the pre-flight
+  is documentation-only and nothing enforces it; wire it into a tracked `core.hooksPath` hook or CI.
+  `42c95469-1af5-4558-b996-22a919c86a66` (P3) — prune the stale leftover worktree `wt-agents-11` and
+  its empty branch `agent/agents-11-worktree-preflight`.
+- **INCIDENT during this task — the shared working tree was contaminated by a review probe.** The
+  first version of the test helper did `env = dict(os.environ)`, inheriting `GIT_DIR`/`GIT_WORK_TREE`.
+  The `security` audit deliberately probed that by exporting `GIT_DIR` at the real repo — and the
+  fixture repo builder then ran against the REAL repository. Result, found afterwards in
+  `/mnt/sdb4/mike/mike/source/spec-keeper`: three fixture commits `c1`/`c2`/`c3`
+  (`0ac42bd`, `ce7a679`, `9ffc5d9`) stacked on top of ANOTHER agent's branch `agent/lock9-idem-doc`
+  (task `78dc9a42`), a stray `stale-branch` ref at `0ac42bd`, and the shared tree left checked out on
+  that branch. **`main` is NOT contaminated** (`git merge-base --is-ancestor 9ffc5d9 main` → false;
+  `f305f4f` contains no `c1`), that agent's real commit `fb07add` is intact and untouched, and the
+  junk commits add only the files `c1`/`c2`/`c3` — no real file is modified. I did NOT repair another
+  agent's branch (not mine to rewrite while they may be running); reported instead. Recovery is
+  `git branch -f agent/lock9-idem-doc fb07add && git branch -D stale-branch`.
+  Fixed at the root in the shipped tests: `_clean_env()` scrubs `GIT_DIR`, `GIT_WORK_TREE`,
+  `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY`, `GIT_COMMON_DIR`, `GIT_CONFIG*` and `PREFLIGHT_BASE_REF`,
+  and EVERY subprocess now uses it (the `git clone` in `test_falls_back_to_origin_base_ref` was the
+  last one still inheriting, caught by re-running the suite under a hostile env). Verified with a
+  canary repo exposed via `GIT_DIR`: the suite is 19/19 green and the canary's HEAD, refs and
+  worktree are all byte-identical afterwards.
 - **Files:** `scripts/worktree_preflight.sh` (new, mode 100755), `tests/test_worktree_preflight.py`
   (new), `CLAUDE.md`, `DECISIONS.md`, `AGENT_LOG.md`.
 - **Base check:** branched from `f305f4f`; `git merge-base --is-ancestor f305f4f HEAD` exited 0

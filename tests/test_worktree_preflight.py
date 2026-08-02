@@ -226,7 +226,7 @@ def test_falls_back_to_origin_base_ref(repo: Path, tmp_path: Path):
     clone = tmp_path / "clone"
     subprocess.run(
         ["git", "clone", "-q", str(repo), str(clone)],
-        check=True, capture_output=True,
+        check=True, capture_output=True, env=_clean_env(),
     )
     # Detach and delete the local `main` so only origin/main remains.
     _git(clone, "checkout", "-q", "--detach", "HEAD~1")
