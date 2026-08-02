@@ -1,0 +1,129 @@
+"""Unit tests for the pure classification/guard logic of the agent-enrolment script.
+
+These cover the parts that do NOT need AWS: group classification, the env-list
+parser, and the three fail-closed config guards. The live Cognito calls are not
+exercised here — but every guard below runs BEFORE the first `aws()` call, which
+is the property that makes them testable at all, and the property worth pinning:
+a mistake in classification provisions a real identity with real authority.
+
+`ADMINS`/`READERS` are import-time constants, so each test re-executes the module
+under a patched environment rather than mutating the loaded one.
+"""
+import importlib.util
+import pathlib
+import subprocess
+import sys
+
+_SCRIPT = pathlib.Path(__file__).resolve().parent.parent / "scripts" / "enrol_agents.py"
+
+
+def load(monkeypatch, **env):
+    """Exec a fresh copy of the script with the given env (unset = project default)."""
+    for key in ("ADMINS", "READERS"):
+        monkeypatch.delenv(key, raising=False)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    spec = importlib.util.spec_from_file_location("enrol_agents", _SCRIPT)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# --------------------------------------------------------------------------- #
+# Classification
+# --------------------------------------------------------------------------- #
+def test_group_precedence_admins_readers_then_write_default(monkeypatch):
+    ea = load(monkeypatch)
+    assert ea.group_for("spec-keeper") == ea.GROUP_ADMIN
+    assert ea.group_for("aws-infra") == ea.GROUP_ADMIN
+    assert ea.group_for("backlog-triage") == ea.GROUP_READ
+    # Anything unclassified falls through to WRITE — the documented hazard.
+    assert ea.group_for("feature-runner") == ea.GROUP_WRITE
+    assert ea.group_for("a-brand-new-agent") == ea.GROUP_WRITE
+
+
+def test_readers_is_env_overridable(monkeypatch):
+    ea = load(monkeypatch, READERS="reviewer,security")
+    assert ea.group_for("reviewer") == ea.GROUP_READ
+    assert ea.group_for("security") == ea.GROUP_READ
+    # Overriding READERS must not disturb the ADMINS default.
+    assert ea.group_for("spec-keeper") == ea.GROUP_ADMIN
+    # ...and the previous default reader is no longer one.
+    assert ea.group_for("backlog-triage") == ea.GROUP_WRITE
+
+
+def test_groups_are_exactly_the_three_the_pool_has(monkeypatch):
+    ea = load(monkeypatch)
+    assert {ea.GROUP_ADMIN, ea.GROUP_WRITE, ea.GROUP_READ} == {
+        "spec-admins", "spec-writers", "spec-readers"
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Env-list parsing
+# --------------------------------------------------------------------------- #
+def test_names_drops_empties_and_strips(monkeypatch):
+    # A bare "".split(",") is [""], which would make an EMPTY set look populated.
+    assert load(monkeypatch, ADMINS="").ADMINS == set()
+    # Unstripped " aws-infra" silently matched nothing before.
+    ea = load(monkeypatch, READERS=" reviewer , , security ")
+    assert ea.READERS == {"reviewer", "security"}
+
+
+# --------------------------------------------------------------------------- #
+# Fail-closed guards. Each must reject BEFORE any AWS call, so `aws` being
+# absent from PATH is irrelevant to the outcome — these assert on exit code 2.
+# --------------------------------------------------------------------------- #
+def _run(env, *args):
+    # `sys.executable` is absolute, so the interpreter still resolves while PATH is
+    # poisoned — poisoning PATH is the point: it proves no `aws` call can have
+    # happened before the guard, rather than merely asserting it did not.
+    return subprocess.run(
+        [sys.executable, str(_SCRIPT), *args],
+        capture_output=True, text=True,
+        env={"PATH": "/nonexistent-so-aws-cannot-run", **env},
+    )
+
+
+def test_guard_rejects_name_in_both_admins_and_readers():
+    r = _run({"ADMINS": "aws-infra", "READERS": "aws-infra"}, "backlog-triage")
+    assert r.returncode == 2, r.stderr
+    assert "BOTH ADMINS and READERS" in r.stderr
+
+
+def test_guard_rejects_classification_entry_that_matches_no_agent():
+    """A READERS typo is dangerous: it silently leaves the agent on WRITE."""
+    r = _run({"READERS": "backlog-trige"}, "backlog-triage")
+    assert r.returncode == 2, r.stderr
+    assert "match no agent prompt file" in r.stderr
+
+
+def test_guard_rejects_unknown_unclassified_argv_name():
+    """A mistyped argv name would mint a NEW write-capable identity."""
+    r = _run({}, "backlog-trige")
+    assert r.returncode == 2, r.stderr
+    assert "no agent prompt file" in r.stderr
+
+
+def test_targeted_run_of_a_classified_agent_is_allowed():
+    """Regression: validating against the run's subset broke single-agent runs.
+
+    `enrol_agents.py backlog-triage` must not trip the guard merely because the
+    default ADMINS (spec-keeper, aws-infra) are absent from a one-name roster.
+    Getting past the guards means reaching the missing `aws` binary, not exit 2.
+    """
+    r = _run({"READERS": "backlog-triage"}, "backlog-triage")
+    assert r.returncode != 2, f"guard wrongly rejected a valid targeted run: {r.stderr}"
+
+
+# --------------------------------------------------------------------------- #
+# Error redaction
+# --------------------------------------------------------------------------- #
+def test_safe_err_redacts_the_password_and_survives_empty_stderr(monkeypatch):
+    ea = load(monkeypatch)
+    pw = "Ag1!SUPERSECRETVALUE123"
+    got = ea._safe_err(subprocess.CompletedProcess([], 1, "", f"boom {pw} bad"), pw)
+    assert pw not in got and "***" in got
+    # A non-zero exit with empty stderr must not raise IndexError: that would
+    # abort the loop before the secret write and lose every user created so far.
+    assert ea._safe_err(subprocess.CompletedProcess([], 1, "", "")) == ""
