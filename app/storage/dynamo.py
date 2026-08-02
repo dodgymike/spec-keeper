@@ -1466,8 +1466,12 @@ class DynamoBackend:
                      ttl_seconds=None, note=None, idempotency_key=None,
                      serialize=None) -> IdempotentOutcome:
         self._project_item(slug)
+        # Same shared derivation as the Postgres adapter — the endpoint is scoped
+        # to (holder, resource) here, not by the caller, and is a fixed 77 chars
+        # so ``IDEM#<endpoint>#<key>`` stays inside the 1024-byte sort-key cap.
+        idem_endpoint = L.acquire_idem_endpoint(holder, resource)
         if idempotency_key:
-            stored = self._lookup_idem(slug, "lock-acquire", idempotency_key)
+            stored = self._lookup_idem(slug, idem_endpoint, idempotency_key)
             if stored is not None:
                 return IdempotentOutcome(replay_body=stored["response_json"],
                                          replay_status=int(stored["status_code"]))
@@ -1538,7 +1542,7 @@ class DynamoBackend:
 
         dto = self._lock_dto(item, now=now, is_new=not reacquire)
         if idempotency_key and serialize is not None:
-            self._store_idem(slug, "lock-acquire", idempotency_key,
+            self._store_idem(slug, idem_endpoint, idempotency_key,
                              serialize(dto), 201 if dto.is_new else 200)
         # After the authoritative write: the lease is held whatever logging does.
         # ``prior`` is the SAME advisory read the reacquire test above used — the

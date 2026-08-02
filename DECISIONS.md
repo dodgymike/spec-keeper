@@ -1145,6 +1145,11 @@ validator should be derived from those config knobs. The UI call site carries an
   because the DynamoDB item's sort key is `IDEM#lock-acquire#<key>` and sort keys cap at 1024 bytes,
   which a 500-char resource name plus a client key could breach. Follow-up task filed to move the
   scoping into the adapters, where it belongs.
+  **[SUPERSEDED by LOCK-idem-scope — see the three entries at the end of this file.** The scoping now
+  lives in `app/storage/locks.py:acquire_idem_endpoint`, called by BOTH adapters; the blueprint-side
+  `_scoped_idempotency_key` described above is DELETED. Note the sketch quoted here,
+  `endpoint=f"lock-acquire:{holder}:{resource}"`, was NOT implementable as written — it moves the
+  length problem instead of solving it.]
 
 - **LOCK-4: a resource name must be URL-ADDRESSABLE, and that is enforced as validation, not
   convention.** Four of the six lease routes carry the name as a `<path:resource>` URL segment, so
@@ -1389,3 +1394,43 @@ validator should be derived from those config knobs. The UI call site carries an
   to beat. The alternative fix (make `set_status` close the lease for terminal statuses, so the
   existing guard would suffice) is the tidier one but changes an existing endpoint's behaviour, so it
   was left as a follow-up: this task adds a guard term, it does not redefine `set_status`.
+
+- **LOCK-idem-scope: the acquire idempotency scope is HASHED into the endpoint, not concatenated
+  into it.** The task's own sketch was `endpoint=f"lock-acquire:{holder}:{resource}"`. That does not
+  fit. The composite does not land in a free-text column on either backend — it lands inside an
+  INDEXED key. On DynamoDB the idempotency item's sort key is `IDEM#<endpoint>#<key>`
+  (`app/storage/keys.py:idempotency_sk`), capped at **1024 bytes**, and a plain concatenation is
+  already up to `12+1+200+1+1019` bytes (`LOCK_HOLDER_MAX_LEN` + `LOCK_RESOURCE_MAX_BYTES`) — over
+  the cap before the client's key is appended. On Postgres `endpoint`/`key` are `sa.Text`, but the
+  `uq_idempotency(project_id, endpoint, key)` UNIQUE constraint is a btree whose entries cap near
+  **2704 bytes** (⅓ of an 8 KiB page). So concatenation would not merely be untidy: it would break
+  the two backends at DIFFERENT thresholds with DIFFERENT errors, which is a parity violation in its
+  own right. A SHA-256 digest makes the endpoint a fixed 77 chars (`"lock-acquire:" + 64 hex`) for
+  any input, which is what makes the observable behaviour identical. The digest is a namespacing
+  device, never a secret and never returned to a caller, so an unkeyed hash is correct — HMAC would
+  add a key to protect at rest for no gain.
+
+- **LOCK-idem-scope: the scope encoding is LENGTH-PREFIXED, not separator-joined.** The first cut
+  joined on `\x00` and claimed in its docstring that neither field could contain that byte. That is
+  true of `resource` (`LOCK_RESOURCE_PATTERN`) and **false of `holder`**, which `app/schemas.py`
+  validates for length only — so `("a\x00b", "c")` and `("a", "b\x00c")` aliased onto one identical
+  idempotency scope, reintroducing the very cross-scope replay this task exists to remove. A
+  two-field join is injective only if the separator is excluded from BOTH fields. Prefixing the
+  holder's length makes the encoding injective for arbitrary input, which is what lets the storage
+  layer promise safety to ANY caller rather than only to callers the HTTP layer happens to have
+  validated. Caught by the security review; the alternative (ban control characters in the three
+  `holder` schema fields) was rejected as it leaves the guarantee dependent on validation living in
+  a different module from the function that promises it.
+
+- **LOCK-idem-scope: removing the blueprint hash un-bounded the client key, so the cap moved to the
+  route.** The deleted `_scoped_idempotency_key` hashed `(holder, resource, client key)`, which as a
+  side effect pinned the stored key at 64 chars. Passing the raw header through — the correct
+  layering, and what `claim-next`/`reserve` already do — reopened a length exposure that split the
+  backends: above ~941 bytes DynamoDB raises `ValidationException` on the replay `GetItem` (503,
+  fail-closed, before the lock write), while Postgres sails past the `sa.Text` lookup and GRANTS THE
+  LEASE, failing only later on the btree limit (~2704 bytes). Between those two thresholds the same
+  request 503s on one backend and succeeds on the other. `MAX_IDEMPOTENCY_KEY_BYTES = 255` on the
+  acquire route rejects it with a 422 before anything is read or written. Deliberately NOT fixed
+  centrally in `app/idempotency.py`: `claim-next` and `reserve` share the same unbounded header, but
+  that is a pre-existing exposure on other endpoints and bounding it globally changes their contract
+  — filed as a follow-up rather than smuggled into this task.

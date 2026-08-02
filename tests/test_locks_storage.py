@@ -18,6 +18,11 @@ from dataclasses import fields
 
 import pytest
 
+from app.schemas import (
+    LOCK_HOLDER_MAX_LEN,
+    LOCK_RESOURCE_MAX_BYTES,
+    LOCK_RESOURCE_MAX_LEN,
+)
 from app.storage.dto import LockDTO
 from app.storage.errors import Conflict, LockHeld, LockNotHeld, NotFound
 from app.storage.locks import (
@@ -27,6 +32,7 @@ from app.storage.locks import (
     LOCK_FENCE_NAMESPACE,
     LOCK_RELEASED,
     MAX_TTL_SECONDS,
+    acquire_idem_endpoint,
 )
 
 RES = "deploy:prod"
@@ -453,6 +459,139 @@ def test_lock_dto_shape_is_identical_across_backends(store):
     for ts in (d.acquired_at, d.expires_at):
         assert ts.tzinfo is not None
         assert ts.utcoffset().total_seconds() == 0
+
+
+# --- idempotency scoping lives INSIDE the storage layer (LOCK-idem-scope) - #
+#
+# The regression this locks in: the OLD design hashed (holder, resource, key)
+# at the HTTP layer (``app/blueprints/locks.py:_scoped_idempotency_key``,
+# since deleted) and handed the storage adapters a pre-scoped key under the
+# literal endpoint ``"lock-acquire"``. That made the blueprint's own acceptance
+# tests pass, but it meant the storage layer itself was NOT mutex-safe by
+# construction: any direct caller of ``acquire_lock`` (a future blueprint, a
+# CLI, a background job) that reused one raw ``idempotency_key`` across two
+# resources -- or across two holders on ONE resource -- got a foreign replay,
+# because nothing below the HTTP layer did any scoping at all. Moving the
+# scope into ``acquire_idem_endpoint`` (called by BOTH adapters) fixes that
+# for every caller, present and future, not just the one blueprint route.
+def _serialize(lock):
+    return {"resource": lock.resource, "holder": lock.holder, "fence": lock.fence}
+
+
+def test_direct_storage_reuse_of_one_idempotency_key_across_two_resources_acquires_both(store):
+    """A caller that reuses ONE raw ``idempotency_key`` for two DIFFERENT
+    resources, calling ``acquire_lock`` directly, must get two REAL leases --
+    never a replay of the first for the second. This is the exact bug an
+    endpoint scoped only by (project, "lock-acquire") would reintroduce."""
+    key = "shared-key"
+    first = store.acquire_lock("demo", "res:a", holder="agent", ttl_seconds=60,
+                               idempotency_key=key, serialize=_serialize)
+    second = store.acquire_lock("demo", "res:b", holder="agent", ttl_seconds=60,
+                                idempotency_key=key, serialize=_serialize)
+
+    assert first.replay_body is None
+    assert second.replay_body is None
+    assert first.result.resource == "res:a"
+    assert second.result.resource == "res:b"
+    assert second.result.fence != first.result.fence
+    assert store.get_lock("demo", "res:a").holder == "agent"
+    assert store.get_lock("demo", "res:b").holder == "agent"
+
+    # And reusing the SAME key for the SAME resource again IS a legitimate
+    # replay -- scoping must not have broken the intended idempotent path.
+    replay = store.acquire_lock("demo", "res:a", holder="agent", ttl_seconds=60,
+                                idempotency_key=key, serialize=_serialize)
+    assert replay.replay_body == _serialize(first.result)
+    assert replay.result is None
+
+
+def test_direct_storage_second_holder_reusing_a_key_is_never_handed_a_foreign_lease(store):
+    """A SECOND holder reusing the FIRST holder's raw ``idempotency_key`` on the
+    SAME resource, calling ``acquire_lock`` directly, must take the real
+    conditional-write path and be refused with ``LockHeld`` -- never replayed
+    the first holder's stored 201/200 as if it were its own lease. An
+    endpoint scoped only by (project, "lock-acquire", key) -- i.e. NOT also
+    by holder -- would hand the second holder a lease it never actually
+    acquired."""
+    key = "shared-key"
+    first = store.acquire_lock("demo", RES, holder="agent-one", ttl_seconds=300,
+                               idempotency_key=key, serialize=_serialize)
+    assert first.replay_body is None
+    assert first.result.holder == "agent-one"
+
+    with pytest.raises(LockHeld) as exc:
+        store.acquire_lock("demo", RES, holder="agent-two", ttl_seconds=300,
+                           idempotency_key=key, serialize=_serialize)
+    assert exc.value.holder == "agent-one"
+    assert exc.value.fence == first.result.fence
+    assert store.get_lock("demo", RES).holder == "agent-one"
+
+
+# --- bounded key length / parity (LOCK-idem-scope) ------------------------- #
+def test_acquire_idem_endpoint_is_a_fixed_length_regardless_of_input_size():
+    """``LOCK_ACQUIRE_ENDPOINT + ':' + sha256-hex`` is a FIXED 77 chars, for
+    short input as much as for max-length input -- this is what keeps
+    ``IDEM#<endpoint>#<key>`` inside DynamoDB's 1024-byte sort-key cap
+    (``app/storage/locks.py:acquire_idem_endpoint``)."""
+    short = acquire_idem_endpoint("a", "b")
+    long_ = acquire_idem_endpoint("h" * LOCK_HOLDER_MAX_LEN,
+                                  "r" * LOCK_RESOURCE_MAX_LEN)
+    assert len(short) == 77
+    assert len(long_) == 77
+    assert short != long_
+
+
+def test_acquire_idem_endpoint_encoding_prevents_field_aliasing():
+    """Two distinct (holder, resource) pairs must never share one idempotency
+    scope, or the mutex bug comes straight back by another route.
+
+    The encoding is LENGTH-PREFIXED rather than merely separator-joined, and the
+    second case below is why: ``resource`` is charset-restricted, but ``holder``
+    is validated for LENGTH ONLY (``app/schemas.py``), so a holder containing the
+    separator byte would make a bare join ambiguous. Length-prefixing is
+    injective for arbitrary input, which is what lets the storage layer promise
+    safety to ANY caller rather than only to callers the HTTP layer validated."""
+    # A caller-chosen separator inside either field.
+    assert acquire_idem_endpoint("a:b", "c") != acquire_idem_endpoint("a", "b:c")
+    # The NUL byte itself -- reachable in `holder`, which has no charset rule.
+    assert acquire_idem_endpoint("a\x00b", "c") != acquire_idem_endpoint("a", "b\x00c")
+    # Empty fields must not alias either.
+    assert acquire_idem_endpoint("", "ab") != acquire_idem_endpoint("a", "b")
+
+
+def test_acquire_with_max_length_resource_and_holder_and_a_long_client_key_succeeds(store):
+    """A real acquire at the boundary sizes must not overflow either backend's
+    indexed key. On DynamoDB, a regression here surfaces as a
+    ``ValidationException`` (the item's sort key, ``IDEM#<endpoint>#<key>``,
+    would exceed 1024 bytes) rather than a granted lease -- the fixed-length
+    hashed endpoint is what keeps this well inside the cap regardless of how
+    long the resource/holder/client key are."""
+    resource = "r" * LOCK_RESOURCE_MAX_LEN
+    assert len(resource.encode("utf-8")) <= LOCK_RESOURCE_MAX_BYTES
+    holder = "h" * LOCK_HOLDER_MAX_LEN
+    # Sort-key budget check, spelled out rather than just trusted: PK/SK
+    # segment is "IDEM#" + endpoint(77) + "#" + key, capped at 1024 bytes.
+    long_key = "k" * 900
+    assert len("IDEM#") + 77 + 1 + len(long_key) <= 1024
+
+    outcome = store.acquire_lock("demo", resource, holder=holder,
+                                 ttl_seconds=60, idempotency_key=long_key,
+                                 serialize=_serialize)
+    assert outcome.replay_body is None
+    dto = outcome.result
+    assert dto.resource == resource
+    assert dto.holder == holder
+
+    got = store.get_lock("demo", resource)
+    assert got.resource == resource
+    assert got.holder == holder
+
+    # And a replay with the SAME (holder, resource, key) at these boundary
+    # sizes must still work -- the point of the fixed-length hash.
+    replay = store.acquire_lock("demo", resource, holder=holder,
+                                ttl_seconds=60, idempotency_key=long_key,
+                                serialize=_serialize)
+    assert replay.replay_body == _serialize(dto)
 
 
 # --- Option A1: one row per resource, mutated in place (Postgres) --------- #

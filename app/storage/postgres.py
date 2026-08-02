@@ -1001,8 +1001,12 @@ class PostgresBackend:
         # every ORM object in the session, so touching project.id afterwards
         # would silently re-issue a SELECT.
         pid = project.id
+        # Scoped to (holder, resource) INSIDE the adapter, so the mutex-safety of
+        # a replay does not depend on any caller remembering to pre-scope its key
+        # (L.acquire_idem_endpoint explains the scoping and the hashing).
+        idem_endpoint = L.acquire_idem_endpoint(holder, resource)
         if idempotency_key:
-            existing = lookup_idempotent(pid, "lock-acquire", idempotency_key)
+            existing = lookup_idempotent(pid, idem_endpoint, idempotency_key)
             if existing is not None:
                 return IdempotentOutcome(replay_body=existing.response_json,
                                          replay_status=existing.status_code)
@@ -1103,7 +1107,7 @@ class PostgresBackend:
 
         dto = _lock_dto(resource, row, now=now, is_new=int(row["fence"]) == fence)
         if idempotency_key and serialize is not None:
-            store_idempotent(pid, "lock-acquire", idempotency_key,
+            store_idempotent(pid, idem_endpoint, idempotency_key,
                              serialize(dto), 201 if dto.is_new else 200)
         db.session.commit()
         # After the commit: the lease is held whatever logging does next. Raw row
