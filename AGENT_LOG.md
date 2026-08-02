@@ -3104,3 +3104,74 @@ Claude-Session: https://claude.ai/code/session_01MZTZvvdGZHimCTEj1KJmEd
   worktree (`/home/mike/wt-idem`), never in the shared tree, with a private DB and DynamoDB port.
 - **Files:** `app/idempotency.py`, `app/blueprints/locks.py`, `tests/test_idempotency.py`,
   `DECISIONS.md`, `AGENT_LOG.md`.
+
+## LOCK-holder-bytes — a UTF-8 byte cap on the resource-lease `holder` (task `f4f36dca`, P2)
+
+- **Task (one sentence):** mirror `_lock_resource_byte_length` for `holder`, whose `LOCK_HOLDER_MAX_LEN`
+  (200) counts CHARACTERS and therefore admitted up to 800 UTF-8 bytes.
+- **Where the bound actually had to go.** The body `holder` is IGNORED whenever auth is on — in
+  production the value comes from `_verified_holder()` (the Cognito token), so a validator wired only
+  to `LockAcquireIn.holder` would never have fired on the deployed server. `validate_lock_holder`
+  (`app/schemas.py`) is therefore applied BOTH to the three body fields and, exactly as
+  `_path_resource` reuses `validate_lock_resource` for the `<path:resource>` URL segment, inside
+  `_holder_for_mutation` (`app/blueprints/locks.py`) — which covers the verified-identity branch and
+  the dev-only body branch. Verified-identity precedence and both fail-closed branches (401 when
+  `COGNITO_ISSUER` is set with no identity; 422 when there is no identity and no body holder) are
+  unchanged; `abort()` raises `HTTPException`, not `ValidationError`, so the new `except` cannot fall
+  through into the body path.
+- **"in both adapters" — the task text was checked, not obeyed literally.** `holder` is a plain
+  NON-KEY attribute on both backends (`app/models.py:554` `sa.Text`, unindexed; a plain item attribute
+  at `app/storage/dynamo.py:1506`), binds via `bindparams`/`ExpressionAttributeValues`, and is SHA-256'd
+  to a fixed 77 chars before it can reach an idempotency sort key. `app/blueprints/locks.py` is the ONLY
+  caller of `acquire_lock`/`renew_lock`/`release_lock` in the tree, so a schema+blueprint bound reaches
+  both adapters identically BY CONSTRUCTION. No adapter file was touched, and there was no 503-vs-201
+  split to close — unlike `resource`, which is the DynamoDB sort key. This is a POLICY bound /
+  defence-in-depth, and the comments now say so instead of claiming a parity fix (the first draft
+  claimed one; data-reviewer and reliability-reviewer both caught it).
+- **512, not 400.** The first implementation used 400 (2x the char cap) and dressed it up as "the same
+  char:byte ratio as resource". Four reviewers rejected that framing (1019 is `1024 - len("LOCK#")`, a
+  hard derivation; the ~2x similarity is coincidence), and data-reviewer + reliability-reviewer showed
+  400 sits BELOW the theoretical max UTF-8 size of a valid 128-character Cognito username (128 x 4 =
+  512), i.e. it could permanently 422 a legitimate principal on acquire AND renew AND release. Now a
+  literal 512 = 4 x Cognito's 128-char cap, written as a literal so raising the char cap cannot
+  silently move the byte cap. See `DECISIONS.md`.
+- **Also in this commit:** the verified branch gets its own 422 wording (the old one blamed a body field
+  the caller is told is IGNORED) and one `logger.warning` recording LENGTHS ONLY — never the identity
+  string — because a rejected verified holder previously left no log, no event and no metric; the
+  deliberate non-validation of `broken_by` at `LockItem.delete` is now commented, because that is what
+  keeps admin force-break usable as the recovery path for an over-bound STORED holder; and
+  `acquire_idem_endpoint`'s byte arithmetic is updated (`12+1+512+1+1019 = 1545`) with the sturdier
+  observation that `resource` ALONE busts the cap (`12+1+0+1+1019 = 1033 > 1024`), so hashing stays
+  mandatory regardless of what `holder` is bounded to.
+- **Chain:** implementer -> test-engineer -> reviewer -> security -> data-reviewer -> reliability-reviewer,
+  then a second implementer/test-engineer pass for the review fixes and a security DELTA re-audit of the
+  new log line + message. Verdicts: SHIP / NO BLOCK / PASS / SHIP, no P0 or P1 from any of the six.
+  documentation NOT invoked, deliberately: `AGENTS_API.md` is another agent's file this loop, and it
+  never documented `resource`'s 1019-byte cap either, so the docs stay internally consistent by being
+  left alone — surfacing BOTH byte caps in `/openapi.json` + `AGENTS_API.md` is filed as a follow-up.
+- **Tests (mine, BOTH backends — Postgres 16 @127.0.0.1:55432 db `specserver_t2`, DynamoDB Local @8001,
+  `TEST_BACKENDS=postgres,dynamodb`):** `tests/test_locks_holder_bytes.py` **28 passed** (7 unit + the
+  HTTP cases under both params). Wider `-k "lock or concurren or reserv or claim"`: **349 passed, 6
+  skipped**. The reviewer separately ran the full suite on branch vs base `f305f4f` on the 400-byte
+  version: 999 -> 1018 passed, i.e. the delta was exactly the new tests, no pre-existing test changed
+  state. Vectors assert their own byte counts inline so they cannot drift: 512-byte PASS, exact
+  513-byte FAIL, and a 180-char/540-byte case that is UNDER the char cap and OVER the byte cap, which
+  proves it is the byte validator firing rather than `validate.Length`.
+- **Follow-ups discovered (NOT done here, all recorded on the server):** (1) `_lock_resource_byte_length`
+  and its new holder twin both raise an UNHANDLED `UnicodeEncodeError` -> 500 on a lone surrogate
+  (pre-existing on `resource`; there is no generic `Exception` handler in `create_app`). (2)
+  `LockQuery.holder` (the `?holder=` filter) has NO validator at all, not even the char cap. (3) A
+  renew/release rejection is a 422, but the lease retry contract is `409 lock_not_held` — an agent
+  branching on 409 will not recognise it. (4) Neither byte cap appears in `/openapi.json` or
+  `AGENTS_API.md`. (5) P1, adjacent and pre-existing: `ClaimNextIn.agent` / `TaskIn.owner` /
+  `TaskPatch.owner` have NO length bound and `owner` IS a DynamoDB GSI2 partition key
+  (`P#<slug>#OWN#<owner>`, 2048-byte cap) — a live 503-vs-201 split, exactly what
+  `LOCK_RESOURCE_MAX_BYTES` exists to prevent. (6) reliability-reviewer confirmed LIVE that
+  `infra/terraform/lock_alarms.tf` is written but NOT applied — `describe-alarms --alarm-name-prefix
+  spec-server` returns `[]` — so no lease anomaly is alarmed in production today.
+- **Base check:** branched from `f305f4f`; `git merge-base --is-ancestor f305f4f HEAD` exited 0 before
+  writing code and again immediately before committing. Worked in a dedicated worktree
+  (`scratchpad/wt-f4f36dca`), never in the shared tree, with a private database (`specserver_t2`) and a
+  private DynamoDB Local port (8001), both torn down after.
+- **Files:** `app/schemas.py`, `app/blueprints/locks.py`, `app/storage/locks.py`,
+  `tests/test_locks_holder_bytes.py`, `DECISIONS.md`, `AGENT_LOG.md`.

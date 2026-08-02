@@ -1615,3 +1615,43 @@ boot-time assertion over an empty string that lets the service start and misbeha
   REJECTED as unimplementable without reintroducing the split: on DynamoDB the replay `GetItem`
   itself is what raises `ValidationException`, so there is no way to look for the row without
   hitting the very error the cap exists to avoid.
+
+## LOCK-HOLDER-BYTES — 2026-08-02 — `LOCK_HOLDER_MAX_BYTES` is 512 (4 x Cognito's username cap), and it is a POLICY bound, not a parity fix
+
+  `LOCK_HOLDER_MAX_LEN` (200) counts CHARACTERS, so a resource-lease `holder` could carry up to 800
+  UTF-8 bytes. The obvious mirror of `_lock_resource_byte_length` was 400 ("2x the char cap, like
+  resource's 1019/500"), and that framing was wrong twice over. First, `LOCK_RESOURCE_MAX_BYTES` is
+  `1024 - len("LOCK#")` — a HARD DynamoDB sort-key derivation, because `resource` IS the sort key —
+  whereas `holder` is a plain non-key, unindexed attribute on both backends and is SHA-256'd to a
+  fixed 77 chars before it can reach an idempotency sort key. There is no key limit, no index-entry
+  limit, and therefore NO 503-vs-201 divergence for `holder` at any length either backend will
+  accept: the bound is defence-in-depth, and pretending otherwise would mislead the next person who
+  adds a holder-scoped GSI. Second, 400 is BELOW the widest LEGITIMATE holder: Cognito caps usernames
+  at 128 characters over a charset that admits 4-byte code points, so a valid principal could be 512
+  bytes — and because `holder` is derived from the token and `_holder_for_mutation` guards acquire,
+  renew AND release, such a principal would be permanently 422'd with no client-side remedy.
+  So: a literal `512`, documented as 4 x 128, chosen precisely so that no valid verified identity can
+  ever be rejected and the validator can in practice only fire on a body-supplied holder (auth-off /
+  shared-API-key dev mode) — which is the input class that deserves bounding. Written as a literal,
+  not `2 * LOCK_HOLDER_MAX_LEN`, so raising the character cap cannot silently move the byte cap.
+  Rejected: TRUNCATING an over-bound holder instead of rejecting it. `holder` is the equality
+  predicate in both adapters' mutual-exclusion conditions (`#holder = :holder` on DynamoDB, the
+  `WHERE` clause on Postgres), so truncation would map two distinct principals onto one holder string
+  and let agent A renew or release agent B's lease — trading a nuisance for a real concurrency-invariant
+  hole. Rejected: hashing the holder — it preserves injectivity but destroys the human-readable
+  "held by deploy-coordinator" that the 409 body and `_verified_holder`'s own docstring bank on.
+  Rejected: adding `min=1` to `LOCK_HOLDER_VALIDATORS` for symmetry with `LOCK_RESOURCE_VALIDATORS` —
+  `holder` is `allow_none=True` (omitting it is how you ask the server to derive it), and non-emptiness
+  of a supplied value is already enforced post-`.strip()` in the blueprint.
+  Accepted caveat, chosen deliberately rather than by omission: because the bound is applied on ALL
+  THREE verbs, a lease whose STORED holder is over the cap can be neither renewed nor released by its
+  own holder — it strands until TTL. Reliability review reproduced this end-to-end. It is accepted on
+  two independent backstops, both verified: expiry is enforced inline by the conditional write on every
+  acquire, so the lease is stealable within `LOCK_MAX_TTL` (3600 s); and admin force-break deliberately
+  does NOT validate `broken_by`, so an operator can clear it immediately (204, then 201 for the next
+  acquirer). That non-validation is now commented at `LockItem.delete` precisely so a future
+  "consistency" refactor hoisting validation into `_verified_holder()` does not silently delete the only
+  immediate recovery path. The alternative — dropping the validators from `LockRenewIn`/`LockReleaseIn`
+  since only acquire WRITES a holder — was considered and rejected as the weaker contract: it would
+  leave the rule set self-inconsistent to save a failure mode that 512-vs-Cognito's-128 already makes
+  unreachable for any real principal.

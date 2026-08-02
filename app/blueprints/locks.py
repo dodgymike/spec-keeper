@@ -56,6 +56,7 @@ from ..schemas import (
     LockQuery,
     LockReleaseIn,
     LockRenewIn,
+    validate_lock_holder,
     validate_lock_resource,
 )
 
@@ -116,7 +117,24 @@ def _holder_for_mutation(data: dict) -> str:
     spoofed holder to cross — the field is the only identity available at all."""
     holder = _verified_holder()
     if holder:
-        return holder
+        # Validated even though it is not client-controlled: this IS the path that
+        # actually populates ``holder`` in production, so a bound that fired only on
+        # the dev-only body field would never fire at all. It is a POLICY bound with
+        # no key-length constraint behind it on either backend (see
+        # ``LOCK_HOLDER_MAX_BYTES`` in schemas.py); ``_path_resource`` below, by
+        # contrast, guards a REAL 1024-byte DynamoDB sort-key split.
+        try:
+            return validate_lock_holder(holder)
+        except ValidationError as exc:
+            current_app.logger.warning(
+                "lock holder rejected: %d chars, %d bytes",
+                len(holder), len(holder.encode("utf-8", "replace")),
+            )
+            abort(422, message=(
+                "Verified caller identity is not a usable lease holder: "
+                f"{exc.messages} — this is derived from your token, not from your "
+                "request body, so it is an identity-provider configuration problem."
+            ))
     if current_app.config.get("COGNITO_ISSUER"):
         abort(401, message="No verified caller identity to hold a lease with.")
     holder = (data.get("holder") or "").strip()
@@ -125,7 +143,15 @@ def _holder_for_mutation(data: dict) -> str:
             "'holder' is required when the server has no verified caller identity "
             "(auth disabled, or shared-API-key mode)."
         ))
-    return holder
+    try:
+        # Defence in depth: every schema that accepts a body ``holder`` already
+        # carries ``LOCK_HOLDER_VALIDATORS``, so this branch is currently
+        # unreachable in practice. Kept so a future schema that drops the
+        # validator still fails closed here instead of reaching the adapters
+        # unvalidated.
+        return validate_lock_holder(holder)
+    except ValidationError as exc:
+        abort(422, message=f"Invalid holder: {exc.messages}")
 
 
 # The acquire's ``Idempotency-Key`` cap NO LONGER lives here. This blueprint
@@ -280,6 +306,12 @@ class LockItem(MethodView):
         # The fix belongs in the storage layer, where §4.8 already sanctions
         # bundling break+event into one transaction / TransactWriteItems.
         previous = current_app.storage.get_lock(slug, resource)
+        # Deliberately bypasses ``validate_lock_holder``/``LOCK_HOLDER_MAX_BYTES``:
+        # this is what keeps force-break working as the recovery path for a lease
+        # whose STORED holder is over the bound (acquired before the bound existed,
+        # or under a since-lowered cap) — break (204), then another agent acquires
+        # (201). Routing this through validation would make force-break unusable on
+        # exactly the leases it exists to recover. Do not "fix" this by validating.
         broken_by = _verified_holder() or "local-admin"
         reason = args.get("reason")
         current_app.storage.break_lock(

@@ -448,6 +448,59 @@ def validate_lock_resource(value: str) -> str:
     return value
 
 
+#: ``LOCK_HOLDER_MAX_LEN`` (200) counts CHARACTERS, so without a separate byte cap a
+#: holder could be up to 800 UTF-8 bytes. Unlike ``LOCK_RESOURCE_MAX_BYTES`` — a HARD
+#: limit, because ``resource`` is the DynamoDB sort key ``LOCK#<resource>`` and a sort
+#: key is capped at 1024 bytes — ``holder`` is a plain NON-KEY attribute on both
+#: backends (``sa.Text``, unindexed, ``app/models.py:554`` on Postgres; a plain item
+#: attribute, ``app/storage/dynamo.py:1506``, on DynamoDB), and it is SHA-256'd to a
+#: fixed 77 characters before it can reach an idempotency sort key
+#: (``acquire_idem_endpoint``). There is therefore no external limit to derive from,
+#: and no backend divergence at 800 bytes: this is a POLICY bound / defence-in-depth,
+#: not a parity fix.
+#:
+#: The literal below is chosen as 4x Cognito's 128-CHARACTER username maximum — the
+#: widest legitimate server-derived holder (Cognito usernames admit 4-byte UTF-8 code
+#: points, e.g. emoji). That is what makes the bound safe to apply to the VERIFIED
+#: identity: no valid Cognito principal can trip it, so in practice it can only ever
+#: reject a body-supplied holder (the dev-only / shared-API-key path) — exactly the
+#: input class that deserves bounding. Written as a literal, not an expression over
+#: ``LOCK_HOLDER_MAX_LEN``, so raising the character cap can never silently move the
+#: byte cap.
+LOCK_HOLDER_MAX_BYTES = 512
+
+
+def _lock_holder_byte_length(value: str) -> None:
+    """Validator: the UTF-8 encoding fits the holder's byte budget."""
+    if len(value.encode("utf-8")) > LOCK_HOLDER_MAX_BYTES:
+        raise ValidationError(
+            f"Holder must be at most {LOCK_HOLDER_MAX_BYTES} bytes when UTF-8 encoded."
+        )
+
+
+#: The full rule set for holder, shared so the body field and the server-derived
+#: identity (``_holder_for_mutation``) cannot drift apart.
+#:
+#: Deliberately no ``min=1`` here: the field is ``allow_none=True`` (a caller may
+#: omit ``holder`` entirely and let the server derive it), and non-emptiness of a
+#: *provided* value is enforced post-``.strip()`` in the blueprint instead. Do not
+#: "fix" this by adding ``min=1``.
+LOCK_HOLDER_VALIDATORS = [
+    validate.Length(max=LOCK_HOLDER_MAX_LEN),
+    _lock_holder_byte_length,
+]
+
+
+def validate_lock_holder(value: str) -> str:
+    """Apply :data:`LOCK_HOLDER_VALIDATORS`; raise ``ValidationError`` on a
+    bad holder. Used by ``LockAcquireIn.holder``/``LockRenewIn.holder``/
+    ``LockReleaseIn.holder`` (body) and, via the blueprint, by
+    ``_holder_for_mutation`` for the server-derived identity too."""
+    for check in LOCK_HOLDER_VALIDATORS:
+        check(value)
+    return value
+
+
 #: A fence is the value of an atomic counter, so it is small — but it is compared
 #: inside a DynamoDB ``ConditionExpression``, and DynamoDB numbers carry only 38
 #: digits of precision. An absurd 40-digit fence would raise inside boto3's
@@ -488,7 +541,7 @@ class LockAcquireIn(Schema):
                       metadata={"description":
                                 "Free-form 'why am I holding this', shown to whoever is blocked."})
     holder = fields.Str(allow_none=True,
-                        validate=validate.Length(max=LOCK_HOLDER_MAX_LEN),
+                        validate=LOCK_HOLDER_VALIDATORS,
                         metadata=_HOLDER_DEV_ONLY)
 
 
@@ -503,7 +556,7 @@ class LockRenewIn(Schema):
     ttl_seconds = fields.Int(allow_none=True, metadata={
         "description": "New TTL from now (default LOCK_DEFAULT_TTL, clamped to LOCK_MAX_TTL)."})
     holder = fields.Str(allow_none=True,
-                        validate=validate.Length(max=LOCK_HOLDER_MAX_LEN),
+                        validate=LOCK_HOLDER_VALIDATORS,
                         metadata=_HOLDER_DEV_ONLY)
 
 
@@ -512,7 +565,7 @@ class LockReleaseIn(Schema):
                        validate=validate.Range(min=1, max=LOCK_FENCE_MAX),
                        metadata={"description": "The fence from your acquire response."})
     holder = fields.Str(allow_none=True,
-                        validate=validate.Length(max=LOCK_HOLDER_MAX_LEN),
+                        validate=LOCK_HOLDER_VALIDATORS,
                         metadata=_HOLDER_DEV_ONLY)
 
 
