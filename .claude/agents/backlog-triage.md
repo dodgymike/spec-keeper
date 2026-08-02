@@ -230,13 +230,33 @@ Fold these into how you dispatch and how you read reports.
 - **The resource lease is ADVISORY.** It coordinates agents that call the API. It does not stop one
   that doesn't, nor a paused holder that wakes after expiry. Never dispatch work that treats it as a
   safety guarantee.
-- **Tests need a real Postgres and DynamoDB Local; `docker` here is a broken snap wrapper.** The
-  standby is embedded Postgres on `:55432` plus DynamoDB Local jars. **Give every concurrent agent
-  its own database name AND its own DynamoDB port** — concurrent runs against one DynamoDB Local
-  collide on table lifecycle and produce phantom failures that vanish on a clean run.
-- **There is no JS runtime on this box, and CI has no node job.** UI changes cannot be typechecked
-  or built, locally or in CI. Dispatch UI work knowing its verification is hand-inspection only, say
-  so in the report, and do not let a sub-agent claim a `tsc` run it could not have performed.
+- **`docker` looks broken here and is not — only the snap CLI wrapper is.** The bare `docker`
+  command fails with `cannot create user data directory: .../snap/docker/3505: Not a directory`.
+  The daemon is healthy and the real binary works: **`/snap/docker/current/bin/docker`** (or the API
+  socket at `/var/run/docker.sock`). Use that for the Postgres + DynamoDB Local test stack and for
+  container builds. **Give every concurrent agent its own database name AND its own DynamoDB port**
+  — concurrent runs against one DynamoDB Local collide on table lifecycle and produce phantom
+  failures that vanish on a clean run.
+- **The SPA CAN be built and typechecked here — via that same docker path.** `node:20-slim` is
+  already in the local image list, and `npm run build` is `tsc --noEmit && vite build`, so a build
+  IS the typecheck:
+
+      /snap/docker/current/bin/docker run --rm -v "$REPO/ui":/app -w /app node:20-slim \
+        sh -c "npm ci && npm run typecheck && npm test && npm run build"
+
+  Run it **as root** (no `-u`) — `ui/node_modules` and `ui/dist` are left root-owned by these runs,
+  so a non-root `npm ci` fails on permissions. `ui/.env.production` is auto-loaded by Vite, so do
+  not pass `VITE_*` by hand; after a build, confirm the bundle baked the real API host rather than
+  `localhost`. **So there is no excuse for shipping UI work unverified** — require the typecheck and
+  vitest run, and never let a sub-agent claim a `tsc` run it did not perform.
+- **CI still has no node job** (`.github/workflows/ci.yml` declares a single `test` job with no node
+  step), so nothing downstream catches a UI type error even though the tooling exists locally. That
+  gap is filed as a P1; until it closes, the local build is the only gate.
+- **The meta-lesson, which is worth more than either bullet above: a tool that appears broken may be
+  broken only at the wrapper.** "There is no JS runtime here" was asserted, propagated into agent
+  prompts and commit messages, and used to justify shipping UI changes on hand-inspection — while a
+  working node image sat in the local image list the whole time. Before you record "X is impossible
+  here" and let sub-agents plan around it, spend one command proving it.
 - **Check the premise before building.** Several tasks here are conditional ("only if X's measured
   numbers justify it", "do NOT provision while Jira is prod-disabled"). Make the sub-agent establish
   X first; a deliberate, justified non-implementation is a valid completion.
