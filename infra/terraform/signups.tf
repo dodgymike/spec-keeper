@@ -57,9 +57,31 @@ variable "signup_ratelimit_window_seconds" {
 }
 
 variable "signup_validate_base_url" {
-  description = "Base URL the magic-link validation link is built from (e.g. https://spec.elasticninja.com). The worker appends /validate?token=<link>. Empty => the worker uses a relative link (dev)."
+  description = <<-EOT
+    Base URL the magic-link validation link is built from. The signup worker
+    appends the literal path `/validate?token=<link>` (signup_worker_lambda/
+    handler.py:131), so this MUST be a prefix that makes `<base>/validate` a real,
+    reachable, UNAUTHENTICATED URL.
+
+    Default is the API origin PLUS the `/api/v1` prefix, i.e. the link resolves to
+    https://api.spec.elasticninja.com/api/v1/validate?token=... — the actual
+    redeem route (app/blueprints/signup.py:182, API-Gateway route
+    "GET /api/v1/validate" in apigw.tf:253, authorization NONE).
+
+    NOT the SPA origin. The SPA (ui/src/App.tsx) serves /join, /enroll and
+    /request but has NO /validate route and no page that consumes the redeem
+    response, so https://spec.elasticninja.com/validate?token=... resolves to the
+    CloudFront 404->/index.html fallback and silently renders the sign-in screen
+    without redeeming the token. Verified live 2026-07-26: SPA /validate => 200
+    text/html (index fallback); api .../api/v1/validate => 200 application/json
+    {"outcome":"invalid"} for a bogus token. Flip this to the SPA origin ONLY
+    after a real /validate page ships in the SPA.
+
+    Empty => the worker emails an UNCLICKABLE relative link (`/validate?token=`),
+    which is exactly the outage this default fixes. Never set it empty in prod.
+  EOT
   type        = string
-  default     = ""
+  default     = "https://api.spec.elasticninja.com/api/v1"
 }
 
 variable "signup_resend_cap" {

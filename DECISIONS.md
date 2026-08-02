@@ -1389,3 +1389,91 @@ validator should be derived from those config knobs. The UI call site carries an
   to beat. The alternative fix (make `set_status` close the lease for terminal statuses, so the
   existing guard would suffice) is the tidier one but changes an existing endpoint's behaviour, so it
   was left as a follow-up: this task adds a guard term, it does not redefine `set_status`.
+---
+
+## LINKBASE-1 — the two email link bases: `/join` goes to the SPA, `/validate` goes to the API
+
+**Context.** Every signup-confirmation email and every approve-to-join email leaving production
+carried an **unclickable relative URL**. Two independent instances of one class:
+
+- `infra/terraform/signup_worker_lambda/handler.py:131` —
+  `f"{base}/validate?token={link}" if base else f"/validate?token={link}"`, where `base` comes from
+  `SIGNUP_VALIDATE_BASE_URL`. Terraform wired that var to `var.signup_validate_base_url`, whose
+  **default was `""`** (`infra/terraform/signups.tf:59-63` pre-change) and which `terraform.tfvars`
+  never overrode. So the truthiness test failed and the relative branch was live.
+- `app/blueprints/admin.py:1229` — the same shape for `INVITE_JOIN_BASE_URL`, which had **no
+  Terraform presence at all**: no variable, no env entry on any function. `app/config.py:66`'s
+  `""` default was therefore the production value.
+
+Verified live 2026-07-26 (`aws lambda get-function-configuration`): `SIGNUP_VALIDATE_BASE_URL`
+present-but-length-0 on both `spec-server-dev-api` and `spec-server-dev-signup-worker`;
+`INVITE_JOIN_BASE_URL` absent from both.
+
+**Decision 1 — `INVITE_JOIN_BASE_URL = https://spec.elasticninja.com` (the SPA origin).**
+`/join` is a genuine client-side route rendered outside the auth gate (`ui/src/App.tsx:106` ->
+`ui/src/pages/JoinPage.tsx`, which reads `?code` at line 33), and CloudFront maps 403/404 ->
+`/index.html` (`infra/terraform/cloudfront.tf:295-304`) so the deep link boots the SPA. Verified:
+`GET https://spec.elasticninja.com/join?code=probe` -> `200 text/html`.
+
+**Decision 2 — `SIGNUP_VALIDATE_BASE_URL = https://api.spec.elasticninja.com/api/v1`, NOT the SPA
+origin.** This contradicts the obvious symmetry, deliberately. The worker appends the literal
+`/validate`, and:
+
+- The SPA has **no `/validate` route** and no page anywhere that consumes the redeem response.
+  `App.tsx` special-cases `/join`, `/enroll` and `/request` only; nothing in `ui/src` references
+  `outcome` from `/api/v1/validate`; the UI bucket holds no `validate` object. So
+  `https://spec.elasticninja.com/validate?token=...` returns `200 text/html` — but that is the
+  CloudFront 404->index fallback, which silently renders the **sign-in screen** and never redeems
+  the token. Pointing at the SPA would have swapped one broken link for a subtler broken link.
+- The redeem endpoint is `GET /api/v1/validate` (`app/blueprints/signup.py:182`, API-Gateway route
+  at `infra/terraform/apigw.tf:253`, authorization `NONE`). Verified:
+  `GET https://api.spec.elasticninja.com/api/v1/validate?token=probe` -> `200 application/json`
+  `{"outcome":"invalid"}`. A top-level browser navigation to it passes the SEC-EDGE-1 origin lock
+  (`ORIGIN_LOCK_MODE=enforce`) because the Cloudflare Transform Rule injects the header at the edge
+  — the probe returned 200, not 403 — and CORS is irrelevant to a navigation.
+
+So `<base>/validate` must be the API origin **plus the `/api/v1` prefix**. The cost is UX: the user
+lands on a bare JSON body instead of a styled confirmation page. That is strictly better than a
+link that does nothing, and it is reversible — **follow-up: ship a real `/validate` page in the SPA
+that calls `GET /api/v1/validate` and renders the outcome, then flip this var to the SPA origin.**
+Both the variable description and the README row record that ordering so nobody "fixes the
+asymmetry" and re-breaks the flow.
+
+**Decision 3 — which function gets which var.** `INVITE_JOIN_BASE_URL` is app-Lambda **only** (the
+worker builds no join links). `SIGNUP_VALIDATE_BASE_URL` is only *read* by the worker: `app/config.py`
+declares the key but **no app code path consumes it**, so the copy at `infra/terraform/lambda.tf` is
+dead config. It was **kept**, wired to the same variable, rather than removed as `SIGNUP_PEPPER` was
+in `fb83a7b` — a URL has no stored-data cutover hazard (unlike a pepper, where `pk = SIGNUP#<hash>`
+makes divergence destructive), so the footgun that justified deleting the pepper does not exist here,
+and deleting it is hygiene that does not belong in an outage fix. The comment at the call site says so.
+
+**Blast radius of the apply: inert.** `UpdateFunctionConfiguration` does not invoke anything, and
+`environment` is the only attribute in the diff (`source_code_hash` unchanged, byte-identical zip).
+At plan time both SQS queues were empty (intake and DLQ: 0 visible / 0 in-flight / 0 delayed), so
+nothing drains. The signups table holds 3 rows, all `sk=PROFILE status=requested`, and **no `TOKEN`
+rows survive** (24h TTL reaped them) — so nothing is re-emailed and nothing is re-redeemed. Those 3
+have `resend_count=0` against a cap of 3, so each can self-heal by re-submitting `/request`, which
+mints a fresh token and sends a now-working link (`handler.py:214-218`).
+
+**Sibling sweep (the point of the exercise).** Swept every Lambda env var against both axes —
+present-but-empty, and read-by-code-but-absent — across all seven `spec-server-dev-*` functions.
+Exactly **three** members of this class exist, no more: the two fixed here, plus
+`SIGNUP_ALLOWED_ORIGINS` (empty on the app Lambda). The third is **latent, not live**:
+`SIGNUP_ENFORCE_ORIGIN=false` today, and `_origin_ok` **fails open** on an empty list
+(`app/blueprints/signup.py:76-78`, `if not allowed: return True`) — so turning the origin guard on
+without also populating the allow-list would silently enforce nothing rather than lock users out.
+That is a security control that can be switched on and appear to work while doing nothing; it should
+be a validated pair, not two independent knobs. Everything else that is absent has a **correct
+non-empty in-code default** (`ENROLL_BASE_URL`/`ENROLL_API_BASE` already carry the production
+origins, which is exactly the pattern these two should have followed), a documented computed
+fallback (`SIGNUP_RATELIMIT_DEGRADE_MAX` = `SIGNUP_RATELIMIT_MAX * 10`), an intentional disable
+(`JIRA_*`, per `cf83e03`), or a higher layer that owns the behaviour (`CORS_ORIGINS` empty is fine —
+API Gateway supplies CORS; verified `access-control-allow-origin: https://spec.elasticninja.com` on
+a live `GET /readyz`). The worker's empty `SIGNUP_PEPPER` remains open and out of scope
+(task `f63fe523`, needs a re-hash cutover).
+
+**The generalisable lesson.** All three instances share one root cause: **a config knob whose
+"unset" default is a silently-degraded mode rather than a loud failure.** `""` -> relative link,
+`""` -> guard disabled. The knobs that avoided the bug (`ENROLL_BASE_URL`) did so by defaulting to
+the real production value. For anything that is not genuinely optional, prefer a real default or a
+boot-time assertion over an empty string that lets the service start and misbehave.
