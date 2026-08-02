@@ -294,6 +294,10 @@ curl -s -H 'Content-Type: application/json' \
 - **Force-break is admin-only.** `DELETE /projects/{slug}/locks/{resource}` requires the platform
   admin group; agents must never call it — a wedged holder is already handled by TTL +
   steal-on-expiry, and force-breaking someone else's live lease is a human decision.
+- **`Idempotency-Key` on acquire is capped at 255 bytes (UTF-8)** — the same shared bound as
+  `claim-next`/`reservations`; see "Make claim/reserve safe to retry (idempotency)" above for the
+  exact `422` body and rationale. Among the lock routes, only the acquire (`POST /locks`) reads the
+  header; `renew`, `release`, `GET`, and the admin `DELETE` do not.
 
 **A held lease — `409`:**
 
@@ -648,6 +652,30 @@ curl -s -X POST $B/projects/corsearch/tasks/claim-next \
   -d '{"agent":"alice"}'
 # Re-sending the identical request with the same key returns the SAME task.
 ```
+
+**`Idempotency-Key` is capped at 255 bytes, UTF-8-encoded — not characters.** One shared bound
+(`MAX_IDEMPOTENCY_KEY_BYTES` in `app/idempotency.py`), enforced by that module's
+`idempotency_key_from_request()` — the single function all three idempotency-guarded routes
+(`claim-next`, `POST /reservations`, and the lock acquire `POST .../locks`) read the header
+through, so the limit is identical on both backends. It exists because the raw key lands inside an
+indexed storage key on both adapters and an unbounded key previously diverged at a
+backend-and-endpoint-specific threshold: on `claim-next`/`reservations`, a Postgres request that
+should have been rejected instead silently performed the claim/reservation and returned success,
+while DynamoDB 503'd at a route-specific byte count; on the lock acquire specifically, an oversize
+Postgres key eventually failed later against the `uq_idempotency` index's own limit instead. See
+`app/idempotency.py`'s docstring and `DECISIONS.md` for the measured numbers. A key over 255 bytes
+is rejected with `422`, before anything is claimed, reserved, or leased (fail closed — the retried
+request consumes nothing):
+
+```json
+{"code": 422, "status": "Unprocessable Entity",
+ "message": "Idempotency-Key must be at most 255 bytes."}
+```
+
+Exactly 255 bytes is still accepted — the bound is `>`, not `>=`. The cap applies only to the
+routes that read `Idempotency-Key` at all: on `/locks` that is the acquire (`POST /locks`) alone —
+`GET`, `renew`, `release`, and the admin `DELETE` never read the header, so the cap does not apply
+to them.
 
 ## Agent self-enrollment (ONBOARD-2/3/8)
 

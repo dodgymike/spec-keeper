@@ -3175,3 +3175,48 @@ Claude-Session: https://claude.ai/code/session_01MZTZvvdGZHimCTEj1KJmEd
   (new), `CLAUDE.md`, `DECISIONS.md`, `AGENT_LOG.md`.
 - **Base check:** branched from `f305f4f`; `git merge-base --is-ancestor f305f4f HEAD` exited 0
   immediately before committing — verified with the script this task adds.
+## 2026-08-02 — LOCK-9-doc: document the Idempotency-Key 255-byte cap in AGENTS_API.md (task 78dc9a42)
+
+- **Task:** "Document the Idempotency-Key 255-byte cap on POST /locks in AGENTS_API.md." Picked up
+  because `documentation` was not invoked in the parent `2fc43b1` (task c0a0e5a9): `AGENTS_API.md`
+  was outside that run's owned-file set while parallel agents worked. Docs-only — no app code touched.
+- **Verified against code before writing a word** (per this project's history of docs asserting a
+  control from the wrong component):
+  - The enforcing component is `app/idempotency.py::idempotency_key_from_request()`, NOT
+    `app/blueprints/locks.py` — the latter only re-exports the constant
+    (`_acquire_idempotency_key = idempotency_key_from_request`, `app/blueprints/locks.py:47-49,140`).
+  - Cap is genuinely **255 bytes, UTF-8-encoded** (`MAX_IDEMPOTENCY_KEY_BYTES`,
+    `app/idempotency.py:37`) — the task title's number checked out, not just assumed. Check is
+    `len(key.encode("utf-8")) > MAX...` (`:90`), so exactly 255 is accepted (boundary is `>`, not
+    `>=`) — confirmed by `tests/test_idempotency.py::test_..._accepts_the_boundary_value` and
+    `tests/test_locks_api.py:469-474`.
+  - Violation: `422` with the exact body pinned in
+    `tests/test_idempotency.py:10-14` (`_LENGTH_BOUND_ERROR_BODY`) — quoted verbatim in the doc.
+  - Applies to `claim-next`, `POST /reservations`, and `POST /locks` (acquire) — the three routes
+    that call the shared function. Among the six lock routes, only the acquire calls it; `GET`
+    (collection/item), `renew`, `release`, and the admin `DELETE` never read the header
+    (`app/blueprints/locks.py:183,224,249,260,308,330`).
+  - Empty-string `Idempotency-Key` deliberately left UNDOCUMENTED: passes the length check (`len("")
+    == 0`), and this project's own earlier `AGENT_LOG.md` entry (2026-08-02, `LOCK-idem-central`,
+    follow-up (2)) already flags that it is then treated as absent by both adapters with zero retry
+    protection — but whether that is the intended contract or a bug is exactly what open task
+    `4969ac53` is for. Documenting a "rule" here would have pre-empted that task; omitted instead.
+- **Correction from `reviewer`:** my first draft conflated two different Postgres failure stories —
+  claimed the pre-fix Postgres behaviour on `claim-next`/`reservations` was "silently succeed, then
+  fail later" when only the *lock-acquire* route's own `uq_idempotency` index actually produced a
+  later failure (`DECISIONS.md:1541-1552`, `tests/test_locks_api.py:449-458`); `claim-next`/
+  `reservations` just succeeded (up to 3000 bytes tested, no failure observed —
+  `app/idempotency.py:66-77`). Reworded to separate the two routes' stories. `security` review: PASS,
+  no secrets/hosts/insecure examples added (one informational P2 noting the doc restates a historical,
+  now-fixed DoS-adjacent failure mode — judged fine to keep for the "why" it explains).
+- **Chain:** spec-keeper (task already `in_progress`, completed by this run) → **implementer/
+  test-engineer skipped, justified**: no application code or test changed, doc prose only, so there
+  is nothing for either to do → reviewer (PASS + 1 factual correction, applied) → security (PASS).
+- **Verification (proof):** re-read `app/idempotency.py` and `app/blueprints/locks.py` in full,
+  cross-checked every numeric/behavioural claim in the diff against `tests/test_idempotency.py` and
+  `tests/test_locks_api.py::test_an_over_long_idempotency_key_is_refused_before_any_lease_is_taken`.
+  No test run needed for a docs-only change; the proof command is the `grep`/`Read` cross-check
+  above, repeatable via:
+  `grep -n "MAX_IDEMPOTENCY_KEY_BYTES\|idempotency_key_from_request" app/idempotency.py app/blueprints/locks.py`
+- **Files:** `AGENTS_API.md`, `AGENT_LOG.md`. Branch `agent/lock9-idem-doc` off `f305f4f`
+  (`git merge-base --is-ancestor f305f4f HEAD` OK). Nothing outside the owned-file set touched.
