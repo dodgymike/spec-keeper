@@ -2995,3 +2995,57 @@ Claude-Session: https://claude.ai/code/session_01MZTZvvdGZHimCTEj1KJmEd
   flipped to `done` on the deployed server (project `spec-server`) with this commit sha, the test
   summary above, and `proof_cmd=gh workflow view ci.yml && grep -q dynamodb
   .github/workflows/ci.yml`.
+## HA-10 — `AdminApproveIn.group`'s enum follows `AUTH_GROUP_READ`/`AUTH_GROUP_WRITE` (re-application)
+
+- **Why this is a re-application, not a new task.** HA-10 (`9afd29a2-e9ab-4650-86c7-b075767a8b9d`) was
+  already `status: done` on the deployed server, but its code never reached `main` — a merge-integrity
+  gap caught by the triage loop. The reviewed implementation lived on `worktree-agent-aedc4324e94bc156b`,
+  based on the stale `51f1bac` and conflicting on `tests/test_admin_users.py`. That branch was **read for
+  reference only** (`git diff 51f1bac worktree-agent-aedc4324e94bc156b`) and deliberately **not** merged,
+  rebased, or cherry-picked; the change was re-applied by hand onto current `main` (`614d878`) and adapted
+  to the file as it exists now. `worktree-agent-aedc4324e94bc156b` is SUPERSEDED — delete it, do not merge it.
+- **Base proven before writing code and again before committing:**
+  `git merge-base --is-ancestor 614d878 ha-10-approve-group-config` → exit 0. Branch cut in its own
+  worktree, so no parallel agent's tree was touched.
+- **The bug.** `AdminApproveIn.group` validated against the hardcoded literal
+  `validate.OneOf(["spec-readers", "spec-writers"])`, but the handler's DEFAULT is config-derived
+  (`cfg.get("AUTH_GROUP_READ", "spec-readers")`, `app/blueprints/admin.py:732`) and both knobs are
+  overridable (`app/config.py:294-295`). On a pool that renamed its write group, the UI's honest
+  `VITE_WRITE_GROUP` value was rejected **422 by Marshmallow before the config was ever consulted** — the
+  override was only half-supported end to end.
+- **The fix.** `APPROVE_GROUP_READ`/`APPROVE_GROUP_WRITE`/`APPROVE_GROUP_VALUES` resolved from
+  `os.environ` at IMPORT time, exactly the pattern `app/config.py` already uses, feeding
+  `validate.OneOf(...)`. Import-time, **not** a runtime callable: `OneOf` is what apispec turns into the
+  OpenAPI `enum`, and agents consume `/openapi.json` as their interface contract — a callable would
+  validate fine and silently erase the enum. **Verified the enum survives**, by hand and by test:
+  default env publishes `enum: ["spec-readers","spec-writers",null]`; under `AUTH_GROUP_WRITE=acme-writers`
+  it publishes `["spec-readers","acme-writers",null]`, and the human-readable `description` tracks the
+  rename too.
+- **Chain:** implementer → test-engineer → reviewer (**SHIP**) → security/opus (**NO-BLOCK**). Both
+  reviews' cheap items were applied inside this task: `APPROVE_GROUP_VALUES` is now a **tuple**
+  (`validate.OneOf` keeps the sequence BY REFERENCE — a mutable list let any later `.append()` widen a
+  live authorization enum with no reload and no failing test), and the comment block now states the
+  env-vars-only limitation explicitly. **documentation was NOT invoked**: the three stale doc/UI spots
+  the reviewer found (`ui/src/pages/AdminPage.tsx:605-609`, whose comment now asserts the opposite of
+  reality; `ui/src/api/types.ts:247`'s hardcoded `ApproveGroup` union; `AGENTS_API.md:884`) are all
+  OUTSIDE this task's owned-file set while other agents run concurrently — filed as follow-ups instead
+  of editing shared files.
+- **Tests (mine, both backends — Postgres 16 @55432 + DynamoDB Local @8000):**
+  `tests/test_admin_users.py` **34 passed** on `postgres` and **34 passed** on `dynamodb` (baseline 21);
+  full suite `TEST_BACKENDS=postgres,dynamodb` **989 passed, 78 skipped** (baseline 976/78 — +13 new, zero
+  regressions, and no `importlib.reload` leakage into the rest of the session).
+  **Mutation-checked:** restoring the hardcoded `OneOf(["spec-readers","spec-writers"])` turns 3 tests
+  RED — including the subprocess test that regenerates `/openapi.json` under a renamed group — so the
+  acceptance tests genuinely depend on the fix rather than merely co-existing with it.
+- **Follow-ups discovered (not done here):** (1) `ui/src/pages/AdminPage.tsx:605-609` comment now claims
+  the 422 this task removed still happens. (2) `ui/src/api/types.ts:247` hardcodes the `ApproveGroup`
+  union that an `as ApproveGroup` cast papers over. (3) `AGENTS_API.md:884` still documents
+  "`spec-readers` or `spec-writers`" as fixed rather than deployment-dependent. (4) The schema reads
+  `os.environ` while the handler reads `current_app.config`, so a `Config` SUBCLASS override (the
+  `_app(**overrides)` test idiom) is not honoured by the enum — fails closed, documented in the comment,
+  but a WARN in `_validate_config` (`app/__init__.py`, outside this task's file set) would turn a
+  confusing 422 into a loud boot line. (5) `AUTH_GROUP_WRITE=spec-admins` would make `/approve` able to
+  grant the real admin group, which the old hardcoded list foreclosed; both reviews rated it LOW (the
+  caller is already an admin, and the config is self-inconsistent), so excluding `AUTH_GROUP_ADMIN`
+  structurally was left as a follow-up rather than smuggled in here.
+- **Files:** `app/schemas.py`, `tests/test_admin_users.py`, `DECISIONS.md`, `AGENT_LOG.md`.

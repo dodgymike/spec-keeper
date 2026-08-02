@@ -1550,3 +1550,32 @@ boot-time assertion over an empty string that lets the service start and misbeha
   centrally in `app/idempotency.py`: `claim-next` and `reserve` share the same unbounded header, but
   that is a pre-existing exposure on other endpoints and bounding it globally changes their contract
   — filed as a follow-up rather than smuggled into this task.
+
+- **HA-10: the approve-group enum is resolved at IMPORT time from `os.environ`, not by a runtime
+  callable — because `validate.OneOf` IS the OpenAPI contract.** Marshmallow accepts an arbitrary
+  callable as a validator, and a callable reading `current_app.config` per request would have been the
+  obvious "more dynamic" fix. It was rejected: apispec derives the `enum` in `/openapi.json` from
+  `validate.OneOf`'s static choices, and this project's whole premise is that agents consume that
+  document as their interface contract. A callable validates correctly and silently publishes a bare
+  `{"type": "string"}` — the deployment's valid group names simply stop being discoverable. Import-time
+  resolution keeps the enum both ACCURATE PER-DEPLOYMENT and PRESENT, which a callable cannot do and a
+  hardcoded literal cannot do either. The cost is that the values freeze at process start (a Lambda
+  container predating a config change rejects the new name with 422 — fails CLOSED, never open) and that
+  a `Config` SUBCLASS override without a matching env var is not honoured. Both are documented in the
+  comment block above the constants, because the next reader's instinct will be to "fix" this into a
+  callable.
+
+- **HA-10: `APPROVE_GROUP_VALUES` is a tuple, and an unusable override falls back rather than
+  propagating.** Two deliberate divergences from `app/config.py:294-295`, which uses a bare
+  `os.environ.get(var, default)`. (a) **Tuple, not list:** `validate.OneOf` stores the sequence BY
+  REFERENCE, so with a list any later `APPROVE_GROUP_VALUES.append("spec-admins")` — a plausible mistake
+  in a future test reaching for something cheaper than a module reload — would widen a LIVE authorization
+  enum with no reload and no test failing anywhere. This value decides which Cognito group `/approve`
+  grants; immutability makes that class of accident impossible rather than merely unlikely. (b)
+  **`.strip()` + empty-falls-back-to-default:** mirroring config.py exactly would make
+  `AUTH_GROUP_WRITE=""` publish `""` in the enum and let a client POST `{"group": ""}`, which
+  `app/blueprints/admin.py:732` (`data.get("group") or cfg.get(...)`) rewrites to the read group anyway —
+  a documented-in-OpenAPI value that does not mean what it says. No code path treats `""` as "feature
+  off", so the fallback loses nothing and removes a nonsense enum member. The invariant these two
+  preserve is that the change can only ever RENAME the accepted values: never widen the set, never empty
+  it, never make `OneOf` vacuous.

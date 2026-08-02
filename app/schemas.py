@@ -5,6 +5,8 @@ auto-generated OpenAPI document that agents consume.
 """
 from __future__ import annotations
 
+import os
+
 from flask import current_app
 from marshmallow import (
     EXCLUDE,
@@ -1152,13 +1154,64 @@ class AdminAgentStatsOut(Schema):
     totals = fields.Nested(AdminAgentStatsTotalsOut, dump_only=True)
 
 
+# AdminApproveIn.group's allowed values are resolved from os.environ at IMPORT
+# TIME (module load), not validated with a runtime-arbitrary callable. This is
+# deliberate, not an oversight:
+#
+#   1. `validate.OneOf(...)` is what apispec turns into the `enum` in the
+#      generated /openapi.json, and agents consume that document as their
+#      interface contract. A callable validator would still validate correctly
+#      at request time, but it would ERASE the enum from the OpenAPI doc --
+#      a contract regression. Resolving the values once at import time keeps
+#      the enum accurate for a given deployment while still honouring
+#      AUTH_GROUP_READ/AUTH_GROUP_WRITE overrides (mirrors app/config.py,
+#      which reads the same env vars the same way).
+#   2. This may only ever RENAME the two accepted values -- it must NEVER
+#      widen the set, never yield an empty list, and never become "accept
+#      anything". Do not "fix" this into a callable that reads
+#      current_app.config at request time: there is no app context at import
+#      time, and a callable here would defeat point 1 above. An unusable
+#      override (unset/empty/whitespace-only) must fail safe to the built-in
+#      default rather than break the enum.
+#   3. ENVIRONMENT VARIABLES ONLY. app/config.py:293-295 reads the same env
+#      vars the same way, so a real deployment (Lambda env, docker compose,
+#      .env) always agrees with the handler's config-derived default at
+#      app/blueprints/admin.py:732. The one case that does NOT flow through
+#      here is a `Config` SUBCLASS that sets AUTH_GROUP_READ/WRITE as a class
+#      attribute without an env var -- the idiom tests/*.py use. Under that
+#      setup the enum keeps the env-derived values and an explicit `group`
+#      the handler would have accepted is rejected 422. It fails CLOSED, and
+#      no deployment configures the server that way, but if you are debugging
+#      a surprising 422 in a test, this is why: set the env var, not the
+#      Config attribute.
+def _approve_group_env(env_var: str, default: str) -> str:
+    """Read `env_var` from os.environ, falling back to `default` when unset,
+    empty, or whitespace-only. Never returns an empty/blank value."""
+    return (os.environ.get(env_var) or "").strip() or default
+
+
+APPROVE_GROUP_READ = _approve_group_env("AUTH_GROUP_READ", "spec-readers")
+APPROVE_GROUP_WRITE = _approve_group_env("AUTH_GROUP_WRITE", "spec-writers")
+# Order-preserving dedupe: a deployment may legitimately point both knobs at
+# the same group name. A TUPLE, not a list, on purpose: `validate.OneOf` keeps
+# the sequence BY REFERENCE, so a mutable list would let any later
+# `APPROVE_GROUP_VALUES.append(...)` silently widen a live authorization enum
+# with no reload and no failing test. Immutability makes that impossible.
+APPROVE_GROUP_VALUES = tuple(dict.fromkeys([APPROVE_GROUP_READ, APPROVE_GROUP_WRITE]))
+
+
 class AdminApproveIn(Schema):
     group = fields.Str(
         load_default=None,
-        validate=validate.OneOf(["spec-readers", "spec-writers"]),
+        validate=validate.OneOf(APPROVE_GROUP_VALUES),
         metadata={"description": (
-            "Group to grant on approval: 'spec-readers' (default) or "
-            "'spec-writers'. Admin promotion is a separate /promote action."
+            f"Group to grant on approval: '{APPROVE_GROUP_READ}' (default)"
+            + (
+                f" or '{APPROVE_GROUP_WRITE}'."
+                if APPROVE_GROUP_WRITE != APPROVE_GROUP_READ
+                else "."
+            )
+            + " Admin promotion is a separate /promote action."
         )},
     )
 
