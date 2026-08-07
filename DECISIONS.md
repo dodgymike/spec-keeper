@@ -1824,3 +1824,48 @@ variable, so any principal with `lambda:GetFunctionConfiguration` on that functi
 it sits in terraform state. Moving it to Secrets Manager with a runtime fetch would close that, but
 it is an app-code change to `signup_worker_lambda/handler.py` (which reads `os.environ`), not an
 infra one. Worth a follow-up task; it is strictly better than the unsalted status quo either way.
+
+## TASK-OWNER-BOUNDS — 2026-08-07 — The task-identity bound is THREE rules, and only one of them is the byte cap
+
+`tasks.owner` is the tail of the DynamoDB GSI2 PARTITION key `P#<slug>#OWN#<owner>`
+(`app/storage/keys.py:198`), so it inherits a 2048-byte limit that Postgres (`sa.Text`) does not
+have. The task asked to bound it "in characters AND bytes". Doing that honestly meant separating
+three failures that a single "byte cap" framing blurs together — each measured on both backends
+before the fix, not inferred:
+
+- **Size.** `PATCH {"owner": <2800 bytes>}` was **200 on Postgres, 503 on DynamoDB**. This is closed
+  by the CHARACTER cap (`TASK_OWNER_MAX_LEN` = 200), because 200 characters is at most 800 UTF-8
+  bytes, comfortably inside 2048. Credit for this fix belongs to the char cap, not the byte cap.
+- **Encoding.** Two short values that no length rule can see: a lone surrogate (`"\ud800"`, which
+  `json.loads` accepts off the wire) and an embedded NUL. Both were **an unhandled 500 on Postgres**
+  (`UnicodeEncodeError` in psycopg; `DataError` "text fields cannot contain NUL") and **200 +
+  PERSISTED on DynamoDB**. Closed by `_task_owner_storable`. This is the starkest split of the three
+  and the one a pure length task would have missed entirely.
+- **Emptiness.** `PATCH {"owner": ""}` stored `""` on Postgres and `None` on DynamoDB, because
+  `_apply_task_gsi` (`app/storage/dynamo.py:601-607`) treats a falsy owner as absent and drops the
+  attribute and its GSI2 key, while Postgres does a plain `setattr`. Closed by `min=1`.
+
+So `TASK_OWNER_MAX_BYTES` (512) is a POLICY bound / defence-in-depth — the `LOCK_HOLDER_MAX_BYTES`
+case, NOT the `LOCK_RESOURCE_MAX_BYTES` case (where the char cap genuinely does not imply the byte
+limit). What it buys is that the bound stays expressed in the unit DynamoDB actually measures, so
+the guarantee survives a future raise of the character cap rather than silently becoming a 4x-larger
+byte budget. The code comment says this in those words; an earlier draft of this change claimed the
+byte cap closed the 503, which was wrong, and review caught it.
+
+Accepted: `min=1` rejects `""` while `allow_none=True` still lets `null` through — `null` remains the
+documented way to un-assign an owner, and `""` is not a meaningful agent slug on any backend. Note
+`required=True` on `ClaimNextIn.agent` does NOT reject `""`, which is why the rule is needed
+explicitly. Rejected: fixing the emptiness split in the DynamoDB adapter instead (normalising `""` to
+`None`) — the edge is the right place, it needs no adapter change on either backend, and the storage
+layer was out of this task's scope.
+
+Rejected: the rescued WIP's `min(512, GSI2_PK_MAX_BYTES - 7 - PROJECT_SLUG_BYTE_ALLOWANCE)` "hard
+ceiling" arithmetic. The `min()` is dead (it always picks 512) and `PROJECT_SLUG_BYTE_ALLOWANCE`
+asserts a 1024-byte reservation on a slug that nothing validates — `ProjectIn.slug` is a bare
+`fields.Str` to this day. A literal plus an honest caveat beats arithmetic that looks like a proof
+and is not one. The 512-byte owner does keep GSI2PK inside 2048 for any slug up to 1529 bytes, but
+that is a guarantee only once the slug is itself bounded (filed as a follow-up).
+
+Rejected: reusing `LOCK_HOLDER_MAX_LEN` as the character cap (as the WIP did). It is documented as
+capping a dev-only lock BODY field; sharing the constant means retuning one surface silently retunes
+the other. Same reasoning as writing the byte cap as a literal rather than an expression.

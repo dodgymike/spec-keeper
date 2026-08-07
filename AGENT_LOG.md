@@ -3425,3 +3425,60 @@ Claude-Session: https://claude.ai/code/session_01MZTZvvdGZHimCTEj1KJmEd
 - **Not committed to `main`:** per explicit instruction (an earlier spec-keeper run committed to
   `main` by mistake), this log entry was written in its own worktree/branch
   (`spec-keeper/sec-reverify-log-2026-08-07`) rather than the shared working tree.
+## 2026-08-07 — task ca1b5695 — bound `agent`/`owner` on the TASK surface in characters AND bytes
+
+- **What / why:** `tasks.owner` is the tail of the DynamoDB GSI2 partition key `P#<slug>#OWN#<owner>`
+  (`app/storage/keys.py:198`; written `dynamo.py:602`/`:969`, read as a Query key condition `:699`),
+  which is capped at 2048 bytes; Postgres `sa.Text` caps nothing. Bounded the four request fields that
+  carry that value — `ClaimNextIn.agent`, `TaskPatch.owner`, `TaskQuery.owner`, `TaskRenewIn.agent` —
+  with one shared `TASK_OWNER_VALIDATORS` (chars 1..200, storable-text guard, 512 UTF-8 bytes), so they
+  cannot drift apart. `app/schemas.py` only, plus a new test file.
+- **Resumed rescued WIP `c4ab77a`** (a killed agent's never-executed branch, `agent/task-identity-bounds`).
+  KEPT its four-part idiom mirroring the merged `LOCK-holder-bytes` precedent (constant +
+  `_task_owner_byte_length` + validators list + `validate_task_owner`) and its surrogate guard.
+  REWROTE: dropped `min(512, GSI2_PK_MAX_BYTES - 7 - PROJECT_SLUG_BYTE_ALLOWANCE)` (dead `min()`,
+  and a slug "allowance" nothing enforces); decoupled the char cap from `LOCK_HOLDER_MAX_LEN`; fixed
+  wrong file:line refs and a false "the only two schemas that write owner" claim. ADDED the two fields
+  it missed (`TaskQuery.owner`, `TaskRenewIn.agent`), the NUL guard, and `min=1`.
+- **Three splits closed, each MEASURED on both backends before the fix (not inferred):** size —
+  `PATCH {"owner": <2800B>}` 200 Postgres / **503 DynamoDB**; encoding — `{"agent": "\ud800"}` and
+  `"a\x00b"` were an unhandled **500 on Postgres** (psycopg `UnicodeEncodeError` / `DataError`) and
+  **200 + PERSISTED on DynamoDB**; emptiness — `PATCH {"owner": ""}` stored `""` on Postgres and
+  `None` on DynamoDB (`_apply_task_gsi` drops a falsy owner). The SIZE split is closed by the
+  CHARACTER cap (200 chars <= 800 bytes < 2048), so `TASK_OWNER_MAX_BYTES` is a POLICY bound like
+  `LOCK_HOLDER_MAX_BYTES`, not a parity fix — an earlier draft claimed otherwise and review caught it.
+- **Chain:** spec-keeper -> implementer -> test-engineer -> reviewer -> security -> data-reviewer.
+  reviewer APPROVED the diff (blocking only on hygiene: stale base + uncommitted tree, both fixed
+  below). security: no P0, not blocked. data-reviewer: CHANGES-REQUESTED on the `owner: ""` divergence
+  — accepted and fixed with `min=1` (I reproduced it myself first). test-engineer found the embedded-NUL
+  case, which I reproduced and fixed. **documentation NOT invoked, deliberately:** `AGENTS_API.md` is
+  outside this task's owned files (another agent is active in the tree), and it never documented the
+  lock byte caps either, so docs stay internally consistent by being left alone — surfacing all the byte
+  caps in `AGENTS_API.md` is filed as a follow-up. `/openapi.json` picks up `maxLength: 200` on all four
+  fields automatically (verified); the byte cap is not expressible in OpenAPI.
+- **Tests (BOTH backends — Postgres @127.0.0.1:55432 db `specserver_test_identity`, my own DynamoDB
+  Local @8001, `TEST_BACKENDS=postgres,dynamodb`):** new `tests/test_task_owner_bounds.py` — 11 unit
+  cases on `validate_task_owner` + 14 HTTP cases x 2 backends = **39 passed**. Full suite **1085 passed,
+  78 skipped** vs the **1046/78** baseline on `main` — delta is exactly the new tests, nothing changed
+  state. Non-vacuity proven: with `app/schemas.py` reverted to `main`, 14 of the then-16 HTTP cases
+  FAILED. My own wiring bug (adding `_task_owner_storable` but forgetting it in the validators list)
+  was caught by these tests, not by inspection.
+- **Follow-ups discovered (NOT done here):** (1) P1 `TaskIn.key` is the identical unfixed split on GSI3
+  (`201 Postgres / 503 DynamoDB`), and `GET /tasks/<3000-char>` is a bare URL segment no schema can
+  guard. (2) P1 `_transact_raw` (`dynamo.py:281-287`) maps every `TransactionCanceledException` to
+  `Conflict` without reading `CancellationReasons` — false 409 on epic create, spurious 412 on update,
+  and `claim-next` (`:1003`) can swallow a ValidationError as a lost race and return 204 on a non-empty
+  backlog. (3) P2 `AgentIn.slug`, `EpicIn.key`, `ReservationIn.namespace`, `ChainStepIn.step_name` are
+  the same class. (4) P2 `ProjectIn.slug` is entirely unvalidated and is the base PK; it also makes a
+  cross-project GSI2 key collision constructible (`P#col#OWN#alice#OWN#bob` from two different
+  slug/owner pairs), contained today only by the post-filter at `dynamo.py:719`. (5) P2 the lock
+  validators still have the unguarded `.encode()` surrogate 500. (6) P2 `_renew_agent`'s
+  identity-derived fallback bypasses these validators. (7) DynamoDB Local does NOT validate
+  `KeyConditionExpression` value length (measured: accepts a 5000-byte Query key, rejects a 2049-byte
+  Put key) — read-path key bounds cannot be proven by the local parity suite alone.
+- **Base check:** the pre-flight FAILED first (`main` had moved twice while I worked, to `12f8c27` then
+  `55899ac`); squashed onto current `main` and re-ran to exit 0 before staging. Verified no commit on
+  `main` since `e052381` touches `app/` or `tests/`, so the suite numbers above hold on the new base.
+  Worked in my own worktree (`scratchpad/wt-identity`), never the shared tree, with a private database
+  and a private DynamoDB Local port, both torn down after.
+- **Files:** `app/schemas.py`, `tests/test_task_owner_bounds.py`, `DECISIONS.md`, `AGENT_LOG.md`.
