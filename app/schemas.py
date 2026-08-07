@@ -50,11 +50,11 @@ SECTION_VALUES = ["backlog", "to_do", "in_progress", "completed"]
 MAX_TITLE_LEN = 512
 MAX_TEXT_LEN = 16384
 
-#: Cap on the dev-only ``holder``/``agent`` body fields (LOCK-4 resource leases,
-#: LOCK-10 task-lease renew). Short: it names one agent, and when auth is on the
-#: resource-lease field is ignored entirely. Defined here (rather than down by
-#: ``LockAcquireIn``) so ``TaskRenewIn`` above the lock schemas can reference it
-#: too — a module-level NameError at import time otherwise.
+#: Cap on the dev-only resource-lease ``holder`` body field (LOCK-4). Short: it
+#: names one agent, and when auth is on the field is ignored entirely. (The
+#: task-lease ``TaskRenewIn.agent`` used to borrow this constant; it now carries
+#: ``TASK_OWNER_VALIDATORS`` along with the rest of the task-identity surface, so
+#: the two surfaces can be retuned independently.)
 LOCK_HOLDER_MAX_LEN = 200
 
 
@@ -239,6 +239,10 @@ class TaskOut(Schema):
 
 
 class TaskIn(Schema):
+    # NOTE: there is deliberately NO ``owner`` field on create — a task cannot be
+    # created already-owned. Ownership is only ever taken via ``ClaimNextIn.agent``
+    # or assigned via ``TaskPatch.owner``, both bounded by ``TASK_OWNER_VALIDATORS``
+    # below. Do not add ``owner`` here without wiring it through those.
     key = fields.Str(allow_none=True, metadata={"description": "Human ID, e.g. 'P0-1'. Optional."})
     epic_key = fields.Str(allow_none=True)
     title = fields.Str(required=True, validate=validate.Length(max=MAX_TITLE_LEN))
@@ -253,6 +257,135 @@ class TaskIn(Schema):
     tags = fields.List(fields.Str(), load_default=list)
 
 
+#: Cap on a task's ``owner``/``agent`` — the agent slug the task-identity surface
+#: writes and filters on — in CHARACTERS (what OpenAPI expresses as ``maxLength``).
+#: Numerically the same 200 as ``LOCK_HOLDER_MAX_LEN``, but written as its OWN
+#: literal: that constant caps a dev-only lock BODY field, and retuning one surface
+#: must not silently retune the other.
+TASK_OWNER_MAX_LEN = 200
+
+#: The same cap in BYTES. Be precise about which rule does what here, because the
+#: three checks in ``TASK_OWNER_VALIDATORS`` close three different failures:
+#:
+#: * The CHARACTER cap above is what closes the SIZE split. ``tasks.owner`` is the
+#:   tail of the DynamoDB GSI2 PARTITION key ``P#<slug>#OWN#<owner>``
+#:   (``app/storage/keys.py:198``), written on any task upsert
+#:   (``app/storage/dynamo.py:602``) and on claim (``dynamo.py:969``), and read back
+#:   as the key condition of the ``?owner=`` filter (``dynamo.py:699``). DynamoDB
+#:   caps a partition key at 2048 bytes; Postgres stores ``sa.Text`` and caps
+#:   nothing. Measured on this branch before the fix, a 2800-byte owner through
+#:   ``PATCH /tasks/{id}`` was **200 on Postgres and 503 on DynamoDB** — and 200
+#:   characters can be at most 800 bytes, so the character cap ALONE already makes
+#:   that unreachable.
+#: * :func:`_task_owner_storable` closes the ENCODING splits (surrogate, NUL).
+#: * This byte cap is therefore a POLICY bound / defence-in-depth, exactly like
+#:   ``LOCK_HOLDER_MAX_BYTES`` and unlike ``LOCK_RESOURCE_MAX_BYTES`` (a hard limit,
+#:   because there the char cap does NOT imply the byte limit). Do not claim it as
+#:   the parity fix; it is not.
+#:
+#: What it DOES buy: the bound stays expressed in the unit DynamoDB actually
+#: measures, so the guarantee survives a future raise of the character cap instead
+#: of silently becoming a 4x-larger byte budget.
+#:
+#: 512 is chosen as ``LOCK_HOLDER_MAX_BYTES`` was: 4x Cognito's 128-CHARACTER
+#: username maximum, so no legitimate principal-derived slug can trip it. It also
+#: sits below the 800-byte worst case the character cap permits, so the rule stays
+#: live rather than dead code. Headroom against the key limit: ``P#`` + ``#OWN#``
+#: cost 7 bytes, so a 512-byte owner keeps GSI2PK inside 2048 for any project slug
+#: up to 1529 bytes — a guarantee only once ``ProjectIn.slug`` is itself bounded,
+#: which it is NOT today (a separate gap, not assumed away here). A literal, not an
+#: expression over ``TASK_OWNER_MAX_LEN``, so raising the character cap cannot
+#: silently move the byte cap.
+TASK_OWNER_MAX_BYTES = 512
+
+
+def _task_owner_storable(value: str) -> None:
+    """Validator: the slug is text BOTH backends can actually store.
+
+    Two values pass every length rule and still split the backends, because the
+    split happens in the driver, not in the size. Both were measured on this
+    branch before the fix, same request to each backend:
+
+    * **lone surrogate** (``"\\ud800"`` — ``json.loads`` accepts one off the wire):
+      Postgres raised ``UnicodeEncodeError`` inside psycopg, an unhandled 500;
+      DynamoDB answered 200 and PERSISTED the unencodable slug as the owner.
+    * **embedded NUL** (``"a\\x00b"`` — one byte, legal UTF-8, so no length rule
+      can see it): Postgres raised ``psycopg.DataError`` ("text fields cannot
+      contain NUL"), an unhandled 500; DynamoDB again answered 200 and stored it.
+
+    Rejecting both here makes them a deterministic 422 on both backends. This is
+    the same reasoning — and the same NUL case — that ``LOCK_RESOURCE_PATTERN``
+    already encodes for the lease resource; only NUL is rejected here rather than
+    that field's whole control/whitespace class, because ``owner`` is not carried
+    in a URL path segment and needs no URL-addressability rule.
+    """
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValidationError(
+            "Owner must be valid UTF-8 (no unpaired surrogates)."
+        ) from exc
+    if "\x00" in value:
+        raise ValidationError("Owner must not contain NUL (0x00).")
+
+
+def _task_owner_byte_length(value: str) -> None:
+    """Validator: the UTF-8 encoding of an owner/agent slug fits
+    :data:`TASK_OWNER_MAX_BYTES`.
+
+    Keeps its OWN ``try``, rather than assuming :func:`_task_owner_storable` ran
+    first: Marshmallow executes every validator in a ``validate=[...]`` list and
+    accumulates their errors, so an earlier failure does NOT short-circuit this
+    one. Without the guard, a lone surrogate would still reach ``.encode`` here
+    and raise ``UnicodeEncodeError`` out of the validator itself — a 500 in place
+    of the 422 the other validator just produced.
+    """
+    try:
+        encoded_len = len(value.encode("utf-8"))
+    except UnicodeEncodeError as exc:
+        raise ValidationError(
+            "Owner must be valid UTF-8 (no unpaired surrogates)."
+        ) from exc
+    if encoded_len > TASK_OWNER_MAX_BYTES:
+        raise ValidationError(
+            f"Owner must be at most {TASK_OWNER_MAX_BYTES} bytes when UTF-8 encoded."
+        )
+
+
+#: The full rule set, shared by every request field carrying a task's agent slug so
+#: they cannot drift apart: ``ClaimNextIn.agent`` and ``TaskPatch.owner`` (which
+#: WRITE the GSI2 key), ``TaskQuery.owner`` (which binds it into the GSI2 key
+#: CONDITION of the list filter), and ``TaskRenewIn.agent`` (which compares against
+#: it). Bounding only the writers would leave the read path handing unbounded text
+#: to the adapters — the same reasoning that put ``LOCK_RESOURCE_VALIDATORS`` on the
+#: ``<path:resource>`` URL segment and not just the acquire body.
+#:
+#: ``min=1`` is deliberate, and is NOT the same question as ``allow_none``. ``null``
+#: stays the documented way to un-assign an owner (the fields are ``allow_none=True``,
+#: and Marshmallow skips validators for ``None``); this rejects only the EMPTY STRING,
+#: which is a third state that behaved differently per backend. Measured on this
+#: branch: ``PATCH {"owner": ""}`` stored ``""`` on Postgres but ``None`` on DynamoDB,
+#: because ``_apply_task_gsi`` (``app/storage/dynamo.py:601-607``) treats a falsy owner
+#: as absent and drops both the GSI2 key and the attribute, while Postgres does a plain
+#: ``setattr``. Rejecting ``""`` at the edge makes the two agree without touching either
+#: adapter — the fix belongs here, since ``""`` is not a meaningful agent slug on any
+#: backend. (Note ``required=True`` on ``ClaimNextIn.agent`` does NOT reject ``""``.)
+TASK_OWNER_VALIDATORS = [
+    validate.Length(min=1, max=TASK_OWNER_MAX_LEN),
+    _task_owner_storable,
+    _task_owner_byte_length,
+]
+
+
+def validate_task_owner(value: str) -> str:
+    """Apply :data:`TASK_OWNER_VALIDATORS`; raise ``ValidationError`` on a bad
+    owner/agent slug. Exported for any future non-schema entry point (the twin of
+    ``validate_lock_holder``); the schema fields above use the list directly."""
+    for check in TASK_OWNER_VALIDATORS:
+        check(value)
+    return value
+
+
 class TaskPatch(Schema):
     title = fields.Str(validate=validate.Length(max=MAX_TITLE_LEN))
     description = fields.Str(allow_none=True, validate=validate.Length(max=MAX_TEXT_LEN))
@@ -263,13 +396,16 @@ class TaskPatch(Schema):
     proof_cmd = fields.Str(allow_none=True)
     section = fields.Str(validate=validate.OneOf(SECTION_VALUES))
     position = fields.Float()
-    owner = fields.Str(allow_none=True)
+    owner = fields.Str(allow_none=True, validate=TASK_OWNER_VALIDATORS)
     epic_key = fields.Str(allow_none=True)
 
 
 class TaskQuery(Schema):
     status = fields.Str(validate=validate.OneOf(STATUS_VALUES))
-    owner = fields.Str(metadata={"description": "Filter to one agent's specs."})
+    owner = fields.Str(
+        validate=TASK_OWNER_VALIDATORS,
+        metadata={"description": "Filter to one agent's specs."},
+    )
     epic = fields.Str(metadata={"description": "Epic key."})
     priority = fields.Str(validate=validate.OneOf(PRIORITY_VALUES))
     tag = fields.Str()
@@ -279,7 +415,11 @@ class TaskQuery(Schema):
 
 
 class ClaimNextIn(Schema):
-    agent = fields.Str(required=True, metadata={"description": "Claiming agent's slug."})
+    agent = fields.Str(
+        required=True,
+        validate=TASK_OWNER_VALIDATORS,
+        metadata={"description": "Claiming agent's slug."},
+    )
     epic = fields.Str(allow_none=True, metadata={"description": "Restrict to this epic."})
     priority_max = fields.Str(
         allow_none=True,
@@ -324,7 +464,11 @@ class TaskRenewIn(Schema):
     )
     agent = fields.Str(
         allow_none=True,
-        validate=validate.Length(max=LOCK_HOLDER_MAX_LEN),
+        # The same value as ``tasks.owner`` (it is compared against it), so the same
+        # bounds: characters AND bytes. It is not written to a key on this path, but
+        # it IS bound into the Postgres owner comparison, where an unencodable slug
+        # raises inside psycopg — a 500 — rather than simply matching no row.
+        validate=TASK_OWNER_VALIDATORS,
         metadata={"description":
                   "The agent asserted to hold the task's lease, CHECKED against "
                   "the task's stored owner (a 409 'lease_not_held' when it does "
