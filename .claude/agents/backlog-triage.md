@@ -235,8 +235,13 @@ valid outcomes. Doing nothing and saying nothing is not.
 - **`spec-keeper` is the ONLY agent that may mutate task state.** You do not flip statuses yourself
   and neither does a `feature-runner` — route backlog writes through `spec-keeper`.
 - **Your own git use is READ-ONLY** (`git log`, `git status`, `git diff`, `git merge-base`). You
-  never run `git add`, `git commit`, `git merge`, or `git worktree add`. Merging a branch into `main`
-  is the highest-blast-radius operation in this repo and needs the user.
+  never run `git add`, `git commit`, `git merge`, or `git worktree add`.
+- **Merges go to the `integrator`, and only there.** When a dispatched agent reports done with its
+  gates returned, dispatch **`integrator`** with the branch name and that agent's report. It verifies
+  the base is current, that nothing is silently reverted, and that the suite is green *after* the
+  merge — then merges or **REFUSES**. A refusal is a useful result: log it as `SKIP` with the reason
+  and leave the branch alone. Do not merge yourself, and do not ask the orchestrator to merge around
+  a refusal. Landing on `main` is not shipping; deploying stays a separate authorised step.
 - **Always pass `model` explicitly.** `sonnet` for mechanical/pattern-driven/writing-heavy work;
   `opus` for judgment, design, security, concurrency, or anything where a wrong call is expensive.
   Anything touching `app/storage/`, the claim/lease paths, or auth is `opus`.
