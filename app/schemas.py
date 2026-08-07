@@ -295,6 +295,42 @@ class CompleteIn(Schema):
     repo = fields.Str(allow_none=True)
     test_summary = fields.Str(allow_none=True)
     proof_cmd = fields.Str(allow_none=True)
+    # Both capped exactly like ``TaskRenewIn.agent`` below (characters only, no
+    # UTF-8 byte cap): they are the same class of field — an agent SLUG that is
+    # body-supplied-or-identity-derived. Adding ``LOCK_HOLDER_VALIDATORS``' byte
+    # cap here would mean moving that definition above this schema, and it would
+    # leave ``TaskRenewIn.agent``/``ClaimNextIn.agent`` inconsistent anyway; the
+    # byte cap belongs to all three at once, as a separate task.
+    agent = fields.Str(
+        allow_none=True,
+        validate=validate.Length(max=LOCK_HOLDER_MAX_LEN),
+        metadata={"description":
+                  "The agent asserted to own this task, CHECKED against the "
+                  "task's stored owner. A task WITH an owner can only be "
+                  "completed by that owner (409 'lease_not_held' otherwise); a "
+                  "task with no owner needs no assertion. On the DEPLOYED "
+                  "server you must send this: the verified Cognito username is "
+                  "a project-namespaced alias "
+                  "(<agent>.<project>.<hash>@agents.spec-server.internal), so "
+                  "it essentially never equals an agent slug. The fallback to "
+                  "the verified identity (username, then sub) exists only for "
+                  "deployments where the credential's username IS the slug."},
+    )
+    on_behalf_of = fields.Str(
+        allow_none=True,
+        validate=validate.Length(max=LOCK_HOLDER_MAX_LEN),
+        metadata={"description":
+                  "The deliberate, audited marker for completing ANOTHER "
+                  "agent's claimed work (the documented spec-keeper flow): it "
+                  "must MATCH the task's stored owner — a mismatch is a 409 "
+                  "'lease_not_held', so you cannot clobber a claim you have "
+                  "not read. Recorded in the 'completed' event payload. "
+                  "Mutually exclusive with 'agent' (422 if both are sent). It "
+                  "marks INTENT and is not an authorization boundary: a "
+                  "project writer can reach the same outcome via 'agent', "
+                  "because a task's owner is an unauthenticated agent slug, "
+                  "not a verified principal."},
+    )
 
 
 class StatusIn(Schema):

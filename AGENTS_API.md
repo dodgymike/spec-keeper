@@ -197,16 +197,66 @@ curl -s -H 'Content-Type: application/json' \
   extends your hold on a *named resource outside the server* (a deploy wave, a git worktree, a
   file path), not a task: its conflict code is `lock_not_held` and it requires a `fence`; this
   task heartbeat's conflict code is `lease_not_held` and takes no `fence`.
+- Shares its `lease_not_held` code and the same ownership model — the task's stored `owner`
+  string checked against an asserted agent slug, not a verified identity — with the `complete`
+  guard below (`POST .../complete`). They diverge on ONE point: renew additionally requires the
+  lease to be **live** (an expired lease is never revived, above); `complete` does **not** consult
+  lease liveness at all — an owner can complete its own task even after the lease has expired. See
+  "Complete a task" below.
 
 ## Complete a task (definition-of-done)
 
 ```bash
 curl -s -H 'Content-Type: application/json' \
   -X POST $B/projects/corsearch/tasks/RULEPERF-9c/complete \
-  -d '{"commit_sha":"6d0c3ab","repo":"zeal-backend","test_summary":"5/5 jest","proof_cmd":"pytest -k sampler"}'
+  -d '{"agent":"alice","commit_sha":"6d0c3ab","repo":"zeal-backend","test_summary":"5/5 jest","proof_cmd":"pytest -k sampler"}'
 ```
-Sets `status=done`, stamps `completed_at`, closes the lease, clears `owner`, and records the commit.
-Send `If-Match: "v<version>"` to make it conflict-safe (412 if someone else moved it first).
+Sets `status=done`, stamps `completed_at`, closes the lease, clears `owner`, and records the
+commit — but only through a single guarded write: **a task with an owner can only be completed by
+that owner.** This closes a real race: agent A claims a task, its lease lapses, agent B
+legitimately re-claims it via `claim-next`, and A's late `complete` would otherwise silently
+overwrite B's in-progress work and attribute A's commit to it. Now that 409s instead.
+
+- Body adds two optional fields to `commit_sha`/`repo`/`test_summary`/`proof_cmd`:
+  - `agent` — the agent asserted to own the task, CHECKED against the task's stored `owner`.
+    Falls back to the verified caller identity (`username`, then `sub`) when omitted. **On the
+    deployed server you must send this**: an enrolled agent's Cognito `username` is a
+    project-namespaced alias (`<agent>.<project>.<hash>@agents.spec-server.internal`), so the
+    fallback essentially never equals an agent slug — omitting `agent` there means "asserts
+    nothing," which 409s any owned task.
+  - `on_behalf_of` — the deliberate, AUDITED marker for completing ANOTHER agent's claimed work
+    (the documented spec-keeper-completes-for-implementer flow). It must MATCH the task's stored
+    `owner` — a mismatch 409s the same way `agent` would — so you cannot clobber a claim you
+    haven't read, and it is recorded in the `completed` event payload. It needs only the `write`
+    permission (not `admin`). `agent` and `on_behalf_of` are **mutually exclusive** — sending both
+    is **422**.
+- **409** `{"code":"lease_not_held"}` — the task is owned by someone other than the asserted agent,
+  or the request asserted no agent at all while the task has an owner. Not retryable: re-claim it
+  with `claim-next`, or complete it deliberately with `on_behalf_of` naming the current owner. The
+  `message` tells you which of the three it was (no agent asserted / owner mismatch / the claim
+  changed under you mid-request).
+- **409** `{"code":"already_complete"}` — the task is already `done` (or `superseded`/
+  `cancelled`). If this is a retry of your own completion, treat the 409 as success: the task is
+  done and its commit is already recorded. `complete` has no `Idempotency-Key` support, so a
+  genuine retry after a network blip surfaces this 409 rather than replaying a cached response.
+- **412** is unchanged and means ONLY an `If-Match` version mismatch (send `If-Match: "v<version>"`
+  to make the call conflict-safe); it is checked first and is unrelated to the two 409s above.
+- **Lease liveness is NOT part of the guard.** An owner can complete its own task even after its
+  lease has expired; a stranger cannot complete it even while the lease is dead. This is
+  deliberate — guarding on liveness would reopen the same race one lease-expiry later, once the
+  *second* owner's lease also lapses.
+- A task with **no owner** (never claimed) completes with no assertion needed — the common
+  create-then-complete and unclaimed-task flows are unchanged.
+- A task assigned via `PATCH {"owner": ...}` has an owner but no lease (see "Keep a claimed task's
+  lease alive" above) — it now also requires the `agent`/`on_behalf_of` assertion to be completed.
+- **This is an integrity aid against ACCIDENTAL stale completion, not an enforcement boundary**:
+  `POST .../release`, `PATCH {"owner": ...}`, and `POST .../status` remain unguarded, so a
+  determined caller can still take a task and complete it regardless — `owner` is an
+  unauthenticated agent slug, not a verified principal.
+- A **`done` task can no longer be "completed" again to record a commit**: `POST .../status
+  {"status":"done"}` does NOT clear `owner`/lease, so a subsequent `complete` now 409s
+  `already_complete` and records nothing. Use `complete` directly the first time, or re-open the
+  task via `POST .../status` before completing it again.
 
 ## Reserve a number (collision-proof)
 
@@ -1247,4 +1297,7 @@ These are dump-only (never settable via POST/PATCH).
   idempotency don't already solve it (`AGENT_MUTEX_DEEPDIVE.md` §6.3). Renew it while you work,
   release it when done. **Never force-break** (`DELETE .../locks/{resource}`) — that is admin-only.
 - Record a `proof_cmd` and a `commit_sha` on completion (definition-of-done).
+- Complete only tasks you own: send `agent` matching the task's stored `owner` (or, deliberately,
+  `on_behalf_of` naming the current owner) — `complete` now 409s `lease_not_held` otherwise. On the
+  deployed server you must send `agent` explicitly (see "Complete a task" above).
 - Keep your in-flight work under your own `owner`.

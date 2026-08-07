@@ -11,7 +11,10 @@ def _task(client, key="E-1"):
 def test_claim_and_complete_emit_events(client, project):
     _task(client, "E-1")
     client.post(f"{BASE}/tasks/claim-next", json={"agent": "alice"})
-    client.post(f"{BASE}/tasks/E-1/complete", json={"commit_sha": "abc"})
+    # The completion guard now requires the asserted owner to match the
+    # task's LIVE lease -- "alice" holds it here, so this is the correct
+    # call for the events-emitted assertion below, not a workaround.
+    client.post(f"{BASE}/tasks/E-1/complete", json={"commit_sha": "abc", "agent": "alice"})
 
     events = client.get(f"{BASE}/events").get_json()
     types = [e["event_type"] for e in events]

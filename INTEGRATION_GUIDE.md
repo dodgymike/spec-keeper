@@ -146,10 +146,12 @@ key=$(echo "$task" | python3 -c "import sys,json;print(json.load(sys.stdin)['key
 curl -s -X POST $B/projects/$SLUG/reservations \
   -H 'Content-Type: application/json' -d '{"namespace":"migration","reserved_by":"'$ME'"}'
 
-# 4) Complete the task (the "flip the checkbox" step):
+# 4) Complete the task (the "flip the checkbox" step). "agent" asserts you're
+#    the owner it was claimed by (step 1) — required once a task has an
+#    owner, or complete 409s "lease_not_held":
 curl -s -X POST $B/projects/$SLUG/tasks/$key/complete \
   -H 'Content-Type: application/json' \
-  -d '{"commit_sha":"<sha>","test_summary":"<n/n pass>","proof_cmd":"<cmd>"}'
+  -d "{\"agent\":\"$ME\",\"commit_sha\":\"<sha>\",\"test_summary\":\"<n/n pass>\",\"proof_cmd\":\"<cmd>\"}"
 ```
 
 Other useful calls (full set in `AGENTS_API.md`):

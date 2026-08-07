@@ -123,17 +123,110 @@ class TaskItem(MethodView):
         return ""
 
 
+def _completing_agent(data: dict) -> str | None:
+    """Resolve the asserted owner for a completion.
+
+    Mirrors ``_renew_agent``'s reasoning below: a task's ``owner`` is an
+    unauthenticated agent SLUG, not a verified principal, so who is "allowed"
+    to complete an owned task is an OWNERSHIP check against that slug, not an
+    identity check. The actual enforcement lives in the storage layer's
+    guarded write (``complete_task``); this only resolves what to assert.
+
+    Unlike ``_renew_agent`` this deliberately does NOT ``abort(422)`` when
+    nothing can be resolved. Returning ``None`` means "the caller asserts
+    nothing" — the STRICTEST possible outcome, since ``None`` can never equal
+    a stored ``owner``. It is not a loophole: it simply means the storage
+    guard rejects completion of any task that still has an owner, and only
+    allows it through for a task with no owner at all.
+
+    ``on_behalf_of`` is a DELIBERATE, RECORDED marker of intent, not an
+    authorization boundary — there is no permission gate on it beyond the
+    endpoint's existing ``write`` permission. It records in the ``completed``
+    event payload that the caller knowingly completed someone else's claimed
+    work, and it still cannot clobber a claim the caller has not read: it
+    must MATCH the stored owner (checked by the same storage-layer guard) or
+    the request 409s. But a project WRITER can achieve the identical outcome
+    via plain ``agent`` — sending ``{"agent": "<owner-slug>"}`` hits the same
+    guard term — because a task's ``owner`` is an unauthenticated agent slug,
+    not a verified principal. That is the same pre-existing gap
+    ``_renew_agent`` documents; its proper fix (binding agent slugs to
+    verified principals across claim / ``PATCH owner`` / renew / complete) is
+    a filed follow-up, not this function. An earlier version of this gated
+    ``on_behalf_of`` behind the ``admin`` permission, which conferred no real
+    capability (a writer had the identical path via ``agent``) and actively
+    broke the workflow it existed for: the deployed ``spec-keeper`` agent
+    authenticates in ``spec-writers``, not ``spec-admins``, so it could never
+    reach the admin-gated path.
+
+    ``agent`` and ``on_behalf_of`` are mutually exclusive: sending both is
+    ambiguous (which is the assertion?) and previously silently dropped
+    ``agent`` — now it is a 422. Both are left in ``data`` so whichever one
+    was sent reaches the ``completed`` event payload on BOTH adapters — that
+    is the audit record, and both adapters already build the payload as
+    ``{k: v for k, v in data.items() if v}``, so this stays parity-identical
+    for free."""
+    obo = (data.get("on_behalf_of") or "").strip()
+    asserted = (data.get("agent") or "").strip()
+    if obo and asserted:
+        abort(422, message=(
+            "send one or the other: 'agent' asserts you ARE the owner, "
+            "'on_behalf_of' asserts you are completing for the named owner"
+        ))
+    if obo:
+        return obo
+    if asserted:
+        return asserted
+    identity = current_identity() or {}
+    inferred = identity.get("username") or identity.get("sub")
+    return str(inferred) if inferred else None
+
+
 @blp.route("/<ident>/complete")
 class TaskComplete(MethodView):
     @blp.arguments(CompleteIn)
     @blp.response(200, TaskOut)
+    @blp.alt_response(409, description=(
+        "code=lease_not_held — the task is owned by another agent (or the "
+        "request asserted no agent); code=already_complete — the task is "
+        "already done, superseded, or cancelled."))
     def post(self, data, slug, ident):
         """Complete a task: flip to done, close its lease, record commit/proof.
 
-        This is the spec-keeper 'flip the checkbox to [x]' operation."""
+        This is the spec-keeper 'flip the checkbox to [x]' operation.
+
+        Guarded: a task with an owner can only be completed by that owner,
+        asserted via ``agent`` (or the verified caller identity when
+        ``agent`` is omitted), or deliberately on their behalf via
+        ``on_behalf_of``. This closes the race where agent A claims a task,
+        its lease lapses, agent B legitimately re-claims it via
+        ``claim-next``, and A's late ``complete`` would otherwise silently
+        overwrite B's in-progress work — that now 409s (``lease_not_held``)
+        instead. Unlike an earlier version of this guard, an EXPIRED lease
+        alone is not enough to let a non-owner through — only the owner
+        field matters, because lease-liveness re-opens the same race one
+        expiry later (see the guard contract on
+        ``StorageBackend.complete_task``). A task with no owner needs no
+        assertion and completes normally. Re-completing an already-terminal
+        task (``done``/``superseded``/``cancelled``) also 409s
+        (``already_complete``) rather than silently overwriting who actually
+        finished it, or resurrecting superseded work.
+
+        ``on_behalf_of`` is a deliberate, RECORDED marker of intent (the
+        documented spec-keeper flow), not an authorization boundary: it must
+        match the stored owner or it 409s the same way, but any project
+        writer can achieve the same effect via plain ``agent`` — a task's
+        ``owner`` is an unauthenticated agent slug, not a verified principal.
+        This endpoint is an integrity aid against ACCIDENTAL stale
+        completion, not an enforcement boundary: ``POST /release``,
+        ``PATCH {"owner": ...}`` and ``POST /status`` remain unguarded, so a
+        determined caller can still take a task and complete it.
+
+        ``If-Match`` is unrelated to this guard and still governs only 412
+        (optimistic-lock version mismatch), checked first."""
         require_project_perm(slug, "write")
+        agent = _completing_agent(data)
         task = current_app.storage.complete_task(
-            slug, ident, data, expected_version_from_request()
+            slug, ident, data, expected_version_from_request(), agent=agent,
         )
         # Best-effort Jira auto-sync (never raises); no-op with NO outbound Jira
         # call when Jira is unconfigured/disabled. Re-read so the response mirrors

@@ -339,3 +339,43 @@ def test_cors_disabled_by_default_no_headers():
         "/api/v1/projects", headers={"Origin": "https://dash.example.com"}
     )
     assert r.headers.get("Access-Control-Allow-Origin") is None
+
+
+# --------------------------------------------------------------------------- #
+# Completion guard's ``on_behalf_of`` -- deliberately gated on WRITE, not ADMIN
+# --------------------------------------------------------------------------- #
+def test_on_behalf_of_completion_needs_only_write_not_admin(cognito_app, rsa_key):
+    """The completion ownership guard's ``on_behalf_of`` marker (see
+    ``tests/test_task_complete_guard.py``) is a deliberate, RECORDED marker
+    of intent, not an authorization boundary -- it needs only the endpoint's
+    existing ``write`` permission, never ``admin``. An earlier version gated
+    it behind ``admin``, which conferred no real capability (a writer can
+    reach the identical outcome via plain ``agent``, since a task's
+    ``owner`` is an unauthenticated agent slug) and actively broke the
+    deployed ``spec-keeper`` agent, which authenticates in ``spec-writers``
+    and can never reach an admin-gated path. Proven against the real
+    Cognito-JWT harness: a bare ``spec-writers`` token creates a project,
+    claims a task as one agent, and completes it via ``on_behalf_of`` naming
+    that same agent -- 200, with no ``spec-admins`` membership anywhere."""
+    c = cognito_app.test_client()
+    slug = _uslug("obo")
+    admin = _mint(rsa_key, groups=[GROUP_ADMIN])
+    assert c.post("/api/v1/projects", json={"slug": slug, "name": "OBO"},
+                  headers=_auth(admin)).status_code == 201
+
+    write = _mint(rsa_key, groups=[GROUP_WRITE])
+    created = c.post(f"/api/v1/projects/{slug}/tasks",
+                     json={"key": "T-1", "title": "t"}, headers=_auth(write))
+    assert created.status_code == 201, created.get_json()
+
+    claimed = c.post(f"/api/v1/projects/{slug}/tasks/claim-next",
+                     json={"agent": "alice"}, headers=_auth(write))
+    assert claimed.status_code == 200, claimed.get_json()
+    assert claimed.get_json()["owner"] == "alice"
+
+    resp = c.post(f"/api/v1/projects/{slug}/tasks/T-1/complete",
+                  json={"commit_sha": "x", "on_behalf_of": "alice"},
+                  headers=_auth(write))
+    assert resp.status_code == 200, resp.get_json()
+    assert resp.get_json()["status"] == "done"
+    assert resp.get_json()["owner"] is None

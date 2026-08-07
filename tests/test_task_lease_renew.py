@@ -172,8 +172,12 @@ def test_renew_after_complete_is_409(client, project):
     _make_task(client, key="R-1")
     claimed = client.post(f"{BASE}/claim-next", json={"agent": "alice"})
     assert claimed.status_code == 200
+    # The completion guard (see test_task_complete_guard.py) now requires the
+    # asserted owner to match the task's LIVE lease -- "alice" is still that
+    # owner here, so this is the correct call for what this test is actually
+    # about (the renew-after-complete 409), not a workaround.
     completed = client.post(f"{BASE}/R-1/complete",
-                            json={"commit_sha": "abc123"})
+                            json={"commit_sha": "abc123", "agent": "alice"})
     assert completed.status_code == 200
 
     resp = client.post(f"{BASE}/R-1/renew", json={"agent": "alice"})

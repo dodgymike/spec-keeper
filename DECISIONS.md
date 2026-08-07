@@ -1824,3 +1824,76 @@ variable, so any principal with `lambda:GetFunctionConfiguration` on that functi
 it sits in terraform state. Moving it to Secrets Manager with a runtime fetch would close that, but
 it is an app-code change to `signup_worker_lambda/handler.py` (which reads `os.environ`), not an
 infra one. Worth a follow-up task; it is strictly better than the unsalted status quo either way.
+
+## 5255f262 — completion is guarded on OWNERSHIP, never on lease liveness
+
+**Context.** `complete_task` checked only the optional `If-Match` version, then unconditionally set
+`status=done`, `completed_at`, `lease_expires_at=None` and `owner=None` — identically on both
+adapters. So agent A could claim a task, run past `LEASE_DEFAULT_TTL`, have agent B legitimately win
+it via `claim-next`, and then complete it anyway: 200, B's ownership silently erased, A's
+`commit_sha`/`test_summary` recorded against B's work. The project's headline guarantee ("atomically
+claim exactly one task") held at claim time and not at completion.
+
+**Decision.** One guarded conditional write per backend — Postgres `sa.update(Task).where(...)
+.returning(version)`, DynamoDB a `ConditionExpression` on the base item's `Put` inside the
+`TransactWriteItems` that already covers commit/event/change — with the guard
+
+    status NOT IN (done, superseded, cancelled) AND (owner IS NULL OR owner = :agent)
+
+**Why there is NO lease-liveness term, though the obvious design has one.** The first implementation
+guarded `owner IS NULL OR lease IS NULL OR lease <= now OR owner = :agent`, mirroring
+`renew_task_lease`. That is wrong, and the reason is the whole point of this entry: it re-opens the
+defect **one lease-expiry later**. A claims (L1) → L1 expires → B re-claims (L2) → B is slow and L2
+also expires (nothing heartbeats automatically) → A's late `complete` arrives, sees "lease expired",
+and wins — erasing B exactly as before. Worse, the term buys nothing legitimate: an owner completing
+its OWN expired-lease task already passes via `owner = :agent`, so `lease <= now` is load-bearing
+*only* when the completer is not the owner, which is precisely the dangerous case. Dropping it makes
+the guard strictly stronger AND time-independent — no clock skew, no naive-vs-aware timestamp
+question, no `<` vs `<=` boundary, and (on DynamoDB) no reliance on a lexicographic ISO-8601 compare.
+A genuinely dead owner is still recovered the documented way: `claim-next` reclaims the expired lease
+and re-stamps `owner`, or `POST /release` clears it.
+
+This deliberately DIVERGES from `renew`, which must never revive an expired lease. The asymmetry is
+principled: a renew EXTENDS a claim and so must prove the claim is still live; a completion ENDS one
+and only needs to prove the caller is the party that holds it.
+
+**Why `TERMINAL_STATUSES`, not just `done`.** `supersedes` flips the destination task to `superseded`
+while deliberately leaving its `owner`/`lease_expires_at` intact, so an agent still holding a
+superseded task could `complete` it and silently resurrect replaced work. Same for `cancelled`.
+
+**Re-completion is a 409 (`already_complete`), not a silent overwrite — decided, not defaulted.**
+Without it the fix is incomplete: the first stale completion clears `owner`, so every subsequent one
+sails through the ownership term. The old behaviour on retry was worse than a 409 in both directions
+— on Postgres a repeated `commit_sha` hit `UNIQUE(task_id, sha)` with nothing catching it (a 500);
+on DynamoDB it silently overwrote `completed_at` and returned 200. The 409 is a definitive,
+machine-readable answer, and its message says so: if it is a retry of your own completion, treat it
+as success. `complete` still has no `Idempotency-Key`; that is the principled general fix and is
+filed as a follow-up rather than approximated here.
+
+**`on_behalf_of` is an audited marker of INTENT, not an authorization boundary.** It was first gated
+on the `admin` permission. That was wrong twice over: it conferred no capability (a plain project
+writer reaches the identical guard term by sending `{"agent": "<owner-slug>"}`), and it broke the
+very workflow it existed for — the deployed `spec-keeper` authenticates in `spec-writers`, not
+`spec-admins`, so it could never have used it. It now needs only `write`. What it still does buy is
+real and worth keeping: it must MATCH the stored owner, so you cannot clobber a claim you have not
+read, and it records in the `completed` event payload that the caller knowingly finished someone
+else's claimed work. It is mutually exclusive with `agent` (422) rather than silently overriding it.
+The honest framing is documented on the field, in the blueprint, and in `AGENTS_API.md`: the real
+gap is that a task's `owner` is an unauthenticated agent SLUG rather than a verified principal — the
+same gap `_renew_agent` already documents — and closing it belongs to the whole task surface
+(claim / `PATCH owner` / renew / complete) as a follow-up.
+
+**Accepted, deliberately.** This is an integrity aid against ACCIDENTAL stale completion, not an
+enforcement boundary: `POST /release`, `PATCH {"owner": ...}` and `POST /status` remain unguarded, so
+a determined caller can still take a task and then complete it. And `POST /status {"done"}` followed
+by `complete` now 409s instead of recording the commit — `set_status` does not clear owner/lease, and
+treating a task that already reached a terminal state as completable is the hole above.
+
+**Backend parity.** Both adapters classify a rejected completion from a FRESH re-read, in the same
+order (terminal → ownership), so the `code` and the message are byte-identical; the messages are
+built by shared factories in `app/storage/errors.py` and interpolate no timestamps. One PRE-EXISTING
+divergence is unchanged and now documented rather than papered over: the DynamoDB adapter keeps an
+unconditional `#v = :expected` on its full-item `Put` as lost-update protection (it writes the whole
+item from a stale read), so a no-`If-Match` completion racing an unrelated attribute write can still
+surface 412 there and 200 on Postgres. The ownership guard itself carries no version term on either
+backend.

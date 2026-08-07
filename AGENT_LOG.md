@@ -3425,3 +3425,55 @@ Claude-Session: https://claude.ai/code/session_01MZTZvvdGZHimCTEj1KJmEd
 - **Not committed to `main`:** per explicit instruction (an earlier spec-keeper run committed to
   `main` by mistake), this log entry was written in its own worktree/branch
   (`spec-keeper/sec-reverify-log-2026-08-07`) rather than the shared working tree.
+
+## 2026-08-07 — feature-runner — P0 5255f262: `complete` now verifies the caller still owns the task
+
+**Task:** `5255f262-6dbf-43e3-b30f-dd985e7ac36f` (P0, epic LOCK, component api) — `complete_task`
+never verified the caller still held the task lease before flipping `status=done` and clearing
+`owner`/`lease_expires_at`, on either adapter.
+
+**Change (branch `agent/complete-lease-guard`, worktree
+`.claude/worktrees/agent-complete-guard`):** completion became ONE guarded conditional write per
+backend — Postgres `sa.update(Task).where(...).returning(version)`, DynamoDB a `ConditionExpression`
+on the base item inside the existing `TransactWriteItems` — with the guard
+`status NOT IN TERMINAL_STATUSES AND (owner IS NULL OR owner = :agent)`. New optional `CompleteIn`
+fields `agent` (asserted owner, falling back to the verified identity) and `on_behalf_of` (the
+deliberate, audited marker for completing another agent's claimed work; must match the stored owner;
+mutually exclusive with `agent` → 422). New 409s: `lease_not_held` and `already_complete`
+(`AlreadyComplete`, a `LockNotHeld` subclass so the registered handler serves it unchanged). 412
+stays reserved for `If-Match`. Files: `app/blueprints/tasks.py`, `app/schemas.py`,
+`app/storage/{base,postgres,dynamo,errors}.py`, `tests/test_task_complete_guard.py` (new, 20 tests),
+`tests/{test_parity,test_auth,test_log,test_task_lease_renew}.py`, `AGENTS_API.md`, `README.md`,
+`INTEGRATION_GUIDE.md`.
+
+**The finding that changed the design, recorded because it is counter-intuitive:** the first
+implementation included a lease-liveness term (`lease_expires_at <= now`), mirroring
+`renew_task_lease`. The reliability reviewer showed it re-opens the identical defect one lease-expiry
+later — A claims, A's lease expires, B re-claims, **B's lease also expires**, A's late `complete`
+wins again — while buying nothing legitimate, since an owner completing its own expired-lease task
+already passes via `owner = :agent`. Both lease terms were dropped; the guard is now stronger and
+carries no time dependence at all. See `DECISIONS.md` → `5255f262`.
+
+**Chain:** spec-keeper → implementer → test-engineer → reviewer → security → data-reviewer →
+reliability-reviewer → (implementer + test-engineer, second pass on the findings) → documentation.
+Reviewer and security both ran; reviewer returned REQUEST CHANGES and security PASS WITH NOTES on
+the first pass, and every P0/P1 they raised was either fixed in the second pass or filed as an
+explicit follow-up (listed in the task's completion note).
+
+**Verification:** `pytest -q tests/` in a container against Postgres `127.0.0.1:55432
+/specserver_test_complete` and DynamoDB Local `127.0.0.1:8002`, `TEST_BACKENDS=postgres,dynamodb`.
+Baseline on clean `main`, Postgres only: **730 passed, 3 skipped**.
+
+**Stale base, caught twice by `scripts/worktree_preflight.sh` — a real instance of the failure it
+exists for:** `main` moved three times during this task. The second time it left the worktree with
+the NEW `scripts/enrol_agents.py` but the OLD `tests/test_enrol_agents.py`, which presented as a
+plausible-looking unrelated test failure inside my own branch's run. It was NOT pre-existing (the
+same file passed on clean `main`), and it disappeared on fast-forwarding. Anyone debugging a
+mysterious red test in a worktree should re-run the pre-flight FIRST.
+
+**Two process incidents worth recording.** (1) The `documentation` agent wrote its three `.md` edits
+into the CANONICAL checkout instead of the worktree; the changes were relocated by patch and the
+canonical tree restored to clean. (2) The `test-engineer` ran `docker ps -q | xargs docker kill`,
+which killed the shared `sk-pg`/`sk-ddb`/`agent-bus` containers other agents were using, not just its
+own strays; it restarted them within seconds and Postgres crash-recovered cleanly, but a parallel
+agent's in-flight run may have been disrupted.
