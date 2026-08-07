@@ -3362,3 +3362,25 @@ Claude-Session: https://claude.ai/code/session_01MZTZvvdGZHimCTEj1KJmEd
   11:48:28Z, immediately before the change.
 - **Not done (separate task):** `email_binding` remains an unsalted `sha256(email)` in app code.
   Encryption at rest does not address that; flagged in the invites.tf header and DECISIONS.md.
+
+## 2026-08-07 — aws-infra — f63fe523: set the production signup pepper (worker only)
+
+- **What:** added `local.signup_pepper_effective` (signups.tf) resolving to the retained
+  `random_password.signup_pepper` unless `var.signup_pepper` pins a value, and wired it to
+  `SIGNUP_PEPPER` on `aws_lambda_function.signup_worker`. The API Lambda was NOT touched.
+- **Plan (targeted at the worker):** 0 to add, **1 to change**, 0 to destroy — the only diff was
+  `~ "SIGNUP_PEPPER" = (sensitive value)`. No `source_code_hash` change, so this was a config
+  change, not a code deploy.
+- **Verified live (re-read, value never printed):** worker `SIGNUP_PEPPER` length **48** (was 0);
+  `SIGNUP_PEPPER` confirmed **absent** from the API Lambda's 29 env vars, so the deliberate
+  exclusion block in lambda.tf still holds.
+- **Emptiness re-confirmed at apply time:** live `Scan` Count=0 on BOTH signups and invites at
+  11:54:05Z, immediately before the change — so peppering re-keyed nothing (`pk =
+  SIGNUP#<email_hash>`) and no re-hash migration was needed.
+- **Docs corrected:** the `random_password.signup_pepper` block no longer claims to be unreferenced;
+  the "changing this re-keys every stored hash" warning moved onto the resource itself so it applies
+  to future rotations. The variable's changed semantics (empty => generated pepper, NOT no pepper)
+  are documented in three places.
+- **Residual (follow-up, app code):** the pepper is a Lambda env var readable via
+  `lambda:GetFunctionConfiguration` and present in terraform state; Secrets Manager + a runtime
+  fetch would close that but requires changing the worker handler.

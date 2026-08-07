@@ -1783,3 +1783,44 @@ brute-forceable against a known address list by anyone who obtains the plaintext
 it is APP code and re-keys the binding, so it belongs to its own task with its own cutover; the CMK
 is the at-rest half only. This is recorded in the invites.tf header so the two halves are not
 confused for each other.
+
+## f63fe523 — the production signup pepper is set, on the WORKER only
+
+Chosen: `local.signup_pepper_effective = var.signup_pepper != "" ? var.signup_pepper :
+random_password.signup_pepper.result`, wired to `SIGNUP_PEPPER` on
+`aws_lambda_function.signup_worker` and to nothing else. The worker's live pepper went from length 0
+to length 48.
+
+Why the generator rather than a tfvars value: `random_password.signup_pepper` (security_secrets.tf)
+already existed in state and was deliberately RETAINED across task 468868fe for exactly this moment.
+Adopting it means prod gets a strong 48-char pepper while the value never appears in tfvars, in git,
+in a terraform output, or in any log — it lives only in terraform state and the worker's environment.
+Generating a fresh secret or asking a human to invent one would have added an exposure path for no
+benefit.
+
+Why `var.signup_pepper` is kept as an override rather than deleted: a future re-hash migration may
+need to pin an exact value to match hashes computed elsewhere. Its semantics changed, though, and the
+change is the dangerous kind — empty now means "use the generated pepper", NOT "use no pepper". That
+is documented on the variable, in the file header, and on the local, because the old reading ("empty
+=> plain SHA-256, fine for dev") is exactly the assumption that would silently reintroduce SEC-PII-1.
+
+Why this was safe without a re-hash migration, which the retained comments explicitly demanded: the
+hazard is `pk = SIGNUP#<email_hash>` — peppering re-keys every stored row, so approve/reject would
+404 on records written before the change. That is a real blocker against a populated table. It did
+not apply here because the signups table had aged out to EMPTY under its 7-day TTL, verified by live
+`Scan` (Count=0) immediately before the apply. With zero rows there is nothing to re-key and nothing
+to orphan. This is a window, not a general permission: any future rotation faces the original hazard
+again, which is why that warning is now attached to the `random_password` resource itself rather than
+left in a task description.
+
+Kept, deliberately untouched: the "NO SIGNUP_PEPPER HERE, DELIBERATELY" block on the API Lambda
+(lambda.tf). `email_hash()` runs in exactly one place, the worker. Only its now-false parenthetical
+("OPEN and tracked as f63fe523") was updated to record the resolution — the instruction not to re-add
+the variable there stands, and verification confirms `SIGNUP_PEPPER` is absent from the API Lambda's
+29 environment variables.
+
+Residual risk, accepted and noted rather than silently carried: the pepper is a Lambda environment
+variable, so any principal with `lambda:GetFunctionConfiguration` on that function can read it, and
+it sits in terraform state. Moving it to Secrets Manager with a runtime fetch would close that, but
+it is an app-code change to `signup_worker_lambda/handler.py` (which reads `os.environ`), not an
+infra one. Worth a follow-up task; it is strictly better than the unsalted status quo either way.

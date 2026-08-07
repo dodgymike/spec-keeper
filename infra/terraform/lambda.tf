@@ -199,9 +199,12 @@ resource "aws_lambda_function" "app" {
       # orphan every email_hash already stored in the signups table. The pepper
       # lives with its single writer. Do not re-add it here.
       # (SEC-PII-1's real concern — the WORKER's pepper being empty in prod, i.e.
-      # unsalted hashes — is OPEN and tracked as task f63fe523-2bbd-4195-82b6-
-      # 7d24ec89ef4a. Fixing it needs a re-hash migration, because pk =
-      # SIGNUP#<email_hash>, not a second copy of the variable here.)
+      # unsalted hashes — was RESOLVED 2026-08-07 by task f63fe523: the worker now
+      # gets a strong generated pepper via local.signup_pepper_effective. It was
+      # fixed on the worker, where email_hash() actually runs, and NOT by adding a
+      # second copy of the variable here. It needed no re-hash migration only
+      # because the signups table had aged out to empty under its 7-day TTL at the
+      # time; pk = SIGNUP#<email_hash>, so that remains true for any future change.)
       SIGNUPS_TABLE             = aws_dynamodb_table.signups.name
       SIGNUP_INTAKE_QUEUE_URL   = aws_sqs_queue.signup_intake.url
       SIGNUP_RATELIMIT_TABLE    = aws_dynamodb_table.signup_ratelimit.name
