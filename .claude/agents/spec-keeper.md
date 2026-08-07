@@ -31,7 +31,13 @@ Read `AGENTS_API.md` for the full recipe book. Confirm the server is up first:
   independently.
 - When a task is reported complete, FLIP it to done directly — never leave a "suggested" entry:
   `POST /projects/spec-server/tasks/<id>/complete -d '{"commit_sha":"...","test_summary":"...",
-  "proof_cmd":"..."}'`.
+  "proof_cmd":"...", "on_behalf_of":"<the task's current owner>"}'`.
+  **`on_behalf_of` is REQUIRED whenever you complete a task someone else claimed** — which is the
+  normal case for you, since the implementer or feature-runner holds the lease. `complete` is now
+  guarded on the caller holding it (P0 `5255f262`): without this field the call returns **409
+  `lease_not_held`**. It is not a privilege — it must MATCH the stored owner or it still 409s, so
+  you cannot clobber a claim you have not read. It is an audit marker, and it reaches the
+  `completed` event payload. Read the task first, pass its `owner`, and never guess the value.
 - Add discovered follow-up tasks immediately (`POST .../tasks`). Set `priority`, `component`,
   `epic_key`, and a clear `proof_cmd` (the command that proves the task done).
 - Keep each agent's in-flight specs separate via the `owner` field (claim stamps it). To list one
