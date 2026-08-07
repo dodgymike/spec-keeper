@@ -1824,3 +1824,54 @@ variable, so any principal with `lambda:GetFunctionConfiguration` on that functi
 it sits in terraform state. Moving it to Secrets Manager with a runtime fetch would close that, but
 it is an app-code change to `signup_worker_lambda/handler.py` (which reads `os.environ`), not an
 infra one. Worth a follow-up task; it is strictly better than the unsalted status quo either way.
+
+## LOG-LEVEL — 2026-08-07 — `LOG_LEVEL` defaults to **INFO**, and third-party loggers get a FLOOR
+
+**The decision.** `LOG_LEVEL` (new, `app/config.py`) defaults to `INFO`, not `WARNING`. Nothing in
+`app/` had ever configured a level, so root sat at logging's built-in `WARNING`: LOCK-7's three
+anomaly lines (`lock_stolen`/`lock_broken`/`lock_expired`) escaped via `logging.lastResort`, while
+every INFO line (`lock_acquired`/`lock_released`/`lock_recovered`/`lock_reaped`) was dropped before
+it reached a handler. The alarm therefore fired with no timeline behind it — you could see that a
+lease had been stolen, but not when, by whom, or with which fence the wedged holder had taken it.
+That forensic trail is the whole point of the fence and the event log, so the default buys it back.
+
+**The cost, stated rather than hidden.** `WARNING` is cheaper: at `INFO` every lock transition is a
+CloudWatch ingest line. It is affordable because these lines are per-LEASE-TRANSITION, not
+per-REQUEST — a handful per deploy wave, with heartbeats (`lock_renewed`/`lock_reacquired`) left at
+DEBUG precisely so the frequent event stays off. An operator who disagrees sets `LOG_LEVEL=WARNING`
+and gets the old behaviour exactly.
+
+**Why the floors.** Moving ROOT to `INFO` moves every library in the process to INFO too, and
+several of them log worse things at INFO than we do: `mangum.http` writes `method path status` once
+per HTTP cycle, and Cognito usernames ARE email addresses (`username_attributes = ["email"]`), so
+`/api/v1/admin/users/<username>` would put a real address into a 30-day log group; botocore logs
+credential provenance; urllib3 logs full redirect URLs; sqlalchemy/psycopg can log bound SQL
+parameters; alembic narrates migrations. So `_LIB_WARNING_FLOOR` clamps those to `max(level,
+WARNING)` and `_LIB_INFO_FLOOR` clamps `werkzeug`/`requests` to `max(level, INFO)` (their DEBUG
+lines carry full request URLs including query strings, e.g. a `/join?code=<invite>` link). `max()`
+means a floor only ever makes a library QUIETER than `LOG_LEVEL` asked, never louder. This is not
+scope creep: it preserves each library's effective behaviour across the root move, so the only
+thing this change actually switches on is our own logging.
+
+**Why not `logging.basicConfig()`.** It is a documented no-op once root already has a handler — and
+on Lambda the runtime installs one before our module is imported. The usual way this fix silently
+does nothing is to call it anyway and verify only under pytest. So `_configure_logging` sets the
+LEVEL unconditionally and adds a handler only `if not root.handlers`: idempotent across the many
+`create_app()` calls in one pytest process, no duplicate line on Lambda, and still a handler under
+gunicorn (which configures only its own `gunicorn.error`/`gunicorn.access` loggers). Verified by
+driving a real `POST /locks` through `wsgi_lambda.handler` under a Lambda-shaped pre-installed root
+handler: root moved 30 -> 20, handler count stayed 1, and exactly one `lock_acquired` line came out
+through the RUNTIME's handler. Corollary: because `create_app()` runs after the runtime configures
+logging, `LOG_LEVEL` overrides Lambda's `AWS_LAMBDA_LOG_LEVEL` — tune it here, not there.
+
+**Accepted residual risk (raised by the security review, recorded rather than silently carried).**
+`holder` on a lease is a Cognito username, i.e. an email address, and it now appears at INFO on
+every routine `lock_acquired`/`lock_released` rather than only on the WARNING anomalies. For agents
+it is a synthetic non-mailbox (`<slug>@agents.spec-server.internal`); for a human in `spec-writers`
+it is a real address. This is a change of FREQUENCY, not of novelty — `lock_stolen`/`lock_expired`/
+`lock_broken` already wrote the same field. Accepted here, with a follow-up filed to reduce `holder`
+to a hash or local part inside the lock event log (`app/storage/locks.py`, out of this task's file
+scope). Also deliberately NOT closed: SQLAlchemy's `echo=True` sets INFO explicitly on the CHILD
+logger `sqlalchemy.engine.Engine`, which beats the inherited parent floor. Nothing in this repo
+enables `echo`; flooring the Engine logger by name would silently break a switch an operator turned
+on deliberately, so the rule is documented instead — never enable `echo` in a deployed environment.
