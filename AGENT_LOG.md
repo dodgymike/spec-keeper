@@ -3339,3 +3339,26 @@ Claude-Session: https://claude.ai/code/session_01MZTZvvdGZHimCTEj1KJmEd
 - **Chain:** infra/identity task executed by aws-infra per CLAUDE.md (AWS infra routes through
   aws-infra); no application code changed, so implementer was not involved. Recommend security
   review of the widened group as a follow-up.
+
+## 2026-08-07 — aws-infra — SEC-FIX-18: invites table onto a customer-managed CMK
+
+- **What:** created `aws_kms_key.invites` (+ `alias/spec-server-dev-invites`, rotation on, root-IAM-
+  delegation-only policy), pointed `aws_dynamodb_table.invites` SSE at it, and added
+  `kms:Decrypt`/`kms:GenerateDataKey` scoped to that key ARN with
+  `kms:ViaService=dynamodb.eu-west-1.amazonaws.com` on the PreSignUp burn role and the app Lambda
+  role. Exact mirror of the SEC-FIX-15 signups pattern.
+- **Plan (targeted):** 2 to add, 3 to change, **0 to destroy**. Table diff was `~ update in-place`
+  adding only `server_side_encryption.kms_key_arn`. No `prevent_destroy` resource replaced.
+- **Why targeted:** an untargeted plan also carried 2 unrelated adds (lock_anomalies metric filter +
+  alarm) and 4 Lambda `source_code_hash` updates pending since `e45d0b8` — a real auth-Lambda deploy
+  owned by deploy-coordinator. Not shipped here.
+- **Verified live (re-read, not inferred):** table SSE now
+  `key/770d98af-2fba-4a7b-9c90-39f89c554255` (was the AWS-managed default `12b4a774-…`);
+  `KeyManager=CUSTOMER`, `KeyState=Enabled`, `KeyRotationEnabled=true`, alias present; key policy is
+  the single root-delegation statement; both role policies carry the ViaService-bounded grant;
+  DynamoDB service grant present on the key; PITR `ENABLED`; deletion protection `true`;
+  `GET /api/v1/admin/invites` -> `200 []` (app read path works, no AccessDenied).
+- **Emptiness re-confirmed at apply time:** live `Scan` Count=0 on BOTH invites and signups at
+  11:48:28Z, immediately before the change.
+- **Not done (separate task):** `email_binding` remains an unsalted `sha256(email)` in app code.
+  Encryption at rest does not address that; flagged in the invites.tf header and DECISIONS.md.

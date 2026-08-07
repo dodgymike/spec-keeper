@@ -1741,3 +1741,45 @@ full live roster. The stale `cognito.tf` comment claiming "no agent is placed in
 default" was false from the moment the script's `READERS` set was introduced; it is corrected rather
 than deleted. `enrol_agents.py`'s `READERS` default is now EMPTY, with the lease-is-a-write reason
 recorded on the constant, so a fresh-pool re-enrolment cannot silently recreate the defect.
+
+## SEC-FIX-18 — the invites table moves to a dedicated CMK, mirroring SEC-FIX-15
+
+Chosen: a dedicated customer-managed KMS key (`alias/spec-server-dev-invites`, rotation on, root-IAM
+-delegation-only key policy) encrypting `spec-server-dev-invites`, plus `kms:Decrypt` +
+`kms:GenerateDataKey` grants scoped to that one key ARN and bounded by
+`kms:ViaService=dynamodb.eu-west-1.amazonaws.com` for the two roles that actually touch the table:
+`spec-server-dev-presignup-exec` (the invite burn) and `spec-server-dev-api-lambda` (mint/get/list).
+Deliberately an exact mirror of the signups CMK (signups.tf, SEC-FIX-15) rather than a new pattern.
+
+Why a CMK for a table holding no plaintext email: the at-rest content is `code_hash` and
+`email_binding`, both auth artifacts. Neither is bulk-reversible, but a dedicated key buys an
+independent key policy, rotation, CloudTrail visibility of every Decrypt/GenerateDataKey against THIS
+store specifically, and single-key revocation. The AWS-managed `aws/dynamodb` default key
+(`12b4a774-…`, `KeyManager: AWS`) offers none of those — it is shared across every table in the
+account that never specified a key.
+
+Both KMS actions are granted to the PreSignUp role, not just Decrypt: the burn is a conditional
+`UpdateItem`, which both reads and rewrites the item. Granting only `Decrypt` would fail closed and
+make EVERY invite unredeemable — a total sign-up outage — so the pairing is deliberate, not
+copy-paste.
+
+Applied with `-target`, deliberately. An untargeted plan carried 6 unrelated changes that are NOT
+this task and NOT mine to ship: 2 adds (`aws_cloudwatch_log_metric_filter.lock_anomalies` +
+`aws_cloudwatch_metric_alarm.lock_anomalies`) and 4 in-place Lambda code updates
+(`presignup`, `create_auth`, `define_auth`, `verify_auth`) whose `source_code_hash` has drifted from
+the deployed artifacts since commit `e45d0b8` (SEC-AUTH-2). Those are a real pending auth-Lambda
+deploy owned by deploy-coordinator; letting them ride along on an infra apply would have deployed
+auth code as a side effect of an encryption change. Reported rather than applied.
+
+Safety of the swap: adding `kms_key_arn` is an in-place DynamoDB `UpdateTable` SSE key swap, never a
+table replacement — the plan showed `~ update in-place` with `0 to destroy`, and the table keeps
+`prevent_destroy` + `deletion_protection_enabled` + PITR. It was additionally performed inside the
+consent-gated window in which the table was verified EMPTY by live `Scan` (Count=0), so no row could
+be orphaned even if the swap had behaved unexpectedly.
+
+NOT done here, deliberately, and still open: `email_binding` is an UNSALTED `sha256(email)`
+(`app/blueprints/admin.py`). Encryption at rest does nothing about that — a sha256 of an email is
+brute-forceable against a known address list by anyone who obtains the plaintext values. Peppering
+it is APP code and re-keys the binding, so it belongs to its own task with its own cutover; the CMK
+is the at-rest half only. This is recorded in the invites.tf header so the two halves are not
+confused for each other.
