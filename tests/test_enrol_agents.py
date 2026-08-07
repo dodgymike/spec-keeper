@@ -36,10 +36,29 @@ def test_group_precedence_admins_readers_then_write_default(monkeypatch):
     ea = load(monkeypatch)
     assert ea.group_for("spec-keeper") == ea.GROUP_ADMIN
     assert ea.group_for("aws-infra") == ea.GROUP_ADMIN
-    assert ea.group_for("backlog-triage") == ea.GROUP_READ
     # Anything unclassified falls through to WRITE — the documented hazard.
     assert ea.group_for("feature-runner") == ea.GROUP_WRITE
     assert ea.group_for("a-brand-new-agent") == ea.GROUP_WRITE
+
+
+def test_readers_is_empty_by_default_and_that_is_deliberate(monkeypatch):
+    """READERS defaults to EMPTY, and `backlog-triage` is no longer in it (b9732865).
+
+    This assertion is inverted from what it originally said, and the reason is the
+    point of the test. `spec-readers` grants only `read`, but **taking a resource
+    lease is a WRITE** (`app/blueprints/locks.py`). So a read-only group could not
+    acquire its own lease; triage had to delegate to `spec-keeper`, and because
+    `holder` is derived server-side from the token, two concurrent triage runs
+    presented the SAME holder — the second acquire returned 200 (idempotent
+    re-acquire) rather than 409, silently degrading mutual exclusion to advisory.
+
+    A read-only posture is still expressible, just not here: the per-project
+    membership role (`role=reader`) enforced by `require_project_perm` ON TOP of
+    the group, which binds per project rather than platform-wide.
+    """
+    ea = load(monkeypatch)
+    assert ea.READERS == set()
+    assert ea.group_for("backlog-triage") == ea.GROUP_WRITE
 
 
 def test_readers_is_env_overridable(monkeypatch):
