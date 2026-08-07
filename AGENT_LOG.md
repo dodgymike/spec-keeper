@@ -3384,3 +3384,44 @@ Claude-Session: https://claude.ai/code/session_01MZTZvvdGZHimCTEj1KJmEd
 - **Residual (follow-up, app code):** the pepper is a Lambda env var readable via
   `lambda:GetFunctionConfiguration` and present in terraform state; Secrets Manager + a runtime
   fetch would close that but requires changing the worker handler.
+
+## 2026-08-07 — spec-keeper — security re-verification of SECURITY_DEEPDIVE.md against main@55899ac: filed 5 findings
+
+- **What:** filed four new backlog tasks from a security re-verification pass, plus one doc-lag
+  correction, all under epic `SECURITY`. No code or docs changed by this task (spec-keeper mutates
+  the backlog only). Duplicate-checked the full `spec-server` backlog (233 tasks, filtered by
+  `epic_key=SECURITY` and by keyword) before filing — none of the five overlapped an existing task.
+  - `SEC-DEPLOY-1` (P1, `infra`) — the deployed `spec-server-dev-api` Lambda (CodeSha256
+    `qWQ7R91HGULw7/ZGdyPGpGlb/TvMcpHI0OKNJ3MhZJo=`, LastModified `2026-08-02T09:27:54Z`) is seven
+    `app/` commits behind `main` (`0a3d26b`,`710c131`,`614d878`,`41ddb67`,`2fc43b1`,`f305f4f`,
+    `cd93c86`); two of those are unbounded-input caps on the authenticated write path (Idempotency-
+    Key bound, lock-holder byte cap) live in the repo but NOT in prod. Acceptance: deploy + a CI
+    check that fails on `CodeSha256` mismatch against what `main` builds.
+  - `SEC-DRIFT-2` (P2, `infra`) — `terraform plan`'s permanent `source_code_hash` diff on 4
+    auth-path Lambdas is `archive_file` zip-metadata churn, not code drift (verified byte-identical
+    against `main@55899ac`); the risk is detection integrity — a real future change hides in noise
+    everyone has learned to ignore, and an untargeted apply silently reverts an out-of-band hotfix.
+  - `SEC-AUTHZ-1` (P2, `infra`) — records (does not change) why `backlog-triage`'s owner-approved
+    `spec-writers` elevation stays bound: it depends on `PROJECT_ISOLATION_ENFORCED='true'` being
+    live (code default is `False`, `app/config.py:78,367-369`), and on `_group_permissions`
+    (`app/helpers.py:161-171`) being a closed 3-entry map, so "narrower group" isn't an available
+    knob — only per-project membership is.
+  - `SEC-FIX-8-RESIDUAL` (P2, `api`) — `component`/`proof_cmd`/`key`/`epic_key` still carry no
+    `Length` cap and `tags` is an unbounded list of unbounded strings (`app/schemas.py:249,253,
+    703-708`); filed as a follow-up rather than reopening `SEC-FIX-8`, which is genuinely done for
+    the fields it covered.
+  - `SEC-DOC-4` (P3, `docs`) — `SECURITY_DEEPDIVE.md` still calls `SEC-FIX-1` "IN PROGRESS" in six
+    sections (lines 30,41,81,84,93,99,113,133,148); the backlog task is correctly `done`
+    (`f3883132-a6c7-4553-8c32-4ecf4f177f30`, landed `1f3d1ba`) — doc-lag only, same class as
+    `SEC-DOC-1`, not a reopened finding.
+- **Verified before filing:** `SEC-FIX-1` task read back as `status=done`, `version=3`; confirmed no
+  existing task named/keyed for any of the five before creating them (`GET
+  /projects/spec-server/tasks?limit=500` scanned by title/description keyword).
+- **Auth:** minted a Cognito access token via `scripts/agent_token.py` with
+  `AGENT_CREDENTIALS_SECRET=spec-server-dev/agent-credentials AGENT_USERNAME=spec-keeper` — signed
+  in cleanly (`OK: signed in as a Cognito user...`), password/token never printed.
+- **Chain:** spec-keeper only — these are backlog entries, not code changes, so the
+  implementer/reviewer/security chain applies when each task is picked up, not to this filing step.
+- **Not committed to `main`:** per explicit instruction (an earlier spec-keeper run committed to
+  `main` by mistake), this log entry was written in its own worktree/branch
+  (`spec-keeper/sec-reverify-log-2026-08-07`) rather than the shared working tree.
