@@ -28,6 +28,18 @@ class Config:
     # AWS_* from the environment.
     STORAGE_BACKEND = os.environ.get("STORAGE_BACKEND", "postgres")
 
+    # --- Logging (LOCK-7 follow-up) --------------------------------------
+    # Root logger level, applied once at startup by app._configure_logging.
+    # Default INFO (not the logging-module built-in WARNING): WARNING is cheaper
+    # on CloudWatch ingest, but it leaves exactly the gap this closes — no
+    # timeline of when/by whom a wedged lease was acquired, since lock_acquired/
+    # lock_released/lock_recovered/lock_reaped are all INFO and only the
+    # lock_stolen/lock_broken/lock_expired anomalies are WARNING. The lock INFO
+    # lines are per-lease-transition, not per-request, so the added volume is
+    # bounded; the noisy per-request third-party loggers (werkzeug/requests/
+    # sqlalchemy/...) are floored separately in _configure_logging.
+    LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO")
+
     # --- Behaviour ------------------------------------------------------
     # Default lease TTL (seconds) for a claimed task.
     LEASE_DEFAULT_TTL = int(os.environ.get("LEASE_DEFAULT_TTL", "1800"))
@@ -361,6 +373,8 @@ class TestConfig(Config):
     SQLALCHEMY_DATABASE_URI = os.environ.get(
         "TEST_DATABASE_URL", Config.SQLALCHEMY_DATABASE_URI
     )
+    # Pinned so a stray LOG_LEVEL env var can't flip the test baseline.
+    LOG_LEVEL = "INFO"
     # Auth OFF in tests unless a test opts in via its own config subclass —
     # pinned here so a stray COGNITO_*/CORS_* env var can't flip the baseline.
     API_KEYS = []

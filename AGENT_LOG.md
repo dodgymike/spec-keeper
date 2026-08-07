@@ -3482,3 +3482,66 @@ Claude-Session: https://claude.ai/code/session_01MZTZvvdGZHimCTEj1KJmEd
   Worked in my own worktree (`scratchpad/wt-identity`), never the shared tree, with a private database
   and a private DynamoDB Local port, both torn down after.
 - **Files:** `app/schemas.py`, `tests/test_task_owner_bounds.py`, `DECISIONS.md`, `AGENT_LOG.md`.
+
+## 2026-08-07 — feature-runner — LOG-LEVEL: make the LOCK-7 log levels reachable in a deployed process
+
+- **Task:** `c3ad7a0b-19ef-4249-be26-edff01b5c626` (P2, epic `LOCK`, component `api`) — "Make lock
+  event log levels actually reachable in a deployed process (LOG_LEVEL-driven logging config)".
+  Claimed on the deployed API as `owner=feature-runner`. An earlier attempt had stalled with
+  uncommitted work on a stale base; started fresh from `main@a703a12`.
+- **The bug:** nothing in `app/` ever called `logging.basicConfig`/`dictConfig`, so root sat at
+  logging's built-in `WARNING`. LOCK-7's three anomaly lines escaped via `logging.lastResort`, but
+  every INFO line (`lock_acquired`/`lock_released`/`lock_recovered`/`lock_reaped`) was dropped
+  before reaching a handler — the alarm fired with no timeline behind it.
+- **Change:** `LOG_LEVEL` (default `INFO`) in `app/config.py` (+ pinned on `TestConfig` so a stray
+  env var can't flip the test baseline), applied by `_configure_logging(app)` — the first statement
+  in `create_app()`. It ALWAYS sets root's level and adds a `StreamHandler` only `if not
+  root.handlers`; third-party loggers are floored (`werkzeug`/`requests` -> `max(level, INFO)`;
+  `sqlalchemy`/`psycopg`/`mangum`/`botocore`/`boto3`/`urllib3`/`s3transfer`/`alembic` ->
+  `max(level, WARNING)`); an unparseable/out-of-range value falls back to INFO with one truncated,
+  `%r`-escaped WARNING and never fails boot. No existing level or message was changed.
+- **Why not `basicConfig()`:** it is a documented no-op once root has a handler, and the Lambda
+  runtime installs one before our module is imported — the usual way this fix silently does nothing.
+- **Verified under the REAL deployed shape, not just pytest:** emulated the Lambda bootstrap (own
+  root handler + `root.setLevel(WARNING)`), imported `wsgi_lambda`, and drove a real
+  `POST /api/v1/projects/<slug>/locks` through `wsgi_lambda.handler` (API GW HTTP API v2.0 event).
+  Root moved `30 -> 20`, handler count stayed `1`, and exactly one `lock_acquired` line came out
+  through the RUNTIME's handler. `LOG_LEVEL=WARNING` reproduced the old silence;
+  `LOG_LEVEL=$'bogus\nINJECTED'` produced a single-line WARNING with the newline escaped;
+  `mangum.http` measured at effective `WARNING` (its per-request line, which would carry a Cognito
+  email in an admin path, stays off).
+- **Tests:** new `tests/test_logging_config.py` (17 tests: the Lambda-shape override/no-duplicate
+  guard, idempotency across two `create_app()` calls, an 11-case `_resolve_level` table, the
+  log-injection/truncation guard, the floor tuples mirrored literally, and the acceptance test
+  `test_stock_app_default_level_emits_lock_acquired` — a REAL acquire captured by plain `caplog`
+  with NO `set_level`, which fails if `_configure_logging` regresses).
+- **Verify:** `TEST_BACKENDS=postgres,dynamodb pytest -q` => **1064 passed, 78 skipped** (Postgres
+  `specserver_test_loglevel2` + DynamoDB Local :8003). Pristine `main@a703a12` on the same stack =>
+  **1047 passed, 78 skipped**; the delta is exactly the 17 new tests. An earlier run of this branch
+  showed 1 failure in `test_admin_agent_stats.py::test_stats_scales_linearly_no_offset_rereads`
+  — self-inflicted, not the change: the out-of-band Lambda probe above was run against the SAME
+  test database while that suite was in flight, and its `probe-*` projects made
+  `list_projects()` return two, so `iter_tasks` was called twice where the test asserts once.
+  Re-run on a clean database with no concurrent probe: green.
+- **Chain:** spec-keeper (claim) -> implementer -> test-engineer -> reviewer -> security ->
+  documentation. Reviewer returned CHANGES REQUIRED on a **stale base** (HEAD was `55899ac`, three
+  commits behind `main`; `scripts/worktree_preflight.sh` exited 1) — fast-forwarded to `a703a12`,
+  pre-flight then exited 0. Reviewer P2 #3 (the duplicate-handler assertion could not actually
+  observe Flask's `default_handler`, which writes to `sys.stderr`) fixed by asserting
+  `logging.getLogger("app").handlers == []` directly. Security returned **PASS**; its LOW on
+  `alembic` was fixed by adding it to the WARNING floor.
+- **Accepted risk (recorded in `DECISIONS.md`, follow-up filed):** a lease `holder` is a Cognito
+  username, i.e. an email address, and now appears at INFO on every routine acquire/release rather
+  than only on the WARNING anomalies — a change of frequency, not novelty. Also deliberately left
+  open: SQLAlchemy `echo=True` sets INFO on the CHILD logger `sqlalchemy.engine.Engine`, which beats
+  the inherited parent floor; nothing enables echo and flooring it by name would silently break a
+  deliberate debugging switch, so it is documented instead.
+- **Out-of-scope doc drift found, filed as follow-ups rather than edited** (three other agents were
+  live in this repo; the task's file scope was `app/__init__.py`, `app/config.py`, `.env.example`
+  and the new test): the `README.md` env table has no `LOG_LEVEL` row;
+  `app/storage/locks.py`'s comment above `LOCK_EVENT_LEVELS` and
+  `infra/terraform/lock_alarms.tf`'s "WHY THIS WORKS TODAY" paragraph both still assert "nothing in
+  `app/` configures a log level"; `infra/terraform/lambda.tf` sets no `LOG_LEVEL`, so the deployed
+  level is not operator-tunable without a code change.
+- **Not merged, not deployed:** branch `agent/log-level-config-v2` only; integration is the
+  orchestrator's call.

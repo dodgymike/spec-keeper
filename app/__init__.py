@@ -1,6 +1,8 @@
 """Application factory for the Spec Server."""
 from __future__ import annotations
 
+import logging
+
 import click
 from flask import Flask
 
@@ -20,6 +22,14 @@ from .storage.errors import (
 def create_app(config_object: type = Config) -> Flask:
     app = Flask(__name__)
     app.config.from_object(config_object)
+
+    # Must run before _validate_config (which already emits app.logger.warning
+    # calls) and before anything else touches app.logger: once root has a
+    # handler, Flask's own has_level_handler check attaches nothing to the
+    # "app" logger, avoiding a double emission of every app.* line (Flask's
+    # default_handler would otherwise land on "app", an ancestor of
+    # app.storage.locks).
+    _configure_logging(app)
 
     _validate_config(app)
 
@@ -75,6 +85,122 @@ def create_app(config_object: type = Config) -> Flask:
 
     _register_cli(app)
     return app
+
+
+#: Third-party loggers floored to at least INFO regardless of LOG_LEVEL: at
+#: DEBUG both log full request URLs including query strings (e.g. a
+#: `/join?code=<invite>` link), but their INFO request lines stay useful in
+#: local dev.
+_LIB_INFO_FLOOR = ("werkzeug", "requests")
+
+#: Third-party loggers floored to at least WARNING regardless of LOG_LEVEL — a
+#: HIGHER floor than _LIB_INFO_FLOOR because these log sensitive/high-volume
+#: material AT INFO, not only at DEBUG: sqlalchemy/psycopg log bound SQL
+#: parameters; mangum logs "method path status" once per HTTP cycle at INFO,
+#: and Cognito usernames ARE email addresses, so an admin-users route would
+#: write a real email into a 30-day CloudWatch log group
+#: (INVITES_EMAIL_PII_DEEPDIVE.md); botocore logs credential provenance and
+#: urllib3 full redirect URLs; at DEBUG the AWS/HTTP clients also dump signed
+#: request headers; alembic narrates every migration/autogenerate step at INFO.
+#: Both floor lists use max(), i.e. they only ever make a library QUIETER than
+#: LOG_LEVEL asks, never louder.
+#:
+#: Known, deliberate gap: SQLAlchemy's ``echo=True``/``SQLALCHEMY_ECHO`` sets
+#: INFO EXPLICITLY on the child logger ``sqlalchemy.engine.Engine``, and an
+#: explicit child level beats this inherited parent one — so echo would log full
+#: SQL with bound parameters. Nothing in this repo enables echo (checked in
+#: app/config.py, app/extensions.py, app/storage/postgres.py), and flooring the
+#: Engine logger by name would silently break a debugging switch an operator
+#: turned on ON PURPOSE. Never enable echo in a deployed environment.
+_LIB_WARNING_FLOOR = (
+    "sqlalchemy", "psycopg", "mangum", "botocore", "boto3", "urllib3", "s3transfer",
+    "alembic",
+)
+
+
+def _resolve_level(raw: str) -> tuple[int, str | None]:
+    """Tolerantly parse a LOG_LEVEL value into a stdlib logging level.
+
+    Accepts a level name case-insensitively (via getLevelNamesMapping, Python
+    3.11+) or a numeric string. Deliberately does NOT use logging.getLevelName
+    as the parser: for an unknown name it returns the string "Level FOO"
+    instead of raising, which would then blow up inside setLevel.
+
+    Anything unparseable, or outside 0 < level <= CRITICAL, falls back to
+    INFO — NOTSET/0 on the ROOT logger means "emit everything", not "off", so
+    it's a trap, and a level above CRITICAL would silently disable even the
+    alarm-bearing WARNINGs. Returns (level, bad_value_or_None) so the caller
+    can log the fallback without failing boot; bad_value is always the
+    stripped str form (never the raw input) and is None when empty, since an
+    unset/empty LOG_LEVEL is "use the default", not a misconfiguration.
+    """
+    name = str(raw if raw is not None else "").strip()
+    level = logging.getLevelNamesMapping().get(name.upper())
+    if level is None:
+        try:
+            level = int(name)
+        except ValueError:
+            level = None
+    if level is None or not (0 < level <= logging.CRITICAL):
+        return logging.INFO, (name or None)
+    return level, None
+
+
+def _configure_logging(app: Flask) -> None:
+    """LOG_LEVEL-driven root logging config, applied once at startup.
+
+    Sets root's LEVEL always — a missing handler was never the reason the
+    LOCK-7 INFO lines (lock_acquired/lock_released/lock_recovered/lock_reaped)
+    were dropped; root sitting at logging's built-in default WARNING was.
+
+    A StreamHandler is added ONLY when root has no handlers yet. That single
+    `if not root.handlers` is the whole idempotency + Lambda story:
+      (i) create_app() runs many times per pytest process; a second handler
+          would duplicate every line.
+      (ii) on AWS Lambda the runtime has ALREADY installed its own root
+          handler (with its own JSON formatter when AWS_LAMBDA_LOG_FORMAT=
+          JSON) — adding a second would duplicate every line and break that
+          format. This is also why logging.basicConfig() is the WRONG call
+          here: it is a documented no-op when root already has handlers, so
+          on Lambda it would set no level at all and the fix would silently
+          do nothing.
+      (iii) under gunicorn root has NO handlers (gunicorn only configures its
+          own gunicorn.error/gunicorn.access loggers), so we install one.
+
+    Because we override root's level after the runtime configured it,
+    LOG_LEVEL is authoritative in the deployed shape and takes precedence over
+    Lambda's AWS_LAMBDA_LOG_LEVEL / advanced logging controls.
+    """
+    level, bad_value = _resolve_level(app.config.get("LOG_LEVEL", "INFO"))
+
+    root = logging.getLogger()
+    root.setLevel(level)
+    if not root.handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(
+            logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
+        )
+        root.addHandler(handler)
+
+    # SECURITY floors (see the module constants above): preserve today's
+    # behaviour for third-party libs, not re-tune ours — today root sits at
+    # WARNING so none of these emit; moving root to INFO would newly switch
+    # them on without this.
+    for name in _LIB_INFO_FLOOR:
+        logging.getLogger(name).setLevel(max(level, logging.INFO))
+    for name in _LIB_WARNING_FLOOR:
+        logging.getLogger(name).setLevel(max(level, logging.WARNING))
+
+    # Emitted LAST, after root's level and handler are both in place —
+    # emitting earlier means it leaves only via logging.lastResort, or is
+    # dropped entirely on a second create_app() in a process whose root is
+    # already above WARNING. %r (not %s) neutralises embedded CR/LF and
+    # U+2028/U+2029 before they reach the log stream; truncated to 50 chars so
+    # a hostile value can't write an essay into the log. Never fails boot.
+    if bad_value is not None:
+        logging.getLogger(__name__).warning(
+            "invalid LOG_LEVEL=%r, falling back to INFO", bad_value[:50]
+        )
 
 
 def _validate_config(app: Flask) -> None:
