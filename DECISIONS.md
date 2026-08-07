@@ -1685,3 +1685,59 @@ not a mechanism. Wiring it into a tracked hook or CI is a sensible follow-up and
   since only acquire WRITES a holder — was considered and rejected as the weaker contract: it would
   leave the rule set self-inconsistent to save a failure mode that 512-vs-Cognito's-128 already makes
   unreachable for any real principal.
+
+## b9732865 — `backlog-triage` gets a write-capable identity: `spec-writers` + per-project `writer`, NOT `spec-admins`
+
+Chosen: move the Cognito user `backlog-triage@agents.spec-server.internal` from `spec-readers` to
+`spec-writers`, and set its per-project membership role on `spec-server` from `reader` to `writer`.
+Both halves are required and neither alone is sufficient.
+
+Why the group had to move at all: taking a resource lease is a WRITE. `POST
+/projects/<slug>/locks` calls `require_project_perm(slug, "write")` (`app/blueprints/locks.py:238`),
+and `_required_permission` maps every non-GET to `write` (`app/helpers.py:151-158`). `spec-readers`
+maps to `frozenset({read})` (`app/helpers.py:170`), so triage could not acquire and delegated the
+acquire to `spec-keeper`. Because `holder` is derived server-side from the verified token, two triage
+runs delegating to the same identity were the SAME holder, so the second acquire hit the
+`OR #holder = :holder` arm of the conditional write and returned 200 (idempotent re-acquire) rather
+than 409 — the mutual-exclusion gate degraded to advisory-only. Verified live before the change.
+
+Least privilege, weighed explicitly. A narrower GROUP does not exist and cannot be invented in infra:
+`_group_permissions` (`app/helpers.py:161-171`) is a closed three-entry map, and
+`_effective_permissions` unions `mapping.get(g, frozenset())` — so a hypothetical fourth Cognito group
+(`spec-lockers`) would be an unrecognised name granting NOTHING. A lock-only permission is therefore
+an APP-CODE change (a new permission in `_required_permission` + the group map), out of scope for an
+infra task; recommended as a follow-up, not done here.
+
+What IS available as the narrowing lever, and is what makes this acceptable: the second, independent
+gate. `PROJECT_ISOLATION_ENFORCED=true` live (`lambda.tf:185`), so `require_project_perm`
+(`app/helpers.py:371-410`) ANDs the group permission with a per-project membership role. Granting
+`writer` on the single project `spec-server` bounds triage's writes to that one project; it is not a
+platform-wide writer. Note this gate is why the group move alone would NOT have worked — the
+membership row still said `reader`, and the lease acquire would have 403'd.
+
+Rejected: `spec-admins`. It grants `admin` AND bypasses the per-project membership check entirely
+(`caller_is_global_admin()` short-circuits at `helpers.py:401`), which would have discarded the only
+scoping lever available and handed triage project/agent management it has no use for.
+
+Rejected: keeping the delegation and "just documenting" it. The delegation is precisely the defect —
+it makes two triage runs indistinguishable to the server.
+
+Ownership of the change (why not Terraform): `backlog-triage` is NOT Terraform-managed. `terraform
+state list` shows `aws_cognito_user.agent` for exactly the five `var.agent_clients` bootstrap agents;
+the other ~15, including triage, are enrolled by `scripts/enrol_agents.py`, which owns the live
+`users` map in the agent-credentials secret — which is why
+`aws_secretsmanager_secret_version.agent_credentials` carries `ignore_changes = [secret_string]`
+(`cognito.tf:654-656`). Adding triage to `var.agent_clients` would have made `aws_cognito_user`
+collide with the live user AND, because the secret version ignores changes, Terraform's freshly
+generated password would never have reached the secret — leaving triage unable to authenticate at
+all. So the group change was made with the Cognito API and the secret record updated to match, and
+that hazard is now documented in `cognito.tf` above `local.agent_group_map` so the next agent does
+not "tidy" it into Terraform.
+
+Reconciliation of the two divergent classifiers (task 1efb424f, partially addressed): they are not
+duplicates and were not merged. `cognito.tf`'s `local.agent_group_map` is scoped — by comment now,
+explicitly — to the BOOTSTRAP roster it actually creates; `scripts/enrol_agents.py` classifies the
+full live roster. The stale `cognito.tf` comment claiming "no agent is placed in spec-readers by
+default" was false from the moment the script's `READERS` set was introduced; it is corrected rather
+than deleted. `enrol_agents.py`'s `READERS` default is now EMPTY, with the lease-is-a-write reason
+recorded on the constant, so a fresh-pool re-enrolment cannot silently recreate the defect.

@@ -3310,3 +3310,32 @@ Claude-Session: https://claude.ai/code/session_01MZTZvvdGZHimCTEj1KJmEd
   fixes (If-Match-only, owner+lease WHERE-guard, or fencing the task lease) and explicitly says "do
   not fix ad hoc" — that decision belongs to whoever picks up the implementation, not to this
   assignment step.
+
+## 2026-08-07 — aws-infra — b9732865: `backlog-triage` gets its own write-capable identity
+
+- **What:** Cognito group `spec-readers` -> `spec-writers` for
+  `backlog-triage@agents.spec-server.internal`, plus per-project membership role `reader` ->
+  `writer` on `spec-server` only. Both gates were required: `PROJECT_ISOLATION_ENFORCED=true` ANDs
+  the group permission with the membership role, so the group move alone would still have 403'd.
+- **Why:** a resource lease is a WRITE (`app/blueprints/locks.py:238`), so a `spec-readers` identity
+  cannot acquire one. Triage delegated the acquire to `spec-keeper`; `holder` is derived server-side
+  from the token, so two triage runs were the same holder and the second acquire returned 200
+  (idempotent re-acquire), not 409.
+- **Least privilege:** `spec-writers` is the NARROWEST group that grants `write` — the group ->
+  permission map (`app/helpers.py:161-171`) is a closed three-entry map and an unrecognised group
+  grants nothing, so no narrower group can be created in infra. Scoping comes from the per-project
+  membership row instead. `spec-admins` explicitly rejected (it also bypasses the membership gate).
+  A genuinely lock-only permission needs app code — recommended as a follow-up task, not done here.
+- **Not Terraform:** triage is not Terraform-managed (`aws_cognito_user.agent` covers only the five
+  `var.agent_clients`); `scripts/enrol_agents.py` owns the live roster and secret. Changed via the
+  Cognito API + a scoped secret-record update; no secret value printed or committed.
+- **Files:** `scripts/enrol_agents.py` (READERS default now empty, reason recorded),
+  `infra/terraform/cognito.tf` (scoped `local.agent_group_map` comment; corrected the false
+  "no agent is in spec-readers" claim; warned against importing script-enrolled agents).
+- **Verified live (not inferred):** 201 acquire as `backlog-triage`
+  (`holder=3255f4c4-f091-708b-a394-5d396da0725d`, its own sub, fence 13) -> 409 `lock_held` for a
+  DIFFERENT identity (`spec-keeper`) on the same resource -> 204 release with the fence. Terraform
+  plan unchanged by the doc edits.
+- **Chain:** infra/identity task executed by aws-infra per CLAUDE.md (AWS infra routes through
+  aws-infra); no application code changed, so implementer was not involved. Recommend security
+  review of the widened group as a follow-up.

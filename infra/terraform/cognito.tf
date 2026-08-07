@@ -61,7 +61,7 @@
 # note above `aws_cognito_user_pool_client.ui` for the full rationale + rollback.
 
 variable "agent_clients" {
-  description = "AI-agent USERS created in the pool. One Cognito user (with a strong generated permanent password) is created per name; all share the single public `agents` app client and are authorized by GROUP membership. `spec-keeper` and `aws-infra` are placed in spec-admins; every other agent in spec-writers."
+  description = "BOOTSTRAP AI-agent USERS created in the pool by Terraform — NOT the full roster (the other ~15 agents are enrolled by scripts/enrol_agents.py, which owns the live secret's `users` map; see local.agent_group_map). One Cognito user (with a strong generated permanent password) is created per name; all share the single public `agents` app client and are authorized by GROUP membership. `spec-keeper` and `aws-infra` are placed in spec-admins; every other name here in spec-writers. Do not add an already-enrolled agent to this list — see the warning on local.agent_group_map."
   type        = list(string)
   default     = ["spec-keeper", "implementer", "reviewer", "security", "aws-infra"]
 }
@@ -171,9 +171,30 @@ variable "custom_message_lambda_arn" {
 # ---------------------------------------------------------------------------
 
 locals {
-  # Per-agent group assignment: admins for the configured admin set, writers
-  # for everyone else. spec-readers exists for humans/read-only actors but no
-  # agent is placed in it by default.
+  # Per-agent group assignment for the BOOTSTRAP roster only.
+  #
+  # SCOPE (1efb424f / b9732865 — read before "reconciling" this with the script):
+  # this classifier covers ONLY `var.agent_clients`, the five bootstrap agents
+  # Terraform itself creates as `aws_cognito_user.agent`. It is NOT the roster
+  # classifier. The FULL live roster (20 agents) is provisioned out-of-band by
+  # `scripts/enrol_agents.py`, which owns the live `users` map in the
+  # agent-credentials secret — hence the `ignore_changes = [secret_string]` on
+  # `aws_secretsmanager_secret_version.agent_credentials` below. Terraform never
+  # sees, and must never claim to classify, agents outside `var.agent_clients`.
+  #
+  # Do NOT add an existing script-enrolled agent to `var.agent_clients` to "bring
+  # it under Terraform": `aws_cognito_user` would collide with the live user, and
+  # because the secret version ignores changes, Terraform's freshly generated
+  # password would never reach the secret — the agent would be unable to
+  # authenticate at all. Change such an agent's group with the Cognito API and
+  # update the secret record, as b9732865 did.
+  #
+  # The previous comment here claimed "no agent is placed in spec-readers by
+  # default". That was false in the live pool from the moment the script's
+  # READERS set was introduced (`backlog-triage`), and is now true again only
+  # because b9732865 emptied that set. `spec-readers` remains defined for
+  # read-only human/actor use; two agents in it would still be classified by the
+  # script, never here.
   agent_group_map = {
     for name in var.agent_clients :
     name => contains(var.agent_admins, name) ? "spec-admins" : "spec-writers"
