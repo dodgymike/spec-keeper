@@ -18,6 +18,9 @@ Agent roster (`.claude/agents/`):
 - **reviewer** — checks correctness, scope, and that exactly one task was done.
 - **security** — audits for vulnerabilities, injection, and leaked secrets.
 - **documentation** — updates README, `AGENTS_API.md`, and inline docs.
+- **integrator** — the ONLY agent permitted to merge into `main`. Verifies gates returned, the base
+  is current, nothing is silently reverted, and the suite is green AFTER the merge — then merges, or
+  REFUSES with a reason. Never writes source, never deploys. Landing on `main` is not shipping.
 - **feature-runner** — runs ONE task end-to-end through the mandated chain, code-only and
   parallel-safe. Use this INSTEAD OF a generic agent for any change touching app code.
 
@@ -45,10 +48,21 @@ work — see the `AGENTS`, `SLS`, `AUTH`, `INFRA`, `UI` epics):
 
 Skill (`.claude/skills/`): **presentation-slides** — 16:9 matplotlib slides explaining the system.
 
-For ANY code change the chain **spec-keeper → implementer → reviewer → security** is
+For ANY code change the chain **spec-keeper → implementer → reviewer → security → integrator** is
 MANDATORY; skipping a step requires an explicit one-line justification in `AGENT_LOG.md`.
-For **UI** changes add **ui-reviewer**; for **AWS infra** changes route through **aws-infra** (mutate)
-and **deploy-coordinator** (deploy) — never `terraform apply` from a generic agent.
+For **UI** changes add **ui-reviewer**; for **storage-layer** changes (`app/storage/**`,
+`app/models.py`, migrations) add **data-reviewer** and **reliability-reviewer**; for **AWS infra**
+changes route through **aws-infra** (mutate) and **deploy-coordinator** (deploy) — never
+`terraform apply` from a generic agent.
+
+**The chain ends at the integrator, and only the integrator merges to `main`.** Every other agent
+works on its own branch and stops when its gates return. This exists because merging is where this
+project's failures actually happen: five silent reverts from stale worktree bases in one day, a
+branch merged into itself, `main` left red because a merge "only touched `scripts/`", and rescued
+work-in-progress that nearly landed as if it had been reviewed. The integrator refuses rather than
+improvises, and **a refusal is a successful outcome.**
+
+Landing on `main` is **not** shipping — deploying is a separate, explicitly authorised step.
 
 ## Source of truth
 
@@ -109,7 +123,7 @@ Isolation model: a **single shared backlog per project**, with per-task **owners
 4. Make the smallest code change that completes only that task.
 5. Run the narrowest relevant check (the affected `tests/test_*.py`, or `pytest -k <area>`).
 6. Commit with a descriptive message + short tldr.
-   - Work on a feature branch; never commit directly to `main` without asking.
+   - Work on a feature branch; **never commit to `main`** — that is the integrator's job alone.
    - **Run the stale-base pre-flight FIRST — it is mandatory before any commit** (see below).
 7. **Complete the task** (`POST .../complete` with `commit_sha`, `test_summary`, `proof_cmd`) —
    this is the "flip the checkbox to [x]" operation. Add any discovered follow-up tasks
