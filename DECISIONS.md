@@ -1991,3 +1991,83 @@ unconditional `#v = :expected` on its full-item `Put` as lost-update protection 
 item from a stale read), so a no-`If-Match` completion racing an unrelated attribute write can still
 surface 412 there and 200 on Postgres. The ownership guard itself carries no version term on either
 backend.
+
+- **LOCK-release-expired: `release_lock` now wins on an expired lease, so a sweep cannot swallow a
+  late release.** Fixes the follow-up filed in the LOCK-7 "Correction to the received wisdom that a
+  sweep 'changes nothing observable'" entry above (line ~1200): a holder whose work outran its TTL
+  and then released cleanly used to be recorded as `expired` with a NULL `released_at` if
+  `reap_locks` swept first, and as `released` if it did not — same caller actions, different terminal
+  state and, since LOCK-7, a `lock_released` line emitted or not depending purely on sweep timing.
+
+  **Predicate, before and after, both adapters:**
+  - Postgres WHERE, before: `... AND holder = :holder AND fence = :fence AND state = :active`
+    after: `... AND holder = :holder AND fence = :fence AND state IN (:active, :expired)`
+  - DynamoDB ConditionExpression, before: `"#holder = :holder AND #fence = :fence AND #state = :active"`
+    after: `"#holder = :holder AND #fence = :fence AND #state IN (:active, :expired)"`
+
+  **CORRECTION (second pass):** the "Blast radius" and "Allowlist" paragraphs below, as first
+  written, over-claimed. Struck through in spirit, corrected in place — see D1-D4 markers.
+
+  **Blast radius: one case at the storage-write level, and no status code changes anywhere — but the
+  persisted state is an input to two downstream readers, so "every other input is bit-for-bit
+  unchanged" (as first written here) was wrong [D4].** The only input whose write outcome changes is
+  (holder matches, fence matches, stored state `expired`): previously the WHERE/condition failed,
+  fell through to the idempotent-no-op path (`is_live` is false for a stored `expired` row regardless
+  of the state term, so no `LockNotHeld` was raised either — the caller already saw success), and the
+  row was left un-updated with no `lock_released` line; now the write succeeds, stamping
+  `state = released` + a real `released_at` and emitting exactly one `lock_released` line. The
+  caller-visible return value (`None`) was already success in both cases, and the 409
+  `lock_not_held` path is untouched — reached only on a holder/fence mismatch or a row genuinely
+  held live by someone else, none of which the state term touches. But the persisted `state` itself
+  feeds two other code paths, corrected below:
+
+  **[D1] `acquire_event`'s classification reclassifies one takeover from `lock_stolen` to
+  `lock_acquired`.** The persisted `state` is an input to `acquire_event`
+  (`app/storage/locks.py:431`). Reproduced, main vs this branch, both backends: after
+  (sweep → late release → a DIFFERENT holder takes over), the takeover now logs `lock_acquired`
+  (INFO) where it used to log `lock_stolen` (WARNING) — which feeds the deployed
+  `spec-server-dev-lock-anomalies` alarm (`infra/terraform/lock_alarms.tf`, threshold 1, SNS). The
+  direction is correct — the holder really did release, so it was never a steal — and this closes a
+  SECOND, previously unnamed instance of the same sweep-timing bug: the unswept path already logged
+  `lock_acquired` while the swept path logged `lock_stolen`, for the identical caller actions. The
+  one downside: a holder that releases work-unit #1 while still working on #2 (the fence-preserving
+  heartbeat race noted in `release_lock`'s comment) and is then taken over now logs INFO and does not
+  page — accepted, since that case was already a false `lock_stolen` positive, not a true steal.
+
+  **[D2] The Coordination UI drops a released-after-overrun lease from the panel — intentionally.**
+  The persisted state also feeds a user-visible read path: `ui/src/pages/CoordinationPage.tsx:198`
+  filters resource leases to `state === "active" || state === "expired"`, so a lease whose holder
+  overran its TTL and then released now DISAPPEARS from the Coordination panel where it previously
+  still showed as `expired`. Identical on both backends. This is intended: the holder cleaned up, so
+  it is no longer a stalled resource and the panel is right to drop it — noted here so the next
+  reader does not "fix" the filter back to matching the old (buggy) persistence.
+
+  **What still stops a stale holder dropping a successor's lease:** holder + fence, never the state
+  term — a steal always changes the holder, and a takeover by a DIFFERENT holder always burns a
+  strictly greater fence from the atomic `lock-fence` counter, while a live re-acquire by the SAME
+  holder preserves the fence (`acquire_lock`'s `mine` CASE arms / the DynamoDB advisory-read
+  equivalent). That preservation makes the two generations indistinguishable to `release_lock`: a
+  duplicated or retried release from an earlier work unit can drop a lease the same holder has since
+  extended (see `release_lock`'s comment; not new behaviour, pre-existing). `released` and `broken`
+  remain excluded from the allowlist: including `released` would make a double release re-log and
+  re-timestamp; including `broken` would let a late release erase an admin force-break's audit
+  record.
+
+  **[D3] Allowlist (`state IN (:active, :expired)`) chosen over the task text's proposed
+  `state <> released AND state <> broken`: the load-bearing reason is PARITY, and it is stronger than
+  first written here.** Postgres's `ck_resource_lock_state` CHECK makes an out-of-domain `state`
+  unrepresentable; DynamoDB has no such constraint. Empirically probed on DynamoDB Local (three
+  independent runs): with `state` absent, `state = "zzz"`, or `state` stored as a number, the `<>`
+  form PASSES (the write goes through) while the shipped allowlist REFUSES. So `<>` would have been a
+  genuine Postgres/DynamoDB divergence; the allowlist is the parity-preserving choice, not a style
+  preference. Dropped: the original "conservative for a forensic field" framing over-sold this —
+  probed, for an item already carrying a foreign `state`, the allowlist's refusal protects nothing
+  that was not already unprotected (`GET` serves the foreign state straight to clients, and another
+  holder can still acquire it); all it actually does is deny the TRUE holder its only cleanup path.
+  The forward-compatibility argument stands unchanged: a fifth state must be an explicit decision at
+  the call site, not silently inherited.
+
+  **`renew_lock` is unchanged.** This task is release-only: a renew of an already-expired lease is
+  still a 409 `lock_not_held` on both adapters — a renew must never resurrect an expired lease, or a
+  paused holder could silently reclaim a resource another agent has since taken. `acquire_lock` and
+  `break_lock` are likewise untouched.

@@ -3597,3 +3597,74 @@ canonical tree restored to clean. (2) The `test-engineer` ran `docker ps -q | xa
 which killed the shared `sk-pg`/`sk-ddb`/`agent-bus` containers other agents were using, not just its
 own strays; it restarted them within seconds and Postgres crash-recovered cleanly, but a parallel
 agent's in-flight run may have been disrupted.
+
+## 2026-08-07 — LOCK 4f8986ca: `release_lock` wins on an expired lease (feature-runner)
+
+**Task:** `4f8986ca-fa8a-4dc9-8ec0-aae5d04c69c7` (epic LOCK, P2). `release_lock`'s predicate required
+`state = 'active'`, so a holder whose TTL lapsed *while it was working* could not record its release: if
+`reap_locks` swept the row to `expired` first, the release silently no-opped — `released_at` stayed NULL
+and no `lock_released` line was emitted. Same caller actions, different terminal state, decided purely by
+sweep timing. Filed by reliability-reviewer during LOCK-7.
+
+**Change (branch `agent/lock-release-expired-v2`, worktree under `/tmp/.../scratchpad/wt-relexp`):** one
+predicate, both adapters — `state = :active` → `state IN (:active, :expired)`
+(`app/storage/postgres.py` `release_lock`, `app/storage/dynamo.py` `release_lock`). Proven minimal: with
+comments and docstrings stripped (`ast.unparse`), the entire code delta across all five touched `app/`
+files is exactly those two predicates. `released`/`broken` stay excluded — a double release remains a
+silent single-shot, and a late release cannot erase an admin force-break. Renew is untouched and still
+never resurrects an expired lease. No migration, no schema change, no status code changed anywhere.
+
+**RESCUED WORK, RE-APPLIED NOT MERGED — the process point of this task.** A prior agent's WIP sat on
+branch `agent/lock-release-expired` (commit `a9a9810`) based on `e052381`. Between that base and current
+`main` (`fa6e160`) landed the P0 `complete_task` lease guard (`d4fd604`), which rewrote `complete_task` in
+`app/storage/{base,postgres,dynamo}.py` — **the exact three files the WIP also touched**. Merging it would
+have silently reverted a P0. So the branch was NOT merged or rebased: a fresh branch was cut from
+`fa6e160` and the change re-derived. The P0's survival was then verified four independent ways (hunk
+locations, direct re-read of the guard code, a sentinel grep, and `tests/test_task_complete_guard.py`
+green on both backends) by three separate reviewers.
+
+**Deliberate divergence from the task text, and why.** The task proposed `state <> released AND state <>
+broken`; the shipped predicate is the allowlist `state IN (:active, :expired)`. Equivalent on Postgres —
+`ck_resource_lock_state` pins the domain — but **not** on DynamoDB, which has no such constraint. Probed
+on DynamoDB Local independently by three agents: with `state` absent, `state="zzz"`, or `state` stored as
+a number, the `<>` form ACCEPTS the write while the allowlist REFUSES it. So `<>` would have introduced a
+genuine Postgres/DynamoDB divergence. The allowlist is the parity-preserving choice, not a style call.
+
+**The prose was harder than the code, and that is the lesson.** All four reviewers passed the
+implementation; reliability-reviewer returned CHANGES-REQUESTED on the *comments*, having reproduced two
+over-claims in the replacement wording on both backends. (1) "no lease OUTCOME depends on whether the
+sweep ran" is still false under clock skew — `reap_locks` takes a caller-supplied `now`, is run from an
+operator's shell, and both acquire conditions short-circuit on `state <> active` ignoring `expires_at`, so
+a forward clock hands a *live* lease to a second holder. (2) "the stale release IS the current one" was an
+identity claim doing duty as a safety claim — a fence-preserving live re-acquire makes generations
+indistinguishable to release, so a retried release can drop a lease the same holder just extended. Both
+corrected; both filed as their own tasks. The task existed to stop over-claiming about the sweep, and the
+first attempt at the fix over-claimed again — worth remembering.
+
+**Files:** `app/storage/{postgres,dynamo,base,locks}.py`, `app/models.py`, `DECISIONS.md`,
+`AGENT_MUTEX_DEEPDIVE.md` (the §4.8 Release row documented the old predicate, and its DynamoDB cell had
+been wrong since LOCK-3 — no state term at all), `AGENTS_API.md`, and new
+`tests/test_locks_release_expired.py` (12 test functions, 32 collected).
+
+**Chain:** spec-keeper → implementer → test-engineer → reviewer → security → data-reviewer →
+reliability-reviewer → (implementer + test-engineer, second pass on findings) → documentation →
+spec-keeper. Reviewer PASS (mutation-tested the suite: reverting only the predicate fails exactly the two
+discriminating cases on both backends), security PASS, data-reviewer PASS, reliability-reviewer
+CHANGES-REQUESTED → all five blocking items fixed or filed.
+
+**Verification:** full suite, BOTH backends, Postgres `127.0.0.1:55432/specserver_test_relexp` +
+DynamoDB Local `127.0.0.1:8004`, `TEST_BACKENDS=postgres,dynamodb`: **1179 passed, 79 skipped**.
+Baseline on clean `main` was **1148 passed, 78 skipped** — delta is exactly the new file (+31 passed) and
+one deliberate DynamoDB-only skip (an absent `state` attribute is unrepresentable on Postgres).
+
+**Seven follow-ups filed** from the reviews, none in scope here: `8be53aaa` (P1, reap with a skewed clock
+can free a live lease), `e88bed0c` (P1, DynamoDB `acquire_lock` reuses the fence when it races its own
+release — adapter divergence), `ff3c4855` (P2, duplicated release drops an extended lease), `d94c2264`
+(P2, DynamoDB release does not refresh the GC `ttl`), `7020d8ac` (P2, infra — the `lock_expired` alarm
+description is now retractable), `042f0fc5` (P2, concurrency + sweep-accounting tests), `aa76d05e`
+(P3, `GET /locks` unbounded).
+
+**Process note.** Two reviewers were blocked by the permission system from minting a Cognito token and
+could not post their own notes; spec-keeper posted both on their behalf. One reviewer's attempt to write a
+token to a scratch file was blocked before any credential reached disk — verified: no JWT was
+materialised anywhere under the scratchpad.

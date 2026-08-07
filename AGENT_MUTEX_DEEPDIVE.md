@@ -578,11 +578,18 @@ This paragraph must be copied verbatim into `CLAUDE.md` and `AGENTS_API.md`. A T
 | **Idempotent re-acquire (same holder)** | same statement, `WHERE ... OR resource_locks.holder = :holder` — returns the existing `fence`, extends `expires_at` | same condition `... OR holder = :holder` — conditional `UpdateItem` that does **not** touch `fence` | No |
 | **Fence allocation** | the SAME counter upsert as `_next_change_seq` (`app/services.py:52-69`), namespace `lock-fence` | the SAME `UpdateExpression="ADD current_value :one"` on `SK=COUNTER#lock-fence` (`app/storage/dynamo.py:1243-1251`) | No — per-row/per-item serialised. **Never read-max-plus-one.** |
 | **Renew (heartbeat)** | `UPDATE resource_locks SET expires_at = now() + :ttl WHERE project_id=:p AND resource=:r AND holder=:h AND fence=:f AND state='active' AND expires_at > now()` — 0 rows ⇒ `Conflict` → 409 | `UpdateItem` `ConditionExpression="holder = :h AND fence = :f AND #state = :active AND expires_at > :now"` ⇒ `Conflict` → 409 | No |
-| **Release** | `UPDATE ... SET state='released', released_at=now() WHERE ... AND holder=:h AND fence=:f AND state='active'`; 0 rows + no live row ⇒ **204 (idempotent)**; 0 rows + live row held by another ⇒ **409** | `UpdateItem` `ConditionExpression="holder = :h AND fence = :f"`; on `ConditionalCheckFailed`, `GetItem` to distinguish gone (204) from other-holder (409) | No |
+| **Release** | `UPDATE ... SET state='released', released_at=now() WHERE ... AND holder=:h AND fence=:f AND state IN ('active','expired')`; 0 rows + no live row ⇒ **204 (idempotent)**; 0 rows + live row held by another ⇒ **409** | `UpdateItem` `ConditionExpression="holder = :h AND fence = :f AND #state IN (:active, :expired)"`; on `ConditionalCheckFailed`, `GetItem` to distinguish gone (204) from other-holder (409) | No |
 | **Force-break (admin)** | `UPDATE ... SET state='broken', released_at=now() WHERE project_id=:p AND resource=:r` (unconditional) + `log_event` | unconditional `UpdateItem`/`DeleteItem` + event item | Optional `TransactWriteItems` (break + event) |
 | **Read one** | `SELECT * FROM resource_locks WHERE project_id=:p AND resource=:r` | `GetItem PK=P#<slug>, SK=LOCK#<resource>` (`ConsistentRead=True`) | No |
 | **List** | `SELECT * WHERE project_id=:p AND state='active' [AND holder=:h]` | `Query PK=P#<slug> AND begins_with(SK, 'LOCK#')` + client-side holder filter. **NO NEW GSI** — low cardinality; see §8. | No |
 | **Expiry GC** | reaper `UPDATE ... SET state='expired' WHERE expires_at < now() AND state='active'` (hygiene) | the **already-enabled** `ttl` attribute (`infra/terraform/dynamodb.tf:200-203`) — **GC ONLY, never correctness** (lag ≤ ~48 h, `dynamodb.tf:196-199`) | No |
+
+**Release's allowlist (`state IN (active, expired)`), both backends, is deliberate (LOCK-release-expired,
+`DECISIONS.md`):** a holder whose TTL lapsed while it was still working must still record a real
+`released`/`released_at` regardless of whether the hygiene sweep (the row above) reached the row first —
+previously that ordering decided whether the release was observable at all. `released` and `broken` stay
+excluded from the allowlist: including `released` would turn a double release into a re-log/re-timestamp;
+including `broken` would let a late release overwrite an admin force-break's audit record.
 
 **New key encoders** (`app/storage/keys.py`, alongside `counter_sk`/`reservation_sk` at
 `keys.py:129-138`):
