@@ -535,7 +535,12 @@ def log_expired(project: str, resource: str, *, holder: str, fence,
     WARNING, because a lease reaching this point means an agent finished (or died)
     without releasing — the wedged-holder-nobody-noticed failure mode this is here
     to surface. It cannot alarm-storm: the sweep flips the row to ``expired``, so
-    the same stale lease is only ever reported once."""
+    the same stale lease is only ever reported once. The warning is retractable,
+    though: a lease reported here may still be released afterwards (`release_lock`
+    now admits a stored `expired` row), so a later ``lock_released`` for the same
+    ``(resource, holder, fence)`` retracts it — ``state=released`` with
+    ``released_at > expires_at`` is the benign triage outcome, not a second
+    anomaly."""
     expires_at = _ts(expires_at)
     log_lock_event("lock_expired", project=project, resource=resource,
                    holder=holder, fence=_as_int(fence), expires_at=expires_at,

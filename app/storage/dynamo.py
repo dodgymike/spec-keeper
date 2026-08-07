@@ -1677,21 +1677,45 @@ class DynamoBackend:
                      fence: int) -> None:
         self._project_item(slug)
         now = _now()
-        # Holder AND fence must match, so a stale acquisition cannot drop the
-        # lease its successor now owns. Expiry deliberately not in the condition:
-        # releasing your own already-expired lease is a harmless no-op success.
+        # A stored `expired` state alone proves no live lease exists: acquire_lock
+        # only ever writes `active` on success, and reap_locks is the only writer
+        # of `expired`, always over `active` — so admitting it here can never drop
+        # a live lease, whatever holder/fence say.
+        #
+        # Holder AND fence must still both match, to stop a stale acquisition
+        # dropping the lease its successor now owns: a steal always changes the
+        # holder, and a takeover by a DIFFERENT holder always burns a strictly
+        # greater fence from the atomic `lock-fence` counter. A same-holder
+        # re-acquire while still live instead PRESERVES the fence (§4.3
+        # heartbeat) — on this backend that decision comes from an advisory
+        # GetItem before the conditional PutItem (acquire_lock, above), so it
+        # can preserve the fence where Postgres's single-statement CASE would
+        # burn a new one; same-holder-only, pre-existing, filed separately.
+        # Either way, a preserved fence makes that generation and the one
+        # before it indistinguishable to release: a duplicated or retried
+        # release from an earlier work unit can drop a lease the same holder
+        # has since extended. Callers must not retry a release after a timeout
+        # without re-reading the lease first.
+        #
+        # `expired` is allowed alongside `active` so a holder whose work outran
+        # its TTL still records a real `released` + `released_at` + exactly one
+        # `lock_released` line, whether or not reap_locks swept it first — that
+        # timing dependence was the bug (DECISIONS.md, LOCK-release-expired).
+        # `released`/`broken` stay excluded: the former keeps a double release a
+        # silent single-shot, the latter stops a late release erasing an admin
+        # force-break's audit record.
         try:
             self.table.update_item(
                 Key={"PK": K.pk(slug), "SK": K.lock_sk(resource)},
                 UpdateExpression="SET #state = :released, #rel = :now",
                 ConditionExpression=("#holder = :holder AND #fence = :fence "
-                                     "AND #state = :active"),
+                                     "AND #state IN (:active, :expired)"),
                 ExpressionAttributeNames={"#state": "state", "#rel": "released_at",
                                           "#holder": "holder", "#fence": "fence"},
                 ExpressionAttributeValues=_ddbify({
                     ":released": L.LOCK_RELEASED, ":now": now.isoformat(),
                     ":holder": holder, ":fence": int(fence),
-                    ":active": L.LOCK_ACTIVE,
+                    ":active": L.LOCK_ACTIVE, ":expired": L.LOCK_EXPIRED,
                 }),
             )
             L.log_release(slug, resource, holder=holder, fence=fence)

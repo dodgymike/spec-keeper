@@ -259,10 +259,14 @@ class StorageBackend(Protocol):
 
     def release_lock(self, slug: str, resource: str, *, holder: str,
                      fence: int) -> None: ...
-    """Idempotent release: returns None whether the lease was active or already
-    gone. Raises LockNotHeld when the resource is currently held LIVE by someone
-    else (or by a later acquisition) — releasing another agent's lease must fail
-    loudly, never succeed silently."""
+    """Idempotent release: returns None, stamping a real `released` state and
+    `released_at`, for a matching holder+fence whether the stored state is
+    `active` OR `expired` — so `reap_locks` timing never changes the outcome
+    of a release that outran its TTL. `released`/`broken` are terminal no-ops
+    (returns None without re-writing). Raises LockNotHeld when the resource is
+    currently held LIVE by someone else (or by a later acquisition) —
+    releasing another agent's lease must fail loudly, never succeed
+    silently."""
 
     def break_lock(self, slug: str, resource: str, *, broken_by: str,
                    reason: str | None = None) -> None: ...
@@ -281,9 +285,20 @@ class StorageBackend(Protocol):
 
     def reap_locks(self, slug: str, *, now=None) -> int: ...
     """Hygiene sweep: flip stored state ``active`` -> ``expired`` for leases past
-    ``expires_at``; returns how many. Purely cosmetic — reclaim already happens
-    inline in acquire, and every read path reports the effective state, so
-    running this NEVER changes observable behaviour."""
+    ``expires_at``; returns how many. Reclaim already happens inline in acquire,
+    and every read path reports the effective state, so no lease OUTCOME depends
+    on whether this ran — GIVEN a `now` consistent with the readers' clock. `now`
+    is caller-supplied (``flask reap-locks``, run from an operator shell against
+    the live table) and both backends' acquire conditions key off the durable
+    `state` alone once it is not `active`, ignoring `expires_at` — so a sweeper
+    whose clock runs ahead of the fleet can hand a still-live lease to a second
+    holder (201 where the control was 409); its own follow-up, not fixed here.
+    Since the `release_lock` state-allowlist fix, the terminal state of a late
+    release no longer depends on sweep timing either (previously the one
+    exception). The sweep itself is still visible: it tidies the stored
+    ``state`` column and emits its own ``lock_expired``/``lock_reaped`` log
+    lines — that visibility is the point of running it, not a side effect to
+    avoid."""
 
     # --- events / notes-feed / decisions -------------------------------
     def create_event(self, slug: str, data: dict) -> EventDTO: ...

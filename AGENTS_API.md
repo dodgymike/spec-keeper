@@ -335,6 +335,16 @@ curl -s -H 'Content-Type: application/json' \
 - **A re-acquire by the SAME holder before expiry is idempotent**: `200`, the SAME fence, an
   extended `expires_at`. It is not reentrant (no depth counter) — treat "acquire while you already
   hold it" as a safe retry, not a nested lock.
+- **A release by the rightful holder is recorded even if your TTL lapsed while you were working**:
+  `released` + a real `released_at`, whether or not the hygiene sweep had already marked the row
+  `expired`. The outcome no longer depends on sweep timing — only your `holder`/`fence` matter.
+- **Do not blindly retry a release after a timeout.** Because a same-holder re-acquire preserves the
+  fence (previous bullet), `release` cannot tell a live-extended lease apart from the earlier
+  generation you meant to release — both carry the same `holder`/`fence`. A duplicated or retried
+  release from an earlier work unit can therefore drop a lease you have since extended, and another
+  agent can then acquire it while you still believe you hold it. Reproduced on both backends. If a
+  release call times out, `GET /locks/{resource}` and check the fence before retrying — do not fire
+  the release again on faith.
 - **`holder` is never taken from your request body when the server has a verified identity for
   you** (Cognito auth on) — it is derived from your access token (`current_identity()`), so you
   cannot release or renew another agent's lease by naming them, and another agent cannot release or

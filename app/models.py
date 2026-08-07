@@ -516,12 +516,15 @@ class ResourceLock(Base):
     until something sweeps it, which may be never. Always compare ``expires_at``
     too, or go through ``effective_state``. A partial index or query predicated on
     ``state = 'active'`` (idiomatic elsewhere in this file — see
-    ``uq_one_active_lease``) would silently treat expired leases as held. Two known
-    consequences of the same drift, both filed as follow-ups rather than papered
-    over here: an operator reading this table directly sees ``'active'`` on a dead
-    lease, and a release arriving AFTER a sweep has flipped the row records the
-    lease as ``expired`` with a NULL ``released_at`` rather than ``released``,
-    because ``release_lock``'s predicate requires ``state = 'active'``.
+    ``uq_one_active_lease``) would silently treat expired leases as held. An
+    operator reading this table directly sees ``'active'`` on a dead lease until
+    something sweeps it — still an open follow-up, not fixed here.
+    ``release_lock``'s predicate is NOT one of these `state = 'active'` sites: it
+    allows ``state IN ('active', 'expired')`` precisely so a release arriving
+    AFTER a sweep has flipped the row still records ``released`` + a real
+    ``released_at``, the same outcome as if the sweep had never run (fixed —
+    previously the predicate required ``state = 'active'`` and a late release
+    against an already-swept row silently became a no-op, losing the release).
 
     Timestamps are ``TIMESTAMPTZ`` so Postgres round-trips them as *aware* UTC
     datetimes, matching the offset-carrying ISO strings the DynamoDB adapter

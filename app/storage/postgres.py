@@ -1228,19 +1228,42 @@ class PostgresBackend:
         project = self._project(slug)
         pid = project.id   # see acquire_lock: the 409 path rolls back
         now = utcnow()
-        # Holder AND fence must match, so a stale acquisition cannot drop the
-        # lease its successor now owns. Expiry is deliberately NOT in the WHERE:
-        # releasing your own already-expired lease is a harmless no-op success.
+        # A stored `expired` state alone proves no live lease exists: acquire_lock
+        # only ever writes `active` on success, and reap_locks is the only writer
+        # of `expired`, always over `active` — so admitting it here can never drop
+        # a live lease, whatever holder/fence say.
+        #
+        # Holder AND fence must still both match, to stop a stale acquisition
+        # dropping the lease its successor now owns: a steal always changes the
+        # holder, and a takeover by a DIFFERENT holder always burns a strictly
+        # greater fence from the atomic `lock-fence` counter (guaranteed here
+        # atomically — the `mine` CASE arm is evaluated inside this one
+        # statement). A same-holder re-acquire while still live instead
+        # PRESERVES the fence (§4.3 heartbeat), which makes that generation and
+        # the one before it indistinguishable to release: a duplicated or
+        # retried release from an earlier work unit can drop a lease the same
+        # holder has since extended. Callers must not retry a release after a
+        # timeout without re-reading the lease first.
+        #
+        # `expired` is allowed alongside `active` so a holder whose work outran
+        # its TTL still records a real `released` + `released_at` + exactly one
+        # `lock_released` line, whether or not reap_locks swept it first — that
+        # timing dependence was the bug (DECISIONS.md, LOCK-release-expired).
+        # `released`/`broken` stay excluded: the former keeps a double release a
+        # silent single-shot, the latter stops a late release erasing an admin
+        # force-break's audit record.
         stmt = sa.text(
             """
             UPDATE resource_locks
                SET state = :released, released_at = :now
              WHERE project_id = :pid AND resource = :res
-               AND holder = :holder AND fence = :fence AND state = :active
+               AND holder = :holder AND fence = :fence
+               AND state IN (:active, :expired)
             RETURNING 1
             """
         ).bindparams(pid=pid, res=resource, holder=holder, fence=fence,
-                     active=L.LOCK_ACTIVE, released=L.LOCK_RELEASED, now=now)
+                     active=L.LOCK_ACTIVE, expired=L.LOCK_EXPIRED,
+                     released=L.LOCK_RELEASED, now=now)
         if db.session.execute(stmt).first() is not None:
             db.session.commit()
             L.log_release(slug, resource, holder=holder, fence=fence)
@@ -1331,8 +1354,18 @@ class PostgresBackend:
     def reap_locks(self, slug: str, *, now=None) -> int:
         project = self._project(slug)
         now = L.as_utc(now) or utcnow()
-        # Hygiene only. Reclaim already happened inline in acquire and every read
-        # path reports the effective state, so this changes nothing observable.
+        # Hygiene sweep. Reclaim already happens inline in acquire and every read
+        # path reports the effective state, so no lease OUTCOME depends on
+        # whether this ran — GIVEN a `now` consistent with the readers' clock.
+        # `now` is caller-supplied (`flask reap-locks`, an operator shell against
+        # the live table) and acquire's condition keys off `state` alone once it
+        # is not `active`, ignoring `expires_at` — so a sweeper running ahead of
+        # the fleet's clock can hand a still-live lease to a second holder; its
+        # own follow-up, not fixed here. Since the release_lock state-allowlist
+        # fix, the terminal state of a late release no longer depends on sweep
+        # timing either. The sweep itself IS visible though: it tidies the
+        # stored `state` column and emits its own `lock_expired`/`lock_reaped`
+        # lines below, which is the point of it.
         #
         # RETURNING (LOCK-7) makes the sweep a REPORT as well as a tidy-up: every
         # row it flips is a lease whose holder never released, logged individually
