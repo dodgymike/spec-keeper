@@ -3290,3 +3290,23 @@ Claude-Session: https://claude.ai/code/session_01MZTZvvdGZHimCTEj1KJmEd
   private DynamoDB Local port (8001), both torn down after.
 - **Files:** `app/schemas.py`, `app/blueprints/locks.py`, `app/storage/locks.py`,
   `tests/test_locks_holder_bytes.py`, `DECISIONS.md`, `AGENT_LOG.md`.
+
+## 2026-08-07 — spec-keeper — assign LOCK task 5255f262 (P0: complete_task lease-ownership gap) to feature-runner
+
+- **What:** owns the backlog, not the code. Assigned an EXISTING task on the deployed Spec Server
+  (project `spec-server`, `api.spec.elasticninja.com`) to `feature-runner` at the owner's explicit
+  direction — did not create a new task and did not use `claim-next` (which cannot target a specific
+  task id). No source code was touched.
+- **Task:** `5255f262-6dbf-43e3-b30f-dd985e7ac36f`, epic `LOCK`, priority `P0`, component `api` —
+  "complete_task does not verify caller still holds the task lease before flipping status/owner".
+  Read at `version=1`, `status=todo`, `owner=null`.
+- **Action:** `PATCH /projects/spec-server/tasks/5255f262-6dbf-43e3-b30f-dd985e7ac36f` with
+  `If-Match: "v1"`, body `{"owner":"feature-runner","status":"in_progress"}` → `200`, now
+  `version=2`, `status=in_progress`, `owner=feature-runner`.
+- **Auth:** token minted via `scripts/agent_token.py` (`AGENT_USERNAME=spec-keeper`,
+  `AGENT_CREDENTIALS_SECRET=spec-server-dev/agent-credentials`); no password/token printed or
+  logged, per the script's own contract.
+- **Not done here (design decision still owed):** the task description itself flags three candidate
+  fixes (If-Match-only, owner+lease WHERE-guard, or fencing the task lease) and explicitly says "do
+  not fix ad hoc" — that decision belongs to whoever picks up the implementation, not to this
+  assignment step.
