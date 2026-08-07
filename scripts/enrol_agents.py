@@ -22,8 +22,13 @@ Group assignment (the pool has exactly these three: spec-admins/writers/readers)
 `.claude/agents/*.md` stem** — so adding an agent markdown file and re-running
 this script provisions a WRITE-capable Cognito identity as a side effect. That is
 easy to miss, so unclassified agents are called out explicitly in the summary.
-Read-only roles (a dispatcher that only reads the backlog, an advisory reviewer)
-belong in READERS; put them there rather than accepting the default.
+
+READERS is empty by default and should usually stay that way — see the comment on
+the constant. `spec-readers` is narrower than it looks in the wrong direction: it
+also forbids taking a **resource lease**, which is a write. An agent that reads
+the backlog but leases anything (a dispatcher, a preview-env owner) needs
+`spec-writers`. Express "read-only" with the per-project membership role
+(`role=reader`) instead, which binds per project rather than platform-wide.
 
 **A group alone is NOT access, and this script only does the group half.**
 `PROJECT_ISOLATION_ENFORCED` is `true` in prod, so `require_project_perm`
@@ -64,7 +69,22 @@ def _names(env: str, default: str) -> set[str]:
 
 
 ADMINS = _names("ADMINS", "spec-keeper,aws-infra")
-READERS = _names("READERS", "backlog-triage")
+
+# READERS is EMPTY by default (b9732865). `backlog-triage` used to be the sole
+# entry, and that was wrong for a specific, non-obvious reason: `spec-readers`
+# grants only `read`, but taking a resource lease (`POST /projects/<slug>/locks`)
+# is a WRITE (`app/blueprints/locks.py:238`). So triage could not acquire its own
+# lease and delegated the acquire to `spec-keeper` — and because `holder` is
+# derived server-side from the token, two concurrent triage runs presented the
+# SAME holder, so the second acquire returned 200 (idempotent re-acquire) instead
+# of 409. The mutual-exclusion gate silently degraded to advisory-only.
+#
+# Keep this set EMPTY unless an agent genuinely takes no lease and performs no
+# write of any kind. A read-only posture is still expressible, and is now
+# expressed where it actually binds: the per-project membership role
+# (`role=reader`), which is enforced by `require_project_perm` ON TOP of the
+# group. Prefer that lever — it is per-project rather than platform-wide.
+READERS = _names("READERS", "")
 
 GROUP_ADMIN, GROUP_WRITE, GROUP_READ = "spec-admins", "spec-writers", "spec-readers"
 

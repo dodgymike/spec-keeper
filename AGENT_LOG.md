@@ -3310,3 +3310,77 @@ Claude-Session: https://claude.ai/code/session_01MZTZvvdGZHimCTEj1KJmEd
   fixes (If-Match-only, owner+lease WHERE-guard, or fencing the task lease) and explicitly says "do
   not fix ad hoc" — that decision belongs to whoever picks up the implementation, not to this
   assignment step.
+
+## 2026-08-07 — aws-infra — b9732865: `backlog-triage` gets its own write-capable identity
+
+- **What:** Cognito group `spec-readers` -> `spec-writers` for
+  `backlog-triage@agents.spec-server.internal`, plus per-project membership role `reader` ->
+  `writer` on `spec-server` only. Both gates were required: `PROJECT_ISOLATION_ENFORCED=true` ANDs
+  the group permission with the membership role, so the group move alone would still have 403'd.
+- **Why:** a resource lease is a WRITE (`app/blueprints/locks.py:238`), so a `spec-readers` identity
+  cannot acquire one. Triage delegated the acquire to `spec-keeper`; `holder` is derived server-side
+  from the token, so two triage runs were the same holder and the second acquire returned 200
+  (idempotent re-acquire), not 409.
+- **Least privilege:** `spec-writers` is the NARROWEST group that grants `write` — the group ->
+  permission map (`app/helpers.py:161-171`) is a closed three-entry map and an unrecognised group
+  grants nothing, so no narrower group can be created in infra. Scoping comes from the per-project
+  membership row instead. `spec-admins` explicitly rejected (it also bypasses the membership gate).
+  A genuinely lock-only permission needs app code — recommended as a follow-up task, not done here.
+- **Not Terraform:** triage is not Terraform-managed (`aws_cognito_user.agent` covers only the five
+  `var.agent_clients`); `scripts/enrol_agents.py` owns the live roster and secret. Changed via the
+  Cognito API + a scoped secret-record update; no secret value printed or committed.
+- **Files:** `scripts/enrol_agents.py` (READERS default now empty, reason recorded),
+  `infra/terraform/cognito.tf` (scoped `local.agent_group_map` comment; corrected the false
+  "no agent is in spec-readers" claim; warned against importing script-enrolled agents).
+- **Verified live (not inferred):** 201 acquire as `backlog-triage`
+  (`holder=3255f4c4-f091-708b-a394-5d396da0725d`, its own sub, fence 13) -> 409 `lock_held` for a
+  DIFFERENT identity (`spec-keeper`) on the same resource -> 204 release with the fence. Terraform
+  plan unchanged by the doc edits.
+- **Chain:** infra/identity task executed by aws-infra per CLAUDE.md (AWS infra routes through
+  aws-infra); no application code changed, so implementer was not involved. Recommend security
+  review of the widened group as a follow-up.
+
+## 2026-08-07 — aws-infra — SEC-FIX-18: invites table onto a customer-managed CMK
+
+- **What:** created `aws_kms_key.invites` (+ `alias/spec-server-dev-invites`, rotation on, root-IAM-
+  delegation-only policy), pointed `aws_dynamodb_table.invites` SSE at it, and added
+  `kms:Decrypt`/`kms:GenerateDataKey` scoped to that key ARN with
+  `kms:ViaService=dynamodb.eu-west-1.amazonaws.com` on the PreSignUp burn role and the app Lambda
+  role. Exact mirror of the SEC-FIX-15 signups pattern.
+- **Plan (targeted):** 2 to add, 3 to change, **0 to destroy**. Table diff was `~ update in-place`
+  adding only `server_side_encryption.kms_key_arn`. No `prevent_destroy` resource replaced.
+- **Why targeted:** an untargeted plan also carried 2 unrelated adds (lock_anomalies metric filter +
+  alarm) and 4 Lambda `source_code_hash` updates pending since `e45d0b8` — a real auth-Lambda deploy
+  owned by deploy-coordinator. Not shipped here.
+- **Verified live (re-read, not inferred):** table SSE now
+  `key/770d98af-2fba-4a7b-9c90-39f89c554255` (was the AWS-managed default `12b4a774-…`);
+  `KeyManager=CUSTOMER`, `KeyState=Enabled`, `KeyRotationEnabled=true`, alias present; key policy is
+  the single root-delegation statement; both role policies carry the ViaService-bounded grant;
+  DynamoDB service grant present on the key; PITR `ENABLED`; deletion protection `true`;
+  `GET /api/v1/admin/invites` -> `200 []` (app read path works, no AccessDenied).
+- **Emptiness re-confirmed at apply time:** live `Scan` Count=0 on BOTH invites and signups at
+  11:48:28Z, immediately before the change.
+- **Not done (separate task):** `email_binding` remains an unsalted `sha256(email)` in app code.
+  Encryption at rest does not address that; flagged in the invites.tf header and DECISIONS.md.
+
+## 2026-08-07 — aws-infra — f63fe523: set the production signup pepper (worker only)
+
+- **What:** added `local.signup_pepper_effective` (signups.tf) resolving to the retained
+  `random_password.signup_pepper` unless `var.signup_pepper` pins a value, and wired it to
+  `SIGNUP_PEPPER` on `aws_lambda_function.signup_worker`. The API Lambda was NOT touched.
+- **Plan (targeted at the worker):** 0 to add, **1 to change**, 0 to destroy — the only diff was
+  `~ "SIGNUP_PEPPER" = (sensitive value)`. No `source_code_hash` change, so this was a config
+  change, not a code deploy.
+- **Verified live (re-read, value never printed):** worker `SIGNUP_PEPPER` length **48** (was 0);
+  `SIGNUP_PEPPER` confirmed **absent** from the API Lambda's 29 env vars, so the deliberate
+  exclusion block in lambda.tf still holds.
+- **Emptiness re-confirmed at apply time:** live `Scan` Count=0 on BOTH signups and invites at
+  11:54:05Z, immediately before the change — so peppering re-keyed nothing (`pk =
+  SIGNUP#<email_hash>`) and no re-hash migration was needed.
+- **Docs corrected:** the `random_password.signup_pepper` block no longer claims to be unreferenced;
+  the "changing this re-keys every stored hash" warning moved onto the resource itself so it applies
+  to future rotations. The variable's changed semantics (empty => generated pepper, NOT no pepper)
+  are documented in three places.
+- **Residual (follow-up, app code):** the pepper is a Lambda env var readable via
+  `lambda:GetFunctionConfiguration` and present in terraform state; Secrets Manager + a runtime
+  fetch would close that but requires changing the worker handler.

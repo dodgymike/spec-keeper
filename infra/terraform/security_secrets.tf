@@ -24,26 +24,30 @@
 # Generated secrets (in-state; not tfvars, not printed).
 # ---------------------------------------------------------------------------
 
-# SEC-PII-1 — KEEP THIS RESOURCE. It is intentionally UNREFERENCED right now, and
-# `terraform plan` will therefore never show it changing. Do not "tidy it away".
+# SEC-PII-1 — RESOLVED 2026-08-07 (task f63fe523). This resource is now LIVE and
+# CONSUMED: `local.signup_pepper_effective` (signups.tf) feeds it to the signup
+# WORKER's `SIGNUP_PEPPER`, and to nothing else.
 #
-# History: it used to feed SIGNUP_PEPPER to the API Lambda (lambda.tf). That was
-# the WRONG process — the API never computes an email_hash. Task 468868fe removed
-# that dead wiring, which leaves this generator with no consumer.
+# History, kept because it explains the shape of this: it used to feed
+# SIGNUP_PEPPER to the API Lambda (lambda.tf). That was the WRONG process — the
+# API never computes an email_hash. Task 468868fe removed that dead wiring,
+# leaving this generator temporarily unreferenced; it was retained ON PURPOSE
+# rather than tidied away, precisely so this cutover had a value to adopt.
+# (SECURITY_DEEPDIVE.md's old "SIGNUP_PEPPER (set)" attestation was sampling that
+# inert API-side copy, while the worker's real one was empty.)
 #
-# It is retained on purpose, because deleting it would erase the last trace of
-# SEC-PII-1 from the stack while the actual finding is still OPEN: the signup
-# WORKER (signups.tf), the sole caller of email_hash(), receives the raw
-# `var.signup_pepper`, which is UNSET in prod — verified live 2026-07-26:
-# `spec-server-dev-signup-worker` has SIGNUP_PEPPER="" (length 0). Every stored
-# email_hash is therefore an unsalted SHA-256 today. (Note SECURITY_DEEPDIVE.md's
-# "SIGNUP_PEPPER (set)" attestation was sampling the inert API-side copy.)
+# The cutover: the worker had SIGNUP_PEPPER="" (length 0) in prod, so every
+# stored email_hash was an unsalted SHA-256. It could not be fixed by a bare
+# apply, because `pk = SIGNUP#<email_hash>` — introducing a pepper re-keys every
+# existing record and approve/reject then 404 on rows already in the table. It
+# was applied in the window where the signups table had aged out to EMPTY under
+# its 7-day TTL (verified by live Scan, Count=0, immediately before the apply),
+# so there was nothing to re-key and no migration was needed.
 #
-# DO NOT simply wire this value onto the worker to "fix" it. `pk =
-# SIGNUP#<email_hash>`, so introducing a pepper re-keys every existing record and
-# approve/reject start 404ing on signups already in the table. That cutover is
-# tracked as task f63fe523-2bbd-4195-82b6-7d24ec89ef4a and needs a re-hash
-# migration, not a bare apply.
+# CHANGING OR ROTATING THIS VALUE RE-KEYS EVERY STORED HASH. `random_password`
+# will not regenerate on its own, but tainting/replacing it, or setting
+# `var.signup_pepper` to a different value, silently orphans every existing
+# signup row. Only do it against an empty table or with a re-hash migration.
 resource "random_password" "signup_pepper" {
   length  = 48
   special = false

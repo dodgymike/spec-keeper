@@ -1685,3 +1685,142 @@ not a mechanism. Wiring it into a tracked hook or CI is a sensible follow-up and
   since only acquire WRITES a holder — was considered and rejected as the weaker contract: it would
   leave the rule set self-inconsistent to save a failure mode that 512-vs-Cognito's-128 already makes
   unreachable for any real principal.
+
+## b9732865 — `backlog-triage` gets a write-capable identity: `spec-writers` + per-project `writer`, NOT `spec-admins`
+
+Chosen: move the Cognito user `backlog-triage@agents.spec-server.internal` from `spec-readers` to
+`spec-writers`, and set its per-project membership role on `spec-server` from `reader` to `writer`.
+Both halves are required and neither alone is sufficient.
+
+Why the group had to move at all: taking a resource lease is a WRITE. `POST
+/projects/<slug>/locks` calls `require_project_perm(slug, "write")` (`app/blueprints/locks.py:238`),
+and `_required_permission` maps every non-GET to `write` (`app/helpers.py:151-158`). `spec-readers`
+maps to `frozenset({read})` (`app/helpers.py:170`), so triage could not acquire and delegated the
+acquire to `spec-keeper`. Because `holder` is derived server-side from the verified token, two triage
+runs delegating to the same identity were the SAME holder, so the second acquire hit the
+`OR #holder = :holder` arm of the conditional write and returned 200 (idempotent re-acquire) rather
+than 409 — the mutual-exclusion gate degraded to advisory-only. Verified live before the change.
+
+Least privilege, weighed explicitly. A narrower GROUP does not exist and cannot be invented in infra:
+`_group_permissions` (`app/helpers.py:161-171`) is a closed three-entry map, and
+`_effective_permissions` unions `mapping.get(g, frozenset())` — so a hypothetical fourth Cognito group
+(`spec-lockers`) would be an unrecognised name granting NOTHING. A lock-only permission is therefore
+an APP-CODE change (a new permission in `_required_permission` + the group map), out of scope for an
+infra task; recommended as a follow-up, not done here.
+
+What IS available as the narrowing lever, and is what makes this acceptable: the second, independent
+gate. `PROJECT_ISOLATION_ENFORCED=true` live (`lambda.tf:185`), so `require_project_perm`
+(`app/helpers.py:371-410`) ANDs the group permission with a per-project membership role. Granting
+`writer` on the single project `spec-server` bounds triage's writes to that one project; it is not a
+platform-wide writer. Note this gate is why the group move alone would NOT have worked — the
+membership row still said `reader`, and the lease acquire would have 403'd.
+
+Rejected: `spec-admins`. It grants `admin` AND bypasses the per-project membership check entirely
+(`caller_is_global_admin()` short-circuits at `helpers.py:401`), which would have discarded the only
+scoping lever available and handed triage project/agent management it has no use for.
+
+Rejected: keeping the delegation and "just documenting" it. The delegation is precisely the defect —
+it makes two triage runs indistinguishable to the server.
+
+Ownership of the change (why not Terraform): `backlog-triage` is NOT Terraform-managed. `terraform
+state list` shows `aws_cognito_user.agent` for exactly the five `var.agent_clients` bootstrap agents;
+the other ~15, including triage, are enrolled by `scripts/enrol_agents.py`, which owns the live
+`users` map in the agent-credentials secret — which is why
+`aws_secretsmanager_secret_version.agent_credentials` carries `ignore_changes = [secret_string]`
+(`cognito.tf:654-656`). Adding triage to `var.agent_clients` would have made `aws_cognito_user`
+collide with the live user AND, because the secret version ignores changes, Terraform's freshly
+generated password would never have reached the secret — leaving triage unable to authenticate at
+all. So the group change was made with the Cognito API and the secret record updated to match, and
+that hazard is now documented in `cognito.tf` above `local.agent_group_map` so the next agent does
+not "tidy" it into Terraform.
+
+Reconciliation of the two divergent classifiers (task 1efb424f, partially addressed): they are not
+duplicates and were not merged. `cognito.tf`'s `local.agent_group_map` is scoped — by comment now,
+explicitly — to the BOOTSTRAP roster it actually creates; `scripts/enrol_agents.py` classifies the
+full live roster. The stale `cognito.tf` comment claiming "no agent is placed in spec-readers by
+default" was false from the moment the script's `READERS` set was introduced; it is corrected rather
+than deleted. `enrol_agents.py`'s `READERS` default is now EMPTY, with the lease-is-a-write reason
+recorded on the constant, so a fresh-pool re-enrolment cannot silently recreate the defect.
+
+## SEC-FIX-18 — the invites table moves to a dedicated CMK, mirroring SEC-FIX-15
+
+Chosen: a dedicated customer-managed KMS key (`alias/spec-server-dev-invites`, rotation on, root-IAM
+-delegation-only key policy) encrypting `spec-server-dev-invites`, plus `kms:Decrypt` +
+`kms:GenerateDataKey` grants scoped to that one key ARN and bounded by
+`kms:ViaService=dynamodb.eu-west-1.amazonaws.com` for the two roles that actually touch the table:
+`spec-server-dev-presignup-exec` (the invite burn) and `spec-server-dev-api-lambda` (mint/get/list).
+Deliberately an exact mirror of the signups CMK (signups.tf, SEC-FIX-15) rather than a new pattern.
+
+Why a CMK for a table holding no plaintext email: the at-rest content is `code_hash` and
+`email_binding`, both auth artifacts. Neither is bulk-reversible, but a dedicated key buys an
+independent key policy, rotation, CloudTrail visibility of every Decrypt/GenerateDataKey against THIS
+store specifically, and single-key revocation. The AWS-managed `aws/dynamodb` default key
+(`12b4a774-…`, `KeyManager: AWS`) offers none of those — it is shared across every table in the
+account that never specified a key.
+
+Both KMS actions are granted to the PreSignUp role, not just Decrypt: the burn is a conditional
+`UpdateItem`, which both reads and rewrites the item. Granting only `Decrypt` would fail closed and
+make EVERY invite unredeemable — a total sign-up outage — so the pairing is deliberate, not
+copy-paste.
+
+Applied with `-target`, deliberately. An untargeted plan carried 6 unrelated changes that are NOT
+this task and NOT mine to ship: 2 adds (`aws_cloudwatch_log_metric_filter.lock_anomalies` +
+`aws_cloudwatch_metric_alarm.lock_anomalies`) and 4 in-place Lambda code updates
+(`presignup`, `create_auth`, `define_auth`, `verify_auth`) whose `source_code_hash` has drifted from
+the deployed artifacts since commit `e45d0b8` (SEC-AUTH-2). Those are a real pending auth-Lambda
+deploy owned by deploy-coordinator; letting them ride along on an infra apply would have deployed
+auth code as a side effect of an encryption change. Reported rather than applied.
+
+Safety of the swap: adding `kms_key_arn` is an in-place DynamoDB `UpdateTable` SSE key swap, never a
+table replacement — the plan showed `~ update in-place` with `0 to destroy`, and the table keeps
+`prevent_destroy` + `deletion_protection_enabled` + PITR. It was additionally performed inside the
+consent-gated window in which the table was verified EMPTY by live `Scan` (Count=0), so no row could
+be orphaned even if the swap had behaved unexpectedly.
+
+NOT done here, deliberately, and still open: `email_binding` is an UNSALTED `sha256(email)`
+(`app/blueprints/admin.py`). Encryption at rest does nothing about that — a sha256 of an email is
+brute-forceable against a known address list by anyone who obtains the plaintext values. Peppering
+it is APP code and re-keys the binding, so it belongs to its own task with its own cutover; the CMK
+is the at-rest half only. This is recorded in the invites.tf header so the two halves are not
+confused for each other.
+
+## f63fe523 — the production signup pepper is set, on the WORKER only
+
+Chosen: `local.signup_pepper_effective = var.signup_pepper != "" ? var.signup_pepper :
+random_password.signup_pepper.result`, wired to `SIGNUP_PEPPER` on
+`aws_lambda_function.signup_worker` and to nothing else. The worker's live pepper went from length 0
+to length 48.
+
+Why the generator rather than a tfvars value: `random_password.signup_pepper` (security_secrets.tf)
+already existed in state and was deliberately RETAINED across task 468868fe for exactly this moment.
+Adopting it means prod gets a strong 48-char pepper while the value never appears in tfvars, in git,
+in a terraform output, or in any log — it lives only in terraform state and the worker's environment.
+Generating a fresh secret or asking a human to invent one would have added an exposure path for no
+benefit.
+
+Why `var.signup_pepper` is kept as an override rather than deleted: a future re-hash migration may
+need to pin an exact value to match hashes computed elsewhere. Its semantics changed, though, and the
+change is the dangerous kind — empty now means "use the generated pepper", NOT "use no pepper". That
+is documented on the variable, in the file header, and on the local, because the old reading ("empty
+=> plain SHA-256, fine for dev") is exactly the assumption that would silently reintroduce SEC-PII-1.
+
+Why this was safe without a re-hash migration, which the retained comments explicitly demanded: the
+hazard is `pk = SIGNUP#<email_hash>` — peppering re-keys every stored row, so approve/reject would
+404 on records written before the change. That is a real blocker against a populated table. It did
+not apply here because the signups table had aged out to EMPTY under its 7-day TTL, verified by live
+`Scan` (Count=0) immediately before the apply. With zero rows there is nothing to re-key and nothing
+to orphan. This is a window, not a general permission: any future rotation faces the original hazard
+again, which is why that warning is now attached to the `random_password` resource itself rather than
+left in a task description.
+
+Kept, deliberately untouched: the "NO SIGNUP_PEPPER HERE, DELIBERATELY" block on the API Lambda
+(lambda.tf). `email_hash()` runs in exactly one place, the worker. Only its now-false parenthetical
+("OPEN and tracked as f63fe523") was updated to record the resolution — the instruction not to re-add
+the variable there stands, and verification confirms `SIGNUP_PEPPER` is absent from the API Lambda's
+29 environment variables.
+
+Residual risk, accepted and noted rather than silently carried: the pepper is a Lambda environment
+variable, so any principal with `lambda:GetFunctionConfiguration` on that function can read it, and
+it sits in terraform state. Moving it to Secrets Manager with a runtime fetch would close that, but
+it is an app-code change to `signup_worker_lambda/handler.py` (which reads `os.environ`), not an
+infra one. Worth a follow-up task; it is strictly better than the unsalted status quo either way.

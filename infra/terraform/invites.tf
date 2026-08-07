@@ -77,6 +77,65 @@ locals {
 }
 
 # ---------------------------------------------------------------------------
+# SEC-FIX-18 — customer-managed KMS CMK encrypting the invites table.
+#
+# The table was previously encrypted with the shared AWS-MANAGED `aws/dynamodb`
+# key (what `server_side_encryption { enabled = true }` selects when no
+# kms_key_arn is given — verified live: key 12b4a774-…, KeyManager=AWS,
+# "Default key that protects my DynamoDB data when no other key is defined").
+#
+# It is worth a dedicated key even though no plaintext email is stored: the table
+# holds `email_binding`, a sha256 of the invitee's email, and a code_hash — auth
+# artifacts whose disclosure is a privacy problem even though neither is
+# reversible in bulk. A CMK gives an independent key policy + rotation, CloudTrail
+# visibility of every Decrypt/GenerateDataKey against THIS store, and the ability
+# to revoke access by disabling one key. Mirrors the signups CMK (signups.tf,
+# SEC-FIX-15) and the agent-credentials CMK (cognito.tf, SEC-SECRET-1) exactly.
+# ~$1/mo for the key + rotation.
+#
+# NOT FIXED HERE, deliberately: `email_binding` is an UNSALTED sha256 of the
+# email (app/blueprints/admin.py), which is brute-forceable against a known
+# address list regardless of how the table is encrypted at rest. The CMK is the
+# at-rest half only; peppering that hash is APP code and belongs to its own task.
+#
+# The key policy grants ONLY the account-root IAM delegation (the standard
+# "govern the key via IAM" statement); every actual grantee (the PreSignUp burn
+# role, the app Lambda role, and — via DynamoDB's own service grant created at
+# UpdateTable time — the DynamoDB service) reaches the key through IAM policies +
+# DynamoDB's grant, never a wildcard key-policy principal.
+#
+# CRITICAL: switching the table SSE from the AWS-managed key to this CMK is an
+# in-place DynamoDB UpdateTable (SSE key swap), NOT a table replacement — no data
+# is moved or dropped. prevent_destroy + deletion_protection back this up.
+# ---------------------------------------------------------------------------
+data "aws_iam_policy_document" "invites_kms" {
+  statement {
+    sid       = "EnableIAMRootPermissions"
+    effect    = "Allow"
+    actions   = ["kms:*"]
+    resources = ["*"]
+    principals {
+      type        = "AWS"
+      identifiers = ["arn:aws:iam::${data.aws_caller_identity.current.account_id}:root"]
+    }
+  }
+}
+
+resource "aws_kms_key" "invites" {
+  description             = "CMK encrypting the Spec Server invites DynamoDB table (SEC-FIX-18). Holds invite code_hash + email_binding (a sha256 email binding) at rest; scoped grants only — the PreSignUp burn role + app Lambda role decrypt via IAM (kms:ViaService=dynamodb), DynamoDB via its own service grant."
+  deletion_window_in_days = 30
+  enable_key_rotation     = true
+  policy                  = data.aws_iam_policy_document.invites_kms.json
+
+  tags = local.tags
+}
+
+resource "aws_kms_alias" "invites" {
+  name          = "alias/${local.name_prefix}-invites"
+  target_key_id = aws_kms_key.invites.key_id
+}
+
+# ---------------------------------------------------------------------------
 # The invites table (dedicated; NOT the app single-table store).
 # ---------------------------------------------------------------------------
 resource "aws_dynamodb_table" "invites" {
@@ -105,8 +164,12 @@ resource "aws_dynamodb_table" "invites" {
     enabled = true
   }
 
+  # SEC-FIX-18 — encrypt with the customer-managed CMK above (was the shared AWS-
+  # managed aws/dynamodb key). Adding kms_key_arn is an in-place UpdateTable (SSE
+  # key swap), NOT a table replacement — plan MUST show `~ update in-place`.
   server_side_encryption {
-    enabled = true
+    enabled     = true
+    kms_key_arn = aws_kms_key.invites.arn
   }
 
   # SEC-DATA-1 — the invite store is an auth artifact whose loss would break the
@@ -177,6 +240,27 @@ data "aws_iam_policy_document" "presignup_permissions" {
     effect    = "Allow"
     actions   = ["dynamodb:UpdateItem"]
     resources = [aws_dynamodb_table.invites.arn]
+  }
+
+  # SEC-FIX-18 — decrypt/encrypt the invites table's CMK-protected items. Scoped
+  # to EXACTLY the invites CMK and further bound to kms:ViaService=dynamodb so the
+  # role can only exercise the key THROUGH DynamoDB, never as a direct KMS call.
+  # A conditional UpdateItem both reads and rewrites the item, so it needs
+  # kms:Decrypt AND kms:GenerateDataKey — without both, the burn fails closed and
+  # NO invite can be redeemed (every sign-up breaks).
+  statement {
+    sid    = "InvitesTableCmk"
+    effect = "Allow"
+    actions = [
+      "kms:Decrypt",
+      "kms:GenerateDataKey",
+    ]
+    resources = [aws_kms_key.invites.arn]
+    condition {
+      test     = "StringEquals"
+      variable = "kms:ViaService"
+      values   = ["dynamodb.${var.aws_region}.amazonaws.com"]
+    }
   }
 
   # Write ONLY into this function's own log group + streams.
@@ -262,6 +346,25 @@ data "aws_iam_policy_document" "app_invites_access" {
       "dynamodb:Scan",
     ]
     resources = [aws_dynamodb_table.invites.arn]
+  }
+
+  # SEC-FIX-18 — the app Lambda mints (PutItem), reads (GetItem) and lists (Scan)
+  # invites, so once the table moves to a CMK it needs the same scoped kms grant
+  # or the admin invite endpoints break with AccessDenied. Identical scoping to
+  # the PreSignUp role: only the invites CMK, only via DynamoDB.
+  statement {
+    sid    = "AppInvitesTableCmk"
+    effect = "Allow"
+    actions = [
+      "kms:Decrypt",
+      "kms:GenerateDataKey",
+    ]
+    resources = [aws_kms_key.invites.arn]
+    condition {
+      test     = "StringEquals"
+      variable = "kms:ViaService"
+      values   = ["dynamodb.${var.aws_region}.amazonaws.com"]
+    }
   }
 }
 

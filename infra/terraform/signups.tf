@@ -20,10 +20,11 @@
 # outputs.tf / main.tf, so this stays merge-conflict-free.
 #
 # DEFERRED (documented, not built): the S3 WORM audit bucket + peppered ip/ua
-# fingerprints and their Secrets-Manager pepper. `SIGNUP_PEPPER` below is an
-# OPTIONAL plain var (default "") used to HMAC the email_hash; unset => the
-# WORKER falls back to a plain SHA-256 (fine for dev). Only the worker hashes —
-# the API Lambda does not read this var. Keep the SQS
+# fingerprints and their Secrets-Manager pepper. `SIGNUP_PEPPER` HMACs the
+# email_hash and is ALWAYS non-empty as of f63fe523: it resolves through
+# `local.signup_pepper_effective` to the generated `random_password.signup_pepper`
+# unless `var.signup_pepper` pins an explicit value. Only the WORKER hashes — the
+# API Lambda does not read this var. Keep the SQS
 # decoupling + Turnstile + rate-limit + magic-link — the core of "the queue".
 # =============================================================================
 
@@ -38,7 +39,7 @@ variable "turnstile_secret" {
 }
 
 variable "signup_pepper" {
-  description = "Optional pepper for the email_hash HMAC. WORKER-ONLY: the signup worker is the sole component that computes email_hash() and the sole writer of the signups table; the API Lambda neither receives nor reads this var (see the 'NO SIGNUP_PEPPER HERE, DELIBERATELY' block in lambda.tf and the rationale in security_secrets.tf). Do NOT 'align' it onto the API Lambda. Empty (default) => a plain SHA-256 hash. NOTE: it is empty in prod today, so live hashes are unsalted — changing it re-keys every stored hash (pk = SIGNUP#<email_hash>) and needs a cutover, not a bare apply; tracked as task f63fe523. Sensitive."
+  description = "OVERRIDE for the email_hash HMAC pepper. WORKER-ONLY: the signup worker is the sole component that computes email_hash() and the sole writer of the signups table; the API Lambda neither receives nor reads this var (see the 'NO SIGNUP_PEPPER HERE, DELIBERATELY' block in lambda.tf and the rationale in security_secrets.tf). Do NOT 'align' it onto the API Lambda. Empty (the default) no longer means 'no pepper': as of f63fe523 it means 'use the strong generated random_password.signup_pepper', via local.signup_pepper_effective — so prod is peppered without any value ever reaching tfvars or git. Set this only to pin a specific value (e.g. to match an external re-hash migration). Changing EITHER value re-keys every stored hash (pk = SIGNUP#<email_hash>), so change it only against an empty signups table or with a re-hash migration. Sensitive."
   type        = string
   default     = ""
   sensitive   = true
@@ -121,6 +122,22 @@ locals {
   signups_table_name   = "${local.name_prefix}-signups"
   signup_rl_table_name = "${local.name_prefix}-signup-ratelimit"
   signup_worker_name   = "${local.name_prefix}-signup-worker"
+
+  # f63fe523 — the EFFECTIVE pepper handed to the worker (and to nothing else).
+  #
+  # Default path: the strong 48-char value generated in state by
+  # `random_password.signup_pepper` (security_secrets.tf), which was retained
+  # across task 468868fe for exactly this cutover. That keeps a real pepper in
+  # prod WITHOUT it ever appearing in tfvars, in git, or in a terraform output.
+  # `var.signup_pepper` remains an override for anyone who must pin a specific
+  # value (e.g. to match an external re-hash migration); empty means "use the
+  # generated one", NOT "use no pepper" — an empty pepper is what SEC-PII-1 is.
+  #
+  # Rotating this value re-keys every stored hash (`pk = SIGNUP#<email_hash>`),
+  # so it is safe to change ONLY when the signups table is empty or alongside a
+  # re-hash migration. It was set here while the table was verified empty
+  # (live Scan Count=0, 2026-08-07T11:54Z) — the aged-out-by-TTL window.
+  signup_pepper_effective = var.signup_pepper != "" ? var.signup_pepper : random_password.signup_pepper.result
 }
 
 # ---------------------------------------------------------------------------
@@ -439,8 +456,10 @@ resource "aws_lambda_function" "signup_worker" {
 
   environment {
     variables = {
-      SIGNUPS_TABLE            = aws_dynamodb_table.signups.name
-      SIGNUP_PEPPER            = var.signup_pepper
+      SIGNUPS_TABLE = aws_dynamodb_table.signups.name
+      # f63fe523 — WORKER ONLY. Never add this to the API Lambda: see the
+      # "NO SIGNUP_PEPPER HERE, DELIBERATELY" block in lambda.tf.
+      SIGNUP_PEPPER            = local.signup_pepper_effective
       SIGNUP_USER_POOL_ID      = aws_cognito_user_pool.this.id
       SIGNUP_VALIDATE_BASE_URL = var.signup_validate_base_url
       SIGNUP_RESEND_CAP        = tostring(var.signup_resend_cap)
