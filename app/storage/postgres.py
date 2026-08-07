@@ -88,6 +88,7 @@ from .dto import (
     TaskDTO,
 )
 from .errors import (
+    AlreadyComplete,
     BackendUnavailable,
     Conflict,
     LeaseNotHeld,
@@ -682,17 +683,90 @@ class PostgresBackend:
         return IdempotentOutcome(result=dto)
 
     def complete_task(self, slug: str, ident: str, data: dict,
-                      expected_version: str | None) -> TaskDTO:
+                      expected_version: str | None, *,
+                      agent: str | None = None) -> TaskDTO:
+        """Complete a task (see the guard contract on ``StorageBackend.complete_task``).
+
+        Guarded like ``renew_task_lease``: one conditional write, guard in the
+        WHERE, never a read-then-write. ``_check_version`` (412 / ``If-Match``)
+        runs FIRST, before any guard state is captured, because that is the
+        caller's explicit precondition and unrelated to the ownership guard
+        below.
+
+        A note on why ``sa.update(Task)`` (Core, ORM-mapped) rather than the
+        raw ``sa.text`` UPDATE ``renew_task_lease`` uses 60 lines below: this
+        write WANTS ``Task.updated_at``'s ``onupdate`` to fire (the DynamoDB
+        adapter also writes ``updated_at`` on complete), whereas the renew
+        heartbeat deliberately must NOT bump it. Don't "fix" one to match the
+        other — they differ on purpose."""
         project = self._project(slug)
         task = self._task(project.id, ident)
         self._check_version(task, expected_version)
-        task.status = TaskStatus.done
-        task.completed_at = utcnow()
-        task.lease_expires_at = None
-        task.owner = None
+        now = utcnow()
+
+        # THE guard, in the WHERE — no read-then-write gap against a concurrent
+        # claim-next/release/complete:
+        #   * ``status NOT IN TERMINAL_STATUSES`` rejects completing a task
+        #     that is already done, superseded, or cancelled (-> AlreadyComplete):
+        #     completing it again would silently attribute it to whoever calls
+        #     complete last, or resurrect work a ``supersedes`` relation already
+        #     replaced (``supersedes`` flips the destination to ``superseded``
+        #     but deliberately leaves its owner/lease alone).
+        #   * The ownership term: nobody owns the task (``owner IS NULL``), or
+        #     the asserted ``agent`` matches the current owner. There is
+        #     deliberately NO lease-liveness term (``lease_expires_at <= now``)
+        #     — that would let a stranger complete a task the moment its lease
+        #     lapses, one lease-expiry after the exact defect this guard fixes:
+        #     A claims (L1) -> L1 expires -> B re-claims (L2) -> L2 also expires
+        #     (nothing auto-heartbeats) -> A's late complete arrives, sees
+        #     "lease expired", and wins — B's ownership erased, A's commit
+        #     recorded against B's work. An owner completing their OWN
+        #     expired-lease task already passes via ``owner = agent``, so the
+        #     lease term buys nothing legitimate; it is only ever load-bearing
+        #     for a NON-owner, which is exactly the dangerous case. This is
+        #     STRICTER than a lease-liveness check and time-independent — no
+        #     clock skew, no representation-compare subtleties. A genuinely
+        #     dead owner is recovered by ``claim-next`` (which reclaims the
+        #     expired lease and re-stamps ``owner``) or ``POST /release``.
+        #   * ``version`` is deliberately NOT part of this guard on either
+        #     backend — ``_check_version`` above already owns 412, and adding
+        #     a version term here would turn a benign concurrent write (e.g. a
+        #     Jira sync note) into a spurious 409.
+        guards = [sa.not_(Task.status.in_(TERMINAL_STATUSES))]
+        owner_ok = [Task.owner.is_(None)]
+        if agent:
+            owner_ok.append(Task.owner == agent)
+        guards.append(sa.or_(*owner_ok))
+
+        values = dict(status=TaskStatus.done, completed_at=now,
+                     lease_expires_at=None, owner=None,
+                     version=Task.version + 1)
         if data.get("proof_cmd"):
-            task.proof_cmd = data["proof_cmd"]
-        task.version += 1
+            values["proof_cmd"] = data["proof_cmd"]
+        stmt = (
+            sa.update(Task)
+            .where(Task.id == task.id, Task.project_id == project.id, *guards)
+            .values(**values)
+            .returning(Task.version)
+        )
+        row = db.session.execute(
+            stmt, execution_options={"synchronize_session": False}
+        ).first()
+        if row is None:
+            db.session.rollback()
+            # Classify from a FRESH re-read, not the stale pre-write state —
+            # a concurrent write between the read above and this UPDATE could
+            # otherwise misclassify (e.g. report "lease_not_held" for a task
+            # that just became done). A concurrent delete surfacing NotFound
+            # here is correct and matches the DynamoDB adapter.
+            fresh = self._task(project.id, ident)
+            if fresh.status in TERMINAL_STATUSES:
+                raise AlreadyComplete.for_task(
+                    fresh.display_id, status=fresh.status.value)
+            raise LeaseNotHeld.for_completion(
+                fresh.display_id, agent=agent, owner=fresh.owner)
+        db.session.expire(task)   # the Core UPDATE bypassed the identity map
+
         if data.get("commit_sha"):
             db.session.add(CommitRef(
                 task_id=task.id, sha=data["commit_sha"],

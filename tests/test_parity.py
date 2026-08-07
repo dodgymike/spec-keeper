@@ -205,6 +205,75 @@ def test_if_match_optimistic_lock(app, project):
     assert ok.get_json()["version"] == 2
 
 
+def test_complete_lease_ownership_race_identical_on_both_backends(app, project):
+    """The completion ownership guard's P0 race, end-to-end on BOTH backends:
+    agent A claims a task with a short lease, the lease expires, agent B
+    legitimately wins it back via ``claim-next``, and A's late ``complete``
+    (asserting its own agent slug) gets rejected -- 409 ``lease_not_held``,
+    with a BYTE-IDENTICAL ``code`` and ``message`` on Postgres and DynamoDB
+    (both adapters build this error from ``LeaseNotHeld.for_completion``, the
+    shared, backend-agnostic error factory)."""
+    c = app.test_client()
+    c.post(BASE, json={"title": "t", "key": "RACE-1"})
+    claimed_a = c.post(f"{BASE}/claim-next", json={"agent": "A", "lease_ttl": 2})
+    assert claimed_a.status_code == 200
+    assert claimed_a.get_json()["owner"] == "A"
+
+    time.sleep(2.5)  # let A's lease expire
+
+    claimed_b = c.post(f"{BASE}/claim-next", json={"agent": "B"})
+    assert claimed_b.status_code == 200
+    assert claimed_b.get_json()["owner"] == "B"
+
+    late = c.post(f"{BASE}/RACE-1/complete",
+                  json={"commit_sha": "stale-a", "agent": "A"})
+    assert late.status_code == 409
+    body = late.get_json()
+    assert body["code"] == "lease_not_held"
+    # Byte-identical on both backends: built from the shared
+    # ``LeaseNotHeld.for_completion`` factory (app/storage/errors.py), the
+    # "owner differs from the asserted agent" branch. The guard no longer
+    # consults lease liveness at all, so the wording no longer says "with a
+    # live lease" -- it names the actual owner instead.
+    assert body["message"] == (
+        "Task 'RACE-1' is owned by 'B' — 'A' cannot complete it. Re-claim "
+        "it with claim-next, or complete it deliberately with "
+        "'on_behalf_of' naming the current owner."
+    )
+
+    still = c.get(f"{BASE}/RACE-1").get_json()
+    assert still["owner"] == "B"
+    assert still["status"] != "done"
+
+
+def test_already_complete_identical_on_both_backends(app, project):
+    """Re-completing an already-done task, end-to-end on BOTH backends: 409
+    ``already_complete`` with a BYTE-IDENTICAL ``code`` and ``message`` on
+    Postgres and DynamoDB (both adapters build this from the shared
+    ``AlreadyComplete.for_task`` factory). Companion to the ownership-race
+    parity test above -- together they cover both branches of the completion
+    guard's 409 classification identically on both backends."""
+    c = app.test_client()
+    c.post(BASE, json={"title": "t", "key": "DONE-1"})
+    first = c.post(f"{BASE}/DONE-1/complete", json={"commit_sha": "first"})
+    assert first.status_code == 200
+
+    second = c.post(f"{BASE}/DONE-1/complete", json={"commit_sha": "second"})
+    assert second.status_code == 409
+    body = second.get_json()
+    assert body["code"] == "already_complete"
+    assert body["message"] == (
+        "Task 'DONE-1' is already done — completing it again would "
+        "overwrite its completion and attribute this commit to whoever "
+        "actually finished it. If this is a retry of your own completion, "
+        "treat this 409 as success: the task is done, and its recorded "
+        "commit is on the task."
+    )
+
+    still = c.get(f"{BASE}/DONE-1").get_json()
+    assert [cm["sha"] for cm in still["commits"]] == ["first"]
+
+
 def test_expired_lease_reclaim(app, project):
     """A claimed-but-expired task returns to the pool and is reclaimable — the
     lazy-reclaim path, identical behaviour on both backends."""

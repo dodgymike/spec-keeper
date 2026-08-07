@@ -70,6 +70,7 @@ from .dto import (
     TaskDTO,
 )
 from .errors import (
+    AlreadyComplete,
     BackendUnavailable,
     Conflict,
     LeaseNotHeld,
@@ -1005,12 +1006,22 @@ class DynamoBackend:
         return None
 
     def complete_task(self, slug: str, ident: str, data: dict,
-                      expected_version: str | None) -> TaskDTO:
+                      expected_version: str | None, *,
+                      agent: str | None = None) -> TaskDTO:
+        """Complete a task (see the guard contract on ``StorageBackend.complete_task``).
+
+        Identical observable behaviour to the Postgres adapter: the base
+        item's ``Put`` carries an extended ``ConditionExpression`` that
+        combines the existing version check with the ownership guard, so this
+        stays ONE conditional write — never read-then-write — inside the same
+        ``TransactWriteItems`` that already covers the commit/event/change
+        items all-or-nothing."""
         self._project_item(slug)
         base = self._get_task_base(slug, ident, consistent=True)
         cur_v = int(_pyify(base["version"]))
         _check_version(cur_v, expected_version)
         pubid = base["public_id"]
+
         base["status"] = TaskStatus.done.value
         base["completed_at"] = _now_iso()
         base["updated_at"] = _now_iso()
@@ -1021,7 +1032,46 @@ class DynamoBackend:
         base["version"] = cur_v + 1
         self._apply_task_gsi(base)
 
-        puts = [(base, "#v = :expected", {"#v": "version"}, {":expected": cur_v})]
+        # THE guard, folded into the same conditional Put as the version
+        # check (never a separate read-then-write): ``#status NOT IN
+        # (<TERMINAL_STATUSES>)`` rejects completing a task that is already
+        # done, superseded, or cancelled (-> AlreadyComplete) — re-completing
+        # it would silently attribute it to whoever calls complete last, or
+        # resurrect work a ``supersedes`` relation already replaced.
+        #
+        # The ownership term: nobody owns the task, or the asserted ``agent``
+        # matches the current owner. There is deliberately NO lease-liveness
+        # term — that would let a stranger complete a task the moment its
+        # lease lapses, one lease-expiry after the exact defect this guard
+        # fixes (A claims -> lease expires -> B re-claims -> B's lease ALSO
+        # expires with nothing auto-heartbeating -> A's late complete arrives
+        # and wins, erasing B's ownership). An owner completing their OWN
+        # expired-lease task already passes via ``#owner = :agent``, so the
+        # lease term buys nothing legitimate; it is only load-bearing for a
+        # NON-owner, which is exactly the dangerous case. This is STRICTER
+        # than a lease-liveness check and time-independent. A genuinely dead
+        # owner is recovered by ``claim-next`` (which reclaims the expired
+        # lease) or ``POST /release``.
+        #
+        # ``NOT attribute_type(#owner, :str)`` is the twin of Postgres'
+        # ``owner IS NULL`` — it is true whether ``owner`` is absent (stripped
+        # by ``_apply_task_gsi``/``_strip_none``) or NULL-typed, so both
+        # representations are covered the same way. All values bind via
+        # ExpressionAttributeValues, never formatted into the expression
+        # string.
+        terminal = tuple(s.value for s in TERMINAL_STATUSES)
+        terminal_values = {f":term{i}": v for i, v in enumerate(terminal)}
+        terminal_clause = ", ".join(terminal_values)   # placeholders only
+        cond = (f"#v = :expected AND NOT #status IN ({terminal_clause}) AND "
+               "(NOT attribute_type(#owner, :str)")
+        names = {"#v": "version", "#status": "status", "#owner": "owner"}
+        values = {":expected": cur_v, ":str": "S", **terminal_values}
+        if agent:
+            cond += " OR #owner = :agent"
+            values[":agent"] = agent
+        cond += ")"
+
+        puts = [(base, cond, names, values)]
         if data.get("commit_sha"):
             puts.append((
                 {"PK": K.pk(slug), "SK": K.commit_sk(pubid, data["commit_sha"]),
@@ -1030,7 +1080,8 @@ class DynamoBackend:
                  "created_at": _now_iso()},
                 None, None, None,
             ))
-        ts = _now().isoformat()
+        now = _now()
+        ts = now.isoformat()
         uid = _uuid()
         payload = {k: v for k, v in data.items() if v}
         puts.append((
@@ -1040,6 +1091,11 @@ class DynamoBackend:
                              task_key=base.get("key")),
             None, None, None,
         ))
+        # Allocates the change sequence OUTSIDE this transaction — a rejected
+        # completion below still burns a seq and leaves a gap in the change
+        # feed. Harmless (``list_changes`` is ``seq > cursor``, no contiguity
+        # assumption), but the gap rate widens now that rejections are
+        # routine (the guard is stricter than before).
         seq = self._next_change_seq(slug)
         puts.append((
             self._change_item(slug, seq, "task", pubid, "upsert",
@@ -1050,6 +1106,29 @@ class DynamoBackend:
         try:
             self._transact(puts)
         except Conflict as exc:
+            # Classify from a FRESH re-read, in the same order the Postgres
+            # adapter does, so both backends agree on the double-submit path:
+            # the guarded Put above bundles version + terminal-status +
+            # ownership into one ConditionExpression, and DynamoDB's
+            # cancellation reason does not usefully disambiguate them.
+            fresh = self._get_task_base(slug, ident, consistent=True)
+            display = fresh.get("key") or fresh["public_id"]
+            if fresh.get("status") in terminal:
+                raise AlreadyComplete.for_task(
+                    display, status=fresh["status"]) from exc
+            fresh_owner = fresh.get("owner")
+            if fresh_owner and fresh_owner != agent:
+                raise LeaseNotHeld.for_completion(
+                    display, agent=agent, owner=fresh_owner) from exc
+            # The only remaining cause: the pre-existing ``#v = :expected``
+            # term (kept as lost-update protection — ``_transact`` does a
+            # full-item Put from a stale read, so dropping it would silently
+            # lose a concurrent attribute write) failed against a concurrent
+            # write unrelated to ownership/status. This is a PRE-EXISTING,
+            # unchanged-by-this-task divergence from Postgres: a no-If-Match
+            # completion racing an unrelated attribute write can surface 412
+            # here but 200 on Postgres, because the ownership guard itself
+            # carries no version term on either backend.
             raise VersionConflict("Version conflict: re-read and retry.") from exc
         return self._dto_for(slug, base, consistent=True)
 

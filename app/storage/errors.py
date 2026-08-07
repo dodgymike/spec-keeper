@@ -9,6 +9,7 @@ per type so status codes stay identical across backends:
       LockHeld          -> 409   (resource lease taken;    code="lock_held")
       LockNotHeld       -> 409   (not the lease's holder;  code="lock_not_held")
         LeaseNotHeld    -> 409   (not the TASK lease's owner/no lease/expired; code="lease_not_held")
+        AlreadyComplete -> 409   (task already done;       code="already_complete")
     VersionConflict     -> 412   (optimistic-lock / If-Match mismatch)
     BackendUnavailable  -> 503   (Postgres down / DynamoDB throttle after retries)
 
@@ -125,6 +126,67 @@ class LeaseNotHeld(LockNotHeld):
             # only safe move is to re-read — and identical on both backends.
             message = (f"The lease on task '{display}' changed while renewing it "
                        f"— re-read the task and re-claim it if you still need it.")
+        return cls(f"task:{display}", message)
+
+    @classmethod
+    def for_completion(cls, display: str, *, agent: str | None,
+                        owner: str | None) -> "LeaseNotHeld":
+        """Build the 409 for a guarded ``complete`` that lost, byte-identical on
+        both backends (same rationale as ``for_task``: both adapters classify
+        from a FRESH re-read after the guarded write loses, and no timestamp
+        is interpolated — the guard is time-independent, see ``complete_task``).
+
+        Three shapes: the caller asserted no agent at all (reachable on the
+        DEFAULT local config — auth off, ``agent`` omitted — so it is the
+        first message a human is likely to see); the owner genuinely differs
+        from the asserted agent; or the row moved between the read and the
+        write (a concurrent claim-next/release/complete) — the generic
+        catch-all."""
+        if agent is None:
+            message = (f"Task '{display}' is owned by {owner!r} and the "
+                       f"request asserted no agent, so it cannot be "
+                       f"completed. Send 'agent' naming yourself as the "
+                       f"owner, or 'on_behalf_of' naming the current owner, "
+                       f"or re-claim it with claim-next.")
+        elif owner != agent:
+            message = (f"Task '{display}' is owned by {owner!r} — {agent!r} "
+                       f"cannot complete it. Re-claim it with claim-next, or "
+                       f"complete it deliberately with 'on_behalf_of' naming "
+                       f"the current owner.")
+        else:
+            message = (f"The claim on task '{display}' changed while completing "
+                       f"it — re-read the task and re-claim it if you still "
+                       f"need it.")
+        return cls(f"task:{display}", message)
+
+
+class AlreadyComplete(LockNotHeld):
+    """Re-completion rejected: the task is already terminal (-> 409, code="already_complete").
+
+    A ``LockNotHeld`` SUBCLASS purely so the already-registered ``_lock_conflict``
+    handler serves it unchanged (Flask walks the MRO): same 409 envelope with a
+    machine-readable ``code`` and ``resource``, no ``Retry-After`` (not
+    retryable), and 412 stays reserved for ``If-Match``.
+    """
+
+    code = "already_complete"
+
+    @classmethod
+    def for_task(cls, display: str, *, status: str = "done") -> "AlreadyComplete":
+        """``status`` is any of ``TERMINAL_STATUSES`` (``done``, ``superseded``,
+        ``cancelled``) — completing a task is rejected once it has reached
+        ANY of them, not just ``done``."""
+        if status == "done":
+            message = (f"Task '{display}' is already done — completing it "
+                       f"again would overwrite its completion and attribute "
+                       f"this commit to whoever actually finished it. If "
+                       f"this is a retry of your own completion, treat this "
+                       f"409 as success: the task is done, and its recorded "
+                       f"commit is on the task.")
+        else:
+            message = (f"Task '{display}' is already '{status}' — a "
+                       f"finished task cannot be completed. Re-open it with "
+                       f"POST /status first if that is really what you mean.")
         return cls(f"task:{display}", message)
 
 

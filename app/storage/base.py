@@ -99,8 +99,71 @@ class StorageBackend(Protocol):
                    priority_max: str | None = None, component: str | None = None,
                    lease_ttl: int | None = None, idempotency_key: str | None = None,
                    serialize=None) -> IdempotentOutcome: ...
+    # Guarded like ``renew_task_lease`` below: ONE conditional write on both
+    # backends (Postgres ``UPDATE ... WHERE ... RETURNING``, DynamoDB a
+    # ``ConditionExpression`` on the base item's ``Put`` inside the same
+    # ``TransactWriteItems`` that already covers commit/event/change) — never
+    # a read-then-write. The guard is:
+    #
+    #   status NOT IN TERMINAL_STATUSES AND (owner IS NULL OR owner = :agent)
+    #
+    # You may complete a task if nobody owns it, or if you ARE its owner. An
+    # expired lease is NOT a licence for a stranger to complete it: the owner
+    # can always complete their own task regardless of lease liveness, and a
+    # genuinely dead owner is recovered by ``claim-next`` (which reclaims the
+    # expired lease and re-stamps ``owner``) or ``POST /release`` — never by
+    # a stranger's ``complete`` racing the clock. This is deliberately
+    # STRICTER than a lease-liveness version of the guard and is
+    # time-independent (no clock skew, no representation-compare
+    # subtleties): an earlier version of this guard also allowed completion
+    # once ``lease_expires_at <= now``, which re-opens the exact defect it
+    # was meant to close one lease-expiry later — A claims (L1) -> L1 expires
+    # -> B re-claims (L2) -> B's L2 also expires (nothing auto-heartbeats) ->
+    # A's late complete arrives, sees "lease expired", and wins, erasing B's
+    # ownership and attributing B's work to A. The lease term bought nothing
+    # legitimate: an owner completing their own expired-lease task already
+    # passes via ``owner = agent``, so it was only ever load-bearing for a
+    # non-owner — precisely the dangerous case.
+    #
+    # ``TERMINAL_STATUSES`` (``done``, ``superseded``, ``cancelled``) — not a
+    # bare ``status != done`` — because ``supersedes`` flips the destination
+    # task to ``superseded`` while LEAVING owner/lease intact, so an agent
+    # still holding a superseded task must not be able to complete it and
+    # silently resurrect replaced work.
+    #
+    # Raises NotFound (unknown project/task), VersionConflict (412, ``If-Match``
+    # mismatch — checked FIRST, unrelated to this guard), LeaseNotHeld (409
+    # ``lease_not_held`` — the task is owned by someone other than ``agent``, or
+    # the guarded write raced and lost against a concurrent claim/release/
+    # complete), and AlreadyComplete (409 ``already_complete`` — the task is
+    # already terminal; re-completing it would silently attribute it to whoever
+    # calls last, or resurrect superseded work).
+    #
+    # ``agent`` is the caller's ASSERTED owner (``None`` means "asserts
+    # nothing" — the STRICTEST possible value, since it can never equal a
+    # stored ``owner``, so any owned task is rejected).
+    #
+    # ``version`` is NOT part of the OWNERSHIP guard on either backend —
+    # ``expected_version``/``If-Match`` already owns 412, and folding version
+    # into this guard would turn a benign concurrent write into a spurious
+    # 409. The DynamoDB adapter additionally retains a PRE-EXISTING
+    # ``#v = :expected`` condition on its full-item ``Put`` as lost-update
+    # protection (``_transact`` does a full-item Put from a stale read, so
+    # dropping it would silently lose a concurrent attribute write) — which is
+    # why a no-``If-Match`` completion racing an unrelated attribute write can
+    # still surface 412 there but 200 on Postgres. That divergence PRE-DATES
+    # this guard, is unchanged by it, and is filed as a follow-up.
+    #
+    # There is no ``on_behalf_of`` parameter here: the blueprint folds it
+    # straight into ``agent`` before calling this (both fields still reach
+    # the ``completed`` event payload, because the blueprint leaves both in
+    # ``data`` and both adapters build that payload from ``data``). Neither
+    # adapter reads an ``on_behalf_of`` kwarg — an in-process caller that
+    # passed only that would get an UNGUARDED complete, so it was removed
+    # from this signature entirely rather than left as a footgun.
     def complete_task(self, slug: str, ident: str, data: dict,
-                      expected_version: str | None) -> TaskDTO: ...
+                      expected_version: str | None, *,
+                      agent: str | None = None) -> TaskDTO: ...
     def release_task(self, slug: str, ident: str, reset_to: str) -> TaskDTO: ...
     # Heartbeat for the PER-TASK lease that ``claim-next`` takes (LOCK-10) —
     # distinct from the advisory resource lease's ``renew_lock`` above, which

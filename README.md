@@ -59,10 +59,12 @@ curl -s $J -X POST $B/projects/corsearch/epics -d '{"key":"RULEPERF","title":"Ru
 curl -s $J -X POST $B/projects/corsearch/tasks \
   -d '{"key":"RULEPERF-1","title":"rank poor rules","epic_key":"RULEPERF","priority":"P0"}'
 
-# An agent claims exactly one task (collision-proof) and later completes it:
+# An agent claims exactly one task (collision-proof) and later completes it.
+# "agent" on complete asserts you're the owner it was claimed by — required
+# once a task has an owner, or complete 409s "lease_not_held":
 curl -s $J -X POST $B/projects/corsearch/tasks/claim-next -d '{"agent":"alice"}'
 curl -s $J -X POST $B/projects/corsearch/tasks/RULEPERF-1/complete \
-  -d '{"commit_sha":"deadbeef","test_summary":"5/5 pass","proof_cmd":"pytest -k ranking"}'
+  -d '{"agent":"alice","commit_sha":"deadbeef","test_summary":"5/5 pass","proof_cmd":"pytest -k ranking"}'
 
 # Reserve a collision-proof migration number:
 curl -s $J -X POST $B/projects/corsearch/reservations -d '{"namespace":"migration"}'  # -> {"value":1,...}
