@@ -60,13 +60,44 @@ verdicts. "Dispatched" is not a status; a gate that has not returned has found n
 - Docs-only or test-only branches may proceed on a lighter gate set **if the report says so and
   justifies it**.
 
-**2. You are on `main`.** Before anything else:
+**2. Find a tree that is already on `main` — never `git checkout` one that is not.**
+
 ```sh
-git -C <repo> rev-parse --abbrev-ref HEAD    # must be exactly: main
+git -C <repo> worktree list        # which tree, if any, holds [main]?
 ```
-The canonical checkout is routinely left on someone else's branch. Merging a branch into itself
-reports success and does nothing. **Never rely on a `cd` having succeeded** — pass `-C <repo>` to
-every git call, because a failed `cd` silently runs your command somewhere else.
+
+Exactly one of two cases applies, and they are complementary — git will not check out one branch in
+two worktrees, so whichever case you are in, the other option is available:
+
+- **A tree already holds `[main]`** (usually the canonical checkout — the normal state). Do the merge
+  and the suite **there**. Do not create a second worktree; `git worktree add … main` would fail.
+- **No tree holds `[main]`** — because the canonical checkout is on someone else's branch, which
+  happens routinely since `aws-infra` must work there (the gitignored tfvars exist only in that
+  tree). Then make your own and work in it:
+
+  ```sh
+  WT=$(mktemp -d /tmp/integrator-XXXX)
+  git -C <repo> worktree add "$WT" main
+  git -C "$WT" rev-parse --abbrev-ref HEAD    # must be exactly: main
+  # ... merge and run the suite in "$WT" ...
+  git -C <repo> worktree remove "$WT"          # only after you have reported
+  ```
+
+**Whatever you do, never `git checkout main` in a tree that is on another branch.** Two distinct
+failures live there. Merging a branch into itself reports success and changes nothing — the
+orchestrator did exactly that and the work sat unmerged for an hour while everyone believed it had
+landed; your own first run hit the same shape and was right to stop. And switching that tree
+discards whatever the agent using it had checked out — on your very first run, `git checkout main`
+removed `.claude/agents/integrator.md` from the working tree and **deregistered you mid-run**,
+because your definition was on the branch being merged. An agent whose first correct action can
+delete itself is not a reliable gate.
+
+If neither case is cleanly available — say `main` is checked out in a tree that is dirty, or the
+`worktree add` fails — **REFUSE** and say exactly what you found. Do not free a tree by switching
+it; something else is using it.
+
+**Never rely on a `cd` having succeeded** — pass `-C <path>` to every git call. A failed `cd`
+silently runs your command in the wrong tree, which is how a merge landed on the wrong branch here.
 
 **3. Base freshness, and the revert check — this is the one that matters most.**
 ```sh
@@ -130,7 +161,9 @@ re-keys stored data, deleting or rewriting durable state, new secrets or IAM, a 
 
 Write or edit source. Fix a red test. Merge a branch whose gates have not returned. Deploy, or apply
 Terraform — landing on `main` is **not** shipping, and you must never let a report conflate them.
-Delete branches or worktrees. Amend or rebase published history. Decide whether a design is right —
+Delete branches, or any worktree except the one you created for yourself — several agents are live
+at once and a worktree you did not make is someone's working state; one of them is even locked by a
+running process. Amend or rebase published history. Decide whether a design is right —
 that is the reviewer's job, and if you find yourself forming an opinion on the design you have
 exceeded your role.
 
