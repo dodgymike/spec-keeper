@@ -271,13 +271,27 @@ same number**, even under concurrency. Use the returned `value` to name your res
 `migration 024`). Namespaces are independent (`migration`, `table`, `queue`, …).
 
 **Namespace rules.** `namespace` must be 1-64 characters, the first character alphanumeric, the
-remainder drawn from `[A-Za-z0-9._-]` (the pattern is anchored `\A...\Z`, so e.g. a trailing
-newline is rejected) — a bad namespace is a **422**. Two names are **reserved** and always **422**:
-`lock-fence` and `changelog`. They back the server's own internal counters — the resource-lease
-fencing token and the change-log sequence — which share the SAME `counters` keyspace as your
-reservations; reserving against either would let a caller move the lock fence or the change-log
-cursor by however many values the call burns. This is enforced by the `ReservationIn` Marshmallow
-schema, so it also shows up in `/openapi.json`.
+remainder drawn from `[A-Za-z0-9._:/-]` (the pattern is anchored `\A...\Z`, so e.g. a trailing
+newline is rejected) — a bad namespace is a **422**. `:` and `/` are admitted in the remainder
+because a live consumer shapes namespaces like `lock:<repo-relative-path>` (e.g.
+`lock:pcb-ecp5-fx3-board/gen/gen_mic.py`); the first character must still be alphanumeric (`:foo`
+and `/foo` are still **422**), `#` and any whitespace/control character are still rejected, and the
+1-64 cap did **not** move — a path-shaped namespace longer than 64 characters still won't fit, and
+that's intended: the cap is not a mechanism that convention should rely on. **Do not truncate a
+long path to make it fit.** Truncation is the one failure mode here that is completely silent: two
+paths sharing a 64-character prefix collapse onto the SAME namespace, `reserve_number` never errors
+on a shared namespace, and the two callers then quietly share one "mutex" with no signal at all.
+**This is also not an endorsement of using a namespace as a file mutex** — `reserve_number` is a
+ticket dispenser, not a mutex: it has no TTL, no release, and confers no exclusivity over the thing
+you name. If your path does not fit, that is the signal to take a resource lease
+(`POST /projects/{slug}/locks`, see "Take a resource lease" below) instead — which is what you
+wanted in the first place.
+
+Two names are **reserved** and always **422**: `lock-fence` and `changelog`. They back the server's
+own internal counters — the resource-lease fencing token and the change-log sequence — which share
+the SAME `counters` keyspace as your reservations; reserving against either would let a caller move
+the lock fence or the change-log cursor by however many values the call burns. This is enforced by
+the `ReservationIn` Marshmallow schema, so it also shows up in `/openapi.json`.
 
 **Seed a namespace over pre-existing numbering** with `initial_value` — the highest number
 ALREADY in use outside the server. The first reservation on that namespace then returns
@@ -325,6 +339,17 @@ and do not build tooling that expects every integer in a namespace's range to ha
 reservation row — a gap is expected behaviour, not a bug to report.
 
 Inspect: `GET /projects/{slug}/reservations?namespace=migration` · `GET /projects/{slug}/counters`.
+A namespace containing `/` or `:` (e.g. `lock:path/to/file`) may be sent either raw or percent-
+encoded in the `?namespace=` query parameter — both are legal in a query component (RFC 3986 §3.4),
+and both are verified equivalent against **both storage backends** (by
+`tests/test_parity.py::test_namespace_charset_colon_slash_round_trip`, which sends each form
+explicitly), so `?namespace=lock:path/to/file` and `?namespace=lock%3Apath%2Fto%2Ffile` return the
+same rows.
+(Verified at the storage layer, not through the deployed Cloudflare → API Gateway edge; query-string
+values pass through un-normalised there, but that path is not covered by a test.) The two forms are
+unambiguous only because the namespace charset excludes `%`, `#`, `&`, `=` and `+` — if that charset
+is ever widened to admit any of them, this equivalence must be re-derived, not assumed
+(`_NAMESPACE_CHARSET_RE`, `app/schemas.py`).
 
 ## Take a resource lease (advisory mutex over a named resource outside the server)
 

@@ -33,7 +33,7 @@ from .storage.locks import LOCK_FENCE_NAMESPACE
 # those, so the reserved names are imported from their single source of truth
 # rather than retyped as string literals here.
 RESERVATION_RESERVED_NAMESPACES = frozenset({LOCK_FENCE_NAMESPACE, CHANGELOG_NAMESPACE})
-_NAMESPACE_CHARSET_RE = r"\A[A-Za-z0-9][A-Za-z0-9._-]*\Z"
+_NAMESPACE_CHARSET_RE = r"\A[A-Za-z0-9][A-Za-z0-9._:/-]*\Z"
 
 
 def _jira_allowed_suffixes():
@@ -549,9 +549,19 @@ class ReservationIn(Schema):
     # denylist, so a caller can never seed/pollute the server's OWN internal
     # counters (the lock fence, the change-log sequence — they share this same
     # keyspace). Charset: first char alphanumeric, then alphanumerics/dot/
-    # underscore/hyphen — matches every legitimate namespace already in use
-    # ('migration', 'task-key-MOBILE', 'a.b_c-1') while rejecting whitespace,
-    # slashes, and anything else that would be surprising in a URL/log line.
+    # underscore/hyphen/colon/slash — matches every legitimate namespace
+    # already in use ('migration', 'task-key-MOBILE', 'a.b_c-1'), plus ':' and
+    # '/' to admit the 'lock:<repo-relative-path>' namespace convention used by
+    # a live external consumer treating reserve_number as a poor-man's file
+    # mutex (e.g. 'lock:pcb-ecp5-fx3-board/gen/gen_mic.py'). '#' remains
+    # excluded: namespace is interpolated into DynamoDB sort keys
+    # (COUNTER#<ns>, RES#<ns>#<value:020d>) and the begins_with(RES#<ns>#)
+    # prefix used by the ?namespace= list filter (app/storage/keys.py,
+    # app/storage/dynamo.py:list_reservations). Excluding '#' keeps the
+    # namespace set prefix-free under the '#' delimiter, which is what makes
+    # cross-namespace prefix-query bleed impossible and keeps the Dynamo
+    # begins_with filter equivalent to Postgres's == filter. ':' and '/' are
+    # not the delimiter, so admitting them preserves that property.
     namespace = fields.Str(
         required=True,
         validate=[
@@ -563,15 +573,15 @@ class ReservationIn(Schema):
                 _NAMESPACE_CHARSET_RE,
                 error=(
                     "namespace must start with a letter/digit and contain "
-                    "only letters, digits, '.', '_', or '-'."
+                    "only letters, digits, '.', '_', '-', ':', or '/'."
                 ),
             ),
         ],
         metadata={"description": (
             "e.g. 'migration', 'table', 'queue'. 1-64 chars, first character "
-            "alphanumeric, remainder alphanumeric/'.'/'_'/'-'. The names "
-            f"{sorted(RESERVATION_RESERVED_NAMESPACES)!r} are reserved for "
-            "the server's own internal counters and cannot be reserved "
+            "alphanumeric, remainder alphanumeric/'.'/'_'/'-'/':'/'/'. The "
+            f"names {sorted(RESERVATION_RESERVED_NAMESPACES)!r} are reserved "
+            "for the server's own internal counters and cannot be reserved "
             "against."
         )},
     )

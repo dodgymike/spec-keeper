@@ -44,7 +44,7 @@ class ReservationsCollection(MethodView):
         the counter does not yet exist and is ignored — never an error, never a
         rewind — once it does.
 
-        ``namespace`` must match ``[A-Za-z0-9][A-Za-z0-9._-]*``, max 64 chars,
+        ``namespace`` must match ``[A-Za-z0-9][A-Za-z0-9._:/-]*``, max 64 chars,
         and may not be one of the server's own internal namespaces
         (the resource-lease fence, the change-log sequence).
 

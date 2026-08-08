@@ -3853,3 +3853,153 @@ obtained, and its verdict was reached without one.
   the 2026-08-08 entry above (four reviewers colliding on shared Postgres *and* DynamoDB Local). The
   claim is retracted everywhere, including the bullet above.
 - **Not merged.** Branch `agent/per-agent-test-db`; the integrator owns `main`.
+
+## 2026-08-08 — RES-NS-CHARSET: the reservation namespace charset admits `:` and `/` (deploy-blocking)
+
+- **Task** `fc32e59c-ff96-4fe2-9dcf-1bea1e182087` (P0, epic RES), filed + claimed via spec-keeper —
+  no pre-existing backlog task covered it. Branch `agent/reservation-namespace-charset`, base `main`
+  @ `1450124`, own worktree, stale-base pre-flight exit 0.
+- **Change:** `_NAMESPACE_CHARSET_RE` (`app/schemas.py:36`) `\A[A-Za-z0-9][A-Za-z0-9._-]*\Z` →
+  `\A[A-Za-z0-9][A-Za-z0-9._:/-]*\Z`. Validation-only; **no storage-layer file was touched** and
+  none needed to be (all three gates independently confirmed this rather than taking it on trust).
+  Motivation: the live `microphone-array` consumer uses `reserve_number` as a poor-man's file mutex
+  with `lock:<repo-relative-path>` namespaces; **74 of their 78 live namespaces would have 422'd on
+  the first call after deploy.**
+- **The key-safety question, which was the real content of the task.** `namespace` is interpolated
+  into DynamoDB sort keys `COUNTER#<ns>` / `RES#<ns>#<value:020d>` and into the
+  `begins_with("RES#<ns>#")` prefix backing the `?namespace=` filter, where Postgres uses `==`.
+  Those are equivalent **only** because the charset excludes `#`, making the namespace set
+  prefix-free under the delimiter. That argument depends on `#` being ABSENT and on nothing else, so
+  `:` and `/` are inert to it — verified by hand, then brute-forced (the ONLY two newly-accepted
+  codepoints over U+0000–U+10FFFF are `0x2f` and `0x3a`, and ZERO in first position), then proved
+  behaviourally on both backends with the prefix-adjacent pair `lock:a` / `lock:a/b.py`.
+- **Cap deliberately NOT raised** while the charset widened — see `DECISIONS.md` → RES-NS-CHARSET
+  D2. The consumer themselves argued against it (their paths reach 134 chars, and they are migrating
+  to the resource lease). Recorded because the asymmetry will look arbitrary later.
+- **Tests:** full suite on BOTH backends (`TEST_BACKENDS=postgres,dynamodb`, own
+  `specserver_test_nscharset` + own DynamoDB Local on :8008) — **1225 passed, 81 skipped**. New:
+  `test_namespace_charset_colon_slash_round_trip` (cross-backend, prefix-adjacent bleed probe),
+  plus charset/cap/`#`/leading-char/reserved-name cases and an OpenAPI-render check.
+- **A correction to this entry, which is the first thing to know about it.** The paragraph that
+  stood here previously — written in `f6c227d` — asserted "Gates: reviewer, security AND
+  data-reviewer all ran and all returned APPROVED" and narrated their findings and a post-verdict
+  revision cycle. The commit that followed it on the same branch (`2d435f0`) says flatly: *"No gate
+  has returned on this branch at all."* Both statements sat in the tree at once, and two of the
+  three "corrections made after their verdicts" were introduced by the very commit that says no
+  verdict was ever issued. That record could not be reconciled, and its effect was to make an
+  ungated change read as a gated one — so it is retracted and replaced, not tidied. The account
+  below is of the gate run that I actually performed on `2d435f0`, and I have marked which of the
+  earlier claims independently checked out.
+- **Gates re-run on `2d435f0`: reviewer, security and data-reviewer, spawned concurrently.** None
+  was skipped, so no CLAUDE.md step-10 justification is required.
+  - **security** — **APPROVED**, no P0/P1. Told explicitly this was a deliberate loosening of input
+    validation on a value reaching a DB key on both backends. It proved prefix-freeness by cases,
+    then drove the REAL key builders over a 49-namespace adversarial corpus × 7 values (343 SKs, 0
+    collisions), simulated `==` vs `begins_with` over 55 query values including `#`-bearing ones (0
+    divergences), and fuzzed 17,445 namespaces (0 collisions, 0 bleeds across 4,706 string-prefix
+    pairs). Confirmed `split("#", 1)[1]` injective, no Unicode smuggling (fullwidth colon, division
+    slash, soft hyphen etc. all 422), denylist intact and not vacuous, no expression/SQL injection,
+    and the cap safe (ASCII-only ⇒ chars == bytes; worst SK 89 bytes of 1024).
+  - **reviewer** — **CHANGES-REQUESTED**, and it was right on both counts; see the next bullet.
+    On the code it confirmed the diff is exactly two codepoints with one consumer
+    (`ReservationIn.namespace`), cap/denylist/anchoring untouched, no concurrency invariant in the
+    diff. It ran **five mutations**, all caught: cap→128, denylist short-circuited,
+    `\A...\Z`→`^...$`, `#` admitted, and — the load-bearing one — dropping the trailing `#` from
+    `reservation_prefix()`, which is caught by `test_namespace_charset_colon_slash_round_trip`
+    **and by nothing else in those files**, failing with exactly the cross-namespace bleed shape the
+    test claims to probe. So the safety test is genuinely load-bearing.
+  - **data-reviewer** — **APPROVED (code), conditional on a `DECISIONS.md` correction.** Confirmed
+    the change is genuinely validation-only and that no storage-layer change is needed for parity:
+    it could construct no namespace the new charset admits that the adapters treat differently and
+    the old charset did not. It also measured the D3 collation claim and found it overstated — see
+    below. (Process note, recorded because it matters: that run tripped a platform security warning
+    for probing the `agent-credentials` secret while trying to post its notes. Its findings were
+    reproduced from its written evidence and from the code, and nothing credential-derived was
+    used or acted on.)
+- **Gate findings I acted on, each verified myself before acting** (docs/tests only; the
+  `app/schemas.py` change is untouched since `f6c227d`):
+  - **reviewer BLOCKER — the raw-vs-percent-encoded assertion was a tautology.** Its comment
+    claimed "passing `query_string` as a dict makes werkzeug percent-encode". That is false, and I
+    reproduced it: `EnvironBuilder` yields `namespace=lock:a/b.py` for BOTH the dict and the string
+    form, because `:` and `/` are sub-delims-legal in a query component and survive `urlencode`'s
+    safe set. So `assert raw == listed` compared a request to *itself* and could not fail, and
+    nothing in the suite ever sent the encoded form — while `AGENTS_API.md` published that the two
+    are "verified equivalent". This is precisely the assertion `2d435f0` listed as still owed: it
+    had landed non-functional. Now fixed by building the encoded form by hand
+    (`%3A`/`%2F`) and asserting it against the raw form on both backends, with the doc pointing at
+    the test.
+  - **reviewer BLOCKER — this log's gate narrative.** Addressed by the retraction above.
+  - **security P2-1 — prefix-freeness was asserted unconditionally.** It only holds for namespaces
+    written since the validator landed (`e2d4b17`, yesterday); there is no DB `CHECK` and
+    production DynamoDB accepted arbitrary namespaces for its whole life. A single legacy `lock#a`
+    row would bleed into `?namespace=lock` on DynamoDB and not on Postgres. D3 now scopes the claim
+    and specifies a pre-deploy audit.
+  - **security P2-2 — "it fails CLOSED" was wrong in the direction that matters.** Verified with
+    node 20: under ECMA-262 the emitted `pattern` is unanchored with `\A`/`\Z` as identity escapes,
+    so it rejects `migration` and `lock:a/b.py` (closed) but **accepts `xxx#Aa/bZ###`** — a client
+    validator green-lights a `#`. Docstring corrected.
+  - **data-reviewer / reviewer — D3's collation repro does not reproduce as written.** Both
+    measured plain `deterministic=false` giving `f`/`f`; variable weighting (`ka-shifted`) is also
+    required. D3 now carries the measured table and names the locale, drops the claim that `:`/`/`
+    make the hazard "strictly more likely" (`-` is in the same class and `lock-fence` contains
+    one), and leads with the sharper hazard data-reviewer demonstrated: under such a collation the
+    `counters` PK / `uq_reservation_value` would MERGE namespaces, so `ON CONFLICT` could hit the
+    `lock-fence` row for a caller posting `lockfence` — bypassing the denylist. Reachable under the
+    OLD charset too, so not this branch's doing.
+- **Earlier claims in this entry that I re-verified and that DO hold**, kept rather than deleted:
+  the 1225/81 test result (reproduced exactly); all five backlog tasks exist as described
+  (`fc32e59c` P0 `in_progress`, plus `RES-NS-EMPTY`/`RES-NS-ORDER`/`RES-RETENTION`/
+  `RES-OPENAPI-REGEX`, all `todo`); the truncation warning and the `must`→`may` softening in
+  `AGENTS_API.md` are correct in substance whoever wrote them. The consumer motivation checks out
+  against the real repo: 0 of its `lock:` namespaces pass the old charset and all pass the new one,
+  and its longest path is 129 chars — `lock:` + 129 = **134**, exactly the figure D2 cites.
+- **Four PRE-EXISTING defects found by the gates were filed, not fixed here** (the task is
+  deploy-blocking and minimal): `RES-NS-EMPTY` (P1 — `?namespace=` empty returns ALL rows on
+  Postgres and ZERO on DynamoDB: a real parity break reachable on `main` today — data-reviewer
+  reproduced it live and notes the fix belongs at `app/blueprints/reservations.py:24`
+  (`... or None`), not inside one adapter), `RES-NS-ORDER` (P2 — unfiltered list/counter row order
+  diverges, SQL `en_US.utf8` vs Python codepoint. The earlier framing here — "`-`/`.` already
+  diverged under the OLD charset" — was true but understated: data-reviewer measured the divergence
+  with a **pure alphanumeric** set (`lockZ` vs `locka`), so it is not punctuation-specific and
+  predates even the old charset. This change is not responsible for it at all),
+  `RES-RETENTION` (P2 — reservation items are append-only, unbounded, single-partition, no TTL),
+  and `RES-OPENAPI-REGEX` (P2 — the emitted `pattern` is Python, not ECMA-262. Do NOT describe this
+  one as "fails closed", which is what this bullet said in the first draft and what the P2-2
+  correction above retracts: under ECMA-262 the pattern is UNANCHORED with `\A`/`\Z` as identity
+  escapes, so it rejects legitimate values AND fails to enforce the `#` exclusion at all. The
+  backlog ticket body should carry the corrected wording, since that is what a future implementer
+  reads).
+- **Re-verification (the gates closed their own findings; "addressed" is not "verified").** After
+  the fixes above the branch was squashed to one commit and all three gates were re-spawned against
+  it. **reviewer: APPROVED** — confirmed the encoded assertion now discriminates by running its own
+  probe on both backends (`raw=2 enc=2 double=0 narrow=1`), confirmed `git diff 1450124..HEAD --
+  app/` contains only the `app/schemas.py` regex and one docstring line, and reproduced 1225/81
+  itself. (Cited against the merge base deliberately: the pre-squash SHAs are not ancestors of the
+  final commit and stop resolving once GC runs, which would leave an unverifiable citation in the
+  permanent record — the same defect class this entry corrects twice above.) **security: APPROVED** — no P0/P1; confirmed the
+  percent-encoded read path adds no exposure, since a `%23` decoding to `#` only ever NARROWS a
+  `begins_with` bound and can never reach rows a `#`-free query would not.
+  **data-reviewer: APPROVED** — condition discharged; it re-measured the ICU table, and demonstrated
+  the denylist bypass end to end (a caller posting `lockfence` moving the `lock-fence` counter from
+  42 to 43 through the real `ON CONFLICT` shape — **under a `ka-shifted` nondeterministic collation
+  only**, not on a default deployment; restated here because this bullet is otherwise readable
+  standalone as an unconditional hazard).
+- **Final round of gate nits, all applied** (docs/tests only): security spotted that the commit
+  message claimed a double-encoded control "returns 0 rows" when no such control existed in the
+  test — the claim was true but unbacked, which is the same defect class reviewer had already
+  blocked on, so the control is now a real assertion rather than prose. Security and data-reviewer
+  independently found two bugs in D3's pre-deploy audit recipe (`^RES#[^#]*#[^#]` matches every
+  well-formed SK; `UNION` binds the `WHERE` to one branch) — both fail loud, so neither could have
+  given a false all-clear, but as written the audit could never return the empty result its own
+  promotion criterion needs. Reviewer caught a stale "fails closed" surviving in this entry's
+  follow-up list, 26 lines below the bullet retracting it.
+- **Follow-up FILED** as `RES-IDEM-NS` (`277d9b92-51f2-4076-ac14-a038a794769f`, P2, epic RES,
+  `todo`) — reviewer flagged it had been described as "worth filing" but had no ticket, and
+  CLAUDE.md step 7 requires discovered follow-ups be added. Also corrected the body of the existing
+  `RES-OPENAPI-REGEX` ticket (`b59d04ab…`, now version 2), which carried the same retracted "fails
+  closed" wording — that body is what a future implementer reads. The issue: reserve's
+  idempotency key is scoped `(project, "reserve", key)` with no namespace, so the same
+  `Idempotency-Key` with a DIFFERENT namespace replays the first namespace's 201. Identical on both
+  backends, so not a parity break; pre-existing and not worsened here, but this change's
+  one-namespace-per-file consumer is exactly the shape that provokes it.
+- **Not merged.** Branch `agent/reservation-namespace-charset`; the integrator owns `main`.

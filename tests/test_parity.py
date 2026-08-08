@@ -180,6 +180,96 @@ def test_contiguous_reservation_across_threads(app, project):
     assert sorted(values) == list(range(1, n + 1))  # distinct & contiguous
 
 
+def test_namespace_charset_colon_slash_round_trip(app, project):
+    """NSCHARSET: ':' and '/' in a reservation namespace round-trip safely
+    through BOTH backends' key-building, not just through the charset regex.
+
+    Reserves twice in ``lock:a/b.py``, then once in the prefix-ADJACENT
+    ``lock:a`` (a strict string-prefix of the first) -- exercising exactly
+    the case a naive prefix-based key scheme would bleed on. Asserts:
+
+    * both namespaces are collision-free and their counters are independent
+      (``lock:a`` starts back at 1, it does not "continue" ``lock:a/b.py``'s
+      counter);
+    * ``GET /reservations?namespace=<ns>`` returns ONLY that namespace's rows
+      -- the DynamoDB adapter filters via ``begins_with("RES#<ns>#", ...)``
+      while Postgres filters via ``==``; with the prefix-adjacent namespace
+      also populated, a bleed would show up here as extra rows;
+    * ``GET /counters`` lists both namespaces at their own ``current_value``
+      with the namespace strings intact -- on DynamoDB the namespace is
+      decoded back out of the ``COUNTER#<ns>`` sort key via
+      ``split("#", 1)[1]`` (``app/storage/dynamo.py:list_counters``), which
+      is exactly why '#' itself stays excluded from the charset: it is the
+      delimiter this decode splits on."""
+    c = app.test_client()
+
+    ns_narrow = "lock:a"
+    ns_wide = "lock:a/b.py"
+
+    r1 = c.post(f"{PROJ}/reservations", json={"namespace": ns_wide})
+    assert r1.status_code == 201, r1.get_json()
+    assert r1.get_json()["value"] == 1
+    r2 = c.post(f"{PROJ}/reservations", json={"namespace": ns_wide})
+    assert r2.status_code == 201, r2.get_json()
+    assert r2.get_json()["value"] == 2
+
+    r3 = c.post(f"{PROJ}/reservations", json={"namespace": ns_narrow})
+    assert r3.status_code == 201, r3.get_json()
+    assert r3.get_json()["value"] == 1  # independent counter, NOT a continuation of ns_wide's
+
+    # No cross-namespace bleed: querying the wide namespace returns ONLY its
+    # own rows even though the narrow namespace (also populated) is a strict
+    # string prefix of it. The query value must survive URL-encoding intact.
+    listed = c.get(f"{PROJ}/reservations", query_string={"namespace": ns_wide}).get_json()
+    assert len(listed) == 2
+    assert {row["namespace"] for row in listed} == {ns_wide}
+    assert sorted(row["value"] for row in listed) == [1, 2]
+
+    listed_narrow = c.get(f"{PROJ}/reservations", query_string={"namespace": ns_narrow}).get_json()
+    assert len(listed_narrow) == 1
+    assert listed_narrow[0]["namespace"] == ns_narrow
+
+    # PERCENT-ENCODED ':' and '/' in the query value must return the SAME rows
+    # as the raw form, because AGENTS_API.md publishes that equivalence and an
+    # agent using curl may send either. This assertion has to build the encoded
+    # form BY HAND: werkzeug leaves ':' and '/' untouched whether query_string
+    # is a dict or a string (both are sub-delims-legal in a query component,
+    # RFC 3986 s3.4, so urlencode's safe set keeps them), which means a
+    # dict-vs-string comparison is a tautology comparing a request to itself.
+    # An earlier revision of this test asserted exactly that and could not fail;
+    # the encoded form below is the only thing here that actually exercises
+    # percent-decoding. The two forms are unambiguous only because the namespace
+    # charset excludes '%', '#', '&', '=' and '+'.
+    encoded_wide = ns_wide.replace(":", "%3A").replace("/", "%2F")
+    assert "%3A" in encoded_wide and "%2F" in encoded_wide  # guard the guard
+    enc = c.get(f"{PROJ}/reservations",
+                query_string=f"namespace={encoded_wide}").get_json()
+    assert enc == listed, (enc, listed)
+
+    encoded_narrow = ns_narrow.replace(":", "%3A")
+    enc_narrow = c.get(f"{PROJ}/reservations",
+                       query_string=f"namespace={encoded_narrow}").get_json()
+    assert enc_narrow == listed_narrow, (enc_narrow, listed_narrow)
+
+    # Control, so the assertion above cannot pass vacuously: a DOUBLE-encoded
+    # value ('%253A' -> literal '%3A', not ':') names a namespace that does not
+    # exist and must return NOTHING. If percent-decoding ever broke or stopped
+    # happening, `enc` above would degrade to exactly this -- 0 rows -- and go
+    # red. Without this control, "the encoded form works" rests on prose.
+    double = ns_wide.replace(":", "%253A").replace("/", "%252F")
+    dbl = c.get(f"{PROJ}/reservations", query_string=f"namespace={double}").get_json()
+    assert dbl == [], dbl
+
+    # ...and the raw form too, sent as literal bytes (what curl does).
+    raw = c.get(f"{PROJ}/reservations", query_string=f"namespace={ns_wide}").get_json()
+    assert raw == listed, (raw, listed)
+
+    counters = {row["namespace"]: row["current_value"]
+                for row in c.get(f"{PROJ}/counters").get_json()}
+    assert counters[ns_wide] == 2
+    assert counters[ns_narrow] == 1
+
+
 def test_complete_flips_to_done(app, project):
     c = app.test_client()
     c.post(BASE, json={"title": "t", "key": "D-1"})
