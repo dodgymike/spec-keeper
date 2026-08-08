@@ -161,7 +161,10 @@ If you do take one, these rules are not optional:
 ## Definition of done
 Mark the task done via spec-keeper (`POST .../complete` with commit + test summary + proof), append
 `AGENT_LOG.md`, record any `DECISIONS.md` entry, and update docs via documentation. Leave
-`git status` clean.
+`git status` clean. The feature is not done until the surface a consumer reads mentions it, next to
+the thing it relates to — record in `AGENT_LOG.md` the file, the pre-existing section, and the line
+you added under it, or the one-line justification that there is no consumer-facing surface
+(CLAUDE.md → definition-of-done).
 
 ## Final report
 1. Files changed. 2. The API/DB surface added (routes, params, columns, helpers). 3. Test result —

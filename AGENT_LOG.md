@@ -4095,3 +4095,53 @@ obtained, and its verdict was reached without one.
 - **Suite:** `1241 passed, 81 skipped` on both backends in one run — exactly the `main` baseline of
   1225 plus the 16 new instances (8 tests x 2 backends). No pre-existing test changed status.
 - **Not merged.** Branch `agent/completein-owner-validators`; the integrator owns `main`.
+
+## 2026-08-08 — DOD-DISCOVERABILITY — a feature is not done until the consumer surface mentions it
+
+- **Change.** One bullet added to the definition-of-done list in `CLAUDE.md` (step 10, "Tidy-up &
+  git hygiene"): the surface a consumer reads must mention the feature, *next to the thing it
+  relates to*, with the proof recorded in `AGENT_LOG.md`. Plus a `DECISIONS.md` entry
+  (`DOD-DISCOVERABILITY`) and one sentence each in `.claude/agents/documentation.md` and
+  `.claude/agents/feature-runner.md`.
+- **Why a DoD clause, not a docs ticket.** Three features shipped, worked, and stayed undiscoverable
+  in one day: `POST /export/diff` (a consumer wrote a whole recovery procedure around it, never
+  finding it), the `already_complete` 409 body (it already contained the sentence a consumer then
+  proposed adding), and the `/locks` lease (a consumer was hand-rolling a racy substitute). The
+  external consumer's reason for the form decided it: *"a docs backlog is exactly where the other
+  two would have gone and stayed."* Filing it would have reproduced the failure.
+- **Gate finding worth recording — the first draft was NOT checkable, and reviewer caught it.**
+  It demanded "prove it by naming the file and the existing section" without saying *where* the
+  proof lives, while every sibling bullet names a durable location (`git status --porcelain`, the
+  server, `git log`, `AGENT_LOG.md`). Proof living only in an agent's chat report is verifiable by
+  its author at write time and by nobody after — the exact defect the clause exists to close. Fixed
+  by pinning the proof to `AGENT_LOG.md`, naming `*_DEEPDIVE.md` as never being the consumer
+  surface, disambiguating "documenting the feature only in `DECISIONS.md`/`AGENT_LOG.md`", and
+  bounding the escape hatch (a new route, status code, response field, env var, or CLI flag never
+  qualifies). Reviewer re-verified the applied version and APPROVED, resolving every claimed section
+  against base `3343b3b` (all three pre-existing; zero new headings) rather than eyeballing it.
+- **Three gate nits applied AFTER approval, so recording them.** (a) The enumerated consumer-file
+  set did not include `CLAUDE.md`/agent definitions, so read strictly this change failed its OWN
+  clause — the list is now illustrative-but-anchored (`e.g. ... or for a workflow rule CLAUDE.md and
+  the agent definitions that execute it`). (b) The hatch's never-qualifies list was response/config
+  side only, letting a new **request parameter or header** slip through — and `If-Match: "v<n>"` is
+  a core invariant of this project; added. (c) `feature-runner.md` reworded so "the line you added"
+  cannot be misread as a line added *in* `AGENT_LOG.md`.
+- **Consumer-surface proof for THIS change:** the consumer surface for a workflow rule is
+  `CLAUDE.md` itself and the agent definitions that execute it, and all three were edited in the
+  pre-existing sections an agent already reads at the moment it decides — `CLAUDE.md` step 10
+  ("Tidy-up & git hygiene (definition-of-done...)"), `documentation.md` → "Rules" (4th bullet,
+  immediately after the keep-examples-in-sync rule), and `feature-runner.md` → "Definition of done".
+  No new sections were created. `AGENTS_API.md`/`README.md` were deliberately NOT touched: this
+  change adds no route, status code, response field, env var, or CLI flag.
+- **Gates.** `reviewer` ran and is MANDATORY here — `CLAUDE.md` and `.claude/agents/**` are
+  explicitly not "docs-only" in this project (the integrator has refused a branch on that argument),
+  because they steer every future dispatch. `security`, `data-reviewer` and `reliability-reviewer`
+  were NOT run, justified: the change touches no code path, no auth surface, and no storage layer —
+  four Markdown files, additions only, zero executable lines.
+- **Tests.** None run and none applicable: no executable code changed.
+- **Backlog: NOT recorded.** spec-keeper could not reach the authoritative cloud backlog — minting a
+  Cognito token needs the `spec-server-dev/agent-credentials` secret and the read was denied by the
+  permission system; the local `docker compose` mirror is 79 tasks stale and disconnected from
+  current work, so filing there would have been a fictional record. No task was filed or claimed.
+  This entry is the durable record until a human grants credentials.
+- **Not merged.** Branch `agent/dod-discoverability`; the integrator owns `main`.

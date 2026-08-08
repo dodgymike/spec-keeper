@@ -2278,3 +2278,63 @@ the lock fence or the change-log cursor by 1e9. It was not folded into the widen
 interaction with the structural fix filed there — partitioning internal counters behind a prefix the
 caller-facing charset forbids: that fix is **unaffected**, because `#` is still forbidden and remains
 available as the partitioning prefix. `:` and `/` must not be used for it.
+
+## DOD-DISCOVERABILITY — 2026-08-08 — Discoverability is a definition-of-done clause, NOT a docs backlog item
+
+**Context.** In a single day, three separate features turned out to be built, shipped, working, and
+**undiscoverable**:
+
+* `POST /export/diff` — the dry-run for the destructive `/import`. A consumer had written an entire
+  documented recovery procedure *around* it, never finding it.
+* The `already_complete` 409 body — which already contained the exact "treat this as success on a
+  retry" sentence a consumer then proposed we add.
+* The `/locks` resource lease — which a consumer was hand-rolling a racy substitute for.
+
+In all three the feature was already correct and already deployed, and in all three the orchestrator
+only found it by going and reading a consumer's prompting — in a server this project owns.
+
+**The diagnosis (from the external consumer, worth carrying verbatim because it is sharper than the
+observation that prompted it).** *"That is not three coincidences and it is not carelessness. It is
+a structural property of how the work is organised: the agent that ships a feature is not the agent
+that documents the surface a consumer reads, so shipping completes without discoverability ever
+becoming anyone's definition of done."*
+
+**Decision.** Add one bullet to the definition-of-done list in `CLAUDE.md` (step 10): a feature is
+not done until the surface a consumer reads mentions it — not "documented somewhere", but documented
+where the person hitting the problem will look, *next to the thing it relates to*. A dry-run belongs
+beside the destructive operation; a new error code belongs in the recipe for the endpoint that emits
+it. One matching sentence went into `.claude/agents/documentation.md` (placement is now a stated
+rule, not a preference) and `.claude/agents/feature-runner.md` (its own definition-of-done section),
+so the two agents that would actually satisfy the clause know it exists — the same discoverability
+argument applied to the clause itself.
+
+**Why a DoD clause and not a backlog task.** The consumer's reason, which decided it: *"a docs
+backlog is exactly where the other two would have gone and stayed."* Filing this as a docs ticket
+would reproduce the failure it describes. A standing condition attached to every task is the only
+form that binds the agent who is in a position to notice.
+
+**Consequences.** The bullet must stay **checkable** like its neighbours (`git status --porcelain`
+empty; task marked done; one logical commit) — so it demands a *nameable artefact*, **and a durable
+home for it**. The reviewer gate rejected the first draft on exactly that second point, and the
+finding is worth keeping: the draft said "prove it by naming the file and section" without saying
+*where*, and the sibling bullets all name a durable location (the tree, the server, `git log`,
+`AGENT_LOG.md`). Proof that lives only in an agent's chat report is verifiable by its author at the
+moment of writing and by nobody afterwards — which is the very failure mode this clause exists to
+close. So the proof is pinned to **`AGENT_LOG.md`**, matching the chain-skip justification it
+already mirrors: name the consumer file, the section that ALREADY existed, and the line added under
+it.
+
+Three exclusions keep it a predicate rather than a judgment call: a section of its own at the bottom
+does not count; documenting the feature only in `DECISIONS.md`/`AGENT_LOG.md` does not count; and
+`*_DEEPDIVE.md` is named as never being the consumer surface (it otherwise passes every other test —
+real file, pre-existing sections — while nobody reads a deep dive to solve a live problem). The
+escape hatch is the same one-line recorded justification the chain-skip bullet uses, but bounded: a
+new route, status code, response field, env var, or CLI flag **never** qualifies for it. That bound
+is what stops the hatch swallowing the rule — and note that none of the three failures above could
+have taken it. This adds no process step and no new agent — deliberately. The three instances were
+**not** retro-fixed as part of this change; they are the evidence, not the scope.
+
+**Known gap (follow-up, deliberately out of scope).** The clause binds the agent that *ships*, and
+nobody who *inspects*: neither `reviewer` nor `integrator` is told to check it. Pinning the proof to
+`AGENT_LOG.md` is what makes that check possible at all; wiring it into the inspecting agents is a
+separate task.
