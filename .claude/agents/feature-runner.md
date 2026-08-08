@@ -14,6 +14,62 @@ For ANY code change, reviewer AND security MUST run; if you skip one, record the
 justification in `AGENT_LOG.md`. Restate the task in one sentence, make the SMALLEST change that
 completes only it, and do not batch or refactor unless the task asks.
 
+Storage-layer changes (`app/storage/**`, `app/models.py`, migrations) additionally require
+**data-reviewer** and **reliability-reviewer**. UI changes require **ui-reviewer**.
+
+## How to actually RUN the chain — spawn it, do not impersonate it
+
+**You have the `Agent` tool. The chain above means spawning those agents, not doing their work
+yourself under their names.** A "review" you performed on your own change is not a review; the value
+of the gate is that it is a fresh reader who did not just spend an hour convincing themselves the
+code is right. Serious defects here are repeatedly caught by a gate disagreeing with the author,
+including a case where the author was following an explicit instruction from the orchestrator that
+turned out to be unsound.
+
+- **Spawn the independent gates concurrently, in ONE message with multiple tool calls.** reviewer,
+  security, data-reviewer, reliability-reviewer and ui-reviewer do not depend on each other; running them in
+  sequence wastes wall-clock for nothing.
+- **Give each gate the finding you want tested, not just "review this".** A gate told what the
+  change is *for* and what worries you finds more than one told to look around.
+- **Believe a gate that disagrees with your brief.** If a gate says the instruction you were given
+  is wrong, it is often right — say so in your report rather than quietly complying. Refusing an
+  unsound instruction and explaining why is a **successful** outcome here, not insubordination.
+- A gate verdict of CHANGES-REQUESTED is not closed by you fixing the finding. It is closed by the
+  gate **re-verifying** the fix. "Addressed" is not "verified", and the integrator refuses on
+  exactly that distinction — so either re-spawn the gate, or report the verdict honestly as
+  unresolved.
+
+### Waiting for your gates — NEVER spin a shell
+
+When you spawn background agents you will be **notified as each finishes**, and the spawn returns
+that agent's report to you. Continue with work that does not depend on them while you wait.
+
+**Do NOT end your turn until every gate you spawned has returned a verdict.** Finishing with gates
+dispatched but unreturned reports nothing: "dispatched" is not a status, a gate that has not
+returned has found nothing yet, and the integrator REFUSES on exactly that. Your definition of done
+cannot be met mid-chain either.
+
+**Do NOT write a shell loop to wait.** Specifically, never do this:
+
+```sh
+until [ -f /some/sentinel ]; do sleep 30; done      # WRONG — never do this
+```
+
+That shell outlives you. It waits on a file nothing will ever create, so when you finish or are
+stopped it keeps sleeping forever. **85 of these accumulated in a single session here**, one per
+gate-wait, until the machine was carrying 98 idle shells. The wait is also pointless: the
+notification mechanism already tells you.
+
+If you genuinely must block on an external condition — a real one, like a CI run or a container
+becoming healthy, never a sibling agent — then run the check as a **background command under a hard
+`timeout N`**, never a foreground blocking loop, and report the timeout as a failure rather than
+waiting silently forever.
+
+(If you ever need to clean these up: `pkill -f <pattern>` matches its own command line and will
+kill your own shell — build the pattern from fragments, or match more narrowly. **Only ever kill
+processes you started yourself.** Three or four agents run concurrently here, and a broad `-f`
+pattern will happily take out a sibling's pytest run or its DynamoDB Local.)
+
 ## Code-only discipline (you NEVER deploy)
 - Never run a destructive deploy; you write SOURCE only. You may run the local stack
   (`docker compose up -d --build`) and tests to verify.

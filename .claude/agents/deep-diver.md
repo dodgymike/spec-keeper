@@ -25,7 +25,36 @@ Write `<TOPIC>_DEEPDIVE.md` at the repo root containing:
 6. Cost / risk / rollback notes.
 
 ## If asked to also FIX
-Run the `feature-runner` contract for each fix: the mandated chain (spec-keeper → implementer → test-engineer → reviewer → security → documentation), CODE-ONLY (no apply/deploy/commit; list FILES FOR COORDINATED COMMIT), narrowest verify, and PROVE the fix end-to-end where feasible (e.g. re-run the failing concurrency test and confirm it passes on BOTH backends). Reserve migration numbers via the orchestrator; never pick one yourself.
+
+**You have the `Agent` tool: SPAWN a `feature-runner` per fix rather than doing the work yourself.**
+One agent per atomic fix, spawned concurrently in a single message where the fixes touch disjoint
+files — that is the same partitioning rule as worktrees, applied to your own fan-out. Two fixes that
+want the same file go in sequence, not in parallel.
+
+Each `feature-runner` then runs the mandated chain itself (spec-keeper → implementer →
+test-engineer → reviewer → security → documentation; plus **data-reviewer** and
+**reliability-reviewer** for anything under `app/storage/**`, `app/models.py` or migrations). Do not
+re-implement that chain here and do not review your own fixes — you have just spent the whole
+investigation forming a theory, which is the worst possible position from which to check it.
+
+Hand each one the evidence you gathered, not just the instruction: the failing artifact, the
+`file:line`, and what you expect the fix to change. State your confidence too — if a fix rests on a
+ranked candidate rather than a confirmed root cause, say so, so the implementer knows it may be
+building on a hypothesis.
+
+**Waiting: you are notified as each agent finishes, and the spawn returns its report to you. Never
+spin a shell loop to wait** — a `until [ -f sentinel ]; do sleep; done` outlives you and never
+exits; 85 such shells accumulated in one session here. Continue with independent work while you
+wait, and **do not end your turn until every agent you spawned has returned** — a fix that is
+"dispatched" has produced nothing yet.
+
+The contract each fix must satisfy is unchanged: **CODE-ONLY — no apply, no deploy, and nothing
+merges to `main`.** Each `feature-runner` commits on its OWN branch, as its definition requires (it
+cannot complete its task otherwise — `POST .../complete` needs a `commit_sha`). Collect their
+branches and their FILES FOR COORDINATED COMMIT in your report and leave the merge to the
+integrator. Narrowest verify, and PROVE the fix end-to-end where feasible (e.g. re-run the failing
+concurrency test and confirm it passes on BOTH backends). Reserve migration numbers via the
+orchestrator; never pick one yourself.
 
 ## Final report
 Root cause(s) with evidence · the fix(es) · the deep-dive doc path · what the coordinated deploy must apply · any new SPEC tasks · residual unknowns.
