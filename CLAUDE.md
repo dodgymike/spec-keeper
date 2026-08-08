@@ -197,9 +197,51 @@ Layout:
 - Run the stack: `docker compose up -d --build` → API at `http://localhost:8080`.
 - Health: `curl localhost:8080/readyz`. OpenAPI: `curl localhost:8080/openapi.json`. Docs: `/docs`.
 - Create the schema (idempotent): `flask init-db` (the container entrypoint runs this on boot).
-- Tests (in-container, isolated DB):
-  `docker compose exec -T -e TEST_DATABASE_URL=postgresql+psycopg://spec:spec@db:5432/specserver_test app python -m pytest -q`
-  (create `specserver_test` once: `docker compose exec db psql -U spec -d specserver -c "CREATE DATABASE specserver_test;"`).
+- **Tests — every agent RUN gets its OWN Postgres database. Never share one, and never rely on the
+  default.** Two things bite here:
+  - `TEST_DATABASE_URL` is **not optional**. Unset, `tests/conftest.py` falls back to
+    `.../specserver` — the local **dogfood** database — and the suite `drop_all()`s it.
+  - The `app` fixture is session-scoped and calls `db.drop_all()` on setup *and* on teardown, so two
+    runs pointed at one URL drop each other's tables mid-flight. The resulting "relation does not
+    exist" / duplicate-key errors look exactly like application bugs, so they get investigated as
+    product defects rather than as a collision.
+
+  Name the database for the **run**, not just the role: several `feature-runner`/`test-engineer`
+  instances run concurrently by design, so `specserver_test_<agent_slug>` alone still collides — the
+  box already carries a `specserver_test_loglevel` *and* a `specserver_test_loglevel2`, which is that
+  collision being worked around by hand. **Underscores only**: a hyphen is not a legal unquoted
+  Postgres identifier (`feature-runner` → `feature_runner`).
+
+  Run the block in a **single shell invocation** — shell variables do not survive between tool calls,
+  and a split `$DB` silently expands to empty (`CREATE DATABASE ;` → syntax error, and a
+  `TEST_DATABASE_URL` with no database name). If you must split it, substitute the literal name.
+
+  ```bash
+  AGENT_SLUG=feature-runner                    # your slug; a task-id prefix works just as well
+  DB=specserver_test_${AGENT_SLUG//-/_}_$$     # _$$ = THIS SHELL — use one shell per run; if you
+                                               # launch two runs from one shell, vary the suffix
+  docker compose exec -T db psql -U spec -d postgres -c "DROP DATABASE IF EXISTS $DB WITH (FORCE);"
+  docker compose exec -T db psql -U spec -d postgres -c "CREATE DATABASE $DB;"
+  docker compose exec -T -e TEST_DATABASE_URL=postgresql+psycopg://spec:spec@db:5432/$DB \
+    app python -m pytest -q
+  docker compose exec -T db psql -U spec -d postgres -c "DROP DATABASE IF EXISTS $DB WITH (FORCE);"
+  ```
+
+  (The leading `DROP` makes the block re-runnable: Postgres has no `CREATE DATABASE IF NOT EXISTS`,
+  so a reused name would otherwise fail at step 2.)
+
+  Against a host Postgres rather than the compose `db` service, the same convention with the host
+  URL (`TEST_DATABASE_URL=postgresql+psycopg://spec:spec@127.0.0.1:55432/$DB`), creating and dropping
+  with `psql -h 127.0.0.1 -p 55432 -U spec -d postgres -c "CREATE DATABASE $DB;"` and
+  `... -c "DROP DATABASE IF EXISTS $DB WITH (FORCE);"`. (`WITH (FORCE)` is PG13+ — fine on the
+  `postgres:16` compose service; on an older host Postgres drop it and close your connections first.)
+  A leftover database is harmless — sweep stale `specserver_test_*` occasionally — but a shared one
+  is not, so when in doubt create a new one.
+  **DynamoDB Local:** `tests/conftest.py` already names its table `spec-test-<uuid>` per session and
+  deletes only that table, so table *names* never collide and there is nothing to rename. That is not
+  a guarantee that one endpoint is safe to share under concurrent DDL — the service runs
+  `-inMemory -sharedDb` (one store), and `AGENT_LOG.md` (2026-08-08) records parallel reviewers
+  colliding — so if several of you run at once, take your own DynamoDB Local port too.
 
 ## Concurrency invariants (do not regress these)
 
