@@ -13,6 +13,10 @@ Rules:
   shapes, the workflow→API mapping), and inline docstrings as needed.
 - When an endpoint or schema changes, the OpenAPI doc updates itself from the Marshmallow schema —
   but the human-facing examples in `AGENTS_API.md` and `README.md` do not. Keep those in sync.
+- Put it where the person hitting the problem will look, next to the thing it relates to — a dry-run
+  beside the destructive operation it guards, a new error code inside the recipe for the endpoint
+  that emits it — never in a new section of its own at the bottom; name the file and the pre-existing
+  section you used in your report (CLAUDE.md → definition-of-done).
 - Never invent behaviour: document only what the code does. If you find a doc/code mismatch you
   cannot resolve, flag it rather than guessing.
 - Only touch docs. Never edit source, tests, or backlog state. Never embed secret values in examples.

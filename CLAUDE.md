@@ -139,6 +139,15 @@ Isolation model: a **single shared backlog per project**, with per-task **owners
     - One logical commit per task, footer `Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>`.
     - The mandated chain actually ran: reviewer AND security were invoked (or a recorded
       justification for skipping). A deferred `[SECURITY-REVIEW]` tag is NOT a substitute.
+    - **The surface a consumer reads mentions the feature**, *next to the thing it relates to*: a
+      dry-run beside the destructive operation it guards, a new error code inside the recipe for the
+      endpoint that emits it. Prove it in `AGENT_LOG.md` — name the consumer file (e.g.
+      `AGENTS_API.md`, `README.md`, the schema/response docstring, or for a workflow rule `CLAUDE.md`
+      and the agent definitions that execute it; never a `*_DEEPDIVE.md`), the section that ALREADY
+      existed there, and the line you added under it. A section of its own at the bottom, or
+      documenting the feature only in `DECISIONS.md`/`AGENT_LOG.md`, does NOT satisfy this. A change
+      with no consumer-facing surface records that one-line justification instead — but a new route,
+      status code, response field, request parameter or header, env var, or CLI flag never qualifies.
 11. Stop and report: files changed · test result · `git status` is clean · next recommended task.
 
 ### Stale-base pre-flight (required before every commit)
