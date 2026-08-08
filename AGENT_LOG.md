@@ -4145,3 +4145,34 @@ obtained, and its verdict was reached without one.
   current work, so filing there would have been a fictional record. No task was filed or claimed.
   This entry is the durable record until a human grants credentials.
 - **Not merged.** Branch `agent/dod-discoverability`; the integrator owns `main`.
+
+## 2026-08-08 — spec-keeper: created epics PROJGRANT and SCOPEDLINK (no tasks filed)
+
+- **Scope.** Operator asked for two new epics on the deployed Spec Server (project
+  `spec-server`), epics only — no constituent tasks, no claims, no implementation started.
+- **Existing-epic overlap check (before creating):** listed all 12 existing epics
+  (`GET /projects/spec-server/epics`). `ISO` (project isolation / per-project membership,
+  backend + enforcement) and `ONBOARD` (agent enrolment + single-use URL, which provisions a
+  new Cognito user *and* a project membership at creation time) are adjacent but do not cover
+  "grant an already-enrolled non-admin user access to an *additional* project via the admin UI"
+  — neither has a UI surface for that, and ONBOARD's membership grant is bundled into new-user
+  provisioning, not a standalone grant. No epic covers single-resource (task/epic) pre-signed
+  access links. Judged: no overlap: two new epics created.
+- **PROJGRANT** — "Admin UI: grant a non-admin user access to a project"
+  (`public_id 229c3ef0-33e8-4a1c-b142-215d394adf24`). Builds on ISO-1's GSI6 membership model;
+  routes through ui-reviewer (CSP-strict SPA); scope notes recorded: which role(s) may grant,
+  grantable permission levels, idempotency, removal-in-scope, audit trail, both backends.
+- **SCOPEDLINK** — "Single-resource pre-signed access links (task/epic scoped grants)"
+  (`public_id 236de0c0-744f-48da-a349-ae84aebbc1b0`). Security-critical; description records the
+  eight scope-boundary hazards verbatim from the operator brief (child resources, relation-graph
+  traversal, epic cascade to tasks incl. future tasks, write-surface enumeration, bearer/expiry/
+  revocation/audit semantics, `/export` `/import` `/tasks` `/changes` project-wide escalation
+  paths, interaction with `PROJECT_ISOLATION_ENFORCED`/`require_project_perm`, both backends).
+  Out of scope noted: sharing outside the bus/agent trust boundary, public link sharing.
+- **Auth.** Token minted cleanly via `scripts.agent_token.authorized_request` against the
+  deployed API (`AGENT_CREDENTIALS_SECRET=spec-server-dev/agent-credentials
+  AGENT_USERNAME=spec-keeper`); no fallback to the local docker-compose mirror was needed or used.
+- **No tasks filed under either epic** — verified `GET /tasks?epic=PROJGRANT` and
+  `?epic=SCOPEDLINK` both return `[]`. No task claimed. Nothing implemented.
+- **Not a code change.** No source touched; no branch, no commit, no reviewer/security/integrator
+  gate applicable — epic creation is a backlog mutation via the spec-keeper's own authority.
