@@ -230,6 +230,13 @@ overwrite B's in-progress work and attribute A's commit to it. Now that 409s ins
     haven't read, and it is recorded in the `completed` event payload. It needs only the `write`
     permission (not `admin`). `agent` and `on_behalf_of` are **mutually exclusive** — sending both
     is **422**.
+- Both `agent` and `on_behalf_of` share the same agent-slug validation as `claim-next`'s `agent`,
+  `TaskPatch.owner`, `TaskQuery.owner`, and `renew`'s `agent` — 1-200 characters, at most 512 UTF-8
+  bytes, no embedded NUL or lone surrogates — so an out-of-bounds value is **422**. One behaviour
+  change worth knowing: `{"agent": ""}` (empty string) is now a **422** instead of being silently
+  treated as "no assertion sent"; `null`/omitted is unchanged and still means no assertion. These
+  rules bound the REQUEST BODY only — the identity fallback above is not subject to them (it is a
+  signature-verified Cognito claim, not caller-chosen text).
 - **409** `{"code":"lease_not_held"}` — the task is owned by someone other than the asserted agent,
   or the request asserted no agent at all while the task has an owner. Not retryable: re-claim it
   with `claim-next`, or complete it deliberately with `on_behalf_of` naming the current owner. The
@@ -253,10 +260,10 @@ overwrite B's in-progress work and attribute A's commit to it. Now that 409s ins
   `POST .../release`, `PATCH {"owner": ...}`, and `POST .../status` remain unguarded, so a
   determined caller can still take a task and complete it regardless — `owner` is an
   unauthenticated agent slug, not a verified principal.
-- A **`done` task can no longer be "completed" again to record a commit**: `POST .../status
-  {"status":"done"}` does NOT clear `owner`/lease, so a subsequent `complete` now 409s
-  `already_complete` and records nothing. Use `complete` directly the first time, or re-open the
-  task via `POST .../status` before completing it again.
+- A **`done` task can no longer be "completed" again to record a commit**: the `complete` guard's
+  terminal-status term (`status NOT IN {done, superseded, cancelled}`) rejects it regardless of
+  `owner`, so a subsequent `complete` 409s `already_complete` and records nothing. Use `complete`
+  directly the first time, or re-open the task via `POST .../status` before completing it again.
 
 ## Reserve a number (collision-proof)
 

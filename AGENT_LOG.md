@@ -4043,3 +4043,55 @@ obtained, and its verdict was reached without one.
   in principle by security via a monkeypatched `current_identity` on the fixed tree (still the same
   unhandled 500, availability-only, no ownership bypass). `proof_cmd`:
   `pytest tests/test_task_owner_bounds.py -k identity`.
+## 2026-08-08 — `CompleteIn.agent`/`on_behalf_of` bound by `TASK_OWNER_VALIDATORS` (task 56b312f4, P2)
+
+- **The defect was a MERGE ARTIFACT, and that is the point worth keeping.** `820691a` (the
+  complete-guard) and `52c39ca` (TASK-OWNER-BOUNDS) were developed in parallel off `a703a12` and
+  joined at `d4fd604`. `52c39ca` hardened four agent-slug fields; `820691a` introduced a fifth and
+  sixth. **Neither commit is wrong alone** — the bug exists only in their intersection, which is
+  precisely the region no test covered and no reviewer of either branch could see.
+- **Fix:** `validate=TASK_OWNER_VALIDATORS` on `CompleteIn.agent` and `CompleteIn.on_behalf_of`
+  (`app/schemas.py:453`, `:468`), matching the four siblings at `:410`, `:417`, `:431`, `:514`.
+  `TASK_OWNER_VALIDATORS` is defined at `:384`, above `CompleteIn` at `:444` — no reordering.
+- **Measured red-first on both backends**, since the parity split was the whole claim. Pre-fix,
+  `complete {"agent": "a\x00b"}` → Postgres **500** `psycopg.DataError`; `{"agent": "\ud800"}` →
+  Postgres **500** `UnicodeEncodeError`; DynamoDB Local answered **409** to both. Post-fix: **422**
+  on both backends. The value reaches `Task.owner == agent` at `app/storage/postgres.py:738` — the
+  same predicate `schemas.py:514-517` already documented as raising inside psycopg.
+- **No bypass, and security verified it rather than taking the claim on trust.** psycopg raises
+  during parameter adaptation, so the statement never reaches the server: reverting the schema on a
+  scratch copy showed status/owner/version unchanged, no `CommitRef`, no `completed` event, no lease
+  mutation. Availability-only.
+- **BEHAVIOUR CHANGE, stated here rather than left to be discovered:** `Length(min=1)` makes
+  `{"agent": ""}` a **422**, where `_completing_agent` (`app/blueprints/tasks.py:168-169`)
+  previously stripped `""` to `None` = "asserts nothing". On an *unowned* task that empty string
+  used to yield a 200, so a caller interpolating an unset variable (`{"agent":"$AGENT"}`) now fails
+  loudly. That matches `ClaimNextIn`/`TaskRenewIn` and is the correct end state; `null`/omitted is
+  unchanged.
+- **Three stale written claims deleted in the same commit.** (a) `app/schemas.py:449-454` claimed
+  the two fields were capped "exactly like `TaskRenewIn.agent` below (characters only, no UTF-8 byte
+  cap)" and that adding one "would mean moving that definition above this schema" — both false after
+  the merge, and it was the line that would have talked the next reader out of fixing this. (b) Two
+  docstrings in `tests/test_task_complete_guard.py` still invoked an "admin" gate that was
+  deliberately removed (it conferred no capability and broke the `spec-writers` flow —
+  `app/blueprints/tasks.py:154-159`). (c) `AGENTS_API.md` attributed the `already_complete` 409 to
+  `POST /status` not clearing `owner`/lease; the real cause is the terminal-status term
+  (`postgres.py:735`, `dynamo.py:1084`), which fires regardless of `owner`.
+- **Both gates APPROVED**, each after re-running the suite themselves on scratch copies. Reviewer
+  reproduced the bug by reverting only `app/schemas.py` (16 failures across both backends), proving
+  the new tests are load-bearing. `data-reviewer`/`reliability-reviewer` were NOT run and did not
+  need to be: `app/storage/**`, `app/models.py`, and migrations are untouched — this is a schema-edge
+  validation change only.
+- **One gate nit applied after approval**, so recording it: both gates observed that the NEW
+  `AGENTS_API.md` bullet sat next to the identity-fallback text and could imply the fallback is
+  validated too — the same "true text that misleads" defect this task exists to remove. Added one
+  clause scoping the rules to the request body; security re-verified.
+- **Follow-up FILED** — the identity fallback at `app/blueprints/tasks.py:179-181`
+  (`username`/`sub`) bypasses `TASK_OWNER_VALIDATORS` and reaches the same predicate; both gates
+  found it independently and both proved it reachable under a monkeypatched identity. Judged not a
+  blocker: it is byte-identical to `_renew_agent` (`:280-283`), pre-existing, and the value is a
+  JWKS-verified Cognito claim (alias or UUID `sub`) that cannot carry NUL/surrogates or exceed 512
+  bytes. Confidence high, not certain — hence a ticket, not a shrug.
+- **Suite:** `1241 passed, 81 skipped` on both backends in one run — exactly the `main` baseline of
+  1225 plus the 16 new instances (8 tests x 2 backends). No pre-existing test changed status.
+- **Not merged.** Branch `agent/completein-owner-validators`; the integrator owns `main`.

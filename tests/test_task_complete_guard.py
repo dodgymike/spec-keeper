@@ -162,7 +162,7 @@ def test_expired_unreclaimed_lease_completes_by_original_owner(client, project):
 
 
 def test_on_behalf_of_matching_live_owner_completes_and_is_recorded(client, project):
-    """The admin spec-keeper flow: ``on_behalf_of="alice"`` where ``alice``
+    """The documented spec-keeper flow: ``on_behalf_of="alice"`` where ``alice``
     IS the live owner -> 200, and the override is RECORDED in the emitted
     ``completed`` event's payload (the audit trail for who authorized
     completing someone else's claimed work)."""
@@ -182,8 +182,8 @@ def test_on_behalf_of_matching_live_owner_completes_and_is_recorded(client, proj
 
 def test_on_behalf_of_mismatched_owner_is_rejected(client, project):
     """``on_behalf_of="bob"`` where the live owner is actually ``alice`` ->
-    409 ``lease_not_held``: an admin cannot clobber a claim they have not
-    read, even with the override."""
+    409 ``lease_not_held``: the override cannot clobber a claim that has not
+    been read, even with the marker set."""
     _make_task(client, key="G-8")
     claimed = client.post(f"{BASE}/claim-next", json={"agent": "alice"})
     assert claimed.status_code == 200
