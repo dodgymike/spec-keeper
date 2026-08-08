@@ -1012,7 +1012,8 @@ class PostgresBackend:
 
     # ----- reservations / counters -------------------------------------
     def reserve_number(self, slug: str, namespace: str, *, reserved_by=None,
-                       task_key=None, note=None, idempotency_key=None,
+                       task_key=None, note=None, initial_value: int = 0,
+                       idempotency_key=None,
                        serialize=None) -> IdempotentOutcome:
         project = self._project(slug)
         if idempotency_key:
@@ -1026,6 +1027,7 @@ class PostgresBackend:
         reservation = _reserve_number_svc(
             project_id=project.id, namespace=namespace,
             reserved_by=reserved_by, task_id=task_id, note=note,
+            initial_value=initial_value,
         )
         dto = _reservation_dto(reservation)
         if idempotency_key and serialize is not None:

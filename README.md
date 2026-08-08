@@ -68,6 +68,8 @@ curl -s $J -X POST $B/projects/corsearch/tasks/RULEPERF-1/complete \
 
 # Reserve a collision-proof migration number:
 curl -s $J -X POST $B/projects/corsearch/reservations -d '{"namespace":"migration"}'  # -> {"value":1,...}
+# Seeding a namespace over pre-existing hand-minted numbers? Pass "initial_value"
+# (the highest number already in use) — see AGENTS_API.md -> "Reserve a number".
 ```
 
 Full agent recipe book: **`AGENTS_API.md`**.

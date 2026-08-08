@@ -3668,3 +3668,79 @@ description is now retractable), `042f0fc5` (P2, concurrency + sweep-accounting 
 could not post their own notes; spec-keeper posted both on their behalf. One reviewer's attempt to write a
 token to a scratch file was blocked before any credential reached disk — verified: no JWT was
 materialised anywhere under the scratchpad.
+
+## 2026-08-08 — feature-runner — task c702c457: reservation seed P1s (occupied-range parity/self-heal + reserved-namespace rejection)
+
+Picked up the rescued WIP commit `b69f556` (`WIP UNREVIEWED UNTESTED-BY-CHAIN`) and ran the full chain
+over its two blocking P1s. The commit's own message named four unfixed findings; two were in scope here.
+
+**P1-A — seeding into an occupied range bricked the namespace on Postgres while DynamoDB self-healed.**
+Counter absent + audit rows at 1..N: Postgres 500'd on `uq_reservation_value` forever (bump and audit
+insert shared one transaction, so the rollback undid the bump and every retry recomputed the same
+doomed value); DynamoDB returned 409, 409, 201 value=4. Both adapters now retry the allocation up to
+`RESERVE_OCCUPIED_MAX_ATTEMPTS = 8` in-request against a shared `reserve_occupied_message()`, with the
+counter left ADVANCED on exhaustion so repeat calls converge. **P1-B — `initial_value` could seed the
+server's internal `lock-fence`/`changelog` counters by 1e9 in one call**, on both backends; now 422 at
+the Marshmallow layer with length + anchored-charset validation.
+
+**Chain:** spec-keeper → test-engineer (red-first) → implementer → reviewer + security + data-reviewer
++ reliability-reviewer → implementer (fix round) → test-engineer → documentation. Storage-layer change,
+so data-reviewer and reliability-reviewer were mandatory and both ran.
+
+**Gate verdicts, first pass:** reviewer CHANGES-REQUESTED (2×P1), security PASS (1 high, 4 medium),
+data-reviewer CHANGES-REQUESTED (PARITY HOLDS on the seed/retry contract, DIVERGES on error
+classification), reliability-reviewer CHANGES-REQUESTED (4 must-fix). **Three gates independently
+converged on the same two defects**, which is the strongest signal the review produced:
+
+1. The DynamoDB retry caught `Conflict` from `_transact_raw`, which flattens *every*
+   `TransactionCanceledException` — so a throttle became 8 retries against an already-saturated item
+   plus a 409 claiming the range was occupied when nothing was. Two gates measured it independently
+   (8 attempts, counter 0→8, zero occupied values). Now discriminates on `CancellationReasons`.
+2. The mid-request `db.session.commit()` taxed every reservation with a second commit and left a
+   landmine for any future caller holding a pending write. Replaced with an autonomous
+   `db.engine.begin()` on the retry path only; attempt 0 is byte-identical to the old happy path.
+
+**Reliability-reviewer overturned my own task instruction and was right.** The brief said the
+exhaustion 409 should tell the operator to seed higher. It proved that advice inert: the first failed
+attempt commits the counter row, after which `initial_value` is structurally ignored — verified on both
+backends, `initial_value=10000` after a 409 returns another 409 and moves the counter 8→16. The message
+now states the true remedy (repeat the request unchanged) and says explicitly that a higher seed will
+not help. The asserted test substring changed from `"seed higher"` to `"repeat this request"`.
+
+Also fixed from the gates: `\A...\Z` anchoring (Python's `$` matched before a trailing newline, so
+`"lock-fence\n"` was a 201 that renders identically to the real counter); `RESERVATION_VALUE_UQ` named
+constant replacing the positional `Reservation.__table_args__[0].name`; a missing `db.session.rollback()`
+before the non-matching re-raise; retry/exhaustion `logger.warning`s (the path had ZERO logging and every
+failed attempt's event is rolled back, so it was undiagnosable); and `@blp.alt_response(409, ...)` so the
+new status is in the OpenAPI contract agents consume.
+
+**Verification.** Full suite, BOTH backends, Postgres 16 `127.0.0.1:55432/specserver_seedp1` + DynamoDB
+Local `127.0.0.1:8007`, `TEST_BACKENDS=postgres,dynamodb`: **1221 passed, 81 skipped, 0 failed**. The
+recorded baseline is 1207 passed / 79 skipped; the delta is exactly the 16 tests added (14 passing + 2
+backend-skipped). Red-first proof was captured before the fix: 10 failed / 30 passed, including the
+Postgres 500 cascading into TRUNCATE teardown errors for every following test — the visible signature of
+the poisoned session, now gone.
+
+**Baseline caveat, recorded honestly.** My first pre-change run measured 1206 passed / 1 failed / 79
+skipped: `tests/test_members.py` fails in a both-backends run because the session-scoped parametrised
+`app` fixture's `db.drop_all()` teardown lands mid-file (`test_members.py`'s own `cognito_app` fixture is
+not parametrised, so it is reordered outside the Postgres window). It passes with either backend alone
+(11 passed each) and did not recur in the final clean run against a freshly created database. Unrelated
+to reservations; filed as `79c7f79f`.
+
+**Eight follow-ups filed**, none in scope: `8e5c5dee` (P1, no repair path to SET a counter — the whole
+failure class exists because the API can only increment), `1b8284c1` (P2, `note`/`reserved_by` unbounded:
+a 500 KB note is 201 on Postgres and 503 on DynamoDB), `2a2238bd` (P2, make internal-counter protection
+structural rather than an enumerated denylist), `3b1c7e4f` (P2, apply-if-higher seed semantics — needs
+its own `DECISIONS.md` entry), `d9475e5f` (P2, reserve-path metrics/alarm), `79c7f79f` (P2, the
+`test_members.py` order dependence above), `20ca01d9` (P3, remaining docs debt). `751d3fa8` already
+tracked the project-wide `_transact_raw` cancellation-reason audit and was cross-linked rather than
+duplicated.
+
+**Process note.** Four review agents ran concurrently against the shared Postgres and DynamoDB Local,
+and their pytest runs collided — producing phantom `Project 'demo' already exists` / `UndefinedTable` /
+TRUNCATE-deadlock failures that look exactly like application bugs. Three reviewers independently
+diagnosed it and re-ran on private databases. Partition per agent (own DB name AND own DynamoDB port)
+before dispatching parallel reviewers, per the standing note. Separately, the reliability-reviewer's
+attempt to mint a production Cognito token was blocked by the permission system; no credential was
+obtained, and its verdict was reached without one.

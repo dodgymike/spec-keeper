@@ -23,6 +23,17 @@ from .jira_url import (
     validate_jira_base_url,
 )
 from .models import Priority, RelationKind, TaskStatus, LeaseState  # noqa: F401
+from .storage.changelog import CHANGELOG_NAMESPACE
+from .storage.locks import LOCK_FENCE_NAMESPACE
+
+# RES-1 P1-B: reservations share the SAME ``counters``/audit keyspace as the
+# server's OWN internal counters (the resource-lease fence, the change-log
+# sequence — see ``app/services.py:_next_lock_fence``/``_next_change_seq``).
+# A caller-chosen ``namespace`` must never be able to seed or pollute one of
+# those, so the reserved names are imported from their single source of truth
+# rather than retyped as string literals here.
+RESERVATION_RESERVED_NAMESPACES = frozenset({LOCK_FENCE_NAMESPACE, CHANGELOG_NAMESPACE})
+_NAMESPACE_CHARSET_RE = r"\A[A-Za-z0-9][A-Za-z0-9._-]*\Z"
 
 
 def _jira_allowed_suffixes():
@@ -534,10 +545,75 @@ class CommitIn(Schema):
 # Reservations
 # --------------------------------------------------------------------------- #
 class ReservationIn(Schema):
-    namespace = fields.Str(required=True, metadata={"description": "e.g. 'migration', 'table', 'queue'."})
+    # RES-1 P1-B: bounded shape (length + charset) and a reserved-namespace
+    # denylist, so a caller can never seed/pollute the server's OWN internal
+    # counters (the lock fence, the change-log sequence — they share this same
+    # keyspace). Charset: first char alphanumeric, then alphanumerics/dot/
+    # underscore/hyphen — matches every legitimate namespace already in use
+    # ('migration', 'task-key-MOBILE', 'a.b_c-1') while rejecting whitespace,
+    # slashes, and anything else that would be surprising in a URL/log line.
+    namespace = fields.Str(
+        required=True,
+        validate=[
+            validate.Length(
+                min=1, max=64,
+                error="namespace must be 1-64 characters.",
+            ),
+            validate.Regexp(
+                _NAMESPACE_CHARSET_RE,
+                error=(
+                    "namespace must start with a letter/digit and contain "
+                    "only letters, digits, '.', '_', or '-'."
+                ),
+            ),
+        ],
+        metadata={"description": (
+            "e.g. 'migration', 'table', 'queue'. 1-64 chars, first character "
+            "alphanumeric, remainder alphanumeric/'.'/'_'/'-'. The names "
+            f"{sorted(RESERVATION_RESERVED_NAMESPACES)!r} are reserved for "
+            "the server's own internal counters and cannot be reserved "
+            "against."
+        )},
+    )
     reserved_by = fields.Str(allow_none=True)
     task_key = fields.Str(allow_none=True)
     note = fields.Str(allow_none=True)
+    # RES-SEED: seed a namespace used for the FIRST time over pre-existing data
+    # (e.g. task keys MOBILE-1..28 minted by hand before the dispenser existed).
+    # It is the highest number ALREADY IN USE, so the first value handed back is
+    # initial_value + 1 -- seed 28 -> 29. Ignored (never an error, never a
+    # rewind) once the counter exists; see reserve_number's upsert, where the
+    # seed lives only in the INSERT arm. Upper bound keeps seed + 1 inside the
+    # counters.current_value INTEGER column with ~1.1e9 of headroom left to
+    # increment into.
+    # ``strict=True`` deliberately diverges from the lenient ``fields.Int``
+    # elsewhere in this file: this is the number dispenser, and a float silently
+    # truncating (28.9 -> 28) is precisely the class of quiet numbering bug the
+    # endpoint exists to eliminate. The field is brand new, so nothing can break.
+    initial_value = fields.Int(
+        load_default=0,
+        strict=True,
+        validate=validate.Range(min=0, max=1_000_000_000),
+        metadata={"description": (
+            "Seed for a namespace's FIRST use: the highest number already in "
+            "use. The first reservation returns initial_value + 1 (seed 28 -> "
+            "29). Applies ONLY when the counter does not yet exist; silently "
+            "IGNORED if the namespace already exists, so a counter can never "
+            "move backwards. Default 0 (first value 1)."
+        )},
+    )
+
+    @validates("namespace")
+    def _validate_namespace(self, value, **kwargs):
+        # RES-1 P1-B: reject the server's own internal namespaces so a caller
+        # can never seed/pollute the lock fence or the change-log sequence
+        # (they share this SAME counters keyspace with user reservations).
+        if value in RESERVATION_RESERVED_NAMESPACES:
+            raise ValidationError(
+                f"namespace {value!r} is reserved for internal server use "
+                "(the lock fence / change-log sequence) and cannot be "
+                "reserved against."
+            )
 
 
 class ReservationOut(Schema):

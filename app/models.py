@@ -419,6 +419,14 @@ class Counter(Base):
     current_value: Mapped[int] = mapped_column(default=0, nullable=False)
 
 
+# Name of the value-collision backstop, exported so callers that need to
+# recognise an ``IntegrityError`` raised by IT specifically (``app/services.py``
+# retries on this constraint alone) never have to reach into
+# ``Reservation.__table_args__`` by position — an ordering that a future
+# ``Index``/``CheckConstraint`` inserted ahead of it would silently break.
+RESERVATION_VALUE_UQ = "uq_reservation_value"
+
+
 class Reservation(Base):
     """Audit record of an allocated number. The UNIQUE constraint is a
     belt-and-braces backstop: a duplicate value is physically unstorable."""
@@ -426,7 +434,7 @@ class Reservation(Base):
     __tablename__ = "reservations"
     __table_args__ = (
         UniqueConstraint(
-            "project_id", "namespace", "value", name="uq_reservation_value"
+            "project_id", "namespace", "value", name=RESERVATION_VALUE_UQ
         ),
     )
 

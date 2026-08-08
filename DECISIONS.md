@@ -2071,3 +2071,73 @@ backend.
   still a 409 `lock_not_held` on both adapters — a renew must never resurrect an expired lease, or a
   paused holder could silently reclaim a resource another agent has since taken. `acquire_lock` and
   `break_lock` are likewise untouched.
+
+## RES-1-P1 — 2026-08-08 — The reservation seed's occupied-range fix: a bounded, *autonomous* retry, and a 409 that tells the truth
+
+`initial_value` seeds a brand-new reservation namespace. Its primary misuse mode is seeding too LOW,
+onto a value that already carries a reservation audit row. The two backends disagreed about what
+that meant, and the disagreement was the bug.
+
+**[D1] Postgres is aligned to DynamoDB, not the reverse: the counter allocation is NOT atomic with
+the audit row, on either backend.** Postgres previously did the counter bump and
+`db.session.add(reservation)` in one transaction, so the `uq_reservation_value` rollback undid the
+bump; every retry recomputed the same doomed value and the namespace was permanently dead, with no
+reset-counter path anywhere in the API. DynamoDB's ADD was already committed independently of the
+audit-row `TransactWriteItems` and so walked past the occupied range. We took DynamoDB's shape.
+The cost is a contiguity GAP on crash — a burned number, never a duplicate and never a rewind —
+which DynamoDB has always had and documents as the "Safe-window note (SLS-13)". Checked before
+choosing: nothing depends on contiguity (`export_doc`/`import_doc` carry no reservations or counters,
+the UI reads only `current_value`, and `scripts/copy_backend.py` already assumes gaps). Recorded in
+`STORAGE_ABSTRACTION_DEEPDIVE.md` §4: nothing may reconcile
+`max(reservation.value) == counter.current_value`.
+
+**[D2] The retry bound is 8, and 8 is a latency budget, not a coverage target.** An unbounded loop
+over a densely occupied range is a request that never returns; a bound turns unbounded latency into
+a bounded latency plus a 409. Worst case measured locally: ~30 ms (Postgres, 8 upserts + inserts) /
+~50 ms (DynamoDB Local, 8 `UpdateItem` + 8 `TransactWriteItems`); in-region AWS ~100-160 ms — inside
+a Lambda budget with room to spare. Crucially the bound does not cap RECOVERY, because the counter
+is left advanced on exhaustion on both backends: a range of depth N converges in `ceil(N/8)`
+identical calls. 8 covers the realistic mis-seed (an operator off by a handful) in a single call.
+
+**[D3] The retry MUST be narrow, and that is a parity rule, not a nicety.** Postgres retries only the
+`uq_reservation_value` violation and re-raises every other `IntegrityError` (e.g. the `task_id` FK).
+DynamoDB's `_transact_raw` flattened *every* `TransactionCanceledException` — including
+`ThrottlingError`, `ProvisionedThroughputExceeded`, `TransactionConflict` — into a bare `Conflict`,
+so the first cut of this fix turned a throttle into 8 retries against an already-saturated item and
+reported "the range is occupied" for a namespace with nothing in it. `CancellationReasons` is now
+carried on the raised `Conflict`, and only `ConditionalCheckFailed` on the reservation Put is
+retried; anything else is `BackendUnavailable`. **A retry loop is only as good as its predicate:
+retrying the wrong error class converts a load problem into a load amplifier.**
+
+**[D4] The 409 message does NOT tell the operator to seed higher, and that reverses the original
+instruction for this task — deliberately, because the advice is provably inert.** Once the first
+failed attempt commits the counter row, `initial_value` is structurally ignored: it lives ONLY in the
+INSERT arm of the Postgres upsert and the `if_not_exists` arm on DynamoDB, which is exactly the
+property that makes a rewind impossible. Verified on both backends: after a 409 on a 40-deep range,
+`initial_value=10000` returns another 409 and moves the counter 8 -> 16, not to 10000. The message
+now states the real remedy — repeat the identical request, each call clears up to 8 more — and says
+explicitly that a higher seed will not help, because that is the intuitive and wrong next move. A
+one-call recovery would need apply-if-higher seed semantics (`GREATEST(current_value, :seed) + 1`),
+which contradicts the shipped "seed ignored on an existing namespace" contract and is filed as its
+own task with its own decision to make.
+
+**[D5] `reserve_number` stays transaction-neutral: the retry uses an autonomous connection, never
+`db.session.commit()`.** The first cut committed the ambient session on every attempt. That taxed
+100% of traffic with a second commit to fix a case that occurs approximately never, downgraded the
+happy path's atomicity, and — worse — left a landmine: `reserve_number` is a public `app/services.py`
+primitive, so any FUTURE caller holding a pending write would have had it silently committed inside
+someone else's function, guarded only by a docstring. Now attempt 0 runs on `db.session` exactly as
+before (byte-identical happy path, one commit, owned by the caller) and only retries allocate via
+`with db.engine.begin() as conn:`. The bump still survives the audit-row rollback, and the caller's
+session is never touched. **A safety property that lives in a comment is not a safety property.**
+
+**[D6] Internal counters are protected by a denylist at the schema layer — knowingly the weaker of
+the two options.** `reserve_number` shares the counters keyspace with the lock fence and the
+change-log sequence, so `{"namespace":"lock-fence","initial_value":1000000000}` used to return 201
+and move the fencing token by 1e9. `lock-fence` and `changelog` now 422, importing the constants from
+their source of truth rather than retyping them. The regex is anchored `\A...\Z`, not `^...$`, because
+Python's `$` matches before a trailing newline — `"lock-fence\n"` was accepted as a 201 and renders
+identically to the real counter in `GET /counters`. The structural fix (partitioning internal
+counters behind a prefix the caller-facing charset forbids) is filed separately: a denylist must be
+extended by hand for every new internal counter and fails silently when it is not, which is precisely
+how this bug arose.

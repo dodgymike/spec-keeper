@@ -410,6 +410,15 @@ composite-PK serialisation Postgres gives for free (invariant #2) is provided by
 each gets a distinct increasing value. The `attribute_not_exists(SK)` conditional put is the
 exact analogue of `UNIQUE(project_id, namespace, value)` (`models.py:363-367`).
 
+**Update (RES-1 P1, post-ship) — contiguity was NOT ultimately required.** The shipped guarantee on
+BOTH backends is unique + strictly increasing, never guaranteed contiguous — this supersedes the
+"SLS-8 asks for contiguous reservation" framing above. Postgres's `reserve_number`
+(`app/services.py`) gained the same split-step shape as a deliberate ALIGNMENT with DynamoDB: a
+bounded (8-attempt), in-request retry loop for the case where a namespace's counter row is absent
+but the value range it would allocate into is already occupied by pre-existing (orphaned)
+reservation rows. A crash between a retry's counter-bump commit and its audit-row insert burns a
+number on Postgres too, exactly as described above for DynamoDB's split `ADD`-then-`Put`. See §4.
+
 **Optimistic locking / 412** (parity with `helpers.py:58-73`):
 
 Every mutating task op is an `UpdateItem` with
@@ -509,7 +518,7 @@ async-offload alternative is filed as a follow-up.
 | Guarantee | Postgres primitive (file:line) | DynamoDB primitive | Needs Transaction? |
 |---|---|---|---|
 | **Atomic claim** (no double-claim) | `SELECT ... FOR UPDATE SKIP LOCKED LIMIT 1` (`services.py:133-137`) | GSI1 candidate Query → conditional `UpdateItem` (`attribute_not_exists(owner) AND status=todo`), retry on `ConditionalCheckFailed` | No (single-item guard); claim+lease+event atomic only if bundled via TransactWriteItems |
-| **Atomic reservation** (no dup number) | `INSERT ... ON CONFLICT DO UPDATE ... RETURNING` + `UNIQUE(project,ns,value)` (`services.py:54-66`, `models.py:363-367`) | `UpdateItem ADD current_value :one` (serialised per-item) + conditional `PutItem attribute_not_exists(SK)` | **Yes** for contiguous+audit atomicity (TransactWriteItems) |
+| **Atomic reservation** (no dup number) | `INSERT ... ON CONFLICT DO UPDATE ... RETURNING` + `UNIQUE(project,ns,value)` (`services.py:reserve_number`, `models.py:363-367`) | `UpdateItem ADD current_value :one` (serialised per-item) + conditional `PutItem attribute_not_exists(SK)` | No — uniqueness/monotonicity needs only the per-item atomic bump + the conditional-put backstop; the rare occupied-range collision is handled by a bounded (8-attempt) in-request RETRY of the whole bump-plus-audit-insert, not `TransactWriteItems`. Contiguity was never made a hard guarantee (RES-1 P1 — see note below), so no transaction is needed for it either. |
 | **Optimistic lock** (If-Match/412) | `version` column + `check_if_match` (`helpers.py:58-73`) | `UpdateItem ConditionExpression version=:v; ADD version :one` → 412 on fail | No |
 | **Complete task** (done + commit + lease close + event) | one SQL transaction (`tasks.py:236-253`) | task flip (authoritative conditional Update) + commit Put + lease-history + event | **Yes** if strict atomicity wanted; else task-flip authoritative, rest best-effort |
 | **Supersedes** (relation + dst flip) | one transaction (`tasks.py:361-366`) | relation Put + dst-task Update | **Yes** (TransactWriteItems) |
@@ -517,14 +526,28 @@ async-offload alternative is filed as a follow-up.
 | **Import spec** (bulk upsert) | one transaction (`services.py:164-219`) | `BatchWriteItem` in 25-item chunks (no conditions) | No — idempotent by key, non-atomic acceptable |
 | **Cascade delete project** | FK `ON DELETE CASCADE` | Query all `P#<slug>` items → `BatchWriteItem` delete in chunks | No (adapter-driven) |
 
+**Reservation values are unique and strictly increasing, but NOT contiguous, on BOTH backends
+(RES-1 P1).** On either backend the counter allocation (Postgres `INSERT ... ON CONFLICT DO UPDATE
+... RETURNING` / DynamoDB `ADD current_value :one`) and the reservation's audit-row write are two
+separate steps, not one atomic unit, so a crash between them — or an orphaned-counter occupied-range
+retry (`app/storage/base.py:RESERVE_OCCUPIED_MAX_ATTEMPTS`) — can burn a number: a gap, never a
+duplicate, never a rewind. Nothing reconciles `max(reservation.value)` with the counter's
+`current_value`, and `GET /counters` may report a value ahead of what `GET /reservations` has
+audited. See `AGENTS_API.md` → "Reserve a number" for the caller-facing contract, including the
+occupied-range 409 and its remedy (repeat the identical request; a higher `initial_value` does not
+help once the counter exists).
+
 **Where DynamoDB cannot match Postgres without `TransactWriteItems`:** any operation writing
->1 item that must be all-or-nothing — **reserve (counter+audit)**, **complete (task+commit+lease+event)**,
+>1 item that must be all-or-nothing — **complete (task+commit+lease+event)**,
 **claim (task+lease+event)**, **supersedes (relation+dst)**. Recommendation: make the **single
 authoritative item** carry the correctness guard (task status/owner/version, or the counter
 `ADD`), and use `TransactWriteItems` where the audit/side-effect must be atomic with it. Costs:
 `TransactWriteItems` is 2× WCU per item and caps at 100 items / 4MB per transaction — fine for
 these small writes, but it is why `import_spec` stays on `BatchWriteItem` (idempotent) rather
-than one giant transaction.
+than one giant transaction. **Reserve (counter+audit) is deliberately NOT on this list** — as shipped
+(RES-1 P1, above), the counter bump and the audit-row write are allowed to be non-atomic on both
+backends (a crash between them is an acceptable gap, never a duplicate), so the bounded retry loop
+substitutes for `TransactWriteItems` there rather than needing it.
 
 ---
 
