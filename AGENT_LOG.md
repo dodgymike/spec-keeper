@@ -3796,3 +3796,60 @@ diagnosed it and re-ran on private databases. Partition per agent (own DB name A
 before dispatching parallel reviewers, per the standing note. Separately, the reliability-reviewer's
 attempt to mint a production Cognito token was blocked by the permission system; no credential was
 obtained, and its verdict was reached without one.
+
+## 2026-08-08 — bb0f4744: per-agent Postgres test database (convention + docs only)
+
+- **Task:** bb0f4744-4afa-4df0-a54c-6a5860196f42 (P1, process/test-infra) — concurrent agents shared
+  one Postgres test database, so one run's session-scoped `db.drop_all()` (setup *and* teardown)
+  destroyed a sibling's in-flight run. The failures read as application bugs, and had already been
+  escalated twice as possible regressions.
+- **Change (docs + agent definitions only; NO code):** `CLAUDE.md` "Commands" now states the
+  canonical convention — every agent RUN gets its own `specserver_test_<agent_slug>_$$` database,
+  created on demand and dropped after — with copy-pasteable create/run/drop commands. Propagated to
+  `.claude/agents/test-engineer.md` and `.claude/agents/feature-runner.md` (both previously handed
+  out the shared `specserver_test`), following the `<own-db>` pattern already in
+  `.claude/agents/integrator.md:125`. Swept the same handout out of `README.md` (3 spots) and the
+  `docker-compose.dynamodb.yml` comment.
+- **`tests/conftest.py` deliberately NOT touched** — `agent/task-ident-prefix` and
+  `agent/reservation-seed` are in flight carrying new test files. The conftest guard is filed as
+  follow-up **f585875a-71a3-4a8d-ba1e-399cbbdb3fc7** (P2).
+- **DynamoDB deliberately NOT changed:** `tests/conftest.py:128` gives each session its own
+  `spec-test-<uuid4[:8]>` table, so table *names* never collide and there is nothing to rename.
+  Whether one `-inMemory -sharedDb` endpoint is safe under concurrent DDL is **unproven** — take your
+  own port. `.claude/agents/integrator.md` left untouched, as instructed.
+- **Verification (the demonstration, not a unit test — there is no code path here).** Same slice
+  (`tests/test_claim.py test_reservations.py test_locks_api.py test_notes.py`), two runs launched
+  concurrently against Postgres on 127.0.0.1:55432:
+  - Own databases (`specserver_test_demo_a`/`_demo_b`): **both `54 passed`** (18.46s / 18.45s,
+    overlapping wall-clock 11:42:31 → 11:42:51).
+  - Negative control, one shared database: run 1 `54 passed in 16.01s`, run 2 **`54 errors in
+    26.88s`** — `sqlalchemy.exc.IntegrityError: (psycopg.errors.UniqueViolation) duplicate key value
+    violates unique constraint "pg_type_typname_nsp_index" DETAIL: Key (typname,
+    typnamespace)=(task_status, 2200) already exists.` That is the "looks like an application bug"
+    symptom, reproduced on demand. (Precisely: the captured error is the setup-time `create_all`
+    race; the teardown `drop_all` is the same shared-name hazard but was not separately captured.
+    The teardown shape is on record in the 2026-08-08 entry above — `UndefinedTable` /
+    `Project 'demo' already exists` from four concurrent reviewers.)
+  - Full suite on the rebased base (`1f8fac0` + this commit), BOTH backends, my own database
+    `specserver_test_perdb_runner2` @127.0.0.1:55432 + DynamoDB Local :8000:
+    **1221 passed, 81 skipped in 366.38s**, exit 0 — matching the independent 1221/81 recorded
+    above. On `62cad3e` + these docs I measured **1179 passed, 79 skipped**, confirming the
+    integrator's baseline (the 1206/1207 figures elsewhere in this log are not usable as floors).
+- **Reviewer (mandatory here — `.claude/agents/**` steers every dispatch and is NOT "docs-only")**
+  returned CHANGES-REQUESTED and was right on a point that contradicted the task brief: keying the
+  database on `<agent_slug>` alone is not unique, because every feature-runner spawns a
+  test-engineer and many run at once. Corroborated on the live `sk-pg`, which already holds both
+  `specserver_test_loglevel` and `specserver_test_loglevel2` — the collision being worked around by
+  hand. The convention was changed to key on the **run** (`_$$`). The reviewer also found that
+  `tests/conftest.py:35-37` defaults `TEST_DATABASE_URL` to the **dogfood `specserver`** database
+  (verified) — so an unset variable drops real local data; that warning is now documented.
+- **Gate justification (CLAUDE.md step 10):** `reviewer` ran and re-verified. **`security` was
+  deliberately skipped** — the change adds no code path, no route, no query, no auth surface and no
+  secret; it edits prose and shell snippets only. `data-reviewer`/`reliability-reviewer` skipped for
+  the same reason (no `app/storage/**`, no `app/models.py`, no migration). `.claude/agents/**` is
+  NOT treated as docs-only here, which is why `reviewer` was mandatory and ran twice.
+- **Second reviewer correction, accepted:** an earlier draft asserted parallel agents "can share one
+  DynamoDB Local endpoint safely" — a new positive claim the evidence does not support, contradicting
+  the 2026-08-08 entry above (four reviewers colliding on shared Postgres *and* DynamoDB Local). The
+  claim is retracted everywhere, including the bullet above.
+- **Not merged.** Branch `agent/per-agent-test-db`; the integrator owns `main`.

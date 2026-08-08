@@ -147,9 +147,16 @@ If you do take one, these rules are not optional:
 - SQL stays parameterized; secrets stay out of tracked files.
 
 ## Verify — and tell the truth
-- Run the narrowest check: `pytest -k <area>` against the Postgres test DB
-  (`TEST_DATABASE_URL=...specserver_test`). For concurrency-touching changes, run the no-collision
-  threaded tests. If a test fails you are NOT done: name the failing test and report the verdict.
+- Run the narrowest check: `pytest -k <area>` against a Postgres database of your OWN —
+  `TEST_DATABASE_URL=...specserver_test_<agent_slug>_$$` (underscores only; `$$` is your shell, so
+  use one shell per run and two feature-runners never share one), created before the run and dropped
+  after; the commands are in
+  CLAUDE.md → "Commands". Never point at a shared `specserver_test`, and never leave
+  `TEST_DATABASE_URL` unset — it defaults to the local dogfood `specserver` database. The
+  session-scoped `app` fixture `drop_all()`s on both setup and teardown, so a sibling's run deletes
+  your tables mid-flight and the failure looks like an application bug.
+- For concurrency-touching changes, run the no-collision threaded tests. If a test fails you are NOT
+  done: name the failing test and report the verdict.
 
 ## Definition of done
 Mark the task done via spec-keeper (`POST .../complete` with commit + test summary + proof), append

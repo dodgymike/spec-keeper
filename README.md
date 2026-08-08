@@ -240,11 +240,24 @@ The Postgres-implementation-specific guarantees (skip-locked dequeue, on-conflic
 unique indexes) require a real PostgreSQL, so the default suite runs against that:
 
 ```bash
-docker compose exec db psql -U spec -d specserver -c "CREATE DATABASE specserver_test;"
-docker compose exec -T -e TEST_DATABASE_URL=postgresql+psycopg://spec:spec@db:5432/specserver_test \
+DB=specserver_test_$$               # your OWN throwaway db, unique per shell — see the note below
+docker compose exec -T db psql -U spec -d postgres -c "CREATE DATABASE $DB;"
+docker compose exec -T -e TEST_DATABASE_URL=postgresql+psycopg://spec:spec@db:5432/$DB \
   app python -m pytest -q
 # -> 68 passed
+docker compose exec -T db psql -U spec -d postgres -c "DROP DATABASE IF EXISTS $DB WITH (FORCE);"
 ```
+
+**If more than one agent or shell may run the suite at once, give each its own database**
+(`specserver_test_<agent_slug>_$$` — keyed per *run*, and underscores only, since a hyphen is not a
+legal unquoted Postgres identifier). The `app` fixture is session-scoped and calls `db.drop_all()` on
+both setup and teardown, so a second run against the same name deletes the first run's tables
+mid-flight, and the resulting errors look like application bugs rather than a collision. Note also
+that `TEST_DATABASE_URL` is not optional: unset, `tests/conftest.py` defaults to the local dogfood
+`specserver` database and drops its tables. DynamoDB Local needs no renaming — `tests/conftest.py`
+already creates a unique `spec-test-<uuid>` table per session — but it runs `-sharedDb`, so take
+your own port as well if several agents run at once. See CLAUDE.md → "Commands" for the canonical
+convention.
 
 On boot the container runs `alembic upgrade head` (adopting a legacy `create_all` database by
 stamping it first); the test suite builds its schema directly from the models.
@@ -263,12 +276,17 @@ Bring up DynamoDB Local with the separate overlay (`docker-compose.dynamodb.yml`
 `docker-compose.yml` is untouched) and run both backends:
 
 ```bash
+DB=specserver_test_$$               # again: your OWN database, unique per shell
 docker compose -f docker-compose.yml -f docker-compose.dynamodb.yml up -d --build
+docker compose -f docker-compose.yml -f docker-compose.dynamodb.yml exec -T db \
+  psql -U spec -d postgres -c "CREATE DATABASE $DB;"
 docker compose -f docker-compose.yml -f docker-compose.dynamodb.yml exec -T \
-  -e TEST_DATABASE_URL=postgresql+psycopg://spec:spec@db:5432/specserver_test \
+  -e TEST_DATABASE_URL=postgresql+psycopg://spec:spec@db:5432/$DB \
   -e TEST_BACKENDS=postgres,dynamodb \
   app python -m pytest -q
 # -> 110 passed, 3 skipped
+docker compose -f docker-compose.yml -f docker-compose.dynamodb.yml exec -T db \
+  psql -U spec -d postgres -c "DROP DATABASE IF EXISTS $DB WITH (FORCE);"
 ```
 
 (`DYNAMODB_ENDPOINT_URL` / `AWS_*` are already set by the overlay.) The 3 skips are the
