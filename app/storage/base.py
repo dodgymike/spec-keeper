@@ -37,6 +37,42 @@ from .dto import (
     TaskDTO,
 )
 
+# --------------------------------------------------------------------------- #
+# RES-1 P1-A: seeding (or any allocation) into a namespace whose counter row is
+# absent but whose value range is already occupied by pre-existing (orphaned)
+# reservation audit rows. Both adapters retry the allocation, IN-REQUEST, a
+# bounded number of times before giving up with a 409 — never a 500, and never
+# an unbounded retry. The message is produced by this ONE shared helper so the
+# 409 body is byte-identical on both backends — the same reasoning as
+# ``LeaseNotHeld.for_task``/``acquire_idem_endpoint`` avoiding a per-adapter
+# re-derivation of a client-visible string.
+# --------------------------------------------------------------------------- #
+RESERVE_OCCUPIED_MAX_ATTEMPTS = 8
+
+
+def reserve_occupied_message(namespace: str, attempts: int) -> str:
+    """The 409 body when ``attempts`` consecutive allocations in ``namespace``
+    all collided with a value already occupied by a pre-existing reservation.
+
+    Actionable AND TRUTHFUL: names the namespace and how many consecutive
+    values this call already cleared, then tells the operator the one thing
+    that actually works — repeat this exact request. ``initial_value`` is
+    NOT a remedy here: the counter row already exists from this call's own
+    (committed) retries, so from the very first failed attempt onward the
+    seed is structurally ignored (it lives only in the create arm of the
+    upsert — see ``reserve_number``'s docstring). The stable substring
+    ``"repeat this request"`` is part of the contract both backends and the
+    test suite rely on."""
+    return (
+        f"Reservation namespace {namespace!r} has at least {attempts} "
+        f"consecutive values already occupied; this call's {attempts} "
+        f"retries have already advanced the counter past that many of them. "
+        f"Passing a higher 'initial_value' will NOT help — the namespace's "
+        f"counter now exists, so the seed is ignored. Simply repeat this "
+        f"request unchanged: each call clears up to {attempts} more "
+        f"occupied values, so a further identical call is likely to succeed."
+    )
+
 
 @runtime_checkable
 class StorageBackend(Protocol):
@@ -204,8 +240,23 @@ class StorageBackend(Protocol):
     ``task`` is the OTHER task's display id (its ``RelationOut`` representation)."""
 
     # --- reservations / counters (atomic reservation) ------------------
+    #
+    # ``initial_value`` seeds a namespace's FIRST use over pre-existing numbering:
+    # it is the highest number already in use, so the first value handed back is
+    # ``initial_value + 1``. It applies ONLY when the counter does not yet exist
+    # and is IGNORED (never an error, never a rewind) once it does — a counter
+    # that can move backwards would destroy the collision-proof guarantee. Both
+    # adapters enforce that structurally, inside the SAME single atomic statement
+    # that already backs the allocation, never a read-then-write:
+    #
+    #   Postgres:  INSERT ... VALUES (:pid, :ns, :seed + 1)
+    #              ON CONFLICT DO UPDATE SET current_value = current_value + 1
+    #              -- the seed exists only in the INSERT arm
+    #   DynamoDB:  SET current_value = if_not_exists(current_value, :seed) + :one
+    #              -- if_not_exists collapses to the live value when the item is there
     def reserve_number(self, slug: str, namespace: str, *, reserved_by: str | None = None,
                        task_key: str | None = None, note: str | None = None,
+                       initial_value: int = 0,
                        idempotency_key: str | None = None,
                        serialize=None) -> IdempotentOutcome: ...
     def list_reservations(self, slug: str, namespace: str | None) -> list[ReservationDTO]: ...

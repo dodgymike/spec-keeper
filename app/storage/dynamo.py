@@ -29,6 +29,7 @@ rule, applied to Dynamo).
 from __future__ import annotations
 
 import json
+import logging
 import os
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -48,6 +49,7 @@ from ..models import (
 )
 from . import keys as K
 from . import locks as L
+from .base import RESERVE_OCCUPIED_MAX_ATTEMPTS, reserve_occupied_message
 from .changelog import CHANGELOG_NAMESPACE, epic_snapshot, task_snapshot
 from .dto import (
     AgentDTO,
@@ -93,6 +95,7 @@ _LOCK_DEFAULT_TTL = int(os.environ.get("LOCK_DEFAULT_TTL",
 _LOCK_MAX_TTL = int(os.environ.get("LOCK_MAX_TTL", str(L.MAX_TTL_SECONDS)))
 _CLAIMABLE = {s.value for s in CLAIMABLE_STATUSES}
 _ser = TypeSerializer()
+_log = logging.getLogger(__name__)
 
 
 # --------------------------------------------------------------------------- #
@@ -278,13 +281,29 @@ class DynamoBackend:
         Used by the change-log write path (UI-DELTA) to bundle an entity Update or
         Delete with the change-entry Put so the two are all-or-nothing. Maps a
         cancelled transaction (a failed ConditionExpression) to the neutral
-        ``Conflict`` the callers translate (VersionConflict / dedupe / claim retry)."""
+        ``Conflict`` the callers translate (VersionConflict / dedupe / claim retry).
+
+        RES-1 P1-3: a ``TransactionCanceledException`` is not always a genuine
+        ConditionExpression failure — ``CancellationReasons`` (one entry per
+        ``TransactItems`` element, in order) can also carry
+        ``TransactionConflict``/``ThrottlingError``/``ProvisionedThroughputExceeded``/
+        ``ItemCollectionSizeLimitExceeded``/``ValidationError``. A caller that blindly
+        retries on every ``Conflict`` (e.g. ``reserve_number``'s occupied-range loop)
+        would otherwise burn its retry budget — and the counter it bumps each
+        attempt — on a transient/throttling failure that has nothing to do with a
+        value collision. Attach the raw reasons (an additive attribute; ``None`` when
+        absent, e.g. a bare ``ConditionalCheckFailedException`` with no
+        ``CancellationReasons`` at all) so a caller that cares can discriminate;
+        every OTHER existing caller of this method still just catches ``Conflict``
+        and is unaffected."""
         try:
             self._client.transact_write_items(TransactItems=actions)
         except ClientError as exc:
             code = exc.response.get("Error", {}).get("Code", "")
             if code in ("TransactionCanceledException", "ConditionalCheckFailedException"):
-                raise Conflict("transaction condition failed") from exc
+                conflict = Conflict("transaction condition failed")
+                conflict.cancellation_reasons = exc.response.get("CancellationReasons")
+                raise conflict from exc
             raise BackendUnavailable(str(exc)) from exc  # pragma: no cover
 
     # ----- projects ---------------------------------------------------- #
@@ -1396,7 +1415,8 @@ class DynamoBackend:
 
     # ----- reservations / counters ------------------------------------- #
     def reserve_number(self, slug: str, namespace: str, *, reserved_by=None,
-                       task_key=None, note=None, idempotency_key=None,
+                       task_key=None, note=None, initial_value: int = 0,
+                       idempotency_key=None,
                        serialize=None) -> IdempotentOutcome:
         self._project_item(slug)
         if idempotency_key:
@@ -1409,6 +1429,18 @@ class DynamoBackend:
             task_pubid = self._get_task_base(slug, task_key)["public_id"]
 
         # Atomic, per-item serialised increment -> distinct increasing value.
+        #
+        # RES-SEED: the twin of the Postgres upsert's ``:seed + 1`` INSERT arm.
+        # ``if_not_exists(current_value, :seed) + :one`` is still ONE atomic
+        # UpdateItem (DynamoDB serialises writes per item, exactly as the plain
+        # ``ADD current_value :one`` it replaces — with :seed = 0 it IS that
+        # statement). ``if_not_exists`` is resolved server-side during the write,
+        # so the seed is structurally unreachable once the counter item exists:
+        # the expression collapses to ``current_value + 1`` and the counter
+        # cannot be clobbered or rewound by a caller passing a stale seed. Two
+        # racing first-callers with different seeds are serialised by the item
+        # lock; the first materialises the item from its seed, the second sees a
+        # live current_value and simply increments it.
         #
         # Safe-window note (SLS-13): the split "ADD counter" then
         # "TransactWriteItems(reservation + event)" cannot lose the UNIQUENESS or
@@ -1423,43 +1455,98 @@ class DynamoBackend:
         # transact, value N is consumed without an audit row (a skipped number,
         # never a duplicate). Reservations are an append-only allocator where a
         # gap is harmless, so this window is accepted rather than closed.
-        try:
-            resp = self.table.update_item(
-                Key={"PK": K.pk(slug), "SK": K.counter_sk(namespace)},
-                UpdateExpression="ADD current_value :one",
-                ExpressionAttributeValues=_ddbify({":one": 1}),
-                ReturnValues="UPDATED_NEW",
-            )
-        except (ClientError, BotoCoreError) as exc:  # pragma: no cover
-            raise BackendUnavailable(str(exc)) from exc
-        value = int(_pyify(resp["Attributes"]["current_value"]))
-        now = _now_iso()
+        # RES-1 P1-A: the audit-row Put below is guarded by
+        # attribute_not_exists(SK) (the UNIQUE(namespace,value) backstop), so it
+        # can lose to a pre-existing (orphaned) reservation row that already
+        # occupies the value the ADD just allocated. The ADD is already
+        # committed independently of the transact (it always was — see the
+        # "Safe-window note (SLS-13)" below), so simply retrying, IN-REQUEST, a
+        # bounded number of times lets the FIRST call clear a shallow occupied
+        # range instead of relying on the counter to self-heal only ONE step
+        # per external call — matching the Postgres bounded retry.
+        #
+        # RES-1 P1-3: only retry on a GENUINE value collision — the audit-row
+        # Put (index 0 of the transact below) failing its own
+        # ``attribute_not_exists(SK)`` condition, i.e. reason code
+        # ``ConditionalCheckFailed``. A cancellation for any OTHER reason
+        # (``TransactionConflict``/``ThrottlingError``/
+        # ``ProvisionedThroughputExceeded``/``ItemCollectionSizeLimitExceeded``/
+        # ``ValidationError``) has nothing to do with the value being occupied;
+        # retrying it would burn the already-committed counter ADD for
+        # RESERVE_OCCUPIED_MAX_ATTEMPTS attempts and then report a 409 lying
+        # about "at least N occupied values" when there may be none. An ABSENT
+        # ``CancellationReasons`` (a bare ``ConditionalCheckFailedException``
+        # with no per-item breakdown, which some environments can still
+        # produce) is treated as a genuine collision so the local retry keeps
+        # working when the detailed shape isn't available.
+        for attempt in range(RESERVE_OCCUPIED_MAX_ATTEMPTS):
+            try:
+                resp = self.table.update_item(
+                    Key={"PK": K.pk(slug), "SK": K.counter_sk(namespace)},
+                    UpdateExpression=(
+                        "SET current_value = if_not_exists(current_value, :seed) + :one"
+                    ),
+                    ExpressionAttributeValues=_ddbify({":one": 1, ":seed": initial_value}),
+                    ReturnValues="UPDATED_NEW",
+                )
+            except (ClientError, BotoCoreError) as exc:  # pragma: no cover
+                raise BackendUnavailable(str(exc)) from exc
+            value = int(_pyify(resp["Attributes"]["current_value"]))
+            now = _now_iso()
 
-        reservation = {
-            "PK": K.pk(slug), "SK": K.reservation_sk(namespace, value),
-            "type": "reservation", "namespace": namespace, "value": value,
-            "reserved_by": reserved_by, "task": task_pubid, "note": note,
-            "created_at": now,
-        }
-        ts = _now().isoformat()
-        uid = _uuid()
-        event = self._event_item(
-            slug, "reserved", ts, uid, agent=reserved_by,
-            message=f"reserved {namespace} #{value}",
-            payload={"namespace": namespace, "value": value},
-            task_pubid=task_pubid,
+            reservation = {
+                "PK": K.pk(slug), "SK": K.reservation_sk(namespace, value),
+                "type": "reservation", "namespace": namespace, "value": value,
+                "reserved_by": reserved_by, "task": task_pubid, "note": note,
+                "created_at": now,
+            }
+            # Rebuilt fresh each attempt (new ts/uuid) — a retried attempt must
+            # not replay a stale event id.
+            ts = _now().isoformat()
+            uid = _uuid()
+            event = self._event_item(
+                slug, "reserved", ts, uid, agent=reserved_by,
+                message=f"reserved {namespace} #{value}",
+                payload={"namespace": namespace, "value": value},
+                task_pubid=task_pubid,
+            )
+            # audit row + event atomically; UNIQUE(namespace,value) backstop.
+            try:
+                self._transact([
+                    (reservation, "attribute_not_exists(SK)", None, None),
+                    (event, None, None, None),
+                ])
+            except Conflict as exc:
+                reasons = getattr(exc, "cancellation_reasons", None) or []
+                reservation_reason = reasons[0].get("Code") if reasons else None
+                if reasons and reservation_reason != "ConditionalCheckFailed":
+                    # Not a value collision — a throttle/conflict/validation
+                    # cancellation. Retrying would misdiagnose it as an
+                    # occupied range and burn the counter for nothing.
+                    raise BackendUnavailable(
+                        f"reserve_number transact cancelled for a non-collision "
+                        f"reason (namespace={namespace!r}, "
+                        f"reasons={reasons!r})"
+                    ) from exc
+                _log.warning(
+                    "reserve_number: namespace=%s attempt=%d value=%d collided "
+                    "with an existing reservation; retrying",
+                    namespace, attempt, value,
+                )
+                continue  # value already occupied by an orphaned row — retry
+            dto = ReservationDTO(namespace=namespace, value=value,
+                                 reserved_by=reserved_by, note=note,
+                                 created_at=_dt(now))
+            if idempotency_key and serialize is not None:
+                self._store_idem(slug, "reserve", idempotency_key, serialize(dto), 201)
+            return IdempotentOutcome(result=dto)
+
+        _log.warning(
+            "reserve_number: namespace=%s exhausted %d attempts (last "
+            "value=%d); returning 409",
+            namespace, RESERVE_OCCUPIED_MAX_ATTEMPTS, value,
         )
-        # audit row + event atomically; UNIQUE(namespace,value) backstop.
-        self._transact([
-            (reservation, "attribute_not_exists(SK)", None, None),
-            (event, None, None, None),
-        ])
-        dto = ReservationDTO(namespace=namespace, value=value,
-                             reserved_by=reserved_by, note=note,
-                             created_at=_dt(now))
-        if idempotency_key and serialize is not None:
-            self._store_idem(slug, "reserve", idempotency_key, serialize(dto), 201)
-        return IdempotentOutcome(result=dto)
+        raise Conflict(reserve_occupied_message(namespace, RESERVE_OCCUPIED_MAX_ATTEMPTS))
 
     def list_reservations(self, slug: str, namespace) -> list[ReservationDTO]:
         self._project_item(slug)

@@ -17,6 +17,7 @@ from datetime import timedelta
 
 import sqlalchemy as sa
 from flask import current_app
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload
 
 from .extensions import db
@@ -28,6 +29,7 @@ from .models import (
     Lease,
     LeaseState,
     Priority,
+    RESERVATION_VALUE_UQ,
     Reservation,
     Tag,
     Task,
@@ -36,7 +38,9 @@ from .models import (
     utcnow,
 )
 from .specmd import ParsedSpec, validate_doc_task, validate_parsed_task
+from .storage.base import RESERVE_OCCUPIED_MAX_ATTEMPTS, reserve_occupied_message
 from .storage.changelog import CHANGELOG_NAMESPACE
+from .storage.errors import Conflict
 from .storage.locks import LOCK_FENCE_NAMESPACE
 
 
@@ -121,36 +125,110 @@ _PRIORITY_ORDER = {Priority.P0: 0, Priority.P1: 1, Priority.P2: 2, Priority.P3: 
 
 
 def reserve_number(project_id: int, namespace: str, reserved_by=None,
-                   task_id=None, note=None) -> Reservation:
-    """Atomically allocate the next number in ``namespace`` for the project."""
+                   task_id=None, note=None, initial_value: int = 0) -> Reservation:
+    """Atomically allocate the next number in ``namespace`` for the project.
+
+    ``initial_value`` SEEDS a brand-new namespace: it is the highest number
+    already in use outside the server, so the first value handed back is
+    ``initial_value + 1`` (the default 0 reproduces the historic "starts at 1").
+
+    The seed can only ever apply to a namespace that does not yet exist, and
+    that is *structural*, not a convention: ``:seed + 1`` appears ONLY in the
+    INSERT arm of the upsert. The ON CONFLICT arm — the one taken whenever the
+    counter already exists — cannot see the seed at all, so an ``initial_value``
+    on an established namespace is silently ignored and the counter can never
+    move backwards. Still exactly ONE atomic statement, so two racing
+    first-callers with different seeds get distinct values: whichever INSERTs
+    first wins the seed, the loser falls into the increment arm.
+
+    RES-1 P1-A: the upsert above can allocate a value that collides with a
+    pre-existing (orphaned) ``Reservation`` audit row — e.g. the counter row is
+    absent (deleted, or never created) while numbers 1..N were already handed
+    out by some other means. That trips ``uq_reservation_value`` on the INSERT
+    below. The loop retries the WHOLE upsert-plus-audit-insert a bounded
+    number of times so a shallow occupied range self-heals within one call,
+    instead of bricking the namespace forever.
+
+    Transaction shape (RES-1 P1-1/P1-2): attempt 0 runs the upsert on the
+    caller's own ``db.session`` and does NOT commit — it is byte-for-byte the
+    historic single-transaction path, so the happy path costs exactly one
+    commit (the caller's), owned by the caller, same as before this retry loop
+    existed. Only on a RETRY (attempt >= 1, i.e. only after attempt 0's audit
+    insert has already collided and been rolled back) does the bump run in an
+    AUTONOMOUS transaction on its own connection (``db.engine.begin()``), so
+    it commits independently of the request session and survives the
+    subsequent audit-row rollback. This function is otherwise
+    transaction-neutral: it never commits or otherwise disturbs the caller's
+    ambient session, so any future caller holding a pending write of its own
+    is safe to call this.
+
+    Deliberate consequence: a crash between a retry's bump-commit and its
+    audit-row insert burns a number (a contiguity GAP, never a duplicate or a
+    rewind) — the identical trade-off ``app/storage/dynamo.py``'s
+    ``reserve_number`` already documents in its "Safe-window note (SLS-13)"
+    comment for its own split ADD-then-transact. Reservations are an
+    append-only allocator where a gap is harmless; this ALIGNS Postgres with
+    DynamoDB rather than diverging from it.
+    """
     stmt = (
         sa.text(
             """
             INSERT INTO counters (project_id, namespace, current_value)
-            VALUES (:pid, :ns, 1)
+            VALUES (:pid, :ns, :seed + 1)
             ON CONFLICT (project_id, namespace)
             DO UPDATE SET current_value = counters.current_value + 1
             RETURNING current_value
             """
         )
-        .bindparams(pid=project_id, ns=namespace)
+        .bindparams(pid=project_id, ns=namespace, seed=initial_value)
     )
-    value = db.session.execute(stmt).scalar_one()
 
-    reservation = Reservation(
-        project_id=project_id,
-        namespace=namespace,
-        value=value,
-        reserved_by=reserved_by,
-        task_id=task_id,
-        note=note,
+    for attempt in range(RESERVE_OCCUPIED_MAX_ATTEMPTS):
+        if attempt == 0:
+            value = db.session.execute(stmt).scalar_one()
+        else:
+            # Autonomous transaction, own connection: commits independently
+            # of db.session so it survives the rollback below.
+            with db.engine.begin() as conn:
+                value = conn.execute(stmt).scalar_one()
+
+        reservation = Reservation(
+            project_id=project_id,
+            namespace=namespace,
+            value=value,
+            reserved_by=reserved_by,
+            task_id=task_id,
+            note=note,
+        )
+        db.session.add(reservation)
+        log_event(project_id, "reserved", agent=reserved_by, task_id=task_id,
+                  message=f"reserved {namespace} #{value}",
+                  payload={"namespace": namespace, "value": value})
+        try:
+            db.session.flush()
+            return reservation
+        except IntegrityError as exc:
+            constraint = getattr(getattr(exc.orig, "diag", None),
+                                 "constraint_name", None)
+            if constraint != RESERVATION_VALUE_UQ:
+                # Not the value-collision we retry for (e.g. the task_id FK) —
+                # propagate unchanged rather than retry and mask it behind a
+                # misleading 409.
+                db.session.rollback()
+                raise
+            db.session.rollback()  # rolls back ONLY the failed audit insert
+            current_app.logger.warning(
+                "reserve_number: namespace=%s attempt=%d value=%d collided "
+                "with an existing reservation; retrying",
+                namespace, attempt, value,
+            )
+
+    current_app.logger.warning(
+        "reserve_number: namespace=%s exhausted %d attempts (last value=%d); "
+        "returning 409",
+        namespace, RESERVE_OCCUPIED_MAX_ATTEMPTS, value,
     )
-    db.session.add(reservation)
-    log_event(project_id, "reserved", agent=reserved_by, task_id=task_id,
-              message=f"reserved {namespace} #{value}",
-              payload={"namespace": namespace, "value": value})
-    db.session.flush()
-    return reservation
+    raise Conflict(reserve_occupied_message(namespace, RESERVE_OCCUPIED_MAX_ATTEMPTS))
 
 
 def _priority_sql_order():

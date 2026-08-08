@@ -269,6 +269,61 @@ curl -s -H 'Content-Type: application/json' \
 Each call to the same `namespace` returns the next distinct value — **no two agents ever get the
 same number**, even under concurrency. Use the returned `value` to name your resource (e.g.
 `migration 024`). Namespaces are independent (`migration`, `table`, `queue`, …).
+
+**Namespace rules.** `namespace` must be 1-64 characters, the first character alphanumeric, the
+remainder drawn from `[A-Za-z0-9._-]` (the pattern is anchored `\A...\Z`, so e.g. a trailing
+newline is rejected) — a bad namespace is a **422**. Two names are **reserved** and always **422**:
+`lock-fence` and `changelog`. They back the server's own internal counters — the resource-lease
+fencing token and the change-log sequence — which share the SAME `counters` keyspace as your
+reservations; reserving against either would let a caller move the lock fence or the change-log
+cursor by however many values the call burns. This is enforced by the `ReservationIn` Marshmallow
+schema, so it also shows up in `/openapi.json`.
+
+**Seed a namespace over pre-existing numbering** with `initial_value` — the highest number
+ALREADY in use outside the server. The first reservation on that namespace then returns
+`initial_value + 1`, not 1. This is for exactly the case where a dispenser is introduced AFTER
+numbers already exist by hand: four parallel agents on a sibling project once independently minted
+`MOBILE-21`/`23`/`24` on the same day because no dispenser existed for task keys yet; the fix was a
+`task-key-MOBILE` namespace, but a fresh counter starting at 1 would have collided head-on with the
+hand-minted `MOBILE-1..28` — so instead of burning 28 throwaway reservations in a loop just to catch
+up, seed it once:
+
+```bash
+curl -s -H 'Content-Type: application/json' \
+  -X POST $B/projects/mobile-app/reservations \
+  -d '{"namespace":"task-key-MOBILE","initial_value":28,"reserved_by":"spec-keeper"}'
+# -> {"namespace":"task-key-MOBILE","value":29,"reserved_by":"spec-keeper",...}
+```
+
+`initial_value` applies **only** the first time a namespace's counter is created. If
+`task-key-MOBILE` already has a counter (e.g. someone already reserved against it), passing
+`initial_value` again is a silent **no-op** — it is ignored, the call just returns the next value as
+normal, and the counter can never move backwards. Default `0` reproduces the historic behaviour
+(first value `1`). Validation: `initial_value` must be a strict integer (a float or numeric string
+is a 422) in the range `0..1_000_000_000`.
+
+**409 — an occupied range.** `POST /reservations` can also fail with a **409** when the namespace's
+counter row is absent but the value range it would allocate into is already occupied by
+pre-existing (orphaned) reservation rows — e.g. numbers that were minted by some other means
+before the counter existed. Both backends retry the allocation **in-request, up to 8 times**,
+walking the counter past the occupied values; a shallow occupied range self-heals within the one
+call. Deeper than 8 consecutive occupied values returns 409 — and the counter is nonetheless left
+advanced by however many the retries cleared, so **the correct remedy is to repeat the identical
+request, unchanged**: each call clears up to 8 more occupied values, and a further identical call
+is likely to succeed. Passing a higher `initial_value` does **not** help here — the namespace's
+counter now exists (from this call's own retries), so per the rule above the seed is structurally
+ignored. **This 409 is not idempotent**: an automated client must not blind-retry it under a
+policy that assumes a 409 leaves state untouched — every attempt, including the failing ones,
+advances the counter, so retrying with a *different* body (e.g. a fresh `Idempotency-Key`) does
+not undo that.
+
+**Values are unique and strictly increasing, never guaranteed contiguous.** On both backends the
+counter bump and the reservation's audit-row write are two separate steps, not one atomic unit; a
+crash between them burns a number — a gap, never a duplicate, never a rewind. Do not assume
+`max(value)` over `GET /reservations` equals the namespace's `current_value` in `GET /counters`,
+and do not build tooling that expects every integer in a namespace's range to have a matching
+reservation row — a gap is expected behaviour, not a bug to report.
+
 Inspect: `GET /projects/{slug}/reservations?namespace=migration` · `GET /projects/{slug}/counters`.
 
 ## Take a resource lease (advisory mutex over a named resource outside the server)
