@@ -4003,3 +4003,43 @@ obtained, and its verdict was reached without one.
   backends, so not a parity break; pre-existing and not worsened here, but this change's
   one-namespace-per-file consumer is exactly the shape that provokes it.
 - **Not merged.** Branch `agent/reservation-namespace-charset`; the integrator owns `main`.
+
+## 2026-08-08 — spec-keeper: completed 56b312f4 (CompleteIn owner validators), filed follow-up 656aa1c7
+
+- **Completed** `56b312f4-3b85-40c1-986b-625ab686e1cd` (P2, `owner=feature-runner`) on the DEPLOYED
+  cloud server (`https://api.spec.elasticninja.com`), on behalf of `feature-runner`, via
+  `scripts/agent_token.py` as `spec-keeper`. `commit_sha=878b8a3`,
+  `proof_cmd=pytest tests/test_task_owner_bounds.py tests/test_task_complete_guard.py`. Fix:
+  `validate=TASK_OWNER_VALIDATORS` on `CompleteIn.agent` (`app/schemas.py:453`) and
+  `CompleteIn.on_behalf_of` (`:468`). Full suite both backends: 1241 passed, 81 skipped (main
+  baseline 1225 + 16 new instances); narrow slice 53/53 on both Postgres and DynamoDB Local.
+  Red-first confirmed on both backends pre-fix (`{"agent":"a\x00b"}` → Postgres 500
+  `psycopg.DataError`, `{"agent":"\ud800"}` → Postgres 500 `UnicodeEncodeError`, DynamoDB Local 409
+  to both); post-fix both 422 on both backends. Reviewer independently reproduced the bug by
+  reverting only `app/schemas.py` (16 failures both backends). Gates: **reviewer APPROVED,
+  security APPROVED**; `data-reviewer`/`reliability-reviewer` not required (storage layer
+  untouched). Behaviour change: `{"agent": ""}` is now 422 (`Length(min=1)`) where it was
+  previously stripped to `None` — on an unowned task that used to return 200. **Not merged** —
+  branch `agent/completein-owner-validators`; the integrator owns `main`.
+- **Deploy-lag discrepancy found while completing (not fixed here, not blocking):** the deployed
+  server's `CompleteIn` schema (per `GET /openapi.json`) has `additionalProperties: false` and
+  exposes only `commit_sha`/`repo`/`test_summary`/`proof_cmd` — no `agent`, no `on_behalf_of`. A
+  first `complete` call with `on_behalf_of` was rejected `422 {"errors":{"json":{"on_behalf_of":
+  ["Unknown field."]}}}`. The route's documented responses also show no `409` at all, i.e. the P0
+  `5255f262` lease-not-held guard has not shipped to production — the deployed Lambda is running
+  code from before that change landed. Completed the task with the assertion field omitted
+  (deployed schema accepted the plain `commit_sha`/`test_summary`/`proof_cmd` body, 200, task went
+  `owner: feature-runner → null`, `status: in_progress → done`); no ownership race was possible to
+  guard against here since the deployed server does not yet enforce the guard either way. Filing a
+  ticket for deploy-coordinator to confirm/schedule the deploy wave is deploy-coordinator's call,
+  not spec-keeper's — flagging here for visibility per CLAUDE.md discovered-follow-up duty; no new
+  backlog ticket filed for the deploy gap itself since it is a deployment action, not a spec.
+- **Follow-up FILED** as task `656aa1c7-e392-4135-befe-45151a0d776f` (P3, component `blueprints`,
+  `todo`): `_completing_agent`/`_renew_agent` identity fallback (`app/blueprints/tasks.py:179-181`,
+  `:280-283`) bypasses `TASK_OWNER_VALIDATORS` — reviewer and security both found it independently
+  while reviewing `56b312f4`. Realistically unreachable on the current Cognito pool (~90%
+  confidence: username charset/length excludes NUL and lone surrogates, and this deployment further
+  narrows usernames to an ASCII alias or UUID `sub` off a JWKS-verified token) but proven reachable
+  in principle by security via a monkeypatched `current_identity` on the fixed tree (still the same
+  unhandled 500, availability-only, no ownership bypass). `proof_cmd`:
+  `pytest tests/test_task_owner_bounds.py -k identity`.
