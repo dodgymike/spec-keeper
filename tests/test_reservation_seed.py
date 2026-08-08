@@ -25,6 +25,7 @@ runs the whole file against BOTH backends (parity is a hard rule).
 """
 from __future__ import annotations
 
+import re
 import threading
 
 import pytest
@@ -507,9 +508,18 @@ def test_reserved_internal_namespaces_rejected(client, project, namespace):
     fence 1000000002."""
     plain = _reserve(client, namespace)
     assert plain.status_code == 422, plain.get_json()
+    # NSCHARSET: the reserved-name denylist is an exact-match on
+    # ``_validate_namespace``, wholly independent of the charset regex widened
+    # to admit ':' and '/' -- assert the actual reserved-namespace wording so
+    # a regression that instead 422s via the (unrelated) charset validator
+    # would be caught rather than passing vacuously on status code alone.
+    plain_errors = plain.get_json()["errors"]["json"]["namespace"]
+    assert any("reserved for internal server use" in msg for msg in plain_errors), plain_errors
 
     seeded = _reserve(client, namespace, initial_value=1_000_000_000)
     assert seeded.status_code == 422, seeded.get_json()
+    seeded_errors = seeded.get_json()["errors"]["json"]["namespace"]
+    assert any("reserved for internal server use" in msg for msg in seeded_errors), seeded_errors
 
     reservations = client.get(f"{PROJ}/reservations",
                               query_string={"namespace": namespace}).get_json()
@@ -524,7 +534,12 @@ def test_namespace_length_and_charset_validated(client, project):
     length cap, no charset restriction, backed by an unbounded ``Text``
     column on both backends) -- every case below is accepted (201) today, so
     every assertion in the first half is red. Allowed shape: first char
-    ``[A-Za-z0-9]``, remainder ``[A-Za-z0-9._-]``, max 64 chars.
+    ``[A-Za-z0-9]``, remainder ``[A-Za-z0-9._:/-]``, max 64 chars -- ':' and
+    '/' were added (NSCHARSET) to admit the 'lock:<repo-relative-path>'
+    convention a live external consumer uses to treat ``reserve_number`` as a
+    poor-man's file mutex; '#' stays excluded (it is the DynamoDB sort-key
+    delimiter -- see ``ReservationIn.namespace``'s comment in
+    ``app/schemas.py``).
 
     Also covers the trailing-newline HIGH finding (security / data-reviewer
     P2-1 / reliability F6): the charset regex used to be anchored with
@@ -539,12 +554,17 @@ def test_namespace_length_and_charset_validated(client, project):
         "   ",           # whitespace-only
         "a" * 65,        # over the 64-char cap
         "mig ration",    # embedded space
-        "mig/ration",    # slash
         "a b",           # space
         "migration\n",   # trailing newline -- exploited the old $-vs-\Z gap
         "lock-fence\n",  # trailing newline on a RESERVED internal namespace
         "a\r",           # trailing carriage return
         "\nmigration",   # leading newline
+        "lock:a#b",      # '#' remains excluded even alongside the new chars
+        "a#b",           # '#' remains excluded, plain case
+        ":foo",          # leading non-alphanumeric -- ':' now legal, but not first
+        "/foo",          # leading non-alphanumeric -- '/' now legal, but not first
+        ".foo",          # leading non-alphanumeric -- '.'
+        "-foo",          # leading non-alphanumeric -- '-'
     ]
     for ns in invalid:
         resp = _reserve(client, ns)
@@ -557,11 +577,29 @@ def test_namespace_length_and_charset_validated(client, project):
     assert "migration" not in counters  # the 422s must not have created it either
 
     # Legitimate shapes already in use elsewhere in this file / the suite
-    # must keep working.
-    legit = ["migration", "task-key-MOBILE", "race-seed", "a.b_c-1"]
+    # must keep working, PLUS the new ':' / '/' shapes NSCHARSET admits.
+    legit = [
+        "migration", "task-key-MOBILE", "race-seed", "a.b_c-1",
+        "mig/ration",                              # '/' anywhere but first char
+        "lock:gen_mic",                            # ':'-only case
+        "lock:pcb-ecp5-fx3-board/gen/gen_mic.py",  # the real external consumer
+    ]
     for ns in legit:
         resp = _reserve(client, ns)
         assert resp.status_code == 201, (ns, resp.get_json())
+
+    # The 64-char cap did not move with the charset widening: an over-length
+    # namespace built purely from the NEW characters still 422s, while the
+    # exact boundary (64 chars) still 201s.
+    base = "lock:a/" + "b" * 57  # 64 chars total
+    assert len(base) == 64
+    resp_ok = _reserve(client, base)
+    assert resp_ok.status_code == 201, (base, resp_ok.get_json())
+
+    over = base + "c"  # 65 chars
+    assert len(over) == 65
+    resp_over = _reserve(client, over)
+    assert resp_over.status_code == 422, (over, resp_over.get_json())
 
 
 def test_seed_documented_in_openapi(client, project):
@@ -571,3 +609,51 @@ def test_seed_documented_in_openapi(client, project):
     assert prop["maximum"] == 1_000_000_000
     assert "initial_value + 1" in prop["description"]
     assert "IGNORED" in prop["description"]
+
+
+def test_namespace_pattern_documented_in_openapi(client, project):
+    """NSCHARSET: the OpenAPI document (the interface contract agents actually
+    read) must still render 200, and the ``ReservationIn.namespace`` JSON
+    Schema ``pattern`` must be the WIDENED regex, round-tripped through
+    OpenAPI/JSON serialisation intact -- a mangled regex in the spec would be a
+    silent break invisible to the HTTP-level accept/reject tests above.
+
+    Scope note (raised by the security gate, P2): this asserts the pattern
+    compiles under **Python** ``re``, which is the semantics the SERVER
+    validates with. It deliberately does NOT claim the emitted pattern is
+    compilable by a JSON Schema validator -- JSON Schema specifies ECMA-262,
+    which has no ``\\A``/``\\Z``, so a JS consumer of ``/openapi.json`` cannot
+    use this pattern. That gap is PRE-EXISTING (the ``\\A...\\Z`` anchoring
+    shipped with RES-1 P1-B and is deliberate: Python's ``$`` matches before a
+    trailing newline, which is how ``lock-fence\\n`` was once accepted as a
+    201), so it is filed as a follow-up (RES-OPENAPI-REGEX) rather than fixed
+    under a deploy-blocking charset change.
+
+    Do NOT describe that gap as simply "failing closed" -- an earlier revision
+    of this docstring did, and the security gate showed it is wrong in the one
+    direction that matters. Under ECMA-262 ``\\A``/``\\Z`` are identity escapes
+    (literal ``A``/``Z``) and ``pattern`` is UNANCHORED, so the emitted regex
+    reads as a search for ``A[A-Za-z0-9][A-Za-z0-9._:/-]*Z`` anywhere in the
+    string. Verified with node 20: it rejects ``migration`` and
+    ``lock:a/b.py`` (closed, as claimed) but ACCEPTS ``xxx#Aa/bZ###`` -- i.e. a
+    client-side validator would green-light a namespace containing ``#``, the
+    very character whose exclusion is the security control. It fails closed for
+    legitimate values and does not enforce the ``#`` exclusion at all. (That is
+    the NON-``u`` behaviour; a validator compiling with the ``u``/``v`` flag
+    instead gets a ``SyntaxError`` on ``\\A``, so the constraint is either a
+    hard error or silently dropped depending on the library -- a third
+    outcome, none of them useful.) Only the server-side Python validation is
+    authoritative, which is why this is a P2 follow-up and not a blocker."""
+    resp = client.get("/openapi.json")
+    assert resp.status_code == 200
+    spec = resp.get_json()
+    prop = spec["components"]["schemas"]["ReservationIn"]["properties"]["namespace"]
+    pattern = prop["pattern"]
+    assert ":" in pattern
+    assert "/" in pattern
+    # The pattern itself must still compile (proves it round-tripped through
+    # OpenAPI/JSON serialisation intact rather than being mangled).
+    compiled = re.compile(pattern)
+    assert compiled.match("lock:pcb-ecp5-fx3-board/gen/gen_mic.py")
+    assert compiled.match("mig/ration")
+    assert not compiled.match("a#b")

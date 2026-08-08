@@ -2141,3 +2141,140 @@ identically to the real counter in `GET /counters`. The structural fix (partitio
 counters behind a prefix the caller-facing charset forbids) is filed separately: a denylist must be
 extended by hand for every new internal counter and fails silently when it is not, which is precisely
 how this bug arose.
+
+## RES-NS-CHARSET — 2026-08-08 — The reservation namespace charset admits `:` and `/`; the 64-char cap does not move
+
+A live external consumer (project `microphone-array`) uses `reserve_number` as a poor-man's file
+mutex, with namespaces shaped `lock:<repo-relative-path>` — e.g.
+`lock:pcb-ecp5-fx3-board/gen/gen_mic.py`. The charset validator shipped by RES-1 P1-B
+(`\A[A-Za-z0-9][A-Za-z0-9._-]*\Z`) would have 422'd **74 of their 78 live namespaces** on the first
+call after deploy, so the wave was held on this.
+
+**[D1] The charset widened by exactly two characters: `:` and `/`.** The pattern is now
+`\A[A-Za-z0-9][A-Za-z0-9._:/-]*\Z`. First character stays alphanumeric (`:foo`, `/foo` are still
+422). Nothing else in the validator moved.
+
+**[D2] The cap stayed at 64 while the charset widened — and that asymmetry is deliberate, not an
+oversight.** It will look arbitrary later, so: the consumer *themselves* argued against raising it.
+Their paths run to 134 characters, so there is no cap short of "unbounded" that expresses the
+`lock:<path>` convention, and they are migrating off it to the advisory resource lease
+(`POST /projects/{slug}/locks`), which is the primitive that actually provides mutual exclusion —
+`reserve_number` is a ticket dispenser with no TTL, no release, and no exclusivity over the thing
+you name. Widening the cap would have entrenched a design they are abandoning and bought a bounded
+subset of their namespaces at the cost of an unbounded key. So the charset change is a **compat
+unblock for the 64-char-fitting majority**, not an endorsement; `AGENTS_API.md` now says so and
+points at the resource lease.
+
+The residual hazard the cap creates, raised by `data-reviewer` and now called out explicitly in
+`AGENTS_API.md`: a consumer who reacts to the 422 by **truncating** the path to 64 characters
+collapses every path sharing a 64-character prefix onto ONE namespace — and because
+`reserve_number` never errors on a shared namespace, the two callers then silently share a single
+"mutex" with no signal whatsoever. A hard 422 is a good failure; a truncated namespace is a silent
+one. The doc therefore says *don't truncate — a path that doesn't fit is the signal to take the
+lease*, which is the honest consequence of keeping the cap.
+
+**[D3] `#` remains rejected, and that is the actual security control — it is what makes the
+namespace set prefix-free.** `namespace` is interpolated into DynamoDB sort keys `COUNTER#<ns>` and
+`RES#<ns>#<value:020d>` (`app/storage/keys.py`), and the `?namespace=` list filter is a
+`begins_with("RES#<ns>#")` range read (`app/storage/dynamo.py:list_reservations`) where the Postgres
+side is a plain `==`. The two are equivalent only because no namespace can contain the `#`
+delimiter: with `#` excluded, `RES#<b>#<v>` begins-with `RES#<a>#` iff `a == b`, so a prefix query
+can never bleed across namespaces and the adapters agree. `:` and `/` are not the delimiter, so
+admitting them preserves that property exactly — the proof depends only on `#` being absent from the
+charset, not on which other characters are present. `list_counters` decodes the namespace back out
+of the sort key with `split("#", 1)[1]`, which round-trips `:` and `/` losslessly; a cross-backend
+round-trip test with the prefix-adjacent pair `lock:a` / `lock:a/b.py` proves this in practice
+rather than on paper.
+
+**Scope that claim to the data it actually covers** (raised by the security gate, P2). Prefix-
+freeness is a property of the namespaces the VALIDATOR has seen, not of the table: it holds for
+namespaces written since `_NAMESPACE_CHARSET_RE` landed (`e2d4b17`, 2026-08-08), and for nothing
+before that. There is no DB-level `CHECK` on `namespace` (`app/models.py:418,445` are plain
+`sa.Text`) and no backfill or audit has been run, while the authoritative production DynamoDB table
+accepted arbitrary namespaces for its entire life. One legacy row is enough to break it: namespace
+`lock#a` renders `RES#lock#a#0000…`, which `begins_with("RES#lock#")` matches and Postgres `==
+'lock'` does not — a DynamoDB-only cross-namespace read bleed on the authoritative backend. So
+before the pending deploy, audit for pre-validator rows — `GET /counters` plus the project's `RES#`
+collection. Flag any `SK` that is **not** `^RES#[^#]*#[0-9]{20}$`, or equivalently one carrying a
+THIRD `#` (`^RES#[^#]*#[^#]*#`), plus any `^COUNTER#.*#`. On Postgres:
+
+```sql
+SELECT namespace FROM counters     WHERE namespace LIKE '%#%'
+UNION
+SELECT namespace FROM reservations WHERE namespace LIKE '%#%';
+```
+
+Both details are easy to get wrong and were wrong in this entry's first draft (caught by the
+security gate re-review, and independently by data-reviewer): `^RES#[^#]*#[^#]` matches EVERY
+well-formed reservation SK — `RES#migration#00000000000000000001` included — so it flags
+everything and never returns the empty result the promotion criterion depends on; and in the SQL,
+`UNION` binds the `WHERE` to the second branch only, so a single trailing predicate leaves the
+`counters` branch unfiltered. Both fail loud rather than silent, so neither could have produced a
+false clean bill of health — but as first written the audit could not pass. If the corrected audit
+comes back empty, this paragraph can be promoted to unconditional and backed by a DB `CHECK` so it
+stays true.
+
+One precondition of that equivalence was unstated in the first draft and is worth recording,
+because it is load-bearing and it is a property of the *schema*, not of the code:
+**the Postgres side's `==` is byte-exact only because the collation on `counters.namespace` /
+`reservations.namespace` is deterministic.** `data-reviewer` verified live on the dogfood/local
+Postgres that `datcollate=en_US.utf8` with `pg_collation.collisdeterministic = t`, so
+`'lock:a' = 'locka'` and `'lock/a' = 'lock:a'` are both false.
+
+**Nondeterminism ALONE is not enough to collapse them, and the first draft of this entry said
+otherwise.** Measured on live PostgreSQL 16.14, each inside a rolled-back transaction — the locale
+matters and must be quoted, or a future reader reproducing this gets `f`/`f` and concludes the
+record is wrong:
+
+| ICU locale (all `deterministic = false`) | `'lock:a' = 'locka'` | `'lock/a' = 'lock:a'` |
+| --- | --- | --- |
+| `en-US` / `und` (plain) | **false** | **false** |
+| `en-US-u-ks-level1` (primary strength only) | **false** | **false** |
+| `en-US-u-ka-shifted` (variable weighting) | **true** | **true** |
+| `en-US-u-ka-shifted-ks-level1` | **true** | **true** |
+
+So the necessary condition is `deterministic=false` **AND** variable weighting (`ka-shifted`), not
+`deterministic=false` on its own. Correspondingly, drop the first draft's claim that `:` and `/`
+are "exactly the ignorable-punctuation class ... which is why adding punctuation to the charset
+makes the hazard strictly more likely to bite": `-` is in that same class and `-` was already
+admitted — indeed `lock-fence` itself contains one — so this branch neither creates nor measurably
+worsens the hazard.
+
+**And the headline hazard is not the `==` read filter.** The first draft led with it; the sharper
+consequence is that `counters` **PRIMARY KEY (project_id, namespace)** (`app/models.py:418`) and
+**`uq_reservation_value` UNIQUE(project_id, namespace, value)** (`app/models.py:436-438`) would be
+*enforced* under such a collation, merging namespaces that are distinct byte strings. Demonstrated:
+under a `ka-shifted` collation, inserting `lock-fence` then `lockfence` into a `text COLLATE`
+primary key raises `duplicate key value violates unique constraint`. That means the
+`ON CONFLICT (project_id, namespace)` upsert at `app/services.py:176-183` would match the
+**`lock-fence`** counter row for a caller posting namespace `lockfence`, **bypassing the exact-match
+Python denylist** (`RESERVATION_RESERVED_NAMESPACES`, `app/schemas.py:35`) and letting a caller
+move the lock fence. That is the P0
+shape worth guarding — and, again, it is reachable under the OLD charset via `-`.
+
+Two precisions, so a future reader checks the right thing:
+
+* **The vector is column-level, not database-level.** PostgreSQL has no database-level
+  nondeterministic default — `CREATE DATABASE` has no such option and `pg_database` carries no
+  determinism column — so a reader who inspects `datcollate`, finds nothing alarming, and concludes
+  the precondition is unreachable would be checking the wrong place. What *is* reachable is a
+  future migration attaching a nondeterministic `COLLATE` to either `namespace` column. Both are
+  plain `sa.Text` with no `COLLATE` today (`app/models.py:418,445`).
+* **There is a loud tripwire on the way, but only on the pattern OPERATORS.** Postgres refuses
+  pattern matching outright under a nondeterministic collation — `LIKE` (`ERROR: nondeterministic
+  collations are not supported for LIKE`), `^@`, and `~` all hard-error. So a `LIKE`/prefix-shaped
+  Postgres implementation would fail loudly rather than diverge silently. The gap: `left(x, 4) =
+  'lock'` returns `t` quietly, so a prefix filter written with `left()`/`substr()` instead of an
+  operator gets no tripwire at all. It is the `==` filter that exists today which would widen
+  quietly.
+
+Note this concerns the Postgres adapter specifically. The authoritative deployment is DynamoDB,
+which has no collation at all (sort keys compare as raw UTF-8 bytes), so the hazard applies to the
+local/dogfood Postgres and to any future Postgres deployment — not to production as it stands.
+
+**[D4] The reserved-name check stayed an exact-match denylist against the imported constants.** It
+is a separate control from the charset (see D6 under RES-1-P1) and it is what stops a caller seeding
+the lock fence or the change-log cursor by 1e9. It was not folded into the widened regex. Note the
+interaction with the structural fix filed there — partitioning internal counters behind a prefix the
+caller-facing charset forbids: that fix is **unaffected**, because `#` is still forbidden and remains
+available as the partitioning prefix. `:` and `/` must not be used for it.
