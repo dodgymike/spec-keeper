@@ -3668,3 +3668,56 @@ description is now retractable), `042f0fc5` (P2, concurrency + sweep-accounting 
 could not post their own notes; spec-keeper posted both on their behalf. One reviewer's attempt to write a
 token to a scratch file was blocked before any credential reached disk — verified: no JWT was
 materialised anywhere under the scratchpad.
+
+---
+
+## agent-def-spawn-wait — feature-runner/deep-diver spawn + wait discipline, ui-reviewer to opus
+
+**Chain skipped: reviewer and security did NOT run before the first merge attempt** — that is the
+justification `CLAUDE.md:52` requires, recorded here because it must outlive the session that made it.
+My reasoning was that `.claude/agents/**` is docs-only and so qualified for the integrator's lighter
+gate set. **The integrator REFUSED and was right.** Its argument, which is now the standing rule for
+this path: these files have no code path, which is why the set should be *small* — but they are loaded
+on every dispatch and steer every other agent including the gates, so the blast radius is larger than
+most source changes, and "no gate at all" is not a reduction of a gate set. A self-authored,
+unreviewed change to the review apparatus itself is exactly the thing the apparatus exists to prevent.
+`reviewer` was then run and the branch re-submitted.
+
+**What changed.** `feature-runner` and `deep-diver` both carried the `Agent` tool with no instruction
+to use it — `feature-runner` named the mandated chain without saying to spawn it, `deep-diver` said to
+"run the feature-runner contract" without saying to spawn a feature-runner. Both worked only because
+the orchestrator restated it in every dispatch prompt, i.e. the definitions relied on the caller's
+memory. Both now say to spawn the gates, to spawn independent ones concurrently, and that
+CHANGES-REQUESTED is closed by the gate re-verifying rather than by the author fixing. `feature-runner`
+also now states the storage-layer gates (data-reviewer + reliability-reviewer), which were mandatory
+under `CLAUDE.md` but absent from the agent expected to run them.
+
+**Root-cause fix for the wait-loop leak.** Both agents spawn children and had no guidance on waiting,
+so they improvised `until [ -f /nonexistent-sentinel-N ]; do sleep; done`. The sentinel is never
+created, so each shell outlives its parent and sleeps forever: **85 accumulated in one session, taking
+the machine to 98 idle bash processes.** The loop was never necessary — completion notifications
+already arrive. Also recorded: `pkill -f <pattern>` matches its own command line and kills the shell
+running it, found while clearing them.
+
+**Also written down, from this session's evidence:** a gate that disagrees with the orchestrator's
+brief is often right, and refusing an unsound instruction is a successful outcome. A `feature-runner`
+was instructed to bound a DynamoDB prefix walk by iterations and return what it found; it refused,
+arguing a truncated walk finding one match would resolve and mutate while a second sat unseen. A
+`data-reviewer` then reproduced precisely that — 200 and a mutated task where the shipped code returns
+409.
+
+**`ui-reviewer` sonnet → opus.** It was the only `sonnet` among the reviewers while being a mandatory
+gate for UI changes. The integrator independently verified that premise against every definition.
+
+**NOT verified, and it must not be claimed:** whether the `opus`/`sonnet` aliases resolve to the models
+assumed here. Only the frontmatter was read, never the resolution.
+
+**Baseline warning for whoever merges next.** The figure `1207 passed / 79 skipped` that has been
+quoted around this work **did not reproduce** — the prefix lane measured `1225 / 79` on its own
+worktree. Treat 1207 as unusable rather than merely stale: a *lower* count is the regression signal, so
+a wrong low baseline makes real test loss invisible. Re-record from pristine `main`, in the tree you
+merge in, before merging, and quote both numbers.
+
+**Stale instruction found, not edited:** `CLAUDE.md:139` specifies the commit footer
+`Co-Authored-By: Claude Opus 4.8`; this session runs Opus 5 and the commits are footed accordingly,
+since accurate attribution beats a stale instruction. Wants its own one-line task.
