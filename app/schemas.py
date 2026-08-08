@@ -446,15 +446,11 @@ class CompleteIn(Schema):
     repo = fields.Str(allow_none=True)
     test_summary = fields.Str(allow_none=True)
     proof_cmd = fields.Str(allow_none=True)
-    # Both capped exactly like ``TaskRenewIn.agent`` below (characters only, no
-    # UTF-8 byte cap): they are the same class of field — an agent SLUG that is
-    # body-supplied-or-identity-derived. Adding ``LOCK_HOLDER_VALIDATORS``' byte
-    # cap here would mean moving that definition above this schema, and it would
-    # leave ``TaskRenewIn.agent``/``ClaimNextIn.agent`` inconsistent anyway; the
-    # byte cap belongs to all three at once, as a separate task.
+    # Same agent-slug class as ``TaskRenewIn.agent``/``ClaimNextIn.agent``; shares
+    # ``TASK_OWNER_VALIDATORS``.
     agent = fields.Str(
         allow_none=True,
-        validate=validate.Length(max=LOCK_HOLDER_MAX_LEN),
+        validate=TASK_OWNER_VALIDATORS,
         metadata={"description":
                   "The agent asserted to own this task, CHECKED against the "
                   "task's stored owner. A task WITH an owner can only be "
@@ -469,7 +465,7 @@ class CompleteIn(Schema):
     )
     on_behalf_of = fields.Str(
         allow_none=True,
-        validate=validate.Length(max=LOCK_HOLDER_MAX_LEN),
+        validate=TASK_OWNER_VALIDATORS,
         metadata={"description":
                   "The deliberate, audited marker for completing ANOTHER "
                   "agent's claimed work (the documented spec-keeper flow): it "

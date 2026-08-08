@@ -114,6 +114,25 @@ def test_renew_rejects_agent_owner_byte_length_over_cap(client, project):
     assert resp.status_code == 422, resp.get_data(as_text=True)[:400]
 
 
+def test_complete_rejects_agent_owner_byte_length_over_cap(client, project):
+    """``complete``'s ``agent`` assertion is the same identity value as
+    renew/claim-next/patch; bound identically (task 56b312f4)."""
+    _make_task(client, key="CPB-1")
+    client.post(f"{BASE}/claim-next", json={"agent": "alice"})
+    resp = client.post(f"{BASE}/CPB-1/complete", json={"agent": OVERSIZED})
+    assert resp.status_code == 422, resp.get_data(as_text=True)[:400]
+    assert client.get(f"{BASE}/CPB-1").get_json()["status"] != "done"
+
+
+def test_complete_rejects_on_behalf_of_owner_byte_length_over_cap(client, project):
+    """Same bound applies to the ``on_behalf_of`` assertion."""
+    _make_task(client, key="CPB-2")
+    client.post(f"{BASE}/claim-next", json={"agent": "alice"})
+    resp = client.post(f"{BASE}/CPB-2/complete", json={"on_behalf_of": OVERSIZED})
+    assert resp.status_code == 422, resp.get_data(as_text=True)[:400]
+    assert client.get(f"{BASE}/CPB-2").get_json()["status"] != "done"
+
+
 # --------------------------------------------------------------------------- #
 # Boundary + the character cap it complements
 # --------------------------------------------------------------------------- #
@@ -165,6 +184,31 @@ def test_empty_owner_is_rejected_identically_on_both_backends(client, project):
     claimed = client.post(f"{BASE}/claim-next", json={"agent": ""})
     assert claimed.status_code == 422, claimed.get_data(as_text=True)[:400]
     assert client.get(f"{BASE}/EO-2").get_json()["owner"] is None
+
+
+def test_complete_rejects_empty_agent_string(client, project):
+    """Pre-fix, ``_completing_agent`` (``app/blueprints/tasks.py``) silently
+    STRIPS ``""`` to ``None`` — ``(data.get("agent") or "").strip()`` is falsy
+    either way — so a caller who thinks they are asserting an identity asserts
+    nothing instead, and the outcome depends on the guard rather than on
+    input validation. Post-fix, ``TASK_OWNER_VALIDATORS``' ``min=1`` rejects the
+    empty string outright at the schema edge, before that resolution ever runs.
+    """
+    _make_task(client, key="CEO-1")
+    client.post(f"{BASE}/claim-next", json={"agent": "alice"})
+    resp = client.post(f"{BASE}/CEO-1/complete", json={"agent": ""})
+    assert resp.status_code == 422, resp.get_data(as_text=True)[:400]
+    assert client.get(f"{BASE}/CEO-1").get_json()["status"] != "done"
+
+
+def test_complete_rejects_empty_on_behalf_of_string(client, project):
+    """Same rule for ``on_behalf_of`` — it is resolved by the identical
+    ``(data.get(...) or "").strip()`` fallback."""
+    _make_task(client, key="CEO-2")
+    client.post(f"{BASE}/claim-next", json={"agent": "alice"})
+    resp = client.post(f"{BASE}/CEO-2/complete", json={"on_behalf_of": ""})
+    assert resp.status_code == 422, resp.get_data(as_text=True)[:400]
+    assert client.get(f"{BASE}/CEO-2").get_json()["status"] != "done"
 
 
 def test_null_owner_still_unassigns(client, project):
@@ -239,6 +283,27 @@ def test_renew_rejects_lone_surrogate_agent_as_422_not_500(client, project):
     assert resp.status_code == 422, resp.get_data(as_text=True)[:400]
 
 
+def test_complete_rejects_lone_surrogate_agent_as_422_not_500(client, project):
+    """``complete``'s ``agent`` assertion binds into the same Postgres
+    owner-match comparison (``Task.owner == agent``, ``app/storage/
+    postgres.py``) as renew/patch — an unencodable value must not reach
+    psycopg. 422 on both backends, not 500-vs-409."""
+    _make_task(client, key="CLS-1")
+    client.post(f"{BASE}/claim-next", json={"agent": "alice"})
+    resp = _json_post(client, f"{BASE}/CLS-1/complete", '{"agent": "\\ud800"}')
+    assert resp.status_code == 422, resp.get_data(as_text=True)[:400]
+    assert client.get(f"{BASE}/CLS-1").get_json()["status"] != "done"
+
+
+def test_complete_rejects_lone_surrogate_on_behalf_of_as_422_not_500(client, project):
+    """Same guard on the ``on_behalf_of`` assertion."""
+    _make_task(client, key="CLS-2")
+    client.post(f"{BASE}/claim-next", json={"agent": "alice"})
+    resp = _json_post(client, f"{BASE}/CLS-2/complete", '{"on_behalf_of": "\\ud800"}')
+    assert resp.status_code == 422, resp.get_data(as_text=True)[:400]
+    assert client.get(f"{BASE}/CLS-2").get_json()["status"] != "done"
+
+
 def test_claim_next_rejects_embedded_nul_as_422_not_500(client, project):
     """A NUL is ONE byte of legal UTF-8, so no length rule can see it — but
     Postgres ``text`` physically cannot store it (``psycopg.DataError`` -> 500)
@@ -255,3 +320,24 @@ def test_patch_rejects_embedded_nul_owner_as_422_not_500(client, project):
     resp = _json_patch(client, f"{BASE}/NUL-2", '{"owner": "a\\u0000b"}')
     assert resp.status_code == 422, resp.get_data(as_text=True)[:400]
     assert client.get(f"{BASE}/NUL-2").get_json()["owner"] is None
+
+
+def test_complete_rejects_embedded_nul_agent_as_422_not_500(client, project):
+    """Same guard on the ``complete`` write path's ``agent`` assertion — a NUL
+    is one legal UTF-8 byte, so no length rule sees it, but Postgres ``text``
+    cannot store it (``psycopg.DataError`` -> 500) while DynamoDB stores it
+    happily (200/409 depending on the match)."""
+    _make_task(client, key="CNUL-1")
+    client.post(f"{BASE}/claim-next", json={"agent": "alice"})
+    resp = _json_post(client, f"{BASE}/CNUL-1/complete", '{"agent": "a\\u0000b"}')
+    assert resp.status_code == 422, resp.get_data(as_text=True)[:400]
+    assert client.get(f"{BASE}/CNUL-1").get_json()["status"] != "done"
+
+
+def test_complete_rejects_embedded_nul_on_behalf_of_as_422_not_500(client, project):
+    """Same guard on the ``on_behalf_of`` assertion."""
+    _make_task(client, key="CNUL-2")
+    client.post(f"{BASE}/claim-next", json={"agent": "alice"})
+    resp = _json_post(client, f"{BASE}/CNUL-2/complete", '{"on_behalf_of": "a\\u0000b"}')
+    assert resp.status_code == 422, resp.get_data(as_text=True)[:400]
+    assert client.get(f"{BASE}/CNUL-2").get_json()["status"] != "done"
