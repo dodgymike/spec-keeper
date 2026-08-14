@@ -4145,3 +4145,50 @@ obtained, and its verdict was reached without one.
   current work, so filing there would have been a fictional record. No task was filed or claimed.
   This entry is the durable record until a human grants credentials.
 - **Not merged.** Branch `agent/dod-discoverability`; the integrator owns `main`.
+
+## 2026-08-14 — REL-MIRROR-DELETE (`a476c215`) — `delete_task` left ghost relation-mirror edges on DynamoDB
+
+- **Task.** P0, claimed from the deployed cloud backlog as `feature-runner-dynamo-relmirror`.
+  Relations are filed as a PAIR — forward `TASK#<src>#REL#<kind>#<dst>` under the source, mirror
+  `TASK#<dst>#RELIN#<kind>#<src>` under the destination — but `delete_task`'s child sweep only
+  covered `begins_with(TASK#<deleted-pubid>)`, so the counterpart under the NEIGHBOUR survived
+  **every successful delete**, in both directions. `GET /tasks/N/relations` returned 200 with edges
+  pointing at a task that no longer existed; Postgres returns `[]` because its FKs cascade. Live
+  data corruption and a backend-parity divergence.
+- **Fix** (`app/storage/dynamo.py`, `delete_task` + new `_clear_stranded_superseded_by`): delete the
+  counterpart by COMPUTED key (`src`/`dst`/`kind` are already on every swept relation row) rather
+  than a second prefix sweep; `ConsistentRead=True` on the child sweep; and a conditional
+  `UpdateItem REMOVE #sb` clearing a neighbour's stranded `superseded_by`.
+- **Decision recorded** (`DECISIONS.md` → REL-MIRROR-DELETE): the deleted superseder clears the
+  pointer and LEAVES the neighbour's status `superseded`. The dispatching brief hinted at "back to
+  `todo`"; **that instruction was refused** and all four gates independently agreed it was right to
+  refuse — Postgres's `ondelete="SET NULL"` (`app/models.py:254-256`) nulls the pointer without
+  touching status, so reverting to `todo` would have created a NEW divergence while fixing one, and
+  would silently resurrect work a human deliberately superseded. There is already a route back:
+  `POST /tasks/<id>/status {"status":"todo"}`.
+- **Tests.** Red-first: 4 failed on `dynamodb`, passed/skipped on `postgres` — the parity divergence
+  exactly. Post-fix full suite on BOTH backends: **1255 passed, 83 skipped** against the integrator's
+  `a96d136` baseline of **1241 passed, 81 skipped** (+14/+2 = 8 new tests x 2 backends, 2 dynamo-only
+  skips on postgres). `tests/test_delete_task_relation_cleanup.py`, new.
+- **Gates — ALL FOUR RE-VERIFIED after revision** (a verdict is closed by the gate, not by my
+  asserting a fix): `reviewer` APPROVE, `security` APPROVE, `data-reviewer` APPROVE,
+  `reliability-reviewer` APPROVE. First round produced 3 CHANGES-REQUESTED, all addressed:
+  security's finding that my counterpart loop **amplified** a pre-existing prefix-collision bug
+  (guard added: compute a counterpart only when `src`/`dst` names this task); reliability's finding
+  that my `ConsistentRead` comment **overclaimed** (it removes replication lag, it does NOT close the
+  write-after-query race in `add_relation`); data-reviewer's finding that the suite could not detect
+  a `status` regression — i.e. the very decision under review was unguarded. Also: `.get()` guards so
+  a malformed row cannot 500 *after* the base item is already deleted, and three test additions
+  (over-deletion, re-supersede no-op, batch boundary).
+- **Deliberately NOT taken, and why.** The sweep prefix `K.task_prefix(pubid) + "#"` fix belongs to
+  the in-flight branch `agent/task-ident-prefix`; reviewer confirmed taking it here would be *wrong*
+  anyway, since `task_prefix()` and `task_sk()` return the identical string, so appending `#` would
+  exclude the base item and break `_load_task_full`. No reconciler was written — that is separate P0
+  `2a2875ad`.
+- **Consumer-facing surface (definition-of-done proof).** File `AGENTS_API.md`; pre-existing section
+  `## Relations`; line added directly under the existing `supersedes` sentence: "Deleting a task
+  removes every relation edge touching it, in both directions, so a neighbour's `GET .../relations`
+  never shows an edge to a deleted task. If the deleted task had superseded another, the superseded
+  task's status stays `superseded` — it does not revert to `todo`; move it back explicitly with
+  `POST /tasks/<id>/status {"status":"todo"}` if you want it worked on again." No new section created.
+- **Not merged.** Branch `agent/dynamo-rel-mirror-delete`; the integrator owns `main`.

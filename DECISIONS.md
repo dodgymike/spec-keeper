@@ -2338,3 +2338,52 @@ have taken it. This adds no process step and no new agent — deliberately. The 
 nobody who *inspects*: neither `reviewer` nor `integrator` is told to check it. Pinning the proof to
 `AGENT_LOG.md` is what makes that check possible at all; wiring it into the inspecting agents is a
 separate task.
+
+## REL-MIRROR-DELETE — 2026-08-14 — A deleted superseder clears the pointer and LEAVES the status `superseded`
+
+**Context.** On the DynamoDB backend, `delete_task` deleted the base item and its change tombstone
+in one transaction, then swept children with `begins_with(TASK#<deleted-pubid>)`. Relations are
+filed as a PAIR — the forward edge under the source (`TASK#<src>#REL#<kind>#<dst>`) and the mirror
+under the destination (`TASK#<dst>#RELIN#<kind>#<src>`) — so the counterpart under the NEIGHBOUR
+survived every successful delete, in both directions. `GET /tasks/N/relations` then returned edges
+pointing at a task that no longer existed, where Postgres returns `[]` because its FKs cascade.
+This was live corruption on every delete, not a crash-window artefact.
+
+Separately, `add_relation` writes `dst["superseded_by"] = src["public_id"]` onto the destination
+**task item**, which no prefix sweep can ever reach. Deleting the superseding task therefore left a
+live task pointing at a public_id that no longer existed.
+
+**The decision, and the instruction it refuses.** The brief that dispatched this work suggested the
+stranded task should "return to `todo`", and asked for the choice to be recorded because it "is not
+obviously right". It is not right, and the fix does **not** do it. Deleting the superseder now
+REMOVEs `superseded_by` and leaves `status` exactly as it was — `superseded`.
+
+Three reasons, in order of weight:
+
+1. **Postgres already answers this, and parity is a hard rule.** `Task.superseded_by_task_id` is
+   `ForeignKey("tasks.id", ondelete="SET NULL")` (`app/models.py:254-256`). The database nulls the
+   pointer and does not touch `status`; there is no trigger, no rule, and no ORM `relationship`
+   mapped to the column, so `db.session.delete(task)` fires the referential action and nothing else.
+   Resurrecting to `todo` on DynamoDB only would have *created* a fresh backend divergence while
+   fixing one — the exact thing `CLAUDE.md` calls a bug rather than a "backend difference".
+2. **Silently resurrecting superseded work is a thing this codebase deliberately guards against.**
+   `app/storage/base.py:164-176` and `app/blueprints/tasks.py:210-212` exist to stop an agent
+   completing or reviving work a human deliberately superseded. A delete elsewhere in the graph is
+   not consent to put that work back in the queue.
+3. **The premise that the task is "stranded permanently" is false.** `set_status` imposes no
+   terminal-state guard, so `POST /tasks/<id>/status {"status":"todo"}` moves it back on both
+   backends. There is a route back; it is just an explicit, auditable one rather than an implicit
+   side effect of deleting a third task.
+
+**Consequences.** The clear is a conditional `UpdateItem` (`REMOVE #sb` guarded by
+`#sb = :deleted_pubid`), which is the exact twin of SET NULL firing only for rows naming the deleted
+id: a neighbour since re-superseded by someone else is left alone. It deliberately bumps **no
+`version`** and writes **no change-log entry**, because `superseded_by` appears in neither `TaskDTO`
+(`app/storage/dto.py`) nor `task_snapshot` (`app/storage/changelog.py`) — and because Postgres's
+SET NULL is executed by the database rather than the ORM, so it bumps neither `version` nor
+`updated_at` either. A delta client cannot go stale on a field it cannot see.
+
+**What this decision does NOT settle.** Whether a superseded task *should* be revivable at all, and
+whether `superseded_by` should become an observable field, are open questions — but they are
+questions for BOTH backends at once, not something to settle by diverging one adapter inside a
+corruption fix.
