@@ -865,13 +865,111 @@ class DynamoBackend:
             {"Put": {"TableName": self.table_name,
                      "Item": _serialize_for_txn(change)}},
         ])
+        # ConsistentRead=True removes REPLICATION LAG from this read: a child
+        # (e.g. a relation) that committed BEFORE this Query but had not yet
+        # propagated to the replica would otherwise be missed and orphaned
+        # with no error. It does NOT close the write-after-query race:
+        # add_relation reads both endpoints and then commits its
+        # TransactWriteItems with no condition that they still exist -- true
+        # for `src` always, and for `dst` on every kind but `supersedes`
+        # (that branch Puts `dst` under `#v = :expected`, which does fail
+        # against a deleted item). So an add_relation that commits AFTER this
+        # Query still orphans its pair --
+        # no read-consistency setting can prevent that. Closing that needs an
+        # existence ConditionCheck in add_relation's transaction, which is a
+        # separate follow-up task.
         rows = self._query(
             KeyConditionExpression=Key("PK").eq(K.pk(slug))
-            & Key("SK").begins_with(K.task_prefix(pubid))
+            & Key("SK").begins_with(K.task_prefix(pubid)),
+            ConsistentRead=True,
         )
+        # Relations are filed as a PAIR (keys.py: relation_sk / relation_in_sk):
+        # a forward edge under the source task's prefix and a mirror under the
+        # destination task's prefix. The sweep above only ever covers rows
+        # filed under THIS (deleted) task's own prefix, so the counterpart
+        # filed under the NEIGHBOUR survives unless we also delete it -- by
+        # its COMPUTED key (every swept relation row already carries src/dst/
+        # kind, see add_relation), not by a second prefix sweep. Dedup by
+        # (PK, SK) first: BatchWriteItem rejects two operations on the same
+        # key in one request, and this is defence-in-depth against imported/
+        # backfilled data reaching this sweep -- nothing here should depend on
+        # src != dst staying enforced upstream (it currently is: 422 at
+        # app/blueprints/tasks.py:373-378 and a CheckConstraint on Postgres,
+        # app/models.py:332).
+        to_delete = {(r["PK"], r["SK"]) for r in rows}
+        for r in rows:
+            # K.task_prefix(pubid) has no trailing delimiter, so a non-UUID
+            # public_id (unvalidated on the JSON import path, see
+            # app/schemas.py:952) can make the sweep above match rows filed
+            # under a DIFFERENT task that merely shares this prefix. Only
+            # compute a counterpart for rows that actually name THIS task, so
+            # we never delete an edge under a task the caller never asked to
+            # delete. (The prefix-collision itself is a separate, already
+            # in-flight fix on branch agent/task-ident-prefix -- not touched
+            # here.)
+            if r.get("src") != pubid and r.get("dst") != pubid:
+                continue
+            rtype = r.get("type")
+            src, dst, kind = r.get("src"), r.get("dst"), r.get("kind")
+            if not (src and dst and kind):
+                # A relation row missing any of these would otherwise KeyError
+                # -- an unhandled 500 -- AFTER the base item and tombstone are
+                # already committed, and delete_task is not re-runnable (a
+                # retry 404s). Skip the malformed row instead of crashing.
+                continue
+            if rtype == "relation":
+                to_delete.add((K.pk(slug), K.relation_in_sk(dst, kind, src)))
+            elif rtype == "relation_in":
+                to_delete.add((K.pk(slug), K.relation_sk(src, kind, dst)))
         with self.table.batch_writer() as bw:
-            for r in rows:
-                bw.delete_item(Key={"PK": r["PK"], "SK": r["SK"]})
+            for pk, sk in to_delete:
+                bw.delete_item(Key={"PK": pk, "SK": sk})
+        # A `supersedes` forward edge filed under the deleted task also left a
+        # `superseded_by` pointer on the NEIGHBOUR's own base item (add_relation,
+        # dst["superseded_by"] = src pubid) -- that item lives entirely under
+        # the neighbour's own prefix, so no sweep of any width would ever reach
+        # it; clear it explicitly, mirroring Postgres's `ondelete=SET NULL`.
+        for r in rows:
+            if (r.get("type") == "relation" and r.get("kind") == "supersedes"
+                    and r.get("src") == pubid):
+                dst = r.get("dst")
+                # Same care as the counterpart loop above: a relation row
+                # missing `dst` would otherwise KeyError -- an unhandled 500
+                # -- after the base item and tombstone are already committed.
+                if dst:
+                    self._clear_stranded_superseded_by(slug, dst, pubid)
+
+    def _clear_stranded_superseded_by(self, slug: str, dst_pubid: str,
+                                      expected_by: str) -> None:
+        """REMOVE a neighbour's ``superseded_by`` pointer once the task it
+        names has been deleted (the DynamoDB twin of Postgres's
+        ``ondelete=SET NULL`` FK, app/models.py:254-256). Deliberately leaves
+        ``status`` alone -- it stays ``superseded``; only an explicit status
+        transition (POST .../status) resurrects the task, matching Postgres
+        exactly and honouring the resurrection guard in
+        app/storage/base.py:164-176. No version bump, no change entry:
+        ``superseded_by`` is not part of ``TaskDTO``/``task_snapshot`` on
+        either backend, so Postgres's SET NULL likewise bumps no version and
+        logs no change.
+
+        Conditional on the pointer still naming THIS deleted task, so a
+        neighbour that has since been re-superseded by someone else is left
+        alone. A failed condition means "already cleared or re-pointed" -- a
+        no-op, not an error (mirrors the release/steal handling elsewhere in
+        this file)."""
+        try:
+            self.table.update_item(
+                Key={"PK": K.pk(slug), "SK": K.task_sk(dst_pubid)},
+                UpdateExpression="REMOVE #sb",
+                ConditionExpression="#sb = :by",
+                ExpressionAttributeNames={"#sb": "superseded_by"},
+                ExpressionAttributeValues=_ddbify({":by": expected_by}),
+            )
+        except ClientError as exc:
+            if not _is_conditional(exc):
+                raise BackendUnavailable(str(exc)) from exc  # pragma: no cover
+        except BotoCoreError as exc:  # pragma: no cover - infra
+            raise BackendUnavailable(str(exc)) from exc
 
     def _put_task_versioned_with_change(self, slug: str, item: dict, expected: int):
         """Version-guarded task Put + its change entry in ONE TransactWriteItems

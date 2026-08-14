@@ -551,6 +551,11 @@ curl -s -H 'Content-Type: application/json' \
 ```
 `supersedes` also sets the target's status to `superseded` and links it back.
 
+Deleting a task removes every relation edge touching it, in both directions, so a neighbour's
+`GET .../relations` never shows an edge to a deleted task. If the deleted task had superseded
+another, the superseded task's status stays `superseded` — it does not revert to `todo`; move it
+back explicitly with `POST /tasks/<id>/status {"status":"todo"}` if you want it worked on again.
+
 List every relation touching a task, in both directions:
 
 ```bash
