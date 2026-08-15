@@ -2387,3 +2387,39 @@ SET NULL is executed by the database rather than the ORM, so it bumps neither `v
 whether `superseded_by` should become an observable field, are open questions — but they are
 questions for BOTH backends at once, not something to settle by diverging one adapter inside a
 corruption fix.
+
+## Truncation is signalled in headers; the page is bounded by BYTES, not by item count
+**Context.** `GET .../tasks` and `GET .../events` returned a bare JSON array capped at `limit` with
+no truncation signal, and a large `limit` could return a bare HTTP 500 (task `86e541f5`).
+
+**Decision 1 — headers, not a body envelope.** An envelope (`{tasks, total, truncated, …}`) is more
+reviewable, but four external consumers parse these two endpoints as bare arrays today and it would
+break all four. Headers keep the change non-breaking: a JSON parser sees an identical value, and
+everything new is additive. An opt-in envelope (via `Accept` or a query flag) is deliberately NOT
+built — it is a second contract to maintain for a readability gain, and no consumer has asked.
+
+**Decision 2 — bound the page by bytes, not by items.** The reported `limit=500` → 500 is the
+deployed Lambda's 6 MB response cap, so the real threshold is BYTES and varies with content. Capping
+the item count (or lowering `limit`'s maximum) would only move the cliff — and, as the original
+reporter argued about raising the limit, *"a defect that fires once a month is harder to find than
+one that fires daily"*. `LIST_MAX_BYTES` trims the page and reports the trim, which is why a page may
+legitimately be SHORTER than `limit`. Set to 3 MB, not 5 MB: the body is re-embedded as a JSON string
+in the Lambda response envelope, so `"`/`\` escaping can double it (measured 1.557x on quote-dense
+content; the 2.0 ceiling is rigorous because `ensure_ascii=True` leaves only those two escapable).
+
+**Decision 3 — never 413 a list page.** The first cut returned 413 when one item alone exceeded the
+budget. That is worse than the defect it replaced: the `Link` offset advances onto that item, so
+every later request 413s and every task after it becomes unreachable at any `limit`, permanently.
+An oversize item is served ALONE with `X-Has-More: true`, so the walk always advances. The real fix
+for the underlying cause — `TaskOut` embedding unbounded `notes`/`commits`, which also puts an OOM
+before the byte check on a 512 MB Lambda — is a breaking response-shape change and is filed
+separately rather than batched here.
+
+**Decision 4 — `X-Total-Count` on tasks only, and it is advisory.** It is free on DynamoDB (the
+filtered set is already materialized) and one extra COUNT on Postgres. On events, DynamoDB
+deliberately pushes `Limit` server-side to avoid a full-partition read; an exact total would
+reinstate exactly that cost per call, and emitting it on Postgres only would violate the
+backend-parity hard rule. Omitting it on both is the parity-preserving choice, and an accurate
+`X-Has-More` with no total beats a total we cannot compute cheaply. Even where present the count is
+a non-atomic snapshot (two statements under READ COMMITTED on Postgres), so it is documented as
+advisory: `X-Has-More` is the exact loop terminator, never the count.

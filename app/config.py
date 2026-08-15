@@ -78,6 +78,29 @@ class Config:
         os.environ.get("MAX_CONTENT_LENGTH_BYTES", str(4 * 1024 * 1024))
     )
 
+    # --- Response body size (list truncation) ----------------------------
+    # The RESPONSE-side twin of MAX_CONTENT_LENGTH above, budgeting for the
+    # platform's own expansion just like that comment's request-side x4/3
+    # base64 reasoning — except the expansion mechanism here is NOT base64
+    # framing. Deployed, the app is a Lambda behind an API Gateway HTTP API
+    # via Mangum: for `application/json` responses Mangum takes the PLAIN-TEXT
+    # branch (no base64), but the body is then embedded as a JSON STRING
+    # inside the Lambda response envelope (`{"statusCode": ..., "body":
+    # "<body>"}`), which the runtime re-`json.dumps`s — every `"` becomes
+    # `\"` and every `\` becomes `\\`, inflating the body a second time.
+    # Measured envelope inflation: 1.001x for plain prose, 1.107x for short
+    # fields, 1.167x for CJK, and 1.557x for note bodies containing pasted
+    # JSON — a 4,993,296-byte body produced a 7,774,918-byte envelope, over
+    # the 6 MiB cap, so the previous 5,000,000 default still 500s. The
+    # RIGOROUS ceiling is 2.0 (a body of only quotes/backslashes doubles;
+    # Flask's JSON provider escapes raw control characters, so nothing worse
+    # is possible): 2 * 3,000,000 = 6,000,000 bytes, provably under the
+    # 6,291,456-byte (6 MiB) cap for ANY content, with headroom left for the
+    # envelope's own framing (statusCode/headers/etc). list_page_response
+    # trims the page and signals truncation via X-Has-More/Link instead of
+    # ever hitting that ceiling.
+    LIST_MAX_BYTES = int(os.environ.get("LIST_MAX_BYTES", str(3_000_000)))
+
     # --- Per-project isolation (ISO-4) ---------------------------------
     # When True, project-scoped routes additionally require the VERIFIED caller
     # to be a member of the project whose role grants the route's permission
@@ -327,6 +350,13 @@ class Config:
     )
     CORS_ALLOW_METHODS = os.environ.get(
         "CORS_ALLOW_METHODS", "GET, HEAD, POST, PATCH, PUT, DELETE, OPTIONS"
+    )
+    # Response headers browsers are allowed to let JS read (CORS-safelisted
+    # headers are exposed automatically; anything else needs this). Needed for
+    # the dashboard to read the list-truncation headers (app.helpers.
+    # list_page_response) cross-origin. Deliberately narrow — only these three.
+    CORS_EXPOSE_HEADERS = os.environ.get(
+        "CORS_EXPOSE_HEADERS", "X-Total-Count, X-Has-More, Link"
     )
 
     # --- Advisory resource leases (LOCK-3) ------------------------------

@@ -146,6 +146,10 @@ the caller posts them.
 
 `{id}` is either the human key (`RULEPERF-9c`) or the task's `public_id`.
 
+Reading the backlog to check whether something already exists (a duplicate check, "has this been
+filed?")? A single `GET .../tasks` call is **not proof of absence** unless you page it to
+`X-Has-More: false` first — see "Filtering" below.
+
 ## Claim exactly one task (collision-proof)
 
 ```bash
@@ -550,6 +554,44 @@ GET /projects/{slug}/tasks?tag=needs-approval
 GET /projects/{slug}/tasks?q=preview            # free-text on title/description
 ```
 
+`limit` (default 200, max 1000) and `offset` (default 0) paginate every filtered result.
+
+### Paging correctly — a bare array is not proof you've seen everything
+
+The response body is unchanged: a bare JSON array, on purpose (four external consumers parse it as
+one — no envelope, ever). Truncation is signalled entirely via response headers:
+
+```bash
+curl -si "$B/projects/corsearch/tasks?status=todo&limit=200" | grep -i '^x-has-more\|^x-total-count\|^link:'
+# X-Has-More: true
+# X-Total-Count: 308
+# Link: </api/v1/projects/corsearch/tasks?status=todo&limit=200&offset=200>; rel="next"
+```
+
+- **`X-Has-More: true|false`** — always present, on every page, and **exact** (the server
+  over-fetches one extra row to determine it). This is the correct loop terminator.
+- **`X-Total-Count`** — count matching the filter, ignoring `limit`/`offset`. A recent snapshot,
+  **not** atomic with the page — advisory (progress/UI) only. **Never** use it to decide "have I
+  seen everything"; use `X-Has-More`.
+- **`Link: <...>; rel="next"`** — present only when `X-Has-More` is `true`. A relative
+  URI-reference; follow it verbatim for the next page (it already carries the right `offset`).
+
+**A page can come back SHORTER than `limit`.** There's a response byte budget
+(`LIST_MAX_BYTES`, default 3,000,000 — see README → "Configuration") that trims a page rather than
+ever emitting a body that would exceed the deployed Lambda's 6 MB response cap; this is
+data-dependent (large notes/descriptions), so it doesn't trip at a fixed row count. Consequently:
+
+- **Never compute the next offset from `limit` or from `X-Total-Count`.** Follow `Link`, or use
+  `offset + len(page)`. A consumer striding by `limit` silently skips rows once a page is trimmed.
+- **A bare list call is not proof of absence.** Checking "does this task already exist?" or "have I
+  read the whole backlog?" against one `GET .../tasks` page is unsound unless `X-Has-More` is
+  `false` — a consumer that read 200 of 308 tasks and reported that as the whole backlog is exactly
+  the bug this header exists to catch (four independent reports of it). Keep paging with `Link` (or
+  `offset + len(page)`) until `X-Has-More: false` before concluding a task doesn't exist.
+- **Offset paging is not a snapshot.** Concurrent inserts/deletes/reprioritisation can duplicate or
+  skip rows across a walk. For an exact feed, use the cursor-based `GET .../changes?since=`
+  (`seq`-ordered, UI-DELTA-5) instead of walking `tasks`/`events` by offset.
+
 ## Relations
 
 ```bash
@@ -744,7 +786,18 @@ curl -s -X POST $B/projects/corsearch/events \
 
 # Read the stream (newest first; filter by type/agent/task, paginate with limit/offset):
 curl -s "$B/projects/corsearch/events?event_type=completed&limit=20"
+```
 
+Same list-truncation header contract as `tasks` (see "Filtering" above) — `X-Has-More` (always
+present, exact) and, when truncated, `Link: rel="next"` — **except no `X-Total-Count`**: on
+DynamoDB an unfiltered event query pushes `Limit` straight into DynamoDB to avoid reading the
+whole feed partition, and an exact total would force a full-partition read on every call; emitting
+it on Postgres only would break backend parity, so it's omitted on both rather than right on one
+backend and wrong on the other. As with `tasks`: never assume `limit` rows came back (the same
+`LIST_MAX_BYTES` byte budget applies), and page with `Link` (or `offset + len(page)`) until
+`X-Has-More: false`, not by counting pages against an assumed total.
+
+```bash
 # Record a decision (also emits a 'decision' event):
 curl -s -X POST $B/projects/corsearch/decisions -H 'Content-Type: application/json' -d '{
   "key":"DEC-7","title":"Adopt Aurora","decision":"Use Aurora Serverless v2.",

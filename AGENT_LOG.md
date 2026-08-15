@@ -4430,3 +4430,56 @@ killed by exact name only. If an integrator run died unexplained around that tim
   `$AWS_ACCOUNT_ID`, which names the `.env` key. (4) `.env.example` now records that this project
   has only ever used ONE account, so the late-binding token denotes the same account in historical
   entries — the gap reviewer raised about redacting a point-in-time record with a live variable.
+
+## LIST-TRUNC (86e541f5) — list truncation is now impossible to miss; the `limit=500` 500 is gone
+- **Agent:** feature-runner, branch `agent/list-truncation-headers` (one commit; see the branch tip —
+  the sha is not quoted here because amending to add this entry would invalidate it).
+- **The bug, restated.** `GET .../tasks` returned exactly `limit` items (default 200) with nothing
+  saying it had truncated, against projects holding 300–611 tasks. That invalidates a whole class
+  of conclusion: every "does this exist / has this been filed / is this a duplicate" check run
+  against a bare list call is unsound, and duplicates have been filed on the strength of it. Fourth
+  independent report of the same defect.
+- **The `limit=500` → HTTP 500, root-caused.** Not a validation or overflow bug: the app serializes
+  fine. Measured locally, 500 tasks with 16 KB descriptions serialize to **9,001,892 bytes**, and
+  the deployed Lambda's **6 MB synchronous response cap** is exceeded, so the invocation fails and
+  API Gateway returns a bare 500. The threshold is therefore **bytes, not item count**, which is
+  why it fires on one project and not another — and why capping the item count would only move the
+  cliff. Confirmed the other way too: `limit=500` against `spec-server` (329 tasks, 982 KB)
+  succeeds. Fixed with a response byte budget (`LIST_MAX_BYTES`), not a smaller `limit`.
+- **Headers, not an envelope.** Body stays a bare JSON array — four external consumers parse it, so
+  an envelope would break all four. `X-Has-More` (both endpoints, always, exact via a `limit+1`
+  over-fetch) is the loop terminator; `Link: <…?offset=N>; rel="next"`; `X-Total-Count` on tasks.
+- **`X-Total-Count` is omitted on events, on BOTH backends, deliberately.** DynamoDB pushes `Limit`
+  server-side on the unfiltered event query specifically to avoid reading the whole feed partition;
+  an exact total would reinstate that cost per call. Emitting it on Postgres only would break the
+  parity rule, and a wrong total is worse than none. On tasks the total is free on DynamoDB (the
+  filtered set is already materialized) and one extra COUNT on Postgres — which the data gate
+  measured is **not** index-only and doubles buffer reads, so the docstring says so.
+- **A 413 would have been worse than the bug.** The first implementation 413'd when a single item
+  exceeded the budget. Two gates independently reproduced that the `Link` offset then advances onto
+  that item, so every subsequent request 413s and **every task after it is unreachable at any
+  `limit`, forever**. Now the oversize item is served alone as a page of one and the walk advances.
+- **Gates: reviewer APPROVED · security PASS · data-reviewer APPROVED · reliability-reviewer
+  APPROVED**, all after a CHANGES-REQUESTED round. `data-reviewer` + `reliability-reviewer` were
+  required (storage layer). `ui-reviewer` not required: no UI change. The gates changed the design
+  materially — see DECISIONS.md.
+- **Tests:** `1344 passed, 121 skipped` on BOTH backends (`TEST_BACKENDS=postgres,dynamodb`);
+  `879 passed, 44 skipped` Postgres-only. 17 new tests in `tests/test_list_truncation.py`. Three of
+  them exist because gates **mutation-tested the suite and proved it stayed green while the code
+  was broken** — the `urlencode` half of the Link injection control, the compact-separator byte
+  accounting, and the Link filter round-trip were all unguarded.
+- **Consumer-facing surface (definition-of-done proof).** File `AGENTS_API.md`, pre-existing section
+  `## Filtering ("my specs" and more)`, new subsection added under it: `### Paging correctly — a
+  bare array is not proof you've seen everything`, documenting the three headers and the rule
+  **"never compute the next offset from `limit` or from `X-Total-Count`; follow `Link`, or use
+  `offset + len(page)`"**. Also, pre-existing section `## The workflow → API mapping`, two lines
+  added stating a bare `GET .../tasks` is not proof of absence for a duplicate check unless paged to
+  `X-Has-More: false`; and pre-existing section `## Log your work and record decisions`, a paragraph
+  after the `GET .../events` example noting the same contract minus `X-Total-Count`. `README.md`
+  pre-existing `## Configuration (.env)` table gained `LIST_MAX_BYTES` and `CORS_EXPOSE_HEADERS`.
+- **`CORS_EXPOSE_HEADERS` is INERT on the deployed server**, and the comments now say so rather than
+  claiming otherwise. The reliability gate settled it with a live read: API Gateway's
+  gateway-managed CORS (`infra/terraform/apigw.tf`, `expose_headers = ["etag"]`) **replaces** any
+  CORS headers the integration returns, and `CORS_ORIGINS` is not in the Lambda environment at all.
+  The knob is real for the local/self-hosted path. Widening `apigw.tf` is filed for `aws-infra`.
+- **Not merged.** The integrator owns `main`.
