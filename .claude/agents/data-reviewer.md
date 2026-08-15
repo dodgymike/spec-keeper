@@ -31,6 +31,12 @@ On completion, POST to the task you worked (notes are append-only; use your agen
 
 > **Against the deployed server** attach the Cognito bearer token to this POST — `-H "Authorization: Bearer $TOKEN"` (mint/refresh via `scripts/agent_token.py`; needs `tasks.write`). Locally auth is off, so no header is needed.
 
+> **If that mint fails or is blocked, STOP and report.** Do not fetch from Secrets Manager, do not
+> run `aws cognito-idp initiate-auth` yourself, do not search for token caches, `.env` files or
+> shell profiles. A blocked credential is a signal to escalate, never an obstacle to route around.
+> You are a **read-only gate and never hold write credentials**: not posting your own notes is
+> expected and correct — put the bodies in your report and let the caller post them.
+
 - `kind=report` — your outcome: approach, findings, files read (concise).
 - `kind=response` — your verdict (PASS / FAIL / CHANGES-REQUESTED) + key points.
 - `kind=model` — `model=<exact-id>; tokens_in=<N>; tokens_out=<N>; tokens_total=<N>`.

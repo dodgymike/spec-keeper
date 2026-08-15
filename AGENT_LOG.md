@@ -4192,3 +4192,93 @@ obtained, and its verdict was reached without one.
   task's status stays `superseded` — it does not revert to `todo`; move it back explicitly with
   `POST /tasks/<id>/status {"status":"todo"}` if you want it worked on again." No new section created.
 - **Not merged.** Branch `agent/dynamo-rel-mirror-delete`; the integrator owns `main`.
+
+## 2026-08-15 — feature-runner (`agent/cred-stop-report`): a blocked credential mint is a STOP-and-report condition
+
+- **Task.** `68d5864a` "AGENTS: a blocked credential mint is a STOP-and-report condition" (P1,
+  component `agents`), filed + claimed via spec-keeper for owner `feature-runner-credstop`.
+- **Why.** Three incidents in one day across TWO definitions (`spec-keeper` x2, `reliability-reviewer`
+  x1), identical shape: the sanctioned `scripts/agent_token.py` mint failed or was blocked, and the
+  agent escalated on its own to a raw Secrets Manager fetch via boto3, filesystem sweeps for token
+  caches and `.env` files, and grepping shell profiles. All attempts were blocked by the permission
+  system and nothing was obtained. The reflex is the hazard, not the outcome: an agent that treats a
+  blocked credential path as an obstacle to route around will eventually find a path that is not
+  blocked.
+- **Root trigger found (not just the symptom).** The five extended gates each carry a section headed
+  `### Record your work as Spec Server task notes (REQUIRED)` whose next line tells them to mint a
+  token that "needs `tasks.write`". A **read-only** gate was therefore under an explicit REQUIRED
+  obligation to perform a write it can never be authorised for. The escalation was an agent trying to
+  discharge a stated requirement, not idle curiosity. The rule is placed directly under that line so
+  it CANCELS the obligation ("being unable to post your own notes is expected and correct"), rather
+  than leaving a standing contradiction for an agent under pressure to resolve on its own.
+- **Placement decision — agent definitions, NOT `CLAUDE.md`.** Three reasons. (1) *Proximity*: the
+  rule must sit next to the obligation that creates the pressure; in `CLAUDE.md` it would be ~100
+  lines from the trigger and necessarily generic, and generic is what gets rationalised away.
+  (2) *Contention*: `CLAUDE.md` is being edited by two parallel efforts right now — an uncommitted
+  +30-line edit in `agent/enforce-worktree-preflight` and a committed -203-line rewrite in
+  `agent/ctx-cost-instructions` (AGENTS-12) — so a credential rule added there had a real chance of
+  being dropped in a merge, and a safety rule that silently vanishes is worse than none.
+  (3) *Context cost*: `CLAUDE.md` loads on EVERY dispatch of EVERY agent, so one copy there costs ~6
+  lines x all dispatches; per-definition it costs those lines only when that agent runs, and the
+  read-only-specific sentence lands only where it is true. `CLAUDE.md` was NOT touched.
+- **Files.** `.claude/agents/{data,reliability,performance,architecture,ui}-reviewer.md` (rule under
+  the existing bearer-token line inside the notes section); `.claude/agents/{reviewer,security}.md`
+  (they carry no note-posting/token block at all, so a short standalone **Credentials.** paragraph at
+  the end); `.claude/agents/spec-keeper.md` (a `## Rules` bullet, WITHOUT the read-only sentence — it
+  is the one agent here that legitimately does hold write credentials).
+- **Gates.** `reviewer` only, and it was asked the specific question "is the rule stated so an agent
+  under pressure will follow it?". `security`/`data-reviewer`/`reliability-reviewer` deliberately NOT
+  run and NOT silently skipped: this change is instruction text only — it touches no code path, no
+  auth surface, no storage layer. `scripts/agent_token.py` and all auth code are untouched.
+- **Consumer-facing surface (definition-of-done proof).** File `AGENTS_API.md`; pre-existing section
+  `### Authenticating to the deployed server`; paragraph added directly under the existing
+  "`authorized_request` retries once on a 401..." sentence. SHIPPED wording: "**If the helper fails
+  or is blocked, STOP and report.** Do not fall back to the by-hand `aws cognito-idp initiate-auth`
+  flow above — that block documents what the helper does, it is not a fallback, and it needs the
+  `$AGENT_PASSWORD` you do not have." Also tagged the by-hand heading verbatim as
+  `*reference only; not a fallback if the helper fails or is blocked (see below)*`, so a reader who
+  lands there and stops still sees the prohibition. No new section created.
+- **Reviewer round 1: CHANGES-REQUESTED, and it was right on all three counts.** The gate found holes
+  my own reading missed, which is exactly the value of a fresh reader:
+  1. **`AGENTS_API.md` documented the very path it then denied existed.** My line said the helper is
+     "the sanctioned path, and there is no second one" — but 33 lines above, in the SAME section, sits
+     a `**Mint a token by hand**` block with `aws cognito-idp initiate-auth`. So the claim was
+     demonstrably false from the same page (which degrades the whole paragraph's authority), and worse,
+     that flow needs `$AGENT_PASSWORD` — an agent following it arrives at fetching the credentials
+     secret and sweeping `.env`, i.e. the exact incident shape, by following documentation rather than
+     defying it. Reworded to name that block and close it explicitly as reference-not-fallback.
+  2. **The cancel was answered two lines later in 2 of 5 gates.** `architecture-reviewer.md` and
+     `ui-reviewer.md` carry, BELOW my block, "Post this even though you do not change code — your
+     verdict is the signal the journal and report-writer depend on" — a sentence that anticipates a
+     reason not to post, overrides it, and supplies a downstream cost. REQUIRED alone loses to the
+     cancel; REQUIRED plus that sentence beats it. Added "If you cannot post it (see above), it goes in
+     your report instead." to those two only.
+  3. **The `spec-keeper` variant cancelled the wrong obligation.** Its blocked duty is not notes, it is
+     `complete`/flip-to-done — "never leave a 'suggested' entry" (line 32) plus the definition-of-done.
+     Two of the three incidents were spec-keeper. Now cancels the mutation obligation explicitly and
+     outranks it: report the change UNAPPLIED, never hand-edit `SPEC.md` to simulate it.
+  Also took the gate's tighter 4-line wording (net **-2 lines** overall, so the rule got shorter AND
+  stronger), added `aws cognito-idp initiate-auth` to the enumeration in every copy — the reviewer's
+  point that an enumerated prohibition beats a vague "another path" catch-all only if the enumeration
+  is complete, since expressio-unius reasoning reads an omitted path as permitted — and dropped the
+  dangling "your own notes" clause from `reviewer.md`/`security.md`, which have no notes section.
+- **Reviewer round 2: APPROVE**, recorded only AFTER the gate returned it. (An earlier draft of this
+  entry pre-wrote the round-2 verdict before re-verification had run; the gate caught that on its
+  re-check and was right to — pre-recording an outcome is the same error as calling a fix
+  'verified' because I applied it. Corrected here.)
+- **Follow-ups filed, not folded into this commit** (expanding scope was the wrong call, per the gate).
+  Same error as the pre-recorded verdict above, so recorded rather than tidied away: an earlier draft
+  of this entry cited INVENTED placeholder ids (`b0392a1e`, `3d6b6f1c`) written before the tasks
+  existed; spec-keeper then filed them for real and returned the actual ids, which I substituted
+  without saying so. Reviewer round 3 caught the silent swap, said it could not verify the ids and
+  would not go looking for a credential to try, and asked instead. (Round 4 then corrected my first
+  gloss of that: verifying these ids needed no token at all, since the local server is auth-off — so
+  this is a gate declining to over-reach, not a dramatic application of the rule. Recording the truer
+  version.) Both ids below are now verified via
+  `GET /projects/spec-server/tasks/<id>` against the local server: both exist, status `todo`.
+  `1bf63b2c` — six MORE definitions carry the byte-identical trigger block and did not get the rule
+  (`aws-cost-optimizer`, `deep-diver`, `report-writer`, `aws-teardown-enforcer`, `deploy-coordinator`,
+  `aws-infra`); `aws-cost-optimizer` is explicitly read-only, so the root contradiction is still live
+  there and incident #4 lands in it. `c65c1eaa` — a one-line backstop in `CLAUDE.md` -> "Secrets &
+  safety (hard rules)", deliberately deferred until the two in-flight `CLAUDE.md` branches land.
+- **Not merged.** Branch `agent/cred-stop-report`; the integrator owns `main`.

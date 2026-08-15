@@ -86,8 +86,8 @@ note/commit/log/chain mutations → write (`spec-writers` or `spec-admins`); pro
 (create/update a project or the agent roster) → admin (`spec-admins` only). An agent's Cognito
 user is placed in whichever group(s) match the work it does.
 
-**Mint a token by hand** (the raw flow — `USER_PASSWORD_AUTH` against the `agents` app client,
-no client secret involved):
+**Mint a token by hand** — *reference only; not a fallback if the helper fails or is blocked (see below)*
+(the raw flow — `USER_PASSWORD_AUTH` against the `agents` app client, no client secret involved):
 
 ```bash
 aws cognito-idp initiate-auth --auth-flow USER_PASSWORD_AUTH \
@@ -118,6 +118,14 @@ headers = {"Authorization": f"Bearer {get_token()}"}
 
 `authorized_request` retries once on a 401 after re-authenticating, which is exactly the
 token-expiry case.
+
+**If the helper fails or is blocked, STOP and report.** Do not fall back to the by-hand
+`aws cognito-idp initiate-auth` flow above — that block documents what the helper does, it is not a
+fallback, and it needs the `$AGENT_PASSWORD` you do not have. Do not read the credentials secret,
+and do not search for token caches, `.env` files or shell profiles. A blocked credential is a signal
+to escalate, never an obstacle to route around. Read-only reviewer agents never hold write
+credentials at all, so being unable to post their own notes is expected: they report note bodies and
+the caller posts them.
 
 ## The workflow → API mapping
 
