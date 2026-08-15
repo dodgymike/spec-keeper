@@ -344,6 +344,22 @@ MUST always have **feature parity and identical observable behaviour**. This is 
   `data.aws_caller_identity.current.account_id` (`infra/terraform/main.tf:38`), never a literal.
   Note: the ID remains in this repo's git HISTORY until a separate history-rewrite task; this rule
   stops FUTURE publication only.
+- **Keep the Cognito user-pool id and app-client ids out of tracked files.** These are **public
+  client identifiers** — they ship in plaintext in the SPA bundle, the pool id is exposed via the
+  pool's own public JWKS endpoint (and is the `iss` claim of every token this system issues), and
+  `SignUp`/`InitiateAuth`/`ForgotPassword` are keyed on the **app-client id**, not the pool id, so
+  a pool id alone is not an auth surface. This rule is **hygiene and consistency** with the
+  account-ID rule above, not a stronger rule than it — **security must never depend on either id's
+  secrecy**. Write `$COGNITO_USER_POOL_ID` / `$COGNITO_UI_CLIENT_ID` in docs/logs/deep-dives; the
+  real values live in the gitignored `.env` (`COGNITO_USER_POOL_ID`, `POOL_ID` — both read by
+  `scripts/enrol_agents.py` / `scripts/backfill_memberships.py`, which now REQUIRE one of the two
+  and refuse to run with no default rather than risk a silent misconfiguration against the wrong
+  pool; `POOL_ID` takes precedence, `COGNITO_USER_POOL_ID` is the fallback). Genuinely secret
+  values include the agent passwords in the `agent-credentials` Secrets Manager secret, the
+  single-use invite codes, `TURNSTILE_SECRET` (`app/config.py:171`), `SIGNUP_PEPPER`
+  (`app/signup.py:21,152`), and `API_KEYS` (`app/config.py:195`) — never those. As with the account
+  ID above, this rule stops FUTURE publication only — the values remain in this repo's git history
+  until the same authorised history purge.
 - The optional `API_KEYS` bearer auth is for shared deployments; the default (empty) is local-only.
 - Agents authenticate as Cognito **users** (via `USER_PASSWORD_AUTH`, no client secret) — the old
   M2M client_credentials clients were retired. Their usernames/passwords live in the

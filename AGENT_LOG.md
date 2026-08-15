@@ -4258,3 +4258,78 @@ obtained, and its verdict was reached without one.
   `$AWS_ACCOUNT_ID`, which names the `.env` key. (4) `.env.example` now records that this project
   has only ever used ONE account, so the late-binding token denotes the same account in historical
   entries — the gap reviewer raised about redacting a point-in-time record with a live variable.
+
+## SEC-FIX-11 — Cognito pool id + UI app-client id out of tracked files (`4a3b8c06`)
+
+- **Survey (reproducible by variable, not by value):** `git grep -niI "$COGNITO_USER_POOL_ID"` after
+  sourcing `.env`, plus the same for the UI client id. **5 files, 9 hits** for the pool id
+  (`scripts/backfill_memberships.py:57,75`, `scripts/enrol_agents.py:55`,
+  `scripts/README-backfill-memberships.md:12`, `ADMIN_2FA_DEEPDIVE.md:10,210`,
+  `AGENT_LOG.md:1844,1859,2160`) and **1 hit** for the UI app-client id (`AGENT_LOG.md:1846`).
+  Post-change: zero, confirmed by security's 309-tracked-file × 40-needle byte scan (literals, case
+  variants, fragments, base64 at all three alignments, base32, hex, `%`-encoding, and a
+  punctuation/whitespace-stripped pass to catch markdown line-wraps).
+- **The filed P1's premise was WRONG, and both gates said so independently.** The task was filed on
+  the basis that a pool id + app-client id is a reachable *unauthenticated* surface that the public
+  repo exposes, ranking above the account ID. It is not. Both values are **public client
+  identifiers by design**: they are served in plaintext from the production SPA bundle
+  (`https://spec.elasticninja.com/assets/index-*.js` — fetched and confirmed), Vite inlines
+  `VITE_COGNITO_*` at build time (`ui/src/auth/cognito.ts:25,29`), the pool id is the `iss` claim of
+  every token and sits in the pool's unauthenticated JWKS URL, and Terraform's own outputs call both
+  clients "Public" (`infra/terraform/cognito.tf:700-707`). Security added the sharper correction:
+  `SignUp`/`InitiateAuth`/`ForgotPassword` are keyed on **`ClientId`, not `UserPoolId`**, so a pool
+  id *alone* is not an auth surface at all — the P1 named the wrong value as the worse one. Security
+  ruled **DO NOT ROTATE** (re-affirmed on re-review): a rotated id is republished by the next UI
+  build, against a cost of 35 users, every passkey registration, every agent credential,
+  `COGNITO_ISSUER`/`AUDIENCE` and a deploy wave. So this landed as **hygiene and consistency with
+  the account-ID rule, not an exposure fix** — and the first draft of the `CLAUDE.md` rule, which
+  asserted the opposite ("ranks ABOVE the account-ID rule", "unauthenticated auth surface"), was
+  rewritten before commit rather than shipped. A false rule in the hard-rules doc is durable and
+  gets cited.
+- **The two code defaults (the real win).** `POOL_ID = os.environ.get("POOL_ID", "<pool>")` in
+  `scripts/enrol_agents.py` and `scripts/backfill_memberships.py` meant forgetting the variable
+  silently targeted the live prod pool. Now `os.environ.get("POOL_ID") or
+  os.environ.get("COGNITO_USER_POOL_ID")` with a `_require_pool_id()` guard: **no placeholder**
+  substituted (a wrong-pool run is worse than a loud failure), empty string rejected as well as
+  unset, and the message names both variables and where to get the value. Guard is NOT at import
+  (both modules are imported by their unit tests) and precedes every AWS call; in
+  `backfill_memberships.py` it sits after `_parse_args` so `--help` still works, with a second
+  guard inside `resolve_agents()` closing the direct-call bypass.
+- **History was EDITED, not appended — flagged deliberately.** `AGENT_LOG.md:1844,1846,1859,2160`
+  are historical entries in an append-only, `merge=union` file. Editing them was authorised because
+  the values were live and the repo is public. Only the identifiers were substituted: the ROLLBACK
+  record at 1841-1860 still carries the domain prefix, the `random_string` suffix, every OAuth
+  flow/scope/callback/logout URL, and the whole-object-replace warning. The `merge=union`
+  resurrection risk was tested, not assumed — a simulated merge into live `main` was clean and the
+  redaction survived.
+- **Consumer-facing surface (definition-of-done).** File `README.md`, pre-existing environment-knob
+  table under **"Configuration (.env)"**: added the `POOL_ID` row at **:333** immediately after the
+  pre-existing `AGENT_CREDENTIALS_SECRET_ARN` row (the established "**Agent-side, not server**"
+  precedent), and `COGNITO_UI_CLIENT_ID` at **:334**; cross-referenced from the existing
+  `COGNITO_USER_POOL_ID` row at **:314**, plus one sentence under the pre-existing
+  **"Secrets & tokens"** section. No new top-level section created.
+- **Both backends: not applicable.** No `app/`, `app/storage/**`, `app/models.py` or migration file
+  is touched, so there is no Postgres/DynamoDB parity surface here and data-reviewer /
+  reliability-reviewer were correctly not in the chain. Stated rather than skipped silently.
+- **Gates.** test-engineer, documentation, reviewer ×3, security ×2. Reviewer returned
+  CHANGES-REQUESTED twice and was right both times: first that the security rationale was false
+  (B1), then that two tests were **vacuous** — the guard-placement test and the new fallback test
+  both survived mutation, so each was rewritten until deleting the code it claimed to pin actually
+  fails. Security's re-run pre-commit was its own instruction ("an audit of a moving tree is only
+  valid at the instant it ran") after a doc agent modified the tree mid-audit. Final: both APPROVED.
+- **Honest scope.** This stops FUTURE publication only. The values remain in git history (6 commits
+  for the pool id, 2 for the client id) and on pushed `origin/main` until the authorised purge,
+  which now covers account id + pool id + client id together. Given the values are public by design,
+  that purge is hygiene rather than remediation.
+- **Follow-ups filed:** `e5033a3c` (P1 — SEC-SES-1, unauthenticated CUSTOM_AUTH email path, ~150 SES
+  hard bounces/hour to an NXDOMAIN sender domain, `_over_send_cap` fails open), `723352ed` (P2 —
+  SEC-COG-1, scope `ALLOW_CUSTOM_AUTH`), `10217960` (P2 — SEC-FIX-11a, assert `POOL_ID` matches the
+  `agent-credentials` secret's `pool_id`). Also for the follow-up: `scripts/enrol_agents.py:275`
+  still prints the pool id in full in a paste-me remediation hint while
+  `backfill_memberships.py` now truncates to a 6-char tail — deferred here because that line is
+  byte-identical to base `c3dcb1a:247` and holds no literal (runtime interpolation), so it is out of
+  scope for a tracked-file-literal task; reviewer and I agreed, over security's preference to fix it.
+- **Not merged.** Branch `agent/pool-id-out-of-tracked`, **stacked on the unmerged
+  `agent/acct-id-out-of-tracked` (`c3dcb1a`)** because that branch had not landed when this started;
+  it must merge AFTER it. Pre-flight is exit 0 against that base and reports STALE against `main` —
+  expected for a stacked branch, and the integrator owns the ordering.

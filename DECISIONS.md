@@ -2387,3 +2387,47 @@ SET NULL is executed by the database rather than the ORM, so it bumps neither `v
 whether `superseded_by` should become an observable field, are open questions — but they are
 questions for BOTH backends at once, not something to settle by diverging one adapter inside a
 corruption fix.
+
+## The Cognito pool id and app-client ids are PUBLIC identifiers — keep them out of tracked files as hygiene, never as a security control (SEC-FIX-11)
+
+**Decision.** Do not write the Cognito user-pool id or app-client ids into tracked files, and do
+**not** rotate them. Treat their removal as hygiene and consistency with the account-ID rule, never
+as an exposure fix.
+
+**Why, and why this contradicts the P1 that prompted it.** SEC-FIX-11 was filed as a P1 outranking
+the account-ID redaction, on the reasoning that a pool id plus app-client id is a reachable
+*unauthenticated* auth surface that a public repo exposes. That reasoning is wrong, and both the
+reviewer and security independently established it:
+
+- Both values are **shipped to every browser** in the production SPA bundle. Vite inlines
+  `VITE_COGNITO_USER_POOL_ID`/`VITE_COGNITO_CLIENT_ID` at build time (`ui/src/auth/cognito.ts:25,29`);
+  they were read straight out of `https://spec.elasticninja.com/assets/index-*.js`.
+- The pool id is the `iss` claim of every token this system issues, and sits in the pool's
+  **unauthenticated** JWKS URL. It is a routing identifier by design.
+- `SignUp`/`InitiateAuth`/`ForgotPassword` take **`ClientId`, not `UserPoolId`**. Every Cognito API
+  keyed on `UserPoolId` is either public JWKS or an `Admin*` call requiring SigV4. So a pool id alone
+  is not an auth surface, and the P1 named the wrong value as the more dangerous one.
+- Terraform's own outputs describe both app clients as "Public" (`infra/terraform/cognito.tf:700-707`),
+  and both are `generate_secret = false`.
+
+**Rotation was considered and rejected.** A rotated id is republished by the very next UI build, so
+there is no reachable state in which these are secret and the product works. Against zero benefit:
+recreating the pool destroys ~35 user identities, every WebAuthn passkey registration, every agent
+password in `agent-credentials`, and forces `COGNITO_ISSUER`/`COGNITO_AUDIENCE`/JWKS/UI-build
+changes plus a coordinated deploy wave.
+
+**What IS secret**, and what the real controls are: the agent passwords in the `agent-credentials`
+Secrets Manager secret, the single-use invite codes, `TURNSTILE_SECRET`, `SIGNUP_PEPPER`, `API_KEYS`.
+The controls protecting the pool are pool-level, not secrecy of its id — `prevent_user_existence_errors
+= ENABLED` on both clients, the invite-only PreSignUp trigger with atomic burn and uniform error text,
+and `AccountRecoverySetting = admin_only`.
+
+**The rule this yields** (recorded in `CLAUDE.md` → "Secrets & safety"): keep them out of tracked
+files for hygiene, but **security must never depend on either id's secrecy**. The first draft of that
+rule asserted the opposite and was rewritten before commit — a false rule in the hard-rules doc is
+durable and gets cited to justify expensive, useless work later.
+
+**What this decision does NOT settle.** It says nothing about the genuinely unauthenticated surface
+found alongside it — the `ALLOW_CUSTOM_AUTH` email path that lets any caller drive SES sends to
+NXDOMAIN agent addresses (filed as `e5033a3c`/`723352ed`). That is a real P1 against the system, and
+notably one that rotating the pool id would not have mitigated either.

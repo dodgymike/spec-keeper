@@ -54,8 +54,11 @@ The ISO-1..4 members endpoint is NOT live until the ISO deploy wave. Run
 BEFORE flipping ``PROJECT_ISOLATION_ENFORCED`` ON. See
 ``scripts/README-backfill-memberships.md``.
 
-Env: ``POOL_ID`` (default $COGNITO_USER_POOL_ID), ``REGION`` (eu-west-1),
-``SPEC_API_BASE`` (https://api.spec.elasticninja.com), ``AGENT_DOMAIN``
+Env: ``POOL_ID`` (REQUIRED, with ``COGNITO_USER_POOL_ID`` as a fallback if
+``POOL_ID`` is unset — this repo is public, so no default is baked in; see
+``.env.example`` or `terraform -chdir=infra/terraform output
+cognito_user_pool_id`), ``REGION`` (eu-west-1), ``SPEC_API_BASE``
+(https://api.spec.elasticninja.com), ``AGENT_DOMAIN``
 (agents.spec-server.internal) override the defaults.
 """
 from __future__ import annotations
@@ -72,10 +75,26 @@ import urllib.parse
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import agent_token  # noqa: E402  (path set above)
 
-POOL_ID = os.environ.get("POOL_ID", "$COGNITO_USER_POOL_ID")
+POOL_ID = os.environ.get("POOL_ID") or os.environ.get("COGNITO_USER_POOL_ID")
 REGION = os.environ.get("REGION", "eu-west-1")
 API_BASE = os.environ.get("SPEC_API_BASE", "https://api.spec.elasticninja.com").rstrip("/")
 AGENT_DOMAIN = os.environ.get("AGENT_DOMAIN", "agents.spec-server.internal")
+
+
+def _require_pool_id() -> None:
+    """Fail fast (before any AWS call or output) if POOL_ID is unset/empty.
+
+    No placeholder default is substituted — a silent misconfiguration here
+    would run this script against the wrong Cognito user pool."""
+    if not POOL_ID:
+        print(
+            "POOL_ID is not set (COGNITO_USER_POOL_ID fallback also unset). Export "
+            "the Cognito user-pool id before running this script — it is in the "
+            "gitignored .env (POOL_ID or COGNITO_USER_POOL_ID), or: "
+            "terraform -chdir=infra/terraform output cognito_user_pool_id",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
 
 # Cognito group -> project role, and the privilege order used to pick the highest
 # role when an agent belongs to more than one group.
@@ -179,6 +198,7 @@ def resolve_agents() -> dict:
 
     Uses boto3 (signed, needs ``cognito-idp:ListUsersInGroup``). An agent in
     multiple groups is collapsed to a single highest-privilege role."""
+    _require_pool_id()
     import boto3
 
     idp = boto3.client("cognito-idp", region_name=REGION)
@@ -269,11 +289,19 @@ def _parse_args(argv) -> argparse.Namespace:
 
 
 def main(argv=None) -> int:
+    # Parsed BEFORE the pool-id guard so `--help` (argparse's own SystemExit(0))
+    # works with no env configured at all; resolve_agents() below is the backstop
+    # for any direct call that bypasses main().
     args = _parse_args(sys.argv[1:] if argv is None else argv)
+    _require_pool_id()
     apply = args.apply and not args.dry_run
     mode = "APPLY" if apply else "DRY-RUN"
     action_word = "REVOKE" if args.revoke else "BACKFILL"
-    print(f"== membership {action_word} [{mode}] ==  api={API_BASE}  pool={POOL_ID}")
+    # Only the last 6 chars — agents paste command output into AGENT_LOG.md, and a
+    # full pool id in a printed banner is exactly how one got into a tracked file
+    # before. Not a secret, but there is no reason to echo it in full either.
+    pool_tail = POOL_ID[-6:] if POOL_ID else POOL_ID
+    print(f"== membership {action_word} [{mode}] ==  api={API_BASE}  pool=…{pool_tail}")
 
     # 1) Resolve agents from Cognito (works live regardless of deploy state).
     try:

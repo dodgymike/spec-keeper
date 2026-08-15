@@ -47,15 +47,38 @@ as evidence that a new reader will work.
 
 Usage:  python scripts/enrol_agents.py [agent-name ...]
         (no args => the full .claude/agents/ roster)
-Env:    POOL_ID, REGION, SECRET_ID, AGENT_DOMAIN, ADMINS(comma), READERS(comma).
+Env:    POOL_ID (REQUIRED, with COGNITO_USER_POOL_ID as a fallback if POOL_ID is
+        unset — this repo is public, so no default is baked in; see
+        .env.example or `terraform -chdir=infra/terraform output
+        cognito_user_pool_id`), REGION, SECRET_ID, AGENT_DOMAIN,
+        ADMINS(comma), READERS(comma).
 """
 from __future__ import annotations
 import json, os, secrets, string, subprocess, sys, pathlib
 
-POOL_ID = os.environ.get("POOL_ID", "$COGNITO_USER_POOL_ID")
+POOL_ID = os.environ.get("POOL_ID") or os.environ.get("COGNITO_USER_POOL_ID")
 REGION = os.environ.get("REGION", "eu-west-1")
 SECRET_ID = os.environ.get("SECRET_ID", "spec-server-dev/agent-credentials")
 DOMAIN = os.environ.get("AGENT_DOMAIN", "agents.spec-server.internal")
+
+
+def _require_pool_id() -> bool:
+    """Fail fast (before any AWS call or output) if POOL_ID is unset/empty.
+
+    No placeholder default is substituted — a silent misconfiguration here
+    would enrol/mutate users against the wrong Cognito user pool. Returns
+    True/False (rather than raising) so the call site can `return 2` like every
+    other guard in `main()`, instead of mixing exit styles."""
+    if not POOL_ID:
+        print(
+            "POOL_ID is not set (COGNITO_USER_POOL_ID fallback also unset). Export "
+            "the Cognito user-pool id before running this script — it is in the "
+            "gitignored .env (POOL_ID or COGNITO_USER_POOL_ID), or: "
+            "terraform -chdir=infra/terraform output cognito_user_pool_id",
+            file=sys.stderr,
+        )
+        return False
+    return True
 
 
 def _names(env: str, default: str) -> set[str]:
@@ -163,6 +186,11 @@ def main() -> int:
               "ADMINS/READERS — refusing, because they would be enrolled as "
               f"{GROUP_WRITE} by default. Fix the spelling, or classify them explicitly.",
               file=sys.stderr)
+        return 2
+
+    # Config guards above are pure/local; this is the last check before the first
+    # actual AWS call (secretsmanager get-secret-value, next).
+    if not _require_pool_id():
         return 2
 
     sec = json.loads(
