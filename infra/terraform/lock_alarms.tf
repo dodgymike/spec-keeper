@@ -154,6 +154,15 @@ resource "aws_cloudwatch_metric_alarm" "lock_anomalies" {
   # arrival: no delivered message was ever read. Spam filtering, and a human
   # actually seeing the mail, remain UNPROVEN by that check.
   #
+  # That statement was subsequently NARROWED with an aws:SourceAccount condition
+  # (security P1), and the narrowing was re-verified live on 2026-08-15 rather
+  # than reasoned about: with the condition applied, a forced set-alarm-state
+  # recorded "Successfully executed action" in this alarm's history and moved the
+  # topic's SNS metrics (Published 1, Delivered 1, Failed 0). So the condition
+  # does NOT break the CloudWatch -> SNS path — CloudWatch does populate
+  # aws:SourceAccount with the alarm's own account. The same METRIC-not-inbox
+  # caveat above still applies to that re-check.
+  #
   # !! Do not remove, or narrow, that statement while this alarm_actions line !!
   # !! exists, without re-verifying delivery.                                 !!
   # The failure mode is SILENT: the publish is denied, the notification is

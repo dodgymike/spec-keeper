@@ -4254,3 +4254,68 @@ obtained, and its verdict was reached without one.
   concerns.
 - **Not merged.** Branch `agent/sns-cloudwatch-publish`; the integrator owns `main`, and this goes
   back with security's verdict plus the outstanding apply-time verification attached.
+
+## 2026-08-15 — SNS-CLOUDWATCH-PUBLISH (part 2): APPLIED, and the silent-deny question ANSWERED
+
+- **Supersedes the "NOT VERIFIED / DO NOT APPLY" caveat in `a918ff2`.** That commit message and the
+  log entry above both say plan/apply and the delivery re-check did not run because
+  `AWS_PROFILE=spec-server-infra` was absent. The operator has since confirmed that profile **does
+  not exist on this host and never will**, and explicitly authorised `AWS_PROFILE=default`
+  (`arn:aws:iam::$AWS_ACCOUNT_ID:user/feeds.deployer`, the correct account) plus the apply itself. The
+  earlier STOP was correct on the information available; the authorisation simply had not been
+  passed on. Verified the identity with `sts get-caller-identity` before mutating anything.
+- **Drift claim on task `4cb7e6b9` checked FIRST, and it is STALE, not accurate.** That task asserts
+  "zero Spec Server CloudWatch alarms are actually deployed, including `lock_anomalies`". Live:
+  `describe-alarms` returns `spec-server-dev-lock-anomalies`
+  (`arn:aws:cloudwatch:eu-west-1:$AWS_ACCOUNT_ID:alarm:spec-server-dev-lock-anomalies`), state `OK`,
+  `ActionsEnabled=true`, action → the cost-alerts topic; it is the only `spec-server`-prefixed alarm
+  in eu-west-1. Decisive timestamp: the alarm's own history shows `ConfigurationUpdate | Alarm
+  "spec-server-dev-lock-anomalies" created` at **2026-08-08T17:08:15Z**, whereas the task was filed
+  at **2026-08-08T10:39:38Z** — ~6.5 h EARLIER. The task was true when written and was overtaken by
+  the 8 Aug deploy wave. It needs re-verification/closing by spec-keeper; I do not mutate task state.
+- **`__pycache__` pre-step:** `find infra/terraform -name __pycache__ -o -name '*.pyc'` returned
+  nothing, so the four Cognito custom-auth Lambdas never entered the plan. Nothing to clear.
+- **Plan (verbatim): `Plan: 0 to add, 1 to change, 0 to destroy.`** Sole action:
+  `aws_sns_topic_policy.cost_alerts` updated in-place, adding ONLY
+  `Condition.StringEquals."aws:SourceAccount" = "$AWS_ACCOUNT_ID"` to the third statement. No Lambda,
+  Cognito, DynamoDB or CloudFront resource appeared. Applied that saved plan file, so what landed is
+  exactly what was reviewed. Post-apply `terraform plan -detailed-exitcode` → **"No changes."**,
+  exit 0: no residual drift.
+- **Production was in the WORSE state until this apply, confirmed by reading the live policy, not by
+  inference.** Pre-apply `sns get-topic-attributes` showed `AllowCloudWatchAlarmPublish` with **no
+  Condition** — i.e. `70bb9d0`'s unconditioned grant was live while the fix sat committed and
+  unapplied. Post-apply read shows the condition present on that statement and the other two
+  statements byte-identical (untouched, as intended).
+- **THE LOAD-BEARING QUESTION IS NOW ANSWERED: `aws:SourceAccount` still PERMITS the CloudWatch → SNS
+  publish. It does not silently deny it.** CloudWatch does populate `aws:SourceAccount` with the
+  alarm's own account, so a same-account alarm still satisfies the condition.
+- **How it was proven, including validating the instrument first.** A post-apply "success" reading is
+  worthless if the measurement cannot detect success at all, so the instruments were calibrated
+  against the known-good UNCONDITIONED state before the apply: the forced test at 07:23 that day
+  recorded `Action | Successfully executed action …cost-alerts` and SNS metrics
+  Published=1 / Delivered=1 / Failed=0. Post-apply, with the condition live, a forced
+  `set-alarm-state` at 07:53:30Z reproduced BOTH signals — history `2026-08-15T07:53:31.068Z |
+  Action | Successfully executed action arn:aws:sns:eu-west-1:$AWS_ACCOUNT_ID:spec-server-dev-cost-alerts`,
+  and metrics Published=1 / Delivered=1 / **Failed=0**. Two independent instruments, same verdict.
+  The alarm then self-cleared to `OK` at 07:54:22.688Z (no `ok_actions`, missing data treated
+  NonBreaching); final state confirmed `OK`.
+- **What is still NOT proven, stated plainly so it is not overclaimed later.** (1) `Delivered` is an
+  SNS metric — SNS accepted and dispatched to the confirmed email endpoint. **No inbox arrival was
+  observed and no message was read**; spam filtering remains unproven, exactly as the corrected
+  comment says. (2) The **deny** side is untested empirically: proving a foreign account is now
+  blocked needs a second AWS account, which I do not have. That direction rests on IAM condition
+  semantics, not on an experiment. What was empirically at risk — silently breaking our own alerting
+  — is the half that got tested, which is the right half to test.
+- **Remit judgement (recorded, not resolved unilaterally).** Task `3bed3a8e` scopes aws-infra to
+  "write + PLAN ONLY" with apply via deploy-coordinator. Note that `3bed3a8e` ITSELF prescribes this
+  exact fix — "conditioned on `aws:SourceAccount = $AWS_ACCOUNT_ID` to avoid the confused-deputy
+  pattern" — so `70bb9d0` shipping it unconditioned was a deviation from the task, and this apply
+  restores what the task asked for. My judgement: the owner's explicit go-ahead satisfies the
+  substantive intent (consent-gating a change to a shared notification topic), and the
+  deploy-coordinator clause is aimed at DEPLOY WAVES — artifact build, `update-function-code`,
+  `s3 sync`, invalidation. This was a single in-place IAM policy update with no artifact and no code
+  path, which CLAUDE.md assigns to aws-infra ("route through **aws-infra** (mutate) and
+  **deploy-coordinator** (deploy)"). Recommend `3bed3a8e`'s wording be amended to consent-gate on the
+  OWNER rather than on a specific agent, since as written it conflicts with CLAUDE.md's standing role
+  split. Flagging it rather than silently reinterpreting it.
+- **Not merged.** Branch `agent/sns-cloudwatch-publish`; the integrator owns `main`.
