@@ -143,10 +143,19 @@ resource "aws_cloudwatch_metric_alarm" "lock_anomalies" {
   # policy and retains no account-owner statement, so every publisher must be
   # named explicitly; the AllowCloudWatchAlarmPublish statement added there with
   # the owner's sign-off grants SNS:Publish to cloudwatch.amazonaws.com and is
-  # what makes this alarm action deliver. Delivery was verified end-to-end (a
-  # forced set-alarm-state produced a real email), not merely inspected.
+  # what makes this alarm action deliver.
   #
-  # !! Do not remove that statement while this alarm_actions line exists. !!
+  # What was actually MEASURED when that grant went in, stated precisely because a
+  # future reader will otherwise treat it as proof and not re-test: a forced
+  # set-alarm-state drove this alarm to ALARM, the alarm's history recorded its
+  # SNS action as succeeded, and the topic's SNS delivery metrics moved
+  # accordingly. That is strong evidence that SNS ACCEPTED and dispatched the
+  # publish — i.e. the policy grant works. It is a METRIC, not an observed inbox
+  # arrival: no delivered message was ever read. Spam filtering, and a human
+  # actually seeing the mail, remain UNPROVEN by that check.
+  #
+  # !! Do not remove, or narrow, that statement while this alarm_actions line !!
+  # !! exists, without re-verifying delivery.                                 !!
   # The failure mode is SILENT: the publish is denied, the notification is
   # dropped, and the alarm still shows ALARM in the console — it looks monitored
   # and is not. depends_on below makes the ordering explicit so the grant is in

@@ -4192,3 +4192,65 @@ obtained, and its verdict was reached without one.
   task's status stays `superseded` — it does not revert to `todo`; move it back explicitly with
   `POST /tasks/<id>/status {"status":"todo"}` if you want it worked on again." No new section created.
 - **Not merged.** Branch `agent/dynamo-rel-mirror-delete`; the integrator owns `main`.
+
+## 2026-08-15 — SNS-CLOUDWATCH-PUBLISH: scope the CloudWatch publish grant to this account (security P1)
+
+- **Task.** Follow-up on branch `agent/sns-cloudwatch-publish` (`70bb9d0`), which added an
+  `AllowCloudWatchAlarmPublish` statement to the cost-alerts SNS topic policy so
+  `aws_cloudwatch_metric_alarm.lock_anomalies` could actually deliver. **security returned
+  CHANGES-REQUIRED (P1)** on that commit; this entry records that gate and the fix. Base pre-flight:
+  `main` (`f0abc1c`) IS an ancestor of HEAD — base current, no rebase needed.
+- **Why the verdict changed.** The original comment justified leaving the grant unconditioned on the
+  premise that an attacker must first *learn* the topic ARN. That premise is false:
+  `github.com/dodgymike/spec-keeper` is **public**, `CLAUDE.md:59` on pushed `origin/main` names the
+  account (`$AWS_ACCOUNT_ID`) and region (`eu-west-1`), and the topic name is `local.name_prefix`
+  (`variables.tf:55`) + `budgets.tf:17`. The ARN reconstructs from the repo's own contents with zero
+  reconnaissance. I verified all three of these facts directly rather than taking them on report.
+- **The attack.** Any party with an AWS account and nothing else creates an eu-west-1 alarm in THEIR
+  account with `alarm_actions` at our topic, then `set-alarm-state` with arbitrary
+  `AlarmName`/`AlarmDescription`/`NewStateReason` (~1KB) — free, instant, no real metric, delivered
+  from genuine SNS infrastructure passing SPF/DKIM/DMARC. Phishing surface first, alarm fatigue
+  second; the fatigue path reconstructs the exact "looked monitored and was not" failure the grant
+  was added to fix, disguised as the owner's own choice to mute.
+- **Consistency argument rejected, correctly.** The three grants are not equal-risk peers. Budgets
+  and Cost Anomaly fire off billing state with templated content and cannot be triggered on demand;
+  the CloudWatch grant is the only one with an instant, free, arbitrary-text trigger. "Match the
+  file's style" also inverts the module's ACTUAL convention, which is to scope —
+  `reaper.tf:422` and `cognito.tf:619` both already use `aws:SourceAccount` +
+  `data.aws_caller_identity.current.account_id`, and `cloudfront.tf:354` uses `AWS:SourceArn`.
+  `budgets.tf` is the outlier, not the standard.
+- **Fix** (`infra/terraform/budgets.tf`, `AllowCloudWatchAlarmPublish` ONLY): added an
+  `aws:SourceAccount` `StringEquals` condition bound to
+  `data.aws_caller_identity.current.account_id` (already declared, `main.tf:38`), and replaced the
+  "Deliberately UNCONDITIONED" paragraph with the real reasoning. **`aws:SourceAccount`, not
+  `aws:SourceArn`**: SourceArn needs an edit per new alarm and a forgotten edit fails SILENTLY,
+  which is the precise trap this grant exists to close.
+- **The other two statements deliberately untouched.** Narrowing Budgets / Cost Anomaly risks
+  silently breaking COST alerting in a way that cannot be force-triggered to confirm. Filed P2,
+  needs its own change and its own verification; the comment now says so explicitly so a reader does
+  not assume this change covered them.
+- **Two overclaims corrected in `infra/terraform/lock_alarms.tf`,** now load-bearing because a reader
+  would otherwise not re-test. (1) `:146-147` claimed delivery was verified end-to-end "(a forced
+  set-alarm-state produced **a real email**)". What was actually measured was alarm history + SNS
+  delivery metrics — strong evidence SNS ACCEPTED and dispatched the publish, but a metric, **not an
+  observed inbox arrival**; spam filtering and a human reading it were never proven. The comment now
+  states only what was measured. (2) `:149` "Do not remove that statement" read as *do not touch*,
+  with no carve-out for narrowing — mildly deterring this very fix; now "Do not remove, **or
+  narrow**, ... without re-verifying delivery."
+- **VERIFICATION INCOMPLETE — BLOCKED, and this branch must NOT be applied or merged as verified.**
+  Credential-free checks pass: `terraform validate` → "Success! The configuration is valid" (so the
+  condition block and the `data.aws_caller_identity` reference resolve), and `terraform fmt` reports
+  no drift in my edits. But `terraform plan`, `apply`, and the forced `set-alarm-state` delivery
+  re-check **did not run**: the mandated `AWS_PROFILE=spec-server-infra` **is not configured on this
+  host** (only `default` = `arn:aws:iam::$AWS_ACCOUNT_ID:user/feeds.deployer`, and `contextflows`). The
+  standing rule is that a missing `spec-server-infra` is a STOP, and mutating production infra under
+  `feeds.deployer` would breach it — a `plan` alone would also take the real DynamoDB state lock. So
+  the empirical question that matters — **does the `aws:SourceAccount` condition still permit the
+  CloudWatch → SNS publish, or does it silently deny it?** — is UNANSWERED. That failure mode is
+  exactly the silent one this alarm exists to detect, so it must be settled before apply.
+- **Pre-existing, NOT fixed here (out of scope, filed instead):** `terraform fmt` wants
+  `lock_alarms.tf:112` (`alarm_name` alignment) changed. It is unformatted on `main` too, so it is
+  not from this branch; folding it into a security branch under integrator scrutiny would mix
+  concerns.
+- **Not merged.** Branch `agent/sns-cloudwatch-publish`; the integrator owns `main`, and this goes
+  back with security's verdict plus the outstanding apply-time verification attached.

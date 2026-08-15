@@ -63,12 +63,39 @@ data "aws_iam_policy_document" "cost_alerts_publish" {
   # topic + a second email subscription the owner would have to confirm. Without
   # this statement that alarm's notification is denied and silently dropped.
   #
-  # Deliberately UNCONDITIONED, to match the two statements above. An
-  # aws:SourceArn / aws:SourceAccount condition scoping the grant to alarms in
-  # this account would be tighter, but applying it to this statement alone would
-  # leave three statements in two different styles and imply the other two were
-  # scoped when they are not. Tightening all three consistently is tracked as a
-  # separate change.
+  # SCOPED to this account, because this topic's ARN is PUBLIC-DERIVABLE and so
+  # confers no obscurity whatsoever: github.com/dodgymike/spec-keeper is a public
+  # repo, CLAUDE.md on origin/main names both the account and the region, and the
+  # topic name is "${local.name_prefix}-cost-alerts" — local.name_prefix is at
+  # variables.tf:55 and the name is at line 17 of this file. The ARN reconstructs
+  # from the repository's own contents with zero reconnaissance.
+  #
+  # Unscoped, a grant to cloudwatch.amazonaws.com is therefore exploitable by any
+  # party holding nothing but an AWS account: create an eu-west-1 alarm in THEIR
+  # account with alarm_actions pointing at this topic, then call set-alarm-state
+  # to push attacker-chosen AlarmName / AlarmDescription / NewStateReason text
+  # (~1KB) at the owner — free, instant, requiring no real metric, and arriving
+  # from genuine SNS infrastructure that passes SPF/DKIM/DMARC into an inbox
+  # trained to trust this topic. That is a phishing channel first and alarm
+  # fatigue second; the fatigue path reconstructs the exact "looked monitored and
+  # was not" failure this grant was added to FIX, disguised as the owner's own
+  # decision to mute a noisy topic.
+  #
+  # aws:SourceAccount, NOT aws:SourceArn, deliberately. SourceArn would need an
+  # edit for every new alarm that targets this topic, and a forgotten edit fails
+  # SILENTLY — publish denied, notification dropped, alarm still showing ALARM in
+  # the console — which is precisely the trap this statement exists to close.
+  # Account scope needs no per-alarm edit and still excludes every third-party
+  # account, which is the actual threat here.
+  #
+  # The two statements ABOVE are NOT yet scoped, and that is not an endorsement of
+  # leaving them so. They are genuinely lower-consequence — Budgets and Cost
+  # Anomaly fire off this account's own billing state with templated content and
+  # cannot be triggered on demand by an outsider — whereas this statement is the
+  # only one with an instant, free, arbitrary-text trigger. Narrowing them risks
+  # silently breaking COST alerting, which (unlike an alarm) cannot be
+  # force-triggered to confirm. They need their own change with its own
+  # verification; do not assume this one covered them.
   statement {
     sid     = "AllowCloudWatchAlarmPublish"
     effect  = "Allow"
@@ -80,6 +107,12 @@ data "aws_iam_policy_document" "cost_alerts_publish" {
     }
 
     resources = [aws_sns_topic.cost_alerts.arn]
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:SourceAccount"
+      values   = [data.aws_caller_identity.current.account_id]
+    }
   }
 }
 
