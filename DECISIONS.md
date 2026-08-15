@@ -2515,3 +2515,77 @@ mandatory for migration/table/queue numbers; this decision just states plainly t
 the same class of resource and get the same treatment. `spec-keeper` should default to reservation +
 grep for every future multi-task filing under a shared prefix, not just when a collision is
 suspected.
+## DEC-SEC-HISTORY — 2026-08-15 — History rewrite (force-push purge) considered and DECLINED
+
+**Context.** The AWS account id (`$AWS_ACCOUNT_ID`), the Cognito user-pool id
+(`$COGNITO_USER_POOL_ID`), and the Cognito UI app-client id landed in tracked files on pushed
+`origin/main` on 22 July. Once the removal-from-tracked-files hygiene work landed (stop future
+publication), the natural next question was raised: should the repository's git history itself be
+rewritten (`git filter-repo`/BFG + force-push) to strip the values retroactively? The operator
+considered it and **declined**. Recording the decision — and, more importantly, the reasoning —
+so nobody re-proposes it later as an oversight.
+
+**Also corrected in the same pass: the severity ordering that made the pool/client-id removal look
+more urgent than it is.** The task that did that removal (`SEC-FIX-11`,
+`4a3b8c06-4095-462b-9e6c-05ec055849ad`) was originally filed P1 on the claim that the pool id
+alone is a directly reachable *unauthenticated auth surface* (`InitiateAuth`/`SignUp`/
+`ForgotPassword`), ranking it above the account id. That claim is false and has been corrected on
+the task itself (note attached, priority downgraded P1→P3): both values are public-by-design
+(served in the SPA bundle by Vite at build time; the pool id is every token's `iss` claim and
+sits behind its own unauthenticated JWKS URL; Terraform's own outputs call both clients "Public"),
+and the three named Cognito calls key on `ClientId`, not `UserPoolId`, so a bare pool id gates
+nothing. The false framing was raised in good faith by a security gate and was, separately,
+amplified to the operator as verified fact before anyone checked it — spec-keeper is the one that
+did that amplification and is recording it against itself here rather than only on the task. A
+draft `CLAUDE.md` rule asserting the wrong severity ordering was written and then refused before
+commit, specifically because a false rule in the hard-rules doc is durable and gets cited as
+authority — that refusal is the reason this correction is being recorded rather than silently
+dropped.
+
+**Decision.** Do **not** rewrite history to remove the account id / pool id / client id. Reasons,
+in order of weight:
+
+1. **It would not achieve its stated goal.** `origin/main` has carried these values since 22 July.
+   Anyone who cloned, forked, or scraped the repo already has them; GitHub keeps unreferenced
+   objects reachable for a retention window and forks keep them indefinitely regardless of what
+   happens to `origin/main`. A force-push changes what a *new* reader sees from that point forward;
+   it does not un-publish what is already out.
+2. **None of the three identifiers are secrets.** The account id is P3 severity and appears in
+   every ARN the project has ever emitted (logs, `AGENT_LOG.md`, terraform state, IAM policies) —
+   scrubbing it from git history while leaving it in dozens of other places would be theatre. The
+   pool id and app-client id are public-by-design client identifiers (see correction above) — not
+   secrets under any threat model, rotated or not.
+3. **The genuinely exploitable finding found en route was unrelated to any of the three
+   identifiers**, and was fixed directly instead: the SNS `AllowCloudWatchAlarmPublish` grant on
+   the cost-alerts topic was unconditioned, letting any AWS account force a "for-free, on-demand,
+   arbitrary-text" publish once it reconstructed the topic ARN (trivial, since the account id was
+   never actually secret — see point 2). Fixed by scoping the grant with an `aws:SourceAccount`
+   condition (`infra/terraform/budgets.tf`), applied, and verified by a forced `set-alarm-state`
+   before AND after the change (Published=1/Delivered=1/Failed=0 both times, condition confirmed
+   non-blocking). Rotating the pool id would not have touched this at all.
+4. **The cost is real and non-trivial.** 9 commits carry one or more of the three values on `main`.
+   Rewriting them rewrites every descendant commit — at last count, 271 commits, 85 branches, and
+   38 worktrees would need to be recreated or rebased onto the new history. Worse: **every
+   `commit_sha` recorded on the ~179 tasks already marked `done` in the backlog becomes a dangling
+   reference** the moment the commits it points at are rewritten — exactly the class of
+   unresolvable, silently-broken reference this project spent the preceding week fixing elsewhere
+   (task-ident prefix resolution, relation-mirror cleanup on delete, stale-base worktree detection).
+   Trading a real, large, self-inflicted breakage for a purely cosmetic gain is not a good trade.
+
+**What was done instead (the containment that actually helps):**
+- Stopped future publication — the two script defaults that silently fell back to the live
+  production pool id now fail fast instead (`SEC-FIX-11`, merged).
+- Scoped the one identifier-adjacent finding that was genuinely exploitable — the unconditioned SNS
+  grant — directly at the resource, and verified the fix empirically rather than by inspection
+  alone (forced delivery test, both before and after).
+- A mechanical guard against reintroduction is filed as a follow-up, deliberately wired into
+  CI-on-the-merge-result rather than only a pre-commit hook, because this repo's
+  `merge=union` attribute on append-only docs (`AGENT_LOG.md`, `DECISIONS.md`) can reintroduce a
+  literal value at merge time in a way a pre-commit-only guard would never see.
+
+**Consequences.** The three identifiers remain readable in `git log`/`git show` on every existing
+clone and on `origin/main`'s history forever; this is accepted, not overlooked. If a genuine
+secret (a password, a private key, a Fernet key) is ever committed, the calculus is different —
+that would justify a rewrite despite the cost, because a live-usable credential does not degrade
+with age the way a bare identifier does. None of the three values discussed here are in that
+class.
