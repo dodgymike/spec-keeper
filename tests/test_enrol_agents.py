@@ -130,9 +130,31 @@ def test_targeted_run_of_a_classified_agent_is_allowed():
     `enrol_agents.py backlog-triage` must not trip the guard merely because the
     default ADMINS (spec-keeper, aws-infra) are absent from a one-name roster.
     Getting past the guards means reaching the missing `aws` binary, not exit 2.
+
+    POOL_ID is set here (unlike the guard tests above) because it is now a
+    separate, REQUIRED config check — checked only after the classification
+    guards below pass, and still before the first real AWS call — not one of
+    the classification guards this test exercises.
     """
-    r = _run({"READERS": "backlog-triage"}, "backlog-triage")
+    r = _run({"READERS": "backlog-triage", "POOL_ID": "eu-west-1_test00000"}, "backlog-triage")
     assert r.returncode != 2, f"guard wrongly rejected a valid targeted run: {r.stderr}"
+
+
+def test_guard_rejects_missing_pool_id_after_classification_passes():
+    """POOL_ID has no baked-in default (public repo) and is REQUIRED.
+
+    Checked after the classification guards (so those keep failing on their own
+    message first) but still before any AWS call."""
+    r = _run({"READERS": "backlog-triage"}, "backlog-triage")
+    assert r.returncode == 2, r.stderr
+    assert "POOL_ID is not set" in r.stderr
+    assert "COGNITO_USER_POOL_ID" in r.stderr
+
+
+def test_guard_rejects_empty_string_pool_id():
+    r = _run({"READERS": "backlog-triage", "POOL_ID": ""}, "backlog-triage")
+    assert r.returncode == 2, r.stderr
+    assert "POOL_ID is not set" in r.stderr
 
 
 # --------------------------------------------------------------------------- #
