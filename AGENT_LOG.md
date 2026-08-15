@@ -4192,3 +4192,69 @@ obtained, and its verdict was reached without one.
   task's status stays `superseded` — it does not revert to `todo`; move it back explicitly with
   `POST /tasks/<id>/status {"status":"todo"}` if you want it worked on again." No new section created.
 - **Not merged.** Branch `agent/dynamo-rel-mirror-delete`; the integrator owns `main`.
+
+## 2026-08-15 — feature-runner — SEC-FIX-10 (AWS account ID out of tracked files)
+
+- **Task:** `62372333-4a40-4ce2-ba90-95ffee38b4d2` (`SEC-FIX-10`, P1, epic `SEC-ACCTID`), follow-up
+  to `a918ff2` (scoping the CloudWatch SNS publish grant). This repo is PUBLIC; the account ID plus
+  `eu-west-1` in tracked, pushed files is what lets an outsider reconstruct a resource ARN with zero
+  reconnaissance. The exploitable half was already fixed by scoping the grant — this task stops the
+  identifier being republished on every push.
+- **Full tracked-occurrence survey BEFORE the change** — grepped for the literal account ID
+  (redacted here; reproduce with `set -a; . ./.env; set +a; git grep -n "$AWS_ACCOUNT_ID" main`):
+  **11 hits across 6 files**, all markdown: `CLAUDE.md:73`; `AGENT_LOG.md:1807,1911,1923,2726`; `DECISIONS.md:688`;
+  `SECURITY_DEEPDIVE.md:5`; `ADMIN_2FA_DEEPDIVE.md:10`; `INVITES_EMAIL_PII_DEEPDIVE.md:6,73,164`.
+  A widened sweep for any bare 12-digit number and for `arn:aws:*:*:<12 digits>` across the whole
+  tracked tree found nothing further (`tests/test_crypto.py:247` uses the documentation-reserved
+  `123456789012`, left alone). AFTER: the same grep returns **zero** tracked hits — including in
+  this entry, which is why the survey above names the grep by variable and not by value.
+- **Mechanism.** Followed the existing `.env` / `.env.example` convention rather than inventing a
+  new one. Tracked files now write `$AWS_ACCOUNT_ID`; the real value lives only in the gitignored
+  `.env`. `.env.example` gains an `AWS_ACCOUNT_ID=` placeholder whose comment states plainly that it
+  is **not read by the application or by Terraform** — it exists so docs have a token to write — and
+  names the two ways to recover the value (`aws sts get-caller-identity`, `terraform output
+  account_id`).
+- **Terraform: NOTHING CHANGED, deliberately.** No tracked `.tf` contains the literal; the module
+  already derives it correctly from `data.aws_caller_identity.current.account_id`
+  (`main.tf:38`, used at `backend.tf:49`, `cognito.tf:591,619`, `invites.tf:119`, `reaper.tf:120,423`,
+  `signups.tf:172`, `outputs.tf:13`). The two files that do hold account-specific values —
+  `infra/terraform/terraform.tfvars` and `backend.hcl` — are already gitignored, and their tracked
+  `*.example` twins use placeholders (`spec-server-tfstate-REPLACE_WITH_SUFFIX`). Removing anything
+  here would have broken a working deploy path for no gain.
+- **Nothing tracked needs the literal to function.** Checked `scripts/`, `.claude/agents/`, `app/`,
+  `infra/`: no code or agent definition reads the account ID. The deploy/audit paths resolve it at
+  runtime from ambient credentials (`AWS_PROFILE=default` → `aws sts get-caller-identity`), which is
+  unaffected. The only consumers of the redacted text were human/agent READERS of prose.
+- **Honesty — what this does NOT do.** The account ID **remains in this repo's git history** and on
+  any already-pushed `origin/main`. This change stops FUTURE publication only; it is not removal.
+  Purging history is filed separately and unclaimed: `SEC-FIX-11` /
+  `2e933925-b775-420d-b66a-5d6ec34d664c` (P2, `needs-human-signoff`).
+- **Known caveat (raised to the gates).** `AGENT_LOG.md`, `DECISIONS.md` and `*_DEEPDIVE.md` carry
+  `merge=union` (`.gitattributes`). Union-merging a hunk that BOTH sides changed keeps both sides —
+  so if a concurrent branch edits one of the redacted lines, the merge can reintroduce the literal.
+  The redacted lines are old and far from the append point, so a conflicting hunk is unlikely, but
+  the guard is the `proof_cmd` grep re-run after merge, not the merge strategy.
+- **Gates.** reviewer + security (CLAUDE.md is not docs-only here). `data-reviewer` /
+  `reliability-reviewer` NOT required and NOT run — justified: no change under `app/storage/**`,
+  `app/models.py`, or any migration. `ui-reviewer` not required: no UI change.
+- **Consumer-facing surface (definition-of-done proof).** Two, both under pre-existing sections.
+  (1) File `CLAUDE.md`, pre-existing section `## Secrets & safety (hard rules)`, bullet added
+  directly under the existing "Never commit real secrets" bullet: "**Never write the AWS account ID
+  into a tracked file.** ... Write `$AWS_ACCOUNT_ID` in docs/logs/deep-dives; the real value lives
+  only in the gitignored `.env` ... Terraform must derive it from
+  `data.aws_caller_identity.current.account_id`". (2) File `.env.example`, the knob list every
+  operator copies to `.env`, new `AWS_ACCOUNT_ID=` entry with the provenance comment. No new
+  top-level section created in either.
+- **Not merged.** Branch `agent/acct-id-out-of-tracked`; the integrator owns `main`.
+- **Post-gate corrections (all four gate runs APPROVED `fdfb493`; these are their non-blocking
+  nits, folded in before the amend).** (1) The survey bullet above said "7 files"; it is **6** —
+  both reviewer and security caught the miscount, and a wrong count in the very entry documenting
+  an audit is the sort of small untruth this task exists to stop, so it was corrected rather than
+  left. (2) The bullet cited a command (`git grep -n "$AWS_ACCOUNT_ID"`) that is not what was run
+  and matches everything in an unset shell — it now says it grepped for the literal and gives a
+  reproducible form that sources `.env` first. (3) `INVITES_EMAIL_PII_DEEPDIVE.md:73` shows the
+  OUTPUT of `aws sts get-caller-identity` in a fenced block, where `$AWS_ACCOUNT_ID` reads as
+  though the API returned a variable name; that one site uses `<account-id>` instead. Prose keeps
+  `$AWS_ACCOUNT_ID`, which names the `.env` key. (4) `.env.example` now records that this project
+  has only ever used ONE account, so the late-binding token denotes the same account in historical
+  entries — the gap reviewer raised about redacting a point-in-time record with a live variable.

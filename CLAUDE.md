@@ -70,7 +70,8 @@ Landing on `main` is **not** shipping — deploying is a separate, explicitly au
 production deployment):
 
 - **API (source of truth):** `https://api.spec.elasticninja.com` — Cloudflare-fronted API Gateway →
-  Cognito-JWT-validated Lambda → DynamoDB (`eu-west-1`, account `$AWS_ACCOUNT_ID`). Backlog under
+  Cognito-JWT-validated Lambda → DynamoDB (`eu-west-1`, account `$AWS_ACCOUNT_ID` — the real value
+  lives in the gitignored `.env`, never in a tracked file; see `.env.example`). Backlog under
   project slug `spec-server`.
 - **Dashboard:** `https://spec.elasticninja.com` (React SPA; humans sign in with Cognito passkeys /
   email-OTP via invite).
@@ -336,6 +337,13 @@ MUST always have **feature parity and identical observable behaviour**. This is 
 ## Secrets & safety (hard rules)
 
 - Never commit real secrets. `.env` is gitignored; `.env.example` documents the knobs.
+- **Never write the AWS account ID into a tracked file.** This repo is PUBLIC, and the account ID
+  plus the region is what lets an outsider reconstruct a resource ARN (e.g. the cost-alerts SNS
+  topic) with zero reconnaissance. Write `$AWS_ACCOUNT_ID` in docs/logs/deep-dives; the real value
+  lives only in the gitignored `.env` (see `.env.example`). Terraform must derive it from
+  `data.aws_caller_identity.current.account_id` (`infra/terraform/main.tf:38`), never a literal.
+  Note: the ID remains in this repo's git HISTORY until a separate history-rewrite task; this rule
+  stops FUTURE publication only.
 - The optional `API_KEYS` bearer auth is for shared deployments; the default (empty) is local-only.
 - Agents authenticate as Cognito **users** (via `USER_PASSWORD_AUTH`, no client secret) — the old
   M2M client_credentials clients were retired. Their usernames/passwords live in the

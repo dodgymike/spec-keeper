@@ -70,7 +70,7 @@ encoding.
 ### Commands run (all read-only)
 
 ```
-aws sts get-caller-identity                     # $AWS_ACCOUNT_ID, user/feeds.deployer
+aws sts get-caller-identity                     # <account-id>, user/feeds.deployer
 aws dynamodb describe-table --table-name spec-server-dev-invites
 aws dynamodb describe-table --table-name spec-server-dev-signups
 aws dynamodb scan --table-name spec-server-dev-invites --select COUNT [--filter-expression ...]
