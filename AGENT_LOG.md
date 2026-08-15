@@ -3425,6 +3425,64 @@ Claude-Session: https://claude.ai/code/session_01MZTZvvdGZHimCTEj1KJmEd
 - **Not committed to `main`:** per explicit instruction (an earlier spec-keeper run committed to
   `main` by mistake), this log entry was written in its own worktree/branch
   (`spec-keeper/sec-reverify-log-2026-08-07`) rather than the shared working tree.
+## 2026-08-08 — spec-keeper — filed 6 backlog tasks from review of branch `agent/task-ident-prefix`
+
+- **What:** filed six new backlog tasks against the deployed `spec-server` project from a review of
+  branch `agent/task-ident-prefix` (the prefix-resolution work tracked by `a94e20ec`, in progress,
+  owner `feature-runner`). No code or docs changed by this task — spec-keeper mutates the backlog
+  only. Duplicate-checked first: pulled every `todo`/`in_progress`/`blocked`/`done` task (96 + 6 + 1
+  + 174 = 277) and keyword-scanned title+description for each finding before filing; none matched an
+  existing task, so all six are net-new.
+  - `a476c215-b7bb-44f4-9f58-6c9f2a462a18` (P0, `storage`, position 1000.0) — `delete_task` leaves
+    ghost `#RELIN#` relation-mirror edges on DynamoDB on **every** successful delete, not just a
+    crash-window edge case: the child sweep scopes to `begins_with(TASK#<deleted-pubid>)`, but
+    mirror items live under the *neighbour* task's partition, so they're outside that prefix and
+    survive. Postgres cascades these away via FK; this is a live parity divergence in ordinary
+    production operation. Noted the interaction with `agent/task-ident-prefix`: stopping orphaned
+    children from counting as prefix matches is correct but (per that branch's own author) "converts
+    a loud bug into a silent one" — spurious 409s were the only operator-visible symptom of orphans
+    before that fix.
+  - `2a2875ad-a8f8-4d61-9ecd-2beb33db35db` (P0, `storage`, position 1000.0) — the reconciler:
+    existing production data already has ghost `#RELIN#` items from the bug above, so the forward
+    fix alone doesn't clean up what's already there. Related to `a476c215` via a `follow_up` edge
+    (`POST .../tasks/a476c215.../relations {"target":"2a2875ad...","kind":"follow_up"}`, verified via
+    `GET .../tasks/a476c215.../relations` → `[{"direction":"outgoing","kind":"follow_up","task":
+    "2a2875ad-a8f8-4d61-9ecd-2beb33db35db"}]`) so the two are never read in isolation.
+  - `bef70131-a930-4355-9581-8f126f43f963` (P1, `storage`, position 1000.0) — `public_id` is
+    unvalidated on import: a non-canonical id prefix-resolves on Postgres but is invisible to
+    DynamoDB's canonical-UUID-shaped bounded Query. Flagged independently by both security and
+    data-reviewer during the same review; deliberately left unfixed here because tightening import
+    validation changes the import contract (payloads accepted today would start failing) — that's a
+    product decision needing its own review, not a drive-by fix. Related in the description (not a
+    server-side relation edge, since it's pre-existing) to `74c6484a-a877-4c9d-a18b-36728cf6e21f`
+    (POST /import re-pointing/resurrection defect), which covers adjacent /import-contract gaps.
+  - `c2c6dd61-ef3d-4813-8aff-4392208e0337` (P1, `storage`, position 1000.0) — the Postgres prefix
+    predicate (`cast(public_id AS TEXT) LIKE ...`) defeats the UUID btree index. **Measured**, not
+    estimated: 40,122 buffers and ~20ms at 40k rows, triggered by any stale/cross-project UUID —
+    exactly what a decision log full of old ids produces. Recorded two candidate fixes (early-return
+    on a full valid UUID; a `text_pattern_ops` index) and flagged that a new index needs a migration
+    number from the reservation dispenser, never read-max-plus-one.
+  - `4e1d1174-1791-4e64-a2b4-575cae9d8366` (P1, `storage`, position 1000.0) — `DELETE /tasks/{ident}`
+    accepts a fuzzy prefix with no second factor, which also makes a retried DELETE non-idempotent:
+    the retry can resolve a *different* task once the first is gone. The most destructive operation
+    on the server reachable by the least specific identifier it accepts. Proposed requiring a full
+    id or `If-Match` specifically on DELETE.
+  - `4cb7e6b9-1061-4ee0-b5ac-d2fe7ff6d2bf` (P1, `infra`, position 1000.0) — infrastructure drift:
+    zero Spec Server CloudWatch alarms are actually deployed, including `lock_anomalies`, which
+    **exists** in `infra/terraform/lock_alarms.tf`. Marked **consent-gated / do not dispatch** — an
+    apply to reconcile is `aws-infra`/`deploy-coordinator`-only under explicit operator
+    authorisation. Recorded the consequence: the seed-burn window and the ghost-relation sweep gap
+    above are exactly the events an alarm would surface, and nothing currently watches for them.
+- **Auth:** minted a Cognito access token via `scripts/agent_token.py` with
+  `AGENT_CREDENTIALS_SECRET=spec-server-dev/agent-credentials AGENT_USERNAME=spec-keeper` — signed
+  in cleanly, password/token never printed or logged.
+- **Chain:** spec-keeper only — these are backlog entries, not code changes; the
+  implementer/reviewer/security chain applies when each task is picked up, not to this filing step.
+  Item 5 additionally requires operator authorisation before any agent may act on it.
+- **Not committed to `main`:** per explicit instruction, this log entry was written in its own
+  worktree/branch (`spec-keeper/task-ident-prefix-review-findings`) rather than the shared working
+  tree.
+
 ## 2026-08-07 — task ca1b5695 — bound `agent`/`owner` on the TASK surface in characters AND bytes
 
 - **What / why:** `tasks.owner` is the tail of the DynamoDB GSI2 partition key `P#<slug>#OWN#<owner>`
