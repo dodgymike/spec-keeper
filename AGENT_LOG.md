@@ -4282,3 +4282,60 @@ obtained, and its verdict was reached without one.
   there and incident #4 lands in it. `c65c1eaa` — a one-line backstop in `CLAUDE.md` -> "Secrets &
   safety (hard rules)", deliberately deferred until the two in-flight `CLAUDE.md` branches land.
 - **Not merged.** Branch `agent/cred-stop-report`; the integrator owns `main`.
+
+## 2026-08-15 — spec-keeper: SEC-ACCTID label collision corrected — SEC-FIX-12..17 renumbered to SEC-ACCTID-1..6
+
+Six SEC-ACCTID follow-up tasks filed against the SEC-FIX-10 finding used hand-picked labels
+`SEC-FIX-12`..`SEC-FIX-17`. Every one collided with already-shipped, unrelated work already tracked
+in `main` under those exact labels — not just prose but source and Terraform:
+`SEC-FIX-12` (`app/config.py`, `tests/test_crypto.py` — Jira token-encryption key), `SEC-FIX-13`/
+`SEC-FIX-14` (`app/signup_ratelimit.py`, `infra/terraform/apigw.tf` — signup rate-limit / API-GW
+throttle), `SEC-FIX-15` (`infra/terraform/invites.tf`, `infra/terraform/signups.tf`), `SEC-FIX-16`/
+`SEC-FIX-17` (`app/blueprints/signup.py`, `app/__init__.py` — origin guard). This is exactly the
+hazard `POST /reservations` exists to close (CLAUDE.md: never hand-pick a number/label by reading
+the max and incrementing) — the rule was broken for a human-readable label instead of a migration
+number, same failure class.
+
+**Fix applied, via the API only (no source edited):**
+- Allocated 9 collision-free values from `POST /projects/spec-server/reservations
+  {"namespace":"task-key-SEC-ACCTID"}` (grepped the `SEC-ACCTID-` prefix against the repo first —
+  genuinely unused, unlike the exhausted `SEC-FIX-` space).
+- `key`/`display_id` is immutable via `PATCH /tasks/{id}` (`TaskPatch` in `app/schemas.py`
+  deliberately excludes it) — used the lossless JSON transport instead: `GET
+  .../export?format=json` → edit the 6 task objects' `key` in place → `POST .../import` with
+  `Content-Type: application/json`. Upserts by stable `public_id`, so UUIDs, owner, status, and
+  epic all stayed unchanged; only the label changed (`updated:6`, each task's `version` 1→2).
+  Verified post-import: all 6 public_ids now carry `SEC-ACCTID-1`..`SEC-ACCTID-6`, owner/status/epic
+  untouched.
+- Task `62372333-4a40-4ce2-ba90-95ffee38b4d2` (label `SEC-FIX-10`, still in progress, owner
+  `feature-runner`) was deliberately left unrenamed — already through reviewer + security, and its
+  commit/AGENT_LOG entry both carry its UUID, so the label reuse (vs. the unrelated 2026-07-24 UI
+  CSP `SEC-FIX-10`) does not create ambiguity in the record. Attached a note to that task instead,
+  recording the collision and the SEC-ACCTID-1..6 relabelling for anyone cross-referencing later.
+  `SEC-FIX-11` (history-purge follow-up, `2e933925-b775-420d-b66a-5d6ec34d664c`) collides
+  identically but is still `todo`/unclaimed and was left out of this pass — flagged as a candidate
+  for the same fix before it is claimed, since renumbering it now (unlike SEC-FIX-10) carries no
+  already-gated-work cost.
+- Recorded the corrected practice as `DECISIONS.md` → SEC-ACCTID-LABEL: task labels must be
+  allocated via `POST /reservations` (namespace convention `task-key-<PREFIX>`) and the candidate
+  prefix grepped against the repo before use, never hand-incremented — same rule as migration
+  numbers, extended explicitly to human-readable labels.
+
+**Three new follow-ups filed** (from the `reviewer`/`security` gate on SEC-FIX-10), same
+collision-free numbering:
+- `SEC-ACCTID-7` (P1, `69a6ed77-0b19-49d4-9e9b-a501fdbbbfec`) — mechanical guard against AWS
+  account-ID reintroduction, pattern-based (no hardcoded literal), wired into
+  `scripts/worktree_preflight.sh` AND `.github/workflows/ci.yml` run on the merge result (the
+  `merge=union` reintroduction happens at merge time, a commit-time-only guard can't see it).
+- `SEC-ACCTID-8` (P2, `a85881ea-8008-4d1c-9b56-c45ff90e09e1`) — `infra/README.md:43` stops
+  suggesting the account ID as a tfstate-bucket-suffix option; contradicts the new CLAUDE.md rule.
+- `SEC-ACCTID-9` (P3, `558070b9-38f0-4167-9260-79e0d907774b`) — mark terraform `output "account_id"`
+  `sensitive = true`; confirmed `terraform output account_id` on a named sensitive output still
+  works, so this doesn't break the documented recovery path.
+
+Proof: `curl -s $API/tasks?limit=1000 | jq '.[] | select(.epic_key=="SEC-ACCTID") | {key,public_id,version,status}'`
+shows 9 SEC-ACCTID-* tasks (1..9) plus the untouched SEC-FIX-10/-11 UUIDs; `git grep -n
+"SEC-ACCTID-[1-9]\b"` against tracked files shows zero PRE-EXISTING hits (only this log entry and
+the DECISIONS.md record reference them going forward).
+
+Not merged. Branch `spec-keeper/sec-acctid-label-fix`; the integrator owns `main`.
