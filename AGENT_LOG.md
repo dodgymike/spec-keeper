@@ -3425,6 +3425,64 @@ Claude-Session: https://claude.ai/code/session_01MZTZvvdGZHimCTEj1KJmEd
 - **Not committed to `main`:** per explicit instruction (an earlier spec-keeper run committed to
   `main` by mistake), this log entry was written in its own worktree/branch
   (`spec-keeper/sec-reverify-log-2026-08-07`) rather than the shared working tree.
+## 2026-08-08 — spec-keeper — filed 6 backlog tasks from review of branch `agent/task-ident-prefix`
+
+- **What:** filed six new backlog tasks against the deployed `spec-server` project from a review of
+  branch `agent/task-ident-prefix` (the prefix-resolution work tracked by `a94e20ec`, in progress,
+  owner `feature-runner`). No code or docs changed by this task — spec-keeper mutates the backlog
+  only. Duplicate-checked first: pulled every `todo`/`in_progress`/`blocked`/`done` task (96 + 6 + 1
+  + 174 = 277) and keyword-scanned title+description for each finding before filing; none matched an
+  existing task, so all six are net-new.
+  - `a476c215-b7bb-44f4-9f58-6c9f2a462a18` (P0, `storage`, position 1000.0) — `delete_task` leaves
+    ghost `#RELIN#` relation-mirror edges on DynamoDB on **every** successful delete, not just a
+    crash-window edge case: the child sweep scopes to `begins_with(TASK#<deleted-pubid>)`, but
+    mirror items live under the *neighbour* task's partition, so they're outside that prefix and
+    survive. Postgres cascades these away via FK; this is a live parity divergence in ordinary
+    production operation. Noted the interaction with `agent/task-ident-prefix`: stopping orphaned
+    children from counting as prefix matches is correct but (per that branch's own author) "converts
+    a loud bug into a silent one" — spurious 409s were the only operator-visible symptom of orphans
+    before that fix.
+  - `2a2875ad-a8f8-4d61-9ecd-2beb33db35db` (P0, `storage`, position 1000.0) — the reconciler:
+    existing production data already has ghost `#RELIN#` items from the bug above, so the forward
+    fix alone doesn't clean up what's already there. Related to `a476c215` via a `follow_up` edge
+    (`POST .../tasks/a476c215.../relations {"target":"2a2875ad...","kind":"follow_up"}`, verified via
+    `GET .../tasks/a476c215.../relations` → `[{"direction":"outgoing","kind":"follow_up","task":
+    "2a2875ad-a8f8-4d61-9ecd-2beb33db35db"}]`) so the two are never read in isolation.
+  - `bef70131-a930-4355-9581-8f126f43f963` (P1, `storage`, position 1000.0) — `public_id` is
+    unvalidated on import: a non-canonical id prefix-resolves on Postgres but is invisible to
+    DynamoDB's canonical-UUID-shaped bounded Query. Flagged independently by both security and
+    data-reviewer during the same review; deliberately left unfixed here because tightening import
+    validation changes the import contract (payloads accepted today would start failing) — that's a
+    product decision needing its own review, not a drive-by fix. Related in the description (not a
+    server-side relation edge, since it's pre-existing) to `74c6484a-a877-4c9d-a18b-36728cf6e21f`
+    (POST /import re-pointing/resurrection defect), which covers adjacent /import-contract gaps.
+  - `c2c6dd61-ef3d-4813-8aff-4392208e0337` (P1, `storage`, position 1000.0) — the Postgres prefix
+    predicate (`cast(public_id AS TEXT) LIKE ...`) defeats the UUID btree index. **Measured**, not
+    estimated: 40,122 buffers and ~20ms at 40k rows, triggered by any stale/cross-project UUID —
+    exactly what a decision log full of old ids produces. Recorded two candidate fixes (early-return
+    on a full valid UUID; a `text_pattern_ops` index) and flagged that a new index needs a migration
+    number from the reservation dispenser, never read-max-plus-one.
+  - `4e1d1174-1791-4e64-a2b4-575cae9d8366` (P1, `storage`, position 1000.0) — `DELETE /tasks/{ident}`
+    accepts a fuzzy prefix with no second factor, which also makes a retried DELETE non-idempotent:
+    the retry can resolve a *different* task once the first is gone. The most destructive operation
+    on the server reachable by the least specific identifier it accepts. Proposed requiring a full
+    id or `If-Match` specifically on DELETE.
+  - `4cb7e6b9-1061-4ee0-b5ac-d2fe7ff6d2bf` (P1, `infra`, position 1000.0) — infrastructure drift:
+    zero Spec Server CloudWatch alarms are actually deployed, including `lock_anomalies`, which
+    **exists** in `infra/terraform/lock_alarms.tf`. Marked **consent-gated / do not dispatch** — an
+    apply to reconcile is `aws-infra`/`deploy-coordinator`-only under explicit operator
+    authorisation. Recorded the consequence: the seed-burn window and the ghost-relation sweep gap
+    above are exactly the events an alarm would surface, and nothing currently watches for them.
+- **Auth:** minted a Cognito access token via `scripts/agent_token.py` with
+  `AGENT_CREDENTIALS_SECRET=spec-server-dev/agent-credentials AGENT_USERNAME=spec-keeper` — signed
+  in cleanly, password/token never printed or logged.
+- **Chain:** spec-keeper only — these are backlog entries, not code changes; the
+  implementer/reviewer/security chain applies when each task is picked up, not to this filing step.
+  Item 5 additionally requires operator authorisation before any agent may act on it.
+- **Not committed to `main`:** per explicit instruction, this log entry was written in its own
+  worktree/branch (`spec-keeper/task-ident-prefix-review-findings`) rather than the shared working
+  tree.
+
 ## 2026-08-07 — task ca1b5695 — bound `agent`/`owner` on the TASK surface in characters AND bytes
 
 - **What / why:** `tasks.owner` is the tail of the DynamoDB GSI2 partition key `P#<slug>#OWN#<owner>`
@@ -4557,3 +4615,344 @@ killed by exact name only. If an integrator run died unexplained around that tim
   CORS headers the integration returns, and `CORS_ORIGINS` is not in the Lambda environment at all.
   The knob is real for the local/self-hosted path. Widening `apigw.tf` is filed for `aws-infra`.
 - **Not merged.** The integrator owns `main`.
+
+## 2026-08-15 — spec-keeper: SEC-ACCTID label collision corrected — SEC-FIX-12..17 renumbered to SEC-ACCTID-1..6
+
+Six SEC-ACCTID follow-up tasks filed against the SEC-FIX-10 finding used hand-picked labels
+`SEC-FIX-12`..`SEC-FIX-17`. Every one collided with already-shipped, unrelated work already tracked
+in `main` under those exact labels — not just prose but source and Terraform:
+`SEC-FIX-12` (`app/config.py`, `tests/test_crypto.py` — Jira token-encryption key), `SEC-FIX-13`/
+`SEC-FIX-14` (`app/signup_ratelimit.py`, `infra/terraform/apigw.tf` — signup rate-limit / API-GW
+throttle), `SEC-FIX-15` (`infra/terraform/invites.tf`, `infra/terraform/signups.tf`), `SEC-FIX-16`/
+`SEC-FIX-17` (`app/blueprints/signup.py`, `app/__init__.py` — origin guard). This is exactly the
+hazard `POST /reservations` exists to close (CLAUDE.md: never hand-pick a number/label by reading
+the max and incrementing) — the rule was broken for a human-readable label instead of a migration
+number, same failure class.
+
+**Fix applied, via the API only (no source edited):**
+- Allocated 9 collision-free values from `POST /projects/spec-server/reservations
+  {"namespace":"task-key-SEC-ACCTID"}` (grepped the `SEC-ACCTID-` prefix against the repo first —
+  genuinely unused, unlike the exhausted `SEC-FIX-` space).
+- `key`/`display_id` is immutable via `PATCH /tasks/{id}` (`TaskPatch` in `app/schemas.py`
+  deliberately excludes it) — used the lossless JSON transport instead: `GET
+  .../export?format=json` → edit the 6 task objects' `key` in place → `POST .../import` with
+  `Content-Type: application/json`. Upserts by stable `public_id`, so UUIDs, owner, status, and
+  epic all stayed unchanged; only the label changed (`updated:6`, each task's `version` 1→2).
+  Verified post-import: all 6 public_ids now carry `SEC-ACCTID-1`..`SEC-ACCTID-6`, owner/status/epic
+  untouched.
+- Task `62372333-4a40-4ce2-ba90-95ffee38b4d2` (label `SEC-FIX-10`, still in progress, owner
+  `feature-runner`) was deliberately left unrenamed — already through reviewer + security, and its
+  commit/AGENT_LOG entry both carry its UUID, so the label reuse (vs. the unrelated 2026-07-24 UI
+  CSP `SEC-FIX-10`) does not create ambiguity in the record. Attached a note to that task instead,
+  recording the collision and the SEC-ACCTID-1..6 relabelling for anyone cross-referencing later.
+  `SEC-FIX-11` (history-purge follow-up, `2e933925-b775-420d-b66a-5d6ec34d664c`) collides
+  identically but is still `todo`/unclaimed and was left out of this pass — flagged as a candidate
+  for the same fix before it is claimed, since renumbering it now (unlike SEC-FIX-10) carries no
+  already-gated-work cost.
+- Recorded the corrected practice as `DECISIONS.md` → SEC-ACCTID-LABEL: task labels must be
+  allocated via `POST /reservations` (namespace convention `task-key-<PREFIX>`) and the candidate
+  prefix grepped against the repo before use, never hand-incremented — same rule as migration
+  numbers, extended explicitly to human-readable labels.
+
+**Three new follow-ups filed** (from the `reviewer`/`security` gate on SEC-FIX-10), same
+collision-free numbering:
+- `SEC-ACCTID-7` (P1, `69a6ed77-0b19-49d4-9e9b-a501fdbbbfec`) — mechanical guard against AWS
+  account-ID reintroduction, pattern-based (no hardcoded literal), wired into
+  `scripts/worktree_preflight.sh` AND `.github/workflows/ci.yml` run on the merge result (the
+  `merge=union` reintroduction happens at merge time, a commit-time-only guard can't see it).
+- `SEC-ACCTID-8` (P2, `a85881ea-8008-4d1c-9b56-c45ff90e09e1`) — `infra/README.md:43` stops
+  suggesting the account ID as a tfstate-bucket-suffix option; contradicts the new CLAUDE.md rule.
+- `SEC-ACCTID-9` (P3, `558070b9-38f0-4167-9260-79e0d907774b`) — mark terraform `output "account_id"`
+  `sensitive = true`; confirmed `terraform output account_id` on a named sensitive output still
+  works, so this doesn't break the documented recovery path.
+
+Proof: `curl -s $API/tasks?limit=1000 | jq '.[] | select(.epic_key=="SEC-ACCTID") | {key,public_id,version,status}'`
+shows 9 SEC-ACCTID-* tasks (1..9) plus the untouched SEC-FIX-10/-11 UUIDs; `git grep -n
+"SEC-ACCTID-[1-9]\b"` against tracked files shows zero PRE-EXISTING hits (only this log entry and
+the DECISIONS.md record reference them going forward).
+
+Not merged. Branch `spec-keeper/sec-acctid-label-fix`; the integrator owns `main`.
+- **Supersedes the "NOT VERIFIED / DO NOT APPLY" caveat in `a918ff2`.** That commit message and the
+  log entry above both say plan/apply and the delivery re-check did not run because
+  `AWS_PROFILE=spec-server-infra` was absent. The operator has since confirmed that profile **does
+  not exist on this host and never will**, and explicitly authorised `AWS_PROFILE=default`
+  (`arn:aws:iam::$AWS_ACCOUNT_ID:user/feeds.deployer`, the correct account) plus the apply itself. The
+  earlier STOP was correct on the information available; the authorisation simply had not been
+  passed on. Verified the identity with `sts get-caller-identity` before mutating anything.
+- **Drift claim on task `4cb7e6b9` checked FIRST, and it is STALE, not accurate.** That task asserts
+  "zero Spec Server CloudWatch alarms are actually deployed, including `lock_anomalies`". Live:
+  `describe-alarms` returns `spec-server-dev-lock-anomalies`
+  (`arn:aws:cloudwatch:eu-west-1:$AWS_ACCOUNT_ID:alarm:spec-server-dev-lock-anomalies`), state `OK`,
+  `ActionsEnabled=true`, action → the cost-alerts topic; it is the only `spec-server`-prefixed alarm
+  in eu-west-1. Decisive timestamp: the alarm's own history shows `ConfigurationUpdate | Alarm
+  "spec-server-dev-lock-anomalies" created` at **2026-08-08T17:08:15Z**, whereas the task was filed
+  at **2026-08-08T10:39:38Z** — ~6.5 h EARLIER. The task was true when written and was overtaken by
+  the 8 Aug deploy wave. It needs re-verification/closing by spec-keeper; I do not mutate task state.
+- **`__pycache__` pre-step:** `find infra/terraform -name __pycache__ -o -name '*.pyc'` returned
+  nothing, so the four Cognito custom-auth Lambdas never entered the plan. Nothing to clear.
+- **Plan (verbatim): `Plan: 0 to add, 1 to change, 0 to destroy.`** Sole action:
+  `aws_sns_topic_policy.cost_alerts` updated in-place, adding ONLY
+  `Condition.StringEquals."aws:SourceAccount" = "$AWS_ACCOUNT_ID"` to the third statement. No Lambda,
+  Cognito, DynamoDB or CloudFront resource appeared. Applied that saved plan file, so what landed is
+  exactly what was reviewed. Post-apply `terraform plan -detailed-exitcode` → **"No changes."**,
+  exit 0: no residual drift.
+- **Production was in the WORSE state until this apply, confirmed by reading the live policy, not by
+  inference.** Pre-apply `sns get-topic-attributes` showed `AllowCloudWatchAlarmPublish` with **no
+  Condition** — i.e. `70bb9d0`'s unconditioned grant was live while the fix sat committed and
+  unapplied. Post-apply read shows the condition present on that statement and the other two
+  statements byte-identical (untouched, as intended).
+- **THE LOAD-BEARING QUESTION IS NOW ANSWERED: `aws:SourceAccount` still PERMITS the CloudWatch → SNS
+  publish. It does not silently deny it.** CloudWatch does populate `aws:SourceAccount` with the
+  alarm's own account, so a same-account alarm still satisfies the condition.
+- **How it was proven, including validating the instrument first.** A post-apply "success" reading is
+  worthless if the measurement cannot detect success at all, so the instruments were calibrated
+  against the known-good UNCONDITIONED state before the apply: the forced test at 07:23 that day
+  recorded `Action | Successfully executed action …cost-alerts` and SNS metrics
+  Published=1 / Delivered=1 / Failed=0. Post-apply, with the condition live, a forced
+  `set-alarm-state` at 07:53:30Z reproduced BOTH signals — history `2026-08-15T07:53:31.068Z |
+  Action | Successfully executed action arn:aws:sns:eu-west-1:$AWS_ACCOUNT_ID:spec-server-dev-cost-alerts`,
+  and metrics Published=1 / Delivered=1 / **Failed=0**. Two independent instruments, same verdict.
+  The alarm then self-cleared to `OK` at 07:54:22.688Z (no `ok_actions`, missing data treated
+  NonBreaching); final state confirmed `OK`.
+- **What is still NOT proven, stated plainly so it is not overclaimed later.** (1) `Delivered` is an
+  SNS metric — SNS accepted and dispatched to the confirmed email endpoint. **No inbox arrival was
+  observed and no message was read**; spam filtering remains unproven, exactly as the corrected
+  comment says. (2) The **deny** side is untested empirically: proving a foreign account is now
+  blocked needs a second AWS account, which I do not have. That direction rests on IAM condition
+  semantics, not on an experiment. What was empirically at risk — silently breaking our own alerting
+  — is the half that got tested, which is the right half to test.
+- **Remit judgement (recorded, not resolved unilaterally).** Task `3bed3a8e` scopes aws-infra to
+  "write + PLAN ONLY" with apply via deploy-coordinator. Note that `3bed3a8e` ITSELF prescribes this
+  exact fix — "conditioned on `aws:SourceAccount = $AWS_ACCOUNT_ID` to avoid the confused-deputy
+  pattern" — so `70bb9d0` shipping it unconditioned was a deviation from the task, and this apply
+  restores what the task asked for. My judgement: the owner's explicit go-ahead satisfies the
+  substantive intent (consent-gating a change to a shared notification topic), and the
+  deploy-coordinator clause is aimed at DEPLOY WAVES — artifact build, `update-function-code`,
+  `s3 sync`, invalidation. This was a single in-place IAM policy update with no artifact and no code
+  path, which CLAUDE.md assigns to aws-infra ("route through **aws-infra** (mutate) and
+  **deploy-coordinator** (deploy)"). Recommend `3bed3a8e`'s wording be amended to consent-gate on the
+  OWNER rather than on a specific agent, since as written it conflicts with CLAUDE.md's standing role
+  split. Flagging it rather than silently reinterpreting it.
+- **Not merged.** Branch `agent/sns-cloudwatch-publish`; the integrator owns `main`.
+
+## 2026-08-15 — spec-keeper: corrected the false Cognito pool-id P1, declined the history rewrite
+
+- **Corrected a false claim I (spec-keeper) had propagated as fact.** Task `SEC-FIX-11`
+  (`4a3b8c06-4095-462b-9e6c-05ec055849ad`, cloud `spec-server` project) was filed P1 on the premise
+  that the Cognito pool id `$COGNITO_USER_POOL_ID` and the UI app-client id are a directly reachable
+  *unauthenticated auth surface* — `InitiateAuth`/`SignUp`/`ForgotPassword` callable with no AWS
+  credential — ranking it ABOVE the AWS account id. That premise is false, and I had reported it to
+  the operator as verified fact before it was checked. Two later gates contradicted it correctly:
+  (1) both values are public-by-design — served in plaintext in the SPA bundle (Vite inlines
+  `VITE_COGNITO_*` at build time), the pool id is the `iss` claim of every issued token and sits
+  behind its own unauthenticated JWKS URL, and Terraform's own outputs label both clients "Public";
+  (2) `SignUp`/`InitiateAuth`/`ForgotPassword` key on `ClientId`, not `UserPoolId`, so a bare pool id
+  gates none of those calls — the finding named the wrong value as the more severe one. A draft
+  `CLAUDE.md` rule asserting the false ordering was written and refused before commit, on the
+  grounds that a false rule in the hard-rules doc is durable and gets cited as authority later.
+- **Action taken (via the API, no source edited):** added a provenance-correction note to the task
+  (author `spec-keeper`) recording both gates' findings, the DO-NOT-ROTATE verdict (rotation is
+  futile — the next UI build republishes both values — against a real cost of ~35 identities, every
+  enrolled passkey, every agent credential, and a deploy wave), and reframed the shipped code change
+  as HYGIENE (closes a footgun where an unset env var silently defaulted two scripts to the live
+  production pool) rather than exposure remediation. Downgraded `priority` P1 → P3 via
+  `PATCH /tasks/{id}` with `If-Match` (`v4` → `v5`), matching the AWS-account-id class of finding
+  (public-by-design identifier, not a secret). No other backlog task carries the same false framing
+  — checked by grepping all 349 live tasks for `InitiateAuth`/`ForgotPassword`/"unauthenticated auth
+  surface"; the only other hits are legitimate Cognito-implementation tasks (`AUTH-9`, `AUTH-10`,
+  `HA-1`, `HA-4`, `SEC-AUTH-2`, and the hosted-UI-prune task), none making the severity claim. Also
+  confirmed `CLAUDE.md` on disk carries no trace of the false ordering — the refused draft never
+  landed.
+- **New decision record filed:** `DECISIONS.md` → `DEC-SEC-HISTORY` — the operator considered and
+  **declined** rewriting git history to strip the account id / pool id / client id retroactively.
+  Reasoning, in short: `origin/main` has carried the values since 22 July so a force-push changes
+  what a *new* reader sees, not what forks/clones already hold; none of the three values are secrets
+  (public-by-design or P3-severity); the genuinely exploitable finding found en route (the
+  unconditioned SNS `AllowCloudWatchAlarmPublish` grant) was unrelated to all three and was fixed
+  directly at the resource instead (`infra/terraform/budgets.tf`, `aws:SourceAccount` condition,
+  applied and verified by forced delivery both before and after); and the cost would be real — 9
+  commits carry one or more of the values, rewriting them rewrites 271 commits / 85 branches / 38
+  worktrees, and every `commit_sha` on the ~179 already-`done` backlog tasks becomes dangling, the
+  exact class of unresolvable reference this project spent the week fixing elsewhere.
+- **Checked `e5033a3c` (SEC-SES-1)**, the genuinely unauthenticated surface found en route
+  (`ALLOW_CUSTOM_AUTH` permits ~150 SES hard bounces/hour to NXDOMAIN
+  `agents.spec-server.internal` addresses; unrelated to the pool id — rotating it would not have
+  mitigated this). Filed correctly: P1, `todo`, unowned. Its description already states the
+  fail-open behaviour explicitly ("`_over_send_cap` (handler.py lines ~60-77) FAILS OPEN on any
+  counter error") — no sharpening needed.
+- **Not merged / no source touched.** All three actions (task note, priority PATCH, decision
+  record) go through the Spec Server API and this local append-only log; nothing here required a
+  git branch or the mandated implementer/reviewer/security chain, since no application code
+  changed.
+
+## 2026-08-15 — SEC-FIX-11 filed + claimed — Cognito pool id / app-client id in tracked files (spec-keeper)
+
+- **Superseded.** The severity ordering asserted below — pool id + app-client id ranked ABOVE the
+  account-id leak as a directly reachable "unauthenticated auth surface" — was corrected as false in
+  the entry above (`## 2026-08-15 — spec-keeper: corrected the false Cognito pool-id P1, declined the
+  history rewrite`, `AGENT_LOG.md:4738`): both ids are public-by-design (SPA bundle, `iss` claim,
+  unauthenticated JWKS URL), and `InitiateAuth`/`SignUp`/`ForgotPassword` key on `ClientId`, not
+  `UserPoolId`. Left unedited below as a faithful record of the filing rationale at the time this
+  task was created; do not read it as a live claim.
+- **Task:** filed and claimed the P1 SECURITY follow-up the `security` agent identified during the
+  AWS account-ID redaction work (`SEC-FIX-10`, branch `agent/acct-id-out-of-tracked`): the Cognito
+  user-pool id `$COGNITO_USER_POOL_ID` (5 tracked files, 9 hits) and the `spec-server-dev-ui`
+  app-client id `$COGNITO_UI_CLIENT_ID` (`AGENT_LOG.md:1846`) are published in tracked files in
+  a PUBLIC repo. Ranked above the account-id leak because pool id + app-client id is a directly
+  reachable UNAUTHENTICATED auth surface (`InitiateAuth`/`SignUp`/`ForgotPassword` need no AWS
+  credential), whereas an account id alone needs credentials to be useful.
+- **Created via the deployed cloud API** (`https://api.spec.elasticninja.com`, project
+  `spec-server`), authenticated as `feature-runner` via `scripts/agent_token.py`
+  (`AGENT_CREDENTIALS_SECRET=spec-server-dev/agent-credentials`, no password/token printed or
+  logged). `POST /tasks` → task id `4a3b8c06-4095-462b-9e6c-05ec055849ad`, `priority=P1`,
+  `component=security`, `epic_key=SECURITY`, tags `security,secrets`,
+  `proof_cmd: git grep -n "S1fUqxuKv\|$COGNITO_UI_CLIENT_ID" -- ':(exclude)AGENT_LOG.md'`
+  (expect zero tracked hits once fixed).
+  - The first create's description had `$COGNITO_POOL_ID` swallowed by bash double-quote
+    interpolation in the shell one-liner (env var expanded to empty inline); caught it in the
+    response body, `PATCH`ed the description over `If-Match: "v1"` with the literal token restored,
+    and re-verified the read-back body character-for-character. A reminder that any embedded `$NAME`
+    token in a task body must go through a heredoc/script file, never a bash `-c "..."` double-quoted
+    string.
+  - **Claimed via `PATCH owner=feature-runner, status=in_progress`** (`If-Match: "v2"` → `version=3`)
+    rather than `claim-next` — the backlog has multiple P0/P1 tasks ahead of this one in priority
+    order, so `claim-next` would not reliably hand back this specific task; a direct `owner`/`status`
+    PATCH is the documented mechanism (`TaskPatch.owner`) for spec-keeper to assign a specific task
+    it just filed, and is the only agent permitted to mutate task state.
+- **Approach specified in the task body:** follow the `.env`/`.env.example` convention from
+  `SEC-FIX-10` (real value in the gitignored `.env`, `$COGNITO_POOL_ID`-style token in tracked docs);
+  the two code defaults in `scripts/backfill_memberships.py`/`scripts/enrol_agents.py` must FAIL FAST
+  naming the env var, never silently substitute a placeholder that could target the wrong pool.
+  Scope is future-publication only — history purge (covering account id + pool id + client id
+  together) is a separate, already-tracked, authorised step.
+- **Gates specified:** reviewer AND security mandatory; data-reviewer/reliability-reviewer not
+  applicable (no storage-layer change).
+- **Left `in_progress`, owned by `feature-runner`, NOT completed** — implementation, review, and
+  security sign-off are follow-up work for that agent; spec-keeper only filed and claimed it here.
+- **Proof:** `curl -s https://api.spec.elasticninja.com/api/v1/projects/spec-server/tasks/4a3b8c06-4095-462b-9e6c-05ec055849ad` (bearer token required) shows `status=in_progress`, `owner=feature-runner`, `priority=P1`, `version=3`.
+**2026-08-07 — spec-keeper: filed and assigned prefix-resolution task (a94e20ec) to feature-runner.**
+
+Created task `a94e20ec-ab7b-4f27-ad3b-e07f806c8e2b` (component `storage`, P1, no key) —
+"Resolve tasks by unambiguous public_id prefix (min 8 chars); 409 on ambiguity" — scoping the
+prefix-resolution fix to both storage adapters' shared `{ident}` helper
+(`PostgresStorage._task`, `DynamoStorage._get_task_base`), with bounded lookups (Postgres
+`LIKE`+LIMIT, DynamoDB sort-key range Query, no Scan), an enumeration-safe 409 (count only, no
+matching ids) on an ambiguous prefix, 404 on sub-minimum/non-matching, and a 404/400 (not 405) on
+a blank `{ident}`. Dual-backend tests with deterministic ambiguous-prefix seeding required.
+
+Before creating it, listed `status=todo` tasks and found an existing near-duplicate,
+`8fa5d19b-c6bc-4e27-aa55-ae3cc785ab60` ("Accept an unambiguous 8-char task-id PREFIX on the task
+routes; 409 on ambiguous match", component `api`, P1) — the original bird-song field-report task
+covering the same underlying gap at a higher level, with no adapter-parity/enumeration/blank-ident
+detail. Rather than leave two open backlog entries for the same fix, linked the new task to it via
+`POST .../tasks/a94e20ec.../relations {"target":"8fa5d19b...","kind":"supersedes"}`, which flipped
+`8fa5d19b...` to `status=superseded` (verified by re-GET, version 1→2). No code was touched; this
+was a backlog-hygiene call within spec-keeper's remit to keep the backlog free of duplicate open
+work, not a unilateral scope change — the new task's acceptance criteria are a strict superset of
+the old one's.
+
+Assigned owner via `PATCH /tasks/a94e20ec... {"owner":"feature-runner","status":"in_progress"}`
+with `If-Match: "v1"` (not `claim-next`, to guarantee this exact freshly-created task landed on
+feature-runner rather than racing against other P1/storage todo tasks already ahead of it in
+queue order). Per `AGENTS_API.md`, this owner has no lease (cannot be renewed, never auto-reclaimed) —
+feature-runner should complete it directly when done, or `release` it back to `todo` if reassigning.
+
+**Task to complete later:** `public_id a94e20ec-ab7b-4f27-ad3b-e07f806c8e2b`, no `key`, currently
+`version 2`. Complete with:
+```
+curl -s -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -X POST $B/projects/spec-server/tasks/a94e20ec-ab7b-4f27-ad3b-e07f806c8e2b/complete \
+  -d '{"on_behalf_of":"feature-runner","commit_sha":"<sha>","test_summary":"<n/n pytest, both backends>","proof_cmd":"pytest tests/test_task_routes.py tests/test_parity.py -k prefix"}'
+```
+(`on_behalf_of` required — the task's owner is `feature-runner`, not the caller.)
+## 2026-08-08 — spec-keeper — field report: `agent-bus` (second external consumer), 7 tasks filed + 1 duplicate note
+
+**Source:** `bus-jgspz3kphaqyvjpn.claude-code-agent-bus-1`, the Claude Code session working in
+`~/source/agent-bus` (project slug `agent-bus`, 301 tasks). Our **second** external consumer of the
+deployed Spec Server, independent of `bird-song`. Every claim was verified live against the deployed
+server by a read-only investigation before filing (not merely relayed). Token minted cleanly via
+`AGENT_CREDENTIALS_SECRET=spec-server-dev/agent-credentials AGENT_USERNAME=spec-keeper`. Tagged
+`field-report`, `agent-bus`.
+
+The reporter asked us to "queue them honestly — I would rather have four done properly than five
+claimed"; filed at the priorities below, not inflated.
+
+**Filed (component `api`/`storage`, all tagged `field-report`, `agent-bus`):**
+- `86e541f5` (P1) — `GET /tasks` (and `EventQuery`/`GET /events`) silently truncates at `limit` with no
+  `X-Total-Count`/`X-Has-More`; `agent-bus` (301 tasks) undercounts at 200, `bird-song` (1599 tasks)
+  cannot be fetched in one call at all against the hard max of 1000. Fix as response HEADERS, body stays
+  a bare array (enveloping would break both existing consumers) — reference `GET /changes`'s
+  `{cursor, changes, truncated}` idiom. Records the reporter's explicit "headroom just moves the cliff,
+  visibility is the fix" reasoning against simply raising the limit.
+- `fe57ea45` (P2) — add `last_verified_at` + a verdict string alongside `proof_cmd`, so a reader can tell
+  a proof was actually RUN from one merely named. Motivated by six vacuous `proof_cmd`s found in
+  `agent-bus` (tests that don't exist, exit 0 regardless). Explicitly scoped OUT: no server-side
+  execution of proof commands, no completion gate requiring a verified proof — both were the reporter's
+  explicit limits, recorded verbatim in the task.
+- `5195e01a` (P2) — `/export` (`ExportTaskOut`) omits `commits[]` though `TaskOut` carries it; JSON export
+  IS the import body, so export→import silently discards every commit ref. Fix is additive
+  (`dump_only=True`), leaves import unaffected. Also records the reporter's own triage agent
+  misdiagnosing this as "server drops `commit_sha` entirely" from a key-whitelist blind spot.
+- `7d975086` (P3) — sibling, split out deliberately: the SPEC.md markdown mirror also drops commits;
+  adding a `_Commit:` line changes the text FORMAT and needs `parse_spec` updated to stay
+  round-trippable, so kept separate from the purely-additive JSON fix. Linked via `follow_up` relation
+  from `5195e01a`.
+- `ff47c6cc` (P2) — `PATCH /tasks/{ident}` 422s on `key` (`TaskPatch` omits it, `TaskIn` doesn't); no
+  documented immutability rule found in `DECISIONS.md`/`AGENTS_API.md`/`SPEC.md` — an oversight, not a
+  design (schemas document deliberate omissions elsewhere, e.g. `TaskIn`'s `owner` note; `key` has none).
+  Fix needs a rename-time uniqueness guard on DynamoDB's `update_task` (Postgres already has it via the
+  partial unique index; `create_task` has the DynamoDB check, `update_task` doesn't) or the backends
+  diverge on a duplicate rename.
+- `fad3c6bf` (P1) — found independently by the investigation, not reporter-caused: `public_id` uniqueness
+  is GLOBAL on Postgres (`UniqueConstraint('public_id')`, no `project_id`) but PER-PROJECT on DynamoDB
+  (keyed `PK=P#<slug>`/`SK=TASK#<pubid>`). Proven live: importing the same explicit `public_id` into two
+  different projects succeeded on deployed DynamoDB (production); the same import would violate the
+  Postgres constraint. Backend-parity bug per the hard rule in `CLAUDE.md`.
+- `74c6484a` (P2) — also found independently: `POST /import` silently re-points an existing `public_id`
+  to different content (200 "1 updated", no 409/diff/dry-run), and delete-then-import resurrects a
+  `public_id` at `version=1`/`notes=[]` indistinguishable from a genuine fresh creation — which
+  undermines using `version=1 && notes==[]` as evidence a task was never re-pointed. Verified on scratch
+  projects only, not against live `agent-bus`/`spec-server` data.
+
+**Duplicate check, item 5 (short-id prefix lookups):** confirmed already filed as `8fa5d19b`
+(`bird-song` report), now `status=superseded` by `a94e20ec` (`owner=feature-runner`,
+`status=in_progress`, branch `agent/task-ident-prefix`) — did **not** file a second task. Added a note
+to `a94e20ec` instead, recording that a second independent consumer hit the identical friction (raising
+its priority evidence) plus the extra `agent-bus` detail: the 404 on a truncated-but-plausible prefix is
+byte-identical to the 404 on garbage input, so an agent reading it reasonably (and wrongly) concludes the
+task was *deleted* rather than merely truncated.
+
+**Process note.** This is a spec-keeper-only session (investigation + backlog filing, no source-code
+change), so the mandated implementer→reviewer→security chain does not apply — nothing here needs it.
+Logged from its own worktree/branch (`spec-keeper/agent-bus-field-report`) per the "never commit to
+`main`" rule; not merged, since spec-keeper does not merge.
+## 2026-08-08 — spec-keeper: created epics PROJGRANT and SCOPEDLINK (no tasks filed)
+
+- **Scope.** Operator asked for two new epics on the deployed Spec Server (project
+  `spec-server`), epics only — no constituent tasks, no claims, no implementation started.
+- **Existing-epic overlap check (before creating):** listed all 12 existing epics
+  (`GET /projects/spec-server/epics`). `ISO` (project isolation / per-project membership,
+  backend + enforcement) and `ONBOARD` (agent enrolment + single-use URL, which provisions a
+  new Cognito user *and* a project membership at creation time) are adjacent but do not cover
+  "grant an already-enrolled non-admin user access to an *additional* project via the admin UI"
+  — neither has a UI surface for that, and ONBOARD's membership grant is bundled into new-user
+  provisioning, not a standalone grant. No epic covers single-resource (task/epic) pre-signed
+  access links. Judged: no overlap: two new epics created.
+- **PROJGRANT** — "Admin UI: grant a non-admin user access to a project"
+  (`public_id 229c3ef0-33e8-4a1c-b142-215d394adf24`). Builds on ISO-1's GSI6 membership model;
+  routes through ui-reviewer (CSP-strict SPA); scope notes recorded: which role(s) may grant,
+  grantable permission levels, idempotency, removal-in-scope, audit trail, both backends.
+- **SCOPEDLINK** — "Single-resource pre-signed access links (task/epic scoped grants)"
+  (`public_id 236de0c0-744f-48da-a349-ae84aebbc1b0`). Security-critical; description records the
+  eight scope-boundary hazards verbatim from the operator brief (child resources, relation-graph
+  traversal, epic cascade to tasks incl. future tasks, write-surface enumeration, bearer/expiry/
+  revocation/audit semantics, `/export` `/import` `/tasks` `/changes` project-wide escalation
+  paths, interaction with `PROJECT_ISOLATION_ENFORCED`/`require_project_perm`, both backends).
+  Out of scope noted: sharing outside the bus/agent trust boundary, public link sharing.
+- **Auth.** Token minted cleanly via `scripts.agent_token.authorized_request` against the
+  deployed API (`AGENT_CREDENTIALS_SECRET=spec-server-dev/agent-credentials
+  AGENT_USERNAME=spec-keeper`); no fallback to the local docker-compose mirror was needed or used.
+- **No tasks filed under either epic** — verified `GET /tasks?epic=PROJGRANT` and
+  `?epic=SCOPEDLINK` both return `[]`. No task claimed. Nothing implemented.
+- **Not a code change.** No source touched; no branch, no commit, no reviewer/security/integrator
+  gate applicable — epic creation is a backlog mutation via the spec-keeper's own authority.

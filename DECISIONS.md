@@ -2466,3 +2466,126 @@ backend-parity hard rule. Omitting it on both is the parity-preserving choice, a
 `X-Has-More` with no total beats a total we cannot compute cheaply. Even where present the count is
 a non-atomic snapshot (two statements under READ COMMITTED on Postgres), so it is documented as
 advisory: `X-Has-More` is the exact loop terminator, never the count.
+## SEC-ACCTID-LABEL — 2026-08-15 — Hand-picked task labels are a bug; always allocate them from a reservation, and grep the candidate first
+
+**Context.** Six SEC-ACCTID follow-up tasks were filed with hand-picked labels `SEC-FIX-12` through
+`SEC-FIX-17`. Every one of those six labels was already in use in `main` for unrelated, already-shipped
+work — not just in prose but in **source code and Terraform**: `SEC-FIX-12` (`app/config.py`,
+`tests/test_crypto.py` — the Jira token-encryption key), `SEC-FIX-13`/`SEC-FIX-14`
+(`app/signup_ratelimit.py`, `infra/terraform/apigw.tf` — signup rate-limit + API-Gateway throttle),
+`SEC-FIX-15` (`infra/terraform/invites.tf`, `infra/terraform/signups.tf`), `SEC-FIX-16`/`SEC-FIX-17`
+(`app/blueprints/signup.py`, `app/__init__.py` — the origin guard). `SEC-FIX-10`/`SEC-FIX-11` were
+independently found to collide too (`AGENT_LOG.md:1226`, `ui/index.html`).
+
+This is precisely the failure the reservation primitive (`POST /projects/{slug}/reservations`)
+exists to prevent, and `CLAUDE.md` already says so in plain language: never choose a number by
+reading the max and adding one. The rule was broken anyway, for a human-readable *label* rather than
+a migration/table number — the two are the same class of hazard and the fix is the same primitive.
+
+**Decision.** Every human-readable task label MUST be allocated from
+`POST /projects/{slug}/reservations` (namespace convention: `task-key-<PREFIX>`, e.g.
+`task-key-SEC-ACCTID` → labels `SEC-ACCTID-1`, `SEC-ACCTID-2`, …; see `AGENTS_API.md` → "Reserve a
+number"), never hand-picked by incrementing the last-seen suffix. **Before adopting a prefix**, `git
+grep` it against the repo to confirm it is genuinely unused — a prefix already exhausted or contested
+(like `SEC-FIX-`) is a signal to pick a distinct namespace (here, the epic prefix `SEC-ACCTID-`)
+rather than keep extending the collided one. A label that lands in `app/`, `infra/terraform/`, or
+`tests/` is effectively **permanent** — renumbering it later means either living with the confusion
+(see the SEC-FIX-10 precedent below) or an out-of-band fixup, both worse than getting it right once.
+
+**The fix applied.** The six colliding follow-ups (public_ids `1a93ec5a…`, `bd1a2cc4…`, `ff2eecba…`,
+`c1425656…`, `635c271e…`, `77488151…`) were renumbered onto `SEC-ACCTID-1` through `SEC-ACCTID-6`,
+allocated from `POST /reservations {"namespace":"task-key-SEC-ACCTID"}`. `key`/`display_id` is
+immutable via `PATCH /tasks/{id}` (`TaskPatch` in `app/schemas.py` deliberately excludes it) — the
+supported mechanism is the lossless JSON transport (`GET .../export?format=json` →
+`POST .../import` with `Content-Type: application/json`), which upserts by stable `public_id` and
+does carry `key` (`import_doc` in `app/services.py`), so the UUID and all runtime state (owner,
+status, epic) stayed unchanged; only the label changed. **`SEC-FIX-10`** (the in-flight task this
+whole finding traces back to) was deliberately left as-is rather than renumbered: it had already
+passed reviewer + security, its commit message and `AGENT_LOG.md` entry both carry its UUID
+(`62372333-4a40-4ce2-ba90-95ffee38b4d2`), and relabeling a task already through its gates would
+invalidate a completed review for no safety benefit — the UUID already disambiguates it from the
+older, unrelated `SEC-FIX-10` (UI CSP baseline). A note was attached to that task instead, recording
+the collision and pointing forward at this decision. `SEC-FIX-11` (the history-purge follow-up,
+public_id `2e933925…`) collides identically but is still `todo`/unclaimed — it was deliberately left
+unrenumbered here, out of scope for this pass; it is a candidate for the same fix before it is
+claimed.
+
+**Consequences.** No process step is added — the reservation call already exists and is already
+mandatory for migration/table/queue numbers; this decision just states plainly that task labels are
+the same class of resource and get the same treatment. `spec-keeper` should default to reservation +
+grep for every future multi-task filing under a shared prefix, not just when a collision is
+suspected.
+## DEC-SEC-HISTORY — 2026-08-15 — History rewrite (force-push purge) considered and DECLINED
+
+**Context.** The AWS account id (`$AWS_ACCOUNT_ID`), the Cognito user-pool id
+(`$COGNITO_USER_POOL_ID`), and the Cognito UI app-client id landed in tracked files on pushed
+`origin/main` on 22 July. Once the removal-from-tracked-files hygiene work landed (stop future
+publication), the natural next question was raised: should the repository's git history itself be
+rewritten (`git filter-repo`/BFG + force-push) to strip the values retroactively? The operator
+considered it and **declined**. Recording the decision — and, more importantly, the reasoning —
+so nobody re-proposes it later as an oversight.
+
+**Also corrected in the same pass: the severity ordering that made the pool/client-id removal look
+more urgent than it is.** The task that did that removal (`SEC-FIX-11`,
+`4a3b8c06-4095-462b-9e6c-05ec055849ad`) was originally filed P1 on the claim that the pool id
+alone is a directly reachable *unauthenticated auth surface* (`InitiateAuth`/`SignUp`/
+`ForgotPassword`), ranking it above the account id. That claim is false and has been corrected on
+the task itself (note attached, priority downgraded P1→P3): both values are public-by-design
+(served in the SPA bundle by Vite at build time; the pool id is every token's `iss` claim and
+sits behind its own unauthenticated JWKS URL; Terraform's own outputs call both clients "Public"),
+and the three named Cognito calls key on `ClientId`, not `UserPoolId`, so a bare pool id gates
+nothing. The false framing was raised in good faith by a security gate and was, separately,
+amplified to the operator as verified fact before anyone checked it — spec-keeper is the one that
+did that amplification and is recording it against itself here rather than only on the task. A
+draft `CLAUDE.md` rule asserting the wrong severity ordering was written and then refused before
+commit, specifically because a false rule in the hard-rules doc is durable and gets cited as
+authority — that refusal is the reason this correction is being recorded rather than silently
+dropped.
+
+**Decision.** Do **not** rewrite history to remove the account id / pool id / client id. Reasons,
+in order of weight:
+
+1. **It would not achieve its stated goal.** `origin/main` has carried these values since 22 July.
+   Anyone who cloned, forked, or scraped the repo already has them; GitHub keeps unreferenced
+   objects reachable for a retention window and forks keep them indefinitely regardless of what
+   happens to `origin/main`. A force-push changes what a *new* reader sees from that point forward;
+   it does not un-publish what is already out.
+2. **None of the three identifiers are secrets.** The account id is P3 severity and appears in
+   every ARN the project has ever emitted (logs, `AGENT_LOG.md`, terraform state, IAM policies) —
+   scrubbing it from git history while leaving it in dozens of other places would be theatre. The
+   pool id and app-client id are public-by-design client identifiers (see correction above) — not
+   secrets under any threat model, rotated or not.
+3. **The genuinely exploitable finding found en route was unrelated to any of the three
+   identifiers**, and was fixed directly instead: the SNS `AllowCloudWatchAlarmPublish` grant on
+   the cost-alerts topic was unconditioned, letting any AWS account force a "for-free, on-demand,
+   arbitrary-text" publish once it reconstructed the topic ARN (trivial, since the account id was
+   never actually secret — see point 2). Fixed by scoping the grant with an `aws:SourceAccount`
+   condition (`infra/terraform/budgets.tf`), applied, and verified by a forced `set-alarm-state`
+   before AND after the change (Published=1/Delivered=1/Failed=0 both times, condition confirmed
+   non-blocking). Rotating the pool id would not have touched this at all.
+4. **The cost is real and non-trivial.** 9 commits carry one or more of the three values on `main`.
+   Rewriting them rewrites every descendant commit — at last count, 271 commits, 85 branches, and
+   38 worktrees would need to be recreated or rebased onto the new history. Worse: **every
+   `commit_sha` recorded on the ~179 tasks already marked `done` in the backlog becomes a dangling
+   reference** the moment the commits it points at are rewritten — exactly the class of
+   unresolvable, silently-broken reference this project spent the preceding week fixing elsewhere
+   (task-ident prefix resolution, relation-mirror cleanup on delete, stale-base worktree detection).
+   Trading a real, large, self-inflicted breakage for a purely cosmetic gain is not a good trade.
+
+**What was done instead (the containment that actually helps):**
+- Stopped future publication — the two script defaults that silently fell back to the live
+  production pool id now fail fast instead (`SEC-FIX-11`, merged).
+- Scoped the one identifier-adjacent finding that was genuinely exploitable — the unconditioned SNS
+  grant — directly at the resource, and verified the fix empirically rather than by inspection
+  alone (forced delivery test, both before and after).
+- A mechanical guard against reintroduction is filed as a follow-up, deliberately wired into
+  CI-on-the-merge-result rather than only a pre-commit hook, because this repo's
+  `merge=union` attribute on append-only docs (`AGENT_LOG.md`, `DECISIONS.md`) can reintroduce a
+  literal value at merge time in a way a pre-commit-only guard would never see.
+
+**Consequences.** The three identifiers remain readable in `git log`/`git show` on every existing
+clone and on `origin/main`'s history forever; this is accepted, not overlooked. If a genuine
+secret (a password, a private key, a Fernet key) is ever committed, the calculus is different —
+that would justify a rewrite despite the cost, because a live-usable credential does not degrade
+with age the way a bare identifier does. None of the three values discussed here are in that
+class.
