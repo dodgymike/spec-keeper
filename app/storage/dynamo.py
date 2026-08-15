@@ -49,7 +49,7 @@ from ..models import (
 )
 from . import keys as K
 from . import locks as L
-from .base import RESERVE_OCCUPIED_MAX_ATTEMPTS, reserve_occupied_message
+from .base import RESERVE_OCCUPIED_MAX_ATTEMPTS, ListPage, reserve_occupied_message
 from .changelog import CHANGELOG_NAMESPACE, epic_snapshot, task_snapshot
 from .dto import (
     AgentDTO,
@@ -705,7 +705,13 @@ class DynamoBackend:
         return self._task_dto(base, commits, notes)
 
     # ----- tasks: CRUD ------------------------------------------------- #
-    def list_tasks(self, slug: str, flt: dict) -> list[TaskDTO]:
+    def _filtered_sorted_tasks(self, slug: str, flt: dict) -> list[dict]:
+        """The WHOLE filtered+sorted (but un-paged) row set for ``list_tasks``.
+
+        Factored out so ``list_tasks_page`` can reuse it: the total is simply
+        ``len()`` of what this returns, BEFORE the offset/limit slice — free,
+        since ``list_tasks`` already materializes and sorts every filtered row
+        before slicing. Never a second partition read."""
         self._project_item(slug)
         epic_key = None
         if "epic" in flt:
@@ -754,9 +760,26 @@ class DynamoBackend:
         rows = [r for r in rows if keep(r)]
         rows.sort(key=lambda r: (_pyify(r.get("position", 1000.0)),
                                  r.get("created_at", ""), r["public_id"]))
+        return rows
+
+    def list_tasks(self, slug: str, flt: dict) -> list[TaskDTO]:
+        rows = self._filtered_sorted_tasks(slug, flt)
         offset, limit = flt["offset"], flt["limit"]
         rows = rows[offset:offset + limit]
         return [self._dto_for(slug, r) for r in rows]
+
+    def list_tasks_page(self, slug: str, flt: dict) -> ListPage:
+        """Same filtering/ordering/paging as ``list_tasks``, plus a count
+        (ignoring limit/offset) for the ``X-Total-Count`` truncation header —
+        advisory only, see ``ListPage``. The count is FREE here:
+        ``_filtered_sorted_tasks`` already materializes and sorts the whole
+        filtered row set before slicing, so this is its length before the
+        slice — no second partition read."""
+        rows = self._filtered_sorted_tasks(slug, flt)
+        total = len(rows)
+        offset, limit = flt["offset"], flt["limit"]
+        page = rows[offset:offset + limit]
+        return ListPage(items=[self._dto_for(slug, r) for r in page], total=total)
 
     def iter_tasks(self, slug: str):
         """Single O(n) pass over every task item in the project partition

@@ -445,7 +445,20 @@ def _register_cors(app: Flask) -> None:
 
     Echoes only exact allow-listed origins — never ``*`` — because the API is
     used with ``Authorization``/credentials, and ``*`` with credentials is both
-    forbidden by browsers and unsafe. No-op when ``CORS_ORIGINS`` is empty."""
+    forbidden by browsers and unsafe. No-op when ``CORS_ORIGINS`` is empty.
+
+    THIS APPLIES ONLY when app-level CORS is active, i.e. ``CORS_ORIGINS`` is
+    non-empty — the local/self-hosted path. On the DEPLOYED server this code
+    never runs: ``CORS_ORIGINS`` is not set in ``infra/terraform/lambda.tf``'s
+    Lambda environment, so ``allow`` is empty and ``_apply_cors`` is never
+    registered at all. The deployed server instead uses API Gateway HTTP API's
+    gateway-managed CORS (``cors_configuration`` in
+    ``infra/terraform/apigw.tf``), which answers preflight itself and — this is
+    the part that matters — REPLACES, not merges with, any CORS headers the
+    Lambda integration returns; whatever ``expose_headers`` is set there is the
+    only thing a deployed browser ever sees, regardless of what this function
+    sets. Widening it for the list-truncation headers there is a separate infra
+    task (aws-infra territory), not something fixable in this app-level code."""
     from flask import request
 
     allow = set(app.config.get("CORS_ORIGINS") or [])
@@ -455,6 +468,7 @@ def _register_cors(app: Flask) -> None:
     methods = app.config.get("CORS_ALLOW_METHODS", "GET, HEAD, POST, PATCH, PUT, DELETE, OPTIONS")
     headers = app.config.get("CORS_ALLOW_HEADERS", "Authorization, Content-Type, If-Match, Idempotency-Key")
     max_age = str(app.config.get("CORS_MAX_AGE", 600))
+    expose_headers = app.config.get("CORS_EXPOSE_HEADERS", "X-Total-Count, X-Has-More, Link")
 
     @app.after_request
     def _apply_cors(resp):
@@ -463,6 +477,10 @@ def _register_cors(app: Flask) -> None:
             resp.headers["Access-Control-Allow-Origin"] = origin
             resp.headers.add("Vary", "Origin")
             resp.headers["Access-Control-Allow-Credentials"] = "true"
+            # Browsers only surface CORS-safelisted response headers to JS —
+            # the dashboard needs this to read the list-truncation headers
+            # (app.helpers.list_page_response) on a cross-origin GET.
+            resp.headers["Access-Control-Expose-Headers"] = expose_headers
             if request.method == "OPTIONS":
                 resp.headers["Access-Control-Allow-Methods"] = methods
                 resp.headers["Access-Control-Allow-Headers"] = headers

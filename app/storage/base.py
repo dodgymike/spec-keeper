@@ -15,6 +15,7 @@ blueprint (see ``STORAGE_ABSTRACTION_DEEPDIVE.md`` §1.2).
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Iterator, Protocol, runtime_checkable
 
 from .dto import (
@@ -74,6 +75,24 @@ def reserve_occupied_message(namespace: str, attempts: int) -> str:
     )
 
 
+@dataclass(frozen=True)
+class ListPage:
+    """A ``list_tasks_page`` result: the (already-hydrated) rows plus a count
+    matching the filter, ignoring ``limit``/``offset`` — the header-truncation
+    support for ``GET .../tasks`` (``app.helpers.list_page_response``).
+
+    ``total`` is a snapshot count, NOT guaranteed atomic with ``items`` (two
+    separate reads/statements under READ COMMITTED on Postgres) — advisory,
+    for progress/UI only. Never derive the next offset from it or from
+    ``limit``: a page may be SHORTER than ``limit`` (the response byte
+    budget), so follow ``Link`` or use ``offset + len(items)``.
+
+    ``items`` mirrors whatever over-fetch the caller requested (typically
+    ``limit + 1`` rows, to derive ``has_more`` without a second query)."""
+    items: list
+    total: int | None
+
+
 @runtime_checkable
 class StorageBackend(Protocol):
     # --- health ---------------------------------------------------------
@@ -115,6 +134,19 @@ class StorageBackend(Protocol):
 
     # --- tasks: CRUD ----------------------------------------------------
     def list_tasks(self, slug: str, flt: dict) -> list[TaskDTO]: ...
+    def list_tasks_page(self, slug: str, flt: dict) -> ListPage: ...
+    """Same filtering/ordering/paging as ``list_tasks`` (``flt["limit"]``/
+    ``flt["offset"]`` applied verbatim — pass ``limit + 1`` to over-fetch, as
+    ``list_tasks`` callers already do at the blueprint layer), but ALSO
+    returns a count matching the filter (ignoring limit/offset), for the
+    ``X-Total-Count`` truncation header. See ``ListPage`` above: this count is
+    a snapshot, NOT atomic with ``items``, and NOT a substitute for following
+    ``Link``/``X-Has-More``. Postgres: a second COUNT query over the same
+    filtered ``select`` — measured NOT index-only in any filter shape, and it
+    exactly doubles buffer reads (on the ``q`` filter it costs MORE than the
+    page query itself: 0.783 ms vs 0.532 ms). DynamoDB: free — ``list_tasks``
+    already materializes and sorts the whole filtered row set before slicing,
+    so the total is the length of that set before the slice, no extra read."""
     def iter_tasks(self, slug: str) -> Iterator[TaskDTO]: ...                  # NotFound (project)
     """Yield EVERY task in the project in a single O(n) cursor pass (Postgres
     keyset ``id > last`` / DynamoDB ``ExclusiveStartKey``) — the scalable read for

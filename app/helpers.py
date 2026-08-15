@@ -30,12 +30,15 @@ to RS256, defeating ``alg=none``/HS-with-the-RSA-key confusion attacks.
 """
 from __future__ import annotations
 
+import json
+import logging
 import threading
 import time
 from typing import NoReturn
+from urllib.parse import quote, urlencode
 
 import sqlalchemy as sa
-from flask import current_app, g, request
+from flask import Response, current_app, g, request
 from flask_smorest import abort
 
 from .extensions import db
@@ -491,3 +494,125 @@ def expected_version_from_request() -> str | None:
     if if_match is None:
         return None
     return if_match.strip().strip('"').lstrip("v")
+
+
+# --------------------------------------------------------------------------- #
+# List-truncation headers (GET .../tasks, GET .../events)
+# --------------------------------------------------------------------------- #
+_log = logging.getLogger(__name__)
+
+
+def list_page_response(schema, items, flt, *, total=None):
+    """Serialize a bare-array list page and signal truncation in headers.
+
+    The two list endpoints this backs (``GET .../tasks``, ``GET .../events``)
+    must keep a bare JSON array body — four external consumers parse it as
+    one, so an envelope is forbidden — and instead signal truncation entirely
+    via response headers.
+
+    ``items`` must already be over-fetched by one row by the caller (i.e. the
+    storage call was made with ``limit + 1``), so ``has_more`` is derived from
+    whether that extra row came back, never from a second count/scan.
+
+    Byte budget: ``LIST_MAX_BYTES`` (app/config.py) is the response-side twin
+    of ``MAX_CONTENT_LENGTH`` — deployed, Lambda's 6 MB synchronous response
+    payload cap binds, and exceeding it surfaces as a bare API Gateway 500 on
+    a perfectly valid query. The whole page is encoded once (fast path); only
+    when that is over budget do we fall back to encoding each item once and
+    accumulating an EXACT running total (the ``+1`` per-item separator
+    accounting is exact, not conservative, now that the separators below are
+    pinned to match ``jsonify``'s single-byte ``","``), dropping items off the
+    END until it fits and forcing ``has_more`` True.
+
+    A SINGLE item that alone exceeds the budget is emitted ALONE as a page of
+    one (``has_more`` forced True) rather than ever aborting 413: 413ing a
+    list page is a dead end an oversize item would make PERMANENT — the
+    ``Link`` offset would advance onto it and every subsequent request would
+    413 again, so every task after it becomes unreachable at any ``limit``,
+    forever. This is reachable in practice, not merely theoretical: ``TaskOut``
+    embeds ``notes`` and ``commits`` as UNBOUNDED lists, and a task with 200 x
+    16 KB notes measures ~3.29 MB serialized alone — well within this
+    project's own note-journal-accretion workflow. Every trim/oversize event
+    is logged (never silent) — see the ``_log`` calls below, structured like
+    ``app/storage/locks.py``'s ``log_lock_event``.
+    """
+    limit, offset = flt["limit"], flt["offset"]
+    page = items[:limit]
+    has_more = len(items) > limit
+
+    dumped = schema.dump(page)
+    max_bytes = current_app.config["LIST_MAX_BYTES"]
+    # Separators pinned to match jsonify -> DefaultJSONProvider.response()
+    # (",", ":"), and a trailing "\n" appended, so a list body is
+    # byte-identical in formatting to every other endpoint's jsonify body
+    # (current_app.json.dumps alone uses Python's default ", "/": " and no
+    # trailing newline, which is ~6-9.4% larger and inconsistent).
+    body = current_app.json.dumps(dumped, separators=(",", ":")) + "\n"
+    if len(body.encode("utf-8")) > max_bytes:
+        kept: list = []
+        running = 2  # the enclosing "[" + "]"
+        oversize_item = False
+        for item in dumped:
+            item_bytes = (
+                len(current_app.json.dumps(item, separators=(",", ":")).encode("utf-8"))
+                + 1  # +1 separator (exact: the compact "," is one byte)
+            )
+            if not kept and running + item_bytes > max_bytes:
+                # This single item alone exceeds the budget -- page-of-one,
+                # never 413 (see the docstring above).
+                kept.append(item)
+                has_more = True
+                oversize_item = True
+                break
+            if running + item_bytes > max_bytes:
+                has_more = True
+                break
+            running += item_bytes
+            kept.append(item)
+        dumped = kept
+        body = current_app.json.dumps(dumped, separators=(",", ":")) + "\n"
+
+        log_fields = {
+            "project": request.view_args.get("slug") if request.view_args else None,
+            "path": request.path,
+            "limit": limit,
+            "returned": len(dumped),
+            "bytes": len(body.encode("utf-8")),
+            "max_bytes": max_bytes,
+        }
+        if oversize_item:
+            _log.error("%s", json.dumps({"list_event": "item_over_budget", **log_fields}))
+        else:
+            _log.warning("%s", json.dumps({"list_event": "page_trimmed", **log_fields}))
+
+    headers = {"X-Has-More": "true" if has_more else "false"}
+    if total is not None:
+        headers["X-Total-Count"] = str(total)
+    if has_more:
+        # A RELATIVE URI-reference (request.path + a re-encoded query string),
+        # NEVER an absolute URL built from Host/base_url: the client-controlled
+        # Host header must never be reflected into a response header. RFC 8288
+        # permits a relative target. quote(..., safe="/") header-injection-
+        # guards the PATH itself (a slug has no charset validator today, so it
+        # may carry CR/LF/`<`/`>`/`;` — unescaped, that either breaks the
+        # header outright with a raw newline, ValueError -> 500, or lets a
+        # crafted slug forge extra `Link` target/param structure); urlencode()
+        # does the same job for the QUERY STRING, percent-encoding any CR/LF/
+        # `<`/`>` a free-text filter (q/tag/owner/epic) might carry. Together
+        # they are a deliberate defence against response-header injection /
+        # breaking the `<...>` Link delimiters.
+        #
+        # Built from ``flt`` (the Marshmallow-VALIDATED TaskQuery/EventQuery
+        # dict), never from raw ``request.args``: the latter echoes every
+        # unvalidated client query param straight into a response header, and
+        # ``dict(request.args)`` on a MultiDict silently collapses repeated
+        # params to their last value. ``flt``'s keys already match the query
+        # param names 1:1 (no schema in this file uses ``data_key``), so this
+        # round-trips every filter field losslessly.
+        params = {k: v for k, v in flt.items() if k not in ("limit", "offset")}
+        params["offset"] = str(offset + len(dumped))
+        params["limit"] = str(limit)
+        path = quote(request.path, safe="/")
+        headers["Link"] = f'<{path}?{urlencode(params)}>; rel="next"'
+
+    return Response(body, mimetype="application/json"), 200, headers

@@ -6,7 +6,7 @@ from flask import current_app
 from flask.views import MethodView
 from flask_smorest import Blueprint
 
-from ..helpers import require_project_perm
+from ..helpers import list_page_response, require_project_perm
 from ..schemas import (
     ChangesHeadOut,
     ChangesPageOut,
@@ -25,15 +25,73 @@ blp = Blueprint(
     description="Append-only event log and decision records.",
 )
 
+#: OpenAPI declaration for the list-truncation headers (app.helpers.
+#: list_page_response). Deliberately NO ``X-Total-Count`` here (unlike
+#: app/blueprints/tasks.py's _LIST_TRUNCATION_HEADERS): on DynamoDB the
+#: unfiltered event query pushes ``Limit`` straight into DynamoDB
+#: (app/storage/dynamo.py's ``list_events`` -> ``_query_first``) precisely so
+#: it does NOT read the whole feed partition; an exact total would force a
+#: full-partition read on every call. Emitting it on Postgres only would
+#: violate backend parity, and a wrong/estimated total is worse than none.
+#: ``X-Has-More`` is still exact (derived from the limit+1 over-fetch below).
+_EVENT_LIST_TRUNCATION_HEADERS = {
+    "X-Has-More": {
+        "description": (
+            '"true" when the page was truncated (more rows exist beyond it, '
+            "whether by the `limit` filter or the LIST_MAX_BYTES response byte "
+            "budget). A page may be SHORTER than `limit` when the byte budget "
+            "trims it, so never compute the next offset from `limit`: take it "
+            'from `Link`, or use `offset + len(page)`. `X-Has-More` is the '
+            "exact loop terminator — stop exactly when it is \"false\", never "
+            "when the page length looks smaller than `limit`."
+        ),
+        "schema": {"type": "string", "enum": ["true", "false"]},
+    },
+    "Link": {
+        "description": (
+            'RFC 8288 next-page link, relative URI-reference (rel="next"). '
+            'Present only when X-Has-More is "true"; its `offset` query '
+            "param is already the correct next-page offset — follow it "
+            "directly rather than deriving your own."
+        ),
+        "schema": {"type": "string"},
+    },
+}
+
+
+#: Hot Lambda path (every GET .../events) — instantiate the (many=True)
+#: schema once at import time rather than once per request.
+_EVENT_OUT_MANY = EventOut(many=True)
+
 
 @blp.route("/events")
 class EventsCollection(MethodView):
     @blp.arguments(EventQuery, location="query")
-    @blp.response(200, EventOut(many=True))
+    @blp.response(200, EventOut(many=True), headers=_EVENT_LIST_TRUNCATION_HEADERS)
     def get(self, args, slug):
-        """Read the event stream (newest first). Filter by type/agent/task."""
+        """Read the event stream (newest first). Filter by type/agent/task.
+
+        Truncation is signalled via headers, never an envelope: ``X-Has-More``
+        and, when truncated, a ``Link: rel="next"`` header carrying the next
+        page's query string. A page may be SHORTER than ``limit`` (the
+        response byte budget can trim it), so never compute the next offset
+        from ``limit``: take it from ``Link``, or use
+        ``offset + len(page)``. ``X-Has-More`` is the exact loop terminator.
+
+        Deliberately no ``X-Total-Count`` here, on BOTH backends: the
+        unfiltered event query pushes ``limit`` straight into DynamoDB so it
+        never reads the whole feed partition, and an exact total would force
+        a full-partition scan on every call. Emitting it on Postgres only
+        would violate backend parity, and a wrong/estimated total is worse
+        than none — so it is omitted everywhere, on purpose."""
         require_project_perm(slug, "read")
-        return current_app.storage.list_events(slug, args)
+        # Over-fetch by one against the EXISTING list_events (unchanged on
+        # both backends) so has_more is derived from the extra row, never a
+        # second count/scan. A NEW dict — args is not mutated in place.
+        over_fetch = dict(args)
+        over_fetch["limit"] = args["limit"] + 1
+        rows = current_app.storage.list_events(slug, over_fetch)
+        return list_page_response(_EVENT_OUT_MANY, rows, args, total=None)
 
     @blp.arguments(EventIn)
     @blp.response(201, EventOut)

@@ -15,6 +15,7 @@ from ..helpers import (
     current_identity,
     etag_headers,
     expected_version_from_request,
+    list_page_response,
     require_project_perm,
 )
 from ..idempotency import idempotency_key_from_request
@@ -42,15 +43,65 @@ blp = Blueprint(
     description="The task backlog. Atomically claim, complete and assign tasks.",
 )
 
+#: OpenAPI declaration for the list-truncation headers (app.helpers.
+#: list_page_response). ``X-Total-Count`` is emitted here because
+#: ``list_tasks_page`` computes it on both backends; the events list (below)
+#: deliberately omits it — see app/blueprints/log.py.
+_LIST_TRUNCATION_HEADERS = {
+    "X-Has-More": {
+        "description": (
+            '"true" when the page was truncated (more rows exist beyond it, '
+            "whether by limit or the LIST_MAX_BYTES byte budget)."
+        ),
+        "schema": {"type": "string", "enum": ["true", "false"]},
+    },
+    "X-Total-Count": {
+        "description": (
+            "Count matching the filter, ignoring limit/offset. Taken from a "
+            "recent snapshot and NOT guaranteed atomic with the page — "
+            "advisory, for progress/UI only. A page may be SHORTER than "
+            "`limit` (response byte budget), so never compute the next "
+            "offset from `limit` or from this count: follow `Link`, or use "
+            "`offset + len(page)`. `X-Has-More` is the exact loop terminator."
+        ),
+        "schema": {"type": "integer"},
+    },
+    "Link": {
+        "description": (
+            'RFC 8288 next-page link, relative URI-reference (rel="next"). '
+            'Present only when X-Has-More is "true".'
+        ),
+        "schema": {"type": "string"},
+    },
+}
+
+#: Hot Lambda path (every GET/POST .../tasks) — instantiate the (many=True)
+#: schema once at import time rather than once per request. The bare
+#: ``TaskOut`` used by single-item responses is still resolved per-decorator
+#: by flask-smorest, unaffected.
+_TASK_OUT_MANY = TaskOut(many=True)
+
 
 @blp.route("")
 class TasksCollection(MethodView):
     @blp.arguments(TaskQuery, location="query")
-    @blp.response(200, TaskOut(many=True))
+    @blp.response(200, TaskOut(many=True), headers=_LIST_TRUNCATION_HEADERS)
     def get(self, args, slug):
-        """List/filter tasks. Filter by ``owner`` to see one agent's specs."""
+        """List/filter tasks. Filter by ``owner`` to see one agent's specs.
+
+        Truncation is signalled via headers, never an envelope: ``X-Has-More``,
+        ``X-Total-Count`` (advisory, see the header description), and — when
+        truncated — a ``Link: rel="next"`` header carrying the next page's
+        query string. Never loop on ``limit``/``X-Total-Count``: follow
+        ``Link``, or compute the next offset as ``offset + len(page)``."""
         require_project_perm(slug, "read")
-        return current_app.storage.list_tasks(slug, args)
+        # Over-fetch by one so has_more is derived from whether the extra row
+        # came back, never a second count/scan. A NEW dict — args is not
+        # mutated in place (list_page_response below re-reads its own limit).
+        over_fetch = dict(args)
+        over_fetch["limit"] = args["limit"] + 1
+        page = current_app.storage.list_tasks_page(slug, over_fetch)
+        return list_page_response(_TASK_OUT_MANY, page.items, args, total=page.total)
 
     @blp.arguments(TaskIn)
     @blp.response(201, TaskOut)
