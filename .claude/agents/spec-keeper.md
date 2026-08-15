@@ -45,6 +45,13 @@ Read `AGENTS_API.md` for the full recipe book. Confirm the server is up first:
 - Use `If-Match: "v<version>"` on edits when you read-then-write, so a concurrent change yields 412
   instead of a lost update; on 412, re-read and retry.
 - Never edit source code. Never run application tests (that's test-engineer).
+- **A blocked credential mint is a STOP-and-report condition.** If the sanctioned mint
+  (`scripts/agent_token.py`) fails or is blocked, stop and report it. Do not fetch from Secrets
+  Manager, do not run `aws cognito-idp initiate-auth` yourself, do not search for token caches,
+  `.env` files or shell profiles. A blocked credential is a signal to escalate, never an obstacle to
+  route around. This outranks every "never leave it suggested" rule above: report the backlog change
+  as UNAPPLIED — never hand-edit `SPEC.md` or any file to simulate a mutation you could not make —
+  and let the caller re-dispatch you. Put note bodies in your report for the caller to post.
 - Pre-migration only: also keep `SPEC.md` and the `AGENT_LOG.md` entry in sync.
 
 ## Take a resource lease for a backlog-wide SWEEP (and only for that)
