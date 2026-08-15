@@ -4785,8 +4785,15 @@ Not merged. Branch `spec-keeper/sec-acctid-label-fix`; the integrator owns `main
   git branch or the mandated implementer/reviewer/security chain, since no application code
   changed.
 
-## SEC-FIX-11 filed + claimed — Cognito pool id / app-client id in tracked files (spec-keeper)
+## 2026-08-15 — SEC-FIX-11 filed + claimed — Cognito pool id / app-client id in tracked files (spec-keeper)
 
+- **Superseded.** The severity ordering asserted below — pool id + app-client id ranked ABOVE the
+  account-id leak as a directly reachable "unauthenticated auth surface" — was corrected as false in
+  the entry above (`## 2026-08-15 — spec-keeper: corrected the false Cognito pool-id P1, declined the
+  history rewrite`, `AGENT_LOG.md:4738`): both ids are public-by-design (SPA bundle, `iss` claim,
+  unauthenticated JWKS URL), and `InitiateAuth`/`SignUp`/`ForgotPassword` key on `ClientId`, not
+  `UserPoolId`. Left unedited below as a faithful record of the filing rationale at the time this
+  task was created; do not read it as a live claim.
 - **Task:** filed and claimed the P1 SECURITY follow-up the `security` agent identified during the
   AWS account-ID redaction work (`SEC-FIX-10`, branch `agent/acct-id-out-of-tracked`): the Cognito
   user-pool id `$COGNITO_USER_POOL_ID` (5 tracked files, 9 hits) and the `spec-server-dev-ui`
