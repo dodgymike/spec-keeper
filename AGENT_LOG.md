@@ -4282,3 +4282,86 @@ obtained, and its verdict was reached without one.
   there and incident #4 lands in it. `c65c1eaa` — a one-line backstop in `CLAUDE.md` -> "Secrets &
   safety (hard rules)", deliberately deferred until the two in-flight `CLAUDE.md` branches land.
 - **Not merged.** Branch `agent/cred-stop-report`; the integrator owns `main`.
+## 2026-08-15 — 2a2875ad: ghost-relation reconciler (one-shot backfill, P0)
+
+**What.** `scripts/reconcile_ghost_relations.py` — a one-shot, re-runnable cleanup for ghost
+relation data the pre-fix `DynamoBackend.delete_task` already wrote into production DynamoDB.
+`2b025ff` stopped the leak; this cleans up the historical damage. Deliberately NOT scheduled
+infrastructure: no Lambda, no EventBridge rule. Picked up as rescued WIP (`e8ca830`, later rebased
+to `cdeb36d`) left uncommitted by an agent cut off mid-task.
+
+**Three shapes, three different detectors** — a reconciler doing only the first is a third of the
+job and reads as complete:
+1. **Orphaned children** — `task_note`/`commit`/`relation`/`relation_in` under `TASK#<pubid>#…`
+   whose base is gone. Detected by parsing every child-marker position out of the SK
+   (`candidate_owner_pubids`), because `public_id` is unvalidated on the import path and can itself
+   contain `#`. Deleted only if NO candidate owner is live.
+2. **Dangling edge under a LIVE base** — `TASK#N#REL(IN)#…#<deleted>`. **Invisible to a prefix
+   walk**, since `TASK#N#` is healthy. Detected from the relation item's own `dst`/`src` attribute.
+   This is the shape the old bug actually created.
+3. **Stranded `superseded_by`** — a scalar on a live task item naming a deleted pubid. Invisible to
+   both a prefix walk and a relation pass. Detected by scanning `type=task` items.
+
+**Settled and unchanged:** the shape-3 fix clears the pointer and leaves `status=superseded` alone,
+mirroring Postgres's `ondelete="SET NULL"` (`app/models.py:254-256`), per `DECISIONS.md` →
+REL-MIRROR-DELETE. No new `DECISIONS.md` entry — this task made no new decision, it implements one.
+
+**Safety.** Dry-run default; `--apply` refuses unless PITR is `ENABLED` (and refuses if it cannot
+even ask, or if `DYNAMODB_ENDPOINT_URL` names a non-local host); `--max-deletes` fuse before the
+first write; `--journal` records full pre-images at `0600`/`O_NOFOLLOW` before each write; every
+delete is a CAS on the item's own `created_at`, every clear a CAS on `superseded_by`. Every summary
+line leads with `scanned=`/`live_tasks=`, and `scanned == 0` exits 2 — a run that found nothing
+because it scanned nothing can never read as a clean bill of health.
+
+**Gates: all four ran, all four returned CHANGES-REQUESTED, all four re-verified.**
+Final: security APPROVED, data-reviewer APPROVED, reviewer approved-on-content (its only blocker was
+this commit existing), reliability-reviewer's blocker fixed and independently confirmed closed by
+data-reviewer. What they caught, none of which I would have:
+- **reliability P1 / data-reviewer P1 (independently, same round):** liveness required
+  `type=="task"`, so a base item present but malformed read as DEAD and the script would delete a
+  LIVE task's entire child collection plus its neighbours' edges — the one damage class not a subset
+  of the pre-existing damage. Fixed: presence is proof of life, and `live_task_index` now indexes the
+  UNION of the SK-derived pubid and the `public_id` attribute. I first wrote that union as an `elif`;
+  both gates showed the `elif` reintroduces an unrescued delete path when SK and `public_id`
+  disagree, because children are keyed off the attribute. Now an unconditional `if`, pinned by a test.
+- **security P1:** `DYNAMODB_ENDPOINT_URL` merely being set skipped the PITR interlock — and an AWS
+  endpoint URL is a valid value pointing at production. Now host-validated; non-local is a refusal.
+- **reviewer P2-6:** the journal's "written before the delete" guarantee was claimed but unasserted.
+  Now pinned by a test that red-proves (2 journal lines vs 1 completed delete).
+- **data-reviewer P1-1:** the cross-backend parity test claimed FK cascades made this impossible on
+  Postgres; the mechanism is actually SQLAlchemy `cascade="all, delete-orphan"` and the DDL
+  `ondelete=` never fires on that path. Claim corrected; `test_postgres_ddl_referential_actions`
+  added to pin the DDL separately.
+
+**Verdict on `scripts/backfill_relation_mirrors.py` (the loaded gun in the inherited diff):** the
+change is **docstring-only**, zero behaviour change — verified by diff. It remains an **amplifier**:
+`--apply` checks only "does a forward relation exist", never "is its task still alive", so against
+unreconciled data it RECREATES `RELIN` mirrors under deleted tasks. Security's recommendation, which
+I endorse and did not implement here because it is a separate task: **retire it outright** (the
+SLS-J2 backfill is complete, so its remaining value is zero and its failure mode is silent garbage
+into production with no PITR precondition and no fuse). A docstring warning is not a control.
+
+**Tests.** `tests/test_reconcile_ghost_relations.py` — 60 passed / 38 skipped on both backends.
+Full suite `TEST_BACKENDS=postgres,dynamodb` (Postgres 16 @55432 + DynamoDB Local @8007, own
+database per run): **1315 passed, 121 skipped, 0 failed** in 428.60s, against the recorded
+`2b025ff` baseline of **1255 passed / 83 skipped** — delta exactly +60/+38, the tests added here.
+Measured on the exact bytes committed, after the last gate fix; earlier runs in this task were
+invalidated by a rebase and by mid-run edits and are not quoted. Postgres is asserted, not assumed,
+to be structurally incapable of shapes 1 and 2.
+
+**Consumer-facing surface (definition-of-done).** `AGENTS_API.md`, under the pre-existing
+`## Relations` section (line 545), directly beneath the existing paragraph "Deleting a task removes
+every relation edge touching it…" — added: "Relation data written before that cleanup landed in
+`delete_task` may still contain stale edges or a stranded `superseded_by` pointer;
+`scripts/reconcile_ghost_relations.py` (dry-run by default) reports and cleans them."
+
+**Process note — a stale base caught by the pre-flight, and one thing I got wrong.** Mid-task `main`
+advanced by two commits (`f0abc1c`, tracking `AGENT_BUS.md`). My branch's `git diff main` had started
+showing `AGENT_BUS.md | 246 -----` — a silent revert disguised as a feature, exactly the failure
+`scripts/worktree_preflight.sh` exists for. Caught before staging, fixed by stash → rebase → pop;
+re-verified `git diff main` no longer touches the file. Separately, and less well: to stop a stale
+test run I ran `docker kill` against a filter matching *all* containers of my test image, which
+killed two — one of them a sibling agent's (`sk-suite-integrator`). My own runs are now `--name`d and
+killed by exact name only. If an integrator run died unexplained around that time, that was me.
+
+**Not merged.** Branch `agent/ghost-relation-reconciler`; the integrator owns `main`.
