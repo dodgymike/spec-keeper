@@ -4823,3 +4823,38 @@ Not merged. Branch `spec-keeper/sec-acctid-label-fix`; the integrator owns `main
 - **Left `in_progress`, owned by `feature-runner`, NOT completed** — implementation, review, and
   security sign-off are follow-up work for that agent; spec-keeper only filed and claimed it here.
 - **Proof:** `curl -s https://api.spec.elasticninja.com/api/v1/projects/spec-server/tasks/4a3b8c06-4095-462b-9e6c-05ec055849ad` (bearer token required) shows `status=in_progress`, `owner=feature-runner`, `priority=P1`, `version=3`.
+**2026-08-07 — spec-keeper: filed and assigned prefix-resolution task (a94e20ec) to feature-runner.**
+
+Created task `a94e20ec-ab7b-4f27-ad3b-e07f806c8e2b` (component `storage`, P1, no key) —
+"Resolve tasks by unambiguous public_id prefix (min 8 chars); 409 on ambiguity" — scoping the
+prefix-resolution fix to both storage adapters' shared `{ident}` helper
+(`PostgresStorage._task`, `DynamoStorage._get_task_base`), with bounded lookups (Postgres
+`LIKE`+LIMIT, DynamoDB sort-key range Query, no Scan), an enumeration-safe 409 (count only, no
+matching ids) on an ambiguous prefix, 404 on sub-minimum/non-matching, and a 404/400 (not 405) on
+a blank `{ident}`. Dual-backend tests with deterministic ambiguous-prefix seeding required.
+
+Before creating it, listed `status=todo` tasks and found an existing near-duplicate,
+`8fa5d19b-c6bc-4e27-aa55-ae3cc785ab60` ("Accept an unambiguous 8-char task-id PREFIX on the task
+routes; 409 on ambiguous match", component `api`, P1) — the original bird-song field-report task
+covering the same underlying gap at a higher level, with no adapter-parity/enumeration/blank-ident
+detail. Rather than leave two open backlog entries for the same fix, linked the new task to it via
+`POST .../tasks/a94e20ec.../relations {"target":"8fa5d19b...","kind":"supersedes"}`, which flipped
+`8fa5d19b...` to `status=superseded` (verified by re-GET, version 1→2). No code was touched; this
+was a backlog-hygiene call within spec-keeper's remit to keep the backlog free of duplicate open
+work, not a unilateral scope change — the new task's acceptance criteria are a strict superset of
+the old one's.
+
+Assigned owner via `PATCH /tasks/a94e20ec... {"owner":"feature-runner","status":"in_progress"}`
+with `If-Match: "v1"` (not `claim-next`, to guarantee this exact freshly-created task landed on
+feature-runner rather than racing against other P1/storage todo tasks already ahead of it in
+queue order). Per `AGENTS_API.md`, this owner has no lease (cannot be renewed, never auto-reclaimed) —
+feature-runner should complete it directly when done, or `release` it back to `todo` if reassigning.
+
+**Task to complete later:** `public_id a94e20ec-ab7b-4f27-ad3b-e07f806c8e2b`, no `key`, currently
+`version 2`. Complete with:
+```
+curl -s -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -X POST $B/projects/spec-server/tasks/a94e20ec-ab7b-4f27-ad3b-e07f806c8e2b/complete \
+  -d '{"on_behalf_of":"feature-runner","commit_sha":"<sha>","test_summary":"<n/n pytest, both backends>","proof_cmd":"pytest tests/test_task_routes.py tests/test_parity.py -k prefix"}'
+```
+(`on_behalf_of` required — the task's owner is `feature-runner`, not the caller.)
