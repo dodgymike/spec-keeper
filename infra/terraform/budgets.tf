@@ -23,7 +23,14 @@ resource "aws_sns_topic_subscription" "cost_alerts_email" {
   endpoint  = var.alert_email
 }
 
-# Allow AWS Budgets and Cost Explorer (anomaly detection) to publish to the topic.
+# Allow AWS Budgets, Cost Explorer (anomaly detection) and CloudWatch alarms to
+# publish to the topic.
+#
+# This document REPLACES the SNS default access policy — there is no
+# account-owner fallback statement — so any principal that needs to publish here
+# must be granted explicitly. A service that is not listed below has its publish
+# DENIED, and (for an alarm action) the failure is silent: the alarm still shows
+# ALARM in the console while the notification is dropped.
 data "aws_iam_policy_document" "cost_alerts_publish" {
   statement {
     sid     = "AllowBudgetsPublish"
@@ -46,6 +53,30 @@ data "aws_iam_policy_document" "cost_alerts_publish" {
     principals {
       type        = "Service"
       identifiers = ["costalerts.amazonaws.com"]
+    }
+
+    resources = [aws_sns_topic.cost_alerts.arn]
+  }
+
+  # CloudWatch alarm actions. Required by aws_cloudwatch_metric_alarm.lock_anomalies
+  # (lock_alarms.tf), which reuses this topic rather than standing up a second
+  # topic + a second email subscription the owner would have to confirm. Without
+  # this statement that alarm's notification is denied and silently dropped.
+  #
+  # Deliberately UNCONDITIONED, to match the two statements above. An
+  # aws:SourceArn / aws:SourceAccount condition scoping the grant to alarms in
+  # this account would be tighter, but applying it to this statement alone would
+  # leave three statements in two different styles and imply the other two were
+  # scoped when they are not. Tightening all three consistently is tracked as a
+  # separate change.
+  statement {
+    sid     = "AllowCloudWatchAlarmPublish"
+    effect  = "Allow"
+    actions = ["SNS:Publish"]
+
+    principals {
+      type        = "Service"
+      identifiers = ["cloudwatch.amazonaws.com"]
     }
 
     resources = [aws_sns_topic.cost_alerts.arn]

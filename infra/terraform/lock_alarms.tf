@@ -138,19 +138,22 @@ resource "aws_cloudwatch_metric_alarm" "lock_anomalies" {
   # subscription: a new topic would need a new email subscription and therefore
   # an outward-facing confirmation the owner has to click.
   #
-  # !! PRE-EXISTING GAP, NOT INTRODUCED HERE !! The topic's access policy
+  # The publish grant this depends on now EXISTS. The topic's access policy
   # (aws_sns_topic_policy.cost_alerts, budgets.tf) REPLACES the SNS default
-  # policy and currently allows SNS:Publish to budgets.amazonaws.com and
-  # costalerts.amazonaws.com only. It grants nothing to cloudwatch.amazonaws.com
-  # and retains no account-owner statement, so a CloudWatch alarm action onto
-  # this topic will be DENIED and the notification silently dropped. The alarm
-  # below will still go to ALARM state and is visible in the console, but no
-  # email is sent until a third statement allowing cloudwatch.amazonaws.com to
-  # SNS:Publish is added to data.aws_iam_policy_document.cost_alerts_publish in
-  # budgets.tf. That edit is deliberately NOT made here — budgets.tf is owned
-  # elsewhere and a topic-policy change is an authorization change; it needs the
-  # owner's sign-off. Track it as the follow-up to this task.
+  # policy and retains no account-owner statement, so every publisher must be
+  # named explicitly; the AllowCloudWatchAlarmPublish statement added there with
+  # the owner's sign-off grants SNS:Publish to cloudwatch.amazonaws.com and is
+  # what makes this alarm action deliver. Delivery was verified end-to-end (a
+  # forced set-alarm-state produced a real email), not merely inspected.
+  #
+  # !! Do not remove that statement while this alarm_actions line exists. !!
+  # The failure mode is SILENT: the publish is denied, the notification is
+  # dropped, and the alarm still shows ALARM in the console — it looks monitored
+  # and is not. depends_on below makes the ordering explicit so the grant is in
+  # place before the alarm can fire.
   alarm_actions = [aws_sns_topic.cost_alerts.arn]
+
+  depends_on = [aws_sns_topic_policy.cost_alerts]
 
   # No ok_actions: these events are one-shot, so the alarm self-clears after one
   # quiet period and an OK email per occurrence is pure noise.
