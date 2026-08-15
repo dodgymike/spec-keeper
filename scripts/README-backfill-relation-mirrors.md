@@ -17,6 +17,13 @@ as a single row queried from both ends, so there is no forward/mirror split and
 nothing to backfill — there is no parity gap to close.
 
 ## Safety properties
+- **Do NOT run `--apply` against data that has not been reconciled.** This backfill only checks
+  "does a forward relation exist" — it never checks "is the task it belongs to still alive". Against
+  data still carrying the pre-fix `delete_task` bug's ghost relations (see
+  `scripts/README-reconcile-ghost-relations.md`), it RECREATES `RELIN` mirrors under deleted tasks —
+  it is an amplifier of that bug, not a fix for it. Run
+  `scripts/reconcile_ghost_relations.py --apply` first. The SLS-J2 backfill itself is complete;
+  once every environment has been reconciled, this script is a candidate for retirement.
 - **Dry-run is the default** and is **read-only**: it scans forward relations and
   probes each mirror, reporting `scanned` / `would-create` / `skipped-existing`,
   and writes nothing.

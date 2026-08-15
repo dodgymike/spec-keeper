@@ -42,8 +42,12 @@ hardcode the prod table):
 * ``DYNAMODB_ENDPOINT_URL`` (optional) — point at DynamoDB Local for testing.
 No credentials live in this script; boto3 resolves them from the environment/role.
 
-Safe to run against prod: dry-run is the default and is read-only; ``--apply``
-uses idempotent conditional writes, so a second run is a no-op.
+WARNING: on data left behind by the pre-fix ``delete_task`` bug, ``--apply`` is
+NOT safe to run unconditionally — it only checks "does a forward relation
+exist", not "is its task still alive", so on stale/ghost data it RECREATES
+RELIN mirrors under deleted tasks (an amplifier of that bug, not a fix). Run
+``scripts/reconcile_ghost_relations.py`` to a clean state FIRST; see
+``scripts/README-backfill-relation-mirrors.md`` for the required run order.
 """
 from __future__ import annotations
 

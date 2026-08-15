@@ -563,6 +563,9 @@ Deleting a task removes every relation edge touching it, in both directions, so 
 `GET .../relations` never shows an edge to a deleted task. If the deleted task had superseded
 another, the superseded task's status stays `superseded` — it does not revert to `todo`; move it
 back explicitly with `POST /tasks/<id>/status {"status":"todo"}` if you want it worked on again.
+Relation data written before that cleanup landed in `delete_task` may still contain stale edges
+or a stranded `superseded_by` pointer; `scripts/reconcile_ghost_relations.py` (dry-run by default)
+reports and cleans them.
 
 List every relation touching a task, in both directions:
 
