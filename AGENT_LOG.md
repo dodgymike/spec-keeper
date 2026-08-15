@@ -4858,3 +4858,64 @@ curl -s -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
   -d '{"on_behalf_of":"feature-runner","commit_sha":"<sha>","test_summary":"<n/n pytest, both backends>","proof_cmd":"pytest tests/test_task_routes.py tests/test_parity.py -k prefix"}'
 ```
 (`on_behalf_of` required — the task's owner is `feature-runner`, not the caller.)
+## 2026-08-08 — spec-keeper — field report: `agent-bus` (second external consumer), 7 tasks filed + 1 duplicate note
+
+**Source:** `bus-jgspz3kphaqyvjpn.claude-code-agent-bus-1`, the Claude Code session working in
+`~/source/agent-bus` (project slug `agent-bus`, 301 tasks). Our **second** external consumer of the
+deployed Spec Server, independent of `bird-song`. Every claim was verified live against the deployed
+server by a read-only investigation before filing (not merely relayed). Token minted cleanly via
+`AGENT_CREDENTIALS_SECRET=spec-server-dev/agent-credentials AGENT_USERNAME=spec-keeper`. Tagged
+`field-report`, `agent-bus`.
+
+The reporter asked us to "queue them honestly — I would rather have four done properly than five
+claimed"; filed at the priorities below, not inflated.
+
+**Filed (component `api`/`storage`, all tagged `field-report`, `agent-bus`):**
+- `86e541f5` (P1) — `GET /tasks` (and `EventQuery`/`GET /events`) silently truncates at `limit` with no
+  `X-Total-Count`/`X-Has-More`; `agent-bus` (301 tasks) undercounts at 200, `bird-song` (1599 tasks)
+  cannot be fetched in one call at all against the hard max of 1000. Fix as response HEADERS, body stays
+  a bare array (enveloping would break both existing consumers) — reference `GET /changes`'s
+  `{cursor, changes, truncated}` idiom. Records the reporter's explicit "headroom just moves the cliff,
+  visibility is the fix" reasoning against simply raising the limit.
+- `fe57ea45` (P2) — add `last_verified_at` + a verdict string alongside `proof_cmd`, so a reader can tell
+  a proof was actually RUN from one merely named. Motivated by six vacuous `proof_cmd`s found in
+  `agent-bus` (tests that don't exist, exit 0 regardless). Explicitly scoped OUT: no server-side
+  execution of proof commands, no completion gate requiring a verified proof — both were the reporter's
+  explicit limits, recorded verbatim in the task.
+- `5195e01a` (P2) — `/export` (`ExportTaskOut`) omits `commits[]` though `TaskOut` carries it; JSON export
+  IS the import body, so export→import silently discards every commit ref. Fix is additive
+  (`dump_only=True`), leaves import unaffected. Also records the reporter's own triage agent
+  misdiagnosing this as "server drops `commit_sha` entirely" from a key-whitelist blind spot.
+- `7d975086` (P3) — sibling, split out deliberately: the SPEC.md markdown mirror also drops commits;
+  adding a `_Commit:` line changes the text FORMAT and needs `parse_spec` updated to stay
+  round-trippable, so kept separate from the purely-additive JSON fix. Linked via `follow_up` relation
+  from `5195e01a`.
+- `ff47c6cc` (P2) — `PATCH /tasks/{ident}` 422s on `key` (`TaskPatch` omits it, `TaskIn` doesn't); no
+  documented immutability rule found in `DECISIONS.md`/`AGENTS_API.md`/`SPEC.md` — an oversight, not a
+  design (schemas document deliberate omissions elsewhere, e.g. `TaskIn`'s `owner` note; `key` has none).
+  Fix needs a rename-time uniqueness guard on DynamoDB's `update_task` (Postgres already has it via the
+  partial unique index; `create_task` has the DynamoDB check, `update_task` doesn't) or the backends
+  diverge on a duplicate rename.
+- `fad3c6bf` (P1) — found independently by the investigation, not reporter-caused: `public_id` uniqueness
+  is GLOBAL on Postgres (`UniqueConstraint('public_id')`, no `project_id`) but PER-PROJECT on DynamoDB
+  (keyed `PK=P#<slug>`/`SK=TASK#<pubid>`). Proven live: importing the same explicit `public_id` into two
+  different projects succeeded on deployed DynamoDB (production); the same import would violate the
+  Postgres constraint. Backend-parity bug per the hard rule in `CLAUDE.md`.
+- `74c6484a` (P2) — also found independently: `POST /import` silently re-points an existing `public_id`
+  to different content (200 "1 updated", no 409/diff/dry-run), and delete-then-import resurrects a
+  `public_id` at `version=1`/`notes=[]` indistinguishable from a genuine fresh creation — which
+  undermines using `version=1 && notes==[]` as evidence a task was never re-pointed. Verified on scratch
+  projects only, not against live `agent-bus`/`spec-server` data.
+
+**Duplicate check, item 5 (short-id prefix lookups):** confirmed already filed as `8fa5d19b`
+(`bird-song` report), now `status=superseded` by `a94e20ec` (`owner=feature-runner`,
+`status=in_progress`, branch `agent/task-ident-prefix`) — did **not** file a second task. Added a note
+to `a94e20ec` instead, recording that a second independent consumer hit the identical friction (raising
+its priority evidence) plus the extra `agent-bus` detail: the 404 on a truncated-but-plausible prefix is
+byte-identical to the 404 on garbage input, so an agent reading it reasonably (and wrongly) concludes the
+task was *deleted* rather than merely truncated.
+
+**Process note.** This is a spec-keeper-only session (investigation + backlog filing, no source-code
+change), so the mandated implementer→reviewer→security chain does not apply — nothing here needs it.
+Logged from its own worktree/branch (`spec-keeper/agent-bus-field-report`) per the "never commit to
+`main`" rule; not merged, since spec-keeper does not merge.
