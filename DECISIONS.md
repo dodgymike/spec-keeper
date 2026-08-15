@@ -2466,3 +2466,52 @@ backend-parity hard rule. Omitting it on both is the parity-preserving choice, a
 `X-Has-More` with no total beats a total we cannot compute cheaply. Even where present the count is
 a non-atomic snapshot (two statements under READ COMMITTED on Postgres), so it is documented as
 advisory: `X-Has-More` is the exact loop terminator, never the count.
+## SEC-ACCTID-LABEL — 2026-08-15 — Hand-picked task labels are a bug; always allocate them from a reservation, and grep the candidate first
+
+**Context.** Six SEC-ACCTID follow-up tasks were filed with hand-picked labels `SEC-FIX-12` through
+`SEC-FIX-17`. Every one of those six labels was already in use in `main` for unrelated, already-shipped
+work — not just in prose but in **source code and Terraform**: `SEC-FIX-12` (`app/config.py`,
+`tests/test_crypto.py` — the Jira token-encryption key), `SEC-FIX-13`/`SEC-FIX-14`
+(`app/signup_ratelimit.py`, `infra/terraform/apigw.tf` — signup rate-limit + API-Gateway throttle),
+`SEC-FIX-15` (`infra/terraform/invites.tf`, `infra/terraform/signups.tf`), `SEC-FIX-16`/`SEC-FIX-17`
+(`app/blueprints/signup.py`, `app/__init__.py` — the origin guard). `SEC-FIX-10`/`SEC-FIX-11` were
+independently found to collide too (`AGENT_LOG.md:1226`, `ui/index.html`).
+
+This is precisely the failure the reservation primitive (`POST /projects/{slug}/reservations`)
+exists to prevent, and `CLAUDE.md` already says so in plain language: never choose a number by
+reading the max and adding one. The rule was broken anyway, for a human-readable *label* rather than
+a migration/table number — the two are the same class of hazard and the fix is the same primitive.
+
+**Decision.** Every human-readable task label MUST be allocated from
+`POST /projects/{slug}/reservations` (namespace convention: `task-key-<PREFIX>`, e.g.
+`task-key-SEC-ACCTID` → labels `SEC-ACCTID-1`, `SEC-ACCTID-2`, …; see `AGENTS_API.md` → "Reserve a
+number"), never hand-picked by incrementing the last-seen suffix. **Before adopting a prefix**, `git
+grep` it against the repo to confirm it is genuinely unused — a prefix already exhausted or contested
+(like `SEC-FIX-`) is a signal to pick a distinct namespace (here, the epic prefix `SEC-ACCTID-`)
+rather than keep extending the collided one. A label that lands in `app/`, `infra/terraform/`, or
+`tests/` is effectively **permanent** — renumbering it later means either living with the confusion
+(see the SEC-FIX-10 precedent below) or an out-of-band fixup, both worse than getting it right once.
+
+**The fix applied.** The six colliding follow-ups (public_ids `1a93ec5a…`, `bd1a2cc4…`, `ff2eecba…`,
+`c1425656…`, `635c271e…`, `77488151…`) were renumbered onto `SEC-ACCTID-1` through `SEC-ACCTID-6`,
+allocated from `POST /reservations {"namespace":"task-key-SEC-ACCTID"}`. `key`/`display_id` is
+immutable via `PATCH /tasks/{id}` (`TaskPatch` in `app/schemas.py` deliberately excludes it) — the
+supported mechanism is the lossless JSON transport (`GET .../export?format=json` →
+`POST .../import` with `Content-Type: application/json`), which upserts by stable `public_id` and
+does carry `key` (`import_doc` in `app/services.py`), so the UUID and all runtime state (owner,
+status, epic) stayed unchanged; only the label changed. **`SEC-FIX-10`** (the in-flight task this
+whole finding traces back to) was deliberately left as-is rather than renumbered: it had already
+passed reviewer + security, its commit message and `AGENT_LOG.md` entry both carry its UUID
+(`62372333-4a40-4ce2-ba90-95ffee38b4d2`), and relabeling a task already through its gates would
+invalidate a completed review for no safety benefit — the UUID already disambiguates it from the
+older, unrelated `SEC-FIX-10` (UI CSP baseline). A note was attached to that task instead, recording
+the collision and pointing forward at this decision. `SEC-FIX-11` (the history-purge follow-up,
+public_id `2e933925…`) collides identically but is still `todo`/unclaimed — it was deliberately left
+unrenumbered here, out of scope for this pass; it is a candidate for the same fix before it is
+claimed.
+
+**Consequences.** No process step is added — the reservation call already exists and is already
+mandatory for migration/table/queue numbers; this decision just states plainly that task labels are
+the same class of resource and get the same treatment. `spec-keeper` should default to reservation +
+grep for every future multi-task filing under a shared prefix, not just when a collision is
+suspected.
