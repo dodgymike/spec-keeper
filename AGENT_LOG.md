@@ -4282,3 +4282,42 @@ obtained, and its verdict was reached without one.
   there and incident #4 lands in it. `c65c1eaa` — a one-line backstop in `CLAUDE.md` -> "Secrets &
   safety (hard rules)", deliberately deferred until the two in-flight `CLAUDE.md` branches land.
 - **Not merged.** Branch `agent/cred-stop-report`; the integrator owns `main`.
+
+## SEC-FIX-11 filed + claimed — Cognito pool id / app-client id in tracked files (spec-keeper)
+
+- **Task:** filed and claimed the P1 SECURITY follow-up the `security` agent identified during the
+  AWS account-ID redaction work (`SEC-FIX-10`, branch `agent/acct-id-out-of-tracked`): the Cognito
+  user-pool id `$COGNITO_USER_POOL_ID` (5 tracked files, 9 hits) and the `spec-server-dev-ui`
+  app-client id `$COGNITO_UI_CLIENT_ID` (`AGENT_LOG.md:1846`) are published in tracked files in
+  a PUBLIC repo. Ranked above the account-id leak because pool id + app-client id is a directly
+  reachable UNAUTHENTICATED auth surface (`InitiateAuth`/`SignUp`/`ForgotPassword` need no AWS
+  credential), whereas an account id alone needs credentials to be useful.
+- **Created via the deployed cloud API** (`https://api.spec.elasticninja.com`, project
+  `spec-server`), authenticated as `feature-runner` via `scripts/agent_token.py`
+  (`AGENT_CREDENTIALS_SECRET=spec-server-dev/agent-credentials`, no password/token printed or
+  logged). `POST /tasks` → task id `4a3b8c06-4095-462b-9e6c-05ec055849ad`, `priority=P1`,
+  `component=security`, `epic_key=SECURITY`, tags `security,secrets`,
+  `proof_cmd: git grep -n "S1fUqxuKv\|$COGNITO_UI_CLIENT_ID" -- ':(exclude)AGENT_LOG.md'`
+  (expect zero tracked hits once fixed).
+  - The first create's description had `$COGNITO_POOL_ID` swallowed by bash double-quote
+    interpolation in the shell one-liner (env var expanded to empty inline); caught it in the
+    response body, `PATCH`ed the description over `If-Match: "v1"` with the literal token restored,
+    and re-verified the read-back body character-for-character. A reminder that any embedded `$NAME`
+    token in a task body must go through a heredoc/script file, never a bash `-c "..."` double-quoted
+    string.
+  - **Claimed via `PATCH owner=feature-runner, status=in_progress`** (`If-Match: "v2"` → `version=3`)
+    rather than `claim-next` — the backlog has multiple P0/P1 tasks ahead of this one in priority
+    order, so `claim-next` would not reliably hand back this specific task; a direct `owner`/`status`
+    PATCH is the documented mechanism (`TaskPatch.owner`) for spec-keeper to assign a specific task
+    it just filed, and is the only agent permitted to mutate task state.
+- **Approach specified in the task body:** follow the `.env`/`.env.example` convention from
+  `SEC-FIX-10` (real value in the gitignored `.env`, `$COGNITO_POOL_ID`-style token in tracked docs);
+  the two code defaults in `scripts/backfill_memberships.py`/`scripts/enrol_agents.py` must FAIL FAST
+  naming the env var, never silently substitute a placeholder that could target the wrong pool.
+  Scope is future-publication only — history purge (covering account id + pool id + client id
+  together) is a separate, already-tracked, authorised step.
+- **Gates specified:** reviewer AND security mandatory; data-reviewer/reliability-reviewer not
+  applicable (no storage-layer change).
+- **Left `in_progress`, owned by `feature-runner`, NOT completed** — implementation, review, and
+  security sign-off are follow-up work for that agent; spec-keeper only filed and claimed it here.
+- **Proof:** `curl -s https://api.spec.elasticninja.com/api/v1/projects/spec-server/tasks/4a3b8c06-4095-462b-9e6c-05ec055849ad` (bearer token required) shows `status=in_progress`, `owner=feature-runner`, `priority=P1`, `version=3`.
