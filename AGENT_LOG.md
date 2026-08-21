@@ -5901,3 +5901,92 @@ task.
 `/home/mike/source/wt-ghost-relation-correction`, base `main` @ `f62fc0f`,
 `scripts/worktree_preflight.sh` exit 0. No code changed; no application tests run (bookkeeping only,
 per role). Not merged — that is the integrator's call.
+
+## 2026-08-21 — deploy-coordinator: production wave 3 of 3 — `main` @ `5779037` → `spec-server-dev-api`
+
+**What shipped.** The last of the operator's originally-reported fixes still unshipped: the
+relation-edge DELETE endpoint (`agent/relation-edge-delete`, merged `c5d1d98`, RELDEL P1
+`449f677d`) — `DELETE /api/v1/projects/{slug}/tasks/{ident}/relations?target=<t>&kind=<k>` → 204,
+both adapters, new `relation_deleted` event, write group required. Plus
+`spec-keeper/ghost-relation-claim-correction` (`5779037`), which is `AGENT_LOG.md` only. The
+motivating consumer is the agent-bus project, which had a `blocks` edge filed in error and no way
+to remove it, making every "what is unblocked" computation over that project wrong. **Their data
+was not touched — the repair is theirs to authorise;** verification here ran against a throwaway
+project created and deleted for the purpose.
+
+**Lease.** Held `deploy:prod` for the whole wave — fence **24**, acquired 21:09:20Z, renewed twice
+at TTL/3, released 21:4x:xxZ. Wave 2 (fence 23) had released cleanly at 20:42:12Z, so there was no
+in-flight wave to collide with.
+
+**Suite, on BOTH backends, before apply.** `1511 passed, 130 skipped` in 595s, exit 0 — reproducing
+the integrator's numbers exactly at this SHA. Both of the traps flagged for this wave were avoided
+explicitly rather than incidentally: `TEST_BACKENDS="postgres,dynamodb"` was set (it defaults to
+`postgres` alone, `tests/conftest.py:39`, which is how wave 2's first run reported a false green of
+974/45 with ZERO `[dynamodb]` tests), and collection was *counted* — 1641 total, **549**
+`[dynamodb]`. The 1641 total matches the integrator's 1511+130 exactly; the dynamodb figure is 549
+rather than the 527 quoted in the brief, a counting-method difference, not a collection difference,
+and in any case the false-green failure mode is zero. For the false-red trap: own container
+`sk-ddb-deploy-w3` on port **8034**, flags verified via `docker inspect` to be `-inMemory -sharedDb`,
+image `spec-keeper-app-git:latest`, worktree under `/home` (never `/tmp` — the snap daemon cannot
+see it and bind-mounts it empty). `tests/test_reconcile_ghost_relations.py` was green; the 12
+phantom `ResourceNotFoundException` failures filed twice in error (`d464c5a0`, `36240f97`) did not
+reproduce.
+
+**Plan.** Re-planned from scratch, no earlier plan reused. **`Plan: 0 to add, 1 to change, 0 to
+destroy`** — the single change is `aws_lambda_function.app`, `source_code_hash`
+`OoVk5zweavvITiuMX7TNEj4yxPSNbrQH8NY+TkMhNmY=` → `DqF61FXqOZ5XH5COYzA1G2WXh7v+bm66dzGv2ET3lKA=`,
+which matches the locally-built zip byte for byte. **`aws_sns_topic_policy.cost_alerts` did not
+appear** and **`aws_apigatewayv2_api.http` did not appear** — both occur in the log only as
+`Refreshing state...` lines, so wave 1's SNS drift is still gone and wave 2's CORS
+`expose_headers` change did stick. Nothing else was in the plan.
+
+**The `lambda_zip_path` gotcha, hit in wave 2, avoided here.** The gitignored `terraform.tfvars`
+still pins `lambda_zip_path` to `/home/mike/source/spec-keeper/build/lambda.zip` — the *main
+checkout*, which is currently on `spec-keeper/sec-redact-1-label-fix`, not `main`. Applying without
+overriding it ships another branch's artifact. Passed
+`-var lambda_zip_path=/home/mike/source/deploy-w3/wt/build/lambda.zip` explicitly; the plan
+confirms it, showing `filename` moving off wave 2's path. **This is a footgun that should be fixed
+rather than remembered** — a tracked default pointing into one particular working tree is wrong for
+every deployer.
+
+**Apply.** `Apply complete! Resources: 0 added, 1 changed, 0 destroyed` (42s). Deployed
+`CodeSha256` read back as `DqF61FXqOZ5XH5COYzA1G2WXh7v+bm66dzGv2ET3lKA=`, `LastUpdateStatus:
+Successful`, `State: Active` — identical to the local zip, so **no `update-function-code`
+reconciliation was needed**: this Lambda's `source_code_hash` *is* wired into Terraform. Post-apply
+`terraform plan -detailed-exitcode` exited **0** (no changes), which also shows the zip build is
+deterministic enough not to churn. No migrations (no schema change, no new GSI); per the operator's
+constraint `scripts/reconcile_ghost_relations.py` was **not** run. No S3 sync or CloudFront
+invalidation: `git diff b210a40 main -- ui/` is empty and `ui/` was last touched 2026-08-02
+(`31cf4b6`) — checked, not assumed.
+
+**Cost-alerts SNS topic policy, verbatim before and after: byte-identical (`diff` clean).**
+`AllowCloudWatchAlarmPublish` and its `aws:SourceAccount` condition intact, alongside
+`AllowBudgetsPublish` and `AllowCostAnomalyPublish`.
+
+**SEC-DEPLOY-SMOKE, through the real edge domain:** `/readyz` 200 · `/openapi.json` 200 (valid
+JSON, 60 paths) · `/api/v1/projects` without a token **401** (not 5xx) · with a client token **200**.
+
+**Endpoint verification, on throwaway project `zz-deploy-w3-throwaway-ed0f71c3`** (created, used,
+deleted → 204 then 404): DELETE the `blocks` edge → **204**, and `GET .../relations` returned `[]`,
+so the edge is genuinely gone. **Retrying the identical DELETE also returned 204** — fully
+idempotent, not merely non-500, which is the property the repairing consumer actually wants.
+`GET /openapi.json` now lists `delete` on `/projects/{slug}/tasks/{ident}/relations` (`['delete',
+'get', 'post']`); before this deploy it was `['get', 'post']`.
+
+**Wave-2 regression check, since the same files changed.** List rows still omit `notes`/`commits`
+(22 keys, neither present) while the single-task GET still carries both; `X-Total-Count: 2` and
+`X-Has-More: false` still present. `access-control-expose-headers` initially read as absent — that
+was **my measurement, not a regression**: API Gateway only emits CORS response headers when the
+request carries an `Origin`, and my first probe (urllib) sent none. Re-probed with
+`Origin: https://spec.elasticninja.com` and got `etag,link,x-has-more,x-total-count` exactly. Worth
+recording because "header missing" is precisely the shape that gets filed as a P1 CORS regression;
+the check must send an `Origin` or it is not testing CORS at all.
+
+**Housekeeping.** No preview-env resources left behind — the only `transient=true` resources in the
+account belong to the sibling `birdup` project. Test container `sk-ddb-deploy-w3` and database
+`specserver_test_deploy_w3` torn down; no images or volumes pruned (other agents are using them),
+and the box was at 98% disk throughout without an ENOSPC.
+
+**Branch / worktree.** `deploy/wave-3-5779037`, `/home/mike/source/deploy-w3/wt`, base `main` @
+`5779037`, `scripts/worktree_preflight.sh` exit 0. This wave completes the operator's original
+"fix them and push them live" instruction.
