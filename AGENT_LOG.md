@@ -5367,3 +5367,46 @@ purge, which is where the rest of the historical occurrences are already queued.
 - `f7e4f949-0b47-4539-8067-fd8f7a9bfc93` — P3 — Correct the `kms:CallerAccount` precedent
   misattribution.
 - `70017b16-c3e4-45a1-9596-715bf84ba287` — P3 — Record the stale-`origin/main` gate trap.
+++ b/AGENT_LOG.md
+
+## 2026-08-21 — spec-keeper: closed the last open P0 (ghost-relation reconciler) — production verified clean
+
+- **Task `2a2875ad` (P0, cloud `spec-server` project) closed as `done`.** The operator authorised
+  running `scripts/reconcile_ghost_relations.py --dry-run` against the deployed DynamoDB table
+  (`eu-west-1`), 2026-08-21, from a clean `main` worktree @ `b210a40`. Result: `scanned=33487
+  live_tasks=3452`, every `found`/`would-delete`/`would-clear` counter and every
+  unclassifiable-bucket counter (`unparsed_children`, `unknown_task_children`,
+  `unclassified_relations`, `malformed_base`, `skipped_no_cas_anchor`) at **0** — `CLEAN: nothing
+  actionable`, exit 0. Shape 2 (a dangling relation edge under a *live* base, invisible to any
+  prefix walk — the shape the original bug actually created per the runbook) was specifically 0.
+  Sizing sanity: `scanned=33487` vs `DescribeTable` `ItemCount=32987` (AWS refreshes that figure
+  only ~every 6h, so scan-ahead is consistent with a complete scan plus recent writes). Table has
+  PITR `ENABLED` (required for `--apply`, which is gated on it). No prior completed run existed
+  (`grep -c GHOST-RECONCILE AGENT_LOG.md` was 0 beforehand).
+- **`--apply` was deliberately NOT run.** The script's dry-run `found` counts are documented upper
+  bounds on what `--apply` would act on; an upper bound of 0 already proves `--apply` is a
+  provable no-op. Running a production write-path pass to demonstrate that would be theatre, not
+  evidence.
+- **Completed via the API with no `commit_sha`** — this was a verified-clean observation, not a
+  repair; there is no repair commit to cite. `test_summary`/`proof_cmd` on the `complete` call
+  carry the full verbatim breakdown above (task had no owner, so no `on_behalf_of` assertion was
+  needed).
+- **Corrected the record.** Several prior notes/log entries (including ones I wrote) asserted
+  ghost-relation corruption was "still live in production" — that claim was inherited from this
+  task's own description as an unverified hypothesis and repeated as fact for days. Posted
+  `spec-keeper` notes stating the correction plainly on `2a2875ad` (now done) and on its sibling
+  `a476c215` (the `delete_task` forward-fix, already done — its own correctness is unaffected, but
+  the same "still live" framing had circulated around it). Did **not** post a correction on
+  `37dc0018` (chain-run cascade parity gap) — its "producing real orphans on production data
+  today" claim is about a *different*, still-unmeasured corruption shape (`SK=CRUN#…` items
+  outside any `TASK#` prefix), which this reconciler script does not scan and this dry-run says
+  nothing about; correcting it there would itself be a false correction.
+- **`add_relation` race (no existence `ConditionCheck` on either endpoint) was already filed** —
+  `a1a9bda9-c382-48e8-8fac-4304fa7c4e35`, P2, `todo`. No new task needed; this is exactly why the
+  reconciler script is being kept rather than retired (a clean sweep has a shelf life until this
+  lands).
+- **Left open, deliberately:** `37dc0018` (chain-run cascade parity gap) and `8af49d52` (`EVT#`
+  items retain `task_pubid` after task delete where Postgres nulls it) — the clean sweep says
+  nothing about either; neither is in this reconciler script's scope.
+- **Not merged / no source touched.** No git branch, no app code, no application tests run — only
+  the Spec Server API (task complete + two notes) and this local append-only log.
