@@ -77,7 +77,9 @@ def reserve_occupied_message(namespace: str, attempts: int) -> str:
 
 @dataclass(frozen=True)
 class ListPage:
-    """A ``list_tasks_page`` result: the (already-hydrated) rows plus a count
+    """A ``list_tasks_page`` result: the LIST-projection rows (scalars + ``tags``;
+    ``commits``/``notes`` NOT populated — see ``list_tasks``/``list_tasks_page``
+    below) plus a count
     matching the filter, ignoring ``limit``/``offset`` — the header-truncation
     support for ``GET .../tasks`` (``app.helpers.list_page_response``).
 
@@ -134,8 +136,17 @@ class StorageBackend(Protocol):
 
     # --- tasks: CRUD ----------------------------------------------------
     def list_tasks(self, slug: str, flt: dict) -> list[TaskDTO]: ...
+    """Returns the LIST projection: scalar fields and ``tags`` are populated,
+    but the per-task nested COLLECTIONS (``commits``/``notes``) are NOT —
+    same reasoning as ``iter_tasks`` below (they are the expensive per-task
+    fan-out/aggregation most list callers don't need). Identical contract on
+    both backends. Callers that need the collections must re-read via
+    ``get_task`` (the DETAIL projection) — see ``scripts/copy_backend.py
+    Backend._all_tasks`` for why silently treating a list result as hydrated
+    is a data-loss bug, not a style nit."""
     def list_tasks_page(self, slug: str, flt: dict) -> ListPage: ...
-    """Same filtering/ordering/paging as ``list_tasks`` (``flt["limit"]``/
+    """Same LIST projection as ``list_tasks`` above (``commits``/``notes`` NOT
+    populated), with the same filtering/ordering/paging (``flt["limit"]``/
     ``flt["offset"]`` applied verbatim — pass ``limit + 1`` to over-fetch, as
     ``list_tasks`` callers already do at the blueprint layer), but ALSO
     returns a count matching the filter (ignoring limit/offset), for the

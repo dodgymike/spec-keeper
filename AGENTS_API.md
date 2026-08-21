@@ -146,6 +146,10 @@ the caller posts them.
 
 `{id}` is either the human key (`RULEPERF-9c`) or the task's `public_id`.
 
+The "Read the backlog" and "My specs" rows above return **list** rows, which omit `notes` and
+`commits` entirely (see "Filtering" → "List rows omit `notes` and `commits`"); only the "Restate /
+inspect a task" row (`GET .../tasks/{id}`) returns them.
+
 Reading the backlog to check whether something already exists (a duplicate check, "has this been
 filed?")? A single `GET .../tasks` call is **not proof of absence** unless you page it to
 `X-Has-More: false` first — see "Filtering" below.
@@ -556,6 +560,22 @@ GET /projects/{slug}/tasks?q=preview            # free-text on title/description
 
 `limit` (default 200, max 1000) and `offset` (default 0) paginate every filtered result.
 
+### List rows omit `notes` and `commits`
+
+`GET /projects/{slug}/tasks` (the list endpoint, with or without filters) returns each row
+**without** the `notes` and `commits` keys — they are **absent**, not empty arrays. Don't read
+`row.get("notes", [])` as "this task has no notes": it will silently return `[]` on every row,
+whether or not notes exist. Fetch `GET /projects/{slug}/tasks/{id}` for one task to get its
+`notes` and `commits` populated in full — that is now the only place they come from on a task
+response. Every other single-task response still carries both in full: create (`POST .../tasks`),
+`PATCH .../tasks/{id}`, `claim-next`, and `complete`.
+
+This is the list *projection* (OpenAPI component `TaskListOut`) vs. the detail shape (`TaskOut`).
+`notes`+`commits` were measured as the dominant share of a list page's bytes, so dropping them
+from the list row keeps more real task rows inside `LIST_MAX_BYTES` before a page gets trimmed
+(see "Paging correctly" below) — it does not remove the byte budget, and it does not change
+`limit`/`offset` or the truncation headers.
+
 ### Paging correctly — a bare array is not proof you've seen everything
 
 The response body is unchanged: a bare JSON array, on purpose (four external consumers parse it as
@@ -622,7 +642,10 @@ project-wide relations listing endpoint.
 ## Notes (comments on a task)
 
 Attach timestamped free-text notes to a task — investigation findings, context, hand-off detail.
-They're append-only and show up on the task (`GET .../tasks/<id>` includes a `notes` array).
+They're append-only and show up on the task (`GET .../tasks/<id>` includes a `notes` array). A
+task's notes do **not** appear on `GET .../tasks` list rows — see "Filtering" → "List rows omit
+`notes` and `commits`" — only `GET .../tasks/<id>` or the dedicated notes endpoints below return
+them.
 
 ```bash
 curl -s -X POST $B/projects/corsearch/tasks/RULEPERF-1/notes \

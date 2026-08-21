@@ -289,10 +289,47 @@ class Copier:
                 self._log(f"[fail] {entity}: {exc}")
 
     def _all_tasks(self, backend, slug: str) -> list:
+        # ``list_tasks`` returns the LIST projection: it deliberately omits the
+        # nested ``commits``/``notes`` collections (see app/storage/base.py). This
+        # is the SINGLE enumeration point every copy_* consumer of "all tasks"
+        # shares (copy_commits/copy_task_notes read t.commits/t.notes directly),
+        # so if we handed back the list projection unchanged, those two would
+        # silently copy zero notes and zero commits — a successful-looking run
+        # that loses the task note journal / commit history. Re-hydrate each row
+        # through get_task (the DETAIL projection, populated on both backends) so
+        # every downstream consumer sees full DTOs.
         out, offset, limit = [], 0, 500
         while True:
             page = backend.list_tasks(slug, {"offset": offset, "limit": limit})
-            out.extend(page)
+            for t in page:
+                try:
+                    out.append(backend.get_task(slug, t.public_id))
+                except self._NotFound as exc:
+                    # A task can be deleted between the list-page read above and
+                    # this re-read (TOCTOU on a live backend) — that must skip
+                    # just this one task, not abort the whole migration, the way
+                    # ``_write_each`` already degrades per item rather than
+                    # dying on the first bad row. Skip LOUDLY (report.warn), not
+                    # silently: falling back to the un-hydrated list DTO would
+                    # copy the task but drop its notes/commits — the exact
+                    # silent-data-loss shape this re-hydration exists to fix,
+                    # just narrower. Caught as NotFound specifically (not a
+                    # broad ``except Exception`` like ``_write_each``'s
+                    # noqa: BLE001): a real backend outage (BackendUnavailable)
+                    # should still abort the run rather than be swallowed as
+                    # "a few skipped tasks". Recorded as ``failed`` (not
+                    # ``skipped``): here ``skipped`` means an idempotent no-op
+                    # already present on the dest, and does NOT affect the
+                    # exit code (see ``main``'s ``total_failed`` sum) — but a
+                    # task actually dropped from the copy is a real failure to
+                    # copy it, and must trip the non-zero exit, because a
+                    # warning alone is invisible to an automated caller.
+                    self.report.add("tasks", failed=1)
+                    self.report.warn(
+                        f"tasks: skipped {t.key or t.public_id} "
+                        f"(deleted mid-run?): {type(exc).__name__}: {exc}"
+                    )
+                    self._log(f"[skip] tasks: {t.public_id}: {exc}")
             if len(page) < limit:
                 return out
             offset += limit

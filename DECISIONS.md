@@ -2589,3 +2589,53 @@ secret (a password, a private key, a Fernet key) is ever committed, the calculus
 that would justify a rewrite despite the cost, because a live-usable credential does not degrade
 with age the way a bare identifier does. None of the three values discussed here are in that
 class.
+
+## LISTPROJ — 2026-08-21 — The task LIST projection omits `notes`/`commits`; the keys are ABSENT, not empty
+
+**Context.** The truncation decision above deferred this deliberately: "The real fix for the
+underlying cause — `TaskOut` embedding unbounded `notes`/`commits`, which also puts an OOM before
+the byte check on a 512 MB Lambda — is a breaking response-shape change and is filed separately
+rather than batched here." This is that task (`7972fe66`). Measured on production `agent-bus`:
+200 rows = 3,693,497 bytes (18,467 B/row), of which `notes`+`commits` were **84.4%**;
+`limit=500` returned a bare HTTP 500 (the Lambda 6 MB response cap) on a query that validates fine.
+
+**Decision 1 — omit the keys, do not emit them empty.** The task's own `proof_cmd` said "confirm
+list items **omit** notes/commits". Emitting `"notes": []` would be a silent lie: a caller doing
+`len(row["notes"])` would conclude the task has no notes, and the OpenAPI document — which this
+project treats as the single source of truth for validation AND docs — would describe a field that
+is always empty. Absent keys fail LOUDLY (`KeyError`) for anyone who depended on them, which is the
+correct failure mode for a breaking change; `row.get("notes", [])` still returns `[]`, so the
+documentation says plainly that this is not evidence of absence. Realised as `TaskListOut(TaskOut)`
+with `Meta.exclude`, so the list route publishes its own OpenAPI component.
+
+**Decision 2 — the detail fetch is the single place the collections live.** `GET .../tasks/{ident}`
+is unchanged, as are create/PATCH/`claim-next`/`complete`. This matches what
+`changelog.task_snapshot` already did for the delta feed ("those bloat a chatty task's feed; the
+detail view refetches them"), so list and delta projections now agree rather than differing for no
+reason.
+
+**Decision 3 — build DynamoDB list rows from the row already read, not a second read.** The adapter
+previously called `_dto_for` → `_load_task_full`, one extra `Query` PER ROW. GSI1/GSI2 are
+`projection_type = "ALL"`, so the row is complete. This removes the N+1 and, as a side effect,
+removes a real availability bug: a task deleted between the candidate query and the hydration read
+used to make the ENTIRE list request 404. The list DTO can now be marginally staler on the
+`?status=`/`?owner=` branches (GSI replication lag). That is correctness-safe: `version` is
+monotonic, so a stale value is strictly LOWER, mismatches the `version = :expected` guard and
+yields 412 — a lost update is unreachable.
+
+**Decision 4 — a projection change is a CONTRACT change, and the port must say so.** Three review
+gates independently found the same P0: `scripts/copy_backend.py` enumerated tasks via `list_tasks`
+and read `t.commits`/`t.notes` off those DTOs, so a Postgres↔DynamoDB migration copied ZERO notes
+and ZERO commits **and exited reporting success** — silent loss of the note journal that is this
+project's audit record. The root cause was not the projection change; it was that
+`app/storage/base.py` documented this contract for `iter_tasks` and said nothing for
+`list_tasks`/`list_tasks_page`, so a caller reasonably assumed hydration. The fix re-hydrates via
+`get_task` at the single enumeration point AND states the projection on the port. **A narrowing of
+a shared contract is not done until the port documents it** — that is the transferable lesson, and
+the reason a `*_DEEPDIVE.md` or a commit message would not have been sufficient.
+
+**Decision 5 — do NOT claim the byte problem is solved.** `list_page_response` still materializes
+the whole page before consulting `LIST_MAX_BYTES`, so the OOM-before-budget path is narrowed
+(~6x measured), not closed. `proof_cmd`, `component`, `key`, `epic_key` and `tags` carry no length
+validator, so a task row has no real per-row ceiling. The docstring says so explicitly rather than
+claiming `TaskListOut` is "bounded"; the caps and an incremental budget check are filed separately.

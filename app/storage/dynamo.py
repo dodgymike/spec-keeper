@@ -763,10 +763,14 @@ class DynamoBackend:
         return rows
 
     def list_tasks(self, slug: str, flt: dict) -> list[TaskDTO]:
+        """LIST projection: ``_task_dto`` builds straight off the already-fetched
+        base item (scalar fields + ``tags``, no ``commits``/``notes``) — NOT
+        ``_dto_for``, which fires one extra ``Query`` per row to hydrate those
+        two collections. Matches the Postgres adapter's ``_task_core_dto`` use."""
         rows = self._filtered_sorted_tasks(slug, flt)
         offset, limit = flt["offset"], flt["limit"]
         rows = rows[offset:offset + limit]
-        return [self._dto_for(slug, r) for r in rows]
+        return [self._task_dto(r) for r in rows]
 
     def list_tasks_page(self, slug: str, flt: dict) -> ListPage:
         """Same filtering/ordering/paging as ``list_tasks``, plus a count
@@ -774,12 +778,14 @@ class DynamoBackend:
         advisory only, see ``ListPage``. The count is FREE here:
         ``_filtered_sorted_tasks`` already materializes and sorts the whole
         filtered row set before slicing, so this is its length before the
-        slice — no second partition read."""
+        slice — no second partition read. Rows use ``_task_dto`` (LIST
+        projection, no notes/commits, no per-row hydration query) — see
+        ``list_tasks``."""
         rows = self._filtered_sorted_tasks(slug, flt)
         total = len(rows)
         offset, limit = flt["offset"], flt["limit"]
         page = rows[offset:offset + limit]
-        return ListPage(items=[self._dto_for(slug, r) for r in page], total=total)
+        return ListPage(items=[self._task_dto(r) for r in page], total=total)
 
     def iter_tasks(self, slug: str):
         """Single O(n) pass over every task item in the project partition

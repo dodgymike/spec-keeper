@@ -248,6 +248,31 @@ class TaskOut(Schema):
     jira_issue_key = fields.Str(allow_none=True, dump_only=True, metadata={"description": "Linked Jira issue key, e.g. PROJ-123."})
     jira_sync_error = fields.Str(allow_none=True, dump_only=True, metadata={"description": "Last Jira sync error message, if any."})
 
+    class Meta:
+        # Deliberately present (not just implicit) so TaskListOut.Meta below can
+        # inherit from it explicitly. A child ``class Meta`` SHADOWS the parent's
+        # entirely rather than merging with it (verified empirically) — so
+        # without ``class Meta(TaskOut.Meta):`` on TaskListOut, adding e.g.
+        # ``unknown = EXCLUDE`` or ``ordered = True`` here later would silently
+        # NOT apply to list rows, and list/detail serialization would diverge
+        # without anyone touching TaskListOut at all.
+        pass
+
+
+class TaskListOut(TaskOut):
+    """The LIST projection (``GET /projects/{slug}/tasks``): identical to
+    ``TaskOut`` except ``commits`` and ``notes`` are OMITTED, not emitted
+    empty — a task with hundreds of notes previously made a single list row
+    megabytes wide (unbounded per-row fan-out) and forced an extra hydration
+    query per row on DynamoDB. Fetch a task's notes/commits from the detail
+    endpoint, ``GET /projects/{slug}/tasks/{ident}`` (still ``TaskOut``, still
+    includes both in full)."""
+    class Meta(TaskOut.Meta):
+        # Inherits (rather than shadows) whatever TaskOut.Meta carries — see the
+        # comment on TaskOut.Meta above — while still adding the list-only
+        # exclusion below.
+        exclude = ("commits", "notes")
+
 
 class TaskIn(Schema):
     # NOTE: there is deliberately NO ``owner`` field on create — a task cannot be
