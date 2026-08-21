@@ -4495,3 +4495,84 @@ was deliberately NOT rewritten**; this dated note is the retirement record.
   parameter, header, env var or CLI flag — it redacts log prose and records two gate verdicts. The
   redaction convention it follows is already documented in `CLAUDE.md` → "Secrets & safety"
   ("Write `$AWS_ACCOUNT_ID` in docs/logs/deep-dives"), which needed no change.
+
+## 2026-08-21 — feature-runner — gate RE-VERIFICATION of `46eef41` (fulfils the forward-reference above)
+
+The entry above says both gates "re-verified against the committed tree (below)". This is that block —
+reviewer caught the forward-reference as a nit, correctly: by that entry's own standard, an
+unrecorded pass is the same as no pass, so the claim was unfulfilled until written down. Both gates
+were re-spawned against the COMMITTED tree at `46eef41`, not asked to re-read their own earlier
+findings.
+
+- **reviewer, re-verification, verbatim:**
+
+  > **REVIEWER VERDICT: PASS** — `46eef41` closes both of my blockers exactly and only:
+  > `git status --porcelain` is empty with no untracked files; all 7 previously-flagged account-ID
+  > literals in `AGENT_LOG.md` (4206, 4245, 4264, 4270, 4280, 4298, 4311) are now `$AWS_ACCOUNT_ID`
+  > in the `c3dcb1a`/`81a8a7e` style as 7 pure one-token substitutions, with zero 12-digit literals
+  > in any line the branch adds and zero new pool-id/client-id/key literals; the commit touches
+  > `AGENT_LOG.md` only (`git diff --stat e825b00 HEAD -- infra/` empty), so the live-verified SNS
+  > grant and the deploy-coordinator's before/after policy diff are untouched; history was not
+  > rewritten (`70bb9d0` → `a918ff2` → `e825b00` → `46eef41`, parent-linked, SHAs unchanged); and the
+  > new entry records both gate verdicts verbatim, the dated retirement of `a918ff2`'s "NOT VERIFIED
+  > AGAINST AWS — DO NOT APPLY AS VERIFIED" caveat, and all four of my follow-ups as filed items —
+  > the deliberately stale base being pre-assessed by the integrator and not re-raised here.
+
+  It additionally ran a **non-mutating `git merge-tree --write-tree main HEAD` simulation** for the
+  integrator: in the merged `AGENT_LOG.md` the account ID appears ONLY at lines originating from
+  `main`'s own pre-existing duplicate part-2 copy — **zero occurrences contributed by this branch** —
+  and `main`'s redacted 1807/1911/1923/2726 win cleanly, because the branch never edited them so
+  `merge=union` never engages there. That is independent confirmation that this branch is not the
+  source of any post-merge leak, and that the integrator-time follow-up below is real, not theoretical.
+
+- **security, re-verification, verbatim:**
+
+  > **SECURITY VERDICT: PASS** — the condition attached to my previous PASS is discharged:
+  > `git status --porcelain` is empty, the `$AWS_ACCOUNT_ID` redaction is genuinely committed as
+  > `46eef41` (`AGENT_LOG.md` only, +183/-7), and the branch's entire added surface `f0abc1c..HEAD`
+  > (400 lines) now contains **zero** account-ID, Cognito user-pool-id, app-client-id, AWS
+  > access-key, private-key or password literals, with `AGENT_LOG.md`'s 4 remaining occurrences
+  > proven pre-existing on the merge base by `git blame` (`5b6fd9d`, `cf83e03`, `cf8c782`, all
+  > ancestors of `f0abc1c`); `46eef41`'s own commit message is clean, it touches no `.tf` file
+  > (`git diff e825b00..HEAD -- '*.tf' infra/` is empty, so the live-verified `aws:SourceAccount`
+  > grant at `infra/terraform/budgets.tf:104-119` remains exactly what was verified in AWS), no
+  > history was rewritten (`70bb9d0`, `a918ff2`, `e825b00` all present at unchanged SHAs), and the
+  > new log entry adds no identifier literal while recording both P2s as open follow-ups rather than
+  > silently closing them. **A separate fourth commit fully satisfies my finding — declining the
+  > amend was the correct call**, since my condition was that the redaction be committed, not that
+  > it be committed in any particular commit.
+
+### Honest residual the redaction does NOT cover — `e825b00`'s COMMIT MESSAGE
+
+Swept all four commit messages on this branch for the literal. Result: `70bb9d0` 0, `a918ff2` 0,
+**`e825b00` 1**, `46eef41` 0. `e825b00`'s message contains the account ID once, inside
+`arn:aws:iam::…:user/feeds.deployer`. Found independently by this agent and by security on its
+re-run (security disclosed that it had missed it on the first pass rather than letting it stand).
+
+**Not fixed here, deliberately.** A commit message is not a tracked file, so this is not a new breach
+of the "never write the account ID into a tracked file" rule, and it sits inside the exception
+CLAUDE.md already declares for both the account-ID and the Cognito-id rules: *"the values remain in
+this repo's git history until the same authorised history purge"*.
+
+**One premise correction, from security, worth recording because this entry would otherwise be
+wrong:** the reasoning originally given here was "a reword would rewrite PUBLISHED history". That is
+false — `git branch -a --contains e825b00` lists only the local branch, **no remote ref**, so this
+branch has never been pushed and nothing is published to GitHub yet. The correct reason to leave it
+alone is narrower but still sufficient: a reword changes `e825b00`'s SHA, and other agents' logs and
+the integrator's ancestry analysis already cite that SHA. Deferred to the same authorised history
+purge, which is where the rest of the historical occurrences are already queued.
+
+### Follow-ups filed on the deployed backlog (project `spec-server`, all `todo`, none claimed)
+
+- `4a0541fc-d446-4387-a40d-038e96e38bb4` — **P1** — Redact the duplicated, unredacted SNS-grant log
+  entry already on `main` (`AGENT_LOG.md:4676-4736`). **This is the one the integrator must act on at
+  merge time**: `main`'s copy is unredacted and orphaned from its heading, and because this branch's
+  copy now differs textually, `merge=union` will not collapse the two.
+- `59018f5c-7d51-4c0d-ba48-fa8142391b9f` — P2 — Correct the stale public-repo citation in
+  `budgets.tf:68`.
+- `0ab37666-49ca-4c4f-9b8c-0339d4bf550f` — P2 — Scope `AllowBudgetsPublish` /
+  `AllowCostAnomalyPublish` (must carry a delivery-verification plan: cost alerting cannot be
+  force-triggered, so narrowing it wrong fails silently).
+- `f7e4f949-0b47-4539-8067-fd8f7a9bfc93` — P3 — Correct the `kms:CallerAccount` precedent
+  misattribution.
+- `70017b16-c3e4-45a1-9596-715bf84ba287` — P3 — Record the stale-`origin/main` gate trap.
