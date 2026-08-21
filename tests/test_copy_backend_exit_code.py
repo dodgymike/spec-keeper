@@ -214,3 +214,48 @@ def test_dry_run_abort_does_not_claim_the_destination_was_touched(
     assert "UNDER-REPORT" in out, (
         "the dry-run wording must say the 'would' counts under-report"
     )
+
+
+def test_the_aborted_project_is_named_even_past_the_warning_truncation(
+    monkeypatch, capsys
+):
+    """The abort's IDENTITY must survive ``render``'s 50-warning truncation.
+
+    This is the most likely abort profile, not a corner case: a degrading
+    backend throws per-item many times before it throws fatally, so the abort
+    warning -- appended LAST -- is exactly the line truncation eats. Announcing
+    "aborted projects: 1" while the slug has been truncated away tells the
+    operator something is half-copied on an ``--all`` run without telling them
+    WHICH, which is the decision the non-zero exit exists to prompt.
+    """
+    _stub_build_backend(monkeypatch)
+
+    def _noisy_then_boom(self, slug):
+        for i in range(60):
+            self.report.add("tasks", failed=1)
+            self.report.warn(f"tasks: item {i} failed")
+        raise BackendUnavailable("simulated outage after many item failures")
+
+    monkeypatch.setattr(copy_backend.Copier, "copy_project_all", _noisy_then_boom)
+
+    rc = copy_backend.main(ARGV)
+    out = capsys.readouterr().out
+
+    assert rc == 1
+    # The warnings list IS truncated -- that is the precondition this guards.
+    assert "and 11 more" in out, "precondition: the warnings list must truncate"
+    # The abort warning naming the project really was eaten by truncation.
+    assert "project demo: aborted" not in out, (
+        "precondition: the abort WARNING must have been truncated away, or "
+        "this test is not exercising the case it claims to"
+    )
+    # Anchor on the abort LINE itself, not on the whole pre-warnings region:
+    # the run header ("copying 1 project(s) ...: demo") also contains the slug,
+    # so asserting against the region would pass without the fix.
+    abort_lines = [ln for ln in out.splitlines()
+                   if ln.startswith("aborted projects:")]
+    assert abort_lines, "the report must carry an 'aborted projects:' line"
+    assert "demo" in abort_lines[0], (
+        "the aborted project's slug must be named ON the abort line, which "
+        "truncation cannot reach -- not only in the warning that truncation ate"
+    )

@@ -201,6 +201,15 @@ class Report:
     # ``failed`` at all, which is exactly how a half-copied destination used to
     # exit 0. Folded into ``main``'s exit sum -- see the comment there.
     aborted: int = 0
+    # The SLUGS behind that count. Kept as their own list rather than relying on
+    # the warnings: ``render`` truncates warnings at 50, and the abort warning is
+    # appended LAST, so on the most likely abort profile -- a degrading backend
+    # that throws per-item many times before it throws fatally -- the one line
+    # naming the half-copied project is exactly the line truncation eats. The
+    # operator is then told "something is incomplete" on an ``--all`` run and
+    # cannot learn WHICH project, which is the decision the non-zero exit exists
+    # to prompt.
+    aborted_projects: list = field(default_factory=list)
 
     def _s(self, entity: str) -> EntityStat:
         return self.stats.setdefault(entity, EntityStat())
@@ -223,14 +232,17 @@ class Report:
         script used to exit 0 on a half-copied destination."""
         self.warnings.append(msg)
 
-    def abort(self, msg: str):
+    def abort(self, msg: str, slug: str | None = None):
         """Record that a whole project's copy was abandoned part-way.
 
-        Both halves matter and neither is redundant: ``warnings`` is what a
-        HUMAN reads, ``aborted`` is what the EXIT CODE reads. Recording only the
-        warning is the original defect -- nothing in the exit path inspects that
-        list."""
+        Three halves, none redundant: ``warnings`` is what a HUMAN reads,
+        ``aborted`` is what the EXIT CODE reads, and ``aborted_projects`` is
+        WHICH project -- the one thing the operator needs and the one the
+        warnings list can lose to truncation. Recording only the warning is the
+        original defect: nothing in the exit path inspects that list."""
         self.aborted += 1
+        if slug:
+            self.aborted_projects.append(slug)
         self.warn(msg)
 
     def render(self) -> str:
@@ -265,15 +277,19 @@ class Report:
             # under-report, because the entities the abort skipped were never
             # surveyed.
             lines.append("")
+            named = ", ".join(self.aborted_projects[:10])
+            if len(self.aborted_projects) > 10:
+                named += f", … and {len(self.aborted_projects) - 10} more"
+            which = f" ({named})" if named else ""
             if self.dry_run:
                 lines.append(
-                    f"aborted projects: {self.aborted} "
+                    f"aborted projects: {self.aborted}{which} "
                     f"(survey abandoned part-way — the 'would' counts above "
                     f"UNDER-REPORT; nothing was written)"
                 )
             else:
                 lines.append(
-                    f"aborted projects: {self.aborted} "
+                    f"aborted projects: {self.aborted}{which} "
                     f"(copy abandoned part-way — destination is INCOMPLETE)"
                 )
         if self.warnings:
@@ -866,7 +882,10 @@ def main(argv=None) -> int:
             try:
                 copier.copy_project_all(slug)
             except Exception as exc:  # noqa: BLE001 — one bad project must not abort all
-                report.abort(f"project {slug}: aborted ({type(exc).__name__}: {exc})")
+                report.abort(
+                    f"project {slug}: aborted ({type(exc).__name__}: {exc})",
+                    slug=slug,
+                )
                 print(f"error: project {slug} aborted: {exc}", file=sys.stderr)
 
         print()
