@@ -68,7 +68,8 @@ python scripts/copy_backend.py --source dynamodb --dest postgres --all
   either side.
 - **Not re-run safe** (no natural key → appended again on a second run):
   epic/task notes, events, decisions, and tasks that have no human key. Run once,
-  or run into a fresh destination.
+  or run into a fresh destination — including a re-run you launch because a prior
+  run exited 1 (see below).
 - **Not perfectly preserved** (regenerated/dropped by the destination):
   `public_id` (new UUID), `version` (reset to 1), all timestamps (copy-time),
   `owner` / `lease_expires_at` (dropped — run against a quiesced source), internal
@@ -76,5 +77,24 @@ python scripts/copy_backend.py --source dynamodb --dest postgres --all
 - **At most one side may be postgres** — the Postgres adapter uses one global
   Flask-SQLAlchemy session per process. A postgres→postgres copy is refused; use
   `pg_dump` / `pg_restore` for that.
+- **Exit status, not the printed report, is the success/failure contract**: exit
+  `0` means every project copied with no per-item failures — it does **not** mean
+  everything copied, because the `skipped` column also counts keyless-task
+  commits/notes/relations/chain_runs, which this tool cannot copy, will not copy
+  on a re-run, and which are **not** in the exit sum. Exit `1` means
+  something did not copy — either a per-item write failure (the `failed` column)
+  or a whole project that aborted part-way (a DynamoDB throttle, a dropped
+  Postgres connection, ...), leaving that project's destination **incomplete**.
+  An aborted project is called out by an `aborted projects: 1 (demo) (copy
+  abandoned part-way — destination is INCOMPLETE)` line, which names the slugs
+  **on the line itself** (first 10, then `… and N more`) — deliberately not only
+  in the warnings, which truncate at 50 and so can lose the abort entirely. The
+  entities it never reached are simply absent from the table (not shown as zero
+  rows) — so a caller that reads only the printed table, not the exit code, can
+  mistake an incomplete destination for a clean small run. Under `--dry-run` the
+  same abort exits `1` and says the *preview* is incomplete (the `would` counts
+  under-report); nothing is written either way. One consequence worth knowing if
+  you wrap this script: `--project <slug-not-on-the-source>` is an abort, so it
+  now exits `1` with an empty table — it exited `0` before.
 
 See the module docstring in `copy_backend.py` for the full preservation table.

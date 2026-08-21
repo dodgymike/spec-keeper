@@ -195,6 +195,21 @@ class Report:
     dry_run: bool
     stats: dict = field(default_factory=dict)
     warnings: list = field(default_factory=list)
+    # Projects whose copy raised and was caught by ``main``'s per-project
+    # handler. Counted SEPARATELY from ``EntityStat.failed`` because an abort is
+    # not an entity-level failure: the entities never reached contribute no
+    # ``failed`` at all, which is exactly how a half-copied destination used to
+    # exit 0. Folded into ``main``'s exit sum -- see the comment there.
+    aborted: int = 0
+    # The SLUGS behind that count. Kept as their own list rather than relying on
+    # the warnings: ``render`` truncates warnings at 50, and the abort warning is
+    # appended LAST, so on the most likely abort profile -- a degrading backend
+    # that throws per-item many times before it throws fatally -- the one line
+    # naming the half-copied project is exactly the line truncation eats. The
+    # operator is then told "something is incomplete" on an ``--all`` run and
+    # cannot learn WHICH project, which is the decision the non-zero exit exists
+    # to prompt.
+    aborted_projects: list = field(default_factory=list)
 
     def _s(self, entity: str) -> EntityStat:
         return self.stats.setdefault(entity, EntityStat())
@@ -207,7 +222,30 @@ class Report:
         s.would += would
 
     def warn(self, msg: str):
+        """Record an advisory message. Does NOT affect the exit code.
+
+        Use ``abort()`` instead for work abandoned part-way, and pair a
+        ``warn`` with ``add(..., failed=1)`` for an item that failed to copy.
+        A bare ``warn`` is for things that are worth SAYING but are not
+        failures (e.g. a keyless task that cannot be re-keyed on the dest).
+        Reaching for ``warn`` to report abandoned work is exactly how this
+        script used to exit 0 on a half-copied destination."""
         self.warnings.append(msg)
+
+    def abort(self, msg: str, slug: str):
+        """Record that a whole project's copy was abandoned part-way.
+
+        Three halves, none redundant: ``warnings`` is what a HUMAN reads,
+        ``aborted`` is what the EXIT CODE reads, and ``aborted_projects`` is
+        WHICH project -- the one thing the operator needs and the one the
+        warnings list can lose to truncation. Recording only the warning is the
+        original defect: nothing in the exit path inspects that list."""
+        self.aborted += 1
+        # ``slug`` is REQUIRED, not defaulted: a slug-less caller would silently
+        # degrade back to the unnamed abort line -- the exact bug this fixed --
+        # and no test would fail. Make that unrepresentable instead.
+        self.aborted_projects.append(slug)
+        self.warn(msg)
 
     def render(self) -> str:
         lines = []
@@ -224,6 +262,37 @@ class Report:
             else:
                 lines.append(
                     f"{entity:<18}  {s.copied:>6}  {s.skipped:>7}  {s.failed:>6}"
+                )
+        if self.aborted:
+            # Inside the table block, ABOVE the warnings: an aborted project
+            # leaves entities absent from ``stats`` entirely, and ``render``
+            # skips absent entities, so without this line the table shows only
+            # what succeeded and reads exactly like a clean small run.
+            #
+            # Branch on dry_run rather than emitting one line for both: a
+            # dry run NEVER writes to the destination, so telling the operator
+            # it is "INCOMPLETE" would send them to inspect or clean a
+            # destination this run did not touch. The whole point of this line
+            # is to state the truth about destination state, so getting it
+            # wrong in the preview mode defeats it. What IS incomplete in a
+            # dry run is the preview itself — the ``would`` counts above
+            # under-report, because the entities the abort skipped were never
+            # surveyed.
+            lines.append("")
+            named = ", ".join(self.aborted_projects[:10])
+            if len(self.aborted_projects) > 10:
+                named += f", … and {len(self.aborted_projects) - 10} more"
+            which = f" ({named})" if named else ""
+            if self.dry_run:
+                lines.append(
+                    f"aborted projects: {self.aborted}{which} "
+                    f"(survey abandoned part-way — the 'would' counts above "
+                    f"UNDER-REPORT; nothing was written)"
+                )
+            else:
+                lines.append(
+                    f"aborted projects: {self.aborted}{which} "
+                    f"(copy abandoned part-way — destination is INCOMPLETE)"
                 )
         if self.warnings:
             lines.append("")
@@ -317,25 +386,7 @@ class Copier:
                     # broad ``except Exception`` like ``_write_each``'s
                     # noqa: BLE001) so that a real backend outage
                     # (BackendUnavailable) is not MISREPORTED here as "a few
-                    # skipped tasks". Be precise about what that does and does
-                    # not buy, because an earlier version of this comment
-                    # claimed more: such an exception does propagate out of
-                    # ``_all_tasks``, but only as far as ``main``'s
-                    # per-project ``except Exception``, which aborts THIS
-                    # PROJECT's copy, records a warning (and a stderr line),
-                    # and does NOT currently trip the exit code — entities
-                    # never reached contribute no ``failed``, so an outage
-                    # mid-project can leave a half-copied destination and
-                    # still exit 0. Note the uncomfortable corollary: a BROAD
-                    # catch here would have tallied ``failed=1`` per task and
-                    # so exited 1. Narrowing the catch buys reporting HONESTY
-                    # — "outage" and "row deleted" are different facts and
-                    # must not be conflated — not a louder failure; on the
-                    # exit code alone it is currently weaker. That hole is
-                    # real and reproduced; closing it (a ``Report.aborted``
-                    # counter folded into ``main``'s exit sum) is separate
-                    # follow-up task 47057d43. Until it lands, do NOT read
-                    # this guard as "an outage aborts the run loudly".
+                    # skipped tasks".
                     # Recorded as ``failed`` (not ``skipped``): here
                     # ``skipped`` means an idempotent no-op already present on
                     # the dest, and does NOT affect the exit code (see
@@ -823,6 +874,15 @@ notes:
     notes/events/decisions and keyless tasks are NOT de-duplicated on a re-run.
   * public_id/version/timestamps/owner/lease are regenerated or dropped by the dest
     (see the module docstring for the exact preservation table).
+  * EXIT STATUS is the success contract, not the printed report: 0 = every project
+    copied with NO per-item failures; 1 = a per-item failure OR a project abandoned
+    part-way (that project's destination is then INCOMPLETE, and the entities it
+    never reached are absent from the table rather than shown as zero). Branch on
+    the exit code -- but read the `skipped` column too: 0 does NOT mean "everything
+    copied". `skipped` also counts keyless-task commits/notes/relations/chain_runs,
+    which this tool CANNOT copy and will never copy on a re-run.
+    Note --project with a slug that does not exist on the source is an abort, so
+    it now exits 1 (it exited 0 before, with an empty table).
 """
 
 
@@ -866,12 +926,23 @@ def main(argv=None) -> int:
             try:
                 copier.copy_project_all(slug)
             except Exception as exc:  # noqa: BLE001 — one bad project must not abort all
-                report.warn(f"project {slug}: aborted ({type(exc).__name__}: {exc})")
+                report.abort(
+                    f"project {slug}: aborted ({type(exc).__name__}: {exc})",
+                    slug=slug,
+                )
                 print(f"error: project {slug} aborted: {exc}", file=sys.stderr)
 
         print()
         print(report.render())
-        total_failed = sum(s.failed for s in report.stats.values())
+        # ``report.aborted`` is part of the sum, not just the entity ``failed``
+        # totals: continuing to the next project on an exception is deliberate,
+        # but the RUN as a whole did not succeed. The entities an aborted project
+        # never reached contribute no ``failed``, so summing ``failed`` alone
+        # returned 0 for a run that left a half-copied destination — a caller
+        # branching on the exit status read that as success.
+        total_failed = (
+            sum(s.failed for s in report.stats.values()) + report.aborted
+        )
         return 1 if total_failed else 0
     finally:
         # Pop any pushed Flask app context (postgres side).
