@@ -5036,3 +5036,44 @@ snapshotted a live `# MUTATION(reliability-reviewer)` mutant mid-review and had 
 re-run. My fault. The shared `run_tests.sh` was also rewritten into a single shared compose project
 and one agent's `docker compose down -v` destroyed another's in-flight run; it now derives a
 per-run project name and per-run log paths. Partition first — the lesson CLAUDE.md already states.
+
+### 2026-08-21 — feature-runner — RES-SEED (2b) final gate verdicts (task 4cf4d4d3)
+
+Final commits: `ec3bde2` (feature) → `2645149` (log/decisions) → `710d9f2` (gate accuracy findings +
+OpenAPI contract test). All four mandatory gates re-verified the committed tree and returned
+**APPROVED**:
+
+- **reviewer** — its round-2 blocker CLOSED; re-ran the mutation itself (`& key_match` removed →
+  `FAILED …[dynamodb] assert 409 == 201`, postgres passing — the exact asymmetry). Probed two edges
+  the suite misses (64-char 22-candidate namespace; greedy `CAP-3-9` parse) — both backends agree.
+- **security** — APPROVED, conditional on `529bb4e9` existing and open at P1 (independently
+  confirmed: `todo`, P1). Verified tenant isolation live (task `ISO-999` in another project → value
+  1), injection clean, no secrets. Downgraded its P1-a to P2-tracked.
+- **data-reviewer** — APPROVED. 21 cross-backend cases diffed, **zero divergences**; 16 adversarial
+  seed shapes byte-identical; `ConsistentRead=True` on both reads with no `IndexName`; no migration
+  required.
+- **reliability-reviewer** — APPROVED. Re-ran the R1 mutation by degrading BOTH backends to genuine
+  read-max-plus-one → RED on both, confirming `assert collisions == []` is the assertion that
+  catches it and the distinct/contiguous assertions alone would not.
+
+**A gate corrected my reasoning, and the correction is the more interesting result.** I declined a
+`ScannedCount` valve believing it would CREATE a parity divergence. Reliability and data-reviewer
+independently proved with `EXPLAIN ANALYZE` that the dogfood Postgres collation is `en_US.utf8` and
+`uq_task_project_key` is a plain btree with no `text_pattern_ops`, so `LIKE 'PFX-%'` **seq-scans the
+whole table too** (196k rows filtered of 200k). Both backends bound rows *returned*, not work done —
+so the residual was never a divergence at all, it is symmetric. Right call, wrong reason; the valve
+would have been the thing that introduced asymmetry. Both re-rated it P1 → P2.
+
+**Unresolved gate disagreement, recorded rather than silently settled:** security conditioned its
+approval on `529bb4e9` remaining **P1**; reliability and data-reviewer both argue it is **P2** on
+measured headroom. Left at P1 (the conservative reading that satisfies the stated condition), with
+both positions noted on the task.
+
+**For the integrator, flagged before the merge attempt, not during it:**
+`tests/test_reconcile_ghost_relations.py[dynamodb]` is **red on `main` itself** — reviewer ran it
+against the base `b210a40` with this change absent and got the identical 12 failures
+(`ResourceNotFoundException: Cannot do operations on a non-existent table`). Pre-existing and
+unrelated to reservations, but the "green after the merge" gate may trip on it. Full-suite numbers
+reconcile exactly: mine `1406 passed + 15 not-passed`, reviewer's `1409 passed + 12 failed`, both
+totalling 1421 — the difference is only that reviewer used `spec-keeper-app-git:latest`, so
+`test_worktree_preflight.py` gave 19 passes instead of my 1 failure + 14 errors.
