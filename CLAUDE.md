@@ -418,3 +418,54 @@ Even with the lease, the following remain conventions the server does not enforc
 - `DECISIONS.md` and `AGENT_LOG.md` remain append-only local files; concurrent appends are made
   commutative by `merge=union` (`.gitattributes`), not serialised — a lease over an append-only log
   would serialise every agent's final write for zero gain.
+
+## Deployed state and open items (as of 2026-08-21)
+
+**This section is a snapshot and will go stale. The backlog on the deployed server is the source of
+truth for every task id below — check the id, do not trust the summary here.** It exists because
+"merged" and "deployed" are different states and nothing else in this repo records which is which
+(that gap is itself filed, `002b8687`).
+
+### Deployed
+
+`main` @ `f62fc0f`, Lambda `spec-server-dev-api` `CodeSha256=OoVk5zwe...`, deployed 2026-08-21
+20:34:09Z (wave 2; wave 1 shipped 09:46:58Z the same day). Verified live after the deploy:
+
+- `GET /api/v1/projects/agent-bus/tasks?limit=1000` returns 782/782 in one page, `x-has-more: false`,
+  no `Link` header. Before wave 1 the same call returned HTTP 500; after wave 1 it trimmed to 176
+  rows per page.
+- Task list rows no longer carry `notes`/`commits` — the keys are **absent**, not empty. Both remain
+  on `GET /tasks/{id}`. Row size went 18,467 → 2,863 bytes. **This is a breaking response-shape
+  change**; `row.get("notes", [])` is safe, `row["notes"]` raises.
+- `access-control-expose-headers: etag,link,x-has-more,x-total-count`, so browser JS can read the
+  truncation headers.
+- The SNS `AllowCloudWatchAlarmPublish` statement and its `aws:SourceAccount` condition are intact,
+  and `terraform plan -detailed-exitcode` returns 0 against the deployed stack.
+
+### Open
+
+1. **The relation DELETE endpoint is merged but NOT deployed.** Needs a deploy decision.
+2. **`5582e608` — Cloudflare WAF 403s task bodies containing shell-shaped text.** BLOCKED: the fix is
+   a rule change on public-facing infrastructure and needs explicit operator authorisation. Reproduced
+   by three independent parties. The 403 is a Cloudflare HTML page with no JSON body, so it is
+   indistinguishable from an auth failure — if a write fails on a body containing CLI flags, this is
+   why, and it is not your token.
+3. **`529bb4e9` priority is unresolved between gates** — security says P1, reliability-reviewer and
+   data-reviewer say P2. Left at P1. A human decides; do not re-litigate it agent-side.
+4. **`ea07734c`** — a malformed `SRC_DATABASE_URL` prints the DSN **including the password** in an
+   uncaught traceback. Pre-existing, not fixed. The only known path where a real credential reaches a
+   console.
+5. **`cd876328` (P1)** — `copy_backend`'s exit code still does not count keyless-task children that
+   are dropped, so exit 0 does not yet mean everything was copied.
+6. **The response-size headroom is finite.** At ~2,863 bytes/row the 6 MB Lambda response cap is
+   reached around **2,100 tasks**; `agent-bus` is at 782. The truncation headers are the durable fix —
+   the projection bought headroom, not immunity. Never compute the next offset as `offset + limit`;
+   follow the `Link` header until `X-Has-More` is false.
+7. **`main` is 160+ commits ahead of `origin/main`, and the remote is unreachable from this machine.**
+   Nothing recent has been published. This is why the identifier-redaction work (`SEC-REDACT-1`) could
+   fix the values in place rather than needing a history rewrite — a rewrite was proposed and the
+   operator **declined** it. Do not propose one again.
+8. **Root-owned directories left by container test runs** need `sudo rm -rf` and cannot be removed by
+   an agent: `/home/mike/source/wt-verify-dr`, `/home/mike/source/wt-verify-lp`,
+   `/home/mike/source/wt-verify-lp-base`. Containers run as root and leave `.pytest_cache`/`__pycache__`
+   behind; they are outside the repo and cannot affect `git status`.
