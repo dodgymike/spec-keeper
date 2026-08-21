@@ -128,6 +128,8 @@ def test_failed_items_still_drive_the_exit_code(monkeypatch):
     monkeypatch.setattr(copy_backend.Copier, "copy_project_all", _partial)
 
     assert copy_backend.main(ARGV) == 1
+
+
 def test_a_benign_warning_alone_does_not_change_the_exit_code(monkeypatch):
     """The over-correction this fix could most plausibly have made, and the one
     the other guard tests do NOT catch: counting ``len(report.warnings)``

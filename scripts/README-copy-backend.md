@@ -78,7 +78,10 @@ python scripts/copy_backend.py --source dynamodb --dest postgres --all
   Flask-SQLAlchemy session per process. A postgres→postgres copy is refused; use
   `pg_dump` / `pg_restore` for that.
 - **Exit status, not the printed report, is the success/failure contract**: exit
-  `0` means every project copied with no per-item failures; exit `1` means
+  `0` means every project copied with no per-item failures — it does **not** mean
+  everything copied, because the `skipped` column also counts keyless-task
+  commits/notes/relations/chain_runs, which this tool cannot copy, will not copy
+  on a re-run, and which are **not** in the exit sum. Exit `1` means
   something did not copy — either a per-item write failure (the `failed` column)
   or a whole project that aborted part-way (a DynamoDB throttle, a dropped
   Postgres connection, ...), leaving that project's destination **incomplete**.

@@ -4986,6 +4986,13 @@ Logged from its own worktree/branch (`spec-keeper/agent-bus-field-report`) per t
   it also passed against broken code. Both are the same mistake: **anchor on the line whose behaviour
   changed, not on a region that happens to contain the string.** Caught by reverse-patching, which is
   the only reason I know they were weak.
+- **Three times, not twice.** The final reviewer pass caught a THIRD piece of confident prose of mine
+  that was false — the commit message for `2f43254` claimed "Test nits: … PEP8 E302 blank lines" when
+  the regex I used had not in fact inserted them. Cosmetic, and no linter runs in CI here, but the
+  pattern is the point: on a branch whose entire subject is a false claim in a comment, I produced
+  three false claims of my own (the 1/3 red-first count, two weak assertions, and this). Every one
+  was caught by a gate re-running or re-measuring rather than reading — which is the argument for
+  gates that reproduce instead of review.
 - **Gates.** reviewer **APPROVED** then **CHANGES-REQUESTED** on re-verification (stale README after
   the blocker fix) — closed. reliability-reviewer **CHANGES-REQUESTED** (blocker: the abort announced
   a count whose identity lived only in a list `render` truncates at 50; the gate reproduced it live at
@@ -5001,7 +5008,8 @@ Logged from its own worktree/branch (`spec-keeper/agent-bus-field-report`) per t
   benign-conflict vs permanently-dropped, a design change with parity implications. Filed as
   `cd876328` (P1). Because this branch is what tells callers to trust the exit code, the gate held it
   until the `--help` epilog stopped claiming "0 = everything copied" — that line now points at the
-  `skipped` column.
+  `skipped` column (and, after the gate noted the caveat had landed in only ONE of the two consumer
+  surfaces, so does the README's exit-status bullet).
 - **Test suite.** Full cross-backend `TEST_BACKENDS=postgres,dynamodb`: **1354 passed / 12 failed /
   121 skipped in 8m51s**. The 12 failures are `tests/test_reconcile_ghost_relations.py[dynamodb]`
   (`ResourceNotFoundException ... non-existent table`) and are **pre-existing on pristine `main`
