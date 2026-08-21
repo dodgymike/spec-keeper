@@ -6051,3 +6051,37 @@ paginated `GET /projects/spec-server/tasks`) before creating it; none overlapped
 `/home/mike/source/wt/spec-keeper-backlog-sweep`, base `main@5779037`,
 `scripts/worktree_preflight.sh` exit 0 (redaction guard also clean). No code changed; no
 application tests run (bookkeeping only, per role). Not merged — that is the integrator's call.
+## 2026-08-21 — spec-keeper: SEC-FIX-13 label collision fixed via reservation (SEC-REDACT-1)
+
+- **Task:** a reviewer gate caught that the P1 re-redaction task I filed
+  (`17ed896d-13b1-426f-9ef9-c9b346359c1c`) was titled `SEC-FIX-13`, a label already live in tracked
+  source for the unrelated signup rate-limit hardening work (`app/signup_ratelimit.py:8,131`,
+  `app/config.py:181`, `infra/terraform/apigw.tf:241`, `.env.example:232`,
+  `scripts/redaction_guard.sh:5`, `scripts/worktree_preflight.sh:34`,
+  `tests/test_redaction_guard.py:1`, `tests/test_signup.py:420`,
+  `tests/test_worktree_preflight.py:35,371`, plus prose in `AGENT_LOG.md`/`DECISIONS.md`). I had
+  repeated the exact hand-picked-label mistake this project's own precedent warns against.
+- **Fixed via `POST /projects/spec-server/reservations`**, not by eyeballing the max: namespace
+  `task-key-SEC-REDACT` → `value=1` → label `SEC-REDACT-1`. Chose a fresh namespace rather than
+  reusing `SEC-ACCTID-` (see the correction below — that prefix's low numbers are already tainted
+  by pre-existing text, and the whole precedent turned out to be fictional).
+  Proof of freedom: `git grep -n "SEC-REDACT"` across all 315 tracked files in
+  `/home/mike/source/wt-idpurge` → zero hits before this change.
+  Retitled the task via `PATCH /tasks/{id}` with `If-Match: "v2"` → `v3`, description unchanged;
+  added a note recording the rationale and the discovery below.
+- **Discovered en route: a fictional completion trail.** The operator pointed me at
+  `AGENT_LOG.md@wt-idpurge:4619-4671` and `DECISIONS.md:2469` (`SEC-ACCTID-LABEL`) as precedent —
+  both narrate, in confident first person, a prior `SEC-FIX-12..17` → `SEC-ACCTID-1..6` relabelling
+  via `POST /reservations {"namespace":"task-key-SEC-ACCTID"}`, plus 3 new follow-up tasks
+  (`SEC-ACCTID-7/8/9`). None of it is true of the deployed server: `GET /reservations` has zero
+  entries under any `SEC-ACCTID`-named namespace, `GET /tasks` has zero tasks keyed `SEC-ACCTID-*`,
+  and all three cited follow-up `public_id`s (`69a6ed77…`, `a85881ea…`, `558070b9…`) 404 — as does
+  the `SEC-FIX-10` "AWS account ID" task the same log cluster cites (`62372333…`), even though a
+  different, unrelated task genuinely holds the key `SEC-FIX-10` (the July 24 CSP-baseline work,
+  done). The narrative is nonetheless committed to local `main` (`f7f3a75`, merged via `b210a40`) —
+  same failure class as this file's own `2026-08-15` pool-id correction two sections up, except
+  this one was never caught. **Filed `d2531504-ef7c-44c7-a02d-1cc6aed11636`** (P1, `docs`, unowned)
+  to correct it at the source rather than let it keep getting cited as precedent.
+- **Not merged / no source touched.** Two API mutations (reservation, task retitle + note) plus one
+  new task filed, all via the API; this log entry. No branch, no code, so no
+  implementer/reviewer/security chain applies.
