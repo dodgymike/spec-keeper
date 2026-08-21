@@ -1495,6 +1495,172 @@ class DynamoBackend:
             ])
         return f"{src_disp} {kind_enum.value} {dst_disp}"
 
+    def delete_relation(self, slug: str, ident: str, target: str, kind: str, *,
+                        actor: str | None = None) -> bool:
+        """Remove the single edge ``(src, dst, kind)`` -- the forward REL item and
+        its RELIN mirror, in ONE ``TransactWriteItems`` (the delete twin of
+        ``add_relation``'s write path; both items' keys are computed directly via
+        ``K.relation_sk``/``K.relation_in_sk``, never a prefix sweep). Deleting
+        only one direction would recreate the ghost-edge class fixed by P0
+        ``a476c215`` / reconciler ``2a2875ad``.
+
+        Idempotent: a retried delete of an already-gone edge returns ``False``
+        rather than raising -- the Delete actions carry NO ``attribute_exists``
+        condition, and an unconditional ``DeleteItem`` on a missing key is a
+        success in DynamoDB, so a double-delete never surfaces a spurious
+        ``ConditionalCheckFailed``. Raises ``NotFound`` if either ``ident`` or
+        ``target`` does not resolve to a task -- a typo in ``target`` is still
+        caught here, before any write is attempted.
+
+        Gap-free (parity with Postgres, which writes nothing for a no-op
+        delete): presence is checked as forward REL item OR mirror RELIN item
+        OR (for ``supersedes``) the pointer still naming THIS source, and when
+        ALL THREE are absent this returns ``False`` having allocated no change
+        seq and written nothing at all. When ANY is present, both Delete
+        actions are issued unconditionally (so a half-pair ghost -- one item
+        surviving without its mirror -- is swept even though it means the
+        pair was already inconsistent) plus the change entry.
+
+        ``supersedes``: clears the destination's ``superseded_by`` pointer with
+        an attribute-level ``REMOVE #sb``, conditioned only on ``#sb = :by`` --
+        deliberately NOT under a ``#v = :expected`` version guard the way
+        ``add_relation`` guards its SET. ``add_relation`` re-``Put``s the WHOLE
+        ``dst`` item, so an unguarded write there could blindly clobber a
+        concurrent change to any other field -- that needs the version guard.
+        This is a targeted attribute REMOVE that touches only
+        ``superseded_by``; it cannot clobber a concurrent write to a different
+        attribute, and a concurrent write to the SAME attribute is exactly what
+        ``#sb = :by`` already catches, so a version guard on top would be
+        redundant. No version bump, no extra change entry for ``dst`` --
+        ``superseded_by`` is not part of ``TaskDTO``/``task_snapshot`` on either
+        backend (mirrors ``_clear_stranded_superseded_by``). Only attempted
+        when the pointer still names THIS source, so a retry after the pointer
+        is already cleared just skips the Update. If the ``#sb = :by``
+        condition itself trips (someone else re-superseded or already cleared
+        the pointer between our read and the transaction), the pointer work is
+        moot -- retry ONCE with the pointer Update omitted so the two Deletes
+        and the change entry still land and the caller gets 204, not a
+        spurious 409. Deliberately does NOT revert ``dst``'s ``status`` off
+        ``superseded`` -- see ``_clear_stranded_superseded_by`` and
+        DECISIONS.md's REL-MIRROR-DELETE entry; the documented way back is an
+        explicit ``POST /tasks/<id>/status``.
+
+        The pointer Update is the ONLY conditioned action in the transaction
+        (the two Deletes carry no condition; the change/event Puts carry
+        none either), so a ``TransactionCanceledException`` whose
+        ``CancellationReasons`` do NOT include ``ConditionalCheckFailed`` is
+        NOT the pointer being re-pointed -- it is a genuine
+        ``TransactionConflict``/``ThrottlingError``/etc (RES-1 P1-3, see
+        ``_transact_raw``'s docstring and ``reserve_number``'s identical
+        discrimination at ~line 1747). Blindly retrying with the pointer
+        omitted on one of THOSE would silently drop the pointer clear and
+        leave ``superseded_by`` naming a live task with no surviving edge --
+        undetectable by any read path, since ``superseded_by`` is in neither
+        ``TaskDTO`` nor ``task_snapshot``, and by the bulk reconciler, which
+        only finds a pointer naming a GONE pubid.
+        """
+        self._project_item(slug)
+        src = self._get_task_base(slug, ident, consistent=True)
+        dst = self._get_task_base(slug, target, consistent=True)
+        kind_enum = RelationKind(kind)
+        rel_sk = K.relation_sk(src["public_id"], kind_enum.value, dst["public_id"])
+        rel_in_sk = K.relation_in_sk(dst["public_id"], kind_enum.value, src["public_id"])
+        existing = self._get(K.pk(slug), rel_sk, consistent=True)
+        existing_in = self._get(K.pk(slug), rel_in_sk, consistent=True)
+        removed = existing is not None
+        mirror_present = existing_in is not None
+        pointer_present = (kind_enum == RelationKind.supersedes
+                           and dst.get("superseded_by") == src["public_id"])
+        if not removed and not mirror_present and not pointer_present:
+            return False
+
+        src_disp = src.get("key") or src["public_id"]
+        dst_disp = dst.get("key") or dst["public_id"]
+        event_message = f"{src_disp} -{kind_enum.value}-> {dst_disp} removed"
+
+        def _build_actions(*, include_pointer: bool):
+            seq = self._next_change_seq(slug)
+            change = self._change_item(
+                slug, seq, "task", src["public_id"], "upsert",
+                int(_pyify(src["version"])), task_snapshot(self._task_dto(src)))
+            event = self._event_item(
+                slug, "relation_deleted", _now().isoformat(), _uuid(), agent=actor,
+                task_pubid=src["public_id"], task_key=src.get("key"),
+                message=event_message)
+            acts = [
+                {"Delete": {"TableName": self.table_name,
+                            "Key": {"PK": _ser.serialize(K.pk(slug)),
+                                    "SK": _ser.serialize(rel_sk)}}},
+                {"Delete": {"TableName": self.table_name,
+                            "Key": {"PK": _ser.serialize(K.pk(slug)),
+                                    "SK": _ser.serialize(rel_in_sk)}}},
+            ]
+            if include_pointer and pointer_present:
+                acts.append({"Update": {
+                    "TableName": self.table_name,
+                    "Key": {"PK": _ser.serialize(K.pk(slug)),
+                            "SK": _ser.serialize(K.task_sk(dst["public_id"]))},
+                    "UpdateExpression": "REMOVE #sb",
+                    "ConditionExpression": "#sb = :by",
+                    "ExpressionAttributeNames": {"#sb": "superseded_by"},
+                    "ExpressionAttributeValues": {
+                        ":by": _ser.serialize(_ddbify(src["public_id"])),
+                    },
+                }})
+            acts.append({"Put": {"TableName": self.table_name,
+                                 "Item": _serialize_for_txn(change)}})
+            acts.append({"Put": {"TableName": self.table_name,
+                                 "Item": _serialize_for_txn(event)}})
+            return acts
+
+        try:
+            self._transact_raw(_build_actions(include_pointer=True))
+        except Conflict as exc:
+            reasons = getattr(exc, "cancellation_reasons", None) or []
+            codes = {(r or {}).get("Code") for r in reasons}
+            # An EMPTY `reasons` here is NOT "DynamoDB Local doesn't populate
+            # CancellationReasons" -- verified live, DynamoDB Local 2.5.2
+            # populates it in full, one entry per TransactItems element. This
+            # branch is unreachable defence: the only shape that would leave
+            # `reasons` empty is a bare top-level ConditionalCheckFailedException
+            # with no per-item breakdown at all, which neither backend emits
+            # for a TransactWriteItems cancellation. Treating an empty
+            # `reasons` as a pointer failure (falling through to the retry
+            # below) is therefore defensive-only, matching reserve_number's
+            # identical fallback.
+            if not pointer_present or (reasons and "ConditionalCheckFailed" not in codes):
+                raise
+            # ONLY past the guard above -- i.e. the cancellation is provably the
+            # pointer's own `#sb = :by` tripping, not a throttle/TransactionConflict.
+            # Ordering here is load-bearing and was a real defect once: with this
+            # short-circuit ABOVE the guard, a genuine TransactionConflict in the
+            # stranded-pointer-repair case (removed=False, mirror_present=False,
+            # pointer_present=True) returned False -> HTTP 204 with the pointer
+            # still stranded, silently recreating the corruption the guard exists
+            # to prevent -- and invisibly, since `superseded_by` is in no DTO and
+            # reconcile_ghost_relations.py only finds pointers to DELETED tasks.
+            if not removed and not mirror_present:
+                # The pointer Update was the ONLY real work in this transaction
+                # (both Deletes are no-ops on already-absent items) and it lost a
+                # genuine race. Retrying with the pointer omitted would write a
+                # change entry + event for a delete that removed and cleared
+                # NOTHING, which Postgres never does in the same race
+                # (data-reviewer P2-1 / reliability N3). Return the same
+                # "nothing happened" result Postgres would.
+                return False
+            _log.warning(
+                "delete_relation: slug=%s src=%s dst=%s kind=%s pointer Update "
+                "cancelled by #sb = :by; retrying with the pointer omitted",
+                slug, src["public_id"], dst["public_id"], kind_enum.value,
+            )
+            # The pointer was already re-pointed/cleared concurrently -- our
+            # pointer work is moot. Retry ONCE, bounded, with it omitted; the
+            # two Deletes + change entry + event still apply and the caller
+            # gets 204.
+            self._transact_raw(_build_actions(include_pointer=False))
+
+        return removed
+
     def list_relations(self, slug: str, ident: str) -> list[dict]:
         self._project_item(slug)
         task = self._get_task_base(slug, ident, consistent=True)

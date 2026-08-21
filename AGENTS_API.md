@@ -601,13 +601,35 @@ curl -s -H 'Content-Type: application/json' \
 ```
 `supersedes` also sets the target's status to `superseded` and links it back.
 
+Remove one edge (the reverse of the create above) — `target` and `kind` are **required query
+parameters**, not a JSON body:
+
+```bash
+curl -si -X DELETE \
+  "$B/projects/corsearch/tasks/RULEPERF-10/relations?target=RULEPERF-4&kind=supersedes"
+# 204 No Content
+```
+Requires `write` — the same permission that deletes the whole task. **204** whether or not a
+matching edge existed, so a retried `DELETE` is safe (idempotent). **404** if either `RULEPERF-10`
+or `target` doesn't resolve to a task — a typo is always caught, never silently treated as "no such
+edge". **422** on an invalid/missing `target`/`kind`. The edge is identified by its full key
+`(source, target, kind)` — with both `A blocks B` and `A relates B` present, deleting `kind=blocks`
+leaves `relates` intact. On DynamoDB an edge is stored as a mirrored pair (outgoing + incoming); the
+delete removes both directions in one transaction, so it disappears from the source's outgoing list
+AND the target's incoming list. Deleting a `supersedes` edge clears the destination task's
+`superseded_by` pointer but **deliberately leaves its status at `superseded`** — same as the
+`delete_task` cascade below, move it back explicitly with `POST /tasks/<id>/status
+{"status":"todo"}` if you want it worked on again.
+
 Deleting a task removes every relation edge touching it, in both directions, so a neighbour's
 `GET .../relations` never shows an edge to a deleted task. If the deleted task had superseded
 another, the superseded task's status stays `superseded` — it does not revert to `todo`; move it
 back explicitly with `POST /tasks/<id>/status {"status":"todo"}` if you want it worked on again.
 Relation data written before that cleanup landed in `delete_task` may still contain stale edges
 or a stranded `superseded_by` pointer; `scripts/reconcile_ghost_relations.py` (dry-run by default)
-reports and cleans them.
+sweeps and cleans them in bulk. For a single known edge, `DELETE .../relations?target=...&kind=...`
+above also repairs a stranded `superseded_by` pointer as a side effect — it clears the pointer
+whenever it still names the source, even if no matching relation row remains to delete.
 
 List every relation touching a task, in both directions:
 
@@ -769,7 +791,8 @@ free-form notes.
 Auto-emitted `event_type`s include `chain_run` (a run was started; `payload={"run": "<run
 public_id>"}`) and `chain_step` (a step was upserted; `payload={"run": "<run public_id>", "step":
 "<step_name>", "status": "<status>"}`), alongside the existing `claimed`/`completed`/`reserved`/
-`note`/`decision` kinds.
+`note`/`decision` kinds. `DELETE /projects/{slug}/tasks/{ident}/relations` emits `relation_deleted`
+(`task_pubid` is the relation's source task) on a successful removal, on both backends.
 
 **Task pointer:** `EventOut.task_pubid` is the related task's stable `public_id` (a string), or
 `null` for events that reference no task. It is populated IDENTICALLY on both backends — Postgres

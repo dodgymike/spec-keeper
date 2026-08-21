@@ -1008,6 +1008,92 @@ class PostgresBackend:
         db.session.commit()
         return message
 
+    def delete_relation(self, slug: str, ident: str, target: str, kind: str, *,
+                        actor: str | None = None) -> bool:
+        """Remove the single edge ``(src, dst, kind)``. Idempotent: deleting zero
+        rows is a success (``False``), never an error — ``self._task(...)`` above
+        has already 404'd if either endpoint task is missing, so a retried/
+        duplicate delete of an already-gone edge is the only way to land here
+        with no matching row.
+
+        ``supersedes``: clears the destination's ``superseded_by`` pointer (the FK
+        is ``ondelete=SET NULL`` at app/models.py:254-256, but that only fires when
+        the SOURCE task row itself is deleted — not here — so it must be cleared
+        explicitly or the pointer strands). This runs whenever the pointer still
+        names ``src`` REGARDLESS of whether a relation row was actually found and
+        deleted — the ghost state P0 ``a476c215`` / reconciler ``2a2875ad`` produce
+        is exactly a stranded ``superseded_by_task_id`` with NO surviving relation
+        row, and this is the repair path for it; nesting the clear inside
+        ``if removed`` would silently skip that repair. Deliberately does NOT
+        revert ``dst.status`` back off ``superseded`` — see DECISIONS.md's
+        REL-MIRROR-DELETE entry for why ``delete_task`` refused that same revert;
+        the documented way back is an explicit ``POST /tasks/<id>/status``.
+        """
+        project = self._project(slug)
+        src = self._task(project.id, ident)
+        dst = self._task(project.id, target)
+        kind_enum = RelationKind(kind)
+        rel = db.session.execute(
+            sa.select(TaskRelation).where(
+                TaskRelation.src_task_id == src.id,
+                TaskRelation.dst_task_id == dst.id,
+                TaskRelation.kind == kind_enum,
+            )
+        ).scalar_one_or_none()
+        removed = rel is not None
+        pointer_cleared = False
+        if removed:
+            db.session.delete(rel)
+        if kind_enum == RelationKind.supersedes:
+            # Raw conditioned UPDATE, not an ORM assignment -- two defects,
+            # both fixed by one statement:
+            #  (a) ``Task.updated_at`` carries ``onupdate=utcnow``
+            #      (app/models.py:259-261), which fires on ANY ORM-issued
+            #      UPDATE regardless of which columns changed. The DynamoDB
+            #      twin's targeted ``REMOVE #sb`` touches nothing else, so an
+            #      ORM assignment here would bump ``updated_at`` on Postgres
+            #      only -- a parity divergence (the mirror image of the one
+            #      just fixed on the DynamoDB side).
+            #  (b) a read-then-write (``if dst.superseded_by_task_id ==
+            #      src.id: dst.superseded_by_task_id = None``) is unguarded
+            #      under READ COMMITTED: a concurrent ``add_relation`` could
+            #      re-supersede ``dst`` with a DIFFERENT source in the gap,
+            #      and this would wipe that new, valid pointer.
+            # The WHERE clause closes both -- it only fires when the pointer
+            # STILL names ``src`` at UPDATE time, and touches no other
+            # column. Precedent: ``renew_task_lease`` (~postgres.py:830-842),
+            # whose docstring already names this exact mechanic "a parity
+            # divergence". Must be ``sa.text``, not ``sa.update(Task)`` --
+            # SQLAlchemy applies the column-level ``onupdate`` to Core
+            # UPDATEs on a mapped table too, so ``updated_at`` would still
+            # bump. ``pointer_cleared`` comes from the RETURNING row rather
+            # than a prior read, which is what closes (b). All values BOUND
+            # -- never f-string user input into SQL.
+            row = db.session.execute(
+                sa.text(
+                    "UPDATE tasks SET superseded_by_task_id = NULL "
+                    " WHERE id = :dst AND superseded_by_task_id = :src "
+                    "RETURNING id"
+                ).bindparams(dst=dst.id, src=src.id)
+            ).first()
+            pointer_cleared = row is not None
+            if pointer_cleared:
+                db.session.expire(dst)   # the raw UPDATE bypassed the identity map
+        # Only write a change entry (and burn a seq) when something actually
+        # changed -- gap-free, parity with the DynamoDB adapter's no-op branch.
+        if removed or pointer_cleared:
+            db.session.flush()
+            # Record one change for the relation's subject (source) task, in the
+            # same transaction as the relation delete.
+            record_change(project.id, "task", src.public_id, "upsert",
+                          version=src.version, snapshot=task_snapshot(_task_dto(src)))
+            src_disp = src.display_id
+            dst_disp = dst.display_id
+            log_event(project.id, "relation_deleted", agent=actor, task_id=src.id,
+                      message=f"{src_disp} -{kind_enum.value}-> {dst_disp} removed")
+        db.session.commit()
+        return removed
+
     def list_relations(self, slug: str, ident: str) -> list[dict]:
         project = self._project(slug)
         task = self._task(project.id, ident)
