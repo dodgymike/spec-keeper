@@ -4959,9 +4959,10 @@ Logged from its own worktree/branch (`spec-keeper/agent-bus-field-report`) per t
 
 ## 2026-08-21 — feature-runner — task `7972fe66` (P1): drop notes/commits from the task LIST projection
 
-- **⚠ PARTIALLY SUPERSEDED — see `## 2026-08-21 — feature-runner — tasks `d372cbc9` + `ecc26430``
-  below.** One sentence in the "What I fixed" bullet of this entry is FALSE: *"`BackendUnavailable`
-  still aborts, because an outage must not be misreported as a few skipped tasks."* It does not
+- **⚠ PARTIALLY SUPERSEDED — see the entry *2026-08-21 — feature-runner — tasks `d372cbc9` +
+  `ecc26430`* below.** One sentence in the "A P0 THREE GATES CAUGHT AND I MISSED" bullet of this
+  entry is FALSE: *"`BackendUnavailable` still aborts, because an outage must not be misreported
+  as a few skipped tasks."* It does not
   abort the run — `main`'s per-project `except Exception` catches it and the run continues and can
   still exit 0. Everything else in this entry stands. The false text is left in place because this
   file is append-only (`merge=union`); this bullet is the marker, per the `494ca30` precedent.
