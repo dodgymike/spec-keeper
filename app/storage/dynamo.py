@@ -33,6 +33,8 @@ import logging
 import os
 import uuid
 from datetime import datetime, timedelta, timezone
+from functools import reduce
+from operator import or_
 
 import boto3
 from boto3.dynamodb.conditions import Attr, Key
@@ -49,7 +51,15 @@ from ..models import (
 )
 from . import keys as K
 from . import locks as L
-from .base import RESERVE_OCCUPIED_MAX_ATTEMPTS, ListPage, reserve_occupied_message
+from .base import (
+    RESERVE_AUTOSEED_MAX_ITEMS,
+    RESERVE_OCCUPIED_MAX_ATTEMPTS,
+    ListPage,
+    max_task_key_number,
+    reserve_autoseed_scan_exceeded_message,
+    reserve_occupied_message,
+    shaped_prefix_candidates,
+)
 from .changelog import CHANGELOG_NAMESPACE, epic_snapshot, task_snapshot
 from .dto import (
     AgentDTO,
@@ -216,8 +226,20 @@ class DynamoBackend:
             kwargs["ConditionExpression"] = condition
         self.table.put_item(**kwargs)
 
-    def _query(self, **kwargs):
-        """Query with automatic pagination -> list of items."""
+    def _query(self, *, max_items: int | None = None, **kwargs):
+        """Query with automatic pagination -> list of items.
+
+        ``max_items``, when given, stops requesting further pages once the
+        running total already read exceeds it and returns what has been read
+        so far (which may be more than ``max_items`` by up to one page) —
+        callers compare the returned length against their own cap rather
+        than this method reading an unbounded partition to completion (RES-
+        SEED 2b's auto-seed scan is the first caller; every other existing
+        caller passes no ``max_items`` and is unaffected — unbounded, as
+        before). ``ConsistentRead=True`` is a plain passthrough kwarg here,
+        same as every other ``self.table.query`` call site in this module
+        (e.g. ``_load_task_full`` above) — base-table queries only, GSIs
+        don't support it."""
         items = []
         while True:
             try:
@@ -225,6 +247,8 @@ class DynamoBackend:
             except (ClientError, BotoCoreError) as exc:  # pragma: no cover
                 raise BackendUnavailable(str(exc)) from exc
             items.extend(resp.get("Items", []))
+            if max_items is not None and len(items) > max_items:
+                return items
             lek = resp.get("LastEvaluatedKey")
             if not lek:
                 return items
@@ -1535,6 +1559,82 @@ class DynamoBackend:
         return base.get("key") or pubid
 
     # ----- reservations / counters ------------------------------------- #
+    def _auto_seed(self, slug: str, namespace: str, initial_value: int) -> int:
+        """RES-SEED (2b): the DynamoDB twin of the Postgres ``_auto_seed`` —
+        see its docstring for the full rationale. When the caller passed NO
+        explicit seed and ``namespace``'s counter item does not yet exist AND
+        at least one ``-``-boundary suffix of ``namespace`` (a) passes the
+        free ``shaped_prefix_candidates`` shape gate (zero storage reads) and
+        (b) has a matching ``<prefix>-<n>`` task key somewhere in the
+        project, derive a seed from the highest such ``n``. The match is
+        prefix-based and PROJECT-WIDE, never epic-scoped — there is no epic
+        read here at all (an earlier revision queried epics first; dropped —
+        see ``storage/base.py``'s module docstring for why).
+
+        A no-op (returns ``initial_value`` unchanged, no reads at all) when:
+        the caller supplied a non-zero ``initial_value`` (suppresses auto-seed
+        entirely, taken as-is rather than ``max()``-combined); no candidate
+        prefix survives the FREE shape gate (checked FIRST, before any
+        storage read — a shape-rejected namespace such as ``lock:<path>`` or
+        plain ``migration`` costs zero reads, not even the counter probe);
+        or the counter item already exists. Purely advisory INPUT to the
+        caller's single atomic ``UpdateItem``; never allocates or writes
+        anything itself.
+
+        Both DynamoDB reads here use ``ConsistentRead=True``: the counter
+        probe and the task-table scan must observe THIS call's own prior
+        writes (e.g. a task just created in the same request chain), and
+        DynamoDB's default eventually-consistent read can lag a replica by
+        enough to hand back a seed that misses a just-written task key,
+        undermining the exact collision this feature exists to prevent.
+        DynamoDB Local is always strongly consistent, so no test run against
+        it can catch a missing ``ConsistentRead=True`` here — the same class
+        of gap called out at ``dynamo.py:640-641``, ``:913``, ``:1781``.
+
+        The task-table query's ``FilterExpression`` narrows to items whose
+        ``key`` begins with one of ``candidates`` (bound via ``Attr`` —
+        never a formatted expression string) — the DynamoDB twin of the
+        Postgres ``LIKE '<prefix>-%'`` predicate, so both backends count the
+        SAME matched population against the cap below rather than DynamoDB
+        counting every task in the project regardless of prefix.
+
+        Raises ``Conflict`` (fail CLOSED, never a silent low seed) if the
+        task-table scan exceeds ``RESERVE_AUTOSEED_MAX_ITEMS`` MATCHING
+        items — the remedy it names, an explicit ``initial_value``, also
+        skips the scan entirely per the paragraph above."""
+        if initial_value:
+            return initial_value
+        candidates = shaped_prefix_candidates(namespace)
+        if not candidates:
+            return initial_value
+        if self._get(K.pk(slug), K.counter_sk(namespace), consistent=True) is not None:
+            return initial_value
+        key_match = reduce(
+            or_, (Attr("key").begins_with(prefix + "-") for prefix in candidates)
+        )
+        task_rows = self._query(
+            KeyConditionExpression=Key("PK").eq(K.pk(slug))
+            & Key("SK").begins_with("TASK#"),
+            FilterExpression=Attr("type").eq("task") & key_match,
+            ProjectionExpression="#k",
+            ExpressionAttributeNames={"#k": "key"},
+            ConsistentRead=True,
+            max_items=RESERVE_AUTOSEED_MAX_ITEMS,
+        )
+        if len(task_rows) > RESERVE_AUTOSEED_MAX_ITEMS:
+            raise Conflict(reserve_autoseed_scan_exceeded_message(
+                namespace, RESERVE_AUTOSEED_MAX_ITEMS,
+            ))
+        auto_seed = max_task_key_number(
+            (r.get("key") for r in task_rows), set(candidates)
+        )
+        if auto_seed:
+            _log.info(
+                "reserve_number: namespace=%s auto-seeded from matched "
+                "prefix(es) %s, seed=%d", namespace, sorted(candidates), auto_seed,
+            )
+        return auto_seed
+
     def reserve_number(self, slug: str, namespace: str, *, reserved_by=None,
                        task_key=None, note=None, initial_value: int = 0,
                        idempotency_key=None,
@@ -1548,6 +1648,7 @@ class DynamoBackend:
         task_pubid = None
         if task_key:
             task_pubid = self._get_task_base(slug, task_key)["public_id"]
+        initial_value = self._auto_seed(slug, namespace, initial_value)
 
         # Atomic, per-item serialised increment -> distinct increasing value.
         #

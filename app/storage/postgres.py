@@ -66,7 +66,13 @@ from ..services import (
 )
 from ..specmd import render_spec
 from . import locks as L
-from .base import ListPage
+from .base import (
+    RESERVE_AUTOSEED_MAX_ITEMS,
+    ListPage,
+    max_task_key_number,
+    reserve_autoseed_scan_exceeded_message,
+    shaped_prefix_candidates,
+)
 from .changelog import epic_snapshot, task_snapshot
 from .dto import (
     AgentDTO,
@@ -1039,6 +1045,79 @@ class PostgresBackend:
         return out
 
     # ----- reservations / counters -------------------------------------
+    @staticmethod
+    def _escape_like(value: str) -> str:
+        """Escape ``\\``/``%``/``_`` so ``value`` is safe inside a ``LIKE ...
+        ESCAPE '\\'`` pattern. Forward-defence: the prefix is derived from the
+        caller-controlled ``namespace``, whose charset currently excludes ``%``
+        and ``\\`` — so this is unobservable today and exists so a future
+        widening of that charset cannot silently turn a prefix into a wildcard.
+        ``max_task_key_number``'s exact set-membership test remains the
+        authoritative filter; this only narrows what SQL pre-fetches."""
+        return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+    def _auto_seed(self, project_id: int, namespace: str,
+                   initial_value: int) -> int:
+        """RES-SEED (2b): when the caller passed NO explicit seed (see below)
+        and ``namespace``'s counter does not yet exist AND at least one
+        ``-``-boundary suffix of ``namespace`` (a) looks like a task-key
+        prefix (the free ``shaped_prefix_candidates`` shape gate — zero
+        storage reads) and (b) has a matching ``<prefix>-<n>`` task key
+        somewhere in the project, derive a seed from the highest such ``n`` —
+        so a first-use reservation in a namespace like ``task-key-AUTH``
+        cannot collide with a pre-existing task ``AUTH-8``. The match is
+        prefix-based and PROJECT-WIDE; it does NOT depend on an epic row
+        named ``AUTH`` existing (an earlier revision gated on epics instead —
+        see ``storage/base.py``'s module docstring for why that was wrong).
+
+        Returns ``initial_value`` unchanged (a no-op, no reads at all) when:
+        the caller supplied a non-zero ``initial_value`` (an explicit seed
+        SUPPRESSES auto-seed entirely — the caller's word is taken outright,
+        it is not ``max()``-combined with the derived seed); no candidate
+        prefix survives the FREE shape gate (checked FIRST, before any
+        storage read — a shape-rejected namespace such as ``lock:<path>`` or
+        plain ``migration`` costs zero reads, not even the counter-exists
+        probe); or the counter already exists. So this is unobservable for
+        every namespace already in use. Purely advisory INPUT to the
+        caller's single atomic upsert; never allocates, locks, or writes
+        anything itself.
+
+        Raises ``Conflict`` (fail CLOSED, never a silent low seed) if the
+        scan for matching task keys exceeds ``RESERVE_AUTOSEED_MAX_ITEMS`` —
+        the remedy it names is an explicit ``initial_value``, which (per the
+        paragraph above) also skips the scan entirely."""
+        if initial_value:
+            return initial_value
+        candidates = shaped_prefix_candidates(namespace)
+        if not candidates:
+            return initial_value
+        exists = db.session.execute(
+            sa.select(Counter.namespace).where(
+                Counter.project_id == project_id, Counter.namespace == namespace
+            )
+        ).first() is not None
+        if exists:
+            return initial_value
+        patterns = [self._escape_like(prefix) + "-%" for prefix in candidates]
+        rows = db.session.execute(
+            sa.select(Task.key).where(
+                Task.project_id == project_id,
+                Task.key.is_not(None),
+                sa.or_(*(Task.key.like(p, escape="\\") for p in patterns)),
+            ).limit(RESERVE_AUTOSEED_MAX_ITEMS + 1)
+        ).scalars().all()
+        if len(rows) > RESERVE_AUTOSEED_MAX_ITEMS:
+            raise Conflict(reserve_autoseed_scan_exceeded_message(
+                namespace, RESERVE_AUTOSEED_MAX_ITEMS,
+            ))
+        auto_seed = max_task_key_number(rows, set(candidates))
+        if auto_seed:
+            current_app.logger.info(
+                "reserve_number: namespace=%s auto-seeded from matched "
+                "prefix(es) %s, seed=%d", namespace, sorted(candidates), auto_seed,
+            )
+        return auto_seed
+
     def reserve_number(self, slug: str, namespace: str, *, reserved_by=None,
                        task_key=None, note=None, initial_value: int = 0,
                        idempotency_key=None,
@@ -1052,10 +1131,11 @@ class PostgresBackend:
         task_id = None
         if task_key:
             task_id = self._task(project.id, task_key).id
+        effective_seed = self._auto_seed(project.id, namespace, initial_value)
         reservation = _reserve_number_svc(
             project_id=project.id, namespace=namespace,
             reserved_by=reserved_by, task_id=task_id, note=note,
-            initial_value=initial_value,
+            initial_value=effective_seed,
         )
         dto = _reservation_dto(reservation)
         if idempotency_key and serialize is not None:

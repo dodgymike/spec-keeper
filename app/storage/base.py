@@ -15,8 +15,9 @@ blueprint (see ``STORAGE_ABSTRACTION_DEEPDIVE.md`` §1.2).
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
-from typing import Iterator, Protocol, runtime_checkable
+from typing import Iterable, Iterator, Protocol, runtime_checkable
 
 from .dto import (
     AgentDTO,
@@ -72,6 +73,142 @@ def reserve_occupied_message(namespace: str, attempts: int) -> str:
         f"counter now exists, so the seed is ignored. Simply repeat this "
         f"request unchanged: each call clears up to {attempts} more "
         f"occupied values, so a further identical call is likely to succeed."
+    )
+
+
+# --------------------------------------------------------------------------- #
+# RES-SEED (2b): auto-seed a brand-new reservation namespace from the max
+# existing task key matching its prefix, for callers that don't know they need
+# to pass ``initial_value`` themselves (the explicit seed above, RES-SEED 2a,
+# already covers callers that do — and, per the second-round fix below, an
+# explicit non-zero ``initial_value`` now SUPPRESSES auto-seed entirely rather
+# than being ``max()``-combined with it: the caller has stated the high-water
+# mark, so their word is taken outright). Both adapters compute the seed with
+# these SAME pure helpers so a namespace like ``task-key-AUTH`` derives
+# IDENTICAL auto-seed behaviour regardless of backend — same rationale as
+# ``reserve_occupied_message`` above. Purely advisory INPUT to the existing
+# atomic upsert (``:seed + 1`` INSERT arm / ``if_not_exists(..., :seed)``); it
+# never itself allocates, locks, or writes anything, and — because each
+# adapter only calls it when the namespace's counter does not yet exist — it
+# is a no-op for every already-established namespace.
+#
+# The match is PREFIX-based and PROJECT-WIDE, never epic-scoped: a candidate
+# prefix only has to look like a task-key prefix (the shape gate below) and
+# have at least one matching ``<prefix>-<n>`` task key somewhere in the
+# project — there is deliberately no dependency on an epic row existing with
+# that key. (An earlier revision gated on the project's epic keys instead;
+# measured on real data 94/130 distinct task-key prefixes in use have no
+# epic row at all, which made that gate a near-total no-op — see
+# ``AGENT_LOG.md`` for the reservation-auto-seed entries.)
+# --------------------------------------------------------------------------- #
+
+#: Upper bound on a reservation seed — both the caller-supplied
+#: ``initial_value`` (``ReservationIn.initial_value`` in ``schemas.py``, which
+#: imports this same constant so the two paths cannot drift) and the
+#: task-key-derived auto-seed below. Keeps ``seed + 1`` inside the
+#: ``counters.current_value`` INTEGER column with ~1.1e9 of headroom, and well
+#: under the 20-digit zero-pad ``reservation_sk`` (``storage/keys.py``) relies
+#: on for its ``?namespace=`` prefix query.
+RESERVE_SEED_MAX = 1_000_000_000
+
+#: Cap on how many task-key rows the auto-seed scan will read before giving up
+#: rather than reading a project's task table to completion. Exceeding it
+#: fails CLOSED (``Conflict``/409) rather than silently seeding low — a low
+#: silent seed would reintroduce the exact collision this feature exists to
+#: prevent, just invisibly. The remedy the 409 names is an explicit
+#: ``initial_value``, which also skips the scan entirely (see below).
+RESERVE_AUTOSEED_MAX_ITEMS = 20_000
+
+# A task key's digit run is bounded (``{1,18}``, ASCII ``[0-9]`` only) so:
+#  - a pathologically long numeric suffix can never become an unbounded
+#    Python int from unvalidated `TaskIn.key` data (there is no length limit
+#    on `TaskIn.key` — see the out-of-scope note in the task filing);
+#  - `\d` is deliberately avoided — it is Unicode-aware, so e.g. the Arabic-
+#    Indic digit run in ``"AUTH-٨"`` would otherwise parse as decimal 8.
+_TASK_KEY_RE = re.compile(r"^(?P<prefix>.+)-(?P<n>[0-9]{1,18})$")
+
+# The FREE (zero-storage-read) syntactic gate a namespace-suffix candidate
+# must pass before auto-seed will even query the task table: it must look
+# like a task-key prefix a human would actually mint — upper-case
+# alphanumeric segments joined by single dashes. This is what makes the
+# lowercase/path-shaped namespaces auto-seed sees on every first use dirt
+# cheap: ``lock:pcb-ecp5-fx3-board/gen/gen_mic.py``, plain ``migration``, and
+# the lowercase ``task-key-``/``key-`` decoration candidates are ALL rejected
+# here with zero reads, before any task (or epic) row is ever touched.
+_PREFIX_SHAPE_RE = re.compile(r"^[A-Z][A-Z0-9]*(-[A-Z0-9]+)*$")
+
+
+def task_key_prefix_candidates(namespace: str) -> list[str]:
+    """Every ``-``-boundary suffix of ``namespace``, in an order that is NOT
+    significant — the namespace itself happens to come first, but this is
+    not a precedence order: every candidate that survives the shape gate is
+    probed the same way, and ``max_task_key_number`` takes the max over the
+    UNION of matches across every candidate, so an earlier-listed candidate
+    never shadows or wins over a later one. ``"task-key-AUTH"`` ->
+    ``["task-key-AUTH", "key-AUTH", "AUTH"]``; ``"epic-task-key-DOCS"``
+    includes ``"DOCS"``. A namespace with no ``-`` yields itself only.
+    Unfiltered — see ``shaped_prefix_candidates`` for the subset auto-seed
+    actually probes against real task keys."""
+    parts = namespace.split("-")
+    return ["-".join(parts[i:]) for i in range(len(parts))]
+
+
+def shaped_prefix_candidates(namespace: str) -> list[str]:
+    """``task_key_prefix_candidates(namespace)`` filtered to the ones that
+    pass the free syntactic shape gate (``_PREFIX_SHAPE_RE``) — the only
+    candidates worth spending a storage read on. Both adapters call this
+    (never the unfiltered list) before touching the task table: an empty
+    result means auto-seed is a guaranteed no-op for ``namespace`` and the
+    caller must do ZERO storage reads to know that."""
+    return [c for c in task_key_prefix_candidates(namespace) if _PREFIX_SHAPE_RE.match(c)]
+
+
+def parse_task_key(key: str) -> tuple[str, int] | None:
+    """Split a task key like ``"AUTH-8"`` into ``("AUTH", 8)``, or ``None`` if
+    it does not match the ``<prefix>-<digits>`` convention. A key with a
+    non-numeric suffix — e.g. ``"RULEPERF-9c"`` — deliberately does NOT
+    parse, so it is skipped rather than mis-treated as ``("RULEPERF-9c", ...)``
+    or silently truncated."""
+    m = _TASK_KEY_RE.match(key)
+    if not m:
+        return None
+    return m.group("prefix"), int(m.group("n"))
+
+
+def max_task_key_number(keys: Iterable[str | None], prefixes: set[str]) -> int:
+    """The highest ``<n>`` among ``keys`` whose parsed prefix is a member of
+    ``prefixes``, or 0 if none match. A parsed ``n`` above ``RESERVE_SEED_MAX``
+    is skipped (not clamped) — a key outside the dispenser's own valid range
+    is not a legitimate seed, e.g. a task key minted with an out-of-range
+    numeric suffix must never poison an otherwise-healthy namespace. Shared by
+    both adapters so the derived auto-seed is byte-identical regardless of
+    which backend produced ``keys``."""
+    best = 0
+    for key in keys:
+        if not key:
+            continue
+        parsed = parse_task_key(key)
+        if parsed is None:
+            continue
+        prefix, n = parsed
+        if prefix in prefixes and n > best and n <= RESERVE_SEED_MAX:
+            best = n
+    return best
+
+
+def reserve_autoseed_scan_exceeded_message(namespace: str, cap: int) -> str:
+    """The 409 body when the auto-seed scan for ``namespace`` reads more than
+    ``cap`` matching task-key rows without finishing — shared so the message
+    is byte-identical on both backends (same rationale as
+    ``reserve_occupied_message`` above). Fails CLOSED rather than silently
+    seeding low, and names the one remedy: an explicit ``initial_value``,
+    which skips the scan entirely instead of merely bounding it."""
+    return (
+        f"Reservation namespace {namespace!r} could not be auto-seeded: "
+        f"the auto-seed scan matched more than {cap} existing task keys "
+        f"without finishing. Pass an explicit 'initial_value' (the highest "
+        f"number already in use) instead — that skips the auto-seed scan "
+        f"entirely."
     )
 
 

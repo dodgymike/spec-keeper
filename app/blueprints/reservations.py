@@ -26,13 +26,22 @@ class ReservationsCollection(MethodView):
     @blp.arguments(ReservationIn)
     @blp.response(201, ReservationOut)
     @blp.alt_response(409, description=(
-        "The occupied-range case: a bounded number of consecutive candidate "
-        "values in this namespace were already occupied by pre-existing "
-        "(orphaned) reservation audit rows, so this call could not clear the "
-        "whole range in one round-trip. The counter has already advanced past "
-        "some of them; simply repeat the identical request — each call clears "
-        "more of the occupied range until it succeeds. A higher "
-        "'initial_value' does NOT help once this happens."))
+        "Two distinct causes, with OPPOSITE remedies — check which one you "
+        "hit before retrying:\n\n"
+        "1. Occupied range: a bounded number of consecutive candidate values "
+        "in this namespace were already occupied by pre-existing (orphaned) "
+        "reservation audit rows, so this call could not clear the whole "
+        "range in one round-trip. The counter has already advanced past "
+        "some of them; simply repeat the identical request — each call "
+        "clears more of the occupied range until it succeeds. A higher "
+        "'initial_value' does NOT help once this happens.\n\n"
+        "2. Auto-seed scan cap: on a namespace used for the first time whose "
+        "name matches an existing task-key prefix, the auto-seed scan for "
+        "matching task keys read more than RESERVE_AUTOSEED_MAX_ITEMS "
+        "(20,000) without finishing. Retrying the identical request does "
+        "NOT help — the scan cap is deterministic on the same data. Pass an "
+        "explicit 'initial_value' (the highest number already in use) "
+        "instead; that skips the auto-seed scan entirely."))
     def post(self, data, slug):
         """Atomically reserve the next number in a namespace.
 
@@ -48,9 +57,14 @@ class ReservationsCollection(MethodView):
         and may not be one of the server's own internal namespaces
         (the resource-lease fence, the change-log sequence).
 
-        May return 409 on a namespace whose value range is already occupied by
-        pre-existing (orphaned) reservation rows — see the 409 response below;
-        this is expected to self-heal within a handful of identical retries."""
+        May return 409 for either of two unrelated reasons — see the 409
+        response below for the full detail and the (different) remedy for
+        each: (a) a namespace whose value range is already occupied by
+        pre-existing (orphaned) reservation rows — self-heals within a
+        handful of IDENTICAL retries; or (b) on a namespace used for the
+        first time, the auto-seed scan for a matching task-key prefix read
+        past RESERVE_AUTOSEED_MAX_ITEMS (20,000) — retrying does NOT help,
+        pass an explicit ``initial_value`` instead."""
         require_project_perm(slug, "write")
         result = current_app.storage.reserve_number(
             slug,
