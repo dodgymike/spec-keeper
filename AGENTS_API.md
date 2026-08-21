@@ -575,6 +575,12 @@ curl -si "$B/projects/corsearch/tasks?status=todo&limit=200" | grep -i '^x-has-m
   seen everything"; use `X-Has-More`.
 - **`Link: <...>; rel="next"`** — present only when `X-Has-More` is `true`. A relative
   URI-reference; follow it verbatim for the next page (it already carries the right `offset`).
+- **From browser JS (cross-origin), all three are readable only because they are listed in
+  `Access-Control-Expose-Headers`.** Against the deployed API that list comes solely from API
+  Gateway's gateway-managed CORS (`infra/terraform/apigw.tf` → `expose_headers`), which *replaces*
+  any CORS headers the Lambda returns; self-hosted, it comes from `CORS_EXPOSE_HEADERS` (README →
+  "Configuration"). A header missing from that list is silently invisible to `fetch()` — it looks
+  exactly like a server that never sent it, so check there first before debugging the server.
 
 **A page can come back SHORTER than `limit`.** There's a response byte budget
 (`LIST_MAX_BYTES`, default 3,000,000 — see README → "Configuration") that trims a page rather than
