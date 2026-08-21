@@ -23,6 +23,7 @@ from .jira_url import (
     validate_jira_base_url,
 )
 from .models import Priority, RelationKind, TaskStatus, LeaseState  # noqa: F401
+from .storage.base import RESERVE_SEED_MAX
 from .storage.changelog import CHANGELOG_NAMESPACE
 from .storage.locks import LOCK_FENCE_NAMESPACE
 
@@ -616,7 +617,9 @@ class ReservationIn(Schema):
     # rewind) once the counter exists; see reserve_number's upsert, where the
     # seed lives only in the INSERT arm. Upper bound keeps seed + 1 inside the
     # counters.current_value INTEGER column with ~1.1e9 of headroom left to
-    # increment into.
+    # increment into -- RESERVE_SEED_MAX is imported (not re-literalled) so
+    # this explicit path and the derived auto-seed path (storage/base.py)
+    # cannot drift apart.
     # ``strict=True`` deliberately diverges from the lenient ``fields.Int``
     # elsewhere in this file: this is the number dispenser, and a float silently
     # truncating (28.9 -> 28) is precisely the class of quiet numbering bug the
@@ -624,13 +627,22 @@ class ReservationIn(Schema):
     initial_value = fields.Int(
         load_default=0,
         strict=True,
-        validate=validate.Range(min=0, max=1_000_000_000),
+        validate=validate.Range(min=0, max=RESERVE_SEED_MAX),
         metadata={"description": (
             "Seed for a namespace's FIRST use: the highest number already in "
             "use. The first reservation returns initial_value + 1 (seed 28 -> "
             "29). Applies ONLY when the counter does not yet exist; silently "
             "IGNORED if the namespace already exists, so a counter can never "
-            "move backwards. Default 0 (first value 1)."
+            "move backwards. Default 0. When 0 (i.e. no explicit seed is "
+            "given) and the namespace's name (or a '-'-boundary suffix of "
+            "it) matches the prefix of existing task keys, the namespace's "
+            "FIRST reservation instead auto-seeds from the highest matching "
+            "task key -- best-effort, namespace-birth-only, never "
+            "retroactive, and not a collision guarantee (see AGENTS_API.md "
+            "-> 'Seed a namespace over pre-existing numbering'). Passing a "
+            "non-zero initial_value explicitly SUPPRESSES auto-seed "
+            "entirely; the value given is taken as-is, never merged with "
+            "the derived seed."
         )},
     )
 

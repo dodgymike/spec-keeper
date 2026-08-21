@@ -335,9 +335,30 @@ curl -s -H 'Content-Type: application/json' \
 `initial_value` applies **only** the first time a namespace's counter is created. If
 `task-key-MOBILE` already has a counter (e.g. someone already reserved against it), passing
 `initial_value` again is a silent **no-op** — it is ignored, the call just returns the next value as
-normal, and the counter can never move backwards. Default `0` reproduces the historic behaviour
-(first value `1`). Validation: `initial_value` must be a strict integer (a float or numeric string
+normal, and the counter can never move backwards. Default `0` means "no explicit seed" — which
+yields the historic first value `1` *unless* auto-seed applies (see immediately below).
+Validation: `initial_value` must be a strict integer (a float or numeric string
 is a 422) in the range `0..1_000_000_000`.
+
+**Auto-seed: the `MOBILE` case above now also happens automatically, with no `initial_value`
+needed**, the first time a namespace is used whose name (or a `-`-boundary suffix of it, e.g.
+`task-key-AUTH` → `AUTH`) matches the prefix of existing task keys — e.g. a first-ever
+`task-key-AUTH` reservation with a pre-existing task `AUTH-8` in the project returns `9`, not `1`,
+even though nobody passed `initial_value:8`. This is **best-effort, namespace-birth-only, and NOT a
+collision guarantee**: it runs exactly once, at the moment a namespace's counter is first created
+(never retroactively — a task minted after the namespace already has a counter never bumps it), it
+only recognises the `<PREFIX>-<digits>` task-key convention (an ALL-CAPS alphanumeric prefix — a
+lowercase or path-shaped namespace such as `lock:<path>` or plain `migration` is never a candidate,
+by design, at zero cost), and it is not itself an atomic allocation — it is a hint fed into the SAME
+atomic upsert `initial_value` feeds (see "Monotonicity is the invariant" note in the reservations
+test suite): concurrent racers on a namespace's first-ever reservation still get distinct,
+non-colliding values, but the derived seed itself is only as fresh as this call's own strongly
+consistent read of the task table. A caller that passes an explicit, non-zero `initial_value`
+**suppresses auto-seed entirely** — the explicit value is taken as-is, not merged with the derived
+seed — so pass `initial_value` yourself whenever you know the true high-water mark rather than
+relying on the derived scan. If the scan itself would have to read past
+`RESERVE_AUTOSEED_MAX_ITEMS` (20,000) matching task keys, the call fails with a **409** naming
+`initial_value` as the fix, rather than silently seeding low.
 
 **409 — an occupied range.** `POST /reservations` can also fail with a **409** when the namespace's
 counter row is absent but the value range it would allocate into is already occupied by
@@ -353,6 +374,10 @@ ignored. **This 409 is not idempotent**: an automated client must not blind-retr
 policy that assumes a 409 leaves state untouched — every attempt, including the failing ones,
 advances the counter, so retrying with a *different* body (e.g. a fresh `Idempotency-Key`) does
 not undo that.
+
+This is a DIFFERENT 409 from the auto-seed-scan-cap 409 two paragraphs up — do not apply this
+retry advice there. The auto-seed 409 is **not** retryable (the scan cap is deterministic on the
+same data); its only remedy is passing an explicit `initial_value`.
 
 **Values are unique and strictly increasing, never guaranteed contiguous.** On both backends the
 counter bump and the reservation's audit-row write are two separate steps, not one atomic unit; a

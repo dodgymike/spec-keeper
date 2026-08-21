@@ -25,13 +25,25 @@ runs the whole file against BOTH backends (parity is a hard rule).
 """
 from __future__ import annotations
 
+import logging
 import re
 import threading
 
 import pytest
 
+from app.storage.base import RESERVE_SEED_MAX
 from app.storage.changelog import CHANGELOG_NAMESPACE
 from app.storage.locks import LOCK_FENCE_NAMESPACE
+
+#: The exact substring both adapters' "backstop" warning carries — the
+#: audit-row ``attribute_not_exists``/``uq_reservation_value`` collision retry
+#: (``app/services.py:221`` for Postgres, ``app/storage/dynamo.py:1739`` for
+#: DynamoDB). A healthy race must NEVER trip this: the whole point of the
+#: atomic upsert is that no two callers are ever handed the same value in the
+#: first place, so this backstop firing means the counter DID hand out a
+#: duplicate that only got silently corrected by a retry — see
+#: ``test_autoseed_racing_first_call_never_collides_or_lowballs`` below.
+_COLLISION_RETRY_SUBSTRING = "collided with an existing reservation; retrying"
 
 PROJ = "/api/v1/projects/demo"
 
@@ -611,6 +623,34 @@ def test_seed_documented_in_openapi(client, project):
     assert "IGNORED" in prop["description"]
 
 
+def test_autoseed_documented_in_openapi(client, project):
+    """RES-SEED (2b): /openapi.json is the contract agents actually consume, so
+    the auto-seed behaviour and BOTH 409 causes must be pinned there -- not just
+    in AGENTS_API.md, which no client parses. Without this, a future edit could
+    silently drop the auto-seed sentence (leaving the old, now-false "Default 0
+    (first value 1)" reading) or drop the non-retryable 409, which would steer a
+    generic retry-on-409 client into an infinite loop on a deterministic error."""
+    spec = client.get("/openapi.json").get_json()
+
+    prop = spec["components"]["schemas"]["ReservationIn"]["properties"]["initial_value"]
+    desc = prop["description"]
+    # Pin the SUBSTANTIVE clauses, not merely the word "auto-seed" -- that
+    # string appears in two sentences, so asserting on it alone still passes
+    # when the mechanism sentence is removed (verified by mutation).
+    assert "auto-seeds from the highest matching" in desc, desc   # the mechanism
+    assert "not a collision guarantee" in desc, desc              # the caveat
+    assert "never " in desc and "retroactive" in desc, desc       # birth-only
+    assert "SUPPRESSES auto-seed" in desc, desc                   # the escape hatch
+    # The old absolute claim must NOT have come back.
+    assert "Default 0 (first value 1)." not in desc, desc
+
+    # Both 409 causes, with their OPPOSITE remedies, on the route that emits them.
+    r409 = (spec["paths"]["/api/v1/projects/{slug}/reservations"]["post"]
+            ["responses"]["409"]["description"])
+    assert "repeat" in r409.lower(), r409          # occupied range -> retry
+    assert "initial_value" in r409, r409           # scan cap -> do NOT retry
+
+
 def test_namespace_pattern_documented_in_openapi(client, project):
     """NSCHARSET: the OpenAPI document (the interface contract agents actually
     read) must still render 200, and the ``ReservationIn.namespace`` JSON
@@ -657,3 +697,717 @@ def test_namespace_pattern_documented_in_openapi(client, project):
     assert compiled.match("lock:pcb-ecp5-fx3-board/gen/gen_mic.py")
     assert compiled.match("mig/ration")
     assert not compiled.match("a#b")
+
+
+# --------------------------------------------------------------------------- #
+# RES-SEED (2b): auto-seed a brand-new namespace from the max existing task
+# key matching its prefix -- no ``initial_value`` required from the caller.
+#
+# Semantics under test (see ``app/storage/base.py`` for the shared pure
+# helpers both adapters call):
+#
+# * The namespace's ``-``-boundary suffixes are candidate task-key prefixes.
+#   Each candidate must first pass the FREE syntactic shape gate
+#   (``shaped_prefix_candidates`` / ``_PREFIX_SHAPE_RE`` -- an ALL-CAPS
+#   alphanumeric-with-hyphens shape, zero storage reads) before it is worth
+#   a read at all. The match against real task keys is PROJECT-WIDE and
+#   prefix-based -- it does NOT depend on an epic row of that name existing.
+# * If ANY shape-gate-surviving candidate has a matching ``<prefix>-<n>``
+#   task key somewhere in the project, the seed is the highest such ``n``.
+# * A caller-supplied non-zero ``initial_value`` SUPPRESSES auto-seed
+#   entirely -- it is taken as-is, never ``max()``-combined with the
+#   derived seed (see ``TestAutoSeedExplicitSeedInteraction`` below).
+# * If NO candidate survives the shape gate (e.g. ``lock:...`` or plain
+#   ``migration``), behaviour is byte-identical to before this feature
+#   existed (first value 1, ``initial_value`` semantics unchanged) --
+#   crucially, NOT EVEN THE COUNTER PROBE runs; this is a guaranteed
+#   zero-read no-op, not merely "the task table is not scanned".
+# * Only fires when the namespace's counter does not yet exist -- an
+#   established counter is NEVER retroactively bumped.
+# --------------------------------------------------------------------------- #
+def _epic(client, key):
+    resp = client.post(f"{PROJ}/epics", json={"key": key, "title": key})
+    assert resp.status_code == 201, resp.get_json()
+    return resp.get_json()
+
+
+def _mktask(client, key=None, **kw):
+    resp = client.post(f"{PROJ}/tasks", json={"title": key or "untitled", "key": key, **kw})
+    assert resp.status_code == 201, resp.get_json()
+    return resp.get_json()
+
+
+class TestAutoSeedMatchesExistingTaskKeyPrefix:
+    """Case 1: the reported bug. A namespace decorated around a prefix that
+    matches existing task keys must seed from that prefix's highest task
+    number, on both backends -- regardless of whether an epic of that name
+    exists (there is no epic gate; the match is project-wide task-key
+    prefix matching)."""
+
+    def test_task_key_prefix_shape(self, client, project):
+        """The exact field report: epic AUTH, task AUTH-8, first-ever
+        ``task-key-AUTH`` reservation must return 9, never 8 (a collision
+        with the pre-existing task) and never 1 (ignoring it entirely)."""
+        _epic(client, "AUTH")
+        _mktask(client, "AUTH-8", epic_key="AUTH")
+
+        resp = _reserve(client, "task-key-AUTH")
+        assert resp.status_code == 201, resp.get_json()
+        assert resp.get_json()["value"] == 9
+
+        # and it keeps counting from there, unaffected by further auto-seed
+        # logic (the counter now exists).
+        assert _reserve(client, "task-key-AUTH").get_json()["value"] == 10
+
+    def test_longer_decoration_prefix_shape(self, client, project):
+        """A longer decorated namespace (``epic-task-key-DOCS``) must still
+        match via its ``-``-boundary suffix ``DOCS``."""
+        _epic(client, "DOCS")
+        _mktask(client, "DOCS-3", epic_key="DOCS")
+
+        resp = _reserve(client, "epic-task-key-DOCS")
+        assert resp.status_code == 201, resp.get_json()
+        assert resp.get_json()["value"] == 4
+
+    def test_plain_suffix_shape(self, client, project):
+        """The namespace IS the epic key, undecorated -- the trivial
+        single-candidate case."""
+        _epic(client, "MOBILE")
+        _mktask(client, "MOBILE-15", epic_key="MOBILE")
+
+        resp = _reserve(client, "MOBILE")
+        assert resp.status_code == 201, resp.get_json()
+        assert resp.get_json()["value"] == 16
+
+
+class TestAutoSeedShapeGateRejectionIsHistoricBehaviour:
+    """Case 2: when no candidate prefix survives the free syntactic shape
+    gate (a lowercase or path-shaped namespace such as ``lock:...`` or
+    plain ``migration``), behaviour is UNCHANGED -- first value 1 -- even in
+    the presence of unrelated numeric-keyed tasks elsewhere in the project.
+    This passes because the SHAPE GATE rejects the candidate before any
+    task-key match is attempted, not because no epic of that name exists."""
+
+    def test_lock_style_namespace_with_unrelated_numeric_tasks(self, client, project):
+        _epic(client, "OTHER")
+        _mktask(client, "OTHER-99", epic_key="OTHER")
+
+        resp = _reserve(client, "lock:pcb-ecp5-fx3-board/gen/gen_mic.py")
+        assert resp.status_code == 201, resp.get_json()
+        assert resp.get_json()["value"] == 1
+
+    def test_plain_migration_namespace_with_unrelated_numeric_tasks(self, client, project):
+        _epic(client, "OTHER")
+        _mktask(client, "OTHER-99", epic_key="OTHER")
+
+        resp = _reserve(client, "migration")
+        assert resp.status_code == 201, resp.get_json()
+        assert resp.get_json()["value"] == 1
+
+
+def test_autoseed_only_at_creation_never_retroactive(client, project):
+    """Case 3: a namespace already reserved once is a live counter -- a task
+    matching its prefix created AFTERWARD must never bump it."""
+    resp = _reserve(client, "task-key-ONLYAT")
+    assert resp.status_code == 201, resp.get_json()
+    assert resp.get_json()["value"] == 1
+
+    _epic(client, "ONLYAT")
+    _mktask(client, "ONLYAT-50", epic_key="ONLYAT")
+
+    resp = _reserve(client, "task-key-ONLYAT")
+    assert resp.status_code == 201, resp.get_json()
+    assert resp.get_json()["value"] == 2  # NOT 51
+
+
+class TestAutoSeedExplicitSeedInteraction:
+    """Case 4 (SECOND-ROUND BEHAVIOUR CHANGE): a caller-supplied, non-zero
+    ``initial_value`` now SUPPRESSES auto-seed entirely -- it is taken as-is,
+    never ``max()``-combined with the derived seed. Previously (round 1) the
+    effective seed was ``max(caller initial_value, auto_seed)``; the second
+    round's adjudication is that an explicit seed is the caller stating the
+    high-water mark outright, so their word is taken and the auto-seed scan
+    is skipped -- see ``app/storage/base.py``'s RES-SEED module docstring and
+    ``AGENTS_API.md`` -> 'Seed a namespace over pre-existing numbering'."""
+
+    def test_explicit_seed_above_autoseed_is_used_as_is(self, client, project):
+        _epic(client, "HI")
+        _mktask(client, "HI-5", epic_key="HI")
+
+        resp = _reserve(client, "task-key-HI", initial_value=20)
+        assert resp.status_code == 201, resp.get_json()
+        assert resp.get_json()["value"] == 21  # initial_value + 1, auto-seed skipped
+
+    def test_explicit_seed_below_autoseed_suppresses_autoseed_entirely(self, client, project):
+        """A caller-supplied ``initial_value`` LOWER than what auto-seed would
+        have derived is no longer bumped up to the derived value -- auto-seed
+        does not run at all once an explicit non-zero seed is present."""
+        _epic(client, "LO")
+        _mktask(client, "LO-30", epic_key="LO")
+
+        resp = _reserve(client, "task-key-LO", initial_value=2)
+        assert resp.status_code == 201, resp.get_json()
+        assert resp.get_json()["value"] == 3  # initial_value + 1, NOT 31 (auto-seed skipped)
+
+
+def test_autoseed_racing_first_call_never_collides_or_lowballs(app, project, caplog):
+    """Case 5 -- THE CONCURRENCY PROOF. N threads race the FIRST-EVER
+    reservation on a namespace that auto-seeds from an existing task-key
+    prefix. Every caller independently computes the SAME auto_seed (the task
+    table is unchanged during the race), so if the implementation degraded to
+    read-max-then-write, EVERY racer would compute ``value = seed + 1`` and
+    they would all collide on the same number. The atomic upsert must instead
+    treat the auto_seed as a mere HINT into the create arm of the SAME
+    single-statement allocation the plain claim race already relies on: only
+    the winning create observes the seed, everyone else falls into the
+    increment arm -- so the outcome must be N DISTINCT values, forming a
+    contiguous block starting strictly above the pre-existing task number.
+
+    DISCRIMINATION NOTE (reliability-reviewer, round 2): the distinct/
+    contiguous assertions alone do NOT discriminate a correct atomic seed from
+    a broken check-then-set materialisation -- the ``attribute_not_exists``/
+    ``uq_reservation_value`` audit-row guard plus the bounded in-request retry
+    (``app/services.py``, ``app/storage/dynamo.py``) silently absorbs a
+    duplicate the counter handed out and walks the caller onto a fresh number,
+    so ``distinct == n`` and a contiguous block survive even when the counter
+    itself briefly regressed. The assertion that actually catches that is
+    ``assert collisions == []`` below: a genuinely atomic seed never trips the
+    backstop AT ALL, so the "collided ... retrying" warning must never fire.
+    A ``threading.Barrier`` forces full overlap of all n callers' POSTs so the
+    race is exercised deterministically rather than by luck of scheduling
+    (measured overlap swung 4/20-14/20 across runs without it)."""
+    c0 = app.test_client()
+    epic = c0.post(f"{PROJ}/epics", json={"key": "RACE", "title": "RACE"})
+    assert epic.status_code == 201, epic.get_json()
+    seeded_task = c0.post(f"{PROJ}/tasks",
+                          json={"title": "t", "key": "RACE-42", "epic_key": "RACE"})
+    assert seeded_task.status_code == 201, seeded_task.get_json()
+
+    n = 20
+    barrier = threading.Barrier(n)
+    values: list[int] = []
+    errors: list[str] = []
+    lock = threading.Lock()
+
+    def worker(idx):
+        c = app.test_client()
+        barrier.wait()  # force maximum overlap: all n POSTs fire together
+        resp = c.post(f"{PROJ}/reservations",
+                      json={"namespace": "task-key-RACE", "reserved_by": f"a{idx}"})
+        with lock:
+            if resp.status_code != 201:
+                errors.append(f"{resp.status_code} {resp.get_json()}")
+            else:
+                values.append(resp.get_json()["value"])
+
+    with caplog.at_level(logging.WARNING):
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(n)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+    collisions = [r for r in caplog.records
+                  if _COLLISION_RETRY_SUBSTRING in r.getMessage()]
+
+    assert errors == []
+    assert len(values) == n
+    assert len(set(values)) == n                       # distinct: no collision
+    assert min(values) == 43                            # strictly above the seed (42)
+    assert sorted(values) == list(range(43, 43 + n))    # contiguous, no gaps/dupes
+    # THE discriminating assertion: the atomic seed must never have needed the
+    # collision backstop -- if it fired, the counter silently handed out a
+    # duplicate that was only corrected after the fact.
+    assert collisions == [], (
+        f"the collision-retry backstop fired {len(collisions)} time(s) during "
+        f"the auto-seed race -- the counter handed out at least one duplicate "
+        f"value that was silently absorbed by the retry loop, meaning the "
+        f"auto-seed materialisation is not truly atomic: "
+        f"{[r.getMessage() for r in collisions]}"
+    )
+
+    counters = {c["namespace"]: c["current_value"]
+                for c in app.test_client().get(f"{PROJ}/counters").get_json()}
+    assert counters["task-key-RACE"] == max(values)
+
+
+class TestAutoSeedSkipsUnparsableOrKeylessTasks:
+    """Case 6: a non-numeric suffix must be ignored rather than crashing or
+    being truncated, and a keyless task (``key`` absent/None) must not break
+    the scan -- especially on DynamoDB, where the attribute is simply
+    absent from the item rather than present-and-null."""
+
+    def test_non_numeric_suffix_is_ignored_not_truncated(self, client, project):
+        _epic(client, "RULEPERF")
+        _mktask(client, "RULEPERF-3", epic_key="RULEPERF")
+        _mktask(client, "RULEPERF-9c", epic_key="RULEPERF")  # must NOT parse as 9
+
+        resp = _reserve(client, "task-key-RULEPERF")
+        assert resp.status_code == 201, resp.get_json()
+        assert resp.get_json()["value"] == 4  # from RULEPERF-3, NOT 10 (9c -> 9 + 1)
+
+    def test_keyless_task_does_not_break_the_scan(self, client, project):
+        _epic(client, "RULEPERF")
+        _mktask(client, "RULEPERF-5", epic_key="RULEPERF")
+        _mktask(client, key=None, epic_key="RULEPERF")  # keyless task
+
+        resp = _reserve(client, "task-key-RULEPERF")
+        assert resp.status_code == 201, resp.get_json()
+        assert resp.get_json()["value"] == 6
+
+
+# --------------------------------------------------------------------------- #
+# Case 7 (secondary): unit coverage of the three pure helpers directly.
+# --------------------------------------------------------------------------- #
+class TestTaskKeyPrefixCandidates:
+    def test_no_dash_yields_itself_only(self):
+        from app.storage.base import task_key_prefix_candidates
+        assert task_key_prefix_candidates("migration") == ["migration"]
+
+    def test_task_key_style_namespace(self):
+        from app.storage.base import task_key_prefix_candidates
+        assert task_key_prefix_candidates("task-key-AUTH") == [
+            "task-key-AUTH", "key-AUTH", "AUTH",
+        ]
+
+    def test_longer_decoration(self):
+        from app.storage.base import task_key_prefix_candidates
+        assert task_key_prefix_candidates("epic-task-key-DOCS") == [
+            "epic-task-key-DOCS", "task-key-DOCS", "key-DOCS", "DOCS",
+        ]
+
+
+class TestParseTaskKey:
+    def test_parses_prefix_and_number(self):
+        from app.storage.base import parse_task_key
+        assert parse_task_key("AUTH-8") == ("AUTH", 8)
+
+    def test_multi_dash_prefix(self):
+        from app.storage.base import parse_task_key
+        assert parse_task_key("task-key-AUTH-8") == ("task-key-AUTH", 8)
+
+    def test_non_numeric_suffix_does_not_parse(self):
+        from app.storage.base import parse_task_key
+        assert parse_task_key("RULEPERF-9c") is None
+
+    def test_no_dash_does_not_parse(self):
+        from app.storage.base import parse_task_key
+        assert parse_task_key("NODASH") is None
+
+
+class TestMaxTaskKeyNumber:
+    def test_finds_max_among_matching_prefixes(self):
+        from app.storage.base import max_task_key_number
+        keys = ["AUTH-3", "AUTH-8", "AUTH-1", "OTHER-99"]
+        assert max_task_key_number(keys, {"AUTH"}) == 8
+
+    def test_ignores_non_matching_prefixes(self):
+        from app.storage.base import max_task_key_number
+        keys = ["OTHER-99"]
+        assert max_task_key_number(keys, {"AUTH"}) == 0
+
+    def test_skips_none_and_unparsable(self):
+        from app.storage.base import max_task_key_number
+        keys = [None, "RULEPERF-9c", "RULEPERF-3"]
+        assert max_task_key_number(keys, {"RULEPERF"}) == 3
+
+    def test_empty_iterable_returns_zero(self):
+        from app.storage.base import max_task_key_number
+        assert max_task_key_number([], {"AUTH"}) == 0
+
+
+class TestShapedPrefixCandidates:
+    """Case 8: direct unit coverage of the free (zero-storage-read) shape
+    gate. 'Accept' means the given string survives AS A CANDIDATE of itself
+    (it has no other '-'-boundary suffixes to interfere); 'reject' means the
+    given string never appears in its own candidate list — for a namespace
+    like ``task-key-AUTH`` a shorter suffix (``AUTH``) may still legitimately
+    survive even though the namespace itself is rejected."""
+
+    def test_accepts_valid_shapes(self):
+        from app.storage.base import shaped_prefix_candidates
+        assert shaped_prefix_candidates("AUTH") == ["AUTH"]
+        assert "SEC-FIX" in shaped_prefix_candidates("SEC-FIX")
+        assert shaped_prefix_candidates("P0") == ["P0"]
+
+    def test_rejects_decorated_or_lowercase_shapes(self):
+        from app.storage.base import shaped_prefix_candidates
+        assert "task-key-AUTH" not in shaped_prefix_candidates("task-key-AUTH")
+        assert "key-AUTH" not in shaped_prefix_candidates("key-AUTH")
+        assert shaped_prefix_candidates("lock:foo") == []
+        assert shaped_prefix_candidates("migration") == []
+        assert shaped_prefix_candidates("Auth") == []
+        assert shaped_prefix_candidates("") == []
+
+
+# --------------------------------------------------------------------------- #
+# Round-2 gap: the seed clamp (RESERVE_SEED_MAX) applies to the AUTO-SEED path
+# too, not just the explicit `initial_value` field validator -- an
+# out-of-range numeric suffix on a real task key must be SKIPPED by the scan,
+# never poison the derived seed. Epic-independent (the epic gate was removed).
+# --------------------------------------------------------------------------- #
+class TestAutoSeedSkipsKeysAboveReserveSeedMax:
+    def test_key_above_max_is_skipped_entirely(self, client, project):
+        """A task keyed with a numeric suffix ABOVE RESERVE_SEED_MAX must not
+        be used as a seed at all -- the first-ever reservation must NOT 500
+        (Postgres) and must NOT return RESERVE_SEED_MAX + 1 (DynamoDB); it
+        must fall back to the historic first-value-1 behaviour."""
+        _mktask(client, f"AUTH-{RESERVE_SEED_MAX + 987654321}")
+
+        resp = _reserve(client, "task-key-AUTH")
+        assert resp.status_code == 201, resp.get_json()
+        assert resp.get_json()["value"] == 1
+
+    def test_key_exactly_at_max_is_used(self, client, project):
+        """The boundary itself is a legitimate seed."""
+        _mktask(client, f"AUTH-{RESERVE_SEED_MAX}")
+
+        resp = _reserve(client, "task-key-AUTH")
+        assert resp.status_code == 201, resp.get_json()
+        assert resp.get_json()["value"] == RESERVE_SEED_MAX + 1
+
+    def test_key_one_above_max_is_skipped(self, client, project):
+        """One past the boundary is already out of range."""
+        _mktask(client, f"AUTH-{RESERVE_SEED_MAX + 1}")
+
+        resp = _reserve(client, "task-key-AUTH")
+        assert resp.status_code == 201, resp.get_json()
+        assert resp.get_json()["value"] == 1
+
+    def test_in_range_key_still_wins_over_an_out_of_range_sibling(self, client, project):
+        """An out-of-range key coexisting with a legitimate in-range key must
+        not suppress the legitimate one -- the scan simply skips the
+        unusable row and keeps the valid max."""
+        _mktask(client, "AUTH-8")
+        _mktask(client, f"AUTH-{RESERVE_SEED_MAX + 1}")
+
+        resp = _reserve(client, "task-key-AUTH")
+        assert resp.status_code == 201, resp.get_json()
+        assert resp.get_json()["value"] == 9
+
+
+# --------------------------------------------------------------------------- #
+# Round-2 gap: HTTP-level proof of the shape gate -- lowercase / path-shaped /
+# plain namespaces must never auto-seed even with matching-looking tasks
+# present, and must do so touching the task table ZERO times. Also the
+# multi-segment, epic-independent case the removed epic gate used to drop.
+# --------------------------------------------------------------------------- #
+def _spy_on_autoseed_task_read(app, monkeypatch):
+    """Monkeypatches the ONE call-site each backend's ``_auto_seed`` uses to
+    touch the task table for its scan (never the cheap counter-existence
+    probe), and returns a mutable ``{"n": <count>}`` the caller can assert on
+    after making requests. Precise rather than a blanket "no reads at all"
+    patch, so it does not also (mis)count unrelated reads (project lookup,
+    idempotency, the counter-existence probe itself) that legitimately happen
+    on every reservation regardless of auto-seed."""
+    calls = {"n": 0}
+    if app._backend == "postgres":
+        from app.storage.postgres import PostgresBackend
+        orig = PostgresBackend._escape_like
+
+        def spy(value):
+            calls["n"] += 1
+            return orig(value)
+
+        monkeypatch.setattr(PostgresBackend, "_escape_like", staticmethod(spy))
+    else:
+        from app.storage.dynamo import DynamoBackend
+        orig = DynamoBackend._query
+
+        def spy(self, *, max_items=None, **kwargs):
+            if kwargs.get("ExpressionAttributeNames") == {"#k": "key"}:
+                calls["n"] += 1
+            return orig(self, max_items=max_items, **kwargs)
+
+        monkeypatch.setattr(DynamoBackend, "_query", spy)
+    return calls
+
+
+class TestAutoSeedShapeGateHttpLevel:
+    def test_lowercase_and_path_shaped_and_plain_namespaces_never_autoseed(
+        self, app, client, project, monkeypatch,
+    ):
+        """Matching-looking tasks exist under an UPPERCASE prefix, but every
+        namespace under test is itself lowercase/path-shaped/plain, so none
+        of them ever survive the shape gate -- zero task reads, first value 1
+        in every case."""
+        _mktask(client, "PCB-3")   # uppercase, matching-looking, but irrelevant
+        _mktask(client, "MIGRATION-5")
+
+        calls = _spy_on_autoseed_task_read(app, monkeypatch)
+
+        for ns in (
+            "lock:pcb-ecp5-fx3-board/gen/gen_mic.py",
+            "migration",
+        ):
+            resp = _reserve(client, ns)
+            assert resp.status_code == 201, (ns, resp.get_json())
+            assert resp.get_json()["value"] == 1, (ns, resp.get_json())
+
+        assert calls["n"] == 0, (
+            f"the shape gate must reject these namespaces with ZERO task-table "
+            f"reads; the auto-seed scan ran {calls['n']} time(s)"
+        )
+
+    def test_multi_segment_prefix_autoseeds_without_an_epic_row(self, client, project):
+        """SEC-FIX-11 case: the namespace's SUFFIX (not the whole decorated
+        string) matches a real task-key prefix that has NO corresponding epic
+        row at all -- the removed epic gate used to silently drop this."""
+        _mktask(client, "SEC-FIX-11")  # deliberately no epic_key, no epic row
+
+        resp = _reserve(client, "task-key-SEC-FIX")
+        assert resp.status_code == 201, resp.get_json()
+        assert resp.get_json()["value"] == 12
+
+
+# --------------------------------------------------------------------------- #
+# Round-2 gap: the literal example from the task filing -- initial_value:5
+# against a pre-existing AUTH-40 must return 6, never 41 (auto-seed fully
+# suppressed by an explicit non-zero seed, not max()-combined).
+# --------------------------------------------------------------------------- #
+def test_explicit_seed_suppresses_autoseed_literal_example(client, project):
+    _mktask(client, "AUTH-40")
+
+    resp = _reserve(client, "task-key-AUTH", initial_value=5)
+    assert resp.status_code == 201, resp.get_json()
+    assert resp.get_json()["value"] == 6  # NOT 41
+
+
+# --------------------------------------------------------------------------- #
+# Round-2 gap: Unicode digits must not parse as decimal — \d is Unicode-aware
+# but _TASK_KEY_RE deliberately restricts to ASCII [0-9] only.
+# --------------------------------------------------------------------------- #
+def test_unicode_digit_suffix_does_not_parse_as_a_task_number():
+    from app.storage.base import parse_task_key
+    # U+0668 ARABIC-INDIC DIGIT EIGHT -- str.isdigit()/int() would happily
+    # read this as 8; ASCII-only [0-9] must not.
+    assert parse_task_key("AUTH-٨") is None
+
+
+def test_unicode_digit_suffix_does_not_autoseed_over_http(client, project):
+    """The end-to-end proof: a task keyed with an Arabic-Indic '8' suffix
+    must not be picked up by the auto-seed scan at all -- first value stays
+    1, never 9."""
+    _mktask(client, "AUTH-٨")
+
+    resp = _reserve(client, "task-key-AUTH")
+    assert resp.status_code == 201, resp.get_json()
+    assert resp.get_json()["value"] == 1
+
+
+# --------------------------------------------------------------------------- #
+# Optional (DynamoDB-only): the auto-seed reads must be strongly consistent.
+# DynamoDB Local can't observe eventual-consistency lag, so this only proves
+# the KWARG is actually sent -- see app/storage/dynamo.py's _auto_seed
+# docstring for why that matters on real AWS.
+# --------------------------------------------------------------------------- #
+def test_dynamo_autoseed_reads_use_consistent_read(app, client, project, monkeypatch):
+    if app._backend != "dynamodb":
+        pytest.skip("DynamoDB-specific: asserts ConsistentRead=True is sent.")
+
+    from app.storage import keys as K
+    from app.storage.dynamo import DynamoBackend
+
+    _mktask(client, "CONS-8")
+
+    seen = {"get_consistent": [], "query_consistent": []}
+    orig_get = DynamoBackend._get
+    orig_query = DynamoBackend._query
+
+    def spy_get(self, pk, sk, *, consistent=False):
+        if sk == K.counter_sk("task-key-CONS"):
+            seen["get_consistent"].append(consistent)
+        return orig_get(self, pk, sk, consistent=consistent)
+
+    def spy_query(self, *, max_items=None, **kwargs):
+        if kwargs.get("ExpressionAttributeNames") == {"#k": "key"}:
+            seen["query_consistent"].append(kwargs.get("ConsistentRead"))
+        return orig_query(self, max_items=max_items, **kwargs)
+
+    monkeypatch.setattr(DynamoBackend, "_get", spy_get)
+    monkeypatch.setattr(DynamoBackend, "_query", spy_query)
+
+    resp = _reserve(client, "task-key-CONS")
+    assert resp.status_code == 201, resp.get_json()
+    assert resp.get_json()["value"] == 9
+
+    assert seen["get_consistent"] == [True], seen
+    assert seen["query_consistent"] == [True], seen
+
+
+# --------------------------------------------------------------------------- #
+# Round-3 gap: the scan cap (RESERVE_AUTOSEED_MAX_ITEMS) and the just-landed
+# DynamoDB/Postgres population-parity fix for it had zero test coverage.
+# Postgres's SQL ``LIKE '<prefix>-%'`` predicate already scoped the cap to
+# prefix-MATCHING task-key rows only; the DynamoDB ``FilterExpression`` used
+# to cap on EVERY task in the project regardless of prefix, so an unrelated
+# flood of non-matching tasks could trip the fail-closed 409 even though the
+# real matched population was tiny. The fix pushes a ``begins_with`` key
+# predicate into DynamoDB's ``FilterExpression`` (``key_match`` in
+# ``app/storage/dynamo.py``'s ``_auto_seed``) so both backends count the SAME
+# matched population against the cap.
+# --------------------------------------------------------------------------- #
+def _patch_autoseed_cap(monkeypatch, cap):
+    """Patches ``RESERVE_AUTOSEED_MAX_ITEMS`` in BOTH adapter modules.
+
+    Both adapters do ``from .base import RESERVE_AUTOSEED_MAX_ITEMS``, which
+    binds a plain module-level name -- patching ``app.storage.base`` does
+    NOTHING, since each adapter's own module global is what the running code
+    actually reads. Patching both modules unconditionally is harmless: only
+    the module backing the ``app`` fixture's active backend is ever
+    exercised in a given parametrised run."""
+    import app.storage.dynamo as dynamo_mod
+    import app.storage.postgres as postgres_mod
+
+    monkeypatch.setattr(postgres_mod, "RESERVE_AUTOSEED_MAX_ITEMS", cap)
+    monkeypatch.setattr(dynamo_mod, "RESERVE_AUTOSEED_MAX_ITEMS", cap)
+
+
+class TestAutoSeedCapCountsOnlyPrefixMatchingTasks:
+    """The parity-fix regression test (Gate A). A flood of NON-matching tasks
+    (a different prefix AND keyless tasks -- keyless matters specifically on
+    DynamoDB, where the ``key`` attribute is simply absent rather than
+    present-and-null) must never count against the cap for an unrelated
+    namespace; only the ONE task actually matching the ``CAP-`` prefix does."""
+
+    def test_cap_ignores_non_matching_tasks(self, client, project, monkeypatch):
+        _patch_autoseed_cap(monkeypatch, 5)
+
+        _mktask(client, "CAP-3")            # the one MATCHING task
+        for i in range(10):
+            _mktask(client, f"ZZZ-{i}")     # different prefix -- non-matching
+        for _ in range(9):
+            _mktask(client, key=None)       # keyless -- non-matching
+
+        resp = _reserve(client, "task-key-CAP")
+        assert resp.status_code == 201, resp.get_json()
+        assert resp.get_json()["value"] == 4  # from CAP-3, unaffected by the flood
+
+
+# --------------------------------------------------------------------------- #
+# Round-3 gap: the fail-closed cap itself (reliability-reviewer's F3) had no
+# coverage -- the boundary, the 409 (and that it does NOT burn a counter),
+# and the documented recovery via an explicit ``initial_value``.
+# --------------------------------------------------------------------------- #
+class TestAutoSeedCapFailsClosed:
+    def test_at_cap_boundary_succeeds(self, client, project, monkeypatch):
+        """Exactly AT the cap (3 matching rows, cap=3) must not mis-fire --
+        the boundary itself is still a legitimate, fully-served scan."""
+        _patch_autoseed_cap(monkeypatch, 3)
+        _mktask(client, "AUTH-1")
+        _mktask(client, "AUTH-2")
+        _mktask(client, "AUTH-8")
+
+        resp = _reserve(client, "task-key-AUTH")
+        assert resp.status_code == 201, resp.get_json()
+        assert resp.get_json()["value"] == 9
+
+    def test_over_cap_fails_closed_and_does_not_burn_a_counter(
+        self, client, project, monkeypatch,
+    ):
+        """One row past the cap must fail CLOSED (409), never silently seed
+        low -- and the failed call must not create/bump the counter (no
+        partial state left behind for a call that never succeeded)."""
+        _patch_autoseed_cap(monkeypatch, 3)
+        _mktask(client, "AUTH-1")
+        _mktask(client, "AUTH-2")
+        _mktask(client, "AUTH-3")
+        _mktask(client, "AUTH-8")
+
+        resp = _reserve(client, "task-key-AUTH")
+        assert resp.status_code == 409, resp.get_json()
+
+        namespaces = {c["namespace"] for c in client.get(f"{PROJ}/counters").get_json()}
+        assert "task-key-AUTH" not in namespaces, (
+            "a failed auto-seed scan must not burn a counter for the "
+            f"namespace it failed to seed: {namespaces!r}"
+        )
+
+    def test_explicit_initial_value_recovers_after_the_409(
+        self, client, project, monkeypatch,
+    ):
+        """The documented remedy the 409 message names: an explicit
+        ``initial_value`` skips the scan entirely and succeeds."""
+        _patch_autoseed_cap(monkeypatch, 3)
+        _mktask(client, "AUTH-1")
+        _mktask(client, "AUTH-2")
+        _mktask(client, "AUTH-3")
+        _mktask(client, "AUTH-8")
+
+        resp = _reserve(client, "task-key-AUTH")
+        assert resp.status_code == 409, resp.get_json()
+
+        resp = _reserve(client, "task-key-AUTH", initial_value=8)
+        assert resp.status_code == 201, resp.get_json()
+        assert resp.get_json()["value"] == 9
+
+
+# --------------------------------------------------------------------------- #
+# Round-3 gap: the zero-read guarantee for a shape-gate-rejected namespace
+# must hold for BOTH reads ``_auto_seed`` can perform when it does NOT
+# short-circuit -- the counter-existence probe AND the task-key scan -- not
+# merely the task scan already covered by ``_spy_on_autoseed_task_read``
+# above. Reuses that same precise per-call-site spy technique (and the
+# DynamoDB ``ConsistentRead`` test's ``_get``/``_query`` filtering) so an
+# UNRELATED read elsewhere in the request (project lookup, idempotency
+# check, the atomic counter upsert the reservation itself performs AFTER
+# auto-seed returns) is never miscounted as an auto-seed read.
+# --------------------------------------------------------------------------- #
+def _spy_on_autoseed_reads(app, monkeypatch):
+    calls = {"n": 0}
+    if app._backend == "postgres":
+        from sqlalchemy.orm import Session
+
+        orig = Session.execute
+
+        def spy(self, statement, *a, **kw):
+            text = str(statement).strip().upper()
+            if text.startswith("SELECT") and "COUNTERS" in text:
+                calls["n"] += 1  # the counter-existence probe
+            elif text.startswith("SELECT") and "TASKS" in text and "KEY" in text:
+                calls["n"] += 1  # the task-key scan
+            return orig(self, statement, *a, **kw)
+
+        monkeypatch.setattr(Session, "execute", spy)
+    else:
+        from app.storage.dynamo import DynamoBackend
+
+        orig_get = DynamoBackend._get
+        orig_query = DynamoBackend._query
+
+        def spy_get(self, pk, sk, *, consistent=False):
+            if isinstance(sk, str) and sk.startswith("COUNTER#"):
+                calls["n"] += 1  # the counter-existence probe
+            return orig_get(self, pk, sk, consistent=consistent)
+
+        def spy_query(self, *, max_items=None, **kwargs):
+            if kwargs.get("ExpressionAttributeNames") == {"#k": "key"}:
+                calls["n"] += 1  # the task-key scan
+            return orig_query(self, max_items=max_items, **kwargs)
+
+        monkeypatch.setattr(DynamoBackend, "_get", spy_get)
+        monkeypatch.setattr(DynamoBackend, "_query", spy_query)
+    return calls
+
+
+class TestAutoSeedShapeGateZeroReadGuarantee:
+    def test_shape_gate_rejection_touches_storage_zero_times(
+        self, app, client, project, monkeypatch,
+    ):
+        _mktask(client, "PCB-3")  # uppercase, matching-looking, but irrelevant
+
+        calls = _spy_on_autoseed_reads(app, monkeypatch)
+
+        for ns in (
+            "lock:pcb-ecp5-fx3-board/gen/gen_mic.py",
+            "migration",
+        ):
+            resp = _reserve(client, ns)
+            assert resp.status_code == 201, (ns, resp.get_json())
+            assert resp.get_json()["value"] == 1, (ns, resp.get_json())
+
+        assert calls["n"] == 0, (
+            f"the shape gate must reject these namespaces before EITHER the "
+            f"counter probe or the task scan runs; auto-seed touched storage "
+            f"{calls['n']} time(s)"
+        )

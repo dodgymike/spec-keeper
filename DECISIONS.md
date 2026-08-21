@@ -2679,3 +2679,58 @@ the whole page before consulting `LIST_MAX_BYTES`, so the OOM-before-budget path
 (~6x measured), not closed. `proof_cmd`, `component`, `key`, `epic_key` and `tags` carry no length
 validator, so a task row has no real per-row ceiling. The docstring says so explicitly rather than
 claiming `TaskListOut` is "bounded"; the caps and an incremental budget check are filed separately.
+## 2026-08-21 — Reservation auto-seed: prefix+shape gate, not an epic gate; explicit seed suppresses (RES-SEED 2b, task 4cf4d4d3)
+
+**Context.** `POST /projects/<p>/reservations` on a brand-new namespace starts at 1 and hands out
+numbers already in use by existing task keys. Reported independently by TWO external consumers:
+bird-song burned 28 throwaway reservations walking `task-key-MOBILE` past `MOBILE-1..28`, and
+agent-bus hit the same shape on `task-key-AUTH` (returned 8 while `AUTH-8` was live),
+`epic-task-key-DOCS` and `task-key-ACK`. Raised P2 → P1 on the second report. The explicit seed
+(`initial_value`, RES-SEED 2a) already shipped; this is the AUTO seed, for callers who do not know
+they need to seed — precisely the population that hits the bug.
+
+**Decision 1 — match on task-key PREFIX + a syntactic shape gate, NOT on epic keys.**
+The first implementation gated auto-seed on the candidate naming an existing *epic* row, to bound
+the cost of the max-scan. The reviewer gate rejected it with measurements, and it was right: of the
+distinct task-key prefixes actually in use across this server's projects, **36 have an epic row and
+94 do not** (verified independently against the dogfood mirror) — including this repo's own `HA`,
+`SEC` and `SEC-FIX`. The gate therefore discarded ~72% of the fix, on a criterion the caller cannot
+see, and it also mis-fired the other way (namespace `migration-key` auto-seeded from an unrelated
+epic keyed `key`). Replaced with a **free syntactic shape gate** — a candidate must look like a
+task-key prefix, `^[A-Z][A-Z0-9]*(-[A-Z0-9]+)*$` — evaluated with **zero storage reads**, which
+preserves the cost property that motivated the epic gate (a live consumer creates a fresh
+`lock:<repo-path>` namespace per file and must never trigger a task scan) while covering the
+epic-less prefixes the epic gate dropped.
+
+**Decision 2 — an explicit non-zero `initial_value` SUPPRESSES auto-seed entirely.**
+Originally the effective seed was `max(initial_value, auto_seed)`, on the reasoning that the
+dispenser should never knowingly hand out an occupied number. Reversed after the
+reliability-reviewer gate showed the scan needed an escape hatch, and the reviewer gate — which had
+originally argued FOR `max()` — conceded the decisive point: once the scan can fail closed with a
+409, `max()` leaves the caller with **no way out at all**, because passing `initial_value` would
+still trigger the scan that 409s. Suppression is what makes the fail-closed 409 actionable, and the
+409 names exactly that remedy. The cost is real (an under-seeding caller is no longer silently
+corrected) and is stated plainly in `app/schemas.py` and `AGENTS_API.md` rather than left implicit.
+
+**Decision 3 — the seed is advisory INPUT to the existing atomic write; the allocation path is
+never read-max-plus-one.** The derived seed reaches only the create arm — Postgres
+`INSERT ... VALUES (:seed + 1) ON CONFLICT DO UPDATE ... RETURNING`, DynamoDB
+`SET current_value = if_not_exists(current_value, :seed) + :one`, both resolved server-side inside
+one statement. Two agents racing to create the same fresh namespace get `seed+1` and `seed+2`,
+never the same number. This is pinned by a 20-thread barrier test whose discriminating assertion is
+that the collision-retry backstop **never fired** — without that assertion the test passes against a
+deliberately broken check-then-set implementation, which the reliability-reviewer gate demonstrated
+by mutation.
+
+**Decision 4 — accept a bounded, parity-clean scan now; escalate the unbounded READ separately.**
+The scan cap counts prefix-matching task keys identically on both backends and fails CLOSED with a
+409. It does **not** bound the raw DynamoDB read: `FilterExpression` is applied after the read and
+notes/commits/relations share the `TASK#` sort-key prefix, so a first-use reservation still
+paginates the project partition. A `ScannedCount` valve was deliberately **not** added: it fails
+closed on DynamoDB where Postgres returns 201, re-creating the parity divergence four gates blocked
+on. Strong consistency, bounded work and backend parity are not jointly satisfiable with a scan —
+which is the argument that the maintained-max design is the real fix. Escalated as P1 follow-up
+`529bb4e9` (a `KEYMAX#<PFX>` item maintained on task create; `_auto_seed` becomes one consistent
+`GetItem`, O(1)). Mitigating context: `GET /tasks` without a `status` filter already performs the
+identical full-partition read on a hotter path, so this is an existing accepted cost class rather
+than a new one, and auto-seed pays it once per namespace birth.
