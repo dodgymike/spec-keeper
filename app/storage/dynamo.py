@@ -1598,6 +1598,14 @@ class DynamoBackend:
         SAME matched population against the cap below rather than DynamoDB
         counting every task in the project regardless of prefix.
 
+        Cost note (measured, do not overstate the short-circuits): a
+        namespace that PASSES the shape gate pays this method's
+        strongly-consistent counter ``GetItem`` on EVERY reservation, for the
+        life of the namespace — the early returns make the RESULT
+        unobservable for an established namespace, not the cost. Only a
+        shape-REJECTED namespace is genuinely zero-read. Removing that
+        per-call probe is the maintained-``KEYMAX#<PFX>`` follow-up.
+
         Raises ``Conflict`` (fail CLOSED, never a silent low seed) if the
         task-table scan exceeds ``RESERVE_AUTOSEED_MAX_ITEMS`` MATCHING
         items — the remedy it names, an explicit ``initial_value``, also

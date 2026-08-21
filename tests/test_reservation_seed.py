@@ -623,6 +623,34 @@ def test_seed_documented_in_openapi(client, project):
     assert "IGNORED" in prop["description"]
 
 
+def test_autoseed_documented_in_openapi(client, project):
+    """RES-SEED (2b): /openapi.json is the contract agents actually consume, so
+    the auto-seed behaviour and BOTH 409 causes must be pinned there -- not just
+    in AGENTS_API.md, which no client parses. Without this, a future edit could
+    silently drop the auto-seed sentence (leaving the old, now-false "Default 0
+    (first value 1)" reading) or drop the non-retryable 409, which would steer a
+    generic retry-on-409 client into an infinite loop on a deterministic error."""
+    spec = client.get("/openapi.json").get_json()
+
+    prop = spec["components"]["schemas"]["ReservationIn"]["properties"]["initial_value"]
+    desc = prop["description"]
+    # Pin the SUBSTANTIVE clauses, not merely the word "auto-seed" -- that
+    # string appears in two sentences, so asserting on it alone still passes
+    # when the mechanism sentence is removed (verified by mutation).
+    assert "auto-seeds from the highest matching" in desc, desc   # the mechanism
+    assert "not a collision guarantee" in desc, desc              # the caveat
+    assert "never " in desc and "retroactive" in desc, desc       # birth-only
+    assert "SUPPRESSES auto-seed" in desc, desc                   # the escape hatch
+    # The old absolute claim must NOT have come back.
+    assert "Default 0 (first value 1)." not in desc, desc
+
+    # Both 409 causes, with their OPPOSITE remedies, on the route that emits them.
+    r409 = (spec["paths"]["/api/v1/projects/{slug}/reservations"]["post"]
+            ["responses"]["409"]["description"])
+    assert "repeat" in r409.lower(), r409          # occupied range -> retry
+    assert "initial_value" in r409, r409           # scan cap -> do NOT retry
+
+
 def test_namespace_pattern_documented_in_openapi(client, project):
     """NSCHARSET: the OpenAPI document (the interface contract agents actually
     read) must still render 200, and the ``ReservationIn.namespace`` JSON
@@ -824,9 +852,9 @@ class TestAutoSeedExplicitSeedInteraction:
 
 def test_autoseed_racing_first_call_never_collides_or_lowballs(app, project, caplog):
     """Case 5 -- THE CONCURRENCY PROOF. N threads race the FIRST-EVER
-    reservation on a namespace that auto-seeds against a real epic. Every
-    caller independently computes the SAME auto_seed (the epic/task table is
-    unchanged during the race), so if the implementation degraded to
+    reservation on a namespace that auto-seeds from an existing task-key
+    prefix. Every caller independently computes the SAME auto_seed (the task
+    table is unchanged during the race), so if the implementation degraded to
     read-max-then-write, EVERY racer would compute ``value = seed + 1`` and
     they would all collide on the same number. The atomic upsert must instead
     treat the auto_seed as a mere HINT into the create arm of the SAME
@@ -1018,7 +1046,7 @@ class TestShapedPrefixCandidates:
 # out-of-range numeric suffix on a real task key must be SKIPPED by the scan,
 # never poison the derived seed. Epic-independent (the epic gate was removed).
 # --------------------------------------------------------------------------- #
-class TestAutoSeedClampsToReserveSeedMax:
+class TestAutoSeedSkipsKeysAboveReserveSeedMax:
     def test_key_above_max_is_skipped_entirely(self, client, project):
         """A task keyed with a numeric suffix ABOVE RESERVE_SEED_MAX must not
         be used as a seed at all -- the first-ever reservation must NOT 500

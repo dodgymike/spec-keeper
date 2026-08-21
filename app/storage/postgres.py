@@ -1077,8 +1077,13 @@ class PostgresBackend:
         prefix survives the FREE shape gate (checked FIRST, before any
         storage read — a shape-rejected namespace such as ``lock:<path>`` or
         plain ``migration`` costs zero reads, not even the counter-exists
-        probe); or the counter already exists. So this is unobservable for
-        every namespace already in use. Purely advisory INPUT to the
+        probe); or the counter already exists. The RESULT is therefore
+        unobservable for every namespace already in use — but note that is a
+        statement about the value handed back, NOT about cost: a namespace
+        that PASSES the shape gate still pays the counter-exists probe on
+        every reservation, for the life of the namespace (its DynamoDB twin
+        pays a strongly-consistent GetItem). Bounding that away is the
+        maintained-max follow-up, not this. Purely advisory INPUT to the
         caller's single atomic upsert; never allocates, locks, or writes
         anything itself.
 
