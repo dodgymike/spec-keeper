@@ -5901,3 +5901,65 @@ task.
 `/home/mike/source/wt-ghost-relation-correction`, base `main` @ `f62fc0f`,
 `scripts/worktree_preflight.sh` exit 0. No code changed; no application tests run (bookkeeping only,
 per role). Not merged — that is the integrator's call.
+
+## 2026-08-21 — spec-keeper — backlog sweep: close 2 stale P1s, split 1, hold 1, file 5 follow-ups
+
+**Task.** Bookkeeping only (no code, no gates) — reconcile four stale P1s against the day's three
+deploy waves and today's relation-DELETE merge, verifying each independently rather than trusting
+the report that prompted the sweep.
+
+**Closed, with independent evidence (not the reporter's word):**
+- `1b2c96cd` (widen API Gateway `expose_headers`) — live `curl -H 'Origin: https://spec.elasticninja.com'
+  https://api.spec.elasticninja.com/openapi.json` returns
+  `access-control-expose-headers: etag,link,x-has-more,x-total-count`. The `Origin` header is
+  required for API Gateway to emit any CORS response header at all — a probe without it reports the
+  header absent and would have misfiled this as still-open.
+- `4a0541fc` (redact the duplicated SNS-grant log entry) — `scripts/redaction_guard.sh` run on a
+  fresh detached worktree of `main@5779037` exits 0 CLEAN; manual grep for 12-digit account-id
+  patterns near the SNS-CLOUDWATCH-PUBLISH entries in `AGENT_LOG.md` found only the documented
+  placeholder `123456789012`, no real value.
+
+**Split, not closed:** `8091221e` (SEC-DEPLOY-1). The deploy half is done —
+`aws lambda get-function-configuration --function-name spec-server-dev-api` independently returned
+`CodeSha256=DqF61FXqOZ5XH5COYzA1G2WXh7v+bm66dzGv2ET3lKA=`, `LastModified=2026-08-21T21:25:56Z`,
+matching `main@5779037`'s build — completed `8091221e` on that evidence. The CI `CodeSha256` drift
+check never existed; filed it as its own task, `453ec028` (P1, infra), carrying the original
+acceptance criterion forward verbatim (CI fails when the deployed `CodeSha256` doesn't match what
+`main` builds).
+
+**Left open, on purpose:** `802cda91` (re-verify P1 `4e1d1174`, the fuzzy-prefix second-factor
+finding on `DELETE /tasks/{ident}`). Today's relation-DELETE review (branch
+`agent/relation-edge-delete`, merged `c5d1d98`) confirmed the resolvers on the NEW
+`DELETE /projects/{slug}/tasks/{ident}/relations` endpoint are exact-match only, so `4e1d1174`'s
+flaw is not repeated there — but nobody has re-checked `DELETE /tasks/{ident}` itself since
+`4e1d1174` was filed on 2026-08-08. Added a note on `802cda91` recording that exact distinction so a
+later reader doesn't mistake the relations-DELETE clean bill for coverage of the task-DELETE route.
+
+**Three findings filed from the relation-DELETE re-verification** (reviewer APPROVED, none
+blocking, cited branch `agent/relation-edge-delete`, merged `c5d1d98`):
+- `c2109ed6` (P2, docs) — `AGENTS_API.md`'s Relations section documents 204/404/422 for the DELETE
+  endpoint but never 409, which is reachable in production on a genuine DynamoDB throttle/contention
+  (already in the OpenAPI `alt_response`, so definition-of-done is met — this is a recipe-quality
+  gap, not a spec gap).
+- `3dd277a8` (P3, storage) — the `reasons and` conjunct in `app/storage/dynamo.py`'s
+  cancellation-reason guard (~`:1661` post-merge) lets a bare `ConditionalCheckFailedException` with
+  no `CancellationReasons` fall through the guard; unreachable under the documented AWS contract and
+  argued correctly in-code, but no test pins it either way. Filed as a trade-off to make
+  deliberately (dropping the conjunct fails closed), not a directive.
+- `d06c2d31` (P3, api) — `POST` on relations rejects `ident == target` with 422; the new `DELETE`
+  does not (harmless 204 no-op today, since no self-edge can exist to delete).
+
+**Evidence-limitation recorded:** every DynamoDB assertion behind `c5d1d98` rests on DynamoDB Local
+2.5.2's `CancellationReasons` shape matching real AWS's — the implementing commit's claim, carried
+forward by two reviewers and the integrator, not independently verified. No existing task covered
+this specific parity question (`751d3fa8` is a related but distinct gap: `_transact_raw` not
+reading `CancellationReasons` at all, a different code path). Attached a note to the merged task
+`449f677d` and filed `2af661e9` (P3, storage) to verify it against a real AWS DynamoDB table.
+
+**Duplicate-checked** every new filing against the full `spec-server` backlog (424 tasks fetched via
+paginated `GET /projects/spec-server/tasks`) before creating it; none overlapped an existing task.
+
+**Branch / worktree.** `spec-keeper/backlog-sweep-2026-08-21`,
+`/home/mike/source/wt/spec-keeper-backlog-sweep`, base `main@5779037`,
+`scripts/worktree_preflight.sh` exit 0 (redaction guard also clean). No code changed; no
+application tests run (bookkeeping only, per role). Not merged — that is the integrator's call.
