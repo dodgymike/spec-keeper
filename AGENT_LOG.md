@@ -5060,3 +5060,53 @@ Logged from its own worktree/branch (`spec-keeper/agent-bus-field-report`) per t
 - **11 follow-ups filed**, incl. P1 "CloudWatch alarms: API GW 5XX, Lambda Errors/Duration,
   DynamoDB throttles" — the incident this task fixes had no alarm, was found by a human, and still
   has none.
+
+## 2026-08-21 — feature-runner — tasks `d372cbc9` + `ecc26430` (P1): close two gate findings on `agent/list-projection-core`
+
+- **Supersession pointer (append-only correction).** The entry above at `AGENT_LOG.md:4993-4995`
+  states: *"`BackendUnavailable` still aborts, because an outage must not be misreported as a few
+  skipped tasks."* **That sentence is FALSE and is superseded by this entry.** `main`'s per-project
+  `except Exception` (`scripts/copy_backend.py`) catches it one stack frame above `_all_tasks`,
+  records a warning, and does **not** trip the exit code. The log line is left in place because this
+  file is append-only (`merge=union`); this is the pointer, following the `494ca30` precedent.
+- **What shipped (commit `ffaa48e`).** (1) The `_all_tasks` `NotFound`-guard comment carried the same
+  false claim; reworded to state what actually happens — aborts THIS PROJECT's copy, records a
+  warning and a stderr line, does not trip the exit code, so an outage mid-project can leave a
+  half-copied destination and still exit 0 — and to name follow-up task `47057d43` as the fix.
+  Comment-only: the comment-stripped diff of `copy_backend.py` between `591ac85` and `ffaa48e` is
+  byte-identical (verified by the reviewer gate). (2) `AGENTS_API.md` gained the `limit=1000` margin
+  caveat.
+- **Consumer surface (definition-of-done).** File `AGENTS_API.md`; **pre-existing** section
+  `### List rows omit notes and commits` (the paragraph that already cross-refers to "Paging
+  correctly"); line added under it: *"In particular, `limit=1000` (the max) is still **not** a safe
+  way to 'get it all in one call': at the ~2,930 B/row measured on production-shaped rows that is
+  ~2.93 MB against the 3,000,000-byte budget, a margin of about 2% — and 2,930 is an *average*, so a
+  project with heavier-than-average rows trims at `limit=1000` anyway."* Not a new section.
+- **Scope refused, deliberately.** The brief originally asked for three fixes on this branch (the
+  exit-code hole, `_all_tasks` → `iter_tasks`, and the TS `TaskListRow` type). The **reviewer gate
+  ruled that batching**, contrary to CLAUDE.md's "smallest change that completes only that task", and
+  the ruling was accepted. All three were filed instead: `47057d43` (P0, done separately — see the
+  next entry), `3974941d` (P1), `fcc3f71d` (P3, downgraded — the TS type was already inaccurate
+  before this branch, and this change *reduces* the divergence).
+- **Gates.** reviewer **APPROVED** (traced all eight factual claims in the reworded comment against
+  `main()`; verified 1000 × 2,930 = 2,930,000 B vs `LIST_MAX_BYTES` 3,000,000 → 2.33% headroom, so
+  "~2%" is conservative). security **APPROVED** (no P0/P1; no injection surface; no account id, pool
+  id, app-client id or production table name in the diff). ui-reviewer NOT run — justification: the
+  TS change was ruled out of scope, so this is not a UI change. data-reviewer/reliability-reviewer
+  not required: no `app/storage/**`, `app/models.py` or migration touched.
+- **Reviewer advisories folded in before commit:** named the stderr line as well as the warning;
+  named follow-up task `47057d43` in the comment so the claim is checkable without an API call; and
+  stated the uncomfortable corollary the comment had left implicit — a BROAD catch would have
+  tallied `failed=1` per task and exited 1, so narrowing to `NotFound` buys reporting honesty, not a
+  louder failure, and on the exit code alone it is currently *weaker*.
+- **Filed, not fixed:** `copy_backend.py` warns "tasks: skipped …" on the same path that tallies
+  `failed=1` — an operator greps the report and sees "skipped" under a non-zero `failed` count
+  (pre-existing in `591ac85`).
+- **Environment note that cost real time, recorded so the next agent does not repeat it.** The
+  session scratchpad is **shared between concurrently running agents**. A sibling wrote its own
+  `api.py` over mine at the same path, switching `AGENT_USERNAME` to its own identity; my subsequent
+  resource-lease renew then returned `409 lock_not_held` while `GET` still showed *my* sub as the
+  holder. That reads exactly like a server bug in the lease's holder check and it is **not** one —
+  the server was correctly refusing a renew from a different principal. Later the replacement helper
+  was deleted outright by another sibling. Give scratch helpers a unique name or a private
+  subdirectory, and decode the token's `sub` before believing a lease anomaly.

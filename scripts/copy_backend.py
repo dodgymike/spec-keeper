@@ -322,15 +322,21 @@ class Copier:
                     # claimed more: such an exception does propagate out of
                     # ``_all_tasks``, but only as far as ``main``'s
                     # per-project ``except Exception``, which aborts THIS
-                    # PROJECT's copy, records a warning, and does NOT
-                    # currently trip the exit code — entities never reached
-                    # contribute no ``failed``, so an outage mid-project can
-                    # leave a half-copied destination and still exit 0. That
-                    # hole is real and reproduced; closing it (a
-                    # ``Report.aborted`` counter folded into ``main``'s exit
-                    # sum) is a separate follow-up task. Until it lands, do
-                    # NOT read this guard as "an outage aborts the run
-                    # loudly". Recorded as ``failed`` (not ``skipped``): here
+                    # PROJECT's copy, records a warning (and a stderr line),
+                    # and does NOT currently trip the exit code — entities
+                    # never reached contribute no ``failed``, so an outage
+                    # mid-project can leave a half-copied destination and
+                    # still exit 0. Note the uncomfortable corollary: a BROAD
+                    # catch here would have tallied ``failed=1`` per task and
+                    # so exited 1. Narrowing the catch buys reporting HONESTY
+                    # — "outage" and "row deleted" are different facts and
+                    # must not be conflated — not a louder failure; on the
+                    # exit code alone it is currently weaker. That hole is
+                    # real and reproduced; closing it (a ``Report.aborted``
+                    # counter folded into ``main``'s exit sum) is separate
+                    # follow-up task 47057d43. Until it lands, do NOT read
+                    # this guard as "an outage aborts the run loudly".
+                    # Recorded as ``failed`` (not ``skipped``): here
                     # ``skipped`` means an idempotent no-op already present on
                     # the dest, and does NOT affect the exit code (see
                     # ``main``'s ``total_failed`` sum) — but a task actually
