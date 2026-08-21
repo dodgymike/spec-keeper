@@ -4959,6 +4959,12 @@ Logged from its own worktree/branch (`spec-keeper/agent-bus-field-report`) per t
 
 ## 2026-08-21 — feature-runner — task `7972fe66` (P1): drop notes/commits from the task LIST projection
 
+- **⚠ PARTIALLY SUPERSEDED — see `## 2026-08-21 — feature-runner — tasks `d372cbc9` + `ecc26430``
+  below.** One sentence in the "What I fixed" bullet of this entry is FALSE: *"`BackendUnavailable`
+  still aborts, because an outage must not be misreported as a few skipped tasks."* It does not
+  abort the run — `main`'s per-project `except Exception` catches it and the run continues and can
+  still exit 0. Everything else in this entry stands. The false text is left in place because this
+  file is append-only (`merge=union`); this bullet is the marker, per the `494ca30` precedent.
 - **Task.** `GET /api/v1/projects/{slug}/tasks` list rows now OMIT the `notes`/`commits` keys
   (absent, not empty arrays). `GET .../tasks/{ident}` is unchanged and remains where both come from.
   Branch `agent/list-projection-core`, base `main` @ b210a40.
@@ -5065,8 +5071,10 @@ Logged from its own worktree/branch (`spec-keeper/agent-bus-field-report`) per t
 
 - **Supersession pointer (append-only correction).** The entry above at `AGENT_LOG.md:4993-4995`
   states: *"`BackendUnavailable` still aborts, because an outage must not be misreported as a few
-  skipped tasks."* **That sentence is FALSE and is superseded by this entry.** `main`'s per-project
-  `except Exception` (`scripts/copy_backend.py`) catches it one stack frame above `_all_tasks`,
+  skipped tasks."* **That sentence is FALSE and is superseded by this entry.** (Only that sentence —
+  the preceding clause about the narrow `NotFound` guard skipping loudly is true and stands.)
+  `main`'s per-project `except Exception` (`scripts/copy_backend.py`) catches it two stack frames
+  above `_all_tasks` (`main` ← `copy_project_all` ← `_all_tasks`),
   records a warning, and does **not** trip the exit code. The log line is left in place because this
   file is append-only (`merge=union`); this is the pointer, following the `494ca30` precedent.
 - **What shipped (commit `ffaa48e`).** (1) The `_all_tasks` `NotFound`-guard comment carried the same
@@ -5081,7 +5089,8 @@ Logged from its own worktree/branch (`spec-keeper/agent-bus-field-report`) per t
   correctly"); line added under it: *"In particular, `limit=1000` (the max) is still **not** a safe
   way to 'get it all in one call': at the ~2,930 B/row measured on production-shaped rows that is
   ~2.93 MB against the 3,000,000-byte budget, a margin of about 2% — and 2,930 is an *average*, so a
-  project with heavier-than-average rows trims at `limit=1000` anyway."* Not a new section.
+  project with heavier-than-average rows trims at `limit=1000` anyway. Handle `X-Has-More` whatever
+  `limit` you pick."* Not a new section.
 - **Scope refused, deliberately.** The brief originally asked for three fixes on this branch (the
   exit-code hole, `_all_tasks` → `iter_tasks`, and the TS `TaskListRow` type). The **reviewer gate
   ruled that batching**, contrary to CLAUDE.md's "smallest change that completes only that task", and
@@ -5110,3 +5119,8 @@ Logged from its own worktree/branch (`spec-keeper/agent-bus-field-report`) per t
   the server was correctly refusing a renew from a different principal. Later the replacement helper
   was deleted outright by another sibling. Give scratch helpers a unique name or a private
   subdirectory, and decode the token's `sub` before believing a lease anomaly.
+- **MERGE CONDITION for the integrator.** The reworded comment says the exit-code hole exists
+  *"currently"* and *"until it lands"*. Branch `agent/copy-backend-abort-exit` makes all of that
+  false — and its hunks land in `Report` and `main`, never touching the `_all_tasks` comment region,
+  so **the two branches merge cleanly with no textual conflict to catch it**. Whichever lands second
+  MUST delete those clauses, or this file ships a confidently-worded lie again.
