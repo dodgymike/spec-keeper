@@ -574,7 +574,11 @@ This is the list *projection* (OpenAPI component `TaskListOut`) vs. the detail s
 `notes`+`commits` were measured as the dominant share of a list page's bytes, so dropping them
 from the list row keeps more real task rows inside `LIST_MAX_BYTES` before a page gets trimmed
 (see "Paging correctly" below) — it does not remove the byte budget, and it does not change
-`limit`/`offset` or the truncation headers.
+`limit`/`offset` or the truncation headers. In particular, `limit=1000` (the max) is still **not**
+a safe way to "get it all in one call": at the ~2,930 B/row measured on production-shaped rows
+that is ~2.93 MB against the 3,000,000-byte budget, a margin of about 2% — and 2,930 is an
+*average*, so a project with heavier-than-average rows trims at `limit=1000` anyway. Handle
+`X-Has-More` whatever `limit` you pick.
 
 ### Paging correctly — a bare array is not proof you've seen everything
 

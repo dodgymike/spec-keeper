@@ -315,15 +315,29 @@ class Copier:
                     # silent-data-loss shape this re-hydration exists to fix,
                     # just narrower. Caught as NotFound specifically (not a
                     # broad ``except Exception`` like ``_write_each``'s
-                    # noqa: BLE001): a real backend outage (BackendUnavailable)
-                    # should still abort the run rather than be swallowed as
-                    # "a few skipped tasks". Recorded as ``failed`` (not
-                    # ``skipped``): here ``skipped`` means an idempotent no-op
-                    # already present on the dest, and does NOT affect the
-                    # exit code (see ``main``'s ``total_failed`` sum) — but a
-                    # task actually dropped from the copy is a real failure to
-                    # copy it, and must trip the non-zero exit, because a
-                    # warning alone is invisible to an automated caller.
+                    # noqa: BLE001) so that a real backend outage
+                    # (BackendUnavailable) is not MISREPORTED here as "a few
+                    # skipped tasks". Be precise about what that does and does
+                    # not buy, because an earlier version of this comment
+                    # claimed more: such an exception does propagate out of
+                    # ``_all_tasks``, but only as far as ``main``'s
+                    # per-project ``except Exception``, which aborts THIS
+                    # PROJECT's copy, records a warning, and does NOT
+                    # currently trip the exit code — entities never reached
+                    # contribute no ``failed``, so an outage mid-project can
+                    # leave a half-copied destination and still exit 0. That
+                    # hole is real and reproduced; closing it (a
+                    # ``Report.aborted`` counter folded into ``main``'s exit
+                    # sum) is a separate follow-up task. Until it lands, do
+                    # NOT read this guard as "an outage aborts the run
+                    # loudly". Recorded as ``failed`` (not ``skipped``): here
+                    # ``skipped`` means an idempotent no-op already present on
+                    # the dest, and does NOT affect the exit code (see
+                    # ``main``'s ``total_failed`` sum) — but a task actually
+                    # dropped from the copy is a real failure to copy it, and
+                    # ``failed`` is the one signal on this path that does trip
+                    # the non-zero exit, because a warning alone is invisible
+                    # to an automated caller.
                     self.report.add("tasks", failed=1)
                     self.report.warn(
                         f"tasks: skipped {t.key or t.public_id} "
