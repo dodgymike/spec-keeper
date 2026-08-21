@@ -86,6 +86,10 @@ python scripts/copy_backend.py --source dynamodb --dest postgres --all
   part-way — destination is INCOMPLETE)` line and named in the warnings, but the
   entities it never reached are simply absent from the table (not shown as zero
   rows) — so a caller that reads only the printed table, not the exit code, can
-  mistake an incomplete destination for a clean small run.
+  mistake an incomplete destination for a clean small run. Under `--dry-run` the
+  same abort exits `1` and says the *preview* is incomplete (the `would` counts
+  under-report); nothing is written either way. One consequence worth knowing if
+  you wrap this script: `--project <slug-not-on-the-source>` is an abort, so it
+  now exits `1` with an empty table — it exited `0` before.
 
 See the module docstring in `copy_backend.py` for the full preservation table.

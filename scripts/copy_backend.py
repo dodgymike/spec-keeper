@@ -213,6 +213,14 @@ class Report:
         s.would += would
 
     def warn(self, msg: str):
+        """Record an advisory message. Does NOT affect the exit code.
+
+        Use ``abort()`` instead for work abandoned part-way, and pair a
+        ``warn`` with ``add(..., failed=1)`` for an item that failed to copy.
+        A bare ``warn`` is for things that are worth SAYING but are not
+        failures (e.g. a keyless task that cannot be re-keyed on the dest).
+        Reaching for ``warn`` to report abandoned work is exactly how this
+        script used to exit 0 on a half-copied destination."""
         self.warnings.append(msg)
 
     def abort(self, msg: str):
@@ -246,11 +254,28 @@ class Report:
             # leaves entities absent from ``stats`` entirely, and ``render``
             # skips absent entities, so without this line the table shows only
             # what succeeded and reads exactly like a clean small run.
+            #
+            # Branch on dry_run rather than emitting one line for both: a
+            # dry run NEVER writes to the destination, so telling the operator
+            # it is "INCOMPLETE" would send them to inspect or clean a
+            # destination this run did not touch. The whole point of this line
+            # is to state the truth about destination state, so getting it
+            # wrong in the preview mode defeats it. What IS incomplete in a
+            # dry run is the preview itself — the ``would`` counts above
+            # under-report, because the entities the abort skipped were never
+            # surveyed.
             lines.append("")
-            lines.append(
-                f"aborted projects: {self.aborted} "
-                f"(copy abandoned part-way — destination is INCOMPLETE)"
-            )
+            if self.dry_run:
+                lines.append(
+                    f"aborted projects: {self.aborted} "
+                    f"(survey abandoned part-way — the 'would' counts above "
+                    f"UNDER-REPORT; nothing was written)"
+                )
+            else:
+                lines.append(
+                    f"aborted projects: {self.aborted} "
+                    f"(copy abandoned part-way — destination is INCOMPLETE)"
+                )
         if self.warnings:
             lines.append("")
             lines.append(f"warnings ({len(self.warnings)}):")
@@ -792,6 +817,12 @@ notes:
     notes/events/decisions and keyless tasks are NOT de-duplicated on a re-run.
   * public_id/version/timestamps/owner/lease are regenerated or dropped by the dest
     (see the module docstring for the exact preservation table).
+  * EXIT STATUS is the success contract, not the printed report: 0 = everything
+    copied; 1 = a per-item failure OR a project abandoned part-way (that project's
+    destination is then INCOMPLETE, and the entities it never reached are absent
+    from the table rather than shown as zero). Branch on the exit code.
+    Note --project with a slug that does not exist on the source is an abort, so
+    it now exits 1 (it exited 0 before, with an empty table).
 """
 
 

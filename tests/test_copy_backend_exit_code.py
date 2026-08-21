@@ -128,3 +128,89 @@ def test_failed_items_still_drive_the_exit_code(monkeypatch):
     monkeypatch.setattr(copy_backend.Copier, "copy_project_all", _partial)
 
     assert copy_backend.main(ARGV) == 1
+def test_a_benign_warning_alone_does_not_change_the_exit_code(monkeypatch):
+    """The over-correction this fix could most plausibly have made, and the one
+    the other guard tests do NOT catch: counting ``len(report.warnings)``
+    instead of a dedicated counter would pass every other test in this file
+    while regressing a keyless-task run to exit 1.
+
+    ``warn`` is advisory by design -- ``copy_commits``/``copy_task_notes``/
+    ``copy_relations``/``copy_chain_runs`` all emit one for a task with no
+    human key -- so a run whose only blemish is a warning must still exit 0."""
+    _stub_build_backend(monkeypatch)
+
+    def _warn_only(self, slug):
+        self.report.add("tasks", copied=1)
+        self.report.warn("commits: task 'x' keyless — skipped")
+
+    monkeypatch.setattr(copy_backend.Copier, "copy_project_all", _warn_only)
+
+    assert copy_backend.main(ARGV) == 0, (
+        "a warning is advisory and must not trip the exit code; only a "
+        "`failed` item or an aborted project may"
+    )
+
+
+def test_all_projects_one_aborts_one_succeeds(monkeypatch, capsys):
+    """The multi-project path: ``--all`` with project 1 aborting and project 2
+    copying cleanly must exit 1, AND must still render project 2's rows -- the
+    per-project ``except`` exists precisely so one bad project does not abort
+    the rest, and that has to keep working."""
+    _stub_build_backend(monkeypatch)
+
+    class _ManyProjects:
+        def list_projects(self):
+            return [type("P", (), {"slug": "p1"})(), type("P", (), {"slug": "p2"})()]
+
+    monkeypatch.setattr(
+        copy_backend, "build_backend",
+        lambda role, kind: copy_backend.Backend(
+            role=role, kind=kind, impl=_ManyProjects(),
+        ),
+    )
+
+    def _one_bad(self, slug):
+        if slug == "p1":
+            raise BackendUnavailable("simulated outage on p1")
+        self.report.add("tasks", copied=7)
+
+    monkeypatch.setattr(copy_backend.Copier, "copy_project_all", _one_bad)
+
+    rc = copy_backend.main(["--source", "postgres", "--dest", "dynamodb", "--all"])
+
+    out = capsys.readouterr().out
+    assert rc == 1, "one aborted project must fail the whole run"
+    assert "7" in out, "the healthy project's rows must still be reported"
+
+
+def test_dry_run_abort_does_not_claim_the_destination_was_touched(
+    monkeypatch, capsys
+):
+    """A dry run never writes, so the abort line must not tell the operator the
+    DESTINATION is incomplete -- that would send them to inspect or clean a
+    destination this run did not touch. What is incomplete is the PREVIEW."""
+    _stub_build_backend(monkeypatch)
+
+    def _boom(self, slug):
+        self.report.add("projects", would=1)
+        raise BackendUnavailable("simulated outage mid-project")
+
+    monkeypatch.setattr(copy_backend.Copier, "copy_project_all", _boom)
+
+    rc = copy_backend.main(ARGV + ["--dry-run"])
+
+    out = capsys.readouterr().out
+    assert rc == 1, (
+        "a dry run that could not finish its survey must still exit 1 -- in "
+        "dry-run nothing records `failed`, so before this fix a dry run could "
+        "only ever return 0 and silently under-reported"
+    )
+    assert "aborted projects: 1" in out
+    assert "destination is INCOMPLETE" not in out, (
+        "nothing was written in --dry-run; claiming the destination is "
+        "incomplete sends the operator after a destination this run never "
+        "touched"
+    )
+    assert "UNDER-REPORT" in out, (
+        "the dry-run wording must say the 'would' counts under-report"
+    )
