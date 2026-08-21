@@ -5782,6 +5782,13 @@ approval on `529bb4e9` remaining **P1**; reliability and data-reviewer both argu
 measured headroom. Left at P1 (the conservative reading that satisfies the stated condition), with
 both positions noted on the task.
 
+**Corrected 2026-08-21** — see `## 2026-08-21 — spec-keeper: corrected the false
+"test_reconcile_ghost_relations.py[dynamodb] red on main" claim` below. The paragraph immediately
+below reports the claim as independently reproduced fact; it was one broken DynamoDB Local
+environment (missing `-sharedDb`, or a port shared with another agent's instance), not a defect on
+`main`. Left unedited below as a faithful record of what was reported at the time; do not read it
+as a live claim.
+
 **For the integrator, flagged before the merge attempt, not during it:**
 `tests/test_reconcile_ghost_relations.py[dynamodb]` is **red on `main` itself** — reviewer ran it
 against the base `b210a40` with this change absent and got the identical 12 failures
@@ -5833,3 +5840,64 @@ database (mine and the implementer's); the session-scoped `app` fixture's `drop_
 bogus errors that read exactly like application defects. Give every RUN its own database, not every
 agent. Separately, `tests/test_worktree_preflight.py` errors under the stock `spec-keeper-app` image
 because it ships no `git`; a derived `spec-keeper-app-git` image fixes that.
+
+## 2026-08-21 — spec-keeper: corrected the false "test_reconcile_ghost_relations.py[dynamodb] red on main" claim
+
+**Task.** Bookkeeping only (no code, no gates) — correct a false claim filed independently, twice,
+that `tests/test_reconcile_ghost_relations.py[dynamodb]` fails 12/12 on pristine `main`. It does
+not. Tasks `d464c5a0` ("… pre-existing on pristine main") and `36240f97` ("RED on main,
+pre-existing") both asserted this, and the paragraph above (`### 2026-08-21 — feature-runner —
+RES-SEED (2b) final gate verdicts`, marked superseded in place) repeats it as an integrator-facing
+warning. All three are the same environmental artefact, not three independent confirmations.
+
+**Three measurements that disprove it, all at (or code-identical to) `main` @ `b210a40`:**
+
+1. **Mine**, on a tree code-identical to `b210a40` (only delta: 43 lines of `AGENT_LOG.md`), against
+   a freshly started DynamoDB Local nobody else was using, `-inMemory -sharedDb`, on an unshared
+   port: `tests/test_reconcile_ghost_relations.py` → **58 passed, 1 skipped in 16.15s**.
+2. **The integrator's**, full suite on pristine `main` @ `b210a40`, own DynamoDB Local on its own
+   port with `-sharedDb`, own database, `spec-keeper-app-git:latest`: **1358 passed, 121 skipped in
+   744.35s**, exit 0, both backends.
+3. Three other agents ran green on both backends at the same base earlier the same day, two of them
+   confirming DynamoDB was genuinely exercised rather than silently skipped.
+
+**Root cause.** DynamoDB Local started without `-sharedDb`, or on a port already serving another
+agent's instance — six containers were running on the box at the time. `ResourceNotFoundException
+… non-existent table` on exactly these 12 tests is that artefact's signature: the reconcile script
+reads its table name from its own env default rather than the per-session table `tests/conftest.py`
+creates (`spec-test-<uuid8>`), so any process pointed at a DynamoDB Local endpoint that doesn't
+happen to hold that session's table produces this exact failure shape, whether or not `main` is
+actually broken. A shared Postgres test database produces a similar-looking artefact for the
+analogous reason — the `app` fixture is session-scoped and `drop_all()`s on setup *and* teardown
+(see `bb0f4744`).
+
+**The reasoning matters more than the correction — this is now the eighth-ish time an environment
+artefact here has been investigated as a product defect.** One of the two filings justified itself
+with "a gate independently re-ran the full suite and matched my figures exactly." **Two agents
+sharing one broken environment reproduce the artefact; they do not confirm the defect.** Agreement
+is not independence when the environment is the variable under test — a second observer pointed at
+the same misconfigured endpoint (or the same over-shared box) will always match the first, because
+they are measuring the same broken fixture, not the same code. The contradiction that should have
+triggered doubt was already visible at the time: other agents were reporting green on both backends
+at the same commit, on the same day.
+
+**Disposition.** `d464c5a0` and `36240f97` set `status=superseded`, each carrying a note with the
+three measurements and the root cause above, cross-referenced to each other via a `relates`
+relation. Filed `b428e8e4` (P2) proposing a mechanical fix — make `tests/conftest.py` fail loudly
+when the DynamoDB Local endpoint it's given is missing `-sharedDb` or is already serving another
+session's tables — the same shape as the existing `f585875a` (fail loudly on a shared default
+Postgres test database), which it is explicitly filed as a sibling of; prose alone has now failed
+to prevent this twice.
+
+**Also corrected while here:** `d2531504` (the `SEC-ACCTID-1..6/7/8/9` fictional-relabelling
+integrity task) was reviewed for adequacy per its own scope item (2) and found already thorough —
+it independently confirms via `GET /reservations`, `GET /tasks`, and per-id 404s that none of the
+narrated work exists server-side, names the precedent it parallels (the pool-id correction), and
+proposes the correct remedy (correct the log, re-file for real through the API if still needed). No
+strengthening note was added; a confirmation note only would have been noise on an already-adequate
+task.
+
+**Branch / worktree.** `spec-keeper/ghost-relation-claim-correction`,
+`/home/mike/source/wt-ghost-relation-correction`, base `main` @ `f62fc0f`,
+`scripts/worktree_preflight.sh` exit 0. No code changed; no application tests run (bookkeeping only,
+per role). Not merged — that is the integrator's call.
