@@ -41,9 +41,11 @@
 # previously enforced by prose alone and regressed twice within hours of
 # landing — once by the very commit whose message announced it.
 #
-# The guard is skipped ONLY if the script is absent (it lives beside this one).
-# It is never skipped merely because it cannot find its .env: that would fail
-# open in exactly the situation it guards.
+# The guard is NEVER skipped for a missing script or a missing/unreadable .env —
+# both exit 2 ("could not verify"), because silently passing when the check did
+# not run is the exact fail-open this gate exists to prevent. The only skip is
+# the explicit PREFLIGHT_SKIP_REDACTION_GUARD=1, which is reported in the output
+# so a human can see the gate did not run.
 #
 # USAGE
 #   scripts/worktree_preflight.sh [WORKTREE_PATH]     # default: cwd
