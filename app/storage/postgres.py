@@ -166,9 +166,10 @@ def _task_dto(t: Task) -> TaskDTO:
 
 def _task_core_dto(t: Task) -> TaskDTO:
     """Like ``_task_dto`` but WITHOUT the per-task ``commits``/``notes`` fan-out.
-    For the ``iter_tasks`` cursor pass, which populates scalar fields + ``tags``
-    (both loaded eagerly by the caller) but leaves the two note/commit collections
-    empty — see the ``iter_tasks`` Protocol contract."""
+    For the ``iter_tasks`` cursor pass and the ``list_tasks``/``list_tasks_page``
+    LIST projection, which populate scalar fields + ``tags`` (both loaded eagerly
+    by the caller) but leave the two note/commit collections empty — see the
+    ``iter_tasks`` Protocol contract and the list-endpoint docstrings."""
     return TaskDTO(
         public_id=t.public_id, display_id=t.display_id, key=t.key,
         epic_key=t.epic.key if t.epic else None,
@@ -564,11 +565,12 @@ class PostgresBackend:
         project = self._project(slug)
         query = (
             self._task_query(project, flt)
+            .options(selectinload(Task.tags), joinedload(Task.epic))
             .order_by(Task.position, Task.id)
             .offset(flt["offset"]).limit(flt["limit"])
         )
         rows = db.session.execute(query).scalars().all()
-        return [_task_dto(t) for t in rows]
+        return [_task_core_dto(t) for t in rows]
 
     def list_tasks_page(self, slug: str, flt: dict) -> ListPage:
         """Same filtering/ordering/paging as ``list_tasks``, plus a count
@@ -579,15 +581,22 @@ class PostgresBackend:
         reads; on the ``q`` (ILIKE) filter it costs MORE than the page query
         itself (measured: 0.783 ms vs 0.532 ms). The count is a separate
         statement under READ COMMITTED, so it is a snapshot, NOT atomic with
-        the page returned alongside it — see ``ListPage``."""
+        the page returned alongside it — see ``ListPage``. Rows use
+        ``_task_core_dto`` (LIST projection, no notes/commits) — the COUNT
+        subquery below stays a plain count and does NOT get the eager-load
+        options, which only apply to the row-fetching query."""
         project = self._project(slug)
         base = self._task_query(project, flt)
         total = db.session.scalar(
             sa.select(sa.func.count()).select_from(base.subquery())
         )
-        query = base.order_by(Task.position, Task.id).offset(flt["offset"]).limit(flt["limit"])
+        query = (
+            base.options(selectinload(Task.tags), joinedload(Task.epic))
+            .order_by(Task.position, Task.id)
+            .offset(flt["offset"]).limit(flt["limit"])
+        )
         rows = db.session.execute(query).scalars().all()
-        return ListPage(items=[_task_dto(t) for t in rows], total=total)
+        return ListPage(items=[_task_core_dto(t) for t in rows], total=total)
 
     def iter_tasks(self, slug: str):
         """Single O(n) keyset pass over every task (``id > last``). Eager-loads

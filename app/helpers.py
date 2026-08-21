@@ -528,13 +528,20 @@ def list_page_response(schema, items, flt, *, total=None):
     one (``has_more`` forced True) rather than ever aborting 413: 413ing a
     list page is a dead end an oversize item would make PERMANENT — the
     ``Link`` offset would advance onto it and every subsequent request would
-    413 again, so every task after it becomes unreachable at any ``limit``,
-    forever. This is reachable in practice, not merely theoretical: ``TaskOut``
-    embeds ``notes`` and ``commits`` as UNBOUNDED lists, and a task with 200 x
-    16 KB notes measures ~3.29 MB serialized alone — well within this
-    project's own note-journal-accretion workflow. Every trim/oversize event
-    is logged (never silent) — see the ``_log`` calls below, structured like
-    ``app/storage/locks.py``'s ``log_lock_event``.
+    413 again, so every item after it becomes unreachable at any ``limit``,
+    forever. This is reachable in practice, not merely theoretical: the task
+    LIST projection (``TaskListOut``) removes the DOMINANT unbounded per-row
+    cost (``notes``/``commits``), but it is NOT bounded overall — ``proof_cmd``,
+    ``component``, ``key``, and ``epic_key`` are uncapped strings and ``tags``
+    is an uncapped list of uncapped strings (see ``app/schemas.py``; adding
+    length caps to those is tracked separately), so the real per-row ceiling
+    is ``MAX_CONTENT_LENGTH``/DynamoDB's 400 KB item limit on the write side,
+    not this projection. ``EventOut.payload`` is an UNBOUNDED dict and
+    ``GET /events`` still carries it whole per row, so a single outsize event
+    payload (or, in principle, an outsize task row) can still hit this path.
+    Every trim/oversize event is logged (never silent) — see the
+    ``_log`` calls below, structured like ``app/storage/locks.py``'s
+    ``log_lock_event``.
     """
     limit, offset = flt["limit"], flt["offset"]
     page = items[:limit]

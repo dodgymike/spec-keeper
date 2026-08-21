@@ -32,6 +32,7 @@ from ..schemas import (
     ReleaseIn,
     StatusIn,
     TaskIn,
+    TaskListOut,
     TaskOut,
     TaskPatch,
     TaskQuery,
@@ -78,14 +79,17 @@ _LIST_TRUNCATION_HEADERS = {
 #: Hot Lambda path (every GET/POST .../tasks) — instantiate the (many=True)
 #: schema once at import time rather than once per request. The bare
 #: ``TaskOut`` used by single-item responses is still resolved per-decorator
-#: by flask-smorest, unaffected.
-_TASK_OUT_MANY = TaskOut(many=True)
+#: by flask-smorest, unaffected. ``TaskListOut``, not ``TaskOut``: list rows
+#: omit ``notes``/``commits`` (see the schema docstring); this MUST match the
+#: ``@blp.response`` schema on ``TasksCollection.get`` below or the OpenAPI
+#: doc (driven by the decorator) would lie about what's actually serialized.
+_TASK_LIST_OUT_MANY = TaskListOut(many=True)
 
 
 @blp.route("")
 class TasksCollection(MethodView):
     @blp.arguments(TaskQuery, location="query")
-    @blp.response(200, TaskOut(many=True), headers=_LIST_TRUNCATION_HEADERS)
+    @blp.response(200, TaskListOut(many=True), headers=_LIST_TRUNCATION_HEADERS)
     def get(self, args, slug):
         """List/filter tasks. Filter by ``owner`` to see one agent's specs.
 
@@ -93,7 +97,11 @@ class TasksCollection(MethodView):
         ``X-Total-Count`` (advisory, see the header description), and — when
         truncated — a ``Link: rel="next"`` header carrying the next page's
         query string. Never loop on ``limit``/``X-Total-Count``: follow
-        ``Link``, or compute the next offset as ``offset + len(page)``."""
+        ``Link``, or compute the next offset as ``offset + len(page)``.
+
+        List rows OMIT ``notes`` and ``commits`` (see ``TaskListOut``); fetch
+        ``GET /api/v1/projects/{slug}/tasks/{ident}`` for a task's full notes
+        and commits."""
         require_project_perm(slug, "read")
         # Over-fetch by one so has_more is derived from whether the extra row
         # came back, never a second count/scan. A NEW dict — args is not
@@ -101,7 +109,7 @@ class TasksCollection(MethodView):
         over_fetch = dict(args)
         over_fetch["limit"] = args["limit"] + 1
         page = current_app.storage.list_tasks_page(slug, over_fetch)
-        return list_page_response(_TASK_OUT_MANY, page.items, args, total=page.total)
+        return list_page_response(_TASK_LIST_OUT_MANY, page.items, args, total=page.total)
 
     @blp.arguments(TaskIn)
     @blp.response(201, TaskOut)
