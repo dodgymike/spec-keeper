@@ -195,6 +195,12 @@ class Report:
     dry_run: bool
     stats: dict = field(default_factory=dict)
     warnings: list = field(default_factory=list)
+    # Projects whose copy raised and was caught by ``main``'s per-project
+    # handler. Counted SEPARATELY from ``EntityStat.failed`` because an abort is
+    # not an entity-level failure: the entities never reached contribute no
+    # ``failed`` at all, which is exactly how a half-copied destination used to
+    # exit 0. Folded into ``main``'s exit sum -- see the comment there.
+    aborted: int = 0
 
     def _s(self, entity: str) -> EntityStat:
         return self.stats.setdefault(entity, EntityStat())
@@ -208,6 +214,16 @@ class Report:
 
     def warn(self, msg: str):
         self.warnings.append(msg)
+
+    def abort(self, msg: str):
+        """Record that a whole project's copy was abandoned part-way.
+
+        Both halves matter and neither is redundant: ``warnings`` is what a
+        HUMAN reads, ``aborted`` is what the EXIT CODE reads. Recording only the
+        warning is the original defect -- nothing in the exit path inspects that
+        list."""
+        self.aborted += 1
+        self.warn(msg)
 
     def render(self) -> str:
         lines = []
@@ -225,6 +241,16 @@ class Report:
                 lines.append(
                     f"{entity:<18}  {s.copied:>6}  {s.skipped:>7}  {s.failed:>6}"
                 )
+        if self.aborted:
+            # Inside the table block, ABOVE the warnings: an aborted project
+            # leaves entities absent from ``stats`` entirely, and ``render``
+            # skips absent entities, so without this line the table shows only
+            # what succeeded and reads exactly like a clean small run.
+            lines.append("")
+            lines.append(
+                f"aborted projects: {self.aborted} "
+                f"(copy abandoned part-way — destination is INCOMPLETE)"
+            )
         if self.warnings:
             lines.append("")
             lines.append(f"warnings ({len(self.warnings)}):")
@@ -809,12 +835,20 @@ def main(argv=None) -> int:
             try:
                 copier.copy_project_all(slug)
             except Exception as exc:  # noqa: BLE001 — one bad project must not abort all
-                report.warn(f"project {slug}: aborted ({type(exc).__name__}: {exc})")
+                report.abort(f"project {slug}: aborted ({type(exc).__name__}: {exc})")
                 print(f"error: project {slug} aborted: {exc}", file=sys.stderr)
 
         print()
         print(report.render())
-        total_failed = sum(s.failed for s in report.stats.values())
+        # ``report.aborted`` is part of the sum, not just the entity ``failed``
+        # totals: continuing to the next project on an exception is deliberate,
+        # but the RUN as a whole did not succeed. The entities an aborted project
+        # never reached contribute no ``failed``, so summing ``failed`` alone
+        # returned 0 for a run that left a half-copied destination — a caller
+        # branching on the exit status read that as success.
+        total_failed = (
+            sum(s.failed for s in report.stats.values()) + report.aborted
+        )
         return 1 if total_failed else 0
     finally:
         # Pop any pushed Flask app context (postgres side).
