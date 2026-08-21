@@ -414,6 +414,22 @@ class StorageBackend(Protocol):
     def list_task_notes(self, slug: str, ident: str) -> list[NoteDTO]: ...
     def append_task_note(self, slug: str, ident: str, data: dict) -> NoteDTO: ...
     def add_relation(self, slug: str, ident: str, target: str, kind: str) -> str: ...
+    # Removes exactly the edge (ident, target, kind) -- the natural key on both
+    # backends. Raises NotFound if either ``ident`` or ``target`` does not
+    # resolve to a task; otherwise ALWAYS returns rather than raising, even
+    # when no matching edge exists (idempotent retry of a delete). Returns
+    # True if an edge was actually removed, False if there was none. Writes
+    # NOTHING -- no change entry, no seq allocated -- when there is nothing to
+    # do (gap-free, parity with the no-op branch of add_commit). A
+    # ``supersedes`` edge additionally clears the destination's
+    # ``superseded_by`` pointer but leaves its ``status`` at ``superseded``
+    # (see the adapters for the full rationale). ``actor`` is the
+    # server-verified caller identity (``current_identity()``, NEVER a request
+    # body field) attached to the audit event emitted when something is
+    # actually removed/cleared; keyword-only so a blueprint cannot forget it
+    # and fall back to trusting a body value.
+    def delete_relation(self, slug: str, ident: str, target: str, kind: str, *,
+                        actor: str | None = None) -> bool: ...
     def list_relations(self, slug: str, ident: str) -> list[dict]: ...           # NotFound
     """Every edge touching task ``ident``, from that task's perspective. Each
     dict is ``{direction: "outgoing"|"incoming", kind, task, created_at}`` where

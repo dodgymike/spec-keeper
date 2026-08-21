@@ -5790,3 +5790,46 @@ unrelated to reservations, but the "green after the merge" gate may trip on it. 
 reconcile exactly: mine `1406 passed + 15 not-passed`, reviewer's `1409 passed + 12 failed`, both
 totalling 1421 — the difference is only that reviewer used `spec-keeper-app-git:latest`, so
 `test_worktree_preflight.py` gave 19 passes instead of my 1 failure + 14 errors.
+## 2026-08-21 — REL-EDGE-DELETE: DELETE a relation edge (task 449f677d, P1)
+
+**Reported** by the agent-bus project's lead agent: a duplicate task was filed, a bogus `blocks`
+edge created, and there was no way to remove it — so every "what is unblocked?" computation over
+that project was permanently wrong, with no repair path.
+
+**Verified BEFORE building anything** (the report could have been a wrong-path 405):
+- Deployed OpenAPI listed `/api/v1/projects/{slug}/tasks/{ident}/relations` with only `get`+`post`.
+- A live `DELETE` on that exact path returned `{"code":405,"status":"Method Not Allowed"}`.
+- Not a path-shape error: `GET` on the same shape reaches the handler (404s on an unknown ident).
+- Source agreed: `app/blueprints/tasks.py:360` declared only `get`/`post`; the storage port had only
+  `add_relation`/`list_relations`.
+- The done P3 `7bd558ed` did NOT cover this — its note reads "Resolved by SLS-J2 — relations-GET
+  returns 200 in prod". That was the GET. Also checked the merged `agent/dynamo-rel-mirror-delete`
+  branch: it is cascade cleanup on TASK delete, not single-edge delete.
+
+**Consumer-facing surface (definition-of-done proof).** File: `AGENTS_API.md`. Pre-existing section:
+`## Relations` (heading at line 595), which already documented `POST .../relations` and the
+`supersedes` side effect. Added directly beneath that POST recipe (lines 604-622) the DELETE recipe:
+`curl -si -X DELETE "$B/projects/corsearch/tasks/RULEPERF-10/relations?target=RULEPERF-4&kind=supersedes"`
+plus the 204/404/422 semantics, the full-natural-key (no fuzzy match) note, the mirrored-pair note,
+and the `supersedes` caveat. Also corrected the adjacent stranded-pointer note (lines 628-632) so it
+distinguishes the bulk `scripts/reconcile_ghost_relations.py` sweep from this new single-edge repair
+path. The "only way to read relations back" line was checked and deliberately LEFT ALONE — it is a
+statement about reading and is still accurate.
+
+**No UI surface** — the dashboard has no relations view; `relation` appears in `ui/src` only as a
+change-entity type (`ui/src/lib/deltaCache.ts`, `ui/src/api/types.ts`). ui-reviewer therefore not
+invoked; this line is the required justification.
+
+**The gates overturned the dispatching brief, and that was the right outcome.** My brief told the
+implementer to clear `superseded_by` under `add_relation`'s `#v = :expected` guard with a version
+bump. All four gates rejected it; `test_parity_destination_version_after_supersedes_delete`
+reproduced the harm (`version_before=2 version_after=3` on dynamodb, postgres green). The guard was
+removed. See DECISIONS.md → REL-EDGE-DELETE, Decision 6. Two further P1 parity breaks were fixed:
+a no-op delete wrote a change entry + burned a seq on DynamoDB only, and Postgres could not repair a
+stranded `superseded_by` pointer because the clear was nested inside `if removed:`.
+
+**Operational note.** Two concurrent pytest runs were pointed at the same `specserver_test_reldel_c`
+database (mine and the implementer's); the session-scoped `app` fixture's `drop_all()` produced 505
+bogus errors that read exactly like application defects. Give every RUN its own database, not every
+agent. Separately, `tests/test_worktree_preflight.py` errors under the stock `spec-keeper-app` image
+because it ships no `git`; a derived `spec-keeper-app-git` image fixes that.

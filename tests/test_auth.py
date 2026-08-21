@@ -231,6 +231,33 @@ def test_writer_creates_task_and_reads_but_cannot_admin(cognito_app, rsa_key):
     assert r2.status_code == 403
 
 
+def test_reader_cannot_delete_relation_but_writer_can(cognito_app, rsa_key):
+    """449f677d: DELETE .../relations requires 'write' -- the same permission
+    that deletes the whole task -- not merely 'read'."""
+    c = cognito_app.test_client()
+    slug = _uslug("relproj")
+    admin = _mint(rsa_key, groups=[GROUP_ADMIN])
+    assert c.post("/api/v1/projects", json={"slug": slug, "name": "R"},
+                  headers=_auth(admin)).status_code == 201
+    write = _mint(rsa_key, groups=[GROUP_WRITE])
+    base = f"/api/v1/projects/{slug}/tasks"
+    assert c.post(base, json={"key": "SRC-1", "title": "src"},
+                  headers=_auth(write)).status_code == 201
+    assert c.post(base, json={"key": "DST-1", "title": "dst"},
+                  headers=_auth(write)).status_code == 201
+    assert c.post(f"{base}/SRC-1/relations", json={"target": "DST-1", "kind": "blocks"},
+                  headers=_auth(write)).status_code == 201
+
+    read = _mint(rsa_key, groups=[GROUP_READ])
+    r = c.delete(f"{base}/SRC-1/relations", query_string={"target": "DST-1", "kind": "blocks"},
+                 headers=_auth(read))
+    assert r.status_code == 403
+
+    r2 = c.delete(f"{base}/SRC-1/relations", query_string={"target": "DST-1", "kind": "blocks"},
+                  headers=_auth(write))
+    assert r2.status_code == 204
+
+
 def test_multiple_groups_union_their_permissions(cognito_app, rsa_key):
     """A token in reader + writer groups gets the union (read+write)."""
     c = cognito_app.test_client()

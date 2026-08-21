@@ -437,3 +437,40 @@ class TaskRelations(MethodView):
             abort(422, message="A task cannot relate to itself.")
         message = current_app.storage.add_relation(slug, ident, data["target"], data["kind"])
         return {"message": message}
+
+    @blp.arguments(RelationIn, location="query")
+    @blp.response(204)
+    @blp.alt_response(404, description="Either 'ident' or 'target' does not resolve to a task.")
+    @blp.alt_response(422, description="Invalid or missing 'target'/'kind'.")
+    @blp.alt_response(409, description=(
+        "Residual: the storage transaction was cancelled for a reason other "
+        "than the destination's 'superseded_by' pointer having already "
+        "changed concurrently — e.g. a concurrent write to the destination "
+        "task, or backend throttling/TransactionConflict — surfaced "
+        "directly rather than retried, so a genuine write collision is "
+        "never mistaken for (and masked as) the pointer race, which IS "
+        "retried once internally and does not reach the caller as a 409."))
+    def delete(self, data, slug, ident):
+        """Remove a blocks/supersedes/relates/follow_up edge to another task.
+
+        ``target``/``kind`` are query parameters (``RelationIn`` reused as the
+        single source of truth for both validation and OpenAPI, same schema
+        ``post`` uses for its body). Requires ``write`` — the same permission
+        that deletes the whole task (a strictly more destructive act), so
+        requiring ``admin`` to remove one edge would be incoherent.
+
+        Both endpoint tasks must resolve (404 if either is absent) — ``ident``
+        via this route's own lookup inside ``delete_relation``, ``target`` via
+        the same call, so a typo in either is always caught, never silently
+        treated as "no such edge". Idempotent otherwise: 204 whether or not a
+        matching edge actually existed, so a retried delete never 500s. A
+        ``supersedes`` edge additionally clears the destination's
+        ``superseded_by`` pointer but leaves its status at ``superseded`` —
+        see ``delete_relation`` in the storage adapters for the full
+        rationale."""
+        require_project_perm(slug, "write")
+        identity = current_identity() or {}
+        actor = identity.get("username") or identity.get("sub")
+        current_app.storage.delete_relation(slug, ident, data["target"], data["kind"],
+                                            actor=str(actor) if actor else None)
+        return ""

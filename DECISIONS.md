@@ -2734,3 +2734,72 @@ which is the argument that the maintained-max design is the real fix. Escalated 
 `GetItem`, O(1)). Mitigating context: `GET /tasks` without a `status` filter already performs the
 identical full-partition read on a hotter path, so this is an existing accepted cost class rather
 than a new one, and auto-seed pays it once per namespace birth.
+## REL-EDGE-DELETE — 2026-08-21 — Deleting a relation edge, and the version guard that was refused
+
+**Context.** Relations could be created but never removed: `DELETE .../tasks/{ident}/relations`
+returned 405 because the method did not exist. An external consumer (the agent-bus project) filed a
+duplicate task, wired a bogus `blocks` edge, and had no repair path — every "what is unblocked?"
+computation over that project was permanently wrong. Verified before building: the deployed OpenAPI
+listed only `get`/`post` for that path, and `GET` on the same shape reaches the handler, so the 405
+was a genuinely absent method rather than a wrong path. The done P3 `7bd558ed` covered the *GET*
+returning 405, not the DELETE.
+
+**Decision 1 — the edge is identified by its full natural key, never fuzzily.**
+`DELETE .../tasks/{ident}/relations?target=<t>&kind=<k>`. `(src, dst, kind)` is already the natural
+key on both backends (Postgres `UNIQUE uq_relation`; the DynamoDB REL/RELIN sort keys), so the match
+is exact. Both endpoint tasks must resolve or the call 404s — the second factor that stops a typo
+deleting the wrong edge, the failure mode still open as P1 `4e1d1174` on `DELETE /tasks/{ident}`.
+
+**Decision 2 — deleting a `supersedes` edge clears `superseded_by` but does NOT revert `status`.**
+The pointer is the denormalised form of the edge, so leaving it would strand exactly the orphan
+pointer this feature exists to remove. Status stays `superseded`: reverting it would silently
+resurrect superseded work and add a second surprising side effect on top of the one consumers
+already find surprising. Consistent with the REL-MIRROR-DELETE precedent, where the same revert was
+refused for `delete_task`. The route back is an explicit `POST /tasks/<id>/status`.
+
+**Decision 3 — the pointer clear runs even when no edge row remains.** This makes DELETE the
+targeted repair path for a stranded `superseded_by` (edge already gone, pointer left behind) — the
+ghost state P0 `a476c215` / reconciler `2a2875ad` produce. Nesting it inside `if removed:` would
+silently skip that repair on Postgres while DynamoDB performed it — a parity break caught by
+reliability-reviewer.
+
+**Decision 4 — idempotent, and it writes NOTHING when there is nothing to do.** 204 whether or not
+an edge existed. When neither the forward edge, nor the mirror, nor a pointer needing clearing is
+present, the call allocates no change sequence and writes no change entry — gap-free, matching
+`add_commit`'s existing precedent and Postgres's behaviour.
+
+**Decision 5 — `write`, not `admin`.** `DELETE /tasks/{ident}` deletes an ENTIRE task under `write`
+and cascades every edge touching it, so a writer can already destroy any edge today via the blunter
+instrument. Gating the surgical operation behind `admin` would remove zero capability while pushing
+agents into `spec-admins`. A deleted edge is also restorable by re-POSTing it. Conditional on the
+operation being attributable, which is why an audit event is emitted with the actor taken from the
+server-verified identity, never from the request body.
+
+**Decision 6 — REFUSED: the optimistic-version guard on the destination.** The brief dispatching
+this work (mine) instructed the implementer to clear `superseded_by` under the same
+`#v = :expected` guard, with a version bump, that `add_relation` uses to SET it. **That instruction
+was wrong and was refused after all four gates rejected it.** `add_relation` needs the guard because
+it re-`Put`s the WHOLE destination item, where a blind overwrite would clobber concurrent writes.
+`delete_relation` uses an attribute-level `REMOVE #sb`, which cannot clobber anything; a concurrent
+write to that same attribute is precisely what `#sb = :by` already catches. The guard bought zero
+safety and cost real harm: it bumped the destination's `version` on DynamoDB only, producing a
+spurious **412 on production and not on the Postgres dogfood** — the class of bug local testing
+never sees — with no accompanying change entry, so the delta feed kept serving the stale version.
+`superseded_by` is in neither `TaskDTO` nor `task_snapshot`, so it is not ETag-observable at all,
+and `_clear_stranded_superseded_by` had already documented the rule: "No version bump, no change
+entry." Reproduced by `test_parity_destination_version_after_supersedes_delete` before the fix.
+
+**Decision 7 — the no-op short-circuit sits BELOW the cancellation-reason guard, and the order is
+load-bearing.** `delete_relation`'s DynamoDB retry path has two early exits: a guard that re-raises
+any cancellation that is not the pointer's own `ConditionalCheckFailed`, and a
+`if not removed and not mirror_present: return False` short-circuit (so a lost pointer race does not
+write a change entry + event for a delete that removed nothing, which Postgres never does). Put the
+short-circuit FIRST — as it originally was — and the stranded-pointer-repair case
+(`removed=False, mirror_present=False, pointer_present=True`, the case `AGENTS_API.md` advertises as
+THE single-edge repair) swallows *every* cancellation: a throttle or `TransactionConflict` returns
+`False` → **204**, with `superseded_by` still naming a live task and nothing written. That is
+undetectable — the pointer is in no DTO, and `scripts/reconcile_ghost_relations.py` only matches
+pointers naming a DELETED task — and it is a parity break, since Postgres surfaces the failure.
+Caught by the reviewer gate on already-committed code, reproduced, and pinned by
+`test_stranded_pointer_repair_does_not_swallow_a_genuine_conflict_dynamodb`, which fails with
+`assert 204 == 409` if the two are ever reordered again.
