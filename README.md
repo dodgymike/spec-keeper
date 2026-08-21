@@ -358,6 +358,13 @@ env var only, managed by terraform (`infra/terraform/signups.tf`); the API never
   `ForgotPassword` key on the app-client id rather than the pool id), so security never depends on
   their secrecy. This stops *future* publication only; values already committed remain in git
   history until an authorised history purge.
+- That "keep it out of tracked files" rule is now enforced mechanically, not just by prose:
+  `scripts/redaction_guard.sh` reads the real account id / pool id / UI client id from your local
+  `.env` and greps the tracked tree (working tree and index) for them, failing closed (exit `2`) if
+  `.env` or a required key is missing rather than silently passing. `scripts/worktree_preflight.sh`
+  — the check that's mandatory before every commit (see `CLAUDE.md` -> "Stale-base pre-flight") —
+  runs it automatically after the ancestry check and maps a hit to a distinct exit `3` ("published
+  identifier found, do not commit"). It only ever prints `file:line`, never the matched value.
 - Authenticating/refreshing tokens for API calls is `scripts/agent_token.py` — it runs
   `USER_PASSWORD_AUTH` against the `agents` app client, keeps the access token in memory, renews
   it (via `REFRESH_TOKEN_AUTH` or by re-authenticating on a 401), and never prints or logs the

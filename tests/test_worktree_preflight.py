@@ -13,19 +13,52 @@ this repo) and need no database, so they run standalone:
 """
 from __future__ import annotations
 
+import atexit
 import os
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 import pytest
 
 SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "worktree_preflight.sh"
+GUARD_SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "redaction_guard.sh"
 
 # Exit codes are part of the script's contract (an agent harness branches on them).
 EXIT_OK = 0
 EXIT_STALE = 1
 EXIT_ERROR = 2
+EXIT_SECRET = 3
+
+# --------------------------------------------------------------------------- #
+# SEC-REDACT-1: worktree_preflight.sh now also runs scripts/redaction_guard.sh,
+# which fails closed (exit 2, "cannot verify") when it can't find a `.env`
+# with the three known identifiers. The synthetic repos these tests build
+# under `tmp_path` never have a `.env`, so every ancestry-only test would now
+# spuriously hit that "cannot verify" path unless we hand the guard a `.env`
+# of our own.
+#
+# These values are FAKE and exist ONLY for this test run's REDACTION_GUARD_ENV
+# override — they are never the real account id / pool id / client id, and
+# they never appear in any tracked file (`grep` this file if in doubt). They
+# also must not appear anywhere in the synthetic repos' content (commit
+# messages like "c1"/"c2"/"feature"), or a plain-ancestry test would trip the
+# guard's "found a match" path by accident.
+# --------------------------------------------------------------------------- #
+_FAKE_ACCOUNT_ID = "900123456789"
+_FAKE_POOL_ID = "eu-test-1_FAKEPOOL0X9Z"
+_FAKE_UI_CLIENT_ID = "fakeuiclient0x9z"
+
+_fake_env_dir = tempfile.mkdtemp(prefix="preflight-fake-env-")
+atexit.register(shutil.rmtree, _fake_env_dir, True)
+FAKE_ENV_FILE = Path(_fake_env_dir) / ".env"
+FAKE_ENV_FILE.write_text(
+    f"AWS_ACCOUNT_ID={_FAKE_ACCOUNT_ID}\n"
+    f"COGNITO_USER_POOL_ID={_FAKE_POOL_ID}\n"
+    f"COGNITO_UI_CLIENT_ID={_FAKE_UI_CLIENT_ID}\n",
+    encoding="utf-8",
+)
 
 
 # Ambient git state would silently redirect these tests at the REAL repository
@@ -47,6 +80,11 @@ def _clean_env() -> dict:
         env.pop(key, None)
     env["GIT_CONFIG_GLOBAL"] = "/dev/null"
     env["GIT_CONFIG_SYSTEM"] = "/dev/null"
+    # Point the redaction guard at a FAKE .env by default, so the ancestry
+    # tests below (which build repos with none of the real identifiers) don't
+    # spuriously fail with "cannot verify". Tests that specifically exercise
+    # the guard's own error/found paths override this via `extra_env`.
+    env["REDACTION_GUARD_ENV"] = str(FAKE_ENV_FILE)
     return env
 
 
@@ -327,6 +365,144 @@ def test_dash_prefixed_base_ref_is_rejected():
     res = _run(Path("."), base_ref="--output=/dev/null")
     assert res.returncode == EXIT_ERROR
     assert "must not start with '-'" in res.stderr
+
+
+# --------------------------------------------------------------------------- #
+# SEC-REDACT-1: the redaction guard, wired in as a second gate.
+# --------------------------------------------------------------------------- #
+def _seed_secret(wt: Path) -> None:
+    """Commit a tracked file containing a known-fake published identifier."""
+    (wt / "leaked.txt").write_text(f"account = {_FAKE_ACCOUNT_ID}\n", encoding="utf-8")
+    _git(wt, "add", "leaked.txt")
+    _git(wt, "commit", "-m", "oops, leaked a fake secret")
+
+
+def test_preflight_exits_secret_when_guard_finds_something(repo: Path, tmp_path: Path):
+    wt = tmp_path / "wt-secret"
+    _git(repo, "worktree", "add", str(wt), "fresh-branch")
+    _seed_secret(wt)
+
+    res = _run(wt)
+    assert res.returncode == EXIT_SECRET, f"expected {EXIT_SECRET}, got {res.returncode}\n{res.stdout}{res.stderr}"
+    assert "REDACTION GUARD FAILED" in res.stderr
+    assert "DO NOT COMMIT" in res.stderr
+    # The guard's own no-leak property is covered in test_redaction_guard.py;
+    # the wiring must not leak it either.
+    assert _FAKE_ACCOUNT_ID not in (res.stdout + res.stderr)
+
+
+def test_preflight_exits_error_when_guard_cannot_verify(repo: Path, tmp_path: Path):
+    """The guard's 'cannot verify' (2) maps to the preflight's own ERROR (2),
+    not to a silent pass and not to a different code."""
+    wt = tmp_path / "wt-guard-unverifiable"
+    _git(repo, "worktree", "add", str(wt), "fresh-branch")
+
+    res = _run(wt, extra_env={"REDACTION_GUARD_ENV": str(tmp_path / "does-not-exist" / ".env")})
+    assert res.returncode == EXIT_ERROR, f"expected {EXIT_ERROR}, got {res.returncode}\n{res.stdout}{res.stderr}"
+    assert "redaction guard could not verify" in res.stderr
+
+
+def test_stale_base_reported_before_secret(repo: Path, tmp_path: Path):
+    """Ancestry runs FIRST: a stale worktree that also leaks a secret must be
+    reported STALE (1), not SECRET (3) — the guard only runs once ancestry
+    passes, per the script's own comment."""
+    wt = tmp_path / "wt-stale-and-secret"
+    _git(repo, "worktree", "add", str(wt), "stale-branch")
+    _seed_secret(wt)
+
+    res = _run(wt)
+    assert res.returncode == EXIT_STALE, f"expected {EXIT_STALE}, got {res.returncode}\n{res.stdout}{res.stderr}"
+    assert "STALE BASE" in res.stderr
+
+
+def test_relative_dollar_zero_still_runs_guard(repo: Path, tmp_path: Path):
+    """Regression pin: SCRIPT_DIR must resolve BEFORE the `cd -- $TARGET`, so
+    invoking the script via a RELATIVE $0 from a cwd other than its own
+    directory still finds and runs redaction_guard.sh beside it, rather than
+    silently skipping the gate (the 'not found beside this script' tolerated
+    case, which was the fail-open bug: resolving $0 after cd'ing into TARGET
+    looks for the guard inside the tree being CHECKED instead)."""
+    project_root = SCRIPT.parent.parent
+    assert (project_root / "scripts" / "redaction_guard.sh").is_file()
+
+    wt = tmp_path / "wt-relative-argv0"
+    _git(repo, "worktree", "add", str(wt), "fresh-branch")
+    _seed_secret(wt)
+
+    env = _clean_env()
+    res = subprocess.run(
+        ["bash", "scripts/worktree_preflight.sh", str(wt)],
+        cwd=str(project_root),
+        capture_output=True, text=True, env=env,
+    )
+    # If SCRIPT_DIR resolution regressed to "after cd", the guard would be
+    # reported "not found beside this script" (tolerated) and this would
+    # come back EXIT_OK instead — silently skipping the gate.
+    assert res.returncode == EXIT_SECRET, (
+        f"expected the guard to run and catch the leak ({EXIT_SECRET}), "
+        f"got {res.returncode} — did SCRIPT_DIR resolution regress to "
+        f"after the cd?\n{res.stdout}{res.stderr}"
+    )
+    assert "not found beside this script" not in res.stderr
+
+
+def test_preflight_from_subdir_still_catches_root_leak(repo: Path, tmp_path: Path):
+    """Fail-open #2 (redaction guard pathspec), pinned through the preflight
+    wiring: invoking worktree_preflight.sh (default TARGET = cwd) from INSIDE
+    a subdirectory of the worktree must still catch a root-level leak via the
+    guard, not just report a pass scoped to that subtree."""
+    wt = tmp_path / "wt-subdir-leak"
+    _git(repo, "worktree", "add", str(wt), "fresh-branch")
+    (wt / "AGENT_LOG.md").write_text(f"leak = {_FAKE_ACCOUNT_ID}\n", encoding="utf-8")
+    _git(wt, "add", "AGENT_LOG.md")
+    _git(wt, "commit", "-m", "root-level leak")
+
+    subdir = wt / "app"
+    subdir.mkdir()
+    (subdir / "clean.py").write_text("nothing to see here\n", encoding="utf-8")
+    _git(wt, "add", "app/clean.py")
+    _git(wt, "commit", "-m", "clean subdir file")
+
+    env = _clean_env()
+    res = subprocess.run(
+        ["bash", str(SCRIPT)], cwd=str(subdir),
+        capture_output=True, text=True, env=env,
+    )
+    assert res.returncode == EXIT_SECRET, (
+        f"invoking preflight from inside a subdirectory must still detect "
+        f"the root-level leak; got {res.returncode}\n{res.stdout}{res.stderr}"
+    )
+
+
+def test_missing_guard_is_an_error_not_a_silent_skip(repo: Path, tmp_path: Path):
+    """Fail-open #4: worktree_preflight.sh must NOT tolerate a missing
+    redaction_guard.sh beside it. An earlier draft skipped the gate silently
+    "for synthetic fixture repos" whenever the guard file was absent — that
+    tolerance is removed, and its absence must now be ERROR (2), never a pass.
+
+    Reproduced by copying ONLY worktree_preflight.sh into a scratch `scripts/`
+    directory with no `redaction_guard.sh` beside it, then invoking that copy
+    directly (SCRIPT_DIR resolves to that scratch directory)."""
+    wt = tmp_path / "wt-no-guard"
+    _git(repo, "worktree", "add", str(wt), "fresh-branch")
+
+    lonely_scripts = tmp_path / "lonely-scripts"
+    lonely_scripts.mkdir()
+    lonely_copy = lonely_scripts / "worktree_preflight.sh"
+    shutil.copy(SCRIPT, lonely_copy)
+    lonely_copy.chmod(0o755)
+    assert not (lonely_scripts / "redaction_guard.sh").exists()
+
+    env = _clean_env()
+    res = subprocess.run(
+        ["bash", str(lonely_copy), str(wt)],
+        capture_output=True, text=True, env=env,
+    )
+    assert res.returncode == EXIT_ERROR, (
+        f"a missing redaction guard must be ERROR ({EXIT_ERROR}), never a "
+        f"silent pass; got {res.returncode}\n{res.stdout}{res.stderr}"
+    )
+    assert "redaction guard missing" in res.stderr
 
 
 def test_remediation_text_is_shell_quoted(repo: Path, tmp_path: Path):
