@@ -232,7 +232,7 @@ class Report:
         script used to exit 0 on a half-copied destination."""
         self.warnings.append(msg)
 
-    def abort(self, msg: str, slug: str | None = None):
+    def abort(self, msg: str, slug: str):
         """Record that a whole project's copy was abandoned part-way.
 
         Three halves, none redundant: ``warnings`` is what a HUMAN reads,
@@ -241,8 +241,10 @@ class Report:
         warnings list can lose to truncation. Recording only the warning is the
         original defect: nothing in the exit path inspects that list."""
         self.aborted += 1
-        if slug:
-            self.aborted_projects.append(slug)
+        # ``slug`` is REQUIRED, not defaulted: a slug-less caller would silently
+        # degrade back to the unnamed abort line -- the exact bug this fixed --
+        # and no test would fail. Make that unrepresentable instead.
+        self.aborted_projects.append(slug)
         self.warn(msg)
 
     def render(self) -> str:
@@ -833,10 +835,13 @@ notes:
     notes/events/decisions and keyless tasks are NOT de-duplicated on a re-run.
   * public_id/version/timestamps/owner/lease are regenerated or dropped by the dest
     (see the module docstring for the exact preservation table).
-  * EXIT STATUS is the success contract, not the printed report: 0 = everything
-    copied; 1 = a per-item failure OR a project abandoned part-way (that project's
-    destination is then INCOMPLETE, and the entities it never reached are absent
-    from the table rather than shown as zero). Branch on the exit code.
+  * EXIT STATUS is the success contract, not the printed report: 0 = every project
+    copied with NO per-item failures; 1 = a per-item failure OR a project abandoned
+    part-way (that project's destination is then INCOMPLETE, and the entities it
+    never reached are absent from the table rather than shown as zero). Branch on
+    the exit code -- but read the `skipped` column too: 0 does NOT mean "everything
+    copied". `skipped` also counts keyless-task commits/notes/relations/chain_runs,
+    which this tool CANNOT copy and will never copy on a re-run.
     Note --project with a slug that does not exist on the source is an abort, so
     it now exits 1 (it exited 0 before, with an empty table).
 """

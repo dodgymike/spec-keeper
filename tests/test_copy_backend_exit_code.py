@@ -180,7 +180,13 @@ def test_all_projects_one_aborts_one_succeeds(monkeypatch, capsys):
 
     out = capsys.readouterr().out
     assert rc == 1, "one aborted project must fail the whole run"
-    assert "7" in out, "the healthy project's rows must still be reported"
+    # Anchor on the tasks ROW, not on the bare digit anywhere in stdout: "7"
+    # would match incidentally elsewhere in the output.
+    task_rows = [ln for ln in out.splitlines() if ln.startswith("tasks")]
+    assert task_rows and "7" in task_rows[0], (
+        "the healthy project's rows must still be reported when a sibling "
+        "project aborted"
+    )
 
 
 def test_dry_run_abort_does_not_claim_the_destination_was_touched(

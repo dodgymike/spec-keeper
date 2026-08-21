@@ -4956,3 +4956,58 @@ Logged from its own worktree/branch (`spec-keeper/agent-bus-field-report`) per t
   `?epic=SCOPEDLINK` both return `[]`. No task claimed. Nothing implemented.
 - **Not a code change.** No source touched; no branch, no commit, no reviewer/security/integrator
   gate applicable — epic creation is a backlog mutation via the spec-keeper's own authority.
+
+## 2026-08-21 — feature-runner — task `47057d43` (P0): `copy_backend.py` must exit non-zero when a project aborts mid-copy
+
+- **The defect.** `main()` wraps each project in `except Exception` so one bad project does not abort
+  the whole run (deliberate, kept). The handler only called `Report.warn()` — a list **nothing in the
+  exit-code path reads** — and the entities an aborted project never reached contribute no `failed`,
+  so `total_failed = sum(s.failed ...)` was 0 and the script **returned 0 on a half-copied
+  destination**. Compounding it, `Report.render` skips entities absent from `stats`, so the operator
+  saw a table of only what SUCCEEDED. Reproduced: outage after projects and epics land → `projects=1,
+  epics=3`, zero of everything else, all-green table, `failed=0`, **exit 0**.
+- **Fix.** `Report.aborted` counter + `Report.aborted_projects` slugs; `Report.abort(msg, slug)`
+  increments, records identity, and warns; an `aborted projects: N (slug, …)` line rendered above the
+  warnings; `total_failed = sum(s.failed ...) + report.aborted`.
+- **Consumer surface (definition-of-done).** File `scripts/README-copy-backend.md`; **pre-existing**
+  section `## Guarantees & limits`; bullet added under it beginning *"**Exit status, not the printed
+  report, is the success/failure contract**"*. Also added to the pre-existing `notes:` block of the
+  `--help` epilog in `scripts/copy_backend.py`. Both record the CLI behaviour change
+  `--project <slug-not-on-source>` 0 → 1.
+- **Red-first, and a correction to my own record.** `cb4c125`'s message claimed "1 failed / 3 passed".
+  **That was wrong** — measured before I tightened the visibility test, and never re-measured. The
+  reviewer gate caught it by reproducing the reverse-patch itself. Re-measured against the final test
+  file: **pre-fix 4 failed / 3 passed → post-fix 7 passed**; then for the `aborted_projects` fix,
+  **pre-fix 1 failed / 7 passed → post-fix 8 passed**. Both independently reproduced by the gates.
+- **A weak assertion I wrote and then had to fix, twice over.** The first visibility test matched
+  `"aborted"` anywhere in stdout — which the warnings block already contained *before* the fix, so it
+  passed against broken code. The first truncation test asserted the slug appeared anywhere before
+  the `warnings (` block — but the run header `copying 1 project(s) …: demo` contains the slug too, so
+  it also passed against broken code. Both are the same mistake: **anchor on the line whose behaviour
+  changed, not on a region that happens to contain the string.** Caught by reverse-patching, which is
+  the only reason I know they were weak.
+- **Gates.** reviewer **APPROVED** then **CHANGES-REQUESTED** on re-verification (stale README after
+  the blocker fix) — closed. reliability-reviewer **CHANGES-REQUESTED** (blocker: the abort announced
+  a count whose identity lived only in a list `render` truncates at 50; the gate reproduced it live at
+  61 warnings) — fixed and **re-verified closed** by the same gate, which re-ran its own reproduction
+  across four shapes including `--all` and the >10 overflow. security **APPROVED** (and corrected my
+  brief: `Report.abort` is *not* a new information flow — the message is byte-identical to the
+  `report.warn` it replaced, and the new rendered line interpolates only an integer).
+- **Shipping with a known gap, stated plainly.** reliability-reviewer F1: `skipped` still absorbs
+  keyless-task commits/notes/relations/chain_runs that are **permanently dropped**, and `skipped` is
+  not in the exit sum — so *"this tool no longer reports success on an incomplete copy"* is **not yet
+  fully true**. The gate was asked directly whether shipping with F1 open is defensible and answered
+  yes: it is not a regression from this branch, and fixing it properly means splitting `skipped` into
+  benign-conflict vs permanently-dropped, a design change with parity implications. Filed as
+  `cd876328` (P1). Because this branch is what tells callers to trust the exit code, the gate held it
+  until the `--help` epilog stopped claiming "0 = everything copied" — that line now points at the
+  `skipped` column.
+- **Test suite.** Full cross-backend `TEST_BACKENDS=postgres,dynamodb`: **1354 passed / 12 failed /
+  121 skipped in 8m51s**. The 12 failures are `tests/test_reconcile_ghost_relations.py[dynamodb]`
+  (`ResourceNotFoundException ... non-existent table`) and are **pre-existing on pristine `main`
+  @ `b210a40`** — reproduced there on a detached worktree with the same DynamoDB Local endpoint, so
+  not caused by this branch. Filed as `d464c5a0`.
+- **Merge condition for the integrator.** Branch `agent/list-projection-core` carries a comment
+  saying the exit-code hole exists "currently" / "until it lands". This branch makes that false, and
+  the two branches touch **different regions of the same file**, so they merge cleanly with **no
+  textual conflict to catch it**. Whichever lands second must delete those clauses.

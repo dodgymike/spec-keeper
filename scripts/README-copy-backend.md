@@ -82,8 +82,10 @@ python scripts/copy_backend.py --source dynamodb --dest postgres --all
   something did not copy — either a per-item write failure (the `failed` column)
   or a whole project that aborted part-way (a DynamoDB throttle, a dropped
   Postgres connection, ...), leaving that project's destination **incomplete**.
-  An aborted project is called out by an `aborted projects: N (copy abandoned
-  part-way — destination is INCOMPLETE)` line and named in the warnings, but the
+  An aborted project is called out by an `aborted projects: 1 (demo) (copy
+  abandoned part-way — destination is INCOMPLETE)` line, which names the slugs
+  **on the line itself** (first 10, then `… and N more`) — deliberately not only
+  in the warnings, which truncate at 50 and so can lose the abort entirely. The
   entities it never reached are simply absent from the table (not shown as zero
   rows) — so a caller that reads only the printed table, not the exit code, can
   mistake an incomplete destination for a clean small run. Under `--dry-run` the
