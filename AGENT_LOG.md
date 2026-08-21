@@ -4319,3 +4319,179 @@ obtained, and its verdict was reached without one.
   OWNER rather than on a specific agent, since as written it conflicts with CLAUDE.md's standing role
   split. Flagging it rather than silently reinterpreting it.
 - **Not merged.** Branch `agent/sns-cloudwatch-publish`; the integrator owns `main`.
+
+## 2026-08-21 — feature-runner — clear the integrator's two blocking findings on `agent/sns-cloudwatch-publish` (tip `e825b00`)
+
+- **Task:** unblock the merge of `agent/sns-cloudwatch-publish`, which the **integrator REFUSED**. The
+  refusal was correct and is not disputed here. Two blocking findings, both now closed, plus one
+  stale-caveat supersession the integrator asked to be retired explicitly. **Nothing was merged** —
+  the integrator re-checks. No Terraform was touched, nothing was applied or deployed.
+
+### Blocking finding 1 — the branch republished the AWS account ID into a tracked file
+
+- **What it was.** `infra/terraform/budgets.tf` is clean (it derives the account from
+  `data.aws_caller_identity.current.account_id`, `main.tf:38` convention). The leak was in the tracked
+  `AGENT_LOG.md`. `SEC-FIX-10` (`c3dcb1a`, 2026-08-15 07:53) redacted exactly these strings from
+  exactly this file; `a918ff2` was committed at 07:41, twelve minutes EARLIER, and was never rebased,
+  so it still carried the pre-redaction convention. `e825b00` then added more of the same. The irony
+  the integrator flagged is real: `a918ff2`'s own argument is that the topic ARN is public-derivable
+  *because* the repo publishes the account ID — and it republished it while making that argument.
+- **Denominator, swept rather than assumed.** Every line the branch ADDS (`git diff f0abc1c..HEAD`,
+  plus this working-tree edit) was swept for account-id, Cognito user-pool-id, app-client-id, AWS
+  access-key, private-key and password patterns. Result: **7** AWS account-ID literals, all in
+  `AGENT_LOG.md` (lines 4206, 4245, 4264, 4270, 4280, 4298, 4311); **0** Cognito user-pool-ids;
+  **0** app-client-ids; **0** other secret-pattern hits. **7 of 7 fixed** — each rewritten to the
+  `$AWS_ACCOUNT_ID` placeholder, matching `c3dcb1a` (SEC-FIX-10) and `81a8a7e` (SEC-FIX-11)
+  byte-for-byte in style, including inside ARNs (`arn:aws:iam::$AWS_ACCOUNT_ID:user/feeds.deployer`).
+  Zero remain in the branch's own lines.
+- **Deliberately NOT fixed: `main`'s pre-existing four** (`AGENT_LOG.md:1807,1911,1923,2726`). Those
+  predate the merge base `f0abc1c` (`c3dcb1a` is NOT an ancestor of it, verified with
+  `git merge-base --is-ancestor`) and are owned by a concurrent agent redacting them on a
+  `main`-based branch. `AGENT_LOG.md` is `merge=union`, which makes concurrent *appends* commutative
+  but not concurrent *edits*, so every edit here stayed inside the branch's own appended region
+  (lines 4195+). Editing `main`'s lines from here would have collided with that agent.
+- **`.env.example` deliberately not touched.** `c3dcb1a` added its `AWS_ACCOUNT_ID` placeholder on
+  `main`; this stale base predates it. Adding it here would duplicate that work in a file with no
+  union-merge driver.
+
+### Blocking finding 2 — no reviewer verdict, and security's P1 was never re-verified
+
+The branch's log entries contained exactly one gate mention — *"security returned CHANGES-REQUIRED
+(P1)"* against `70bb9d0`. That is a finding, not a clearance. Both gates were spawned fresh,
+concurrently, each given the specific question rather than "review this". Verdicts **verbatim**:
+
+- **security** (re-run against the FIX, not the claim — `a918ff2`'s `aws:SourceAccount` condition):
+
+  > **SECURITY VERDICT: PASS** — the `aws:SourceAccount` condition on `AllowCloudWatchAlarmPublish`
+  > (`infra/terraform/budgets.tf:111-115`) is the correct condition key on the correct statement,
+  > sourced from `data.aws_caller_identity.current.account_id` rather than a literal, and it genuinely
+  > closes the P1 confused-deputy finding raised against `70bb9d0`; the branch's working tree leaks no
+  > AWS account ID, Cognito user-pool id or app-client id into any tracked file — but this PASS is
+  > **conditional on the currently-uncommitted `AGENT_LOG.md` redaction being committed**, because
+  > commit `e825b00` on its own still carries 7 account-ID literals in its own added lines.
+
+  Its reasoning, kept because it is the substance of the re-verification: `aws:SourceAccount` is the
+  right key for CloudWatch→SNS (`aws:SourceOwner` is the superseded legacy key; `aws:SourceArn` needs
+  a per-alarm edit whose omission fails SILENTLY); `StringEquals` on a single non-wildcard value is the
+  tight operator, with no `ForAllValues:` set-operator misuse (the classic vacuous-pass bypass); and
+  the one real defeat for a `StringEquals` — the key being ABSENT, which denies rather than permits —
+  was closed **empirically** by the live forced `set-alarm-state`, not by argument.
+  Residual, explicitly not reopening the finding: the grant is account-scoped, not alarm-scoped, so an
+  in-account principal that can already call `SetAlarmState` can still publish. That principal is
+  already trusted and is outside the confused-deputy threat model.
+- **security's gating P1 is now CLOSED**: it required the working-tree redaction to be committed
+  before the integrator sees the branch, and it is committed here. It suggested amending `e825b00`;
+  that was declined because it rewrites published history — a separate follow-up commit satisfies the
+  finding identically. security re-confirmed against the committed tree (below).
+- **security's two P2s are FOLLOW-UPS, filed not fixed** — deliberately not touched on this branch,
+  because the grant is live-verified in AWS and any `.tf` edit would invalidate that verification:
+  (a) `budgets.tf:34-46` and `:47-59` — `AllowBudgetsPublish`/`AllowCostAnomalyPublish` are still
+  unconditioned, the same confused-deputy class. **Pre-existing** (context lines, not introduced
+  here) and already acknowledged in-file at `budgets.tf:93-99`. Materially weaker: budget content is
+  templated and threshold-driven, so there is no free arbitrary-text channel. Narrowing them needs a
+  delivery re-check, and cost alerting **cannot be force-triggered**, so a mistake fails silently.
+  (b) `budgets.tf:111-115` — optional tightening to `ArnLike` on
+  `aws:SourceArn = arn:aws:cloudwatch:*:<acct-from-data-source>:alarm:*`, keeping the
+  no-per-alarm-edit property. Low value once `aws:SourceAccount` already excludes every third party.
+- **reviewer** (the gate that had NO verdict anywhere, for any of the three commits):
+
+  > **REVIEWER VERDICT: CHANGES-REQUESTED** — the three commits are correctly scoped to the single
+  > SNS-publish-grant change (the `infra/terraform/lock_alarms.tf` edit is in-scope, not creep) and
+  > the merged `infra/terraform/budgets.tf` provably alters only the third statement with
+  > `AllowBudgetsPublish` and `AllowCostAnomalyPublish` byte-identical to the base, but the branch
+  > cannot merge as it stands because `AGENT_LOG.md` is uncommitted and the committed `e825b00`
+  > publishes the real AWS account ID on tracked lines `AGENT_LOG.md:4206, 4245, 4264, 4270, 4280,
+  > 4298, 4311`; commit the existing `$AWS_ACCOUNT_ID` redaction (no `.tf` change, so the live
+  > verification remains valid) and this is a PASS.
+
+  Both of its blockers were the same thing — the redaction existing only in the working tree — and
+  both are closed by this commit. **reviewer re-verified against the committed tree (below).**
+  Its scope proof is worth keeping: `AllowBudgetsPublish` (`budgets.tf:35-46`) and
+  `AllowCostAnomalyPublish` (`:48-59`) are **md5-identical** between `f0abc1c` and HEAD, and no
+  intervening commit ever touched-then-restored them (`70bb9d0`'s hunks are the doc comment and a
+  pure append after statement 2; `a918ff2`'s are wholly inside the new third statement). The
+  `lock_alarms.tf` +43/-12 is comment prose retiring a now-false "PRE-EXISTING GAP … will be DENIED
+  and silently dropped" warning, plus one functional line — `depends_on =
+  [aws_sns_topic_policy.cost_alerts]` (`lock_alarms.tf:174`), because `alarm_actions` creates an
+  implicit dependency on the **topic** only, never on the **policy**; it is the module's existing
+  idiom (`budgets.tf:200`) and is ordering-only, so it produces no plan diff and does not disturb the
+  live verification.
+
+### Follow-ups the gates found — FILED, deliberately NOT fixed on this branch
+
+Every one of these would require either a `.tf` edit (invalidating the deploy-coordinator's
+before/after topic-policy diff) or an edit to `main`'s lines (owned by a concurrent agent):
+
+- **[INTEGRATOR, act on this at merge time] `main` already carries a DUPLICATE, UNREDACTED copy of
+  the part-2 entry.** `main`'s `AGENT_LOG.md:4676-4736` holds 62 of the 64 lines of this branch's
+  part-2 entry verbatim — arrived via another branch's `merge=union`, **with the account ID
+  unredacted**, and **without its `## 2026-08-15 — SNS-CLOUDWATCH-PUBLISH (part 2)` heading**, so the
+  bullets sit orphaned under the `spec-keeper/sec-acctid-label-fix` entry. Part 1 is not on `main` at
+  all. Consequence: because this redaction makes several lines textually differ, `merge=union` will
+  **not** collapse the two copies — `main` ends up with the entry twice, one copy redacted and one
+  not, i.e. the merge would still publish the account ID. Redacting `main`'s copy belongs to the
+  concurrent `main`-based redaction agent, in the same pass.
+- **`budgets.tf:68` cites a fact that is false on today's `main`.** The comment says "CLAUDE.md on
+  origin/main names both the account and the region"; `SEC-FIX-10`/`SEC-FIX-11` removed it. The
+  security conclusion is UNAFFECTED — the ID remains in git history by the project's own declared
+  rule, so the ARN is still derivable and the condition still warranted — but the citation is stale.
+- **`AGENT_LOG.md:4219` misattributes a precedent.** It claims `reaper.tf:422` and `cognito.tf:619`
+  both use `aws:SourceAccount`. `reaper.tf:422` does; `cognito.tf:618` uses **`kms:CallerAccount`**,
+  a different condition key over the same value. The precedent argument survives, the stated key does
+  not. Left as-is: rewriting a historical entry's reasoning is not this task's remit.
+- **`70bb9d0` shipped with no `AGENT_LOG.md` entry of its own**, and its `lock_alarms.tf` comment
+  overclaimed that a forced `set-alarm-state` produced "a real email". `a918ff2` caught it and
+  corrected it to metric-not-inbox; the final state is accurate. Noted because `70bb9d0` is the one
+  commit with no gate behind it.
+- **security P2 (a):** `budgets.tf:34-46` / `:47-59` — Budgets and Cost Anomaly publish are still
+  unconditioned, same confused-deputy class. Pre-existing, already acknowledged in-file at
+  `budgets.tf:93-99`, and materially weaker (templated, threshold-driven content = no free
+  arbitrary-text channel). Narrowing needs a delivery re-check, and cost alerting **cannot be
+  force-triggered**, so a mistake there fails silently.
+- **security P2 (b):** optional `ArnLike` tightening on `aws:SourceArn` at `budgets.tf:111-115`. Low
+  value once `aws:SourceAccount` already excludes every third party.
+- **Trap recorded for the next reviewer:** this repo's `origin/main` remote-tracking ref (`51f1bac`)
+  is an ANCESTOR of the branch base, so `git diff f0abc1c..origin/main` reports
+  `infra/terraform/lock_alarms.tf` as *deleted* — a pure artifact of the stale ref. Use local `main`.
+
+### Supersession — retiring `a918ff2`'s stale "NOT VERIFIED" caveat (2026-08-21)
+
+The integrator flagged that a superseded warning sitting in published history stays load-bearing
+until something explicitly retires it. `a918ff2`'s commit message still ends, verbatim:
+
+> **NOT VERIFIED AGAINST AWS — DO NOT APPLY AS VERIFIED.** terraform validate passes and fmt is
+> clean, but plan/apply and the forced set-alarm-state delivery re-check did NOT run:
+> AWS_PROFILE=spec-server-infra is not configured on this host. Whether the condition still permits
+> the CloudWatch->SNS publish is UNANSWERED, and that failure mode is silent.
+
+**That caveat is RETIRED as of 2026-08-21.** `e825b00` (2026-08-15 07:57:42 +0000, 16 minutes after
+`a918ff2` at 07:41:57) supersedes it: the operator confirmed `AWS_PROFILE=spec-server-infra` does not
+exist on this host and never will, explicitly authorised `AWS_PROFILE=default`
+(`arn:aws:iam::$AWS_ACCOUNT_ID:user/feeds.deployer`, the correct account) and the apply; the plan was
+exactly `Plan: 0 to add, 1 to change, 0 to destroy`; the saved plan file was applied, so what landed
+is what was reviewed, and the follow-up `plan -detailed-exitcode` reported "No changes." The
+UNANSWERED question is ANSWERED: `aws:SourceAccount` still **permits** the CloudWatch→SNS publish and
+does not silently deny it — instruments were calibrated against the known-good unconditioned state
+FIRST, then re-run with the condition live (alarm history "Successfully executed action" plus SNS
+Published=1 / Delivered=1 / Failed=0). A deploy-coordinator has since captured the topic policy
+before and after today's deploy: `diff` empty, the `aws:SourceAccount` condition intact.
+`a918ff2`'s commit message cannot be corrected in place without rewriting the branch, and **history
+was deliberately NOT rewritten**; this dated note is the retirement record.
+
+### Verification and hygiene
+
+- **Preflight: `scripts/worktree_preflight.sh` exits `1` (STALE)** — merge-base `f0abc1c`, `main` ~27
+  commits ahead. **Deliberately NOT rebased.** The integrator had already assessed the staleness as
+  safe here (the only overlap with `main` is `AGENT_LOG.md`, which is `merge=union`), and rebasing
+  would invalidate that ancestry analysis and force it to be redone. Recorded, not acted on.
+- **No test run.** This change is log prose only — no application code, no schema, no route. The
+  branch's Terraform is untouched by this task (`git diff --stat -- infra/` empty), so no
+  `terraform validate`/`fmt` was re-run either; re-running `plan` would take the real DynamoDB state
+  lock for zero benefit against a live-verified grant.
+- **Not merged, not applied, not deployed.** Branch `agent/sns-cloudwatch-publish`; the integrator
+  owns `main` and re-checks from here. Task `3bed3a8e` ("SNS topic policy blocks CloudWatch alarms")
+  stays `todo` — it is not this agent's to flip, and the fix is not on `main` yet.
+- **Consumer-facing surface: none.** This task adds no route, status code, response field, request
+  parameter, header, env var or CLI flag — it redacts log prose and records two gate verdicts. The
+  redaction convention it follows is already documented in `CLAUDE.md` → "Secrets & safety"
+  ("Write `$AWS_ACCOUNT_ID` in docs/logs/deep-dives"), which needed no change.
