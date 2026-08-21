@@ -31,16 +31,37 @@
 # merge. This script therefore checks ANCESTRY ONLY and makes no claim about
 # whether a later merge will conflict.
 #
+# SECOND GATE: THE REDACTION GUARD (SEC-REDACT-1)
+# --------------------------------------------
+# This script is the one check that is mandatory before EVERY commit, which
+# makes it the only reliable place to hang a second pre-commit gate. It
+# therefore also runs `scripts/redaction_guard.sh`, which refuses to let a
+# published identifier (AWS account id, Cognito user-pool id, Cognito
+# app-client id) reach a tracked file in this PUBLIC repo. That rule was
+# previously enforced by prose alone and regressed twice within hours of
+# landing — once by the very commit whose message announced it.
+#
+# The guard is NEVER skipped for a missing script or a missing/unreadable .env —
+# both exit 2 ("could not verify"), because silently passing when the check did
+# not run is the exact fail-open this gate exists to prevent. The only skip is
+# the explicit PREFLIGHT_SKIP_REDACTION_GUARD=1, which is reported in the output
+# so a human can see the gate did not run.
+#
 # USAGE
 #   scripts/worktree_preflight.sh [WORKTREE_PATH]     # default: cwd
 #
 # ENV
 #   PREFLIGHT_BASE_REF   ref the worktree must be caught up with (default: main)
+#   PREFLIGHT_SKIP_REDACTION_GUARD  set to 1 to run the ancestry check ONLY.
+#                        For debugging the guard itself — not for getting a
+#                        commit past it.
 #
 # EXIT CODES (distinct, so an agent harness can branch on them)
 #   0  OK      — base ref is an ancestor of HEAD; safe to commit.
 #   1  STALE   — base ref has commits HEAD lacks; DO NOT COMMIT.
-#   2  ERROR   — not a git worktree, base ref missing, unborn HEAD, etc.
+#   2  ERROR   — not a git worktree, base ref missing, unborn HEAD, the
+#                redaction guard could not verify, etc.
+#   3  SECRET  — a published identifier is present in a tracked file.
 #
 # Written in POSIX shell syntax so it runs correctly under `sh` as well as
 # `bash`; `set -eu` only (no pipefail, which is not POSIX).
@@ -49,6 +70,14 @@ set -eu
 
 BASE_REF="${PREFLIGHT_BASE_REF:-main}"
 TARGET="${1:-.}"
+
+# Resolve THIS script's directory to an absolute path *before* the cd below.
+# `$0` is typically relative (`scripts/worktree_preflight.sh`), so resolving it
+# after cd'ing into TARGET would look for the redaction guard inside the tree
+# being CHECKED rather than beside this script — and, because a missing guard is
+# tolerated, would silently skip the gate. That is a fail-open bug, so the path
+# is fixed here, once, while cwd is still the caller's.
+SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)" || SCRIPT_DIR=""
 
 die() {
     printf '%s\n' "worktree-preflight: ERROR: $1" >&2
@@ -104,13 +133,51 @@ git merge-base --is-ancestor "$BASE_SHA" "$HEAD_SHA"
 rc=$?
 set -e
 
+# --- SECOND GATE: no published identifier in a tracked file -------------------
+# Run this only once ancestry passed, so a stale base is still reported first.
+GUARD_STATUS="skipped (PREFLIGHT_SKIP_REDACTION_GUARD=1)"
+run_redaction_guard() {
+    if [ "${PREFLIGHT_SKIP_REDACTION_GUARD:-0}" = "1" ]; then
+        return 0
+    fi
+    guard="$SCRIPT_DIR/redaction_guard.sh"
+    # A missing guard is NOT tolerated. It is a tracked file beside this one, so
+    # its absence means the gate was deleted or this script was copied out of the
+    # repo — either way the check did not run, and reporting a pass would be a
+    # lie. (An earlier draft skipped silently here "for synthetic fixture repos";
+    # no test ever copied the script, so that tolerance only ever created a
+    # fail-open path.)
+    if [ ! -f "$guard" ]; then
+        printf '%s\n' "worktree-preflight: ERROR: redaction guard missing: $guard" >&2
+        printf '%s\n' "worktree-preflight: refusing to report a pass for a check that did not run." >&2
+        exit 2
+    fi
+
+    set +e
+    sh "$guard" "$(pwd)"
+    grc=$?
+    set -e
+
+    case "$grc" in
+        0) GUARD_STATUS="passed (no published identifier in a tracked file)"
+           return 0 ;;
+        1) printf '%s\n' "worktree-preflight: REDACTION GUARD FAILED — DO NOT COMMIT" >&2
+           exit 3 ;;
+        *) printf '%s\n' "worktree-preflight: redaction guard could not verify (exit $grc)." >&2
+           printf '%s\n' "worktree-preflight: treating as ERROR — fix the guard's .env rather than skipping it." >&2
+           exit 2 ;;
+    esac
+}
+
 if [ "$rc" -eq 0 ]; then
+    run_redaction_guard
     printf '%s\n' "worktree-preflight: OK"
     printf '%s\n' "  worktree : $(pwd)"
     printf '%s\n' "  branch   : $BRANCH"
     printf '%s\n' "  HEAD     : $(git rev-parse --short "$HEAD_SHA")"
     printf '%s\n' "  base     : $RESOLVED_REF @ $(git rev-parse --short "$BASE_SHA")"
     printf '%s\n' "  '$RESOLVED_REF' is an ancestor of HEAD — safe to commit."
+    printf '%s\n' "  redaction guard: $GUARD_STATUS."
     exit 0
 fi
 

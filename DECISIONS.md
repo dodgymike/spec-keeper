@@ -2589,3 +2589,44 @@ secret (a password, a private key, a Fernet key) is ever committed, the calculus
 that would justify a rewrite despite the cost, because a live-usable credential does not degrade
 with age the way a bare identifier does. None of the three values discussed here are in that
 class.
+
+## DEC-REDACT-GUARD — 2026-08-21 — Enforce the published-identifier rule in the pre-flight, fail closed, values from gitignored `.env`
+
+**Context.** The "no account id / pool id / app-client id in a tracked file" rule (`CLAUDE.md` →
+"Secrets & safety") had been landed twice (`SEC-FIX-10`, `SEC-FIX-11`) and regressed twice within
+hours — the second time by the very commit whose message announced it. Prose was demonstrably not
+enforcing it. `SEC-REDACT-1` re-redacted 12 occurrences and had to decide where a mechanical check
+should live and how it should behave when it cannot do its job.
+
+**Decision 1 — host it in `scripts/worktree_preflight.sh`, not a standalone script agents must
+remember.** The pre-flight is the one check already mandatory before every commit, so it is the only
+place a second gate is reliably reached. Cost: the pre-flight's contract was previously a single
+crisp question ("is my base current"), and it now answers two. That is mitigated by keeping the
+guard in its own file (`scripts/redaction_guard.sh`, independently runnable) and by giving the new
+outcome a DISTINCT exit code `3`, leaving the documented `0`/`1`/`2` meanings intact.
+
+**Decision 2 — fail CLOSED, and specifically treat "cannot verify" as a stop.** A guard that
+silently passes is worse than no guard, because it manufactures confidence. Missing `.env`, a
+missing/empty key, a malformed value, or a `git grep` error all exit non-zero rather than `0`.
+Review found four distinct fail-OPEN paths in the first draft and all four are now closed; the
+subtlest was structural rather than logical — the scans ran inside a pipeline subshell, so the
+`die` fired but killed only the subshell while the caller saw CLEAN. Fail-closed is a property of
+the whole control flow, not of the error branch alone.
+
+**Decision 3 — read the real values from the gitignored `.env`, with a fallback to the MAIN
+worktree's copy.** The guard must know the values, and the only place they may legitimately live is
+`.env`. But `.env` is gitignored, so `git worktree add` does not copy it and no agent worktree has
+one; resolving it only relative to the current worktree would have failed closed in all ~20 live
+worktrees and blocked every commit in the repo. The guard therefore falls back to the main
+worktree's root via `git rev-parse --git-common-dir`. This is the rare case where the correct
+behaviour of a security control depended on a filesystem detail rather than on its logic.
+
+**Consequences / known limits, stated so they are not overclaimed later.**
+- It is a **manual** script invoked by the pre-flight, NOT an installed `pre-commit` hook. Anything
+  staged after the pre-flight runs is unchecked, and the gate still depends on agents running the
+  pre-flight — the same discipline that already failed twice. Installing it as a real hook (or via
+  `core.hooksPath`) is the honest next step and is deliberately NOT done in this task.
+- It matches known values from `.env`, so it cannot catch a NEW identifier nobody has told it about,
+  nor a value reflowed across two lines by a markdown editor.
+- It stops FUTURE publication only. The values remain in git history; the operator has explicitly
+  declined a rewrite (`DEC-SEC-HISTORY`) and that decision is unchanged by this one.

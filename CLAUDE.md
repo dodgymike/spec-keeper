@@ -167,10 +167,21 @@ scripts/worktree_preflight.sh            # defaults to cwd; PREFLIGHT_BASE_REF o
 
 Exit `0` = `main` is an ancestor of HEAD, safe to commit; `1` = STALE, **do not commit** (rebase onto
 `main` or recreate the worktree, as the failure message spells out); `2` = the check could not run
-(not a worktree, base ref missing) — treat that as a stop, never as a pass. The script checks
-**ancestry only**, via `git merge-base --is-ancestor`. It deliberately does *not* use
+(not a worktree, base ref missing, or the redaction guard below could not verify) — treat that as a
+stop, never as a pass; `3` = a **published identifier** reached a tracked file (see below). The
+ancestry half of the script checks **ancestry only**, via `git merge-base --is-ancestor`. It deliberately does *not* use
 `git merge-tree` as a conflict pre-check: that is unreliable and has cleared a merge here that then
 failed, so a clean pre-flight is not a promise that the eventual merge is conflict-free.
+
+Once ancestry passes, the pre-flight also runs `scripts/redaction_guard.sh`, which refuses to let the
+AWS account id / Cognito user-pool id / Cognito app-client id reach a tracked file (the hard rule
+under "Secrets & safety" below). It reads the real values from the **gitignored** `.env`, greps the
+tracked working tree *and* the index, and prints only `file:line` — never the value, so the guard
+cannot itself republish what it found. It **fails closed**: no `.env`, or a missing/empty key, exits
+`2` rather than passing. `.env` is gitignored and so absent from every agent worktree, so the guard
+falls back to the **main** worktree's `.env`; if you see exit `2`, populate that file from
+`.env.example` rather than skipping the gate. (`PREFLIGHT_SKIP_REDACTION_GUARD=1` exists for
+debugging the guard itself, not for getting a commit past it.)
 
 Do not batch unrelated tasks. Do not refactor unless the task explicitly asks for it.
 If the spec is wrong or incomplete, fix the spec first, then continue.
@@ -343,7 +354,11 @@ MUST always have **feature parity and identical observable behaviour**. This is 
   lives only in the gitignored `.env` (see `.env.example`). Terraform must derive it from
   `data.aws_caller_identity.current.account_id` (`infra/terraform/main.tf:38`), never a literal.
   Note: the ID remains in this repo's git HISTORY until a separate history-rewrite task; this rule
-  stops FUTURE publication only.
+  stops FUTURE publication only. **This rule is now enforced mechanically**, not by prose alone: it
+  regressed twice within hours of landing — once by the very commit whose message announced it — so
+  `scripts/redaction_guard.sh` (run automatically by `scripts/worktree_preflight.sh` before every
+  commit) greps the tracked tree for the real values out of the gitignored `.env` and exits non-zero
+  on a hit.
 - **Keep the Cognito user-pool id and app-client ids out of tracked files.** These are **public
   client identifiers** — they ship in plaintext in the SPA bundle, the pool id is exposed via the
   pool's own public JWKS endpoint (and is the `iss` claim of every token this system issues), and

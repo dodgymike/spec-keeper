@@ -4806,8 +4806,10 @@ Not merged. Branch `spec-keeper/sec-acctid-label-fix`; the integrator owns `main
   (`AGENT_CREDENTIALS_SECRET=spec-server-dev/agent-credentials`, no password/token printed or
   logged). `POST /tasks` → task id `4a3b8c06-4095-462b-9e6c-05ec055849ad`, `priority=P1`,
   `component=security`, `epic_key=SECURITY`, tags `security,secrets`,
-  `proof_cmd: git grep -n "S1fUqxuKv\|$COGNITO_UI_CLIENT_ID" -- ':(exclude)AGENT_LOG.md'`
-  (expect zero tracked hits once fixed).
+  `proof_cmd`: a `git grep -n` for the pool-id suffix and the UI app-client id across tracked
+  files, excluding `AGENT_LOG.md` (expect zero tracked hits once fixed). The literals are not
+  reproduced here — take the client id from the gitignored `.env`, and derive the pool-id
+  suffix from `COGNITO_USER_POOL_ID` there.
   - The first create's description had `$COGNITO_POOL_ID` swallowed by bash double-quote
     interpolation in the shell one-liner (env var expanded to empty inline); caught it in the
     response body, `PATCH`ed the description over `If-Match: "v1"` with the literal token restored,
@@ -4956,3 +4958,92 @@ Logged from its own worktree/branch (`spec-keeper/agent-bus-field-report`) per t
   `?epic=SCOPEDLINK` both return `[]`. No task claimed. Nothing implemented.
 - **Not a code change.** No source touched; no branch, no commit, no reviewer/security/integrator
   gate applicable — epic creation is a backlog mutation via the spec-keeper's own authority.
+
+## 2026-08-21 — SEC-REDACT-1: re-redacted the regressed published identifiers + added a mechanical guard (feature-runner)
+
+- **The regression, and why it was still fixable.** `SEC-FIX-10` (`c3dcb1a`) and `SEC-FIX-11`
+  (`81a8a7e`) removed the AWS account id / Cognito user-pool id / Cognito UI app-client id from
+  tracked files per `CLAUDE.md` → "Secrets & safety (hard rules)". Both had REGRESSED on `main`
+  @ `b210a40`. The worst offender is `94a8c02` — the commit whose message announced the rule wrote
+  the literals back in while explaining why they must not be. Counts only, deliberately: **12**
+  occurrences across **2** files — `AGENT_LOG.md` (account id ×5, pool id ×2, pool-id **suffix
+  alone** ×1, UI client id ×2) and `DECISIONS.md` (account id ×1, pool id ×1). `main` is 160 commits
+  ahead of an unreachable `origin/main`, so 11 of the 12 had never been published and were fixed
+  before any push.
+- **Three more than the brief reported.** The filing listed 9 (account id ×6, pool id ×3). An
+  exact-value sweep found the **UI app-client id ×2**, which the targeted grep had missed entirely,
+  and — only after reading the surrounding prose — the **pool-id suffix on its own**, embedded in a
+  historical `proof_cmd` grep pattern, which no whole-value search can catch. That third one is why
+  the guard below also matches the suffix.
+- **Denominator, so that "clean" means something.** All **313** tracked files (315 after this
+  change), searched by exact value for account id / pool id / pool-id suffix / UI client id, across
+  the working tree, the index, and binary-as-text (`git grep -a`). `tests/` and `ui/` legitimately
+  carry FAKE example pool ids (`us-east-1_…`, `eu-west-1_AbCdEfGhI`) — confirmed not the real values
+  and correctly left alone. Post-fix the same sweep returns **zero** in all four classes.
+- **Meaning preserved; exactly one entry reworded.** Ten of the twelve are pure substitutions to
+  `$AWS_ACCOUNT_ID` / `$COGNITO_USER_POOL_ID` / `$COGNITO_UI_CLIENT_ID` inside their existing
+  backticks and ARNs, matching `c3dcb1a`/`81a8a7e` exactly. The `proof_cmd` line in the SEC-FIX-11
+  filing entry was **reworded across 3 lines**, because substituting placeholders into a `git grep`
+  pattern leaves a command that reads as nonsense; it now describes the proof and points at the
+  gitignored `.env`. No other sentence's meaning changed.
+- **`DECISIONS.md` occurrence was already public — redacting it does NOT unpublish it.** One account
+  id occurrence exists on `origin/main` and remains in git history. The operator has explicitly
+  DECLINED a history rewrite (`DEC-SEC-HISTORY`); none was performed, none is proposed. `main` was
+  never moved, no `filter-repo`, no force-push — verified: `main` still at `b210a40`, zero commits
+  added to it, no `.git/filter-repo` artefacts.
+- **The mechanical enforcement (the actual point).** A rule broken twice — once by its own
+  announcement — is not enforced by prose. New `scripts/redaction_guard.sh` reads the real values
+  from the **gitignored** `.env` and greps the tracked tree for them, wired into
+  `scripts/worktree_preflight.sh`, which is already mandatory before every commit. It prints only
+  `file:line`, never the value or the matched line — a guard that echoes what it found republishes
+  it. It **fails closed** (no `.env`, missing/empty key, malformed value → exit 2). Because `.env`
+  is gitignored and therefore absent from every agent worktree, it falls back to the **main**
+  worktree's `.env`; without that it would have blocked commits in all ~20 live worktrees.
+- **Gates found four fail-open paths; all four are fixed and pinned.** Each was a case of printing
+  `CLEAN` with a real value present. (1) A malformed `.env` value — trailing space/tab, inline
+  `# comment`, unexpanded `$VAR` — silently produced a pattern matching nothing; now
+  `require_well_formed()` dies on any non-`[A-Za-z0-9_-]` value. (2) The pathspec was `-- .`, so
+  running the pre-flight from any subdirectory scanned a subtree while reporting a repo-wide pass —
+  and the leak-prone files live at the ROOT; now `-- :/`. (3) `git grep` errors (exit ≥2, e.g. a
+  corrupt index) were swallowed into CLEAN; now classified explicitly — and the first fix was
+  INCOMPLETE because the scans ran in a pipeline subshell, so `die`'s `exit` killed only the
+  subshell, which is why each scan now writes to a file checked in the main shell. (4)
+  `worktree_preflight.sh` silently skipped when the guard was absent; that tolerance is removed.
+  I found the first of these myself before review: `$0` was resolved AFTER `cd`, so the guard was
+  silently skipped whenever the target differed from cwd.
+- **Label collision, caught by reviewer and fixed properly.** This work was originally filed as
+  `SEC-FIX-13` — a label that ALREADY denotes the signup rate-limit hardening
+  (`app/signup_ratelimit.py`, `app/config.py:181`, `infra/terraform/apigw.tf:241`,
+  `tests/test_signup.py`, `DECISIONS.md` DEC-11). `AGENT_LOG.md:4624` is the formal correction of
+  exactly this collision class, ~50 lines above the lines I was editing, and I repeated the mistake
+  by hand-picking a number. Corrected the documented way: `POST /reservations` namespace
+  `task-key-SEC-REDACT` → value `1` → **`SEC-REDACT-1`**, proven unused by `git grep` (zero hits)
+  before adoption. Restamped 5 source sites and the branch.
+- **Verification.** `40 passed` (`tests/test_worktree_preflight.py` + `tests/test_redaction_guard.py`),
+  run on the host with `--noconftest` (the app's deps are not importable there, and both files
+  document that they need no database; the `spec-server-app` image ships no `git`, so the preflight
+  tests cannot run in-container). Every new test was mutation-checked: the fix it pins was reverted,
+  the test confirmed to FAIL, then restored. The guard was proven non-vacuous against an unredacted
+  `main` checkout — exit `1`, 11 locations — not merely asserted to pass on a clean tree.
+- **`merge=union` resurrection tested, not assumed.** `AGENT_LOG.md`/`DECISIONS.md` are
+  `merge=union`, so a concurrent branch can re-add redacted lines. Simulated merging
+  `agent/sns-cloudwatch-publish` (which still carries values, unmerged) into this redaction in a
+  throwaway worktree: **zero** resurrections. Control: the same merge onto unredacted `main`
+  reproduces all 11 — so the probe is real, not vacuously green.
+- **Consumer surface (definition-of-done).** `README.md` → the pre-existing `### Secrets & tokens`
+  section, one bullet added directly after the existing "Cognito user pool id and app-client ids are
+  likewise kept out of tracked files" bullet, stating the rule is now enforced mechanically and
+  naming the exit codes. Also `CLAUDE.md` → the pre-existing "Stale-base pre-flight (required before
+  every commit)" section (exit-code line extended with `3`; a paragraph on the guard) and the
+  pre-existing `Never write the AWS account ID…` bullet under "Secrets & safety (hard rules)"; and
+  `.env.example`, beside the existing `AWS_ACCOUNT_ID` / `COGNITO_USER_POOL_ID` keys, noting the
+  guard reads them and fails closed if unset.
+- **Two things the operator should know.** (1) `.env` on this box was missing
+  `COGNITO_USER_POOL_ID` and `COGNITO_UI_CLIENT_ID` entirely, so those two values could not have
+  been checked at all; I appended them to the gitignored `.env` (still gitignored, not staged, now
+  `chmod 600`). (2) The guard is a **manual** pre-commit script, not an installed git hook — anything
+  staged after you run the pre-flight is unchecked, and it still depends on agents running the
+  pre-flight. Shipping it as a real `pre-commit` hook is the honest next step and is NOT done here.
+- **Not merged.** Branch `agent/sec-redact-1-id-reredact`; the integrator owns `main`. No storage
+  layer, `app/`, `ui/` or `infra/` file touched, so data-reviewer / reliability-reviewer / ui-reviewer
+  / aws-infra were correctly not in the chain — verified by name-only diff, not assumed.
