@@ -5410,3 +5410,33 @@ purge, which is where the rest of the historical occurrences are already queued.
   nothing about either; neither is in this reconciler script's scope.
 - **Not merged / no source touched.** No git branch, no app code, no application tests run — only
   the Spec Server API (task complete + two notes) and this local append-only log.
+## 2026-08-21 — aws-infra: widen API Gateway `expose_headers` for the list-truncation headers (task `1b2c96cd`)
+
+- **Task.** `infra/terraform/apigw.tf`: widen the gateway-managed CORS `expose_headers` from
+  `["etag"]` to `["etag", "x-total-count", "x-has-more", "link"]` so the LIST-TRUNC headers
+  (merged on `main` as `e0515c3`, not yet deployed) are readable from the dashboard's `fetch()`.
+  Plan only — **no apply**; deploy-coordinator owns the wave.
+- **Why it was invisible.** HTTP API gateway-managed CORS **replaces** (never merges) the CORS
+  headers the Lambda integration returns, and the deployed function has no `CORS_ORIGINS`
+  (`lambda.tf`), so `app/__init__.py:_register_cors` never runs in production. Confirmed live:
+  `GET https://api.spec.elasticninja.com/openapi.json` with an `Origin` returns
+  `access-control-expose-headers: etag` — that one value is the whole browser-visible set.
+- **Casing.** Lowercase deliberately. Field names are case-insensitive (RFC 9110 §5.1) and Fetch
+  matches the CORS-exposed header-name list byte-case-insensitively, so `x-total-count` exposes the
+  Lambda's `X-Total-Count`; API Gateway also normalises/sorts what it stores (live preflight returns
+  `allow_methods`/`allow_headers` alphabetised, not in configured order), and mixed case on
+  `aws_apigatewayv2_api` is a known perpetual-diff source. Rationale recorded in the file itself.
+- **Plan (read-only, `-lock=false`, profile `default`, `eu-west-1`): `0 to add, 2 to change, 0 to
+  destroy`.** One is this change (`aws_apigatewayv2_api.http`, `+link +x-has-more +x-total-count`,
+  `etag` unchanged). **The second is PRE-EXISTING DRIFT, not mine:** `aws_sns_topic_policy.cost_alerts`
+  would **remove** the live `AllowCloudWatchAlarmPublish` statement, because that (applied and
+  empirically verified — see DECISIONS.md ≈L2559) lives on the unmerged branch
+  `agent/sns-cloudwatch-publish` (`e825b00`). Reported to the coordinator, **not** fixed here.
+- **Consumer surface** (definition-of-done): `AGENTS_API.md` → "Filtering" → "Paging correctly",
+  under the existing `X-Has-More`/`X-Total-Count`/`Link` bullets — added the bullet naming
+  `Access-Control-Expose-Headers`, `infra/terraform/apigw.tf` → `expose_headers` (deployed) and
+  `CORS_EXPOSE_HEADERS` (self-hosted) as the reason those headers can be invisible to browser JS.
+- **Files.** `infra/terraform/apigw.tf`, `AGENTS_API.md`. `terraform validate` Success;
+  `terraform fmt -check` clean **for apigw.tf** (`lock_alarms.tf` has a pre-existing fmt violation —
+  reported, not fixed). No lease taken: durable Terraform path, already mutex'd by the S3+DynamoDB
+  state lock, and this was a plan.

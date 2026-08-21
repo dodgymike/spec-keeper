@@ -118,13 +118,42 @@ resource "aws_apigatewayv2_api" "http" {
   # the authorizer/Lambda, so the browser's cross-origin check passes, and adds
   # Access-Control-Allow-Origin to the actual (authorized) responses. Credentials
   # are false because the SPA sends a Bearer token in a header, not a cookie.
+  #
+  # THIS BLOCK IS THE ONLY SOURCE OF CORS HEADERS ON THE DEPLOYED SERVER.
+  # Gateway-managed CORS REPLACES (does not merge with) whatever CORS headers
+  # the Lambda integration returns, and the deployed function has no CORS_ORIGINS
+  # set (see lambda.tf), so the app-level CORS in app/__init__.py:_register_cors
+  # never even runs there. Anything absent from expose_headers below is
+  # UNREADABLE from browser JS no matter what the app emits — and the failure is
+  # silent: fetch() simply reports the header as missing, which looks exactly
+  # like a server that never sent it.
+  #
+  # expose_headers therefore mirrors the app's CORS_EXPOSE_HEADERS default
+  # (app/config.py) plus etag: the LIST-TRUNC list-truncation headers
+  # (X-Total-Count / X-Has-More / RFC 8288 Link — see AGENTS_API.md ->
+  # "Paging correctly") and the optimistic-concurrency ETag the dashboard needs
+  # for If-Match.
+  #
+  # CASING — lowercase on purpose; do NOT "tidy" these to X-Total-Count:
+  #   * Correctness does not depend on the case written here. HTTP field names
+  #     are case-insensitive (RFC 9110 s5.1) and Fetch matches the CORS-exposed
+  #     header-name list byte-case-insensitively, so `x-total-count` exposes the
+  #     Lambda's `X-Total-Count` to JS. Same mechanism the dashboard already
+  #     relies on for ETag: the live API returns `access-control-expose-headers:
+  #     etag` (lowercase, as configured here) and `response.headers.get("ETag")`
+  #     works against it.
+  #   * API Gateway normalises what it stores rather than echoing the literal:
+  #     the live API returns allow_methods and allow_headers alphabetically
+  #     sorted, not in the order written here. Mixed-case CORS header values on
+  #     aws_apigatewayv2_api are a known source of perpetual terraform diffs;
+  #     lowercase sidesteps that and matches the lowercase allow_headers above.
   dynamic "cors_configuration" {
     for_each = length(var.cors_allow_origins) > 0 ? [1] : []
     content {
       allow_origins     = var.cors_allow_origins
       allow_methods     = ["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS", "HEAD"]
       allow_headers     = ["authorization", "content-type", "if-match"]
-      expose_headers    = ["etag"]
+      expose_headers    = ["etag", "x-total-count", "x-has-more", "link"]
       allow_credentials = false
       max_age           = 3600
     }
