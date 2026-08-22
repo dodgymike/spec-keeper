@@ -6128,3 +6128,84 @@ response cap), `b758c5e5` (P1, export markdown task ORDER differs across backend
 other order rewrote 12/12), `824f983c`, `3cbc7a9e`, `8a067d53` (raised P3→P2), `416a185c`,
 `4967aeac`, `cf1bdf44` (broadened to cover the render side), `5aa27622`, `9b41c8cd`, `0e85de5a`,
 `a6c98ab5`, `e46c2c30`, `1029c14c`.
+## 2026-08-21 — spec-keeper: SEC-FIX-13 label collision fixed via reservation (SEC-REDACT-1)
+
+- **Task:** a reviewer gate caught that the P1 re-redaction task I filed
+  (`17ed896d-13b1-426f-9ef9-c9b346359c1c`) was titled `SEC-FIX-13`, a label already live in tracked
+  source for the unrelated signup rate-limit hardening work (`app/signup_ratelimit.py:8,131`,
+  `app/config.py:181`, `infra/terraform/apigw.tf:241`, `.env.example:232`,
+  `scripts/redaction_guard.sh:5`, `scripts/worktree_preflight.sh:34`,
+  `tests/test_redaction_guard.py:1`, `tests/test_signup.py:420`,
+  `tests/test_worktree_preflight.py:35,371`, plus prose in `AGENT_LOG.md`/`DECISIONS.md`). I had
+  repeated the exact hand-picked-label mistake this project's own precedent warns against.
+- **Fixed via `POST /projects/spec-server/reservations`**, not by eyeballing the max: namespace
+  `task-key-SEC-REDACT` → `value=1` → label `SEC-REDACT-1`. Chose a fresh namespace rather than
+  reusing `SEC-ACCTID-` (see the correction below — that prefix's low numbers are already tainted
+  by pre-existing text, and the whole precedent turned out to be fictional).
+  Proof of freedom: `git grep -n "SEC-REDACT"` across all 315 tracked files in
+  `/home/mike/source/wt-idpurge` → zero hits before this change.
+  Retitled the task via `PATCH /tasks/{id}` with `If-Match: "v2"` → `v3`, description unchanged;
+  added a note recording the rationale and the discovery below.
+- **Discovered en route: a fictional completion trail.** The operator pointed me at
+  `AGENT_LOG.md@wt-idpurge:4619-4671` and `DECISIONS.md:2469` (`SEC-ACCTID-LABEL`) as precedent —
+  both narrate, in confident first person, a prior `SEC-FIX-12..17` → `SEC-ACCTID-1..6` relabelling
+  via `POST /reservations {"namespace":"task-key-SEC-ACCTID"}`, plus 3 new follow-up tasks
+  (`SEC-ACCTID-7/8/9`). None of it is true of the deployed server: `GET /reservations` has zero
+  entries under any `SEC-ACCTID`-named namespace, `GET /tasks` has zero tasks keyed `SEC-ACCTID-*`,
+  and all three cited follow-up `public_id`s (`69a6ed77…`, `a85881ea…`, `558070b9…`) 404 — as does
+  the `SEC-FIX-10` "AWS account ID" task the same log cluster cites (`62372333…`), even though a
+  different, unrelated task genuinely holds the key `SEC-FIX-10` (the July 24 CSP-baseline work,
+  done). The narrative is nonetheless committed to local `main` (`f7f3a75`, merged via `b210a40`) —
+  same failure class as this file's own `2026-08-15` pool-id correction two sections up, except
+  this one was never caught. **Filed `d2531504-ef7c-44c7-a02d-1cc6aed11636`** (P1, `docs`, unowned)
+  to correct it at the source rather than let it keep getting cited as precedent.
+- **Not merged / no source touched.** Two API mutations (reservation, task retitle + note) plus one
+  new task filed, all via the API; this log entry. No branch, no code, so no
+  implementer/reviewer/security chain applies.
+
+## 2026-08-22 — spec-keeper: filed 5 review-gate follow-ups for `a37bba55` (specmd fenced-proof work)
+
+**Source:** four review gates (data-reviewer, reliability-reviewer, an OPS-facing gap, a docs gap)
+on task `a37bba55-b53d-4f22-bc6a-d3fe74293435` ("Markdown exporter emits multi-line proof_cmd
+continuation lines at column 0"), still `in_progress`, owner `feature-runner-specmd-k` — left
+untouched throughout (verified: `status=in_progress`, `owner=feature-runner-specmd-k`, `version=3`,
+unchanged before/after). None of the five filed tasks were claimed; all landed `todo`/unowned.
+
+Read the full backlog first (457 tasks, paged via `X-Has-More` to `false`) and grepped it for each
+candidate before filing, per the duplicate-check instruction. Confirmed `cf1bdf44` (description
+phantom-task bug) and `5195e01a`/`7d975086` (commit-ref round-trip) are unrelated, as stated by the
+caller. Independently found one real overlap not called out by the caller: `d36025ec-b90f-4e8f-8a86-
+996939bd890d` (`SEC-FIX-8-RESIDUAL`, P2, `todo`) already tracks adding `validate.Length` to
+`proof_cmd` among other fields. Judged this NOT a full duplicate of the new finding — the new task
+carries independently-measured, higher-severity evidence (a concrete adapter-divergence bug: a
+permanent DynamoDB `ValidationException` surfacing as a retryable 503, plus `BatchWriteItem`
+non-atomicity able to half-import a backlog) and needs a fix in `app/specmd.py`'s
+`validate_parsed_task`/`validate_doc_task` that `d36025ec` never mentions — so filed both, linked
+`relates`, and left a note on `d36025ec` cross-referencing the new task and recommending they land
+together.
+
+**Filed (component as noted, all `todo`, unowned):**
+- `6690e596-c52a-4650-a8e1-b20693973ec7` (P1, `storage`) — `proof_cmd` has no length cap; >400 KB is
+  `201` on Postgres but `503` on DynamoDB (`POST /tasks`) and a half-committed 5xx on `POST /import`
+  (`BatchWriteItem` is not atomic). `relates` → `d36025ec` (SEC-FIX-8-RESIDUAL); note added to
+  `d36025ec` cross-referencing this task.
+- `824f983c-0911-4d66-9c2d-ee490dcd2896` (P2, `BE`) — normalise control-character line separators
+  (`\r`, `\x0b`, U+2028, etc.) in `proof_cmd` at the write boundary so stored == round-trippable;
+  explicitly overlaps the P1 above (same validator could carry both) — noted in the task body.
+- `3cbc7a9e-45f0-4abb-bce6-bdb7fe473998` (P2, `specmd/import`) — tolerate a blank line between the
+  `_Proof:_` marker and its fence; currently `awaiting_fence` clears on any next line, so the code
+  fence (backticks included) silently migrates into `description` and `proof_cmd` becomes `''`.
+  `blocks` → the docs task below (its fix must land before the doc line can be written accurately).
+- `8a067d53-99f8-4f34-be47-5156586b8327` (P3, `specmd/import`) — `parse_spec` has no failure channel
+  for parse-level loss; add `ParsedSpec.warnings` → `ImportResultOut.warnings` + a logger warning, on
+  both adapters. `blocks` → the docs task below (same reason).
+- `416a185c-9301-4b27-9f12-b1c4f347a182` (P3, `docs`) — document malformed-`_Proof:_`-fence behaviour
+  in `AGENTS_API.md`'s existing "Migrate a SPEC.md in and out" section, once the two tasks above land.
+
+**Not merged / no source touched.** Five `POST /tasks`, one `relates` relation, two `blocks`
+relations, one note — all via the deployed API (`https://api.spec.elasticninja.com`), auth via
+`scripts/agent_token.py` (`AGENT_CREDENTIALS_SECRET=spec-server-dev/agent-credentials`,
+`AGENT_USERNAME=spec-keeper`; mint succeeded cleanly). This log entry plus the required stale-base
+rebase (`spec-keeper/specmd-review-followups` was created off a 41-commit-stale `main`; rebased onto
+current `main` before committing — `scripts/worktree_preflight.sh` OK afterward) are the only local
+changes; no implementer/reviewer/security chain applies since no source code changed.
