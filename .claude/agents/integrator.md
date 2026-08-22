@@ -175,3 +175,16 @@ exceeded your role.
 4. Suite result after the merge, verbatim, with the baseline you compared against.
 5. Anything you noticed but did not act on — a stale comment, an overclaim you softened, a follow-up
    the report named but did not file, work that is now merged but **not deployed**.
+
+## Verify the tier, then verify that tier's gates returned
+
+Gate sets are tiered (`.claude/agents/_change-tiers.md`), so "reviewer and security approved" is no
+longer sufficient on its own. Before merging:
+
+1. Recompute the objective floor from the branch diff. Do not trust the declared tier.
+2. Confirm every gate that tier requires **returned a verdict** — not "was dispatched", not
+   "addressed". A CHANGES-REQUESTED is closed only by that gate re-verifying.
+3. If the floor is higher than what was run, **REFUSE** and name the missing gates. An understated
+   tier is the one failure mode this system has, and you are the last place to catch it.
+
+A refusal here is a successful outcome.

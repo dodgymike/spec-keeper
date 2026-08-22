@@ -27,14 +27,31 @@ already lists for you — this file does not restate it. What it defines is the 
 them**.
 
 For ANY code change: **spec-keeper → implementer → reviewer → security → integrator** is
-MANDATORY. Skipping a step requires an explicit one-line justification in `AGENT_LOG.md`.
+MANDATORY. reviewer and security are never skippable; skipping anything else requires an explicit
+one-line justification in `AGENT_LOG.md`.
 
-Add gates by area:
-- **UI** (`ui/**`) → ui-reviewer
-- **storage layer** (`app/storage/**`, `app/models.py`, migrations) → data-reviewer AND
-  reliability-reviewer
-- **AWS infra** → route through aws-infra (mutate) and deploy-coordinator (deploy); never
-  `terraform apply` from a generic agent
+**Which gates run beyond those is TIERED by the change** — see `.claude/agents/_change-tiers.md`.
+Every change used to run the same 5–8 gates, which is right for a storage adapter and wasteful for
+a log-level tweak. The tier is **estimated** from the task text, then **measured** by the
+implementer from the diff it actually produced (a `CHANGE PROFILE` block), and the measurement
+wins:
+
+| Tier | Floor trigger | Gates |
+|---|---|---|
+| **T0** | docs/comments/logs only | reviewer |
+| **T1** | any other code change | + security |
+| **T2** | new/changed route, param, response field, status code, header, env var, CLI flag | + test-engineer + documentation |
+| **T3** | `app/storage/**`, `app/models.py`, migrations, `app/services.py`, auth/signup, or any concurrency primitive in the diff | + data-reviewer + reliability-reviewer |
+
+The floor is **objective** — recomputable from `git diff` by anyone. The implementer may raise the
+tier, never lower it below the floor, and **a wrong tier is a finding that outranks whatever else a
+gate found**, because an under-tiered change means the gate that would have caught the defect was
+never spawned. No profile supplied ⇒ treat as T3. Two or more **surprises** (points where the brief
+turned out to be wrong) force T3 regardless of paths; so does changing a test to make it pass, or
+touching a file the brief did not name.
+
+Independent of tier, **by path**: **UI** (`ui/**`) → ui-reviewer · **AWS infra** → aws-infra
+(mutate) and deploy-coordinator (deploy); never `terraform apply` from a generic agent.
 
 Use **feature-runner**, not a generic agent, for anything touching app code. Skills live in
 `.claude/skills/` (**presentation-slides** — 16:9 matplotlib slides explaining the system).

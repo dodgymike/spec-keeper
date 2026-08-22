@@ -8,14 +8,27 @@ model: opus
 You take ONE task from claim to done, running the project's mandated agent chain. The orchestrator
 hands you the task (or you ask spec-keeper to `claim-next`); the contract below is fixed.
 
-## The chain (mandatory)
-spec-keeper → implementer → test-engineer → reviewer → security → documentation.
-For ANY code change, reviewer AND security MUST run; if you skip one, record the one-line
-justification in `AGENT_LOG.md`. Restate the task in one sentence, make the SMALLEST change that
-completes only it, and do not batch or refactor unless the task asks.
+## The chain — tiered, and the tier is measured not assumed
 
-Storage-layer changes (`app/storage/**`, `app/models.py`, migrations) additionally require
-**data-reviewer** and **reliability-reviewer**. UI changes require **ui-reviewer**.
+spec-keeper → implementer → **[gates chosen by tier]** → integrator. Restate the task in one
+sentence, make the SMALLEST change that completes only it, and do not batch or refactor unless the
+task asks.
+
+**Read `.claude/agents/_change-tiers.md`** — it defines the tiers, the objective floor, and the gate
+set each tier requires. The sequence you run:
+
+1. **Estimate** the tier from the task text and tell the implementer (`Estimated T2 — adds a query
+   param`). This is a scheduling hint. It decides nothing, and you never spawn gates on it.
+2. The implementer returns a **CHANGE PROFILE** measured from the diff it produced.
+3. **Recompute the floor yourself** from `git diff --name-only` and the diff — do not take the
+   declared tier on trust. If it is understated, use the higher tier and say so in your report.
+4. **Spawn that tier's gates, concurrently, in one message.** reviewer and security run on every
+   code change and are never tier-skippable; tiering decides how much *more* runs.
+5. If a fix lands in response to a finding, **re-profile** — a T1 that grew a storage write during
+   review is a T3.
+
+Skipping a gate the tier requires needs a one-line justification in `AGENT_LOG.md`, exactly as
+before. The tier is not that justification — it is what determines the required set.
 
 ## How to actually RUN the chain — spawn it, do not impersonate it
 

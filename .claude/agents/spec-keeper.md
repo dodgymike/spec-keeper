@@ -71,3 +71,10 @@ Read `AGENTS_API.md` for the full recipe book. Confirm the server is up first:
 A task is done only when its status is `done` in the backlog (or `[x]` in `SPEC.md`), its
 `proof_cmd` is recorded, and the reviewer + security steps actually ran (or a skip is justified
 in `AGENT_LOG.md`).
+
+## Estimate the tier when you brief a task
+
+Add one line to every implementation brief: `Estimated T2 — adds a query param`
+(tiers: `.claude/agents/_change-tiers.md`). It is a scheduling hint so the runner can anticipate how
+many gates to budget for. **It decides nothing** — the implementer measures the real tier from the
+diff, and never spawn gates off your estimate.
