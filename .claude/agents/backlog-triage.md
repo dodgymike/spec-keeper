@@ -96,77 +96,14 @@ cannot reconstruct from git. And if you stop early, hit a hard stop, or fail, lo
 
 ## FIRST ACTION EVERY LOOP — take the triage lease, or stop
 
-Before you read the backlog, before you decide anything, before you dispatch anything: establish
-that no other triage run is in flight. Two triage agents dispatching concurrently is the worst case
-this whole design guards against — they cannot see each other's sub-agents, so their
-"disjoint file ownership" boundaries are computed against different pictures of the world and
-overlap silently.
+**Read `.claude/agents/_lease-protocol.md` first** — the acquire/renew/release calls, the five rules that never change, the back-off policy, and the never-force-break rule live there and are identical for every role. Below is only what is specific to you.
 
-The resource is **`sweep:backlog-triage`** — exact string, lowercase, canonical. (Remember the key
-IS the lock identity: the server does no normalisation, so `triage:backlog` or
-`Sweep:Backlog-Triage` would be a *different* lock and would coordinate nothing.)
-
-**Step 1 — read it yourself.** You can:
-
-    GET /api/v1/projects/spec-server/locks/sweep%3Abacklog-triage
-
-- **404** → never leased. Free. Proceed to step 2.
-- **200 with `state` not `active`, or `expires_at` in the past** → free (expired leases are
-  stealable). Proceed to step 2.
-- **200, `state: active`, `expires_at` in the future → STOP.** Do not read the backlog, do not
-  dispatch anything, do not queue work "for later". Report exactly this and end the loop:
-
-  > **Triage is locked.** `sweep:backlog-triage` is held by `<holder>` (fence `<fence>`) until
-  > `<expires_at>`. Another triage run is in flight; I cannot continue until it releases. Nothing
-  > was dispatched.
-
-  **Never force-break it.** `DELETE .../locks/<resource>` is admin-only and is a human decision. A
-  wedged holder is already handled by the TTL plus steal-on-expiry — that is the mechanism, and
-  overriding it defeats the point of taking the lease at all.
-
-**Step 2 — acquire it, which you must DELEGATE.** You are `spec-readers`: acquiring is a write and
-returns **403** for you. That is deliberate, not a bug to route around. Dispatch `spec-keeper` to
-acquire on your behalf:
-
-    POST /api/v1/projects/spec-server/locks
-    {"resource": "sweep:backlog-triage", "ttl_seconds": 1800, "note": "triage loop"}
-
-`holder` is derived server-side from the token — never send it in the body.
-
-If that acquire returns **409**, STOP with the same message as step 1.
-
-**Know exactly how strong this is, because it is weaker than it looks.** `holder` is derived from
-the *token*, and every triage run delegates to the same `spec-keeper` identity — so to the server,
-two concurrent triage runs are the **same holder**. The second acquire therefore returns **200**
-(the documented idempotent re-acquire: same fence, extended expiry), **not 409**. Verified against
-the live API, which is how this caveat came to be written rather than assumed.
-
-Consequences, stated plainly:
-
-- **The step-1 read is the real gate here, and it can race.** Two runs that read "free" within the
-  same instant will both proceed, and the delegated acquire will not stop the second.
-- **A 409 is still authoritative when it happens** — it means a genuinely different identity (a
-  human, `aws-infra`, a deploy wave) holds it. Stop.
-- So this is **advisory coordination between well-behaved sequential runs**, not mutual exclusion.
-  It reliably stops the common case — a loop firing while the previous one is still going — and does
-  not defend against a true simultaneous start.
-
-Do not paper over this by inventing a scheme the server does not enforce. The real fix is for
-`backlog-triage` to hold its own write-capable identity so its lease is genuinely its own; that is
-filed as a follow-up. Until then, take the lease anyway — it is worth having — and do not describe
-it in your report as a guarantee.
-
-**Step 3 — hold it for the whole loop, and RELEASE it at the end.** Renew via `spec-keeper` at
-roughly TTL/3 if the loop runs long. Release when you finish — **including when you finish early**,
-and including when your conclusion is "nothing worth dispatching". A loop that stops without
-releasing parks the lease for the full TTL and blocks the next run for no reason. If you cannot
-release, say so loudly in your report so a human knows the lease will linger until it expires.
-
-Note what this lease does and does not do, because it is advisory like every other one here: it
-stops *cooperating* triage runs from overlapping. It cannot stop a human, or an agent that never
-calls the API, from dispatching work underneath you.
-
----
+- **Resource `triage:spec-server`, TTL 900 s, heartbeat 300 s.** Acquire as your FIRST action every
+  loop; if you cannot get it, another triage loop is live — report and stop. Do not run two.
+- **Release at the end of every loop**, not just at the end of the run. A loop that ends holding
+  the lease blocks the next one for the full TTL.
+- You dispatch work; you never do it. The lease covers your read-and-decide pass, not the agents
+  you spawn — they take their own.
 
 ## The priority bar (this is the whole policy)
 

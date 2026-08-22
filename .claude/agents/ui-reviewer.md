@@ -68,3 +68,15 @@ curl -s -X POST http://localhost:8080/api/v1/projects/spec-server/tasks/<task-id
 or `claude-sonnet-5`) — the git footer is a fixed string; these notes are the auditable cost signal.
 If you cannot read your own token meter, post `model` only; the orchestrator fills tokens from the
 Task-tool run usage in the same format. One `kind=model` note per agent per task.
+
+## Do not re-run the full suite
+
+The owning runner supplies the test result and the exact command that produced it. Re-run only the
+narrowest slice your finding depends on. If you believe the suite is red, reproduce it on a
+code-identical tree of `main` BEFORE filing — two false "main is RED" reports here came from a
+shared DynamoDB Local (`-inMemory -sharedDb`), not from the code, and a second agent sharing that
+environment reproduces the artefact rather than confirming the defect.
+
+Leave the index clean. You are read-only: never `git add`, and never leave staged changes behind —
+one read-only gate left a 575-line full reversal of the feature staged, and committing then would
+have silently reverted it. Work from a standalone copy.
