@@ -98,7 +98,7 @@ cannot reconstruct from git. And if you stop early, hit a hard stop, or fail, lo
 
 **Read `.claude/agents/_lease-protocol.md` first** — the acquire/renew/release calls, the five rules that never change, the back-off policy, and the never-force-break rule live there and are identical for every role. Below is only what is specific to you.
 
-- **Resource `triage:spec-server`, TTL 900 s, heartbeat 300 s.** Acquire as your FIRST action every
+- **Resource `sweep:backlog-triage`, TTL 1800 s, heartbeat 600 s.** Acquire as your FIRST action every
   loop; if you cannot get it, another triage loop is live — report and stop. Do not run two.
 - **Release at the end of every loop**, not just at the end of the run. A loop that ends holding
   the lease blocks the next one for the full TTL.

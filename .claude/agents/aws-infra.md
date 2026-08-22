@@ -21,8 +21,8 @@ is not. Before starting, confirm no other wave is in flight.
   (`infra/terraform/backend.tf:86-105`) already serialises it. A second mutex over the same
   operation buys nothing and adds lock-ordering hazard.
 - **Transient path (per-branch/PR preview envs via CLI/boto3): lease it.** Resource
-  `infra:preview:<env-name>`, TTL 900 s, heartbeat 300 s. Nothing else serialises these.
-- Release before you hand off to deploy-coordinator — never hold `infra:*` while it wants
+  `preview-env:<branch>`, TTL 900 s, heartbeat 300 s. Nothing else serialises these.
+- Release before you hand off to deploy-coordinator — never hold `preview-env:*` while it wants
   `deploy:prod` (rank order `deploy` 0 < `infra` 1, so holding infra while requesting deploy
   inverts it).
 

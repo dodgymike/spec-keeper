@@ -37,7 +37,10 @@ Getting these wrong is worse than not leasing at all.
    — a second mutex buys nothing and adds lock-ordering hazard), data migrations (idempotent
    conditional writes dominate a lease: they survive a crash mid-run, a lease does not),
    `AGENT_LOG.md` / `DECISIONS.md` / `*_DEEPDIVE.md` (`merge=union` makes appends commutative), and
-   the backlog itself (`claim-next` already gives exactly one winner). `AGENT_MUTEX_DEEPDIVE.md`
+   the backlog itself (`claim-next` already gives exactly one winner). **Per-file `path:` locks are
+   unsound** — a `git checkout` or `git stash` touches every file at once, so a per-file lease gives
+   false confidence; use one worktree per agent instead. (`path` still has a rank in rule 3 for the
+   rare non-git resource, not as licence to lock source files.) `AGENT_MUTEX_DEEPDIVE.md`
    §6.3 covers where a lease is the WRONG answer.
 3. **Hold at most ONE lease at a time** — with one lease, deadlock is impossible. If two are
    genuinely unavoidable, acquire in ascending rank (`deploy` 0 · `infra` 1 · `migration` 2 ·
@@ -73,9 +76,12 @@ Getting these wrong is worse than not leasing at all.
 2. If `expires_at` is already past, retry ONCE immediately — you will steal it. Acquire enforces
    expiry inline.
 3. Otherwise back off: honour `Retry-After` if present, else jittered exponential from 5 s capped
-   at 60 s. Then report and stop rather than looping forever:
+   at 60 s. **Never poll faster than once per 5 s** (the per-principal throttle is 120 req / 10 s),
+   and cap the total wait at `min(time until expires_at, 10 minutes)`. Then report and stop rather
+   than looping forever:
    ``BLOCKED on resource lease `<resource>`, held by `<holder>` until `<expires_at>`.``
 4. **Force-break is admin-only and is not yours.** Escalate to the user instead.
+5. **Never proceed without the lease "just this once"** — that is exactly the behaviour it prevents.
 
 ## If `/locks` appears to be missing
 

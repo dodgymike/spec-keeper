@@ -22,13 +22,16 @@ consume as their interface contract.
 
 ## The agent chain
 
+**spec-keeper is the ONLY agent that mutates task state.** Everyone else reads the backlog and
+asks spec-keeper to claim, complete, or file.
+
 The roster and each agent's purpose live in `.claude/agents/*.md` frontmatter, which the harness
 already lists for you — this file does not restate it. What it defines is the **contract between
 them**.
 
 For ANY code change: **spec-keeper → implementer → reviewer → security → integrator** is
-MANDATORY. reviewer and security are never skippable; skipping anything else requires an explicit
-one-line justification in `AGENT_LOG.md`.
+MANDATORY. reviewer and security are never skippable on a code change (T1 and up); skipping
+anything else requires an explicit one-line justification in `AGENT_LOG.md`.
 
 **Which gates run beyond those is TIERED by the change** — see `.claude/agents/_change-tiers.md`.
 Every change used to run the same 5–8 gates, which is right for a storage adapter and wasteful for
@@ -39,7 +42,7 @@ wins:
 | Tier | Floor trigger | Gates |
 |---|---|---|
 | **T0** | docs/comments/logs only | reviewer |
-| **T1** | any other code change | + security |
+| **T1** | any other change not confined to docs/comments/logs — the catch-all, including `infra/**`, CI, `CLAUDE.md` and `.claude/agents/**` | + security |
 | **T2** | new/changed route, param, response field, status code, header, env var, CLI flag | + test-engineer + documentation |
 | **T3** | `app/storage/**`, `app/models.py`, migrations, `app/services.py`, auth/signup, or any concurrency primitive in the diff | + data-reviewer + reliability-reviewer |
 
@@ -136,7 +139,8 @@ For actions needing permission repeatedly, write a script and ask permission onc
 - `git status --porcelain` is EMPTY. Every new file is `git add`ed or `.gitignore`d.
 - No scratch in the repo: temp goes under `/tmp` or an ignored `/scratch/`, never tracked.
 - The task is actually `status=done` on the server — not merely "suggested".
-- One logical commit per task, footer `Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>`.
+- One logical commit per task, with a descriptive message **+ a short tldr**, footer
+  `Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>`.
 - reviewer AND security actually ran (or a recorded justification). A deferred `[SECURITY-REVIEW]`
   tag is NOT a substitute.
 - **The surface a consumer reads mentions the feature, next to the thing it relates to** — a
@@ -173,7 +177,8 @@ the index, and prints only `file:line` — never the value, so the guard cannot 
 it found. It **fails closed**: no `.env`, or a missing/empty key, exits `2` rather than passing.
 `.env` is absent from every agent worktree, so the guard falls back to the **main** worktree's
 `.env`; on exit `2`, populate that file from `.env.example` rather than skipping the gate.
-(`PREFLIGHT_SKIP_REDACTION_GUARD=1` exists for the authorised history purge only.)
+(`PREFLIGHT_SKIP_REDACTION_GUARD=1` exists for
+debugging the guard itself, not for getting a commit past it.)
 
 It checks **ancestry only**, via `git merge-base --is-ancestor`. It deliberately does not use
 `git merge-tree` as a conflict pre-check — that is unreliable and has cleared a merge here that

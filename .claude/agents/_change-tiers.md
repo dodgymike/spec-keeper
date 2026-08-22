@@ -39,8 +39,13 @@ raise the tier and may never lower it below the floor.**
 |---|---|
 | **T3** | `app/storage/**`, `app/models.py`, migrations, `app/services.py`, `app/auth*`, `app/signup.py` — or the diff contains `version`/`If-Match`, `SKIP LOCKED`, `ON CONFLICT`, `ConditionExpression`, `TransactWriteItems`, a lock/fence path |
 | **T2** | a new or changed **route, request param, response field, status code, header, env var, or CLI flag** — i.e. anything a consumer or the OpenAPI document can see |
-| **T1** | any other change under `app/`, `ui/`, `scripts/`, `tests/` |
+| **T1** | any change not matching T2/T3 and not confined to docs, comments and logs — this is the catch-all, and it INCLUDES `infra/**`, `Dockerfile`, `docker-compose.yml`, CI workflows, `CLAUDE.md` and `.claude/agents/**` |
 | **T0** | nothing outside docs, comments, and logs |
+
+`CLAUDE.md` and `.claude/agents/**` are **T1 minimum** even though they ship no executing code: they
+define the gates themselves, so a change there can delete a security check. That is not
+hypothetical — the commit that introduced this file was labelled T0 while it rewrote the
+secrets-guard rule in `CLAUDE.md`, and reviewer caught it precisely because security had not run.
 
 **Escalators — any one of these forces T3 regardless of path**, because each has produced a defect
 here that the path-based floor did not predict:

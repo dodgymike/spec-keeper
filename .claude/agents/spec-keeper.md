@@ -61,10 +61,13 @@ Read `AGENTS_API.md` for the full recipe book. Confirm the server is up first:
 - **Single-task writes need NO lease.** `claim-next` already gives exactly one winner, and
   optimistic locking (`If-Match: "v<n>"` → 412) already protects an individual task mutation.
   Leasing per task is pure overhead.
+- **Do not lease "the backlog"** — that would serialise every agent and destroy the point of
+  skip-locked dequeue.
 - **A backlog-wide SWEEP does** — a bulk retag, a mass re-prioritisation, an import, a
-  reconciliation that reads-then-writes many tasks. Resource `backlog:spec-server`, TTL 900 s,
-  heartbeat 300 s. Without it two concurrent sweeps interleave and each sees a backlog the other
-  is halfway through rewriting.
+  reconciliation that reads-then-writes many tasks. Resource `sweep:backlog-reconcile`, TTL
+  **300 s**, heartbeat 100 s. Use `render:SPEC.md` instead when you are regenerating the mirror
+  rather than reconciling. Without it two concurrent sweeps interleave and each sees a backlog the
+  other is halfway through rewriting.
 - Release as soon as the sweep's last write lands — never across a report-writing pause.
 
 ## Definition of done (yours to enforce)

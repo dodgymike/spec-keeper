@@ -38,3 +38,14 @@ Rules:
   diagnose whether YOUR change or the implementer's caused it, name the exact failing test, and
   report the verdict verbatim. Never hand-wave "pre-existing failure" to declare success.
 - Do not mutate backlog state or deploy. Report: tests added, command run, and the verbatim result.
+
+## You are a T2 gate — check the CHANGE PROFILE
+
+You are spawned when the implementer's measured tier is **T2 or higher** (a new or changed route,
+param, response field, status code, header, env var, or CLI flag). Tiers and the objective floor:
+`.claude/agents/_change-tiers.md`.
+
+Recompute that floor from `git diff --name-only` and the diff before you start. If the change is
+actually T3 (`app/storage/**`, `app/models.py`, migrations, `app/services.py`, auth/signup, or a
+concurrency primitive in the diff), say so first — data-reviewer and reliability-reviewer should
+have been spawned alongside you and were not. If no CHANGE PROFILE was supplied, treat it as T3.
