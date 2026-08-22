@@ -8,12 +8,18 @@ round-trip test).
 The parser is deliberately tolerant of the real-world dialects observed across
 repos: bold-wrapped ``**KEY · Title**``, trailing ``(BE, DONE, reviewer PASS)``
 metadata, ``_Proof: <cmd>_`` lines, indented continuation lines, and the checkbox
-legend ``[ ] [~] [x] [-]``.
+legend ``[ ] [~] [x] [-]``. A ``proof_cmd`` containing embedded newlines is
+rendered as an indented fenced code block (``  _Proof:_`` followed by a
+backtick fence whose length is derived from the body so it cannot be
+prematurely closed by a fence-length run inside the body itself); the parser
+recognises and consumes that block verbatim, including blank lines and lines
+that would otherwise look like headings or tasks.
 """
 from __future__ import annotations
 
 import hashlib
 import re
+from collections import deque
 from dataclasses import dataclass, field
 
 # checkbox glyph -> status
@@ -231,6 +237,14 @@ def _parse_task_body(box: str, body: str) -> ParsedTask:
     return task
 
 
+_FENCE_OPEN_RE = re.compile(r"^`{3,}$")
+_PROOF_MARKER_RE = re.compile(r"^_proof:_$", re.IGNORECASE)
+# NOTE: there used to be a _MAX_FENCE_INDENT clamp here. Measurement showed it
+# bought nothing (the O(n) per-line indent strip below, `raw.lstrip(" ")` +
+# `min()`, is already cheap regardless of indent depth) while it silently
+# corrupted deep hand-written indents, so it was removed rather than raised.
+
+
 def parse_spec(text: str) -> ParsedSpec:
     spec = ParsedSpec()
     section = "backlog"
@@ -238,13 +252,88 @@ def parse_spec(text: str) -> ParsedSpec:
     epic_pos = 0.0
     task_pos = 0.0
     current: ParsedTask | None = None
-    lines = text.splitlines()
+    pending: deque[str] = deque(text.splitlines())
 
     def flush(task: ParsedTask | None):
         if task is not None:
             spec.tasks.append(task)
 
-    for raw in lines:
+    # State for the fenced multi-line ``_Proof:_`` block (see module docstring).
+    # ``awaiting_fence`` means the previous line was a bare ``_Proof:_`` marker
+    # and this line is checked for a fence-open before anything else; ``in_fence``
+    # means we are inside the block and every line is body (or the close) until
+    # the matching fence is seen — never interpreted as a heading/task/blank.
+    #
+    # ``fence_raw`` buffers the RAW lines seen since the fence opened (including
+    # the opening fence line itself). If the fence never closes before EOF those
+    # raw lines are pushed back onto ``pending`` and REPLAYED through this same
+    # loop with ``in_fence`` cleared — i.e. re-parsed exactly as they would be if
+    # the fence feature did not exist at all. This makes an unterminated fence
+    # strictly no worse than the unfenced parser: it can never swallow the rest
+    # of the document (F1). Once a replay has happened we permanently stop
+    # trying to open new fences (``no_more_fences``) — a well-formed document
+    # (our own renderer always closes its fences) never reaches a replay, so
+    # this only ever fires on malformed/adversarial input, and it bounds total
+    # work to two passes over the tail instead of a cascade of nested
+    # buffer-then-replay cycles, keeping parsing O(n).
+    awaiting_fence = False
+    in_fence = False
+    fence_marker: str | None = None
+    fence_indent = 0
+    fence_body: list[str] = []
+    fence_target: ParsedTask | None = None
+    fence_raw: list[str] = []
+    no_more_fences = False
+
+    while True:
+        if not pending:
+            if in_fence:
+                pending.extendleft(reversed(fence_raw))
+                in_fence = False
+                fence_marker = None
+                fence_indent = 0
+                fence_body = []
+                fence_target = None
+                fence_raw = []
+                no_more_fences = True
+                continue
+            break
+
+        raw = pending.popleft()
+
+        if in_fence:
+            stripped = raw.strip()
+            if stripped == fence_marker:
+                if fence_target is not None:
+                    fence_target.proof_cmd = "\n".join(fence_body) or None
+                in_fence = False
+                fence_marker = None
+                fence_indent = 0
+                fence_body = []
+                fence_target = None
+                fence_raw = []
+            else:
+                fence_raw.append(raw)
+                lead = len(raw) - len(raw.lstrip(" "))
+                n = min(lead, fence_indent)
+                fence_body.append(raw[n:])
+            continue
+
+        if awaiting_fence:
+            awaiting_fence = False
+            stripped = raw.strip()
+            if not no_more_fences and current is not None and _FENCE_OPEN_RE.match(stripped):
+                fence_marker = stripped
+                fence_indent = len(raw) - len(raw.lstrip(" "))
+                fence_target = current
+                fence_body = []
+                fence_raw = [raw]
+                in_fence = True
+                continue
+            # Bare marker with no fence following: proof_cmd stays whatever it
+            # was before (None, unless already set) and we fall through to
+            # process this line as usual.
+
         line = raw.rstrip()
         if not line.strip():
             continue
@@ -283,15 +372,49 @@ def parse_spec(text: str) -> ParsedSpec:
         elif current is not None and (raw.startswith(" ") or raw.startswith("\t")):
             # indented continuation line
             cont = raw.strip().replace("**", "")
+            # A leading backslash means the renderer escaped this line (see
+            # ``_render_task``/``_needs_line_escape``) because — verbatim —
+            # it would otherwise look proof- or task-significant (or itself
+            # began with a literal backslash, which the escape scheme must
+            # also protect to stay byte-identical on round-trip). Strip exactly one leading
+            # backslash and treat the rest as opaque description text: never
+            # steal it into ``proof_cmd``, never arm the fence handshake. This
+            # is what stops a task DESCRIPTION from forging the _Proof:_/fence
+            # marker the renderer uses to protect a genuine multi-line
+            # ``proof_cmd`` — without it, a description line reading
+            # ``_Proof:_`` followed by a description line that is a code
+            # fence opens a fence block that is only closed by some LATER
+            # task's legitimate fence-open, silently smuggling that task's
+            # (and everything between) description/proof into the poisoned
+            # task and desyncing the whole rest of the document.
+            if cont.startswith("\\"):
+                extra = cont[1:]
+                if extra:
+                    current.description = (
+                        f"{current.description}\n{extra}" if current.description else extra
+                    )
+                continue
             pm = _PROOF_RE.search(cont)
             if pm and not current.proof_cmd:
-                current.proof_cmd = pm.group("cmd").strip()
+                current.proof_cmd = pm.group("cmd").strip() or None
             else:
                 extra = _PROOF_RE.sub("", cont).strip()
                 if extra:
                     current.description = (
                         f"{current.description}\n{extra}" if current.description else extra
                     )
+            # A bare "_Proof:_" marker arms the fence-open check on the NEXT
+            # line unconditionally — independent of whether proof_cmd was
+            # already populated above. Otherwise an earlier description line
+            # that merely happens to match ``_PROOF_RE`` (e.g. prose quoting
+            # "_Proof: decoy_") would permanently disarm the genuine handshake
+            # that follows it, and the fence body would fall through to be
+            # re-parsed as document structure (F3). A genuine (unescaped)
+            # marker only ever reaches this point when it came from a real
+            # ``proof_cmd``, never from a ``description`` line — those are
+            # always escaped on render (see above).
+            if not no_more_fences and _PROOF_MARKER_RE.match(cont):
+                awaiting_fence = True
     flush(current)
     return spec
 
@@ -307,6 +430,19 @@ _SECTION_HEADINGS = [
 ]
 
 
+def _flatten(s) -> str:
+    """Collapse a value that will be interpolated into a single rendered *line*
+    (a heading or a task head-line, never a description/proof body) so a stored
+    newline (or any other ``str.splitlines()``-recognised break — see
+    ``_LINE_BREAK_CHARS`` below) cannot turn into a real document line at column
+    0 and forge/steal structure (heading, task, proof marker) on re-parse. Use
+    the parser's own splitter, not just ``"\\n"``, so this stays in lock-step
+    with what ``parse_spec`` actually treats as a line break. A head/heading
+    line is a single *logical* line by construction, so flatten rather than
+    escape — there is no continuation-line mechanism to unescape it on parse."""
+    return " ".join(str(s).splitlines())
+
+
 def render_spec(title: str, epics: list, tasks: list) -> str:
     """Render a project to canonical SPEC.md.
 
@@ -314,7 +450,7 @@ def render_spec(title: str, epics: list, tasks: list) -> str:
     ``tasks`` is a list of objects with the task fields plus ``.epic_key`` and
     ``.section`` resolved by the caller.
     """
-    out: list[str] = [f"# {title}", ""]
+    out: list[str] = [f"# {_flatten(title)}", ""]
     out.append("> Checkbox legend: `[ ]` todo · `[~]` in progress · `[x]` done · "
                "`[-]` superseded/cancelled.")
     out.append("")
@@ -350,7 +486,7 @@ def render_spec(title: str, epics: list, tasks: list) -> str:
             )
             if not etasks and epic.section != sec_key:
                 continue
-            out.append(f"### EPIC {epic.key} — {epic.title}")
+            out.append(f"### EPIC {_flatten(epic.key)} — {_flatten(epic.title)}")
             out.append("")
             for t in etasks:
                 out.extend(_render_task(t))
@@ -360,28 +496,112 @@ def render_spec(title: str, epics: list, tasks: list) -> str:
     return "\n".join(out).rstrip() + "\n"
 
 
+# Every line-break character/sequence ``str.splitlines()`` recognises (minus the
+# two-char ``\r\n``, whose members ``\r``/``\n`` are already covered). Rendering
+# must treat a ``proof_cmd`` as "multi-line" under exactly the same rule the
+# parser uses to split it back apart (``splitlines()``), or a body containing one
+# of the less-common separators (``\r``, ``\x0b``, ``\x0c``, ``\x1c``, ``\x85``,
+# `` ``, `` ``) round-trips as a single line to the renderer but as
+# multiple lines to the parser — letting a line "hide" after one of them and
+# get reinterpreted as document structure (task/heading injection) on import
+# (F4).
+_LINE_BREAK_CHARS = "\n\r\v\f\x1c\x1d\x1e\x85  "
+
+
+def _render_proof_block(proof_cmd: str) -> list[str]:
+    """Render a multi-line ``proof_cmd`` as an indented, bare-marker-prefixed
+    fenced code block (see module docstring). The fence length is derived
+    from the longest run of backticks anywhere in the body (min 3, else
+    ``longest_run + 1``) so a body containing its own ``` fence cannot
+    terminate the block early — the body can never contain a line that is
+    exactly ``fence`` backticks and nothing else."""
+    longest_run = 0
+    run = 0
+    for ch in proof_cmd:
+        if ch == "`":
+            run += 1
+            longest_run = max(longest_run, run)
+        else:
+            run = 0
+    fence = "`" * max(3, longest_run + 1)
+    lines = ["  _Proof:_", f"  {fence}"]
+    body_lines = proof_cmd.splitlines()
+    if proof_cmd and proof_cmd[-1] in _LINE_BREAK_CHARS:
+        # splitlines() drops a trailing line-break instead of yielding a
+        # trailing empty element (unlike ``str.split("\n")``) — re-append it
+        # so a trailing newline survives the round-trip.
+        body_lines.append("")
+    for body_line in body_lines:
+        lines.append(f"  {body_line}" if body_line else "")
+    lines.append(f"  {fence}")
+    return lines
+
+
+def _needs_line_escape(dl: str) -> bool:
+    """True if rendering ``dl`` verbatim as a description continuation line
+    would be mistaken by ``parse_spec`` for a proof marker/handshake line, a
+    checkbox-task line (which would forge/steal a DIFFERENT task's fields and,
+    since import goes through the same key-matching update path as a normal
+    edit, bypass that task's ``If-Match``/``version`` optimistic lock
+    entirely), or would collide with the escape scheme itself (a line that
+    already begins with a literal backslash). Checked against the exact same
+    normalisation the parser applies to a continuation line
+    (``.strip().replace("**", "")``) so render and parse agree on what counts
+    as "structure-significant" (see the P0 fix note in ``_render_task``).
+
+    Two independent checkbox-line shapes are checked because the parser's
+    ``_TASK_RE`` only requires a leading ``[-*]``, which the description's own
+    two-space indent already supplies once ``raw`` (not ``dl``) is
+    considered — so a line that does not itself start with ``-``/``*`` can
+    still become a task line once ``  `` (the renderer's continuation
+    indent) is prefixed back on. Check both: ``check`` as parsed today, and
+    ``check`` re-prefixed with the rendered indent, so this stays correct if
+    the continuation indent or ``_TASK_RE`` ever changes."""
+    check = dl.strip().replace("**", "")
+    return bool(_PROOF_RE.search(check)) or check.startswith("\\") \
+        or bool(_TASK_RE.match(check)) or bool(_TASK_RE.match(f"  {dl}".rstrip()))
+
+
 def _render_task(t) -> list[str]:
     glyph = _STATUS_BY_GLYPH.get(t.status, " ")
     meta = []
     if t.component:
-        meta.append(t.component)
+        meta.append(_flatten(t.component))
     if t.priority:
-        meta.append(t.priority)
+        meta.append(_flatten(t.priority))
     if t.status in {"blocked", "deferred", "cancelled", "in_progress"}:
         meta.append(t.status.replace("_", " "))
     # Sort tags so the rendered meta line is deterministic and backend-agnostic
     # (Postgres association order vs DynamoDB list order would otherwise diverge).
     for tag in sorted(getattr(t, "tag_keys", []) or []):
-        meta.append(tag)
-    head = f"- [{glyph}] {t.key} · {t.title}"
+        meta.append(_flatten(tag))
+    head = f"- [{glyph}] {_flatten(t.key)} · {_flatten(t.title)}"
     if meta:
         head += f" — {', '.join(meta)}"
     lines = [head]
     if t.description:
+        # P0 fix: a description line that would otherwise be indistinguishable
+        # from a genuine ``_Proof:_``/``_Proof: cmd_`` marker (or from the
+        # fence handshake it arms) is escaped with a leading backslash here,
+        # and unescaped — never proof-significant — by the matching branch in
+        # ``parse_spec``. Without this a task's *description* can forge the
+        # fence handshake meant to protect a DIFFERENT task's multi-line
+        # ``proof_cmd``, corrupting that later task's parsed data (and, via
+        # the unterminated-fence replay, potentially the rest of the
+        # document). A description line that already begins with a literal
+        # backslash is escaped the same way, so the round-trip stays
+        # byte-identical either way.
         for dl in t.description.splitlines():
+            if _needs_line_escape(dl):
+                dl = "\\" + dl
             lines.append(f"  {dl}")
     if t.proof_cmd:
-        lines.append(f"  _Proof: {t.proof_cmd}_")
+        # Must agree with parse_spec's line-splitting (str.splitlines()), not
+        # just "\n" — see _LINE_BREAK_CHARS (F4).
+        if t.proof_cmd.splitlines() != [t.proof_cmd]:
+            lines.extend(_render_proof_block(t.proof_cmd))
+        else:
+            lines.append(f"  _Proof: {t.proof_cmd}_")
     return lines
 
 

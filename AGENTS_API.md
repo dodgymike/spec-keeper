@@ -771,7 +771,33 @@ curl -s -X POST $B/projects/corsearch/export/diff \
 
 The parser understands the observed dialects: `[ ] [~] [x] [-]` checkboxes, `**KEY · Title**`,
 epic headings (`### EPIC NAME — desc`), trailing `(BE, P0, blocked)` metadata, and `_Proof: <cmd>_`
-lines. Tasks are keyed by their human ID, so import upserts rather than duplicates.
+lines — plus, for a `proof_cmd` containing embedded newlines, a fenced `_Proof:_` block instead of
+the single-line form:
+
+    - [x] KEY · Title
+      _Proof:_
+      ```
+      T=$(mktemp -d); git archive HEAD | tar -x -C "$T"
+      cd "$T"
+      ```
+
+The fence is long enough to swallow any ```` ``` ```` already in the body, so blank lines, `## `, and
+`- [ ] ` inside it stay inert; a single-line `proof_cmd` keeps rendering as `_Proof: <cmd>_`.
+Tasks are keyed by their human ID, so import upserts rather than duplicates. A `description` line
+that reads `_Proof:_` (or `_Proof: <cmd>_`, any casing, bold or not) is parser-significant — it is
+escaped with a leading `\` on export and unescaped on import — so a task's own description can never
+forge the `_Proof:_`/fence handshake that protects a *different* task's multi-line `proof_cmd`. The
+same escape also covers a description line shaped like a checkbox task (`- [x] KEY · Title ...`),
+which would otherwise be parsed as a *different* task's head line — mutating that task's key,
+title, status, priority, component and tags on the next import with no `If-Match`/`version` check
+and no event attributable to the planter. Separately, every stored free-text value interpolated
+into a rendered *heading or task head-line* — project name, epic key/title, task
+key/title/component/priority, and each tag — is newline-flattened (embedded line breaks
+collapsed to spaces) on export, so a stored value containing a newline can never become a
+spoofed document line (a fabricated task, a forged proof, or a task dropped from the parse) at
+column 0. (A hand-written `description` line that begins with a literal `\` has that one
+backslash consumed on import — the accepted trade-off of reusing `\` as the escape marker
+above.)
 
 **Import is robust for a full-sized backlog (PORT-6).** Writes are batched (Postgres bulk upsert;
 DynamoDB `BatchWriteItem`), so a real ~1,500-task `SPEC.md` imports in a couple of seconds on both
