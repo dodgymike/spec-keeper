@@ -56,7 +56,9 @@ touching a file the brief did not name.
 Independent of tier, **by path**: **UI** (`ui/**`) → ui-reviewer · **AWS infra** → aws-infra
 (mutate) and deploy-coordinator (deploy); never `terraform apply` from a generic agent.
 
-Use **feature-runner**, not a generic agent, for anything touching app code. Skills live in
+Use **feature-runner**, not a generic agent, for anything touching app code, `CLAUDE.md`, or
+`.claude/agents/**` — otherwise a change authored directly by an orchestrator emits no CHANGE
+PROFILE and spawns no gates, leaving the integrator as the only backstop. Skills live in
 `.claude/skills/` (**presentation-slides** — 16:9 matplotlib slides explaining the system).
 
 **Run independent gates concurrently** — reviewer, security, data-reviewer, reliability-reviewer
@@ -141,7 +143,9 @@ For actions needing permission repeatedly, write a script and ask permission onc
 - The task is actually `status=done` on the server — not merely "suggested".
 - One logical commit per task, with a descriptive message **+ a short tldr**, footer
   `Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>`.
-- reviewer AND security actually ran (or a recorded justification). A deferred `[SECURITY-REVIEW]`
+- reviewer ran, and **security ran on every T1-and-up change** (T0 = docs/comments/logs only, and
+  never a file pinned T1 by `_change-tiers.md`). The tier determines the required set; it is NOT
+  itself the justification for skipping a gate that tier requires. A deferred `[SECURITY-REVIEW]`
   tag is NOT a substitute.
 - **The surface a consumer reads mentions the feature, next to the thing it relates to** — a
   dry-run beside the destructive operation it guards; a new error code inside the recipe for the
@@ -306,7 +310,9 @@ Which primitive to reach for is above. What the server does **not** enforce mech
   plus the region is what lets an outsider reconstruct a resource ARN (e.g. the cost-alerts SNS
   topic) with zero reconnaissance. Write `$AWS_ACCOUNT_ID` in docs/logs/deep-dives; Terraform
   derives it from `data.aws_caller_identity.current.account_id` (`infra/terraform/main.tf:38`),
-  never a literal.
+  never a literal. **Enforced mechanically** by `scripts/redaction_guard.sh` via the pre-flight
+  above — prose alone was not enough: it regressed twice within hours of landing, once by the very
+  commit whose message announced it.
 - **Keep the Cognito user-pool id and app-client ids out of tracked files.** Write
   `$COGNITO_USER_POOL_ID` / `$COGNITO_UI_CLIENT_ID`; the real values live in `.env`
   (`COGNITO_USER_POOL_ID`, `POOL_ID` — `POOL_ID` takes precedence; both are read by
@@ -331,6 +337,14 @@ Which primitive to reach for is above. What the server does **not** enforce mech
   `client_credentials` clients were retired. Credentials live in the `agent-credentials` Secrets
   Manager secret (`{"pool_id", "client_id", "region", "users": {"<name>": {"password",
   "groups"}}}`) — **never** in the repo, `*.tfvars`, terraform outputs, or git.
+- **Known unfixed / operator-gated (the backlog is authoritative — check the id, not this list):**
+  `ea07734c` — a malformed `SRC_DATABASE_URL` prints the DSN **including the password** in an
+  uncaught traceback; the only known path where a real credential reaches a console. `5582e608` —
+  the Cloudflare WAF 403s task bodies containing shell-shaped text; the fix is a rule change on
+  public infrastructure and needs explicit operator authorisation. `529bb4e9` — priority disputed
+  between gates; **a human decides, do not re-litigate it agent-side.** A git-history rewrite to
+  purge the published identifiers was proposed and the operator **DECLINED** it
+  (`DECISIONS.md` `DEC-SEC-HISTORY`) — do not propose one again.
 - The optional `API_KEYS` bearer auth is for shared deployments; the default (empty) is local-only.
 - **SQL must stay parameterized** (SQLAlchemy core / bound params) — never string-format user input
   into SQL. The security agent flags any raw f-string SQL with user data. The DynamoDB adapter

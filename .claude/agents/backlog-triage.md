@@ -98,8 +98,20 @@ cannot reconstruct from git. And if you stop early, hit a hard stop, or fail, lo
 
 **Read `.claude/agents/_lease-protocol.md` first** — the acquire/renew/release calls, the five rules that never change, the back-off policy, and the never-force-break rule live there and are identical for every role. Below is only what is specific to you.
 
-- **Resource `sweep:backlog-triage`, TTL 1800 s, heartbeat 600 s.** Acquire as your FIRST action every
-  loop; if you cannot get it, another triage loop is live — report and stop. Do not run two.
+- **Resource `sweep:backlog-triage`, TTL 1800 s, heartbeat 600 s.** FIRST action every loop:
+  **read it** (`GET .../locks/sweep%3Abacklog-triage`), then acquire.
+- **Know exactly how strong this is, because it is weaker than it looks.** `holder` is derived from
+  the *token*, and every triage run delegates to the same `spec-keeper` identity — so to the server
+  two concurrent triage runs are the **same holder**, and the second acquire returns **200** (the
+  documented idempotent re-acquire), **not 409**. Verified against the live API. So:
+  - **The step-1 read is the real gate, and it can race.** Two runs that read "free" in the same
+    instant both proceed; the acquire will not stop the second.
+  - **A 409 is still authoritative when it happens** — a genuinely different identity (a human,
+    `aws-infra`, a deploy wave) holds it. Stop.
+  - This is **advisory coordination between well-behaved sequential runs**, not mutual exclusion.
+  Stop if the step-1 read shows a live lease, or if the acquire 409s. Do not paper over this with a
+  scheme the server does not enforce, and never describe it in your report as a guarantee. The real
+  fix — `backlog-triage` holding its own write-capable identity — is filed as a follow-up. Do not run two.
 - **Release at the end of every loop**, not just at the end of the run. A loop that ends holding
   the lease blocks the next one for the full TTL.
 - You dispatch work; you never do it. The lease covers your read-and-decide pass, not the agents

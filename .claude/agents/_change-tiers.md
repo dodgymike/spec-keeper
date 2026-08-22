@@ -42,8 +42,13 @@ raise the tier and may never lower it below the floor.**
 | **T1** | any change not matching T2/T3 and not confined to docs, comments and logs — this is the catch-all, and it INCLUDES `infra/**`, `Dockerfile`, `docker-compose.yml`, CI workflows, `CLAUDE.md` and `.claude/agents/**` |
 | **T0** | nothing outside docs, comments, and logs |
 
-`CLAUDE.md` and `.claude/agents/**` are **T1 minimum** even though they ship no executing code: they
-define the gates themselves, so a change there can delete a security check. That is not
+`CLAUDE.md`, `.claude/agents/**`, `.env.example`, `.gitignore`, `.gitattributes`, `*.tfvars*` and
+`scripts/*guard*` / `scripts/*preflight*` are **T1 minimum** regardless of how docs-like they look.
+The first two define the gates themselves, so a change there can delete a security check; the rest
+are where a credential or an exclusion rule actually lands — `.env.example` documents the knobs and
+is named in `backlog-triage.md` as a place a credential must never reach, and the redaction guard
+covers only four known identifiers, so a password in one of them would otherwise merge with no
+security reader at all. That is not
 hypothetical — the commit that introduced this file was labelled T0 while it rewrote the
 secrets-guard rule in `CLAUDE.md`, and reviewer caught it precisely because security had not run.
 

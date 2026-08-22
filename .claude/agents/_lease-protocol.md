@@ -20,6 +20,13 @@ Against the **deployed** server use the sanctioned in-process helper and **drop 
 refreshes the token itself. Never shell out to print a token into your transcript, shell history or
 `ps` argv — `scripts/agent_token.py` deliberately never prints one.
 
+**The resource string IS the lock identity — the server does no normalisation.** `triage:backlog`
+and `Sweep:Backlog-Triage` are *different* locks that coordinate nothing, and both acquires return
+201. Copy the key from your role definition byte-for-byte; never invent, re-prefix or re-case one.
+(`AGENTS_API.md:425-431`.) This is not hypothetical: the commit that extracted this file silently
+rewrote three keys, and two agents would have swept the same backlog concurrently with both leases
+reporting success.
+
 Keep the `fence` from the response: `renew` and `release` both require it, and it is what stops a
 stale holder extending or dropping a lease somebody else already took.
 
