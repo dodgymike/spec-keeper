@@ -6051,3 +6051,80 @@ paginated `GET /projects/spec-server/tasks`) before creating it; none overlapped
 `/home/mike/source/wt/spec-keeper-backlog-sweep`, base `main@5779037`,
 `scripts/worktree_preflight.sh` exit 0 (redaction guard also clean). No code changed; no
 application tests run (bookkeeping only, per role). Not merged — that is the integrator's call.
+
+## 2026-08-22 — feature-runner — task `a37bba55` (P1): a multi-line scalar field can no longer break the markdown export
+
+**Branch** `agent/specmd-multiline-proof`, worktree `/mnt/sdb4/mike/mike/work/wt-specmd-k`, base
+`main@ae5a197`, commit `9437e70`. `scripts/worktree_preflight.sh` exit 0 (redaction guard clean).
+NOT merged — that is the integrator's call.
+
+**The defect.** `app/specmd.py:384` rendered `_Proof: {proof_cmd}_` with one f-string, indenting only
+the first line. Reproduced deterministically: 2 stray column-0 lines, a `## ` body line re-read as a
+SECTION HEADING, a `- [ ] ` body line re-read as a PHANTOM TASK (`AUTO-e5f110`), and `proof_cmd`
+returning as `None` with its first line stranded in `description`. Silent data loss on
+export→import — the class `70f4c62` already fixed once ("corrupted the DB in place").
+
+**Scope correction, recorded because the original report was half wrong.** The field report claimed
+"any multi-line field, not only proof_cmd — description and note bodies have the same exposure".
+`description` has NO column-0 exposure (`app/specmd.py:380-382` indents per line; verified, zero
+offenders). But the broad claim was *more* right than credited: `render_spec` interpolates EIGHT
+values into lines and originally escaped one. The peer was wrong about the field and right about the
+class.
+
+**Three P0s were introduced by the fix itself and caught only by the gates.** (1) Render gated on
+`"\n" in ...` while parse splits with `splitlines()` — seven separators escaped the fence; proven on
+the real API, `"pytest -q\r- [x] EVIL-1 ..."` fabricated a task with attacker-chosen `status=done`.
+(2) A `description` could forge the `_Proof:_` handshake and hijack a LATER task's fence (202 tasks
+in → 1 out). (3) Only `proof_cmd` was escaped, so `title`/`key`/`component`/tags/epic/project still
+injected — this made the branch WORSE than base (4→1 vs base 4→4). All closed; the branch is now no
+worse than base on every field. A checkbox-shaped `description` line also mutated a *different* task,
+bypassing the `If-Match`/`version` lock with no ETag, no 412, no attributable event.
+
+**A claim of mine was refuted.** I asserted that with descriptions escaped, a renderer-produced
+document could no longer contain an unterminated fence. Security produced seven counterexamples, all
+`201`-accepted by the real API. Recorded because the fix's correctness rested on it.
+
+**Gate disagreement, resolved on evidence.** Security proposed abandoning a fence on a column-0
+task line; data-reviewer and reliability-reviewer both warned that "re-opens the hole the fence
+exists to close". I took the replay-at-EOF fix instead (strictly no-worse-than-base, no heuristic)
+and said why. Security later withdrew the suggestion. The `no_more_fences` latch was kept on
+reliability's measurement that without it a 4 MiB import is O(n²), ~2900s vs a 15s Lambda timeout.
+`_MAX_FENCE_INDENT` was removed after reviewer measured the clamp bought nothing (0.004s vs 0.004s)
+while corrupting deep hand-written indents.
+
+**Deliberate behaviour change:** a bare `_Proof:_` now yields `None`, not `""`. Required — the
+tentative value must not stick, or a later real `_Proof:` line is discarded, which regressed this
+repo's own `SPEC.md` PORT-1.
+
+**Tests.** 100 passed (33 `[dynamodb]`) across `tests/test_ports.py` + `tests/test_parity.py` on
+Postgres + DynamoDB Local. 19 tests added; every one demonstrated RED first — against pristine
+`main` where the defect pre-existed, and against a mutated scratch copy where it did not. The
+test-engineer twice refused to claim a red it had not observed, and reliability corrected one of its
+conclusions (all seven flatten sites are proven-exploitable, not defence-in-depth: payload
+`"Fix\n- [x] FORGED · Forged"` collapses all seven; base fails 14 of 35 payload×field cells,
+branch 0 of 35).
+
+**Gates.** reviewer, security, data-reviewer, reliability-reviewer — each returned
+CHANGES-REQUESTED and each re-verified to PASS. Storage adapters untouched; both call the same
+shared `render_spec`/`parse_spec`, so parity holds by construction and was confirmed by execution on
+both backends.
+
+**Consumer surface (definition-of-done).** `AGENTS_API.md`, existing section "Migrate a SPEC.md in
+and out (round-trip)", under the pre-existing sentence "The parser understands the observed
+dialects: … and `_Proof: <cmd>_` lines" (was line 773): added the fenced multi-line `_Proof:_` form
+with an example, the description-escaping contract, the newline-flattening contract for the eight
+head-line fields, and the note that a hand-written description line beginning with `\` loses that
+backslash. No new section — extended the paragraph the feature belongs to.
+
+**Process notes.** A `test_engineer` run dropped the reserved database on cleanup, producing 33
+spurious sqlalchemy errors that mimicked a code regression. `data-reviewer` then correctly REFUSED
+my instruction to share that database, citing the session-scoped `app` fixture's `drop_all()` on
+setup *and* teardown (`tests/conftest.py:107,113`) — my instruction was unsound and the gate was
+right to override it. Later gates each used their own database and port.
+
+**Follow-ups filed (13).** `6690e596` (P1, amended with a measured 3.00× `_render_proof_block`
+amplifier over the uncapped `proof_cmd` — ~2 MiB stored renders ~6 MiB and breaches the Lambda
+response cap), `b758c5e5` (P1, export markdown task ORDER differs across backends; importing the
+other order rewrote 12/12), `824f983c`, `3cbc7a9e`, `8a067d53` (raised P3→P2), `416a185c`,
+`4967aeac`, `cf1bdf44` (broadened to cover the render side), `5aa27622`, `9b41c8cd`, `0e85de5a`,
+`a6c98ab5`, `e46c2c30`, `1029c14c`.
