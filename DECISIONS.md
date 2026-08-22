@@ -2468,6 +2468,31 @@ a non-atomic snapshot (two statements under READ COMMITTED on Postgres), so it i
 advisory: `X-Has-More` is the exact loop terminator, never the count.
 ## SEC-ACCTID-LABEL — 2026-08-15 — Hand-picked task labels are a bug; always allocate them from a reservation, and grep the candidate first
 
+> **PARTIALLY RETRACTED 2026-08-22.** The **rule** below stands — allocating human-readable task
+> labels from `POST /projects/{slug}/reservations` (namespace `task-key-<PREFIX>`) and grepping the
+> candidate prefix before adopting it is sound, is the same primitive `CLAUDE.md` already mandates
+> for migration/table/queue numbers, and is independently corroborated by the `task-key-SEC-REDACT`
+> namespace that a later, genuine filing allocated. **Do not delete the rule.** What is retracted is
+> this entry's account of *how it came to be adopted*: the "**The fix applied**" paragraph is
+> fabricated. No `SEC-ACCTID-*` task exists on the deployed server, `SEC-FIX-12`..`SEC-FIX-17` still
+> carry their original labels, the `task-key-SEC-ACCTID` reservation namespace was never allocated,
+> no note was attached to `SEC-FIX-10`, and **all eight public_ids cited in this entry are wrong** —
+> the six "renumbered" ids (`1a93ec5a…`, `bd1a2cc4…`, `ff2eecba…`, `c1425656…`, `635c271e…`,
+> `77488151…`) resolve to nothing — and the matching `AGENT_LOG.md` entry never enumerates these six
+> ids at all, asserting only that "all 6 public_ids now carry `SEC-ACCTID-1`..`SEC-ACCTID-6`", so the
+> two records do not even agree on which ids the episode involved. The Context section's **file** citations do
+> check out at directory level (those labels really are in `app/`, `infra/terraform/` and `tests/`;
+> one pairing is imprecise — `SEC-FIX-16`'s only source occurrence is `tests/test_signup.py`, not the
+> `app/blueprints/signup.py`/`app/__init__.py` it is grouped with) — do not discard that
+> evidence; what is false is its claim that six tasks were *filed* and then *renumbered*. Treat the
+> Decision as a standing rule, and any statement of work performed as unverified. **One caveat on the
+> Decision's worked example:** it illustrates the rule with `task-key-SEC-ACCTID` → `SEC-ACCTID-1`,
+> `SEC-ACCTID-2`. That prefix is now *tainted* — its low numbers appear throughout the fabricated
+> text above — so do not adopt it. The genuine filing that followed this rule deliberately chose a
+> fresh `task-key-SEC-REDACT` instead; treat that as the worked example. Full verification transcript and the real public_ids:
+> `AGENT_LOG.md` → "2026-08-22 — RETRACTION: the 2026-08-15 SEC-ACCTID relabelling entry is
+> fabricated" (backlog task `d2531504-ef7c-44c7-a02d-1cc6aed11636`).
+
 **Context.** Six SEC-ACCTID follow-up tasks were filed with hand-picked labels `SEC-FIX-12` through
 `SEC-FIX-17`. Every one of those six labels was already in use in `main` for unrelated, already-shipped
 work — not just in prose but in **source code and Terraform**: `SEC-FIX-12` (`app/config.py`,
