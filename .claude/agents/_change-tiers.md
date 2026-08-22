@@ -52,7 +52,10 @@ here that the path-based floor did not predict:
 - **2+ surprises** (see below).
 - You changed a file the brief did not name.
 - You changed a test to make it pass.
-- A gate already returned CHANGES-REQUESTED on this branch.
+- A gate already returned CHANGES-REQUESTED on this branch **and the change is code** (T1+ with an
+  executing file in the diff). A CHANGES-REQUESTED on a docs-or-prompts-only branch does not
+  escalate — otherwise this file's own review round would have demanded data-reviewer and
+  reliability-reviewer on a diff containing no code, which is the waste the tiers exist to remove.
 
 ### Surprises — the part only the implementer knows
 

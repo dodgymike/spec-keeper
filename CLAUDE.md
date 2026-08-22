@@ -41,7 +41,7 @@ wins:
 
 | Tier | Floor trigger | Gates |
 |---|---|---|
-| **T0** | docs/comments/logs only | reviewer |
+| **T0** | docs/comments/logs only — but NOT `CLAUDE.md` or `.claude/agents/**`, see T1 | reviewer |
 | **T1** | any other change not confined to docs/comments/logs — the catch-all, including `infra/**`, CI, `CLAUDE.md` and `.claude/agents/**` | + security |
 | **T2** | new/changed route, param, response field, status code, header, env var, CLI flag | + test-engineer + documentation |
 | **T3** | `app/storage/**`, `app/models.py`, migrations, `app/services.py`, auth/signup, or any concurrency primitive in the diff | + data-reviewer + reliability-reviewer |

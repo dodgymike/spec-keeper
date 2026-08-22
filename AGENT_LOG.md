@@ -6209,3 +6209,67 @@ relations, one note — all via the deployed API (`https://api.spec.elasticninja
 rebase (`spec-keeper/specmd-review-followups` was created off a 41-commit-stale `main`; rebased onto
 current `main` before committing — `scripts/worktree_preflight.sh` OK afterward) are the only local
 changes; no implementer/reviewer/security chain applies since no source code changed.
+## 2026-08-22 — chore/context-efficiency: agent-context reduction + tiered gate chain
+
+**Branch** `chore/context-efficiency` (`28c98fa` → `8c5c2b8` → `8881c70`). No executing code: the
+diff is `CLAUDE.md` and 16 files under `.claude/agents/`.
+
+**What changed.** (1) `CLAUDE.md` 34,498 → ~23 KB and the lease protocol, previously duplicated
+across five agent definitions with no single owner, extracted to `.claude/agents/_lease-protocol.md`
+— net −25,002 bytes off every agent spawn. (2) The gate chain is now **tiered** by measured change
+complexity: `.claude/agents/_change-tiers.md` defines T0–T3, the implementer emits a CHANGE PROFILE
+computed from its own diff, and every gate plus the integrator recomputes the objective floor rather
+than trusting the declaration.
+
+**Consumer surface (CLAUDE.md definition-of-done).** The consumers of a workflow rule are `CLAUDE.md`
+and the agent definitions that execute it, and both were edited *in place*, not appended to:
+- `CLAUDE.md` → the pre-existing **"## The agent chain"** section, which already carried
+  "For ANY code change: spec-keeper → implementer → reviewer → security → integrator is MANDATORY".
+  The tier table and the "reviewer and security are never skippable on a code change (T1 and up)"
+  qualifier were added directly under that existing sentence.
+- `.claude/agents/implementer.md` → under its existing **Rules** list (the "Report:" bullet), the
+  CHANGE PROFILE requirement.
+- `.claude/agents/feature-runner.md` → its pre-existing **"## The chain (mandatory)"** section was
+  rewritten in place into the tiered sequence.
+- `.claude/agents/{reviewer,security,data-reviewer,reliability-reviewer,performance-reviewer,ui-reviewer,architecture-reviewer,test-engineer,documentation}.md`
+  → each gained the floor-recomputation duty; `integrator.md` gained the refusal duty.
+
+**Gates.** reviewer → CHANGES-REQUESTED (two P1s) → fixes at `8881c70` → reviewer **re-verified,
+APPROVED**. security run additionally, because the branch is T1 minimum under the rule it introduces.
+
+**What the review caught, recorded because it is the reason the tier rule changed shape.** The
+`_lease-protocol.md` extraction did not merely compress: it silently rewrote three lease resource
+keys and two TTLs (`sweep:backlog-reconcile`/300 s → `backlog:spec-server`/900 s, `preview-env:<branch>`
+→ `infra:preview:<env-name>`, `sweep:backlog-triage`/1800 s → `triage:spec-server`/900 s) and dropped
+`render:SPEC.md` entirely. The key IS the lock identity and the server does not normalise it
+(`AGENTS_API.md:425-431`), so two spec-keepers reading different sources would both acquire, both get
+201, and sweep concurrently with the lease reporting success and giving zero exclusion. Separately,
+the `PREFLIGHT_SKIP_REDACTION_GUARD` note was rewritten so that the prohibition on using it to bypass
+the secrets guard was deleted, contradicting `scripts/worktree_preflight.sh:55-57` and pointing the
+flag at a history purge the operator declined (`DECISIONS.md` DEC-SEC-HISTORY). All restored at
+`8881c70`. **A `CLAUDE.md`-only integrity check cannot see any of this** — the author's own diff of
+backticked and bolded tokens in `CLAUDE.md` passed clean, and the damage was entirely in
+`.claude/agents/`.
+
+**Structural finding, now closed.** The first tier table was not total: `infra/**`, `Dockerfile`,
+CI workflows and `.claude/agents/**` matched no row and fell through to T0 — reviewer only, **no
+security gate**. This branch was the live example, labelled T0 while rewriting the secrets-guard
+rule. T1 is now the explicit catch-all and `CLAUDE.md` + `.claude/agents/**` are pinned T1 minimum,
+since a change there can delete a security check.
+
+**Two recorded exceptions, both raised by reviewer and accepted deliberately:**
+1. **Batching** (`CLAUDE.md:129`). Context reduction and gate tiering are separable concerns on one
+   branch. They are already separate, individually revertable commits; the tiering commit depends on
+   the extraction the first introduced; and the fix commit spans both because a gate asked it to.
+   Splitting now would untangle a gate-requested fix for no correctness gain.
+2. **Self-applied T3 escalator.** "A gate already returned CHANGES-REQUESTED on this branch" would,
+   applied to this branch, demand data-reviewer and reliability-reviewer on a diff containing no
+   code — the exact waste the tiers exist to remove. Rather than log an exception, the escalator was
+   **scoped to code changes** at `_change-tiers.md`, so the rule no longer defeats itself.
+
+**Known accepted gap.** An implementer that under-reports `surprises` yields only the path floor, and
+no gate can detect it — the two diff-derived escalators still apply. Disclosed in `implementer.md`
+and `integrator.md`.
+
+**Test result.** No executable change; no test was skipped. `scripts/worktree_preflight.sh` exits 0
+(ancestry + redaction guard CLEAN).
