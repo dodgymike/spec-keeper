@@ -40,7 +40,7 @@ raise the tier and may never lower it below the floor.**
 | **T3** | `app/storage/**`, `app/models.py`, migrations, `app/services.py`, `app/auth*`, `app/signup.py` — or the diff contains `version`/`If-Match`, `SKIP LOCKED`, `ON CONFLICT`, `ConditionExpression`, `TransactWriteItems`, a lock/fence path |
 | **T2** | a new or changed **route, request param, response field, status code, header, env var, or CLI flag** — i.e. anything a consumer or the OpenAPI document can see |
 | **T1** | any change not matching T2/T3 and not confined to docs, comments and logs — this is the catch-all, and it INCLUDES `infra/**`, `Dockerfile`, `docker-compose.yml`, CI workflows, `CLAUDE.md` and `.claude/agents/**` |
-| **T0** | nothing outside docs, comments, and logs |
+| **T0** | nothing outside docs, comments, and logs — **prose you wrote**, not output you captured |
 
 `CLAUDE.md`, `.claude/agents/**`, `.env.example`, `.gitignore`, `.gitattributes`, `*.tfvars*` and
 `scripts/*guard*` / `scripts/*preflight*` are **T1 minimum** regardless of how docs-like they look.
@@ -48,7 +48,15 @@ The first two define the gates themselves, so a change there can delete a securi
 are where a credential or an exclusion rule actually lands — `.env.example` documents the knobs and
 is named in `backlog-triage.md` as a place a credential must never reach, and the redaction guard
 covers only four known identifiers, so a password in one of them would otherwise merge with no
-security reader at all. That is not
+security reader at all.
+
+For the same reason, **pasting CAPTURED OUTPUT into any file is T1**, whatever the file: a
+traceback, a command transcript, a response body, a DSN, an env dump. `AGENT_LOG.md` and
+`DECISIONS.md` edits are the most frequent diff shape in this repo and stay T0 when you are writing
+prose about what you did — but `ea07734c` prints a DSN *including the password* in an uncaught
+traceback, and protocol step 9 requires you to log your evidence, so the one route by which a real
+credential reaches a tracked file is a log entry quoting output. The guard cannot catch it (it
+knows four identifiers, no password or DSN shape). Until it can, the tier does. That is not
 hypothetical — the commit that introduced this file was labelled T0 while it rewrote the
 secrets-guard rule in `CLAUDE.md`, and reviewer caught it precisely because security had not run.
 

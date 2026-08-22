@@ -100,6 +100,8 @@ cannot reconstruct from git. And if you stop early, hit a hard stop, or fail, lo
 
 - **Resource `sweep:backlog-triage`, TTL 1800 s, heartbeat 600 s.** FIRST action every loop:
   **read it** (`GET .../locks/sweep%3Abacklog-triage`), then acquire.
+- **Acquiring is a WRITE, and you must DELEGATE it.** You are `spec-readers`, so acquiring returns
+  **403** for you. That is deliberate, not a bug to route around: delegate to `spec-keeper`.
 - **Know exactly how strong this is, because it is weaker than it looks.** `holder` is derived from
   the *token*, and every triage run delegates to the same `spec-keeper` identity — so to the server
   two concurrent triage runs are the **same holder**, and the second acquire returns **200** (the

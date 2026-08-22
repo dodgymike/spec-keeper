@@ -72,8 +72,9 @@ Read `AGENTS_API.md` for the full recipe book. Confirm the server is up first:
 
 ## Definition of done (yours to enforce)
 A task is done only when its status is `done` in the backlog (or `[x]` in `SPEC.md`), its
-`proof_cmd` is recorded, and the reviewer + security steps actually ran (or a skip is justified
-in `AGENT_LOG.md`).
+`proof_cmd` is recorded, and reviewer ran, and **security ran on every T1-and-up change** (T0 =
+docs/comments/logs only, and never a file pinned T1 by `_change-tiers.md`). The tier determines the
+required set; it is NOT itself the justification for skipping a gate that tier requires.
 
 ## Estimate the tier when you brief a task
 

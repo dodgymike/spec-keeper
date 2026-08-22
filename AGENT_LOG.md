@@ -6273,3 +6273,26 @@ and `integrator.md`.
 
 **Test result.** No executable change; no test was skipped. `scripts/worktree_preflight.sh` exits 0
 (ancestry + redaction guard CLEAN).
+
+**Security gate, second round (`ebc1449` → `4a2c0f2`).** Security returned CHANGES-REQUESTED twice.
+Round one found three P1s: the `backlog-triage` lease caveat replaced by a documented-false claim
+(same holder ⇒ 200 not 409, so the asserted 409 path cannot fire), the "resource key IS the lock
+identity, no normalisation" rule missing from the entire repo after the extraction, and a T0 row
+that let a change reach `main` with no security gate while contradicting the definition-of-done.
+All fixed at `ebc1449`; security re-verified all three, confirmed the rebase by matching
+`git patch-id --stable` across `8881c70`/`b0b3958`, and diffed every lease key against `main`.
+
+Round two found a NEW P1 that this branch introduced: T0 closed control-deletion but not
+secret-carrying. `main` required "reviewer AND security (or a recorded justification)" for EVERY
+task with no tier qualification; under T0 an `AGENT_LOG.md`-only diff needs neither. The exploit
+path uses this branch's own restored content as the payload — `ea07734c` prints a DSN including the
+password in an uncaught traceback, protocol step 9 requires the agent to log its evidence, the diff
+is logs-only ⇒ T0 ⇒ reviewer only, and `scripts/redaction_guard.sh:127-187` builds patterns from
+four known identifiers with no password or DSN shape among them. **Interim fix here:** T0 is now
+"prose you wrote, not output you captured", and pasting captured output into any file is T1. **The
+real fix is filed as a follow-up** — extend the redaction guard to grep ADDED lines for credential
+SHAPES (`postgresql://…:…@`, `AKIA`/`ASIA`, `-----BEGIN`, `password=`), which closes it at every
+tier and needs no gate to run. Also fixed: `spec-keeper.md` still carried the "or a skip is
+justified" escape hatch under a heading titled "Definition of done (yours to enforce)", and the
+compression had dropped backlog-triage's "acquiring is a write, you are `spec-readers`, you will get
+403, delegate — that is deliberate, not a bug to route around."
