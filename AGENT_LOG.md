@@ -6543,3 +6543,53 @@ todo), verified live, rather than smuggled into this one.
 Chain: spec-keeper → reviewer + security (records correction, no application code; test-engineer,
 data-reviewer, reliability-reviewer and ui-reviewer not applicable — no code, no storage layer, no
 UI). Branch `agent/d2531504-retract-sec-acctid`; the integrator owns `main`.
+## 2026-08-22 — the no-polling rule reaches every agent (and stops contradicting itself)
+
+Operator reported agents burning significant tokens polling for subagent results. Root cause: the
+rule lived **only** in `feature-runner.md`, so every other role with the `Agent` tool, and every
+orchestrator, had no instruction at all. `CLAUDE.md` — loaded into every agent spawn — said nothing
+about waiting, polling or `sleep`.
+
+**Consumer surface:** `CLAUDE.md` → the pre-existing **"### Rules that exist because they were
+violated"** section, which already carried "Never report a verdict that has not arrived". The
+no-polling rule was added as a bullet directly under it, next to the rule it relates to.
+
+**Both gates independently found the same P1 in my first attempt**, and it would have made this
+change worse than the bug. I wrote "Do work that does not depend on the result, **or say you are
+waiting and stop**" — which contradicts `CLAUDE.md`'s own "do not end your turn with gates
+outstanding" seventeen lines below, and `feature-runner.md`, `deep-diver.md:48` and
+`integrator.md:51`. Since `CLAUDE.md` outranks a role file in practice, the contradiction would have
+resolved in favour of the permissive reading: an orchestrator ending its turn with gates dispatched
+and unreturned. That is the precise failure the integrator refuses on. Trading token-burn for
+verdicts that never arrive is a bad trade. Replaced with the positive form — do independent work,
+and do NOT end your turn until every spawned agent has returned.
+
+**Second finding, also from both gates:** my first attempt appended copies to `backlog-triage.md`
+and `deep-diver.md`, making four differently-worded copies of one rule — on top of `8eef154`, whose
+entire purpose was removing duplicated rules from agent definitions, and whose message records that
+the duplicated lease protocol had silently drifted three resource keys and two TTLs apart. My copies
+had **already drifted in the commit that created them**: both omitted "report the timeout as a
+failure", so the two roles that actually spawn agents got the weaker version. Deleted both;
+`feature-runner.md`'s long section now points at `CLAUDE.md` and keeps only what is specific to it.
+One canonical statement and ONE pointer (`feature-runner.md`). `backlog-triage.md` and
+`deep-diver.md` are byte-identical to `main` and carry no pointer at all — they inherit the rule
+solely because `CLAUDE.md` is loaded into every spawn. That is a legitimate design, but saying
+"two pointers" would overstate what is actually in the tree, which is the defect class this
+session keeps producing.
+
+Security also caught that the commit message said "moved" when `feature-runner.md` was untouched —
+it was a copy. Corrected.
+
+**Third finding:** the carve-out "never a sibling agent" would have banned the legitimate lease
+back-off (`_lease-protocol.md:86`, `AGENTS_API.md:512`) — retrying an acquire for a lock a sibling
+holds. Scoped to "never a sibling agent's *report*", with the lease case named explicitly, so an
+agent does not abandon a valid acquire and report a false failure.
+
+**Proof** (the completeness claim — exactly three roles hold the `Agent` tool):
+`for f in .claude/agents/*.md; do grep -q '^tools:.*Agent' "$f" && basename "$f"; done`
+→ `backlog-triage.md`, `deep-diver.md`, `feature-runner.md`. Reviewer verified independently that
+no fourth role exists and that there is no out-of-repo `~/.claude/agents` directory.
+
+The 85-orphaned-shells / 98-idle-processes figure was checked by reviewer against both
+`main:.claude/agents/feature-runner.md:72-74` (as-checked — THIS commit moves that text, so the
+figure now lives at `CLAUDE.md:79-80`) and `AGENT_LOG.md:3754-3756`; both reproduce exactly.

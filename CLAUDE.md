@@ -66,6 +66,23 @@ and ui-reviewer do not depend on each other. One message, multiple tool calls.
 
 ### Rules that exist because they were violated
 
+- **Never poll for a subagent's result — you are woken when it finishes.** Spawning returns
+  that agent's report to you, and a notification fires as each one completes. Do NOT `sleep`
+  in a loop, do NOT re-read its output file, do NOT re-run `ListAgents` to check on it, and
+  do NOT send it "are you done?". Every one of those costs tokens to learn nothing; the
+  answer arrives on its own. Do work that does not depend on the result — and **do NOT end
+  your turn until every agent you spawned has returned a verdict**; "dispatched" is not a
+  status, and the integrator refuses on exactly that. **A wait loop is never the answer**:
+  ```sh
+  until [ -f /some/sentinel ]; do sleep 30; done      # WRONG — never do this
+  ```
+  That shell outlives you and waits forever on a file nothing creates. **85 accumulated in
+  one session here**, until the machine carried 98 idle shells. If you must block on a
+  genuinely external condition — a CI run, a container becoming healthy, never a sibling
+  agent's report (a lease back-off under `_lease-protocol.md` is retrying an API call, not
+  polling for a result) — run it as a background command under a hard `timeout N` and report the timeout as
+  a failure.
+
 - **A gate's verdict is the gate's to give.** A CHANGES-REQUESTED is closed by that gate
   re-verifying, never by the author asserting a fix, and never by adjudicating between gates that
   disagree. If gates contradict each other, report both and stop.
