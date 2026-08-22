@@ -6274,7 +6274,7 @@ and `integrator.md`.
 **Test result.** No executable change; no test was skipped. `scripts/worktree_preflight.sh` exits 0
 (ancestry + redaction guard CLEAN).
 
-**Security gate, second round (`ebc1449` → `4a2c0f2`).** Security returned CHANGES-REQUESTED twice.
+**Security gate, second round.** Security returned CHANGES-REQUESTED twice.
 Round one found three P1s: the `backlog-triage` lease caveat replaced by a documented-false claim
 (same holder ⇒ 200 not 409, so the asserted 409 path cannot fire), the "resource key IS the lock
 identity, no normalisation" rule missing from the entire repo after the extraction, and a T0 row
@@ -6290,9 +6290,29 @@ password in an uncaught traceback, protocol step 9 requires the agent to log its
 is logs-only ⇒ T0 ⇒ reviewer only, and `scripts/redaction_guard.sh:127-187` builds patterns from
 four known identifiers with no password or DSN shape among them. **Interim fix here:** T0 is now
 "prose you wrote, not output you captured", and pasting captured output into any file is T1. **The
-real fix is filed as a follow-up** — extend the redaction guard to grep ADDED lines for credential
-SHAPES (`postgresql://…:…@`, `AKIA`/`ASIA`, `-----BEGIN`, `password=`), which closes it at every
+real fix is filed as task `09a0a018` (P1, linked to `ea07734c` by a `relates` edge)** — extend the
+redaction guard to grep ADDED lines for credential SHAPES (`postgresql://…:…@`, `AKIA`/`ASIA`, `-----BEGIN`, `password=`), which closes it at every
 tier and needs no gate to run. Also fixed: `spec-keeper.md` still carried the "or a skip is
 justified" escape hatch under a heading titled "Definition of done (yours to enforce)", and the
 compression had dropped backlog-triage's "acquiring is a write, you are `spec-readers`, you will get
 403, delegate — that is deliberate, not a bug to route around."
+
+**Security round three: APPROVED.** It verified the rebase onto `62a8a7a` was content-preserving by
+`git patch-id --stable` (5/6 byte-identical; the sixth differed only in hunk offset, confirmed by
+diffing the `+` and `-` line sets separately), and independently confirmed the stale-base commit was
+repaired rather than papered over — `AGENT_LOG.md` differs from `main` by 95 lines with **zero
+deletions**, and `app/specmd.py`, `AGENTS_API.md`, `tests/test_ports.py` are 0-diff. Seven P2s, none
+blocking. Two fixed here: the second-round entry above cited a sha that does not exist and omitted
+the follow-up task id (the same fabricated-reference class as `d2531504`, which is why it is fixed
+rather than deferred), and `backlog-triage.md` still carried the softer "skipping a step needs a
+justification" wording that `spec-keeper.md` and `CLAUDE.md` had already been corrected away from.
+
+The remaining five are tracked on `09a0a018`, and the residual they describe is worth stating
+plainly: the interim T0 wording closes the *pasted-output* path, but a secret **narrated in prose**
+— an invite code, `TURNSTILE_SECRET`, `SIGNUP_PEPPER`, an `API_KEYS` value — is "prose you wrote",
+stays T0, and T0 spawns reviewer alone, whose charter carries no secret-scanning duty. Security
+rated this P2 rather than P1 because `main`'s "or a recorded justification for skipping" hatch
+permits the identical outcome today; the branch changes *how* the skip happens (silent by default
+rather than affirmatively written down), which is an auditability loss, not a new hole. The
+added-line credential-shape grep in `09a0a018` removes the judgement call entirely, which is why it
+is the right fix rather than pinning every log file to T1.

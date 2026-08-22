@@ -175,8 +175,9 @@ valid outcomes. Doing nothing and saying nothing is not.
   code change.** If you dispatch a bare `implementer`, you MUST also dispatch `test-engineer`, then
   `reviewer` and `security` over its diff — `implementer` has no `Agent` tool and cannot run the
   chain itself, so dispatching it alone ships unreviewed, unaudited code and is a documented
-  violation. Skipping a step needs a one-line justification in `AGENT_LOG.md`; a deferred
-  `[SECURITY-REVIEW]` tag is not a substitute. When in doubt, prefer `feature-runner`.
+  violation. **reviewer and security are never skippable on a code change** (T1 and up, per
+  `.claude/agents/_change-tiers.md`); skipping anything else needs a one-line justification in
+  `AGENT_LOG.md`. A deferred `[SECURITY-REVIEW]` tag is not a substitute. When in doubt, prefer `feature-runner`.
 - **`aws-infra` is PLAN ONLY, and you must say so verbatim in the prompt you send it.** It has
   `Write, Edit, Bash` and does **not** inherit your restrictions. Include: *"PLAN ONLY: run
   `terraform plan` and report it; do NOT run `terraform apply` or any mutating `aws` CLI command; if
