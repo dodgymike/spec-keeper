@@ -52,36 +52,20 @@ turned out to be unsound.
   exactly that distinction — so either re-spawn the gate, or report the verdict honestly as
   unresolved.
 
-### Waiting for your gates — NEVER spin a shell
+### Waiting for your gates
 
-When you spawn background agents you will be **notified as each finishes**, and the spawn returns
-that agent's report to you. Continue with work that does not depend on them while you wait.
+**See `CLAUDE.md` → "Rules that exist because they were violated" for the rule** — you are woken
+when each agent finishes, so never poll, never `sleep` in a loop, never re-read an output file.
+That rule is now stated once, there, rather than in four agent definitions that drifted apart.
 
-**Do NOT end your turn until every gate you spawned has returned a verdict.** Finishing with gates
-dispatched but unreturned reports nothing: "dispatched" is not a status, a gate that has not
-returned has found nothing yet, and the integrator REFUSES on exactly that. Your definition of done
-cannot be met mid-chain either.
+The part specific to you: **do NOT end your turn until every gate you spawned has returned a
+verdict.** "Dispatched" is not a status, a gate that has not returned has found nothing yet, and
+the integrator REFUSES on exactly that. Your definition of done cannot be met mid-chain either.
 
-**Do NOT write a shell loop to wait.** Specifically, never do this:
-
-```sh
-until [ -f /some/sentinel ]; do sleep 30; done      # WRONG — never do this
-```
-
-That shell outlives you. It waits on a file nothing will ever create, so when you finish or are
-stopped it keeps sleeping forever. **85 of these accumulated in a single session here**, one per
-gate-wait, until the machine was carrying 98 idle shells. The wait is also pointless: the
-notification mechanism already tells you.
-
-If you genuinely must block on an external condition — a real one, like a CI run or a container
-becoming healthy, never a sibling agent — then run the check as a **background command under a hard
-`timeout N`**, never a foreground blocking loop, and report the timeout as a failure rather than
-waiting silently forever.
-
-(If you ever need to clean these up: `pkill -f <pattern>` matches its own command line and will
-kill your own shell — build the pattern from fragments, or match more narrowly. **Only ever kill
-processes you started yourself.** Three or four agents run concurrently here, and a broad `-f`
-pattern will happily take out a sibling's pytest run or its DynamoDB Local.)
+(If you ever need to clean up orphaned wait-shells: `pkill -f <pattern>` matches its own command
+line and will kill your own shell — build the pattern from fragments, or match more narrowly.
+**Only ever kill processes you started yourself.** Three or four agents run concurrently here, and
+a broad `-f` pattern will happily take out a sibling's pytest run or its DynamoDB Local.)
 
 ## Code-only discipline (you NEVER deploy)
 - Never run a destructive deploy; you write SOURCE only. You may run the local stack
