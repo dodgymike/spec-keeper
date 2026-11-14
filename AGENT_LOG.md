@@ -6651,3 +6651,62 @@ epic/task boards" as future views now points at it.
   e.g. a WAF 403 page;
 - server-side `validate.Length(max=…)` on epic/task/project descriptions (both backends);
 - remove the now-duplicate `.sr-only` from `ProjectsPage.css`.
+
+## 2026-11-14 — feature-runner — UI: epic list in a bounded scrollable panel with a search box (task f0b128c3-1f05-42f8-88ab-65b3947533c4)
+
+**Task:** make the project detail page's epic list a bounded scrollable window with a search box in
+it. The user's words: "make the epic list a scrollable window. add a search bar in the epic window."
+Filed by spec-keeper (UI epic, P2, relates to 2559f358-70aa-4d3c-90fe-5864d3232387). Branch
+`ui/epic-panel-search` off main@b356c68, worktree `/mnt/sdb4/mike/mike/source/wt-epic-search`.
+
+**Change:**
+- `ui/src/lib/epicBoard.ts`: `normalizeEpicQuery`, `filterEpicsByQuery` (trimmed, case-insensitive
+  `String#includes` on key, title and description; never a RegExp) and `describeEpicSearchResult`
+  (counts only, never the query).
+- `ui/src/pages/ProjectDetailPage.tsx`: `EpicBoard` becomes a bordered `role=region` panel
+  (`aria-labelledby` the Epics h2) with a labelled `type=search` toolbar and one two-axis scroll
+  area. It has a visible Clear button and Escape handling, the column counts follow the filter, and
+  it shows "No epics match." and "Selected epic KEY is filtered out." where they apply.
+  - The search is mirrored to `?q=` with replace; local state drives the input.
+  - It is capped at 200 characters on every entry path.
+  - The count is announced through the existing single `role=status` announcer: 750ms after typing,
+    or at once on Clear/Escape. The timer is cleared on selection, slug change and unmount.
+  - `TaskList` is wrapped in `memo`.
+- `ui/src/pages/ProjectDetailPage.css` and `ui/src/styles/tokens.css` (`--color-border-strong`).
+
+**Gates:** all three were spawned concurrently, and every CHANGES-REQUESTED was re-verified by the
+same gate, including the final edit.
+- security: **APPROVED**. The P2 length cap was adopted. Re-verification on the restructured state:
+  **APPROVED**. The final edit (removing a memo, two comments, one README clause) touched no
+  input/output path, so security was not re-spawned for it.
+- reviewer: **APPROVED** with conditions (README `q=` line, timer races). Re-verification: CHANGES-REQUESTED
+  because the memo on `EpicStatusBoard` was ineffective, since its callbacks change identity with
+  `searchParams`, so its comment was false. The memo was removed and the final re-verification
+  was **APPROVED**.
+- ui-reviewer: CHANGES-REQUESTED. The P1s were a sticky bar crushing short viewports, an
+  undersized `scroll-padding-top`, and an input border at 1.31:1 / 1.27:1. All were fixed, and
+  re-verification was **APPROVED** with a comment nit. That nit was fixed, and the final
+  re-verification was **APPROVED**. The gate pushed back on two decided defaults (the sticky search
+  inside the scroller, and `tabIndex=0` on the panel); both were overridden, see DECISIONS.md.
+  The gate's own suggested dark border `#5b6573` measured 2.74:1, so `#6b7585` is used instead.
+- data-reviewer / reliability-reviewer: not required. There is no `app/storage/**`, `app/models.py`
+  or migration change.
+
+**Tests:** `cd ui && npx vitest run`: 9 files, 108 tests passed. 14 tests are new: the filter
+(empty, case, key/title/description, trim, regex metacharacters literal, null description), the
+count copy, and EpicBoard static markup (named region without tabindex, labelled capped input,
+toolbar outside the scroll area, hidden Clear, filtered counts, the empty state keeping the input
+and escaping the query, the filtered-out note). `npx tsc --noEmit` passes and `npm run build`
+passes. Known gap: there is no jsdom, so the debounce, Escape, Clear refocus and focus surviving a
+refresh are covered by gate reading only.
+
+**Consumer surface:** `ui/README.md`, under the pre-existing `### Project detail view` subsection:
+- in its URL-parameter list, the added bullet beginning "`q=<text>` — the epic search: a
+  case-insensitive literal substring match (not a regex)…";
+- after that list, the added paragraph beginning "The epic cards sit in a bounded panel (about 60%
+  of the viewport height, 45% on narrow or short screens)…".
+
+**Follow-ups (not done):** sticky column titles inside the scroll area (ui-reviewer, optional). A
+same-slug `?q=` navigation does not re-sync the input; this is latent, since nothing navigates that
+way today. Debounce the per-keystroke `?q=` `replaceState` (security P2-3). jsdom +
+testing-library, to cover the interaction behaviour.

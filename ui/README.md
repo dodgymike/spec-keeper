@@ -106,7 +106,21 @@ it again, or "Show all tasks", clears the selection. The selection lives in the
 URL so it survives reload and can be shared:
 
 - `?epic=<KEY>` — the selected epic; `?epic=__none__` selects tasks with no epic.
+- `q=<text>` — the epic search: a case-insensitive literal substring match (not a
+  regex) on each epic's key, title and description. The text is trimmed for
+  matching and capped at 200 characters, including when prefilled from a link.
+  It never clears `epic=`.
 - `closed=1` — the "Show closed (n)" toggle.
+
+The epic cards sit in a bounded panel (about 60% of the viewport height, 45% on
+narrow or short screens) that scrolls on both axes inside itself, so the task
+list below stays reachable. A "Search epics" box above the scroll area filters
+the cards client-side; the column counts follow the filter. "No epics match." is
+shown when nothing matches, and Clear or Escape empties the box. If the selected
+epic is filtered out, a note says so and its status board stays; "Show all
+tasks" still clears the selection. The result count is announced politely once
+typing pauses (at once on Clear or Escape). Background refreshes keep the search
+text and focus.
 
 With an epic selected, the grouped task list is replaced by a status board with
 per-column counts, in this order: Created (`todo`) -> In progress -> Blocked ->

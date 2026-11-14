@@ -1,11 +1,20 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { KeyboardEvent } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import { ApiError, getProject, listEpics, listTasks } from "../api/client";
 import type { Epic, Project, Task } from "../api/types";
 import { Badge } from "../components/Badge";
 import { Card } from "../components/Card";
 import { formatRelativeTime, useLiveRefresh } from "../hooks/useLiveRefresh";
-import { NO_EPIC_PARAM, bucketTasksByStatus, extractTldr, filterTasksForEpic } from "../lib/epicBoard";
+import {
+  NO_EPIC_PARAM,
+  bucketTasksByStatus,
+  describeEpicSearchResult,
+  extractTldr,
+  filterEpicsByQuery,
+  filterTasksForEpic,
+  normalizeEpicQuery,
+} from "../lib/epicBoard";
 import "./ProjectDetailPage.css";
 
 type DetailState =
@@ -26,6 +35,18 @@ const TASK_FETCH_LIMIT = 1000;
 /** Same background-refresh cadence as ProjectsPage. */
 const AUTO_REFRESH_MS = 30_000;
 
+/** Quiet period after the last keystroke before the epic-search result count is announced. */
+const SEARCH_ANNOUNCE_DELAY_MS = 750;
+
+/** Longest epic search we keep; also caps a `?q=` prefilled from a crafted link. */
+const EPIC_QUERY_MAX = 200;
+
+/** `?q=` as the search box's initial text, capped (`maxLength` only limits typing). */
+function readEpicQuery(params: URLSearchParams): string {
+  return (params.get("q") ?? "").slice(0, EPIC_QUERY_MAX);
+}
+
+/** Four sections: `.epic-board__columns`' min-width in ProjectDetailPage.css assumes this count. */
 const EPIC_SECTIONS: ReadonlyArray<{ key: Epic["section"]; label: string }> = [
   { key: "backlog", label: "Backlog" },
   { key: "to_do", label: "To do" },
@@ -57,6 +78,19 @@ export function ProjectDetailPage() {
   const [expandedEpics, setExpandedEpics] = useState<ReadonlySet<string>>(() => new Set());
   // Epic keys are per-project: forget open disclosures when the project changes.
   useEffect(() => setExpandedEpics(new Set()), [slug]);
+  // Epic search text. The INPUT is driven by local state (so typing never
+  // waits on a router navigation and the caret never jumps); every change is
+  // mirrored to `?q=` with replace, so it survives reload and can be linked.
+  // Held above the loading/ready switch, so a 30s refresh never resets it.
+  const [epicQuery, setEpicQuery] = useState(() => readEpicQuery(searchParams));
+  const searchAnnounceTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  // A different project arrives with its own URL: re-read `?q=` from it, and
+  // drop any count still pending for the previous project.
+  useEffect(() => {
+    clearTimeout(searchAnnounceTimer.current);
+    setEpicQuery(readEpicQuery(searchParams));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [slug]);
 
   const updateParams = useCallback(
     (mutate: (params: URLSearchParams) => void) => {
@@ -75,8 +109,35 @@ export function ProjectDetailPage() {
   // the background poll (the board itself is deliberately not a live region).
   const [announcement, setAnnouncement] = useState("");
   const tasks = state.status === "ready" ? state.tasks : null;
+  // The search announcement reads the epics at FIRE time, not at keystroke
+  // time, so the debounced count is never stale against a refresh in between.
+  const epicsRef = useRef<Epic[]>([]);
+  epicsRef.current = state.status === "ready" ? state.epics : [];
+  useEffect(() => () => clearTimeout(searchAnnounceTimer.current), []);
+  const changeEpicQuery = useCallback(
+    (raw: string, immediate = false) => {
+      const value = raw.slice(0, EPIC_QUERY_MAX);
+      setEpicQuery(value);
+      updateParams((params) => {
+        if (value) params.set("q", value);
+        else params.delete("q");
+      });
+      // USER-driven only, never on the background poll: typing gets one polite
+      // count once it pauses; a deliberate Clear / Escape is announced at once.
+      clearTimeout(searchAnnounceTimer.current);
+      const announce = () => {
+        const all = epicsRef.current;
+        setAnnouncement(describeEpicSearchResult(filterEpicsByQuery(all, value).length, all.length, value));
+      };
+      if (immediate) announce();
+      else searchAnnounceTimer.current = setTimeout(announce, SEARCH_ANNOUNCE_DELAY_MS);
+    },
+    [updateParams],
+  );
   const announceSelection = useCallback(
     (epicParam: string | null) => {
+      // A selection supersedes a search count still waiting to be announced.
+      clearTimeout(searchAnnounceTimer.current);
       if (epicParam === null) {
         setAnnouncement("Showing all tasks");
         return;
@@ -222,6 +283,8 @@ export function ProjectDetailPage() {
             onToggleEpic={toggleEpic}
             expandedEpics={expandedEpics}
             onToggleExpanded={toggleExpanded}
+            query={epicQuery}
+            onQueryChange={changeEpicQuery}
           />
           {selectedEpic === null ? (
             <TaskList epics={state.epics} tasks={state.tasks} now={now} />
@@ -250,15 +313,61 @@ interface EpicBoardProps {
   onToggleEpic: (epicParam: string) => void;
   expandedEpics: ReadonlySet<string>;
   onToggleExpanded: (epicKey: string, open: boolean) => void;
+  /** The epic search text (`?q=`), raw as typed. */
+  query: string;
+  /** `immediate` announces the result now (Clear / Escape) instead of after the typing debounce. */
+  onQueryChange: (query: string, immediate?: boolean) => void;
 }
 
-function EpicBoard({ epics, tasks, selectedEpic, onToggleEpic, expandedEpics, onToggleExpanded }: EpicBoardProps) {
+/**
+ * The epics as section columns inside one bordered panel: a fixed search
+ * toolbar on top, then ONE bounded scroll area on both axes (never a scroller
+ * nested in a scroller, so trackpads and touch never have to pick an axis).
+ * The toolbar is outside the scroll area, so it never eats the cards' room on
+ * a short viewport and never covers a focused card. Filtering is client-side
+ * and never clears the selected epic.
+ */
+export function EpicBoard({
+  epics,
+  tasks,
+  selectedEpic,
+  onToggleEpic,
+  expandedEpics,
+  onToggleExpanded,
+  query,
+  onQueryChange,
+}: EpicBoardProps) {
   const noEpicCount = useMemo(() => tasks.filter((task) => task.epic_key === null).length, [tasks]);
+  const visibleEpics = useMemo(() => filterEpicsByQuery(epics, query), [epics, query]);
+  const searching = normalizeEpicQuery(query) !== "";
+  const inputRef = useRef<HTMLInputElement>(null);
+  // The selected epic's status board stays below even when the search hides
+  // its card; say so, using the epic's own key (never the typed text).
+  const hiddenSelected =
+    searching && selectedEpic !== null && selectedEpic !== NO_EPIC_PARAM
+      ? epics.find((epic) => epic.key === selectedEpic && !visibleEpics.includes(epic)) ?? null
+      : null;
+
+  const clearQuery = () => {
+    onQueryChange("", true);
+    // Clear turns visibility:hidden / unfocusable once the query is empty, which
+    // would drop focus: move it to the box.
+    inputRef.current?.focus();
+  };
+  const onSearchKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.key === "Escape" && query !== "") {
+      event.preventDefault();
+      event.stopPropagation();
+      onQueryChange("", true);
+    }
+  };
 
   return (
-    <div className="epic-board" aria-label="Epic board">
+    <div className="epic-board">
       <div className="epic-board__header">
-        <h2 className="project-detail-page__section-title">Epics</h2>
+        <h2 className="project-detail-page__section-title" id="epic-board-heading">
+          Epics
+        </h2>
         {noEpicCount > 0 && (
           <button
             type="button"
@@ -275,22 +384,68 @@ function EpicBoard({ epics, tasks, selectedEpic, onToggleEpic, expandedEpics, on
           <p>No epics.</p>
         </Card>
       ) : (
-        <div className="epic-board__scroll">
-          <div className="epic-board__columns">
-            {EPIC_SECTIONS.map((section) => (
-              <EpicColumn
-                key={section.key}
-                label={section.label}
-                epics={epics
-                  .filter((epic) => epic.section === section.key)
-                  .sort((a, b) => a.position - b.position)}
-                tasks={tasks}
-                selectedEpic={selectedEpic}
-                onToggleEpic={onToggleEpic}
-                expandedEpics={expandedEpics}
-                onToggleExpanded={onToggleExpanded}
+        // No tabIndex: whenever the scroll area overflows it holds card buttons,
+        // and arrow keys on a focused card scroll it (axe scrollable-region-focusable).
+        <div className="epic-board__panel" role="region" aria-labelledby="epic-board-heading">
+          <div className="epic-board__search">
+            <label className="epic-board__search-label" htmlFor="epic-board-search">
+              Search epics
+            </label>
+            <div className="epic-board__search-row">
+              <input
+                ref={inputRef}
+                id="epic-board-search"
+                className="epic-board__search-input"
+                type="search"
+                value={query}
+                onChange={(event) => onQueryChange(event.currentTarget.value)}
+                onKeyDown={onSearchKeyDown}
+                placeholder="Key, title or description"
+                maxLength={EPIC_QUERY_MAX}
+                autoComplete="off"
+                spellCheck={false}
               />
-            ))}
+              {/* Always laid out (hidden while empty) so the input never narrows mid-typing. */}
+              <button
+                type="button"
+                className={
+                  query === "" ? "epic-board__search-clear epic-board__search-clear--hidden" : "epic-board__search-clear"
+                }
+                onClick={clearQuery}
+                aria-hidden={query === "" ? true : undefined}
+                tabIndex={query === "" ? -1 : undefined}
+              >
+                Clear<span className="sr-only"> search</span>
+              </button>
+            </div>
+            {hiddenSelected && (
+              <p className="epic-board__search-note">
+                Selected epic {hiddenSelected.key} is filtered out.
+              </p>
+            )}
+          </div>
+          <div className="epic-board__scroll">
+            {visibleEpics.length === 0 ? (
+              <p className="epic-board__no-match">No epics match.</p>
+            ) : (
+              <div className="epic-board__columns">
+                {EPIC_SECTIONS.map((section) => (
+                  <EpicColumn
+                    key={section.key}
+                    label={section.label}
+                    epics={visibleEpics
+                      .filter((epic) => epic.section === section.key)
+                      .sort((a, b) => a.position - b.position)}
+                    emptyLabel={searching ? "No matches" : "Empty"}
+                    tasks={tasks}
+                    selectedEpic={selectedEpic}
+                    onToggleEpic={onToggleEpic}
+                    expandedEpics={expandedEpics}
+                    onToggleExpanded={onToggleExpanded}
+                  />
+                ))}
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -298,12 +453,22 @@ function EpicBoard({ epics, tasks, selectedEpic, onToggleEpic, expandedEpics, on
   );
 }
 
-interface EpicColumnProps extends Omit<EpicBoardProps, "epics"> {
+interface EpicColumnProps extends Omit<EpicBoardProps, "epics" | "query" | "onQueryChange"> {
   label: string;
   epics: Epic[];
+  emptyLabel: string;
 }
 
-function EpicColumn({ label, epics, tasks, selectedEpic, onToggleEpic, expandedEpics, onToggleExpanded }: EpicColumnProps) {
+function EpicColumn({
+  label,
+  epics,
+  emptyLabel,
+  tasks,
+  selectedEpic,
+  onToggleEpic,
+  expandedEpics,
+  onToggleExpanded,
+}: EpicColumnProps) {
   return (
     <div className="epic-board__column">
       <h3 className="epic-board__column-title">
@@ -311,7 +476,7 @@ function EpicColumn({ label, epics, tasks, selectedEpic, onToggleEpic, expandedE
       </h3>
       <div className="epic-board__column-body">
         {epics.length === 0 ? (
-          <p className="epic-board__column-empty">Empty</p>
+          <p className="epic-board__column-empty">{emptyLabel}</p>
         ) : (
           epics.map((epic) => (
             <EpicCard
@@ -483,7 +648,9 @@ interface TaskListProps {
   now: number;
 }
 
-function TaskList({ epics, tasks, now }: TaskListProps) {
+// Memoised: its props (epics, tasks, now) are unchanged by a keystroke in the
+// epic search, so typing does not re-render up to 1000 task rows.
+const TaskList = memo(function TaskList({ epics, tasks, now }: TaskListProps) {
   const epicTitleByKey = useMemo(() => {
     const map = new Map<string, string>();
     for (const epic of epics) map.set(epic.key, epic.title);
@@ -531,7 +698,7 @@ function TaskList({ epics, tasks, now }: TaskListProps) {
       )}
     </div>
   );
-}
+});
 
 interface TaskRowProps {
   task: Task;

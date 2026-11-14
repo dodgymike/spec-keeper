@@ -2828,3 +2828,21 @@ pointers naming a DELETED task — and it is a parity break, since Postgres surf
 Caught by the reviewer gate on already-committed code, reproduced, and pinned by
 `test_stranded_pointer_repair_does_not_swallow_a_genuine_conflict_dynamodb`, which fails with
 `assert 204 == 409` if the two are ever reordered again.
+
+## 2026-11-14 — UI epic search: toolbar outside the scroller, no tab stop on the panel (task f0b128c3-1f05-42f8-88ab-65b3947533c4)
+
+Two of the orchestrator's decided defaults were overridden on ui-reviewer's finding:
+- **The search is not sticky inside the scroll area.** It sits in a non-scrolling toolbar inside the
+  same bordered panel, above a single two-axis `.epic-board__scroll`. A sticky bar (about 78px, or
+  about 130px with the filtered-out note) left less than one card visible in a 45dvh panel on a
+  landscape phone. It also needed a `scroll-padding-top` that the note outgrew, and it relied on a
+  sticky-left behaviour whose browser support is uncertain.
+- **The panel has no `tabIndex=0`.** Whenever the area overflows it contains card buttons, which
+  satisfies axe `scrollable-region-focusable`, and arrow keys on a focused card scroll it. The
+  extra Tab stop added noise and no function. `role=region` + `aria-labelledby` are kept.
+
+One scroller on both axes, not a vertical panel around the old horizontal scroller, so trackpads and
+touch never have to pick an axis. Also new: the `--color-border-strong` token (light `#858d99`,
+dark `#6b7585`), which gives a text-field boundary of at least 3:1 in both themes (WCAG 1.4.11).
+The existing `--color-border` is about 1.3:1. The query is capped at 200 characters on every entry
+path (security P2).

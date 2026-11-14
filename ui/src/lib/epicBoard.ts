@@ -3,7 +3,7 @@
  * board (ProjectDetailPage). Kept free of React so vitest can cover them in
  * its default node environment, mirroring the other `lib/*` modules.
  */
-import type { Task } from "../api/types";
+import type { Epic, Task } from "../api/types";
 
 /** URL query value meaning "tasks with no epic" (`?epic=__none__`). */
 export const NO_EPIC_PARAM = "__none__";
@@ -129,4 +129,42 @@ export function bucketTasksByStatus(tasks: ReadonlyArray<Task>, showClosed: bool
 export function filterTasksForEpic(tasks: ReadonlyArray<Task>, epicParam: string): Task[] {
   if (epicParam === NO_EPIC_PARAM) return tasks.filter((t) => t.epic_key === null);
   return tasks.filter((t) => t.epic_key === epicParam);
+}
+
+/**
+ * Normalise an epic-search query for matching: surrounding whitespace trimmed,
+ * lower-cased. "" means "no filter".
+ */
+export function normalizeEpicQuery(query: string | null | undefined): string {
+  return (query ?? "").trim().toLowerCase();
+}
+
+/**
+ * Epics whose key, title or description contains `query` (case-insensitive,
+ * trimmed). A plain substring test (`String#includes`), never a RegExp, so
+ * characters such as `.`, `*` or `(` in the query match themselves literally.
+ * An empty / whitespace-only query returns every epic (same order, new array).
+ */
+export function filterEpicsByQuery<T extends Pick<Epic, "key" | "title" | "description">>(
+  epics: ReadonlyArray<T>,
+  query: string | null | undefined,
+): T[] {
+  const needle = normalizeEpicQuery(query);
+  if (!needle) return epics.slice();
+  return epics.filter(
+    (epic) =>
+      epic.key.toLowerCase().includes(needle) ||
+      epic.title.toLowerCase().includes(needle) ||
+      (epic.description ?? "").toLowerCase().includes(needle),
+  );
+}
+
+/**
+ * The polite screen-reader summary of a search result. Deliberately never
+ * echoes the query text back: only counts.
+ */
+export function describeEpicSearchResult(matchCount: number, totalCount: number, query: string | null | undefined): string {
+  if (!normalizeEpicQuery(query)) return totalCount === 1 ? "Showing 1 epic" : `Showing all ${totalCount} epics`;
+  if (matchCount === 0) return "No epics match";
+  return `${matchCount} of ${totalCount} ${totalCount === 1 ? "epic" : "epics"} ${matchCount === 1 ? "matches" : "match"}`;
 }
