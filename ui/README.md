@@ -141,6 +141,26 @@ superseded, cancelled, and any status this bundle does not recognise.
 Background refreshes keep the current data on screen (skeleton only on first
 load) and show an inline "Refresh failed" note instead of replacing the page.
 
+Each status-board card is a button: click it (or press Enter or Space) to open
+a read-only task-detail modal, a native `<dialog>`. It opens at once with the
+list row, then fetches `GET /api/v1/projects/{slug}/tasks/{public_id}` (list
+rows omit `notes` and `commits`) and `.../relations`, showing loading text
+meanwhile and an error with a Retry button if a fetch fails (a non-JSON 403 is
+reported as most likely the edge WAF, not your permissions). It shows the
+key and title, status, priority, epic, the public ID (with a Copy button),
+owner, lease expiry, component, tags, created/updated/completed times in UTC,
+version, description, status note, proof command, notes (oldest first),
+commits, relations, and the Jira key; everything is rendered as plain text.
+The open task is mirrored in the `?task=<public_id>` URL param, so the modal
+survives a reload and the URL can be shared. The value must be a full UUID
+public ID: 8-character prefixes and task keys are ignored, a malformed value is
+dropped from the URL silently, and closing the modal removes the param.
+Escape, the Close button, or a click on the backdrop closes the modal, and
+focus returns to the card (or to the page heading when the card is not on the
+board). The 30-second background refresh neither closes the modal nor moves
+focus; if the task's version has moved on, the modal quietly refetches it. On
+narrow screens (480px and below) the modal is full-screen.
+
 ### Coordination view (LOCK-9)
 
 `/coordination` (`src/pages/CoordinationPage.tsx`) shows the exclusivity

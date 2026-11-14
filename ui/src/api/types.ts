@@ -73,6 +73,20 @@ export interface Task {
   created_at: string;
   updated_at: string;
   completed_at: string | null;
+  /** Linked Jira issue key (JIRA-12); absent/null when none. */
+  jira_issue_key?: string | null;
+  /** Last Jira sync error message, if any. */
+  jira_sync_error?: string | null;
+}
+
+/** app.schemas.RelationOut - one edge from a task's perspective (`GET .../tasks/{ident}/relations`). */
+export interface TaskRelation {
+  direction: "outgoing" | "incoming";
+  /** `blocks` | `supersedes` | `relates` | `follow_up`. */
+  kind: string;
+  /** Display id of the OTHER task in this edge. */
+  task: string;
+  created_at: string;
 }
 
 export interface Counter {

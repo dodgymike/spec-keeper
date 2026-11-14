@@ -1,0 +1,357 @@
+import { useEffect, useId, useMemo, useRef, useState } from "react";
+import type { MouseEvent, PointerEvent, ReactNode } from "react";
+import { getTask, listTaskRelations } from "../api/client";
+import type { Epic, Task, TaskRelation } from "../api/types";
+import {
+  describeRelation,
+  describeTaskLoadError,
+  formatTimestamp,
+  sortNotesChronologically,
+} from "../lib/taskDetail";
+import { Badge } from "./Badge";
+import "./TaskDetailModal.css";
+
+type Load<T> = { status: "loading" } | { status: "ready"; value: T } | { status: "error"; message: string };
+
+export interface TaskDetailModalProps {
+  slug: string;
+  /** Validated task public_id (see `parseTaskParam`). */
+  publicId: string;
+  /** The task's LIST row, if the board has it: shown at once while the full record loads. */
+  summary?: Task;
+  epics: readonly Epic[];
+  /** Called once the dialog has closed (Escape, Close, or a backdrop click). */
+  onClose: () => void;
+  /** Initial fetch states; for render tests only (effects do not run under SSR). */
+  initialDetail?: Load<Task>;
+  initialRelations?: Load<TaskRelation[]>;
+}
+
+/**
+ * Read-only full details of one task, in a native modal `<dialog>`
+ * (`showModal()`: the page behind is inert, focus moves in, Escape closes).
+ *
+ * Opens immediately with the list row (`summary`), then fetches the DETAIL
+ * record - list rows deliberately omit `notes` and `commits` - plus the
+ * task's relations, which are a separate route. Every field renders as plain
+ * text; nothing here is ever injected as HTML.
+ */
+export function TaskDetailModal({
+  slug,
+  publicId,
+  summary,
+  epics,
+  onClose,
+  initialDetail = { status: "loading" },
+  initialRelations = { status: "loading" },
+}: TaskDetailModalProps) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const closeRef = useRef<HTMLButtonElement>(null);
+  const pointerDownOnBackdrop = useRef(false);
+  const titleId = useId();
+  const [detail, setDetail] = useState<Load<Task>>(initialDetail);
+  const [relations, setRelations] = useState<Load<TaskRelation[]>>(initialRelations);
+  const [attempt, setAttempt] = useState(0);
+  const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
+  const copyTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const [loadedAt, setLoadedAt] = useState<string | null>(null);
+  const bodyLabelId = useId();
+  useEffect(() => () => clearTimeout(copyTimer.current), []);
+
+  // Open once, on mount. Re-renders (e.g. the page's 30s refresh handing us a
+  // fresh `summary`) never re-run this, so they cannot move focus.
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (dialog && !dialog.open) {
+      if (typeof dialog.showModal !== "function") {
+        // No <dialog> support: never leave a `?task=` the user cannot see or close.
+        onClose();
+        return;
+      }
+      dialog.showModal();
+      closeRef.current?.focus();
+    }
+    return () => {
+      if (dialog?.open) dialog.close();
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    setDetail({ status: "loading" });
+    setRelations({ status: "loading" });
+    getTask(slug, publicId).then(
+      (task) => {
+        if (cancelled) return;
+        setDetail({ status: "ready", value: task });
+        setLoadedAt(new Date().toISOString());
+      },
+      (error: unknown) => !cancelled && setDetail({ status: "error", message: describeTaskLoadError(error) }),
+    );
+    // Relations are a separate route; their failure never blanks the details.
+    listTaskRelations(slug, publicId).then(
+      (edges) => !cancelled && setRelations({ status: "ready", value: edges }),
+      (error: unknown) => !cancelled && setRelations({ status: "error", message: describeTaskLoadError(error) }),
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [slug, publicId, attempt]);
+
+  const full = detail.status === "ready" ? detail.value : undefined;
+  const task = full ?? summary;
+
+  // The 30s page refresh hands us a fresh list row. When its version has moved
+  // past the loaded record, refetch QUIETLY: the current content stays on
+  // screen (and focus stays put) until the newer record replaces it.
+  const summaryVersion = summary?.version;
+  const fullVersion = full?.version;
+  useEffect(() => {
+    if (summaryVersion === undefined || fullVersion === undefined || summaryVersion <= fullVersion) return;
+    let cancelled = false;
+    // Settle BOTH before applying either: `setDetail` changes `fullVersion`,
+    // which re-runs (and so cancels) this effect - applying the task first
+    // would discard a relations response still in flight. A failed half keeps
+    // its last good value and is retried only when the board's version next
+    // moves (the "(loaded HH:MM UTC)" label beside Version shows the age).
+    Promise.allSettled([getTask(slug, publicId), listTaskRelations(slug, publicId)]).then(([fresh, edges]) => {
+      if (cancelled) return;
+      if (edges.status === "fulfilled") setRelations({ status: "ready", value: edges.value });
+      if (fresh.status === "fulfilled") {
+        setDetail({ status: "ready", value: fresh.value });
+        setLoadedAt(new Date().toISOString());
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [slug, publicId, summaryVersion, fullVersion]);
+  const notes = useMemo(() => (full ? sortNotesChronologically(full.notes ?? []) : []), [full]);
+  const epic = task?.epic_key ? epics.find((e) => e.key === task.epic_key) : undefined;
+
+  const requestClose = () => dialogRef.current?.close();
+
+  // `close` fires for Escape, the Close button and the backdrop alike. Ignore
+  // one that arrives while the dialog is open again (StrictMode's dev-only
+  // mount/unmount/mount queues a stale close event).
+  const handleClose = () => {
+    if (dialogRef.current?.open) return;
+    onClose();
+  };
+
+  // The dialog box has no padding of its own, so a click whose target is the
+  // <dialog> itself landed on the backdrop. Require the press to START there
+  // too, so a text selection dragged out of the content does not close it.
+  const handlePointerDown = (event: PointerEvent<HTMLDialogElement>) => {
+    pointerDownOnBackdrop.current = event.button === 0 && event.target === event.currentTarget;
+  };
+  const handleClick = (event: MouseEvent<HTMLDialogElement>) => {
+    if (event.target === event.currentTarget && pointerDownOnBackdrop.current) requestClose();
+    pointerDownOnBackdrop.current = false;
+  };
+
+  const copyId = async () => {
+    try {
+      await navigator.clipboard.writeText(publicId);
+      setCopyState("copied");
+    } catch {
+      setCopyState("failed");
+    }
+    // Reset so a second copy is announced again.
+    clearTimeout(copyTimer.current);
+    copyTimer.current = setTimeout(() => setCopyState("idle"), 2000);
+  };
+
+  // Retry unmounts the error box (and the focused Retry button with it), so
+  // park focus on Close first rather than letting it fall to the document.
+  const retry = () => {
+    closeRef.current?.focus();
+    setAttempt((n) => n + 1);
+  };
+
+  const loadingSection = detail.status === "loading";
+
+  return (
+    <dialog
+      ref={dialogRef}
+      className="task-detail"
+      aria-labelledby={titleId}
+      onClose={handleClose}
+      onPointerDown={handlePointerDown}
+      onClick={handleClick}
+    >
+      <div className="task-detail__surface">
+        <header className="task-detail__header">
+          <div className="task-detail__heading">
+            <p className="task-detail__key">{task ? task.key ?? task.display_id : "Task"}</p>
+            <h2 className="task-detail__title" id={titleId}>
+              {task ? task.title : detail.status === "error" ? "Task details" : "Loading task…"}
+            </h2>
+            {task && (
+              <div className="task-detail__badges">
+                <Badge label={task.status} status={task.status} />
+                {task.priority && <Badge label={task.priority} />}
+                {task.epic_key && (
+                  <span className="task-detail__epic">
+                    {epic ? `${epic.key} – ${epic.title}` : task.epic_key}
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+          <button ref={closeRef} type="button" className="task-detail__close" onClick={requestClose}>
+            Close
+          </button>
+        </header>
+
+        {/* Focusable so keyboard users can scroll long journals with the arrow / Page keys. */}
+        <div className="task-detail__body" tabIndex={0} role="region" aria-labelledby={bodyLabelId}>
+          <span className="sr-only" id={bodyLabelId}>
+            Task fields and journal
+          </span>
+          <div className="task-detail__id-row">
+            <span className="task-detail__label">Public ID</span>
+            <code className="task-detail__id">{publicId}</code>
+            <button type="button" className="task-detail__copy" onClick={copyId}>
+              Copy<span className="sr-only"> public ID</span>
+            </button>
+            <span className="task-detail__copy-status" role="status">
+              {copyState === "copied" ? "Copied" : copyState === "failed" ? "Copy failed. Click the ID to select it." : ""}
+            </span>
+          </div>
+
+          {detail.status === "error" && (
+            <div className="task-detail__error" role="alert">
+              <p>{detail.message}</p>
+              <button type="button" className="task-detail__retry" onClick={retry}>
+                Retry
+              </button>
+            </div>
+          )}
+
+          {task && (
+            <dl className="task-detail__fields">
+              <Field label="Owner">{task.owner ?? "—"}</Field>
+              <Field label="Lease expires">{formatTimestamp(task.lease_expires_at) ?? "—"}</Field>
+              <Field label="Component">{task.component ?? "—"}</Field>
+              <Field label="Tags">{Array.isArray(task.tags) && task.tags.length > 0 ? task.tags.join(", ") : "—"}</Field>
+              <Field label="Created">{formatTimestamp(task.created_at) ?? "—"}</Field>
+              <Field label="Updated">{formatTimestamp(task.updated_at) ?? "—"}</Field>
+              <Field label="Completed">{formatTimestamp(task.completed_at) ?? "—"}</Field>
+              <Field label="Version">
+                {String(task.version)}
+                {full && loadedAt && (
+                  <span className="task-detail__muted-inline"> (loaded {formatTimestamp(loadedAt)})</span>
+                )}
+              </Field>
+              {task.jira_issue_key && <Field label="Jira">{task.jira_issue_key}</Field>}
+              {task.jira_sync_error && <Field label="Jira sync error">{task.jira_sync_error}</Field>}
+            </dl>
+          )}
+
+          {task && (
+            <>
+              <TextSection title="Description" text={task.description} />
+              <TextSection title="Status note" text={task.status_note} />
+              {task.proof_cmd && (
+                <section className="task-detail__section">
+                  <h3 className="task-detail__section-title">Proof command</h3>
+                  <pre className="task-detail__code">{task.proof_cmd}</pre>
+                </section>
+              )}
+            </>
+          )}
+
+          <section className="task-detail__section" aria-busy={loadingSection}>
+            <h3 className="task-detail__section-title">
+              Notes{full && <span className="task-detail__count"> ({notes.length})</span>}
+            </h3>
+            {loadingSection && <p className="task-detail__muted">Loading notes…</p>}
+            {detail.status === "error" && <p className="task-detail__muted">Notes unavailable.</p>}
+            {full &&
+              (notes.length === 0 ? (
+                <p className="task-detail__muted">No notes.</p>
+              ) : (
+                <ol className="task-detail__notes">
+                  {notes.map((note, index) => (
+                    <li className="task-detail__note" key={`${note.created_at}-${index}`}>
+                      <p className="task-detail__note-meta">
+                        <span className="task-detail__note-author">{note.author ?? "—"}</span>
+                        {" · "}
+                        <time dateTime={note.created_at}>{formatTimestamp(note.created_at) ?? note.created_at}</time>
+                      </p>
+                      <p className="task-detail__text">{note.body}</p>
+                    </li>
+                  ))}
+                </ol>
+              ))}
+          </section>
+
+          <section className="task-detail__section" aria-busy={loadingSection}>
+            <h3 className="task-detail__section-title">
+              Commits{full && <span className="task-detail__count"> ({(full.commits ?? []).length})</span>}
+            </h3>
+            {loadingSection && <p className="task-detail__muted">Loading commits…</p>}
+            {detail.status === "error" && <p className="task-detail__muted">Commits unavailable.</p>}
+            {full &&
+              ((full.commits ?? []).length === 0 ? (
+                <p className="task-detail__muted">No commits.</p>
+              ) : (
+                <ul className="task-detail__commits">
+                  {(full.commits ?? []).map((commit, index) => (
+                    <li className="task-detail__commit" key={`${commit.sha}-${index}`}>
+                      <code className="task-detail__sha">{commit.sha}</code>
+                      {commit.repo && <span className="task-detail__muted"> {commit.repo}</span>}
+                      {commit.test_summary && <p className="task-detail__text">{commit.test_summary}</p>}
+                    </li>
+                  ))}
+                </ul>
+              ))}
+          </section>
+
+          <section className="task-detail__section" aria-busy={relations.status === "loading"}>
+            <h3 className="task-detail__section-title">
+              Relations
+              {relations.status === "ready" && (
+                <span className="task-detail__count"> ({relations.value.length})</span>
+              )}
+            </h3>
+            {relations.status === "loading" && <p className="task-detail__muted">Loading relations…</p>}
+            {relations.status === "error" && (
+              <p className="task-detail__muted">Relations unavailable: {relations.message}</p>
+            )}
+            {relations.status === "ready" &&
+              (relations.value.length === 0 ? (
+                <p className="task-detail__muted">No relations.</p>
+              ) : (
+                <ul className="task-detail__relations">
+                  {relations.value.map((edge, index) => (
+                    <li key={`${edge.direction}-${edge.kind}-${edge.task}-${index}`}>{describeRelation(edge)}</li>
+                  ))}
+                </ul>
+              ))}
+          </section>
+        </div>
+      </div>
+    </dialog>
+  );
+}
+
+function Field({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <div className="task-detail__field">
+      <dt className="task-detail__label">{label}</dt>
+      <dd className="task-detail__value">{children}</dd>
+    </div>
+  );
+}
+
+function TextSection({ title, text }: { title: string; text: string | null }) {
+  if (!text || text.trim() === "") return null;
+  return (
+    <section className="task-detail__section">
+      <h3 className="task-detail__section-title">{title}</h3>
+      <p className="task-detail__text">{text}</p>
+    </section>
+  );
+}

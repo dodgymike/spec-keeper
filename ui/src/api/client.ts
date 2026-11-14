@@ -30,6 +30,7 @@ import type {
   SignupRequestIn,
   Task,
   TaskListParams,
+  TaskRelation,
 } from "./types";
 
 import { getAccessToken, isCognitoConfigured, recoverFromUnauthorized } from "../auth/session";
@@ -135,11 +136,25 @@ async function request<T>(path: string, options: RequestOptions = {}, _retried =
   }
 
   const text = await response.text();
-  const data = text ? JSON.parse(text) : undefined;
+  let data: unknown;
+  try {
+    data = text ? JSON.parse(text) : undefined;
+  } catch {
+    // A non-JSON body - typically the edge WAF's HTML 403 page, which carries
+    // no JSON at all. Surface it as an ApiError (body `undefined`) rather than a
+    // raw `SyntaxError`, so callers can show a readable message.
+    throw new ApiError(
+      response.status,
+      response.ok
+        ? `Non-JSON response from the Spec Server API (HTTP ${response.status}).`
+        : `HTTP ${response.status} (non-JSON response).`,
+      undefined,
+    );
+  }
 
   if (!response.ok) {
     const message =
-      (data && typeof data === "object" && "message" in data && String((data as { message: unknown }).message)) ||
+      (typeof data === "object" && data !== null && "message" in data && String((data as { message: unknown }).message)) ||
       `Request failed with status ${response.status}`;
     throw new ApiError(response.status, message, data);
   }
@@ -163,6 +178,35 @@ export function listTasks(slug: string, params?: TaskListParams): Promise<Task[]
   return request<Task[]>(`/api/v1/projects/${encodeURIComponent(slug)}/tasks`, {
     params,
   });
+}
+
+/**
+ * One task by `public_id` (or key) - the DETAIL projection (`TaskOut`), which
+ * still carries `notes` and `commits` in full. List rows (`listTasks`) omit
+ * both, so anything that shows a task's notes/commits must come through here.
+ */
+export async function getTask(slug: string, ident: string): Promise<Task> {
+  return request<Task>(taskItemPath(slug, ident));
+}
+
+/** Every relation edge touching one task (outgoing + incoming); not part of `getTask`. */
+export async function listTaskRelations(slug: string, ident: string): Promise<TaskRelation[]> {
+  return request<TaskRelation[]>(`${taskItemPath(slug, ident)}/relations`);
+}
+
+/**
+ * `/api/v1/projects/<slug>/tasks/<ident>`, each part one encoded segment.
+ * `encodeURIComponent` leaves `.`/`..` intact and `new URL()` would fold them
+ * away, walking the request off the task route - so a dot-only part is refused
+ * (as a rejection: both callers are `async`), mirroring `lockResourcePath`.
+ */
+function taskItemPath(slug: string, ident: string): string {
+  for (const part of [slug, ident]) {
+    if (/^\.*$/.test(part)) {
+      throw new ApiError(0, "Refusing to address a task with an empty or dot-only path segment.", { slug, ident });
+    }
+  }
+  return `/api/v1/projects/${encodeURIComponent(slug)}/tasks/${encodeURIComponent(ident)}`;
 }
 
 /** Current reservation-counter value per namespace (e.g. `dynamo-gsi -> 5`). */
