@@ -43,3 +43,16 @@ h3,
 p {
   margin: 0;
 }
+
+/* Visually hidden but announced by screen readers. Shared by all pages. */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}

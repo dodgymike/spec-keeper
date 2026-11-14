@@ -4,7 +4,7 @@ A React + Vite + TypeScript single-page app that visualises the state of all
 Spec Server projects (projects, epics, tasks, leases). This is the scaffold
 built in **UI-1**: an app shell, a design-token theme (light + dark), a typed
 API client, and one working screen (Projects overview). Later tasks (UI-2..8)
-add the remaining views (project detail, epic/task boards, lease/claim
+add the remaining views (see "Project detail view" below; lease/claim
 status, charts, etc.) as nested routes under `src/App.tsx`.
 
 ## Requirements
@@ -94,6 +94,26 @@ Cognito-IDP JSON API directly via `fetch`, `connect-src` must include
 `https://cognito-idp.<VITE_COGNITO_REGION>.amazonaws.com` (e.g.
 `https://cognito-idp.eu-west-1.amazonaws.com`). There is no separate Hosted-UI
 domain and no top-level navigation to Cognito.
+
+### Project detail view
+
+`/projects/:slug` (`src/pages/ProjectDetailPage.tsx`, helpers in
+`src/lib/epicBoard.ts`) lists the project's epics as cards. Each card shows a
+TL;DR (the first sentence of the epic's first description paragraph; the API has
+no tldr field) and a "Details" disclosure with the full description as plain
+text. Clicking a card (or the "No epic (n)" button) selects that epic; clicking
+it again, or "Show all tasks", clears the selection. The selection lives in the
+URL so it survives reload and can be shared:
+
+- `?epic=<KEY>` — the selected epic; `?epic=__none__` selects tasks with no epic.
+- `closed=1` — the "Show closed (n)" toggle.
+
+With an epic selected, the grouped task list is replaced by a status board with
+per-column counts, in this order: Created (`todo`) -> In progress -> Blocked ->
+Deferred -> Done. "Show closed (n)" adds a trailing Closed column holding
+superseded, cancelled, and any status this bundle does not recognise.
+Background refreshes keep the current data on screen (skeleton only on first
+load) and show an inline "Refresh failed" note instead of replacing the page.
 
 ### Coordination view (LOCK-9)
 
