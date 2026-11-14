@@ -6710,3 +6710,85 @@ refresh are covered by gate reading only.
 same-slug `?q=` navigation does not re-sync the input; this is latent, since nothing navigates that
 way today. Debounce the per-keystroke `?q=` `replaceState` (security P2-3). jsdom +
 testing-library, to cover the interaction behaviour.
+## 2026-08-22 — DEPLOY WAVE 4 (`main@75522f0`): the specmd fenced-proof fix, shipped and verified
+
+- **Scope proven before building, not asserted.** `git diff --stat 5779037..main -- app/ ui/ infra/`
+  returned exactly one file: `app/specmd.py` (+231/−11, commit `9437e70`). Everything else merged
+  since wave 3 is `CLAUDE.md`, `.claude/agents/**`, `AGENT_LOG.md`, `DECISIONS.md`, `AGENTS_API.md`
+  and `tests/test_ports.py` — none of which enter the Lambda zip. **No `ui/` and no `infra/` change,
+  so no S3 sync, no CloudFront invalidation, and no infra apply beyond the function code.**
+- **The build is bit-for-bit reproducible, and that was USED rather than assumed.** A control build
+  from a detached worktree at `5779037` reproduced the deployed wave-3 artifact hash
+  `DqF61FXqOZ5XH5COYzA1G2WXh7v+bm66dzGv2ET3lKA=` **exactly**. That is the strong form of the
+  scope claim: the previously-deployed bytes provably came from that tree, so the new artifact
+  `8F2wVvVUMcM1HNTuAqLOw4thHiGg3j0ACqnEJX+PXn8=` differs from it *only* by `app/specmd.py`. The
+  control worktree was removed afterwards.
+- **This was NOT the untracked-source-hash gotcha.** `infra/terraform/lambda.tf:88-93,127-128` wires
+  `source_code_hash = filebase64sha256(var.lambda_zip_path)`, so Terraform tracks it — but only when
+  `lambda_zip_path` is non-empty. A plan run WITHOUT that var falls back to
+  `data.archive_file.placeholder` and would propose replacing live code with the placeholder. Every
+  plan/apply here passed `-var lambda_zip_path=<abs path>` explicitly. No
+  `aws lambda update-function-code` reconciliation was needed: post-apply `CodeSha256` already equalled
+  the local zip.
+- **Plan reviewed, saved, and applied — what landed is what was read.** `terraform plan -out` showed
+  `Plan: 0 to add, 1 to change, 0 to destroy`, the single change being `aws_lambda_function.app`'s
+  `source_code_hash`/`filename`, in place. **Zero other infra drift** across the whole root module.
+  The saved plan file was applied. Post-apply `terraform plan -detailed-exitcode` → **exit 0, "No
+  changes."**
+- **Deployed:** `spec-server-dev-api` `CodeSha256=8F2wVvVUMcM1HNTuAqLOw4thHiGg3j0ACqnEJX+PXn8=`,
+  `LastModified=2026-08-22T13:15:10Z`, `State=Active`, `LastUpdateStatus=Successful`. No other Lambda
+  was touched; no migrations exist in this wave (`migrations/` is Alembic/Postgres, and the prod
+  DynamoDB backend needs none for a pure-rendering change). All 7 GSIs on `spec-server-dev-app`
+  `ACTIVE`, `Backfilling: null`, billing `PAY_PER_REQUEST` — no provisioned capacity, no orphans.
+- **SEC-DEPLOY-SMOKE, through the real edge domain `https://api.spec.elasticninja.com`:** `/readyz`
+  **200**; `/openapi.json` **200** and valid JSON (60 paths); `/api/v1/projects` with no token
+  **401**; the same route with a Cognito client-credentials JWT **200**. No 5xx anywhere.
+- **The fix is LIVE, proven end-to-end on production without mutating a single row.** A probe
+  document whose fenced `_Proof:_` body contains both a `- [ ] EVIL-W4 ...` checkbox line and a
+  `## Phantom Heading` was POSTed to `/export/diff` — a **dry-run** route that parses and compares but
+  writes nothing. Result: `1 new (['SMOKE-W4-1'])`. Under the wave-3 parser the same bytes yield **2**
+  tasks, the second a fabricated `EVIL-W4` with attacker-chosen fields and the victim's `proof_cmd`
+  nulled — verified locally against `git show 5779037:app/specmd.py`. The forgery path described in
+  `9437e70` is therefore closed in production.
+- **Render side verified against byte-identical source** (local, because the create-a-task route was
+  correctly blocked by the permission classifier — see the refusal below): a 196-byte 5-line
+  `proof_cmd` renders as an indented fence that auto-widens to **four** backticks because the body
+  contains its own ``` run, and survives render→parse **byte-identical**, 1 task in / 1 task out. The
+  old renderer produced 2 tasks (phantom `AUTO-3f8077`) and a corrupted proof.
+- **The `6690e596` P1 amplifier was MEASURED, and the filed figure looks too high.** Measured
+  worst-case markdown-render amplification is **2.00×**, not 3.00× — the maximum is single-character
+  lines (`"a\n"` = 2 bytes in → `"  a\n"` = 4 bytes out). Other shapes: one long unbroken line 1.00×,
+  80-char lines 1.03×, 2-char lines 1.67×, all-empty lines 1.00×, `\r`-separated 2.00×,
+  U+2028-separated 1.00×. **`6690e596` should be re-measured against these numbers before anyone
+  sizes a cap on the 3.00× figure.**
+- **Where the amplifier actually bites: nowhere near production today.** Live `spec-server` export is
+  **566,628 bytes (0.54 MiB)** markdown and **735,926 bytes (0.70 MiB)** JSON — **9.0%** of the
+  6 MiB Lambda response cap, leaving **5,724,828 bytes (~5.46 MiB)** of headroom. Of 478 tasks, 470
+  carry a `proof_cmd`, **0 are multi-line**, and the largest is **478 bytes**. At the measured 2.00×
+  worst case a single stored `proof_cmd` would have to reach **~2.86 MB** to breach the cap — roughly
+  **6,000×** the largest value that exists. This is a filed P1, not an incident. It stays open because
+  `proof_cmd` still has no length cap (`d36025ec`/SEC-FIX-8-RESIDUAL).
+- **The unbounded surface is `/export`, not `/tasks`.** Truncation headers still behave —
+  `?limit=1000` → `x-has-more: false`, `x-total-count: 478`, no `Link`; `?limit=50` → `x-has-more:
+  true`, `Link: <...offset=50&limit=50>; rel="next"`. But **`GET /export` emits no `X-Has-More`, no
+  `Link` and has no pagination at all**, so it is the one response with no truncation mechanism
+  between it and the cap. Worth a follow-up task.
+- **CORS/CSP unchanged and intact** (checked even though no UI shipped): preflight from
+  `https://spec.elasticninja.com` returns that exact `access-control-allow-origin`, and a request
+  carrying `Origin` returns `access-control-expose-headers: etag,link,x-has-more,x-total-count`, so
+  dashboard JS can still read the truncation headers. `https://spec.elasticninja.com/` serves 200 with
+  CSP, HSTS, `X-Frame-Options: DENY` and `nosniff` intact.
+- **REFUSED / blocked, recorded rather than worked around:** creating a temporary task with a
+  multi-line `proof_cmd` to exercise the *render* path against live data was denied by the permission
+  classifier. It was not retried by another route. The render path is consequently proven against the
+  byte-identical deployed source locally, and the parse path proven live; the one thing NOT
+  demonstrated on production hardware is the server rendering a stored multi-line `proof_cmd`, because
+  no such row exists.
+- **Credential deviation (unchanged, previously authorised):** `AWS_PROFILE=spec-server-infra` does
+  not exist on this host and never will; the operator authorised `AWS_PROFILE=default`
+  (`arn:aws:iam::$AWS_ACCOUNT_ID:user/feeds.deployer`) — see the 2026-08-15 entry. Identity was
+  confirmed with `sts get-caller-identity` and the account matched `$AWS_ACCOUNT_ID` from the
+  gitignored `.env` before anything mutated.
+- **Lease:** `deploy:prod` held for the whole wave, **fence 25**, TTL 1800 s granted (not clamped),
+  renewed at TTL/3 three times, released in a finally-equivalent path. `GET /locks` was empty before
+  acquiring — no other wave in flight.
