@@ -6906,3 +6906,38 @@ touched. No preview-env resources exist (0 `spec-server` `transient=true` ARNs).
 (`kind=report`, `kind=model`) were posted on `f0b128c3`.
 
 **Branch.** `deploy/wave-6-63b1494`, worktree `/mnt/sdb4/mike/mike/source/deploy-w6/wt`, base `main` @ `63b1494`.
+
+## 2026-11-14 — feature-runner: hide finished epics by default (task de5c99fc-70e2-4caa-9f18-fa78de72ca3d)
+
+User request: "by default hide epics with all tasks closed". Branch `ui/hide-done-epics`, worktree
+`/mnt/sdb4/mike/mike/source/wt-hide-done-epics`, base `main` @ `eb6408a` (rebased from `63b1494`; main gained only an AGENT_LOG deploy record). Related to `f0b128c3` and
+`2559f358` (relation kind `relates`). Task filed by spec-keeper as P2 in epic `UI`.
+
+Epics whose tasks are all done/superseded/cancelled are hidden from the project detail page's epic
+panel by default. A "Show finished epics (n)" checkbox sits in the toolbar next to the search box and
+is persisted as `?finishedEpics=1`. Search filters only the shown set, and a column emptied by the
+hiding says "n finished hidden". A search matching only hidden epics says "No open epics match. n
+finished epic(s) match." with a "Show n finished" button that turns the toggle on and moves focus to
+it. If every epic is finished the panel says "All epics finished. n hidden.". A hidden selected epic
+keeps its status board with "Selected epic KEY is finished (hidden).". The single `role=status`
+announcer reports toggle and search counts and never echoes the query. Pure helpers live in
+`epicBoard.ts` (`isEpicFinished`, `finishedEpicKeys`, `selectVisibleEpics`, `describeFinishedMatches`).
+
+**Gates.** security APPROVED. reviewer APPROVED (P2s: predicate duplicated and a contradictory Clear
+announcement, both fixed; 1000-row cap filed as a follow-up), then re-reviewed the final diff:
+APPROVED. ui-reviewer CHANGES-REQUESTED ("completed" collided with the Completed section column,
+"closed" with the board's closed column, and an emptied column said "Empty"). All were fixed via the
+"finished" vocabulary (see DECISIONS.md) and re-verified: APPROVED. The gates' P3 nits (a guard in
+`describeEpicSearchResult`, a double blank line in the CSS, README wording) were applied after the
+re-verification. Deferred as polish: a "finished" badge on shown cards, `color-scheme`/`accent-color`
+for dark-theme checkboxes, 2.75rem coarse-pointer targets, the brief "not checked" screen-reader
+read-out when "Show n finished" moves focus, and skipping the "Showing 0 finished epics"
+announcement.
+
+**Tests.** `npx vitest run` 132/132 · `npx tsc --noEmit` clean · `npm run build` OK
+(worktree-local `node_modules`).
+
+**Consumer surface.** `ui/README.md` → existing `### Project detail view` subsection → added under
+the URL list the bullet ``- `finishedEpics=1` — the epic panel's "Show finished epics (n)" toggle.
+Off by default: ...``, and extended the search paragraph ("The search only covers the epics currently
+shown. With finished epics hidden, ...").

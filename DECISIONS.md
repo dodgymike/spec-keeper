@@ -2846,3 +2846,19 @@ touch never have to pick an axis. Also new: the `--color-border-strong` token (l
 dark `#6b7585`), which gives a text-field boundary of at least 3:1 in both themes (WCAG 1.4.11).
 The existing `--color-border` is about 1.3:1. The query is capped at 200 characters on every entry
 path (security P2).
+
+## 2026-11-14 — UI: hide "finished" epics by default; the word is "finished", the param `finishedEpics=1` (task de5c99fc-70e2-4caa-9f18-fa78de72ca3d)
+
+An epic is **finished** when it has at least one task and every task is `done`, `superseded` or
+`cancelled` (`TERMINAL_TASK_STATUSES`, `isEpicFinished` in `ui/src/lib/epicBoard.ts`). Zero-task
+epics and any unknown status count as open, so an epic is never hidden by mistake. Finished epics
+are hidden from the project detail page's epic panel unless `?finishedEpics=1`.
+
+The orchestrator's suggested wording ("Show completed epics", `?doneEpics=1`) was overridden on
+ui-reviewer's finding: "completed" is already the epic board's **Completed** column (the epic's
+*stored* `section`), which disagrees with the *derived* state in both directions, and "closed" is
+already the status board's `closed=1` column (superseded, cancelled, unknown; it excludes `done`).
+"Finished" is used for the derived state in the copy, the identifiers and the URL, so each of the
+three words has one meaning. The predicate is on task status, not on `section`, by design (the user
+asked for "all tasks closed"). It is judged from the tasks the client loaded (capped at 1000), which
+is filed as a follow-up.
