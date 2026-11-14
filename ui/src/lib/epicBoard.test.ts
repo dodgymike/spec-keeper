@@ -6,7 +6,15 @@
 import { describe, expect, it } from "vitest";
 
 import type { Task } from "../api/types";
-import { NO_EPIC_PARAM, bucketTasksByStatus, extractTldr, filterTasksForEpic } from "./epicBoard";
+import {
+  NO_EPIC_PARAM,
+  bucketTasksByStatus,
+  describeEpicSearchResult,
+  extractTldr,
+  filterEpicsByQuery,
+  filterTasksForEpic,
+  normalizeEpicQuery,
+} from "./epicBoard";
 
 function task(over: Partial<Task> = {}): Task {
   return {
@@ -162,5 +170,75 @@ describe("filterTasksForEpic", () => {
 
   it("returns nothing for an unknown key", () => {
     expect(filterTasksForEpic(tasks, "NOPE")).toEqual([]);
+  });
+});
+
+describe("filterEpicsByQuery", () => {
+  const epics = [
+    { key: "LOCK", title: "Resource leases", description: "Advisory TTL locks. Not a mutex." },
+    { key: "UI", title: "Dashboard", description: null },
+    { key: "SLS", title: "Serverless (Lambda)", description: "Price is $0.20 per 1M [requests]." },
+  ];
+  const keys = (q: string | null | undefined) => filterEpicsByQuery(epics, q).map((e) => e.key);
+
+  it("returns every epic, in order, for an empty, blank, null or undefined query", () => {
+    expect(keys("")).toEqual(["LOCK", "UI", "SLS"]);
+    expect(keys("   \t ")).toEqual(["LOCK", "UI", "SLS"]);
+    expect(keys(null)).toEqual(["LOCK", "UI", "SLS"]);
+    expect(keys(undefined)).toEqual(["LOCK", "UI", "SLS"]);
+  });
+
+  it("returns a new array, never the input", () => {
+    expect(filterEpicsByQuery(epics, "")).not.toBe(epics);
+  });
+
+  it("matches the key, the title and the description", () => {
+    expect(keys("ui")).toEqual(["UI"]);
+    expect(keys("dashboard")).toEqual(["UI"]);
+    expect(keys("mutex")).toEqual(["LOCK"]);
+  });
+
+  it("is case-insensitive in both directions", () => {
+    expect(keys("LeAsEs")).toEqual(["LOCK"]);
+    expect(keys("lock")).toEqual(["LOCK"]);
+    expect(keys("MUTEX")).toEqual(["LOCK"]);
+  });
+
+  it("trims surrounding whitespace but keeps inner spaces", () => {
+    expect(keys("  resource leases  ")).toEqual(["LOCK"]);
+    expect(keys("resourceleases")).toEqual([]);
+  });
+
+  it("treats regex metacharacters literally", () => {
+    expect(keys("(lambda)")).toEqual(["SLS"]);
+    expect(keys("$0.20")).toEqual(["SLS"]);
+    expect(keys("[requests]")).toEqual(["SLS"]);
+    expect(keys(".*")).toEqual([]);
+    expect(keys("l.ck")).toEqual([]);
+    expect(keys("^LOCK$")).toEqual([]);
+  });
+
+  it("still matches the key and title of an epic with a null description", () => {
+    // UI has description: null; a throw or an early exclusion would drop it.
+    expect(keys("dash")).toEqual(["UI"]);
+    expect(keys("zzz")).toEqual([]);
+  });
+});
+
+describe("normalizeEpicQuery", () => {
+  it("trims and lower-cases", () => {
+    expect(normalizeEpicQuery("  Lock ")).toBe("lock");
+    expect(normalizeEpicQuery(null)).toBe("");
+  });
+});
+
+describe("describeEpicSearchResult", () => {
+  it("summarises counts without echoing the query", () => {
+    expect(describeEpicSearchResult(5, 5, "")).toBe("Showing all 5 epics");
+    expect(describeEpicSearchResult(1, 1, "  ")).toBe("Showing 1 epic");
+    expect(describeEpicSearchResult(0, 5, "secret<b>")).toBe("No epics match");
+    expect(describeEpicSearchResult(1, 5, "secret<b>")).toBe("1 of 5 epics matches");
+    expect(describeEpicSearchResult(3, 5, "secret<b>")).toBe("3 of 5 epics match");
+    expect(describeEpicSearchResult(3, 5, "secret<b>")).not.toContain("secret");
   });
 });

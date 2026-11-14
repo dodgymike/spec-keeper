@@ -11,6 +11,8 @@
   --color-bg-raised: #ffffff;
   --color-bg-sunken: #eef0f3;
   --color-border: #dde1e6;
+  /* Text-field boundary: >= 3:1 against --color-bg-raised AND --color-bg (WCAG 1.4.11). */
+  --color-border-strong: #858d99;
 
   /* Colour: text */
   --color-text: #1a1d21;
@@ -77,6 +79,7 @@
   --color-bg-raised: #1c2128;
   --color-bg-sunken: #101317;
   --color-border: #2d333b;
+  --color-border-strong: #6b7585;
 
   --color-text: #e6e8eb;
   --color-text-muted: #9aa4b2;
@@ -110,6 +113,7 @@
     --color-bg-raised: #1c2128;
     --color-bg-sunken: #101317;
     --color-border: #2d333b;
+    --color-border-strong: #6b7585;
 
     --color-text: #e6e8eb;
     --color-text-muted: #9aa4b2;
