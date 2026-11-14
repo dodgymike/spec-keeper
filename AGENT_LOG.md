@@ -6792,3 +6792,65 @@ testing-library, to cover the interaction behaviour.
 - **Lease:** `deploy:prod` held for the whole wave, **fence 25**, TTL 1800 s granted (not clamped),
   renewed at TTL/3 three times, released in a finally-equivalent path. `GET /locks` was empty before
   acquiring — no other wave in flight.
+## 2026-11-14 — deploy-coordinator: production wave 5 — `main` @ `b356c68` → SPA only (Lambda unchanged)
+
+**What shipped.** UI only. Real delta from what was live: `75522f0..b356c68` for the backend
+(`ec82b17` + `AGENT_LOG.md` only, so no `app/`, `infra/`, `migrations/` or `scripts/` change), and
+for the SPA everything since the 2026-08-02 10:03 sync:
+- `ec82b17` (merge `b356c68`, task `2559f358-70aa-4d3c-90fe-5864d3232387`): epic cards show a TL;DR
+  and a Details disclosure, and `?epic=KEY` shows a status board (Created → In progress → Blocked →
+  Deferred → Done, plus a Closed toggle) with stale-while-revalidate 30 s refresh.
+- `31cf4b6` (2026-08-02 WCAG AA contrast for the light-theme superseded/cancelled status tokens).
+  This was **merged but never deployed**, which a control build showed: the live JS was
+  byte-identical to a `75522f0` build, but the live CSS still had `#6b7280` where `main` has
+  `#57606d`, and those tokens were the only CSS difference. It ships now.
+
+**The last deploy record was not on `main`.** The live Lambda was `8F2wVvVU…`, modified
+2026-08-22T13:15:10Z, not wave 3's `DqF61FXq…`. That is wave 4 (`main@75522f0`, the specmd
+fenced-proof fix), whose record is on branch `deploy/wave-4-75522f0` (`fecb25c`). That branch was
+never integrated, so `main` has no record that wave 4 happened. **It needs integrating alongside this one.**
+
+**Lambda: skipped, proven rather than assumed.** A fresh `scripts/build_lambda.sh` at `b356c68`
+gave `8F2wVvVUMcM1HNTuAqLOw4thHiGg3j0ACqnEJX+PXn8=`, **bit-for-bit equal to the deployed
+`CodeSha256`**. CodeSha256 before = after = `8F2wVvVU…`, `LastModified` still 2026-08-22T13:15:10Z.
+No `update-function-code`. No migrations (no storage change). `spec-server-dev-app` has 7/7 GSIs
+`ACTIVE`, and every `spec-server-*` table is `PAY_PER_REQUEST`.
+
+**Terraform: planned, NOT applied.** Plan `0 to add, 2 to change, 0 to destroy`, with neither change in scope:
+1. `aws_lambda_function.app` — `filename` path only (wave 4's worktree path → this one),
+   hash identical. Cosmetic, so not worth an apply.
+2. **`aws_scheduler_schedule.reaper` `DISABLED -> ENABLED` — out-of-band drift.** CloudTrail shows
+   `UpdateSchedule` on `spec-server-dev-reaper` by the human IAM user (not `feeds.deployer`) at
+   **2026-08-25T14:52:05Z**, 33 s before the same user changed the sibling `birdcv-reaper-every-minute`
+   schedule. That is a deliberate operator action with no record in this repo, so it was **left as
+   is.** Re-enabling it, or codifying `state = "DISABLED"` in `reaper.tf`, is an operator/aws-infra
+   decision. Until one is made, every plan stays non-clean, and **any full `terraform apply` will
+   silently re-enable the reaper.** Use `-target` or settle this first.
+Post-deploy plan: identical to the pre-deploy plan, so this wave introduced nothing.
+
+**UI build + sync.** `.env.production` (gitignored, from the main checkout), `npm ci`, `vitest`
+94/94, `npm run build` → `index-BPHtXZpO.js` (contains "Show closed") + `index-PViLMY-5.css`.
+Hashed assets were uploaded first (`public,max-age=31536000,immutable`), then `index.html`
+(`public,max-age=0,must-revalidate`), matching the live metadata. There was no `--delete`: the old
+`index-D9ottHyA.js` / `index-DcCH2OQn.css` stay so open tabs don't 404 (the bucket is versioned).
+CloudFront `E6FJO53ANOBX0` invalidation `I899G8LWCW4VRCQ5CYCH1AFUW6` (`/`, `/index.html`) went
+InProgress → **Completed** in under 30 s. Both `spec.elasticninja.com` and the raw distribution
+hostname serve an index that references the new hashes, the new JS contains "Show closed", the new
+CSS has `superseded: #57606d`, and the deep link `/projects/spec-server?epic=UI` returns 200.
+CSP was checked against the diff: no inline `style=`, `dangerouslySetInnerHTML`, `eval` or new
+origins, and the live header matches `cloudfront.tf` `local.ui_csp`. HSTS, `X-Frame-Options: DENY`
+and `nosniff` are intact.
+
+**SEC-DEPLOY-SMOKE (`https://api.spec.elasticninja.com`):** `/readyz` **200** · `/openapi.json`
+**200**, valid JSON, 60 paths · `/api/v1/projects` with no token **401** · with a Cognito agent token
+**200**. No 5xx. CORS with `Origin: https://spec.elasticninja.com` returns allow-origin plus
+`expose-headers: etag,link,x-has-more,x-total-count`, and the preflight returns 204.
+
+**Lease.** `deploy:prod` **fence 26**. `GET /locks` was empty beforehand. Acquired 12:35:48Z with
+TTL 1800 granted, renewed at 12:38 and 12:41, released at **12:42:01Z** (204, `released_at` set).
+**Credential deviation (previously authorised, see 2026-08-15):** ambient default credentials, i.e.
+`feeds.deployer`, whose account was checked against `$AWS_ACCOUNT_ID` in `.env` before any mutation.
+Cloudflare was not touched (`5582e608` is still blocked on operator authorisation). No preview-env
+resources exist (0 `spec-server` `transient=true` ARNs).
+
+**Branch.** `deploy/wave-5-b356c68`, worktree `/mnt/sdb4/mike/mike/source/deploy-w5/wt`, base `main` @ `b356c68`.
