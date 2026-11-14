@@ -6593,3 +6593,61 @@ no fourth role exists and that there is no out-of-repo `~/.claude/agents` direct
 The 85-orphaned-shells / 98-idle-processes figure was checked by reviewer against both
 `main:.claude/agents/feature-runner.md:72-74` (as-checked — THIS commit moves that text, so the
 figure now lives at `CLAUDE.md:79-80`) and `AGENT_LOG.md:3754-3756`; both reproduce exactly.
+
+## 2026-11-14 — UI: epic cards show TL;DR + details; selecting an epic shows its tasks on a status board (task 2559f358-70aa-4d3c-90fe-5864d3232387)
+
+**Task (one sentence):** on the project detail page, each epic card shows a TL;DR and an expandable
+description, and selecting an epic replaces the grouped task list with a Created → Done status board
+of that epic's tasks.
+
+**Agent:** feature-runner. **Branch:** `ui/epic-card-status-board` off `main@75522f0`. UI only:
+`ui/src/pages/ProjectDetailPage.{tsx,css}`, new `ui/src/lib/epicBoard.ts` (+ test),
+new `ui/src/pages/ProjectDetailPage.test.tsx`, `ui/src/styles/base.css` (shared `.sr-only`),
+`ui/README.md`. No backend, schema, or OpenAPI change. Epics have no tldr field, so the TL;DR is
+derived from the first sentence of `description`. Adding a field would be a storage-layer change and
+was out of scope.
+
+**Chain:** spec-keeper created the task and assigned it via PATCH (`owner=feature-runner`,
+`in_progress`, If-Match v1). There is no per-task claim route, so it holds no lease.
+Implementer/test-engineer: **done by feature-runner directly, not spawned.** Justification: a
+self-contained UI change, with all of its independent review value placed in the gates below.
+- reviewer: CHANGES-REQUESTED (P1: `extractTldr` stripped every `_`, so `claim_next_task` became
+  `claimnexttask`). Fixed and tested, then **re-verified APPROVED**.
+- security: APPROVED (P2s adopted: cut to the first paragraph before cleanup, memoise `hasMore`, do
+  not echo an unknown `?epic=` value). The delta was re-checked after the refresh-error path
+  landed, and is **APPROVED**. ReDoS was timed by the gate at 1–4 MB pathological inputs: linear.
+- ui-reviewer: CHANGES-REQUESTED ×2, then **APPROVED** on the third pass. The P1s were:
+  - the whole board sat inside an `aria-live` region; this now uses a single user-action announcer;
+  - the 30 s refresh unmounted the board and dropped focus; this is now stale-while-revalidate with
+    an inline "Refresh failed" status;
+  - the Done column was clipped at desktop width; columns are now `minmax(180px,1fr)`;
+  - the board scroller was not keyboard-focusable;
+  - the second pass found that the card focus ring relied on `:has()` (invisible on Vite 5's default
+    target browsers) and was clipped by the scroll container. Both are fixed; the ring is now on the
+    button's `::before` overlay and the scroller is padded.
+  The gate pushed back on one decided default: "card is a button". It is now a stretched-button
+  pattern, with the select `<button aria-pressed>` and the `<details>` as siblings (never nested).
+  The gate's "Unknown epic: {param}" copy was NOT adopted, because security flagged echoing a
+  crafted URL value.
+- data-reviewer / reliability-reviewer: not required. There is no `app/storage/**`, `app/models.py`,
+  or migration change.
+
+**Tests:** `cd ui && npx vitest run` → 9 files, 94 tests passed (23 new: TL;DR extraction, column
+bucketing including unknown statuses and the closed toggle, epic filter, and EpicCard static-render
+a11y structure). `npx tsc --noEmit` passes. `npm run build` passes. There is no jsdom in the UI test
+setup, so the click/refresh behaviour is covered by gate reading, not by tests.
+
+**Consumer surface:** `ui/README.md`. There was no pre-existing project-detail section, so a new
+subsection `### Project detail view` sits directly before the existing
+`### Coordination view (LOCK-9)` in the per-view area. It documents `?epic=<KEY>` /
+`?epic=__none__` / `closed=1` and the column order. The intro line that listed "project detail,
+epic/task boards" as future views now points at it.
+
+**Follow-ups (not done, out of scope):**
+- the AppLayout header does not wrap at 375px, so the page scrolls horizontally on mobile
+  (pre-existing);
+- `aria-label` on generic `<div>`s for the Epic board / Tasks sections;
+- `client.ts` surfaces the raw `JSON.parse` SyntaxError (with a body snippet) on non-JSON responses,
+  e.g. a WAF 403 page;
+- server-side `validate.Length(max=…)` on epic/task/project descriptions (both backends);
+- remove the now-duplicate `.sr-only` from `ProjectsPage.css`.
