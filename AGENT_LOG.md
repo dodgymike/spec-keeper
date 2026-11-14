@@ -6854,3 +6854,55 @@ Cloudflare was not touched (`5582e608` is still blocked on operator authorisatio
 resources exist (0 `spec-server` `transient=true` ARNs).
 
 **Branch.** `deploy/wave-5-b356c68`, worktree `/mnt/sdb4/mike/mike/source/deploy-w5/wt`, base `main` @ `b356c68`.
+
+## 2026-11-14 — deploy-coordinator: production wave 6 — `main` @ `63b1494` → SPA only (Lambda unchanged)
+
+**Authorisation.** Explicit user instruction ("deploy, merge the branches"), relayed by the orchestrator.
+
+**What shipped.** UI only. Delta from wave 5 (`b356c68..63b1494`): `75c6519` (merge of
+`ui/epic-panel-search`, task `f0b128c3-1f05-42f8-88ab-65b3947533c4`). The epic list is now a bounded
+scroll panel with a search toolbar and `?q=`. The diff touches `ui/**`, `DECISIONS.md` and
+`AGENT_LOG.md`. The only other commits are the wave-4/wave-5 AGENT_LOG records. No `app/`,
+`infra/`, `migrations/` or `scripts/` change.
+
+**Lambda: skipped, proven rather than assumed.** A fresh `scripts/build_lambda.sh` at `63b1494` gave
+`8F2wVvVUMcM1HNTuAqLOw4thHiGg3j0ACqnEJX+PXn8=`, **bit-for-bit equal to the live `CodeSha256`**.
+Before = after = `8F2wVvVU…`, `LastModified` still 2026-08-22T13:15:10Z. No `update-function-code`,
+and no migrations.
+
+**Terraform: planned, NOT applied** (by instruction). Pre- and post-deploy plans are identical:
+`0 to add, 2 to change, 0 to destroy`, and both changes were already known:
+1. `aws_lambda_function.app`: `filename` path only (wave 4's worktree → this one). No
+   `source_code_hash` change, so it is cosmetic.
+2. `aws_scheduler_schedule.reaper` `DISABLED -> ENABLED`: the operator's out-of-band disable on
+   2026-08-25. It is still undecided and was **left as is**, so a full apply would still silently
+   re-enable it.
+Nothing else is in the plan.
+
+**UI build + sync.** `.env.production` (gitignored, copied from the main checkout), `npm ci`,
+`vitest` 108/108, `npm run build` → `index-DSRcueqN.js` (contains "No epics match") +
+`index-CLxMjQNk.css`. Hashed assets were uploaded first (`public,max-age=31536000,immutable`), then
+`index.html` (`public,max-age=0,must-revalidate`, `text/html;charset=utf-8`). There was no
+`--delete`, so the wave-5 (`index-BPHtXZpO.js` / `index-PViLMY-5.css`) and 2026-08-02 assets stay,
+and the old JS still returns 200. CloudFront `E6FJO53ANOBX0` invalidation
+`I8WRC6LR7YCBUX5Y5PANDT2GXH` (`/`, `/index.html`) is **Completed**. Both `spec.elasticninja.com`
+and the raw distribution hostname serve an index that references the new hashes. The served JS
+contains "No epics match", and `/projects/spec-server?q=ui` returns 200. The added UI lines have
+no inline `style=`, `dangerouslySetInnerHTML`, `eval` or new origins. The live CSP matches
+`cloudfront.tf` `local.ui_csp` (no response-headers-policy change in the plan). HSTS (preload),
+`X-Frame-Options: DENY`, `nosniff`, Referrer-Policy and Permissions-Policy are all present.
+
+**SEC-DEPLOY-SMOKE (`https://api.spec.elasticninja.com`):** `/readyz` **200** · `/openapi.json`
+**200**, valid JSON, 60 paths · `/api/v1/projects` with no token **401** · with a Cognito agent token
+**200**. No 5xx. CORS with `Origin: https://spec.elasticninja.com` returns allow-origin plus
+`expose-headers: etag,link,x-has-more,x-total-count`, and the preflight returns 204.
+
+**Lease.** `deploy:prod` **fence 27**. `GET /locks` was empty beforehand. Acquired 18:14:47Z with
+TTL 1800 granted, renewed once, released at **18:19:02Z** (204, `state: released`).
+**Credential deviation (previously authorised, see 2026-08-15):** there is no `spec-server-infra`
+profile on this box, so this wave used the ambient default credentials (`feeds.deployer`). Their
+account was checked against `$AWS_ACCOUNT_ID` in `.env` before any mutation. Cloudflare was not
+touched. No preview-env resources exist (0 `spec-server` `transient=true` ARNs). Task notes
+(`kind=report`, `kind=model`) were posted on `f0b128c3`.
+
+**Branch.** `deploy/wave-6-63b1494`, worktree `/mnt/sdb4/mike/mike/source/deploy-w6/wt`, base `main` @ `63b1494`.
