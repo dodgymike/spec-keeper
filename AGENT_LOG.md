@@ -6997,3 +6997,61 @@ adjacent insertions met: their `setShowFinishedEpics` callback and my `?task=` s
 `openTask`/`closeTask`. Both were kept in full. `ProjectDetailPage.css` and `ui/README.md`
 auto-merged with both features intact. After the rebase, vitest passed 169/169 (`main`'s 132 plus
 this branch's 37).
+
+## 2026-11-14 — deploy-coordinator: production wave 7 — `main` @ `ecc6769` → SPA only (Lambda unchanged)
+
+**Authorisation.** Explicit user instruction ("deploy"), relayed by the orchestrator.
+
+**What shipped.** UI only. Delta from wave 6 (`63b1494..ecc6769`): `eb6408a` (wave-6 AGENT_LOG
+record), `952979a` (merge of `ui/hide-done-epics`, task `de5c99fc-70e2-4caa-9f18-fa78de72ca3d`:
+epics whose tasks are all finished are hidden by default, with a "Show finished epics (n)" toggle and
+`?finishedEpics=1`), and `ecc6769` (merge of `ui/task-detail-modal`, task
+`5749115e-8de1-464e-8a3a-01a062d546cf`: status-board cards open a native `<dialog>` task-detail
+modal with `?task=<uuid>`, and the shared `request()` in `ui/src/api/client.ts` now throws `ApiError`
+instead of a SyntaxError on non-JSON bodies). The diff touches only `ui/**`, `DECISIONS.md` and
+`AGENT_LOG.md`. No `app/`, `infra/`, `migrations/` or `scripts/` change.
+
+**Lambda: skipped, proven rather than assumed.** A fresh `scripts/build_lambda.sh` at `ecc6769` gave
+`8F2wVvVUMcM1HNTuAqLOw4thHiGg3j0ACqnEJX+PXn8=`, **bit-for-bit equal to the live `CodeSha256`**
+(`LastModified` still 2026-08-22T13:15:10Z). No `update-function-code`, and no migrations.
+
+**Terraform: planned, NOT applied** (by instruction). Pre- and post-deploy plans are identical:
+`0 to add, 2 to change, 0 to destroy`, and both changes were already known:
+1. `aws_lambda_function.app`: `filename` path only (the wave-4 worktree → this one). No
+   `source_code_hash` change, so it is cosmetic.
+2. `aws_scheduler_schedule.reaper` `DISABLED -> ENABLED`: the operator's out-of-band disable on
+   2026-08-25. It is still undecided and was **left as is**, so a full apply would still silently
+   re-enable it.
+Nothing else is in the plan.
+
+**UI build + sync.** `.env.production` (gitignored, copied from the main checkout), `npm ci`,
+`vitest` 169/169 (12 files), `npm run build` → `index-DofwX16y.js` + `index-Blsc1EAE.css`. Hashed
+assets were uploaded first (`public,max-age=31536000,immutable`), then `index.html`
+(`public,max-age=0,must-revalidate`, `text/html;charset=utf-8`). There was no `--delete`, so the
+wave-6 (`index-DSRcueqN.js` / `index-CLxMjQNk.css`), wave-5 and 2026-08-02 assets stay, and the
+wave-6 JS still returns 200. CloudFront `E6FJO53ANOBX0` invalidation `I61TX2R1H2SPP6ME8BANQFYDZP`
+(`/`, `/index.html`) is **Completed**. Both `spec.elasticninja.com` and the raw distribution
+hostname serve an index that references the new hashes. The served JS contains "Show finished
+epics" and "non-JSON response". `/projects/spec-server?finishedEpics=1` and
+`/projects/spec-server?epic=UI&task=5749115e-8de1-464e-8a3a-01a062d546cf` both return 200 through the
+SPA fallback. The bundle's absolute-origin set is identical to the live wave-6 bundle's. The added
+UI source lines have no inline `style=`, `dangerouslySetInnerHTML`, `eval` or new origins. The native
+`<dialog>` needed no CSP change. The live CSP is unchanged (no response-headers-policy change in the
+plan). HSTS (preload), `X-Frame-Options: DENY`, `nosniff`, Referrer-Policy and Permissions-Policy
+are all present.
+
+**SEC-DEPLOY-SMOKE (`https://api.spec.elasticninja.com`):** `/readyz` **200** · `/openapi.json`
+**200**, valid JSON, 60 paths · `/api/v1/projects` with no token **401** · with a Cognito agent token
+**200**. No 5xx. CORS with `Origin: https://spec.elasticninja.com` returns allow-origin plus
+`expose-headers: etag,link,x-has-more,x-total-count`, and the preflight returns 204.
+
+**Lease.** `deploy:prod` **fence 28**. `GET /locks` was empty beforehand. Acquired 22:31:54Z with
+TTL 1800 granted. The wave finished inside one TTL/3, so no renew was needed. The lease was re-read
+(`active`, fence 28) before release and released at **22:35:51Z** (204, `state: released`).
+**Credential deviation (previously authorised, see 2026-08-15):** there is no `spec-server-infra`
+profile on this box, so this wave used the ambient default credentials (`feeds.deployer`). Their
+account was checked against `$AWS_ACCOUNT_ID` in `.env` before any mutation. Cloudflare was not
+touched. No spec-server preview-env resources exist: the 3 `transient=true` ARNs in the region are
+another project's Batch compute environments and were left alone.
+
+**Branch.** `deploy/wave-7-ecc6769`, worktree `/mnt/sdb4/mike/mike/source/deploy-w7/wt`, base `main` @ `ecc6769`.
