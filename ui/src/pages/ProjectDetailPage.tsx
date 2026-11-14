@@ -1,10 +1,11 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import { ApiError, getProject, listEpics, listTasks } from "../api/client";
 import type { Epic, Project, Task } from "../api/types";
 import { Badge } from "../components/Badge";
 import { Card } from "../components/Card";
+import { TaskDetailModal } from "../components/TaskDetailModal";
 import { formatRelativeTime, useLiveRefresh } from "../hooks/useLiveRefresh";
 import {
   NO_EPIC_PARAM,
@@ -17,6 +18,7 @@ import {
   normalizeEpicQuery,
   selectVisibleEpics,
 } from "../lib/epicBoard";
+import { TASK_PARAM, parseTaskParam } from "../lib/taskDetail";
 import "./ProjectDetailPage.css";
 
 type DetailState =
@@ -205,6 +207,27 @@ export function ProjectDetailPage() {
     },
     [updateParams, epicQuery],
   );
+  // The open task-detail modal lives in `?task=<public_id>` so it survives a
+  // refresh and can be linked. A malformed value is dropped, never echoed.
+  const rawTaskParam = searchParams.get(TASK_PARAM);
+  const openTaskId = parseTaskParam(rawTaskParam);
+  useEffect(() => {
+    if (rawTaskParam !== null && openTaskId === null) updateParams((params) => params.delete(TASK_PARAM));
+  }, [rawTaskParam, openTaskId, updateParams]);
+  const openTask = useCallback(
+    (publicId: string) => updateParams((params) => params.set(TASK_PARAM, publicId)),
+    [updateParams],
+  );
+  const closeTask = useCallback(() => {
+    updateParams((params) => params.delete(TASK_PARAM));
+    // Return focus to the card that opened it. On a deep link (or when the card
+    // is not on the board: no epic selected, another epic, Closed hidden) fall
+    // back to the page heading rather than dropping focus to <body>.
+    if (openTaskId) {
+      const opener = document.querySelector<HTMLElement>(`[data-task-open="${openTaskId}"]`);
+      (opener ?? document.querySelector<HTMLElement>(".project-detail-page__name"))?.focus();
+    }
+  }, [updateParams, openTaskId]);
   const toggleExpanded = useCallback((epicKey: string, open: boolean) => {
     setExpandedEpics((prev) => {
       if (prev.has(epicKey) === open) return prev;
@@ -252,14 +275,18 @@ export function ProjectDetailPage() {
         <div className="project-detail-page__heading">
           {state.status === "ready" ? (
             <>
-              <h1 className="project-detail-page__name">{state.project.name}</h1>
+              <h1 className="project-detail-page__name" tabIndex={-1}>
+                {state.project.name}
+              </h1>
               <p className="project-detail-page__slug">{state.project.slug}</p>
               {state.project.description && (
                 <p className="project-detail-page__description">{state.project.description}</p>
               )}
             </>
           ) : (
-            <h1 className="project-detail-page__name project-detail-page__name--fallback">{slug}</h1>
+            <h1 className="project-detail-page__name project-detail-page__name--fallback" tabIndex={-1}>
+              {slug}
+            </h1>
           )}
         </div>
         <div className="project-detail-page__header-controls">
@@ -333,9 +360,21 @@ export function ProjectDetailPage() {
               showClosed={showClosed}
               onShowClosedChange={setShowClosed}
               onClear={clearEpic}
+              onOpenTask={openTask}
             />
           )}
         </div>
+      )}
+
+      {openTaskId && (
+        <TaskDetailModal
+          key={openTaskId}
+          slug={slug}
+          publicId={openTaskId}
+          summary={state.status === "ready" ? state.tasks.find((task) => task.public_id === openTaskId) : undefined}
+          epics={state.status === "ready" ? state.epics : []}
+          onClose={closeTask}
+        />
       )}
     </section>
   );
@@ -674,10 +713,20 @@ interface EpicStatusBoardProps {
   showClosed: boolean;
   onShowClosedChange: (on: boolean) => void;
   onClear: () => void;
+  onOpenTask: (publicId: string) => void;
 }
 
 /** The selected epic's tasks as a kanban board, Created → Done (+ Closed when toggled on). */
-function EpicStatusBoard({ epicParam, epics, tasks, now, showClosed, onShowClosedChange, onClear }: EpicStatusBoardProps) {
+function EpicStatusBoard({
+  epicParam,
+  epics,
+  tasks,
+  now,
+  showClosed,
+  onShowClosedChange,
+  onClear,
+  onOpenTask,
+}: EpicStatusBoardProps) {
   const epicTasks = useMemo(() => filterTasksForEpic(tasks, epicParam), [tasks, epicParam]);
   const board = useMemo(() => bucketTasksByStatus(epicTasks, showClosed), [epicTasks, showClosed]);
   const epic = epics.find((e) => e.key === epicParam);
@@ -720,7 +769,12 @@ function EpicStatusBoard({ epicParam, epics, tasks, now, showClosed, onShowClose
                 <ul className="status-board__list">
                   {column.tasks.map((task) => (
                     <li key={task.public_id}>
-                      <StatusTaskCard task={task} now={now} showStatus={column.id === "closed"} />
+                      <StatusTaskCard
+                        task={task}
+                        now={now}
+                        showStatus={column.id === "closed"}
+                        onOpen={onOpenTask}
+                      />
                     </li>
                   ))}
                 </ul>
@@ -733,19 +787,44 @@ function EpicStatusBoard({ epicParam, epics, tasks, now, showClosed, onShowClose
   );
 }
 
-function StatusTaskCard({ task, now, showStatus }: { task: Task; now: number; showStatus: boolean }) {
+interface StatusTaskCardProps {
+  task: Task;
+  now: number;
+  showStatus: boolean;
+  onOpen: (publicId: string) => void;
+}
+
+/** One task on the status board; the whole card is a button that opens its detail modal. */
+export function StatusTaskCard({ task, now, showStatus, onOpen }: StatusTaskCardProps) {
+  // Name = key + title; the badges/owner/lease are the description, so the
+  // name stays short and the parts never run together.
+  const idBase = useId();
   const lease =
     task.status === "in_progress" && task.lease_expires_at ? describeLease(task.lease_expires_at, now) : null;
   return (
     <Card className="status-card">
-      <p className="status-card__key">{task.key ?? task.display_id}</p>
-      <p className="status-card__title">{task.title}</p>
-      <div className="status-card__meta">
-        {showStatus && <Badge label={task.status} status={task.status} />}
-        {task.priority && <Badge label={task.priority} />}
-        {task.owner && <span className="status-card__owner">{task.owner}</span>}
-        {lease && <Badge label={lease.label} status={lease.expired ? "blocked" : "in_progress"} />}
-      </div>
+      <button
+        type="button"
+        className="status-card__open"
+        aria-haspopup="dialog"
+        aria-labelledby={`${idBase}-key ${idBase}-title`}
+        aria-describedby={`${idBase}-meta`}
+        data-task-open={task.public_id}
+        onClick={() => onOpen(task.public_id)}
+      >
+        <span className="status-card__key" id={`${idBase}-key`}>
+          {task.key ?? task.display_id}
+        </span>
+        <span className="status-card__title" id={`${idBase}-title`}>
+          {task.title}
+        </span>
+        <span className="status-card__meta" id={`${idBase}-meta`}>
+          {showStatus && <Badge label={task.status} status={task.status} />}
+          {task.priority && <Badge label={task.priority} />}
+          {task.owner && <span className="status-card__owner">{task.owner}</span>}
+          {lease && <Badge label={lease.label} status={lease.expired ? "blocked" : "in_progress"} />}
+        </span>
+      </button>
     </Card>
   );
 }

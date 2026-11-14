@@ -6941,3 +6941,59 @@ announcement.
 the URL list the bullet ``- `finishedEpics=1` — the epic panel's "Show finished epics (n)" toggle.
 Off by default: ...``, and extended the search paragraph ("The search only covers the epics currently
 shown. With finished epics hidden, ...").
+## 2026-11-14 — feature-runner: epic status board task cards open a task-detail modal (`5749115e-8de1-464e-8a3a-01a062d546cf`)
+
+**Task.** User request: "in the epic task status board, if someone clicks on a task, it should open
+a modal that shows the full details of the task". Filed by spec-keeper (UI epic, P2, relates
+`2559f358-70aa-4d3c-90fe-5864d3232387`).
+
+**Change (UI only; no backend/schema/OpenAPI change).** `StatusTaskCard` is now a full-card
+`<button aria-haspopup="dialog">` that sets `?task=<public_id>`. The new
+`ui/src/components/TaskDetailModal.{tsx,css}` is a native `<dialog>` (`showModal()`, focus moves
+to Close; Escape, Close and backdrop all close it; focus returns to the card, or to the page h1 when
+the card is not on the board). It opens with the list row, then fetches `getTask` (new;
+`GET .../tasks/{public_id}`, since list rows omit notes and commits) and `listTaskRelations` (new;
+`GET .../tasks/{ident}/relations`). It quietly refetches when the board row's `version` moves past
+the loaded record. All fields render as plain text, with no links. `ui/src/lib/taskDetail.ts` holds
+the helpers: the strict-UUID `?task=` parser, chronological note sort, UTC timestamps, relation
+phrasing and readable load errors. The shared `request()` in `ui/src/api/client.ts` now throws an
+`ApiError` (status only, `body` undefined) for a non-JSON body, e.g. the edge WAF's HTML 403, rather
+than a raw `SyntaxError`. A new `taskItemPath` refuses empty or dot-only segments.
+
+**Gates (all run as spawned agents, concurrently).**
+- reviewer: APPROVE, then CHANGES-REQUESTED on the delta: the quiet refetch dropped relations when
+  `getTask` resolved first. Fixed with a single `Promise.allSettled` callback, and the reviewer
+  re-verified it: APPROVE.
+- security: APPROVE with 2 Lows (prototype-key lookup in `describeRelation`; the non-array `tags`
+  guard). Both were fixed, and the delta re-check was APPROVE.
+- ui-reviewer: CHANGES-REQUESTED with 3 P1s: Retry unmounted the focused button, focus had no
+  target on close without an opener card, and the modal went stale against the board. All three
+  were fixed, along with most P2s and the copy rewrites. Re-verified APPROVE, then a final-edit
+  check: APPROVE.
+- data-reviewer / reliability-reviewer: not run, because no storage-layer file was touched
+  (`app/storage/**`, `app/models.py`, migrations).
+
+**Tests.** `cd ui && npx vitest run`: 12 files, 145 tests, all passing (new:
+`src/lib/taskDetail.test.ts`, `src/api/client.tasks.test.ts`,
+`src/components/TaskDetailModal.test.tsx`). `npx tsc --noEmit` is clean, and `npm run build` is
+clean.
+
+**Consumer surface.** `ui/README.md`, pre-existing section "### Project detail view": a new
+paragraph after the status-board paragraph, starting "Each status-board card is a button: click it
+(or press Enter or Space) to open a read-only task-detail modal". It documents the
+`?task=<public_id>` param. It is a separate paragraph, not a bullet in the param list, because a
+parallel feature-runner is editing that list (`doneEpics=1`).
+
+**Follow-ups.**
+- A DOM (jsdom/testing-library) lifecycle test for open/Escape/focus return/URL clearing and the
+  quiet refetch. None of that has automated coverage, since the repo's tests are SSR-only.
+- A narrow race: a slow first-load relations response can overwrite a newer quiet-refetch result.
+- NoteOut has no `kind` field, so notes show author, time and body only.
+
+**Branch.** `ui/task-detail-modal`, worktree `/mnt/sdb4/mike/mike/source/wt-task-modal`, base `main`
+@ `952979a`. It was rebased from `eb6408a` after `ui/hide-done-epics` (`de5c99fc`) landed; first
+cut at `d354cd2`. The only conflict was one hunk in `ui/src/pages/ProjectDetailPage.tsx`, where two
+adjacent insertions met: their `setShowFinishedEpics` callback and my `?task=` state with
+`openTask`/`closeTask`. Both were kept in full. `ProjectDetailPage.css` and `ui/README.md`
+auto-merged with both features intact. After the rebase, vitest passed 169/169 (`main`'s 132 plus
+this branch's 37).

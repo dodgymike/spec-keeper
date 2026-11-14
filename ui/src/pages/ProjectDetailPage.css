@@ -521,7 +521,43 @@
 }
 
 .status-card {
+  padding: 0;
+}
+
+/* The whole card is the button that opens the task-detail modal. */
+.status-card__open {
+  display: block;
+  width: 100%;
   padding: var(--space-3);
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .status-card:hover {
+    border-color: var(--color-accent);
+  }
+}
+
+/* Focus target when the task modal closes with no card to return to. */
+.project-detail-page__name:focus {
+  outline: none;
+}
+
+/* Inset, so the board's scroll container can never clip the ring. */
+.status-card__open:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: -2px;
+}
+
+.status-card__key,
+.status-card__title {
+  display: block;
 }
 
 .status-card__key {
