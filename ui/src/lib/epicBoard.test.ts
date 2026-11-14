@@ -5,15 +5,18 @@
  */
 import { describe, expect, it } from "vitest";
 
-import type { Task } from "../api/types";
+import type { Epic, Task } from "../api/types";
 import {
   NO_EPIC_PARAM,
   bucketTasksByStatus,
+  finishedEpicKeys,
   describeEpicSearchResult,
   extractTldr,
   filterEpicsByQuery,
   filterTasksForEpic,
+  isEpicFinished,
   normalizeEpicQuery,
+  selectVisibleEpics,
 } from "./epicBoard";
 
 function task(over: Partial<Task> = {}): Task {
@@ -240,5 +243,125 @@ describe("describeEpicSearchResult", () => {
     expect(describeEpicSearchResult(1, 5, "secret<b>")).toBe("1 of 5 epics matches");
     expect(describeEpicSearchResult(3, 5, "secret<b>")).toBe("3 of 5 epics match");
     expect(describeEpicSearchResult(3, 5, "secret<b>")).not.toContain("secret");
+  });
+});
+
+describe("isEpicFinished", () => {
+  const s = (...statuses: string[]) => statuses.map((status) => ({ status }) as Pick<Task, "status">);
+
+  it("is true when every task is done", () => {
+    expect(isEpicFinished(s("done", "done"))).toBe(true);
+  });
+
+  it("is true for a mix of done, superseded and cancelled", () => {
+    expect(isEpicFinished(s("done", "superseded", "cancelled"))).toBe(true);
+  });
+
+  it("is false when any one task is still open", () => {
+    for (const open of ["todo", "in_progress", "blocked"]) {
+      expect(isEpicFinished(s("done", open, "cancelled"))).toBe(false);
+    }
+  });
+
+  it("is false for an epic with zero tasks", () => {
+    expect(isEpicFinished([])).toBe(false);
+  });
+
+  it("counts an unknown status as open, so the epic is never hidden by mistake", () => {
+    expect(isEpicFinished(s("done", "archived-by-a-newer-server"))).toBe(false);
+  });
+
+  it("counts deferred as open", () => {
+    expect(isEpicFinished(s("done", "deferred"))).toBe(false);
+  });
+});
+
+const ep = (key: string, title = key, description: string | null = null, section: Epic["section"] = "backlog") => ({
+  key,
+  title,
+  description,
+  section,
+});
+
+describe("finishedEpicKeys", () => {
+  it("returns only epics with tasks, all closed; ignores no-epic and unknown-epic tasks", () => {
+    const epics = [ep("A"), ep("B"), ep("C")];
+    const tasks = [
+      task({ epic_key: "A", status: "done" }),
+      task({ epic_key: "A", status: "cancelled" }),
+      task({ epic_key: "B", status: "done" }),
+      task({ epic_key: "B", status: "deferred" }),
+      task({ epic_key: null, status: "done" }),
+      task({ epic_key: "GONE", status: "done" }),
+    ];
+    expect([...finishedEpicKeys(epics, tasks)]).toEqual(["A"]);
+  });
+});
+
+describe("selectVisibleEpics", () => {
+  const epics = [
+    ep("OPEN", "Open lease work"),
+    ep("DONE1", "Finished lease work", null, "completed"),
+    ep("DONE2", "Old dashboard", null, "in_progress"),
+  ];
+  const done = new Set(["DONE1", "DONE2"]);
+
+  it("hides finished epics by default and counts them", () => {
+    const v = selectVisibleEpics(epics, done, false, "");
+    expect(v.visible.map((e) => e.key)).toEqual(["OPEN"]);
+    expect(v.shownCount).toBe(1);
+    expect(v.finishedCount).toBe(2);
+    expect(v.hiddenMatchCount).toBe(2);
+    expect(Object.fromEntries(v.hiddenMatchesBySection)).toEqual({ completed: 1, in_progress: 1 });
+  });
+
+  it("shows everything, in order, with the toggle on", () => {
+    const v = selectVisibleEpics(epics, done, true, "");
+    expect(v.visible.map((e) => e.key)).toEqual(["OPEN", "DONE1", "DONE2"]);
+    expect(v.shownCount).toBe(3);
+    expect(v.finishedCount).toBe(2);
+    expect(v.hiddenMatchCount).toBe(0);
+  });
+
+  it("searches only the visible set and counts the hidden matches", () => {
+    const v = selectVisibleEpics(epics, done, false, "lease");
+    expect(v.visible.map((e) => e.key)).toEqual(["OPEN"]);
+    expect(v.hiddenMatchCount).toBe(1);
+    expect(Object.fromEntries(v.hiddenMatchesBySection)).toEqual({ completed: 1 });
+  });
+
+  it("reports hidden matches when no open epic matches", () => {
+    const v = selectVisibleEpics(epics, done, false, "dashboard");
+    expect(v.visible).toEqual([]);
+    expect(v.hiddenMatchCount).toBe(1);
+  });
+
+  it("matches finished epics once the toggle is on", () => {
+    const v = selectVisibleEpics(epics, done, true, "dashboard");
+    expect(v.visible.map((e) => e.key)).toEqual(["DONE2"]);
+    expect(v.hiddenMatchCount).toBe(0);
+    expect(v.hiddenMatchesBySection.size).toBe(0);
+  });
+});
+
+describe("describeEpicSearchResult while finished epics are hidden", () => {
+  it("says open epics, and how many hidden finished epics match", () => {
+    expect(describeEpicSearchResult(0, 4, "x", 3)).toBe("No open epics match; 3 finished epics match");
+    expect(describeEpicSearchResult(0, 4, "x", 1)).toBe("No open epics match; 1 finished epic matches");
+    expect(describeEpicSearchResult(0, 4, "x", 0)).toBe("No epics match");
+    expect(describeEpicSearchResult(2, 4, "x", 1)).toBe("2 of 4 open epics match");
+    expect(describeEpicSearchResult(4, 4, "", 1)).toBe("Showing all 4 open epics");
+    // Clear with every epic finished agrees with the empty state, never "all 0".
+    expect(describeEpicSearchResult(0, 0, "", 3)).toBe("All 3 epics are finished and hidden");
+    expect(describeEpicSearchResult(0, 0, "", 1)).toBe("The only epic is finished and hidden");
+  });
+
+  it("keeps the plain wording with the toggle on", () => {
+    expect(describeEpicSearchResult(0, 4, "x")).toBe("No epics match");
+    expect(describeEpicSearchResult(2, 4, "x")).toBe("2 of 4 epics match");
+  });
+
+  it("never echoes the query", () => {
+    expect(describeEpicSearchResult(0, 4, "secret-term", 2)).not.toContain("secret-term");
   });
 });

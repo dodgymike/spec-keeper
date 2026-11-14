@@ -8,7 +8,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 
-import type { Epic } from "../api/types";
+import type { Epic, Task } from "../api/types";
 import { EpicBoard, EpicCard } from "./ProjectDetailPage";
 
 const epic: Epic = {
@@ -96,6 +96,8 @@ function renderBoard(over: Partial<Parameters<typeof EpicBoard>[0]> = {}) {
       onToggleExpanded={vi.fn()}
       query=""
       onQueryChange={vi.fn()}
+      showFinished={false}
+      onShowFinishedChange={vi.fn()}
       {...over}
     />,
   );
@@ -152,5 +154,112 @@ describe("EpicBoard search panel", () => {
     const html = renderBoard({ query: "dash", selectedEpic: "LOCK" });
     expect(html).toContain("Selected epic LOCK is filtered out.");
     expect(renderBoard({ query: "lease", selectedEpic: "LOCK" })).not.toContain("is filtered out");
+  });
+});
+
+function boardTask(epicKey: string | null, status: Task["status"], id: string): Task {
+  return {
+    public_id: id,
+    display_id: id,
+    key: null,
+    epic_key: epicKey,
+    title: `task ${id}`,
+    description: null,
+    status,
+    priority: "P2",
+    component: null,
+    proof_cmd: null,
+    status_note: null,
+    section: "backlog",
+    owner: null,
+    lease_expires_at: null,
+    position: 0,
+    version: 1,
+    tags: [],
+    commits: [],
+    notes: [],
+    created_at: "2026-11-01T00:00:00Z",
+    updated_at: "2026-11-01T00:00:00Z",
+    completed_at: null,
+  };
+}
+
+describe("EpicBoard finished-epics toggle", () => {
+  // LOCK: every task terminal -> finished. UI: one open task -> shown.
+  const tasks = [
+    boardTask("LOCK", "done", "t1"),
+    boardTask("LOCK", "superseded", "t2"),
+    boardTask("UI", "todo", "t3"),
+  ];
+
+  it("hides finished epics by default and offers a labelled, unchecked toggle with the count", () => {
+    const html = renderBoard({ tasks });
+    expect(html).not.toContain("Resource leases");
+    expect(html).toContain("Dashboard");
+    expect(html).toMatch(
+      /<label class="epic-board__finished-toggle"><input type="checkbox"\/>Show finished epics \(1\)<\/label>/,
+    );
+    // Column counts follow what is visible.
+    expect(html).toContain('In progress <span class="epic-board__column-count">0</span>');
+    expect(html).toContain('Backlog <span class="epic-board__column-count">1</span>');
+    // The emptied column says why, rather than "Empty".
+    expect(html).toContain('<p class="epic-board__column-empty">1 finished hidden</p>');
+    // The toggle sits in the toolbar, outside the scroll area.
+    expect(html.indexOf("epic-board__finished-toggle")).toBeLessThan(html.indexOf("epic-board__scroll"));
+  });
+
+  it("shows finished epics and a checked toggle when on", () => {
+    const html = renderBoard({ tasks, showFinished: true });
+    expect(html).toContain("Resource leases");
+    expect(html).toContain("Dashboard");
+    expect(html).toMatch(/<input type="checkbox" checked=""\/>Show finished epics/);
+    expect(html).toContain('In progress <span class="epic-board__column-count">1</span>');
+  });
+
+  it("never hides an epic with zero tasks", () => {
+    const html = renderBoard({ tasks: [boardTask("LOCK", "done", "t1")] });
+    expect(html).toContain("Dashboard");
+    expect(html).not.toContain("Resource leases");
+  });
+
+  it("says how many hidden finished epics match when no open epic does, with a working control", () => {
+    const onShowFinishedChange = vi.fn();
+    const html = renderBoard({ tasks, query: "lease", onShowFinishedChange });
+    expect(html).toContain("No open epics match. 1 finished epic matches.");
+    expect(html).toMatch(/<button type="button" class="epic-board__show-finished">Show 1 finished<\/button>/);
+    expect(html).not.toContain("epic-board__columns");
+  });
+
+  it("tells a searched column it is empty only because a matching finished epic is hidden", () => {
+    // "a" matches both: UI stays in Backlog, LOCK (finished) is hidden from In progress.
+    const html = renderBoard({ tasks, query: "a" });
+    expect(html).toContain('<p class="epic-board__column-empty">No matches · 1 finished hidden</p>');
+    expect(html).toContain('<p class="epic-board__column-empty">No matches</p>');
+  });
+
+  it("keeps the plain no-match message when nothing matches anywhere", () => {
+    const html = renderBoard({ tasks, query: "zzz" });
+    expect(html).toContain("No epics match.");
+    expect(html).not.toContain("epic-board__show-finished");
+  });
+
+  it("shows a clear empty state, not a blank panel, when every epic is finished", () => {
+    const html = renderBoard({ tasks: [boardTask("LOCK", "done", "t1"), boardTask("UI", "cancelled", "t2")] });
+    expect(html).toContain("All epics finished. 2 hidden.");
+    expect(html).toContain("epic-board__show-finished");
+    expect(html).toContain("Show finished epics (2)");
+  });
+
+  it("notes a selected epic that is hidden as finished, without clearing it", () => {
+    const html = renderBoard({ tasks, selectedEpic: "LOCK" });
+    expect(html).toContain("Selected epic LOCK is finished (hidden).");
+    expect(renderBoard({ tasks, selectedEpic: "LOCK", showFinished: true })).not.toContain("Selected epic LOCK");
+    // A search that hides an OPEN selected epic keeps the original wording.
+    expect(renderBoard({ tasks, selectedEpic: "UI", query: "zzz" })).toContain("Selected epic UI is filtered out.");
+  });
+
+  it("leaves the No epic bucket alone", () => {
+    const html = renderBoard({ tasks: [...tasks, boardTask(null, "done", "t9")] });
+    expect(html).toContain('No epic <span class="epic-board__column-count">1</span>');
   });
 });

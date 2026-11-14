@@ -110,17 +110,29 @@ URL so it survives reload and can be shared:
   regex) on each epic's key, title and description. The text is trimmed for
   matching and capped at 200 characters, including when prefilled from a link.
   It never clears `epic=`.
-- `closed=1` — the "Show closed (n)" toggle.
+- `closed=1` — the status board's "Show closed (n)" toggle (a Closed task column).
+- `finishedEpics=1` — the epic panel's "Show finished epics (n)" toggle. Off by
+  default: a *finished* epic, one whose tasks are all `done`, `superseded` or
+  `cancelled`, is hidden. An epic with no tasks, or with any task in another
+  status (including one this bundle does not know), is never hidden.
+  "Finished" is derived from task status, so it is independent of the epic's
+  Completed column (its stored section) and of the board's `closed=1` column.
 
 The epic cards sit in a bounded panel (about 60% of the viewport height, 45% on
 narrow or short screens) that scrolls on both axes inside itself, so the task
 list below stays reachable. A "Search epics" box above the scroll area filters
-the cards client-side; the column counts follow the filter. "No epics match." is
-shown when nothing matches, and Clear or Escape empties the box. If the selected
-epic is filtered out, a note says so and its status board stays; "Show all
-tasks" still clears the selection. The result count is announced politely once
-typing pauses (at once on Clear or Escape). Background refreshes keep the search
-text and focus.
+the cards client-side; the column counts follow the filter. The search only
+covers the epics currently shown. With finished epics hidden, a column emptied
+by that says "n finished hidden" (while searching, "No matches · n finished
+hidden") rather than "Empty"; a search that matches only
+hidden ones says how many and offers a "Show n finished" button; and a project
+whose epics are all finished says so instead of showing an empty panel.
+"No epics match." is shown when nothing matches, and Clear or Escape empties the
+box. If the selected epic is filtered out or hidden as finished, a note says so
+and its status board stays; "Show all tasks" still clears the selection. The
+result count is announced politely once typing pauses (at once on Clear or
+Escape), as is the number of finished epics each time the toggle is flipped.
+Background refreshes keep the search text, the toggle and focus.
 
 With an epic selected, the grouped task list is replaced by a status board with
 per-column counts, in this order: Created (`todo`) -> In progress -> Blocked ->

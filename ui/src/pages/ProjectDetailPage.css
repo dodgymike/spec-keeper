@@ -164,6 +164,28 @@
   max-width: 28rem;
 }
 
+/* Search box + "Show finished epics" toggle side by side; the toggle wraps
+   under the box on a narrow (375px) screen rather than squeezing it. */
+.epic-board__toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-4);
+}
+
+.epic-board__toolbar .epic-board__search-row {
+  flex: 1 1 16rem;
+}
+
+.epic-board__finished-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 2rem;
+  font-size: var(--font-size-sm);
+  cursor: pointer;
+}
+
 .epic-board__search-input {
   flex: 1;
   min-width: 0;
@@ -197,7 +219,8 @@
   opacity: 1;
 }
 
-.epic-board__search-clear {
+.epic-board__search-clear,
+.epic-board__show-finished {
   padding: var(--space-1) var(--space-3);
   border: 1px solid var(--color-border);
   border-radius: var(--radius-md);
@@ -293,6 +316,7 @@
 
 @media (hover: hover) {
   .epic-board__search-clear:hover,
+  .epic-board__show-finished:hover,
   .epic-board__no-epic:hover {
     border-color: var(--color-accent);
   }
@@ -375,6 +399,8 @@
 .epic-board__no-epic:focus-visible,
 .epic-board__search-input:focus-visible,
 .epic-board__search-clear:focus-visible,
+.epic-board__show-finished:focus-visible,
+.epic-board__finished-toggle input:focus-visible,
 .epic-card__details-summary:focus-visible,
 .status-board__closed-toggle input:focus-visible {
   outline: 2px solid var(--color-accent);
@@ -449,6 +475,7 @@
   display: inline-flex;
   align-items: center;
   gap: var(--space-2);
+  min-height: 2rem;
   font-size: var(--font-size-sm);
   cursor: pointer;
 }

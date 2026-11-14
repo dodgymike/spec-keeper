@@ -9,11 +9,13 @@ import { formatRelativeTime, useLiveRefresh } from "../hooks/useLiveRefresh";
 import {
   NO_EPIC_PARAM,
   bucketTasksByStatus,
+  finishedEpicKeys,
+  describeFinishedMatches,
   describeEpicSearchResult,
   extractTldr,
-  filterEpicsByQuery,
   filterTasksForEpic,
   normalizeEpicQuery,
+  selectVisibleEpics,
 } from "../lib/epicBoard";
 import "./ProjectDetailPage.css";
 
@@ -73,6 +75,10 @@ export function ProjectDetailPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const selectedEpic = searchParams.get("epic") || null;
   const showClosed = searchParams.get("closed") === "1";
+  // "Finished" epics (every task done / superseded / cancelled) are hidden
+  // unless `?finishedEpics=1`. Deliberately not "closed" (the status board's
+  // `closed=1` column toggle) nor "completed" (the epic's stored section).
+  const showFinishedEpics = searchParams.get("finishedEpics") === "1";
   // Which epic cards have their details disclosure open. Held here, above the
   // loading/ready switch, so a 30s refresh does not snap them shut.
   const [expandedEpics, setExpandedEpics] = useState<ReadonlySet<string>>(() => new Set());
@@ -109,10 +115,24 @@ export function ProjectDetailPage() {
   // the background poll (the board itself is deliberately not a live region).
   const [announcement, setAnnouncement] = useState("");
   const tasks = state.status === "ready" ? state.tasks : null;
-  // The search announcement reads the epics at FIRE time, not at keystroke
-  // time, so the debounced count is never stale against a refresh in between.
-  const epicsRef = useRef<Epic[]>([]);
-  epicsRef.current = state.status === "ready" ? state.epics : [];
+  // The search announcement reads the epics (and the finished-epics toggle)
+  // at FIRE time, not at keystroke time, so the debounced count is never stale
+  // against a refresh or a toggle in between.
+  const visibilityRef = useRef<{ epics: Epic[]; tasks: Task[]; showFinished: boolean }>({
+    epics: [],
+    tasks: [],
+    showFinished: false,
+  });
+  visibilityRef.current = {
+    epics: state.status === "ready" ? state.epics : [],
+    tasks: state.status === "ready" ? state.tasks : [],
+    showFinished: showFinishedEpics,
+  };
+  const describeSearch = useCallback((value: string) => {
+    const { epics, tasks: allTasks, showFinished } = visibilityRef.current;
+    const v = selectVisibleEpics(epics, finishedEpicKeys(epics, allTasks), showFinished, value);
+    return describeEpicSearchResult(v.visible.length, v.shownCount, value, showFinished ? undefined : v.hiddenMatchCount);
+  }, []);
   useEffect(() => () => clearTimeout(searchAnnounceTimer.current), []);
   const changeEpicQuery = useCallback(
     (raw: string, immediate = false) => {
@@ -125,14 +145,11 @@ export function ProjectDetailPage() {
       // USER-driven only, never on the background poll: typing gets one polite
       // count once it pauses; a deliberate Clear / Escape is announced at once.
       clearTimeout(searchAnnounceTimer.current);
-      const announce = () => {
-        const all = epicsRef.current;
-        setAnnouncement(describeEpicSearchResult(filterEpicsByQuery(all, value).length, all.length, value));
-      };
+      const announce = () => setAnnouncement(describeSearch(value));
       if (immediate) announce();
       else searchAnnounceTimer.current = setTimeout(announce, SEARCH_ANNOUNCE_DELAY_MS);
     },
-    [updateParams],
+    [updateParams, describeSearch],
   );
   const announceSelection = useCallback(
     (epicParam: string | null) => {
@@ -170,6 +187,23 @@ export function ProjectDetailPage() {
         else params.delete("closed");
       }),
     [updateParams],
+  );
+  const setShowFinishedEpics = useCallback(
+    (on: boolean) => {
+      updateParams((params) => {
+        if (on) params.set("finishedEpics", "1");
+        else params.delete("finishedEpics");
+      });
+      // USER-driven: one polite count of what just appeared / disappeared,
+      // scoped to the current search, never echoing the query.
+      clearTimeout(searchAnnounceTimer.current);
+      const { epics, tasks: allTasks } = visibilityRef.current;
+      const hidden = selectVisibleEpics(epics, finishedEpicKeys(epics, allTasks), false, epicQuery);
+      const n = hidden.hiddenMatchCount;
+      const scope = normalizeEpicQuery(epicQuery) ? "matching " : "";
+      setAnnouncement(`${on ? "Showing" : "Hiding"} ${n} ${scope}finished ${n === 1 ? "epic" : "epics"}`);
+    },
+    [updateParams, epicQuery],
   );
   const toggleExpanded = useCallback((epicKey: string, open: boolean) => {
     setExpandedEpics((prev) => {
@@ -285,6 +319,8 @@ export function ProjectDetailPage() {
             onToggleExpanded={toggleExpanded}
             query={epicQuery}
             onQueryChange={changeEpicQuery}
+            showFinished={showFinishedEpics}
+            onShowFinishedChange={setShowFinishedEpics}
           />
           {selectedEpic === null ? (
             <TaskList epics={state.epics} tasks={state.tasks} now={now} />
@@ -317,6 +353,9 @@ interface EpicBoardProps {
   query: string;
   /** `immediate` announces the result now (Clear / Escape) instead of after the typing debounce. */
   onQueryChange: (query: string, immediate?: boolean) => void;
+  /** `?finishedEpics=1`: also show epics whose tasks are all done / superseded / cancelled. */
+  showFinished: boolean;
+  onShowFinishedChange: (on: boolean) => void;
 }
 
 /**
@@ -336,17 +375,34 @@ export function EpicBoard({
   onToggleExpanded,
   query,
   onQueryChange,
+  showFinished,
+  onShowFinishedChange,
 }: EpicBoardProps) {
   const noEpicCount = useMemo(() => tasks.filter((task) => task.epic_key === null).length, [tasks]);
-  const visibleEpics = useMemo(() => filterEpicsByQuery(epics, query), [epics, query]);
+  const finishedKeys = useMemo(() => finishedEpicKeys(epics, tasks), [epics, tasks]);
+  const visibility = useMemo(
+    () => selectVisibleEpics(epics, finishedKeys, showFinished, query),
+    [epics, finishedKeys, showFinished, query],
+  );
+  const visibleEpics = visibility.visible;
   const searching = normalizeEpicQuery(query) !== "";
   const inputRef = useRef<HTMLInputElement>(null);
-  // The selected epic's status board stays below even when the search hides
-  // its card; say so, using the epic's own key (never the typed text).
+  const toggleRef = useRef<HTMLInputElement>(null);
+  // The selected epic's status board stays below even when the search or the
+  // finished-epics toggle hides its card; say so, using the epic's own key
+  // (never the typed text). The selection is never cleared.
   const hiddenSelected =
-    searching && selectedEpic !== null && selectedEpic !== NO_EPIC_PARAM
+    selectedEpic !== null && selectedEpic !== NO_EPIC_PARAM
       ? epics.find((epic) => epic.key === selectedEpic && !visibleEpics.includes(epic)) ?? null
       : null;
+  const hiddenSelectedIsFinished =
+    hiddenSelected !== null && !showFinished && finishedKeys.has(hiddenSelected.key);
+  // The empty state's "show them" control turns itself into the toggle being
+  // on and unmounts, which would drop focus: move it to the toggle.
+  const showFinishedFromEmptyState = () => {
+    onShowFinishedChange(true);
+    toggleRef.current?.focus();
+  };
 
   const clearQuery = () => {
     onQueryChange("", true);
@@ -391,42 +447,59 @@ export function EpicBoard({
             <label className="epic-board__search-label" htmlFor="epic-board-search">
               Search epics
             </label>
-            <div className="epic-board__search-row">
-              <input
-                ref={inputRef}
-                id="epic-board-search"
-                className="epic-board__search-input"
-                type="search"
-                value={query}
-                onChange={(event) => onQueryChange(event.currentTarget.value)}
-                onKeyDown={onSearchKeyDown}
-                placeholder="Key, title or description"
-                maxLength={EPIC_QUERY_MAX}
-                autoComplete="off"
-                spellCheck={false}
-              />
-              {/* Always laid out (hidden while empty) so the input never narrows mid-typing. */}
-              <button
-                type="button"
-                className={
-                  query === "" ? "epic-board__search-clear epic-board__search-clear--hidden" : "epic-board__search-clear"
-                }
-                onClick={clearQuery}
-                aria-hidden={query === "" ? true : undefined}
-                tabIndex={query === "" ? -1 : undefined}
-              >
-                Clear<span className="sr-only"> search</span>
-              </button>
+            <div className="epic-board__toolbar">
+              <div className="epic-board__search-row">
+                <input
+                  ref={inputRef}
+                  id="epic-board-search"
+                  className="epic-board__search-input"
+                  type="search"
+                  value={query}
+                  onChange={(event) => onQueryChange(event.currentTarget.value)}
+                  onKeyDown={onSearchKeyDown}
+                  placeholder="Key, title or description"
+                  maxLength={EPIC_QUERY_MAX}
+                  autoComplete="off"
+                  spellCheck={false}
+                />
+                {/* Always laid out (hidden while empty) so the input never narrows mid-typing. */}
+                <button
+                  type="button"
+                  className={
+                    query === "" ? "epic-board__search-clear epic-board__search-clear--hidden" : "epic-board__search-clear"
+                  }
+                  onClick={clearQuery}
+                  aria-hidden={query === "" ? true : undefined}
+                  tabIndex={query === "" ? -1 : undefined}
+                >
+                  Clear<span className="sr-only"> search</span>
+                </button>
+              </div>
+              <label className="epic-board__finished-toggle">
+                <input
+                  ref={toggleRef}
+                  type="checkbox"
+                  checked={showFinished}
+                  onChange={(event) => onShowFinishedChange(event.currentTarget.checked)}
+                />
+                Show finished epics ({visibility.finishedCount})
+              </label>
             </div>
             {hiddenSelected && (
               <p className="epic-board__search-note">
-                Selected epic {hiddenSelected.key} is filtered out.
+                {hiddenSelectedIsFinished
+                  ? `Selected epic ${hiddenSelected.key} is finished (hidden).`
+                  : `Selected epic ${hiddenSelected.key} is filtered out.`}
               </p>
             )}
           </div>
           <div className="epic-board__scroll">
             {visibleEpics.length === 0 ? (
-              <p className="epic-board__no-match">No epics match.</p>
+              <EpicEmptyState
+                searching={searching}
+                hiddenMatchCount={visibility.hiddenMatchCount}
+                onShowFinished={showFinishedFromEmptyState}
+              />
             ) : (
               <div className="epic-board__columns">
                 {EPIC_SECTIONS.map((section) => (
@@ -436,7 +509,7 @@ export function EpicBoard({
                     epics={visibleEpics
                       .filter((epic) => epic.section === section.key)
                       .sort((a, b) => a.position - b.position)}
-                    emptyLabel={searching ? "No matches" : "Empty"}
+                    emptyLabel={columnEmptyLabel(searching, visibility.hiddenMatchesBySection.get(section.key) ?? 0)}
                     tasks={tasks}
                     selectedEpic={selectedEpic}
                     onToggleEpic={onToggleEpic}
@@ -453,7 +526,42 @@ export function EpicBoard({
   );
 }
 
-interface EpicColumnProps extends Omit<EpicBoardProps, "epics" | "query" | "onQueryChange"> {
+/** An empty epic column: says when it is empty only because finished epics are hidden. */
+function columnEmptyLabel(searching: boolean, hiddenHere: number): string {
+  if (hiddenHere === 0) return searching ? "No matches" : "Empty";
+  return searching ? `No matches · ${hiddenHere} finished hidden` : `${hiddenHere} finished hidden`;
+}
+
+/**
+ * Why the epic panel has no cards. Only reached with at least one epic in the
+ * project. Counts only, never the query text.
+ */
+function EpicEmptyState({
+  searching,
+  hiddenMatchCount,
+  onShowFinished,
+}: {
+  searching: boolean;
+  hiddenMatchCount: number;
+  onShowFinished: () => void;
+}) {
+  if (hiddenMatchCount === 0) return <p className="epic-board__no-match">No epics match.</p>;
+  // Not searching and nothing shown means every epic is finished (an empty
+  // project never reaches here).
+  const lead = searching ? "No open epics match." : "All epics finished.";
+  const detail = searching ? `${describeFinishedMatches(hiddenMatchCount)}.` : `${hiddenMatchCount} hidden.`;
+  return (
+    <p className="epic-board__no-match">
+      {lead} {detail}{" "}
+      <button type="button" className="epic-board__show-finished" onClick={onShowFinished}>
+        {`Show ${hiddenMatchCount} finished`}
+      </button>
+    </p>
+  );
+}
+
+interface EpicColumnProps
+  extends Omit<EpicBoardProps, "epics" | "query" | "onQueryChange" | "showFinished" | "onShowFinishedChange"> {
   label: string;
   epics: Epic[];
   emptyLabel: string;
