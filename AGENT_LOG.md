@@ -7221,3 +7221,11 @@ passes on both backends; the full suite was re-run on both backends before commi
 - **Migration chain warning for the integrator:** `agent/project-folders` adds `i1folders`, which
   also revises `h1locks`. Whichever branch merges second must re-point its `down_revision` on top
   of the other's. Never insert it beneath a revision that a database has already applied.
+- **Rebase addendum (2026-11-15):** `agent/project-folders` merged at `c112e44`. Rebased with no
+  conflicts. `i2stint` is re-pointed to `down_revision = i1folders`, so the chain is now
+  `h1locks -> i1folders -> i2stint`, with a single head. Code commits after the rebase are
+  `027ba61` (schema) and `bcf0af5` (re-point). Re-run results: the schema and project-folders tests
+  gave 77 passed. Full suite: Postgres **1100 passed, 51 skipped**; DynamoDB Local **1070 passed,
+  81 skipped**. Data-reviewer and reliability-reviewer were not re-spawned because the resolution
+  was mechanical: there were no conflicts, and the only change is the two-line `down_revision`
+  re-point.
