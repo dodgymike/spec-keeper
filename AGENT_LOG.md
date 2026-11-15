@@ -7570,3 +7570,112 @@ duplicated.
   81 skipped**. Data-reviewer and reliability-reviewer were not re-spawned because the resolution
   was mechanical: there were no conflicts, and the only change is the two-line `down_revision`
   re-point.
+
+## 2026-11-15 — deploy-coordinator: production wave 8 (Boards wave 1) — `main` @ `fbcb65c` → API + PreSignUp Lambdas + SPA
+
+**Authorisation.** Explicit user instruction ("build out the critical path... in waves, deploying at
+the end of each wave"), relayed by the orchestrator. This is the first backend wave since wave 4.
+
+**What shipped (`ecc6769..fbcb65c`).** Project folders, backend `c112e44` (task `19a9e0cd`:
+`GET/PUT /api/v1/me/project-folders`) and UI `f6bb02e` (task `533df33f`: drag-and-drop folders on
+the Projects page). ACCESS-3 `b499b19` (task `a86e6ead`: invite `email_binding` is now
+`h1:` + HMAC-SHA256(`INVITE_PEPPER`, email)). BOARDS-PRE-1 `8bc7161` (task `96a535a3`: Postgres-only
+row lock, a no-op on production DynamoDB). STATUSLOG-1 `fbcb65c` (task `9171ed05`: models and keys
+only, nothing writes intervals yet). BOARDUI-1/2/3 UI libraries and the StatusBoard extraction. Design
+docs.
+
+**Pre-check: wave 7's Lambda claim holds.** The live `spec-server-dev-api` was `8F2wVvVU…`
+(`LastModified` 2026-08-22T13:15:10Z), and wave 7's built artifact hashes to the same value. At
+`fbcb65c`, `scripts/build_lambda.sh` gave `okVGO0gx3DrRXi1tptpwvU71cyDMjdlY7XRJmNlwv3c=`, and a second
+build into a separate directory was byte-identical, so the build is deterministic.
+
+**Plan (full, `-var lambda_zip_path=<this worktree>/build/lambda.zip`): `1 to add, 3 to change,
+0 to destroy`.** The changes were exactly the allowed set:
+- `random_password.invite_pepper` **create**. No replace or destroy.
+- `aws_lambda_function.presignup` in place: `source_code_hash` `JWInKs9D…` → `1lmLEtD5…`, plus env
+  `INVITE_PEPPER`.
+- `aws_lambda_function.app` in place: `source_code_hash` `8F2wVvVU…` → `okVGO0gx…`, plus env
+  `INVITE_PEPPER`, plus the known cosmetic `filename` path change.
+- `aws_scheduler_schedule.reaper` `DISABLED -> ENABLED`, the known drift. The user has not decided
+  on it, so it was **excluded** from the apply.
+
+Both env maps render as `- … -> (known after apply)` only because a not-yet-known sensitive value
+is being added. That is a display artefact, not a removal; every key was present after the apply.
+
+**Apply (targeted, from a saved planfile).**
+`terraform plan -var lambda_zip_path=… -target=random_password.invite_pepper
+-target=aws_lambda_function.presignup -target=aws_lambda_function.app -out=wave8.tfplan` gave
+`1 to add, 2 to change, 0 to destroy`. That is the full plan minus the reaper and nothing else.
+`data.archive_file.presignup` is read as a dependency, and its zip matched the committed
+`handler.py` and hashed to the planned `1lmLEtD5…`. Then `terraform apply wave8.tfplan` gave
+`Apply complete! Resources: 1 added, 2 changed, 0 destroyed`. The order matched the `depends_on`:
+pepper created, then presignup modified (11 s), then app modified (39 s).
+
+**Hash reconciliation: none needed.** Deployed `CodeSha256` read back as follows:
+- api `okVGO0gx3DrRXi1tptpwvU71cyDMjdlY7XRJmNlwv3c=` (was `8F2wVvVUMcM1HNTuAqLOw4thHiGg3j0ACqnEJX+PXn8=`)
+- presignup `1lmLEtD5+jVp5TywXDtl+Ei2aZdRqGgo6df+8OBjO0U=` (was `JWInKs9D279rXySlU6M8EFgRuqUL+a/6onzr+qMnEmc=`)
+
+Both equal the local artifacts and both are `Active`/`Successful`. Both functions' `source_code_hash`
+values are wired into Terraform.
+
+**Post-apply plan.** `0 to add, 1 to change, 0 to destroy`, and that one change is the reaper
+`DISABLED -> ENABLED`, which stays undecided and untouched. `-detailed-exitcode` is 2 for that reason
+alone. Until the user decides, **a plain full apply would still re-enable the reaper.**
+
+**Pepper verification.** No value was ever printed. In both functions, `INVITE_PEPPER` is 48
+characters and the SHA-256 digests are equal. Then the end-to-end check, using the `aws-infra`
+roster identity because `deploy-coordinator` is only in `spec-writers`:
+1. `POST /api/v1/admin/invites` (email `deploy-w8-smoke@example.invalid`, `approved=false`,
+   `ttl_days=1`) returned 201. The stored `email_binding` starts with `h1:` and is 67 characters.
+2. A direct invoke of `spec-server-dev-presignup` with a synthetic `PreSignUp_SignUp` event and the
+   **wrong** email was rejected with the generic "invalid or has expired" message. The row stayed
+   `active`.
+3. The same invoke with the **right** email returned `autoConfirmUser: true, autoVerifyEmail: true`.
+   The row is now `used`.
+
+No Cognito user was created, because the trigger was invoked directly and not through `SignUp`. An
+earlier attempt minted invite `e10ceecb…`, then failed on an AWS CLI v1 flag before the invoke, which
+lost the in-memory code. That orphan was flipped `active ->
+revoked` with a conditional `UpdateItem`, since there is no revoke endpoint. The pepper resource
+must never be removed; rollback is API code only.
+
+**Data.** Production is DynamoDB. There are no table or GSI changes: the folders and status-interval
+items use new key shapes in the existing table. The Postgres migrations `i1folders` and `i2stint`
+apply only to Postgres deploys, and **nothing in production needs them**. STATUSLOG-1 writes nothing
+yet.
+
+**Folders smoke.** `GET /api/v1/me/project-folders` with an agent token returned 200
+`{"folders":[],"version":0}`. No PUT was made. `/openapi.json` now has 61 paths (was 60) and includes
+`/api/v1/me/project-folders`. The CORS preflight for `PUT` from `https://spec.elasticninja.com`
+returned 204 and allows `authorization,content-type,if-match`.
+
+**SPA.**
+- Build: `.env.production` (gitignored, copied from the main checkout), `npm ci`, then `vitest`
+  **273/273** (18 files), then `npm run build`. Output: `index-CSi0fE56.js` + `index-D046xVVS.css`.
+- Upload: the hashed assets went up first (`public,max-age=31536000,immutable`), then `index.html`
+  (`public,max-age=0,must-revalidate`, `text/html;charset=utf-8`). No deletes, so wave 7's
+  `index-DofwX16y.js` still returns 200.
+- Invalidation: CloudFront `E6FJO53ANOBX0` invalidation `ICZOZZG4U54Q6T2I0Q2715DG1I` (`/`,
+  `/index.html`) is **Completed**. Both `spec.elasticninja.com` and the raw distribution hostname
+  serve the new hashes. The served JS contains "New folder". `/projects` and `/projects/spec-server`
+  return 200.
+- CSP: the bundle's absolute-origin set is identical to wave 7's. The only `style=`, `eval` or
+  `dangerouslySetInnerHTML` hits in the added `ui/src` lines are two tests that assert `style=` is
+  absent. The live CSP is unchanged. HSTS (preload), `X-Frame-Options: DENY`, `nosniff`,
+  Referrer-Policy and Permissions-Policy are all present.
+
+**SEC-DEPLOY-SMOKE (`https://api.spec.elasticninja.com`), run after the apply and again at the
+end:** `/readyz` **200** · `/openapi.json` **200** · `/api/v1/projects` with no token **401** ·
+with an agent token **200**. No 5xx. CloudWatch shows 0 ERROR/Traceback events on the API Lambda
+since the deploy. PreSignUp shows 1, which is the deliberate wrong-email rejection in step 2 above.
+
+**Lease.** `deploy:prod` **fence 29**. `GET /locks` was empty beforehand. Acquired 18:26:32Z with
+TTL 1800 granted, renewed once at 18:36:41Z (200), re-read as `active` fence 29 before release, and
+released at **18:36:48Z** (204, `state: released`). **Credential deviation (previously authorised,
+see 2026-08-15):** there is no `spec-server-infra` profile on this box, so the ambient default
+credentials (`feeds.deployer`) were used. Their account was checked against `$AWS_ACCOUNT_ID` in
+`.env` before any mutation. Cloudflare was not touched. There are no spec-server preview-env
+resources: the `transient=true` resources in the region belong to `birdup` and were left alone.
+
+**Branch.** `deploy/wave-8-fbcb65c`, worktree `/mnt/sdb4/mike/mike/source/deploy-w8/wt`, base `main`
+@ `fbcb65c`.
