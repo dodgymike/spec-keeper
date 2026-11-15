@@ -25,6 +25,7 @@ from .dto import (
     ChainRunDTO,
     ChainStepDTO,
     ChangeDTO,
+    ClientDTO,
     CounterDTO,
     DecisionDTO,
     EpicDTO,
@@ -262,6 +263,53 @@ class StorageBackend(Protocol):
                        creator_name: str | None = None) -> ProjectDTO: ...     # Conflict; creator->admin member (atomic)
     def update_project(self, slug: str, patch: dict) -> ProjectDTO: ...       # NotFound
     def delete_project(self, slug: str) -> None: ...                          # NotFound; cascade
+
+    # --- clients (CLIENT; declared in CLIENT-1, implemented in CLIENT-2) --
+    # Clients span projects; a project uses one through an attachment. Every
+    # ``client_id`` here is the client's ``public_id`` (a canonical uuid; the
+    # DynamoDB keys refuse anything else). Clients are archived, never deleted.
+    # Neither adapter implements these yet. Authorization and client
+    # confinement are the HTTP layer's job (CLIENT-3, ACCESS-5/6); an unknown
+    # and an unattached client must be indistinguishable to a caller who may
+    # not list all clients (no existence oracle). Rules the implementations owe:
+    # * Resolve a client id named on a project, epic or task THROUGH that
+    #   project's attachment in one lookup (Postgres: project_clients JOIN
+    #   clients; DynamoDB: GetItem PCLIENT#), never a global client lookup
+    #   followed by an FK error. Unknown, unattached and malformed ids
+    #   (``ValueError`` from the key guard, ``DataError`` from a UUID column)
+    #   all raise the SAME error. Never surface IntegrityError text.
+    # * Validate ``currency`` (``^[A-Z]{3}$``) and ``portal_settings`` (an object
+    #   of allow-listed keys) in ONE helper both adapters call, including import
+    #   and copy_backend. The Postgres CHECKs are only a backstop: DynamoDB has
+    #   none, so skipping the helper is a parity bug.
+    # * ``list_project_clients`` returns every client on the project; a client
+    #   principal must never receive it unfiltered.
+    def list_clients(self, *, include_archived: bool = False) -> list[ClientDTO]: ...
+    def get_client(self, client_id: str) -> ClientDTO: ...                    # NotFound
+    def create_client(self, data: dict) -> ClientDTO: ...
+    def update_client(self, client_id: str, patch: dict) -> ClientDTO: ...    # NotFound
+    def archive_client(self, client_id: str) -> ClientDTO: ...                # NotFound; idempotent
+    def list_project_clients(self, slug: str) -> list[ClientDTO]: ...         # NotFound (project)
+    def attach_client(self, slug: str, client_id: str) -> None: ...           # NotFound; idempotent
+    def detach_client(self, slug: str, client_id: str) -> None: ...           # NotFound; Conflict
+    # detach_client: refused with ``Conflict`` while the project, or any of its
+    # epics or tasks, still names ``client_id`` as its override. Postgres: the
+    # composite FKs (ON DELETE RESTRICT), which also serialise detach against
+    # override writes. DynamoDB has no FK, so CLIENT-2 must close the race, with
+    # sign-off from reliability-reviewer. The recommended protocol is a detach mark,
+    # not a reference counter (a counter that drifts low allows an unsafe detach):
+    #   1. UpdateItem PCLIENT#X SET detaching = :token (condition: attached and
+    #      not already detaching; the mark has NO TTL);
+    #   2. a ConsistentRead Query of P#<slug> for META/EPIC#/TASK# items whose
+    #      client_id = X (bounded to the partition, never a Scan);
+    #   3. none found: Delete conditioned on detaching = :token; otherwise REMOVE
+    #      the mark (conditioned on the token) and raise Conflict.
+    # The other half of the rule: EVERY DynamoDB write whose RESULTING item names
+    # client X includes ConditionCheck PCLIENT#X (exists AND not detaching) in
+    # the same TransactWriteItems. That covers whole-item re-puts that did not
+    # mean to change client_id (today's update_project/update_epic re-put a
+    # stale read), and import. Otherwise such writes must SET only the patched
+    # attributes.
 
     # --- agents ---------------------------------------------------------
     def list_agents(self, slug: str) -> list[AgentDTO]: ...

@@ -39,6 +39,7 @@ FEED_TASK_NOTE = "TN"
 FEED_EPIC_NOTE = "EN"
 
 _ALL_PROJECTS = "PROJECTS"
+_ALL_CLIENTS = "CLIENTS"
 
 # Priority -> rank (lower sorts first); no-priority sorts last, matching the
 # Postgres ``_priority_sql_order`` (P0..P3 then NULL).
@@ -234,6 +235,36 @@ def status_interval_range(start: datetime, end: datetime) -> tuple[str, str]:
     return (f"STINT#{interval_ts(start)}", f"STINT#{interval_ts(end)}~")
 
 
+# Clients (CLIENT-1; BOARDS_DEEPDIVE.md §5 and §10). A client spans projects, so
+# its item lives in its OWN partition ``CLIENT#<id>`` (never under any ``P#``),
+# where ACCESS-5's ``CMEMBER#<sub>`` items will join it. The attachment lives in
+# the PROJECT's partition, at ``PCLIENT#<id>``, so a task/epic write can
+# ``ConditionCheck`` it inside the project's TransactWriteItems (CLIENT-4).
+# ``PCLIENT#`` shares no prefix with any other SK under ``P#<slug>``.
+#
+# The client id is the client's ``public_id`` and MUST be a canonical uuid
+# (``_require_uuid``): it is interpolated into a PK, an SK and a GSI5 partition
+# key, and a ``#`` in it could forge another key. The ids reach these encoders
+# from request bodies (overrides, import), so the key layer enforces it.
+def client_pk(client_id: str) -> str:
+    return f"CLIENT#{_require_uuid(client_id)}"
+
+
+def client_sk() -> str:
+    """The client's own item in its partition (the twin of a project's META)."""
+    return "META"
+
+
+def project_client_sk(client_id: str) -> str:
+    """A client attached to a project: ``PK=P#<slug>, SK=PCLIENT#<id>``."""
+    return f"PCLIENT#{_require_uuid(client_id)}"
+
+
+def project_client_prefix() -> str:
+    """begins_with prefix returning a project's attached clients."""
+    return "PCLIENT#"
+
+
 def event_sk(ts: str, uid: str) -> str:
     return f"EVT#{ts}#{uid}"
 
@@ -318,6 +349,38 @@ def gsi5_pk() -> str:
 
 def gsi5_sk(slug: str) -> str:
     return slug
+
+
+# GSI5 also lists clients (CLIENT-1). Only client META items carry
+# ``GSI5PK=CLIENTS``; only project META items carry ``PROJECTS``, so neither list
+# ever returns the other's items. GSI5SK is the client id: names are mutable and
+# not unique, so callers sort by name after the read.
+def gsi5_clients_pk() -> str:
+    return _ALL_CLIENTS
+
+
+def gsi5_client_sk(client_id: str) -> str:
+    return _require_uuid(client_id)
+
+
+# Reverse attachment lookup: "which projects is client X attached to". The
+# ``PCLIENT#`` item itself carries ``GSI5PK=CLIENT#<id>#PROJECTS``,
+# ``GSI5SK=gsi5_sk(slug)``, so the forward and reverse views are ONE item and can
+# never disagree after a crash (no mirror item to keep in step). GSI reads are
+# eventually consistent, and an attachment can be ORPHANED: a partial
+# ``delete_project`` can remove META but strand ``PCLIENT#``, and a new project
+# reusing the slug would then appear attached to X. So the ``PCLIENT#`` item also
+# stores the project's ``public_id``, and a reader that must be exact -- client
+# confinement and billing above all -- reads META and ``PCLIENT#`` together with
+# ConsistentRead (TransactGetItems or a consistent BatchGetItem) and trusts the
+# attachment only when the two ``public_id`` values match. Checking ``PCLIENT#``
+# alone is NOT enough. Every project holding work whose
+# EFFECTIVE client is X is in this list, because an override can only name an
+# attached client. "All work for client X" is therefore this Query, then each
+# project's task read with the effective client computed in memory; the
+# effective client is never stored, so it cannot be indexed.
+def gsi5_client_projects_pk(client_id: str) -> str:
+    return f"CLIENT#{_require_uuid(client_id)}#PROJECTS"
 
 
 # GSI6: list a principal's projects. Reserved index number 6 (namespace

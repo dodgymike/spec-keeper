@@ -25,6 +25,25 @@ class ProjectDTO:
     default_branch: str
     created_at: datetime
     updated_at: datetime
+    #: CLIENT-1: the project's own client override (the client's ``public_id``),
+    #: or ``None``. Populated from CLIENT-4; until then always ``None``.
+    client_id: str | None = None
+
+
+@dataclass(frozen=True)
+class ClientDTO:
+    """A client of the studio (CLIENT-1). ``public_id`` is the cross-backend id
+    (a canonical uuid). ``currency`` is one ISO 4217 code. ``portal_settings`` is
+    ``None`` for the defaults, which show the client nothing of time or money
+    (H3). ``archived_at`` is set once archived; clients are never hard-deleted.
+    Built by both adapters from CLIENT-2."""
+    public_id: str
+    name: str
+    currency: str
+    portal_settings: dict | None
+    archived_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
 
 
 @dataclass(frozen=True)
@@ -45,6 +64,9 @@ class EpicDTO:
     description: str | None
     section: str
     position: float
+    #: CLIENT-1: the epic's client override (``None`` = inherit the project's).
+    #: Populated from CLIENT-4; until then always ``None``.
+    client_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -99,6 +121,10 @@ class TaskDTO:
     created_at: datetime | None = None
     updated_at: datetime | None = None
     completed_at: datetime | None = None
+    #: CLIENT-1: the task's OWN client override (``None`` = inherit the epic's,
+    #: then the project's). Never the effective client, which CLIENT-4 computes
+    #: on read. Populated from CLIENT-4; until then always ``None``.
+    client_id: str | None = None
 
 
 @dataclass(frozen=True)
