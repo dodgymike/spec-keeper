@@ -573,6 +573,7 @@ curl -s -H 'Content-Type: application/json' \
 3. If another agent changed it meanwhile → **412 Precondition Failed**. Re-read and retry.
 
 `If-Match` is optional (lenient for single-agent use) but recommended whenever you read-then-write.
+The check is atomic on both backends: among concurrent writers sending the same `If-Match`, exactly one succeeds and the rest get 412, so re-read and retry. Until BOARDS-PRE-7 and BOARDS-PRE-8 land, on the DynamoDB backend the loser of a concurrent `/complete` may see 409 `already_complete`, and an unconditional (no `If-Match`) write that loses a race may see 412, so treat 412 as "re-read and retry" even when you sent no `If-Match`.
 
 ### Per-user project folders (`/me/project-folders`) — `If-Match` is REQUIRED here
 

@@ -6,7 +6,9 @@ three concurrency guarantees exactly as they were:
 
 * atomic claim   — delegates to ``services.claim_next_task`` (FOR UPDATE SKIP LOCKED)
 * atomic reserve — delegates to ``services.reserve_number`` (INSERT ... ON CONFLICT)
-* optimistic lock — ``_check_version`` mirrors the old ``check_if_match`` (-> 412)
+* optimistic lock — ``_check_version`` mirrors the old ``check_if_match`` (-> 412),
+  run under a ``SELECT ... FOR UPDATE`` row lock (``_task(for_update=True)``,
+  BOARDS-PRE-1) so the compare and the ``version`` bump are atomic
 
 Blueprints now call ``current_app.storage.<method>()`` and receive frozen DTOs.
 Each mutating method owns its transaction (flush -> build DTO -> commit) so the
@@ -290,10 +292,26 @@ class PostgresBackend:
             raise NotFound(f"Epic '{key}' not found.")
         return epic
 
-    def _task(self, project_id: int, ident: str) -> Task:
-        task = db.session.execute(
-            sa.select(Task).where(Task.project_id == project_id, Task.key == ident)
-        ).scalar_one_or_none()
+    def _task(self, project_id: int, ident: str, *, for_update: bool = False) -> Task:
+        """Resolve a task by key or public_id.
+
+        ``for_update=True`` takes a ``SELECT ... FOR UPDATE`` row lock (BOARDS-PRE-1)
+        held until the caller's commit/rollback. Every version-bumping mutation
+        must use it: without the lock ``_check_version`` is a read-then-write —
+        two racers carrying the same ``If-Match`` both read v<n>, both pass the
+        Python compare, and the second silently overwrites the first (a lost
+        update; DynamoDB's conditional write 412s it). Under READ COMMITTED the
+        blocked racer wakes to the winner's COMMITTED row, so it sees the bumped
+        version and 412s. ``populate_existing`` makes the locked re-read
+        overwrite any stale copy already in the session's identity map."""
+        def _select(*where):
+            stmt = sa.select(Task).where(Task.project_id == project_id, *where)
+            if for_update:
+                stmt = stmt.with_for_update().execution_options(
+                    populate_existing=True)
+            return db.session.execute(stmt).scalar_one_or_none()
+
+        task = _select(Task.key == ident)
         if task is None:
             # Only try the public_id lookup for a well-formed UUID; the column is
             # UUID-typed, so a non-UUID ident (e.g. a bogus human key) would raise a
@@ -304,11 +322,7 @@ class PostgresBackend:
             except (ValueError, AttributeError, TypeError):
                 pass
             else:
-                task = db.session.execute(
-                    sa.select(Task).where(
-                        Task.project_id == project_id, Task.public_id == ident
-                    )
-                ).scalar_one_or_none()
+                task = _select(Task.public_id == ident)
         if task is None:
             raise NotFound(f"Task '{ident}' not found.")
         return task
@@ -716,7 +730,7 @@ class PostgresBackend:
     def update_task(self, slug: str, ident: str, patch: dict,
                     expected_version: str | None) -> TaskDTO:
         project = self._project(slug)
-        task = self._task(project.id, ident)
+        task = self._task(project.id, ident, for_update=True)
         self._check_version(task, expected_version)
         data = dict(patch)
         if "epic_key" in data:
@@ -794,7 +808,7 @@ class PostgresBackend:
         heartbeat deliberately must NOT bump it. Don't "fix" one to match the
         other — they differ on purpose."""
         project = self._project(slug)
-        task = self._task(project.id, ident)
+        task = self._task(project.id, ident, for_update=True)
         self._check_version(task, expected_version)
         now = utcnow()
 
@@ -879,7 +893,7 @@ class PostgresBackend:
 
     def release_task(self, slug: str, ident: str, reset_to: str) -> TaskDTO:
         project = self._project(slug)
-        task = self._task(project.id, ident)
+        task = self._task(project.id, ident, for_update=True)
         task.status = TaskStatus(reset_to)
         task.owner = None
         task.lease_expires_at = None
@@ -988,7 +1002,7 @@ class PostgresBackend:
     def set_status(self, slug: str, ident: str, status: str, note, has_note: bool,
                    expected_version: str | None) -> TaskDTO:
         project = self._project(slug)
-        task = self._task(project.id, ident)
+        task = self._task(project.id, ident, for_update=True)
         self._check_version(task, expected_version)
         task.status = TaskStatus(status)
         if has_note:

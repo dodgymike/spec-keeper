@@ -7449,3 +7449,68 @@ presentational `StatusBoard` / `StatusTaskCard` in `src/components/StatusBoard.t
   - the stale `CoordinationPage.tsx:65` comment;
   - the heading count including hidden closed tasks.
 - `0762934d-71a0-4ba4-9d69-ca34bc1ca895` (P3): gitignore `ui/tsconfig.tsbuildinfo`.
+## 2026-11-15 — feature-runner: BOARDS-PRE-1 Postgres If-Match made atomic (no lost update)
+
+**Task.** `BOARDS-PRE-1` (`96a535a3-a876-4bdc-9be1-b12b2c59c095`), deep-dive finding L1 (`BOARDS_DEEPDIVE.md` §3, branch
+`design/boards-deepdive`). The Postgres adapter read the task row with no lock, compared `If-Match` in Python
+(`_check_version`), then the ORM wrote a literal `version = <read>+1`. So N concurrent PATCH / `/status` / `/complete`
+requests with the same `If-Match` could all succeed, with the later ones silently overwriting the earlier ones. DynamoDB
+already 412'd them.
+
+**Change.** In `app/storage/postgres.py`, `_task(..., for_update=True)` now runs `SELECT ... FOR UPDATE` with
+`populate_existing`. It is used by `update_task`, `complete_task`, `release_task` and `set_status`. Under READ
+COMMITTED the blocked racer wakes to the winner's committed row and 412s. Concurrent writes with no `If-Match`
+(including `release`) also stop losing a version bump. There is no schema or migration change, nothing was reserved,
+and `dynamo.py` was untouched (BOARDS-PRE-2 owns it in this wave). FOR UPDATE was chosen over
+`UPDATE ... WHERE version = :expected` because a compare-and-set protects only requests that send `If-Match`. It would
+not fix the lost increment on unconditional writes, nor the ORM's multi-column/tag writes in `update_task`
+(data-reviewer concurred).
+
+**Tests.** New file `tests/test_ifmatch_race.py`, 7 tests × 2 backends: PATCH, `/status`, mixed PATCH+status, `/complete`,
+a 3-round chain, `release` with no lost bump, and a stale/missing `If-Match` sanity check.
+- Final run, `TEST_BACKENDS=postgres,dynamodb` against my own PG16 :55497 and DynamoDB Local :8097: 12 passed,
+  2 xfailed.
+- On unfixed `main`, 5 of 7 Postgres tests FAIL, with 3-5 winners out of 8.
+- Full suite on both backends (before the release test was added): 1554 passed, 130 skipped, 0 failed.
+
+The two xfails are DynamoDB-only and narrow. Single-winner and no-lost-bump are asserted unconditionally first; only
+the loser status code is excused:
+- `/complete`: losers get 409 `already_complete`, where 412 is expected → **BOARDS-PRE-7**
+  (`a2a05b89-1a15-44c7-9ef9-35b236664cff`).
+- `release`: unconditional racers get 412 → **BOARDS-PRE-8** (`d284282a-d05c-4ad2-8a3b-de5fe4a55959`), widened to
+  PATCH and `/status` with no If-Match.
+
+This is a recorded partial deferral of the acceptance wording "the rest 412 on BOTH backends" for `/complete` only. The
+fix belongs in `dynamo.py`, which is out of this task's scope.
+
+**Gates (spawned concurrently).**
+- reviewer: CHANGES-REQUESTED. P1: the complete xfail predicate must accept a 409/412 mix. P1: the test file was untracked. Both fixed, and the reviewer **re-verified → APPROVE** on the rebased commit.
+- security: APPROVE.
+- data-reviewer: APPROVE.
+- reliability-reviewer: APPROVE.
+
+The P2 notes, all not done here:
+- no `lock_timeout` on the local stack;
+- `claim-next` can return a momentary 204 while the only candidate is mid-mutation (Postgres only);
+- Postgres `add_relation(supersedes)` neither locks nor bumps `dst.version` (handed to BOARDS-PRE-4);
+- the sync/import bulk paths at `services.py:418,570` still write a literal version bump;
+- `CLAUDE.md` "Concurrency invariants" (Postgres: "`UPDATE ... WHERE version = :expected`") and
+  `.claude/agents/architecture-reviewer.md:20` no longer describe the mechanism. Not edited by this runner: they are
+  out of the task's file scope and are workflow config. They need an orchestrator/human edit.
+
+**Consumer surface.** In `AGENTS_API.md`, the pre-existing section "Optimistic locking (avoid lost updates)" gained a line
+under "`If-Match` is optional …": "The check is atomic on both backends: among concurrent writers sending the same
+`If-Match`, exactly one succeeds and the rest get 412 …", plus the BOARDS-PRE-7/8 DynamoDB caveat. The module docstring
+in `app/storage/postgres.py` now names the row lock.
+
+**Re-verification and follow-ups.** The branch was rebased onto `main@8085be3` (the BOARDS deep-dive and decisions
+merge). On the rebased commit, the slice `-k "task or complete or release or status or lease or claim or parity or
+ifmatch"` on postgres+dynamodb gave 555 passed, 42 skipped, 2 xfailed (BOARDS-PRE-7/8), 0 failed.
+Filed:
+- BOARDS-PRE-7 `a2a05b89-1a15-44c7-9ef9-35b236664cff` (P1)
+- BOARDS-PRE-8 `d284282a-d05c-4ad2-8a3b-de5fe4a55959` (P1, widened)
+- sync/import bulk version bump `61b71d23-e609-4a3f-ae9e-1c0e3b8629c1` (P2)
+- the CLAUDE.md / architecture-reviewer wording `3fd33873-3def-4bde-aefd-d598396f344c` (P3)
+
+The supersede dst lock/version/change gap was appended to BOARDS-PRE-4 `b0e6f921-c47f-4c8c-a5f7-a321f507502b`, not
+duplicated.
