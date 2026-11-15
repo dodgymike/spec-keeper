@@ -208,9 +208,12 @@ def _postgres_same_key_xfail(app, request):
         # Postgres' store_idempotent rolls the loser's transaction back on the
         # unique violation but the adapter still returns the loser's own (now
         # un-claimed / un-reserved) result. Out of scope here (postgres.py is
-        # BOARDS-PRE-1's file); filed as a follow-up.
+        # BOARDS-PRE-1's file). Filed as P1 task
+        # 3b2f0a09-3ab8-4dc2-a156-bcc19c91b50b; removing this helper is that task's
+        # acceptance criterion.
         request.applymarker(pytest.mark.xfail(
-            reason="Postgres same-key concurrent loser returns a rolled-back result",
+            reason="Postgres same-key concurrent loser returns a rolled-back result "
+                   "(task 3b2f0a09-3ab8-4dc2-a156-bcc19c91b50b)",
             strict=False))
 
 
@@ -345,6 +348,39 @@ def test_claim_lost_only_to_transient_cancellations_is_503_not_204(
     assert r.status_code == 503
     monkeypatch.undo()
     assert client.get(f"{TASKS}/T-1").get_json()["status"] == "todo"
+
+
+def test_claim_conflict_then_lost_to_another_claimer_is_204_not_503(
+        app, client, project, monkeypatch):
+    """Reviewer/reliability P1: a TransactionConflict with a racing claimer that
+    then WINS is an ordinary loss — 204, exactly as Postgres — not a 503."""
+    if app._backend != "dynamodb":
+        pytest.skip("DynamoDB cancellation-reason handling")
+    client.post(TASKS, json={"title": "t", "key": "T-1", "position": 0})
+    mod = _dynamo_module(app)
+    monkeypatch.setattr(mod, "_txn_backoff", lambda attempt: None)
+    from app.storage import keys as K
+    pubid = client.get(f"{TASKS}/T-1").get_json()["public_id"]
+    state = {"calls": 0}
+
+    def rival_wins_then_cancel(actions):
+        state["calls"] += 1
+        # The rival's claim commits on the task item ...
+        app._dynamo_table.update_item(
+            Key={"PK": K.pk("demo"), "SK": K.task_sk(pubid)},
+            UpdateExpression="SET #s = :ip, #o = :rival ADD #v :one",
+            ExpressionAttributeNames={"#s": "status", "#o": "owner", "#v": "version"},
+            ExpressionAttributeValues={":ip": "in_progress", ":rival": "rival",
+                                       ":one": 1})
+        # ... and ours is cancelled by the overlap, not by its condition.
+        exc = mod.Conflict("transaction condition failed")
+        exc.cancellation_reasons = [{"Code": "TransactionConflict"}, {"Code": "None"}]
+        raise exc
+
+    monkeypatch.setattr(app.storage, "_transact_raw", rival_wins_then_cancel)
+    r = client.post(f"{TASKS}/claim-next", json={"agent": "alice"})
+    assert r.status_code == 204
+    assert state["calls"] == 1  # the re-read saw the loss and stopped
 
 
 def test_keyed_acquire_out_of_conflict_retries_is_409_if_held_else_503(

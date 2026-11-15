@@ -132,8 +132,10 @@ _TXN_CONFLICT = "TransactionConflict"
 # the queue (Postgres JSONB has no such cap). The body is therefore stored
 # zlib-compressed and, if still large, split across ``IDEMPART#`` items in the
 # SAME transaction. 300 KB parts x 10 stays well inside the 4 MB transaction cap
-# alongside the guarded write; a body past that compresses to over 3 MB, which is
-# already beyond what a 6 MB Lambda response can carry.
+# alongside the guarded write. A body past that compresses to over 3 MB: for
+# ordinary text that is far beyond a 6 MB Lambda response, but a near-
+# incompressible one (~4 MB raw, 180+ maximum-size random notes on one task) would
+# make a KEYED claim 503 where a keyless one succeeds — an accepted extreme.
 _IDEM_PART_BYTES = 300_000
 _IDEM_MAX_PARTS = 10
 
@@ -1199,13 +1201,17 @@ class DynamoBackend:
             f = Attr("priority_rank").lte(cutoff)
             todo_filter = f if todo_filter is None else todo_filter & f
 
+        # Candidates left UNRESOLVED by transient cancellations, across both
+        # partitions; decided only after both have run (reliability re-review:
+        # a throttled todo partition must not skip a reclaimable lease).
+        transient = []
         won = self._try_claim_partition(
             slug, status="todo", agent=agent, exp_iso=exp_iso,
             extra_filter=todo_filter,
             condition="(attribute_not_exists(#owner) OR #owner = :agent) "
                       "AND #status = :cur",
             values={":cur": "todo"},
-            forward=True, idem=idem,
+            forward=True, idem=idem, transient=transient,
         )
         if won is not None:
             return won
@@ -1224,17 +1230,29 @@ class DynamoBackend:
             extra_filter=reclaim_filter,
             condition="#status = :cur AND lease_expires_at < :now",
             values={":cur": "in_progress", ":now": now_iso},
-            forward=True, idem=idem,
+            forward=True, idem=idem, transient=transient,
         )
+        if won is None and transient:
+            # Reliability P2: at least one candidate was left unresolved by
+            # throttling/transaction conflicts, not lost to other claimers. A
+            # 204 would tell the agent the backlog is dry when it may not be; a
+            # 503 tells it to retry.
+            _log.warning("claim-next: candidates unresolved after transient "
+                         "cancellations %r", transient[-1])
+            raise BackendUnavailable(
+                f"claim-next cancelled for a transient reason ({transient[-1]!r})")
         return won
 
     def _try_claim_partition(self, slug, *, status, agent, exp_iso, extra_filter,
-                             condition, values, forward, idem=None):
+                             condition, values, forward, idem=None,
+                             transient=None):
         """Claim the first winnable candidate of one GSI1 status partition.
 
         Returns ``(won_base, dto)`` or ``None``; raises ``_IdemReplay`` when
         ``idem`` (``(key, serialize)``) is given and a concurrent request with the
-        same key committed first.
+        same key committed first. Appends to ``transient`` the last cancellation
+        reasons of every candidate whose attempts ran out on a TRANSIENT
+        cancellation (never one resolved by a ``break``).
 
         BOARDS-PRE-2: the response the idempotency record stores must describe
         what this claim committed, and it must be built BEFORE the write so it can
@@ -1245,7 +1263,8 @@ class DynamoBackend:
         consistent and may be stale; the pin guarantees the stored body, the change
         entry and the returned DTO all describe the committed task ROW. (Notes and
         commits do not bump ``version``, so one appended in the milliseconds
-        between the read and the write is absent from that one response.) Pinning the version cannot
+        between the read and the write is absent from that one response.)
+        Pinning the version cannot
         produce a second winner: it only ADDS a conjunct to the exactly-one-winner
         condition."""
         kwargs = {
@@ -1265,10 +1284,12 @@ class DynamoBackend:
         upd = ("SET #status = :inprog, #owner = :agent, "
                "lease_expires_at = :exp, updated_at = :now2, "
                "GSI1PK = :g1pk, GSI2PK = :g2pk, GSI2SK = :g2sk ADD #v :one")
-        transient = []  # cancellation reasons that were NOT a failed condition
+        if transient is None:
+            transient = []
         for cand in candidates:
             pubid = cand["public_id"]
             failed_at_version = None
+            last_transient = None
             for _attempt in range(_CLAIM_CANDIDATE_ATTEMPTS):
                 if idem is not None:
                     # Keyed: the stored body needs notes + commits BEFORE the
@@ -1349,21 +1370,23 @@ class DynamoBackend:
                     # A transient cancellation (TransactionConflict/throttle)
                     # leaves failed_at_version unset and simply retries.
                     failed_at_version = cur_v if code == _CCF else None
-                    if code != _CCF:
-                        transient.append(reasons)
+                    last_transient = reasons if code != _CCF else None
+                    if last_transient is not None:
+                        _txn_backoff(_attempt)  # reliability P3
                     continue
                 if dto is None:
                     # Keyless winner: the same strong post-write reload as before.
                     dto = self._dto_for(slug, won_base, consistent=True)
                 return won_base, dto
-        if transient:
-            # Reliability P2: candidates were lost to throttling/transaction
-            # conflicts, not to other claimers. A 204 would tell the agent the
-            # backlog is dry when it is not; a 503 tells it to retry.
-            _log.warning("claim-next: partition %s exhausted after transient "
-                         "cancellations %r", status, transient[-1])
-            raise BackendUnavailable(
-                f"claim-next cancelled for a transient reason ({transient[-1]!r})")
+            else:
+                # Attempts EXHAUSTED (no ``break``) and the last one was a
+                # transient cancellation: this candidate was never resolved. A
+                # ``break`` means it was — lost to another claimer, deleted, or
+                # genuinely not winnable — and must NOT count (reviewer P1: a
+                # TransactionConflict with a racing claimer that then wins is
+                # an ordinary loss, and Postgres answers 204 for it).
+                if last_transient is not None:
+                    transient.append(last_transient)
         return None
 
     def complete_task(self, slug: str, ident: str, data: dict,
@@ -2589,7 +2612,7 @@ class DynamoBackend:
                 # is never clobbered back to `expired`.
                 try:
                     _retry_txn_conflict(
-                self.table.update_item,
+                        self.table.update_item,
                         Key={"PK": K.pk(slug), "SK": K.lock_sk(it["resource"])},
                         UpdateExpression="SET #state = :expired",
                         ConditionExpression="#state = :active AND #exp <= :now",
@@ -3084,7 +3107,9 @@ class DynamoBackend:
         if reasons:
             code = reasons[index].get("Code") if index < len(reasons) else None
             if code == _TXN_CONFLICT:
-                _txn_backoff(0)
+                # Give the in-flight same-key transaction time to commit
+                # (reliability P3: a ~0 ms jitter could re-read too early).
+                time.sleep(0.025 + random.uniform(0, 0.025))
             elif code != _CCF:
                 return None
         stored = self._lookup_idem(slug, endpoint, key, consistent=True)

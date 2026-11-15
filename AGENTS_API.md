@@ -164,10 +164,12 @@ curl -s -H 'Content-Type: application/json' \
 ```
 - Returns the claimed task (status now `in_progress`, `owner` = you, plus an `ETag`), or **HTTP 204**
   when nothing is claimable.
-- **HTTP 503 is not "nothing claimable".** On DynamoDB, if every candidate was lost to a transient
-  backend cancellation (throttling or a transaction conflict) rather than to another claimer, the
-  server answers 503 instead of 204, so do not stop work on it. Retry with backoff, using the same
-  `Idempotency-Key` (BOARDS-PRE-2).
+- **HTTP 503 is not "nothing claimable".** On DynamoDB, a candidate task can still be unresolved when
+  its retries run out because of a transient backend cancellation (throttling or a transaction
+  conflict), without having been lost to another claimer. If no task was claimed and any candidate
+  ended that way, the server answers 503 instead of 204, so do not stop work on it. Retry with
+  backoff, using the same `Idempotency-Key` (BOARDS-PRE-2). A task lost to another claimer still
+  ends in 204, as on Postgres.
 - Optional body filters: `epic`, `component`, `priority_max` (only tasks at/above this priority),
   `lease_ttl` (seconds).
 - Ordering: priority `P0→P3` (then unprioritized), then `position`, then age.

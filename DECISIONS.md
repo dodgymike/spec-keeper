@@ -2944,7 +2944,9 @@ counter-`ADD` window: that puts the hottest item into every keyed transaction, w
 contiguity that is not promised (reliability-reviewer).
 
 **Side rules adopted.** These came from the reliability and data gates:
-- Claim-next answers 503, not 204, when every candidate was lost only to transient cancellations.
+- Claim-next answers 503, not 204, when nothing was claimed and a candidate's retries ran out on a
+  transient cancellation. A candidate lost to another claimer still ends in 204, as on Postgres. The
+  decision is taken after both the todo and reclaim partitions have run.
 - Keyed lock acquire backs off with jitter on `TransactionConflict`. When it runs out of attempts, it
   re-reads the lock and returns 409 if another holder has it live.
 - Single-item writes to lock items retry `TransactionConflictException` (keyless acquire, renew, release,
