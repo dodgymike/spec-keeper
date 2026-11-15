@@ -26,6 +26,9 @@ import type {
   ProjectHeads,
   ProjectNote,
   ProjectNoteListParams,
+  ProjectFoldersDoc,
+  ProjectFoldersResult,
+  ProjectFolderWire,
   ResourceLock,
   SignupRequestIn,
   Task,
@@ -100,7 +103,16 @@ function buildUrl(path: string, params?: object): string {
  * as an `ApiError`, never a blank screen or a retry loop - `_retried`
  * bounds this to a single attempt).
  */
-async function request<T>(path: string, options: RequestOptions = {}, _retried = false): Promise<T> {
+async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  return (await requestWithHeaders<T>(path, options)).data;
+}
+
+/** `request`, but also returns the response headers (for `ETag`). */
+async function requestWithHeaders<T>(
+  path: string,
+  options: RequestOptions = {},
+  _retried = false,
+): Promise<{ data: T; headers: Headers | undefined }> {
   const { method = "GET", params, body, headers = {}, noAuth = false } = options;
 
   const finalHeaders: Record<string, string> = {
@@ -131,7 +143,7 @@ async function request<T>(path: string, options: RequestOptions = {}, _retried =
   if (response.status === 401 && !_retried && !noAuth && isCognitoConfigured()) {
     const refreshedToken = await recoverFromUnauthorized();
     if (refreshedToken) {
-      return request<T>(path, options, true);
+      return requestWithHeaders<T>(path, options, true);
     }
   }
 
@@ -159,7 +171,50 @@ async function request<T>(path: string, options: RequestOptions = {}, _retried =
     throw new ApiError(response.status, message, data);
   }
 
-  return data as T;
+  // `headers` may be absent on a hand-rolled test double; treat that as "no headers".
+  return { data: data as T, headers: response.headers };
+}
+
+// ---- Per-user project folders ---------------------------------------------
+// `GET` returns the caller's layout (`{"folders":[],"version":0}` when nothing
+// is saved). `PUT` replaces it whole and REQUIRES `If-Match: "v<n>"`: 412 on a
+// stale version, 428 when the header is missing, 422 on validation failure.
+// Both surface as `ApiError` with that status; callers own the 412 refetch.
+
+/** The `"v<n>"` entity tag for a folders document version. */
+export function folderEtag(version: number): string {
+  return `"v${version}"`;
+}
+
+function withEtag(
+  doc: ProjectFoldersDoc,
+  headers: Headers | undefined,
+): ProjectFoldersResult {
+  const header = headers?.get?.("ETag") ?? null;
+  return {
+    folders: Array.isArray(doc?.folders) ? doc.folders : [],
+    version: typeof doc?.version === "number" ? doc.version : 0,
+    // Prefer the server's header; fall back to the body version (same value).
+    etag: header || folderEtag(typeof doc?.version === "number" ? doc.version : 0),
+  };
+}
+
+export async function getProjectFolders(): Promise<ProjectFoldersResult> {
+  const { data, headers } = await requestWithHeaders<ProjectFoldersDoc>("/api/v1/me/project-folders");
+  return withEtag(data, headers);
+}
+
+/** Replace the caller's whole folder layout. `ifMatch` is the ETag of the version being replaced. */
+export async function putProjectFolders(
+  folders: ProjectFolderWire[],
+  ifMatch: string,
+): Promise<ProjectFoldersResult> {
+  const { data, headers } = await requestWithHeaders<ProjectFoldersDoc>("/api/v1/me/project-folders", {
+    method: "PUT",
+    body: { folders },
+    headers: { "If-Match": ifMatch },
+  });
+  return withEtag(data, headers);
 }
 
 export function listProjects(): Promise<Project[]> {
