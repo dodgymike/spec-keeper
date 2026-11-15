@@ -95,6 +95,37 @@ Cognito-IDP JSON API directly via `fetch`, `connect-src` must include
 `https://cognito-idp.eu-west-1.amazonaws.com`). There is no separate Hosted-UI
 domain and no top-level navigation to Cognito.
 
+### Projects view
+
+`/` (`src/pages/ProjectsPage.tsx`, folder logic in `src/lib/projectFolders.ts`)
+lists the projects as cards. Each signed-in user can group them into their own
+folders, loaded from `GET /api/v1/me/project-folders` and saved back to it. A
+"New folder" button creates one. Each folder is a collapsible section showing
+its name and project count; which folders are collapsed is remembered per viewer
+in `localStorage`. The Unfiled section holds every project in no folder and is
+always last. Folder names render as plain text.
+
+To move a project, drag its card onto a folder or onto Unfiled; the target shows
+a dashed highlight and a "Drop into X" hint, and the folder the project is
+already in is not a target. The keyboard and touch path is each card's "Move
+to…" button, which lists the folders, Unfiled and "New folder…". Moves are
+announced politely to screen readers. A folder is renamed inline and moved with
+its up/down buttons. Delete asks for confirmation and returns the folder's
+projects to Unfiled; projects themselves are never deleted.
+
+Limits, checked on the client and again by the server: at most 100 folders,
+names of 1–64 characters after trimming and unique case-insensitively, a project
+in at most one folder, and no nesting.
+
+Saving is optimistic and coalesced: changes show at once, and edits within about
+600 ms go out as one `PUT` with `If-Match: "v<n>"`. On a 412 the page refetches
+and re-applies the pending change on top of the newer copy, or, if it no longer
+applies, reloads and says your unsaved changes were discarded. Any other error
+reverts the change with a message. A folder entry for a project slug the caller
+can no longer see is hidden but kept on save. If the initial `GET` fails (for
+example a 404 before the backend is deployed) the page silently shows the flat
+project list as before.
+
 ### Project detail view
 
 `/projects/:slug` (`src/pages/ProjectDetailPage.tsx`, helpers in
@@ -356,6 +387,7 @@ panels surface in the post-unblock toast), `promoteUser(username)`,
 `revokeEnrollment(tokenHash)`, `listMembers(slug)`, and
 `removeMember(slug, principalSub)`. (ONBOARD-5) `redeemEnrollment(token)`
 (unauthenticated) - consumed by `/enroll`.
+`getProjectFolders()` and `putProjectFolders(folders, ifMatch)` read and replace the caller's project folders; both return the doc plus its `etag` (from the `ETag` header, else `"v<version>"`), and PUT errors 412/428/422 surface as `ApiError` with that status - consumed by the Projects view.
 All go through a shared `request()` helper (`src/api/client.ts`) that:
 
 - Resolves URLs against `import.meta.env.VITE_API_BASE`.

@@ -281,6 +281,10 @@
   margin: 0;
   padding: 0 var(--space-2);
   border-radius: var(--radius-sm);
+  max-width: calc(100% - 2 * var(--space-3));
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   background: var(--color-bg-raised);
   pointer-events: none;
   font-size: var(--font-size-sm);

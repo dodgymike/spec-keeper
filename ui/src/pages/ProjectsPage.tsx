@@ -346,14 +346,16 @@ function projectCount(n: number): string {
   return `${n} ${n === 1 ? "project" : "projects"}`;
 }
 
-/** Focus the element tagged `data-focus-key` after the next render. */
-function focusKey(key: string): void {
+/** Focus the element tagged `data-focus-key` (else `fallback`) after the next render. */
+function focusKey(key: string, fallback?: string): void {
   // Deferred so React has committed the moved/new element first. Matched via
   // `dataset`, not a built selector, so no key can ever break the query.
   setTimeout(() => {
-    Array.from(document.querySelectorAll<HTMLElement>("[data-focus-key]"))
-      .find((el) => el.dataset.focusKey === key)
-      ?.focus();
+    const all = Array.from(document.querySelectorAll<HTMLElement>("[data-focus-key]"));
+    const el =
+      all.find((e) => e.dataset.focusKey === key) ??
+      (fallback ? all.find((e) => e.dataset.focusKey === fallback) : undefined);
+    el?.focus();
   }, 0);
 }
 
@@ -566,9 +568,13 @@ export function ProjectGroups({ projects, rollups, folders, onOp, onDismissNotic
                   ? `Deleted folder ${folder.name}.`
                   : `Deleted folder ${folder.name}; ${projectCount(inFolder.length)} moved to Unfiled.`),
             );
+            if (error) {
+              focusKey(`delete:${folder.key}`); // folder still there
+              return;
+            }
             // Keep focus near where the user was: the next folder, else Unfiled.
             const next = view.folders[index + 1]?.folder.key ?? UNFILED_KEY;
-            focusKey(`folder:${next}`);
+            focusKey(`folder:${next}`, `folder:${UNFILED_KEY}`);
           }}
         >
           {inFolder.length === 0 ? (
@@ -754,7 +760,7 @@ export function FolderSection({
         >
           <p id={`${uid}-confirm`}>
             {count > 0
-              ? `Delete folder \u201C${folder.name}\u201D? Its ${projectCount(count)} move to Unfiled. Projects are not deleted.`
+              ? `Delete folder \u201C${folder.name}\u201D? ${projectCount(count)} will move to Unfiled. Projects are not deleted.`
               : `Delete empty folder \u201C${folder.name}\u201D?`}
           </p>
           <div className="project-folder__confirm-actions">
@@ -922,6 +928,15 @@ export function ProjectTile({
   );
 }
 
+/**
+ * Whether focus leaving the Move to... root should close it: only when focus
+ * demonstrably landed on an element outside. `null` (Safari click on a button,
+ * click on panel padding, the focused node being swapped out) never closes.
+ */
+export function shouldCloseOnBlur(root: Pick<Node, "contains">, to: Node | null): boolean {
+  return to !== null && !root.contains(to);
+}
+
 interface MoveMenuProps {
   project: Project;
   folders: Folder[];
@@ -974,8 +989,12 @@ export function MoveMenu({ project, folders, current, onMove, onCreateAndMove }:
       className="move-menu"
       ref={rootRef}
       onBlur={(e) => {
-        // Tabbing out of the open panel closes it.
-        if (open && !e.currentTarget.contains(e.relatedTarget as Node | null)) close(false);
+        // Tabbing out of the open panel closes it. Only when focus lands on
+        // another element: a null relatedTarget also happens when Safari (which
+        // does not focus a clicked button) blurs on a click INSIDE the panel,
+        // and closing then would swallow that click. Outside clicks/taps are
+        // handled by the pointer listener above.
+        if (open && shouldCloseOnBlur(e.currentTarget, e.relatedTarget as Node | null)) close(false);
       }}
       onKeyDown={(e) => {
         if (e.key === "Escape" && open) {

@@ -337,7 +337,7 @@ function errorText(error: unknown): string {
   const message = error instanceof Error ? error.message : "";
   // Every path through here rolls back ALL unsaved ops, so say "changes".
   if (status === 0) return "Folder changes not saved: Spec Server unreachable. Reverted.";
-  if (status === 422 && message) return `Folder change rejected: ${message}. Reverted.`;
+  if (status === 422 && message) return `Folder change rejected: ${message.replace(/\.+$/, "")}. Reverted.`;
   return `Folder changes not saved${message ? ` (${message})` : ""}. Reverted.`;
 }
 

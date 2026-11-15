@@ -350,6 +350,40 @@ describe("FolderSync", () => {
     expect(api.put.mock.calls[2][0][1]).toMatchObject({ id: "b", name: "Home" });
   });
 
+  it("sends an op queued during the 412 retry PUT in a third PUT on its own", async () => {
+    const theirs: ProjectFolderWire[] = [...W1, { id: "b", name: "Home", position: 1, projects: [] }];
+    let releaseRetry!: () => void;
+    const api = {
+      get: vi.fn().mockResolvedValueOnce(result(W1, 1)).mockResolvedValueOnce(result(theirs, 2)),
+      put: vi
+        .fn()
+        .mockRejectedValueOnce(new ApiError(412, "Precondition Failed", {}))
+        .mockImplementationOnce(
+          (folders: ProjectFolderWire[]) =>
+            new Promise((resolve) => {
+              releaseRetry = () => resolve(result(folders, 3));
+            }),
+        )
+        .mockImplementation(async (folders: ProjectFolderWire[]) => result(folders, 4)),
+    };
+    const { sync } = harness(api);
+    await sync.load();
+    sync.apply({ kind: "move", slug: "p2", to: "a" });
+    const first = sync.flush();
+    await vi.waitFor(() => expect(api.put).toHaveBeenCalledTimes(2)); // retry PUT pending
+    // Valid in the view the user sees (built on the pre-412 copy).
+    expect(sync.apply({ kind: "rename", id: "a", name: "Office" })).toBeNull();
+    releaseRetry();
+    await first;
+    await sync.flush();
+    expect(api.put).toHaveBeenCalledTimes(3);
+    expect(api.put.mock.calls[2][1]).toBe('"v3"');
+    expect(api.put.mock.calls[2][0]).toEqual([
+      { id: "a", name: "Office", position: 0, projects: ["p1", "p2"] },
+      { id: "b", name: "Home", position: 1, projects: [] },
+    ]);
+  });
+
   it("drops queued ops too when a 412 rebase fails (one message, not two)", async () => {
     let release!: () => void;
     const api = {

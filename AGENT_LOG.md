@@ -7055,3 +7055,60 @@ touched. No spec-server preview-env resources exist: the 3 `transient=true` ARNs
 another project's Batch compute environments and were left alone.
 
 **Branch.** `deploy/wave-7-ecc6769`, worktree `/mnt/sdb4/mike/mike/source/deploy-w7/wt`, base `main` @ `ecc6769`.
+
+## 2026-11-15 — feature-runner: Projects page user-created folders with drag-and-drop (UI) (task 533df33f-6b67-4590-876e-cccc287b1ae0)
+
+**Scope.** UI only (`ui/**`), branch `ui/project-folders`, worktree
+`/mnt/sdb4/mike/mike/source/wt-ui-project-folders`, cut from `main` @ `f437d54`. The backend
+(`/api/v1/me/project-folders` on both storage backends) is a separate parallel task and is NOT on
+`main`, so the client is coded to the contract and mocked in tests. Not merged and not deployed.
+
+**Chain.**
+- spec-keeper filed and assigned the task: P2, epic UI, owner `feature-runner`. It was assigned by
+  `PATCH`, not by claim-next, so it has no lease, and `complete` needs `on_behalf_of`.
+- Implementation and tests were written by the feature-runner.
+- Round 1: reviewer, security and ui-reviewer ran concurrently on `319404a`. Reviewer APPROVE (P2s),
+  security APPROVE (P2s), ui-reviewer CHANGES-REQUESTED (3 P1 focus/copy, 12 P2).
+- Round 2, on the fix commit: security APPROVE and reviewer APPROVE (P3s). ui-reviewer
+  CHANGES-REQUESTED: the new Move-menu `onBlur` closed on a null `relatedTarget`, which broke
+  pointer selection on Safari. The reviewer had flagged the same as P3-c.
+- A further fix round (blur guard plus copy) went back to all three gates for re-verification;
+  their final verdicts are in the task's completion note.
+- documentation updated `ui/README.md`.
+
+**Tests.**
+- `cd ui && npx vitest run`: 223 passed across 15 files.
+- New files: `src/lib/projectFolders.test.ts`, `src/api/client.folders.test.ts` and
+  `src/pages/ProjectsPage.test.tsx`.
+- `npx tsc --noEmit` is clean and `npm run build` is green.
+- No new dependency.
+
+**Consumer surface.** `ui/README.md`:
+- Added a new subsection `### Projects view`, placed before the pre-existing `### Project detail
+  view`. Its first line: "`/` (`src/pages/ProjectsPage.tsx`, folder logic in
+  `src/lib/projectFolders.ts`) lists the projects as cards. Each signed-in user can group them into
+  their own folders…".
+- Under the pre-existing `## API client` section, added: "`getProjectFolders()` and
+  `putProjectFolders(folders, ifMatch)` read and replace the caller's project folders; both return
+  the doc plus its `etag`…".
+
+**Contract assumptions the backend must honour.**
+- GET returns `{"folders":[],"version":0}` for a new user.
+- The ETag is `"v<n>"` and is exposed via CORS. It already is: `expose-headers` includes `etag`.
+  The client falls back to the body `version` if it is absent.
+- A PUT with no `id` on a folder gets one assigned.
+- The returned names are exactly the trimmed names sent. Temp ids are mapped back by
+  case-insensitive name.
+- 412, 428 and 422 come back as JSON with a `message`.
+- `position` is honoured and returned.
+- Slugs the caller can't see are either kept or stripped server-side. The client sends them back
+  untouched either way.
+- Security P2-2: the server must enforce the limits itself (≤100 folders, names 1–64 chars after
+  trim, unique case-insensitively, a slug in at most one folder, a bounded body). It must key the
+  document by the verified caller, never by a body field.
+
+**Follow-ups.**
+- The pre-existing `aria-live` on the flat projects grid nests with the per-card live regions, so
+  each refresh is announced twice (ui-reviewer).
+- A folder collapsed before its first save is not persisted across a reload (reviewer P3-b).
+- The touch targets are 36 px, below the 44 px recommendation.

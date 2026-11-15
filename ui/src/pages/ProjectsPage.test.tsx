@@ -10,7 +10,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import type { Project } from "../api/types";
 import type { FolderState, Layout } from "../lib/projectFolders";
-import { FolderSection, MoveMenu, ProjectGroups } from "./ProjectsPage";
+import { FolderSection, MoveMenu, ProjectGroups, shouldCloseOnBlur } from "./ProjectsPage";
 
 function project(slug: string, name = slug.toUpperCase()): Project {
   return {
@@ -159,5 +159,23 @@ describe("MoveMenu", () => {
     );
     expect(html).toContain('aria-expanded="false"');
     expect(html).not.toContain("move-menu__panel");
+  });
+});
+
+describe("shouldCloseOnBlur", () => {
+  const inside = {} as Node;
+  const outside = {} as Node;
+  const root = { contains: (n: Node | null) => n === inside };
+
+  it("stays open when relatedTarget is null (Safari click, padding, node swap)", () => {
+    expect(shouldCloseOnBlur(root, null)).toBe(false);
+  });
+
+  it("stays open when focus moves within the panel", () => {
+    expect(shouldCloseOnBlur(root, inside)).toBe(false);
+  });
+
+  it("closes when focus lands on an element outside", () => {
+    expect(shouldCloseOnBlur(root, outside)).toBe(true);
   });
 });
