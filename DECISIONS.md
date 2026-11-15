@@ -2969,3 +2969,45 @@ un-peppered SHA-256, because it is the partition key. `used_email_hash` is no lo
   until `expires_at` plus TTL lag (~48h), and in PITR for its ~35-day window after that. An env-var
   pepper defeats the table-dump / Scan / PITR-export attacker. It does not defeat a principal with
   `lambda:GetFunctionConfiguration`.
+## 2026-11-15 — STATUSLOG-1: status-interval schema; the date-range read is bounded by NOW, not `to + MAX_INTERVAL` (task 9171ed05-aa6f-4294-884e-6d016f2c9151)
+
+Schema only (`status_intervals`, `tasks.status_entered_at` / `status_entered_status` /
+`status_seconds`, revision `i2stint`, reservation `migration` = 2). Decisions that depart from or
+sharpen `BOARDS_DEEPDIVE.md` §4/§10:
+
+- **The DynamoDB range read is `SK BETWEEN keys.status_interval_range(from, now)`, then filter
+  `entered_at <= to`.** §4 proposed an upper bound of `to + MAX_INTERVAL`. There is no maximum: a
+  task can sit in `blocked` for months, and that interval closes long after `to`. An open-ended
+  `SK >= STINT#<from>` is wrong too, because `TASK#` sorts after `STINT#` and the read would
+  include the whole task collection (reviewer, blocking). Cost is O(intervals closed since `from`),
+  which is small for recent windows, the common case. data-reviewer rejected the alternatives:
+  leading with `entered_at` reads all older history, and monthly bucket items break the
+  100-item `TransactWriteItems` limit. No per-epic GSI: an `epic_key` filter costs the same RCU.
+- **`task_version` is the task's version BEFORE the transition**, and it is the interval's
+  identity. Postgres has `UNIQUE(task_id, task_version)`. NULLs are distinct, so the history a
+  deleted or re-imported task leaves behind never collides. This index also replaces a plain
+  `task_id` index behind the SET NULL FK. On DynamoDB the last SK segment is the zero-padded
+  version, not a random uid. DynamoDB has **no duplicate backstop yet**: today claim is not
+  version-conditioned and `delete_task` is an unconditional `Delete`. So STATUSLOG-2 **must**
+  condition every DynamoDB task write that carries an interval on `#v = :pre`, where `:pre` is the
+  version recorded on the interval, in the same `TransactWriteItems`. That covers claim, reclaim,
+  delete (which also needs `attribute_exists`) and import. For claim, a stale GSI1 candidate then
+  fails its condition, so re-read it consistently before skipping it. A per-(pubid, version)
+  guard item was rejected because it would block a delete followed by a re-import, which Postgres
+  allows. The Postgres supersede path must also bump the destination's version under
+  `FOR UPDATE`, as DynamoDB already does; otherwise the superseded task's next transition hits the
+  UNIQUE as a 500 (reliability-reviewer F1/F4/R1, data-reviewer re-check).
+- **`tasks.status_entered_status`** records which status the open clock is timing. A writer closes
+  an interval only when it equals `status`; otherwise it resets the clock. A path that changed
+  status without maintaining the clock (an older Lambda after a rollback, a non-transactional
+  import) then cannot misattribute time (reliability-reviewer F2).
+- **`epic_key` as of the transition, not `epic_id`.** The DynamoDB item carries the same key. Epic
+  keys are immutable (`EpicPatch` has no `key`).
+- **The task pointer in interval keys must be a canonical uuid** (`keys._require_uuid`). The
+  `#STTASK#` GSI1 partition is disjoint from the `#ST#<status>` claim partitions only under that
+  condition. The DynamoDB JSON import currently stores `public_id` verbatim (security P2,
+  data-reviewer P1, filed as a prerequisite of STATUSLOG-2).
+- Clock columns are nullable (NULL == the attribute is absent on DynamoDB, and DynamoDB items
+  cannot be backfilled by a migration). All new timestamps are TIMESTAMPTZ. Rollback is the
+  previous image with this schema left in place. Never run `downgrade` in production once
+  STATUSLOG-2 has written data.

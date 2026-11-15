@@ -261,6 +261,27 @@ class Task(Base):
     )
     completed_at: Mapped[datetime | None] = mapped_column()
 
+    # Status clock (STATUSLOG-1; written from STATUSLOG-2 on). ``status_entered_at``
+    # marks the start of the task's OPEN status interval (the closed ones live in
+    # ``status_intervals``); ``status_seconds`` is a small ``{status: seconds}`` map
+    # of cumulative CLOSED time per status. Both are updated in the same write as
+    # the status change. NULL on both = "no history recorded" (a task that predates
+    # STATUSLOG-2), mirroring an ABSENT attribute on the DynamoDB task item.
+    # ``status_entered_status`` records WHICH status the open clock is timing: a
+    # writer closes an interval only when it equals ``status`` and otherwise just
+    # resets the clock, so a path that changed ``status`` without maintaining the
+    # clock (an older Lambda after a rollback, a non-transactional import) can
+    # never misattribute time to the wrong status.
+    # TIMESTAMPTZ (unlike the older naive task timestamps) so it round-trips as
+    # aware UTC, matching the offset-carrying ISO string DynamoDB stores.
+    status_entered_at: Mapped[datetime | None] = mapped_column(
+        sa.DateTime(timezone=True)
+    )
+    status_entered_status: Mapped[TaskStatus | None] = mapped_column(
+        sa.Enum(TaskStatus, name="task_status")
+    )
+    status_seconds: Mapped[dict | None] = mapped_column(JSONB)
+
     # Jira integration (JIRA-7): nullable columns for bi-directional sync
     jira_issue_key: Mapped[str | None] = mapped_column(sa.Text)  # e.g. "PROJ-123"
     jira_sync_error: Mapped[str | None] = mapped_column(sa.Text)  # last sync error message
@@ -668,6 +689,100 @@ class Change(Base):
     version: Mapped[int | None] = mapped_column(sa.Integer)
     occurred_at: Mapped[datetime] = mapped_column(default=utcnow, nullable=False)
     snapshot: Mapped[dict | None] = mapped_column(JSONB)
+
+
+#: Every path that can close a status interval (STATUSLOG; BOARDS_DEEPDIVE.md §4).
+#: ``backfill_approx`` is reserved for an optional later rebuild from the change
+#: log. The Postgres CHECK below and the DynamoDB writer both validate against
+#: this one tuple, so the two backends accept exactly the same values. ADDING A
+#: SOURCE NEEDS A NEW MIGRATION: the migration carries its own copy of this tuple
+#: (migrations must not import models) and the deployed CHECK only changes there.
+STATUS_INTERVAL_SOURCES = (
+    "create", "patch", "set_status", "claim", "reclaim", "complete",
+    "release", "supersede", "import", "delete", "backfill_approx",
+)
+
+
+class StatusInterval(Base):
+    """One CLOSED status interval of a task (STATUSLOG-1): the task was in
+    ``status`` from ``entered_at`` until ``left_at``, when it moved to
+    ``to_status`` (NULL when the interval was closed by deleting the task).
+
+    Append-only, and written in the SAME transaction as the status change from
+    STATUSLOG-2 on; this task lands only the schema. The OPEN interval is not a
+    row: it is ``tasks.status_entered_at`` + ``tasks.status``.
+
+    The task pointer is the stable cross-backend ``task_public_id``, so history
+    survives the task's deletion (``task_id`` is then SET NULL). ``epic_key`` is
+    recorded AS OF the transition (no FK), the same value the DynamoDB item
+    carries. ``actor_sub`` is the server-verified caller (or NULL);
+    ``actor_label`` is a display label only, never an identity.
+
+    ``task_version`` is the task's version BEFORE the transition (the
+    ``If-Match`` the change was guarded by), so it is unique per transition --
+    including a delete, which does not bump the version. ``UNIQUE(task_id,
+    task_version)`` is the duplicate-interval backstop; NULLs are distinct in
+    Postgres, so the kept history of a deleted (or deleted-then-re-imported) task
+    never collides. DynamoDB has NO equivalent backstop today: claim/reclaim
+    are not version-conditioned, ``delete_task`` is unconditional and import is
+    a last-write-wins batch. So STATUSLOG-2 MUST condition every
+    interval-bearing DynamoDB task write on ``#v = :pre`` (``:pre`` = the
+    version recorded on the interval) in the same TransactWriteItems -- not a
+    per-(pubid, version) guard item, which would wrongly block a delete +
+    re-import that Postgres allows. And the Postgres supersede path MUST bump
+    the destination's version under ``FOR UPDATE`` (DynamoDB already does), or
+    the superseded task's next transition hits this UNIQUE as a 500.
+    DynamoDB twin: ``PK=P#<slug>, SK=STINT#<left_at>#<task_pubid>#<ver>`` (a
+    date-range report is one bounded SK range read), plus GSI1
+    ``P#<slug>#STTASK#<task_pubid>`` / ``<entered_at>#<ver>`` for per-task history.
+    The two indexes below are the Postgres equivalents of those two reads."""
+
+    __tablename__ = "status_intervals"
+    __table_args__ = (
+        Index("ix_status_intervals_project_left", "project_id", "left_at"),
+        Index("ix_status_intervals_task_entered",
+              "project_id", "task_public_id", "entered_at"),
+        # Duplicate-interval backstop; leading ``task_id`` also backs the
+        # ON DELETE SET NULL from ``tasks`` (no seq scan per delete).
+        UniqueConstraint("task_id", "task_version",
+                         name="uq_status_intervals_task_version"),
+        CheckConstraint("left_at >= entered_at",
+                        name="ck_status_intervals_order"),
+        CheckConstraint(
+            "source IN (" + ", ".join(f"'{s}'" for s in STATUS_INTERVAL_SOURCES) + ")",
+            name="ck_status_intervals_source",
+        ),
+        CheckConstraint("task_version >= 1",
+                        name="ck_status_intervals_task_version"),
+    )
+
+    id: Mapped[int] = mapped_column(sa.BigInteger, primary_key=True)
+    project_id: Mapped[int] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
+    )
+    task_public_id: Mapped[str] = mapped_column(
+        PGUUID(as_uuid=False), nullable=False
+    )
+    task_id: Mapped[int | None] = mapped_column(
+        ForeignKey("tasks.id", ondelete="SET NULL")
+    )
+    epic_key: Mapped[str | None] = mapped_column(sa.Text)
+    status: Mapped[TaskStatus] = mapped_column(
+        sa.Enum(TaskStatus, name="task_status"), nullable=False
+    )
+    entered_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False
+    )
+    left_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False
+    )
+    to_status: Mapped[TaskStatus | None] = mapped_column(
+        sa.Enum(TaskStatus, name="task_status")
+    )
+    actor_sub: Mapped[str | None] = mapped_column(sa.Text)
+    actor_label: Mapped[str | None] = mapped_column(sa.Text)
+    source: Mapped[str] = mapped_column(sa.Text, nullable=False)
+    task_version: Mapped[int] = mapped_column(nullable=False)
 
 
 class Decision(Base):

@@ -21,6 +21,9 @@ parameterised SQL rule.
 """
 from __future__ import annotations
 
+import uuid
+from datetime import datetime, timezone
+
 # --- GSI attribute names (must match dynamodb.tf) ------------------------- #
 GSI1 = "GSI1"   # claim / status
 GSI2 = "GSI2"   # owner (sparse)
@@ -169,6 +172,68 @@ def lock_prefix() -> str:
     return "LOCK#"
 
 
+# Status intervals (STATUSLOG-1; BOARDS_DEEPDIVE.md §4). One CLOSED interval per
+# status transition. The SK is deliberately OUTSIDE the ``TASK#`` prefix: the task
+# list reads the whole ``begins_with(SK, 'TASK#')`` range and filters afterwards,
+# so a child item there would tax every list read forever. Leading with
+# ``left_at`` makes a date-range report ONE range read on the base partition:
+# every interval overlapping ``[from, to]`` has ``from <= left_at <= now``, so the
+# read is ``SK BETWEEN status_interval_range(from, now)``, filtered on
+# ``entered_at <= to`` and clipped afterwards. NEVER an open-ended
+# ``SK >= STINT#<from>``: ``TASK#`` sorts after ``STINT#``, so that would read
+# the whole task collection too.
+# Per-task history is GSI1 (projects ALL; see ``gsi1_status_task_pk``).
+#
+# Every timestamp in these keys -- AND the item's ``entered_at``/``left_at``
+# attributes, which reads compare as strings -- MUST go through ``interval_ts`` -- a FIXED-WIDTH
+# UTC form -- so lexicographic order is chronological order. ``isoformat()`` is
+# not safe here: it drops ``.ffffff`` when microsecond == 0 and keeps the
+# caller's offset, either of which mis-sorts a range read.
+def interval_ts(dt: datetime) -> str:
+    """Fixed-width, sortable UTC key timestamp: ``YYYY-MM-DDTHH:MM:SS.ffffffZ``.
+    Rejects naive datetimes rather than guessing their zone."""
+    if dt.tzinfo is None:
+        raise ValueError("interval_ts requires an aware datetime")
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _require_uuid(task_pubid: str) -> str:
+    """The interval keys are only collision-free because the task pointer is a
+    canonical uuid (no ``#``). That is NOT guaranteed upstream -- the JSON import
+    path stores ``public_id`` verbatim on DynamoDB -- so enforce it here, at the
+    key layer, rather than trusting every caller."""
+    if str(uuid.UUID(task_pubid)) != task_pubid:
+        raise ValueError("task_pubid must be a canonical lowercase uuid")
+    return task_pubid
+
+
+def _version_part(task_version: int) -> str:
+    # The interval's identity within its task: the task's version BEFORE the
+    # transition (unique per transition, same meaning as the Postgres
+    # ``UNIQUE(task_id, task_version)``). Zero-padded so it sorts numerically.
+    if task_version < 1:
+        raise ValueError("task_version must be >= 1")
+    return f"{task_version:010d}"
+
+
+def status_interval_sk(left_at: datetime, task_pubid: str, task_version: int) -> str:
+    return (f"STINT#{interval_ts(left_at)}#{_require_uuid(task_pubid)}"
+            f"#{_version_part(task_version)}")
+
+
+def status_interval_prefix() -> str:
+    """begins_with prefix returning a project's status-interval collection."""
+    return "STINT#"
+
+
+def status_interval_range(start: datetime, end: datetime) -> tuple[str, str]:
+    """Inclusive ``SK BETWEEN`` bounds selecting every interval whose ``left_at``
+    lies in ``[start, end]`` (a ``left_at`` range, NOT an overlap test -- for
+    overlap pass ``end=now``). The upper bound carries a ``~`` suffix (sorts after
+    ``#`` and every uuid character) so intervals that left AT ``end`` are kept."""
+    return (f"STINT#{interval_ts(start)}", f"STINT#{interval_ts(end)}~")
+
+
 def event_sk(ts: str, uid: str) -> str:
     return f"EVT#{ts}#{uid}"
 
@@ -207,6 +272,20 @@ def gsi1_status_pk(slug: str, status: str) -> str:
 def gsi1_sk(priority_rank: int, position: float, pubid: str) -> str:
     # zero-padded so lexicographic order == (priority, position) numeric order.
     return f"{priority_rank}#{position:020.4f}#{pubid}"
+
+
+# GSI1 also carries per-task status history (STATUSLOG-1). It stays disjoint
+# from the claim partitions ``P#<slug>#ST#<status>`` ONLY because the task pubid
+# is forced to a canonical uuid (``_require_uuid``): with a free-text pubid such
+# as ``Y#ST#todo`` (possible via DynamoDB import) and a slug containing ``#``,
+# ``P#a#STTASK#Y#ST#todo`` would equal slug ``a#STTASK#Y``'s claim key. Readers
+# of either partition should still keep only their own item ``type``.
+def gsi1_status_task_pk(slug: str, task_pubid: str) -> str:
+    return f"P#{slug}#STTASK#{_require_uuid(task_pubid)}"
+
+
+def gsi1_status_task_sk(entered_at: datetime, task_version: int) -> str:
+    return f"{interval_ts(entered_at)}#{_version_part(task_version)}"
 
 
 def gsi2_owner_pk(slug: str, owner: str) -> str:

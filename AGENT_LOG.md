@@ -7514,3 +7514,59 @@ Filed:
 
 The supersede dst lock/version/change gap was appended to BOARDS-PRE-4 `b0e6f921-c47f-4c8c-a5f7-a321f507502b`, not
 duplicated.
+
+## 2026-11-15 — feature-runner: STATUSLOG-1 status-interval schema (task 9171ed05-aa6f-4294-884e-6d016f2c9151)
+
+- **Branch / commit:** `agent/statuslog-1-schema` @ `83692c2` (code) plus this log commit, worktree
+  `/mnt/sdb4/mike/mike/source/wt-statuslog-1`, rebased onto `main` @ `8085be3`, preflight exit 0.
+- **Reservation:** namespace `migration`, value **2**, made by spec-keeper. Alembic revision
+  `i2stint`, `down_revision = h1locks`. The single-head test passes on `main`.
+- **What landed (schema only):** the `status_intervals` table with `UNIQUE(task_id, task_version)`
+  and indexes `(project_id, left_at)` and `(project_id, task_public_id, entered_at)`; the nullable
+  `tasks.status_entered_at`, `status_entered_status` and `status_seconds` columns; the DynamoDB
+  encoders `interval_ts`, `status_interval_sk`, `status_interval_range`, `gsi1_status_task_pk` and
+  `gsi1_status_task_sk`; `StatusIntervalDTO`; and the declarations
+  `StorageBackend.list_status_intervals` and `list_task_status_intervals`. No adapter
+  implements these yet.
+- **Tests:** `tests/test_status_intervals_schema.py` 7 passed. Full suite: Postgres **1030 passed,
+  51 skipped**; DynamoDB Local **1000 passed, 81 skipped**. Each ran on its own database or port
+  (`fr-sl1-pg` :55493, `fr-sl1-ddb` :8093).
+- **Gates (all ran as spawned agents):**
+  - security: APPROVE. Its P2 was fixed: interval keys now require a canonical uuid pubid.
+  - reviewer: CHANGES-REQUESTED (the open-ended range-read contract, and CHECK drift not tested),
+    fixed, re-verified, APPROVE.
+  - reliability-reviewer: CHANGES-REQUESTED (no UNIQUE backstop, the clock lacking its status,
+    fileConfig in the test), fixed, CHANGES-REQUESTED again (the docs overstated the DynamoDB
+    guarantee), fixed, re-verified, APPROVE.
+  - data-reviewer: APPROVE, then a re-check of the late schema amendments gave CHANGES-REQUESTED
+    (docs only), fixed, re-verified, APPROVE.
+  - documentation: not spawned. Justification below.
+- **Consumer surface:** none yet. This task adds no route, response field, request parameter,
+  header, env var or CLI flag; the API is unchanged. The contract for STATUSLOG-2/3 lives in the
+  `StatusInterval` docstring (`app/models.py`), the docstrings on the `StorageBackend` methods in
+  `app/storage/base.py` (the existing "events / notes-feed / decisions" section is followed by a new
+  "status intervals" block), and the key comments in `app/storage/keys.py`. The AGENTS_API recipe
+  is owed by STATUSLOG-3/9, which add the read endpoint.
+- **Follow-ups filed (spec-keeper):**
+  - STATUSLOG-5 `8e85c551-99c7-4c13-b640-8f87975ab8e8` (P1, blocks SL-2): canonicalise the import
+    public_id.
+  - STATUSLOG-6 `2f2057b3-d357-407b-ad33-12b18081fb18` (P1, blocks SL-2): bump the Postgres
+    supersede version.
+  - STATUSLOG-7 `48734af9-d728-4560-b268-98af8d712e13` (P1, blocks SL-2): add DynamoDB version
+    conditions.
+  - STATUSLOG-8 `530bc833-be32-4f74-9ae8-6ea7d1ea8cc6`: the writer contract.
+  - STATUSLOG-9 `8a1e4761-3d90-4e9b-abe7-8f8392fc5aec` (P1): read-API scoping and paging.
+  - STATUSLOG-10 `5c5942b0-0ea4-43c0-b2fb-ad5892998e03`: actor retention.
+  - STATUSLOG-11 `15b8bf32-75f5-479b-b1e8-7aeaa1a273c0`: the entrypoint stamp target.
+  - STATUSLOG-12 `7ed1d165-dfb1-4740-bada-39e8a326b4ef`: copy and export of intervals.
+- **Migration chain warning for the integrator:** `agent/project-folders` adds `i1folders`, which
+  also revises `h1locks`. Whichever branch merges second must re-point its `down_revision` on top
+  of the other's. Never insert it beneath a revision that a database has already applied.
+- **Rebase addendum (2026-11-15):** `agent/project-folders` merged at `c112e44`. Rebased with no
+  conflicts. `i2stint` is re-pointed to `down_revision = i1folders`, so the chain is now
+  `h1locks -> i1folders -> i2stint`, with a single head. Code commits after the rebase are
+  `027ba61` (schema) and `bcf0af5` (re-point). Re-run results: the schema and project-folders tests
+  gave 77 passed. Full suite: Postgres **1100 passed, 51 skipped**; DynamoDB Local **1070 passed,
+  81 skipped**. Data-reviewer and reliability-reviewer were not re-spawned because the resolution
+  was mechanical: there were no conflicts, and the only change is the two-line `down_revision`
+  re-point.
