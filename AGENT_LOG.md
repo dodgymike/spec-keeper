@@ -7229,3 +7229,66 @@ passes on both backends; the full suite was re-run on both backends before commi
   each refresh is announced twice (ui-reviewer).
 - A folder collapsed before its first save is not persisted across a reload (reviewer P3-b).
 - The touch targets are 36 px, below the 44 px recommendation.
+## 2026-11-15 — feature-runner: ACCESS-3 peppered invite email binding, used_email_hash dropped (task a86e6ead-d756-4f06-b795-293d2dceb5c2)
+
+**Task.** Pepper the invite `email_binding` and stop writing `used_email_hash`. Existing invites keep
+working. This is half (b) of SEC-FIX-18 (2eeb98eb-44ac-4076-8e72-735a41b5c18a): deep-dive T4/T5/T6/T7/T9.
+Branch `agent/access-3-invite-pepper`, worktree `/mnt/sdb4/mike/mike/source/wt-access3`. Code and
+Terraform source only: nothing applied, deployed or merged.
+
+**Duplication.** ACCESS-3 is the remaining app-code half of SEC-FIX-18. The CMK half (a) was applied
+in fd387cc. The existing `relates` edge was kept, and no supersedes edge was added: that would flip
+SEC-FIX-18 to superseded before the fix is deployed, which is a false status. spec-keeper posted a
+note on SEC-FIX-18 saying it closes only after ACCESS-3 deploys with a non-empty pepper on both
+Lambdas. No other task duplicates T4-T9 (title/description search).
+
+**Change.**
+- `app/blueprints/admin.py`: `_email_binding` = `h1:` + HMAC-SHA256(`INVITE_PEPPER`). `_invite_pepper`
+  returns 503 if the pepper is missing or under 32 chars, for both mint sites.
+- `presignup_lambda/handler.py`: accepts `:eb` OR `:eb_legacy`, no longer writes `used_email_hash`,
+  and logs a distinct `pepper_missing` line before failing closed.
+- `app/config.py`: `INVITE_PEPPER`.
+- `app/schemas.py`: `InviteIn.email` text.
+- Terraform: `random_password.invite_pepper` (`prevent_destroy`) feeds both Lambda envs, and the API
+  Lambda now has `depends_on` the PreSignUp Lambda.
+- Tests: format disjointness, legacy redeem and expiry, pepper fail-closed, no email hash on burn,
+  and a cross-component parity test.
+- Decision recorded in DECISIONS.md (2026-11-15 ACCESS-3).
+
+**Gates (all spawned, all returned).**
+- reviewer APPROVE, with a P1 on docs, now done.
+- security APPROVE: legacy invites still redeem until `expires_at`; the dual-accept is sound and
+  not a weakening.
+- data-reviewer APPROVE.
+- reliability-reviewer first returned CHANGES-REQUESTED (P1 no deploy-ordering edge; P1 pepper
+  replacement unguarded; P2 indistinct log line). All three were fixed, then re-verified:
+  APPROVE, all VERIFIED.
+- Comment-level P2s from all gates were applied.
+
+**Tests.** Full suite on final code, own DB per run on a private Postgres (:55483) and a private
+DynamoDB Local (:8083):
+- Postgres: 1051 passed, 51 skipped.
+- DynamoDB: 1023 passed, 79 skipped.
+- Re-run of the 3 touched test files after the last docstring edit: 74 passed.
+- `terraform validate` OK.
+
+**Consumer surface.**
+- `README.md` → `## Configuration (`.env`)` env table: a row added after `INVITE_JOIN_BASE_URL`,
+  "| `INVITE_PEPPER` | _(empty)_ | **Secret.** HMAC-SHA256 key for the invite `email_binding` …".
+- `README.md` → `### Invite-only human signup (HA-2)`: "An address-pinned invite stores only a
+  peppered HMAC of the address (`INVITE_PEPPER`, ACCESS-3), never the address or its bare hash."
+- `AGENTS_API.md` → `## Admin: invite-only human signup`: "Minting with an `email` also returns
+  **503** when `INVITE_PEPPER` is unset or shorter than 32 chars …". Also the legacy-redeem /
+  `used_email_hash` / `pepper_missing` sentences under "What happens after signup".
+- `AGENTS_API.md` → `### Admin: the signups bridge` approve paragraph: "If `INVITE_PEPPER` is
+  unset/short, approve returns **503** AFTER moving the row to `admin-approved` …".
+- `.env.example`: a commented `# INVITE_PEPPER=` placeholder (no value).
+
+**Infra for aws-infra / deploy-coordinator (not applied).**
+- Plan must show `random_password.invite_pepper` **create** and both Lambdas update in place.
+  Any "must be replaced" on the pepper means STOP.
+- PreSignUp goes first; `depends_on` enforces this. Never `-target` the app Lambda alone, and never
+  push API code ahead of the apply.
+- Post-deploy: compare SHA-256 hashes of both functions' `INVITE_PEPPER` (never print it). Mint an
+  email-bound invite, check it starts with `h1:`, and redeem it.
+- Rollback: API code only. Never remove the pepper resource.

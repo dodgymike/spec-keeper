@@ -166,6 +166,9 @@ resource "aws_lambda_function" "app" {
       # rationale (and why it is the SPA origin, not the API) in invites.tf.
       # App-Lambda only: the signup worker builds no join links.
       INVITE_JOIN_BASE_URL = var.invite_join_base_url
+      # ACCESS-3 — HMAC pepper for invite email_binding. The SAME resource feeds the
+      # PreSignUp Lambda (invites.tf), which verifies what this function mints.
+      INVITE_PEPPER = random_password.invite_pepper.result
 
       # ONBOARD-1 — the agent-enrollments table backing the single-use enrollment
       # tokens (ONBOARD-2 mints, ONBOARD-3 redeems). IAM (PutItem/GetItem/
@@ -251,9 +254,18 @@ resource "aws_lambda_function" "app" {
 
   # Ensure the log group (with finite retention) exists before the function so
   # the runtime writes into the retention-bounded group, not an auto-created one.
+  #
+  # ACCESS-3 — the PreSignUp Lambda MUST be updated BEFORE this one. This function
+  # mints `h1:` peppered email bindings; only the NEW PreSignUp verifies them (it
+  # also accepts legacy bindings, so new-PreSignUp + old-API is safe, but
+  # new-API + old-PreSignUp generically rejects every new email-bound invite).
+  # The pool wires the trigger via a string var (cognito.tf), so without this
+  # edge Terraform would update the two functions in parallel, in no fixed order,
+  # and `-target=aws_lambda_function.app` would skip PreSignUp entirely.
   depends_on = [
     aws_cloudwatch_log_group.lambda,
     aws_iam_role_policy.lambda_permissions,
+    aws_lambda_function.presignup,
   ]
 
   tags = local.tags

@@ -124,6 +124,13 @@ class Config:
     # Base URL the join link is built from (e.g. https://spec.elasticninja.com).
     # The plaintext code is appended as ?code=<code>; empty => a relative link.
     INVITE_JOIN_BASE_URL = os.environ.get("INVITE_JOIN_BASE_URL", "")
+    # ACCESS-3 / SEC-FIX-18 — HMAC pepper for an invite's email_binding. MUST equal
+    # the PreSignUp Lambda's INVITE_PEPPER (both are fed from one Terraform
+    # random_password.invite_pepper, invites.tf). Empty/short (< 32 chars) =>
+    # minting an EMAIL-BOUND invite (incl. approve-a-signup) returns 503 rather
+    # than storing an un-peppered address hash. Open invites are unaffected.
+    # Secret: never log it; it lives only in the Lambda env / tfstate.
+    INVITE_PEPPER = os.environ.get("INVITE_PEPPER", "")
     # DynamoDB endpoint override for local dev / tests (e.g. DynamoDB Local).
     DYNAMODB_ENDPOINT_URL = os.environ.get("DYNAMODB_ENDPOINT_URL") or None
     AWS_REGION = os.environ.get("AWS_REGION") or None
@@ -418,6 +425,9 @@ class TestConfig(Config):
     # Invites off by default so a stray INVITES_TABLE env can't flip the baseline;
     # tests that exercise the admin endpoint set it explicitly on a subclass.
     INVITES_TABLE = None
+    # A fixed, obviously-fake pepper so email-bound mint paths are testable. NOT a
+    # secret and never used outside the test suite.
+    INVITE_PEPPER = "test-only-invite-pepper-not-a-secret-000"
     # Agent-enrollment token table off by default (same rationale) — tests that
     # exercise the mint/list/revoke endpoints set it explicitly on a subclass.
     AGENT_ENROLLMENTS_TABLE = None

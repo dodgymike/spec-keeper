@@ -577,8 +577,34 @@ def test_admin_approve_from_email_validated_provisions(signup_env, sent, monkeyp
     minted_invite = next(iter(invites.items.values()))
     assert minted_invite["approved"] is True
     assert minted_invite["email_binding"]  # pinned to the requester's email
+    # ACCESS-3: peppered + version-prefixed, never the bare sha256 of the address.
+    assert minted_invite["email_binding"] == admin_bp._email_binding(
+        "user@example.com", TestConfig.INVITE_PEPPER)
+    assert minted_invite["email_binding"].startswith("h1:")
     assert len(sent["ses"]) == 1  # join link emailed to the requester
     assert sent["ses"][0]["to_addr"] == "user@example.com"
+
+
+def test_admin_approve_without_invite_pepper_is_503_and_retryable(signup_env, sent, monkeypatch):
+    # ACCESS-3: no pepper => 503 BEFORE anything is minted or emailed; the row stays
+    # admin-approved so a re-approve (once the pepper is set) provisions it.
+    eh, _ = _seed_signup_and_token(signup_env)
+    signup_lib.transition_signup(
+        signup_env, eh, from_state=signup_lib.STATE_REQUESTED,
+        to_state=signup_lib.STATE_EMAIL_VALIDATED,
+    )
+    invites = FakeTable()
+    monkeypatch.setattr(admin_bp, "_invites_table", lambda cfg: invites)
+    c = _app(INVITES_TABLE="spec-server-invites", INVITE_PEPPER="").test_client()
+    r = c.post(f"/api/v1/admin/signups/{eh}/approve")
+    assert r.status_code == 503, r.get_json()
+    assert len(invites.items) == 0
+    assert sent["ses"] == []
+    c2 = _app(INVITES_TABLE="spec-server-invites").test_client()
+    r2 = c2.post(f"/api/v1/admin/signups/{eh}/approve")
+    assert r2.status_code == 200, r2.get_json()
+    assert r2.get_json()["status"] == signup_lib.STATE_PROVISIONED
+    assert len(invites.items) == 1
 
 
 def test_admin_reject_from_requested_row(signup_env):

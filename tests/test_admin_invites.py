@@ -14,6 +14,7 @@ The invites table is faked in-memory (monkeypatched into
 from __future__ import annotations
 
 import hashlib
+import hmac
 import time
 import uuid
 
@@ -30,6 +31,11 @@ from tests.conftest import TEST_DB_URL
 
 def _sha(v: str) -> str:
     return hashlib.sha256(v.encode("utf-8")).hexdigest()
+
+
+def _h1(email: str, pepper: str = TestConfig.INVITE_PEPPER) -> str:
+    norm = email.strip().lower().encode("utf-8")
+    return "h1:" + hmac.new(pepper.encode("utf-8"), norm, hashlib.sha256).hexdigest()
 
 
 class FakeTable:
@@ -91,9 +97,37 @@ def test_mint_email_bound_stores_hash_not_plaintext(fake_table):
     assert r.status_code == 201, r.get_json()
     assert r.get_json()["email_bound"] is True
     stored = fake_table.items[0]
-    # The address itself is never stored — only its (normalized) hash.
-    assert stored["email_binding"] == _sha("bob@example.com")
+    # The address itself is never stored — only its (normalized) PEPPERED binding
+    # (ACCESS-3): never the bare, dictionary-reversible sha256.
+    assert stored["email_binding"] == _h1("bob@example.com")
+    assert stored["email_binding"] != _sha("bob@example.com")
     assert "bob@example.com" not in stored.values()
+    assert TestConfig.INVITE_PEPPER not in str(stored)
+
+
+@pytest.mark.parametrize("pepper", ["", "too-short"])
+def test_mint_email_bound_without_pepper_is_503_and_stores_nothing(fake_table, pepper):
+    # Fail CLOSED: never fall back to an un-peppered address hash (SEC-PII-1 shape).
+    app = _app(INVITES_TABLE="spec-server-invites", INVITE_PEPPER=pepper)
+    r = app.test_client().post("/api/v1/admin/invites", json={"email": "bob@example.com"})
+    assert r.status_code == 503, r.get_json()
+    assert "INVITE_PEPPER" in r.get_json()["message"]
+    assert fake_table.items == []
+
+
+def test_open_invite_needs_no_pepper(fake_table):
+    app = _app(INVITES_TABLE="spec-server-invites", INVITE_PEPPER="")
+    r = app.test_client().post("/api/v1/admin/invites", json={})
+    assert r.status_code == 201, r.get_json()
+    assert "email_binding" not in fake_table.items[0]
+
+
+def test_code_hash_stays_unpeppered(fake_table):
+    # code_hash is the partition key — peppering it would orphan every row.
+    app = _app(INVITES_TABLE="spec-server-invites")
+    body = app.test_client().post(
+        "/api/v1/admin/invites", json={"email": "bob@example.com"}).get_json()
+    assert fake_table.items[0]["code_hash"] == _sha(body["code"])
 
 
 def test_list_never_leaks_plaintext(fake_table):

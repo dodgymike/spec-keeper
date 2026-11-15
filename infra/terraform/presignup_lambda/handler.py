@@ -25,11 +25,14 @@ What it does
      (``expires_at > now``) rather than trusting TTL, since DynamoDB TTL deletion
      is best-effort / delayed.
   3. **Email-binding (optional, atomic).** When the invite row carries an
-     ``email_binding`` (the SHA-256 hash of the address the admin pinned it to),
+     ``email_binding`` (``h1:`` + HMAC-SHA256(INVITE_PEPPER, address) of the
+     address the admin pinned it to — or, for rows minted before ACCESS-3, the
+     legacy bare SHA-256, accepted until that row expires),
      the SAME conditional write additionally requires it to equal the hash of the
      e-mail now registering — so a pinned invite refuses to burn for any other
      address. An OPEN invite (no ``email_binding``) is unaffected. This is done
-     as ``(attribute_not_exists(email_binding) OR email_binding = :eb)`` INSIDE
+     as ``(attribute_not_exists(email_binding) OR email_binding = :eb OR
+     email_binding = :eb_legacy)`` INSIDE
      the burn, so the pin is enforced atomically with the consume (no separate
      read, no TOCTOU, no enumeration oracle — a mismatch is indistinguishable
      from a missing/used/expired code).
@@ -53,6 +56,9 @@ no enumeration oracle. The plaintext invite code is NEVER logged.
 
 Env vars:
   INVITES_TABLE   - DynamoDB invites table name (required)
+  INVITE_PEPPER   - HMAC pepper for the e-mail binding (required, >= 32 chars;
+                    the SAME value the API Lambda mints with). Missing => every
+                    signup fails closed ("could not be processed"), logged.
   AWS_REGION      - region (provided by the Lambda runtime)
 """
 
@@ -98,13 +104,56 @@ def _table_name() -> str:
 
 
 def _hash(value: str) -> str:
-    """SHA-256 hex of a UTF-8 string. Used for both the code and the e-mail.
+    """SHA-256 hex of a UTF-8 string — for the high-entropy invite CODE only.
 
     The invite code is 128 bits of entropy, so a plain (un-peppered) hash is
     sufficient: a stolen table dump cannot be reversed to recover a code, and the
-    hash space is far too large to brute-force.
+    hash space is far too large to brute-force. ``code_hash`` is the partition
+    key, so it must stay un-peppered.
+
+    For the e-mail it survives ONLY as the legacy-binding comparison
+    (:func:`_legacy_email_binding`); new bindings are peppered.
     """
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+# ACCESS-3 / SEC-FIX-18 — MUST stay byte-identical to app/blueprints/admin.py →
+# _email_binding (the API Lambda WRITES the binding, this Lambda VERIFIES it;
+# tests/test_presignup.py holds the parity test).
+EMAIL_BINDING_PREFIX = "h1:"
+INVITE_PEPPER_MIN_LEN = 32
+
+
+class PepperNotConfigured(RuntimeError):
+    """INVITE_PEPPER missing/too short. Deliberately NOT an InviteError: it is
+    an infra fault, so it takes the fail-closed "could not be processed" path
+    and logs a distinct ERROR line (``{"presignup_event":"pepper_missing"}``),
+    distinguishable from a normal rejection."""
+
+
+def _invite_pepper() -> str:
+    pepper = os.environ.get("INVITE_PEPPER") or ""
+    if len(pepper) < INVITE_PEPPER_MIN_LEN:
+        raise PepperNotConfigured("INVITE_PEPPER not configured")  # value never logged
+    return pepper
+
+
+def _email_binding(email: str, pepper: str) -> str:
+    """``h1:`` + HMAC-SHA256(pepper, normalized e-mail), hex — the current format."""
+    mac = hmac.new(pepper.encode("utf-8"), _norm_email(email).encode("utf-8"), hashlib.sha256)
+    return EMAIL_BINDING_PREFIX + mac.hexdigest()
+
+
+def _legacy_email_binding(email: str) -> str:
+    """Bare SHA-256 of the normalized e-mail — the PRE-ACCESS-3 format.
+
+    Accepted ONLY so invites minted before the pepper deployed stay redeemable
+    until their own ``expires_at`` (90 days max via InviteIn.ttl_days; the
+    approve path uses INVITE_TTL_DAYS, default 14). It can never
+    match a new binding: new bindings carry the ``h1:`` prefix, legacy ones are
+    bare 64-hex. Computed in memory for the comparison; never stored.
+    """
+    return _hash(_norm_email(email))
 
 
 def _norm_email(email: str) -> str:
@@ -131,36 +180,48 @@ def _burn(code: str, email: str) -> None:
     """Atomically validate AND consume ``code``; raise :class:`InviteError` else.
 
     A single conditional ``UpdateItem`` flips ``status`` ``active -> used`` and
-    stamps ``used_at`` / ``used_email_hash`` under one ``ConditionExpression``:
+    stamps ``used_at`` under one ``ConditionExpression``:
 
         attribute_exists(code_hash) AND status = 'active' AND expires_at > now
-        AND (attribute_not_exists(email_binding) OR email_binding = :eb)
+        AND (attribute_not_exists(email_binding)
+             OR email_binding = :eb OR email_binding = :eb_legacy)
 
     The optional last clause makes an e-mail-bound invite refuse to burn for the
     wrong address — atomically, with the same failure as any other rejection.
+    ``:eb`` is the peppered ``h1:`` binding; ``:eb_legacy`` the pre-ACCESS-3 bare
+    SHA-256, so a legacy row stays redeemable until its ``expires_at``. The two
+    formats are disjoint (prefix), so the legacy clause cannot match a new row.
+
+    No e-mail hash is written on burn (ACCESS-3 dropped ``used_email_hash`` — it
+    had no reader and was an extra un-peppered copy of the address hash).
     """
     if not code:
         raise InviteError("missing invite code")
 
+    pepper = _invite_pepper()  # PepperNotConfigured -> fail closed in handler()
     now = int(time.time())
     code_hash = _hash(code)
-    email_hash = _hash(_norm_email(email))  # empty email -> hash("") never matches a real binding
+    # empty email -> neither form matches a real binding
+    email_binding = _email_binding(email, pepper)
+    legacy_binding = _legacy_email_binding(email)
 
     try:
         _dynamo().update_item(
             TableName=_table_name(),
             Key={"code_hash": {"S": code_hash}},
-            UpdateExpression="SET #s = :used, used_at = :now, used_email_hash = :eb",
+            UpdateExpression="SET #s = :used, used_at = :now",
             ConditionExpression=(
                 "attribute_exists(code_hash) AND #s = :active AND expires_at > :now "
-                "AND (attribute_not_exists(email_binding) OR email_binding = :eb)"
+                "AND (attribute_not_exists(email_binding) OR email_binding = :eb "
+                "OR email_binding = :eb_legacy)"
             ),
             ExpressionAttributeNames={"#s": "status"},
             ExpressionAttributeValues={
                 ":used": {"S": "used"},
                 ":active": {"S": "active"},
                 ":now": {"N": str(now)},
-                ":eb": {"S": email_hash},
+                ":eb": {"S": email_binding},
+                ":eb_legacy": {"S": legacy_binding},
             },
         )
     except ClientError as exc:
@@ -195,6 +256,10 @@ def handler(event, context=None):
     except InviteError:
         _log.warning("presignup: rejected signup (invalid/used/expired/email-unbound invite)")
         raise Exception("Signup is invite-only. Your invite code is invalid or has expired.")
+    except PepperNotConfigured:
+        # Distinct, alarmable line (a misconfig, not a bad code). Never the value.
+        _log.error('{"presignup_event":"pepper_missing"} INVITE_PEPPER not configured; failing closed')
+        raise Exception("Signup could not be processed. Please try again later.")
     except Exception:  # noqa: BLE001 - any infra error must FAIL CLOSED (block).
         _log.exception("presignup: invite burn failed (failing closed)")
         raise Exception("Signup could not be processed. Please try again later.")

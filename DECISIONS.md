@@ -2938,3 +2938,34 @@ discarded and the user is told. A newer copy is never overwritten blind. Any oth
 every unsaved op. Folders created locally get a `new:` temp id that is never sent. After the save,
 the temp id is mapped to the server id by case-insensitive name, which is unambiguous because names
 are unique. Until the backend ships, a failed GET (404) silently leaves the flat list.
+## 2026-11-15 — ACCESS-3: invite email bindings are peppered and version-prefixed; legacy bindings stay redeemable until they expire (task a86e6ead-d756-4f06-b795-293d2dceb5c2, half (b) of SEC-FIX-18 2eeb98eb-44ac-4076-8e72-735a41b5c18a)
+
+New invite `email_binding` values are `h1:` + HMAC-SHA256(`INVITE_PEPPER`, normalized email). The
+API Lambda mints them (`app/blueprints/admin.py` `_email_binding`). The PreSignUp Lambda verifies
+them (`infra/terraform/presignup_lambda/handler.py` `_email_binding`). Both components get the
+pepper from ONE Terraform `random_password.invite_pepper` (`invites.tf`). A parity test in
+`tests/test_presignup.py` pins the two vendored copies byte for byte. `code_hash` stays an
+un-peppered SHA-256, because it is the partition key. `used_email_hash` is no longer written.
+
+**Cutover: dual-accept with a version prefix. This resolves the B1-vs-B2 question in
+`INVITES_EMAIL_PII_DEEPDIVE.md` §11 without needing an owner decision.**
+- The burn accepts `email_binding = :eb` (the new `h1:` value) OR `= :eb_legacy` (bare SHA-256).
+  So invites minted before the deploy keep redeeming until their own `expires_at`, which the
+  condition enforces (at most 90 days). Nothing is invalidated, so the deep-dive's T8 re-mint is
+  not needed.
+- The deep-dive made B2 owner-gated for one reason: a forgotten removal deploy would leave "a
+  permanent un-peppered acceptance path". The prefix removes that reason. `h1:` values and bare
+  64-hex values can never be equal, and no code path writes a bare value any more. Once the last
+  legacy row expires, the legacy clause can match nothing. Removing it is hygiene, not a security
+  fix. Security agreed (APPROVE).
+- Missing or short pepper (< 32 chars) fails CLOSED on both sides. The API returns 503 for
+  email-bound mint and approve, and never falls back to an unsalted hash; that fallback was the
+  SEC-PII-1 shape. PreSignUp rejects every signup and logs `{"presignup_event":"pepper_missing"}`.
+- **Deploy order is now PreSignUp FIRST.** The new PreSignUp accepts both formats; the old one
+  rejects `h1:`. This is enforced with `depends_on = [aws_lambda_function.presignup]` on the API
+  function (reliability-reviewer P1). `random_password.invite_pepper` has `prevent_destroy`:
+  replacing it locks out every active email-bound invite.
+- Residual, stated plainly: legacy bindings and `used_email_hash` values stay in the live table
+  until `expires_at` plus TTL lag (~48h), and in PITR for its ~35-day window after that. An env-var
+  pepper defeats the table-dump / Scan / PITR-export attacker. It does not defeat a principal with
+  `lambda:GetFunctionConfiguration`.

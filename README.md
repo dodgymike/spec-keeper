@@ -309,6 +309,7 @@ optimistic-lock/412 contract — passes identically on both backends.
 | `INVITES_TABLE` | _(none)_ | Dedicated DynamoDB table backing invite-only human signup (HA-2): `POST`/`GET /api/v1/admin/invites`. Unset ⇒ both endpoints return 501 (local-dev graceful default). Wired from terraform output `invites_table_name` (`infra/terraform/invites.tf`). |
 | `INVITE_TTL_DAYS` | `14` | Default validity window (days) for a freshly minted invite; overridable per-invite via the mint request's `ttl_days` (1-90). |
 | `INVITE_JOIN_BASE_URL` | _(empty)_ | Base URL prefixed to the `join_url` the mint endpoint returns AND to the join link the approve-a-signup email carries (e.g. `https://spec.example.com`); empty ⇒ an unclickable relative `/join?code=...` link. **Must be the SPA origin** — `/join` is a client-side route (`ui/src/App.tsx`), not an API route. In the deployed stack Terraform supplies `https://spec.elasticninja.com` (`var.invite_join_base_url`, `infra/terraform/invites.tf`); the empty default here is local-dev only. |
+| `INVITE_PEPPER` | _(empty)_ | **Secret.** HMAC-SHA256 key for the invite `email_binding` (`"h1:" + HMAC-SHA256(INVITE_PEPPER, normalized email)`); must be >= 32 chars. Empty or short ⇒ `POST /api/v1/admin/invites` with an `email` returns 503 (open invites without `email` are unaffected) and `POST /api/v1/admin/signups/{email_hash}/approve` returns 503 after moving the row to `admin-approved` (nothing minted, no email sent; re-approve once configured). **Must equal the PreSignUp Lambda's value** — if that Lambda lacks it, every self-signup fails closed. In the deployed stack Terraform supplies it to both Lambdas from `random_password.invite_pepper` (`infra/terraform/invites.tf`). Never log it or commit a real value. |
 | `AGENT_ENROLLMENTS_TABLE` | _(none)_ | Dedicated DynamoDB table backing agent self-enrollment (ONBOARD-2/3/8): `POST`/`GET`/`DELETE /api/v1/admin/agent-enrollments*` (mint/list/revoke) and the public `GET /api/v1/agent-enrollments` (discovery), `POST /api/v1/agent-enrollments/preview`, and `POST /api/v1/agent-enrollments/redeem`. Unset ⇒ all of these return 501 (local-dev graceful default). Wired from terraform output `agent_enrollments_table_name`. |
 | `ENROLL_TTL_SECONDS` | `3600` | Default validity window (seconds) for a freshly minted enrollment token; overridable per-mint via the mint request's `ttl_seconds` (60-604800). |
 | `ENROLL_BASE_URL` | `https://spec.elasticninja.com` | Base URL the mint endpoint's `enrollment_url` is built from (the plaintext token rides in the fragment, `#token=...`). |
@@ -378,7 +379,8 @@ env var only, managed by terraform (`infra/terraform/signups.tf`); the API never
 
 Admins mint single-use invite codes (`POST /api/v1/admin/invites`, admin-gated) that a human
 redeems at signup; only the invite's SHA-256 hash is ever stored server-side and the plaintext
-code is returned once, never logged. This needs `INVITES_TABLE` (a dedicated DynamoDB table,
+code is returned once, never logged. An address-pinned invite stores only a peppered HMAC of the
+address (`INVITE_PEPPER`, ACCESS-3), never the address or its bare hash. This needs `INVITES_TABLE` (a dedicated DynamoDB table,
 terraform output `invites_table_name` from `infra/terraform/invites.tf`) — unset ⇒ both admin
 endpoints return 501. The same terraform file builds the Cognito PreSignUp Lambda that burns the
 code at signup (auto-confirm/verify, no group added) and outputs `presignup_lambda_arn`; that ARN

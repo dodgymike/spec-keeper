@@ -5,7 +5,7 @@ Endpoints (BOTH gated on the ``spec-admins`` group via the existing group authz,
 
   * ``POST /api/v1/admin/invites`` — mint a single-use invite. Generates a random
     128-bit code, stores ONLY its SHA-256 ``code_hash`` in the dedicated invites
-    DynamoDB table (``status='active'``, optional ``email_binding`` hash, TTL),
+    DynamoDB table (``status='active'``, optional peppered ``email_binding``, TTL),
     and returns the plaintext ``code`` + a join URL **once**. The plaintext code
     is never stored or logged.
   * ``GET /api/v1/admin/invites`` — list active invites (``code_hash`` / status /
@@ -22,6 +22,7 @@ consumer: it hashes the presented code and atomically burns the matching row.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import re
 import secrets
@@ -66,12 +67,56 @@ _CODE_BYTES = 16
 
 
 def _hash(value: str) -> str:
-    """SHA-256 hex of a UTF-8 string (used for the code and the bound e-mail).
+    """SHA-256 hex of a UTF-8 string — for high-entropy CODES/TOKENS ONLY.
 
-    The code carries 128 bits of entropy, so a plain (un-peppered) hash is
-    sufficient: a stolen table dump cannot be reversed to recover a live code.
+    The invite code / enrollment token carries 128 bits of entropy, so a plain
+    (un-peppered) hash is sufficient: a stolen table dump cannot be reversed to
+    recover a live code. ``code_hash`` is the invites table's partition key, so it
+    must stay un-peppered (peppering it would orphan every stored row).
+
+    NEVER use this for an e-mail address: an address is low-entropy and
+    enumerable, so its bare SHA-256 is dictionary-reversible. Use
+    :func:`_email_binding` (ACCESS-3 / SEC-FIX-18).
     """
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+# ACCESS-3 / SEC-FIX-18 — the peppered e-mail binding. MUST stay byte-identical to
+# ``infra/terraform/presignup_lambda/handler.py`` → ``_email_binding`` (a separate
+# Lambda verifies it; tests/test_presignup.py holds the parity test). The version
+# prefix is what lets PreSignUp keep accepting legacy un-peppered bindings (bare
+# 64-hex) without ever matching a NEW binding through the legacy path.
+EMAIL_BINDING_PREFIX = "h1:"
+INVITE_PEPPER_MIN_LEN = 32
+
+
+def _invite_pepper(cfg) -> str:
+    """The configured INVITE_PEPPER, or 503 if it is missing/too short.
+
+    Fails CLOSED: an email-bound invite is never minted with a weak or absent
+    pepper (that silent fallback is exactly SEC-PII-1). The value is never logged
+    or echoed — only the variable NAME appears in the error.
+    """
+    pepper = cfg.get("INVITE_PEPPER") or ""
+    if len(pepper) < INVITE_PEPPER_MIN_LEN:
+        abort(
+            503,
+            message=(
+                "Email-bound invites are unavailable: INVITE_PEPPER is not "
+                "configured on this server."
+            ),
+        )
+    return pepper
+
+
+def _email_binding(email: str, pepper: str) -> str:
+    """``h1:`` + HMAC-SHA256(pepper, normalized e-mail), hex.
+
+    A pepper held OUTSIDE the table is what defeats a dictionary attack on a
+    leaked table dump; a per-row salt would not (it sits next to the hash).
+    """
+    mac = hmac.new(pepper.encode("utf-8"), _norm_email(email).encode("utf-8"), hashlib.sha256)
+    return EMAIL_BINDING_PREFIX + mac.hexdigest()
 
 
 def _norm_email(email: str) -> str:
@@ -149,8 +194,9 @@ class InvitesCollection(MethodView):
         """Mint a single-use invite; return the plaintext code + join URL ONCE.
 
         Only the SHA-256 ``code_hash`` is persisted (with status/TTL and, when an
-        ``email`` is supplied, an ``email_binding`` hash pinning it to that
-        address). The plaintext ``code`` is returned in this response and never
+        ``email`` is supplied, an ``email_binding`` — a peppered HMAC, see
+        :func:`_email_binding` — pinning it to that address; 503 if
+        ``INVITE_PEPPER`` is unset). The plaintext ``code`` is returned in this response and never
         stored or logged.
         """
         require_api_key(required="admin")
@@ -172,7 +218,7 @@ class InvitesCollection(MethodView):
         }
         email = _norm_email(data.get("email"))
         if email:
-            item["email_binding"] = _hash(email)
+            item["email_binding"] = _email_binding(email, _invite_pepper(cfg))
 
         # Collision guard (astronomically unlikely for a 128-bit code): never
         # overwrite an existing row.
@@ -1236,6 +1282,9 @@ def _provision_signup(cfg, row: dict, actor: str) -> None:
     # Mint an approved + email-bound single-use invite (mirrors InvitesCollection
     # .post's item shape). Only the code HASH is stored; the plaintext code rides
     # only in the join link we email to the requester.
+    # Resolve the pepper FIRST: a missing pepper 503s before anything is minted,
+    # leaving the row `admin-approved` so a re-approve retries cleanly.
+    binding = _email_binding(email, _invite_pepper(cfg))
     code = secrets.token_urlsafe(_CODE_BYTES)
     now = int(time.time())
     ttl_days = int(cfg.get("INVITE_TTL_DAYS", 14))
@@ -1246,7 +1295,7 @@ def _provision_signup(cfg, row: dict, actor: str) -> None:
             "created_at": now,
             "expires_at": now + ttl_days * 86400,
             "approved": True,
-            "email_binding": _hash(_norm_email(email)),
+            "email_binding": binding,
         },
         ConditionExpression="attribute_not_exists(code_hash)",
     )

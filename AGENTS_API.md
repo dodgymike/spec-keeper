@@ -1220,7 +1220,9 @@ agent enrollment (ONBOARD-5)".
 Two endpoints under `/api/v1/admin`, both gated on the `admin` permission regardless of HTTP
 method (see the permission table above) — this is for a human admin/dashboard, not the agent
 workflow. Both return **501** when `INVITES_TABLE` is unset (the local-dev default), so a server
-without the invites table configured fails gracefully instead of crashing.
+without the invites table configured fails gracefully instead of crashing. Minting with an `email`
+also returns **503** when `INVITE_PEPPER` is unset or shorter than 32 chars (open invites without
+`email` are unaffected).
 
 **Mint an invite** — returns the plaintext code **once**; only its SHA-256 hash is ever stored:
 
@@ -1231,8 +1233,9 @@ curl -s -H 'Authorization: Bearer <admin-token>' -H 'Content-Type: application/j
 #     "code_hash":"3fa8...", "expires_at":1753600000, "email_bound":true, "approved":false}
 ```
 - All body fields are optional. Omit `email` for an open (not address-pinned) invite — anyone with
-  the code can redeem it; supplying `email` pins the invite to that address (only its hash is
-  stored, never the address itself). `ttl_days` (1-90, default `INVITE_TTL_DAYS`) overrides the
+  the code can redeem it; supplying `email` pins the invite to that address (only a peppered
+  HMAC is stored, `email_binding = "h1:" + HMAC-SHA256(INVITE_PEPPER, normalized email)`, never the
+  address itself; the invite CODE is still stored as a plain SHA-256). `ttl_days` (1-90, default `INVITE_TTL_DAYS`) overrides the
   validity window. `approved` just tags the row for a future auto-group-grant hook; it does not by
   itself grant any group today (see below).
 - `code` is the **only** response that ever carries the plaintext — it is never stored or logged;
@@ -1251,7 +1254,11 @@ curl -s -H 'Authorization: Bearer <admin-token>' $B/admin/invites
 burns the matching row (one conditional update, `active`→`used`; enforces the email binding when
 one was set), then auto-confirms and auto-verifies the new user — but adds them to **no group**.
 A human is approved by group membership, not a status field, so an admin must still add the new
-user to `spec-readers` (or higher) before they can call the API.
+user to `spec-readers` (or higher) before they can call the API. Invites minted before the
+peppered binding shipped (legacy bare-SHA-256 `email_binding`) still redeem until their own
+`expires_at`. The burn no longer writes `used_email_hash`. The PreSignUp Lambda needs the same
+`INVITE_PEPPER` as the API; without it every self-signup fails closed ("Signup could not be
+processed") and the Lambda logs a line containing `{"presignup_event":"pepper_missing"}`.
 
 ## Admin: user lifecycle (HA-5)
 
@@ -1459,6 +1466,9 @@ Approve moves `email-validated` → `admin-approved`, mints an approved + email-
 (`https://spec.elasticninja.com/join?code=...`) to the requester, then stamps the row
 `provisioned`. Idempotent: re-approving an already-approved/provisioned row is a no-op that
 returns the current row (and retries provisioning if a prior attempt minted-but-didn't-stamp).
+If `INVITE_PEPPER` is unset/short, approve returns **503** AFTER moving the row to `admin-approved`
+(nothing minted, no email sent); the row stays `admin-approved` and re-approving once the pepper is
+configured provisions it.
 
 **Reject** — valid from any non-terminal state, including a partial `requested` row:
 
