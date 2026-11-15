@@ -1212,6 +1212,18 @@ curl -s -H 'Authorization: Bearer <admin-token>' -H 'Content-Type: application/j
   tokens for one target. A prior enrollment that is used, expired, or revoked does not block a
   fresh mint.
 - Returns **501** when `AGENT_ENROLLMENTS_TABLE` is unset (local-dev graceful default).
+- The token is bound to the project **instance**, not just its slug (e11815c0): mint stamps the
+  project's immutable `public_id` on the stored row (`project_public_id`; the mint response is
+  unchanged). If that project is later deleted — or deleted and re-created under the same slug — the
+  token no longer redeems (see Redeem failure modes). `delete_project` does not revoke enrollment
+  rows; the redeem-time binding is what protects a re-created slug, and a stale token still appears
+  in `?project_slug=` listings until you `DELETE` it. An orphaned active token from a deleted or
+  re-created project no longer 409-blocks a fresh mint for the same `agent_name` in the new project.
+  A backend migration via `scripts/copy_backend.py` regenerates project `public_id`/`created_at`, so
+  it invalidates outstanding enrollment tokens (fail-closed): mint fresh ones after cutover. Legacy rows minted before this change (no
+  `project_public_id`) are bound by `created_at` instead: the project now under the slug must not
+  have been created after the mint (whole-second resolution); a legacy row with neither field fails
+  closed.
 
 **List / revoke** (same admin gate; metadata only — never the token or its hash's plaintext):
 
@@ -1258,7 +1270,8 @@ curl -s -H 'Content-Type: application/json' \
 # -> 200 {"valid":false}
 ```
 - Never burns the token — a plain, non-mutating lookup. A missing/used/expired token all fold into
-  the same `{"valid":false}` (no enumeration oracle).
+  the same `{"valid":false}` (no enumeration oracle). So does a token whose project was deleted or
+  re-created under the same slug (e11815c0).
 - Same public-path guards as redeem: origin-guard + per-IP rate-limit. Failure modes: **429**
   (rate-limited, carries `Retry-After`), **501** (`AGENT_ENROLLMENTS_TABLE` unset), **503**
   (transient backend fault — retry; the token is untouched either way).
@@ -1328,15 +1341,24 @@ curl -s -H 'Content-Type: application/json' \
   `Authorization: Bearer` header), then migrate any local backlog into the enrolled cloud project
   — are shown **once** and never stored or logged (`recipe` is retained for compatibility; `next`/
   `import_curl` are the more direct path now).
-- Failure modes: **400** — either the generic message (missing/expired/raced token; no
-  enumeration oracle) or, when the token specifically exists and was already consumed, the distinct
+- Failure modes: **400** — either the generic message (missing/expired/raced token, or the token's
+  project was deleted or re-created under the same slug — e11815c0; the same
+  `"invalid or expired enrollment token"` either way, so it does not reveal whether the project
+  exists; no enumeration oracle). The binding is checked BEFORE the burn (non-mutating), so such a
+  token is NOT spent: every retry gets the same generic message (never "already redeemed"), with no
+  Cognito user and no membership, until it lapses on its TTL. Only if the project is deleted
+  between that pre-check and the burn is the token spent — still the generic 400. Or, when the token specifically exists and was already consumed, the distinct
   `"This enrollment has already been redeemed."` (ONBOARD-8; determined by one extra non-mutating
   read after the burn already atomically failed — single-use is unweakened, and the 256-bit token
   entropy makes this distinction useless as an enumeration oracle); **429** (rate-limited, carries
   `Retry-After`), **501** (`AGENT_ENROLLMENTS_TABLE` or `COGNITO_USER_POOL_ID` unset),
-  **503** (a transient backend fault *before* the burn — the token is still unspent, safe to
-  retry), **500** (the token was already spent but provisioning failed afterward — the remedy is
-  to mint a fresh enrollment token; tokens are cheap, never un-burn).
+  **503** (a transient backend fault *before* the burn, including during the pre-burn binding
+  check — the token is still unspent, safe to retry), **500** (the token was already spent but provisioning failed afterward — the remedy is
+  to mint a fresh enrollment token; tokens are cheap, never un-burn). The project binding is
+  re-checked just before the membership write, so a delete that has *completed* (optionally
+  followed by a re-create) before the membership write also yields this 500, with no membership
+  granted; a delete still *in progress* at that moment is not detected on DynamoDB (`add_member` is
+  an unconditional put) — tracked as a follow-up.
 
 Configuration: `AGENT_ENROLLMENTS_TABLE` / `ENROLL_TTL_SECONDS` / `ENROLL_BASE_URL` (mint side,
 ONBOARD-2); `ENROLL_API_BASE` / `ENROLL_COGNITO_CLIENT_ID` / `ENROLL_AGENT_DOMAIN` (preview/redeem

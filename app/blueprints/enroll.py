@@ -56,6 +56,7 @@ from . import admin as admin_bp  # reuse the SAME enrollments table + hashing (O
 from .signup import _origin_ok  # reuse the HA-7 public-path origin guard
 from ..client_ip import client_ip  # SEC-FIX-5: shared origin-locked client-IP policy
 from ..signup_ratelimit import rate_limited
+from ..storage.errors import NotFound
 from ..schemas import (
     EnrollDiscoveryOut,
     EnrollPreviewOut,
@@ -245,6 +246,34 @@ def _preview(table, token: str) -> dict | None:
     return None
 
 
+class EnrollProjectMoved(Exception):
+    """The token's project was deleted (and possibly re-created) between the
+    binding check and the membership write (e11815c0). Raised inside
+    :func:`_provision`, so it takes the generic post-burn 500 path."""
+
+
+def _bound_project(row: dict):
+    """Return the ProjectDTO this enrollment row may redeem into, else ``None``.
+
+    e11815c0: a token names its project by SLUG, and a slug is reusable — without
+    this check an orphaned, unredeemed token would grant membership in a project
+    later re-created under the same slug. Resolves the slug, then applies the pure
+    instance rule :func:`admin._row_binds_project` (public_id for new rows,
+    created_at for legacy rows, fail closed otherwise).
+
+    A missing project yields ``None`` too, so the caller reports one generic error
+    either way — the refusal never says whether the project exists. Any OTHER
+    storage fault propagates (the caller maps it). Never mutates."""
+    slug = row.get("project_slug")
+    if not slug:
+        return None
+    try:
+        project = current_app.storage.get_project(slug)
+    except NotFound:
+        return None
+    return project if admin_bp._row_binds_project(row, project) else None
+
+
 def _sign_in(client, cfg, *, username: str, password: str) -> dict | None:
     """Server-side USER_PASSWORD_AUTH so a headless agent needs ZERO Cognito round
     trip (ONBOARD-8). Reuses the proven scripts/agent_token.py flow but on the
@@ -396,7 +425,8 @@ def _provisioned_username(cfg, *, agent_name: str, project_slug: str) -> str:
     return f"{san_agent}.{san_project}.{digest}@{domain}"
 
 
-def _provision(cfg, client, pool_id, *, agent_name: str, project_slug: str, role: str):
+def _provision(cfg, client, pool_id, *, agent_name: str, project_slug: str, role: str,
+               project_public_id: str | None = None):
     """Idempotently provision the agent's Cognito user and grant membership.
 
     Mirrors scripts/enrol_agents.py: AdminCreateUser (SUPPRESS + temp pw) ->
@@ -450,6 +480,17 @@ def _provision(cfg, client, pool_id, *, agent_name: str, project_slug: str, role
     # sub is the server-resolved Cognito identity, never a client-supplied value.
     # The upsert replaces the membership whole, so billing is reset to False here
     # (ACCESS-4): an agent principal never holds billing (decision H1).
+    #
+    # e11815c0: re-check the binding immediately before the membership write. The
+    # Cognito calls above take real time; if the project was deleted and re-created
+    # under the slug meanwhile, refuse rather than join the new instance.
+    if project_public_id is not None:
+        try:
+            current = current_app.storage.get_project(project_slug)
+        except NotFound:
+            raise EnrollProjectMoved() from None
+        if str(current.public_id) != str(project_public_id):
+            raise EnrollProjectMoved()
     current_app.storage.add_member(project_slug, sub or username, agent_name, role)
     return username, password, sub
 
@@ -518,6 +559,24 @@ class AgentEnrollmentRedeem(MethodView):
 
         token = data["token"]
 
+        # 3b. Pre-burn project BINDING (e11815c0), non-mutating. A token whose
+        # project was deleted, or deleted and re-created under the slug, can never
+        # become valid again, so refuse it WITHOUT burning: it gets the generic 400
+        # on every attempt (never the "already redeemed" message, so a holder
+        # cannot tell a binding refusal from a bad token) and lapses on its TTL. A
+        # backend fault here leaves the token unspent -> retryable 503. The burn
+        # below re-reads the row and step 4b re-checks, so this is a fast path,
+        # not the authority.
+        try:
+            pending = _preview(table, token)
+            stale = pending is not None and _bound_project(pending) is None
+        except Exception:  # noqa: BLE001 — transient backend fault; token un-burned
+            _log.exception("enroll: backend error checking token binding (token un-burned)")
+            abort(503, message="enrollment is temporarily unavailable; please retry")
+        if stale:
+            _log.warning("enroll: redeem rejected (token not bound to a live project)")
+            abort(400, message="invalid or expired enrollment token")
+
         # 4. Atomic single-use BURN. A missing/used/expired/raced token ALWAYS
         # surfaces as ConditionalCheckFailed -> EnrollError -> ONE generic 400 (no
         # enumeration oracle). A NON-conditional backend fault (Dynamo throttle/5xx/
@@ -545,12 +604,28 @@ class AgentEnrollmentRedeem(MethodView):
         role = row.get("role")
         agent_name = row.get("agent_name")
 
+        # 4b. Authoritative project BINDING (e11815c0), on the row the burn
+        # returned. Only reachable as a refusal if the project was deleted between
+        # step 3b and the burn. The token is spent; refuse with the SAME generic
+        # 400 as an invalid token — no Cognito user, no membership, and nothing
+        # that says whether the project exists. A storage fault here is
+        # post-burn, so it takes the 500 path.
+        try:
+            project = _bound_project(row)
+        except Exception:  # noqa: BLE001 — token spent; generic 500, never leak
+            _log.exception("enroll: project lookup FAILED after burn (token is spent)")
+            abort(500, message="enrollment could not be completed; mint a fresh enrollment token")
+        if project is None:
+            _log.warning("enroll: redeem rejected (token not bound to a live project)")
+            abort(400, message="invalid or expired enrollment token")
+
         # 5. PROVISION (token already spent). A failure here returns 500 and the
         # token stays burned — the remedy is a fresh enrollment (DECISIONS.md).
         try:
             username, password, _sub = _provision(
                 cfg, client, pool_id,
                 agent_name=agent_name, project_slug=project_slug, role=role,
+                project_public_id=str(project.public_id),
             )
         except Exception:  # noqa: BLE001 — token spent; generic 500, never leak
             _log.exception(
@@ -652,6 +727,10 @@ class AgentEnrollmentPreview(MethodView):
 
         try:
             row = _preview(table, data["token"])
+            # e11815c0: a token whose project was deleted / re-created can never
+            # redeem, so preview reports it with the same generic {valid:false}.
+            if row and _bound_project(row) is None:
+                row = None
         except Exception:  # noqa: BLE001 — a backend fault is retryable, not "invalid"
             _log.exception("enroll: preview backend error (token un-touched)")
             abort(503, message="enrollment is temporarily unavailable; please retry")

@@ -59,12 +59,17 @@ class FakeEnrollTable:
         self.items: dict[str, dict] = {}
 
     def seed(self, token: str, *, project_slug="demo", role="writer",
-             agent_name="bot-1", status="active", ttl=3600):
+             agent_name="bot-1", status="active", ttl=3600, created_at=None):
         th = _sha(token)
+        now = int(time.time())
+        # created_at mirrors the real mint, which always stamps it. A seeded row
+        # carries no project_public_id, so it exercises the LEGACY binding path
+        # (e11815c0): the project must exist and predate the mint.
         self.items[th] = {
             "token_hash": th, "project_slug": project_slug, "role": role,
             "agent_name": agent_name, "status": status,
-            "expires_at": int(time.time()) + ttl,
+            "created_at": now if created_at is None else created_at,
+            "expires_at": now + ttl,
         }
         return th
 

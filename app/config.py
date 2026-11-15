@@ -18,7 +18,16 @@ class Config:
         "postgresql+psycopg://spec:spec@localhost:5432/specserver",
     )
     SQLALCHEMY_TRACK_MODIFICATIONS = False
-    SQLALCHEMY_ENGINE_OPTIONS = {"pool_pre_ping": True}
+    # Pin every Postgres session to UTC (e11815c0). Most models.py timestamp columns
+    # are naive ``TIMESTAMP`` written with an AWARE utcnow(); psycopg 3 binds that
+    # as timestamptz and Postgres converts it with the SESSION TimeZone, so a
+    # non-UTC server/database default would store local wall time instead of UTC
+    # and skew every comparison against it (data-reviewer reproduced +14h/-8h).
+    # A libpq startup option outranks ALTER DATABASE/ROLE ... SET timezone.
+    SQLALCHEMY_ENGINE_OPTIONS = {
+        "pool_pre_ping": True,
+        "connect_args": {"options": "-c TimeZone=UTC"},
+    }
 
     # --- Storage backend (DEC-4) ---------------------------------------
     # Which storage adapter to use: "postgres" (reference/default) or "dynamodb".

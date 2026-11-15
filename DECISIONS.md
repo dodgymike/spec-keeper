@@ -3147,3 +3147,30 @@ was done, so it ships the enforcement mechanism and the tripwires, not per-route
   enrollment resetting `billing`. A use-time rule ("a spec-admins caller who is not a grantor never
   holds billing") would change ACCESS-4's tested semantics and is filed as a P1 for a human
   decision; it must land before `BILLING_GRANTOR_SUBS` is set in any deployed environment.
+
+## 2026-11-15 — e11815c0: an enrollment token is bound to the project instance at redeem, not revoked on delete
+
+Context: an unredeemed agent-enrollment token named its project only by slug, so after a project
+delete and a re-create of the same slug it granted membership in the new project. Task
+e11815c0-4779-4879-b6d3-e5b290ccd7d4.
+
+- **Bind at redeem rather than revoke in `delete_project`.** Mint stamps the project's immutable
+  `public_id` on the row (`project_public_id`), and redeem and preview refuse when the slug no longer
+  resolves to it. Revoking on delete was rejected for three reasons. Enrollment rows live in a
+  separate boto3 table outside the storage abstraction. It would do nothing for tokens already
+  orphaned by deletes that ran before the fix. And on DynamoDB it cannot be made atomic with the
+  ranked delete.
+- **Legacy rows are bound by `created_at`.** A row with no `project_public_id` is accepted only if the
+  project under the slug was created no later than the mint (whole seconds). A row with neither
+  field, or with an empty `project_public_id`, fails closed. This bridge drains within the 7-day
+  maximum mint TTL.
+- **Refuse before the burn, and re-check after it.** A non-mutating pre-check refuses a stale token
+  without spending it. Every retry then gets the generic 400, never "already redeemed", so a holder
+  cannot tell a binding refusal from a bad token. The check on the burned row is authoritative, and
+  `_provision` checks again just before `add_member`. A delete still in progress on DynamoDB is not
+  caught (`add_member` is an unconditional put). That is filed as a follow-up.
+- **Postgres sessions are pinned to `TimeZone=UTC`** (`app/config.py`). Data-reviewer showed psycopg 3
+  stores an aware `utcnow()` into a naive `TIMESTAMP` as session-local wall time. Without the pin,
+  the legacy check would fail open west of UTC on Postgres only, a parity bug.
+- **A `copy_backend` migration invalidates outstanding enrollment tokens.** It regenerates
+  `public_id` and `created_at`. This fails closed; mint fresh tokens after a cutover.
