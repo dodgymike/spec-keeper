@@ -7116,3 +7116,44 @@ six read-only investigations.
 
 **Files.** `BOARDS_DEEPDIVE.md` (new), `AGENT_LOG.md`. Branch `design/boards-deepdive`, worktree
 `/mnt/sdb4/mike/mike/source/wt-boards`, base `main` @ `f437d54`.
+
+## 2026-11-15 — feature-runner: BOARDUI-2 `isWriterUser` cosmetic write gate (`90732966-5e05-466d-9056-8da5966b24ff`)
+
+**Task.** Add `isWriterUser` next to `isAdminUser` in `ui/src/auth/session.ts`. It is true for the write or admin
+group and false otherwise, is unit-tested, and is documented as cosmetic, with the server enforcing
+(BOARDS_DEEPDIVE.md §12 "Gating", manifest BU-2). Assigned by spec-keeper (`PATCH owner=feature-runner,
+status=in_progress`, If-Match v1).
+
+**Change (UI only).**
+- `isWriterUser(user)` returns true when `cognito:groups` holds `writeGroup()` or `adminGroup()`. Admin implies
+  write, as on the server (`AUTH_GROUP_ADMIN` → {read, write, admin}).
+- The docstring states that the helper is cosmetic and covers three cases:
+  - global groups only, so with `PROJECT_ISOLATION_ENFORCED` on, a project-level reader still sees the controls and
+    gets a 403;
+  - a WAF HTML 403 is not a permission verdict;
+  - `null` / auth-disabled gives false, so a caller wanting writes with auth off checks
+    `status === "disabled" || isWriterUser(user)`.
+- New `ui/src/auth/session.test.ts`. The env overrides are pinned to "" in `beforeEach`, so a local `.env.local`
+  cannot change the results.
+
+**Gates (spawned, concurrent).**
+- reviewer: APPROVE. Its P2s were applied: the isolation qualifier and the env pinning. Re-verified the final edit:
+  APPROVE.
+- security: APPROVE. Its P2 was the dangling forward reference to BOARDUI-1's `TaskForbiddenError`. The reference
+  was removed so this branch has no merge-order dependency. Re-verified: APPROVE.
+- ui-reviewer: APPROVE. Its P2 doc edits were applied: auth-disabled guidance, the WAF caveat, and the README
+  mismatch effect. Re-verified: APPROVE.
+- data-reviewer / reliability-reviewer: not run (no storage-layer file).
+- implementer / test-engineer: done by feature-runner directly (one helper + its test), and reviewed by the gates
+  above.
+
+**Tests.** `cd ui && npx vitest run`: 13 files, 176/176 (new `src/auth/session.test.ts`, 7 tests).
+`npx tsc --noEmit` clean. `npm run build` OK. All runs use worktree-local `node_modules`.
+
+**Consumer surface.** `ui/README.md` → pre-existing `## Configuration` env-var table → the `VITE_WRITE_GROUP` row.
+The outdated "Unlike `VITE_ADMIN_GROUP` this is not a display gate" was replaced with "It is also a cosmetic display
+gate: `isWriterUser` (`src/auth/session.ts`) is true for this group or `VITE_ADMIN_GROUP` ... the server enforces
+every write."
+
+**Follow-up (not filed, trivial).** The `writeGroup` docstring and the README row cite `app/config.py:271` for
+`AUTH_GROUP_WRITE`. It is now at :329. This line reference predates the task.
