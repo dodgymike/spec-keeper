@@ -7819,3 +7819,73 @@ resources: the `transient=true` resources in the region belong to `birdup` and w
 - 99e7455a (P2): DynamoDB feed seq visibility order.
 - 2f979636 (P2): length caps on ProjectPatch/EpicPatch.
 - 6c656fed (P3): orphan changelog counter after delete_project.
+## 2026-11-15 — feature-runner: ACCESS-4 membership roles staff/manager and the billing permission
+
+**Task.** ACCESS-4 (7e6dad84-697c-497b-b76f-21a62503f3de, P1). Add per-project membership roles
+`staff` and `manager` and a `billing` permission for the lookhere studio. Under decision H1
+(DECISIONS.md 2026-11-15), billing is held ONLY through a membership of the project with role
+`manager` or an explicit `billing: true`, and is never implied by global `spec-admins`.
+spec-keeper assigned the task to `feature-runner`. Branch `agent/access-4-roles`, cut from
+`main` at `c112e44` (project folders included).
+
+**Migration.** Reserved via `POST /reservations`, namespace `migration`, value 3, as alembic
+revision `j3memberbilling`. It first chained on `i1folders`. STATUSLOG-1's `i2stint` merged first
+on the same parent, and the integrator refused the two-head trial merge. After rebasing onto
+`main@fbcb65c`, `down_revision` is `i2stint`, so the single-head chain is
+h1locks -> i1folders -> i2stint -> j3memberbilling. The new
+`tests/test_migrations_single_head.py` fails on two heads.
+
+**Surface.**
+- `project_members.billing` (BOOLEAN NOT NULL DEFAULT false) and the DynamoDB member `billing`
+  BOOL. A legacy item without it reads false. `MemberDTO.billing` and
+  `add_member(..., billing=False)` (full replace) on both adapters.
+- Schemas: `MEMBER_ROLE_VALUES` (reader/writer/admin/staff/manager) on `MemberIn.role`;
+  `MemberIn.billing` (default false); `MemberOut.billing`; `MemberIn.principal_sub` length 1 to
+  128. `ROLE_VALUES` (enrollment) is unchanged, so agents cannot be enrolled as staff/manager.
+- Helpers: `member_has_billing`, `caller_has_project_billing`, `require_project_billing` (the
+  ACCESS-11 hook; denial is a 404 identical to a missing project), `caller_is_billing_grantor`,
+  `authorize_members_route`. `staff` and `manager` grant read+write in `_ROLE_PERMISSIONS`;
+  billing is deliberately not a permission token there.
+- Members routes: managers may list members and manage plain staff on their own project. Writing
+  role `manager` or `billing: true` needs the caller's sub in `BILLING_GRANTOR_SUBS` (new env,
+  empty = nobody). Every write emits one JSON `member_change` INFO log line.
+- Boot guard: `BILLING_GRANTOR_SUBS` set without `COGNITO_ISSUER` refuses to boot.
+
+**Tests.** `tests/test_membership_roles.py` (new) plus the members, isolation, enrollment and auth
+suites pass on Postgres and DynamoDB Local, each run on its own database and ports. The full suite
+was run on both backends before commit.
+
+**Gates.**
+- data-reviewer: APPROVE, conditional on the single head (P1). The P2s were applied: single-head
+  test, GSI6 billing test, downgrade warning, and full-replace notes in enroll and backfill.
+- reliability-reviewer: APPROVE. The read-then-write race can only revoke, never escalate; it was
+  filed. The fail-closed docstring and audit line were applied.
+- reviewer: APPROVE, and APPROVE again on the post-approval delta.
+- security: APPROVE, then CHANGES-REQUESTED on the post-approval delta (audit-line forgery through
+  `principal_sub`). Fixed with a JSON log record and the length cap, then re-verified by security.
+
+**Consumer-surface proof.**
+- `AGENTS_API.md`, the existing "## Authentication" permission table: added the row
+  "| `GET`/`POST /projects/{slug}/members`, `DELETE /projects/{slug}/members/{principal_sub}` |
+  admin, **or** a `manager` member of `{slug}` ... |".
+- `AGENTS_API.md`, under the existing "## Authentication" section, after its "Failure modes"
+  paragraph: added "### Project membership roles and the billing permission", with the role
+  table, the billing rule, grantor and manager rules, and a recipe. (There was no `/members`
+  section before; the permission model under Authentication is the membership surface.)
+- `README.md`, the existing configuration table: added the row "| `BILLING_GRANTOR_SUBS` |
+  _(empty)_ | ... |" directly under `API_KEYS`.
+- `.env.example`: added `BILLING_GRANTOR_SUBS=` under `API_KEYS=`.
+- The OpenAPI document picks up the `MemberIn`/`MemberOut` field descriptions.
+
+**Follow-ups filed** (all under ACCESS, related to ACCESS-4):
+- 2484f2cf-c108-4867-8fb3-4748f8881a49: conditional manager-scope writes on both backends (P2).
+  Must land before grantors are configured in production.
+- ce17e024-eb30-4dbf-82a1-f74765a28cb5: dashboard roles and billing toggle (P2, ui-reviewer).
+- 6b783003-af6d-4711-9fbf-b545de21ec72: wire `BILLING_GRANTOR_SUBS` via aws-infra (P2).
+- 234c1b98-90e9-4cca-8532-2a866d68596c: matrix tests for money/time/approval/invite routes (P2).
+- 77281f44-00e3-4fe7-a3e8-1b61e894605f: copy_backend carries memberships (P2).
+- f3604875-54c6-4766-ab7c-c77021b3cdf6: member input caps (P3). The `principal_sub` cap landed
+  here; `principal_name` and the list bound remain.
+- 301fc23f-daea-46fb-97d9-0c37f8251fd7: refuse to boot a deployed Lambda without
+  `COGNITO_ISSUER` (P3).
+- A note on ACCESS-11 (cd050d2f-9050-432b-a748-1811e687bb14) explains the enforcement hook.

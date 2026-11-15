@@ -142,6 +142,7 @@ def _member_dto(m: ProjectMember, slug: str) -> MemberDTO:
     return MemberDTO(
         project_slug=slug, principal_sub=m.principal_sub,
         principal_name=m.principal_name, role=m.role, created_at=m.created_at,
+        billing=bool(m.billing),
     )
 
 
@@ -488,7 +489,8 @@ class PostgresBackend:
         return [_member_dto(m, project_slug) for m in rows]
 
     def add_member(self, project_slug: str, principal_sub: str,
-                   principal_name: str | None, role: str) -> MemberDTO:
+                   principal_name: str | None, role: str,
+                   billing: bool = False) -> MemberDTO:
         project = self._project(project_slug)
         member = db.session.execute(
             sa.select(ProjectMember).where(
@@ -499,12 +501,13 @@ class PostgresBackend:
         if member is None:
             member = ProjectMember(
                 project_id=project.id, principal_sub=principal_sub,
-                principal_name=principal_name, role=role,
+                principal_name=principal_name, role=role, billing=bool(billing),
             )
             db.session.add(member)
         else:
             member.principal_name = principal_name
             member.role = role
+            member.billing = bool(billing)
         db.session.flush()
         dto = _member_dto(member, project_slug)
         db.session.commit()

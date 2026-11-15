@@ -23,7 +23,9 @@ What it does
 3. **Upsert** membership for each (project, agent) via
    ``POST /api/v1/projects/<slug>/members`` with body
    ``{principal_sub, principal_name, role}``. The endpoint is an idempotent upsert,
-   so re-runs are no-ops (201 on first create, 200 on update).
+   so re-runs are no-ops (201 on first create, 200 on update). The upsert replaces the
+   membership whole (ACCESS-4), so a re-run resets ``billing`` to false on agent
+   memberships. That is intended: agents never hold billing (decision H1).
 
 Flags
 -----

@@ -274,7 +274,8 @@ class StorageBackend(Protocol):
                        principal_sub: str) -> MemberDTO | None: ...          # NotFound (project)
     def list_members(self, project_slug: str) -> list[MemberDTO]: ...        # NotFound (project)
     def add_member(self, project_slug: str, principal_sub: str,
-                   principal_name: str | None, role: str) -> MemberDTO: ...  # NotFound; idempotent upsert
+                   principal_name: str | None, role: str,
+                   billing: bool = False) -> MemberDTO: ...  # NotFound; idempotent upsert (full replace)
     def remove_member(self, project_slug: str, principal_sub: str) -> None: ...  # NotFound (project); idempotent
     def list_projects_for_principal(self,
                                     principal_sub: str) -> list[MemberDTO]: ...

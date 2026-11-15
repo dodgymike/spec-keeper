@@ -223,6 +223,18 @@ def _validate_config(app: Flask) -> None:
             "COGNITO_ISSUER, or turn PROJECT_ISOLATION_ENFORCED off."
         )
 
+    # ACCESS-4: billing grantors are verified Cognito subs. Without Cognito the
+    # list can never match anyone, and in the no-auth local mode every caller is
+    # treated as a grantor anyway. A configured list therefore signals a deploy
+    # that meant to have Cognito auth and does not. Refuse to boot.
+    if app.config.get("BILLING_GRANTOR_SUBS") and not app.config.get("COGNITO_ISSUER"):
+        raise RuntimeError(
+            "BILLING_GRANTOR_SUBS is set but COGNITO_ISSUER is unset: billing "
+            "grantors are verified Cognito subs, and without Cognito auth the "
+            "billing permission is either open to everyone (no auth) or to nobody "
+            "(API_KEYS). Set COGNITO_ISSUER, or clear BILLING_GRANTOR_SUBS."
+        )
+
     # SEC-FIX-17: the signup/enroll origin-guard (`_origin_ok`) now fails CLOSED
     # when SIGNUP_ENFORCE_ORIGIN is on but SIGNUP_ALLOWED_ORIGINS is empty (it used
     # to fail open — enforcing nothing while reporting itself enabled). WARN-only,

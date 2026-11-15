@@ -246,7 +246,10 @@ def test_migration_upgrade_downgrade_and_matches_models(app, monkeypatch):
                                  "ck_status_intervals_task_version"}
         assert migrated == fixture
 
-        command.downgrade(cfg, "-1")
+        # Downgrade to i2stint's parent BY NAME, not "-1": later migrations
+        # (ACCESS-4's j3memberbilling) sit above i2stint, and "-1" from head would
+        # undo only the newest one. This also runs every later downgrade.
+        command.downgrade(cfg, "i1folders")
         insp = sa.inspect(eng)
         assert "status_intervals" not in insp.get_table_names()
         cols = {c["name"] for c in insp.get_columns("tasks")}

@@ -125,6 +125,10 @@ class MemberDTO:
     principal_name: str | None
     role: str
     created_at: datetime
+    #: ACCESS-4: explicit per-project ``billing`` grant (independent of role).
+    #: Absent on legacy rows/items -> False. Billing is held iff
+    #: ``role == "manager"`` or this is True; never implied by a global group.
+    billing: bool = False
 
 
 @dataclass(frozen=True)

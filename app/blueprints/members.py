@@ -20,6 +20,20 @@ verified token (its ``cognito:groups``, checked inside ``require_api_key``). The
 TARGET member's data and are NEVER used to authorize the CALLER — identity/authz
 is never read from a request body or header.
 
+ACCESS-4 widens this in two narrow ways, and changes nothing else:
+
+  * **Project managers.** A caller whose token grants ``write`` and who is a
+    ``manager`` member of ``<slug>`` may list members, and may add, update or
+    remove members only where both the stored and the requested membership are
+    ``staff`` without ``billing``. The same caller is still 403 on every other
+    project. A non-admin who is not a manager gets the exact 403 body as before,
+    whether or not ``<slug>`` exists.
+  * **Money-bearing grants.** Writing a membership with role ``manager`` or
+    ``billing: true`` additionally requires ``caller_is_billing_grantor()``: the
+    verified ``sub`` must be in ``BILLING_GRANTOR_SUBS``. Being a global admin is
+    not enough, so an admin agent cannot self-grant money visibility (H1).
+    Revoking (DELETE, or a POST to a lesser role) needs no grantor.
+
 Both backends raise ``NotFound`` (-> 404) for a missing project via the storage
 layer, so an unknown ``<slug>`` yields 404 without an explicit lookup here. With
 auth OFF (the local-only default, no ``COGNITO_ISSUER``) ``require_api_key`` is a
@@ -27,16 +41,59 @@ no-op, so these behave like every other endpoint locally.
 """
 from __future__ import annotations
 
+import json
+
 from flask import current_app
 from flask.views import MethodView
-from flask_smorest import Blueprint
+from flask_smorest import Blueprint, abort
 
-from ..helpers import require_api_key
+from ..helpers import (
+    ROLE_MANAGER,
+    ROLE_STAFF,
+    authorize_members_route,
+    caller_is_billing_grantor,
+    current_identity,
+    member_has_billing,
+)
 from ..schemas import MemberIn, MemberOut
+
+_MANAGER_SCOPE_MSG = (
+    "Project managers may only add, update or remove staff members without "
+    "the billing permission."
+)
+_GRANTOR_MSG = (
+    "Granting the manager role or the billing permission requires a billing "
+    "grantor (BILLING_GRANTOR_SUBS); a global admin group is not enough."
+)
+
+
+def _audit(action, slug, scope, target_sub, before, role, billing) -> None:
+    """One structured INFO line per membership write. Role and billing changes
+    gate money (H1), so a lost grant must be reconstructable from the logs.
+
+    The record is a single JSON object, so a request-supplied value (the target
+    sub comes from the body or the URL) can never inject a key or a line break.
+    Logs subs and roles only, never a token or a body."""
+    current_app.logger.info("member_change %s", json.dumps({
+        "action": action, "project": slug, "scope": scope,
+        "caller": (current_identity() or {}).get("sub"),
+        "target": target_sub[:128],
+        "old_role": getattr(before, "role", None),
+        "old_billing": getattr(before, "billing", None),
+        "new_role": role, "new_billing": billing,
+    }, sort_keys=True))
+
+
+def _is_plain_staff(membership) -> bool:
+    """A stored membership a manager may touch: staff, no billing."""
+    return membership.role == ROLE_STAFF and not member_has_billing(membership)
 
 blp = Blueprint(
     "members", __name__, url_prefix="/api/v1/projects/<slug>/members",
-    description="Project membership (principal -> role); global-admin-gated.",
+    description=(
+        "Project membership (principal -> role, billing). Global admins, plus "
+        "project managers for staff members (ACCESS-4)."
+    ),
 )
 
 
@@ -44,8 +101,10 @@ blp = Blueprint(
 class MembersCollection(MethodView):
     @blp.response(200, MemberOut(many=True))
     def get(self, slug):
-        """List a project's members. 404 if the project does not exist."""
-        require_api_key(required="admin")
+        """List a project's members. 404 if the project does not exist.
+
+        Global admins, and managers of THIS project (ACCESS-4)."""
+        authorize_members_route(slug)
         return current_app.storage.list_members(slug)
 
     @blp.arguments(MemberIn)
@@ -55,22 +114,46 @@ class MembersCollection(MethodView):
         update. 404 if the project does not exist.
 
         ``data`` (validated by ``MemberIn``: ``role`` must be one of
-        reader/writer/admin, else 422) describes the TARGET member — never the
-        caller, who is authorized solely by their verified token's groups."""
-        require_api_key(required="admin")
+        reader/writer/admin/staff/manager, else 422) describes the TARGET member —
+        never the caller, who is authorized solely by their verified token's
+        groups, their own verified membership, and ``BILLING_GRANTOR_SUBS``.
+
+        The membership is replaced whole: an omitted ``billing`` is false.
+        403 when a manager steps outside staff-without-billing, or when the
+        result would carry billing and the caller is not a billing grantor."""
+        scope = authorize_members_route(slug)
         storage = current_app.storage
-        existed = storage.get_membership(slug, data["principal_sub"]) is not None
+        existing = storage.get_membership(slug, data["principal_sub"])
+        role, billing = data["role"], bool(data.get("billing", False))
+        if scope == "manager" and (
+            role != ROLE_STAFF or billing
+            or (existing is not None and not _is_plain_staff(existing))
+        ):
+            abort(403, message=_MANAGER_SCOPE_MSG)
+        if (role == ROLE_MANAGER or billing) and not caller_is_billing_grantor():
+            abort(403, message=_GRANTOR_MSG)
         member = storage.add_member(
-            slug, data["principal_sub"], data.get("principal_name"), data["role"],
+            slug, data["principal_sub"], data.get("principal_name"), role,
+            billing=billing,
         )
-        return (member, 200) if existed else member
+        _audit("upsert", slug, scope, data["principal_sub"], existing, role, billing)
+        return (member, 200) if existing is not None else member
 
 
 @blp.route("/<principal_sub>")
 class MemberItem(MethodView):
     @blp.response(204)
     def delete(self, slug, principal_sub):
-        """Remove a member (idempotent). 404 if the project does not exist."""
-        require_api_key(required="admin")
-        current_app.storage.remove_member(slug, principal_sub)
+        """Remove a member (idempotent). 404 if the project does not exist.
+
+        A manager (ACCESS-4) may remove only staff members without billing;
+        removing an absent member stays an idempotent 204."""
+        scope = authorize_members_route(slug)
+        storage = current_app.storage
+        existing = storage.get_membership(slug, principal_sub)  # NotFound -> 404
+        if scope == "manager" and existing is not None and not _is_plain_staff(existing):
+            abort(403, message=_MANAGER_SCOPE_MSG)
+        storage.remove_member(slug, principal_sub)
+        if existing is not None:
+            _audit("remove", slug, scope, principal_sub, existing, None, None)
         return ""
