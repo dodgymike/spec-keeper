@@ -138,6 +138,46 @@ Server code that serves money calls `app.helpers.require_project_billing(slug, p
 of `require_project_perm`. Serializers that must drop amount, rate or per-person-duration fields
 use `app.helpers.caller_has_project_billing(slug)`, which returns a boolean.
 
+Money isolation is structural (ACCESS-11, decision H1). A new money, rate, time, report or portal
+route MUST be guarded, or `tests/test_money_isolation.py` fails:
+
+- Guard the whole blueprint with `guard_money_blueprint(blp)` (preferred; it also covers routes added
+  later; call it before registration and before any other `before_request` on that blueprint, since
+  the test requires the guard to be its first hook), or put `@money_route()` on every method of the
+  view, as the outermost decorator so it runs before body parsing. Both call
+  `require_project_billing`. `perm` defaults to `read` for GET/HEAD and `write` for everything else,
+  and an explicit `perm` can only raise that, never lower it (an unknown value is a `ValueError`). A
+  view's own `options` or `head` method is guarded like any other; only Flask's automatic OPTIONS
+  answer passes through. Money input schemas keep marshmallow's default `unknown=RAISE`, because the
+  test's invalid body is what proves the guard runs before parsing.
+- Every blueprint must be listed in `tests/test_money_isolation.py` as money or non-money, so a new
+  blueprint is classified on purpose. A money blueprint must use `guard_money_blueprint`.
+- The test also walks the URL map as a backstop. Each static path segment is split into lowercase
+  words (on `-`, `_`, `.` and camelCase; embedded converters are dropped, `<any(...)>` options
+  count). A route with any word in `app.helpers.MONEY_PATH_SEGMENTS` (for example `billing`,
+  `rate`, `time`, `timesheet`, `hours`, `report`, `portal`, `invoice`, `cost`, `expense`,
+  `payment`, `budget`, `estimate`, `pricing`, `worklog`, `money`) must be guarded and project-scoped,
+  i.e. its path contains `/projects/<slug>`. So `time-entries`, `time_entry`, `billing.csv` and `rate-cards` all
+  count. Add new money words to that set; do not remove any.
+- Money can also arrive as a FIELD of an existing serializer (a task list row, the JSON export, a
+  feed). The same test fails on any Marshmallow field in `app/` whose name has a money or
+  per-person-time word (the set above plus `minutes`, `duration`, `seconds`, `elapsed`, `spent`),
+  unless it is in the test's explicit allow-list. A money field may join that list only once it is
+  stripped for callers without billing via `caller_has_project_billing`, computed once per request.
+- The guard checks billing on the URL's `<slug>` only. A money route must still look its rows up
+  scoped to that project, never by a bare id.
+- Behaviour for callers: a global `spec-admins` member with no membership, an admin agent (global
+  admin with an `admin` membership but no billing), and any non-member or staff member without
+  billing all get a 404 on every money route and method. The body is byte-identical to a missing
+  project and is returned before validation, so there is no 422 either. `API_KEYS` mode is denied
+  (404). Open local mode (auth off) is allowed. The isolation flag being off does not relax this.
+  A storage failure during the check is a 503 (DynamoDB) or 500 (Postgres), never an allow.
+- No money, time, report or portal route exists yet. The `SPEC.md` export (markdown and
+  `?format=json`), `/events`, `/changes`, `/changes/head` and `/notes` carry no membership or billing
+  data, and a JSON import that carries rate or time-entry keys stores none of them. The `billing` flag in the members list is
+  membership metadata, visible only to global admins and managers of that project, and is needed to
+  revoke grants.
+
 ### Authenticating to the deployed server
 
 Locally the server runs with **auth off** — no `Authorization` header, no token, nothing to do.

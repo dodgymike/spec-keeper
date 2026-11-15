@@ -1,0 +1,630 @@
+"""ACCESS-11: money isolation on the shared server (decision H1, 2026-11-15).
+
+Money, rate, time-entry, report and portal-billing data needs the ``billing``
+permission held through membership of THAT project (role ``manager`` or an
+explicit ``billing: true``). A bare global ``spec-admins`` token, and an admin
+agent (a global admin with an ``admin`` membership and no billing grant), get the
+response a non-member gets: a 404 byte-identical to a missing project.
+
+No TIME/BILLING/PORTAL route exists yet, so this module proves the STRUCTURAL
+part, which every one of those routes inherits:
+
+* the route walk: every registered route whose URL has a word (segments split on
+  ``-``/``_``/``.``/camelCase) in ``helpers.MONEY_PATH_SEGMENTS`` is guarded (``guard_money_blueprint`` or
+  ``money_route`` on every method) and is project-scoped (``<slug>``). It runs
+  against the real app, so a new unguarded money route turns this file red;
+* the blueprint registry: every blueprint is declared money or non-money, and a
+  money blueprint carries the guard as its first hook;
+* the schema-field tripwire: no Marshmallow field outside an explicit allow-list
+  is named like an amount, rate, duration or time field, so a money FIELD added
+  to an existing serializer (list rows, exports, feeds) turns this file red;
+* the walk is not vacuous: an unguarded or half-guarded money route is caught;
+* the behavioural walk: every money route, on every method, denies a global
+  admin, an admin agent and a non-member with the missing-project 404, BEFORE
+  the request body is parsed. Run on the real app (all money routes that exist)
+  and on a stand-in app carrying one route of each guard form;
+* the audit of today's surfaces that could carry money: the SPEC.md export
+  (markdown and JSON), ``/events``, ``/changes``, ``/changes/head`` and ``/notes``
+  carry no membership or billing data, and a JSON import carrying money keys
+  stores none of them.
+
+Runs on every backend in ``TEST_BACKENDS`` (Postgres + DynamoDB Local).
+"""
+from __future__ import annotations
+
+import re
+import uuid
+
+import jwt
+import pytest
+from cryptography.hazmat.primitives.asymmetric import rsa
+from flask import Flask, jsonify
+from flask.views import MethodView
+from flask_smorest import Blueprint
+from marshmallow import Schema, fields
+
+from app import helpers
+from tests.test_membership_roles import (
+    ADMIN,
+    G_ADMIN,
+    G_WRITE,
+    GRANTOR,
+    KID,
+    _BACKENDS,
+    _build,
+    _setup,
+    _tok,
+)
+
+
+# --------------------------------------------------------------------------- #
+# Keys and tokens (same issuer/kid/audience as test_membership_roles._build)
+# --------------------------------------------------------------------------- #
+@pytest.fixture(scope="module")
+def rsa_key():
+    return rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+
+@pytest.fixture(autouse=True)
+def _patch_jwks(monkeypatch, rsa_key):
+    algo = jwt.algorithms.RSAAlgorithm(jwt.algorithms.RSAAlgorithm.SHA256)
+    k = algo.to_jwk(rsa_key.public_key(), as_dict=True)
+    k.update({"kid": KID, "use": "sig", "alg": "RS256"})
+    monkeypatch.setattr(helpers, "_http_get_json", lambda uri: {"keys": [k]})
+    helpers._reset_jwks_cache()
+    yield
+    helpers._reset_jwks_cache()
+
+
+@pytest.fixture
+def h(rsa_key):
+    return {
+        "grantor": _tok(rsa_key, GRANTOR, [G_ADMIN]),
+        # A global admin with NO membership of the project.
+        "admin": _tok(rsa_key, ADMIN, [G_ADMIN]),
+        # An admin agent: global admin AND an ``admin`` membership, no billing.
+        "admin_agent": _tok(rsa_key, "admin-agent-member-sub", [G_ADMIN]),
+        "manager": _tok(rsa_key, "manager-sub", [G_WRITE]),
+        "staff": _tok(rsa_key, "staff-sub", [G_WRITE]),
+        "staff_billing": _tok(rsa_key, "staff-billing-sub", [G_WRITE]),
+        "writer": _tok(rsa_key, "writer-sub", [G_WRITE]),
+        "stranger": _tok(rsa_key, "stranger-sub", [G_WRITE]),
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Stand-in money routes: one per guard form. A fresh Blueprint per app, because
+# Flask refuses a ``before_request`` added after a blueprint is registered.
+# --------------------------------------------------------------------------- #
+class _RateIn(Schema):
+    amount = fields.Int(required=True)
+
+
+def _money_blueprints():
+    guarded_bp = helpers.guard_money_blueprint(Blueprint(
+        "t_time", __name__, url_prefix="/api/v1/projects/<slug>/time-entries"))
+
+    @guarded_bp.route("")
+    class TimeEntries(MethodView):
+        @guarded_bp.arguments(_RateIn)
+        def post(self, data, slug):
+            return jsonify({"amount": data["amount"]}), 201
+
+        def get(self, slug):
+            return jsonify([{"minutes": 30, "person": "x"}])
+
+    decorated_bp = Blueprint("t_rates", __name__,
+                             url_prefix="/api/v1/projects/<slug>/rates")
+
+    @decorated_bp.route("")
+    class Rates(MethodView):
+        @helpers.money_route()
+        def get(self, slug):
+            return jsonify([{"rate": 100}])
+
+        @helpers.money_route()
+        @decorated_bp.arguments(_RateIn)
+        def post(self, data, slug):
+            return jsonify({"rate": data["amount"]}), 201
+
+    # A view that answers OPTIONS itself: the blueprint guard must cover it.
+    options_bp = helpers.guard_money_blueprint(Blueprint(
+        "t_portal", __name__, url_prefix="/api/v1/projects/<slug>/portal"))
+
+    @options_bp.route("/<int:cid>")
+    class PortalSettings(MethodView):
+        def get(self, slug, cid):
+            return jsonify({"show_amounts": True, "cid": cid})
+
+        def options(self, slug, cid):
+            return jsonify({"leak": "portal"})
+
+    return guarded_bp, decorated_bp, options_bp
+
+
+def _app_with_money_routes(backend, **kw):
+    app = _build(backend, **kw)
+    for bp in _money_blueprints():
+        app.register_blueprint(bp)
+    return app
+
+
+@pytest.fixture(params=_BACKENDS)
+def backend(request):
+    return request.param
+
+
+@pytest.fixture
+def app_on(backend):
+    app = _app_with_money_routes(backend, enforced=True)
+    yield app
+    app._teardown()
+
+
+@pytest.fixture
+def app_off(backend):
+    app = _app_with_money_routes(backend, enforced=False)
+    yield app
+    app._teardown()
+
+
+def _project(c, h):
+    """``_setup``'s project plus an enrolled admin agent (admin membership)."""
+    slug = _setup(c, h)
+    r = c.post(f"/api/v1/projects/{slug}/members",
+               json={"principal_sub": "admin-agent-member-sub", "role": "admin"},
+               headers=h["grantor"])
+    assert r.status_code == 201, r.get_json()
+    return slug
+
+
+def _norm(resp, slug):
+    return resp.get_data().replace(slug.encode(), b"S")
+
+
+#: ``test_membership_roles._build`` adds the ACCESS-4 probes. ``/_t/billing`` and
+#: ``/_t/billing-w`` are test-only money routes that call
+#: ``require_project_billing`` inline: the structural walk skips them (they are
+#: not app code), the behavioural walk still runs them. ``/_t/has-billing``
+#: returns the billing PREDICATE to any reader, so it is not a money route.
+_TEST_PROBES = frozenset({"t_billing", "t_billing_w"})
+_NOT_MONEY_PROBES = frozenset({"t_has_billing"})
+
+
+def _money_rules(app, *, include_probes=True):
+    return [r for r in app.url_map.iter_rules() if helpers.is_money_rule(r)
+            and r.endpoint not in _NOT_MONEY_PROBES
+            and (include_probes or r.endpoint not in _TEST_PROBES)]
+
+
+_CONVERTER_SAMPLES = {"int": "1", "float": "1.0", "uuid": str(uuid.UUID(int=1))}
+
+
+def _url(rule, slug):
+    """A concrete URL that ROUTES to ``rule``: ``<slug>`` -> slug, a typed
+    converter -> a value it accepts (a routing 404 must never stand in for the
+    guard's 404), anything else -> x."""
+    def sub(m):
+        conv, _, name = m.group(1).rpartition(":")
+        if name == "slug":
+            return slug
+        conv = conv.split("(")[0]
+        if conv == "any":
+            return m.group(1).split("(")[1].split(",")[0].strip(" '\")")
+        return _CONVERTER_SAMPLES.get(conv, "x")
+    url = re.sub(r"<([^>]+)>", sub, rule.rule)
+    return url
+
+
+def _walk_methods(rule):
+    """The methods a caller can reach: HEAD rides on GET, and OPTIONS counts
+    only when the view answers it itself."""
+    methods = set(rule.methods or ()) - {"HEAD"}
+    if getattr(rule, "provide_automatic_options", False):
+        methods.discard("OPTIONS")
+    return sorted(methods)
+
+
+_DENIED = ("admin", "admin_agent", "stranger", "staff", "writer")
+
+
+def _assert_every_money_route_denies(app, c, h, slug):
+    """Every money rule, every method: each non-billing caller gets the 404 a
+    missing project gets, byte for byte, even with a body that would fail
+    validation (the guard runs before parsing). Returns the rules walked."""
+    ghost = "ghost-" + uuid.uuid4().hex[:8]
+    # The reference body is the STORAGE adapter's own missing-project 404, not
+    # the guard's, so adapter/guard message drift is caught too.
+    reference = c.get(f"/api/v1/projects/{ghost}/tasks", headers=h["grantor"])
+    assert reference.status_code == 404
+    rules = _money_rules(app)
+    for rule in rules:
+        url_real, url_ghost = _url(rule, slug), _url(rule, ghost)
+        # The URL really routes to this rule (no werkzeug routing 404).
+        adapter = app.url_map.bind("localhost")
+        assert adapter.match(url_ghost, method="GET" if "GET" in rule.methods
+                             else sorted(rule.methods)[0])[0] == rule.endpoint
+        for method in _walk_methods(rule):
+            def send(url, headers, method=method):
+                kw = {"json": {"bogus": "x" * 5}} if method not in ("GET", "OPTIONS") else {}
+                return c.open(url, method=method, headers=headers, **kw)
+            missing = send(url_ghost, h["grantor"])
+            assert missing.status_code == 404, (rule.rule, method)
+            assert _norm(missing, ghost) == _norm(reference, ghost), (rule.rule, method)
+            for who in _DENIED:
+                denied = send(url_real, h[who])
+                assert denied.status_code == 404, (rule.rule, method, who)
+                assert _norm(denied, slug) == _norm(missing, ghost), (rule.rule, method, who)
+    return rules
+
+
+# =========================================================================== #
+# The route walk: structural enforcement on the REAL app.
+# =========================================================================== #
+def test_every_money_route_in_the_app_is_guarded_and_project_scoped(backend):
+    app = _build(backend)
+    try:
+        rules = _money_rules(app, include_probes=False)
+        unguarded = [r.rule for r in rules if not helpers.is_money_guarded(app, r)]
+        assert unguarded == [], (
+            "Money/time/report routes without the ACCESS-11 guard. Register the "
+            "blueprint with helpers.guard_money_blueprint, or decorate every "
+            f"method with helpers.money_route: {unguarded}")
+        unscoped = [r.rule for r in rules if "/projects/<slug>" not in r.rule]
+        assert unscoped == [], f"Money routes must be project-scoped: {unscoped}"
+    finally:
+        app._teardown()
+
+
+def test_every_money_route_in_the_app_denies_admins_like_a_missing_project(backend, h):
+    """Behavioural twin of the walk above, over whatever money routes exist."""
+    app = _build(backend)
+    try:
+        c = app.test_client()
+        _assert_every_money_route_denies(app, c, h, _project(c, h))
+    finally:
+        app._teardown()
+
+
+def test_the_walk_catches_an_unguarded_or_half_guarded_money_route():
+    app = Flask(__name__)
+    open_bp = Blueprint("t_open", __name__, url_prefix="/api/v1/projects/<slug>/reports")
+
+    @open_bp.route("")
+    class Open(MethodView):
+        def get(self, slug):
+            return "{}"
+
+    half_bp = Blueprint("t_half", __name__, url_prefix="/api/v1/projects/<slug>/timers")
+
+    @half_bp.route("")
+    class Half(MethodView):
+        @helpers.money_route()
+        def get(self, slug):
+            return "{}"
+
+        def post(self, slug):
+            return "{}"
+
+    plain = Blueprint("t_plain", __name__)
+    plain.add_url_rule("/api/v1/projects/<slug>/portal/<cid>", "portal",
+                       lambda slug, cid: "{}")
+    plain.add_url_rule("/api/v1/projects/<slug>/billing/ok", "billing_ok",
+                       helpers.money_route()(lambda slug: "{}"))
+    plain.add_url_rule("/api/v1/projects/<slug>/notes-on-tasks", "not_money",
+                       lambda slug: "{}")
+    opts_bp = Blueprint("t_opts", __name__, url_prefix="/api/v1/projects/<slug>/invoices")
+
+    @opts_bp.route("")
+    class Opts(MethodView):
+        @helpers.money_route()
+        def get(self, slug):
+            return "{}"
+
+        def options(self, slug):  # answers OPTIONS itself, unguarded
+            return "{}"
+
+        def head(self, slug):  # explicit HEAD, unguarded
+            return ""
+
+    late_bp = Blueprint("t_late", __name__, url_prefix="/api/v1/projects/<slug>/hours")
+    late_bp.before_request(lambda: None)  # a hook AHEAD of the guard
+    helpers.guard_money_blueprint(late_bp)
+
+    @late_bp.route("")
+    class Late(MethodView):
+        def get(self, slug):
+            return "{}"
+
+    for bp in (open_bp, half_bp, plain, opts_bp, late_bp):
+        app.register_blueprint(bp)
+
+    verdict = {r.rule: helpers.is_money_guarded(app, r) for r in _money_rules(app)}
+    assert verdict == {
+        "/api/v1/projects/<slug>/reports": False,
+        "/api/v1/projects/<slug>/timers": False,
+        "/api/v1/projects/<slug>/portal/<cid>": False,
+        "/api/v1/projects/<slug>/billing/ok": True,
+        "/api/v1/projects/<slug>/invoices": False,
+        "/api/v1/projects/<slug>/hours": False,
+    }
+
+
+def test_no_existing_route_is_a_money_route_today(backend):
+    """The audit result as of ACCESS-11. When a TIME/BILLING/PORTAL route lands
+    this list grows; update it, the two walks above already cover the route.
+    It also proves the word matcher has no false positive on today's routes."""
+    app = _build(backend)
+    try:
+        assert [r.rule for r in _money_rules(app, include_probes=False)] == []
+    finally:
+        app._teardown()
+
+
+#: Every blueprint the app registers, classified. A new blueprint must be added
+#: here on purpose: to ``_MONEY_BLUEPRINTS`` (and then registered through
+#: ``helpers.guard_money_blueprint``), or to ``_NON_MONEY_BLUEPRINTS`` after
+#: checking it serves no amount, rate, per-person time, report or portal data.
+#: This is the classification by DECLARATION; the URL word walk is the backstop
+#: for a money route added to an existing blueprint.
+_MONEY_BLUEPRINTS: frozenset[str] = frozenset()
+_NON_MONEY_BLUEPRINTS = frozenset({
+    "admin", "agents", "api-docs", "chains", "enroll", "epics", "health",
+    "jira_config", "jira_sync_retry", "locks", "log", "me", "members", "ports",
+    "projects", "reservations", "signup", "tasks",
+})
+
+
+def test_every_blueprint_is_classified_money_or_not(backend):
+    app = _build(backend)
+    try:
+        names = set(app.blueprints)
+        unclassified = names - _MONEY_BLUEPRINTS - _NON_MONEY_BLUEPRINTS
+        assert unclassified == set(), (
+            "Classify each new blueprint in tests/test_money_isolation.py "
+            f"(_MONEY_BLUEPRINTS or _NON_MONEY_BLUEPRINTS): {sorted(unclassified)}")
+        for name in _MONEY_BLUEPRINTS:
+            bp = app.blueprints[name]
+            assert getattr(bp, helpers._MONEY_GUARD_ATTR, False), name
+            hooks = app.before_request_funcs.get(name) or []
+            assert hooks and hooks[0] is getattr(bp, helpers._MONEY_GUARD_HOOK_ATTR), name
+    finally:
+        app._teardown()
+
+
+@pytest.mark.parametrize("segment", [
+    "rates", "rate-cards", "time-entries", "time_entry", "TimeSheet", "timesheet",
+    "hours", "billing-summary", "billing.<fmt>", "<cid>-billing", "Billing",
+    "costs", "expenses", "payments", "worklogs", "budget", "estimates", "pricing",
+    "<any(hours, days):unit>", "client-portal", "reports", "invoice",
+])
+def test_word_matcher_catches_money_names(segment):
+    app = Flask(__name__)
+    app.add_url_rule(f"/api/v1/projects/<slug>/{segment}", "x", lambda **kw: "")
+    assert helpers.is_money_rule(next(r for r in app.url_map.iter_rules()
+                                      if r.endpoint == "x"))
+
+
+@pytest.mark.parametrize("segment", [
+    "tasks", "changes", "chain-runs", "claim-next", "project-folders", "export",
+    "<path:resource>", "notes",
+])
+def test_word_matcher_ignores_non_money_names(segment):
+    app = Flask(__name__)
+    app.add_url_rule(f"/api/v1/projects/<slug>/{segment}", "x", lambda **kw: "")
+    assert not helpers.is_money_rule(next(r for r in app.url_map.iter_rules()
+                                          if r.endpoint == "x"))
+
+
+def test_explicit_perm_can_only_raise_the_requirement():
+    assert helpers._money_perm_for_method("POST", "read") == "write"
+    assert helpers._money_perm_for_method("GET", "write") == "write"
+    assert helpers._money_perm_for_method("GET", None) == "read"
+    assert helpers._money_perm_for_method("DELETE", None) == "write"
+    with pytest.raises(ValueError):
+        helpers.money_route("billing")
+    with pytest.raises(ValueError):
+        helpers.guard_money_blueprint(Blueprint("t_bad", __name__), perm="nope")
+
+
+# =========================================================================== #
+# Both guard forms, on both backends.
+# =========================================================================== #
+_ROUTES = ("time-entries", "rates")
+
+
+def test_stand_in_money_routes_deny_every_non_billing_caller(app_on, h):
+    c = app_on.test_client()
+    slug = _project(c, h)
+    walked = _assert_every_money_route_denies(app_on, c, h, slug)
+    assert {r.rule for r in walked} == {
+        f"/api/v1/projects/<slug>/{p}" for p in _ROUTES} | {
+        "/_t/billing/<slug>", "/_t/billing-w/<slug>",
+        "/api/v1/projects/<slug>/portal/<int:cid>"}
+    assert all(helpers.is_money_guarded(app_on, r) for r in walked
+               if r.endpoint not in _TEST_PROBES)
+
+
+def test_a_view_defined_options_handler_is_guarded(app_on, h):
+    c = app_on.test_client()
+    slug = _project(c, h)
+    for who in ("admin", "admin_agent", "stranger"):
+        r = c.open(f"/api/v1/projects/{slug}/portal/1", method="OPTIONS", headers=h[who])
+        assert r.status_code == 404 and b"leak" not in r.get_data(), who
+    r = c.open(f"/api/v1/projects/{slug}/portal/1", method="OPTIONS", headers=h["manager"])
+    assert r.status_code == 200
+
+
+@pytest.mark.parametrize("route", _ROUTES)
+def test_billing_members_reach_the_money(app_on, h, route):
+    c = app_on.test_client()
+    slug = _project(c, h)
+    url = f"/api/v1/projects/{slug}/{route}"
+    for who in ("manager", "staff_billing"):
+        assert c.get(url, headers=h[who]).status_code == 200, who
+        assert c.post(url, json={"amount": 5}, headers=h[who]).status_code == 201, who
+    # Billing holders still get normal validation once past the guard.
+    assert c.post(url, json={"bogus": 1}, headers=h["manager"]).status_code == 422
+
+
+@pytest.mark.parametrize("route", _ROUTES)
+def test_only_a_grantor_made_grant_lets_an_admin_agent_in(app_on, h, route):
+    c = app_on.test_client()
+    slug = _project(c, h)
+    url = f"/api/v1/projects/{slug}/{route}"
+    # The admin agent cannot grant itself billing (not a billing grantor).
+    r = c.post(f"/api/v1/projects/{slug}/members",
+               json={"principal_sub": "admin-agent-member-sub", "role": "admin",
+                     "billing": True}, headers=h["admin_agent"])
+    assert r.status_code == 403
+    assert c.get(url, headers=h["admin_agent"]).status_code == 404
+
+
+@pytest.mark.parametrize("route", _ROUTES)
+def test_isolation_off_does_not_open_the_money(app_off, h, route):
+    c = app_off.test_client()
+    slug = _project(c, h)
+    url = f"/api/v1/projects/{slug}/{route}"
+    for who in ("admin", "admin_agent", "stranger"):
+        assert c.get(url, headers=h[who]).status_code == 404, who
+    assert c.get(url, headers=h["manager"]).status_code == 200
+
+
+@pytest.mark.parametrize("route", _ROUTES)
+def test_money_routes_need_a_token(app_on, h, route):
+    c = app_on.test_client()
+    slug = _project(c, h)
+    assert c.get(f"/api/v1/projects/{slug}/{route}").status_code == 401
+
+
+def test_blueprint_guard_lets_cors_preflight_through(app_on, h):
+    c = app_on.test_client()
+    slug = _project(c, h)
+    r = c.open(f"/api/v1/projects/{slug}/time-entries", method="OPTIONS")
+    assert r.status_code == 200 and b"minutes" not in r.get_data()
+
+
+@pytest.mark.parametrize("route", _ROUTES)
+def test_api_keys_mode_denies_and_open_mode_allows(backend, route):
+    ak = _app_with_money_routes(backend, enforced=False, cognito=False, api_keys=["k1"])
+    try:
+        c = ak.test_client()
+        hk = {"Authorization": "Bearer k1"}
+        assert c.post("/api/v1/projects", json={"slug": "mk", "name": "M"},
+                      headers=hk).status_code == 201
+        assert c.get(f"/api/v1/projects/mk/{route}", headers=hk).status_code == 404
+        assert c.get(f"/api/v1/projects/ghost/{route}", headers=hk).get_data().replace(
+            b"ghost", b"S") == c.get(f"/api/v1/projects/mk/{route}",
+                                     headers=hk).get_data().replace(b"mk", b"S")
+    finally:
+        ak._teardown()
+    op = _app_with_money_routes(backend, enforced=False, cognito=False)
+    try:
+        c = op.test_client()
+        assert c.post("/api/v1/projects", json={"slug": "mo", "name": "M"}).status_code == 201
+        assert c.get(f"/api/v1/projects/mo/{route}").status_code == 200
+    finally:
+        op._teardown()
+
+
+# =========================================================================== #
+# Audit of today's surfaces: nothing carries membership or billing data.
+# =========================================================================== #
+def test_export_and_change_feeds_carry_no_membership_or_billing(app_on, h):
+    """Granting and revoking billing writes no event or change entry, and the
+    SPEC.md export has no membership section, so an admin agent that reads
+    them learns nothing about who holds money access."""
+    c = app_on.test_client()
+    slug = _project(c, h)
+    r = c.post(f"/api/v1/projects/{slug}/tasks", json={"title": "t"}, headers=h["grantor"])
+    assert r.status_code == 201, r.get_json()
+    for billing in (True, False):
+        r = c.post(f"/api/v1/projects/{slug}/members",
+                   json={"principal_sub": "staff-sub", "role": "staff", "billing": billing},
+                   headers=h["grantor"])
+        assert r.status_code == 200, r.get_json()
+    for path in ("events", "changes", "changes/head", "notes", "export",
+                 "export?format=json"):
+        r = c.get(f"/api/v1/projects/{slug}/{path}", headers=h["admin_agent"])
+        assert r.status_code == 200, path
+        text = r.get_data(as_text=True)
+        for needle in ("billing", "staff-sub", "manager-sub", "principal_sub"):
+            assert needle not in text, (path, needle)
+
+
+# =========================================================================== #
+# Field tripwire: money arriving as a FIELD of an existing serializer.
+# =========================================================================== #
+#: Words that mark a field as money or per-person time, beyond the route words.
+_MONEY_FIELD_WORDS = helpers.MONEY_PATH_SEGMENTS | {
+    "minutes", "minute", "duration", "durations", "seconds", "elapsed", "spent",
+}
+
+#: ``Schema.field`` names that match a money word on purpose, with the reason.
+#: A new entry is allowed only for a field that is not money, or one that is
+#: serialized through ``helpers.caller_has_project_billing``.
+_FIELD_ALLOW_LIST = {
+    # The ACCESS-4 grant flag itself: membership metadata, not an amount.
+    "MemberIn.billing", "MemberOut.billing",
+    # Advisory-lease / enrollment-token lifetimes: a server TTL, not per-person time.
+    "LockAcquireIn.ttl_seconds", "LockRenewIn.ttl_seconds", "LockOut.ttl_seconds",
+    "EnrollmentIn.ttl_seconds",
+}
+
+
+def _schema_fields():
+    import marshmallow
+
+    import app.schemas  # noqa: F401  (register every app schema)
+
+    seen, stack = {}, list(marshmallow.Schema.__subclasses__())
+    while stack:
+        cls = stack.pop()
+        stack.extend(cls.__subclasses__())
+        if not cls.__module__.startswith("app."):
+            continue
+        for name in getattr(cls, "_declared_fields", {}):
+            seen[f"{cls.__name__}.{name}"] = name
+    return seen
+
+
+def test_no_serializer_field_is_named_like_money_outside_the_allow_list():
+    hits = sorted(
+        qual for qual, name in _schema_fields().items()
+        if set(helpers._segment_tokens(name)) & _MONEY_FIELD_WORDS
+        and qual not in _FIELD_ALLOW_LIST
+    )
+    assert hits == [], (
+        "Serializer fields named like money or per-person time. Strip them for "
+        "callers without billing (helpers.caller_has_project_billing, computed "
+        "once per request) and add them to _FIELD_ALLOW_LIST in "
+        f"tests/test_money_isolation.py, or rename them: {hits}")
+
+
+def test_field_allow_list_has_no_stale_entries():
+    """An allow-list entry for a field that no longer exists is removed, so the
+    list cannot silently pre-approve a future field of the same name."""
+    assert _FIELD_ALLOW_LIST <= set(_schema_fields()), sorted(
+        _FIELD_ALLOW_LIST - set(_schema_fields()))
+
+
+def test_json_import_stores_no_money_keys(app_on, h):
+    """A full-fidelity JSON import that carries rates/time entries writes none of
+    them: the export a non-billing admin can read back has no such key."""
+    c = app_on.test_client()
+    slug = _project(c, h)
+    doc = c.get(f"/api/v1/projects/{slug}/export?format=json", headers=h["grantor"]).get_json()
+    doc["rates"] = [{"person": "x", "rate": 100}]
+    doc["time_entries"] = [{"person": "x", "minutes": 30}]
+    doc.setdefault("tasks", []).append({
+        "public_id": str(uuid.uuid4()), "title": "imported", "status": "todo",
+        "priority": "P2", "rate": 100, "minutes": 30, "amount": 3000,
+    })
+    r = c.post(f"/api/v1/projects/{slug}/import", json=doc, headers=h["grantor"])
+    assert r.status_code in (200, 207), r.get_json()
+    out = c.get(f"/api/v1/projects/{slug}/export?format=json", headers=h["admin_agent"])
+    assert out.status_code == 200
+    text = out.get_data(as_text=True)
+    assert '"imported"' in text  # the task itself did land
+    for needle in ('"rates"', '"time_entries"', '"rate"', '"minutes"', '"amount"'):
+        assert needle not in text, needle
