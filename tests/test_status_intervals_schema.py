@@ -247,9 +247,11 @@ def test_migration_upgrade_downgrade_and_matches_models(app, monkeypatch):
         assert migrated == fixture
 
         # Downgrade to i2stint's parent BY NAME, not "-1": later migrations
-        # (ACCESS-4's j3memberbilling) sit above i2stint, and "-1" from head would
-        # undo only the newest one. This also runs every later downgrade.
-        command.downgrade(cfg, "i1folders")
+        # (j3memberbilling, j4clients, ...) sit above i2stint, and "-1" from head
+        # would undo only the newest one. This also runs every later downgrade.
+        # The parent is read from the script, so it survives a re-point.
+        command.downgrade(cfg, ScriptDirectory.from_config(cfg)
+                          .get_revision("i2stint").down_revision)
         insp = sa.inspect(eng)
         assert "status_intervals" not in insp.get_table_names()
         cols = {c["name"] for c in insp.get_columns("tasks")}

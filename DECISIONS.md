@@ -3090,3 +3090,32 @@ global `spec-admins` group. Task ACCESS-4 (7e6dad84-697c-497b-b76f-21a62503f3de)
 - **Known gap, filed:** the manager-scope check is read-then-write, so a race can only revoke a
   just-made grant, never escalate. Conditional writes on both backends are a follow-up that must
   land before `BILLING_GRANTOR_SUBS` is set in production.
+## 2026-11-15 — CLIENT-1: client schema; RESTRICT override FKs, the reverse attachment key on the PCLIENT item, and the contract CLIENT-2/4 inherit (task 95807377-26c8-490a-9cb4-9dcc93ab0acd)
+
+Schema only (`clients`, `project_clients`, `client_id` on projects/epics/tasks; revision `j4clients`, reservation
+`migration` = 4). Decisions that sharpen `BOARDS_DEEPDIVE.md` §5 and §10:
+
+- **The override FKs are `(project_id, client_id) → project_clients ON DELETE RESTRICT`, as designed.** The first
+  draft used NO ACTION on the belief that RESTRICT would block deleting a project whose rows name an attached client.
+  The reviewer showed on postgres:16 that it does not: cascaded RI deletes do not fire their triggers immediately. The
+  test proves the delete works on both the SQL path and the ORM path. The FKs are not deferrable, so CLIENT-4 creates a
+  project with its own client as insert, then attach, then update, all in one transaction.
+- **"All work whose effective client = X" on DynamoDB.** The `PCLIENT#<id>` attachment item itself carries
+  `GSI5PK=CLIENT#<id>#PROJECTS`, `GSI5SK=<slug>`. There is no mirror item, so the forward and reverse views cannot
+  disagree after a crash. The read is: that Query, then each project's task read with the effective client computed in
+  memory. That is bounded because an override can only name an attached client. The effective client is never stored,
+  so it cannot be indexed, and a sparse GSI on the override would miss inherited work (data-reviewer endorsed;
+  alternatives rejected). An attachment can be orphaned (a partial `delete_project`, then slug reuse), so the item
+  stores the project `public_id`. Exact readers check META and `PCLIENT#` together with ConsistentRead (reliability F1;
+  making the delete safe is a follow-up task).
+- **Client ids in keys must be canonical uuids** (`keys._require_uuid`), the same guard as the interval keys.
+- **The DynamoDB detach race is closed by a detach mark, not a reference counter** (no TTL; ConsistentRead partition
+  Query; delete conditioned on the mark). Every write whose resulting item names client X must ConditionCheck
+  `PCLIENT#X` in the same transaction, including any whole-item re-put and import (reliability-reviewer,
+  data-reviewer). SET-only writes that never touch `client_id`, which is how BOARDS-PRE-3 rewrote
+  `update_project`/`update_epic`, cannot re-introduce a detached override. The protocol is recorded in `app/storage/base.py` for CLIENT-2.
+- **`portal_settings` NULL means show nothing (H3), and readers fail closed per key.** A Postgres CHECK accepts only
+  NULL or a JSON object. Both CHECKs (currency and portal_settings) are backstops; one shared validator called by both
+  adapters is the real check, because DynamoDB has no CHECK.
+- **`Project.id` declares `autoincrement=True` explicitly.** Once it became a member of a composite FK, SQLAlchemy stopped
+  treating it as SERIAL.

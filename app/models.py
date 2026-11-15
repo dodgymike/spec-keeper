@@ -16,6 +16,7 @@ import sqlalchemy as sa
 from sqlalchemy import (
     CheckConstraint,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     UniqueConstraint,
     func,
@@ -89,8 +90,25 @@ TERMINAL_STATUSES = (TaskStatus.done, TaskStatus.superseded, TaskStatus.cancelle
 # --------------------------------------------------------------------------- #
 class Project(Base):
     __tablename__ = "projects"
+    __table_args__ = (
+        # CLIENT-1: a project's own client override must be attached to it
+        # (see ``ProjectClient``). ``use_alter`` because projects <->
+        # project_clients is a reference cycle. ON DELETE RESTRICT (as designed
+        # in BOARDS_DEEPDIVE.md §5): detaching a referenced client is refused.
+        # Deleting the project still works: Postgres runs the cascaded delete of
+        # its attachments without firing their RI triggers immediately, so the
+        # RESTRICT check runs after the referencing rows are gone too.
+        ForeignKeyConstraint(
+            ["id", "client_id"],
+            ["project_clients.project_id", "project_clients.client_id"],
+            name="fk_projects_client_attached", use_alter=True,
+            ondelete="RESTRICT",
+        ),
+    )
 
-    id: Mapped[int] = mapped_column(primary_key=True)
+    # ``autoincrement=True`` must be explicit: ``id`` is part of the composite
+    # FK above, and SQLAlchemy stops treating a FK member as SERIAL otherwise.
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     public_id: Mapped[str] = mapped_column(
         PGUUID(as_uuid=False), default=_uuid, unique=True, nullable=False
     )
@@ -98,6 +116,8 @@ class Project(Base):
     name: Mapped[str] = mapped_column(sa.Text, nullable=False)
     description: Mapped[str | None] = mapped_column(sa.Text)
     default_branch: Mapped[str] = mapped_column(sa.Text, default="main", nullable=False)
+    # CLIENT-1 override (NULL = no client). Never read or written until CLIENT-4.
+    client_id: Mapped[int | None] = mapped_column(sa.Integer)
     created_at: Mapped[datetime] = mapped_column(default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         default=utcnow, onupdate=utcnow, nullable=False
@@ -179,6 +199,14 @@ class Epic(Base):
     __tablename__ = "epics"
     __table_args__ = (
         UniqueConstraint("project_id", "key", name="uq_epic_project_key"),
+        # CLIENT-1: an epic's client override must be attached to its project.
+        ForeignKeyConstraint(
+            ["project_id", "client_id"],
+            ["project_clients.project_id", "project_clients.client_id"],
+            name="fk_epics_client_attached", ondelete="RESTRICT",
+        ),
+        Index("ix_epics_client", "project_id", "client_id",
+              postgresql_where=sa.text("client_id IS NOT NULL")),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -193,6 +221,8 @@ class Epic(Base):
     description: Mapped[str | None] = mapped_column(sa.Text)
     section: Mapped[str] = mapped_column(sa.Text, default="backlog", nullable=False)
     position: Mapped[float] = mapped_column(sa.Float, default=1000.0, nullable=False)
+    # CLIENT-1 override (NULL = inherit the project's). Unused until CLIENT-4.
+    client_id: Mapped[int | None] = mapped_column(sa.Integer)
     created_at: Mapped[datetime] = mapped_column(default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         default=utcnow, onupdate=utcnow, nullable=False
@@ -225,6 +255,14 @@ class Task(Base):
             "position",
         ),
         Index("ix_tasks_owner", "project_id", "owner"),
+        # CLIENT-1: a task's client override must be attached to its project.
+        ForeignKeyConstraint(
+            ["project_id", "client_id"],
+            ["project_clients.project_id", "project_clients.client_id"],
+            name="fk_tasks_client_attached", ondelete="RESTRICT",
+        ),
+        Index("ix_tasks_client", "project_id", "client_id",
+              postgresql_where=sa.text("client_id IS NOT NULL")),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -289,6 +327,10 @@ class Task(Base):
         sa.Enum(TaskStatus, name="task_status")
     )
     status_seconds: Mapped[dict | None] = mapped_column(JSONB)
+
+    # CLIENT-1 override (NULL = inherit the epic's, then the project's).
+    # Unused until CLIENT-4. See ``ProjectClient`` for the cascade.
+    client_id: Mapped[int | None] = mapped_column(sa.Integer)
 
     # Jira integration (JIRA-7): nullable columns for bi-directional sync
     jira_issue_key: Mapped[str | None] = mapped_column(sa.Text)  # e.g. "PROJ-123"
@@ -791,6 +833,95 @@ class StatusInterval(Base):
     actor_label: Mapped[str | None] = mapped_column(sa.Text)
     source: Mapped[str] = mapped_column(sa.Text, nullable=False)
     task_version: Mapped[int] = mapped_column(nullable=False)
+
+
+class Client(Base):
+    """A client of the studio (CLIENT-1; ``BOARDS_DEEPDIVE.md`` §5 and §10).
+
+    A first-class entity rather than free text, so rates have a stable key,
+    client users can be linked to it (``client_members``, ACCESS-5) and a rename
+    never breaks a reference. Clients span projects, so this table has no
+    ``project_id``; a project uses a client through ``ProjectClient``.
+
+    ``currency`` is the client's single ISO 4217 code (H6): every rate and
+    amount for the client is in it. ``portal_settings`` holds what the client
+    may see (H3); NULL -- an absent attribute on DynamoDB -- means the defaults,
+    which show NOTHING of time or money. Readers must fail closed PER KEY too: a
+    missing key, or a value that is not the expected boolean, means hidden. ``archived_at`` set = archived. Clients
+    are archived, never hard-deleted: ``project_clients.client_id`` is
+    ``ON DELETE RESTRICT``.
+
+    Schema only: nothing reads or writes this table until CLIENT-2. The DynamoDB
+    twin is ``PK=CLIENT#<public_id>, SK=META`` with ``GSI5PK=CLIENTS`` (see
+    ``app/storage/keys.py``)."""
+
+    __tablename__ = "clients"
+    __table_args__ = (
+        # Backstops only: the storage layer validates both on BOTH backends
+        # (DynamoDB has no CHECK), so these should never fire.
+        CheckConstraint("currency ~ '^[A-Z]{3}$'", name="ck_clients_currency"),
+        CheckConstraint(
+            "portal_settings IS NULL OR jsonb_typeof(portal_settings) = 'object'",
+            name="ck_clients_portal_settings_object",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    public_id: Mapped[str] = mapped_column(
+        PGUUID(as_uuid=False), default=_uuid, unique=True, nullable=False
+    )
+    name: Mapped[str] = mapped_column(sa.Text, nullable=False)
+    currency: Mapped[str] = mapped_column(sa.Text, nullable=False)
+    portal_settings: Mapped[dict | None] = mapped_column(JSONB)
+    archived_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), default=utcnow, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+
+class ProjectClient(Base):
+    """A client attached to a project (CLIENT-1). Only attached clients can be
+    set as an override on the project or on its epics and tasks; the composite
+    FKs ``(project_id, client_id)`` on ``projects``/``epics``/``tasks`` enforce it.
+
+    THE CASCADE. ``client_id`` on a project, epic or task is a nullable override,
+    NULL meaning inherit. The effective client of a task is
+    ``task.client_id ?? epic.client_id ?? project.client_id``, computed on read
+    and never stored (CLIENT-4). Because every override must be attached, a task
+    whose effective client is X is always in a project X is attached to. That is
+    what bounds "all work for client X" to X's attached projects. It also relies
+    on a task's epic being in the task's own project. ``tasks.epic_id`` is a plain
+    FK, so the schema does not enforce that: every write path resolves the epic by
+    ``(project_id, key)``, and CLIENT-4 must compute the epic hop with an explicit
+    ``epic.project_id = task.project_id``.
+
+    Detaching a client that the project, or any of its epics or tasks, still
+    references fails on the FKs (ON DELETE RESTRICT). Deleting the project
+    cascades its attachments together with the referencing rows, and is not
+    blocked (``test_postgres_project_delete_cascades_through_referenced_attachment``).
+
+    DynamoDB twin: ``PK=P#<slug>, SK=PCLIENT#<client_public_id>`` (the item also
+    stores the project's ``public_id``, see ``keys.gsi5_client_projects_pk``), plus
+    the reverse key ``GSI5PK=CLIENT#<client_public_id>#PROJECTS``, ``GSI5SK=<slug>``.
+    ``ix_project_clients_client`` is the Postgres equivalent of that reverse read."""
+
+    __tablename__ = "project_clients"
+    __table_args__ = (
+        Index("ix_project_clients_client", "client_id"),
+    )
+
+    project_id: Mapped[int] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"), primary_key=True
+    )
+    client_id: Mapped[int] = mapped_column(
+        ForeignKey("clients.id", ondelete="RESTRICT"), primary_key=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), default=utcnow, nullable=False
+    )
 
 
 class Decision(Base):

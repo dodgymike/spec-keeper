@@ -517,7 +517,7 @@ Neither can back billing.
 | Entity | Postgres | DynamoDB (`PK` / `SK` / GSI) |
 |---|---|---|
 | Client | `clients` | `CLIENT#<id>` / `META`; GSI5 `GSI5PK=CLIENTS` (no collision with `PROJECTS`, `keys.py:241`) |
-| Project↔client | `project_clients` PK(project_id, client_id) | `P#<slug>` / `PCLIENT#<id>` |
+| Project↔client | `project_clients` PK(project_id, client_id) | `P#<slug>` / `PCLIENT#<id>`, storing the project `public_id`; reverse GSI5 `GSI5PK=CLIENT#<id>#PROJECTS`, `GSI5SK=<slug>` (CLIENT-1) |
 | Client user | `client_members(principal_sub UNIQUE, client_id)` | `CLIENT#<id>` / `CMEMBER#<sub>` + `U#<sub>` / `CLIENTOF` (reverse lookup) |
 | client_id override | nullable columns on projects/epics/tasks + composite FK | attribute on META / `EPIC#` / `TASK#` items |
 | Status interval | `status_intervals` | `P#<slug>` / `STINT#<left_at>#<task>#<uid>`; GSI1 `P#<slug>#STTASK#<task>` |
