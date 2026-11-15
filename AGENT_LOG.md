@@ -7292,3 +7292,53 @@ DynamoDB Local (:8083):
 - Post-deploy: compare SHA-256 hashes of both functions' `INVITE_PEPPER` (never print it). Mint an
   email-bound invite, check it starts with `h1:`, and redeem it.
 - Rollback: API code only. Never remove the pepper resource.
+## 2026-11-15 — feature-runner: BOARDUI-1 task write client `ui/src/api/tasksWrite.ts` (`81ee1c4f-8330-459b-a156-8647d139d0da`)
+
+**Task.** In a new module, add `setTaskStatus` / `releaseTask` / `completeTask` / `patchTask` helpers. Each sends
+`If-Match: "v<version>"` built from the task version and surfaces 412, 409 (with its code) and 403 as typed errors,
+with unit tests and no edit to `client.ts`/`types.ts` (BOARDS_DEEPDIVE.md §12, manifest BU-1). Assigned by
+spec-keeper (`PATCH owner=feature-runner, status=in_progress`, If-Match v1).
+
+**Change (UI only).**
+- New `ui/src/api/tasksWrite.ts`, plus `TaskRef = {public_id, version}`.
+- Every helper always sends `If-Match`, because the server skips the check when the header is absent.
+- `ifMatchFor` refuses a non-positive or non-integer version before any request is made.
+- Typed `ApiError` subclasses:
+  - `TaskVersionConflictError` (412)
+  - `TaskConflictError` (409, `code: TaskConflictCode | string | null`)
+  - `TaskForbiddenError` (403, `blockedByEdge` marks the WAF's non-JSON 403)
+  - `TaskNotFoundError` (404)
+  - `TaskNetworkError` (no HTTP answer, so the outcome is unknown)
+- Path parts that are empty, dot-only, or contain `/` or `\` are refused.
+- `request()` in `client.ts` is module-private and that file is owned by the in-flight `ui/project-folders` branch,
+  so the module carries a small copy of its transport (base URL, auth seam, one 401 refresh-and-retry, non-JSON
+  → `ApiError`). Folding it back is a filed follow-up.
+- `client.ts` and `types.ts` are untouched.
+
+**Gates (spawned, concurrent).**
+- reviewer: APPROVE (P2s: message extraction parity, `instanceof` asserts; applied). Re-reviewed the final delta:
+  APPROVE.
+- security: APPROVE (P2: refuse `/` and `\` in path parts; applied). Re-audited the final delta: APPROVE.
+- ui-reviewer: CHANGES-REQUESTED with two P1s:
+  - a WAF 403 was indistinguishable from a permission 403, fixed with `blockedByEdge`;
+  - status 0 conflated a network failure with a bad input, fixed with `TaskNetworkError`.
+  The P2s were also applied: `message` is diagnostic only, the `TaskConflictCode` type, `TaskNotFoundError`,
+  per-card write serialisation, and README wording. Re-verified: APPROVE.
+- Two post-approval nits (a test title, a comment on empty-body 403s) were deliberately NOT applied, so the committed
+  text is exactly what the gates verified.
+- data-reviewer / reliability-reviewer: not run, because no storage-layer file was touched.
+- implementer / test-engineer: performed by feature-runner directly (single new module + its test); the independent
+  gates above reviewed both.
+
+**Tests.** `cd ui && npx vitest run`: 13 files, 203/203 (new file `src/api/tasksWrite.test.ts`, 34 tests).
+`npx tsc --noEmit` clean. `npm run build` OK. All runs use worktree-local `node_modules`.
+
+**Consumer surface.** `ui/README.md` → pre-existing `## API client` section → a new paragraph directly after the
+`request()` bullet list, beginning "Task writes (BOARDUI-1) live in their own module, `src/api/tasksWrite.ts`:".
+It is placed away from the function list that `ui/project-folders` edits.
+
+**Follow-ups filed.**
+- `95d40290-6d2b-4240-9f66-92de6fdc14fa` (P2): honour `If-Match` on `POST .../release`, because a stale release
+  currently succeeds.
+- `e400908e-da52-4972-986c-3430a0ace09c` (P3): fold the `tasksWrite.ts` transport back into `client.ts` `request()`
+  after `ui/project-folders` merges.

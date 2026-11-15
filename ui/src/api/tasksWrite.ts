@@ -1,0 +1,260 @@
+/**
+ * Task WRITE calls for the board UI (BOARDUI-1, `BOARDS_DEEPDIVE.md` §12):
+ * `setTaskStatus`, `releaseTask`, `completeTask` and `patchTask`.
+ *
+ * Every helper takes the task as it was last read (`public_id` + `version`) and
+ * sends `If-Match: "v<version>"` built from that version, so a write against a
+ * stale copy fails with a 412 instead of silently overwriting someone else's
+ * change. The server treats a MISSING `If-Match` as "skip the check"
+ * (`app/helpers.py:expected_version_from_request`), which is why these helpers
+ * never omit it. One caveat: `POST .../release` does not read `If-Match` on the
+ * server today (`app/blueprints/tasks.py` `TaskRelease`), so `releaseTask` sends
+ * it for consistency but a stale release is NOT rejected.
+ *
+ * Failures surface as typed subclasses of {@link ApiError}, so `instanceof
+ * ApiError` still catches everything and callers can branch on the type:
+ * - 412 -> {@link TaskVersionConflictError}: re-read the task and retry.
+ * - 409 -> {@link TaskConflictError}, carrying the server's string `code`
+ *   (`lease_not_held` / `already_complete`), or `null` when the body has none.
+ * - 403 -> {@link TaskForbiddenError}. `blockedByEdge` is `false` for a
+ *   permission denial (no write access to this project) and `true` for the edge
+ *   WAF's non-JSON 403 page, which blocks the request BODY (e.g. shell-shaped
+ *   text in a note) and so calls for "edit and retry", not "read-only".
+ * - 404 -> {@link TaskNotFoundError}: the task was deleted (or is not visible).
+ * - fetch failed -> {@link TaskNetworkError} (status 0). Together with a 5xx,
+ *   the outcome is UNKNOWN: the write may have committed. Re-read the task
+ *   (`getTask`) before deciding to roll back an optimistic update.
+ * A refused input (bad version; empty, dot-only or slashed id) is a plain `ApiError`
+ * with status 0, thrown before any request: a caller bug, not a server answer.
+ *
+ * `message` is diagnostic (server text or transport detail). Never render it;
+ * map the error class and `code` to UI copy.
+ *
+ * Each helper resolves to the updated `Task`. Use ITS `version` for the next
+ * write, and serialise writes per card: a second write sent with the old
+ * version gets a 412 against your own first write.
+ *
+ * Lives in its own module, apart from `client.ts`/`types.ts`, so it does not
+ * collide with in-flight work on those files. `request()` in `client.ts` is
+ * module-private and drops response headers, so this file carries a small
+ * write-only transport that mirrors its behaviour: the same base URL, the same
+ * auth seam, one silent refresh and retry on a 401, and an `ApiError` (never a
+ * raw `SyntaxError`) on a non-JSON body.
+ *
+ * Gating the UI on these calls (`isWriterUser`) is cosmetic. The server enforces
+ * write permission on every call.
+ */
+import { ApiError } from "./client";
+import type { Priority, Task, TaskStatus } from "./types";
+
+import { getAccessToken, isCognitoConfigured, recoverFromUnauthorized } from "../auth/session";
+
+const API_BASE = import.meta.env.VITE_API_BASE ?? "http://localhost:8080";
+
+/** The two fields of a task every write needs: which task, and which version you read. */
+export type TaskRef = Pick<Task, "public_id" | "version">;
+
+/** The string codes the server sends on a task 409 (`app/storage/errors.py`). */
+export type TaskConflictCode = "lease_not_held" | "already_complete";
+
+/** 412: the task changed since you read it (`If-Match` did not match). */
+export class TaskVersionConflictError extends ApiError {
+  constructor(message: string, body: unknown) {
+    super(412, message, body);
+    this.name = "TaskVersionConflictError";
+  }
+}
+
+/**
+ * 409: the write conflicts with the task's state. `code` is the server's
+ * machine-readable discriminator: `lease_not_held` (another agent owns the
+ * task) or `already_complete` (the task is already done, superseded or
+ * cancelled). It is `null` when the body has no string `code` (the generic 409
+ * envelope carries the number 409 there instead).
+ */
+export class TaskConflictError extends ApiError {
+  code: TaskConflictCode | (string & {}) | null;
+
+  constructor(message: string, body: unknown, code: TaskConflictCode | (string & {}) | null) {
+    super(409, message, body);
+    this.name = "TaskConflictError";
+    this.code = code;
+  }
+}
+
+/** 403: the caller may not write to this project, or the edge WAF blocked the body. */
+export class TaskForbiddenError extends ApiError {
+  /** True for the edge WAF's non-JSON 403 (request body blocked), not a permission denial. */
+  readonly blockedByEdge: boolean;
+
+  constructor(message: string, body: unknown, blockedByEdge: boolean) {
+    super(403, message, body);
+    this.name = "TaskForbiddenError";
+    this.blockedByEdge = blockedByEdge;
+  }
+}
+
+/** 404: the task no longer exists (or the caller cannot see it). */
+export class TaskNotFoundError extends ApiError {
+  constructor(message: string, body: unknown) {
+    super(404, message, body);
+    this.name = "TaskNotFoundError";
+  }
+}
+
+/** The request never got an HTTP answer. The write MAY have committed; re-read before rolling back. */
+export class TaskNetworkError extends ApiError {
+  constructor(cause: unknown) {
+    super(0, "Network error contacting the Spec Server API.", cause);
+    this.name = "TaskNetworkError";
+  }
+}
+
+/** `If-Match` value for a task version: `"v<version>"`, quotes included. */
+export function ifMatchFor(version: number): string {
+  if (!Number.isSafeInteger(version) || version < 1) {
+    throw new ApiError(0, "Refusing to write a task without a valid version to send as If-Match.", { version });
+  }
+  return `"v${version}"`;
+}
+
+/** Fields `PATCH .../tasks/<id>` accepts (`app/schemas.py` `TaskPatch`). */
+export interface TaskPatchBody {
+  title?: string;
+  description?: string | null;
+  status?: TaskStatus;
+  status_note?: string | null;
+  priority?: Priority | null;
+  component?: string | null;
+  proof_cmd?: string | null;
+  section?: string;
+  position?: number;
+  owner?: string | null;
+  epic_key?: string | null;
+}
+
+/** Body of `POST .../complete` (`app/schemas.py` `CompleteIn`). Every field is optional. */
+export interface CompleteTaskBody {
+  commit_sha?: string | null;
+  repo?: string | null;
+  test_summary?: string | null;
+  proof_cmd?: string | null;
+  /** The agent asserted to own the task; checked against the stored owner (409 `lease_not_held`). */
+  agent?: string | null;
+  /** Complete another agent's claimed work deliberately; must match the stored owner. */
+  on_behalf_of?: string | null;
+}
+
+/** `POST .../status`: set an explicit status, optionally with a note (stored as `status_note`). */
+export function setTaskStatus(slug: string, task: TaskRef, status: TaskStatus, note?: string | null): Promise<Task> {
+  const body: { status: TaskStatus; note?: string | null } = { status };
+  if (note !== undefined) body.note = note;
+  return writeTask("POST", slug, task, "/status", body);
+}
+
+/** `POST .../release`: drop the claim; the task goes back to `resetTo` (server default `todo`). */
+export function releaseTask(slug: string, task: TaskRef, resetTo?: TaskStatus): Promise<Task> {
+  return writeTask("POST", slug, task, "/release", resetTo === undefined ? {} : { reset_to: resetTo });
+}
+
+/** `POST .../complete`: flip to done, close the lease, record commit/proof. */
+export function completeTask(slug: string, task: TaskRef, body: CompleteTaskBody = {}): Promise<Task> {
+  return writeTask("POST", slug, task, "/complete", body);
+}
+
+/** `PATCH .../tasks/<id>`: update task fields. */
+export function patchTask(slug: string, task: TaskRef, patch: TaskPatchBody): Promise<Task> {
+  return writeTask("PATCH", slug, task, "", patch);
+}
+
+/**
+ * `/api/v1/projects/<slug>/tasks/<id>`, each part one encoded segment. A
+ * dot-only part is refused: `new URL()` folds `.`/`..` away, which would walk a
+ * write off the task route (the same guard as `taskItemPath` in `client.ts`).
+ * A part containing `/` or `\` is refused too: neither appears in a real slug
+ * or task id, and a proxy that decodes `%2F` before routing would otherwise
+ * route the write on real slashes.
+ */
+function taskWritePath(slug: string, publicId: string, suffix: string): string {
+  for (const part of [slug, publicId]) {
+    if (/^\.*$/.test(part) || /[/\\]/.test(part)) {
+      throw new ApiError(0, "Refusing to address a task with an empty, dot-only or slash-containing path segment.", { slug, publicId });
+    }
+  }
+  return `/api/v1/projects/${encodeURIComponent(slug)}/tasks/${encodeURIComponent(publicId)}${suffix}`;
+}
+
+async function writeTask(method: "POST" | "PATCH", slug: string, task: TaskRef, suffix: string, body: object): Promise<Task> {
+  // Build both before any network call, so a bad ref rejects without a request.
+  const path = taskWritePath(slug, task.public_id, suffix);
+  const ifMatch = ifMatchFor(task.version);
+  return send(method, path, body, ifMatch, false);
+}
+
+async function getToken(): Promise<string | undefined> {
+  if (isCognitoConfigured()) {
+    return getAccessToken();
+  }
+  return import.meta.env.VITE_DEV_TOKEN || undefined;
+}
+
+async function send(method: string, path: string, body: object, ifMatch: string, retried: boolean): Promise<Task> {
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+    "Content-Type": "application/json",
+    "If-Match": ifMatch,
+  };
+  const token = await getToken();
+  if (token) headers["Authorization"] = `Bearer ${token}`;
+
+  const url = new URL(path.replace(/^\//, ""), API_BASE.replace(/\/?$/, "/")).toString();
+  let response: Response;
+  try {
+    response = await fetch(url, { method, headers, body: JSON.stringify(body) });
+  } catch (cause) {
+    throw new TaskNetworkError(cause);
+  }
+
+  if (response.status === 401 && !retried && isCognitoConfigured()) {
+    if (await recoverFromUnauthorized()) {
+      return send(method, path, body, ifMatch, true);
+    }
+  }
+
+  const text = await response.text();
+  let data: unknown;
+  let parsed = true;
+  try {
+    data = text ? JSON.parse(text) : undefined;
+  } catch {
+    parsed = false;
+    data = undefined;
+  }
+
+  if (response.ok) {
+    if (!parsed) {
+      throw new ApiError(response.status, `Non-JSON response from the Spec Server API (HTTP ${response.status}).`, undefined);
+    }
+    return data as Task;
+  }
+  throw toTypedError(response.status, data, parsed);
+}
+
+function toTypedError(status: number, data: unknown, parsed: boolean): ApiError {
+  const record = typeof data === "object" && data !== null ? (data as Record<string, unknown>) : null;
+  // Same rule as `request()` in client.ts: any truthy `message`, stringified.
+  const serverMessage = record && "message" in record && record.message ? String(record.message) : null;
+  const message = serverMessage ?? (parsed ? `Request failed with status ${status}` : `HTTP ${status} (non-JSON response).`);
+  switch (status) {
+    case 412:
+      return new TaskVersionConflictError(message, data);
+    case 409:
+      return new TaskConflictError(message, data, record && typeof record.code === "string" ? record.code : null);
+    case 403:
+      return new TaskForbiddenError(message, data, !parsed);
+    case 404:
+      return new TaskNotFoundError(message, data);
+    default:
+      return new ApiError(status, message, data);
+  }
+}
