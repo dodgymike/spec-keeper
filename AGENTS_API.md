@@ -1025,6 +1025,16 @@ curl -s -X POST $B/projects/corsearch/tasks/claim-next \
 # Re-sending the identical request with the same key returns the SAME task.
 ```
 
+**The stored response commits together with the action it records, on both backends.** That holds
+for all three routes. Postgres does it in one database transaction. DynamoDB does it in the same
+`TransactWriteItems` as the claim, reservation or lease (BOARDS-PRE-2). So a timeout can never leave
+a claimed task, a reserved number or a held lease without the record that replays it. Retrying
+after a timeout replays the original response: the same task, the same number, or the original
+`201` with the same `fence` and an unchanged `expires_at`. It does not claim a second task, and it
+does not answer `200` as a re-acquire. Send the retry *after* the first attempt has failed or timed
+out, not in parallel with it. On DynamoDB, a timeout that lands inside a reservation can leave a gap
+in that namespace's sequence. It never produces a duplicate number.
+
 **`Idempotency-Key` is capped at 255 bytes, UTF-8-encoded — not characters.** One shared bound
 (`MAX_IDEMPOTENCY_KEY_BYTES` in `app/idempotency.py`), enforced by that module's
 `idempotency_key_from_request()` — the single function all three idempotency-guarded routes

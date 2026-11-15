@@ -109,6 +109,28 @@ _CLAIMABLE = {s.value for s in CLAIMABLE_STATUSES}
 _ser = TypeSerializer()
 _log = logging.getLogger(__name__)
 
+# BOARDS-PRE-2: per-candidate attempts in ``_try_claim_partition``. A candidate is
+# re-read and re-tried only when it CHANGED under us (a concurrent edit bumped its
+# version) or the cancellation was transient; a candidate that is genuinely no
+# longer claimable moves on at once. The bound keeps a hot item from pinning a call.
+_CLAIM_CANDIDATE_ATTEMPTS = 3
+# BOARDS-PRE-2: bounded retries of the idempotent lock-acquire transaction when it
+# is cancelled with ``TransactionConflict`` (another transaction in flight on the
+# same lock item) — the plain ``PutItem`` path it replaces could not see that code.
+_LOCK_TXN_ATTEMPTS = 3
+#: The ``CancellationReasons`` code a failed ``ConditionExpression`` reports.
+_CCF = "ConditionalCheckFailed"
+
+
+class _IdemReplay(Exception):
+    """Internal signal: a concurrent request with the SAME Idempotency-Key committed
+    first, so this call must replay its stored outcome instead of acting. Never
+    escapes the adapter."""
+
+    def __init__(self, outcome):
+        super().__init__("idempotency replay")
+        self.outcome = outcome
+
 
 # --------------------------------------------------------------------------- #
 # value coercion (float<->Decimal, Decimal->py, iso<->datetime)
@@ -1112,20 +1134,27 @@ class DynamoBackend:
         ttl = _DEFAULT_LEASE_TTL if lease_ttl is None else lease_ttl
         expires = _now() + timedelta(seconds=ttl)
 
-        base = self._claim_candidate(slug, agent, expires, epic=epic,
-                                     component=component, priority_max=priority_max)
-        if base is None:
+        # BOARDS-PRE-2: the idempotency record rides the claim's own
+        # TransactWriteItems (see ``_try_claim_partition``), so a fault after the
+        # claim commits can no longer leave a claimed task with no record — the
+        # retry replays instead of claiming a SECOND task.
+        idem = ((idempotency_key, serialize)
+                if idempotency_key and serialize is not None else None)
+        try:
+            won = self._claim_candidate(slug, agent, expires, epic=epic,
+                                        component=component,
+                                        priority_max=priority_max, idem=idem)
+        except _IdemReplay as replay:
+            return replay.outcome
+        if won is None:
             return IdempotentOutcome()
+        base, dto = won
         self._emit_event(slug, "claimed", agent=agent,
                          message=f"{agent} claimed {base.get('key') or base['public_id']}")
-        dto = self._dto_for(slug, base, consistent=True)
-        if idempotency_key and serialize is not None:
-            self._store_idem(slug, "claim-next", idempotency_key,
-                             serialize(dto), 200)
         return IdempotentOutcome(result=dto)
 
     def _claim_candidate(self, slug, agent, expires, *, epic, component,
-                         priority_max):
+                         priority_max, idem=None):
         exp_iso = expires.isoformat()
         now_iso = _now_iso()
 
@@ -1147,7 +1176,7 @@ class DynamoBackend:
             condition="(attribute_not_exists(#owner) OR #owner = :agent) "
                       "AND #status = :cur",
             values={":cur": "todo"},
-            forward=True,
+            forward=True, idem=idem,
         )
         if won is not None:
             return won
@@ -1166,12 +1195,28 @@ class DynamoBackend:
             extra_filter=reclaim_filter,
             condition="#status = :cur AND lease_expires_at < :now",
             values={":cur": "in_progress", ":now": now_iso},
-            forward=True,
+            forward=True, idem=idem,
         )
         return won
 
     def _try_claim_partition(self, slug, *, status, agent, exp_iso, extra_filter,
-                             condition, values, forward):
+                             condition, values, forward, idem=None):
+        """Claim the first winnable candidate of one GSI1 status partition.
+
+        Returns ``(won_base, dto)`` or ``None``; raises ``_IdemReplay`` when
+        ``idem`` (``(key, serialize)``) is given and a concurrent request with the
+        same key committed first.
+
+        BOARDS-PRE-2: the response the idempotency record stores must be exactly
+        what this claim committed, and it must be built BEFORE the write so it can
+        ride the same ``TransactWriteItems``. So each candidate is re-read
+        strongly (base + notes + commits, the one query the old post-write
+        ``_dto_for`` reload made anyway) and the conditional Update is pinned to
+        that read's ``version``. A GSI candidate is eventually consistent and may
+        be stale; the pin guarantees the stored body, the change entry and the
+        returned DTO all describe the committed item. Pinning the version cannot
+        produce a second winner: it only ADDS a conjunct to the exactly-one-winner
+        condition."""
         kwargs = {
             "IndexName": K.GSI1,
             "KeyConditionExpression": Key("GSI1PK").eq(
@@ -1185,49 +1230,84 @@ class DynamoBackend:
         base_values = {":agent": agent, ":inprog": "in_progress",
                        ":exp": exp_iso, ":now2": _now_iso(), ":one": 1}
         base_values.update(values)
+        pinned_condition = f"({condition}) AND #v = :expv"
+        upd = ("SET #status = :inprog, #owner = :agent, "
+               "lease_expires_at = :exp, updated_at = :now2, "
+               "GSI1PK = :g1pk, GSI2PK = :g2pk, GSI2SK = :g2sk ADD #v :one")
         for cand in candidates:
             pubid = cand["public_id"]
-            upd = ("SET #status = :inprog, #owner = :agent, "
-                   "lease_expires_at = :exp, updated_at = :now2, "
-                   "GSI1PK = :g1pk, GSI2PK = :g2pk, GSI2SK = :g2sk ADD #v :one")
-            vals = dict(base_values)
-            vals[":g1pk"] = K.gsi1_status_pk(slug, "in_progress")
-            vals[":g2pk"] = K.gsi2_owner_pk(slug, agent)
-            vals[":g2sk"] = K.gsi2_sk(pubid)
-            # Claim the candidate AND write its change entry all-or-nothing
-            # (UI-DELTA): the conditional Update (exactly-one-winner) rides a
-            # TransactWriteItems with the change Put, so a claim that loses the
-            # race cancels the transaction and writes NO change (the just-allocated
-            # seq is skipped — a rare, harmless gap, never a duplicate). The
-            # winner's change carries the post-claim state (in_progress, owner,
-            # bumped version) reconstructed from the candidate + the SET values.
-            seq = self._next_change_seq(slug)
-            won_base = dict(cand)
-            won_base["status"] = "in_progress"
-            won_base["owner"] = agent
-            won_base["lease_expires_at"] = exp_iso
-            won_base["updated_at"] = vals[":now2"]
-            won_base["version"] = int(_pyify(cand["version"])) + 1
-            change = self._change_item(
-                slug, seq, "task", pubid, "upsert", won_base["version"],
-                task_snapshot(self._task_dto(won_base)))
-            update_action = {"Update": {
-                "TableName": self.table_name,
-                "Key": {"PK": _ser.serialize(K.pk(slug)),
-                        "SK": _ser.serialize(K.task_sk(pubid))},
-                "UpdateExpression": upd,
-                "ConditionExpression": condition,
-                "ExpressionAttributeNames": names,
-                "ExpressionAttributeValues": {
-                    k: _ser.serialize(_ddbify(v)) for k, v in vals.items()},
-            }}
-            put_action = {"Put": {"TableName": self.table_name,
-                                  "Item": _serialize_for_txn(change)}}
-            try:
-                self._transact_raw([update_action, put_action])
-                return won_base
-            except Conflict:
-                continue  # someone else won this one -> try next candidate
+            failed_at_version = None
+            for _attempt in range(_CLAIM_CANDIDATE_ATTEMPTS):
+                try:
+                    fresh, commits, notes = self._load_task_full(
+                        slug, pubid, consistent=True)
+                except NotFound:
+                    break  # deleted since the GSI read
+                cur_v = int(_pyify(fresh["version"]))
+                if fresh.get("status") != values[":cur"] or cur_v == failed_at_version:
+                    # Left this partition, or its condition already failed at
+                    # this very version: genuinely not winnable -> next candidate.
+                    break
+                vals = dict(base_values)
+                vals[":g1pk"] = K.gsi1_status_pk(slug, "in_progress")
+                vals[":g2pk"] = K.gsi2_owner_pk(slug, agent)
+                vals[":g2sk"] = K.gsi2_sk(pubid)
+                vals[":expv"] = cur_v
+                # Claim the candidate AND write its change entry all-or-nothing
+                # (UI-DELTA): the conditional Update (exactly-one-winner) rides a
+                # TransactWriteItems with the change Put, so a claim that loses
+                # the race cancels the transaction and writes NO change (the
+                # just-allocated seq is skipped — a rare, harmless gap, never a
+                # duplicate). The winner's change carries the post-claim state
+                # (in_progress, owner, bumped version) reconstructed from the
+                # strong read + the SET values.
+                seq = self._next_change_seq(slug)
+                won_base = dict(fresh)
+                won_base["status"] = "in_progress"
+                won_base["owner"] = agent
+                won_base["lease_expires_at"] = exp_iso
+                won_base["updated_at"] = vals[":now2"]
+                won_base["version"] = cur_v + 1
+                dto = self._task_dto(won_base, commits, notes)
+                change = self._change_item(
+                    slug, seq, "task", pubid, "upsert", won_base["version"],
+                    task_snapshot(self._task_dto(won_base)))
+                actions = [
+                    {"Update": {
+                        "TableName": self.table_name,
+                        "Key": {"PK": _ser.serialize(K.pk(slug)),
+                                "SK": _ser.serialize(K.task_sk(pubid))},
+                        "UpdateExpression": upd,
+                        "ConditionExpression": pinned_condition,
+                        "ExpressionAttributeNames": names,
+                        "ExpressionAttributeValues": {
+                            k: _ser.serialize(_ddbify(v)) for k, v in vals.items()},
+                    }},
+                    {"Put": {"TableName": self.table_name,
+                             "Item": _serialize_for_txn(change)}},
+                ]
+                if idem is not None:
+                    key, serialize = idem
+                    actions.append(self._idem_put_action(
+                        slug, "claim-next", key, serialize(dto), 200))
+                try:
+                    self._transact_raw(actions)
+                    return won_base, dto
+                except Conflict as exc:
+                    if idem is not None:
+                        replay = self._idem_replay_after_cancel(
+                            slug, "claim-next", idem[0], exc, index=2)
+                        if replay is not None:
+                            raise _IdemReplay(replay) from exc
+                    reasons = getattr(exc, "cancellation_reasons", None) or []
+                    code = reasons[0].get("Code") if reasons else _CCF
+                    # A failed condition at this version: re-read once — a
+                    # concurrent edit (version moved) is retried, a lost race
+                    # (status moved) or a still-live lease breaks out above.
+                    # A transient cancellation (TransactionConflict/throttle)
+                    # leaves failed_at_version unset and simply retries.
+                    failed_at_version = cur_v if code == _CCF else None
+                    continue
         return None
 
     def complete_task(self, slug: str, ident: str, data: dict,
@@ -1967,13 +2047,33 @@ class DynamoBackend:
                 payload={"namespace": namespace, "value": value},
                 task_pubid=task_pubid,
             )
+            dto = ReservationDTO(namespace=namespace, value=value,
+                                 reserved_by=reserved_by, note=note,
+                                 created_at=_dt(now))
             # audit row + event atomically; UNIQUE(namespace,value) backstop.
+            # BOARDS-PRE-2: the idempotency record is the THIRD item of the same
+            # transaction (index 2), never a separate put after it, so a fault
+            # after the commit cannot strand a reservation with no record.
+            puts = [
+                (reservation, "attribute_not_exists(SK)", None, None),
+                (event, None, None, None),
+            ]
+            if idempotency_key and serialize is not None:
+                puts.append((self._idem_item(slug, "reserve", idempotency_key,
+                                             serialize(dto), 201),
+                             "attribute_not_exists(SK)", None, None))
             try:
-                self._transact([
-                    (reservation, "attribute_not_exists(SK)", None, None),
-                    (event, None, None, None),
-                ])
+                self._transact(puts)
             except Conflict as exc:
+                if idempotency_key and serialize is not None:
+                    # Checked FIRST: a same-key request that committed first
+                    # cancels ours at index 2 with index 0 reporting "None",
+                    # which the non-collision branch below would misreport as
+                    # a 503. This attempt's counter value becomes a gap.
+                    replay = self._idem_replay_after_cancel(
+                        slug, "reserve", idempotency_key, exc, index=2)
+                    if replay is not None:
+                        return replay
                 reasons = getattr(exc, "cancellation_reasons", None) or []
                 reservation_reason = reasons[0].get("Code") if reasons else None
                 if reasons and reservation_reason != "ConditionalCheckFailed":
@@ -1991,11 +2091,6 @@ class DynamoBackend:
                     namespace, attempt, value,
                 )
                 continue  # value already occupied by an orphaned row — retry
-            dto = ReservationDTO(namespace=namespace, value=value,
-                                 reserved_by=reserved_by, note=note,
-                                 created_at=_dt(now))
-            if idempotency_key and serialize is not None:
-                self._store_idem(slug, "reserve", idempotency_key, serialize(dto), 201)
             return IdempotentOutcome(result=dto)
 
         _log.warning(
@@ -2141,32 +2236,76 @@ class DynamoBackend:
         # ours. Of N racing callers exactly one PutItem satisfies it.
         condition = ("attribute_not_exists(PK) OR #state <> :active "
                      "OR #exp <= :now OR #holder = :holder")
-        try:
-            self.table.put_item(
-                Item=_strip_none(_ddbify(item)),
-                ConditionExpression=condition,
-                ExpressionAttributeNames={"#state": "state", "#exp": "expires_at",
-                                          "#holder": "holder"},
-                ExpressionAttributeValues=_ddbify(
-                    {":active": L.LOCK_ACTIVE, ":now": now_iso, ":holder": holder}),
-            )
-        except ClientError as exc:
-            if _is_conditional(exc):
-                cur = self._lock_item(slug, resource)
-                raise LockHeld(
-                    resource,
-                    holder=cur.get("holder") if cur else None,
-                    expires_at=_dt(cur.get("expires_at")) if cur else None,
-                    fence=int(_pyify(cur["fence"])) if cur else None,
-                ) from exc
-            raise BackendUnavailable(str(exc)) from exc  # pragma: no cover
-        except BotoCoreError as exc:  # pragma: no cover - infra
-            raise BackendUnavailable(str(exc)) from exc
-
+        cond_names = {"#state": "state", "#exp": "expires_at", "#holder": "holder"}
+        cond_values = {":active": L.LOCK_ACTIVE, ":now": now_iso, ":holder": holder}
         dto = self._lock_dto(item, now=now, is_new=not reacquire)
-        if idempotency_key and serialize is not None:
-            self._store_idem(slug, idem_endpoint, idempotency_key,
-                             serialize(dto), 201 if dto.is_new else 200)
+
+        def _held(exc):
+            cur = self._lock_item(slug, resource)
+            return LockHeld(
+                resource,
+                holder=cur.get("holder") if cur else None,
+                expires_at=_dt(cur.get("expires_at")) if cur else None,
+                fence=int(_pyify(cur["fence"])) if cur else None,
+            )
+
+        if not (idempotency_key and serialize is not None):
+            try:
+                self.table.put_item(
+                    Item=_strip_none(_ddbify(item)),
+                    ConditionExpression=condition,
+                    ExpressionAttributeNames=cond_names,
+                    ExpressionAttributeValues=_ddbify(cond_values),
+                )
+            except ClientError as exc:
+                if _is_conditional(exc):
+                    raise _held(exc) from exc
+                raise BackendUnavailable(str(exc)) from exc  # pragma: no cover
+            except BotoCoreError as exc:  # pragma: no cover - infra
+                raise BackendUnavailable(str(exc)) from exc
+        else:
+            # BOARDS-PRE-2: with an Idempotency-Key the SAME conditional Put rides
+            # a TransactWriteItems with the idempotency record (index 1), so a
+            # fault after the acquire commits can never leave a held lease with
+            # no record — the retry replays the original 201 and fence instead of
+            # re-acquiring as a 200 with a pushed-out expiry. The keyless path
+            # above is untouched (one PutItem, as before).
+            actions = [
+                {"Put": {
+                    "TableName": self.table_name,
+                    "Item": _serialize_for_txn(item),
+                    "ConditionExpression": condition,
+                    "ExpressionAttributeNames": cond_names,
+                    "ExpressionAttributeValues": {
+                        k: _ser.serialize(_ddbify(v)) for k, v in cond_values.items()},
+                }},
+                self._idem_put_action(slug, idem_endpoint, idempotency_key,
+                                      serialize(dto), 201 if dto.is_new else 200),
+            ]
+            for attempt in range(_LOCK_TXN_ATTEMPTS):
+                try:
+                    self._transact_raw(actions)
+                    break
+                except Conflict as exc:
+                    replay = self._idem_replay_after_cancel(
+                        slug, idem_endpoint, idempotency_key, exc, index=1)
+                    if replay is not None:
+                        return replay
+                    reasons = getattr(exc, "cancellation_reasons", None) or []
+                    codes = [r.get("Code") for r in reasons]
+                    if not reasons or codes[0] == _CCF:
+                        # The acquire condition itself failed: held and live by
+                        # another holder — the same 409 the PutItem path raises.
+                        raise _held(exc) from exc
+                    if "TransactionConflict" in codes and attempt + 1 < _LOCK_TXN_ATTEMPTS:
+                        # Another transaction was in flight on one of these items
+                        # (a racing acquirer). A plain PutItem would simply have
+                        # been serialised; retry so the outcome is decided by the
+                        # condition (201 or 409), not by the collision.
+                        continue
+                    raise BackendUnavailable(
+                        f"acquire_lock transact cancelled (resource={resource!r}, "
+                        f"reasons={reasons!r})") from exc
         # After the authoritative write: the lease is held whatever logging does.
         # ``prior`` is the SAME advisory read the reacquire test above used — the
         # conditional write, not this, decided the outcome (LOCK-7).
@@ -2780,27 +2919,61 @@ class DynamoBackend:
         return self._chain_step_dto(item)
 
     # ----- idempotency ------------------------------------------------- #
-    def _lookup_idem(self, slug, endpoint, key):
-        item = self._get(K.pk(slug), K.idempotency_sk(endpoint, key))
+    # BOARDS-PRE-2: there is deliberately NO standalone "store" helper any more.
+    # The record used to be a separate PutItem after the main write committed, so
+    # a timeout between the two left the effect with no record and a retry
+    # repeated it (a SECOND claimed task, a second burned number). Every guarded
+    # write now appends ``_idem_put_action`` to its OWN TransactWriteItems, the
+    # same all-or-nothing the Postgres adapter gets from one DB transaction.
+    def _lookup_idem(self, slug, endpoint, key, *, consistent=False):
+        item = self._get(K.pk(slug), K.idempotency_sk(endpoint, key),
+                         consistent=consistent)
         if item is None:
             return None
         item["response_json"] = _pyify(item.get("response_json", {}))
         return item
 
-    def _store_idem(self, slug, endpoint, key, response_json, status_code):
-        item = {
+    def _idem_item(self, slug, endpoint, key, response_json, status_code):
+        return {
             "PK": K.pk(slug), "SK": K.idempotency_sk(endpoint, key),
             "type": "idempotency", "endpoint": endpoint, "key": key,
             "response_json": response_json, "status_code": status_code,
             "created_at": _now_iso(),
         }
-        try:
-            self._put(item, condition=Attr("SK").not_exists())
-        except ClientError as exc:
-            if _is_conditional(exc):
-                return self._lookup_idem(slug, endpoint, key)
-            raise BackendUnavailable(str(exc)) from exc  # pragma: no cover
-        return item
+
+    def _idem_put_action(self, slug, endpoint, key, response_json, status_code):
+        """The idempotency record as a ``TransactWriteItems`` Put action.
+
+        Guarded by ``attribute_not_exists(SK)`` — the twin of Postgres's
+        ``uq_idempotency`` — so of two concurrent requests with the same key only
+        one transaction commits; the other is cancelled with
+        ``ConditionalCheckFailed`` at this action's index and replays the
+        winner's record (``_idem_replay_after_cancel``)."""
+        return {"Put": {
+            "TableName": self.table_name,
+            "Item": _serialize_for_txn(
+                self._idem_item(slug, endpoint, key, response_json, status_code)),
+            "ConditionExpression": "attribute_not_exists(SK)",
+        }}
+
+    def _idem_replay_after_cancel(self, slug, endpoint, key, exc, *, index):
+        """The stored outcome to replay if a cancelled transaction lost on its
+        idempotency action (at ``index``), else ``None``.
+
+        With ``CancellationReasons`` present, only a ``ConditionalCheckFailed``
+        at ``index`` counts. With them absent (a bare cancellation with no
+        per-item breakdown) a strongly-consistent lookup decides: a record that
+        exists now was committed by someone else, since this transaction wrote
+        nothing."""
+        reasons = getattr(exc, "cancellation_reasons", None) or []
+        if reasons and (index >= len(reasons)
+                        or reasons[index].get("Code") != _CCF):
+            return None
+        stored = self._lookup_idem(slug, endpoint, key, consistent=True)
+        if stored is None:
+            return None
+        return IdempotentOutcome(replay_body=stored["response_json"],
+                                 replay_status=int(stored["status_code"]))
 
     # ----- ports ------------------------------------------------------- #
     def import_spec(self, slug: str, parsed) -> dict:
