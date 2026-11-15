@@ -443,12 +443,29 @@ class DynamoBackend:
         return self._project_dto(item)
 
     def update_project(self, slug: str, patch: dict) -> ProjectDTO:
-        item = self._project_item(slug)
-        for k, v in patch.items():
-            item[k] = v
-        item["updated_at"] = _now_iso()
-        self._put(item)
-        return self._project_dto(item)
+        """BOARDS-PRE-3: ``UpdateItem`` that SETs only the patched attributes (a
+        ``None`` value REMOVEs the attribute, matching ``_strip_none`` on put), so
+        two concurrent PATCHes of different fields both persist — the Postgres
+        adapter's column-level ``UPDATE``. Same-field PATCHes stay last-writer-
+        wins on both backends (no If-Match on projects). ``attribute_exists(PK)``
+        stops a PATCH racing a DELETE from resurrecting a partial project item."""
+        upd, names, vals = _patch_update_expr(patch, _now_iso())
+        try:
+            resp = self.table.update_item(
+                Key={"PK": K.pk(slug), "SK": K.project_sk()},
+                UpdateExpression=upd,
+                ConditionExpression="attribute_exists(PK)",
+                ExpressionAttributeNames=names,
+                ExpressionAttributeValues=_ddbify(vals),
+                ReturnValues="ALL_NEW",
+            )
+        except ClientError as exc:
+            if _is_conditional(exc):
+                raise NotFound(f"Project '{slug}' not found.") from exc
+            raise BackendUnavailable(str(exc)) from exc  # pragma: no cover - infra
+        except BotoCoreError as exc:  # pragma: no cover - infra
+            raise BackendUnavailable(str(exc)) from exc
+        return self._project_dto(resp["Attributes"])
 
     def delete_project(self, slug: str) -> None:
         self._project_item(slug)  # 404 if absent
@@ -652,16 +669,81 @@ class DynamoBackend:
         return self._epic_dto(self._epic_item(slug, key))
 
     def update_epic(self, slug: str, key: str, patch: dict) -> EpicDTO:
+        """BOARDS-PRE-3: the epic Update SETs only the patched attributes, so two
+        concurrent PATCHes of different fields both persist (Postgres parity).
+
+        The change-log entry (UI-DELTA) carries a full snapshot and commits in the
+        SAME transaction, so the snapshot must describe the item as written. EVERY
+        attempt therefore pins the ``updated_at`` it read (strong read): if another
+        PATCH committed in between, the transaction cancels and we back off,
+        re-read and retry, so a committed snapshot is never built from a stale
+        read (Postgres gets the same by refreshing under the row lock). A fresh
+        change ``seq`` per attempt is REQUIRED, not waste: it is allocated after
+        that attempt's read, so seq order matches commit order; the feed tolerates
+        the gaps (a cursor is "after seq N", never "seq N+1").
+
+        Only a failed pin (``ConditionalCheckFailed`` on the Update, or a bare
+        cancellation with no reasons) or a transient (``TransactionConflict``,
+        throttling, ``ProvisionedThroughputExceeded``) is retried; any other
+        cancellation raises at once. Out of attempts: 404 if the epic is gone,
+        else 503 — retry-safe, the patch is idempotent field SETs."""
         self._project_item(slug)
-        item = self._epic_item(slug, key)
-        for k, v in patch.items():
-            item[k] = v
-        item["updated_at"] = _now_iso()
-        seq = self._next_change_seq(slug)
-        change = self._change_item(slug, seq, "epic", item["public_id"], "upsert",
-                                   None, epic_snapshot(self._epic_dto(item)))
-        self._transact([(item, None, None, None), (change, None, None, None)])
-        return self._epic_dto(item)
+        sk = K.epic_sk(key)
+        for attempt in range(_EPIC_PATCH_ATTEMPTS):
+            item = self._get(K.pk(slug), sk, consistent=True)
+            if item is None:
+                raise NotFound(f"Epic '{key}' not found.")
+            now = _now_iso()
+            upd, names, vals = _patch_update_expr(patch, now)
+            cond = "attribute_exists(PK)"
+            if "updated_at" in item:
+                cond += " AND #upd = :prev_upd"
+                vals[":prev_upd"] = item["updated_at"]
+            else:
+                cond += " AND attribute_not_exists(#upd)"
+            new = dict(item)
+            new.update(patch)
+            new["updated_at"] = now
+            new = _strip_none(new)
+            seq = self._next_change_seq(slug)
+            change = self._change_item(slug, seq, "epic", new["public_id"], "upsert",
+                                       None, epic_snapshot(self._epic_dto(new)))
+            actions = [
+                {"Update": {
+                    "TableName": self.table_name,
+                    "Key": {"PK": _ser.serialize(K.pk(slug)), "SK": _ser.serialize(sk)},
+                    "UpdateExpression": upd,
+                    "ConditionExpression": cond,
+                    "ExpressionAttributeNames": names,
+                    "ExpressionAttributeValues": {
+                        k: _ser.serialize(_ddbify(v)) for k, v in vals.items()},
+                }},
+                {"Put": {"TableName": self.table_name,
+                         "Item": _serialize_for_txn(change)}},
+            ]
+            try:
+                self._transact_raw(actions)
+            except Conflict as exc:
+                reasons = getattr(exc, "cancellation_reasons", None) or []
+                codes = [r.get("Code") for r in reasons]
+                retryable = (not reasons or codes[0] == _CCF or _TXN_CONFLICT in codes
+                             or any("Throttl" in (c or "")
+                                    or c == "ProvisionedThroughputExceeded"
+                                    for c in codes))
+                if not retryable:
+                    raise BackendUnavailable(
+                        f"Epic '{key}' update was rejected: {codes}") from exc
+                if attempt + 1 < _EPIC_PATCH_ATTEMPTS:
+                    _txn_backoff(attempt)
+                continue
+            return self._epic_dto(new)
+        if self._get(K.pk(slug), sk, consistent=True) is None:
+            raise NotFound(f"Epic '{key}' not found.")
+        _log.warning("epic PATCH out of attempts: project=%s epic=%s attempts=%d",
+                     slug, key, _EPIC_PATCH_ATTEMPTS)
+        raise BackendUnavailable(
+            f"Epic '{key}' update did not commit after {_EPIC_PATCH_ATTEMPTS} "
+            "attempts (concurrent updates); retry.")
 
     def list_epic_notes(self, slug: str, key: str) -> list[NoteDTO]:
         self._project_item(slug)
@@ -3649,6 +3731,47 @@ def _retry_txn_conflict(call, **kwargs):
                     or attempt + 1 >= _LOCK_TXN_ATTEMPTS):
                 raise
             _txn_backoff(attempt)
+
+
+# BOARDS-PRE-3: bounded optimistic retries for an epic PATCH (see update_epic).
+# Jittered backoff between attempts keeps a burst of same-epic PATCHes from
+# retrying in lockstep (measured: 12 racers, all committed within the budget).
+_EPIC_PATCH_ATTEMPTS = 8
+
+
+# Keys, index keys and identity attributes a PATCH may never name. The Marshmallow
+# ``*Patch`` schemas already reject unknown keys (422); this is defence in depth
+# should a future schema field ever collide with an internal attribute.
+_UNPATCHABLE = frozenset({"PK", "SK", "type", "public_id", "slug", "key",
+                          "created_at", "updated_at"})
+
+
+def _patch_update_expr(patch: dict, now_iso: str):
+    """Build ``(UpdateExpression, names, values)`` that SETs only the patched
+    attributes plus ``updated_at``; a ``None`` value REMOVEs the attribute (the
+    put path strips ``None``, so absence is the stored form of null). Every
+    attribute name goes through a ``#f<i>`` alias (``name``/``section``/
+    ``position`` are DynamoDB reserved words) and every value binds via
+    ``:v<i>`` — patch keys come from the Marshmallow ``*Patch`` schema and values
+    are never formatted into the expression string."""
+    names = {"#upd": "updated_at"}
+    vals = {":upd": now_iso}
+    sets = ["#upd = :upd"]
+    removes = []
+    for i, (k, v) in enumerate(patch.items()):
+        if k in _UNPATCHABLE or k.startswith("GSI"):
+            raise ValueError(f"refusing to patch reserved attribute {k!r}")
+        alias = f"#f{i}"
+        names[alias] = k
+        if v is None:
+            removes.append(alias)
+        else:
+            vals[f":v{i}"] = v
+            sets.append(f"{alias} = :v{i}")
+    expr = "SET " + ", ".join(sets)
+    if removes:
+        expr += " REMOVE " + ", ".join(removes)
+    return expr, names, vals
 
 
 def _is_conditional(exc: ClientError) -> bool:
