@@ -7055,3 +7055,64 @@ touched. No spec-server preview-env resources exist: the 3 `transient=true` ARNs
 another project's Batch compute environments and were left alone.
 
 **Branch.** `deploy/wave-7-ecc6769`, worktree `/mnt/sdb4/mike/mike/source/deploy-w7/wt`, base `main` @ `ecc6769`.
+
+## 2026-11-15 — deep-diver: BOARDS design deep-dive + backlog (Boards, client cascade, time tracking, billing, portal, telemetry seam)
+
+**Task.** Tracking task `BOARDUI-10` (`a09c8f81-0272-48e6-aeb9-4275fa50a5d9`). This was a design-only run: no app code
+changed, nothing merged. The request was a human-facing Boards section, time tracking with auto start/stop, a client
+field cascading project → epic → task, and a reports page with rates and money. Mid-run context added: the users are
+lookhere design (staff, managers and external clients), and AI agents take part and send telemetry.
+
+**Approach.**
+- Six read-only investigations ran in parallel:
+  - data-reviewer: client cascade;
+  - reliability-reviewer: timers;
+  - Explore: status history;
+  - performance-reviewer: rates and reports;
+  - architecture-reviewer: board transitions and UI reuse;
+  - security: roles, tenancy and client confinement.
+- I re-verified every P1 claim against the code myself before it went into `BOARDS_DEEPDIVE.md`.
+- spec-keeper filed the backlog from a manifest (the generated mirror `SPEC.md` was not hand-edited).
+
+**Pre-existing landmines confirmed by reading the code** (now filed as `BOARDS-PRE-1..6`):
+- L1: Postgres If-Match is read-then-write (`app/storage/postgres.py:289-322`, `:680`), so a lost update is possible.
+  DynamoDB is conditional, so the backends diverge.
+- L2: the DynamoDB idempotency record is written outside the transaction (`app/storage/dynamo.py:1064-1069`, `:2735`).
+- L3: DynamoDB project/epic PATCH does an unconditional full-item put (`dynamo.py:403-409`, `:556-568`).
+- L4: supersede destination effects differ between backends (`dynamo.py:1505-1518` vs `postgres.py:1014-1016`).
+- L5: project PATCH writes no change-log entry.
+- L7: release ignores If-Match.
+
+Also noted:
+- `claim-next` ignores `blocks` relations, so dependency-gated tasks were filed `blocked` (tag `waits-dep`) rather than
+  `todo`.
+- Events carry no from/to status, so time-in-status needs a new atomic interval log (STATUSLOG).
+
+**Backlog filed (deployed server, project `spec-server`).** 9 epics, 60 tasks, 80 `blocks` relations, plus 1 `relates`
+relation from `ACCESS-3` to `SEC-FIX-18`. 7 tasks are `todo` (ready now): `BOARDS-PRE-1`, `BOARDS-PRE-2`,
+`STATUSLOG-1`, `ACCESS-3`, `BOARDUI-1`, `BOARDUI-2`, `BOARDUI-3`. The other 53 are `blocked`: either `waits-dep`, or
+`needs-human-H<n>` awaiting decisions H1-H13, or the telemetry contract (`TELEM-1`).
+
+| Epic | Tasks |
+|---|---|
+| BOARDS-PRE | 6 |
+| STATUSLOG | 4 |
+| CLIENT | 8 |
+| ACCESS | 10 |
+| TIME | 7 |
+| BILLING | 8 |
+| BOARDUI | 9 (+ the tracking task) |
+| PORTAL | 5 |
+| TELEM | 3 |
+
+The full ref→key→public_id table is at the end of `BOARDS_DEEPDIVE.md` §14.
+
+**Consumer surface.** No consumer-facing surface changed, because no route, field or flag shipped. The design lives in
+`BOARDS_DEEPDIVE.md`, and each filed task's acceptance criterion requires its own `AGENTS_API.md`/README line.
+
+**Skipped chain steps (justification).** implementer, test-engineer, reviewer and documentation did not run because
+there was no code change. The design review gates (data, reliability, performance, architecture, security) ran as the
+six read-only investigations.
+
+**Files.** `BOARDS_DEEPDIVE.md` (new), `AGENT_LOG.md`. Branch `design/boards-deepdive`, worktree
+`/mnt/sdb4/mike/mike/source/wt-boards`, base `main` @ `f437d54`.
