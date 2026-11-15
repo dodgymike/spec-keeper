@@ -1042,6 +1042,16 @@ does not answer `200` as a re-acquire. Send the retry *after* the first attempt 
 out, not in parallel with it. On DynamoDB, a timeout that lands inside a reservation can leave a gap
 in that namespace's sequence. It never produces a duplicate number.
 
+**If two requests with the same key race anyway, the first to commit wins, on both backends** (task
+3b2f0a09). The loser's own claim, reservation or lease write is rolled back, and the loser gets the
+winner's stored response with the same status and body. Before this fix, on Postgres only, the loser
+got its own rolled-back result: a task it did not hold (still `todo`), or a reservation number that
+was then handed out again. One exception remains (task 225c74e4): on Postgres, a keyed `claim-next`
+loser that finds no other claimable task, because the winner holds the only one, answers `204`
+where DynamoDB replays the winner's `200`. So after a `204` on a retried keyed claim, re-send the
+same key once before concluding the backlog is empty. Replays carry no `ETag` header (task
+00c9e985); read `version` from the body.
+
 **`Idempotency-Key` is capped at 255 bytes, UTF-8-encoded — not characters.** One shared bound
 (`MAX_IDEMPOTENCY_KEY_BYTES` in `app/idempotency.py`), enforced by that module's
 `idempotency_key_from_request()` — the single function all three idempotency-guarded routes

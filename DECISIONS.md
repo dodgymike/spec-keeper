@@ -3040,3 +3040,17 @@ contiguity that is not promised (reliability-reviewer).
 - Single-item writes to lock items retry `TransactionConflictException` (keyless acquire, renew, release,
   break, reap). botocore does not retry that code.
 - The idempotency lookups at entry are strongly consistent.
+
+## 2026-11-15 — 3b2f0a09: Postgres same-key race loser replays the winner
+
+**Decision.** `store_idempotent` (`app/idempotency.py`) now returns `(row, won)`. On a `uq_idempotency`
+violation it rolls the session back, which undoes the caller's whole effect, and returns the winner's
+committed row with `won=False`. `claim_next`, `reserve_number` and `acquire_lock` in
+`app/storage/postgres.py` then return a replay of that row (`_replay`) and commit nothing. This matches
+the DynamoDB behaviour from BOARDS-PRE-2: the first commit wins and the loser replays the stored response.
+
+**Rejected.** Serialising same-key requests with a Postgres advisory lock before the entry lookup. It
+would also close the remaining "loser finds no candidate → 204" divergence, but it changes the claim
+path's locking and needs its own review. Filed as P1 `225c74e4-2927-4585-9f8d-b5a996b45a5f`. Narrowing
+the caught `IntegrityError` to `uq_idempotency` was deferred to `d70bd519-3c8a-4eb8-ae92-a7b1ff9e5ccd`
+to keep this change minimal; replaying is already safer than the old behaviour there.

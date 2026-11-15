@@ -203,23 +203,8 @@ def test_concurrent_claims_with_distinct_keys_never_collide(app, client, project
     assert _in_progress(client) == sorted(keys)
 
 
-def _postgres_same_key_xfail(app, request):
-    if app._backend == "postgres":
-        # Postgres' store_idempotent rolls the loser's transaction back on the
-        # unique violation but the adapter still returns the loser's own (now
-        # un-claimed / un-reserved) result. Out of scope here (postgres.py is
-        # BOARDS-PRE-1's file). Filed as P1 task
-        # 3b2f0a09-3ab8-4dc2-a156-bcc19c91b50b; removing this helper is that task's
-        # acceptance criterion.
-        request.applymarker(pytest.mark.xfail(
-            reason="Postgres same-key concurrent loser returns a rolled-back result "
-                   "(task 3b2f0a09-3ab8-4dc2-a156-bcc19c91b50b)",
-            strict=False))
-
-
 def test_concurrent_claims_with_the_same_key_claim_exactly_one(app, client,
-                                                               project, request):
-    _postgres_same_key_xfail(app, request)
+                                                               project):
     n = 6
     for i in range(n):
         client.post(TASKS, json={"title": f"t{i}", "key": f"S-{i}", "position": i})
@@ -237,8 +222,7 @@ def test_concurrent_claims_with_the_same_key_claim_exactly_one(app, client,
 
 
 def test_concurrent_reserves_with_the_same_key_record_exactly_one(app, client,
-                                                                  project, request):
-    _postgres_same_key_xfail(app, request)
+                                                                  project):
     n = 6
 
     def reserve(c, i):
@@ -268,8 +252,7 @@ def test_concurrent_keyed_lock_acquires_have_exactly_one_winner(app, client, pro
 
 
 def test_concurrent_keyed_lock_acquires_with_the_same_key_replay_one_lease(
-        app, client, project, request):
-    _postgres_same_key_xfail(app, request)
+        app, client, project):
     n = 6
 
     def acquire(c, i):
