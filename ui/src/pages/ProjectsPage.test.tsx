@@ -141,7 +141,7 @@ describe("FolderSection", () => {
       </FolderSection>,
     );
     expect(html).toContain("project-folder--drop-target");
-    expect(html).toContain("Drop to move into Unfiled");
+    expect(html).toContain("Drop into Unfiled");
     expect(html).not.toContain("style=");
   });
 });

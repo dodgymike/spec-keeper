@@ -283,6 +283,115 @@ describe("FolderSync", () => {
     expect(s.notice).toEqual({ kind: "info", text: RELOADED_MESSAGE });
   });
 
+  it("stops after a second 412: exactly 2 PUTs, reloaded notice, nothing pending", async () => {
+    const api = {
+      get: vi.fn().mockResolvedValueOnce(result(W1, 1)).mockResolvedValueOnce(result(W1, 2)),
+      put: vi.fn().mockRejectedValue(new ApiError(412, "Precondition Failed", {})),
+    };
+    const { sync } = harness(api);
+    await sync.load();
+    sync.apply({ kind: "rename", id: "a", name: "Office" });
+    await sync.flush();
+    expect(api.put).toHaveBeenCalledTimes(2);
+    expect(sync.getState()).toMatchObject({ saving: false, notice: { text: RELOADED_MESSAGE } });
+    expect(sync.getState().layout.folders[0].name).toBe("Work");
+    await sync.flush();
+    expect(api.put).toHaveBeenCalledTimes(2); // nothing left to send
+  });
+
+  it("recovers when the refetch inside the 412 branch fails (never wedged in flight)", async () => {
+    const api = {
+      get: vi
+        .fn()
+        .mockResolvedValueOnce(result(W1, 1))
+        .mockRejectedValueOnce(new ApiError(0, "Network error", undefined)),
+      put: vi
+        .fn()
+        .mockRejectedValueOnce(new ApiError(412, "Precondition Failed", {}))
+        .mockImplementation(async (folders: ProjectFolderWire[]) => result(folders, 5)),
+    };
+    const { sync } = harness(api);
+    await sync.load();
+    sync.apply({ kind: "rename", id: "a", name: "Office" });
+    await sync.flush();
+    expect(sync.getState().notice?.kind).toBe("error");
+    expect(sync.getState().layout.folders[0].name).toBe("Work");
+    sync.apply({ kind: "rename", id: "a", name: "Again" });
+    await sync.flush();
+    expect(api.put).toHaveBeenCalledTimes(2);
+    expect(sync.getState().layout.folders[0].name).toBe("Again");
+  });
+
+  it("rebases an op queued during a PUT that then hits 412", async () => {
+    const theirs: ProjectFolderWire[] = [...W1, { id: "b", name: "Home", position: 1, projects: [] }];
+    let release!: () => void;
+    const api = {
+      get: vi.fn().mockResolvedValueOnce(result(W1, 1)).mockResolvedValueOnce(result(theirs, 2)),
+      put: vi
+        .fn()
+        .mockImplementationOnce(
+          () =>
+            new Promise((_, reject) => {
+              release = () => reject(new ApiError(412, "Precondition Failed", {}));
+            }),
+        )
+        .mockImplementation(async (folders: ProjectFolderWire[]) => result(folders, 3)),
+    };
+    const { sync } = harness(api);
+    await sync.load();
+    sync.apply({ kind: "move", slug: "p2", to: "a" });
+    const first = sync.flush();
+    sync.apply({ kind: "move", slug: "p3", to: "a" }); // queued while in flight
+    release();
+    await first;
+    await sync.flush();
+    expect(api.put).toHaveBeenCalledTimes(3);
+    expect(api.put.mock.calls[2][0][0].projects).toEqual(["p1", "p2", "p3"]);
+    expect(api.put.mock.calls[2][0][1]).toMatchObject({ id: "b", name: "Home" });
+  });
+
+  it("drops queued ops too when a 412 rebase fails (one message, not two)", async () => {
+    let release!: () => void;
+    const api = {
+      get: vi.fn().mockResolvedValueOnce(result(W1, 1)).mockResolvedValueOnce(result([], 2)),
+      put: vi.fn().mockImplementationOnce(
+        () =>
+          new Promise((_, reject) => {
+            release = () => reject(new ApiError(412, "Precondition Failed", {}));
+          }),
+      ),
+    };
+    const { sync } = harness(api);
+    await sync.load();
+    sync.apply({ kind: "rename", id: "a", name: "Office" });
+    const first = sync.flush();
+    sync.apply({ kind: "move", slug: "p9", to: "a" });
+    release();
+    await first;
+    await sync.flush();
+    expect(api.put).toHaveBeenCalledTimes(1);
+    expect(sync.getState().notice).toEqual({ kind: "info", text: RELOADED_MESSAGE });
+  });
+
+  it("drops a GET that started before an edit and save completed", async () => {
+    let resolveGet!: (r: ProjectFoldersResult) => void;
+    const api = {
+      get: vi
+        .fn()
+        .mockResolvedValueOnce(result(W1, 1))
+        .mockImplementationOnce(() => new Promise((r) => (resolveGet = r))),
+      put: vi.fn().mockImplementation(async (folders: ProjectFolderWire[]) => result(folders, 2)),
+    };
+    const { sync } = harness(api);
+    await sync.load();
+    const reload = sync.load(); // starts before the edit
+    sync.apply({ kind: "rename", id: "a", name: "Office" });
+    await sync.flush();
+    resolveGet(result(W1, 1)); // stale copy arrives late
+    await reload;
+    expect(sync.getState().layout.folders[0].name).toBe("Office");
+  });
+
   it("on another error rolls back and shows a readable message", async () => {
     const api = {
       get: vi.fn().mockResolvedValue(result(W1, 1)),

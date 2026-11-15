@@ -97,26 +97,26 @@ export function validateFolderName(layout: Layout, name: string, exceptId?: stri
   }
   const lower = trimmed.toLowerCase();
   if (layout.folders.some((f) => f.id !== exceptId && f.name.trim().toLowerCase() === lower)) {
-    return `A folder named "${trimmed}" already exists.`;
+    return `A folder named “${trimmed}” already exists.`;
   }
   return null;
 }
 
 /** Whole-layout check, mirroring the server's 422 rules. Null when valid. */
 export function validateLayout(layout: Layout): string | null {
-  if (layout.folders.length > MAX_FOLDERS) return `You can have at most ${MAX_FOLDERS} folders.`;
+  if (layout.folders.length > MAX_FOLDERS) return `Folder limit reached (${MAX_FOLDERS}).`;
   const seenNames = new Set<string>();
   const seenSlugs = new Set<string>();
   for (const folder of layout.folders) {
     const trimmed = normalizeName(folder.name);
     if (trimmed.length === 0 || trimmed.length > MAX_FOLDER_NAME) {
-      return `Folder names must be 1-${MAX_FOLDER_NAME} characters.`;
+      return `Folder names must be 1–${MAX_FOLDER_NAME} characters.`;
     }
     const lower = trimmed.toLowerCase();
-    if (seenNames.has(lower)) return `A folder named "${trimmed}" already exists.`;
+    if (seenNames.has(lower)) return `A folder named “${trimmed}” already exists.`;
     seenNames.add(lower);
     for (const slug of folder.projects) {
-      if (seenSlugs.has(slug)) return `Project "${slug}" is in more than one folder.`;
+      if (seenSlugs.has(slug)) return `Project “${slug}” is in more than one folder.`;
       seenSlugs.add(slug);
     }
   }
@@ -150,7 +150,7 @@ export function folderOf(layout: Layout, slug: string): string | null {
 }
 
 export function createFolder(layout: Layout, id: string, name: string): OpResult {
-  if (layout.folders.length >= MAX_FOLDERS) return fail(`You can have at most ${MAX_FOLDERS} folders.`);
+  if (layout.folders.length >= MAX_FOLDERS) return fail(`Folder limit reached (${MAX_FOLDERS}).`);
   const error = validateFolderName(layout, name);
   if (error) return fail(error);
   return ok({ folders: [...layout.folders, { id, key: id, name: normalizeName(name), projects: [] }] });
@@ -323,8 +323,9 @@ export interface FolderState {
   noticeSeq: number;
 }
 
-export const RELOADED_MESSAGE = "Your folders changed in another tab, so they were reloaded. Your last change was not saved.";
-export const MERGED_MESSAGE = "Your folders changed in another tab. Your change was applied on top.";
+export const RELOADED_MESSAGE =
+  "Your folders changed in another tab or session and were reloaded. Your unsaved changes were discarded.";
+export const MERGED_MESSAGE = "Your folders changed in another tab or session. Your change was applied on top.";
 
 function errorStatus(error: unknown): number | undefined {
   const status = (error as { status?: unknown } | null)?.status;
@@ -334,9 +335,10 @@ function errorStatus(error: unknown): number | undefined {
 function errorText(error: unknown): string {
   const status = errorStatus(error);
   const message = error instanceof Error ? error.message : "";
-  if (status === 0) return "Could not reach the Spec Server, so your folder change was not saved.";
-  if (status === 422 && message) return `Folder change rejected: ${message}`;
-  return `Could not save your folders${message ? ` (${message})` : ""}. Your last change was undone.`;
+  // Every path through here rolls back ALL unsaved ops, so say "changes".
+  if (status === 0) return "Folder changes not saved: Spec Server unreachable. Reverted.";
+  if (status === 422 && message) return `Folder change rejected: ${message}. Reverted.`;
+  return `Folder changes not saved${message ? ` (${message})` : ""}. Reverted.`;
 }
 
 export interface FolderSyncOptions {
@@ -358,6 +360,8 @@ export class FolderSync {
   private etag = "";
   private pending: FolderOp[] = [];
   private inFlight = false;
+  /** Bumped by every local op and every save, so a GET started earlier is dropped. */
+  private generation = 0;
   private timer: unknown = null;
   private disposed = false;
   private listeners = new Set<(s: FolderState) => void>();
@@ -414,9 +418,11 @@ export class FolderSync {
    */
   async load(): Promise<void> {
     if (this.pending.length > 0 || this.inFlight) return;
+    const startedAt = this.generation;
     try {
       const result = await this.api.get();
-      if (this.pending.length > 0 || this.inFlight) return;
+      // An edit or save happened while this GET was out: its copy is older.
+      if (this.generation !== startedAt || this.pending.length > 0 || this.inFlight) return;
       this.base = fromWire(result.folders);
       this.etag = result.etag;
       this.set({ phase: "ready", layout: this.base });
@@ -429,12 +435,13 @@ export class FolderSync {
 
   /** Apply an op optimistically. Returns the validation error instead when it is refused. */
   apply(op: FolderOp): string | null {
-    if (this.state.phase !== "ready") return "Folders are not available right now.";
+    if (this.state.phase !== "ready") return "Folders unavailable.";
     const result = applyOp(this.state.layout, op);
     if (!result.ok) return result.error;
     const invalid = validateLayout(result.layout);
     if (invalid) return invalid;
     this.pending = [...this.pending, op];
+    this.generation += 1;
     this.set({ layout: result.layout, saving: true });
     this.schedule();
     return null;
@@ -473,10 +480,13 @@ export class FolderSync {
         this.etag = fresh.etag;
         attempt = rebase(this.base, sentOps);
         if (!attempt.ok) {
-          this.pending = this.pending.slice(sentOps.length);
+          // Drop every unsaved op, including any queued during the PUT: they
+          // were built on the copy that just lost, and keeping them would only
+          // fail again with a second, confusing message.
+          this.pending = [];
           this.inFlight = false;
-          this.set({ layout: this.view(), saving: this.pending.length > 0, ...this.notify("info", RELOADED_MESSAGE) });
-          if (this.pending.length > 0) this.schedule();
+          this.generation += 1;
+          this.set({ layout: this.base, saving: false, ...this.notify("info", RELOADED_MESSAGE) });
           return;
         }
         sentLayout = attempt.layout;
@@ -487,6 +497,7 @@ export class FolderSync {
       const savedLayout = carryKeys(fromWire(saved.folders), sentLayout, mapping);
       this.base = savedLayout;
       this.etag = saved.etag;
+      this.generation += 1;
       this.pending = this.pending.slice(sentOps.length).map((op) => remapOp(op, mapping));
       this.inFlight = false;
       this.set({ layout: this.view(), saving: this.pending.length > 0, ...notice });

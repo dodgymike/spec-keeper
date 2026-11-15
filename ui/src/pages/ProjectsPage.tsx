@@ -20,6 +20,7 @@ import { getState as getAuthState } from "../auth/session";
 import {
   FolderSync,
   folderOf,
+  isTempId,
   newTempId,
   reconcile,
   validateFolderName,
@@ -333,7 +334,9 @@ function readCollapsed(): Set<string> {
 
 function writeCollapsed(ids: Set<string>): void {
   try {
-    window.localStorage.setItem(collapsedStorageKey(), JSON.stringify([...ids]));
+    // Temp ids (unsaved folders) are session-only; never persist them.
+    const persisted = [...ids].filter((id) => !isTempId(id));
+    window.localStorage.setItem(collapsedStorageKey(), JSON.stringify(persisted));
   } catch {
     /* localStorage unavailable - keep the in-memory state for this session. */
   }
@@ -345,11 +348,12 @@ function projectCount(n: number): string {
 
 /** Focus the element tagged `data-focus-key` after the next render. */
 function focusKey(key: string): void {
-  // Deferred so React has committed the moved/new element first.
+  // Deferred so React has committed the moved/new element first. Matched via
+  // `dataset`, not a built selector, so no key can ever break the query.
   setTimeout(() => {
-    const selector = `[data-focus-key="${typeof CSS !== "undefined" && CSS.escape ? CSS.escape(key) : key}"]`;
-    const el = document.querySelector<HTMLElement>(selector);
-    el?.focus();
+    Array.from(document.querySelectorAll<HTMLElement>("[data-focus-key]"))
+      .find((el) => el.dataset.focusKey === key)
+      ?.focus();
   }, 0);
 }
 
@@ -399,15 +403,20 @@ export function ProjectGroups({ projects, rollups, folders, onOp, onDismissNotic
   const nameOf = (target: Target) =>
     target === null ? "Unfiled" : (allFolders.find((f) => f.id === target)?.name ?? "folder");
 
-  const toggleCollapsed = (key: string) => {
+  // Collapse state is keyed by server id (persisted). A folder not yet saved
+  // uses its render key, which survives the save, so it stays collapsed.
+  const isCollapsed = (folder: Folder) => collapsed.has(folder.id) || collapsed.has(folder.key);
+  const toggleCollapsed = (ids: string[]) => {
     setCollapsed((prev) => {
       const next = new Set(prev);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
+      if (ids.some((id) => next.has(id))) ids.forEach((id) => next.delete(id));
+      else next.add(ids[0]);
       writeCollapsed(next);
       return next;
     });
   };
+  const collapseIds = (folder: Folder) =>
+    isTempId(folder.id) ? [folder.key, folder.id] : [folder.id, folder.key];
 
   const move = (project: Project, to: Target, refocus: boolean): void => {
     if (folderOf(folders.layout, project.slug) === to) return;
@@ -439,6 +448,8 @@ export function ProjectGroups({ projects, rollups, folders, onOp, onDismissNotic
   const dropHandlers = (key: string, to: Target) => ({
     onDragOver: (e: DragEvent<HTMLElement>) => {
       if (!e.dataTransfer.types.includes(DRAG_TYPE)) return;
+      // Dropping back where the project already is would be a no-op: no target.
+      if (draggingSlug !== null && folderOf(folders.layout, draggingSlug) === to) return;
       e.preventDefault();
       e.dataTransfer.dropEffect = "move";
       if (dropTarget !== key) setDropTarget(key);
@@ -485,7 +496,8 @@ export function ProjectGroups({ projects, rollups, folders, onOp, onDismissNotic
       <div className="project-folders__toolbar">
         {creating ? (
           <FolderNameForm
-            label="New folder name"
+            label="New folder"
+            visibleLabel="Folder name"
             submitLabel="Create folder"
             initial=""
             validate={(name) => validateFolderName(folders.layout, name)}
@@ -526,8 +538,8 @@ export function ProjectGroups({ projects, rollups, folders, onOp, onDismissNotic
           key={folder.key}
           folder={folder}
           count={inFolder.length}
-          collapsed={collapsed.has(folder.id)}
-          onToggle={() => toggleCollapsed(folder.id)}
+          collapsed={isCollapsed(folder)}
+          onToggle={() => toggleCollapsed(collapseIds(folder))}
           isDropTarget={dropTarget === folder.key}
           dropProps={dropHandlers(folder.key, folder.id)}
           isFirst={index === 0}
@@ -550,14 +562,18 @@ export function ProjectGroups({ projects, rollups, folders, onOp, onDismissNotic
             const error = onOp({ kind: "delete", id: folder.id });
             announce(
               error ??
-                `Deleted folder ${folder.name}. ${projectCount(inFolder.length)} moved to Unfiled.`,
+                (inFolder.length === 0
+                  ? `Deleted folder ${folder.name}.`
+                  : `Deleted folder ${folder.name}; ${projectCount(inFolder.length)} moved to Unfiled.`),
             );
-            focusKey("new-folder");
+            // Keep focus near where the user was: the next folder, else Unfiled.
+            const next = view.folders[index + 1]?.folder.key ?? UNFILED_KEY;
+            focusKey(`folder:${next}`);
           }}
         >
           {inFolder.length === 0 ? (
             <p className="project-folder__empty">
-              No projects yet. Drag a project here, or use its &ldquo;Move to&hellip;&rdquo; button.
+              No projects. Drag one here or use Move to&hellip; on a card.
             </p>
           ) : (
             <div className="projects-page__grid">{inFolder.map(tile)}</div>
@@ -569,12 +585,12 @@ export function ProjectGroups({ projects, rollups, folders, onOp, onDismissNotic
         folder={null}
         count={view.unfiled.length}
         collapsed={collapsed.has(UNFILED_KEY)}
-        onToggle={() => toggleCollapsed(UNFILED_KEY)}
+        onToggle={() => toggleCollapsed([UNFILED_KEY])}
         isDropTarget={dropTarget === UNFILED_KEY}
         dropProps={dropHandlers(UNFILED_KEY, null)}
       >
         {view.unfiled.length === 0 ? (
-          <p className="project-folder__empty">Every project is in a folder.</p>
+          <p className="project-folder__empty">No unfiled projects.</p>
         ) : (
           <div className="projects-page__grid">{view.unfiled.map(tile)}</div>
         )}
@@ -626,6 +642,10 @@ export function FolderSection({
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const name = folder ? folder.name : "Unfiled";
   const key = folder ? folder.key : UNFILED_KEY;
+  const cancelDelete = () => {
+    setConfirmingDelete(false);
+    focusKey(`delete:${key}`);
+  };
 
   return (
     <section
@@ -636,7 +656,29 @@ export function FolderSection({
       {...dropProps}
     >
       <div className="project-folder__header">
-        {renaming && folder && onRename && validateRename ? (
+        {/* The h2 stays mounted while renaming (visually hidden) so the
+            section keeps its accessible name. */}
+        <h2 className={`project-folder__title${renaming ? " sr-only" : ""}`} id={headingId}>
+          {renaming ? (
+            name
+          ) : (
+            <button
+              type="button"
+              className="project-folder__toggle"
+              aria-expanded={!collapsed}
+              aria-controls={bodyId}
+              data-focus-key={`folder:${key}`}
+              onClick={onToggle}
+            >
+              <span className="project-folder__chevron" aria-hidden="true">
+                {collapsed ? "\u25B8" : "\u25BE"}
+              </span>
+              <span className="project-folder__name">{name}</span>
+              <span className="project-folder__count">{projectCount(count)}</span>
+            </button>
+          )}
+        </h2>
+        {renaming && folder && onRename && validateRename && (
           <FolderNameForm
             label={`Rename folder ${folder.name}`}
             submitLabel="Save"
@@ -652,23 +694,6 @@ export function FolderSection({
               focusKey(`rename:${key}`);
             }}
           />
-        ) : (
-          <h2 className="project-folder__title" id={headingId}>
-            <button
-              type="button"
-              className="project-folder__toggle"
-              aria-expanded={!collapsed}
-              aria-controls={bodyId}
-              data-focus-key={`folder:${key}`}
-              onClick={onToggle}
-            >
-              <span className="project-folder__chevron" aria-hidden="true">
-                {collapsed ? "\u25B8" : "\u25BE"}
-              </span>
-              <span className="project-folder__name">{name}</span>
-              <span className="project-folder__count">{projectCount(count)}</span>
-            </button>
-          </h2>
         )}
 
         {folder && !renaming && (
@@ -704,6 +729,8 @@ export function FolderSection({
             <button
               type="button"
               className="project-folders__button project-folders__button--danger"
+              data-focus-key={`delete:${key}`}
+              aria-expanded={confirmingDelete}
               onClick={() => setConfirmingDelete(true)}
             >
               Delete<span className="sr-only"> folder {folder.name}</span>
@@ -713,13 +740,22 @@ export function FolderSection({
       </div>
 
       {folder && confirmingDelete && (
-        <div className="project-folder__confirm" role="group" aria-label={`Confirm deleting folder ${folder.name}`}>
-          <p>
-            Delete the folder &ldquo;{folder.name}&rdquo;?{" "}
+        <div
+          className="project-folder__confirm"
+          role="group"
+          aria-label={`Confirm deleting folder ${folder.name}`}
+          aria-describedby={`${uid}-confirm`}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              e.preventDefault();
+              cancelDelete();
+            }
+          }}
+        >
+          <p id={`${uid}-confirm`}>
             {count > 0
-              ? `Its ${projectCount(count)} will move to Unfiled.`
-              : "It is empty."}{" "}
-            No projects are deleted.
+              ? `Delete folder \u201C${folder.name}\u201D? Its ${projectCount(count)} move to Unfiled. Projects are not deleted.`
+              : `Delete empty folder \u201C${folder.name}\u201D?`}
           </p>
           <div className="project-folder__confirm-actions">
             <button
@@ -732,15 +768,7 @@ export function FolderSection({
             >
               Delete folder
             </button>
-            <button
-              type="button"
-              className="project-folders__button"
-              autoFocus
-              onClick={() => setConfirmingDelete(false)}
-              onKeyDown={(e) => {
-                if (e.key === "Escape") setConfirmingDelete(false);
-              }}
-            >
+            <button type="button" className="project-folders__button" autoFocus onClick={cancelDelete}>
               Cancel
             </button>
           </div>
@@ -749,7 +777,7 @@ export function FolderSection({
 
       {isDropTarget && (
         <p className="project-folder__drop-hint" aria-hidden="true">
-          Drop to move into {name}
+          Drop into {name}
         </p>
       )}
 
@@ -762,6 +790,8 @@ export function FolderSection({
 
 interface FolderNameFormProps {
   label: string;
+  /** Show `visibleLabel` as a visible label (the accessible name stays `label`). */
+  visibleLabel?: string;
   submitLabel: string;
   initial: string;
   validate: (name: string) => string | null;
@@ -771,7 +801,15 @@ interface FolderNameFormProps {
 }
 
 /** Inline folder-name form (create / rename). Enter submits; Escape cancels. */
-export function FolderNameForm({ label, submitLabel, initial, validate, onSubmit, onCancel }: FolderNameFormProps) {
+export function FolderNameForm({
+  label,
+  visibleLabel,
+  submitLabel,
+  initial,
+  validate,
+  onSubmit,
+  onCancel,
+}: FolderNameFormProps) {
   const uid = useId();
   const [value, setValue] = useState(initial);
   const [error, setError] = useState<string | null>(null);
@@ -784,9 +822,16 @@ export function FolderNameForm({ label, submitLabel, initial, validate, onSubmit
 
   return (
     <form className="folder-name-form" onSubmit={submit}>
-      <label className="sr-only" htmlFor={`${uid}-input`}>
-        {label}
-      </label>
+      {visibleLabel ? (
+        <label className="folder-name-form__label" htmlFor={`${uid}-input`}>
+          {visibleLabel}
+          <span className="sr-only"> ({label})</span>
+        </label>
+      ) : (
+        <label className="sr-only" htmlFor={`${uid}-input`}>
+          {label}
+        </label>
+      )}
       <input
         id={`${uid}-input`}
         className="folder-name-form__input"
@@ -805,6 +850,7 @@ export function FolderNameForm({ label, submitLabel, initial, validate, onSubmit
         onKeyDown={(e: KeyboardEvent<HTMLInputElement>) => {
           if (e.key === "Escape") {
             e.preventDefault();
+            e.stopPropagation(); // cancel just this form, not an enclosing panel
             onCancel();
           }
         }}
@@ -921,11 +967,16 @@ export function MoveMenu({ project, folders, current, onMove, onCreateAndMove }:
     ...folders.map((f) => ({ to: f.id as Target, label: f.name })),
     { to: null, label: "Unfiled" },
   ];
+  const firstEnabled: Target | undefined = options.find((o) => o.to !== current)?.to;
 
   return (
     <div
       className="move-menu"
       ref={rootRef}
+      onBlur={(e) => {
+        // Tabbing out of the open panel closes it.
+        if (open && !e.currentTarget.contains(e.relatedTarget as Node | null)) close(false);
+      }}
       onKeyDown={(e) => {
         if (e.key === "Escape" && open) {
           e.preventDefault();
@@ -956,7 +1007,7 @@ export function MoveMenu({ project, folders, current, onMove, onCreateAndMove }:
                     className="move-menu__item"
                     aria-current={isCurrent ? "true" : undefined}
                     disabled={isCurrent}
-                    autoFocus={options[0].to === to}
+                    autoFocus={firstEnabled === to}
                     onClick={() => choose(to)}
                   >
                     <span className="move-menu__item-label">{label}</span>
@@ -980,10 +1031,18 @@ export function MoveMenu({ project, folders, current, onMove, onCreateAndMove }:
                     }
                     return error;
                   }}
-                  onCancel={() => setNaming(false)}
+                  onCancel={() => {
+                    setNaming(false);
+                    focusKey(`move-new:${project.slug}`);
+                  }}
                 />
               ) : (
-                <button type="button" className="move-menu__item move-menu__item--new" onClick={() => setNaming(true)}>
+                <button
+                  type="button"
+                  className="move-menu__item move-menu__item--new"
+                  data-focus-key={`move-new:${project.slug}`}
+                  onClick={() => setNaming(true)}
+                >
                   New folder&hellip;
                 </button>
               )}
