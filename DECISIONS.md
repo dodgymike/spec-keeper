@@ -3119,3 +3119,31 @@ Schema only (`clients`, `project_clients`, `client_id` on projects/epics/tasks; 
   adapters is the real check, because DynamoDB has no CHECK.
 - **`Project.id` declares `autoincrement=True` explicitly.** Once it became a member of a composite FK, SQLAlchemy stopped
   treating it as SERIAL.
+
+## 2026-11-15 — ACCESS-11: money isolation is enforced structurally, ahead of the money routes
+
+Context: H1 (above) requires that money, rate and per-person time data need billing held through
+membership of THAT project, never a bare global `spec-admins`, and that admin agents never see it.
+Task ACCESS-11 (cd050d2f-9050-432b-a748-1811e687bb14). No TIME/BILLING/PORTAL route existed when it
+was done, so it ships the enforcement mechanism and the tripwires, not per-route wiring.
+
+- **Two guard forms, one check.** `app.helpers.guard_money_blueprint(blp)` (a `before_request`
+  hook, preferred) and `@money_route()` (per view method, outermost). Both call
+  `require_project_billing` and nothing else, so there is no admin bypass and the denial is the
+  storage missing-project 404 on reads and writes, before body parsing. An explicit `perm` can only
+  raise the method-derived requirement.
+- **Three tripwires in `tests/test_money_isolation.py`, because naming alone is not a
+  classification.** (1) A blueprint registry: every registered blueprint is declared money or
+  non-money, and a money blueprint must carry the guard as its first hook. (2) A URL word walk over
+  the real app: any route with a word in `MONEY_PATH_SEGMENTS` (segments tokenised on `-_.` and
+  camelCase) must be guarded and under `/projects/<slug>`. (3) A Marshmallow field walk: no field
+  named like money or per-person time outside an explicit allow-list, so money arriving as a field
+  of an existing serializer (list rows, JSON export, feeds) is caught too.
+- **The members-list `billing` flag stays visible to global admins and managers.** It is grant
+  metadata, not an amount, and an admin needs it to revoke a grant.
+- **Admin agents are excluded by data, not by token inspection.** The pool signs in by email, so an
+  access token's `username` is the sub and the server cannot tell an agent from a human. Exclusion
+  rests on: no admin bypass, an empty-by-default `BILLING_GRANTOR_SUBS` (humans only), and
+  enrollment resetting `billing`. A use-time rule ("a spec-admins caller who is not a grantor never
+  holds billing") would change ACCESS-4's tested semantics and is filed as a P1 for a human
+  decision; it must land before `BILLING_GRANTOR_SUBS` is set in any deployed environment.

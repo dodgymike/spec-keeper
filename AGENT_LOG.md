@@ -7959,3 +7959,57 @@ was run on both backends before commit.
     DECISIONS entry no longer describe them as stale whole-item re-puts.
   - Full suite after the rebase on both backends (own DB and port, `fr-client1b-pg` :55705 and `fr-client1b-ddb`
     :8705): **1897 passed, 145 skipped, 2 xfailed, 0 failed**.
+
+## 2026-11-15 — feature-runner: ACCESS-11 money isolation on the shared server (structural guard)
+
+**Task.** ACCESS-11 (cd050d2f-9050-432b-a748-1811e687bb14, P0). Restated: make it impossible for a
+money, rate, time, report or portal route (or field) to reach a caller without billing on that
+project, including a bare global admin and an admin agent, and audit what exists today.
+Branch `agent/access-11-money-isolation`, worktree `/mnt/sdb4/mike/mike/source/wt-access11/wt`,
+base `main@25d617b`. spec-keeper moved it blocked -> in_progress (owner feature-runner) by PATCH;
+the `waits-dep` tag could not be removed (PATCH rejects `tags`).
+
+**What exists.** No TIME/BILLING/PORTAL route exists, so the acceptance criterion's per-route cases
+(rates, time entries, reports, portal settings) cannot be tested on real routes yet. Delivered the
+structural part plus stand-in routes; per-route wiring is a follow-up on each TIME/BILLING/PORTAL task.
+Audit of existing surfaces: `/export` (markdown and JSON), `/import`, `/export/diff`, `/events`,
+`/changes`, `/changes/head`, `/notes`, `/me/project-folders`, `/admin/agents/stats`, chain-runs carry
+no amount, rate or per-person time; membership writes emit no event. The members-list `billing` flag
+is kept (grant metadata; see DECISIONS.md).
+
+**Change.** `app/helpers.py`: `MONEY_PATH_SEGMENTS`, `money_route`, `guard_money_blueprint`,
+`is_money_rule`, `is_money_guarded`. New `tests/test_money_isolation.py` (72 tests). Docs below.
+No storage, model or migration change; nothing reserved.
+
+**Tests.** `TEST_BACKENDS=postgres,dynamodb`, own Postgres (127.0.0.1:55711, per-run DB
+`specserver_test_access11_<pid>`) and DynamoDB Local (127.0.0.1:8711): `tests/test_money_isolation.py`
+72 passed; the auth/membership slice (money_isolation, membership_roles, isolation, members,
+members_parity, auth) 226 passed, 1 skipped before the gate fixes. Mutation checks: swapping
+`require_project_billing` for `require_project_perm` failed 14 tests; an unconditional OPTIONS
+pass-through failed 4. Full suite on both backends: 1958 passed, 139 skipped, 2 xfailed (29m, base 25d617b).
+Rebased onto main@7f09a10 (CLIENT-1, models/storage only); the reviewed four-file diff is byte-identical
+(sha256 523427ac...) and the affected slice (money_isolation, membership_roles, clients_schema,
+isolation, members, members_parity, auth, status_intervals_schema) gave 284 passed, 9 skipped.
+
+**Gates** (all ran as spawned agents, concurrently; final verdicts on staged diff sha256 523427ac...):
+- data-reviewer: APPROVE, then APPROVE again on the final diff.
+- reliability-reviewer: CHANGES-REQUESTED (explicit options/head unguarded; exact-match segment list;
+  walk vacuous for typed converters; perm could lower) -> fixed -> APPROVE on re-verification.
+- security: CHANGES-REQUESTED (segment matcher; naming-only classification; custom OPTIONS; hook
+  order; perm lowering) -> fixed, with the admin-agent use-time rule and Lambda open-mode boot check
+  accepted as follow-ups -> APPROVE on re-verification.
+- reviewer: CHANGES-REQUESTED (field-level clause unguarded; docs out of date; nested-blueprint hook
+  lookup; scoping check) -> fixed -> APPROVE on re-verification (ran 185 passed, 1 skipped on its own
+  backends).
+- documentation: ran (AGENTS_API.md, README.md), then updated for the gate fixes.
+
+**Consumer-surface proof.**
+- `AGENTS_API.md`, existing subsection "### Project membership roles and the billing permission",
+  directly under its closing paragraph "Server code that serves money calls
+  `app.helpers.require_project_billing` ...": added "Money isolation is structural (ACCESS-11,
+  decision H1). A new money, rate, time, report or portal route MUST be guarded, or
+  `tests/test_money_isolation.py` fails:" and its bullets (guard forms, registry, word walk, field
+  tripwire, scoping, caller behaviour, audit result).
+- `README.md`, existing configuration table, row `BILLING_GRANTOR_SUBS`: added "Billing, time and
+  report routes are never visible to a bare `spec-admins` member or an admin agent (they get the
+  missing-project 404)."

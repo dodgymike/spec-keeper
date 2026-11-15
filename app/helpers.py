@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 import time
 from typing import NoReturn
@@ -541,6 +542,191 @@ def require_project_billing(slug: str, perm: str = _PERM_READ) -> None:
     require_api_key(required=perm)
     if not caller_has_project_billing(slug, perm):
         raise _StorageNotFound(f"Project '{slug}' not found.")
+
+
+# --------------------------------------------------------------------------- #
+# ACCESS-11: the money guard is STRUCTURAL, so a new route cannot forget it.
+#
+# Every route whose URL carries a word in ``MONEY_PATH_SEGMENTS`` must be guarded,
+# either by registering its whole blueprint with ``guard_money_blueprint`` (the
+# preferred form for the TIME/BILLING/PORTAL blueprints) or by decorating each
+# view method with ``money_route``. ``tests/test_money_isolation.py`` walks the
+# app's URL map and fails on any money-segment route that is neither, so the
+# omission is a red test rather than a silent leak. Both forms call
+# ``require_project_billing`` and nothing else: no admin bypass, and the denial
+# is the byte-identical missing-project 404.
+# --------------------------------------------------------------------------- #
+#: Words that mark a route as money, rate, time-entry, report or portal-billing
+#: data. ``is_money_rule`` splits every STATIC segment of a URL rule (and the
+#: options of an ``<any(...)>`` converter) into lowercase word tokens, on
+#: ``-``/``_``/``.`` and camelCase boundaries, and matches each token here: so
+#: ``time-entries``, ``time_entry``, ``billing-summary``, ``rate-cards`` and
+#: ``TimeSheet`` all count. Add to this set, never remove, when a new money word
+#: appears. The URL walk is a backstop, not the classification itself: the
+#: blueprint registry in ``tests/test_money_isolation.py`` makes every new
+#: blueprint declare money or not.
+MONEY_PATH_SEGMENTS = frozenset({
+    "amount", "amounts", "billable", "billing", "budget", "budgets", "cost",
+    "costs", "estimate", "estimates", "expense", "expenses", "hour", "hours",
+    "invoice", "invoices", "money", "payment", "payments", "portal", "price",
+    "prices", "pricing", "rate", "rates", "report", "reports", "time",
+    "timer", "timers", "timesheet", "timesheets", "worklog", "worklogs",
+})
+
+#: Attribute set on a guarded view method or a guarded blueprint.
+_MONEY_GUARD_ATTR = "__money_guarded__"
+#: Attribute on a guarded blueprint holding its guard hook (for the order check).
+_MONEY_GUARD_HOOK_ATTR = "__money_guard_hook__"
+_PERM_RANK = {_PERM_READ: 0, _PERM_WRITE: 1, _PERM_ADMIN: 2}
+
+
+def _money_perm_for_method(method: str, perm: str | None = None) -> str:
+    """Reads need ``read``; every other method needs ``write``.
+
+    An explicit ``perm`` can only RAISE that requirement, never lower it, so
+    ``money_route("read")`` on a POST still needs ``write``."""
+    derived = _PERM_READ if method in ("GET", "HEAD") else _PERM_WRITE
+    if perm is None:
+        return derived
+    if perm not in _PERM_RANK:
+        raise ValueError(f"unknown permission {perm!r}")
+    return max(perm, derived, key=_PERM_RANK.__getitem__)
+
+
+def _require_money_access(perm: str | None) -> None:
+    """Gate the CURRENT request as a money request on its ``<slug>``.
+
+    A route with no ``slug`` view arg is not project-scoped, so it cannot hold
+    a billing membership: it fails closed with the same missing-project 404."""
+    slug = (request.view_args or {}).get("slug")
+    if not slug:
+        raise _StorageNotFound("Project '' not found.")
+    require_project_billing(slug, _money_perm_for_method(request.method, perm))
+
+
+def money_route(perm: str | None = None):
+    """Decorator for one money view method (ACCESS-11).
+
+    Put it OUTERMOST (above ``@blp.arguments``/``@blp.response``) so the guard
+    runs before body parsing: a caller without billing gets the 404 whatever it
+    sends. ``perm`` defaults to ``read`` for GET/HEAD and ``write`` otherwise,
+    and can only raise that (the same holds for ``guard_money_blueprint``); an
+    unknown ``perm`` is a ``ValueError``. Money input schemas must keep
+    marshmallow's default ``unknown=RAISE`` (or require a field): the URL-walk
+    test's invalid body is what proves the decorator order, since
+    ``functools.wraps`` would copy the marker up through a wrong order."""
+    import functools
+
+    if perm is not None and perm not in _PERM_RANK:
+        raise ValueError(f"unknown permission {perm!r}")
+
+    def deco(fn):
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            _require_money_access(perm)
+            return fn(*args, **kwargs)
+        setattr(wrapper, _MONEY_GUARD_ATTR, True)
+        return wrapper
+    return deco
+
+
+def guard_money_blueprint(blp, perm: str | None = None):
+    """Guard EVERY route of ``blp`` as a money route (ACCESS-11). Returns ``blp``.
+
+    Call it BEFORE the blueprint is registered and before any other
+    ``before_request`` on it: the URL-walk test requires the guard to be the
+    blueprint's FIRST hook, so nothing can answer or read the body ahead of it.
+    A route added to the blueprint later is covered without anyone remembering
+    to decorate it. Only Flask's AUTOMATIC ``OPTIONS`` answer (CORS preflight:
+    an ``Allow`` header from the URL rule, no data, no token) passes through; a
+    view-defined ``options`` handler is guarded like any other method.
+
+    The guard checks billing on the URL's ``<slug>`` only. Every money route
+    must still look its rows up scoped to that project, never by a bare id."""
+    if perm is not None and perm not in _PERM_RANK:
+        raise ValueError(f"unknown permission {perm!r}")
+
+    def _guard():
+        rule = request.url_rule
+        if (request.method == "OPTIONS" and rule is not None
+                and getattr(rule, "provide_automatic_options", False)):
+            return None
+        _require_money_access(perm)
+        return None
+    blp.before_request(_guard)
+    setattr(blp, _MONEY_GUARD_ATTR, True)
+    setattr(blp, _MONEY_GUARD_HOOK_ATTR, _guard)
+    return blp
+
+
+_CAMEL_RE = re.compile(r"([a-z0-9])([A-Z])")
+_TOKEN_SPLIT_RE = re.compile(r"[-_.]+")
+_ANY_CONVERTER_RE = re.compile(r"^<any\((.*)\)(?::[^>]*)?>$")
+
+
+_CONVERTER_RE = re.compile(r"<[^>]*>")
+
+
+def _segment_tokens(seg: str) -> list[str]:
+    """Lowercase word tokens of one URL rule segment.
+
+    The options of an ``<any(a, b)>`` converter count as words; any other
+    converter is dropped, including one embedded in a segment such as
+    ``<cid>-billing`` or ``billing.<fmt>``."""
+    m = _ANY_CONVERTER_RE.match(seg)
+    if m:
+        words = [w.strip().strip("'\"") for w in m.group(1).split(",")]
+    else:
+        words = [_CONVERTER_RE.sub("-", seg)]
+    out: list[str] = []
+    for w in words:
+        out.extend(t for t in _TOKEN_SPLIT_RE.split(_CAMEL_RE.sub(r"\1-\2", w).lower()) if t)
+    return out
+
+
+def is_money_rule(rule) -> bool:
+    """True iff a werkzeug URL ``rule`` has a word token in ``MONEY_PATH_SEGMENTS``."""
+    return any(
+        tok in MONEY_PATH_SEGMENTS
+        for seg in rule.rule.strip("/").split("/")
+        for tok in _segment_tokens(seg)
+    )
+
+
+def is_money_guarded(app, rule) -> bool:
+    """True iff every method of ``rule`` passes the money guard.
+
+    Either the rule's blueprint was registered via ``guard_money_blueprint`` and
+    that guard is the blueprint's first ``before_request`` hook, or every
+    method's view function (MethodView method, or a plain view function)
+    carries the ``money_route`` marker. ``OPTIONS`` is exempt only when Flask
+    answers it automatically."""
+    bp_name = rule.endpoint.rpartition(".")[0]
+    bp = app.blueprints.get(bp_name) if bp_name else None
+    if bp is not None and getattr(bp, _MONEY_GUARD_ATTR, False):
+        # Flask keys a nested blueprint's hooks by its DOTTED name (the
+        # endpoint prefix), not ``bp.name``.
+        hooks = app.before_request_funcs.get(bp_name) or []
+        return bool(hooks) and hooks[0] is getattr(bp, _MONEY_GUARD_HOOK_ATTR, None)
+    view = app.view_functions.get(rule.endpoint)
+    if view is None:
+        return False
+    view_class = getattr(view, "view_class", None)
+    if view_class is None:
+        return bool(getattr(view, _MONEY_GUARD_ATTR, False))
+    # HEAD dispatches to ``get`` and Flask answers OPTIONS itself, UNLESS the
+    # view defines its own ``head``/``options``: then that method must be
+    # guarded like any other.
+    exempt = set()
+    if not hasattr(view_class, "head"):
+        exempt.add("HEAD")
+    if getattr(rule, "provide_automatic_options", False) and not hasattr(view_class, "options"):
+        exempt.add("OPTIONS")
+    methods = (rule.methods or set()) - exempt
+    return bool(methods) and all(
+        getattr(getattr(view_class, m.lower(), None), _MONEY_GUARD_ATTR, False)
+        for m in methods
+    )
 
 
 def caller_is_billing_grantor() -> bool:
