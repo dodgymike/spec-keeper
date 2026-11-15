@@ -7946,3 +7946,16 @@ was run on both backends before commit.
     queries), CLIENT-3, CLIENT-4, CLIENT-6 and CLIENT-7.
 - **For the integrator:** data-reviewer reports that ACCESS-4's branch at `d1e6093` has `j3memberbilling`
   `down_revision = i1folders`, which is two heads together with `i2stint`. Re-point it on merge.
+- **Rebase addendum (2026-11-15):** ACCESS-4 merged (`main` @ `25d617b`, which also includes BOARDS-PRE-3 and the
+  Postgres idempotency fix).
+  - Rebased. `j4clients` is re-pointed to `down_revision = j3memberbilling`, giving the single-head chain
+    `h1locks -> i1folders -> i2stint -> j3memberbilling -> j4clients`. The rollback stamp target in its docstring is
+    now `j3memberbilling`.
+  - The only conflict was `tests/test_status_intervals_schema.py`, which both branches had changed to downgrade by
+    name. Resolved to one version: a reworded comment naming both later revisions, plus this branch's
+    parent-from-script call; every assertion from both versions is kept. data-reviewer re-verified: APPROVE.
+  - `app/models.py` and `app/storage/{base,dto,keys}.py` merged with no conflict, and ACCESS-4's `billing` survives.
+  - BOARDS-PRE-3 made `update_project`/`update_epic` SET-only on DynamoDB. The `base.py` detach comment and the
+    DECISIONS entry no longer describe them as stale whole-item re-puts.
+  - Full suite after the rebase on both backends (own DB and port, `fr-client1b-pg` :55705 and `fr-client1b-ddb`
+    :8705): **1897 passed, 145 skipped, 2 xfailed, 0 failed**.

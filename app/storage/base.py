@@ -306,10 +306,10 @@ class StorageBackend(Protocol):
     #      the mark (conditioned on the token) and raise Conflict.
     # The other half of the rule: EVERY DynamoDB write whose RESULTING item names
     # client X includes ConditionCheck PCLIENT#X (exists AND not detaching) in
-    # the same TransactWriteItems. That covers whole-item re-puts that did not
-    # mean to change client_id (today's update_project/update_epic re-put a
-    # stale read), and import. Otherwise such writes must SET only the patched
-    # attributes.
+    # the same TransactWriteItems. That covers any whole-item re-put that did not
+    # mean to change client_id, and import. A write that SETs only the patched
+    # attributes and never touches client_id cannot re-introduce a detached
+    # override; since BOARDS-PRE-3 that is how update_project/update_epic write.
 
     # --- agents ---------------------------------------------------------
     def list_agents(self, slug: str) -> list[AgentDTO]: ...

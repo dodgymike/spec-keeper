@@ -3111,8 +3111,9 @@ Schema only (`clients`, `project_clients`, `client_id` on projects/epics/tasks; 
 - **Client ids in keys must be canonical uuids** (`keys._require_uuid`), the same guard as the interval keys.
 - **The DynamoDB detach race is closed by a detach mark, not a reference counter** (no TTL; ConsistentRead partition
   Query; delete conditioned on the mark). Every write whose resulting item names client X must ConditionCheck
-  `PCLIENT#X` in the same transaction. That includes today's whole-item re-puts in `update_project`/`update_epic`
-  (reliability-reviewer, data-reviewer). The protocol is recorded in `app/storage/base.py` for CLIENT-2.
+  `PCLIENT#X` in the same transaction, including any whole-item re-put and import (reliability-reviewer,
+  data-reviewer). SET-only writes that never touch `client_id`, which is how BOARDS-PRE-3 rewrote
+  `update_project`/`update_epic`, cannot re-introduce a detached override. The protocol is recorded in `app/storage/base.py` for CLIENT-2.
 - **`portal_settings` NULL means show nothing (H3), and readers fail closed per key.** A Postgres CHECK accepts only
   NULL or a JSON object. Both CHECKs (currency and portal_settings) are backstops; one shared validator called by both
   adapters is the real check, because DynamoDB has no CHECK.
