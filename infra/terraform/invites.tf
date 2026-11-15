@@ -85,7 +85,8 @@ locals {
 # "Default key that protects my DynamoDB data when no other key is defined").
 #
 # It is worth a dedicated key even though no plaintext email is stored: the table
-# holds `email_binding`, a sha256 of the invitee's email, and a code_hash — auth
+# holds `email_binding` (a peppered HMAC of the invitee's email; legacy rows: a
+# bare sha256) and a code_hash — auth
 # artifacts whose disclosure is a privacy problem even though neither is
 # reversible in bulk. A CMK gives an independent key policy + rotation, CloudTrail
 # visibility of every Decrypt/GenerateDataKey against THIS store, and the ability
@@ -93,10 +94,14 @@ locals {
 # SEC-FIX-15) and the agent-credentials CMK (cognito.tf, SEC-SECRET-1) exactly.
 # ~$1/mo for the key + rotation.
 #
-# NOT FIXED HERE, deliberately: `email_binding` is an UNSALTED sha256 of the
-# email (app/blueprints/admin.py), which is brute-forceable against a known
-# address list regardless of how the table is encrypted at rest. The CMK is the
-# at-rest half only; peppering that hash is APP code and belongs to its own task.
+# The CMK is the at-rest half only. The other half — `email_binding` was an
+# UNSALTED sha256 of the email, brute-forceable against a known address list
+# however the table is encrypted — is fixed by ACCESS-3: new bindings are
+# `h1:` + HMAC-SHA256(INVITE_PEPPER, email), see random_password.invite_pepper
+# below. Rows minted before that deploy keep their legacy hash until expires_at
+# (then TTL, ~48h lag), and PITR restore points retain legacy `email_binding` /
+# `used_email_hash` values for its ~35-day window beyond that. Do not claim the
+# old hashes are gone before then.
 #
 # The key policy grants ONLY the account-root IAM delegation (the standard
 # "govern the key via IAM" statement); every actual grantee (the PreSignUp burn
@@ -133,6 +138,38 @@ resource "aws_kms_key" "invites" {
 resource "aws_kms_alias" "invites" {
   name          = "alias/${local.name_prefix}-invites"
   target_key_id = aws_kms_key.invites.key_id
+}
+
+# ---------------------------------------------------------------------------
+# ACCESS-3 / SEC-FIX-18 — the email-binding HMAC pepper.
+#
+# ONE resource feeds BOTH consumers — the API Lambda (lambda.tf, which MINTS the
+# binding in app/blueprints/admin.py) and the PreSignUp Lambda (below, which
+# VERIFIES it) — so the two can never diverge. A divergence is SILENT: the burn's
+# generic reject message makes a pepper mismatch indistinguishable from a normal
+# "invalid invite" (INVITES_EMAIL_PII_DEEPDIVE.md §4). Mirrors
+# random_password.signup_pepper (security_secrets.tf). The value lands in tfstate
+# (the state bucket is already the trust boundary for signup_pepper) and in both
+# functions' env; it is deliberately NOT an output.
+#
+# Rotating it does NOT orphan rows — email_binding is a plain attribute,
+# code_hash is the key — but it makes every ACTIVE email-bound invite minted
+# under the old value unredeemable (generic "invalid invite", no alarm).
+# ROTATION IS ANY REPLACEMENT: taint, `-replace`, `state rm` + re-create, a
+# move into a module without a `moved {}` block, AND any edit to `length`,
+# `special` or `keepers` below. A plan line "random_password.invite_pepper must
+# be replaced" is an invite outage: STOP. Rotate only deliberately, then re-mint
+# the active bound invites (GET /api/v1/admin/invites lists them).
+# prevent_destroy blocks the accidental cases; it cannot stop a revert that
+# deletes this block — never roll back by removing it (roll back API code only).
+# ---------------------------------------------------------------------------
+resource "random_password" "invite_pepper" {
+  length  = 48
+  special = false
+
+  lifecycle {
+    prevent_destroy = true
+  }
 }
 
 # ---------------------------------------------------------------------------
@@ -302,6 +339,8 @@ resource "aws_lambda_function" "presignup" {
   environment {
     variables = {
       INVITES_TABLE = aws_dynamodb_table.invites.name
+      # ACCESS-3 — MUST be the same value the API Lambda mints with (lambda.tf).
+      INVITE_PEPPER = random_password.invite_pepper.result
     }
   }
 

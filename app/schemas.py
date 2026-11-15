@@ -1194,7 +1194,9 @@ class InviteIn(Schema):
         metadata={"description": (
             "Optional address to PIN the invite to (email-bound): only this "
             "address can redeem it. Omit for an open, admin-reviewed invite. The "
-            "address itself is never stored — only its SHA-256 hash (email_binding)."
+            "address itself is never stored — only email_binding, a keyed HMAC-SHA256 "
+            "under a server-held pepper (INVITE_PEPPER), so a leaked table cannot be "
+            "dictionary-reversed without that key. 503 if the server has no pepper."
         )},
     )
     ttl_days = fields.Int(
