@@ -367,9 +367,12 @@ def gsi5_client_sk(client_id: str) -> str:
 # ``PCLIENT#`` item itself carries ``GSI5PK=CLIENT#<id>#PROJECTS``,
 # ``GSI5SK=gsi5_sk(slug)``, so the forward and reverse views are ONE item and can
 # never disagree after a crash (no mirror item to keep in step). GSI reads are
-# eventually consistent, and an attachment can be ORPHANED: a partial
-# ``delete_project`` can remove META but strand ``PCLIENT#``, and a new project
-# reusing the slug would then appear attached to X. So the ``PCLIENT#`` item also
+# eventually consistent, and an attachment can be ORPHANED. Since d694ce14,
+# ``delete_project`` deletes ``PCLIENT#`` first and META last, so an interrupted
+# delete no longer strands one under a slug that reads as free. Two ways remain:
+# items stranded in production before that fix (f9a4a6f8), and a write racing
+# the delete (f59957e9). Either would make a new project reusing the slug
+# appear attached to X. So the ``PCLIENT#`` item also
 # stores the project's ``public_id``, and a reader that must be exact -- client
 # confinement and billing above all -- reads META and ``PCLIENT#`` together with
 # ConsistentRead (TransactGetItems or a consistent BatchGetItem) and trusts the

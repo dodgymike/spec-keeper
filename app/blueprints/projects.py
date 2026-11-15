@@ -113,7 +113,11 @@ class ProjectItem(MethodView):
 
     @blp.response(204)
     def delete(self, slug):
-        """Delete a project (cascades to its tasks)."""
+        """Delete a project and everything it owns.
+
+        A later project with the same slug does not inherit them (see
+        AGENTS_API.md for the remaining gaps). On DynamoDB the delete runs in
+        batches; after any 5xx or a timeout, repeat it until 204 or 404."""
         require_project_perm(slug, "admin")
         current_app.storage.delete_project(slug)
         return ""
