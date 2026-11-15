@@ -8085,3 +8085,85 @@ The route docstring (OpenAPI) says the same.
 - 82d52534-eb2f-46a6-b6bd-c6401164d946 (P3): folders keep deleted slugs.
 - a42fe447-df64-4b88-bf82-0f86e7b0a927 (P3): the keys-helper swap and the reverse-lookup comment
   landed here. Only the `keys.py` header note about items outside the partition remains.
+
+## 2026-11-15 — deploy-coordinator: production wave 10 (Boards wave 3) — `main` @ `b48a6f1` → API Lambda only
+
+**Authorisation.** Explicit user instruction ("build out the critical path... in waves, deploying at
+the end of each wave"), relayed by the orchestrator.
+
+**What shipped (`25d617b..b48a6f1`).**
+- CLIENT-1 `7f09a10` (task `95807377`): the Client entity schema. Dormant: no adapter implements it
+  and no routes exist. New key encoders only, with no table or GSI change. The Postgres migration
+  `j4clients` is not needed in production and was not run.
+- ACCESS-11 `0f9325f` (task `cd050d2f`): the structural money-isolation guards in `app/helpers.py`.
+  No money routes exist yet, so production behaviour is unchanged.
+- The delete-project fix `b48a6f1` (tasks `d694ce14`, `8594dcd8`): DynamoDB `delete_project` deletes
+  in ranked batches, removes META last, and has a 10 s budget. **Consumer-visible:** a DELETE can now
+  return 503 partway through, and a repeat resumes it until 204/404 (`AGENTS_API.md`, the
+  `DELETE /projects/{slug}` paragraph).
+
+**Pre-state.** api `4HrlB8Sc0wGJq14FdRkBHUGekwb9/LtgRkcJ/VJiddQ=` (wave 9, 21:33:11Z) and presignup
+`1lmLEtD5+jVp5TywXDtl+Ei2aZdRqGgo6df+8OBjO0U=`. Both match wave 9's record. The reaper schedule was
+`DISABLED`. `git diff 25d617b..b48a6f1 -- infra/ ui/` is empty.
+
+**Build.** `scripts/build_lambda.sh` gave `yEn3/b9ZLnk3C5zL1hsmri4QUq8Ma6A61fZmO3e90Us=`. A second
+build into a separate `BUILD_DIR`/`OUTPUT_ZIP` was byte-identical, so the build is deterministic.
+
+**Plan (full, `-var lambda_zip_path=<this worktree>/build/lambda.zip`): `0 to add, 2 to change,
+0 to destroy`.** That is exactly the allowed set:
+- `aws_lambda_function.app`: `source_code_hash` `4HrlB8Sc…` → `yEn3/b9Z…`, plus the known cosmetic
+  `filename` change (deploy-w9 → deploy-w10). No env change.
+- `aws_scheduler_schedule.reaper` `DISABLED -> ENABLED`, the known drift. Still undecided, so it was
+  **excluded**.
+
+Presignup and `random_password.invite_pepper` showed only refresh/read lines, no change.
+
+**Apply (targeted, from a saved planfile).**
+`terraform plan -var lambda_zip_path=… -target=aws_lambda_function.app -out=wave10.tfplan` gave
+`0 to add, 1 to change, 0 to destroy`. Then `terraform apply wave10.tfplan` gave
+`Apply complete! Resources: 0 added, 1 changed, 0 destroyed` (app modified in 34 s, at 23:23:22Z).
+
+**Hash reconciliation: none needed.** The api read back as
+`yEn3/b9ZLnk3C5zL1hsmri4QUq8Ma6A61fZmO3e90Us=` (`LastModified` 23:23:22Z, `Active`/`Successful`),
+equal to the local zip. Presignup is unchanged at `1lmLEtD5…` (`LastModified` 18:29:51Z). The reaper
+schedule is still `DISABLED`.
+
+**Post-apply plan.** `0 to add, 1 to change, 0 to destroy`; the one change is the reaper drift, so
+`-detailed-exitcode` is 2 for that reason alone. **A plain full apply would still re-enable the
+reaper**; keep using `-target` until the user decides.
+
+**Data.** Production is DynamoDB. No table or GSI changes and no migrations. No production data was
+written outside the API.
+
+**SPA.** `git diff 25d617b..b48a6f1 -- ui/` is empty, so the SPA deploy and invalidation were skipped.
+
+**SEC-DEPLOY-SMOKE (`https://api.spec.elasticninja.com`).**
+- `/readyz` **200**
+- `/openapi.json` **200** (61 paths)
+- `/api/v1/projects` with no token **401**
+- `/api/v1/projects` with an agent token **200**
+
+There was no 5xx.
+
+**Wave-specific checks.**
+- `GET /api/v1/me/project-folders` returned **200** `{"folders":[],"version":0}`.
+- `GET /api/v1/projects/spec-server/members` with an admin token (the `aws-infra` roster identity)
+  returned **200** with 21 rows, every row carrying `billing` (19 writer, 2 admin, all `false`).
+- Delete-project, on a throwaway project only (no real project was touched): as `aws-infra`,
+  created `deploy-smoke-w10-548daf` (201), added one task (201), `DELETE` → **204**, `GET` →
+  **404**. Re-created the same slug (201): tasks `[]`, epics `[]`, members = the creator's admin row
+  only, `/changes` empty at cursor 0 — nothing inherited. `DELETE` again → **204**, `GET` → **404**,
+  a repeat `DELETE` → **404**. The throwaway project no longer exists.
+- CloudWatch: 0 `ERROR`/`Traceback`/`Task timed out` log events on `spec-server-dev-api` since
+  23:23:22Z, and the `AWS/Lambda Errors` sum is 0 (30 invocations in the window).
+
+**Lease.** `deploy:prod` **fence 31**. `GET /locks` was empty beforehand. Acquired at 23:18:14Z with
+TTL 1800 granted, renewed at about 23:23:45Z (200), re-read as `active` fence 31, and released at
+**23:25:31Z** (204, `state: released`). **Credential deviation (previously authorised, see
+2026-08-15):** there is no `spec-server-infra` profile on this box, so the ambient default
+credentials were used; their account was checked against `$AWS_ACCOUNT_ID` in `.env` before any
+mutation. Cloudflare was not touched. There are no spec-server `transient=true` resources. The
+wave-9 deploy record (uncommitted in the deploy-w9 worktree) was left alone.
+
+**Branch.** `deploy/wave-10-b48a6f1`, worktree `/mnt/sdb4/mike/mike/source/deploy-w10/wt`, base
+`main` @ `b48a6f1`.
