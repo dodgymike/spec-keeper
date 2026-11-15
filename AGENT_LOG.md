@@ -7383,3 +7383,69 @@ every write."
 
 **Follow-up (not filed, trivial).** The `writeGroup` docstring and the README row cite `app/config.py:271` for
 `AUTH_GROUP_WRITE`. It is now at :329. This line reference predates the task.
+
+## 2026-11-15 — feature-runner: BOARDUI-3 extract the status board into `ui/src/components/StatusBoard.tsx` (`8c009890-32b3-4bee-8c51-b8e1cccdf47b`)
+
+**Task.** Move the epic status board out of `ProjectDetailPage.tsx` into a shared component, as a
+behaviour-preserving refactor, so the coming Boards section can reuse it. Output must be identical and the
+existing tests must pass unchanged (BOARDS_DEEPDIVE.md §12, manifest BU-3). Assigned by spec-keeper
+(`PATCH owner=feature-runner, status=in_progress`, If-Match v1).
+
+**Change (UI only).**
+- New `ui/src/components/StatusBoard.tsx` holds:
+  - `StatusBoard`, which is presentational. Its props are the heading string, the pre-filtered tasks, `now`,
+    `showClosed`/`onShowClosedChange`, `onOpenTask`, and a `controls` slot. It does the `bucketTasksByStatus`
+    bucketing.
+  - `StatusTaskCard` and `describeLease`, moved as-is.
+- New `StatusBoard.css` holds the 21 `status-board*`/`status-card*` selectors, moved verbatim. The two grouped rules
+  they shared with `epic-board*` selectors were split, with identical declarations.
+- `EpicStatusBoard` stays in the page as a thin wrapper: epic filter, heading, and "Show all tasks" via `controls`.
+- URL params, the announcer, the modal and focus return are untouched in the page.
+- `StatusTaskCard` is re-exported from the page, so `TaskDetailModal.test.tsx` passes unchanged.
+- Documented limits, left as-is because changing them would alter output or cascade:
+  - fixed element ids, so one board per page;
+  - borrowed page-level classes still styled in `ProjectDetailPage.css`.
+
+**No-behaviour-change proof.**
+- **Golden SSR.** `main` and the refactor (each with `EpicStatusBoard` sed-exported in a scratch copy) rendered 10
+  scenarios: 4 epic params × closed on/off, an empty board, and a card. The tasks covered every status, including an
+  unknown one, live/expired/missing leases, a null key, and HTML in titles. The output was byte-identical (`cmp`),
+  and was re-checked after the final edit. The reviewer independently did the same with `renderToString` and shifted
+  `useId` paths, and also got byte-identical output.
+- **Built CSS.** The same multiset of 642 (media, selector, declarations) rules, with non-moved rule order
+  unchanged. Of the order flips on rules that can match the same element, only two remain, and both are
+  inert:
+  - different-ancestor `input:focus-visible` rules with identical values;
+  - a (0,2,0) vs (0,1,0) pair that specificity decides.
+  `Card.css` still precedes `StatusBoard.css`.
+
+**Gates (spawned, concurrent).**
+- reviewer: APPROVE, explicitly verifying there is no behaviour change. Re-verified the final edit: APPROVE.
+- security: APPROVE. Its P2s were applied: no-`style=` and escaping tests, and a `controls` slot doc. Re-verified:
+  APPROVE.
+- ui-reviewer: APPROVE. Its P2s were applied: the eager-import caveat, README wording, and merged test imports.
+  Re-verified: APPROVE.
+- Optional post-approval nits were deliberately NOT applied, so the committed text is exactly what was verified.
+  They are recorded on follow-up `a7d71212`:
+  - "lazy-loading `ProjectDetailPage`" rather than "either page";
+  - "heading and column ids" rather than "Element ids".
+- data-reviewer / reliability-reviewer: not run (no storage-layer file).
+- implementer / test-engineer: done by feature-runner directly (a mechanical extraction plus a smoke test), and
+  reviewed by the gates above.
+
+**Tests.** `cd ui && npx vitest run`: 13 files, 178/178. No existing test file changed. New:
+`src/components/StatusBoard.test.tsx`, 9 tests. `npx tsc --noEmit` clean. `npm run build` OK. All runs use
+worktree-local `node_modules`.
+
+**Consumer surface.** `ui/README.md` → pre-existing `### Project detail view` → the status-board paragraph ("With an
+epic selected, ... a status board") → added after its column-order sentences: "The board is the shared,
+presentational `StatusBoard` / `StatusTaskCard` in `src/components/StatusBoard.tsx` (BOARDUI-3). ..."
+
+**Follow-ups filed.**
+- `a7d71212-2711-49fe-8ddc-2403b8ebf22e` (P2): make StatusBoard reusable. This covers:
+  - useId ids;
+  - moving the borrowed rules into StatusBoard.css;
+  - dropping the page re-export;
+  - the stale `CoordinationPage.tsx:65` comment;
+  - the heading count including hidden closed tasks.
+- `0762934d-71a0-4ba4-9d69-ca34bc1ca895` (P3): gitignore `ui/tsconfig.tsbuildinfo`.

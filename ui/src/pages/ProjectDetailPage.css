@@ -291,8 +291,7 @@
   font-size: var(--font-size-sm);
 }
 
-.epic-board__header,
-.status-board__header {
+.epic-board__header {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
@@ -395,14 +394,12 @@
   border-radius: var(--radius-sm);
 }
 
-.status-board__scroll:focus-visible,
 .epic-board__no-epic:focus-visible,
 .epic-board__search-input:focus-visible,
 .epic-board__search-clear:focus-visible,
 .epic-board__show-finished:focus-visible,
 .epic-board__finished-toggle input:focus-visible,
-.epic-card__details-summary:focus-visible,
-.status-board__closed-toggle input:focus-visible {
+.epic-card__details-summary:focus-visible {
   outline: 2px solid var(--color-accent);
   outline-offset: 2px;
 }
@@ -461,131 +458,9 @@
   overflow-y: auto;
 }
 
-/* --- Per-epic status board --- */
-
-.status-board__controls {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: var(--space-3);
-  margin-bottom: var(--space-3);
-}
-
-.status-board__closed-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-2);
-  min-height: 2rem;
-  font-size: var(--font-size-sm);
-  cursor: pointer;
-}
-
-/* Columns scroll inside this container, never the page (375px safe). */
-.status-board__scroll {
-  overflow-x: auto;
-  max-width: 100%;
-  padding-bottom: var(--space-2);
-}
-
-.status-board__columns {
-  display: grid;
-  grid-auto-flow: column;
-  /* 5 x 180px + gaps fits the 1052px content width, so Done is never clipped. */
-  grid-auto-columns: minmax(180px, 1fr);
-  gap: var(--space-4);
-}
-
-.status-board__header > h2 {
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-
-.status-board__column .epic-board__column-count {
-  background: var(--color-bg-raised);
-}
-
-.status-board__column {
-  min-width: 0;
-  background: var(--color-bg-sunken);
-  border-radius: var(--radius-lg);
-  padding: var(--space-3);
-}
-
-.status-board__list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
-}
-
-.status-card {
-  padding: 0;
-}
-
-/* The whole card is the button that opens the task-detail modal. */
-.status-card__open {
-  display: block;
-  width: 100%;
-  padding: var(--space-3);
-  border: 0;
-  border-radius: inherit;
-  background: transparent;
-  color: inherit;
-  font: inherit;
-  text-align: left;
-  cursor: pointer;
-}
-
-@media (hover: hover) {
-  .status-card:hover {
-    border-color: var(--color-accent);
-  }
-}
-
 /* Focus target when the task modal closes with no card to return to. */
 .project-detail-page__name:focus {
   outline: none;
-}
-
-/* Inset, so the board's scroll container can never clip the ring. */
-.status-card__open:focus-visible {
-  outline: 2px solid var(--color-accent);
-  outline-offset: -2px;
-}
-
-.status-card__key,
-.status-card__title {
-  display: block;
-}
-
-.status-card__key {
-  font-family: var(--font-family-mono);
-  font-size: var(--font-size-xs);
-  color: var(--color-text-muted);
-  margin-bottom: var(--space-1);
-  overflow-wrap: anywhere;
-}
-
-.status-card__title {
-  font-size: var(--font-size-sm);
-  margin-bottom: var(--space-2);
-  overflow-wrap: anywhere;
-}
-
-.status-card__meta {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-2);
-}
-
-.status-card__owner {
-  font-family: var(--font-family-mono);
-  font-size: var(--font-size-xs);
-  color: var(--color-text-muted);
-  overflow-wrap: anywhere;
 }
 
 /* --- Task list --- */
