@@ -448,6 +448,8 @@ def _provision(cfg, client, pool_id, *, agent_name: str, project_slug: str, role
 
     # Single project membership at the enrolled role (idempotent upsert). The
     # sub is the server-resolved Cognito identity, never a client-supplied value.
+    # The upsert replaces the membership whole, so billing is reset to False here
+    # (ACCESS-4): an agent principal never holds billing (decision H1).
     current_app.storage.add_member(project_slug, sub or username, agent_name, role)
     return username, password, sub
 

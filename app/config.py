@@ -226,6 +226,20 @@ class Config:
         k.strip() for k in os.environ.get("API_KEYS", "").split(",") if k.strip()
     ]
 
+    # --- Billing grantors (ACCESS-4, decision H1) ---------------------------
+    # Comma-separated VERIFIED Cognito ``sub``s that may grant the money-bearing
+    # membership: role ``manager`` or ``billing: true`` on POST /members. The
+    # caller must ALSO pass the members route's global-admin gate. EMPTY (the
+    # default) means nobody can grant them through the API: fail closed. Without
+    # this list, any spec-admins token, including an admin AGENT, could
+    # self-grant manager and read money, which H1 forbids. List only human
+    # owners, never an agent principal. The values are Cognito subs (opaque
+    # UUIDs). Keep them in gitignored config anyway, like the pool ids.
+    BILLING_GRANTOR_SUBS = frozenset(
+        s.strip() for s in os.environ.get("BILLING_GRANTOR_SUBS", "").split(",")
+        if s.strip()
+    )
+
     # --- Jira integration SSRF guard (SEC-FIX-1) -----------------------------
     # Allow-list of host suffixes a project's Jira `base_url` may target. The
     # server calls that URL server-side (transition-cache warmup + on every task
@@ -415,6 +429,8 @@ class TestConfig(Config):
     # Auth OFF in tests unless a test opts in via its own config subclass —
     # pinned here so a stray COGNITO_*/CORS_* env var can't flip the baseline.
     API_KEYS = []
+    # No billing grantors unless a test opts in (ACCESS-4), same rationale.
+    BILLING_GRANTOR_SUBS = frozenset()
     # Per-project isolation OFF by default so a stray PROJECT_ISOLATION_ENFORCED
     # env var can't flip the baseline; the ISO-4 tests set it on a subclass.
     PROJECT_ISOLATION_ENFORCED = False

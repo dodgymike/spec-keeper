@@ -55,11 +55,26 @@ _PERM_ADMIN = "admin"
 
 #: Membership role -> granted permission set (ISO-4). Mirrors the global group
 #: model so a project role grants the same permission tokens require_api_key uses.
+#: ACCESS-4 adds the lookhere human roles: ``staff`` grants exactly what
+#: ``writer`` does on every existing route, and ``manager`` the same plus the
+#: two project-scoped powers that are deliberately NOT permission tokens here:
+#: managing staff members (``authorize_members_route``) and ``billing``
+#: (``member_has_billing``). ``billing`` is kept OUT of this map on purpose. It is
+#: never a global-group permission, so it must never flow through
+#: ``require_api_key``/``require_project_perm``, where ``spec-admins`` would
+#: satisfy it.
 _ROLE_PERMISSIONS = {
     "reader": frozenset({_PERM_READ}),
     "writer": frozenset({_PERM_READ, _PERM_WRITE}),
     "admin": frozenset({_PERM_READ, _PERM_WRITE, _PERM_ADMIN}),
+    "staff": frozenset({_PERM_READ, _PERM_WRITE}),
+    "manager": frozenset({_PERM_READ, _PERM_WRITE}),
 }
+
+#: The membership role that carries billing and staff-management (ACCESS-4).
+ROLE_MANAGER = "manager"
+#: The only role a project manager (who is not a global admin) may assign (6.4).
+ROLE_STAFF = "staff"
 
 
 # --------------------------------------------------------------------------- #
@@ -98,6 +113,17 @@ def _bearer_token() -> str | None:
 
 
 def _require_cognito_jwt(cfg, issuer: str, required: str | None = None) -> None:
+    granted = _verify_cognito_caller(cfg, issuer)
+    required = required or _required_permission(cfg)
+    if required not in granted:
+        _abort_group_denied(required)
+
+
+def _verify_cognito_caller(cfg, issuer: str) -> frozenset[str]:
+    """Verify the bearer JWT and return the caller's GLOBAL permission set.
+
+    401 on a missing/invalid token. Stashes the verified claims on ``g`` and
+    applies the per-principal throttle, exactly as before the ACCESS-4 split."""
     token = _bearer_token()
     if not token:
         abort(401, message="Missing bearer token.")
@@ -107,16 +133,19 @@ def _require_cognito_jwt(cfg, issuer: str, required: str | None = None) -> None:
     # Never populated from an unverified source — only from a passed signature.
     g.cognito_claims = claims
     _enforce_principal_throttle(cfg, claims)  # SEC-DOS-2: per-sub, fail-open
-    required = required or _required_permission(cfg)
-    granted = _effective_permissions(_token_groups(claims, cfg), _group_permissions(cfg))
-    if required not in granted:
-        abort(
-            403,
-            message=(
-                f"Token's Cognito groups do not grant '{required}' "
-                "(required for this request)."
-            ),
-        )
+    return frozenset(
+        _effective_permissions(_token_groups(claims, cfg), _group_permissions(cfg))
+    )
+
+
+def _abort_group_denied(required: str) -> NoReturn:
+    abort(
+        403,
+        message=(
+            f"Token's Cognito groups do not grant '{required}' "
+            "(required for this request)."
+        ),
+    )
 
 
 def _enforce_principal_throttle(cfg, claims: dict) -> None:
@@ -422,6 +451,139 @@ def _deny_project_access(slug: str, perm: str) -> NoReturn:
     if perm == _PERM_READ:
         raise _StorageNotFound(f"Project '{slug}' not found.")
     abort(403, message="You are not a member of this project.")
+
+
+# --------------------------------------------------------------------------- #
+# ACCESS-4: the billing permission and manager-scoped member management.
+# --------------------------------------------------------------------------- #
+def _auth_is_open(cfg) -> bool:
+    """True only in the documented local-only mode: no Cognito and no API_KEYS.
+
+    Every route is already open there and no principal exists to check."""
+    return not cfg.get("COGNITO_ISSUER") and not (cfg.get("API_KEYS") or [])
+
+
+def member_has_billing(membership) -> bool:
+    """The single definition of "holds billing" for a membership record.
+
+    Billing is held iff the member's role is ``manager`` OR it carries an explicit
+    ``billing`` grant. Pure function of the stored membership. Global groups play
+    no part (decision H1)."""
+    if membership is None:
+        return False
+    return membership.role == ROLE_MANAGER or bool(getattr(membership, "billing", False))
+
+
+def _caller_membership(slug: str):
+    """The VERIFIED caller's membership of ``slug``, or None.
+
+    None when there is no verified ``sub``, the caller is not a member, or the
+    project does not exist. A missing project and a non-member are
+    indistinguishable here on purpose, so callers cannot build an existence
+    oracle from it."""
+    sub = (current_identity() or {}).get("sub")
+    if not sub:
+        return None
+    try:
+        return current_app.storage.get_membership(slug, sub)
+    except _StorageNotFound:
+        return None
+
+
+def caller_has_project_billing(slug: str, perm: str = _PERM_READ) -> bool:
+    """True iff the caller may see or touch money on project ``slug``.
+
+    This is the non-aborting predicate for serializers and exports that must drop
+    amount, rate or per-person-duration fields instead of failing the request.
+    ``require_project_billing`` is the route gate built on it.
+
+    Rules, all fail-closed:
+      * a membership of ``slug`` whose role grants ``perm`` AND that holds
+        billing (``member_has_billing``);
+      * the verified token's global groups must still grant ``perm``;
+      * global ``spec-admins`` grants NOTHING here: no bypass (decision H1);
+      * no verified identity (API_KEYS mode, a missing token) -> False.
+    The one exception is the local-only open mode (no Cognito, no API_KEYS),
+    where every route is open and there is no principal: True.
+
+    May raise ``BackendUnavailable`` (503). Never catch it to decide visibility:
+    a swallowed storage error must not grant, nor silently strip fields."""
+    cfg = current_app.config
+    if _auth_is_open(cfg):
+        return True
+    claims = getattr(g, "cognito_claims", None)
+    if not claims:
+        return False
+    granted = _effective_permissions(_token_groups(claims, cfg), _group_permissions(cfg))
+    if perm not in granted:
+        return False
+    membership = _caller_membership(slug)
+    if membership is None:
+        return False
+    if perm not in _ROLE_PERMISSIONS.get(membership.role, frozenset()):
+        return False
+    return member_has_billing(membership)
+
+
+def require_project_billing(slug: str, perm: str = _PERM_READ) -> None:
+    """Route gate for every money, rate and time-entry route (ACCESS-4/ACCESS-11).
+
+    Call it INSTEAD of ``require_project_perm``. It runs the same global group
+    gate first (401/403 exactly as ``require_api_key(required=perm)``), then
+    requires ``caller_has_project_billing(slug, perm)``. A membership that holds
+    billing is a membership, so it also covers per-project isolation. The global
+    admin bypass does NOT apply.
+
+    A denial is a 404 raised through the storage ``NotFound`` path. That body is
+    byte-identical to a genuinely missing project for reads AND writes, so a
+    caller without billing cannot tell whether the project, or its money,
+    exists."""
+    require_api_key(required=perm)
+    if not caller_has_project_billing(slug, perm):
+        raise _StorageNotFound(f"Project '{slug}' not found.")
+
+
+def caller_is_billing_grantor() -> bool:
+    """True iff the verified caller may grant ``manager`` or ``billing``.
+
+    The caller's verified ``sub`` must be in ``BILLING_GRANTOR_SUBS``. Empty by
+    default, so nobody can grant them: fail closed. A global ``spec-admins`` group
+    is NOT enough (decision H1). Open local mode -> True. API_KEYS mode has no
+    identity -> False."""
+    cfg = current_app.config
+    if _auth_is_open(cfg):
+        return True
+    sub = (current_identity() or {}).get("sub")
+    return bool(sub) and sub in (cfg.get("BILLING_GRANTOR_SUBS") or frozenset())
+
+
+def authorize_members_route(slug: str) -> str:
+    """Authorize a ``/projects/<slug>/members`` call. Returns ``"admin"`` or ``"manager"``.
+
+    * A global admin (``spec-admins``) -> ``"admin"``, exactly as before ACCESS-4.
+      Granting ``manager``/``billing`` is further restricted by the blueprint via
+      ``caller_is_billing_grantor``.
+    * Otherwise, a token whose groups grant ``write`` AND whose verified ``sub``
+      is a ``manager`` member of ``slug`` -> ``"manager"``. The blueprint then
+      limits it to staff members without billing.
+    * Anyone else -> the SAME 403 body as before ACCESS-4 ("... do not grant
+      'admin' ..."). It does not depend on whether ``slug`` exists, so no
+      existence oracle.
+
+    Open and API_KEYS modes are unchanged: ``require_api_key(required="admin")``."""
+    cfg = current_app.config
+    issuer = cfg.get("COGNITO_ISSUER")
+    if not issuer:
+        require_api_key(required=_PERM_ADMIN)
+        return "admin"
+    granted = _verify_cognito_caller(cfg, issuer)
+    if _PERM_ADMIN in granted:
+        return "admin"
+    if _PERM_WRITE in granted:
+        membership = _caller_membership(slug)
+        if membership is not None and membership.role == ROLE_MANAGER:
+            return "manager"
+    _abort_group_denied(_PERM_ADMIN)
 
 
 def get_project_or_404(slug: str) -> Project:

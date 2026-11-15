@@ -66,6 +66,7 @@ which takes priority over no auth.
 | `/admin/signups` and `/admin/signups/{email_hash}/*` (list/approve/reject) | admin (all methods) |
 | `GET`/`POST /admin/agent-enrollments`, `DELETE /admin/agent-enrollments/{token_hash}` | admin (all methods — mint/list/revoke of agent-enrollment tokens is admin-only) |
 | `POST /signup`, `GET /validate`, `GET /agent-enrollments`, `POST /agent-enrollments/preview`, `POST /agent-enrollments/redeem` | **none — always public**, in every auth mode (see above) |
+| `GET`/`POST /projects/{slug}/members`, `DELETE /projects/{slug}/members/{principal_sub}` | admin, **or** a `manager` member of `{slug}` whose groups grant write (staff members only). Writing role `manager` or `billing: true` also needs a billing grantor. See "Project membership roles and the billing permission" below |
 | `GET` / `PUT /me/project-folders` | read (both methods — every role manages its OWN layout, overriding the `write` a `PUT` would otherwise need; see "Per-user project folders" under "Optimistic locking") |
 
 A request succeeds if ANY of the caller's groups grant the required permission — e.g. a
@@ -75,6 +76,67 @@ A request succeeds if ANY of the caller's groups grant the required permission �
 a missing/wrong static key) → **401**; a valid, verified token whose groups don't grant the
 required permission → **403**. Both use the standard flask-smorest `{code, status, message}` error
 envelope.
+
+### Project membership roles and the billing permission
+
+A membership (`/projects/{slug}/members`) binds a verified Cognito `sub` to a project with a
+`role` and a `billing` flag. With `PROJECT_ISOLATION_ENFORCED` on, the role decides what a
+non-admin may do on that project. The global group gate above still applies first.
+
+| Role | Project permissions | Extra |
+|---|---|---|
+| `reader` | read | |
+| `writer` | read, write | |
+| `admin` | read, write, admin | |
+| `staff` | read, write (same as `writer` on every route today) | lookhere studio role |
+| `manager` | read, write | manages `staff` members of this project; holds **billing** |
+
+**Billing** covers money, rates and other people's time. A caller holds it on a project only
+if their membership of THAT project has role `manager` or `billing: true`, and their role and
+groups also grant the route's read or write. **A global `spec-admins` group never implies
+billing** (decision H1, `DECISIONS.md` 2026-11-15). An admin with no such membership is
+denied, even though it bypasses isolation everywhere else. A denial is a 404 identical to a
+missing project, so it does not reveal that the project or its money exists. Billing is
+enforced whether `PROJECT_ISOLATION_ENFORCED` is on or off. In `API_KEYS` mode there is no
+caller identity, so billing is always denied. In the open local mode (no auth at all) every
+route, billing included, is open.
+
+**Managing members:**
+- **Global admins** may add, update and remove any member, as before.
+- **Writing role `manager` or `billing: true`** also requires the caller's verified `sub` to be
+  listed in the server's `BILLING_GRANTOR_SUBS`. It is empty by default, so nobody can grant
+  money access through the API. A global admin (including an admin agent) therefore cannot
+  self-grant it. Revoking needs no grantor. Agent enrollment tokens can only grant
+  `reader`/`writer`/`admin`.
+- **A `manager`** whose groups grant write may list the project's members, and add, update or
+  remove **staff members without billing**. Promoting, granting billing, or touching any other
+  member is 403. On any other project a manager gets the same 403 as any non-admin. That 403
+  is the same whether or not the project exists.
+- **A manager's `GET` lists every member of the project**, including admins and agents, with
+  their role and `billing` flag. That is membership metadata, never money.
+- **`principal_sub` is 1 to 128 characters** (a Cognito `sub` is 36); anything else is 422.
+- **`POST` replaces the membership whole.** An omitted `billing` is `false`, so re-posting a
+  member without it revokes their billing grant.
+
+```bash
+# Grantor (spec-admins AND listed in BILLING_GRANTOR_SUBS) makes someone a manager:
+curl -s -X POST $B/projects/lookhere/members -H 'Content-Type: application/json' \
+  -d '{"principal_sub":"<sub>","principal_name":"Ana","role":"manager"}'
+# -> 201 {"project_slug":"lookhere","principal_sub":"<sub>","principal_name":"Ana",
+#         "role":"manager","billing":false,"created_at":"..."}
+# A manager adds a designer:
+curl -s -X POST $B/projects/lookhere/members -H 'Content-Type: application/json' \
+  -d '{"principal_sub":"<sub2>","role":"staff"}'
+# -> 201 {..., "role":"staff", "billing":false}
+# An explicit billing grant without the manager role (grantor only):
+#   {"principal_sub":"<sub3>","role":"staff","billing":true}
+# A non-grantor admin trying role manager or billing:true -> 403
+#   "Granting the manager role or the billing permission requires a billing grantor ..."
+```
+
+Server code that serves money calls `app.helpers.require_project_billing(slug, perm)` instead
+of `require_project_perm`. Serializers that must drop amount, rate or per-person-duration fields
+use `app.helpers.caller_has_project_billing(slug)`, which returns a boolean.
 
 ### Authenticating to the deployed server
 

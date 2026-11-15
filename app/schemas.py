@@ -56,7 +56,14 @@ def _jira_allowed_suffixes():
 STATUS_VALUES = [s.value for s in TaskStatus]
 PRIORITY_VALUES = [p.value for p in Priority]
 RELATION_VALUES = [r.value for r in RelationKind]
-ROLE_VALUES = ["reader", "writer", "admin"]  # project-membership roles (ISO-1)
+# Roles an AGENT can be enrolled at (ISO-1 / ONBOARD-2). Deliberately NOT widened by
+# ACCESS-4: an agent enrollment token can never mint a staff/manager membership, so
+# agent principals never reach the billing permission through enrollment.
+ROLE_VALUES = ["reader", "writer", "admin"]
+# Every project-membership role (ACCESS-4 adds the lookhere human roles). staff ==
+# writer on today's routes (read + write; own-time arrives with TIME). manager ==
+# staff + manage staff members of the project + the ``billing`` permission.
+MEMBER_ROLE_VALUES = ROLE_VALUES + ["staff", "manager"]
 # SEC-FIX-7: the allowed board sections for tasks AND epics — the same four the
 # SPEC.md parser (``specmd._section_of``) resolves to and the storage layer persists
 # (services.py / dynamo.py default to "backlog"). Previously validated on epics but
@@ -127,6 +134,9 @@ class AgentOut(Schema):
 class MemberIn(Schema):
     principal_sub = fields.Str(
         required=True,
+        # ACCESS-4: bounded, because managers can now write it and it reaches the
+        # member_change audit log. Cognito subs are 36 chars, usernames <= 128.
+        validate=validate.Length(min=1, max=128),
         metadata={"description": (
             "The principal's immutable Cognito 'sub'. Server-verified identity — "
             "callers pass the sub proven by the auth layer, never a client value."
@@ -136,7 +146,23 @@ class MemberIn(Schema):
         allow_none=True,
         metadata={"description": "Display label only (e.g. agent/user name); informational, not an identity."},
     )
-    role = fields.Str(required=True, validate=validate.OneOf(ROLE_VALUES))
+    role = fields.Str(
+        required=True, validate=validate.OneOf(MEMBER_ROLE_VALUES),
+        metadata={"description": (
+            "One of reader/writer/admin/staff/manager. manager carries the billing "
+            "permission; granting it requires a billing grantor (ACCESS-4)."
+        )},
+    )
+    billing = fields.Bool(
+        load_default=False,
+        metadata={"description": (
+            "Explicit per-project grant of the billing permission (money, rates, "
+            "other people's time), independent of role. Omitted -> false: a POST "
+            "replaces the membership whole, so re-POSTing without it REVOKES an "
+            "existing grant. Setting it requires a billing grantor. A global "
+            "spec-admins group never implies billing (decision H1)."
+        )},
+    )
 
 
 class MemberOut(Schema):
@@ -144,6 +170,10 @@ class MemberOut(Schema):
     principal_sub = fields.Str()
     principal_name = fields.Str(allow_none=True)
     role = fields.Str()
+    billing = fields.Bool(metadata={"description": (
+        "True iff this member holds an explicit billing grant. The effective "
+        "billing permission is role == manager OR billing."
+    )})
     created_at = fields.DateTime(dump_only=True)
 
 

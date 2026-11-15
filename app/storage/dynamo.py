@@ -498,6 +498,9 @@ class DynamoBackend:
             project_slug=it["project_slug"], principal_sub=it["principal_sub"],
             principal_name=it.get("principal_name"), role=it["role"],
             created_at=_dt(it["created_at"]),
+            # ACCESS-4: absent on items written before the attribute existed ->
+            # False, matching the Postgres column's server_default.
+            billing=bool(it.get("billing", False)),
         )
 
     def get_membership(self, project_slug: str, principal_sub: str) -> MemberDTO | None:
@@ -515,7 +518,8 @@ class DynamoBackend:
         return [self._member_dto(r) for r in rows]
 
     def add_member(self, project_slug: str, principal_sub: str,
-                   principal_name: str | None, role: str) -> MemberDTO:
+                   principal_name: str | None, role: str,
+                   billing: bool = False) -> MemberDTO:
         self._project_item(project_slug)
         existing = self._get(K.pk(project_slug), K.member_sk(principal_sub))
         # idempotent upsert: keep the original created_at, update role/name.
@@ -524,7 +528,7 @@ class DynamoBackend:
             "PK": K.pk(project_slug), "SK": K.member_sk(principal_sub),
             "type": "member", "project_slug": project_slug,
             "principal_sub": principal_sub, "principal_name": principal_name,
-            "role": role, "created_at": created_at,
+            "role": role, "billing": bool(billing), "created_at": created_at,
             "GSI6PK": K.gsi6_member_pk(principal_sub),
             "GSI6SK": K.gsi6_sk(project_slug),
         }

@@ -3040,3 +3040,39 @@ contiguity that is not promised (reliability-reviewer).
 - Single-item writes to lock items retry `TransactionConflictException` (keyless acquire, renew, release,
   break, reap). botocore does not retry that code.
 - The idempotency lookups at entry are strongly consistent.
+## 2026-11-15 — ACCESS-4: who may grant billing, and how billing is checked
+
+Context: H1 (above, 2026-11-15) put lookhere inside the shared server and required that money,
+rates and time data need the `billing` or `manager` permission on the project, never a bare
+global `spec-admins` group. Task ACCESS-4 (7e6dad84-697c-497b-b76f-21a62503f3de).
+
+- **Billing is a membership property, not a permission token.** A caller holds billing on a
+  project iff their membership of that project has role `manager` or `billing: true` (a new
+  boolean on `project_members`, both backends). It is kept out of `_ROLE_PERMISSIONS` so it can
+  never flow through `require_api_key`/`require_project_perm`, where `spec-admins` would satisfy
+  it. `require_project_billing` never consults the global-admin bypass, and it is enforced
+  whether or not `PROJECT_ISOLATION_ENFORCED` is on.
+- **Granting `manager` or `billing` needs a billing grantor**: the caller's verified Cognito
+  `sub` must be in the `BILLING_GRANTOR_SUBS` env list, on top of the members route's admin gate.
+  Empty by default, which means nobody (fail closed). Without this, any admin token, including
+  an admin agent, could self-grant `manager` through `POST /members`, and "never implied by
+  global admin" would be hollow. A sub allow-list was chosen over a Cognito group because a sub
+  is immutable and server-verified, and a group can be added by anyone with Cognito IAM and
+  lingers for a token lifetime after removal. The residual trust boundary is whoever can change
+  the Lambda environment. Revoking (demote, remove, or re-post without billing) needs no grantor.
+- **Managers manage staff only**: list members, and add, update or remove members where both the
+  stored and the requested membership are plain `staff` without billing (deep-dive 6.4).
+- **Agent enrollment still grants only reader/writer/admin**, so no agent can be enrolled into
+  money access.
+- **A billing denial is a 404 identical to a missing project, for reads and writes.** This
+  differs from ISO-4, where a non-member write is a 403, and is deliberate: it hides whether the
+  money exists. ACCESS-11 keeps it on every money route.
+- **`POST /members` replaces the membership whole**; an omitted `billing` is false. Re-enrollment
+  and the membership backfill therefore reset `billing` on agent memberships, which is correct
+  under H1.
+- **Open local mode (no Cognito, no API_KEYS) allows billing and grants**, like every other route
+  there. API_KEYS mode has no identity and denies both. Setting `BILLING_GRANTOR_SUBS` without
+  `COGNITO_ISSUER` refuses to boot.
+- **Known gap, filed:** the manager-scope check is read-then-write, so a race can only revoke a
+  just-made grant, never escalate. Conditional writes on both backends are a follow-up that must
+  land before `BILLING_GRANTOR_SUBS` is set in production.

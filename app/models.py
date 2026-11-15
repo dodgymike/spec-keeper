@@ -145,7 +145,12 @@ class ProjectMember(Base):
     ``principal_sub`` is the server-verified identity key (uniqueness is per
     ``(project, principal_sub)``); ``principal_name`` is an informational display
     label only. ``role`` is validated at the schema layer against
-    ``schemas.ROLE_VALUES`` (reader/writer/admin)."""
+    ``schemas.MEMBER_ROLE_VALUES`` (reader/writer/admin/staff/manager).
+
+    ``billing`` (ACCESS-4) is an EXPLICIT per-project grant of the ``billing``
+    permission, independent of ``role``. A member has billing iff
+    ``role == "manager"`` or ``billing`` is true; a global ``spec-admins`` group
+    NEVER implies it (decision H1, DECISIONS.md 2026-11-15)."""
 
     __tablename__ = "project_members"
     __table_args__ = (
@@ -162,6 +167,9 @@ class ProjectMember(Base):
     principal_sub: Mapped[str] = mapped_column(sa.Text, nullable=False)
     principal_name: Mapped[str | None] = mapped_column(sa.Text)
     role: Mapped[str] = mapped_column(sa.Text, nullable=False)
+    billing: Mapped[bool] = mapped_column(
+        sa.Boolean, nullable=False, default=False, server_default=sa.false()
+    )
     created_at: Mapped[datetime] = mapped_column(default=utcnow, nullable=False)
 
     project: Mapped["Project"] = relationship()
