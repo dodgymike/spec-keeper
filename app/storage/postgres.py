@@ -26,6 +26,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from flask import current_app, has_app_context
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import joinedload, selectinload
+from sqlalchemy.orm.exc import StaleDataError
 
 from ..extensions import db
 from ..idempotency import lookup_idempotent, store_idempotent
@@ -290,6 +291,29 @@ class PostgresBackend:
             raise NotFound(f"Project '{slug}' not found.")
         return project
 
+    @staticmethod
+    def _flush_patch(obj, not_found_msg: str) -> None:
+        """Flush a project/epic PATCH (BOARDS-PRE-3) with DynamoDB-identical
+        semantics.
+
+        * ``updated_at`` is set explicitly, so EVERY PATCH (even ``{}`` or a no-op)
+          issues an UPDATE and bumps it, as the DynamoDB ``UpdateItem`` does —
+          ``onupdate`` alone skips an UPDATE that changes nothing.
+        * That UPDATE takes the row lock, waiting for any concurrent PATCH to
+          commit. The ORM object still holds the columns as WE read them, so
+          ``refresh`` re-reads (READ COMMITTED: the other writer's committed fields
+          plus ours) before the caller builds the DTO / change-log snapshot.
+        * A row deleted between our read and our UPDATE matches 0 rows
+          (``StaleDataError``): roll back and 404, as DynamoDB's
+          ``attribute_exists(PK)`` does — never an unhandled 500."""
+        obj.updated_at = utcnow()
+        try:
+            db.session.flush()
+        except StaleDataError as exc:
+            db.session.rollback()
+            raise NotFound(not_found_msg) from exc
+        db.session.refresh(obj)
+
     def _epic(self, project_id: int, key: str) -> Epic:
         epic = db.session.execute(
             sa.select(Epic).where(Epic.project_id == project_id, Epic.key == key)
@@ -401,10 +425,13 @@ class PostgresBackend:
         return dto
 
     def update_project(self, slug: str, patch: dict) -> ProjectDTO:
+        """BOARDS-PRE-3: see ``_flush_patch`` — always bumps ``updated_at``
+        (DynamoDB parity), returns the row as committed (a concurrent writer's
+        field included), and maps a PATCH racing a DELETE to 404."""
         project = self._project(slug)
         for k, v in patch.items():
             setattr(project, k, v)
-        db.session.flush()
+        self._flush_patch(project, f"Project '{slug}' not found.")
         dto = _project_dto(project)
         db.session.commit()
         return dto
@@ -587,7 +614,9 @@ class PostgresBackend:
         epic = self._epic(project.id, key)
         for k, v in patch.items():
             setattr(epic, k, v)
-        db.session.flush()
+        # BOARDS-PRE-3: the refreshed row is what the change-log snapshot carries,
+        # so a concurrent PATCH's committed fields are never replayed away.
+        self._flush_patch(epic, f"Epic '{key}' not found.")
         dto = _epic_dto(epic)
         record_change(project.id, "epic", epic.public_id, "upsert",
                       snapshot=epic_snapshot(dto))

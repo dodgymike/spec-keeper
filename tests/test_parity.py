@@ -612,3 +612,267 @@ def test_event_task_pointer_parity(app, project):
     # The list/read path agrees with the write path on both backends.
     listed = c.get(f"{PROJ}/events?task=EV-1").get_json()
     assert [e["task_pubid"] for e in listed] == [public_id]
+
+
+# --------------------------------------------------------------------------- #
+# BOARDS-PRE-3: concurrent project / epic PATCH must not lose updates
+# --------------------------------------------------------------------------- #
+# These helpers patch the SHARED, session-scoped storage instance. They use
+# ``monkeypatch.setitem(vars(storage), ...)`` rather than ``setattr``: undoing a
+# ``setattr`` re-binds the ORIGINAL bound method as an instance attribute, which
+# would then shadow any later test's class-level spy (e.g. on ``DynamoBackend._get``).
+# ``setitem`` deletes the instance attribute on undo, restoring class lookup.
+def _rendezvous_reads(monkeypatch, app, *, pg_method, ddb_sk):
+    """Force the lost-update interleaving deterministically: the first TWO reads
+    of the target row (one per racer) wait for each other, so both racers have
+    read before either writes. Later reads (a retry) pass straight through. If an
+    implementation never reads the row before writing (DynamoDB project PATCH is
+    a bare UpdateItem), the barrier is simply never touched."""
+    barrier = threading.Barrier(2, timeout=10)
+    seen = {"n": 0, "met": 0}
+    lock = threading.Lock()
+
+    def _meet():
+        with lock:
+            seen["n"] += 1
+            first_two = seen["n"] <= 2
+        if first_two:
+            try:
+                barrier.wait()
+            except threading.BrokenBarrierError:
+                return  # timed out: the race was NOT forced; "met" stays short
+            with lock:
+                seen["met"] += 1
+
+    storage = app.storage
+    if app._backend == "postgres":
+        orig = getattr(storage, pg_method)
+
+        def wrapped(*a, **kw):
+            out = orig(*a, **kw)
+            _meet()
+            return out
+        monkeypatch.setitem(vars(storage), pg_method, wrapped)
+    else:
+        orig_get = storage._get
+
+        def wrapped_get(pk, sk, **kw):
+            out = orig_get(pk, sk, **kw)
+            if sk == ddb_sk:
+                _meet()
+            return out
+        monkeypatch.setitem(vars(storage), "_get", wrapped_get)
+    return seen
+
+
+def _run_pair(app, fns):
+    errors = []
+
+    def run(fn):
+        try:
+            with app.app_context():
+                fn()
+        except BaseException as exc:  # surface thread failures in the main thread
+            errors.append(exc)
+
+    threads = [threading.Thread(target=run, args=(fn,)) for fn in fns]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=60)
+    assert not any(t.is_alive() for t in threads), "a racer hung"
+    assert not errors, errors
+
+
+def test_concurrent_project_patch_different_fields_both_persist(app, project, monkeypatch):
+    """Two PATCHes of DIFFERENT project fields that both read before either
+    writes must both persist on BOTH backends. Before BOARDS-PRE-3 DynamoDB put
+    the whole read item back unconditionally, so the second write silently
+    reverted the first's field."""
+    c = app.test_client()
+    seen = _rendezvous_reads(monkeypatch, app, pg_method="_project", ddb_sk="META")
+    _run_pair(app, [
+        lambda: app.storage.update_project("demo", {"name": "Renamed"}),
+        lambda: app.storage.update_project("demo", {"description": "described"}),
+    ])
+    if app._backend == "postgres":
+        # The race was really forced (DynamoDB project PATCH no longer reads).
+        assert seen["met"] == 2, seen
+    body = c.get(PROJ).get_json()
+    assert body["name"] == "Renamed", body
+    assert body["description"] == "described", body
+
+
+def test_concurrent_epic_patch_different_fields_both_persist(app, project, monkeypatch):
+    """Same race for an epic, plus the change-log snapshot: the LAST upsert entry
+    for the epic must describe both fields, or a delta-sync consumer (the UI)
+    replays the lost update even though the stored row is right."""
+    c = app.test_client()
+    r = c.post(f"{PROJ}/epics", json={"key": "E1", "title": "orig"})
+    assert r.status_code == 201, r.get_json()
+    seen = _rendezvous_reads(monkeypatch, app, pg_method="_epic", ddb_sk="EPIC#E1")
+    _run_pair(app, [
+        lambda: app.storage.update_epic("demo", "E1", {"title": "retitled"}),
+        lambda: app.storage.update_epic("demo", "E1", {"section": "to_do",
+                                                       "position": 5.5}),
+    ])
+    assert seen["met"] == 2, seen  # both racers read before either wrote
+    epic = c.get(f"{PROJ}/epics/E1").get_json()
+    assert epic["title"] == "retitled", epic
+    assert epic["section"] == "to_do", epic
+    assert epic["position"] == 5.5, epic
+
+    changes = c.get(f"{PROJ}/changes?since=0").get_json()["changes"]
+    epic_changes = [ch for ch in changes if ch["entity_type"] == "epic"]
+    assert len(epic_changes) == 3, epic_changes  # create + two PATCHes
+    last = max(epic_changes, key=lambda ch: ch["seq"])["snapshot"]
+    assert (last["title"], last["section"], last["position"]) == \
+        ("retitled", "to_do", 5.5), last
+
+
+def test_patch_project_and_epic_null_and_missing(app, project):
+    """Sequential parity for the UpdateItem path: a null clears the field, an
+    unpatched field is untouched, and PATCH of a missing row is 404 (it must not
+    create a partial item) on both backends."""
+    c = app.test_client()
+    assert c.patch(PROJ, json={"description": "d"}).status_code == 200
+    r = c.patch(PROJ, json={"description": None})
+    assert r.status_code == 200, r.get_json()
+    assert r.get_json()["description"] is None
+    assert r.get_json()["name"] == "Demo"
+    assert c.get(PROJ).get_json()["description"] is None
+
+    c.post(f"{PROJ}/epics", json={"key": "E2", "title": "t", "description": "x"})
+    r = c.patch(f"{PROJ}/epics/E2", json={"description": None})
+    assert r.status_code == 200, r.get_json()
+    assert r.get_json()["description"] is None
+    assert r.get_json()["title"] == "t"
+
+    assert c.patch(f"{PROJ}/epics/NOPE", json={"title": "x"}).status_code == 404
+    assert c.get(f"{PROJ}/epics/NOPE").status_code == 404
+    assert c.patch("/api/v1/projects/nope", json={"name": "x"}).status_code == 404
+    assert c.get("/api/v1/projects/nope").status_code == 404
+
+
+def test_epic_patch_storm_final_snapshot_matches_row(app, project):
+    """N concurrent PATCHes of one epic: every one commits (no 503 at this
+    size), and the highest-seq change-log entry equals the stored row on both
+    backends — the delta feed never replays a stale epic (reliability gate)."""
+    c = app.test_client()
+    assert c.post(f"{PROJ}/epics", json={"key": "E3", "title": "t"}).status_code == 201
+    n = 8
+    fields = [{"title": f"t{i}"} if i % 3 == 0 else
+              {"description": f"d{i}"} if i % 3 == 1 else
+              {"position": float(i)} for i in range(n)]
+    barrier = threading.Barrier(n)
+
+    def make(f):
+        def fn():
+            barrier.wait(timeout=30)
+            app.storage.update_epic("demo", "E3", f)
+        return fn
+
+    _run_pair(app, [make(f) for f in fields])
+    row = c.get(f"{PROJ}/epics/E3").get_json()
+    changes = c.get(f"{PROJ}/changes?since=0").get_json()["changes"]
+    epic_changes = [ch for ch in changes if ch["entity_type"] == "epic"]
+    assert len(epic_changes) == n + 1, epic_changes
+    last = max(epic_changes, key=lambda ch: ch["seq"])["snapshot"]
+    for k in ("title", "description", "section", "position"):
+        assert last[k] == row[k], (k, last, row)
+
+
+def test_patch_unknown_or_internal_key_rejected(app, project):
+    """Patch keys reach the DynamoDB update expression as attribute names, so
+    an internal attribute must never be patchable: 422 on both backends and the
+    stored row is unchanged (security gate)."""
+    c = app.test_client()
+    c.post(f"{PROJ}/epics", json={"key": "E4", "title": "t"})
+    before_p = c.get(PROJ).get_json()
+    before_e = c.get(f"{PROJ}/epics/E4").get_json()
+    for body in ({"GSI5PK": "x"}, {"public_id": "x"}, {"slug": "other"}):
+        assert c.patch(PROJ, json=body).status_code == 422, body
+    for body in ({"type": "task"}, {"public_id": "x"}, {"key": "E9"}):
+        assert c.patch(f"{PROJ}/epics/E4", json=body).status_code == 422, body
+    assert c.get(PROJ).get_json() == before_p
+    assert c.get(f"{PROJ}/epics/E4").get_json() == before_e
+
+
+def _delete_project_after_first_read(monkeypatch, app, *, pg_method, ddb_sk):
+    """After the PATCH's first read of the target row, delete the whole project
+    from ANOTHER thread (its own app context / session) and wait for it, so the
+    PATCH's write lands on a row that no longer exists."""
+    state = {"done": False}
+
+    def _delete_now():
+        if state["done"]:
+            return
+        state["done"] = True
+
+        def run():
+            with app.app_context():
+                app.storage.delete_project("demo")
+        t = threading.Thread(target=run)
+        t.start()
+        t.join(timeout=30)
+
+    storage = app.storage
+    if app._backend == "postgres":
+        orig = getattr(storage, pg_method)
+
+        def wrapped(*a, **kw):
+            out = orig(*a, **kw)
+            _delete_now()
+            return out
+        monkeypatch.setitem(vars(storage), pg_method, wrapped)
+    else:
+        orig_get = storage._get
+
+        def wrapped_get(pk, sk, **kw):
+            out = orig_get(pk, sk, **kw)
+            if sk == ddb_sk:
+                _delete_now()
+            return out
+        monkeypatch.setitem(vars(storage), "_get", wrapped_get)
+    return state
+
+
+@pytest.mark.parametrize("target", ["project", "epic"])
+def test_patch_racing_project_delete_is_404_not_resurrected(app, project, monkeypatch,
+                                                           target):
+    """A PATCH whose row is deleted between its read and its write is 404 on
+    BOTH backends (Postgres used to 500 on StaleDataError) and leaves no partial
+    project/epic behind (reviewer gate)."""
+    from app.storage.errors import NotFound
+    c = app.test_client()
+    c.post(f"{PROJ}/epics", json={"key": "E5", "title": "t"})
+    if target == "project":
+        if app._backend == "dynamodb":
+            # A bare UpdateItem has no read to interleave with: delete first.
+            app.storage.delete_project("demo")
+        else:
+            _delete_project_after_first_read(monkeypatch, app, pg_method="_project",
+                                             ddb_sk="META")
+        call = lambda: app.storage.update_project("demo", {"name": "x"})  # noqa: E731
+    else:
+        _delete_project_after_first_read(monkeypatch, app, pg_method="_epic",
+                                         ddb_sk="EPIC#E5")
+        call = lambda: app.storage.update_epic("demo", "E5", {"title": "x"})  # noqa: E731
+    with app.app_context(), pytest.raises(NotFound):
+        call()
+    monkeypatch.undo()
+    assert c.get(PROJ).status_code == 404
+    assert c.get(f"{PROJ}/epics/E5").status_code == 404
+
+
+def test_empty_project_patch_bumps_updated_at(app, project):
+    """An empty / no-op PATCH bumps ``updated_at`` on both backends (Postgres's
+    ``onupdate`` alone skipped an UPDATE that changed nothing)."""
+    c = app.test_client()
+    before = c.get(PROJ).get_json()["updated_at"]
+    time.sleep(0.01)
+    r = c.patch(PROJ, json={})
+    assert r.status_code == 200, r.get_json()
+    assert r.get_json()["updated_at"] > before
+    r2 = c.patch(PROJ, json={"name": "Demo"})  # same value as stored
+    assert r2.get_json()["updated_at"] > r.get_json()["updated_at"]

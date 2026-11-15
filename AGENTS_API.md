@@ -581,6 +581,10 @@ curl -s -H 'Content-Type: application/json' \
 `If-Match` is optional (lenient for single-agent use) but recommended whenever you read-then-write.
 The check is atomic on both backends: among concurrent writers sending the same `If-Match`, exactly one succeeds and the rest get 412, so re-read and retry. Until BOARDS-PRE-7 and BOARDS-PRE-8 land, on the DynamoDB backend the loser of a concurrent `/complete` may see 409 `already_complete`, and an unconditional (no `If-Match`) write that loses a race may see 412, so treat 412 as "re-read and retry" even when you sent no `If-Match`.
 
+### Projects and epics — no version, `If-Match` ignored
+
+Projects and epics carry no `version`/ETag and ignore `If-Match` (never 412). `PATCH` on `/projects/{slug}` and `/projects/{slug}/epics/{key}` is field-level on both backends: concurrent PATCHes of different fields both persist. Concurrent PATCHes of the same field are last-writer-wins, so a read-modify-write of one field by several agents is not protected. Every project PATCH, even an empty one, bumps the project's `updated_at`. A PATCH racing a project DELETE returns 404 and never recreates the row (epics have no DELETE route; they go with their project). The change-log snapshot an epic PATCH writes to `GET .../changes` always includes a concurrent PATCH's committed fields. A 503 on an epic PATCH usually means it lost repeated races to other PATCHes of the same epic; it is safe to retry. On DynamoDB, those retries can leave gaps in the change `seq`; follow the cursor, never `seq + 1`.
+
 ### Per-user project folders (`/me/project-folders`) — `If-Match` is REQUIRED here
 
 Each caller has ONE private folder layout grouping the projects they can see (the dashboard's

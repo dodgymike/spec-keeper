@@ -7797,3 +7797,25 @@ resources: the `transient=true` resources in the region belong to `birdup` and w
 
 **Branch.** `deploy/wave-8-fbcb65c`, worktree `/mnt/sdb4/mike/mike/source/deploy-w8/wt`, base `main`
 @ `fbcb65c`.
+
+## 2026-11-15 — feature-runner: BOARDS-PRE-3 project/epic PATCH no longer loses concurrent updates (`9f63515d-7192-45bc-bb4a-fe7266b5e461`)
+
+**Task.** DynamoDB project and epic PATCH put the whole read item back unconditionally, so concurrent PATCHes of different fields lost one (BOARDS_DEEPDIVE.md §3 L3).
+
+**Change.** DynamoDB `update_project` is now a single UpdateItem. It SETs only the patched attributes (a null REMOVEs) under `attribute_exists(PK)`. DynamoDB `update_epic` does a strong read and then a TransactWriteItems: an Update that SETs only the patched attributes, pinned on the `updated_at` it read, plus the change-log Put. It retries on a failed pin or a transient error with jittered backoff, up to 8 attempts. When attempts run out it returns 404 if the epic is gone, otherwise 503. Any other cancellation is a 503 straight away. Postgres gained `_flush_patch`: it sets `updated_at` explicitly so every PATCH bumps it, refreshes so the change-log snapshot includes a concurrent writer's committed fields, and maps StaleDataError (a PATCH racing a project DELETE) to 404 where it used to be a 500. The Postgres file was outside the task's listed files. The reviewer accepted it as in scope because the parity race test failed on Postgres.
+
+**Tests.** New race tests in tests/test_parity.py run on both backends. Eight of them fail against main's adapters. The full suite passed on Postgres and DynamoDB Local, each with its own database and port: 1772 passed, 138 skipped, 2 xfailed.
+
+**Gates.**
+- Security: APPROVE, re-verified on the final code.
+- Reliability-reviewer: CHANGES-REQUESTED, then re-verified APPROVE.
+- Reviewer: CHANGES-REQUESTED, re-verification still pending at handback.
+- Data-reviewer: APPROVE on the first pass, re-verification of the reworked code still pending at handback.
+
+**Consumer surface.** In AGENTS_API.md, under the pre-existing section "Optimistic locking (avoid lost updates)", a new subsection "Projects and epics — no version, `If-Match` ignored". It starts: "Projects and epics carry no `version`/ETag and ignore `If-Match` (never 412)."
+
+**Follow-ups filed** (each linked follow_up to PRE-3):
+- 072cc27c (P1): epic note append writes a stale snapshot.
+- 99e7455a (P2): DynamoDB feed seq visibility order.
+- 2f979636 (P2): length caps on ProjectPatch/EpicPatch.
+- 6c656fed (P3): orphan changelog counter after delete_project.
