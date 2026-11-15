@@ -284,8 +284,9 @@ def test_strengthened_race_survives_both_leases_expiring(client, project):
 
 
 def test_superseded_task_cannot_be_completed(client, project):
-    """``supersedes`` flips the DESTINATION task to ``superseded`` while
-    deliberately leaving its ``owner``/lease alone (see the guard contract on
+    """``supersedes`` flips the DESTINATION task to ``superseded`` (and,
+    since BOARDS-PRE-4, clears its ``owner``/lease on both backends -- so the
+    ownership term no longer rejects anyone; see the guard contract on
     ``StorageBackend.complete_task``). Before ``TERMINAL_STATUSES`` replaced
     a bare ``status != done`` check, an agent still holding a superseded
     task's owner slug could complete it and silently resurrect replaced

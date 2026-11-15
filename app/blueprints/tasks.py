@@ -426,6 +426,11 @@ class TaskRelations(MethodView):
 
     @blp.arguments(RelationIn)
     @blp.response(201, MessageOut)
+    @blp.alt_response(503, description=(
+        "Residual (DynamoDB only, under sustained contention or throttling): a "
+        "'supersedes' edge whose destination task kept changing concurrently "
+        "through every internal retry. Nothing was written; retry-safe, since "
+        "re-adding an edge that now exists leaves the destination untouched."))
     def post(self, data, slug, ident):
         """Add a blocks/supersedes/relates/follow_up edge to another task."""
         require_project_perm(slug, "write")
