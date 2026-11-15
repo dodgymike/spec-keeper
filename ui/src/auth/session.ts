@@ -57,6 +57,29 @@ export function isAdminUser(user: AuthUser | null): boolean {
   return Boolean(user && user.groups.includes(adminGroup()));
 }
 
+/**
+ * True when `user` is in the write group or the admin group, mirroring the
+ * server, where admin implies write (`app/config.py` `AUTH_GROUP_ADMIN` =>
+ * {read, write, admin}). Readers and users with no known group get `false`.
+ * `null` (signed out, or auth disabled in local dev) also gets `false`. A caller
+ * that should allow writes when auth is off must check that itself, e.g.
+ * `status === "disabled" || isWriterUser(user)`: the local server accepts
+ * unauthenticated writes, unlike the admin-only gates in AppLayout and
+ * CoordinationPage, which deliberately stay hidden there.
+ *
+ * COSMETIC ONLY: it decides whether to show write controls (e.g. board move
+ * handles), never whether a write is allowed. The server enforces on every
+ * call. It reads only the global Cognito groups from the unverified ID token,
+ * so it does NOT see per-project membership: when `PROJECT_ISOLATION_ENFORCED`
+ * is on, a writer whose role on a given project is `reader` still gets `true`
+ * here and a 403 from the server, which the UI must handle. Not every 403 is a
+ * permission verdict: the edge WAF also answers 403 (an HTML page, no JSON
+ * body) when it blocks a request body, so do not drop to read-only on that.
+ */
+export function isWriterUser(user: AuthUser | null): boolean {
+  return Boolean(user && (user.groups.includes(writeGroup()) || user.groups.includes(adminGroup())));
+}
+
 /** Extract the `cognito:groups` claim (array of strings) from decoded claims. */
 function readGroups(claims: Record<string, unknown>): string[] {
   const raw = claims["cognito:groups"];
