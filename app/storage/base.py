@@ -34,6 +34,7 @@ from .dto import (
     MemberDTO,
     NoteDTO,
     ProjectDTO,
+    ProjectFoldersDTO,
     ProjectNoteDTO,
     ReservationDTO,
     TaskDTO,
@@ -212,6 +213,19 @@ def reserve_autoseed_scan_exceeded_message(namespace: str, cap: int) -> str:
     )
 
 
+def folders_conflict_message(read_current, expected_version: int) -> str:
+    """The 412 text for a lost ``put_project_folders`` race, shared by BOTH
+    adapters so the message is identical. The write has definitely failed, so the
+    re-read of the current version is BEST-EFFORT: if it errors, the caller still
+    gets the 412 (without the version) rather than a 500/503 masking it."""
+    try:
+        current = f"v{read_current()}"
+    except Exception:  # noqa: BLE001 - never let the diagnostic mask the 412
+        current = "a newer version"
+    return (f"Version conflict: project folders are at {current}, you sent "
+            f'If-Match "v{expected_version}". Re-read and retry.')
+
+
 @dataclass(frozen=True)
 class ListPage:
     """A ``list_tasks_page`` result: the LIST-projection rows (scalars + ``tags``;
@@ -262,6 +276,25 @@ class StorageBackend(Protocol):
     def remove_member(self, project_slug: str, principal_sub: str) -> None: ...  # NotFound (project); idempotent
     def list_projects_for_principal(self,
                                     principal_sub: str) -> list[MemberDTO]: ...
+
+    # --- per-principal project folders (/me/project-folders) ------------
+    # ONE document per principal, replaced whole. ``principal_sub`` MUST be the
+    # identity proven by the auth layer (never a request body). The layout is
+    # stored as given (already validated by ``ProjectFoldersIn``); visibility
+    # filtering is the HTTP layer's job, at read time.
+    def get_project_folders(self, principal_sub: str) -> ProjectFoldersDTO: ...
+    """The principal's layout, or ``ProjectFoldersDTO(folders=[], version=0)``
+    when none has ever been saved. Never raises NotFound."""
+
+    def put_project_folders(self, principal_sub: str, folders: list, *,
+                            expected_version: int) -> ProjectFoldersDTO: ...
+    """Replace the whole layout iff the stored version == ``expected_version``
+    (0 = "no layout yet"); the new version is ``expected_version + 1``. ONE
+    guarded write on both backends -- Postgres ``INSERT ... ON CONFLICT DO
+    NOTHING`` (v0) / ``UPDATE ... WHERE version = :expected``, DynamoDB a
+    conditional ``PutItem`` (``attribute_not_exists(PK)`` / ``version =
+    :expected``) -- so of N racers on the same version exactly one wins and the
+    rest raise ``VersionConflict`` (-> 412). Never a read-then-write."""
 
     # --- epics ----------------------------------------------------------
     def list_epics(self, slug: str) -> list[EpicDTO]: ...

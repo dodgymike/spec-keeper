@@ -102,6 +102,19 @@ class TaskDTO:
 
 
 @dataclass(frozen=True)
+class ProjectFoldersDTO:
+    """One principal's whole project-folder layout (``/me/project-folders``).
+
+    ``folders`` is the STORED list of ``{"id", "name", "position", "projects"}``
+    dicts, unfiltered -- the HTTP layer filters ``projects`` against the caller's
+    current visible-project set before dumping. ``version`` is 0 (and ``folders``
+    empty, ``updated_at`` None) for a principal who has never saved a layout."""
+    folders: list
+    version: int
+    updated_at: datetime | None = None
+
+
+@dataclass(frozen=True)
 class MemberDTO:
     """A membership of a principal (an immutable Cognito ``sub``) in a project
     (ISO-1). Dormant: nothing enforces authorization from it yet. ``role`` is one

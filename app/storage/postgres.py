@@ -20,6 +20,7 @@ from collections.abc import Mapping
 from datetime import timedelta
 
 import sqlalchemy as sa
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from flask import current_app, has_app_context
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import joinedload, selectinload
@@ -52,6 +53,7 @@ from ..models import (
     TaskRelation,
     TaskStatus,
     TERMINAL_STATUSES,
+    UserProjectFolders,
     utcnow,
 )
 from ..services import (
@@ -69,6 +71,7 @@ from . import locks as L
 from .base import (
     RESERVE_AUTOSEED_MAX_ITEMS,
     ListPage,
+    folders_conflict_message,
     max_task_key_number,
     reserve_autoseed_scan_exceeded_message,
     shaped_prefix_candidates,
@@ -90,6 +93,7 @@ from .dto import (
     MemberDTO,
     NoteDTO,
     ProjectDTO,
+    ProjectFoldersDTO,
     ProjectNoteDTO,
     ReservationDTO,
     TaskDTO,
@@ -479,6 +483,53 @@ class PostgresBackend:
             .order_by(Project.slug)
         ).all()
         return [_member_dto(m, slug) for m, slug in rows]
+
+    # ----- per-principal project folders (/me/project-folders) ---------
+    def get_project_folders(self, principal_sub: str) -> ProjectFoldersDTO:
+        row = db.session.execute(
+            sa.select(UserProjectFolders).where(
+                UserProjectFolders.principal_sub == principal_sub)
+        ).scalar_one_or_none()
+        if row is None:
+            return ProjectFoldersDTO(folders=[], version=0, updated_at=None)
+        return ProjectFoldersDTO(folders=list(row.layout), version=row.version,
+                                 updated_at=row.updated_at)
+
+    def put_project_folders(self, principal_sub: str, folders: list, *,
+                            expected_version: int) -> ProjectFoldersDTO:
+        # ONE guarded statement either way -- never read-then-write. Zero rows
+        # RETURNING => the stored version is not ``expected_version`` => 412.
+        tbl = UserProjectFolders.__table__
+        now = utcnow()
+        new_version = expected_version + 1
+        if expected_version == 0:
+            # First write: the PK makes the create race-free -- of N racing
+            # version-0 creators exactly one INSERT lands; the rest hit the
+            # conflict, DO NOTHING, return no row, and 412.
+            stmt = (
+                pg_insert(tbl)
+                .values(principal_sub=principal_sub, layout=folders,
+                        version=new_version, updated_at=now)
+                .on_conflict_do_nothing(index_elements=[tbl.c.principal_sub])
+                .returning(tbl.c.version, tbl.c.updated_at)
+            )
+        else:
+            stmt = (
+                sa.update(tbl)
+                .where(tbl.c.principal_sub == principal_sub,
+                       tbl.c.version == expected_version)
+                .values(layout=folders, version=new_version, updated_at=now)
+                .returning(tbl.c.version, tbl.c.updated_at)
+            )
+        row = db.session.execute(stmt).first()
+        if row is None:
+            db.session.rollback()
+            raise VersionConflict(folders_conflict_message(
+                lambda: self.get_project_folders(principal_sub).version,
+                expected_version))
+        db.session.commit()
+        return ProjectFoldersDTO(folders=list(folders), version=row.version,
+                                 updated_at=row.updated_at)
 
     # ----- epics -------------------------------------------------------
     def list_epics(self, slug: str) -> list[EpicDTO]:

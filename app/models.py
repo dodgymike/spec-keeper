@@ -579,6 +579,35 @@ class ResourceLock(Base):
     note: Mapped[str | None] = mapped_column(sa.Text)
 
 
+class UserProjectFolders(Base):
+    """One per-principal project-folder layout (``/me/project-folders``).
+
+    Per-USER preference data, not project data: keyed on the server-verified
+    caller ``principal_sub`` (the same identity key ``project_members`` uses), with
+    NO foreign key to ``projects`` -- the layout names projects by ``slug`` inside
+    ``layout`` and is filtered against the caller's CURRENT visible-project set at
+    read time, so a deleted project or a revoked membership simply stops appearing
+    (nothing here can reveal a project the caller can no longer see).
+
+    One row per principal, replaced whole: ``layout`` is the full JSON folder list
+    and ``version`` the optimistic-lock counter (``If-Match: "v<n>"``). The
+    DynamoDB twin is ONE item ``PK=PRINCIPAL#<sub>, SK=PROJECT_FOLDERS`` written by
+    one conditional ``PutItem`` -- one row <-> one item, so there is no multi-item
+    write to keep atomic. A principal with no row is version 0."""
+
+    __tablename__ = "user_project_folders"
+    __table_args__ = (
+        CheckConstraint("version >= 1", name="ck_user_project_folders_version"),
+    )
+
+    principal_sub: Mapped[str] = mapped_column(sa.Text, primary_key=True)
+    layout: Mapped[list] = mapped_column(JSONB, nullable=False)
+    version: Mapped[int] = mapped_column(nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+
 # --------------------------------------------------------------------------- #
 # Append-only log (replaces AGENT_LOG.md) and decision records (DECISIONS.md)
 # --------------------------------------------------------------------------- #

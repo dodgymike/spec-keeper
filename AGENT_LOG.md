@@ -7116,3 +7116,60 @@ six read-only investigations.
 
 **Files.** `BOARDS_DEEPDIVE.md` (new), `AGENT_LOG.md`. Branch `design/boards-deepdive`, worktree
 `/mnt/sdb4/mike/mike/source/wt-boards`, base `main` @ `f437d54`.
+## 2026-11-15 — feature-runner: per-user project folders, storage (both backends) + `/me/project-folders` API (task 19a9e0cd-eb35-42cf-a9a1-b360fb7db7ff)
+
+**Task.** Each user can group the projects they can see into named folders. This change is the
+storage and API half. The UI is built by a parallel feature-runner on `ui/project-folders`, against
+this contract. spec-keeper filed the task under `ISO` at P2 and assigned it to `feature-runner`.
+Migration number reserved via `POST /reservations` (namespace `migration`, value 1) as alembic
+revision `i1folders`, down_revision `h1locks`.
+
+**Surface.**
+- `GET`/`PUT /api/v1/me/project-folders`, with `ETag: "v<n>"` and `Cache-Control: private, no-store`.
+- `PUT` requires `If-Match`: missing gives 428, stale gives 412.
+- 422 on validation failure, with a top-level `message`.
+- Storage: `get_project_folders` / `put_project_folders` on both adapters.
+- Postgres table `user_project_folders`; DynamoDB item `PRINCIPAL#<sub>` / `PROJECT_FOLDERS`.
+- No event is emitted. Design decisions are in `DECISIONS.md` (same date).
+
+**Gates.** reviewer, security, data-reviewer and reliability-reviewer ran concurrently.
+- **First round:** all four returned CHANGES-REQUESTED:
+  - If-Match `"v²"` / >4300 digits gave a 500.
+  - A lone-surrogate name gave 500 on Postgres but 200 on DynamoDB (a parity P1).
+  - Pre-auth CPU/error-body amplification (security P1).
+  - Hidden slugs were lost permanently on a GET→PUT, with isolation enforced in production
+    (reliability P2).
+  - Plus size-comment and test-coverage P2s.
+- **Re-verify round:** reliability and data APPROVED. Security and reviewer approved the staged
+  snapshot but flagged that the tree had changed under them. That was coordinator-driven edits: names
+  stored as sent, and a human 422 `message`. Those edits introduced a `{input}`-echo amplification,
+  which was then fixed.
+- **Final round:** run on the frozen tree; verdicts are in the task completion note.
+- **Coordinator's UI requirements** caused two changes: names are no longer NFC-rewritten, and the
+  422 now carries `message`.
+
+**Tests.** Each run used its own Postgres DB `specserver_test_feature_runner_folders_*_$$` on a
+private `postgres:16` (:55491) and its own DynamoDB Local (:8091). `tests/test_project_folders.py`
+passes on both backends; the full suite was re-run on both backends before commit.
+
+**Consumer-surface proof.**
+- `AGENTS_API.md`, the existing section "## Optimistic locking (avoid lost updates)": added the
+  subsection "### Per-user project folders (`/me/project-folders`) — `If-Match` is REQUIRED here",
+  covering the recipe, 412/428, 422 rules, visibility and the API_KEYS caveat.
+- `AGENTS_API.md`, the existing "## Authentication" permission table: added the row
+  "| `GET` / `PUT /me/project-folders` | read (both methods — …) |".
+- `README.md`, the existing "## What's included": added the bullet "**Per-user project folders**
+  (`GET`/`PUT /api/v1/me/project-folders`) — …".
+- `STORAGE_ABSTRACTION_DEEPDIVE.md` §3.1 key table: added the row `PRINCIPAL#<sub> | PROJECT_FOLDERS`.
+- The OpenAPI document is generated from `ProjectFoldersIn`/`ProjectFoldersOut` and
+  `test_route_in_openapi` checks it.
+
+**Follow-ups to file:**
+- Carry layouts through `copy_backend` and export.
+- Delete a user's layout on admin hard-delete.
+- DynamoDB botocore retry can return a false 412.
+- Postgres `OperationalError` gives 500 adapter-wide (pre-existing).
+- Adopt `m<reserved>_` alembic ids.
+- A count-only log line when slugs are dropped.
+- Codebase-wide unknown-key 422 amplification (pre-existing).
+- `ProjectIn` has no slug-shape validation.

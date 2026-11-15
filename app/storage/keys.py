@@ -48,6 +48,20 @@ def pk(slug: str) -> str:
     return f"P#{slug}"
 
 
+def principal_pk(sub: str) -> str:
+    """Partition for PER-PRINCIPAL (per-user) items, e.g. the project-folder
+    layout. Deliberately NOT under ``P#<slug>``: the data belongs to a user, not a
+    project, so no project-partition Query (begins_with on a project's SK space)
+    can ever return it. Distinct from ``GSI6PK = MEMBER#<sub>`` (a GSI attribute,
+    not a base-table PK)."""
+    return f"PRINCIPAL#{sub}"
+
+
+def project_folders_sk() -> str:
+    """The single per-principal project-folder layout item (one per user)."""
+    return "PROJECT_FOLDERS"
+
+
 # --- sort keys ------------------------------------------------------------ #
 def project_sk() -> str:
     return "META"

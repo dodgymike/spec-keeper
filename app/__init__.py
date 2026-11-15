@@ -60,6 +60,7 @@ def create_app(config_object: type = Config) -> Flask:
     from .blueprints.jira_sync_retry import blp as jira_sync_retry_blp  # JIRA-11
     from .blueprints.locks import blp as locks_blp  # LOCK-4
     from .blueprints.log import blp as log_blp
+    from .blueprints.me import blp as me_blp  # per-user project folders
     from .blueprints.members import blp as members_blp  # ISO-3
     from .blueprints.ports import blp as ports_blp
     from .blueprints.projects import blp as projects_blp
@@ -71,6 +72,7 @@ def create_app(config_object: type = Config) -> Flask:
     api.register_blueprint(agents_blp)
     api.register_blueprint(epics_blp)
     api.register_blueprint(members_blp)  # ISO-3 project-membership management
+    api.register_blueprint(me_blp)  # /me/project-folders (per-user layout)
     api.register_blueprint(tasks_blp)
     api.register_blueprint(reservations_blp)
     api.register_blueprint(locks_blp)  # LOCK-4 advisory resource leases

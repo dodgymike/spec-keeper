@@ -55,6 +55,7 @@ from .base import (
     RESERVE_AUTOSEED_MAX_ITEMS,
     RESERVE_OCCUPIED_MAX_ATTEMPTS,
     ListPage,
+    folders_conflict_message,
     max_task_key_number,
     reserve_autoseed_scan_exceeded_message,
     reserve_occupied_message,
@@ -77,6 +78,7 @@ from .dto import (
     MemberDTO,
     NoteDTO,
     ProjectDTO,
+    ProjectFoldersDTO,
     ProjectNoteDTO,
     ReservationDTO,
     TaskDTO,
@@ -504,6 +506,59 @@ class DynamoBackend:
         )
         rows.sort(key=lambda r: r["project_slug"])
         return [self._member_dto(r) for r in rows]
+
+    # ----- per-principal project folders (/me/project-folders) --------- #
+    # ONE item per principal: PK=PRINCIPAL#<sub>, SK=PROJECT_FOLDERS. The layout
+    # is stored as a JSON STRING (``layout``) rather than a native List/Map: it is
+    # the same JSON document Postgres keeps in JSONB (parity by construction, no
+    # Decimal round-trip), and it is the compact encoding against the 400 KB item
+    # cap -- at the schema caps (100 folders x 64 astral-plane chars, each 12 bytes
+    # escaped, + 2000 x 64-char slugs) the document is ~217 KB.
+    def get_project_folders(self, principal_sub: str) -> ProjectFoldersDTO:
+        it = self._get(K.principal_pk(principal_sub), K.project_folders_sk(),
+                       consistent=True)
+        if it is None:
+            return ProjectFoldersDTO(folders=[], version=0, updated_at=None)
+        return ProjectFoldersDTO(
+            folders=json.loads(it["layout"]),
+            version=int(_pyify(it["version"])),
+            updated_at=_dt(it.get("updated_at")),
+        )
+
+    def put_project_folders(self, principal_sub: str, folders: list, *,
+                            expected_version: int) -> ProjectFoldersDTO:
+        now_iso = _now_iso()
+        new_version = expected_version + 1
+        item = {
+            "PK": K.principal_pk(principal_sub), "SK": K.project_folders_sk(),
+            "type": "project_folders", "principal_sub": principal_sub,
+            "layout": json.dumps(folders, separators=(",", ":")),
+            "version": new_version, "updated_at": now_iso,
+        }
+        # ONE conditional PutItem, mirroring Postgres' INSERT ON CONFLICT DO
+        # NOTHING (v0) / UPDATE ... WHERE version = :expected. The v0 create is
+        # race-free because ``attribute_not_exists(PK)`` is evaluated atomically
+        # with the write: of N racing creators exactly one lands.
+        if expected_version == 0:
+            kwargs = {"ConditionExpression": "attribute_not_exists(PK)"}
+        else:
+            kwargs = {
+                "ConditionExpression": "#v = :expected",
+                "ExpressionAttributeNames": {"#v": "version"},
+                "ExpressionAttributeValues": _ddbify({":expected": expected_version}),
+            }
+        try:
+            self.table.put_item(Item=_strip_none(_ddbify(item)), **kwargs)
+        except ClientError as exc:
+            if _is_conditional(exc):
+                raise VersionConflict(folders_conflict_message(
+                    lambda: self.get_project_folders(principal_sub).version,
+                    expected_version)) from exc
+            raise BackendUnavailable(str(exc)) from exc  # pragma: no cover
+        except BotoCoreError as exc:  # pragma: no cover - infra
+            raise BackendUnavailable(str(exc)) from exc
+        return ProjectFoldersDTO(folders=list(folders), version=new_version,
+                                 updated_at=_dt(now_iso))
 
     # ----- epics ------------------------------------------------------- #
     def _epic_item(self, slug: str, key: str):

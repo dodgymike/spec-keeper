@@ -2890,3 +2890,36 @@ invoiced. Q3 board columns run Created, In progress, Blocked, Deferred, Done, wi
 on the existing board.
 
 **H1 is settled; do not re-ask it.**
+## 2026-11-15 — Per-user project folders: one document per principal, drop-on-write + preserve-hidden, no event (task 19a9e0cd-eb35-42cf-a9a1-b360fb7db7ff)
+
+`GET`/`PUT /api/v1/me/project-folders` store ONE layout per verified principal (Postgres
+`user_project_folders` row; DynamoDB item `PRINCIPAL#<sub>` / `PROJECT_FOLDERS`, the first non-`P#`
+partition), replaced whole under a mandatory `If-Match` (428 missing, 412 stale). Decisions:
+
+- **Identity:** the Cognito token `sub` only. With Cognito off (local, or shared `API_KEYS`) every
+  caller is the fixed principal `local`, so in `API_KEYS` mode folders are shared, not private. That
+  matches how those modes already have one identity. A verified token with no `sub` gets 401 and
+  never falls back to `local`.
+- **Unseen/unknown slugs in a PUT are silently dropped, not 422.** Both cases go through the same
+  set-membership filter against the `GET /projects` visible set, so nothing distinguishes "exists but
+  hidden" from "does not exist" (security confirmed there is no existence oracle). A 422 would be
+  equally oracle-free but would break the GET→PUT round trip after a revoke.
+- **Stored slugs that exist but are hidden are preserved** in the folder with the same id, and are
+  never returned while hidden. reliability-reviewer found that, with isolation enforced in
+  production, a GET→PUT would otherwise permanently unfile them. They are dropped silently, never
+  422, if the folder was deleted, the project was deleted, or the 2000 cap would be exceeded.
+  Requires: no delete-layout path may ever reset `version` to 0.
+- **Names are stored as sent minus surrounding whitespace.** Uniqueness compares
+  `NFC(casefold(NFC(trim)))`. The UI matches unsaved folders by name, so the server must not rewrite
+  them. Rejected: categories Cc/Cs/Co/Zl/Zp/Cf, except ZWJ (U+200D) and the tag characters
+  U+E0020-E007F, which emoji sequences and subdivision flags need.
+- **Folder ids:** a valid UUID is kept, normalised to canonical lowercase. A non-UUID id is a 422,
+  not silently replaced. `position` is accepted but array order is authoritative.
+- **No event / change-log entry.** Those streams are per-project and readable by every member; a
+  personal layout is not project data.
+- **Migration numbering:** the server reservation (`migration` = 1) is recorded in the
+  `i1folders` docstring. This repo's alembic ids are letter-sequence names, so the reservation is an
+  audit record and the single-head check is the real collision backstop. Adopting
+  `m<reserved>_...` revision ids is a follow-up.
+- **This route's 422 carries a top-level human `message`**, and its echoed `errors` tree is capped
+  at 16 KB, because the dashboard shows the message and validation runs before auth.

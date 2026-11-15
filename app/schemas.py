@@ -6,6 +6,9 @@ auto-generated OpenAPI document that agents consume.
 from __future__ import annotations
 
 import os
+import re
+import unicodedata
+import uuid as _uuid_mod
 
 from flask import current_app
 from marshmallow import (
@@ -13,8 +16,11 @@ from marshmallow import (
     Schema,
     ValidationError,
     fields,
+    post_load,
+    pre_load,
     validate,
     validates,
+    validates_schema,
 )
 
 from .jira_url import (
@@ -139,6 +145,202 @@ class MemberOut(Schema):
     principal_name = fields.Str(allow_none=True)
     role = fields.Str()
     created_at = fields.DateTime(dump_only=True)
+
+
+# --------------------------------------------------------------------------- #
+# Per-user project folders (/me/project-folders) — a PERSONAL layout keyed on the
+# server-verified caller, never project data. The caps bound the stored document
+# to ~217 KB worst case (100 x 64 astral-plane chars, each 12 bytes as an escaped
+# JSON surrogate pair, + 2000 x 64-char slugs) — under DynamoDB's 400 KB item limit.
+# --------------------------------------------------------------------------- #
+PROJECT_FOLDERS_MAX = 100          # folders per user
+PROJECT_FOLDER_NAME_MAX = 64       # chars, after trimming
+PROJECT_FOLDERS_MAX_SLUGS = 2000   # slug entries across ALL folders
+PROJECT_FOLDER_SLUG_MAX = 64       # chars per slug
+# The project-slug shape a folder may reference. ``ProjectIn`` itself does not
+# (yet) constrain slugs, so this is the URL-path-safe shape every existing project
+# uses; a slug outside it is a 422 here.
+PROJECT_FOLDER_SLUG_RE = r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z"
+
+
+# Rejected in a folder name: Cc control; Cs lone surrogate (Postgres JSONB rejects
+# it -> would 500 on one backend and store on the other); Co private use; Zl/Zp
+# line/paragraph separators; and Cf format characters (bidi overrides/isolates
+# that visually reverse a name, zero-width/invisible ones that make a blank-looking
+# "unique" name) — EXCEPT the two emoji need: U+200D (ZWJ sequences) and the tag
+# characters U+E0020-U+E007F (subdivision flags).
+_FOLDER_NAME_BAD_CATEGORIES = frozenset({"Cc", "Cs", "Co", "Zl", "Zp", "Cf"})
+
+
+def _folder_name_char_ok(ch: str) -> bool:
+    if ch == "\u200d" or "\U000e0020" <= ch <= "\U000e007f":
+        return True
+    return unicodedata.category(ch) not in _FOLDER_NAME_BAD_CATEGORIES
+
+
+def _folder_name_key(value: str) -> str:
+    """The UNIQUENESS key of a name: trimmed, NFC-normalised, casefolded, so
+    composed/decomposed and differently-cased forms collide. The STORED name is
+    only trimmed (returned exactly as sent otherwise) — the dashboard matches its
+    unsaved folders to server-assigned ids by name, so the server must not
+    rewrite it."""
+    return unicodedata.normalize(
+        "NFC", unicodedata.normalize("NFC", value.strip()).casefold())
+
+
+def _validate_folder_name(value: str) -> None:
+    if any(unicodedata.category(ch) == "Cs" for ch in value):
+        raise ValidationError("Folder name must not contain lone surrogates.")
+    name = value.strip()
+    if not 1 <= len(name) <= PROJECT_FOLDER_NAME_MAX:
+        raise ValidationError(
+            f"Folder name must be 1-{PROJECT_FOLDER_NAME_MAX} characters after trimming.")
+    if not all(_folder_name_char_ok(ch) for ch in name):
+        raise ValidationError(
+            "Folder name must not contain control, bidi-override or zero-width characters.")
+
+
+def _validate_folder_id(value: str | None) -> None:
+    if value is None:
+        return
+    try:
+        _uuid_mod.UUID(value)
+    except (ValueError, AttributeError, TypeError):
+        raise ValidationError("Folder id must be a UUID (or omitted to have one assigned).")
+
+
+_FOLDER_SLUG_COMPILED = re.compile(PROJECT_FOLDER_SLUG_RE)
+
+
+def _validate_folder_slugs(slugs: list) -> None:
+    """ONE error per folder for the first bad slug (echoing at most 64 chars of
+    it), not one per element: per-element errors let a pre-auth ~3 MB body of long
+    invalid slugs come back as a ~3 MB 422."""
+    for slug in slugs:
+        if not _FOLDER_SLUG_COMPILED.match(slug):
+            shown = slug[:PROJECT_FOLDER_SLUG_MAX] + ("..." if len(slug) > PROJECT_FOLDER_SLUG_MAX else "")
+            raise ValidationError(f"'{shown}' is not a valid project slug.")
+
+
+class ProjectFolderIn(Schema):
+    id = fields.Str(
+        allow_none=True, load_default=None, validate=_validate_folder_id,
+        metadata={"description": (
+            "Folder id. A valid UUID is kept (normalised to canonical lowercase); "
+            "omit it (or send null) and the server assigns one.")},
+    )
+    name = fields.Str(
+        required=True, validate=_validate_folder_name,
+        metadata={"description": (
+            f"1-{PROJECT_FOLDER_NAME_MAX} chars after trimming, no control, bidi or "
+            "zero-width characters; unique per user, compared case-insensitively "
+            "(after NFC). Stored and returned exactly as sent, minus surrounding "
+            "whitespace.")},
+    )
+    position = fields.Int(
+        allow_none=True, load_default=None,
+        metadata={"description": (
+            "Accepted so a GET body can be PUT back verbatim, but IGNORED: array "
+            "order is authoritative and the server renumbers 0..n-1.")},
+    )
+    projects = fields.List(
+        fields.Str(),
+        load_default=list,
+        validate=[validate.Length(max=PROJECT_FOLDERS_MAX_SLUGS), _validate_folder_slugs],
+        metadata={"description": (
+            "Project slugs in display order. A project may appear in at most one "
+            "folder. Slugs the caller cannot currently see (including ones that do "
+            "not exist) are silently DROPPED on write and filtered out on read.")},
+    )
+
+
+class ProjectFoldersIn(Schema):
+    """``PUT /me/project-folders`` body: the WHOLE layout (replace, not patch)."""
+
+    @pre_load
+    def _cap_raw(self, data, **_kw):
+        """Enforce the count caps on the RAW body, before any element is parsed.
+
+        Marshmallow deserialises (and validates) every list element before a
+        ``Length`` validator runs, and ``@blp.arguments`` runs before auth — so
+        without this a single unauthenticated ~4 MiB body could burn seconds of
+        CPU and produce a tens-of-MB error envelope. One short error instead; the
+        ``Length`` validators stay as a backstop."""
+        folders = data.get("folders") if isinstance(data, dict) else None
+        if isinstance(folders, list):
+            if len(folders) > PROJECT_FOLDERS_MAX:
+                raise ValidationError(f"At most {PROJECT_FOLDERS_MAX} folders.", "folders")
+            total = sum(len(f["projects"]) for f in folders
+                        if isinstance(f, dict) and isinstance(f.get("projects"), list))
+            if total > PROJECT_FOLDERS_MAX_SLUGS:
+                raise ValidationError(
+                    f"At most {PROJECT_FOLDERS_MAX_SLUGS} project entries in total.",
+                    "folders")
+        return data
+
+    folders = fields.List(
+        fields.Nested(ProjectFolderIn), required=True,
+        validate=validate.Length(max=PROJECT_FOLDERS_MAX),
+        metadata={"description": f"At most {PROJECT_FOLDERS_MAX} folders, no nesting."},
+    )
+
+    @validates_schema
+    def _cross_folder(self, data, **_kw):
+        folders = data.get("folders") or []
+        names: set[str] = set()
+        ids: set[str] = set()
+        slugs: set[str] = set()
+        total = 0
+        for f in folders:
+            key = _folder_name_key(f["name"])
+            if key in names:
+                raise ValidationError(
+                    "Folder names must be unique (case-insensitive).", "folders")
+            names.add(key)
+            if f.get("id") is not None:
+                fid = str(_uuid_mod.UUID(f["id"]))
+                if fid in ids:
+                    raise ValidationError("Folder ids must be unique.", "folders")
+                ids.add(fid)
+            for slug in f.get("projects") or []:
+                total += 1
+                if slug in slugs:
+                    raise ValidationError(
+                        f"Project '{slug}' appears more than once; a project may "
+                        "be in at most one folder.", "folders")
+                slugs.add(slug)
+        if total > PROJECT_FOLDERS_MAX_SLUGS:
+            raise ValidationError(
+                f"At most {PROJECT_FOLDERS_MAX_SLUGS} project entries in total.",
+                "folders")
+
+    @post_load
+    def _normalise(self, data, **_kw):
+        """Trim names (nothing else), canonicalise/assign ids, renumber positions
+        by array order."""
+        data["folders"] = [
+            {
+                "id": str(_uuid_mod.UUID(f["id"])) if f.get("id") else str(_uuid_mod.uuid4()),
+                "name": f["name"].strip(),
+                "position": i,
+                "projects": list(f.get("projects") or []),
+            }
+            for i, f in enumerate(data.get("folders") or [])
+        ]
+        return data
+
+
+class ProjectFolderOut(Schema):
+    id = fields.Str()
+    name = fields.Str()
+    position = fields.Int()
+    projects = fields.List(fields.Str())
+
+
+class ProjectFoldersOut(Schema):
+    folders = fields.List(fields.Nested(ProjectFolderOut))
+    version = fields.Int(metadata={"description": (
+        "Optimistic-lock version; also the ETag (\"v<n>\"). 0 = never saved.")})
 
 
 # --------------------------------------------------------------------------- #
