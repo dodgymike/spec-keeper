@@ -7646,3 +7646,46 @@ re-run after the volume was cleared, and every verdict listed was actually recei
   - bounding transient-exhausted candidates or the wall-clock time;
   - skipping the backoff after the final attempt;
   - a cross-partition test and a keyed conflict-then-lost test.
+
+## 2026-11-15 — feature-runner — 3b2f0a09: Postgres same-key idempotency loser replays the winner
+
+Task `3b2f0a09-3ab8-4dc2-a156-bcc19c91b50b` (P1, Boards wave 2), branch `fix/boards-pre-3-pg-idem-race`,
+fix commit `1ee5560` on `main` `e961dc0` (BOARDS-PRE-2 merged).
+
+**Restated.** On Postgres, when two requests with the same `Idempotency-Key` race, the loser has to replay
+the winner's stored response instead of returning its own rolled-back result.
+
+**Change.** `store_idempotent` (`app/idempotency.py`) returns `(row, won)`. On a loss, `claim_next`,
+`reserve_number` and `acquire_lock` (`app/storage/postgres.py`) return `_replay(stored)` and commit
+nothing. `dynamo.py` is untouched. This matches the BOARDS-PRE-2 DynamoDB behaviour: the first commit wins.
+
+**Tests.** The acceptance criterion is met: `_postgres_same_key_xfail` is removed from
+`tests/test_idempotency_atomic.py`. A new file, `tests/test_idempotency_pg_lost_race.py`, forces the
+lost-race branch deterministically (reliability-reviewer T1).
+- Without the fix, 3/3 of the same-key race tests and 3/3 of the deterministic tests fail. With it, all
+  pass.
+- Full suite on `1ee5560`, own Postgres DB and own DynamoDB Local port per run:
+  - Postgres: **1148 passed, 54 skipped**. It had 3 xfailed before.
+  - DynamoDB: **1116 passed, 84 skipped, 2 xfailed**. The two xfails are BOARDS-PRE-7 and BOARDS-PRE-8 in
+    `test_ifmatch_race.py`, which this task does not touch.
+
+**Gates** (all spawned, all returned):
+
+| Gate | Round 1 (uncommitted diff) | Final (`1ee5560`) |
+|---|---|---|
+| reviewer | CHANGES-REQUESTED (P1: test untracked, add/add conflict with BOARDS-PRE-2; P1: no-candidate 204 divergence) | **APPROVE**, re-verified |
+| security | APPROVE | **APPROVE** |
+| data-reviewer | APPROVE on condition (rebase onto BOARDS-PRE-2; qualify docstring) | **APPROVE**, re-verified |
+| reliability-reviewer | APPROVE (T1: no deterministic test) | **APPROVE**, T1 closed |
+
+**Consumer surface.** `AGENTS_API.md`, in the existing section "Make claim/reserve safe to retry
+(idempotency)". Added the paragraph "**If two requests with the same key race anyway, the first to commit
+wins, on both backends** (task 3b2f0a09)…". It also names the remaining 204 exception and that replays
+carry no ETag.
+
+**Follow-ups filed:**
+- `225c74e4-2927-4585-9f8d-b5a996b45a5f` **P1**: Postgres keyed claim loser with no candidate gets 204,
+  where DynamoDB replays 200.
+- `d70bd519-3c8a-4eb8-ae92-a7b1ff9e5ccd` P2: narrow the caught IntegrityError to `uq_idempotency`.
+- `00c9e985-2102-4093-8734-acf793f40056` P3: replays carry no ETag.
+- Key-scoping findings duplicate the existing tasks `44ded2dc` and `277d9b92`.
