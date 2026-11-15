@@ -284,6 +284,13 @@ Base table: `PK` (S), `SK` (S).
 | ChainStep | `P#<slug>` | `CRUN#<run_pubid>#STEP#<step_name>` |
 | Jira config (singleton, **SLS-J3**) | `P#<slug>` | `JIRACFG` |
 | Idempotency | `P#<slug>` | `IDEM#<endpoint>#<key>` |
+| Per-user project-folder layout (`/me/project-folders`) | `PRINCIPAL#<sub>` | `PROJECT_FOLDERS` |
+
+The project-folder layout is the **first base-table partition that is not a `P#<slug>` project
+partition**: it is per-user data, so no project-partition Query can return it. It carries no GSI
+attributes (invisible to every sparse GSI), stores the whole layout as a JSON string (`layout`) +
+`version`, and is written by one conditional `PutItem` (`attribute_not_exists(PK)` for v0,
+`version = :expected` otherwise). Postgres twin: `user_project_folders` (one row per `principal_sub`).
 
 `<ts>` = ISO-8601 UTC with millis (lexicographically sortable). `<zero-padded value>` keeps
 `RES#` SKs in numeric order for `list_reservations`.

@@ -66,6 +66,7 @@ which takes priority over no auth.
 | `/admin/signups` and `/admin/signups/{email_hash}/*` (list/approve/reject) | admin (all methods) |
 | `GET`/`POST /admin/agent-enrollments`, `DELETE /admin/agent-enrollments/{token_hash}` | admin (all methods — mint/list/revoke of agent-enrollment tokens is admin-only) |
 | `POST /signup`, `GET /validate`, `GET /agent-enrollments`, `POST /agent-enrollments/preview`, `POST /agent-enrollments/redeem` | **none — always public**, in every auth mode (see above) |
+| `GET` / `PUT /me/project-folders` | read (both methods — every role manages its OWN layout, overriding the `write` a `PUT` would otherwise need; see "Per-user project folders" under "Optimistic locking") |
 
 A request succeeds if ANY of the caller's groups grant the required permission — e.g. a
 `spec-writers` member has read+write but not admin; a `spec-admins` member has all three.
@@ -572,6 +573,54 @@ curl -s -H 'Content-Type: application/json' \
 3. If another agent changed it meanwhile → **412 Precondition Failed**. Re-read and retry.
 
 `If-Match` is optional (lenient for single-agent use) but recommended whenever you read-then-write.
+
+### Per-user project folders (`/me/project-folders`) — `If-Match` is REQUIRED here
+
+Each caller has ONE private folder layout grouping the projects they can see (the dashboard's
+drag-into-folders on the projects screen). It is keyed on the **verified caller identity** — the
+Cognito token's `sub`, never anything in the request — so you can only ever read or replace your
+own. With Cognito auth off (local dev, or shared `API_KEYS`) there is no per-user identity and every
+caller shares the single principal `local` — in `API_KEYS` mode folders are therefore **shared by
+every key holder, not private**. Any role (reader/writer/admin) may manage its own
+layout. Unlike tasks, `If-Match` is **mandatory** on the write:
+
+```bash
+curl -si $B/me/project-folders
+# -> 200, ETag: "v0"   {"folders":[],"version":0}            # never saved yet
+
+curl -s -X PUT $B/me/project-folders -H 'If-Match: "v0"' -H 'Content-Type: application/json' \
+  -d '{"folders":[{"name":"Work","projects":["corsearch","spec-server"]},{"name":"Later"}]}'
+# -> 200, ETag: "v1"
+#    {"folders":[{"id":"<uuid>","name":"Work","position":0,"projects":["corsearch","spec-server"]},
+#                {"id":"<uuid>","name":"Later","position":1,"projects":[]}],"version":1}
+```
+
+- `PUT` replaces the **whole** layout. No `If-Match` → **428**; a stale one → **412** (re-GET, merge,
+  retry). Of concurrent PUTs on one version exactly one wins. Use `"v0"` for the first save.
+- A folder `id` that is a valid UUID is kept, **normalised** to canonical lowercase 8-4-4-4-12 (so an
+  uppercase or `{braced}` id comes back in canonical form — track folders by the id the server
+  returns); omit it and the server assigns one. Array order is authoritative — `position` is accepted
+  (so a GET body can be PUT back verbatim) but renumbered 0..n-1. A name is stored and returned exactly
+  as sent minus surrounding whitespace — never case-folded or Unicode-normalised.
+- **422** on: more than 100 folders; a name not 1–64 chars after trimming, or containing a control,
+  lone-surrogate, private-use, line/paragraph-separator or format character (bidi overrides,
+  zero-width and other invisible characters; ZWJ and tag characters, which emoji need, are allowed); two names equal case-insensitively after NFC; a slug not matching `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`;
+  a project in more than one folder (or twice in one); more than 2000 slugs in total; a duplicate or
+  non-UUID `id`; any unknown field. There is no nesting. On this route the 422 body carries a
+  human-readable top-level `message` (the first problem, e.g. `"'Bad Slug' is not a valid project
+  slug."`) alongside the usual `errors` tree; 412 and 428 carry `message` too.
+- **Visibility is checked at read time** with the same rule as `GET /projects` (membership when
+  project isolation is enforced, everything when it is not). A slug you cannot currently see —
+  whether it exists or not — is silently **dropped** from a `PUT` request and filtered out of every
+  response, so a response never reveals a project's existence and a revoked membership or deleted
+  project simply disappears. Saving while access is revoked does **not** lose the filing: a stored
+  project that still exists but is hidden from you stays in its folder (matched by `id`) and
+  reappears when access returns — unless you deleted that folder, the project was deleted, or keeping
+  it would pass the 2000-slug cap, in which case it is dropped silently. Projects in no folder are
+  "unfiled": derive them from `GET /projects`. A project created a moment ago may not yet be
+  visible on DynamoDB (index lag) and be dropped from that PUT — re-file it.
+- No event is emitted: it is personal data, and event streams are per-project and readable by
+  every member.
 
 ## Filtering ("my specs" and more)
 

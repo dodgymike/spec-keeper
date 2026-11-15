@@ -107,6 +107,10 @@ same HA-7 guards) plus, for preview/redeem, the single-use-token semantics descr
   "Take a resource lease" and `AGENT_MUTEX_DEEPDIVE.md`.
 - **Per-project agent registry** — each project has its own roster (two projects can both have a
   `spec-keeper`).
+- **Per-user project folders** (`GET`/`PUT /api/v1/me/project-folders`) — each signed-in user's
+  private grouping of the projects they can see, keyed on the verified token `sub`, replaced whole
+  under a mandatory `If-Match` (412 stale / 428 missing); filtered to the caller's currently visible
+  projects on every read. See `AGENTS_API.md` → "Per-user project folders".
 - **SPEC.md round-trip** — import an existing `SPEC.md`, export the DB back to one (`app/specmd.py` +
   `blueprints/ports.py`); the migration bridge. Import is batched (a full ~1,500-task backlog in a
   couple of seconds on either backend) and returns structured `{total, created, updated, unchanged,

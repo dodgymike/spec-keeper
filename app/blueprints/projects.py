@@ -19,15 +19,18 @@ blp = Blueprint(
 )
 
 
-def _visible_projects(storage):
+def _visible_projects(storage, projects=None):
     """The projects the CALLER may see — the single source of truth for isolation
     scoping shared by ``GET /projects`` and the ``GET /projects/heads`` fan-out.
 
     With per-project isolation ON (ISO-4), a non-admin caller sees only the projects
     they are a member of (via the verified token's ``sub``); a global spec-admin sees
     all; with it OFF, every project is visible (today's behaviour). ``None`` sub while
-    enforced -> fail closed (empty). The global read gate is applied by the caller."""
-    projects = storage.list_projects()
+    enforced -> fail closed (empty). The global read gate is applied by the caller.
+    ``projects`` lets a caller that already holds ``storage.list_projects()`` reuse
+    it instead of a second identical query."""
+    if projects is None:
+        projects = storage.list_projects()
     if not current_app.config.get("PROJECT_ISOLATION_ENFORCED"):
         return projects
     if caller_is_global_admin():
