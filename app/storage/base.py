@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Iterable, Iterator, Protocol, runtime_checkable
 
 from .dto import (
@@ -37,6 +38,7 @@ from .dto import (
     ProjectFoldersDTO,
     ProjectNoteDTO,
     ReservationDTO,
+    StatusIntervalDTO,
     TaskDTO,
 )
 
@@ -593,6 +595,35 @@ class StorageBackend(Protocol):
     unspecified. Identical contract on both backends."""
     def list_decisions(self, slug: str) -> list[DecisionDTO]: ...
     def create_decision(self, slug: str, data: dict) -> DecisionDTO: ...
+
+    # --- status intervals (STATUSLOG; declared in STATUSLOG-1) ----------
+    # Read side of the status-interval log. Intervals are WRITTEN only inside the
+    # status-changing operations themselves (same transaction /
+    # TransactWriteItems, from STATUSLOG-2), never through a public append
+    # method, so a status change and its interval are all-or-nothing. Neither
+    # adapter implements these yet (STATUSLOG-3).
+    def list_status_intervals(self, slug: str, *, start: datetime,
+                              end: datetime) -> list[StatusIntervalDTO]: ...  # NotFound (project)
+    """Every CLOSED interval in project ``slug`` that OVERLAPS ``[start, end]``
+    (aware datetimes): ``left_at >= start AND entered_at <= end``, unclipped,
+    ordered by ``(left_at, task_pubid, task_version)`` -- the DynamoDB SK
+    order, which Postgres must reproduce explicitly. Postgres: the
+    ``(project_id, left_at)`` index; DynamoDB: one ``SK BETWEEN`` read with
+    bounds ``keys.status_interval_range(start, now)`` on the base partition,
+    filtered on ``entered_at <= end`` afterwards. The upper bound is NOW, not
+    ``end``: an interval may close long after ``end``, so ``left_at`` has no
+    tighter bound. Never an open-ended ``SK >= STINT#...`` -- that also returns
+    every ``TASK#`` item, which sorts after ``STINT#``. Open
+    intervals are NOT returned; derive them from the task's
+    ``status_entered_at``. Per-epic reports filter this by ``epic_key``."""
+
+    def list_task_status_intervals(self, slug: str,
+                                   task_pubid: str) -> list[StatusIntervalDTO]: ...  # NotFound (project)
+    """A task's closed intervals ordered by ``(entered_at, task_version)`` (the
+    GSI1SK order; Postgres must ORDER BY both explicitly), keyed on the stable
+    ``public_id`` so history outlives a deleted task. Postgres: the
+    ``(project_id, task_public_id, entered_at)`` index; DynamoDB: GSI1
+    ``P#<slug>#STTASK#<pubid>``."""
 
     # --- change-log (UI-DELTA) -----------------------------------------
     # Every UI-relevant mutation writes a change entry in the SAME transaction /

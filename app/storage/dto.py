@@ -203,6 +203,29 @@ class EventDTO:
 
 
 @dataclass(frozen=True)
+class StatusIntervalDTO:
+    """One CLOSED status interval of a task (STATUSLOG-1): in ``status`` from
+    ``entered_at`` until ``left_at``, then moved to ``to_status`` (``None`` when
+    the task was deleted). ``task_pubid`` is the stable cross-backend task
+    pointer and outlives the task. ``epic_key`` is as of the transition.
+    ``actor_sub`` is the server-verified caller or ``None``; ``actor_label`` is a
+    display label only, never an identity. ``source`` is one of
+    ``models.STATUS_INTERVAL_SOURCES``. ``task_version`` is the task's version
+    BEFORE the transition (unique per transition). Built identically by both
+    adapters."""
+    task_pubid: str
+    epic_key: str | None
+    status: TaskStatus
+    entered_at: datetime
+    left_at: datetime
+    to_status: TaskStatus | None
+    actor_sub: str | None
+    actor_label: str | None
+    source: str
+    task_version: int
+
+
+@dataclass(frozen=True)
 class ChangeDTO:
     """One entry in a project's change-log (UI-DELTA). ``seq`` is the per-project
     monotonic cursor; ``entity_pubid`` is the stable cross-backend ``public_id`` of
