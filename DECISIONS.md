@@ -2862,3 +2862,31 @@ already the status board's `closed=1` column (superseded, cancelled, unknown; it
 three words has one meaning. The predicate is on task status, not on `section`, by design (the user
 asked for "all tasks closed"). It is judged from the tasks the client loaded (capped at 1000), which
 is filed as a follow-up.
+
+## 2026-11-15 — Boards, time tracking and billing (lookhere): human decisions H1-H13
+
+Decided by: human (project owner), 2026-11-15. Design and the original recommendations:
+`BOARDS_DEEPDIVE.md` section 11 (on branch `design/boards-deepdive`). Backlog epics: BOARDS-PRE, STATUSLOG,
+CLIENT, ACCESS, TIME, BILLING, BOARDUI, PORTAL, TELEM.
+
+**H1 Tenancy: run INSIDE THE SHARED server.** lookhere becomes projects on the shared deployment. The human
+chose this over the recommended separate deployment, knowing that global admins and admin agents can see every
+project. Consequences: the task that built a separate stack (ACCESS-9) is cancelled. The residual risk is
+reduced inside the shared server instead: money, rate and time-entry data and client-visible data require the
+explicit `billing` or `manager` permission ON THE PROJECT, and a bare global `spec-admins` membership grants
+none of it. Admin agent principals never see money. This is a new requirement, tracked as a task under ACCESS.
+
+**H3 Client visibility: nothing by default.** The manager enables "hours" or "hours + amounts" per client.
+Clients see totals per task and per epic only, never rates or per-person time.
+
+**H4/H5 Board moves.** Dropping a task on Done calls `complete` with no commit fields. Reopening a terminal
+task needs `reopen: true`, otherwise the server returns 409. Moving a task an agent holds prompts "take
+over?", releases the task with If-Match, then moves it. Humans do not become `owner` in v1.
+
+**Accepted as recommended:** H2, H6, H7, H8, H9, H10, H11, H12, H13.
+
+**Open questions, defaults chosen:** Q1 no separate "assigned to me" field in v1. Q2 time entries lock once
+invoiced. Q3 board columns run Created, In progress, Blocked, Deferred, Done, with Closed behind a toggle, as
+on the existing board.
+
+**H1 is settled; do not re-ask it.**
