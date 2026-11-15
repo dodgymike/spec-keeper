@@ -138,6 +138,12 @@ With an epic selected, the grouped task list is replaced by a status board with
 per-column counts, in this order: Created (`todo`) -> In progress -> Blocked ->
 Deferred -> Done. "Show closed (n)" adds a trailing Closed column holding
 superseded, cancelled, and any status this bundle does not recognise.
+The board is the shared, presentational `StatusBoard` / `StatusTaskCard` in
+`src/components/StatusBoard.tsx` (BOARDUI-3). The page owns the URL params, the
+announcer and the modal, and passes in the heading, the epic's tasks and a
+"Show all tasks" control. Element ids are fixed: render one board per page. The
+heading, column title/count/empty and control-button classes are still styled
+in `ProjectDetailPage.css`.
 Background refreshes keep the current data on screen (skeleton only on first
 load) and show an inline "Refresh failed" note instead of replacing the page.
 

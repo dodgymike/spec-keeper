@@ -1,15 +1,15 @@
-import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import { ApiError, getProject, listEpics, listTasks } from "../api/client";
 import type { Epic, Project, Task } from "../api/types";
 import { Badge } from "../components/Badge";
 import { Card } from "../components/Card";
+import { StatusBoard, describeLease } from "../components/StatusBoard";
 import { TaskDetailModal } from "../components/TaskDetailModal";
 import { formatRelativeTime, useLiveRefresh } from "../hooks/useLiveRefresh";
 import {
   NO_EPIC_PARAM,
-  bucketTasksByStatus,
   finishedEpicKeys,
   describeFinishedMatches,
   describeEpicSearchResult,
@@ -20,6 +20,9 @@ import {
 } from "../lib/epicBoard";
 import { TASK_PARAM, parseTaskParam } from "../lib/taskDetail";
 import "./ProjectDetailPage.css";
+
+// Re-exported so existing imports from this page keep working (BOARDUI-3 moved it).
+export { StatusTaskCard } from "../components/StatusBoard";
 
 type DetailState =
   | { status: "loading" }
@@ -57,16 +60,6 @@ const EPIC_SECTIONS: ReadonlyArray<{ key: Epic["section"]; label: string }> = [
   { key: "in_progress", label: "In progress" },
   { key: "completed", label: "Completed" },
 ];
-
-/** How many minutes remain before a lease expires, or "expired" if past due. */
-function describeLease(leaseExpiresAt: string, now: number): { label: string; expired: boolean } {
-  const remainingMs = new Date(leaseExpiresAt).getTime() - now;
-  if (remainingMs <= 0) {
-    return { label: "lease expired", expired: true };
-  }
-  const minutes = Math.max(1, Math.round(remainingMs / 60_000));
-  return { label: `expires in ${minutes}m`, expired: false };
-}
 
 export function ProjectDetailPage() {
   const { slug = "" } = useParams<{ slug: string }>();
@@ -728,7 +721,6 @@ function EpicStatusBoard({
   onOpenTask,
 }: EpicStatusBoardProps) {
   const epicTasks = useMemo(() => filterTasksForEpic(tasks, epicParam), [tasks, epicParam]);
-  const board = useMemo(() => bucketTasksByStatus(epicTasks, showClosed), [epicTasks, showClosed]);
   const epic = epics.find((e) => e.key === epicParam);
   // A stale or hand-edited `?epic=` that matches no epic is labelled as such
   // rather than echoed back as if it were a real epic title.
@@ -736,96 +728,19 @@ function EpicStatusBoard({
     epicParam === NO_EPIC_PARAM ? "No epic" : epic ? `${epic.key} – ${epic.title}` : "Unknown epic";
 
   return (
-    <section className="status-board" aria-labelledby="status-board-heading">
-      <div className="status-board__header">
-        <h2 className="project-detail-page__section-title" id="status-board-heading">
-          {heading} <span className="task-list__group-count">{epicTasks.length}</span>
-        </h2>
-        <div className="status-board__controls">
-          <label className="status-board__closed-toggle">
-            <input
-              type="checkbox"
-              checked={showClosed}
-              onChange={(event) => onShowClosedChange(event.currentTarget.checked)}
-            />
-            Show closed ({board.closedCount})
-          </label>
-          <button type="button" className="project-detail-page__refresh-button" onClick={onClear}>
-            Show all tasks
-          </button>
-        </div>
-      </div>
-      {/* Focusable so keyboard users can scroll off-screen columns at narrow widths. */}
-      <div className="status-board__scroll" tabIndex={0} role="region" aria-label="Status columns">
-        <div className="status-board__columns">
-          {board.columns.map((column) => (
-            <section className="status-board__column" key={column.id} aria-labelledby={`status-col-${column.id}`}>
-              <h3 className="epic-board__column-title" id={`status-col-${column.id}`}>
-                {column.label} <span className="epic-board__column-count">{column.tasks.length}</span>
-              </h3>
-              {column.tasks.length === 0 ? (
-                <p className="epic-board__column-empty">Empty</p>
-              ) : (
-                <ul className="status-board__list">
-                  {column.tasks.map((task) => (
-                    <li key={task.public_id}>
-                      <StatusTaskCard
-                        task={task}
-                        now={now}
-                        showStatus={column.id === "closed"}
-                        onOpen={onOpenTask}
-                      />
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </section>
-          ))}
-        </div>
-      </div>
-    </section>
-  );
-}
-
-interface StatusTaskCardProps {
-  task: Task;
-  now: number;
-  showStatus: boolean;
-  onOpen: (publicId: string) => void;
-}
-
-/** One task on the status board; the whole card is a button that opens its detail modal. */
-export function StatusTaskCard({ task, now, showStatus, onOpen }: StatusTaskCardProps) {
-  // Name = key + title; the badges/owner/lease are the description, so the
-  // name stays short and the parts never run together.
-  const idBase = useId();
-  const lease =
-    task.status === "in_progress" && task.lease_expires_at ? describeLease(task.lease_expires_at, now) : null;
-  return (
-    <Card className="status-card">
-      <button
-        type="button"
-        className="status-card__open"
-        aria-haspopup="dialog"
-        aria-labelledby={`${idBase}-key ${idBase}-title`}
-        aria-describedby={`${idBase}-meta`}
-        data-task-open={task.public_id}
-        onClick={() => onOpen(task.public_id)}
-      >
-        <span className="status-card__key" id={`${idBase}-key`}>
-          {task.key ?? task.display_id}
-        </span>
-        <span className="status-card__title" id={`${idBase}-title`}>
-          {task.title}
-        </span>
-        <span className="status-card__meta" id={`${idBase}-meta`}>
-          {showStatus && <Badge label={task.status} status={task.status} />}
-          {task.priority && <Badge label={task.priority} />}
-          {task.owner && <span className="status-card__owner">{task.owner}</span>}
-          {lease && <Badge label={lease.label} status={lease.expired ? "blocked" : "in_progress"} />}
-        </span>
-      </button>
-    </Card>
+    <StatusBoard
+      heading={heading}
+      tasks={epicTasks}
+      now={now}
+      showClosed={showClosed}
+      onShowClosedChange={onShowClosedChange}
+      onOpenTask={onOpenTask}
+      controls={
+        <button type="button" className="project-detail-page__refresh-button" onClick={onClear}>
+          Show all tasks
+        </button>
+      }
+    />
   );
 }
 
