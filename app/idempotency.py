@@ -111,12 +111,26 @@ def store_idempotent(
     key: str,
     response_json: dict,
     status_code: int = 200,
-) -> IdempotencyKey:
-    """Persist a response for replay.
+) -> tuple[IdempotencyKey, bool]:
+    """Persist a response for replay; return ``(row, won)``.
 
-    Handles the race where a concurrent request inserted the same key first:
-    on IntegrityError we roll back and return the now-existing row rather than
-    raising, so both callers observe the same stored response.
+    ``won`` is True when THIS transaction's row was flushed, i.e. this caller's
+    effect is the one the key records. Commit it.
+
+    ``won`` is False when a concurrent request with the same key committed first
+    (the unique violation on ``uq_idempotency``). The session is then ROLLED
+    BACK, which undoes this caller's whole effect (the claimed task, the counter
+    bump and reservation row, the lease write, the change-feed row), and ``row``
+    is the winner's committed record. The caller MUST return that row as a
+    replay and must NOT return its own result: its own result no longer exists.
+    Returning it is the bug task 3b2f0a09-3ab8-4dc2-a156-bcc19c91b50b fixed (a
+    loser told it owned a task still ``todo``; a reserve number handed out
+    twice). For a loser whose own effect was rolled back, this matches the
+    DynamoDB adapter, where the ``IDEM#`` record is in the guarded transaction
+    and the first commit wins (BOARDS-PRE-2). It does NOT cover a keyed
+    claim-next loser that finds no claimable task: on Postgres that loser never
+    reaches this function and answers 204, where DynamoDB replays the winner's
+    200. That divergence is a separate follow-up.
     """
     row = IdempotencyKey(
         project_id=project_id,
@@ -132,6 +146,6 @@ def store_idempotent(
         db.session.rollback()
         existing = lookup_idempotent(project_id, endpoint, key)
         if existing is not None:
-            return existing
+            return existing, False
         raise
-    return row
+    return row, True

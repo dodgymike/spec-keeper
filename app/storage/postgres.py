@@ -204,6 +204,12 @@ def _counter_dto(c: Counter) -> CounterDTO:
     return CounterDTO(namespace=c.namespace, current_value=c.current_value)
 
 
+def _replay(stored) -> IdempotentOutcome:
+    """The stored response for an idempotency key, as a replay outcome."""
+    return IdempotentOutcome(replay_body=stored.response_json,
+                             replay_status=stored.status_code)
+
+
 def _lock_dto(resource: str, src, *, now=None, is_new: bool = True) -> LockDTO:
     """Build a LockDTO from either a ``ResourceLock`` ORM row or the ``RETURNING``
     RowMapping of a conditional write, so the read and write paths cannot drift.
@@ -785,8 +791,14 @@ class PostgresBackend:
         record_change(project.id, "task", task.public_id, "upsert",
                       version=task.version, snapshot=task_snapshot(dto))
         if idempotency_key and serialize is not None:
-            store_idempotent(project.id, "claim-next", idempotency_key,
-                             serialize(dto), 200)
+            pid = project.id
+            stored, won = store_idempotent(pid, "claim-next", idempotency_key,
+                                           serialize(dto), 200)
+            if not won:
+                # A same-key request committed first; ours was rolled back, so
+                # the task we picked is still ``todo``. Replay the winner. The
+                # session's ORM objects are expired now: touch none of them.
+                return _replay(stored)
         db.session.commit()
         return IdempotentOutcome(result=dto)
 
@@ -1304,8 +1316,13 @@ class PostgresBackend:
         )
         dto = _reservation_dto(reservation)
         if idempotency_key and serialize is not None:
-            store_idempotent(project.id, "reserve", idempotency_key,
-                             serialize(dto), 201)
+            pid = project.id
+            stored, won = store_idempotent(pid, "reserve", idempotency_key,
+                                           serialize(dto), 201)
+            if not won:
+                # Our counter bump was rolled back with the rest, so our number
+                # is unissued. Replay the winner's number instead.
+                return _replay(stored)
         db.session.commit()
         return IdempotentOutcome(result=dto)
 
@@ -1456,8 +1473,12 @@ class PostgresBackend:
 
         dto = _lock_dto(resource, row, now=now, is_new=int(row["fence"]) == fence)
         if idempotency_key and serialize is not None:
-            store_idempotent(pid, idem_endpoint, idempotency_key,
-                             serialize(dto), 201 if dto.is_new else 200)
+            stored, won = store_idempotent(pid, idem_endpoint, idempotency_key,
+                                           serialize(dto), 201 if dto.is_new else 200)
+            if not won:
+                # Our acquire/re-acquire was rolled back; the winner's lease
+                # stands. Replay its stored response (and skip the acquire log).
+                return _replay(stored)
         db.session.commit()
         # After the commit: the lease is held whatever logging does next. Raw row
         # values — every coercion happens inside the contained helper.
