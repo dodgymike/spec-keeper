@@ -1,6 +1,14 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type DragEvent, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
 import { Link } from "react-router-dom";
-import { ApiError, getProjectsHeads, listEpics, listProjects, listTasks } from "../api/client";
+import {
+  ApiError,
+  getProjectFolders,
+  getProjectsHeads,
+  listEpics,
+  listProjects,
+  listTasks,
+  putProjectFolders,
+} from "../api/client";
 import type { ChangesHead, Project, Task, TaskStatus } from "../api/types";
 import { Badge } from "../components/Badge";
 import { Card } from "../components/Card";
@@ -8,6 +16,20 @@ import { StatChip } from "../components/StatChip";
 import { resolveAutoRefreshMs, useAutoRefreshPreference } from "../hooks/autoRefresh";
 import { formatRelativeTime } from "../hooks/useLiveRefresh";
 import { syncMultiHead } from "../lib/multiHeadSync";
+import { getState as getAuthState } from "../auth/session";
+import {
+  FolderSync,
+  folderOf,
+  isTempId,
+  newTempId,
+  reconcile,
+  validateFolderName,
+  MAX_FOLDER_NAME,
+  type Folder,
+  type FolderOp,
+  type FolderState,
+  type Target,
+} from "../lib/projectFolders";
 import "./ProjectsPage.css";
 
 type LoadState =
@@ -102,6 +124,21 @@ export function ProjectsPage() {
   const [lastUpdated, setLastUpdated] = useState<number | null>(null);
   const [now, setNow] = useState(() => Date.now());
 
+  // Per-user folders overlay. Loaded alongside the project list; a 404 (backend
+  // not deployed) or any failure leaves `phase: "unavailable"` -> flat list.
+  const [folderSync] = useState(
+    () => new FolderSync({ get: getProjectFolders, put: putProjectFolders }),
+  );
+  const [folders, setFolders] = useState<FolderState>(() => folderSync.getState());
+  useEffect(() => {
+    setFolders(folderSync.getState());
+    const unsubscribe = folderSync.subscribe(setFolders);
+    return () => {
+      unsubscribe();
+      void folderSync.flush(); // send any coalesced-but-unsent change on unmount
+    };
+  }, [folderSync]);
+
   const { preference } = useAutoRefreshPreference();
   const effectiveMs = resolveAutoRefreshMs(preference, AUTO_REFRESH_MS);
 
@@ -121,6 +158,7 @@ export function ProjectsPage() {
   const loadAll = useCallback(async () => {
     const epoch = epochRef.current;
     setState({ status: "loading" });
+    void folderSync.load();
     try {
       const projects = await listProjects();
       if (epoch !== epochRef.current) return;
@@ -155,7 +193,7 @@ export function ProjectsPage() {
         error: error instanceof Error ? error : new Error(String(error)),
       });
     }
-  }, []);
+  }, [folderSync]);
 
   // BACKGROUND tick: ONE `/projects/heads` request decides which projects advanced
   // past their checkpoint; ONLY those get their rollup refetched. Idle projects
@@ -253,27 +291,802 @@ export function ProjectsPage() {
       )}
 
       {state.status === "ready" && state.projects.length > 0 && (
-        <div className="projects-page__grid" aria-live="polite">
-          {state.projects.map((project) => (
-            <ProjectCard key={project.public_id} project={project} rollup={rollups[project.public_id]} />
-          ))}
-        </div>
+        <ProjectGroups
+          projects={state.projects}
+          rollups={rollups}
+          folders={folders}
+          onOp={(op) => folderSync.apply(op)}
+          onDismissNotice={() => folderSync.clearNotice()}
+        />
       )}
     </section>
+  );
+}
+
+// ---- Folders ---------------------------------------------------------------
+
+/** `dataTransfer` type for a dragged project card (its slug). */
+const DRAG_TYPE = "application/x-spec-project";
+
+/** Collapse-state key for the Unfiled section (folder ids are UUIDs/temp ids). */
+const UNFILED_KEY = "__unfiled__";
+
+function collapsedStorageKey(): string {
+  let viewer = "local";
+  try {
+    viewer = getAuthState().user?.sub ?? "local";
+  } catch {
+    /* no session module state (tests) */
+  }
+  return `spec-ui.projectFolders.collapsed.v1:${viewer}`;
+}
+
+/** Collapsed folder ids for this viewer; tolerant of absent/corrupt localStorage. */
+function readCollapsed(): Set<string> {
+  try {
+    const raw = window.localStorage.getItem(collapsedStorageKey());
+    const parsed: unknown = raw ? JSON.parse(raw) : [];
+    return new Set(Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === "string") : []);
+  } catch {
+    return new Set();
+  }
+}
+
+function writeCollapsed(ids: Set<string>): void {
+  try {
+    // Temp ids (unsaved folders) are session-only; never persist them.
+    const persisted = [...ids].filter((id) => !isTempId(id));
+    window.localStorage.setItem(collapsedStorageKey(), JSON.stringify(persisted));
+  } catch {
+    /* localStorage unavailable - keep the in-memory state for this session. */
+  }
+}
+
+function projectCount(n: number): string {
+  return `${n} ${n === 1 ? "project" : "projects"}`;
+}
+
+/** Focus the element tagged `data-focus-key` (else `fallback`) after the next render. */
+function focusKey(key: string, fallback?: string): void {
+  // Deferred so React has committed the moved/new element first. Matched via
+  // `dataset`, not a built selector, so no key can ever break the query.
+  setTimeout(() => {
+    const all = Array.from(document.querySelectorAll<HTMLElement>("[data-focus-key]"));
+    const el =
+      all.find((e) => e.dataset.focusKey === key) ??
+      (fallback ? all.find((e) => e.dataset.focusKey === fallback) : undefined);
+    el?.focus();
+  }, 0);
+}
+
+export interface ProjectGroupsProps {
+  projects: Project[];
+  rollups: Record<string, RollupState>;
+  folders: FolderState;
+  /** Apply a folder op; returns a validation error message when refused. */
+  onOp: (op: FolderOp) => string | null;
+  onDismissNotice: () => void;
+}
+
+/**
+ * The project grid, grouped into the viewer's folders with Unfiled last. While
+ * the folders API is loading or unavailable (e.g. 404 before the backend ships)
+ * this renders the flat grid exactly as before - no folder UI, no error.
+ */
+export function ProjectGroups({ projects, rollups, folders, onOp, onDismissNotice }: ProjectGroupsProps) {
+  const [collapsed, setCollapsed] = useState<Set<string>>(() => readCollapsed());
+  const [announcement, setAnnouncement] = useState("");
+  const [draggingSlug, setDraggingSlug] = useState<string | null>(null);
+  const [dropTarget, setDropTarget] = useState<string | null>(null);
+  const [creating, setCreating] = useState(false);
+
+  const announce = useCallback((text: string) => {
+    // Clear first so a repeated message is re-announced.
+    setAnnouncement("");
+    setTimeout(() => setAnnouncement(text), 50);
+  }, []);
+
+  useEffect(() => {
+    if (folders.notice) announce(folders.notice.text);
+  }, [folders.noticeSeq, folders.notice, announce]);
+
+  if (folders.phase !== "ready") {
+    return (
+      <div className="projects-page__grid" aria-live="polite">
+        {projects.map((project) => (
+          <ProjectCard key={project.public_id} project={project} rollup={rollups[project.public_id]} />
+        ))}
+      </div>
+    );
+  }
+
+  const view = reconcile(folders.layout, projects);
+  const allFolders = folders.layout.folders;
+  const nameOf = (target: Target) =>
+    target === null ? "Unfiled" : (allFolders.find((f) => f.id === target)?.name ?? "folder");
+
+  // Collapse state is keyed by server id (persisted). A folder not yet saved
+  // uses its render key, which survives the save, so it stays collapsed.
+  const isCollapsed = (folder: Folder) => collapsed.has(folder.id) || collapsed.has(folder.key);
+  const toggleCollapsed = (ids: string[]) => {
+    setCollapsed((prev) => {
+      const next = new Set(prev);
+      if (ids.some((id) => next.has(id))) ids.forEach((id) => next.delete(id));
+      else next.add(ids[0]);
+      writeCollapsed(next);
+      return next;
+    });
+  };
+  const collapseIds = (folder: Folder) =>
+    isTempId(folder.id) ? [folder.key, folder.id] : [folder.id, folder.key];
+
+  const move = (project: Project, to: Target, refocus: boolean): void => {
+    if (folderOf(folders.layout, project.slug) === to) return;
+    const error = onOp({ kind: "move", slug: project.slug, to });
+    if (error) {
+      announce(error);
+      return;
+    }
+    announce(`Moved ${project.name} to ${nameOf(to)}.`);
+    if (refocus) focusKey(`move:${project.slug}`);
+  };
+
+  const createFolder = (name: string, thenMove?: Project): string | null => {
+    const id = newTempId();
+    const error = onOp({ kind: "create", id, name });
+    if (error) return error;
+    const trimmed = name.trim();
+    if (thenMove) {
+      const moveError = onOp({ kind: "move", slug: thenMove.slug, to: id });
+      announce(moveError ?? `Created folder ${trimmed} and moved ${thenMove.name} into it.`);
+      focusKey(`move:${thenMove.slug}`);
+    } else {
+      announce(`Created folder ${trimmed}.`);
+      focusKey(`folder:${id}`);
+    }
+    return null;
+  };
+
+  const dropHandlers = (key: string, to: Target) => ({
+    onDragOver: (e: DragEvent<HTMLElement>) => {
+      if (!e.dataTransfer.types.includes(DRAG_TYPE)) return;
+      // Dropping back where the project already is would be a no-op: no target.
+      if (draggingSlug !== null && folderOf(folders.layout, draggingSlug) === to) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "move";
+      if (dropTarget !== key) setDropTarget(key);
+    },
+    onDragLeave: (e: DragEvent<HTMLElement>) => {
+      if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+      setDropTarget((prev) => (prev === key ? null : prev));
+    },
+    onDrop: (e: DragEvent<HTMLElement>) => {
+      if (!e.dataTransfer.types.includes(DRAG_TYPE)) return;
+      e.preventDefault();
+      setDropTarget(null);
+      setDraggingSlug(null);
+      const slug = e.dataTransfer.getData(DRAG_TYPE);
+      const project = projects.find((p) => p.slug === slug);
+      if (project) move(project, to, false);
+    },
+  });
+
+  const tile = (project: Project) => (
+    <ProjectTile
+      key={project.public_id}
+      project={project}
+      rollup={rollups[project.public_id]}
+      folders={allFolders}
+      current={folderOf(folders.layout, project.slug)}
+      dragging={draggingSlug === project.slug}
+      onDragStart={() => setDraggingSlug(project.slug)}
+      onDragEnd={() => {
+        setDraggingSlug(null);
+        setDropTarget(null);
+      }}
+      onMove={(to) => move(project, to, true)}
+      onCreateAndMove={(name) => createFolder(name, project)}
+    />
+  );
+
+  return (
+    <div className="project-folders">
+      <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+        {announcement}
+      </div>
+
+      <div className="project-folders__toolbar">
+        {creating ? (
+          <FolderNameForm
+            label="New folder"
+            visibleLabel="Folder name"
+            submitLabel="Create folder"
+            initial=""
+            validate={(name) => validateFolderName(folders.layout, name)}
+            onSubmit={(name) => {
+              const error = createFolder(name);
+              if (!error) setCreating(false);
+              return error;
+            }}
+            onCancel={() => {
+              setCreating(false);
+              focusKey("new-folder");
+            }}
+          />
+        ) : (
+          <button
+            type="button"
+            className="project-folders__button"
+            data-focus-key="new-folder"
+            onClick={() => setCreating(true)}
+          >
+            New folder
+          </button>
+        )}
+        {folders.saving && <span className="project-folders__saving">Saving&hellip;</span>}
+      </div>
+
+      {folders.notice && (
+        <div className={`project-folders__notice project-folders__notice--${folders.notice.kind}`}>
+          <p>{folders.notice.text}</p>
+          <button type="button" className="project-folders__button" onClick={onDismissNotice}>
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {view.folders.map(({ folder, projects: inFolder }, index) => (
+        <FolderSection
+          key={folder.key}
+          folder={folder}
+          count={inFolder.length}
+          collapsed={isCollapsed(folder)}
+          onToggle={() => toggleCollapsed(collapseIds(folder))}
+          isDropTarget={dropTarget === folder.key}
+          dropProps={dropHandlers(folder.key, folder.id)}
+          isFirst={index === 0}
+          isLast={index === view.folders.length - 1}
+          validateRename={(name) => validateFolderName(folders.layout, name, folder.id)}
+          onRename={(name) => {
+            const error = onOp({ kind: "rename", id: folder.id, name });
+            if (!error) {
+              announce(`Renamed folder to ${name.trim()}.`);
+              focusKey(`rename:${folder.key}`);
+            }
+            return error;
+          }}
+          onReorder={(delta) => {
+            const error = onOp({ kind: "reorder", id: folder.id, delta });
+            announce(error ?? `Moved folder ${folder.name} ${delta < 0 ? "up" : "down"}.`);
+            focusKey(`${delta < 0 ? "up" : "down"}:${folder.key}`);
+          }}
+          onDelete={() => {
+            const error = onOp({ kind: "delete", id: folder.id });
+            announce(
+              error ??
+                (inFolder.length === 0
+                  ? `Deleted folder ${folder.name}.`
+                  : `Deleted folder ${folder.name}; ${projectCount(inFolder.length)} moved to Unfiled.`),
+            );
+            if (error) {
+              focusKey(`delete:${folder.key}`); // folder still there
+              return;
+            }
+            // Keep focus near where the user was: the next folder, else Unfiled.
+            const next = view.folders[index + 1]?.folder.key ?? UNFILED_KEY;
+            focusKey(`folder:${next}`, `folder:${UNFILED_KEY}`);
+          }}
+        >
+          {inFolder.length === 0 ? (
+            <p className="project-folder__empty">
+              No projects. Drag one here or use Move to&hellip; on a card.
+            </p>
+          ) : (
+            <div className="projects-page__grid">{inFolder.map(tile)}</div>
+          )}
+        </FolderSection>
+      ))}
+
+      <FolderSection
+        folder={null}
+        count={view.unfiled.length}
+        collapsed={collapsed.has(UNFILED_KEY)}
+        onToggle={() => toggleCollapsed([UNFILED_KEY])}
+        isDropTarget={dropTarget === UNFILED_KEY}
+        dropProps={dropHandlers(UNFILED_KEY, null)}
+      >
+        {view.unfiled.length === 0 ? (
+          <p className="project-folder__empty">No unfiled projects.</p>
+        ) : (
+          <div className="projects-page__grid">{view.unfiled.map(tile)}</div>
+        )}
+      </FolderSection>
+    </div>
+  );
+}
+
+interface FolderSectionProps {
+  /** `null` renders the Unfiled section (no folder actions). */
+  folder: Folder | null;
+  count: number;
+  collapsed: boolean;
+  onToggle: () => void;
+  isDropTarget: boolean;
+  dropProps: {
+    onDragOver: (e: DragEvent<HTMLElement>) => void;
+    onDragLeave: (e: DragEvent<HTMLElement>) => void;
+    onDrop: (e: DragEvent<HTMLElement>) => void;
+  };
+  isFirst?: boolean;
+  isLast?: boolean;
+  validateRename?: (name: string) => string | null;
+  onRename?: (name: string) => string | null;
+  onReorder?: (delta: -1 | 1) => void;
+  onDelete?: () => void;
+  children: ReactNode;
+}
+
+export function FolderSection({
+  folder,
+  count,
+  collapsed,
+  onToggle,
+  isDropTarget,
+  dropProps,
+  isFirst,
+  isLast,
+  validateRename,
+  onRename,
+  onReorder,
+  onDelete,
+  children,
+}: FolderSectionProps) {
+  const uid = useId();
+  const headingId = `${uid}-heading`;
+  const bodyId = `${uid}-body`;
+  const [renaming, setRenaming] = useState(false);
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const name = folder ? folder.name : "Unfiled";
+  const key = folder ? folder.key : UNFILED_KEY;
+  const cancelDelete = () => {
+    setConfirmingDelete(false);
+    focusKey(`delete:${key}`);
+  };
+
+  return (
+    <section
+      className={`project-folder${isDropTarget ? " project-folder--drop-target" : ""}${
+        folder ? "" : " project-folder--unfiled"
+      }`}
+      aria-labelledby={headingId}
+      {...dropProps}
+    >
+      <div className="project-folder__header">
+        {/* The h2 stays mounted while renaming (visually hidden) so the
+            section keeps its accessible name. */}
+        <h2 className={`project-folder__title${renaming ? " sr-only" : ""}`} id={headingId}>
+          {renaming ? (
+            name
+          ) : (
+            <button
+              type="button"
+              className="project-folder__toggle"
+              aria-expanded={!collapsed}
+              aria-controls={bodyId}
+              data-focus-key={`folder:${key}`}
+              onClick={onToggle}
+            >
+              <span className="project-folder__chevron" aria-hidden="true">
+                {collapsed ? "\u25B8" : "\u25BE"}
+              </span>
+              <span className="project-folder__name">{name}</span>
+              <span className="project-folder__count">{projectCount(count)}</span>
+            </button>
+          )}
+        </h2>
+        {renaming && folder && onRename && validateRename && (
+          <FolderNameForm
+            label={`Rename folder ${folder.name}`}
+            submitLabel="Save"
+            initial={folder.name}
+            validate={validateRename}
+            onSubmit={(next) => {
+              const error = onRename(next);
+              if (!error) setRenaming(false);
+              return error;
+            }}
+            onCancel={() => {
+              setRenaming(false);
+              focusKey(`rename:${key}`);
+            }}
+          />
+        )}
+
+        {folder && !renaming && (
+          <div className="project-folder__actions">
+            <button
+              type="button"
+              className="project-folders__button"
+              data-focus-key={`rename:${key}`}
+              onClick={() => setRenaming(true)}
+            >
+              Rename<span className="sr-only"> folder {folder.name}</span>
+            </button>
+            <button
+              type="button"
+              className="project-folders__button project-folders__button--icon"
+              aria-label={`Move folder ${folder.name} up`}
+              data-focus-key={`up:${key}`}
+              disabled={isFirst}
+              onClick={() => onReorder?.(-1)}
+            >
+              <span aria-hidden="true">&uarr;</span>
+            </button>
+            <button
+              type="button"
+              className="project-folders__button project-folders__button--icon"
+              aria-label={`Move folder ${folder.name} down`}
+              data-focus-key={`down:${key}`}
+              disabled={isLast}
+              onClick={() => onReorder?.(1)}
+            >
+              <span aria-hidden="true">&darr;</span>
+            </button>
+            <button
+              type="button"
+              className="project-folders__button project-folders__button--danger"
+              data-focus-key={`delete:${key}`}
+              aria-expanded={confirmingDelete}
+              onClick={() => setConfirmingDelete(true)}
+            >
+              Delete<span className="sr-only"> folder {folder.name}</span>
+            </button>
+          </div>
+        )}
+      </div>
+
+      {folder && confirmingDelete && (
+        <div
+          className="project-folder__confirm"
+          role="group"
+          aria-label={`Confirm deleting folder ${folder.name}`}
+          aria-describedby={`${uid}-confirm`}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              e.preventDefault();
+              cancelDelete();
+            }
+          }}
+        >
+          <p id={`${uid}-confirm`}>
+            {count > 0
+              ? `Delete folder \u201C${folder.name}\u201D? ${projectCount(count)} will move to Unfiled. Projects are not deleted.`
+              : `Delete empty folder \u201C${folder.name}\u201D?`}
+          </p>
+          <div className="project-folder__confirm-actions">
+            <button
+              type="button"
+              className="project-folders__button project-folders__button--danger"
+              onClick={() => {
+                setConfirmingDelete(false);
+                onDelete?.();
+              }}
+            >
+              Delete folder
+            </button>
+            <button type="button" className="project-folders__button" autoFocus onClick={cancelDelete}>
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+
+      {isDropTarget && (
+        <p className="project-folder__drop-hint" aria-hidden="true">
+          Drop into {name}
+        </p>
+      )}
+
+      <div id={bodyId} hidden={collapsed} className="project-folder__body">
+        {children}
+      </div>
+    </section>
+  );
+}
+
+interface FolderNameFormProps {
+  label: string;
+  /** Show `visibleLabel` as a visible label (the accessible name stays `label`). */
+  visibleLabel?: string;
+  submitLabel: string;
+  initial: string;
+  validate: (name: string) => string | null;
+  /** Returns an error message to show, or null on success. */
+  onSubmit: (name: string) => string | null;
+  onCancel: () => void;
+}
+
+/** Inline folder-name form (create / rename). Enter submits; Escape cancels. */
+export function FolderNameForm({
+  label,
+  visibleLabel,
+  submitLabel,
+  initial,
+  validate,
+  onSubmit,
+  onCancel,
+}: FolderNameFormProps) {
+  const uid = useId();
+  const [value, setValue] = useState(initial);
+  const [error, setError] = useState<string | null>(null);
+
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
+    const problem = validate(value) ?? onSubmit(value);
+    setError(problem);
+  };
+
+  return (
+    <form className="folder-name-form" onSubmit={submit}>
+      {visibleLabel ? (
+        <label className="folder-name-form__label" htmlFor={`${uid}-input`}>
+          {visibleLabel}
+          <span className="sr-only"> ({label})</span>
+        </label>
+      ) : (
+        <label className="sr-only" htmlFor={`${uid}-input`}>
+          {label}
+        </label>
+      )}
+      <input
+        id={`${uid}-input`}
+        className="folder-name-form__input"
+        type="text"
+        value={value}
+        maxLength={MAX_FOLDER_NAME}
+        placeholder="Folder name"
+        autoFocus
+        autoComplete="off"
+        aria-invalid={error ? true : undefined}
+        aria-describedby={error ? `${uid}-error` : undefined}
+        onChange={(e) => {
+          setValue(e.target.value);
+          if (error) setError(null);
+        }}
+        onKeyDown={(e: KeyboardEvent<HTMLInputElement>) => {
+          if (e.key === "Escape") {
+            e.preventDefault();
+            e.stopPropagation(); // cancel just this form, not an enclosing panel
+            onCancel();
+          }
+        }}
+      />
+      <button type="submit" className="project-folders__button">
+        {submitLabel}
+      </button>
+      <button type="button" className="project-folders__button" onClick={onCancel}>
+        Cancel
+      </button>
+      {error && (
+        <p id={`${uid}-error`} className="folder-name-form__error" role="alert">
+          {error}
+        </p>
+      )}
+    </form>
+  );
+}
+
+interface ProjectTileProps {
+  project: Project;
+  rollup: RollupState | undefined;
+  folders: Folder[];
+  /** The folder the project is in now (`null` = Unfiled). */
+  current: Target;
+  dragging: boolean;
+  onDragStart: () => void;
+  onDragEnd: () => void;
+  onMove: (to: Target) => void;
+  onCreateAndMove: (name: string) => string | null;
+}
+
+/**
+ * A draggable project card plus its "Move to..." control - the keyboard and
+ * touch path (native HTML5 drag-and-drop has neither). The control is a
+ * sibling of the card link, never nested inside it.
+ */
+export function ProjectTile({
+  project,
+  rollup,
+  folders,
+  current,
+  dragging,
+  onDragStart,
+  onDragEnd,
+  onMove,
+  onCreateAndMove,
+}: ProjectTileProps) {
+  return (
+    <div
+      className={`project-tile${dragging ? " project-tile--dragging" : ""}`}
+      draggable
+      onDragStart={(e) => {
+        e.dataTransfer.setData(DRAG_TYPE, project.slug);
+        e.dataTransfer.effectAllowed = "move";
+        onDragStart();
+      }}
+      onDragEnd={onDragEnd}
+    >
+      <ProjectCard project={project} rollup={rollup} headingLevel={3} />
+      <MoveMenu
+        project={project}
+        folders={folders}
+        current={current}
+        onMove={onMove}
+        onCreateAndMove={onCreateAndMove}
+      />
+    </div>
+  );
+}
+
+/**
+ * Whether focus leaving the Move to... root should close it: only when focus
+ * demonstrably landed on an element outside. `null` (Safari click on a button,
+ * click on panel padding, the focused node being swapped out) never closes.
+ */
+export function shouldCloseOnBlur(root: Pick<Node, "contains">, to: Node | null): boolean {
+  return to !== null && !root.contains(to);
+}
+
+interface MoveMenuProps {
+  project: Project;
+  folders: Folder[];
+  current: Target;
+  onMove: (to: Target) => void;
+  onCreateAndMove: (name: string) => string | null;
+}
+
+/** Disclosure listing every folder, Unfiled, and "New folder..."; Escape closes it. */
+export function MoveMenu({ project, folders, current, onMove, onCreateAndMove }: MoveMenuProps) {
+  const uid = useId();
+  const [open, setOpen] = useState(false);
+  const [naming, setNaming] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const toggleRef = useRef<HTMLButtonElement>(null);
+
+  const close = useCallback((refocus: boolean) => {
+    setOpen(false);
+    setNaming(false);
+    if (refocus) toggleRef.current?.focus();
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointer = (e: MouseEvent | TouchEvent) => {
+      if (rootRef.current && !rootRef.current.contains(e.target as Node)) close(false);
+    };
+    document.addEventListener("mousedown", onPointer);
+    document.addEventListener("touchstart", onPointer);
+    return () => {
+      document.removeEventListener("mousedown", onPointer);
+      document.removeEventListener("touchstart", onPointer);
+    };
+  }, [open, close]);
+
+  const choose = (to: Target) => {
+    setOpen(false);
+    setNaming(false);
+    onMove(to);
+  };
+
+  const options: { to: Target; label: string }[] = [
+    ...folders.map((f) => ({ to: f.id as Target, label: f.name })),
+    { to: null, label: "Unfiled" },
+  ];
+  const firstEnabled: Target | undefined = options.find((o) => o.to !== current)?.to;
+
+  return (
+    <div
+      className="move-menu"
+      ref={rootRef}
+      onBlur={(e) => {
+        // Tabbing out of the open panel closes it. Only when focus lands on
+        // another element: a null relatedTarget also happens when Safari (which
+        // does not focus a clicked button) blurs on a click INSIDE the panel,
+        // and closing then would swallow that click. Outside clicks/taps are
+        // handled by the pointer listener above.
+        if (open && shouldCloseOnBlur(e.currentTarget, e.relatedTarget as Node | null)) close(false);
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "Escape" && open) {
+          e.preventDefault();
+          close(true);
+        }
+      }}
+    >
+      <button
+        type="button"
+        ref={toggleRef}
+        className="project-folders__button move-menu__toggle"
+        aria-expanded={open}
+        aria-controls={`${uid}-panel`}
+        data-focus-key={`move:${project.slug}`}
+        onClick={() => (open ? close(false) : setOpen(true))}
+      >
+        Move to&hellip;<span className="sr-only"> (project {project.name})</span>
+      </button>
+      {open && (
+        <div id={`${uid}-panel`} className="move-menu__panel" role="group" aria-label={`Move ${project.name} to`}>
+          <ul className="move-menu__list">
+            {options.map(({ to, label }) => {
+              const isCurrent = to === current;
+              return (
+                <li key={to ?? "__unfiled__"}>
+                  <button
+                    type="button"
+                    className="move-menu__item"
+                    aria-current={isCurrent ? "true" : undefined}
+                    disabled={isCurrent}
+                    autoFocus={firstEnabled === to}
+                    onClick={() => choose(to)}
+                  >
+                    <span className="move-menu__item-label">{label}</span>
+                    {isCurrent && <span className="move-menu__current"> (current)</span>}
+                  </button>
+                </li>
+              );
+            })}
+            <li>
+              {naming ? (
+                <FolderNameForm
+                  label="New folder name"
+                  submitLabel="Create"
+                  initial=""
+                  validate={() => null}
+                  onSubmit={(name) => {
+                    const error = onCreateAndMove(name);
+                    if (!error) {
+                      setOpen(false);
+                      setNaming(false);
+                    }
+                    return error;
+                  }}
+                  onCancel={() => {
+                    setNaming(false);
+                    focusKey(`move-new:${project.slug}`);
+                  }}
+                />
+              ) : (
+                <button
+                  type="button"
+                  className="move-menu__item move-menu__item--new"
+                  data-focus-key={`move-new:${project.slug}`}
+                  onClick={() => setNaming(true)}
+                >
+                  New folder&hellip;
+                </button>
+              )}
+            </li>
+          </ul>
+        </div>
+      )}
+    </div>
   );
 }
 
 interface ProjectCardProps {
   project: Project;
   rollup: RollupState | undefined;
+  /** 3 inside a folder section (whose own heading is an h2). */
+  headingLevel?: 2 | 3;
 }
 
-function ProjectCard({ project, rollup }: ProjectCardProps) {
+function ProjectCard({ project, rollup, headingLevel = 2 }: ProjectCardProps) {
+  const Heading = headingLevel === 3 ? "h3" : "h2";
   return (
     <Link to={`/projects/${encodeURIComponent(project.slug)}`} className="project-card-link">
       <Card className="project-card">
         <span className="sr-only">Open project </span>
-        <h2 className="project-card__name">{project.name}</h2>
+        <Heading className="project-card__name">{project.name}</Heading>
         <p className="project-card__slug">{project.slug}</p>
         {project.description && <p className="project-card__description">{project.description}</p>}
 

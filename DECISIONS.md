@@ -2923,3 +2923,18 @@ partition), replaced whole under a mandatory `If-Match` (428 missing, 412 stale)
   `m<reserved>_...` revision ids is a follow-up.
 - **This route's 422 carries a top-level human `message`**, and its echoed `errors` tree is capped
   at 16 KB, because the dashboard shows the message and validation runs before auth.
+## 2026-11-15 — UI: project folders are a client overlay saved as op-log rebase, no DnD library (task 533df33f-6b67-4590-876e-cccc287b1ae0)
+
+Per-user folders on the Projects page use **native HTML5 drag-and-drop with no new dependency**.
+Native DnD has no keyboard or touch support, so each card has a "Move to…" disclosure as the
+required non-drag path. It is a disclosure rather than an ARIA `menu` because the panel contains a
+"New folder…" form, which a `menu` cannot hold (ui-reviewer).
+
+The client keeps the last server copy plus a **log of pending ops** (`create`, `rename`, `delete`,
+`reorder`, `move`), not a snapshot. Ops within ~600 ms are coalesced into one whole-layout `PUT`
+with `If-Match`. On 412 the client refetches and **re-applies the ops** on the newer copy. If any op
+no longer applies (its folder was deleted, or its name is now taken), every unsaved op is
+discarded and the user is told. A newer copy is never overwritten blind. Any other error rolls back
+every unsaved op. Folders created locally get a `new:` temp id that is never sent. After the save,
+the temp id is mapped to the server id by case-insensitive name, which is unambiguous because names
+are unique. Until the backend ships, a failed GET (404) silently leaves the flat list.

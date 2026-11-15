@@ -173,3 +173,313 @@
     opacity: 0.8;
   }
 }
+
+/* ---- Per-user project folders ------------------------------------------- */
+
+.project-folders {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.project-folders__toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.project-folders__saving {
+  font-size: var(--font-size-xs);
+  color: var(--color-text-muted);
+}
+
+.project-folders__button {
+  min-height: 2.25rem;
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-raised);
+  color: var(--color-text);
+  font-size: var(--font-size-sm);
+  cursor: pointer;
+}
+
+.project-folders__button:hover:not(:disabled) {
+  border-color: var(--color-accent);
+}
+
+.project-folders__button:focus-visible,
+.project-folder__toggle:focus-visible,
+.move-menu__item:focus-visible,
+.folder-name-form__input:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
+.project-folders__button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.project-folders__button--icon {
+  min-width: 2.25rem;
+  padding: var(--space-1);
+}
+
+.project-folders__button--danger {
+  color: var(--color-status-blocked);
+}
+
+.project-folders__button--danger:hover:not(:disabled) {
+  border-color: var(--color-status-blocked);
+}
+
+.project-folders__notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--color-border-strong);
+  border-left-width: 4px;
+  border-radius: var(--radius-md);
+  background: var(--color-bg-raised);
+  font-size: var(--font-size-sm);
+}
+
+.project-folders__notice--info {
+  border-left-color: var(--color-accent);
+}
+
+.project-folders__notice--error {
+  border-left-color: var(--color-status-blocked);
+}
+
+.project-folder {
+  position: relative;
+  padding: var(--space-3);
+  border: 2px solid transparent;
+  border-radius: var(--radius-lg);
+  background: var(--color-bg-sunken);
+}
+
+/* Drop target: a dashed accent outline + tint and a text hint, so it is not
+ * signalled by colour alone. Accent is >= 3:1 against both themes' surfaces. */
+.project-folder--drop-target {
+  border-style: dashed;
+  border-color: var(--color-accent);
+  background: var(--color-bg-raised);
+}
+
+/* Overlaid on the header's top edge so it never shifts the layout mid-drag. */
+.project-folder__drop-hint {
+  position: absolute;
+  top: calc(-1 * var(--space-3));
+  right: var(--space-3);
+  margin: 0;
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-sm);
+  max-width: calc(100% - 2 * var(--space-3));
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  background: var(--color-bg-raised);
+  pointer-events: none;
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  color: var(--color-accent-strong);
+}
+
+.project-folder__header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.project-folder__title {
+  flex: 1 1 12rem;
+  min-width: 0;
+  margin: 0;
+  font-size: var(--font-size-lg);
+  font-weight: 600;
+}
+
+.project-folder__toggle {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  width: 100%;
+  min-height: 2.25rem;
+  padding: var(--space-1) var(--space-1);
+  border: 0;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--color-text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.project-folder__chevron {
+  flex: none;
+  width: 1em;
+  color: var(--color-text-muted);
+}
+
+.project-folder__name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.project-folder__count {
+  flex: none;
+  font-size: var(--font-size-sm);
+  font-weight: 400;
+  color: var(--color-text-muted);
+}
+
+.project-folder__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+
+.project-folder__body {
+  margin-top: var(--space-3);
+}
+
+.project-folder__empty {
+  margin: 0;
+  font-size: var(--font-size-sm);
+  color: var(--color-text-muted);
+}
+
+.project-folder__confirm {
+  margin-top: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--color-status-blocked);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-raised);
+  font-size: var(--font-size-sm);
+}
+
+.project-folder__confirm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+
+.folder-name-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  flex: 1 1 16rem;
+  min-width: 0;
+}
+
+.folder-name-form__label {
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+}
+
+.folder-name-form__input {
+  flex: 1 1 10rem;
+  min-width: 0;
+  min-height: 2.25rem;
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-raised);
+  color: var(--color-text);
+  font: inherit;
+}
+
+.folder-name-form__error {
+  flex-basis: 100%;
+  margin: 0;
+  font-size: var(--font-size-sm);
+  color: var(--color-status-blocked);
+}
+
+.project-tile {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.project-tile--dragging {
+  opacity: 0.5;
+}
+
+.move-menu {
+  position: relative;
+  align-self: flex-end;
+}
+
+.move-menu__panel {
+  position: absolute;
+  right: 0;
+  z-index: 10;
+  width: min(18rem, 85vw);
+  max-height: 20rem;
+  margin-top: var(--space-1);
+  overflow-y: auto;
+  padding: var(--space-1);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-raised);
+  box-shadow: var(--shadow-card);
+}
+
+.move-menu__list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.move-menu__item {
+  display: block;
+  width: 100%;
+  min-height: 2.25rem;
+  padding: var(--space-1) var(--space-2);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-text);
+  font: inherit;
+  font-size: var(--font-size-sm);
+  text-align: left;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.move-menu__item:hover:not(:disabled),
+.move-menu__item:focus-visible {
+  background: var(--color-status-todo-bg);
+  color: var(--color-accent-strong);
+  /* An inset accent bar: the light-theme tint alone is too faint to read. */
+  box-shadow: inset 3px 0 0 var(--color-accent);
+}
+
+.move-menu__item:disabled {
+  color: var(--color-text-muted);
+  cursor: default;
+}
+
+.move-menu__item--new {
+  border-top: 1px solid var(--color-border);
+  border-radius: 0;
+  color: var(--color-accent-strong);
+}
+
+.move-menu__panel .folder-name-form {
+  padding: var(--space-1);
+}

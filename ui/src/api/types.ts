@@ -533,3 +533,28 @@ export interface SignupRequestIn {
   /** Honeypot — must stay empty; a non-empty value is silently dropped as a bot. */
   hp_website?: string;
 }
+
+// ---- Per-user project folders (`/api/v1/me/project-folders`) ------------
+// A personal grouping of the projects the caller can see. One document per
+// user, guarded by an optimistic `version` (ETag `"v<n>"`); a PUT replaces the
+// whole layout and must send `If-Match`. A project in no folder is "Unfiled".
+
+/** One folder as the API sends/accepts it. `id` is server-assigned; omit it on a new folder. */
+export interface ProjectFolderWire {
+  id?: string;
+  name: string;
+  position: number;
+  /** Project slugs, in display order. A slug appears in at most one folder. */
+  projects: string[];
+}
+
+/** `GET`/`PUT /api/v1/me/project-folders` response body. */
+export interface ProjectFoldersDoc {
+  folders: ProjectFolderWire[];
+  version: number;
+}
+
+/** A folders document plus the `ETag` it was served with (the next PUT's `If-Match`). */
+export interface ProjectFoldersResult extends ProjectFoldersDoc {
+  etag: string;
+}
