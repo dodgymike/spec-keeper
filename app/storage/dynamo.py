@@ -139,6 +139,32 @@ _TXN_CONFLICT = "TransactionConflict"
 _IDEM_PART_BYTES = 300_000
 _IDEM_MAX_PARTS = 10
 
+# delete_project (d694ce14, 8594dcd8). Read-delete passes before giving up with a
+# 503 that asks for a retry: one pass plus a confirming read is normal; more
+# happen only if writes keep landing while the partition is being emptied.
+_DELETE_PROJECT_MAX_SWEEPS = 5
+# Keys sent per batch_writer flush, and the wall-clock budget after which the
+# delete stops between chunks and returns 503. The Lambda timeout is 15 s; a
+# kill there gives the caller a non-JSON 5xx, a 503 at least says "repeat".
+# At least one chunk is always deleted per call, so every repeat makes progress.
+_DELETE_PROJECT_CHUNK = 500
+_DELETE_PROJECT_BUDGET_S = 10.0
+
+
+def _delete_project_rank(sk: str) -> int:
+    """Group order for delete_project. Lower goes first. META is never ranked:
+    it is deleted on its own once everything else is gone, and that is the only
+    ordering correctness depends on. Client attachments go first, as d694ce14
+    asks. Memberships go last so that, during a delete that stopped part-way,
+    the project's members keep the access they already had to what is left;
+    re-running the DELETE itself needs the global admin permission, which
+    bypasses membership, so this ordering is not what makes a retry possible."""
+    if sk.startswith(K.project_client_prefix()):
+        return 0
+    if sk.startswith(K.member_prefix()):
+        return 2
+    return 1
+
 
 class _IdemReplay(Exception):
     """Internal signal: a concurrent request with the SAME Idempotency-Key committed
@@ -468,11 +494,73 @@ class DynamoBackend:
         return self._project_dto(resp["Attributes"])
 
     def delete_project(self, slug: str) -> None:
+        """Delete every item in ``P#<slug>``, the ``META`` item LAST.
+
+        DynamoDB cannot delete a whole partition atomically (TransactWriteItems
+        caps at 100 items), so this is a multi-step delete that must be safe to
+        interrupt anywhere (d694ce14, 8594dcd8). ``META`` is what makes the slug
+        "exist": ``create_project`` only checks ``attribute_not_exists(PK)`` on
+        it. So META goes only after a consistent read has shown nothing else is
+        left. A crash before that leaves the project visible (GET 200) with some
+        of its items gone, a re-run of DELETE carries on from what is left, and
+        ``create_project`` on the slug is still a 409. Nothing is stranded under
+        a slug that reads as free, so a new project with the same slug does not
+        inherit old members, client attachments, tasks, locks or intervals.
+
+        Groups (``_delete_project_rank``) are flushed one after another, in
+        chunks; past the time budget the delete stops between chunks with a
+        503. The read-delete loop repeats because a write that passed its own
+        existence check before this started can still land during it. If the
+        META delete is applied but its response is lost, the caller sees a 503
+        and a repeat sees 404: the project is gone and nothing is stranded.
+
+        Residual window, not closed here: a child write that read META (with an
+        eventually consistent read, so possibly just AFTER the META delete)
+        and lands after the final sweep strands its one item. A ConditionCheck
+        on META alone does not close that, because it can commit just before
+        the META delete, and it also passes against a re-created META. The fix
+        is a ``deleting`` marker set on META first, by a conditional update,
+        with every child write in a transaction whose ConditionCheck requires
+        ``attribute_exists(PK) AND attribute_not_exists(deleting) AND
+        public_id = <the id the writer read>``.
+        """
         self._project_item(slug)  # 404 if absent
-        rows = self._query(KeyConditionExpression=Key("PK").eq(K.pk(slug)))
-        with self.table.batch_writer() as bw:
-            for r in rows:
-                bw.delete_item(Key={"PK": r["PK"], "SK": r["SK"]})
+        pk = K.pk(slug)
+        meta_sk = K.project_sk()
+        partial = (f"Project '{slug}' was only partly deleted; repeat the DELETE "
+                   "to finish it.")
+        deadline = time.monotonic() + _DELETE_PROJECT_BUDGET_S
+        chunks_sent = 0
+        for sweep in range(_DELETE_PROJECT_MAX_SWEEPS):
+            rows = self._query(KeyConditionExpression=Key("PK").eq(pk),
+                               ProjectionExpression="PK, SK", ConsistentRead=True)
+            rest = [r["SK"] for r in rows if r["SK"] != meta_sk]
+            if not rest:
+                break
+            if sweep == _DELETE_PROJECT_MAX_SWEEPS - 1:
+                raise BackendUnavailable(partial)  # writes keep landing
+            groups: dict[int, list[str]] = {}
+            for sk in rest:
+                groups.setdefault(_delete_project_rank(sk), []).append(sk)
+            try:
+                for rank in sorted(groups):
+                    keys = groups[rank]
+                    for i in range(0, len(keys), _DELETE_PROJECT_CHUNK):
+                        if chunks_sent and time.monotonic() > deadline:
+                            raise BackendUnavailable(partial)
+                        # Leaving the context flushes the chunk (re-sending any
+                        # UnprocessedItems), so no item of a later group is
+                        # sent before every earlier one is gone.
+                        with self.table.batch_writer() as bw:
+                            for sk in keys[i:i + _DELETE_PROJECT_CHUNK]:
+                                bw.delete_item(Key={"PK": pk, "SK": sk})
+                        chunks_sent += 1
+            except (ClientError, BotoCoreError) as exc:
+                raise BackendUnavailable(partial) from exc
+        try:
+            self.table.delete_item(Key={"PK": pk, "SK": meta_sk})
+        except (ClientError, BotoCoreError) as exc:
+            raise BackendUnavailable(partial) from exc
 
     # ----- agents ------------------------------------------------------ #
     def _agent_dto(self, slug, it) -> AgentDTO:

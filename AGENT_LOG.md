@@ -8013,3 +8013,75 @@ isolation, members, members_parity, auth, status_intervals_schema) gave 284 pass
 - `README.md`, existing configuration table, row `BILLING_GRANTOR_SUBS`: added "Billing, time and
   report routes are never visible to a bare `spec-admins` member or an admin agent (they get the
   missing-project 404)."
+## 2026-11-15 — feature-runner: DynamoDB delete_project deletes META last and can be resumed (`d694ce14-e8c0-4e84-8310-25783c1e0ba3`, `8594dcd8-a671-4ccb-81b2-2c214d1402da`)
+
+Both tasks were fixed in one change on branch `agent/delete-project-meta-last` (Boards wave 3), because
+they have one root cause. An interrupted DynamoDB `delete_project` could delete `META` before the rest
+of `P#<slug>`. That stranded MEMBER, PCLIENT, TASK, LOCK and other items under a slug that read as
+free, and a new project with the same slug took them over, including old members (an access leak).
+
+**Change.**
+- `app/storage/dynamo.py` `delete_project`: makes consistent read-delete passes over the partition,
+  in groups: client attachments, then the bulk, then memberships. Each group is flushed in 500-key
+  chunks. A 10 s budget is checked between chunks, and at least one chunk is sent per call. META is
+  deleted only after a consistent read finds nothing else, after at most 5 passes. Any failure returns
+  `BackendUnavailable` (503).
+- `app/storage/keys.py`: the reverse-attachment comment now points at this fix.
+- `app/blueprints/projects.py`: changed the route docstring only.
+- Postgres is unchanged. Its delete was already one transaction with FK cascades, and a test now
+  proves it.
+
+**Tests.** `tests/test_delete_project_resume.py` (new) runs on both backends:
+- delete then re-create inherits nothing (members, client attachments, tasks, epics, agents, locks,
+  status intervals, reservations and counters, idempotency replay). After the delete, every
+  Postgres table that a project owns has zero rows;
+- crashes after batches 0 to 3, inside the member group, and at the META delete;
+- a lost META-delete response (the repeat returns 404);
+- the time budget (repeated DELETEs strictly shrink the partition and then finish);
+- group order;
+- a write landing during the delete is swept;
+- the Postgres crash test fails the commit after the flush and checks that every row is still there.
+
+Results:
+- Before the fix, 6 DynamoDB cases failed.
+- On the final tree, rebased on `main` @ 7f09a10 (CLIENT-1 merged), the file plus the
+  idempotency-atomic and If-Match race files gave 47 passed, 12 skipped, 2 xfailed.
+- The full-suite result is in the final report.
+- One self-inflicted failure, now fixed: patching `db.session.commit` on the scoped-session
+  instance left an attribute that shadowed `test_idempotency_atomic`'s class-level patch (3 Postgres
+  failures in a full run). The test now patches the class.
+
+**Gates** (all four ran concurrently, and each re-verified):
+- **security**: APPROVE. Its P2 notes were applied: the residual-window design is corrected in the
+  docstring, the docs name the remaining gaps, and the wording is "repeated attempts make progress".
+- **data-reviewer**: CHANGES-REQUESTED (P1: a project admin's retry would 403 once members were
+  deleted). I pushed back with evidence: DELETE requires the global `admin` permission, and only
+  `spec-admins` grants it, and that group bypasses membership (`app/helpers.py:193-203,389-437`).
+  data-reviewer accepted the pushback, verified that its P2 items were fixed (the time budget, and the
+  check that every Postgres table is empty), and approved.
+- **reliability-reviewer**: CHANGES-REQUESTED (the retry recipe was wrong for a lost META-delete
+  response and for a Lambda timeout). Fixed, re-walked crash points (a) to (g), and approved.
+- **reviewer**: CHANGES-REQUESTED (P1: the clients seed lacked `currency`, which would break after
+  CLIENT-1). Fixed; both reviewer and I verified it on a scratch merge with CLIENT-1. Approved.
+
+**Consumer-surface proof.** `AGENTS_API.md`, in the existing section "### Projects and epics — no
+version, `If-Match` ignored", added the paragraph that begins "`DELETE /projects/{slug}` removes the
+project and everything it owns: ...". It covers:
+- inherits nothing, on both backends;
+- the DynamoDB batches and the time budget;
+- "Repeat the DELETE until it returns 204 or 404";
+- the two remaining gaps, with their task ids.
+
+The route docstring (OpenAPI) says the same.
+
+**Follow-ups filed** (each related to d694ce14):
+- f9a4a6f8-160e-4526-bb9e-1365f897cf51 (P1): production may hold stranded items; operator-authorised
+  audit, plus `create_project` refusing or cleaning a non-empty partition.
+- e11815c0-4779-4879-b6d3-e5b290ccd7d4 (P1): enrollment tokens and invites survive a project delete.
+- f59957e9-9ff7-4aa0-85bb-301b71782296 (P2): a `deleting` marker on META, plus a `public_id`
+  ConditionCheck on child writes.
+- b55d1498-d9f4-4ad6-921e-23dbbf18ad6d (P2): stream the partition read; a log line per partial
+  delete.
+- 82d52534-eb2f-46a6-b6bd-c6401164d946 (P3): folders keep deleted slugs.
+- a42fe447-df64-4b88-bf82-0f86e7b0a927 (P3): the keys-helper swap and the reverse-lookup comment
+  landed here. Only the `keys.py` header note about items outside the partition remains.
