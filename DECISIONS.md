@@ -2923,3 +2923,30 @@ partition), replaced whole under a mandatory `If-Match` (428 missing, 412 stale)
   `m<reserved>_...` revision ids is a follow-up.
 - **This route's 422 carries a top-level human `message`**, and its echoed `errors` tree is capped
   at 16 KB, because the dashboard shows the message and validation runs before auth.
+
+## 2026-11-15 — BOARDS-PRE-2: DynamoDB idempotency records commit inside the guarded transaction
+
+**Decision.** On DynamoDB, the `IDEM#` record for claim-next, reserve and keyed lock acquire is now an action
+in the same `TransactWriteItems` as the write it guards. It used to be a separate put afterwards. The main
+record sits at a fixed index (2 for claim and reserve, 1 for locks) so its cancellation reason can be read.
+
+**Storage format.** The body is stored zlib-compressed as `response_z` (Binary) and split into 300 KB parts.
+Part 0 is on the `IDEM#` item; the rest are `IDEMPART#<endpoint>#<key>#<n>` items in the same transaction,
+with at most 10 parts. The reason: a claim body is the full TaskOut, notes included, and could exceed the
+400 KB item cap. Once the record is inside the transaction, that would have made every keyed claim on the
+project return 503 while that task led the queue (data-reviewer P1). Postgres JSONB has no such cap. Records
+written before this change, stored as a plain `response_json` map, are still read. `IDEMPART#` is a
+separate prefix, so no caller-chosen key can collide with another record's `IDEM#` item.
+
+**Rejected.** A lean or reference-only body: the replay would differ from the original response and from
+Postgres. Skipping a too-large candidate: claim order would diverge from Postgres. Closing the reserve
+counter-`ADD` window: that puts the hottest item into every keyed transaction, which costs liveness to buy a
+contiguity that is not promised (reliability-reviewer).
+
+**Side rules adopted.** These came from the reliability and data gates:
+- Claim-next answers 503, not 204, when every candidate was lost only to transient cancellations.
+- Keyed lock acquire backs off with jitter on `TransactionConflict`. When it runs out of attempts, it
+  re-reads the lock and returns 409 if another holder has it live.
+- Single-item writes to lock items retry `TransactionConflictException` (keyless acquire, renew, release,
+  break, reap). botocore does not retry that code.
+- The idempotency lookups at entry are strongly consistent.

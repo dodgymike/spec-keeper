@@ -262,3 +262,142 @@ def test_concurrent_keyed_lock_acquires_have_exactly_one_winner(app, client, pro
 
     codes = sorted(_race(app, n, acquire))
     assert codes == [201] + [409] * (n - 1), codes
+
+
+def test_concurrent_keyed_lock_acquires_with_the_same_key_replay_one_lease(
+        app, client, project, request):
+    _postgres_same_key_xfail(app, request)
+    n = 6
+
+    def acquire(c, i):
+        r = c.post(LOCKS, json={"resource": "wave", "holder": "alice",
+                                "ttl_seconds": 600},
+                   headers={"Idempotency-Key": "same-lock-key"})
+        return r.status_code, r.get_json()
+
+    results = _race(app, n, acquire)
+    assert all(s == 201 for s, _ in results), results
+    fences = {body["fence"] for _, body in results}
+    assert len(fences) == 1
+    assert client.get(f"{LOCKS}/wave").get_json()["fence"] in fences
+
+
+# --------------------------------------------------------------------------- #
+# Data-reviewer P1: the record must never be why the guarded write fails.
+# --------------------------------------------------------------------------- #
+def test_keyed_claim_of_a_task_with_notes_past_400kb_succeeds_and_replays(
+        app, client, project):
+    import secrets
+    client.post(TASKS, json={"title": "big", "key": "BIG-1", "position": 0})
+    # 30 near-incompressible notes at the 16384-char cap: ~490 KB of TaskOut,
+    # over DynamoDB's 400 KB item cap even after compression.
+    for _ in range(30):
+        r = client.post(f"{TASKS}/BIG-1/notes",
+                        json={"body": secrets.token_urlsafe(12288)[:16384]})
+        assert r.status_code == 201, r.get_json()
+    hdr = {"Idempotency-Key": "big-claim"}
+
+    first = client.post(f"{TASKS}/claim-next", json={"agent": "alice"}, headers=hdr)
+    assert first.status_code == 200, first.get_json()
+    body = first.get_json()
+    assert body["key"] == "BIG-1" and len(body["notes"]) == 30
+
+    again = client.post(f"{TASKS}/claim-next", json={"agent": "alice"}, headers=hdr)
+    assert again.status_code == 200 and again.get_json() == body
+
+    if app._backend == "dynamodb":
+        # Proves the multi-part path actually ran, not just compression.
+        from app.storage import keys as K
+        item = app._dynamo_table.get_item(Key={
+            "PK": K.pk("demo"), "SK": K.idempotency_sk("claim-next", "big-claim"),
+        })["Item"]
+        assert int(item["parts"]) >= 2
+
+
+# --------------------------------------------------------------------------- #
+# Reliability gate: transient cancellations are never reported as 204 / 409.
+# --------------------------------------------------------------------------- #
+def _dynamo_module(app):
+    import sys
+    return sys.modules[type(app.storage).__module__]
+
+
+def _always_cancel(app, monkeypatch, codes):
+    """Make every TransactWriteItems cancel with the given per-item codes."""
+    mod = _dynamo_module(app)
+    monkeypatch.setattr(mod, "_txn_backoff", lambda attempt: None)
+
+    def cancelled(actions):
+        exc = mod.Conflict("transaction condition failed")
+        exc.cancellation_reasons = [{"Code": c} for c in codes]
+        raise exc
+
+    monkeypatch.setattr(app.storage, "_transact_raw", cancelled)
+
+
+def test_claim_lost_only_to_transient_cancellations_is_503_not_204(
+        app, client, project, monkeypatch):
+    if app._backend != "dynamodb":
+        pytest.skip("DynamoDB cancellation-reason handling")
+    client.post(TASKS, json={"title": "t", "key": "T-1", "position": 0})
+    _always_cancel(app, monkeypatch, ["TransactionConflict", "None"])
+    r = client.post(f"{TASKS}/claim-next", json={"agent": "alice"})
+    assert r.status_code == 503
+    monkeypatch.undo()
+    assert client.get(f"{TASKS}/T-1").get_json()["status"] == "todo"
+
+
+def test_keyed_acquire_out_of_conflict_retries_is_409_if_held_else_503(
+        app, client, project, monkeypatch):
+    if app._backend != "dynamodb":
+        pytest.skip("DynamoDB cancellation-reason handling")
+    held = client.post(LOCKS, json={"resource": "held", "holder": "a",
+                                    "ttl_seconds": 600})
+    assert held.status_code == 201
+    _always_cancel(app, monkeypatch, ["TransactionConflict", "None"])
+    hdr = {"Idempotency-Key": "k"}
+    r = client.post(LOCKS, json={"resource": "held", "holder": "b",
+                                 "ttl_seconds": 600}, headers=hdr)
+    assert r.status_code == 409
+    r = client.post(LOCKS, json={"resource": "free", "holder": "b",
+                                 "ttl_seconds": 600}, headers=hdr)
+    assert r.status_code == 503
+
+
+def test_single_item_lock_writes_retry_transaction_conflict(monkeypatch):
+    """Renew/release/break/reap/keyless acquire go through this wrapper."""
+    from botocore.exceptions import ClientError
+    from app.storage import dynamo as mod
+    monkeypatch.setattr(mod, "_txn_backoff", lambda attempt: None)
+
+    def err(code):
+        return ClientError({"Error": {"Code": code, "Message": "x"}}, "UpdateItem")
+
+    calls = []
+
+    def flaky(**kw):
+        calls.append(kw)
+        if len(calls) < 3:
+            raise err("TransactionConflictException")
+        return {"ok": True}
+
+    assert mod._retry_txn_conflict(flaky, Key=1) == {"ok": True}
+    assert len(calls) == 3 and calls[0] == {"Key": 1}
+
+    def conditional(**kw):
+        calls.append(kw)
+        raise err("ConditionalCheckFailedException")
+
+    calls.clear()
+    with pytest.raises(ClientError):
+        mod._retry_txn_conflict(conditional)
+    assert len(calls) == 1  # a failed condition is never retried
+
+    def always(**kw):
+        calls.append(kw)
+        raise err("TransactionConflictException")
+
+    calls.clear()
+    with pytest.raises(ClientError):
+        mod._retry_txn_conflict(always)
+    assert len(calls) == mod._LOCK_TXN_ATTEMPTS

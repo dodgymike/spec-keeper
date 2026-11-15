@@ -31,14 +31,17 @@ from __future__ import annotations
 import json
 import logging
 import os
+import random
+import time
 import uuid
+import zlib
 from datetime import datetime, timedelta, timezone
 from functools import reduce
 from operator import or_
 
 import boto3
 from boto3.dynamodb.conditions import Attr, Key
-from boto3.dynamodb.types import TypeSerializer
+from boto3.dynamodb.types import Binary, TypeSerializer
 from botocore.exceptions import BotoCoreError, ClientError
 
 from ..models import (
@@ -117,9 +120,22 @@ _CLAIM_CANDIDATE_ATTEMPTS = 3
 # BOARDS-PRE-2: bounded retries of the idempotent lock-acquire transaction when it
 # is cancelled with ``TransactionConflict`` (another transaction in flight on the
 # same lock item) — the plain ``PutItem`` path it replaces could not see that code.
-_LOCK_TXN_ATTEMPTS = 3
+_LOCK_TXN_ATTEMPTS = 5
 #: The ``CancellationReasons`` code a failed ``ConditionExpression`` reports.
 _CCF = "ConditionalCheckFailed"
+#: The per-item code for "another transaction was in flight on this item".
+_TXN_CONFLICT = "TransactionConflict"
+# BOARDS-PRE-2 (data-reviewer P1): the idempotency record now rides the guarded
+# write's transaction, so it must never be the reason that write fails. A
+# claim-next body is the full TaskOut (every note and commit) and could exceed
+# DynamoDB's 400 KB item cap, which made EVERY keyed claim 503 while that task led
+# the queue (Postgres JSONB has no such cap). The body is therefore stored
+# zlib-compressed and, if still large, split across ``IDEMPART#`` items in the
+# SAME transaction. 300 KB parts x 10 stays well inside the 4 MB transaction cap
+# alongside the guarded write; a body past that compresses to over 3 MB, which is
+# already beyond what a 6 MB Lambda response can carry.
+_IDEM_PART_BYTES = 300_000
+_IDEM_MAX_PARTS = 10
 
 
 class _IdemReplay(Exception):
@@ -1125,7 +1141,11 @@ class DynamoBackend:
                    serialize=None) -> IdempotentOutcome:
         self._project_item(slug)
         if idempotency_key:
-            stored = self._lookup_idem(slug, "claim-next", idempotency_key)
+            # Strong read (reliability P3): a fast retry inside replication lag
+            # would otherwise miss the record and redo work the transaction's
+            # condition then has to reject.
+            stored = self._lookup_idem(slug, "claim-next", idempotency_key,
+                                       consistent=True)
             if stored is not None:
                 return IdempotentOutcome(replay_body=stored["response_json"],
                                          replay_status=int(stored["status_code"]))
@@ -1147,6 +1167,15 @@ class DynamoBackend:
         except _IdemReplay as replay:
             return replay.outcome
         if won is None:
+            if idem is not None:
+                # A same-key request may have committed while this one lost every
+                # candidate to it: replay it rather than report a dry backlog.
+                stored = self._lookup_idem(slug, "claim-next", idempotency_key,
+                                           consistent=True)
+                if stored is not None:
+                    return IdempotentOutcome(
+                        replay_body=stored["response_json"],
+                        replay_status=int(stored["status_code"]))
             return IdempotentOutcome()
         base, dto = won
         self._emit_event(slug, "claimed", agent=agent,
@@ -1207,14 +1236,16 @@ class DynamoBackend:
         ``idem`` (``(key, serialize)``) is given and a concurrent request with the
         same key committed first.
 
-        BOARDS-PRE-2: the response the idempotency record stores must be exactly
+        BOARDS-PRE-2: the response the idempotency record stores must describe
         what this claim committed, and it must be built BEFORE the write so it can
         ride the same ``TransactWriteItems``. So each candidate is re-read
-        strongly (base + notes + commits, the one query the old post-write
-        ``_dto_for`` reload made anyway) and the conditional Update is pinned to
-        that read's ``version``. A GSI candidate is eventually consistent and may
-        be stale; the pin guarantees the stored body, the change entry and the
-        returned DTO all describe the committed item. Pinning the version cannot
+        strongly (keyed: base + notes + commits; keyless: the base item only, with
+        children loaded once for the winner as before) and the conditional Update
+        is pinned to that read's ``version``. A GSI candidate is eventually
+        consistent and may be stale; the pin guarantees the stored body, the change
+        entry and the returned DTO all describe the committed task ROW. (Notes and
+        commits do not bump ``version``, so one appended in the milliseconds
+        between the read and the write is absent from that one response.) Pinning the version cannot
         produce a second winner: it only ADDS a conjunct to the exactly-one-winner
         condition."""
         kwargs = {
@@ -1234,15 +1265,26 @@ class DynamoBackend:
         upd = ("SET #status = :inprog, #owner = :agent, "
                "lease_expires_at = :exp, updated_at = :now2, "
                "GSI1PK = :g1pk, GSI2PK = :g2pk, GSI2SK = :g2sk ADD #v :one")
+        transient = []  # cancellation reasons that were NOT a failed condition
         for cand in candidates:
             pubid = cand["public_id"]
             failed_at_version = None
             for _attempt in range(_CLAIM_CANDIDATE_ATTEMPTS):
-                try:
-                    fresh, commits, notes = self._load_task_full(
-                        slug, pubid, consistent=True)
-                except NotFound:
-                    break  # deleted since the GSI read
+                if idem is not None:
+                    # Keyed: the stored body needs notes + commits BEFORE the
+                    # write, so read the whole task partition strongly.
+                    try:
+                        fresh, commits, notes = self._load_task_full(
+                            slug, pubid, consistent=True)
+                    except NotFound:
+                        break  # deleted since the GSI read
+                else:
+                    # Keyless (data-reviewer P2-1): only the base item is needed
+                    # to pin the version; children load once, for the winner.
+                    fresh = self._get(K.pk(slug), K.task_sk(pubid), consistent=True)
+                    if fresh is None:
+                        break  # deleted since the GSI read
+                    commits = notes = None
                 cur_v = int(_pyify(fresh["version"]))
                 if fresh.get("status") != values[":cur"] or cur_v == failed_at_version:
                     # Left this partition, or its condition already failed at
@@ -1268,7 +1310,8 @@ class DynamoBackend:
                 won_base["lease_expires_at"] = exp_iso
                 won_base["updated_at"] = vals[":now2"]
                 won_base["version"] = cur_v + 1
-                dto = self._task_dto(won_base, commits, notes)
+                dto = (self._task_dto(won_base, commits, notes)
+                       if idem is not None else None)
                 change = self._change_item(
                     slug, seq, "task", pubid, "upsert", won_base["version"],
                     task_snapshot(self._task_dto(won_base)))
@@ -1288,11 +1331,10 @@ class DynamoBackend:
                 ]
                 if idem is not None:
                     key, serialize = idem
-                    actions.append(self._idem_put_action(
+                    actions.extend(self._idem_put_actions(
                         slug, "claim-next", key, serialize(dto), 200))
                 try:
                     self._transact_raw(actions)
-                    return won_base, dto
                 except Conflict as exc:
                     if idem is not None:
                         replay = self._idem_replay_after_cancel(
@@ -1307,7 +1349,21 @@ class DynamoBackend:
                     # A transient cancellation (TransactionConflict/throttle)
                     # leaves failed_at_version unset and simply retries.
                     failed_at_version = cur_v if code == _CCF else None
+                    if code != _CCF:
+                        transient.append(reasons)
                     continue
+                if dto is None:
+                    # Keyless winner: the same strong post-write reload as before.
+                    dto = self._dto_for(slug, won_base, consistent=True)
+                return won_base, dto
+        if transient:
+            # Reliability P2: candidates were lost to throttling/transaction
+            # conflicts, not to other claimers. A 204 would tell the agent the
+            # backlog is dry when it is not; a 503 tells it to retry.
+            _log.warning("claim-next: partition %s exhausted after transient "
+                         "cancellations %r", status, transient[-1])
+            raise BackendUnavailable(
+                f"claim-next cancelled for a transient reason ({transient[-1]!r})")
         return None
 
     def complete_task(self, slug: str, ident: str, data: dict,
@@ -1956,7 +2012,8 @@ class DynamoBackend:
                        serialize=None) -> IdempotentOutcome:
         self._project_item(slug)
         if idempotency_key:
-            stored = self._lookup_idem(slug, "reserve", idempotency_key)
+            stored = self._lookup_idem(slug, "reserve", idempotency_key,
+                                       consistent=True)
             if stored is not None:
                 return IdempotentOutcome(replay_body=stored["response_json"],
                                          replay_status=int(stored["status_code"]))
@@ -2059,9 +2116,10 @@ class DynamoBackend:
                 (event, None, None, None),
             ]
             if idempotency_key and serialize is not None:
-                puts.append((self._idem_item(slug, "reserve", idempotency_key,
-                                             serialize(dto), 201),
-                             "attribute_not_exists(SK)", None, None))
+                for i, it in enumerate(self._idem_items(
+                        slug, "reserve", idempotency_key, serialize(dto), 201)):
+                    puts.append((it, "attribute_not_exists(SK)" if i == 0 else None,
+                                 None, None))
             try:
                 self._transact(puts)
             except Conflict as exc:
@@ -2189,7 +2247,8 @@ class DynamoBackend:
         # so ``IDEM#<endpoint>#<key>`` stays inside the 1024-byte sort-key cap.
         idem_endpoint = L.acquire_idem_endpoint(holder, resource)
         if idempotency_key:
-            stored = self._lookup_idem(slug, idem_endpoint, idempotency_key)
+            stored = self._lookup_idem(slug, idem_endpoint, idempotency_key,
+                                       consistent=True)
             if stored is not None:
                 return IdempotentOutcome(replay_body=stored["response_json"],
                                          replay_status=int(stored["status_code"]))
@@ -2251,7 +2310,8 @@ class DynamoBackend:
 
         if not (idempotency_key and serialize is not None):
             try:
-                self.table.put_item(
+                _retry_txn_conflict(
+                    self.table.put_item,
                     Item=_strip_none(_ddbify(item)),
                     ConditionExpression=condition,
                     ExpressionAttributeNames=cond_names,
@@ -2279,8 +2339,8 @@ class DynamoBackend:
                     "ExpressionAttributeValues": {
                         k: _ser.serialize(_ddbify(v)) for k, v in cond_values.items()},
                 }},
-                self._idem_put_action(slug, idem_endpoint, idempotency_key,
-                                      serialize(dto), 201 if dto.is_new else 200),
+                *self._idem_put_actions(slug, idem_endpoint, idempotency_key,
+                                        serialize(dto), 201 if dto.is_new else 200),
             ]
             for attempt in range(_LOCK_TXN_ATTEMPTS):
                 try:
@@ -2297,12 +2357,26 @@ class DynamoBackend:
                         # The acquire condition itself failed: held and live by
                         # another holder — the same 409 the PutItem path raises.
                         raise _held(exc) from exc
-                    if "TransactionConflict" in codes and attempt + 1 < _LOCK_TXN_ATTEMPTS:
-                        # Another transaction was in flight on one of these items
-                        # (a racing acquirer). A plain PutItem would simply have
-                        # been serialised; retry so the outcome is decided by the
-                        # condition (201 or 409), not by the collision.
-                        continue
+                    if _TXN_CONFLICT in codes:
+                        if attempt + 1 < _LOCK_TXN_ATTEMPTS:
+                            # Another transaction was in flight on one of these
+                            # items (a racing acquirer). A plain PutItem would
+                            # simply have been serialised; back off and retry so
+                            # the outcome is decided by the condition (201 or
+                            # 409), not by the collision.
+                            _txn_backoff(attempt)
+                            continue
+                        # Out of attempts: whoever beat us almost always
+                        # committed. If someone else now holds it live, that is
+                        # the 409 Postgres would give; only otherwise is it 503.
+                        cur = self._get(K.pk(slug), K.lock_sk(resource),
+                                        consistent=True)
+                        if (cur is not None and cur.get("holder") != holder
+                                and L.is_live(cur.get("state", ""),
+                                              _dt(cur.get("expires_at")), _now())):
+                            raise _held(exc) from exc
+                    _log.warning("acquire_lock: transact cancelled resource=%r "
+                                 "reasons=%r", resource, reasons)
                     raise BackendUnavailable(
                         f"acquire_lock transact cancelled (resource={resource!r}, "
                         f"reasons={reasons!r})") from exc
@@ -2331,7 +2405,8 @@ class DynamoBackend:
         exp_iso = expires.isoformat()
         # ``#exp > :now`` is what stops a renew RESURRECTING an expired lease.
         try:
-            resp = self.table.update_item(
+            resp = _retry_txn_conflict(
+                self.table.update_item,
                 Key={"PK": K.pk(slug), "SK": K.lock_sk(resource)},
                 UpdateExpression="SET #exp = :exp, #ttl = :ttl, #gc = :gc",
                 ConditionExpression=("#holder = :holder AND #fence = :fence "
@@ -2388,7 +2463,8 @@ class DynamoBackend:
         # silent single-shot, the latter stops a late release erasing an admin
         # force-break's audit record.
         try:
-            self.table.update_item(
+            _retry_txn_conflict(
+                self.table.update_item,
                 Key={"PK": K.pk(slug), "SK": K.lock_sk(resource)},
                 UpdateExpression="SET #state = :released, #rel = :now",
                 ConditionExpression=("#holder = :holder AND #fence = :fence "
@@ -2434,7 +2510,8 @@ class DynamoBackend:
         # so both backends log the identical force-break line. It is NOT a substitute
         # for persisting ``broken_by`` on the item (task 47cf218b).
         try:
-            resp = self.table.update_item(
+            resp = _retry_txn_conflict(
+                self.table.update_item,
                 Key={"PK": K.pk(slug), "SK": K.lock_sk(resource)},
                 UpdateExpression=upd,
                 ConditionExpression="attribute_exists(PK)",
@@ -2511,7 +2588,8 @@ class DynamoBackend:
                 # Conditional so a lease re-acquired between the Query and this write
                 # is never clobbered back to `expired`.
                 try:
-                    self.table.update_item(
+                    _retry_txn_conflict(
+                self.table.update_item,
                         Key={"PK": K.pk(slug), "SK": K.lock_sk(it["resource"])},
                         UpdateExpression="SET #state = :expired",
                         ConditionExpression="#state = :active AND #exp <= :now",
@@ -2930,45 +3008,85 @@ class DynamoBackend:
                          consistent=consistent)
         if item is None:
             return None
-        item["response_json"] = _pyify(item.get("response_json", {}))
+        if "response_z" in item:
+            blob = bytes(_bin(item["response_z"]))
+            for n in range(1, int(_pyify(item.get("parts", 1)))):
+                part = self._get(K.pk(slug), _idem_part_sk(endpoint, key, n),
+                                 consistent=consistent)
+                if part is None:  # pragma: no cover - parts commit atomically
+                    raise BackendUnavailable(
+                        f"idempotency record part {n} missing ({endpoint!r})")
+                blob += bytes(_bin(part["data"]))
+            item["response_json"] = json.loads(zlib.decompress(blob).decode("utf-8"))
+        else:
+            # Records written before BOARDS-PRE-2 stored the body as a plain map.
+            item["response_json"] = _pyify(item.get("response_json", {}))
         return item
 
-    def _idem_item(self, slug, endpoint, key, response_json, status_code):
-        return {
+    def _idem_items(self, slug, endpoint, key, response_json, status_code):
+        """The idempotency record as one main item plus zero or more parts.
+
+        The body is stored compressed (``response_z``) and split into
+        ``_IDEM_PART_BYTES`` chunks; the main item (index 0 of the returned
+        list) carries the first chunk, ``status_code`` and the part count, and is
+        the ONLY one guarded by ``attribute_not_exists(SK)`` — its callers keep it
+        at a fixed transaction index so a cancellation can be attributed to it."""
+        blob = zlib.compress(json.dumps(
+            response_json, separators=(",", ":"), ensure_ascii=False,
+            default=str).encode("utf-8"), 6)
+        chunks = [blob[i:i + _IDEM_PART_BYTES]
+                  for i in range(0, len(blob), _IDEM_PART_BYTES)] or [b""]
+        if len(chunks) > _IDEM_MAX_PARTS:
+            raise BackendUnavailable(
+                f"idempotency response too large to record ({len(blob)} bytes "
+                f"compressed, endpoint={endpoint!r})")
+        main = {
             "PK": K.pk(slug), "SK": K.idempotency_sk(endpoint, key),
             "type": "idempotency", "endpoint": endpoint, "key": key,
-            "response_json": response_json, "status_code": status_code,
-            "created_at": _now_iso(),
+            "response_z": Binary(chunks[0]), "parts": len(chunks),
+            "status_code": status_code, "created_at": _now_iso(),
         }
+        parts = [{"PK": K.pk(slug), "SK": _idem_part_sk(endpoint, key, n),
+                  "type": "idempotency_part", "data": Binary(chunks[n])}
+                 for n in range(1, len(chunks))]
+        return [main] + parts
 
-    def _idem_put_action(self, slug, endpoint, key, response_json, status_code):
-        """The idempotency record as a ``TransactWriteItems`` Put action.
+    def _idem_put_actions(self, slug, endpoint, key, response_json, status_code):
+        """The idempotency record as ``TransactWriteItems`` Put actions.
 
-        Guarded by ``attribute_not_exists(SK)`` — the twin of Postgres's
-        ``uq_idempotency`` — so of two concurrent requests with the same key only
-        one transaction commits; the other is cancelled with
-        ``ConditionalCheckFailed`` at this action's index and replays the
-        winner's record (``_idem_replay_after_cancel``)."""
-        return {"Put": {
-            "TableName": self.table_name,
-            "Item": _serialize_for_txn(
-                self._idem_item(slug, endpoint, key, response_json, status_code)),
-            "ConditionExpression": "attribute_not_exists(SK)",
-        }}
+        The FIRST action is the main record, guarded by
+        ``attribute_not_exists(SK)`` — the twin of Postgres's ``uq_idempotency`` —
+        so of two concurrent requests with the same key only one transaction
+        commits; the other is cancelled at that action's index and replays the
+        winner's record (``_idem_replay_after_cancel``). Callers must append these
+        AFTER their own actions so the main record's index is fixed."""
+        actions = []
+        for i, it in enumerate(self._idem_items(slug, endpoint, key,
+                                                response_json, status_code)):
+            put = {"TableName": self.table_name, "Item": _serialize_for_txn(it)}
+            if i == 0:
+                put["ConditionExpression"] = "attribute_not_exists(SK)"
+            actions.append({"Put": put})
+        return actions
 
     def _idem_replay_after_cancel(self, slug, endpoint, key, exc, *, index):
         """The stored outcome to replay if a cancelled transaction lost on its
         idempotency action (at ``index``), else ``None``.
 
-        With ``CancellationReasons`` present, only a ``ConditionalCheckFailed``
-        at ``index`` counts. With them absent (a bare cancellation with no
-        per-item breakdown) a strongly-consistent lookup decides: a record that
-        exists now was committed by someone else, since this transaction wrote
-        nothing."""
+        With ``CancellationReasons`` present, a ``ConditionalCheckFailed`` at
+        ``index`` (the record already exists) or a ``TransactionConflict`` there
+        (a same-key request is committing it right now — reliability P2; after a
+        short pause) sends us to a strongly-consistent lookup. With them absent
+        (a bare cancellation with no per-item breakdown) the lookup decides
+        directly: a record that exists now was committed by someone else, since
+        this transaction wrote nothing."""
         reasons = getattr(exc, "cancellation_reasons", None) or []
-        if reasons and (index >= len(reasons)
-                        or reasons[index].get("Code") != _CCF):
-            return None
+        if reasons:
+            code = reasons[index].get("Code") if index < len(reasons) else None
+            if code == _TXN_CONFLICT:
+                _txn_backoff(0)
+            elif code != _CCF:
+                return None
         stored = self._lookup_idem(slug, endpoint, key, consistent=True)
         if stored is None:
             return None
@@ -3469,6 +3587,45 @@ class DynamoBackend:
 # --------------------------------------------------------------------------- #
 # module helpers
 # --------------------------------------------------------------------------- #
+def _idem_part_sk(endpoint: str, key: str, n: int) -> str:
+    """SK of part ``n`` (>= 1) of an idempotency record. A distinct ``IDEMPART#``
+    prefix so no caller-chosen key can ever collide with another record's main
+    ``IDEM#`` item; the trailing integer is always the last ``#`` segment."""
+    return f"IDEMPART#{endpoint}#{key}#{n}"
+
+
+def _bin(v):
+    """Raw bytes of a read Binary attribute (boto3 returns ``Binary``)."""
+    return v.value if isinstance(v, Binary) else v
+
+
+def _txn_backoff(attempt: int) -> None:
+    """Jittered exponential pause before retrying a transaction collision:
+    ~25 ms, 50 ms, 100 ms ... (full jitter), capped at 400 ms."""
+    time.sleep(random.uniform(0, min(0.4, 0.025 * (2 ** attempt))))
+
+
+def _retry_txn_conflict(call, **kwargs):
+    """Run a single-item write, retrying ``TransactionConflictException``.
+
+    BOARDS-PRE-2 (reliability P1): a keyed lock acquire now writes the LOCK item
+    inside a TransactWriteItems, and a plain PutItem/UpdateItem on an item that
+    a transaction is mid-flight on is rejected with this code — which botocore
+    does NOT retry. Without this, a holder's renew/release (or a keyless acquire)
+    racing a keyed acquire of the same resource would 503 where Postgres simply
+    blocks and succeeds. Every other error, including a failed condition, is
+    raised to the caller unchanged."""
+    for attempt in range(_LOCK_TXN_ATTEMPTS):
+        try:
+            return call(**kwargs)
+        except ClientError as exc:
+            code = exc.response.get("Error", {}).get("Code", "")
+            if (code != "TransactionConflictException"
+                    or attempt + 1 >= _LOCK_TXN_ATTEMPTS):
+                raise
+            _txn_backoff(attempt)
+
+
 def _is_conditional(exc: ClientError) -> bool:
     return exc.response.get("Error", {}).get("Code") == \
         "ConditionalCheckFailedException"
