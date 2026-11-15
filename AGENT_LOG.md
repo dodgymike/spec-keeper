@@ -7889,3 +7889,60 @@ was run on both backends before commit.
 - 301fc23f-daea-46fb-97d9-0c37f8251fd7: refuse to boot a deployed Lambda without
   `COGNITO_ISSUER` (P3).
 - A note on ACCESS-11 (cd050d2f-9050-432b-a748-1811e687bb14) explains the enforcement hook.
+## 2026-11-15 — feature-runner: CLIENT-1 client schema (task 95807377-26c8-490a-9cb4-9dcc93ab0acd)
+
+- **Branch / commit:** `agent/client-1-client-entity` @ `4dd947f` (code) plus this log commit. Worktree
+  `/mnt/sdb4/mike/mike/source/wt-client-1`, rebased onto `main` @ `e961dc0`, preflight exit 0.
+- **Backlog:** spec-keeper flipped CLIENT-1 from blocked to todo (STATUSLOG-1 merged) and claimed it for
+  `feature-runner` with the `CLIENT` epic filter. An earlier claim-next sent with no epic filter took an unrelated task,
+  `0647283c-2cc3-4c5f-914b-bddb3d951890`. It was released untouched back to todo straight away, with a note.
+- **Reservation:** namespace `migration`, value **4**, made by spec-keeper. Alembic revision `j4clients`,
+  `down_revision = i2stint`. ACCESS-4's `j3memberbilling` also revises onto this line; whichever merges second
+  re-points.
+- **What landed (schema only):**
+  - the `clients` and `project_clients` tables;
+  - a nullable `client_id` on projects, epics and tasks, with composite FKs to `project_clients` (RESTRICT), plus
+    partial indexes;
+  - DynamoDB encoders `client_pk`, `client_sk`, `project_client_sk`/`_prefix`, `gsi5_clients_pk`, `gsi5_client_sk`,
+    `gsi5_client_projects_pk`;
+  - `ClientDTO` and `client_id=None` on the Project, Epic and Task DTOs;
+  - the client methods declared on `StorageBackend`, with the contract pins from the gates. No adapter implements
+    them.
+- **Tests:** `tests/test_clients_schema.py` covers key guards and disjointness, the PG constraints and FK behaviour,
+  migration up/down/up against the models, and dormant client data on BOTH backends (invisible to today's reads,
+  surviving today's writes, removed with its project). `tests/test_status_intervals_schema.py` now downgrades by name.
+  Full suite on both backends (`fr-client1-pg` :55704, `fr-client1-ddb` :8704): **1742 passed, 138 skipped,
+  2 xfailed** before the gate edits; **1761 passed, 141 skipped, 5 xfailed, 0 failed** at `4dd947f` (after rebasing
+  onto `e961dc0`).
+- **Gates (all ran as spawned agents, concurrently):**
+  - security: APPROVE; its P2s were folded in.
+  - data-reviewer: APPROVE; it endorsed the key design.
+  - reviewer: CHANGES-REQUESTED, because my NO ACTION rationale was false. Switched to RESTRICT.
+  - reliability-reviewer: CHANGES-REQUESTED (docs: the orphaned-attachment re-check, the detach protocol, the rollback
+    stamp).
+  - Re-verify round on the frozen `4dd947f`: **all four APPROVE**. reviewer: P1-a, P1-b and P2-a/b/c closed.
+    reliability-reviewer: its 3 required changes closed, RESTRICT re-proven on a postgres:16 replica (including a
+    detach racing an override insert), F6 withdrawn. data-reviewer: RESTRICT accepted; the `detaching` token is
+    equivalent to its `state` enum. security: P2-1..4 closed.
+  - Gate notes from that round were filed as follow-ups (below). The reviewer also saw 2 failures in
+    `tests/test_reconcile_ghost_relations.py` [dynamodb] in its own environment, and the same 2 on clean `main`. They
+    did not reproduce in this task's full runs (0 failed), so they look environment-specific and are not caused by
+    CLIENT-1.
+  - documentation: not spawned. Justification below.
+- **Consumer surface:** none. This task adds no route, response field, request parameter, header, env var or CLI flag,
+  and the OpenAPI document is unchanged (no `schemas.py` edit; DTO fields are not dumped). The contract for CLIENT-2/3/4
+  lives in the `ProjectClient`/`Client` docstrings (`app/models.py`), the new "clients" block in
+  `app/storage/base.py` (after the "projects" section) and the key comments in `app/storage/keys.py`. The
+  `AGENTS_API.md` lines are owed by CLIENT-3 and CLIENT-4, which add the client routes and the `client_id` fields
+  beside the project, epic and task recipes.
+- **Follow-ups filed (spec-keeper):**
+  - `d694ce14-e8c0-4e84-8310-25783c1e0ba3` (P1, blocks CLIENT-2): DynamoDB `delete_project` deletes META last and
+    becomes resumable.
+  - `d12faf63-8255-4538-b3e2-603b9e710956` (P3): migration `lock_timeout`, plus a clear boot failure when the database
+    is ahead of the image.
+  - `8594dcd8-a671-4ccb-81b2-2c214d1402da` (P1, ACCESS): a partial DynamoDB `delete_project` strands MEMBER items,
+    which a new project with the same slug inherits (security P2-B; an access leak that predates clients).
+  - Addendum notes on CLIENT-2 (the detach mark, the every-write ConditionCheck, takeover after a crash, prefix
+    queries), CLIENT-3, CLIENT-4, CLIENT-6 and CLIENT-7.
+- **For the integrator:** data-reviewer reports that ACCESS-4's branch at `d1e6093` has `j3memberbilling`
+  `down_revision = i1folders`, which is two heads together with `i2stint`. Re-point it on merge.
