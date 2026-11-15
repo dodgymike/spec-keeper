@@ -3177,3 +3177,27 @@ bump and no change entry, and a code comment calling that deliberate. Tasks BOAR
   `superseded_by_task_id` reference the source, so their foreign-key checks take `FOR KEY SHARE` on
   it, which `FOR UPDATE` blocks: "A supersedes B" racing "B supersedes A" deadlocked (500 on
   Postgres, 201 on DynamoDB). `NO KEY UPDATE` still serialises against every other task mutation.
+
+## 2026-11-15 — BOARDS-PRE-5: project PATCH writes a `project` change entry
+
+Context: deep-dive L5. `update_project` wrote no change entry on either backend, so a project-level change (the
+client override in particular, CLIENT-4) never reached delta-synced clients. Task BOARDS-PRE-5
+(`b52ac76d-07ff-4ef5-9d25-1990c058f266`).
+
+- **One `project` upsert per PATCH, same transaction, both backends.** `entity_pubid` is the project's
+  `public_id`; the snapshot is exactly the `ProjectOut` field set (`changelog.project_snapshot`), so it equals the
+  PATCH response. No `version` (projects have no ETag). Create and delete write nothing: a client seeds projects
+  from REST, and a project delete removes its feed with it.
+- **DynamoDB project PATCH is a two-item `TransactWriteItems` with the `update_epic` retry shape.** BOARDS-PRE-3 had
+  made it a single field-level `UpdateItem`; a change snapshot must describe the item as written, so each attempt
+  now reads the item (strong read), pins its `updated_at` in the condition, and on a lost pin backs off and
+  retries with a fresh `seq` (8 attempts), ending in 404 if the project is gone, else a retry-safe 503. Field-level
+  SET semantics (concurrent PATCHes of different fields both persist) are unchanged. Postgres already refreshes
+  under the row lock, so it only gained the `record_change` call.
+- **The UI cache stores `project` entries in a `project` bucket and ignores any entity type it does not know**,
+  advancing the cursor past it. A build without this change throws on the first `project` entry, so **the UI
+  must deploy no later than the API** (deploy-coordinator). A tab still on the old build catches the TypeError in
+  `useDeltaRefresh` and keeps rendering its last-good cache, but every live-refresh tick after a project PATCH
+  fails, so the view goes stale. A manual Refresh or a page reload re-hydrates it with the cursor at head and
+  recovers it until the next project PATCH; only a reload onto the new bundle fixes it for good. The self-heal
+  resync does not fire, because it triggers on `full_resync_required`, not on a thrown tick.

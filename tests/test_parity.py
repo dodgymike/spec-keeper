@@ -625,9 +625,9 @@ def test_event_task_pointer_parity(app, project):
 def _rendezvous_reads(monkeypatch, app, *, pg_method, ddb_sk):
     """Force the lost-update interleaving deterministically: the first TWO reads
     of the target row (one per racer) wait for each other, so both racers have
-    read before either writes. Later reads (a retry) pass straight through. If an
-    implementation never reads the row before writing (DynamoDB project PATCH is
-    a bare UpdateItem), the barrier is simply never touched."""
+    read before either writes. Later reads (a retry) pass straight through. Since
+    BOARDS-PRE-5 every adapter reads the row first (DynamoDB project PATCH pins
+    the ``updated_at`` it read), so the barrier is always met."""
     barrier = threading.Barrier(2, timeout=10)
     seen = {"n": 0, "met": 0}
     lock = threading.Lock()
@@ -695,12 +695,19 @@ def test_concurrent_project_patch_different_fields_both_persist(app, project, mo
         lambda: app.storage.update_project("demo", {"name": "Renamed"}),
         lambda: app.storage.update_project("demo", {"description": "described"}),
     ])
-    if app._backend == "postgres":
-        # The race was really forced (DynamoDB project PATCH no longer reads).
-        assert seen["met"] == 2, seen
+    # The race was really forced on both backends (since BOARDS-PRE-5 the
+    # DynamoDB project PATCH reads the item again, to pin its change snapshot).
+    assert seen["met"] == 2, seen
     body = c.get(PROJ).get_json()
     assert body["name"] == "Renamed", body
     assert body["description"] == "described", body
+    # BOARDS-PRE-5: the LAST project change describes both fields, so a delta
+    # consumer never replays the lost update.
+    changes = c.get(f"{PROJ}/changes?since=0").get_json()["changes"]
+    proj = [ch for ch in changes if ch["entity_type"] == "project"]
+    assert len(proj) == 2, proj
+    last = max(proj, key=lambda ch: ch["seq"])["snapshot"]
+    assert (last["name"], last["description"]) == ("Renamed", "described"), last
 
 
 def test_concurrent_epic_patch_different_fields_both_persist(app, project, monkeypatch):
@@ -782,6 +789,32 @@ def test_epic_patch_storm_final_snapshot_matches_row(app, project):
         assert last[k] == row[k], (k, last, row)
 
 
+def test_project_patch_storm_final_snapshot_matches_row(app, project):
+    """BOARDS-PRE-5: N concurrent project PATCHes all commit, each writes one
+    ``project`` change, and the highest-seq one equals the stored row on both
+    backends (the epic storm test's twin)."""
+    c = app.test_client()
+    n = 8
+    fields = [{"name": f"n{i}"} if i % 3 == 0 else
+              {"description": f"d{i}"} if i % 3 == 1 else
+              {"default_branch": f"b{i}"} for i in range(n)]
+    barrier = threading.Barrier(n)
+
+    def make(f):
+        def fn():
+            barrier.wait(timeout=30)
+            app.storage.update_project("demo", f)
+        return fn
+
+    _run_pair(app, [make(f) for f in fields])
+    row = c.get(PROJ).get_json()
+    changes = c.get(f"{PROJ}/changes?since=0").get_json()["changes"]
+    proj = [ch for ch in changes if ch["entity_type"] == "project"]
+    assert len(proj) == n, proj
+    last = max(proj, key=lambda ch: ch["seq"])["snapshot"]
+    assert last == row, (last, row)
+
+
 def test_patch_unknown_or_internal_key_rejected(app, project):
     """Patch keys reach the DynamoDB update expression as attribute names, so
     an internal attribute must never be patchable: 422 on both backends and the
@@ -847,12 +880,10 @@ def test_patch_racing_project_delete_is_404_not_resurrected(app, project, monkey
     c = app.test_client()
     c.post(f"{PROJ}/epics", json={"key": "E5", "title": "t"})
     if target == "project":
-        if app._backend == "dynamodb":
-            # A bare UpdateItem has no read to interleave with: delete first.
-            app.storage.delete_project("demo")
-        else:
-            _delete_project_after_first_read(monkeypatch, app, pg_method="_project",
-                                             ddb_sk="META")
+        # Since BOARDS-PRE-5 the DynamoDB project PATCH reads the item first (to
+        # pin its change snapshot), so the delete is interleaved on both.
+        _delete_project_after_first_read(monkeypatch, app, pg_method="_project",
+                                         ddb_sk="META")
         call = lambda: app.storage.update_project("demo", {"name": "x"})  # noqa: E731
     else:
         _delete_project_after_first_read(monkeypatch, app, pg_method="_epic",

@@ -177,6 +177,32 @@ def test_update_epic_emits_one_upsert(client, project, app):
     assert ch.snapshot["title"] == "Epic renamed"
 
 
+def test_update_project_emits_one_upsert(client, project, app):
+    """BOARDS-PRE-5: a project PATCH writes ONE ``project`` upsert in the same
+    transaction, on both backends, whose snapshot is exactly the PATCH response
+    (the ``ProjectOut`` field set) and is keyed by the project's public_id."""
+    before = _head(app)
+    r = client.patch("/api/v1/projects/demo", json={"description": "described"})
+    assert r.status_code == 200, r.get_json()
+    body = r.get_json()
+    ch = _one_new_change(app, before, entity_type="project", op="upsert")
+    assert ch.entity_pubid == body["public_id"]
+    assert ch.version is None  # projects carry no optimistic-lock version
+    assert ch.snapshot == body
+    assert client.get("/api/v1/projects/demo").get_json() == body
+
+
+def test_failed_project_patch_writes_no_change(client, project, app):
+    """A PATCH that is rejected (422) or of a missing project (404) records no
+    change entry, so the feed only ever describes committed project state."""
+    before = _head(app)
+    assert client.patch("/api/v1/projects/demo",
+                        json={"slug": "other"}).status_code == 422
+    assert client.patch("/api/v1/projects/nope",
+                        json={"name": "x"}).status_code == 404
+    assert _changes(app, since=before) == []
+
+
 def test_epic_note_emits_one_upsert(client, project, app):
     client.post(EPICS, json={"key": "E1", "title": "Epic one"})
     before = _head(app)

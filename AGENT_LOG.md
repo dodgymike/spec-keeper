@@ -8135,3 +8135,42 @@ The route docstring (OpenAPI) says the same.
     `99e7455a-2133-44ee-be86-1eed37a2b3a0` (change-seq commit order; data-reviewer rates P1, task is P2),
     `38b3f707-fe68-474e-ab48-5abffcf3abb9` (RelationIn.target length cap; security rates P2, task is P3),
     `530bc833-be32-4f74-9ae8-6ea7d1ea8cc6` (STATUSLOG-2 must write the interval on the supersede flip).
+
+## 2026-11-15 — BOARDS-PRE-5: project PATCH writes a `project` change entry (feature-runner, storage-adapter lane, wave 3)
+
+- **Task:** BOARDS-PRE-5 `b52ac76d-07ff-4ef5-9d25-1990c058f266`. Branch `agent/boards-pre-5-project-change`,
+  based on the BOARDS-PRE-4 commit `aa33a32` (not yet merged; rebased from `a7975f9`), which sits on `main` @
+  `b48a6f1` (the DynamoDB `delete_project` META-last fix).
+- **Change:** `update_project` records one `project` upsert (snapshot = the `ProjectOut` field set,
+  `changelog.project_snapshot`; `ENTITY_TYPES` gains `project`) in the same transaction on both backends. Postgres
+  only adds `record_change` after `_flush_patch`'s refresh. DynamoDB moves from BOARDS-PRE-3's single `UpdateItem`
+  to `update_epic`'s shape (strong read, `updated_at` pin, two-item `TransactWriteItems`, 8 jittered retries, 404 or
+  a retry-safe 503), keeping field-level SET semantics. UI: `ChangeEntityType` gains `project`; the delta cache
+  stores it in a `project` bucket and skips (advancing the cursor) any entity type it has no OWN bucket for, so
+  `__proto__`/`constructor` can no longer write through to `Object.prototype`/`Object`.
+- **Gates (all spawned):** reviewer APPROVE (nit: a stale test docstring, fixed, final diff re-confirmed);
+  security APPROVE; data-reviewer APPROVE; reliability-reviewer APPROVE (storm on DynamoDB Local: 0/8 503s at 8
+  racers, 1/16, 15/32; every outcome all-or-nothing); ui-reviewer APPROVE with a requested DECISIONS correction
+  (old-tab behaviour), applied and re-verified.
+- **Tests:** new/tightened `test_update_project_emits_one_upsert`, `test_failed_project_patch_writes_no_change`,
+  `test_project_patch_storm_final_snapshot_matches_row`, and the two PRE-3 parity tests now forced on both
+  backends — 7 of them fail with the PRE-4 adapters restored. Full suite on both backends (own Postgres :55767 +
+  DynamoDB Local :8767): **1989 passed, 145 skipped, 2 xfailed, 0 failed**; after rebasing onto `b48a6f1`:
+  **2002 passed, 154 skipped, 2 xfailed, 0 failed**. UI (node:20-slim, uid 1000, scratch
+  copy): `tsc --noEmit` OK, vitest **277 passed**, `vite build` OK.
+- **DEPLOY ORDER (for deploy-coordinator):** the UI must deploy **no later than** the API. An SPA build without
+  this change throws on the first `project` entry; an already-open old tab freezes silently until Refresh or reload.
+- **Consumer surface:** `AGENTS_API.md` -> the existing projects/epics PATCH paragraph ("Projects and epics carry no
+  `version`/ETag …"), after "The change-log snapshot an epic PATCH writes to `GET .../changes` always includes a
+  concurrent PATCH's committed fields." — added: "A project PATCH likewise writes one `entity_type: "project"`
+  upsert to `GET .../changes` … a feed consumer should ignore entity types it does not know rather than fail." and
+  the 503 sentence now covers project PATCH. `app/blueprints/projects.py` declares `alt_response(503)`.
+- **Decision:** `DECISIONS.md` "2026-11-15 — BOARDS-PRE-5: project PATCH writes a `project` change entry".
+- **Follow-ups (spec-keeper), each linked `follow_up` from PRE-5:** `b1172403-2c53-4482-b84d-7e8edec790ab` (P3,
+  extract the shared epic/project PATCH retry loop), `456053d1-a74d-40af-8e63-f285b18ca36f` (P3 UI, live updates
+  paused indicator), `3ac61c5c-54a0-4764-8af1-42700997121a` (P3, Retry-After + metric filter on contention 503s),
+  `989d6aaf-aa45-4d48-b841-2f21f5881b94` (P3 UI, null-prototype cache buckets). Notes appended: CLIENT-4
+  `8d6a8b35-dfc9-4e40-bbb2-7b9ba13d3d27` (add `client_id` to `project_snapshot` and emit a project change from the
+  override route); `d694ce14-e8c0-4e84-8310-25783c1e0ba3` + `8594dcd8-a671-4ccb-81b2-2c214d1402da` (PATCH racing
+  DynamoDB `delete_project` leaves orphan COUNTER#/CHANGE# items) — both of those are already `done`, so that
+  race still needs its own open task (raised in the lane report).

@@ -79,7 +79,7 @@ from .base import (
     reserve_autoseed_scan_exceeded_message,
     shaped_prefix_candidates,
 )
-from .changelog import epic_snapshot, task_snapshot
+from .changelog import epic_snapshot, project_snapshot, task_snapshot
 from .dto import (
     AgentDTO,
     ChainRunDTO,
@@ -436,12 +436,18 @@ class PostgresBackend:
     def update_project(self, slug: str, patch: dict) -> ProjectDTO:
         """BOARDS-PRE-3: see ``_flush_patch`` — always bumps ``updated_at``
         (DynamoDB parity), returns the row as committed (a concurrent writer's
-        field included), and maps a PATCH racing a DELETE to 404."""
+        field included), and maps a PATCH racing a DELETE to 404.
+
+        BOARDS-PRE-5: records one ``project`` upsert in the change feed, in the
+        same transaction, from the refreshed row (so the snapshot is what was
+        committed), so a delta-synced client sees project-level changes."""
         project = self._project(slug)
         for k, v in patch.items():
             setattr(project, k, v)
         self._flush_patch(project, f"Project '{slug}' not found.")
         dto = _project_dto(project)
+        record_change(project.id, "project", project.public_id, "upsert",
+                      snapshot=project_snapshot(dto))
         db.session.commit()
         return dto
 

@@ -106,6 +106,10 @@ class ProjectItem(MethodView):
 
     @blp.arguments(ProjectPatch)
     @blp.response(200, ProjectOut)
+    @blp.alt_response(503, description=(
+        "DynamoDB only: the PATCH lost repeated races to other PATCHes of the "
+        "same project (each attempt pins the change-feed snapshot it writes). "
+        "Nothing was written; safe to retry."))
     def patch(self, data, slug):
         """Update a project."""
         require_project_perm(slug, "admin")
