@@ -7570,3 +7570,79 @@ duplicated.
   81 skipped**. Data-reviewer and reliability-reviewer were not re-spawned because the resolution
   was mechanical: there were no conflicts, and the only change is the two-line `down_revision`
   re-point.
+
+## 2026-11-15 — feature-runner: BOARDS-PRE-2 DynamoDB idempotency records commit inside the guarded transaction (`8799e02f-779b-442d-bbe4-66504e2f26dd`)
+
+**Task.** On DynamoDB, write the `Idempotency-Key` record for claim-next, reserve and lock acquire in the
+same `TransactWriteItems` as the main write. It used to be a separate put after the commit, so a timeout
+between the two let a retry claim a second task or burn a second number. This is BOARDS_DEEPDIVE.md §3, L2.
+
+**Branch.** `agent/boards-pre-2-dynamo-idem` in worktree `/mnt/sdb4/mike/mike/source/wt-boards-pre-2`,
+based on `main` @ `c112e44`. Commits:
+- `87e97c5`: the core change.
+- `3a87be2`: data and reliability gate fixes.
+- `460f09a`: reviewer and reliability fix for the claim 503-vs-204 decision.
+- This log commit.
+
+Files: `app/storage/dynamo.py`, `tests/test_idempotency_atomic.py` (new), `AGENTS_API.md`, `DECISIONS.md`,
+`AGENT_LOG.md`. `postgres.py` is untouched; BOARDS-PRE-1 owns it.
+
+**What changed (DynamoDB only).**
+- The `IDEM#` record is a Put inside the guarded transaction, at a fixed index: 2 for claim and reserve,
+  1 for keyed lock acquire.
+- A same-key request that commits first cancels ours, and ours then replays its record.
+- Claim re-reads each candidate strongly and pins `#v = :expv`, so the stored body is the committed row.
+- The body is zlib-compressed and split into at most 10 `IDEMPART#` parts in the same transaction. That
+  keeps a task with large notes from 503-ing every keyed claim.
+- Lock single-item writes retry `TransactionConflictException`.
+- Keyed acquire backs off. When its attempts run out, it re-reads the lock and returns 409 if another
+  holder has it live.
+- Entry lookups are strongly consistent.
+- **Consumer-visible status change: claim-next now returns 503 where it used to return 204.** This applies
+  when no task was claimed and some candidate's retries ran out on a transient cancellation
+  (throttling or a transaction conflict). A candidate lost to another claimer still gets 204, as on
+  Postgres.
+
+**Consumer surface (CLAUDE.md definition of done).**
+- `AGENTS_API.md`, pre-existing section "Make claim/reserve safe to retry (idempotency)". Added after the
+  claim-next curl example: the paragraph beginning "**The stored response commits together with the action
+  it records, on both backends.**" It covers replay after a timeout, keeping the original `201`/fence/
+  `expires_at` for locks, and the gap-never-duplicate note for reservations.
+- `AGENTS_API.md`, pre-existing claim-next recipe, under the bullet "Returns the claimed task … or
+  **HTTP 204** when nothing is claimable". Added the bullet beginning "**HTTP 503 is not 'nothing
+  claimable'.**", which describes the 204 → 503 status change and that a task lost to another claimer
+  still ends in 204.
+- `DECISIONS.md`: a new entry, "2026-11-15 — BOARDS-PRE-2". It records the storage format, the rejected
+  alternatives and the side rules.
+
+**Tests.** Each run had its own Postgres on tmpfs and its own DynamoDB Local on 127.0.0.1, both removed
+afterwards. Results on `460f09a`:
+- Postgres: **1100 passed, 54 skipped, 3 xfailed**.
+- DynamoDB: **1078 passed, 79 skipped**.
+
+The three xfails are the Postgres same-key race tests, named after follow-up `3b2f0a09`. The claim and
+reserve fault-injection tests fail on the old `dynamo.py`. They prove the bug and the fix.
+
+**Gates (all spawned, all returned).**
+
+| Gate | First round (`bd6dadf`) | Second round (`3a87be2`) | Final (`460f09a`) |
+|---|---|---|---|
+| reviewer | APPROVED | CHANGES-REQUESTED: transient entry outlived a lost race → 503 where Postgres gives 204 | **APPROVED** |
+| security | APPROVED (P2: body over 400 KB) | APPROVED | **APPROVED** |
+| data-reviewer | CHANGES-REQUESTED (P1: body over 400 KB blocks keyed claims) | APPROVED, on condition the Postgres P1 is filed and named in the xfail | **APPROVED**, condition met |
+| reliability-reviewer | CHANGES-REQUESTED (P1: lock-item `TransactionConflict` 503s; P1: keyed acquire 503 where Postgres gives 409) | CHANGES-REQUESTED: same as reviewer, plus todo 503 skipped reclaim | **APPROVED** |
+
+**Disk incident.** Part of this run happened while the root volume was 100% full. Every result above was
+re-run after the volume was cleared, and every verdict listed was actually received.
+
+**Follow-ups filed** (each `relates` BOARDS-PRE-2):
+- `3b2f0a09-3ab8-4dc2-a156-bcc19c91b50b` **P1**: Postgres same-key concurrent loser returns a rolled-back
+  result. The loser is told it owns a task that is still todo, and reservation numbers can be duplicated.
+  Must be fixed before the Boards UI ships writes.
+- `44ded2dc-7a26-4340-b564-314dbd8b6c1d` P2: claim/reserve replay is not scoped to the agent.
+- `91abe4f5-decf-4e4b-bc2c-4d69056d44da` P2: idempotency records never expire.
+- `71ccbc84-e8af-429e-8d37-8b42d53e71a8` P3: pre-check the claim condition against the base item.
+- A further P3/P2 claim-loop item is filed with completion. It covers:
+  - bounding transient-exhausted candidates or the wall-clock time;
+  - skipping the backoff after the final attempt;
+  - a cross-partition test and a keyed conflict-then-lost test.
