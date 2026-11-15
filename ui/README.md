@@ -373,6 +373,23 @@ All go through a shared `request()` helper (`src/api/client.ts`) that:
   responses, so callers can render a graceful error state instead of a blank
   screen.
 
+Task writes (BOARDUI-1) live in their own module, `src/api/tasksWrite.ts`:
+`setTaskStatus(slug, task, status, note?)`, `releaseTask(slug, task, resetTo?)`,
+`completeTask(slug, task, body?)` and `patchTask(slug, task, patch)`. Each takes
+the task as last read (`{ public_id, version }`), resolves to the updated task
+(use its `version` for the next write), and always sends
+`If-Match: "v<version>"`; the server skips the version check when the header is
+absent. `release` ignores `If-Match` server-side, so a stale release succeeds.
+Failures are `ApiError` subclasses: `TaskVersionConflictError` (412, re-read
+and retry), `TaskConflictError` (409, with the server's string `code`,
+`lease_not_held` / `already_complete`, or `null`), `TaskForbiddenError` (403;
+`blockedByEdge` marks the edge WAF's non-JSON 403, which blocks the request body
+rather than denying permission), `TaskNotFoundError` (404) and
+`TaskNetworkError` (no HTTP answer). After a `TaskNetworkError` or a 5xx the
+outcome is unknown, so re-read the task before rolling back. `message` is
+diagnostic: map the error class and `code` to UI copy. It uses the same base
+URL, auth header and single 401 refresh-and-retry as `request()`.
+
 Types in `src/api/types.ts` mirror `app/schemas.py`'s `ProjectOut`,
 `EpicOut`, and `TaskOut` (and `app/models.py`'s `TaskStatus`/`Priority`
 enums) - update both sides together if the API shape changes.
