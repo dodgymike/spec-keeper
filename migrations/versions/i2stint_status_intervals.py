@@ -1,7 +1,7 @@
 """Add status_intervals + the task status clock columns (STATUSLOG-1)
 
 Revision ID: i2stint
-Revises: h1locks
+Revises: i1folders
 Create Date: 2026-11-15
 
 Migration number reserved via the Spec Server (``POST /reservations``, namespace
@@ -38,7 +38,7 @@ import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
 
 revision = "i2stint"
-down_revision = "h1locks"
+down_revision = "i1folders"
 branch_labels = None
 depends_on = None
 
