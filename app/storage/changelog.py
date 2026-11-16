@@ -22,10 +22,11 @@ from datetime import datetime
 CHANGELOG_NAMESPACE = "changelog"
 
 # Vocabulary the ``changes.entity_type`` / ``op`` columns accept. The write path
-# in this task emits ``task``/``epic`` (commits, relations and notes ride an
-# upsert of their parent task/epic — see the adapters); the wider set is reserved
-# for the delta endpoint (UI-DELTA-5) and future first-class entries.
-ENTITY_TYPES = frozenset({"task", "epic", "note", "commit", "relation"})
+# emits ``task``/``epic`` (commits, relations and notes ride an upsert of their
+# parent task/epic — see the adapters) and, since BOARDS-PRE-5, ``project`` (one
+# upsert per project PATCH); the wider set is reserved for the delta endpoint
+# (UI-DELTA-5) and future first-class entries.
+ENTITY_TYPES = frozenset({"task", "epic", "note", "commit", "relation", "project"})
 OPS = frozenset({"upsert", "delete"})
 
 
@@ -81,4 +82,18 @@ def epic_snapshot(dto) -> dict:
         "description": dto.description,
         "section": dto.section,
         "position": dto.position,
+    }
+
+
+def project_snapshot(dto) -> dict:
+    """Upsert snapshot of a project (BOARDS-PRE-5): exactly the ``ProjectOut``
+    field set, so a delta client sees what ``GET /projects/{slug}`` returns."""
+    return {
+        "public_id": dto.public_id,
+        "slug": dto.slug,
+        "name": dto.name,
+        "description": dto.description,
+        "default_branch": dto.default_branch,
+        "created_at": _iso(dto.created_at),
+        "updated_at": _iso(dto.updated_at),
     }

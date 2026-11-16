@@ -462,8 +462,9 @@ export interface EnrollRedeemOut {
 // client calls + the pure cache; the useLiveRefresh rewire (UI-DELTA-8) and
 // full-resync orchestration (UI-DELTA-9) consume them later.
 
-/** The entity kinds a change entry can describe. */
-export type ChangeEntityType = "task" | "epic" | "note" | "commit" | "relation";
+/** The entity kinds a change entry can describe (`project` since BOARDS-PRE-5: one
+ *  upsert per project PATCH, snapshot = the `Project` DTO). */
+export type ChangeEntityType = "task" | "epic" | "note" | "commit" | "relation" | "project";
 
 /** upsert = create-or-replace the snapshot; delete = evict the entity. */
 export type ChangeOp = "upsert" | "delete";

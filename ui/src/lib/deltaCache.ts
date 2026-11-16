@@ -47,7 +47,9 @@ export interface DeltaCache {
 /** A fresh, empty cache (cursor 0 = "have seen nothing"). */
 export function createCache(): DeltaCache {
   return {
-    entities: { task: {}, epic: {}, note: {}, commit: {}, relation: {} },
+    // `project` holds only projects PATCHed since the hydrate (it is filled by
+    // deltas, never seeded), so it must not back a project list on its own.
+    entities: { task: {}, epic: {}, note: {}, commit: {}, relation: {}, project: {} },
     seqByEntity: {},
     cursor: 0,
   };
@@ -121,6 +123,7 @@ export function applyChanges(cache: DeltaCache, changes: readonly ChangeEntry[])
     note: { ...cache.entities.note },
     commit: { ...cache.entities.commit },
     relation: { ...cache.entities.relation },
+    project: { ...cache.entities.project },
   };
   const seqByEntity = { ...cache.seqByEntity };
   let cursor = cache.cursor;
@@ -135,7 +138,18 @@ export function applyChanges(cache: DeltaCache, changes: readonly ChangeEntry[])
     }
     seqByEntity[key] = entry.seq;
 
-    const bucket = entities[entry.entity_type];
+    // An entity kind this build does not know (the server added one later) is
+    // IGNORED, not fatal: the cursor still advances past it, so one unknown
+    // entry can never wedge live refresh on a stale tab (BOARDS-PRE-5). An
+    // OWN-property check, not a bare index: `entities["__proto__"]` would
+    // otherwise resolve to Object.prototype and be written into.
+    const bucket = Object.prototype.hasOwnProperty.call(entities, entry.entity_type)
+      ? entities[entry.entity_type]
+      : undefined;
+    if (bucket === undefined) {
+      if (entry.seq > cursor) cursor = entry.seq;
+      continue;
+    }
     if (entry.op === "delete") {
       delete bucket[entry.entity_pubid];
     } else {

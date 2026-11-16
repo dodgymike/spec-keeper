@@ -39,6 +39,39 @@ function change(partial: Partial<ChangeEntry> & Pick<ChangeEntry, "seq" | "entit
 }
 
 describe("applyChanges", () => {
+  it("stores a project upsert in the project bucket (BOARDS-PRE-5)", () => {
+    const cache = applyChanges(createCache(), [
+      change({ seq: 3, entity_type: "project", entity_pubid: "p1", snapshot: { name: "Demo" } }),
+    ]);
+    expect(cache.entities.project["p1"]).toEqual({ name: "Demo" });
+    expect(cache.cursor).toBe(3);
+  });
+
+  it("ignores an entity kind it does not know but still advances the cursor", () => {
+    const unknown = change({ seq: 4, entity_pubid: "x1" }) as unknown as Record<string, unknown>;
+    unknown.entity_type = "widget";
+    const cache = applyChanges(createCache(), [
+      unknown as unknown as ChangeEntry,
+      change({ seq: 5, entity_type: "task", entity_pubid: "t1", snapshot: { title: "A" } }),
+    ]);
+    expect(cache.cursor).toBe(5);
+    expect(cache.entities.task["t1"]).toEqual({ title: "A" });
+    expect("widget" in cache.entities).toBe(false);
+  });
+
+  it.each(["__proto__", "constructor"])(
+    "never writes through an inherited key such as %s",
+    (key) => {
+      const evil = change({ seq: 6, entity_pubid: "polluted" }) as unknown as Record<string, unknown>;
+      evil.entity_type = key;
+      evil.snapshot = { x: 1 };
+      const cache = applyChanges(createCache(), [evil as unknown as ChangeEntry]);
+      expect(cache.cursor).toBe(6);
+      expect(({} as Record<string, unknown>)["polluted"]).toBeUndefined();
+      expect((Object as unknown as Record<string, unknown>)["polluted"]).toBeUndefined();
+    },
+  );
+
   it("upserts a snapshot into the right normalized bucket", () => {
     const cache = applyChanges(createCache(), [
       change({ seq: 1, entity_type: "task", entity_pubid: "t1", snapshot: { title: "A" } }),

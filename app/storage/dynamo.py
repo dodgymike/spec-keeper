@@ -64,7 +64,8 @@ from .base import (
     reserve_occupied_message,
     shaped_prefix_candidates,
 )
-from .changelog import CHANGELOG_NAMESPACE, epic_snapshot, task_snapshot
+from .changelog import (CHANGELOG_NAMESPACE, epic_snapshot, project_snapshot,
+                        task_snapshot)
 from .dto import (
     AgentDTO,
     ChainRunDTO,
@@ -480,29 +481,78 @@ class DynamoBackend:
         return self._project_dto(item)
 
     def update_project(self, slug: str, patch: dict) -> ProjectDTO:
-        """BOARDS-PRE-3: ``UpdateItem`` that SETs only the patched attributes (a
+        """BOARDS-PRE-3: the project Update SETs only the patched attributes (a
         ``None`` value REMOVEs the attribute, matching ``_strip_none`` on put), so
         two concurrent PATCHes of different fields both persist — the Postgres
         adapter's column-level ``UPDATE``. Same-field PATCHes stay last-writer-
         wins on both backends (no If-Match on projects). ``attribute_exists(PK)``
-        stops a PATCH racing a DELETE from resurrecting a partial project item."""
-        upd, names, vals = _patch_update_expr(patch, _now_iso())
-        try:
-            resp = self.table.update_item(
-                Key={"PK": K.pk(slug), "SK": K.project_sk()},
-                UpdateExpression=upd,
-                ConditionExpression="attribute_exists(PK)",
-                ExpressionAttributeNames=names,
-                ExpressionAttributeValues=_ddbify(vals),
-                ReturnValues="ALL_NEW",
-            )
-        except ClientError as exc:
-            if _is_conditional(exc):
-                raise NotFound(f"Project '{slug}' not found.") from exc
-            raise BackendUnavailable(str(exc)) from exc  # pragma: no cover - infra
-        except BotoCoreError as exc:  # pragma: no cover - infra
-            raise BackendUnavailable(str(exc)) from exc
-        return self._project_dto(resp["Attributes"])
+        stops a PATCH racing a DELETE from resurrecting a partial project item.
+
+        BOARDS-PRE-5: the Update now rides a ``TransactWriteItems`` with one
+        ``project`` change entry, exactly as ``update_epic`` does (and for the
+        same reason): the snapshot must describe the item as written, so each
+        attempt pins the ``updated_at`` it read (strong read) and a concurrent
+        PATCH in between cancels the transaction -> back off, re-read, retry with
+        a fresh ``seq``. Only a failed pin (or a bare cancellation) or a
+        transient is retried; anything else is a 503 at once. Out of attempts:
+        404 if the project is gone, else 503 (retry-safe: field SETs)."""
+        sk = K.project_sk()
+        for attempt in range(_PROJECT_PATCH_ATTEMPTS):
+            item = self._get(K.pk(slug), sk, consistent=True)
+            if item is None:
+                raise NotFound(f"Project '{slug}' not found.")
+            now = _now_iso()
+            upd, names, vals = _patch_update_expr(patch, now)
+            cond = "attribute_exists(PK)"
+            if "updated_at" in item:
+                cond += " AND #upd = :prev_upd"
+                vals[":prev_upd"] = item["updated_at"]
+            else:
+                cond += " AND attribute_not_exists(#upd)"
+            new = dict(item)
+            new.update(patch)
+            new["updated_at"] = now
+            new = _strip_none(new)
+            seq = self._next_change_seq(slug)
+            change = self._change_item(slug, seq, "project", new["public_id"],
+                                       "upsert", None,
+                                       project_snapshot(self._project_dto(new)))
+            actions = [
+                {"Update": {
+                    "TableName": self.table_name,
+                    "Key": {"PK": _ser.serialize(K.pk(slug)), "SK": _ser.serialize(sk)},
+                    "UpdateExpression": upd,
+                    "ConditionExpression": cond,
+                    "ExpressionAttributeNames": names,
+                    "ExpressionAttributeValues": {
+                        k: _ser.serialize(_ddbify(v)) for k, v in vals.items()},
+                }},
+                {"Put": {"TableName": self.table_name,
+                         "Item": _serialize_for_txn(change)}},
+            ]
+            try:
+                self._transact_raw(actions)
+            except Conflict as exc:
+                reasons = getattr(exc, "cancellation_reasons", None) or []
+                codes = [r.get("Code") for r in reasons]
+                retryable = (not reasons or codes[0] == _CCF or _TXN_CONFLICT in codes
+                             or any("Throttl" in (c or "")
+                                    or c == "ProvisionedThroughputExceeded"
+                                    for c in codes))
+                if not retryable:
+                    raise BackendUnavailable(
+                        f"Project '{slug}' update was rejected: {codes}") from exc
+                if attempt + 1 < _PROJECT_PATCH_ATTEMPTS:
+                    _txn_backoff(attempt)
+                continue
+            return self._project_dto(new)
+        if self._get(K.pk(slug), sk, consistent=True) is None:
+            raise NotFound(f"Project '{slug}' not found.")
+        _log.warning("project PATCH out of attempts: project=%s attempts=%d",
+                     slug, _PROJECT_PATCH_ATTEMPTS)
+        raise BackendUnavailable(
+            f"Project '{slug}' update did not commit after {_PROJECT_PATCH_ATTEMPTS} "
+            "attempts (concurrent updates); retry.")
 
     def delete_project(self, slug: str) -> None:
         """Delete every item in ``P#<slug>``, the ``META`` item LAST.
@@ -3897,6 +3947,7 @@ def _retry_txn_conflict(call, **kwargs):
 # Jittered backoff between attempts keeps a burst of same-epic PATCHes from
 # retrying in lockstep (measured: 12 racers, all committed within the budget).
 _EPIC_PATCH_ATTEMPTS = 8
+_PROJECT_PATCH_ATTEMPTS = 8  # BOARDS-PRE-5: same retry shape as epic PATCH
 
 
 # Keys, index keys and identity attributes a PATCH may never name. The Marshmallow
