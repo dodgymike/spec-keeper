@@ -177,7 +177,8 @@ def test_sequential_if_match_chain_under_race(app, client, project):
 
 
 def test_concurrent_release_no_lost_version_bump(app, client, project):
-    """``release`` takes no If-Match, but each success is a mutation and must
+    """These racers send no If-Match (``release`` honours one since BOARDS-PRE-6,
+    but it is optional), yet each success is a mutation and must
     bump ``version`` exactly once: no two successes may share a version, and the
     final version is 1 + successes. Before BOARDS-PRE-1 the Postgres ORM wrote a
     literal ``version = <read>+1``, so overlapping releases collapsed into one

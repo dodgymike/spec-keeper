@@ -7,9 +7,9 @@
  * stale copy fails with a 412 instead of silently overwriting someone else's
  * change. The server treats a MISSING `If-Match` as "skip the check"
  * (`app/helpers.py:expected_version_from_request`), which is why these helpers
- * never omit it. One caveat: `POST .../release` does not read `If-Match` on the
- * server today (`app/blueprints/tasks.py` `TaskRelease`), so `releaseTask` sends
- * it for consistency but a stale release is NOT rejected.
+ * never omit it. That includes `POST .../release`: since BOARDS-PRE-6 the
+ * server honours `If-Match` there too, so a stale release is rejected with 412
+ * like every other helper here.
  *
  * Failures surface as typed subclasses of {@link ApiError}, so `instanceof
  * ApiError` still catches everything and callers can branch on the type:

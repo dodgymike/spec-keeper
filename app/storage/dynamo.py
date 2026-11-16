@@ -1751,10 +1751,14 @@ class DynamoBackend:
             raise VersionConflict("Version conflict: re-read and retry.") from exc
         return self._dto_for(slug, base, consistent=True)
 
-    def release_task(self, slug: str, ident: str, reset_to: str) -> TaskDTO:
+    def release_task(self, slug: str, ident: str, reset_to: str,
+                     expected_version: str | None = None) -> TaskDTO:
         self._project_item(slug)
         base = self._get_task_base(slug, ident, consistent=True)
         cur_v = int(_pyify(base["version"]))
+        # BOARDS-PRE-6: the If-Match check, then the write stays guarded on the
+        # version just read, so a concurrent change in between also 412s.
+        _check_version(cur_v, expected_version)
         base["status"] = TaskStatus(reset_to).value
         base["owner"] = None
         base["lease_expires_at"] = None

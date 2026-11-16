@@ -244,7 +244,7 @@ the caller posts them.
 | Attach a commit / test result | `POST /projects/{slug}/tasks/{id}/commits` |
 | Block / defer / supersede | `POST /projects/{slug}/tasks/{id}/status` |
 | **Flip the checkbox to done** | `POST /projects/{slug}/tasks/{id}/complete` |
-| Give a task back unfinished | `POST /projects/{slug}/tasks/{id}/release` |
+| Give a task back unfinished | `POST /projects/{slug}/tasks/{id}/release` (optional `If-Match`; stale → **412**) |
 | "My specs" | `GET /projects/{slug}/tasks?owner=<me>` |
 
 `{id}` is either the human key (`RULEPERF-9c`) or the task's `public_id`.
@@ -382,7 +382,7 @@ overwrite B's in-progress work and attribute A's commit to it. Now that 409s ins
 - A task assigned via `PATCH {"owner": ...}` has an owner but no lease (see "Keep a claimed task's
   lease alive" above) — it now also requires the `agent`/`on_behalf_of` assertion to be completed.
 - **This is an integrity aid against ACCIDENTAL stale completion, not an enforcement boundary**:
-  `POST .../release`, `PATCH {"owner": ...}`, and `POST .../status` remain unguarded, so a
+  `POST .../release`, `PATCH {"owner": ...}`, and `POST .../status` remain unguarded by ownership, so a
   determined caller can still take a task and complete it regardless — `owner` is an
   unauthenticated agent slug, not a verified principal.
 - A **`done` task can no longer be "completed" again to record a commit**: the `complete` guard's
@@ -681,6 +681,8 @@ curl -s -H 'Content-Type: application/json' \
 3. If another agent changed it meanwhile → **412 Precondition Failed**. Re-read and retry.
 
 `If-Match` is optional (lenient for single-agent use) but recommended whenever you read-then-write.
+It is honoured by `PATCH`, `POST .../status`, `POST .../complete` and (since BOARDS-PRE-6) `POST .../release`: a release carrying a stale `If-Match` returns **412** and writes nothing, so a board drag-back cannot clobber a concurrent change. A release with no `If-Match` is unconditional, as before.
+On a 412 from a release you **retried after a timeout**, re-read the task first: if `owner` is null and `status` equals your `reset_to`, your first release already landed — do not re-send it (and never re-send it without `If-Match`, which could undo another agent's fresh claim).
 The check is atomic on both backends: among concurrent writers sending the same `If-Match`, exactly one succeeds and the rest get 412, so re-read and retry. Until BOARDS-PRE-7 and BOARDS-PRE-8 land, on the DynamoDB backend the loser of a concurrent `/complete` may see 409 `already_complete`, and an unconditional (no `If-Match`) write that loses a race may see 412, so treat 412 as "re-read and retry" even when you sent no `If-Match`.
 
 ### Projects and epics — no version, `If-Match` ignored

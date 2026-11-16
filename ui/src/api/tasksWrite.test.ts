@@ -159,6 +159,13 @@ describe("typed errors", () => {
     expect((err as ApiError).message).toBe("Version conflict: task is at v9");
   });
 
+  it("412 on release -> TaskVersionConflictError (BOARDS-PRE-6)", async () => {
+    stubFetch([412, JSON.stringify({ code: 412, status: "Precondition Failed", message: "Version conflict: task is at v9" })]);
+    const err = await releaseTask("demo", REF).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(TaskVersionConflictError);
+    expect((err as ApiError).status).toBe(412);
+  });
+
   it.each(["lease_not_held", "already_complete"])("409 -> TaskConflictError with code %s", async (code) => {
     stubFetch([409, JSON.stringify({ code, status: "Conflict", message: "nope", resource: null })]);
     const err = await completeTask("demo", REF).catch((e: unknown) => e);

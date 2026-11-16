@@ -300,10 +300,18 @@ class TaskComplete(MethodView):
 class TaskRelease(MethodView):
     @blp.arguments(ReleaseIn)
     @blp.response(200, TaskOut)
+    @blp.alt_response(412, description=(
+        "If-Match was sent and does not match the task's current version: the "
+        "task changed since you read it. Nothing was written; re-read and "
+        "retry. Without If-Match the release is unconditional, as before."))
     def post(self, data, slug, ident):
-        """Release a claimed task without completing it (back to todo)."""
+        """Release a claimed task without completing it (back to todo).
+
+        Honours an optional ``If-Match`` (BOARDS-PRE-6), like PATCH and
+        ``/status``: a stale version is 412 on both backends."""
         require_project_perm(slug, "write")
-        task = current_app.storage.release_task(slug, ident, data["reset_to"])
+        task = current_app.storage.release_task(
+            slug, ident, data["reset_to"], expected_version_from_request())
         return task, 200, etag_headers(task)
 
 
