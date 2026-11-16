@@ -3227,3 +3227,22 @@ client override in particular, CLIENT-4) never reached delta-synced clients. Tas
   fails, so the view goes stale. A manual Refresh or a page reload re-hydrates it with the cursor at head and
   recovers it until the next project PATCH; only a reload onto the new bundle fixes it for good. The self-heal
   resync does not fire, because it triggers on `full_resync_required`, not on a thrown tick.
+
+## 2026-11-16 — BOARDUI-6: how the board move planner reads H4/H5 (task 27e6aa7c-b108-42eb-bf46-3974858c60b5)
+
+Decided by: feature-runner, with reviewer, security and ui-reviewer agreeing (`ui/src/lib/boardMoves.ts`).
+
+- **Take-over into an open column is ONE write**, `release` with `reset_to: <target>`, not release followed by
+  `/status`. Both backends' `release_task` clears owner and lease and sets the status in one versioned write, so
+  the task is never left released but unmoved. Take-over into Done is `release(reset_to: <current column>)`
+  followed by `complete`, because `complete` is guarded on `owner` and would otherwise 409 `lease_not_held`.
+  Consequence for TIME/STATUSLOG: a release with `reset_to=in_progress` is a human move into In progress (H10).
+- **The take-over prompt fires whenever `owner` is set**, not only for a live lease. `complete` checks owner
+  alone, and a PATCH-assigned owner has no lease. `leaseLive` only changes the wording.
+- **A finished task is never released.** Reopen (done or cancelled to an open column) is `/status` with
+  `reopen: true`, behind a confirmation. Superseded tasks cannot move. Cancelled to Done is refused. Closed is
+  never a drop target. A card whose `from` no longer matches its status is refused as stale.
+- **412 and every 409 mean "reload", never an automatic retry.** So the DynamoDB lost-`/complete` race returning 412
+  (BOARDS-PRE-7) and the terminal-release 409 (3961c535) need no planner change.
+- **The agent slug is cleaned before it reaches prompt copy** (`displayHolder`): `owner` is free text any writer
+  can set, so bidi and control characters could otherwise rewrite the dialog.
