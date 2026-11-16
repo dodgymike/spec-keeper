@@ -144,19 +144,8 @@ def test_concurrent_complete_same_if_match_single_winner(app, client, project):
     assert [cm["sha"] for cm in final["commits"]] == [f"{winner_idx:040x}"]
 
     codes = [code for _, code, _ in losses]
-    if app._backend == "dynamodb" and 409 in codes:
-        # Known parity bug BOARDS-PRE-7 (a2a05b89-1a15-44c7-9ef9-35b236664cff):
-        # DynamoDB's complete_task classifies a failed conditional Put from a
-        # fresh re-read that sees ``done`` and returns 409 already_complete,
-        # never checking that the version moved. A loser whose consistent read
-        # lands AFTER the winner's write still gets 412 from the pre-check, so
-        # a MIX of 412 and 409 is a legitimate timing outcome. Excuse ONLY
-        # 412 or 409/already_complete; anything else still fails. Once
-        # BOARDS-PRE-7 lands no 409 appears, this branch is skipped and the
-        # plain assert below governs; delete this block in that task.
-        assert all(c == 412 or (c == 409 and b and b.get("code") == "already_complete")
-                   for _, c, b in losses), results
-        pytest.xfail("BOARDS-PRE-7: DynamoDB complete loser 409 vs Postgres 412")
+    # BOARDS-PRE-7: every loser is 412 on BOTH backends (DynamoDB used to
+    # classify a lost race from the winner's ``done`` and return 409).
     assert codes == [412] * (N - 1), results
 
 
