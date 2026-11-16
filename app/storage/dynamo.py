@@ -1806,6 +1806,7 @@ class DynamoBackend:
     def release_task(self, slug: str, ident: str, reset_to: str,
                      expected_version: str | None = None) -> TaskDTO:
         self._project_item(slug)
+        terminal = tuple(t.value for t in TERMINAL_STATUSES)
         # BOARDS-PRE-8: without If-Match a lost version guard is re-read and
         # retried (Postgres serialises on the row lock instead of 412ing).
         def _attempt():
@@ -1814,6 +1815,11 @@ class DynamoBackend:
             # BOARDS-PRE-6: the If-Match check, then the write stays guarded on the
             # version just read, so a concurrent change in between also 412s.
             _check_version(cur_v, expected_version)
+            # 3961c535: a finished task is never released back to an open
+            # status (Postgres parity: checked after If-Match, before any write).
+            if base.get("status") in terminal:
+                raise AlreadyComplete.for_release(
+                    base.get("key") or base["public_id"], status=base["status"])
             base["status"] = TaskStatus(reset_to).value
             base["owner"] = None
             base["lease_expires_at"] = None

@@ -189,6 +189,18 @@ class AlreadyComplete(LockNotHeld):
                        f"POST /status first if that is really what you mean.")
         return cls(f"task:{display}", message)
 
+    @classmethod
+    def for_release(cls, display: str, *, status: str) -> "AlreadyComplete":
+        """Release of a task already in ``TERMINAL_STATUSES`` (3961c535): same
+        409 ``already_complete`` envelope as a re-completion, with a release-
+        specific message. Releasing it would reset it to an open status and let
+        claim-next hand finished or replaced work out again."""
+        message = (f"Task '{display}' is already '{status}' — a finished task "
+                   f"cannot be released (that would hand finished or replaced "
+                   f"work out again). Re-open it with POST /status first if "
+                   f"that is really what you mean.")
+        return cls(f"task:{display}", message)
+
 
 class VersionConflict(StorageError):
     """Optimistic-lock mismatch: the caller's If-Match version is stale (-> 412)."""
