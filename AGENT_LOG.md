@@ -8085,3 +8085,81 @@ The route docstring (OpenAPI) says the same.
 - 82d52534-eb2f-46a6-b6bd-c6401164d946 (P3): folders keep deleted slugs.
 - a42fe447-df64-4b88-bf82-0f86e7b0a927 (P3): the keys-helper swap and the reverse-lookup comment
   landed here. Only the `keys.py` header note about items outside the partition remains.
+
+## 2026-11-15 — feature-runner: agent-enrollment tokens are bound to the project instance (`e11815c0-4779-4879-b6d3-e5b290ccd7d4`)
+
+**Task.** An unredeemed agent-enrollment token survived a project delete. Redeeming it after the slug
+was re-created granted membership in the new project, on both backends. spec-keeper assigned the
+task to feature-runner (PATCH, If-Match v1 to v2).
+
+**Fix chosen: bind at redeem, not revoke on delete.**
+- Mint stamps the project's immutable `public_id` on the enrollment row.
+- Redeem and preview refuse when the slug no longer resolves to it.
+- Legacy rows, minted before this change, are bound by `created_at`.
+
+Revoke-on-delete was rejected:
+- Enrollment rows live in a separate boto3 table outside the storage abstraction.
+- It would not protect tokens orphaned by deletes that ran before the fix, which was the
+  orchestrator's stated preference.
+- It cannot be atomic with the DynamoDB ranked delete.
+
+Invites were checked: they carry no project and grant no membership (PreSignUp adds no group), so
+they are not on this path. See DECISIONS.md, 2026-11-15, e11815c0.
+
+**Changes:**
+- `app/blueprints/admin.py`: added the `_row_binds_project` predicate. `_ensure_project_for_mint`
+  returns the project to bind, the mint stamps `project_public_id`, and `_active_enrollment_exists`
+  ignores orphaned rows.
+- `app/blueprints/enroll.py`:
+  - a non-mutating pre-burn binding check: a stale token gets the generic 400 and is not spent;
+  - the authoritative check on the burned row;
+  - a re-check in `_provision` before `add_member`;
+  - preview reports a stale token as `{valid:false}`.
+- `app/config.py`: Postgres sessions are pinned to `TimeZone=UTC`.
+- Tests: `tests/test_enroll_project_binding.py` is new, and the seed in `tests/test_enroll_redeem.py`
+  now stamps `created_at` as a real mint does.
+
+**Tests.** Every run used its own Postgres container on :55813 with its own database, and its own
+DynamoDB Local on 127.0.0.1:8813. All were removed afterwards.
+- Enrollment and delete slice, `TEST_BACKENDS=postgres,dynamodb`, on main@b48a6f1: 126 passed, 10
+  skipped. The skips are the existing delete-resume backend-specific ones, plus the postgres-only
+  TimeZone test on the dynamodb parameter.
+- Full Postgres suite: 1294 passed, 64 skipped.
+- Negative control: with the TimeZone pin removed, `test_postgres_session_timezone_is_pinned_utc`
+  fails ("- UTC + America/Los_Angeles").
+
+**Gates** (all four ran concurrently; each re-verified the final diff):
+- **reviewer**: APPROVE, then APPROVE on re-verify. It ran its own slice on both backends: 94
+  passed, 1 skipped. Its P2 (the race test could pass for the wrong reason) was fixed: the test now
+  proves the swap happened and spies `EnrollProjectMoved`.
+- **security**: APPROVE, then APPROVE on re-verify. P2-1 was fixed: key presence decides, so an
+  empty `public_id` fails closed. P2-4 was fixed: the pre-burn check means a binding refusal is
+  never "already redeemed".
+- **data-reviewer**: CHANGES-REQUESTED, then APPROVE. Its P1: psycopg 3 stores an aware `utcnow()`
+  into a naive TIMESTAMP as session-local time, so the legacy check would fail open west of UTC on
+  Postgres only. Fixed with the TimeZone pin and a real-Postgres test. Its P2-1 (re-mint after
+  re-create was 409'd) was also fixed.
+- **reliability-reviewer**: CHANGES-REQUESTED, then APPROVE. Its F1: the docs overclaimed that a
+  delete in progress during provisioning is caught. The docs were corrected. Its optional F3 (the
+  pre-burn check) was taken.
+
+**Consumer-surface proof.** In `AGENTS_API.md`, section "## Agent self-enrollment (ONBOARD-2/3/8)":
+- Under the **Mint an enrollment token** bullets, added the bullet beginning "The token is bound
+  to the project **instance**, not just its slug (e11815c0)".
+- Under the **Preview** first bullet, added "So does a token whose project was deleted or
+  re-created under the same slug (e11815c0)."
+- In the **Redeem** "Failure modes" bullet, the 400 clause now covers the binding refusal (generic,
+  not spent). The 503 clause covers the pre-burn check. The 500 clause covers a delete that
+  completed during provisioning, and states that an in-progress DynamoDB delete is not detected.
+
+**Follow-ups filed** (each discovered on e11815c0):
+- d0a2d7ee-9272-4af2-b2c3-d0360a57ff2d (P1): a membership write conditional on the bound instance,
+  on both backends, plus consistent binding reads. It overlaps f59957e9-9ff7-4aa0-85bb-301b71782296,
+  the deleting marker and child-write ConditionCheck from the delete fix, so they should be planned
+  together.
+- f8ca8e54-8de2-427a-a2e9-f24088a8f428 (P2): `restore_backup.py` lacks the UTC pin.
+- 8e25d706-245a-446b-9950-9d5b302272ec (P2): the scoped enrollment listing shows stale rows.
+- 97a81013-2e97-4c51-8525-3ced9038639b (P2): the copy-backend runbook should say that a copy
+  invalidates outstanding tokens.
+- 176165ea-c60d-4f05-a953-be0d26da2954 (P3): hardening nits (the 3b exception split, a
+  connect_args comment, NotFound on the Conflict branch, quoting the test identifier).

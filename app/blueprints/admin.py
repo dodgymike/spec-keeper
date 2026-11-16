@@ -28,6 +28,7 @@ import re
 import secrets
 import time
 from collections import defaultdict
+from datetime import timezone
 
 from flask import current_app
 from flask.views import MethodView
@@ -289,7 +290,40 @@ def _require_enrollments_table(cfg):
     return table
 
 
-def _active_enrollment_exists(table, project_slug: str, agent_name: str, now: int) -> bool:
+def _row_binds_project(row: dict, project) -> bool:
+    """True iff enrollment ``row`` was minted for THIS project instance (e11815c0).
+
+    Pure (no I/O) so mint's duplicate guard and the redeem/preview path apply ONE
+    rule. A slug is reusable — a project can be deleted and re-created under it —
+    so the row is matched to the instance:
+
+    * A row carrying ``project_public_id`` (every mint since e11815c0) must name
+      exactly ``project.public_id``. Key PRESENCE decides, not truthiness: an empty
+      value fails closed rather than falling through to the weaker legacy rule.
+    * A LEGACY row (no ``project_public_id``; minted before the binding existed,
+      including rows orphaned by a delete that ran before the fix) is matched by
+      ``created_at``: the project must not have been created after the mint. Whole
+      seconds, because mint stamps ``int(time.time())`` AFTER ensuring the project
+      exists (ONBOARD-7 create-via-mint lands in the same second). Legacy rows
+      drain within the max mint TTL (604800 s) of deploy.
+    * Anything else (no binding field, no ``created_at`` on either side) fails
+      closed."""
+    if "project_public_id" in row:
+        bound = row.get("project_public_id")
+        return bool(bound) and str(bound) == str(project.public_id)
+    minted_at = row.get("created_at")
+    created = getattr(project, "created_at", None)
+    if minted_at is None or created is None:
+        return False
+    # Postgres hands back these naive TIMESTAMP columns as naive UTC (sessions are
+    # pinned to TimeZone=UTC in app/config.py); DynamoDB returns aware values.
+    if created.tzinfo is None:
+        created = created.replace(tzinfo=timezone.utc)
+    return int(created.timestamp()) <= int(minted_at)
+
+
+def _active_enrollment_exists(table, project_slug: str, agent_name: str, now: int,
+                              project=None) -> bool:
     """True when an ACTIVE, unexpired enrollment already exists for this exact
     ``(project_slug, agent_name)`` (ONBOARD-3a).
 
@@ -309,6 +343,9 @@ def _active_enrollment_exists(table, project_slug: str, agent_name: str, now: in
         and it.get("agent_name") == agent_name
         and it.get("status") == "active"
         and int(it.get("expires_at", 0) or 0) > now
+        # e11815c0: a row orphaned by a delete + re-create of the slug can never
+        # redeem, so it must not 409-block a fresh mint for the new project.
+        and (project is None or _row_binds_project(it, project))
         for it in items
     )
 
@@ -328,10 +365,13 @@ def _derived_project_name(slug: str) -> str:
     return slug.replace("-", " ").replace("_", " ").strip().title() or slug
 
 
-def _ensure_project_for_mint(slug: str, project_name: str | None) -> bool:
+def _ensure_project_for_mint(slug: str, project_name: str | None):
     """Guarantee the target project exists before minting an enrollment (ONBOARD-7).
 
-    Returns True iff THIS call created the project.
+    Returns ``(created, project)``: ``created`` is True iff THIS call created the
+    project, and ``project`` is the ProjectDTO the token will be BOUND to — its
+    immutable ``public_id`` is stamped on the enrollment row (e11815c0) so a token
+    can never redeem into a different project later re-created under the slug.
 
     * Project already exists -> unchanged: gate on ``require_project_perm(slug,
       "admin")`` (a global spec-admin, subsuming, or — under isolation — a
@@ -346,27 +386,27 @@ def _ensure_project_for_mint(slug: str, project_name: str | None) -> bool:
       (idempotent; never a 500), returning False.
     """
     try:
-        current_app.storage.get_project(slug)
+        existing = current_app.storage.get_project(slug)
     except NotFound:
         pass
     else:
         require_project_perm(slug, "admin")
-        return False
+        return False, existing
 
     # New project: only a global admin may create-via-mint.
     require_api_key(required="admin")
     ident = current_identity() or {}
     name = (project_name or "").strip() or _derived_project_name(slug)
     try:
-        current_app.storage.create_project(
+        created = current_app.storage.create_project(
             {"slug": slug, "name": name},
             creator_sub=ident.get("sub"),
             creator_name=ident.get("username"),
         )
     except Conflict:
         # Lost the create race — the slug now exists; fall through to mint.
-        return False
-    return True
+        return False, current_app.storage.get_project(slug)
+    return True, created
 
 
 def _enrollment_view(item: dict) -> dict:
@@ -443,7 +483,7 @@ class AgentEnrollmentsCollection(MethodView):
         # Ensure the project exists (creating it, gated on global admin, when new).
         # This applies the admin gate for BOTH the exists and create paths, so no
         # unauthenticated caller can mint or create through here.
-        project_created = _ensure_project_for_mint(
+        project_created, project = _ensure_project_for_mint(
             data["project_slug"], data.get("project_name")
         )
 
@@ -457,7 +497,8 @@ class AgentEnrollmentsCollection(MethodView):
         # username (enroll._provisioned_username) plus idempotent provisioning — two
         # tokens for the same pair redeem to the SAME Cognito user (a rotation), so
         # coexisting active tokens never cross tenants.
-        if _active_enrollment_exists(table, data["project_slug"], data["agent_name"], now):
+        if _active_enrollment_exists(table, data["project_slug"], data["agent_name"], now,
+                                     project=project):
             abort(
                 409,
                 message="an active enrollment already exists for this agent in this project",
@@ -471,6 +512,11 @@ class AgentEnrollmentsCollection(MethodView):
         item = {
             "token_hash": token_hash,
             "project_slug": data["project_slug"],
+            # e11815c0: bind the token to THIS project instance, not just its slug.
+            # Redeem refuses when the slug now resolves to a different public_id
+            # (the project was deleted and re-created), so an orphaned token can
+            # never grant membership in a project it was not minted for.
+            "project_public_id": str(project.public_id),
             "role": data["role"],
             "agent_name": data["agent_name"],
             "created_by": _caller_actor(),
