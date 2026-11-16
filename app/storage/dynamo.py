@@ -1251,21 +1251,64 @@ class DynamoBackend:
 
     def delete_task(self, slug: str, ident: str) -> None:
         self._project_item(slug)
-        base = self._get_task_base(slug, ident)
-        pubid = base["public_id"]
-        # Atomically remove the base task item AND write the delete tombstone
-        # (UI-DELTA) so a delta client can never miss the eviction. The task's
-        # child items (commits/notes/relations) are cleaned up best-effort after —
-        # once the base row is gone they never surface as a task.
-        seq = self._next_change_seq(slug)
-        change = self._change_item(slug, seq, "task", pubid, "delete")
-        self._transact_raw([
-            {"Delete": {"TableName": self.table_name,
+        # STATUSLOG-7: the Delete is conditioned on the version just read
+        # (strong read), which also requires the item to still exist. A delete
+        # that lost to a concurrent write re-reads and retries (bounded, as
+        # BOARDS-PRE-8 does for the other no-If-Match mutations); one that lost
+        # to a concurrent DELETE re-reads, finds nothing and 404s — as on
+        # Postgres, where the second delete waits on the row lock and then finds
+        # no row. Before this, two racing deletes both returned 204 and both
+        # wrote a tombstone, and a delete could remove a task whose newer
+        # version it never saw.
+        target = ident
+        for attempt in range(_UNGUARDED_ATTEMPTS):
+            # After the first resolve, retries read by the resolved public_id,
+            # never the key again: a key freed by this task and reused by a new
+            # one inside the backoff window must not redirect the delete.
+            base = self._get_task_base(slug, target, consistent=True)  # 404 if gone
+            pubid = base["public_id"]
+            target = pubid
+            cur_v = int(_pyify(base["version"]))
+            # Atomically remove the base task item AND write the delete
+            # tombstone (UI-DELTA) so a delta client can never miss the
+            # eviction. The task's child items (commits/notes/relations) are
+            # cleaned up best-effort after — once the base row is gone they
+            # never surface as a task.
+            seq = self._next_change_seq(slug)
+            change = self._change_item(slug, seq, "task", pubid, "delete")
+            try:
+                self._transact_raw([
+                    {"Delete": {
+                        "TableName": self.table_name,
                         "Key": {"PK": _ser.serialize(K.pk(slug)),
-                                "SK": _ser.serialize(K.task_sk(pubid))}}},
-            {"Put": {"TableName": self.table_name,
-                     "Item": _serialize_for_txn(change)}},
-        ])
+                                "SK": _ser.serialize(K.task_sk(pubid))},
+                        "ConditionExpression": "#v = :expected",
+                        "ExpressionAttributeNames": {"#v": "version"},
+                        "ExpressionAttributeValues": {
+                            ":expected": _ser.serialize(_ddbify(cur_v))},
+                    }},
+                    {"Put": {"TableName": self.table_name,
+                             "Item": _serialize_for_txn(change)}},
+                ])
+                break
+            except Conflict as exc:
+                reasons = getattr(exc, "cancellation_reasons", None) or []
+                codes = [(r or {}).get("Code") for r in reasons]
+                retryable = (not reasons or any(
+                    c in (_CCF, _TXN_CONFLICT) or "Throttl" in (c or "")
+                    or c == "ProvisionedThroughputExceeded" for c in codes))
+                if not retryable:
+                    raise BackendUnavailable(
+                        f"Task delete was rejected: {codes}") from exc
+                if attempt + 1 < _UNGUARDED_ATTEMPTS:
+                    _txn_backoff(attempt)
+        else:
+            # Log the server-resolved id, never the caller's path value.
+            _log.warning("task delete out of attempts: project=%s task=%s attempts=%d",
+                         slug, pubid, _UNGUARDED_ATTEMPTS)
+            raise BackendUnavailable(
+                f"Task delete did not commit after {_UNGUARDED_ATTEMPTS} attempts "
+                "(concurrent updates); retry.")
         # ConsistentRead=True removes REPLICATION LAG from this read: a child
         # (e.g. a relation) that committed BEFORE this Query but had not yet
         # propagated to the replica would otherwise be missed and orphaned

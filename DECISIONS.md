@@ -3291,3 +3291,29 @@ owner authorised the change on 2026-11-16 (a `kind=decision` note by `orchestrat
   becomes terminal between attempts is refused on the re-read).
 - **Reopening stays explicit, through `POST /status`.** Decision H4's `reopen: true` flag belongs to the board work
   (BU-4) and is not added to release here.
+## 2026-11-16 — STATUSLOG-7: which DynamoDB task writes carry a version condition
+
+Context: STATUSLOG-2 will write status intervals keyed by `(task, version)`, so every write that changes a task's
+status must be conditioned on the version it read. Task STATUSLOG-7 (`48734af9-d728-4560-b268-98af8d712e13`) listed
+claim, reclaim, delete and import as unconditioned on DynamoDB.
+
+- **Claim and reclaim were already pinned** by BOARDS-PRE-2: each GSI1 candidate is re-read strongly and the
+  conditional claim carries `#v = :expv`; a candidate is skipped only after a failed condition AT the re-read
+  version. No change here.
+- **Delete is now conditioned on both backends.** DynamoDB's Delete carries `#v = :expected` (which also requires
+  the item to exist) and retries a lost guard like BOARDS-PRE-8; Postgres takes the row lock first. Of N racing
+  deletes exactly one gets 204 and one tombstone is written; the rest get 404. The Postgres row lock also removes
+  the PATCH-vs-DELETE deadlock (500) data-reviewer reproduced (`784a8cfe-2610-4d36-b49f-4cf8c4839d98`).
+- **Import stays a last-write-wins batch and writes no status intervals.** An import replaces a task's state
+  wholesale (it is a restore/sync transport, not a status transition); STATUSLOG-2 should reset the status clock
+  (`status_entered_at`/`status_entered_status`) on an imported status change instead of recording an interval.
+  So import needs no version condition, and the batched write path (and its throughput) is kept.
+  **Rider for STATUSLOG-2 (data-reviewer):** import's version bump is read-then-+1 and unlocked on both
+  backends, so an import racing transitions can write back a version already used by an interval
+  (`(task, 6)` twice): a UNIQUE violation (500) on Postgres, a silent duplicate on DynamoDB. Before STATUSLOG-2
+  writes intervals, make the bump monotonic against the stored row (Postgres: `FOR UPDATE` the existing rows in
+  id order, or `version = Task.version + 1` in SQL; DynamoDB: `ADD #v :one` or a conditional Put with re-read on
+  updated items; created items can stay batched).
+- **Postgres delete flushes before recording the tombstone**, so its cascades and FK actions lock child and
+  neighbour rows before the change counter, the order every other mutation uses; otherwise a delete deadlocked
+  with a PATCH of the task it supersedes (data-reviewer, reproduced).

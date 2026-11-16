@@ -773,9 +773,11 @@ class StatusInterval(Base):
     including a delete, which does not bump the version. ``UNIQUE(task_id,
     task_version)`` is the duplicate-interval backstop; NULLs are distinct in
     Postgres, so the kept history of a deleted (or deleted-then-re-imported) task
-    never collides. DynamoDB has NO equivalent backstop today: claim/reclaim
-    are not version-conditioned, ``delete_task`` is unconditional and import is
-    a last-write-wins batch. So STATUSLOG-2 MUST condition every
+    never collides. DynamoDB has NO equivalent backstop: claim/reclaim are
+    version-pinned (BOARDS-PRE-2) and ``delete_task`` is version-conditioned
+    (STATUSLOG-7), but import stays a last-write-wins batch by decision (it
+    resets the status clock instead of writing an interval; DECISIONS.md
+    STATUSLOG-7). So STATUSLOG-2 MUST condition every
     interval-bearing DynamoDB task write on ``#v = :pre`` (``:pre`` = the
     version recorded on the interval) in the same TransactWriteItems -- not a
     per-(pubid, version) guard item, which would wrongly block a delete +

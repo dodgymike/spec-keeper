@@ -804,9 +804,19 @@ class PostgresBackend:
 
     def delete_task(self, slug: str, ident: str) -> None:
         project = self._project(slug)
-        task = self._task(project.id, ident)
+        # STATUSLOG-7: take the row lock first, like every other task mutation,
+        # so a concurrent second DELETE waits and then finds no row (404, not a
+        # flush error) and a concurrent PATCH serialises against this delete.
+        task = self._task(project.id, ident, for_update=True)
         pubid = task.public_id
         db.session.delete(task)
+        # Flush BEFORE record_change (data-reviewer, STATUSLOG-7): the ORM
+        # cascades and the FK actions (e.g. SET NULL on a superseded
+        # neighbour's ``superseded_by_task_id``) take their row locks here, so
+        # the lock order is task -> children/neighbours -> change counter, the
+        # same as every other mutation. Taking the counter first deadlocked a
+        # delete against a PATCH of the task it supersedes.
+        db.session.flush()
         # Tombstone the deletion in the SAME transaction so a delta client can
         # evict the task; ``op=delete`` carries no snapshot.
         record_change(project.id, "task", pubid, "delete")
