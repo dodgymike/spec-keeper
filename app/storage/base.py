@@ -473,7 +473,11 @@ class StorageBackend(Protocol):
     def complete_task(self, slug: str, ident: str, data: dict,
                       expected_version: str | None, *,
                       agent: str | None = None) -> TaskDTO: ...
-    def release_task(self, slug: str, ident: str, reset_to: str) -> TaskDTO: ...
+    # BOARDS-PRE-6: ``expected_version`` is the parsed ``If-Match`` (``None`` when
+    # absent -> no check, unchanged lenient behaviour); a mismatch raises
+    # VersionConflict (412) before anything is written, as for PATCH/status.
+    def release_task(self, slug: str, ident: str, reset_to: str,
+                     expected_version: str | None = None) -> TaskDTO: ...
     # Heartbeat for the PER-TASK lease that ``claim-next`` takes (LOCK-10) —
     # distinct from the advisory resource lease's ``renew_lock`` above, which
     # guards a caller-named resource OUTSIDE the server. One guarded write; the

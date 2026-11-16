@@ -8591,3 +8591,31 @@ names a project that does not exist yet and is not a valid slug". `README.md` qu
 
 **Branch.** `agent/slug-refuse-hash`, worktree `/mnt/sdb4/mike/mike/source/wt-slug-hash/wt`, base
 `main` @ `c552fc4`. Not merged, not deployed.
+## 2026-11-16 — BOARDS-PRE-6: release honours If-Match (feature-runner, storage-adapter lane, wave 3)
+
+- **Tasks:** BOARDS-PRE-6 `c6216022-9ae9-43f2-a825-4392a1c1d028` + follow-up `95d40290-6d2b-4240-9f66-92de6fdc14fa`.
+  Branch `agent/boards-pre-6-release-ifmatch`, on `main` @ `9086bc6` (contains BOARDS-PRE-4 and PRE-5).
+- **Human authorisation:** held back on 2026-11-15 because the wave brief says a change to claim-next/complete/release semantics that agents will
+  notice needs human authorisation before commit. A release carrying a stale `If-Match` now returns 412 (it used
+  to return 200 and ignore the header). Reviewer agreed it needs sign-off; reliability-reviewer found no current
+  caller that sends `If-Match` on release (the UI `releaseTask` helper has no call site yet). The project owner
+  authorised it on 2026-11-16 (a `kind=decision` note by `orchestrator` on the task).
+- **Change:** `release_task(..., expected_version=None)` on both adapters (Postgres under the row lock; DynamoDB
+  before its version-guarded put); `TaskRelease.post` passes `expected_version_from_request()` and declares
+  `alt_response(412)`. No header -> unconditional, unchanged.
+- **Tests:** new `tests/test_release_if_match.py` (4 x 2 backends; the two stale-If-Match tests fail on unchanged
+  code; the 412 asserts no change entry, no seq burned, the Postgres lease row untouched). Full suite on `main`
+  `9086bc6`, both backends: **2036 passed, 155 skipped, 2 xfailed, 0 failed**. Stacked run: release/tasks/ifmatch-race/changelog/complete-guard files 136 passed, 2 xfailed. UI
+  `tasksWrite.test.ts` 35 passed (new 412-on-release case).
+- **Gates:** reviewer APPROVE; security APPROVE; reliability-reviewer APPROVE (doc line on retried releases
+  added); ui-reviewer CHANGES-REQUESTED (`ui/README.md` still said release ignores If-Match) -> fixed -> APPROVE;
+  data-reviewer APPROVE (full suite 2004 passed) with two P2 test asks (a stale race-test docstring; assert the
+  412 burns no change seq, writes no change, leaves the Postgres lease row active, and the next release lands at
+  head+1) -> applied -> re-verified.
+- **Consumer surface:** `AGENTS_API.md` -> the lifecycle table row "Give a task back unfinished" (now notes
+  optional `If-Match`, stale -> 412) and "Optimistic locking (avoid lost updates)", under "`If-Match` is
+  optional …" — added "It is honoured by `PATCH`, `POST .../status`, `POST .../complete` and (since
+  BOARDS-PRE-6) `POST .../release` …" plus the retried-release guidance. `ui/README.md` and the
+  `ui/src/api/tasksWrite.ts` header comment corrected.
+- **Follow-ups:** `a74963b6-8ab2-47e8-afe1-411997b41daf` (P3, `If-Match: *`), `1db68968-0d8e-4ec7-b146-56daab63af33`
+  (P2, release has no ownership check).

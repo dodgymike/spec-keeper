@@ -417,7 +417,7 @@ Task writes (BOARDUI-1) live in their own module, `src/api/tasksWrite.ts`:
 the task as last read (`{ public_id, version }`), resolves to the updated task
 (use its `version` for the next write), and always sends
 `If-Match: "v<version>"`; the server skips the version check when the header is
-absent. `release` ignores `If-Match` server-side, so a stale release succeeds.
+absent. A stale `release` is rejected with 412 like the other writes (BOARDS-PRE-6).
 Failures are `ApiError` subclasses: `TaskVersionConflictError` (412, re-read
 and retry), `TaskConflictError` (409, with the server's string `code`,
 `lease_not_held` / `already_complete`, or `null`), `TaskForbiddenError` (403;

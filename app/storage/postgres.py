@@ -950,9 +950,13 @@ class PostgresBackend:
         db.session.commit()
         return dto
 
-    def release_task(self, slug: str, ident: str, reset_to: str) -> TaskDTO:
+    def release_task(self, slug: str, ident: str, reset_to: str,
+                     expected_version: str | None = None) -> TaskDTO:
         project = self._project(slug)
         task = self._task(project.id, ident, for_update=True)
+        # BOARDS-PRE-6: checked under the row lock, so a stale board card's
+        # release 412s instead of clobbering a concurrent change.
+        self._check_version(task, expected_version)
         task.status = TaskStatus(reset_to)
         task.owner = None
         task.lease_expires_at = None
