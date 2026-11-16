@@ -86,8 +86,31 @@ LOCK_HOLDER_MAX_LEN = 200
 # --------------------------------------------------------------------------- #
 # Projects
 # --------------------------------------------------------------------------- #
+#: The shape a NEW project slug must have (d02c8c45 / 0df21f0b): an ASCII
+#: alphanumeric, then up to 63 of ``[A-Za-z0-9._-]`` — 1..64 chars, URL-path-safe.
+#: It excludes ``#`` in particular: the DynamoDB adapter composes keys as
+#: ``P#<slug>#...``, so a slug containing ``#`` (e.g. ``a#OWN#q``) can make one
+#: project's GSI partition equal another's. Enforced on CREATE only — existing
+#: projects are never re-validated, so a legacy slug outside this shape stays
+#: readable, patchable and deletable. Shared with ``/me/project-folders`` so a
+#: project that can be created can always be filed.
+PROJECT_SLUG_RE = r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z"
+PROJECT_SLUG_MESSAGE = (
+    "Project slug must be 1-64 characters: a letter or digit, then letters, "
+    "digits, '.', '_' or '-' (no '#', '/', spaces or other characters)."
+)
+PROJECT_SLUG_VALIDATOR = validate.Regexp(PROJECT_SLUG_RE, error=PROJECT_SLUG_MESSAGE)
+
+
 class ProjectIn(Schema):
-    slug = fields.Str(required=True, metadata={"description": "URL-safe unique key, e.g. 'corsearch'"})
+    slug = fields.Str(
+        required=True,
+        validate=PROJECT_SLUG_VALIDATOR,
+        metadata={"description": (
+            "URL-safe unique key, e.g. 'corsearch'. 1-64 chars matching "
+            "``[A-Za-z0-9][A-Za-z0-9._-]{0,63}``; anything else is a 422. "
+            "Immutable after creation (there is no rename).")},
+    )
     name = fields.Str(required=True)
     description = fields.Str(allow_none=True)
     default_branch = fields.Str(load_default="main")
@@ -187,10 +210,9 @@ PROJECT_FOLDERS_MAX = 100          # folders per user
 PROJECT_FOLDER_NAME_MAX = 64       # chars, after trimming
 PROJECT_FOLDERS_MAX_SLUGS = 2000   # slug entries across ALL folders
 PROJECT_FOLDER_SLUG_MAX = 64       # chars per slug
-# The project-slug shape a folder may reference. ``ProjectIn`` itself does not
-# (yet) constrain slugs, so this is the URL-path-safe shape every existing project
-# uses; a slug outside it is a 422 here.
-PROJECT_FOLDER_SLUG_RE = r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z"
+# The project-slug shape a folder may reference — the same shape ``ProjectIn``
+# enforces on create (``PROJECT_SLUG_RE``); a slug outside it is a 422 here.
+PROJECT_FOLDER_SLUG_RE = PROJECT_SLUG_RE
 
 
 # Rejected in a folder name: Cc control; Cs lone surrogate (Postgres JSONB rejects
@@ -538,9 +560,9 @@ TASK_OWNER_MAX_LEN = 200
 #:
 #: * The CHARACTER cap above is what closes the SIZE split. ``tasks.owner`` is the
 #:   tail of the DynamoDB GSI2 PARTITION key ``P#<slug>#OWN#<owner>``
-#:   (``app/storage/keys.py:198``), written on any task upsert
-#:   (``app/storage/dynamo.py:602``) and on claim (``dynamo.py:969``), and read back
-#:   as the key condition of the ``?owner=`` filter (``dynamo.py:699``). DynamoDB
+#:   (``app/storage/keys.py`` ``gsi2_owner_pk``), written on any task upsert and on
+#:   claim, and read back as the key condition of the ``?owner=`` filter (every
+#:   ``K.gsi2_owner_pk`` call site in ``app/storage/dynamo.py``). DynamoDB
 #:   caps a partition key at 2048 bytes; Postgres stores ``sa.Text`` and caps
 #:   nothing. Measured on this branch before the fix, a 2800-byte owner through
 #:   ``PATCH /tasks/{id}`` was **200 on Postgres and 503 on DynamoDB** — and 200
@@ -561,8 +583,9 @@ TASK_OWNER_MAX_LEN = 200
 #: sits below the 800-byte worst case the character cap permits, so the rule stays
 #: live rather than dead code. Headroom against the key limit: ``P#`` + ``#OWN#``
 #: cost 7 bytes, so a 512-byte owner keeps GSI2PK inside 2048 for any project slug
-#: up to 1529 bytes — a guarantee only once ``ProjectIn.slug`` is itself bounded,
-#: which it is NOT today (a separate gap, not assumed away here). A literal, not an
+#: up to 1529 bytes. ``ProjectIn.slug`` is now bounded to 64 ASCII chars on
+#: CREATE (``PROJECT_SLUG_RE``); legacy slugs created before that bound are not
+#: re-validated, so this headroom is not a guarantee for them. A literal, not an
 #: expression over ``TASK_OWNER_MAX_LEN``, so raising the character cap cannot
 #: silently move the byte cap.
 TASK_OWNER_MAX_BYTES = 512

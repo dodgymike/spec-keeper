@@ -55,6 +55,7 @@ B=http://localhost:8080/api/v1
 J='-H Content-Type:application/json'
 
 curl -s $J -X POST $B/projects -d '{"slug":"corsearch","name":"Corsearch"}'
+# slug: 1-64 chars, [A-Za-z0-9][A-Za-z0-9._-]*; anything else (e.g. "a#b", "a/b") is a 422
 curl -s $J -X POST $B/projects/corsearch/epics -d '{"key":"RULEPERF","title":"Rule perf"}'
 curl -s $J -X POST $B/projects/corsearch/tasks \
   -d '{"key":"RULEPERF-1","title":"rank poor rules","epic_key":"RULEPERF","priority":"P0"}'

@@ -55,6 +55,8 @@ from ..schemas import (
     InviteIn,
     InviteMintOut,
     InviteOut,
+    PROJECT_SLUG_MESSAGE,
+    PROJECT_SLUG_RE,
 )
 
 blp = Blueprint(
@@ -395,6 +397,12 @@ def _ensure_project_for_mint(slug: str, project_name: str | None):
 
     # New project: only a global admin may create-via-mint.
     require_api_key(required="admin")
+    # d02c8c45: a NEW project created through mint gets the same slug shape as
+    # ``POST /projects`` (``ProjectIn``) — notably no ``#``, which would collide
+    # DynamoDB key partitions. Checked only here, on create: minting for an
+    # EXISTING project with a legacy slug (the branch above) is unaffected.
+    if not re.match(PROJECT_SLUG_RE, slug):
+        abort(422, message=PROJECT_SLUG_MESSAGE)
     ident = current_identity() or {}
     name = (project_name or "").strip() or _derived_project_name(slug)
     try:
@@ -474,7 +482,10 @@ class AgentEnrollmentsCollection(MethodView):
 
         ONBOARD-7: when ``project_slug`` is NEW the project is created in the same
         call (caller must be a global admin; the verified caller becomes its
-        auto-admin member) and ``project_created=true`` is returned."""
+        auto-admin member) and ``project_created=true`` is returned. A NEW
+        ``project_slug`` must have the same shape ``POST /projects`` enforces
+        (``[A-Za-z0-9][A-Za-z0-9._-]{0,63}``), else 422 and nothing is created;
+        minting for an EXISTING project is not re-validated."""
         cfg = current_app.config
         # Fail fast if enrollments are not configured (501) BEFORE any storage
         # write, so a misconfigured server never creates an orphan project as a

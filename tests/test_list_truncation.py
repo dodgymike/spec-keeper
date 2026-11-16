@@ -9,7 +9,6 @@ exercise BOTH the Postgres and DynamoDB adapters -- the SLS-8 parity rule.
 """
 from __future__ import annotations
 
-import pytest
 
 BASE = "/api/v1/projects/demo"
 
@@ -357,12 +356,18 @@ def test_list_body_uses_compact_separators_like_jsonify(client, project):
 # it, so a future refactor to `request.full_path` or an f-string can't
 # silently reinstate response-header injection with a green suite.
 # --------------------------------------------------------------------------- #
-def test_link_header_percent_encodes_a_hostile_slug(client):
+def test_link_header_percent_encodes_a_hostile_slug(app, client):
     from urllib.parse import quote
 
     hostile_slug = 'p1>; rel="preconnect"; x=<a'
+    # ``ProjectIn`` now refuses this slug on create (d02c8c45), but a LEGACY
+    # project created before that rule (or copied by ``copy_backend``) can still
+    # carry it, so the header control is still needed: seed it as a legacy row.
     r = client.post("/api/v1/projects", json={"slug": hostile_slug, "name": "Hostile"})
-    assert r.status_code == 201, r.get_json()
+    assert r.status_code == 422, r.get_json()
+    with app.app_context():
+        app.storage.create_project({"slug": hostile_slug, "name": "Hostile",
+                                    "default_branch": "main"})
 
     encoded_slug = quote(hostile_slug, safe="")
     base = f"/api/v1/projects/{encoded_slug}"
@@ -382,20 +387,20 @@ def test_link_header_percent_encodes_a_hostile_slug(client):
     assert '"' not in target
 
 
-def test_link_header_is_safe_for_a_crlf_bearing_slug(client):
-    """If a CRLF ever reaches the app in a slug (no charset validator exists
-    on ProjectIn.slug today), the response must stay a clean 200 with no
-    injected header -- never a raw newline breaking the header, and never a
-    forged extra header line."""
+def test_link_header_is_safe_for_a_crlf_bearing_slug(app, client):
+    """If a CRLF ever reaches the app in a slug, the response must stay a clean
+    200 with no injected header -- never a raw newline breaking the header, and
+    never a forged extra header line. ``ProjectIn`` refuses such a slug on
+    create (d02c8c45), so it is seeded as a LEGACY row through the storage
+    layer, the way a pre-rule or ``copy_backend``-copied project would exist."""
     from urllib.parse import quote
 
     crlf_slug = "crlf\r\nX-Injected: evil"
     r = client.post("/api/v1/projects", json={"slug": crlf_slug, "name": "CRLF"})
-    if r.status_code != 201:
-        pytest.skip(
-            "creating a CRLF-bearing project slug is not possible through the "
-            f"API in this fixture (got {r.status_code}: {r.get_json()})"
-        )
+    assert r.status_code == 422, r.get_json()
+    with app.app_context():
+        app.storage.create_project({"slug": crlf_slug, "name": "CRLF",
+                                    "default_branch": "main"})
 
     encoded_slug = quote(crlf_slug, safe="")
     base = f"/api/v1/projects/{encoded_slug}"
