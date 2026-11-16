@@ -8447,3 +8447,58 @@ stale.
 
 **Branch.** `deploy/wave-11-9086bc6`, worktree `/mnt/sdb4/mike/mike/source/deploy-w11/wt`, base
 `main` @ `9086bc6`.
+
+## 2026-11-16 — d02c8c45 (+ folded 0df21f0b): refuse `#` and any non-conforming slug on project create (feature-runner, Boards wave 5)
+
+**Task.** P1 `d02c8c45-2802-4082-8db8-3fdfa551913d` "Forbid '#' in project slugs" (security finding
+P2-1 on TIME-2: a slug such as `a#OWN#q` lets a DynamoDB GSI2 partition `P#<slug>#TUSER#<sub>` equal
+another project's `P#<slug2>#OWN#<owner>`), folded with P3 `0df21f0b-b267-4061-98b9-d2ebb582ff48`
+"ProjectIn: validate project slug shape at creation" — same fix, one commit.
+
+**Change.** `app/schemas.py`: `PROJECT_SLUG_RE` (`\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z`, the
+existing `/me/project-folders` shape; `PROJECT_FOLDER_SLUG_RE` now aliases it so the two cannot
+drift), `PROJECT_SLUG_MESSAGE`, `PROJECT_SLUG_VALIDATOR` on `ProjectIn.slug` (OpenAPI carries the
+`pattern`). `app/blueprints/admin.py` `_ensure_project_for_mint`: the enrollment mint, the only
+other network path that creates a project, refuses a NEW non-conforming slug with 422 after the
+global-admin gate and before any write. CREATE-only by design: there is no rename (`ProjectPatch`
+has no slug), import writes into an existing project and never creates one from the document's
+`project.slug`, and existing (legacy / `copy_backend`-copied) projects with non-conforming slugs stay
+readable, patchable, deletable and mintable. `app/storage` untouched, so validation is identical on
+both backends by construction. Tests: new `tests/test_project_slug_shape.py` (parity); the two
+Link-header injection regressions in `tests/test_list_truncation.py` now seed their hostile slugs as
+legacy rows through storage (they had started to 422 / silently skip).
+
+**Proof.** `TEST_BACKENDS=postgres,dynamodb`, own Postgres (`127.0.0.1:55742`, per-run DBs) and own
+DynamoDB Local (`http://127.0.0.1:8742`), `--rm` containers. Targeted after the reviewer fix:
+`test_list_truncation.py test_project_slug_shape.py test_project_folders.py
+test_admin_enrollments.py` → 264 passed, 0 skipped. Full suite before that fix: 2 failed
+(`test_link_header_percent_encodes_a_hostile_slug[postgres|dynamodb]`, the reviewer's finding 1),
+2079 passed, 157 skipped, 2 xfailed. Final full-suite result on the committed tree is in the
+task's completion note.
+
+**Gates (all spawned concurrently, independent).** reviewer: CHANGES-REQUESTED (the two
+`test_list_truncation.py` tests) → fixed → re-spawned → **APPROVE** (mutation-checked that both
+tests still exercise the Link encoding on both backends). security: **APPROVE**. data-reviewer:
+**APPROVE** (its P2 stale-citation note in the `TASK_OWNER_MAX_BYTES` comment was also applied; the
+reviewer re-verify covered that edit). reliability-reviewer: not run — no `app/storage/**`,
+`app/models.py` or migration change. ui-reviewer: not run — no UI change. implementer /
+test-engineer: performed by the feature-runner (a two-file schema/blueprint change); the independent
+gates above are the review.
+
+**Not closed by this change (both security and data-reviewer).** Legacy slugs containing `#` still
+collide, and now a *conforming* slug is the trigger (data-reviewer reproduced: legacy `b#KEY#x` +
+new `b` with task key `x#KEY#K1` → 201 on Postgres, 409 on DynamoDB). TIME-3 must therefore not rely
+on this rule alone: filed follow-ups (see the task notes) for a TIME-3 guard refusing time-entry
+writes/reads on non-conforming slugs, plus audit task `4dfbc85e-7e0b-4b2c-952e-038fe8b95b10`
+(read-only count of non-conforming slugs in production — production was not touched here).
+
+**Consumer surface.** `AGENTS_API.md`, pre-existing section "### Projects and epics — no version,
+`If-Match` ignored": added the paragraph beginning "`POST /projects` requires `slug` to match
+`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`" (the 422 body, create-only, legacy exemption). `AGENTS_API.md`,
+pre-existing "Mint an enrollment token" bullet list: added "Returns **422** ... when `project_slug`
+names a project that does not exist yet and is not a valid slug". `README.md` quickstart, under the
+`POST $B/projects` curl: added "# slug: 1-64 chars, [A-Za-z0-9][A-Za-z0-9._-]*; anything else (e.g.
+"a#b", "a/b") is a 422".
+
+**Branch.** `agent/slug-refuse-hash`, worktree `/mnt/sdb4/mike/mike/source/wt-slug-hash/wt`, base
+`main` @ `c552fc4`. Not merged, not deployed.
