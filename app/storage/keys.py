@@ -37,6 +37,9 @@ GSI7 = "GSI7"   # change-log: per-project ascending seq feed (UI-DELTA)
 FEED_EVENT = "EVT"
 FEED_TASK_NOTE = "TN"
 FEED_EPIC_NOTE = "EN"
+#: TIME-2: the project's time entries by start time (a date-range report read).
+#: Its own GSI4 partition, so no event or note feed read can return an entry.
+FEED_TIME_ENTRY = "TE"
 
 _ALL_PROJECTS = "PROJECTS"
 _ALL_CLIENTS = "CLIENTS"
@@ -265,6 +268,80 @@ def project_client_prefix() -> str:
     return "PCLIENT#"
 
 
+# Time entries and running timers (TIME-2; BOARDS_DEEPDIVE.md §7.1-§7.2).
+#
+# * The ENTRY lives at ``PK=P#<slug>, SK=TE#<entry_id>``. It is OUTSIDE the
+#   ``TASK#`` prefix, so neither the task list nor ``delete_task``'s
+#   ``begins_with(TASK#<pubid>)`` sweep touches it; ``delete_project`` removes
+#   it with the partition. The SK is the immutable entry id, NOT the start time
+#   (the design's first draft): ``started_at`` is editable, an SK that embedded
+#   it would turn every edit into a delete+put that must also re-point the
+#   sentinel and the ``TRUN#`` map, and a lookup by id (stop, PATCH, DELETE)
+#   would need a secondary index. Reads by task, by person and by date are GSIs
+#   on the same item, all sorted by ``time_entry_gsi_sk`` (start time, then id):
+#     GSI1 ``P#<slug>#TTASK#<task_pubid>`` -- entries on a task;
+#     GSI2 ``P#<slug>#TUSER#<sub>``        -- a person's entries in a project;
+#     GSI4 ``P#<slug>#FEED#TE``            -- the project's entries by date.
+#   An edit of ``started_at`` rewrites the three GSI sort keys in the same
+#   UpdateItem. GSI reads are eventually consistent: anything that must be
+#   exact (the running timer, the timers to stop on a status change) reads the
+#   two items below with ConsistentRead instead.
+# * The SENTINEL ``PK=PRINCIPAL#<sub>, SK=TIMER`` makes "one running timer per
+#   person across the deployment" (H9) a conditional write: start puts it with
+#   ``attribute_not_exists(PK)`` in the same TransactWriteItems as the entry.
+#   It lives in the per-principal partition, never under any ``P#``, because the
+#   rule spans projects. It stores the running entry's id, the project slug AND
+#   the project's ``public_id`` (a stale sentinel can then never be mistaken for
+#   a timer in a new project that reuses the slug), and the task pubid.
+# * The per-task RUNNING INDEX ``PK=P#<slug>, SK=TRUN#<task_pubid>`` maps each
+#   principal with a running timer on that task to their entry id, with a
+#   counter ``rv`` every write conditions on. A status change reads it with
+#   ConsistentRead and stops every listed timer inside its own transaction
+#   (H10). ``TRUN#`` shares no prefix with ``TASK#`` or any other SK family.
+#
+# Every id here is a canonical uuid (``_require_uuid``); the principal must
+# pass ``require_principal_sub``. A slug is not validated anywhere, so a reader
+# of a GSI partition keeps only items whose ``type`` it expects.
+def require_principal_sub(sub: str) -> str:
+    """A principal in a key is non-empty and has no ``#`` (it is the last
+    segment of the GSI2 partition key and the tail of the sentinel's PK). The
+    Postgres CHECK ``ck_time_entries_principal`` is the same rule, so both
+    backends refuse the same principals. Cognito subs are uuids; this only
+    bites a body-supplied principal when auth is off."""
+    if not isinstance(sub, str) or not sub or "#" in sub:
+        raise ValueError("principal_sub must be a non-empty string without '#'")
+    return sub
+
+
+def time_entry_sk(entry_id: str) -> str:
+    return f"TE#{_require_uuid(entry_id)}"
+
+
+def time_entry_prefix() -> str:
+    """begins_with prefix returning a project's time-entry collection."""
+    return "TE#"
+
+
+def timer_pk(sub: str) -> str:
+    """Partition of the running-timer sentinel: the principal's own partition."""
+    return principal_pk(require_principal_sub(sub))
+
+
+def timer_sk() -> str:
+    """The one running-timer sentinel per principal (H9)."""
+    return "TIMER"
+
+
+def task_running_sk(task_pubid: str) -> str:
+    """The per-task running-timer index: ``PK=P#<slug>, SK=TRUN#<task_pubid>``."""
+    return f"TRUN#{_require_uuid(task_pubid)}"
+
+
+def task_running_prefix() -> str:
+    """begins_with prefix returning a project's per-task running indexes."""
+    return "TRUN#"
+
+
 def event_sk(ts: str, uid: str) -> str:
     return f"EVT#{ts}#{uid}"
 
@@ -319,12 +396,42 @@ def gsi1_status_task_sk(entered_at: datetime, task_version: int) -> str:
     return f"{interval_ts(entered_at)}#{_version_part(task_version)}"
 
 
+# GSI1 also carries entries by task (TIME-2). ``#TTASK#`` is disjoint from the
+# claim partitions ``#ST#<status>`` and from ``#STTASK#`` for the same reason
+# as above (a canonical uuid task pointer).
+def gsi1_time_task_pk(slug: str, task_pubid: str) -> str:
+    return f"P#{slug}#TTASK#{_require_uuid(task_pubid)}"
+
+
+def time_entry_gsi_sk(started_at: datetime, entry_id: str) -> str:
+    """The sort key of a time entry on GSI1, GSI2 and GSI4: start time (fixed
+    width, ``interval_ts``), then the entry id, so ties sort deterministically
+    and a ``BETWEEN`` on start time is one range read."""
+    return f"{interval_ts(started_at)}#{_require_uuid(entry_id)}"
+
+
+def time_entry_gsi_range(start: datetime, end: datetime) -> tuple[str, str]:
+    """Inclusive ``BETWEEN`` bounds on ``time_entry_gsi_sk`` selecting entries
+    that STARTED in ``[start, end]``. The ``~`` suffix keeps entries that
+    started exactly at ``end``. This is a start-time range, not an overlap test:
+    an entry that started before ``start`` and ran into it is not returned, so
+    an overlap report widens ``start`` by the longest entry it allows."""
+    return (interval_ts(start), f"{interval_ts(end)}~")
+
+
 def gsi2_owner_pk(slug: str, owner: str) -> str:
     return f"P#{slug}#OWN#{owner}"
 
 
 def gsi2_sk(pubid: str) -> str:
     return f"TASK#{pubid}"
+
+
+# GSI2 also carries a person's time entries in a project (TIME-2). Disjoint
+# from the owner partitions ``#OWN#<owner>``; the principal is the last
+# segment, so ``require_principal_sub`` refuses a ``#`` in it.
+def gsi2_time_user_pk(slug: str, sub: str) -> str:
+    return f"P#{slug}#TUSER#{require_principal_sub(sub)}"
 
 
 def gsi3_key_pk(slug: str, key: str) -> str:

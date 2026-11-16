@@ -41,6 +41,7 @@ from .dto import (
     ReservationDTO,
     StatusIntervalDTO,
     TaskDTO,
+    TimeEntryDTO,
 )
 
 # --------------------------------------------------------------------------- #
@@ -675,6 +676,101 @@ class StorageBackend(Protocol):
     ``public_id`` so history outlives a deleted task. Postgres: the
     ``(project_id, task_public_id, entered_at)`` index; DynamoDB: GSI1
     ``P#<slug>#STTASK#<pubid>``."""
+
+    # --- time entries and running timers (TIME; declared in TIME-2) -----
+    # Neither adapter implements these yet (TIME-3); the HTTP surface is TIME-4
+    # and the automatic start/stop on status changes is TIME-5. The schema and
+    # keys are ``models.TimeEntry`` and the TIME-2 block in ``keys.py``.
+    # Rules the implementations owe, on BOTH backends:
+    # * ONE RUNNING TIMER PER PERSON ACROSS THE DEPLOYMENT (H9). Postgres: the
+    #   partial unique index ``uq_one_running_timer``; a losing concurrent
+    #   INSERT's IntegrityError is re-read and answered like any other "already
+    #   running" case, never a 500. DynamoDB: start is ONE TransactWriteItems --
+    #   put the sentinel ``PRINCIPAL#<sub>/TIMER`` with
+    #   ``attribute_not_exists(PK)``, put the entry, update ``TRUN#<task>``
+    #   (conditioned on its ``rv``), and put the idempotency item. Nothing is
+    #   written outside that transaction, so a crash leaves all or nothing.
+    # * A sentinel is trusted only while the entry it names exists, is still
+    #   running, and is in the project whose ``public_id`` the sentinel stored
+    #   (ConsistentRead of the entry and of META). Otherwise it is STALE (a
+    #   project deleted part-way, an old backup) and start replaces it in its own
+    #   transaction, conditioned on ``entry_id = <the stale id>``; never an
+    #   unconditional put, which could overwrite a timer started meanwhile.
+    # * Stop is idempotent by entry id and can never stop the NEXT timer: close
+    #   the entry with ``attribute_not_exists(ended_at)`` (Postgres:
+    #   ``WHERE ended_at IS NULL``), delete the sentinel only on
+    #   ``entry_id = <this entry>``, and drop this principal from ``TRUN#``, in one
+    #   transaction. A repeated stop returns the same closed entry. A switch is
+    #   that stop plus a start, in ONE transaction.
+    # * Server clock only. ``ended_at = max(now, started_at)``. A running entry
+    #   older than ``TIMER_MAX_HOURS`` (default 12, H10) is closed at
+    #   ``started_at + cap`` with ``source="cap"`` by the next start, by stop and
+    #   by ``reap-timers`` (TIME-6); reports apply the same cap on read.
+    # * ``principal_sub`` is keyword-only and is the server-verified identity
+    #   (``current_identity()``), never a body field when auth is on. Agents never
+    #   start timers (H10): the caller of ``start_timer`` must be a human
+    #   principal, which the HTTP/service layer decides. The idempotency endpoint
+    #   label is scoped by principal, as for locks.
+    # * ``delete_task`` and ``delete_project`` stop every running timer on what
+    #   they delete, sentinel included, in the transaction(s) that delete it. On
+    #   DynamoDB the sentinel is OUTSIDE the project partition, so
+    #   ``delete_project``'s partition sweep alone strands it; read ``TRUN#``
+    #   items first. The stale-sentinel rule above is the backstop for a crash.
+    # * A ``TRUN#`` item is only as large as the people timing that task, and
+    #   every runner adds two items to a status-change transaction (100-item
+    #   limit). A nested map path cannot be SET on an item that does not exist
+    #   yet; a string set of ``<sub>#<entry_id>`` (ADD/DELETE) plus ``ADD rv :1``
+    #   does not have that problem.
+    # * An entry with ``invoiced_at`` set is LOCKED (Q2): update and delete
+    #   raise ``Conflict``. A running entry cannot be invoiced. Deleting a
+    #   RUNNING entry removes its sentinel and ``TRUN#`` entry in the same
+    #   transaction, exactly as stop does.
+    # * Per-person time is money-adjacent (H1, ACCESS-11): every route that
+    #   serves it is a money route (``guard_money_blueprint``), and every
+    #   serializer field named like time must be stripped for callers without
+    #   billing and allow-listed in ``tests/test_money_isolation.py``.
+    # * Copy and import must also write the sentinel and ``TRUN#`` entry for a
+    #   running entry on DynamoDB, or the copied timer is not exclusive.
+    def start_timer(self, slug: str, task_pubid: str, *, principal_sub: str,
+                    principal_label: str | None = None, source: str = "manual",
+                    switch: bool = False, idempotency_key: str | None = None,
+                    serialize=None) -> IdempotentOutcome: ...  # NotFound; Conflict (timer running)
+    """Start ``principal_sub``'s timer on the task. ``result`` is the running
+    TimeEntryDTO. Already running on THIS task: the existing entry, nothing
+    written. Running on another task: ``Conflict`` carrying the running entry,
+    unless ``switch`` (automatic starts always switch), which stops it and starts
+    this one atomically."""
+
+    def stop_timer(self, slug: str, entry_id: str, *,
+                   principal_sub: str) -> TimeEntryDTO: ...  # NotFound; idempotent
+    def get_running_timer(self, principal_sub: str) -> TimeEntryDTO | None: ...
+    """The principal's one running entry anywhere in the deployment, read
+    exactly (Postgres: the partial index; DynamoDB: ConsistentRead of the
+    sentinel, then of the entry), or ``None``."""
+
+    def get_time_entry(self, slug: str, entry_id: str) -> TimeEntryDTO: ...  # NotFound
+    def list_time_entries(self, slug: str, *, start: datetime, end: datetime,
+                          principal_sub: str | None = None) -> list[TimeEntryDTO]: ...  # NotFound (project)
+    """Entries in project ``slug`` that STARTED in ``[start, end]``, optionally
+    one person's, ordered by ``(started_at, public_id)`` (the GSI sort order,
+    which Postgres must reproduce explicitly). DynamoDB: GSI2 ``#TUSER#`` with a
+    principal, GSI4 ``#FEED#TE`` without; ``keys.time_entry_gsi_range``."""
+
+    def list_task_time_entries(self, slug: str,
+                               task_pubid: str) -> list[TimeEntryDTO]: ...  # NotFound (project)
+    """A task's entries ordered by ``(started_at, public_id)``, keyed on the
+    stable pubid so they outlive the task. DynamoDB: GSI1 ``#TTASK#``."""
+
+    def create_time_entry(self, slug: str, task_pubid: str, data: dict, *,
+                          principal_sub: str,
+                          principal_label: str | None = None) -> TimeEntryDTO: ...  # NotFound
+    """A FINISHED entry entered by hand (``source="edit"``); never a running one,
+    which only ``start_timer`` creates."""
+
+    def update_time_entry(self, slug: str, entry_id: str, patch: dict, *,
+                          expected_version: int) -> TimeEntryDTO: ...  # NotFound; VersionConflict; Conflict (locked)
+    def delete_time_entry(self, slug: str, entry_id: str, *,
+                          expected_version: int) -> None: ...  # NotFound; VersionConflict; Conflict (locked)
 
     # --- change-log (UI-DELTA) -----------------------------------------
     # Every UI-relevant mutation writes a change entry in the SAME transaction /
