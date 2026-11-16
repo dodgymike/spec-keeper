@@ -1053,6 +1053,20 @@ class DynamoBackend:
             completed_at=_dt(base.get("completed_at")),
         )
 
+    def _written_dto(self, slug, written) -> TaskDTO:
+        """The response DTO for a task item THIS call just wrote (0047dc1e).
+
+        The scalar fields come from ``written`` — exactly what committed — not
+        from a post-commit re-read, which could already show a later racer's
+        version and fields (so two racers reported the same version, and the
+        ETag could name a version the caller never wrote). Postgres returns
+        the in-transaction DTO, which this matches. Commits and notes are
+        separate items that the task write does not touch, so they are loaded
+        strongly as before."""
+        _, commits, notes = self._load_task_full(
+            slug, written["public_id"], consistent=True)
+        return self._task_dto(written, commits, notes)
+
     def _dto_for(self, slug, base, *, consistent: bool = False) -> TaskDTO:
         base, commits, notes = self._load_task_full(
             slug, base["public_id"], consistent=consistent)
@@ -1232,7 +1246,7 @@ class DynamoBackend:
             base["updated_at"] = _now_iso()
             self._apply_task_gsi(base)
             self._put_task_versioned_with_change(slug, base, cur_v)
-            return self._dto_for(slug, base, consistent=True)
+            return self._written_dto(slug, base)
         return self._retry_unguarded(expected_version, _attempt, "task PATCH", slug, ident)
 
     def delete_task(self, slug: str, ident: str) -> None:
@@ -1827,7 +1841,7 @@ class DynamoBackend:
             base["updated_at"] = _now_iso()
             self._apply_task_gsi(base)
             self._put_task_versioned_with_change(slug, base, cur_v)
-            return self._dto_for(slug, base, consistent=True)
+            return self._written_dto(slug, base)
         return self._retry_unguarded(expected_version, _attempt, "task release", slug, ident)
 
     def renew_task_lease(self, slug: str, ident: str, *, agent: str,
@@ -1932,7 +1946,7 @@ class DynamoBackend:
             base["updated_at"] = _now_iso()
             self._apply_task_gsi(base)
             self._put_task_versioned_with_change(slug, base, cur_v)
-            return self._dto_for(slug, base, consistent=True)
+            return self._written_dto(slug, base)
         return self._retry_unguarded(expected_version, _attempt, "task status", slug, ident)
 
     def add_commit(self, slug: str, ident: str, data: dict) -> TaskDTO:
