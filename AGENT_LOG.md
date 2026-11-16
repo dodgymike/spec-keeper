@@ -8675,3 +8675,34 @@ names a project that does not exist yet and is not a valid slug". `README.md` qu
   confirmed the final diff.
 - **Pre-existing P1s found by data-reviewer's probes (filed, not fixed here):** DynamoDB full-item task Puts clobber a
   concurrent lease renewal (two agents can end up on one task); Postgres task PATCH racing DELETE deadlocks (500).
+
+## 2026-11-16 — 3961c535: release refuses a finished task with 409 already_complete (feature-runner, storage-adapter lane, wave 3)
+
+- **Task:** `3961c535-4343-405b-be16-ce86976960e4`, human-authorised 2026-11-16 (`kind=decision` note by
+  `orchestrator`). Branch `agent/release-terminal-409`, stacked on BOARDS-PRE-8 `91e9b60`.
+- **Change:** `release_task` on both adapters raises `AlreadyComplete.for_release` (409 `already_complete`, new
+  release-specific message in `app/storage/errors.py`) when the task is `done`/`superseded`/`cancelled`, after the
+  If-Match check and before any write. The release route declares `alt_response(409)`.
+- **Tests:** new `tests/test_release_terminal.py` — each terminal status x both backends: 409, body unchanged, no
+  change entry, claim-next never returns it; stale If-Match is 412 first; reopen via `/status` then release works.
+  The six terminal cases fail on the unchanged code. Related files (release/ifmatch/tasks/complete-guard/supersede/
+  renew): 173 passed, 1 skipped.
+  Full suite on both backends: **2061 passed, 155 skipped, 1 failed** — the one failure is
+  `test_ifmatch_race.py::test_concurrent_release_no_lost_version_bump[dynamodb]` (a release racer, not a terminal
+  task): two responses reported the same version (`[2, 4, 4, …]`). No bump is lost — DynamoDB mutators return a
+  post-commit RE-READ, so a racer committing in between leaks its version into another response. That is the
+  pre-existing `0047dc1e` (data-reviewer, BOARDS-PRE-8), not this change; it reproduced in 1 of 5 short re-runs.
+  It is fixed by the next commit in this lane (`0047dc1e`), which must merge with this stack.
+- **Consumer surface:** `AGENTS_API.md` -> "The workflow → API mapping": the "Give a task back unfinished" row now
+  ends "finished task → **409** `already_complete`", and a **Release** paragraph directly under that table says it
+  refuses a finished task with 409 and writes nothing, and that re-opening goes through `POST .../status`.
+- **Decision:** `DECISIONS.md` "2026-11-16 — 3961c535: release refuses a finished task (409 already_complete)".
+- **Gates:** reviewer APPROVE; security APPROVE; data-reviewer APPROVE (probes: identical 409 per terminal status,
+  nothing written incl. Postgres lease rows and DynamoDB GSIs; a task that finishes between DynamoDB's read and put
+  gets 409 on the retry, 412 with If-Match); reliability-reviewer APPROVE (no reaper/script/agent/UI caller releases
+  tasks). Applied from their notes: capture display/status before the Postgres rollback; terminal tuple hoisted;
+  `base.py` protocol comment; AGENTS_API "on 409 stop, do not re-open"; a lease-history test. data-reviewer
+  confirmed the final diff.
+- **Follow-up (needs human authorisation — another release-semantics change):** `ReleaseIn.reset_to` accepts any
+  status: `in_progress` leaves an ownerless task claim-next never reclaims, and a terminal value skips `complete`'s
+  guard (security P2, reliability-reviewer P2). Proposed: limit it to open statuses, 422 otherwise, both backends.

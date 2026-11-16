@@ -957,6 +957,16 @@ class PostgresBackend:
         # BOARDS-PRE-6: checked under the row lock, so a stale board card's
         # release 412s instead of clobbering a concurrent change.
         self._check_version(task, expected_version)
+        # 3961c535: a finished task (done/superseded/cancelled) is never
+        # released back to an open status; checked under the same lock, after
+        # If-Match (the order complete uses), so nothing is written.
+        if task.status in TERMINAL_STATUSES:
+            # Capture BEFORE the rollback, which expires the ORM object (the
+            # renew_task_lease convention): a re-load after it would be an
+            # unlocked read, and a concurrent delete would surface as a 500.
+            display, status = task.display_id, task.status.value
+            db.session.rollback()
+            raise AlreadyComplete.for_release(display, status=status)
         task.status = TaskStatus(reset_to)
         task.owner = None
         task.lease_expires_at = None

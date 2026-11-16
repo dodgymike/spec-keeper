@@ -244,10 +244,17 @@ the caller posts them.
 | Attach a commit / test result | `POST /projects/{slug}/tasks/{id}/commits` |
 | Block / defer / supersede | `POST /projects/{slug}/tasks/{id}/status` |
 | **Flip the checkbox to done** | `POST /projects/{slug}/tasks/{id}/complete` |
-| Give a task back unfinished | `POST /projects/{slug}/tasks/{id}/release` (optional `If-Match`; stale → **412**) |
+| Give a task back unfinished | `POST /projects/{slug}/tasks/{id}/release` (optional `If-Match`; stale → **412**; finished task → **409** `already_complete`) |
 | "My specs" | `GET /projects/{slug}/tasks?owner=<me>` |
 
 `{id}` is either the human key (`RULEPERF-9c`) or the task's `public_id`.
+
+**Release** (`POST .../release`, body `{"reset_to": "todo"}` by default) clears the owner and lease and sets the
+status you give it. It refuses a **finished** task — `done`, `superseded` or `cancelled` — with **409**
+`{"code":"already_complete"}` and writes nothing, on both backends, so a superseded task can never be handed out
+by `claim-next` again. `If-Match` is checked first (stale → 412). **On a 409 `already_complete` from a release,
+the task was finished or superseded by someone else: stop working on it and do not re-open it** — re-opening
+finished work (`POST .../status`) is a human or spec-keeper decision, not a way to get your release through.
 
 The "Read the backlog" and "My specs" rows above return **list** rows, which omit `notes` and
 `commits` entirely (see "Filtering" → "List rows omit `notes` and `commits`"); only the "Restate /
@@ -687,7 +694,7 @@ curl -s -H 'Content-Type: application/json' \
 
 `If-Match` is optional (lenient for single-agent use) but recommended whenever you read-then-write.
 It is honoured by `PATCH`, `POST .../status`, `POST .../complete` and (since BOARDS-PRE-6) `POST .../release`: a release carrying a stale `If-Match` returns **412** and writes nothing, so a board drag-back cannot clobber a concurrent change. A release with no `If-Match` is unconditional, as before.
-On a 412 from a release you **retried after a timeout**, re-read the task first: if `owner` is null and `status` equals your `reset_to`, your first release already landed — do not re-send it (and never re-send it without `If-Match`, which could undo another agent's fresh claim).
+On a 412 from a release you **retried after a timeout**, re-read the task first: if `owner` is null and `status` equals your `reset_to`, your first release already landed — do not re-send it (and never re-send it without `If-Match`, which could undo another agent's fresh claim). A 409 `already_complete` on the retry means the task was finished meanwhile: stop.
 The check is atomic on both backends: among concurrent writers sending the same `If-Match`, exactly one succeeds and the rest get 412, so re-read and retry. The loser of a concurrent `/complete` that sent `If-Match` gets 412 on both backends (BOARDS-PRE-7; DynamoDB used to return 409 `already_complete`). A `PATCH`, `POST .../status` or `POST .../release` sent **without** `If-Match` never gets 412 on either backend (BOARDS-PRE-8): concurrent unconditional writes all succeed, each bumping `version` once (Postgres serialises on the row lock; DynamoDB re-reads and retries). On DynamoDB only, an unconditional write that keeps losing to concurrent writers can return **503** after its retries; nothing was written. A `PATCH` or `/status` is safe to re-send; for a release, re-read and re-send **with** `If-Match` from the fresh read (see the retried-release note above). On DynamoDB those retries can leave gaps in the change `seq`; follow the cursor, never `seq + 1`. (`POST .../complete` without `If-Match` racing an unrelated write can still see 412 on DynamoDB — follow-up `adde6a5b`.)
 
 ### Projects and epics — no version, `If-Match` ignored

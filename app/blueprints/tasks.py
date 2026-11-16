@@ -308,6 +308,11 @@ class TaskRelease(MethodView):
         "If-Match was sent and does not match the task's current version: the "
         "task changed since you read it. Nothing was written; re-read and "
         "retry. Without If-Match the release is unconditional, as before."))
+    @blp.alt_response(409, description=(
+        "code=already_complete — the task is done, superseded or cancelled. A "
+        "finished task is never released back to an open status; nothing was "
+        "written. Re-open it with POST /status if that is really what you "
+        "mean."))
     @blp.alt_response(503, description=(
         "DynamoDB only, no If-Match sent: the release kept losing to concurrent "
         "writes through every internal retry (BOARDS-PRE-8). Nothing was "

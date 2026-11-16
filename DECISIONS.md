@@ -3276,3 +3276,18 @@ sharpen `BOARDS_DEEPDIVE.md` §7 and §10 (now updated to match):
   read has an index.
 - The rest of the contract (stop tolerant of a missing sentinel/`TRUN#`, edits never reopen or move an entry,
   import atomicity, bounded retry never 412) is in `app/storage/base.py`, "time entries and running timers".
+## 2026-11-16 — 3961c535: release refuses a finished task (409 already_complete)
+
+Context: `release` reset any task to `reset_to` (default `todo`), so releasing a `superseded` or `done` task put
+replaced or finished work back in front of `claim-next` (found by reliability-reviewer on BOARDS-PRE-4). The project
+owner authorised the change on 2026-11-16 (a `kind=decision` note by `orchestrator` on task
+`3961c535-4343-405b-be16-ce86976960e4`).
+
+- **A release of a task in `TERMINAL_STATUSES` (`done`, `superseded`, `cancelled`) is 409 `already_complete` and
+  writes nothing, on both backends.** The code is the one `complete` already uses for a finished task, so agents
+  handle one meaning of it; the message is release-specific.
+- **`If-Match` is checked first** (stale -> 412), the order `complete` uses; both checks happen before any write
+  (Postgres under the row lock, DynamoDB on the strong read inside the BOARDS-PRE-8 retry loop, so a task that
+  becomes terminal between attempts is refused on the re-read).
+- **Reopening stays explicit, through `POST /status`.** Decision H4's `reopen: true` flag belongs to the board work
+  (BU-4) and is not added to release here.

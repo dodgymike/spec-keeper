@@ -476,6 +476,8 @@ class StorageBackend(Protocol):
     # BOARDS-PRE-6: ``expected_version`` is the parsed ``If-Match`` (``None`` when
     # absent -> no check, unchanged lenient behaviour); a mismatch raises
     # VersionConflict (412) before anything is written, as for PATCH/status.
+    # 3961c535: a task already in TERMINAL_STATUSES raises AlreadyComplete
+    # (409 ``already_complete``), checked after If-Match, nothing written.
     def release_task(self, slug: str, ident: str, reset_to: str,
                      expected_version: str | None = None) -> TaskDTO: ...
     # Heartbeat for the PER-TASK lease that ``claim-next`` takes (LOCK-10) —
