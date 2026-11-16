@@ -8706,3 +8706,27 @@ names a project that does not exist yet and is not a valid slug". `README.md` qu
 - **Follow-up (needs human authorisation — another release-semantics change):** `ReleaseIn.reset_to` accepts any
   status: `in_progress` leaves an ownerless task claim-next never reclaims, and a terminal value skips `complete`'s
   guard (security P2, reliability-reviewer P2). Proposed: limit it to open statuses, 422 otherwise, both backends.
+
+## 2026-11-16 — 0047dc1e: DynamoDB task mutations return the DTO they wrote, not a post-commit re-read (feature-runner, storage-adapter lane, wave 3)
+
+- **Task:** `0047dc1e-ed14-4310-b7aa-701016e07078` (P2, filed by data-reviewer on BOARDS-PRE-8). Taken into this lane
+  because it makes BOARDS-PRE-8's own race test flaky: `test_concurrent_release_no_lost_version_bump[dynamodb]` failed
+  in the 3961c535 full suite (responses `[2, 4, 4, …]`) and in 1 of 5 short re-runs, which the integrator's
+  post-merge suite would hit. Branch `agent/dynamo-written-dto`, stacked on 3961c535 `8f0de4c`.
+- **Change:** DynamoDB `update_task`, `set_status` and `release_task` build their response from the item they
+  committed (`_written_dto`: scalar fields from the written item, commits/notes loaded strongly), not from a
+  post-commit re-read that could already show a later racer's version. Postgres already returns the
+  in-transaction DTO. No status-code or claim/complete/release change; the response's version/ETag is now the
+  caller's own write.
+- **Tests:** new `tests/test_written_dto.py` forces a rival commit between the write and the response read for
+  PATCH, status and release: the response reports v0+1 and its own ETag; all three fail on the old code.
+- **Consumer surface:** no new route, field or status; the guarantee agents rely on ("the ETag is the version you
+  wrote") is already stated in `AGENTS_API.md` → "Optimistic locking (avoid lost updates)" ("read `version` (also
+  returned as `ETag`)"), which this makes true on DynamoDB under races — no doc line needed.
+- **Gates:** reviewer APPROVE (non-racing response == following GET for patch/null-patch/status/done/release);
+  security APPROVE; reliability-reviewer APPROVE (BOARDS-PRE-8 race test 5/5 green on DynamoDB, was ~1 in 5 failing;
+  also closes a DynamoDB-only silent lost update — a racer's version in the caller's ETag let a later If-Match
+  skip a 412); data-reviewer APPROVE (response byte-identical to GET; shape matches Postgres). Test nits applied.
+- **Follow-ups:** the same post-commit re-read remains on DynamoDB claim-next (keyless), complete, renew (discards
+  ALL_NEW) and add_commit; Postgres task timestamps serialise without an offset on GET but with one on write
+  responses (pre-existing parity gap); `_written_dto` can 404 a committed write on a racing DELETE (pre-existing).
