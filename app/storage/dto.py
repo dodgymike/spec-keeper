@@ -256,6 +256,35 @@ class StatusIntervalDTO:
 
 
 @dataclass(frozen=True)
+class TimeEntryDTO:
+    """One span of a person's time on a task (TIME-2). ``ended_at`` is ``None``
+    while the timer runs. ``task_pubid`` is the stable task pointer and outlives
+    the task. ``principal_sub`` is the server-verified person (never an agent
+    ``owner`` slug); ``principal_label`` is a display label only. ``source`` is
+    one of ``models.TIME_ENTRY_SOURCES``. ``invoiced_at`` set means the entry is
+    locked (Q2). ``version`` is the If-Match ETag. Per-person time is
+    money-adjacent: serve it only to callers with billing on the project
+    (ACCESS-11). Built identically by both adapters from TIME-3."""
+    public_id: str
+    project: str                  # the owning project's slug (billing is checked on it)
+    task_pubid: str
+    principal_sub: str
+    principal_label: str | None
+    started_at: datetime
+    ended_at: datetime | None
+    source: str
+    note: str | None
+    invoiced_at: datetime | None
+    version: int
+    created_at: datetime
+    updated_at: datetime
+    # Transport-only discriminator, NOT persisted (the ``LockDTO.is_new``
+    # pattern): True when ``start_timer`` started a timer (-> 201), False when it
+    # was already running on this task (-> 200). Read paths leave the default.
+    is_new: bool = False
+
+
+@dataclass(frozen=True)
 class ChangeDTO:
     """One entry in a project's change-log (UI-DELTA). ``seq`` is the per-project
     monotonic cursor; ``entity_pubid`` is the stable cross-backend ``public_id`` of

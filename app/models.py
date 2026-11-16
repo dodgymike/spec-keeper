@@ -924,6 +924,108 @@ class ProjectClient(Base):
     )
 
 
+#: How an entry's current bounds were set (TIME-2; ``BOARDS_DEEPDIVE.md`` §7.1):
+#: ``manual`` = started by the person, ``auto`` = started by a status change
+#: (H10), ``edit`` = created or edited by hand, ``cap`` = closed by the
+#: forgotten-timer cap (``TIMER_MAX_HOURS``, H10).
+TIME_ENTRY_SOURCES = ("manual", "auto", "edit", "cap")
+
+
+class TimeEntry(Base):
+    """One span of a person's time on a task (TIME-2; ``BOARDS_DEEPDIVE.md`` §7).
+
+    ``ended_at`` NULL means the timer is RUNNING. ``uq_one_running_timer`` lets
+    each principal have at most ONE running entry across the whole deployment
+    (H9: not per project, so nobody bills two tasks at once). That index IS the
+    Postgres lock: the entry row and the "running" fact are the same row, so
+    they cannot disagree. DynamoDB has no partial unique index; there the same
+    rule is a sentinel item, ``PK=PRINCIPAL#<sub>, SK=TIMER``, written in the
+    same TransactWriteItems as the entry (see ``app/storage/keys.py``).
+
+    ``principal_sub`` is the server-verified Cognito ``sub`` (a request-body
+    principal only when auth is off), never an agent's ``owner`` slug: agents
+    never start timers (H10). ``principal_label`` is a display label only.
+
+    The task pointer is the stable ``task_public_id``, so reports outlive a
+    deleted task (``task_id`` is then SET NULL). Deleting the PROJECT removes its
+    entries, including a running one, which frees the principal's slot.
+
+    ``invoiced_at`` set means the entry is LOCKED (decision Q2): every edit and
+    delete of it is refused. A running entry cannot be invoiced. Nothing sets it
+    until the invoicing work exists. ``version`` is the If-Match ETag.
+
+    Times are TIMESTAMPTZ and come from the server clock only. Per-person time is
+    money-adjacent (H1, ACCESS-11): it is served only behind
+    ``require_project_billing`` / ``caller_has_project_billing``.
+
+    Schema only: nothing reads or writes this table until TIME-3."""
+
+    __tablename__ = "time_entries"
+    __table_args__ = (
+        # H9: at most one running timer per principal, deployment-wide (the
+        # same pattern as ``uq_one_active_lease``).
+        Index("uq_one_running_timer", "principal_sub", unique=True,
+              postgresql_where=sa.text("ended_at IS NULL")),
+        # Backs the ON DELETE SET NULL from ``tasks`` and "running timers on
+        # task X" (the DynamoDB ``TRUN#`` item's twin) inside a status change.
+        Index("ix_time_entries_task_started", "task_id", "started_at"),
+        # Entries by task, by the stable pubid (GSI1 ``#TTASK#``); survives
+        # the task's deletion, like ``ix_status_intervals_task_entered``.
+        Index("ix_time_entries_task_pubid_started",
+              "project_id", "task_public_id", "started_at"),
+        # Entries by person: across projects ("My time"), and per project
+        # (GSI2 ``#TUSER#``) with a ``project_id`` filter. Then by date (GSI4
+        # ``#FEED#TE``).
+        Index("ix_time_entries_principal_started", "principal_sub", "started_at"),
+        Index("ix_time_entries_project_started", "project_id", "started_at"),
+        CheckConstraint("ended_at >= started_at", name="ck_time_entries_order"),
+        CheckConstraint(
+            "source IN (" + ", ".join(f"'{s}'" for s in TIME_ENTRY_SOURCES) + ")",
+            name="ck_time_entries_source",
+        ),
+        # Q2: only a finished entry can be invoiced (and so locked).
+        CheckConstraint("invoiced_at IS NULL OR ended_at IS NOT NULL",
+                        name="ck_time_entries_invoiced_closed"),
+        # The same rule as ``keys.require_principal_sub`` on DynamoDB: a
+        # principal is non-empty and has no ``#``, so it can never forge a
+        # neighbouring key segment there.
+        CheckConstraint("principal_sub <> '' AND strpos(principal_sub, '#') = 0 "
+                        "AND char_length(principal_sub) <= 256",
+                        name="ck_time_entries_principal"),
+        CheckConstraint("version >= 1", name="ck_time_entries_version"),
+    )
+
+    id: Mapped[int] = mapped_column(sa.BigInteger, primary_key=True)
+    public_id: Mapped[str] = mapped_column(
+        PGUUID(as_uuid=False), default=_uuid, unique=True, nullable=False
+    )
+    project_id: Mapped[int] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
+    )
+    task_id: Mapped[int | None] = mapped_column(
+        ForeignKey("tasks.id", ondelete="SET NULL")
+    )
+    task_public_id: Mapped[str] = mapped_column(
+        PGUUID(as_uuid=False), nullable=False
+    )
+    principal_sub: Mapped[str] = mapped_column(sa.Text, nullable=False)
+    principal_label: Mapped[str | None] = mapped_column(sa.Text)
+    started_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False
+    )
+    ended_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
+    source: Mapped[str] = mapped_column(sa.Text, nullable=False)
+    note: Mapped[str | None] = mapped_column(sa.Text)
+    invoiced_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
+    version: Mapped[int] = mapped_column(default=1, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), default=utcnow, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+
 class Decision(Base):
     """ADR-style decision record (replaces DECISIONS.md)."""
 
