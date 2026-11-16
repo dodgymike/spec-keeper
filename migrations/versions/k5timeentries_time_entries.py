@@ -15,7 +15,7 @@ SCHEMA ONLY. Lands ``time_entries``: one span of a person's time on a task,
   ``ended_at IS NULL``: at most one running timer per person across the whole
   deployment (decision H9);
 * ``CHECK (ended_at >= started_at)``, a ``source`` vocabulary CHECK, a
-  non-empty ``#``-free ``principal_sub`` CHECK, and ``invoiced_at`` (decision
+  non-empty, ``#``-free, at most 256-character ``principal_sub`` CHECK, and ``invoiced_at`` (decision
   Q2: an invoiced entry is locked) which only a finished entry may carry;
 * ``project_id`` ON DELETE CASCADE, ``task_id`` ON DELETE SET NULL (the stable
   ``task_public_id`` keeps the history), and the by-task, by-person and by-date

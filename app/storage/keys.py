@@ -300,7 +300,8 @@ def project_client_prefix() -> str:
 #   principal with a running timer on that task to their entry id (a string
 #   set of ``<sub>#<entry_id>``: ADD creates the item, a nested map path could
 #   not be SET on a missing one), with a counter ``rv`` every write conditions
-#   on. It is never deleted while its task exists (``rv`` must not restart). A status change reads it with
+#   on and increments (``ADD rv :1``). It is never deleted while its task
+#   exists (``rv`` must not restart). A status change reads it with
 #   ConsistentRead and stops every listed timer inside its own transaction
 #   (H10). ``TRUN#`` shares no prefix with ``TASK#`` or any other SK family.
 #

@@ -697,23 +697,39 @@ class StorageBackend(Protocol):
     #   - DynamoDB: start is ONE TransactWriteItems: put the sentinel
     #     ``PRINCIPAL#<sub>/TIMER`` with ``attribute_not_exists(PK)``; put the
     #     entry; ConditionCheck that the ``TASK#`` item exists (the FK's twin);
-    #     ADD this runner to ``TRUN#<task>`` and ``ADD rv :1`` conditioned on
-    #     ``attribute_not_exists(rv) OR rv = :read_rv``; put the idempotency item.
+    #     ADD this runner to ``TRUN#<task>`` with ``ADD rv :1``, conditioned on
+    #     ``rv = :read_rv`` when the ConsistentRead found the item, or on
+    #     ``attribute_not_exists(rv)`` when it found none (never a disjunction
+    #     with a made-up ``:read_rv``); put the idempotency item. EVERY write to
+    #     ``TRUN#`` both conditions on ``rv`` AND does ``ADD rv :1``, so no
+    #     reader's ``rv = :read_rv`` can miss it. A ``TRUN#`` whose
+    #     ``project_public_id`` does not match META (stranded by a part-done
+    #     project delete, then the slug and task id reused by an import) is
+    #     stale: overwrite it conditioned on its ``rv``, never skip it, or the
+    #     task could never be timed again.
     #     A switch writes the sentinel ONCE (a Put conditioned on
     #     ``entry_id = :old``): one transaction cannot touch an item twice.
     # * NO STATUS CHANGE MISSES A RUNNER. Anything that stops the timers on a task
     #   (a status change leaving ``in_progress``, delete_task, TIME-5) reads them
     #   AFTER taking its own guard on the task, and start serialises against it:
-    #   - Postgres: start takes ``SELECT ... FOR SHARE`` on the task row, which
-    #     conflicts with ``FOR UPDATE`` AND ``FOR NO KEY UPDATE`` (supersede), and
-    #     the stopper reads running entries only after locking the task row.
+    #   - Postgres: start takes ``SELECT ... FOR NO KEY UPDATE`` on the task row
+    #     and counts its running entries after the lock. That conflicts with
+    #     ``FOR UPDATE``, with supersede's ``FOR NO KEY UPDATE`` and with another
+    #     start (so the runner cap below is exact, as ``rv`` makes it on
+    #     DynamoDB), but not with an FK's ``KEY SHARE``. The stopper reads running
+    #     entries only after locking the task row. Keep the start transaction
+    #     short: while it holds the lock, ``claim-next``'s ``SKIP LOCKED`` skips
+    #     that task.
     #   - DynamoDB: the stopper reads ``TRUN#`` with ConsistentRead and includes
     #     it in its transaction conditioned on ``rv = :read_rv``, or, when it read
     #     the item as ABSENT, on ``attribute_not_exists(rv)``. ``TRUN#`` is never
-    #     deleted while its task exists (rv must not restart: ABA); only
-    #     delete_task's transaction deletes it. A cancelled stopper re-reads and
-    #     retries a bounded number of times (like ``_RELATION_FLIP_ATTEMPTS``)
-    #     and never surfaces 412: the caller's If-Match was right.
+    #     deleted while its task exists (rv must not restart: ABA): only
+    #     delete_task's transaction deletes it, and ``delete_project`` deletes
+    #     ``TRUN#`` items in or after the chunk that deletes their ``TASK#``,
+    #     never before. A cancelled stopper or stop re-reads and retries a
+    #     bounded number of times (like ``_RELATION_FLIP_ATTEMPTS``; exhausted:
+    #     ``BackendUnavailable``) and never surfaces 412: the caller's If-Match
+    #     was right.
     #   - At most ``TIMER_MAX_RUNNERS_PER_TASK`` people time one task; the next
     #     start on it is refused with ``Conflict`` on both backends, so a
     #     status-change transaction stays far below the 100-item limit (each
@@ -723,8 +739,12 @@ class StorageBackend(Protocol):
     #   the project's META (all ConsistentRead). Otherwise it is stale (a
     #   project deleted part-way, slug reuse, an old backup): start replaces it
     #   conditioned on ``entry_id = <the stale id>`` AND re-checks the staleness
-    #   in the same transaction (ConditionCheck the entry ``attribute_not_exists
-    #   (PK) OR attribute_exists(ended_at)``, or META ``public_id <> :pid``).
+    #   in the same transaction: ConditionCheck the entry ``attribute_not_exists
+    #   (PK) OR attribute_exists(ended_at)``, or META ``attribute_not_exists(PK)
+    #   OR public_id <> :pid``. The ``attribute_not_exists`` arm is required: a
+    #   comparison against a missing item is false in DynamoDB, so without it a
+    #   running entry stranded in a deleted project would block that person's
+    #   starts forever (Postgres has already cascaded it away).
     #   ``get_running_timer`` applies the same rule and the same cap and returns
     #   ``None`` for a stale sentinel, as Postgres does after a project delete.
     # * PROJECT IDENTITY ON EVERY ITEM. ``TE#`` and ``TRUN#`` items (and the
@@ -736,17 +756,19 @@ class StorageBackend(Protocol):
     #   the entry with ``attribute_not_exists(ended_at)`` (Postgres: ``WHERE
     #   ended_at IS NULL``); delete the sentinel conditioned on
     #   ``attribute_not_exists(PK) OR entry_id = :e``; remove the runner from
-    #   ``TRUN#`` conditioned on ``attribute_not_exists(PK) OR rv = :read_rv``,
-    #   skipping the update (never re-creating the item) when it is absent. A
+    #   ``TRUN#`` conditioned on ``rv = :read_rv`` (with ``ADD rv :1``) when the
+    #   read found it, and leave ``TRUN#`` out of the transaction when the read
+    #   found none; an UpdateItem must never re-create the item. A cancel
+    #   re-reads and retries, as above. A
     #   missing sentinel or ``TRUN#`` (a part-done project delete, an import)
     #   must never make a stop impossible. A repeated stop returns the same
     #   closed entry.
     # * DELETES. ``delete_task`` and ``delete_project`` stop every running timer
     #   on what they delete, sentinel included. On DynamoDB the sentinel is
     #   OUTSIDE the project partition, so ``delete_project``'s partition sweep
-    #   alone strands it: it deletes the sentinels named by the running ``TE#``
-    #   items it reads BEFORE any ``TE#``/``TRUN#`` chunk goes. The stale rule is
-    #   the backstop for a crash in between.
+    #   alone strands it: on EVERY sweep it deletes the sentinels named by the
+    #   running ``TE#`` items it read, before any ``TE#``/``TRUN#`` chunk of that
+    #   sweep goes. The stale rule is the backstop for a crash in between.
     # * Server clock only. ``ended_at = max(now, started_at)``. A running entry
     #   older than ``TIMER_MAX_HOURS`` (default 12, H10) is closed at
     #   ``started_at + cap`` with ``source="cap"`` by the next start, by stop and
@@ -796,7 +818,8 @@ class StorageBackend(Protocol):
                     serialize=None) -> IdempotentOutcome: ...  # NotFound; Conflict (timer running)
     """Start ``principal_sub``'s timer on the task. ``result`` is the running
     TimeEntryDTO with ``is_new`` True for a fresh start (201) and False when it
-    was already running on THIS task (the existing entry, nothing written; 200). Running on another task: ``Conflict`` carrying the running entry,
+    was already running on THIS task (the existing entry, nothing written;
+    200). Running on another task: ``Conflict`` carrying the running entry,
     unless ``switch`` (automatic starts always switch), which stops it and starts
     this one atomically."""
 

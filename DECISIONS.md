@@ -3243,9 +3243,11 @@ sharpen `BOARDS_DEEPDIVE.md` §7 and §10 (now updated to match):
   need a lookup index. The date-range read moves to GSI4 `P#<slug>#FEED#TE` (its own feed partition). GSI1 `#TTASK#`
   and GSI2 `#TUSER#` as designed. All three GSIs sort by `interval_ts(started_at)#<id>`.
 - **"Running timers on task X" is one `TRUN#<task>` item with a counter `rv`** that every start, stop and stopper
-  conditions on (an absent item is conditioned with `attribute_not_exists(rv)`), never deleted while the task exists.
+  conditions on and increments (`ADD rv :1`; an absent item is conditioned with `attribute_not_exists(rv)`), never
+  deleted while the task exists.
   Per-runner items were rejected: a runner added between the read and the transaction would go unseen. The Postgres
-  twin is the task row lock: start takes `FOR SHARE`, which also conflicts with supersede's `FOR NO KEY UPDATE`.
+  twin is the task row lock: start takes `FOR NO KEY UPDATE`, which conflicts with status changes, supersede and other
+  starts (so the cap is exact on both backends) but not with an FK's `KEY SHARE`.
   At most `TIMER_MAX_RUNNERS_PER_TASK` (10) runners per task on both backends, keeping a status change under 100 items.
 - **Every DynamoDB time item carries the project `public_id`**, and readers drop mismatches, so items stranded by an
   interrupted `delete_project` never surface under a reused slug. A sentinel is stale unless its entry exists, runs and

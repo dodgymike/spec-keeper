@@ -301,7 +301,7 @@ Use `timestamptz`, following `models.py:572-577`. Task columns are naive, a know
 - **By date:** GSI4 with `GSI4PK=P#<slug>#FEED#TE` (its own feed partition), sorted by start time.
 - **By user:** GSI2 with `GSI2PK=P#<slug>#TUSER#<sub>`.
 - **By task:** GSI1 with `GSI1PK=P#<slug>#TTASK#<pubid>`.
-- Both GSIs project ALL, so no infra change is needed.
+- All three GSIs (GSI1, GSI2, GSI4) project ALL, so no infra change is needed.
 
 ### 7.2 At most one running timer (H9)
 Recommendation: **one running timer per person across the whole deployment.** A designer cannot bill two tasks at once.
