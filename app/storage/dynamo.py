@@ -1214,22 +1214,26 @@ class DynamoBackend:
     def update_task(self, slug: str, ident: str, patch: dict,
                     expected_version: str | None) -> TaskDTO:
         self._project_item(slug)
-        base = self._get_task_base(slug, ident, consistent=True)
-        cur_v = int(_pyify(base["version"]))
-        _check_version(cur_v, expected_version)
-        data = dict(patch)
-        if "epic_key" in data:
-            ek = data.pop("epic_key")
-            if ek:
-                self._epic_item(slug, ek)
-            base["epic_key"] = ek
-        for k, v in data.items():
-            base[k] = v
-        base["version"] = cur_v + 1
-        base["updated_at"] = _now_iso()
-        self._apply_task_gsi(base)
-        self._put_task_versioned_with_change(slug, base, cur_v)
-        return self._dto_for(slug, base, consistent=True)
+        # BOARDS-PRE-8: without If-Match a lost version guard is re-read and
+        # retried (Postgres serialises on the row lock instead of 412ing).
+        def _attempt():
+            base = self._get_task_base(slug, ident, consistent=True)
+            cur_v = int(_pyify(base["version"]))
+            _check_version(cur_v, expected_version)
+            data = dict(patch)
+            if "epic_key" in data:
+                ek = data.pop("epic_key")
+                if ek:
+                    self._epic_item(slug, ek)
+                base["epic_key"] = ek
+            for k, v in data.items():
+                base[k] = v
+            base["version"] = cur_v + 1
+            base["updated_at"] = _now_iso()
+            self._apply_task_gsi(base)
+            self._put_task_versioned_with_change(slug, base, cur_v)
+            return self._dto_for(slug, base, consistent=True)
+        return self._retry_unguarded(expected_version, _attempt, "task PATCH", slug, ident)
 
     def delete_task(self, slug: str, ident: str) -> None:
         self._project_item(slug)
@@ -1353,6 +1357,43 @@ class DynamoBackend:
                 raise BackendUnavailable(str(exc)) from exc  # pragma: no cover
         except BotoCoreError as exc:  # pragma: no cover - infra
             raise BackendUnavailable(str(exc)) from exc
+
+    def _retry_unguarded(self, expected_version, attempt, what, slug, ident):
+        """BOARDS-PRE-8: run one read-modify-write ``attempt`` of a task mutation.
+
+        With ``If-Match`` the caller asked for the version check, so a lost
+        version guard is the caller's 412 and is surfaced as-is. WITHOUT it the
+        caller asked for an unconditional write, as on Postgres (where the row
+        lock serialises racers and every one succeeds): a lost guard means only
+        that someone else wrote first, so re-read and retry, jittered, up to
+        ``_UNGUARDED_ATTEMPTS`` times. Each attempt re-reads and re-applies the
+        caller's change, so no concurrent version-bumping update is lost and
+        every success bumps ``version`` exactly once. Only a lost guard or a
+        transient cancellation (TransactionConflict, throttling) is retried; any
+        other cancellation (e.g. ValidationError, an item-size limit) cannot
+        succeed on retry and is a 503 at once. Out of attempts -> a 503, never a
+        412 the caller cannot have caused."""
+        if expected_version is not None:
+            return attempt()
+        for i in range(_UNGUARDED_ATTEMPTS):
+            try:
+                return attempt()
+            except VersionConflict as exc:
+                reasons = getattr(exc.__cause__, "cancellation_reasons", None) or []
+                codes = [(r or {}).get("Code") for r in reasons]
+                retryable = (not reasons or any(
+                    c in (_CCF, _TXN_CONFLICT) or "Throttl" in (c or "")
+                    or c == "ProvisionedThroughputExceeded" for c in codes))
+                if not retryable:
+                    raise BackendUnavailable(
+                        f"The {what} was rejected: {codes}") from exc
+                if i + 1 < _UNGUARDED_ATTEMPTS:
+                    _txn_backoff(i)
+        _log.warning("%s out of attempts: project=%s task=%s attempts=%d",
+                     what, slug, ident, _UNGUARDED_ATTEMPTS)
+        raise BackendUnavailable(
+            f"The {what} did not commit after {_UNGUARDED_ATTEMPTS} attempts "
+            "(concurrent updates); retry.")
 
     def _put_task_versioned_with_change(self, slug: str, item: dict, expected: int):
         """Version-guarded task Put + its change entry in ONE TransactWriteItems
@@ -1765,19 +1806,23 @@ class DynamoBackend:
     def release_task(self, slug: str, ident: str, reset_to: str,
                      expected_version: str | None = None) -> TaskDTO:
         self._project_item(slug)
-        base = self._get_task_base(slug, ident, consistent=True)
-        cur_v = int(_pyify(base["version"]))
-        # BOARDS-PRE-6: the If-Match check, then the write stays guarded on the
-        # version just read, so a concurrent change in between also 412s.
-        _check_version(cur_v, expected_version)
-        base["status"] = TaskStatus(reset_to).value
-        base["owner"] = None
-        base["lease_expires_at"] = None
-        base["version"] = cur_v + 1
-        base["updated_at"] = _now_iso()
-        self._apply_task_gsi(base)
-        self._put_task_versioned_with_change(slug, base, cur_v)
-        return self._dto_for(slug, base, consistent=True)
+        # BOARDS-PRE-8: without If-Match a lost version guard is re-read and
+        # retried (Postgres serialises on the row lock instead of 412ing).
+        def _attempt():
+            base = self._get_task_base(slug, ident, consistent=True)
+            cur_v = int(_pyify(base["version"]))
+            # BOARDS-PRE-6: the If-Match check, then the write stays guarded on the
+            # version just read, so a concurrent change in between also 412s.
+            _check_version(cur_v, expected_version)
+            base["status"] = TaskStatus(reset_to).value
+            base["owner"] = None
+            base["lease_expires_at"] = None
+            base["version"] = cur_v + 1
+            base["updated_at"] = _now_iso()
+            self._apply_task_gsi(base)
+            self._put_task_versioned_with_change(slug, base, cur_v)
+            return self._dto_for(slug, base, consistent=True)
+        return self._retry_unguarded(expected_version, _attempt, "task release", slug, ident)
 
     def renew_task_lease(self, slug: str, ident: str, *, agent: str,
                          lease_ttl: int | None = None) -> TaskDTO:
@@ -1866,19 +1911,23 @@ class DynamoBackend:
     def set_status(self, slug: str, ident: str, status: str, note, has_note: bool,
                    expected_version: str | None) -> TaskDTO:
         self._project_item(slug)
-        base = self._get_task_base(slug, ident, consistent=True)
-        cur_v = int(_pyify(base["version"]))
-        _check_version(cur_v, expected_version)
-        base["status"] = TaskStatus(status).value
-        if has_note:
-            base["status_note"] = note
-        if base["status"] == TaskStatus.done.value:
-            base["completed_at"] = _now_iso()
-        base["version"] = cur_v + 1
-        base["updated_at"] = _now_iso()
-        self._apply_task_gsi(base)
-        self._put_task_versioned_with_change(slug, base, cur_v)
-        return self._dto_for(slug, base, consistent=True)
+        # BOARDS-PRE-8: without If-Match a lost version guard is re-read and
+        # retried (Postgres serialises on the row lock instead of 412ing).
+        def _attempt():
+            base = self._get_task_base(slug, ident, consistent=True)
+            cur_v = int(_pyify(base["version"]))
+            _check_version(cur_v, expected_version)
+            base["status"] = TaskStatus(status).value
+            if has_note:
+                base["status_note"] = note
+            if base["status"] == TaskStatus.done.value:
+                base["completed_at"] = _now_iso()
+            base["version"] = cur_v + 1
+            base["updated_at"] = _now_iso()
+            self._apply_task_gsi(base)
+            self._put_task_versioned_with_change(slug, base, cur_v)
+            return self._dto_for(slug, base, consistent=True)
+        return self._retry_unguarded(expected_version, _attempt, "task status", slug, ident)
 
     def add_commit(self, slug: str, ident: str, data: dict) -> TaskDTO:
         self._project_item(slug)
@@ -3963,6 +4012,9 @@ def _retry_txn_conflict(call, **kwargs):
 # retrying in lockstep (measured: 12 racers, all committed within the budget).
 _EPIC_PATCH_ATTEMPTS = 8
 _PROJECT_PATCH_ATTEMPTS = 8  # BOARDS-PRE-5: same retry shape as epic PATCH
+# BOARDS-PRE-8: no-If-Match task PATCH/status/release retries on a lost version
+# guard. 10, not 8: N racers need up to N rounds, and the race tests run 8.
+_UNGUARDED_ATTEMPTS = 10
 
 
 # Keys, index keys and identity attributes a PATCH may never name. The Marshmallow

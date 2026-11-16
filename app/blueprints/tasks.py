@@ -166,6 +166,10 @@ class TaskItem(MethodView):
 
     @blp.arguments(TaskPatch)
     @blp.response(200, TaskOut)
+    @blp.alt_response(503, description=(
+        "DynamoDB only, no If-Match sent: the write kept losing to concurrent "
+        "writes through every internal retry (BOARDS-PRE-8). Nothing was "
+        "written; safe to retry."))
     def patch(self, data, slug, ident):
         """Update task fields. Honours ``If-Match`` (412 on version conflict)."""
         require_project_perm(slug, "write")
@@ -304,6 +308,11 @@ class TaskRelease(MethodView):
         "If-Match was sent and does not match the task's current version: the "
         "task changed since you read it. Nothing was written; re-read and "
         "retry. Without If-Match the release is unconditional, as before."))
+    @blp.alt_response(503, description=(
+        "DynamoDB only, no If-Match sent: the release kept losing to concurrent "
+        "writes through every internal retry (BOARDS-PRE-8). Nothing was "
+        "written. Do not re-send it blind: re-read the task and re-send with "
+        "If-Match from the fresh read, or you may release a fresh claim."))
     def post(self, data, slug, ident):
         """Release a claimed task without completing it (back to todo).
 
@@ -388,6 +397,10 @@ class TaskRenew(MethodView):
 class TaskStatusUpdate(MethodView):
     @blp.arguments(StatusIn)
     @blp.response(200, TaskOut)
+    @blp.alt_response(503, description=(
+        "DynamoDB only, no If-Match sent: the write kept losing to concurrent "
+        "writes through every internal retry (BOARDS-PRE-8). Nothing was "
+        "written; safe to retry."))
     def post(self, data, slug, ident):
         """Set an explicit status (blocked/deferred/superseded/...) with a note."""
         require_project_perm(slug, "write")
