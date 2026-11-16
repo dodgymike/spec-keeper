@@ -8332,3 +8332,118 @@ wave-9 deploy record (uncommitted in the deploy-w9 worktree) was left alone.
   override route); `d694ce14-e8c0-4e84-8310-25783c1e0ba3` + `8594dcd8-a671-4ccb-81b2-2c214d1402da` (PATCH racing
   DynamoDB `delete_project` leaves orphan COUNTER#/CHANGE# items) — both of those are already `done`, so that
   race still needs its own open task (raised in the lane report).
+
+## 2026-11-16 — deploy-coordinator: production wave 11 (Boards wave 4) — `main` @ `9086bc6` → SPA, then API Lambda
+
+**Authorisation.** Explicit user instruction (a deploy at the end of each Boards wave), relayed by the
+orchestrator.
+
+**What shipped (`b48a6f1..9086bc6`).**
+- Enrollment binding `ce6a7ff` (task `e11815c0`): mint stamps the project's immutable `public_id` on
+  the stored enrollment row (`project_public_id`). A token whose project was deleted or re-created
+  under the same slug gets the generic negative response. The `app/config.py` Postgres-UTC pin does
+  nothing in production, which runs DynamoDB.
+- BOARDS-PRE-4 `d78ad16` (tasks `b0e6f921`, `2f2057b3`): supersede parity. The destination's owner
+  and lease are cleared, its version is bumped, and a change entry is written. `POST /relations` can
+  return 503 on DynamoDB.
+- BOARDS-PRE-5 `9086bc6` (task `b52ac76d`): a project PATCH writes a `project` change entry, and a
+  DynamoDB project PATCH can return 503 under contention. The UI delta cache gains a `project` bucket
+  and ignores entity kinds it does not know.
+- The wave-10 record, which is log only.
+
+**Order (HARD): SPA before API.** The old dashboard would stop live-refreshing after the first
+`project` change entry, so the SPA was built, uploaded, invalidated and confirmed served before the
+Lambda apply.
+
+**Pre-state.** api `yEn3/b9ZLnk3C5zL1hsmri4QUq8Ma6A61fZmO3e90Us=` (wave 10, 23:23:22Z) and presignup
+`1lmLEtD5+jVp5TywXDtl+Ei2aZdRqGgo6df+8OBjO0U=`. Both match wave 10's record. The reaper was
+`DISABLED`. `git diff b48a6f1..9086bc6 -- infra/` is empty. The `ui/` diff touches only
+`deltaCache.ts`, its test, and `api/types.ts`.
+
+**Build.** `scripts/build_lambda.sh` gave `TuIgwxMOMm1FZ8nUrGShqKXufX2L8/iqSzuroNZlac8=`. A second
+build into a separate `BUILD_DIR`/`OUTPUT_ZIP` was byte-identical, so the build is deterministic.
+
+**Plan (full, `-var lambda_zip_path=<this worktree>/build/lambda.zip`): `0 to add, 2 to change,
+0 to destroy`.** That is exactly the allowed set:
+- `aws_lambda_function.app`: `source_code_hash` `yEn3/b9Z…` → `TuIgwxMO…`, plus the cosmetic
+  `filename` change (deploy-w10 → deploy-w11). No env change.
+- `aws_scheduler_schedule.reaper` `DISABLED -> ENABLED`, the known drift. It is still undecided, so it
+  was **excluded**.
+
+Presignup and `random_password.invite_pepper` showed only read/refresh lines. The presignup archive is
+`source_dir = presignup_lambda/`, which holds only `handler.py`, so `app/blueprints/enroll.py` is
+**not** in it. Its `archive_file` id `f3e84ec8…` is identical to wave 10's.
+
+**SPA (before the Lambda).**
+- Build: `.env.production` (gitignored, copied from the main checkout), `npm ci`, then `vitest`
+  **277/277** (18 files), then `npm run build`. Output: `index-Dr2F30Wv.js` + `index-D046xVVS.css`.
+  The CSS hash is unchanged, because the change is JS only.
+- Upload to `spec-server-dev-ui-6yj1xt`: the hashed assets went up first
+  (`public,max-age=31536000,immutable`), then `index.html` (`public,max-age=0,must-revalidate`,
+  `text/html;charset=utf-8`). No deletes, so the previous `index-CSi0fE56.js` still returns 200.
+- Invalidation: CloudFront `E6FJO53ANOBX0` invalidation `I5IEDA2PR07G7A7JNSX66ZZF5H` (`/`,
+  `/index.html`) is **Completed**. Both `spec.elasticninja.com` and the raw distribution hostname
+  serve `index-Dr2F30Wv.js` (it was `index-CSi0fE56.js` before). The served JS is byte-identical to
+  the local build and contains the `project:{}` bucket and the own-property unknown-kind guard. The
+  CSP and HSTS headers are unchanged.
+
+**Apply (targeted, from a saved planfile, after the SPA was confirmed live).**
+`terraform plan -var lambda_zip_path=… -target=aws_lambda_function.app -out=wave11.tfplan` gave
+`0 to add, 1 to change, 0 to destroy`. Then `terraform apply wave11.tfplan` gave
+`Apply complete! Resources: 0 added, 1 changed, 0 destroyed` (app modified in 34 s, at 06:44:12Z).
+
+**Hash reconciliation: none needed.** The api read back as `TuIgwxMO…` (`Active`/`Successful`), equal
+to the local zip. Presignup is unchanged at `1lmLEtD5…` (`LastModified` 2026-11-15 18:29:51Z). The
+reaper is still `DISABLED`.
+
+**Post-apply plan.** `-detailed-exitcode` 2, `0 to add, 1 to change, 0 to destroy`. The one change is
+the reaper drift. **A plain full apply would still re-enable the reaper**; keep using `-target` until
+the user decides.
+
+**Data.** Production is DynamoDB. No table or GSI changes and no migrations: `project_public_id` is a
+new attribute on new enrollment rows only. No production data was written outside the API. The one
+direct DynamoDB call was a read-only `GetItem` on the throwaway enrollment row.
+
+**SEC-DEPLOY-SMOKE (`https://api.spec.elasticninja.com`), run after the apply and again at the
+end:**
+- `/readyz` **200**
+- `/openapi.json` **200** (61 paths)
+- `/api/v1/projects` with no token **401**
+- `/api/v1/projects` with an agent token **200**
+
+There was no 5xx.
+
+**Wave-specific checks** (as the `aws-infra` roster identity, on throwaway projects only):
+- `GET /api/v1/me/project-folders` returned **200** `{"folders":[],"version":0}`.
+- `GET /api/v1/projects/spec-server/changes/head` returned **200** `{"cursor":1744,…}`.
+- Project change entry: created `deploy-smoke-w11-dcd1f1` (201), and `/changes` was empty. The PATCH
+  of `description` returned 200, and `/changes` then showed seq 1 `entity_type=project op=upsert` with
+  the patched snapshot.
+- Supersede: created W11-B and claimed it with `claim-next` (`in_progress`, owner `aws-infra`, v2).
+  Then created W11-A, and `POST W11-A/relations {target:W11-B, kind:supersedes}` returned 201. W11-B
+  is now `superseded`, owner `null`, `lease_expires_at` `null`, **v3** (ETag `"v3"`), with change entry
+  seq 6 (task, v3). DELETE returned **204**, then GET returned **404**.
+- Enrollment binding, with no Cognito user created (redeem was never called): created
+  `deploy-smoke-w11e-ab85c3` (201) and minted a `reader` token (201, TTL 600). The plaintext token was
+  held in memory only and never printed. The stored row (read-only `GetItem` by `token_hash`) has
+  `project_public_id` equal to the project's `public_id`. Preview returned `valid:true`. After deleting
+  the slug (204) and re-creating it (a new `public_id`), preview returned `{"valid":false}`. Revoke
+  returned **204**, and the list shows `revoked`. Final DELETE returned **204**, then GET returned
+  **404**.
+- CloudWatch: 0 `ERROR`/`Traceback`/`Task timed out`/5xx log events on `spec-server-dev-api` since
+  06:44:12Z. The `AWS/Lambda Errors` sum is 0 (20 invocations).
+
+**Lease.** `deploy:prod` **fence 32**. `GET /locks` was empty beforehand. Acquired at 06:38:31Z with
+TTL 1800 granted, and renewed at 06:41:57Z, 06:45:34Z and 06:47:35Z (all 200). It was released after
+this record (see the task notes). **Credential deviation (previously authorised, see 2026-08-15):**
+there is no `spec-server-infra` profile on this box, so the ambient default credentials were used;
+their account was checked against `$AWS_ACCOUNT_ID` in `.env` before any mutation. Cloudflare was not
+touched. There are no spec-server `transient=true` resources.
+
+**Follow-up (docs).** The `DELETE /projects/{slug}` paragraph in `AGENTS_API.md` still lists "an
+unredeemed agent-enrollment token minted for the old project still works against a new project with
+the same slug" as an open gap filed as `e11815c0`. That is now fixed and deployed, so the sentence is
+stale.
+
+**Branch.** `deploy/wave-11-9086bc6`, worktree `/mnt/sdb4/mike/mike/source/deploy-w11/wt`, base
+`main` @ `9086bc6`.
