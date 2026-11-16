@@ -372,7 +372,12 @@ overwrite B's in-progress work and attribute A's commit to it. Now that 409s ins
   done and its commit is already recorded. `complete` has no `Idempotency-Key` support, so a
   genuine retry after a network blip surfaces this 409 rather than replaying a cached response.
 - **412** is unchanged and means ONLY an `If-Match` version mismatch (send `If-Match: "v<version>"`
-  to make the call conflict-safe); it is checked first and is unrelated to the two 409s above.
+  to make the call conflict-safe). It is unrelated to the two 409s above and is checked first on
+  both backends, including when two requests race (BOARDS-PRE-7): a complete that sent `If-Match`
+  and lost to a concurrent write (another complete, a PATCH, or a release + re-claim) gets 412,
+  never 409. So a retried completion that re-sends the same `If-Match` gets **412**, not the 409
+  above: re-read with `GET /tasks/{id}` (list rows omit `commits`), and if it is `done` with your
+  commit recorded, your first attempt landed.
 - **Lease liveness is NOT part of the guard.** An owner can complete its own task even after its
   lease has expired; a stranger cannot complete it even while the lease is dead. This is
   deliberate — guarding on liveness would reopen the same race one lease-expiry later, once the
@@ -683,7 +688,7 @@ curl -s -H 'Content-Type: application/json' \
 `If-Match` is optional (lenient for single-agent use) but recommended whenever you read-then-write.
 It is honoured by `PATCH`, `POST .../status`, `POST .../complete` and (since BOARDS-PRE-6) `POST .../release`: a release carrying a stale `If-Match` returns **412** and writes nothing, so a board drag-back cannot clobber a concurrent change. A release with no `If-Match` is unconditional, as before.
 On a 412 from a release you **retried after a timeout**, re-read the task first: if `owner` is null and `status` equals your `reset_to`, your first release already landed — do not re-send it (and never re-send it without `If-Match`, which could undo another agent's fresh claim).
-The check is atomic on both backends: among concurrent writers sending the same `If-Match`, exactly one succeeds and the rest get 412, so re-read and retry. Until BOARDS-PRE-7 and BOARDS-PRE-8 land, on the DynamoDB backend the loser of a concurrent `/complete` may see 409 `already_complete`, and an unconditional (no `If-Match`) write that loses a race may see 412, so treat 412 as "re-read and retry" even when you sent no `If-Match`.
+The check is atomic on both backends: among concurrent writers sending the same `If-Match`, exactly one succeeds and the rest get 412, so re-read and retry. The loser of a concurrent `/complete` that sent `If-Match` gets 412 on both backends (BOARDS-PRE-7; DynamoDB used to return 409 `already_complete`). Until BOARDS-PRE-8 lands, on the DynamoDB backend an unconditional (no `If-Match`) write that loses a race may see 412, so treat 412 as "re-read and retry" even when you sent no `If-Match`.
 
 ### Projects and epics — no version, `If-Match` ignored
 

@@ -8619,3 +8619,30 @@ names a project that does not exist yet and is not a valid slug". `README.md` qu
   `ui/src/api/tasksWrite.ts` header comment corrected.
 - **Follow-ups:** `a74963b6-8ab2-47e8-afe1-411997b41daf` (P3, `If-Match: *`), `1db68968-0d8e-4ec7-b146-56daab63af33`
   (P2, release has no ownership check).
+## 2026-11-16 — BOARDS-PRE-7: DynamoDB `/complete` race loser with If-Match gets 412, not 409 (feature-runner, storage-adapter lane, wave 3)
+
+- **Task:** BOARDS-PRE-7 `a2a05b89-1a15-44c7-9ef9-35b236664cff`, human-authorised 2026-11-16 (`kind=decision` note by
+  `orchestrator` on the task). Branch `agent/boards-pre-7-complete-412`, stacked on BOARDS-PRE-6.
+- **Change:** `DynamoBackend.complete_task`, on a cancelled guarded transaction, now classifies `If-Match` FIRST
+  (via `_check_version` on the fresh consistent read), then the unchanged `already_complete` / `lease_not_held`
+  checks — the order Postgres uses under its row lock. A caller without `If-Match` is classified exactly as before.
+- **Scope note (reliability-reviewer, P2):** the same reordering also turns a DynamoDB If-Match loser's 409
+  `lease_not_held` (version moved because the task was released and re-claimed mid-request) into 412. That is
+  exactly the Postgres outcome and inside "a /complete that loses a race returns 412, not 409"; it is pinned by a
+  test and surfaced in the lane report.
+- **Tests:** strict xfail removed from `test_ifmatch_race.py::test_concurrent_complete_same_if_match_single_winner`
+  (seven losers 412 on both backends). New `tests/test_complete_race_412.py` forces both interleavings
+  deterministically (winner completes / release + re-claim between the loser's read and write); both fail on
+  DynamoDB with the old adapter. PRE-7 files: 59 passed, 1 xfailed (PRE-8's). Full suite stacked on PRE-6
+  `15ca97b`, both backends: **2043 passed, 155 skipped, 1 xfailed (PRE-8's), 0 failed**.
+- **Gates:** reviewer APPROVE; security APPROVE; data-reviewer APPROVE (parity matrix: every changed path matches
+  Postgres); reliability-reviewer APPROVE. Their nits (reuse `_check_version`, comment, reclaim test, thread
+  failures, doc wording) applied; reviewer confirmed the final diff.
+- **Consumer surface:** `AGENTS_API.md` -> "Optimistic locking (avoid lost updates)": the BOARDS-PRE-7 half of the
+  DynamoDB caveat replaced with "The loser of a concurrent `/complete` that sent `If-Match` gets 412 on both
+  backends …"; and the complete recipe's existing "**412** is unchanged …" bullet now says a race loser that sent
+  `If-Match` gets 412, never 409, and that a retried completion re-sending the same `If-Match` should re-read with
+  `GET /tasks/{id}`.
+- **Follow-up (needs human authorisation — a further complete-semantics change):** DynamoDB `complete_task` makes one
+  transaction attempt, so a transient cancellation (TransactionConflict/throttling) with an unmoved version is 412
+  there and 200 on Postgres (data-reviewer P2-1).

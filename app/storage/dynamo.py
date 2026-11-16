@@ -1732,6 +1732,14 @@ class DynamoBackend:
             # cancellation reason does not usefully disambiguate them.
             fresh = self._get_task_base(slug, ident, consistent=True)
             display = fresh.get("key") or fresh["public_id"]
+            # BOARDS-PRE-7: If-Match FIRST, as on Postgres (which checks it
+            # under the row lock before the guards). A caller whose If-Match
+            # was current at our read but lost to a concurrent write gets 412,
+            # not 409 already_complete from the winner's ``done``.
+            try:
+                _check_version(int(_pyify(fresh["version"])), expected_version)
+            except VersionConflict as vc:
+                raise vc from exc
             if fresh.get("status") in terminal:
                 raise AlreadyComplete.for_task(
                     display, status=fresh["status"]) from exc
@@ -1739,8 +1747,11 @@ class DynamoBackend:
             if fresh_owner and fresh_owner != agent:
                 raise LeaseNotHeld.for_completion(
                     display, agent=agent, owner=fresh_owner) from exc
-            # The only remaining cause: the pre-existing ``#v = :expected``
-            # term (kept as lost-update protection — ``_transact`` does a
+            # Remaining causes (BOARDS-PRE-7 narrowed this): either the version
+            # moved and the caller sent NO If-Match (BOARDS-PRE-8), or the
+            # version did not move and the cancellation was transient
+            # (TransactionConflict/throttling; follow-up filed). The
+            # ``#v = :expected`` term (kept as lost-update protection — ``_transact`` does a
             # full-item Put from a stale read, so dropping it would silently
             # lose a concurrent attribute write) failed against a concurrent
             # write unrelated to ownership/status. This is a PRE-EXISTING,
