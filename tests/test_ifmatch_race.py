@@ -15,8 +15,6 @@ from __future__ import annotations
 
 import threading
 
-import pytest
-
 BASE = "/api/v1/projects/demo/tasks"
 N = 8
 
@@ -184,15 +182,61 @@ def test_concurrent_release_no_lost_version_bump(app, client, project):
     assert client.get(f"{BASE}/RACE-1").get_json()["version"] == 1 + len(wins)
 
     codes = [code for _, code, _ in results]
-    if app._backend == "dynamodb" and 412 in codes:
-        # Known parity bug BOARDS-PRE-8 (d284282a-d05c-4ad2-8a3b-de5fe4a55959): DynamoDB's release_task
-        # writes through a version-guarded Put on the version it just read, so
-        # racers that lose surface 412 to a caller who sent NO If-Match.
-        # Postgres serializes on the row lock and every release succeeds.
-        # Excuse ONLY 200/412; delete this block when that task lands.
-        assert set(codes) <= {200, 412}, results
-        pytest.xfail("BOARDS-PRE-8: DynamoDB release 412s without If-Match")
+    # BOARDS-PRE-8: every no-If-Match racer succeeds on BOTH backends (DynamoDB
+    # used to 412 the racers that lost its version guard; it now re-reads and
+    # retries, as Postgres serialises on the row lock).
     assert codes == [200] * N, results
+
+
+def _assert_all_won_no_lost_bump(client, results):
+    wins = [b for _, code, b in results if code == 200]
+    assert [code for _, code, _ in results] == [200] * N, results
+    assert sorted(b["version"] for b in wins) == list(range(2, N + 2)), results
+    assert client.get(f"{BASE}/RACE-1").get_json()["version"] == 1 + N
+
+
+def test_concurrent_patch_without_if_match_all_succeed(app, client, project):
+    """BOARDS-PRE-8: N PATCHes with NO If-Match all succeed on both backends,
+    each bumps the version exactly once, and none is lost (the final row holds
+    one racer's title and the last writer's version)."""
+    _new_task(client)
+    results = _race(app, lambda c, i: c.patch(
+        f"{BASE}/RACE-1", json={"title": f"racer-{i}"}))
+    _assert_all_won_no_lost_bump(client, results)
+    final = client.get(f"{BASE}/RACE-1").get_json()
+    last = max((b for _, _, b in results), key=lambda b: b["version"])
+    assert final["title"] == last["title"]
+
+
+def test_concurrent_status_without_if_match_all_succeed(app, client, project):
+    """BOARDS-PRE-8: N POST /status with NO If-Match all succeed on both
+    backends and each bumps the version exactly once."""
+    _new_task(client)
+    statuses = ["blocked", "deferred", "todo", "in_progress"]
+    results = _race(app, lambda c, i: c.post(
+        f"{BASE}/RACE-1/status", json={"status": statuses[i % len(statuses)]}))
+    _assert_all_won_no_lost_bump(client, results)
+    final = client.get(f"{BASE}/RACE-1").get_json()
+    last = max((b for _, _, b in results), key=lambda b: b["version"])
+    assert final["status"] == last["status"]
+
+
+def test_concurrent_patch_of_disjoint_fields_without_if_match_all_persist(
+        app, client, project):
+    """BOARDS-PRE-8 (data-reviewer): N no-If-Match PATCHes of DIFFERENT fields
+    all succeed and EVERY field persists on both backends — each DynamoDB retry
+    re-applies only its own field onto a fresh read, so none is lost."""
+    _new_task(client)
+    fields = [{"title": "T"}, {"description": "D"}, {"component": "C"},
+              {"proof_cmd": "P"}, {"status_note": "S"}, {"priority": "P1"},
+              {"position": 7.5}, {"section": "to_do"}]
+    assert len(fields) == N
+    results = _race(app, lambda c, i: c.patch(f"{BASE}/RACE-1", json=fields[i]))
+    _assert_all_won_no_lost_bump(client, results)
+    final = client.get(f"{BASE}/RACE-1").get_json()
+    for f in fields:
+        for k, v in f.items():
+            assert final[k] == v, (k, final)
 
 
 def test_if_match_without_race_still_412s_stale(client, project):

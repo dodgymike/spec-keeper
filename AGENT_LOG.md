@@ -8646,3 +8646,32 @@ names a project that does not exist yet and is not a valid slug". `README.md` qu
 - **Follow-up (needs human authorisation — a further complete-semantics change):** DynamoDB `complete_task` makes one
   transaction attempt, so a transient cancellation (TransactionConflict/throttling) with an unmoved version is 412
   there and 200 on Postgres (data-reviewer P2-1).
+
+## 2026-11-16 — BOARDS-PRE-8: DynamoDB no-If-Match PATCH/status/release racers get 200, not a spurious 412 (feature-runner, storage-adapter lane, wave 3)
+
+- **Task:** BOARDS-PRE-8 `d284282a-d05c-4ad2-8a3b-de5fe4a55959`, human-authorised 2026-11-16 (`kind=decision` note by
+  `orchestrator`). Branch `agent/boards-pre-8-unguarded-retry`, stacked on BOARDS-PRE-7 `c6a96f7`.
+- **Change:** DynamoDB `update_task`, `set_status` and `release_task` run their read-modify-write through a new
+  `_retry_unguarded`: with `If-Match` a lost version guard is still the caller's 412; WITHOUT it the attempt is
+  re-read and retried (jittered, `_UNGUARDED_ATTEMPTS = 10` — N racers need up to N rounds and the race tests run
+  8), so every success bumps `version` exactly once and none is lost; exhaustion is a retry-safe 503 (declared as
+  `alt_response(503)` on the three routes). Postgres is unchanged (it serialises on the row lock).
+- **Not changed (scope):** `complete` without `If-Match` racing an unrelated write can still 412 on DynamoDB — the
+  authorisation covers release/PATCH/status only; follow-up `adde6a5b-8c2e-4449-990e-31fe89ad572b` (needs its own
+  authorisation).
+- **Tests:** the last xfail in `tests/test_ifmatch_race.py` removed (8 concurrent no-If-Match releases all 200 on
+  both backends); new no-If-Match race tests for PATCH and POST /status (all 200, versions 2..9, final 1+N). All
+  three fail on DynamoDB with the old adapter. Race files repeated 3x green. Full suite stacked on PRE-7, both
+  backends: **2050 passed, 155 skipped, 0 xfailed, 0 failed** (the last two xfails in the suite are gone).
+- **Consumer surface:** `AGENTS_API.md` -> "Optimistic locking (avoid lost updates)": the "Until BOARDS-PRE-8 lands
+  …" caveat replaced with "A `PATCH`, `POST .../status` or `POST .../release` sent **without** `If-Match` never gets
+  412 on either backend (BOARDS-PRE-8) … On DynamoDB only, … can return **503** …"; the three routes declare
+  `alt_response(503)`.
+- **Gates:** reviewer APPROVE; security APPROVE; reliability-reviewer APPROVE (storm on DynamoDB Local: 16 racers
+  0% 503, 32 racers 2-17% clean 503s; worst case ~3 s vs the 15 s Lambda timeout); data-reviewer APPROVE (disjoint
+  fields all persist, feed one entry per success). Applied from their notes: retry only lost-guard / transient
+  cancellations (anything else is a 503 at once); release 503 wording says re-read and re-send WITH `If-Match`; seq-gap
+  sentence; a committed disjoint-field race test and a final-status check. data-reviewer and reliability-reviewer
+  confirmed the final diff.
+- **Pre-existing P1s found by data-reviewer's probes (filed, not fixed here):** DynamoDB full-item task Puts clobber a
+  concurrent lease renewal (two agents can end up on one task); Postgres task PATCH racing DELETE deadlocks (500).
