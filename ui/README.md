@@ -428,6 +428,61 @@ outcome is unknown, so re-read the task before rolling back. `message` is
 diagnostic: map the error class and `code` to UI copy. It uses the same base
 URL, auth header and single 401 refresh-and-retry as `request()`.
 
+Board moves (BOARDUI-6) are planned by the pure `src/lib/boardMoves.ts`, which
+does no I/O. `planMove({ task, from, to, caller, now })` returns one of three
+results. `noop` means the card was dropped on its own column. `refuse` carries a
+`reason`, a display `message` and an `action` (`reload_board`, `reload_page` or
+`none`). The reasons are `read_only` (auth is on and the caller is not a
+writer), `stale_card`, `closed_target` (Closed is never a drop target),
+`superseded`, `unknown_status` and `already_finished`. `ops` is an ordered list
+of writes for the `tasksWrite.ts` helpers, plus an optional `confirm`. The ops
+follow `DECISIONS.md` H4/H5:
+- A drop on Done is `complete` with no commit fields. The board never sets
+  `done` through `/status` or PATCH.
+- Moving a done or cancelled task to an open column is `set_status` with
+  `reopen: true`. It asks a `reopen` confirmation first. `setTaskStatus` does
+  not send `reopen` yet and the server does not accept it yet: BOARDUI-5 adds
+  both (without the flag the server will then answer 409 `reopen_required`).
+  Until then a reopen plan cannot run, so BOARDUI-7 depends on BOARDUI-5.
+- Moving a task that has an `owner` asks a `take_over` confirmation first
+  (`holder`, `leaseExpiresAt`, `leaseLive`). The prompt appears even when the
+  lease has expired, because `complete` checks `owner` alone.
+- Take-over then releases the task. For an open target that is a single
+  `release` with `reset_to` set to the target. For Done it is
+  `release(reset_to: <current column>)` followed by `complete`.
+- A finished task is never released. Once task 3961c535 lands, release on a
+  terminal task is a 409 `already_complete`; until then it would silently
+  reopen the task.
+
+`confirmationCopy(confirm, toLabel, formatTime, now)` returns the dialog's
+`title`, `body`, button labels and the `holder` it displayed. It re-checks the
+lease against `now`, because the plan's `leaseLive` is a snapshot. `holder` is an
+unauthenticated agent slug that any writer can set, so `displayHolder` collapses
+whitespace, strips control and format characters (bidi overrides, zero-width
+characters) and blank-looking fillers, and truncates it to 64 code points before
+it reaches the copy. A holder that cleans to nothing reads "an agent". Render
+all of it only as text.
+
+Run the ops in order and stop at the first failure. Pass each step the `Task`
+the previous step returned, so it sends the new `version`. Then map the error
+with `recoverFromMoveError(error, committedOps)`, where `committedOps` are the
+ops that already succeeded. It returns an `action` and a `message`:
+- `reload`: 412, or any 409. Never retry these automatically. Two more 412s
+  are on their way: a stale `If-Match` on release once BOARDS-PRE-6 merges
+  (until then release ignores it, as noted above), and a `/complete` race lost
+  on DynamoDB once BOARDS-PRE-7 merges.
+- `read_only`: a permission 403.
+- `retry`: an edge-WAF 403. It becomes `reload` once a release has committed.
+- `remove`: 404.
+- `reconcile`: a network failure, a 5xx or anything unrecognised. Re-read the
+  task before rolling back.
+- `sign_in`: 401.
+- `bug`: a client-side refusal or another 4xx.
+
+When `committedOps` holds a release, the take-over already happened. Reload
+the task instead of restoring the pre-drag snapshot; the message then leads
+with "Taken over from the agent, but not moved to Done."
+
 Types in `src/api/types.ts` mirror `app/schemas.py`'s `ProjectOut`,
 `EpicOut`, and `TaskOut` (and `app/models.py`'s `TaskStatus`/`Priority`
 enums) - update both sides together if the API shape changes.

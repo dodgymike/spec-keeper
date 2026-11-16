@@ -8447,3 +8447,34 @@ stale.
 
 **Branch.** `deploy/wave-11-9086bc6`, worktree `/mnt/sdb4/mike/mike/source/deploy-w11/wt`, base
 `main` @ `9086bc6`.
+## 2026-11-16 — BOARDUI-6: pure move planner for board transitions (feature-runner, Boards wave 5)
+
+- **Task:** BOARDUI-6 `27e6aa7c-b108-42eb-bf46-3974858c60b5`, assigned to `feature-runner` by spec-keeper (PATCH
+  owner, v4 to v5). Branch `ui/boardui-6-move-planner`, own worktree `/mnt/sdb4/mike/mike/source/wt-boardui-6`
+  from `main` @ `9086bc6`.
+- **Change:** new `ui/src/lib/boardMoves.ts`, which is pure. `planMove` returns `noop`, `refuse`
+  (`reason`, `message`, `action`) or `ops` (`release` / `complete` / `set_status` with `reopen`) plus
+  `confirm` (`take_over` / `reopen`). `recoverFromMoveError(error, committedOps)` maps 412/409/403/404/401/5xx/
+  network errors to `reload` / `read_only` / `retry` / `remove` / `sign_in` / `reconcile` / `bug`.
+  `confirmationCopy` builds the dialog copy, and `displayHolder` cleans the agent slug first. It encodes H4, H5 and
+  Q3, plus the 2026-11-16 approvals (release If-Match 412, terminal-release 409, DynamoDB complete-race 412),
+  each attributed to its unmerged task. Rationale is in `DECISIONS.md` "2026-11-16 — BOARDUI-6".
+- **Gates (all spawned, three rounds, every CHANGES-REQUESTED re-verified by the same gate on the final edit):**
+  - reviewer: CHANGES-REQUESTED (README stated unmerged server behaviour as fact; partial `archived` rows; owned
+    caller parity), then APPROVE, APPROVE, APPROVE.
+  - security: APPROVE (P1 merge-order: BOARDUI-7 must not ship before BOARDS-PRE-6; P2 the terminal-release
+    claim, fixed), then APPROVE with a P2 on interpolating the free-text `holder` (fixed with `displayHolder`),
+    then APPROVE, APPROVE.
+  - ui-reviewer: CHANGES-REQUESTED (partial-failure jargon, WAF copy, refusal action, copy alignment), then
+    APPROVE, then CHANGES-REQUESTED (lowercase fallback at sentence start), then APPROVE.
+  - One gate instruction was refused: security's P3 suggested stripping control characters BEFORE collapsing
+    whitespace. That joins words, because newline and tab are Cc. It was a real test failure here.
+- **Tests:** `cd ui && npx vitest run`: **19 files, 415 passed** (boardMoves.test.ts 138, including the full
+  status x column x owned/unowned table). `npx tsc --noEmit` OK. `npm run build` OK. Worktree-local
+  node_modules, temp under /mnt/sdb4.
+- **Consumer surface:** `ui/README.md`, the existing "## API client" section. After the `tasksWrite.ts` paragraph
+  ("Task writes (BOARDUI-1) live in their own module …") I added "Board moves (BOARDUI-6) are planned by the pure
+  `src/lib/boardMoves.ts` …", with the `confirmationCopy` and `recoverFromMoveError` paragraphs.
+- **Dependencies for BOARDUI-7 (merge order):** BOARDS-PRE-6 `c6216022` (release honours If-Match; without it a
+  take-over can strip a re-claim or undo a completion), BOARDUI-5 `d6611a1b` (`reopen` on `/status`; 422
+  today), and 3961c535 (terminal-release 409).
