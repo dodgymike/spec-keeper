@@ -289,13 +289,16 @@ matters.
 | `version` | |
 | `created_at`, `updated_at` | |
 | CHECK | `ended_at >= started_at` |
-| Indexes | `(task_id, started_at)`, `(project_id, principal_sub, started_at)`, `(project_id, started_at)` |
+| Indexes | `(task_id, started_at)`, `(project_id, task_public_id, started_at)`, `(principal_sub, started_at)`, `(project_id, started_at)` (as built in TIME-2) |
+| `invoiced_at` | set = locked (Q2); only a finished entry; added in TIME-2 |
 
 Use `timestamptz`, following `models.py:572-577`. Task columns are naive, a known wart (`postgres.py:917-924`).
 
 **DynamoDB:**
-- **Entry:** `PK=P#<slug>, SK=TE#<started_at>#<uid>`, outside `TASK#`, so neither the list-read cost nor
-  `delete_task`'s sweep (`dynamo.py:931-969`) touches it.
+- **Entry:** `PK=P#<slug>, SK=TE#<entry_id>`, outside `TASK#`, so neither the list-read cost nor
+  `delete_task`'s sweep (`dynamo.py:931-969`) touches it. **As built in TIME-2** the SK is the immutable entry id,
+  not `TE#<started_at>#<uid>`: `started_at` is editable, and an id lookup (stop, PATCH, DELETE) needs no index.
+- **By date:** GSI4 with `GSI4PK=P#<slug>#FEED#TE` (its own feed partition), sorted by start time.
 - **By user:** GSI2 with `GSI2PK=P#<slug>#TUSER#<sub>`.
 - **By task:** GSI1 with `GSI1PK=P#<slug>#TTASK#<pubid>`.
 - Both GSIs project ALL, so no infra change is needed.
@@ -306,7 +309,8 @@ Recommendation: **one running timer per person across the whole deployment.** A 
 - **Postgres:** a partial unique index, `uq_one_running_timer(principal_sub) WHERE ended_at IS NULL`, the same pattern as
   `uq_one_active_lease` (`models.py:461-466`).
 - **DynamoDB:**
-  - **Sentinel:** `PK=U#<sub>, SK=TIMER` in a principal partition, holding the entry id, slug and task.
+  - **Sentinel:** `PK=PRINCIPAL#<sub>, SK=TIMER` in the existing per-principal partition (the one project folders
+    use; TIME-2 chose it over a new `U#<sub>`), holding the entry id, slug, project `public_id` and task.
   - **Start transaction:** put the sentinel with `attribute_not_exists(PK)`, put the entry, update the per-task running
     index, and put the idempotency item.
   - **Per-task running index:** `P#<slug>/TRUN#<task_pubid>`, a map of principal to entry, plus a counter `rv` used as
@@ -518,12 +522,12 @@ Neither can back billing.
 |---|---|---|
 | Client | `clients` | `CLIENT#<id>` / `META`; GSI5 `GSI5PK=CLIENTS` (no collision with `PROJECTS`, `keys.py:241`) |
 | Project↔client | `project_clients` PK(project_id, client_id) | `P#<slug>` / `PCLIENT#<id>`, storing the project `public_id`; reverse GSI5 `GSI5PK=CLIENT#<id>#PROJECTS`, `GSI5SK=<slug>` (CLIENT-1) |
-| Client user | `client_members(principal_sub UNIQUE, client_id)` | `CLIENT#<id>` / `CMEMBER#<sub>` + `U#<sub>` / `CLIENTOF` (reverse lookup) |
+| Client user | `client_members(principal_sub UNIQUE, client_id)` | `CLIENT#<id>` / `CMEMBER#<sub>` + `PRINCIPAL#<sub>` / `CLIENTOF` (reverse lookup; use the existing per-principal partition, not a new `U#`) |
 | client_id override | nullable columns on projects/epics/tasks + composite FK | attribute on META / `EPIC#` / `TASK#` items |
 | Status interval | `status_intervals` | `P#<slug>` / `STINT#<left_at>#<task>#<uid>`; GSI1 `P#<slug>#STTASK#<task>` |
 | Task status clock | `tasks.status_entered_at`, `tasks.status_seconds` | same attributes on the task item |
-| Time entry | `time_entries` | `P#<slug>` / `TE#<started_at>#<uid>`; GSI2 `#TUSER#`, GSI1 `#TTASK#` |
-| Running timer | partial unique index | `U#<sub>` / `TIMER` + `P#<slug>` / `TRUN#<task>` |
+| Time entry | `time_entries` | `P#<slug>` / `TE#<entry_id>`; GSI2 `#TUSER#`, GSI1 `#TTASK#`, GSI4 `#FEED#TE` (TIME-2) |
+| Running timer | partial unique index | `PRINCIPAL#<sub>` / `TIMER` + `P#<slug>` / `TRUN#<task>` (TIME-2) |
 | Rate | `rates` (append-only) | `P#<slug>` / `RATE#<scope>#<scope_id>#<kind>#<effective_from>`; client-scope rates under `CLIENT#<id>` / `RATE#…` |
 | Audit | `audit_log` | `P#<slug>` / `AUDIT#<ts>#<uid>` (or `CLIENT#<id>` for client-scope) |
 | Agent run (telemetry) | `agent_runs` | `P#<slug>` / `RUN#<started_at>#<run_id>` + idempotent upsert by run_id |

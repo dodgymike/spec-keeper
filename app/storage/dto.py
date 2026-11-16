@@ -266,6 +266,7 @@ class TimeEntryDTO:
     money-adjacent: serve it only to callers with billing on the project
     (ACCESS-11). Built identically by both adapters from TIME-3."""
     public_id: str
+    project: str                  # the owning project's slug (billing is checked on it)
     task_pubid: str
     principal_sub: str
     principal_label: str | None
@@ -277,6 +278,10 @@ class TimeEntryDTO:
     version: int
     created_at: datetime
     updated_at: datetime
+    # Transport-only discriminator, NOT persisted (the ``LockDTO.is_new``
+    # pattern): True when ``start_timer`` started a timer (-> 201), False when it
+    # was already running on this task (-> 200). Read paths leave the default.
+    is_new: bool = False
 
 
 @dataclass(frozen=True)

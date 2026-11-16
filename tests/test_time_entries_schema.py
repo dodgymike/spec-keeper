@@ -55,12 +55,13 @@ def test_time_keys_shape_and_guards():
             with pytest.raises(ValueError):
                 enc(bad)
     # A principal is the last key segment: non-empty, no '#'.
-    for bad in ("", "a#b", "#", None, 7):
+    for bad in ("", "a#b", "#", None, 7, "a\x00b", "x" * 257, "a\ud800"):
         for enc in (K.require_principal_sub, K.timer_pk,
                     lambda v: K.gsi2_time_user_pk("s", v)):
             with pytest.raises(ValueError):
                 enc(bad)
     assert K.require_principal_sub("local-dev") == "local-dev"
+    assert K.require_principal_sub("x" * 256) == "x" * 256
     with pytest.raises(ValueError):
         K.time_entry_gsi_sk(datetime(2026, 1, 1), eid)   # naive datetime
 
@@ -111,10 +112,12 @@ def test_time_keys_disjoint_from_existing_key_families():
 
 def test_dto_and_protocol_declared():
     assert set(TimeEntryDTO.__dataclass_fields__) == {
-        "public_id", "task_pubid", "principal_sub", "principal_label",
+        "public_id", "project", "task_pubid", "principal_sub", "principal_label",
         "started_at", "ended_at", "source", "note", "invoiced_at", "version",
-        "created_at", "updated_at"}
+        "created_at", "updated_at", "is_new"}
     assert TIME_ENTRY_SOURCES == ("manual", "auto", "edit", "cap")
+    from app.storage.base import TIMER_MAX_RUNNERS_PER_TASK
+    assert TIMER_MAX_RUNNERS_PER_TASK == 10
     for m in ("start_timer", "stop_timer", "get_running_timer", "get_time_entry",
               "list_time_entries", "list_task_time_entries", "create_time_entry",
               "update_time_entry", "delete_time_entry"):
@@ -140,6 +143,7 @@ def _seed_dormant_time(app, slug, task_pubid, sub):
                                 (run_id, T0 + timedelta(hours=2), None)):
             item = {"PK": K.pk(slug), "SK": K.time_entry_sk(eid), "type": "time_entry",
                     "public_id": eid, "task_public_id": task_pubid,
+                    "project_public_id": project_pubid,
                     "principal_sub": sub, "started_at": K.interval_ts(start),
                     "source": "manual", "version": 1,
                     "created_at": now, "updated_at": now,
@@ -158,6 +162,7 @@ def _seed_dormant_time(app, slug, task_pubid, sub):
                          "task_public_id": task_pubid})
         t.put_item(Item={"PK": K.pk(slug), "SK": K.task_running_sk(task_pubid),
                          "type": "task_running", "runners": {f"{sub}#{run_id}"},
+                         "project_public_id": project_pubid,
                          "rv": 1})
         return done_id, run_id
     from app.extensions import db
@@ -218,6 +223,15 @@ def test_dormant_time_data_is_invisible_survives_task_delete_and_cascades(
                                f"{gone.get_json()['public_id']}").get_json(),
             "events": client.get(f"/api/v1/projects/{project}/events").get_json(),
             "notes": client.get(f"/api/v1/projects/{project}/notes").get_json(),
+            "by_owner": client.get(f"/api/v1/projects/{project}/tasks",
+                                   query_string={"owner": sub}).get_json(),
+            "by_status": client.get(f"/api/v1/projects/{project}/tasks",
+                                    query_string={"status": "todo"}).get_json(),
+            "changes": client.get(f"/api/v1/projects/{project}/changes",
+                                  query_string={"since": 0}).get_json(),
+            "head": client.get(f"/api/v1/projects/{project}/changes/head").get_json(),
+            "folders": (lambda r: (r.status_code, r.get_json()))(
+                client.get("/api/v1/me/project-folders")),
         }
 
     before = _reads()
@@ -336,6 +350,7 @@ def test_postgres_time_entry_checks(app):
             ("ck_time_entries_invoiced_closed", dict(invoiced=T0)),
             ("ck_time_entries_principal", dict(sub="")),
             ("ck_time_entries_principal", dict(sub="a#b")),
+            ("ck_time_entries_principal", dict(sub="x" * 257)),
             ("ck_time_entries_version", dict(version=0)),
         ]
         for name, kw in cases:
@@ -346,6 +361,7 @@ def test_postgres_time_entry_checks(app):
             db.session.rollback()
         # Boundary cases that are allowed: zero length, every source, and a
         # finished invoiced entry.
+        _pg_entry(db, pid, task, "x" * 256, end=T0)
         for i, src in enumerate(TIME_ENTRY_SOURCES):
             start = T0 + timedelta(hours=i)
             _pg_entry(db, pid, task, "carol", start=start, end=start, source=src,

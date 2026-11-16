@@ -22,7 +22,7 @@ SCHEMA ONLY. Lands ``time_entries``: one span of a person's time on a task,
   indexes.
 
 Nothing reads or writes the table until TIME-3. Design: ``BOARDS_DEEPDIVE.md``
-§7.1-§7.2. The DynamoDB twin needs no DDL (every GSI projects ALL):
+§7.1-§7.2. The DynamoDB twin needs no DDL (GSI1, GSI2 and GSI4 project ALL):
 ``P#<slug>/TE#<id>`` with GSI1 ``#TTASK#``, GSI2 ``#TUSER#`` and GSI4
 ``#FEED#TE``; the sentinel ``PRINCIPAL#<sub>/TIMER``; and the per-task running
 index ``P#<slug>/TRUN#<task>`` (see ``app/storage/keys.py``).
@@ -72,7 +72,8 @@ def upgrade():
                            name="ck_time_entries_source"),
         sa.CheckConstraint("invoiced_at IS NULL OR ended_at IS NOT NULL",
                            name="ck_time_entries_invoiced_closed"),
-        sa.CheckConstraint("principal_sub <> '' AND strpos(principal_sub, '#') = 0",
+        sa.CheckConstraint("principal_sub <> '' AND strpos(principal_sub, '#') = 0 "
+                           "AND char_length(principal_sub) <= 256",
                            name="ck_time_entries_principal"),
         sa.CheckConstraint("version >= 1", name="ck_time_entries_version"),
     )
@@ -83,7 +84,7 @@ def upgrade():
     op.create_index("ix_time_entries_task_pubid_started", "time_entries",
                     ["project_id", "task_public_id", "started_at"])
     op.create_index("ix_time_entries_principal_started", "time_entries",
-                    ["project_id", "principal_sub", "started_at"])
+                    ["principal_sub", "started_at"])
     op.create_index("ix_time_entries_project_started", "time_entries",
                     ["project_id", "started_at"])
 

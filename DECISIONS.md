@@ -3227,3 +3227,32 @@ client override in particular, CLIENT-4) never reached delta-synced clients. Tas
   fails, so the view goes stale. A manual Refresh or a page reload re-hydrates it with the cursor at head and
   recovers it until the next project PATCH; only a reload onto the new bundle fixes it for good. The self-heal
   resync does not fire, because it triggers on `full_resync_required`, not on a thrown tick.
+
+## 2026-11-16 — TIME-2: time-entry schema; the sentinel reuses `PRINCIPAL#<sub>`, the entry SK is its id (task 8100583e-bff9-45e2-bc74-2d0ca9474cde)
+
+Schema only (`time_entries`; revision `k5timeentries`, reservation `migration` = 5). Decisions that depart from or
+sharpen `BOARDS_DEEPDIVE.md` §7 and §10 (now updated to match):
+
+- **One running timer per person, deployment-wide (H9).** Postgres: partial unique index
+  `uq_one_running_timer(principal_sub) WHERE ended_at IS NULL`; the running row is the lock. DynamoDB: a conditional
+  sentinel at `PK=PRINCIPAL#<sub>, SK=TIMER`, reusing the per-principal partition that project folders already use,
+  NOT a new `U#<sub>` partition as the design and the acceptance text said. A second per-user partition scheme would
+  split the design; nothing reads `PRINCIPAL#` except by exact key. Future per-user items (`CLIENTOF`) go there too.
+- **The entry SK is `TE#<entry_id>`, not `TE#<started_at>#<uid>`.** `started_at` is editable, so a time-bearing SK
+  turns every edit into a delete+put that must re-point the sentinel and `TRUN#`, and stop/PATCH/DELETE by id would
+  need a lookup index. The date-range read moves to GSI4 `P#<slug>#FEED#TE` (its own feed partition). GSI1 `#TTASK#`
+  and GSI2 `#TUSER#` as designed. All three GSIs sort by `interval_ts(started_at)#<id>`.
+- **"Running timers on task X" is one `TRUN#<task>` item with a counter `rv`** that every start, stop and stopper
+  conditions on (an absent item is conditioned with `attribute_not_exists(rv)`), never deleted while the task exists.
+  Per-runner items were rejected: a runner added between the read and the transaction would go unseen. The Postgres
+  twin is the task row lock: start takes `FOR SHARE`, which also conflicts with supersede's `FOR NO KEY UPDATE`.
+  At most `TIMER_MAX_RUNNERS_PER_TASK` (10) runners per task on both backends, keeping a status change under 100 items.
+- **Every DynamoDB time item carries the project `public_id`**, and readers drop mismatches, so items stranded by an
+  interrupted `delete_project` never surface under a reused slug. A sentinel is stale unless its entry exists, runs and
+  matches META; `get_running_timer` returns `None` for it, as Postgres would.
+- **`invoiced_at` lands now (Q2): set = locked**, only on a finished entry (CHECK). `principal_sub` is non-empty and
+  `#`-free on both backends (CHECK + `keys.require_principal_sub`). A fourth Postgres index keys by task `public_id`
+  (entries outlive a deleted task); the per-person index is `(principal_sub, started_at)` so a cross-project "My time"
+  read has an index.
+- The rest of the contract (stop tolerant of a missing sentinel/`TRUN#`, edits never reopen or move an entry,
+  import atomicity, bounded retry never 412) is in `app/storage/base.py`, "time entries and running timers".

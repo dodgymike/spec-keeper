@@ -56,6 +56,12 @@ from .dto import (
 # --------------------------------------------------------------------------- #
 RESERVE_OCCUPIED_MAX_ATTEMPTS = 8
 
+#: TIME-2: at most this many people may have a running timer on ONE task. Both
+#: backends refuse the next start with ``Conflict``, so a status change that
+#: stops every timer on the task stays well inside DynamoDB's 100-item
+#: ``TransactWriteItems`` limit (BOARDS_DEEPDIVE.md §7.4).
+TIMER_MAX_RUNNERS_PER_TASK = 10
+
 
 def reserve_occupied_message(namespace: str, attempts: int) -> str:
     """The 409 body when ``attempts`` consecutive allocations in ``namespace``
@@ -678,66 +684,119 @@ class StorageBackend(Protocol):
     ``P#<slug>#STTASK#<pubid>``."""
 
     # --- time entries and running timers (TIME; declared in TIME-2) -----
-    # Neither adapter implements these yet (TIME-3); the HTTP surface is TIME-4
-    # and the automatic start/stop on status changes is TIME-5. The schema and
-    # keys are ``models.TimeEntry`` and the TIME-2 block in ``keys.py``.
-    # Rules the implementations owe, on BOTH backends:
-    # * ONE RUNNING TIMER PER PERSON ACROSS THE DEPLOYMENT (H9). Postgres: the
-    #   partial unique index ``uq_one_running_timer``; a losing concurrent
-    #   INSERT's IntegrityError is re-read and answered like any other "already
-    #   running" case, never a 500. DynamoDB: start is ONE TransactWriteItems --
-    #   put the sentinel ``PRINCIPAL#<sub>/TIMER`` with
-    #   ``attribute_not_exists(PK)``, put the entry, update ``TRUN#<task>``
-    #   (conditioned on its ``rv``), and put the idempotency item. Nothing is
-    #   written outside that transaction, so a crash leaves all or nothing.
-    # * A sentinel is trusted only while the entry it names exists, is still
-    #   running, and is in the project whose ``public_id`` the sentinel stored
-    #   (ConsistentRead of the entry and of META). Otherwise it is STALE (a
-    #   project deleted part-way, an old backup) and start replaces it in its own
-    #   transaction, conditioned on ``entry_id = <the stale id>``; never an
-    #   unconditional put, which could overwrite a timer started meanwhile.
-    # * Stop is idempotent by entry id and can never stop the NEXT timer: close
-    #   the entry with ``attribute_not_exists(ended_at)`` (Postgres:
-    #   ``WHERE ended_at IS NULL``), delete the sentinel only on
-    #   ``entry_id = <this entry>``, and drop this principal from ``TRUN#``, in one
-    #   transaction. A repeated stop returns the same closed entry. A switch is
-    #   that stop plus a start, in ONE transaction.
+    # Neither adapter implements these yet (TIME-3); the HTTP surface is TIME-4,
+    # the automatic start/stop on status changes TIME-5, ``reap-timers`` TIME-6.
+    # The schema and keys are ``models.TimeEntry`` and the TIME-2 block in
+    # ``keys.py``. Rules the implementations owe, on BOTH backends (gates:
+    # data-reviewer P1-1..4, reliability-reviewer F1-F9):
+    # * ONE RUNNING TIMER PER PERSON ACROSS THE DEPLOYMENT (H9).
+    #   - Postgres: the partial unique index ``uq_one_running_timer``. Only an
+    #     IntegrityError NAMING that index means "already running" (re-read under
+    #     a savepoint and answer as below); an FK violation on the task is
+    #     NotFound; anything else propagates. Never a 500 for a lost race.
+    #   - DynamoDB: start is ONE TransactWriteItems: put the sentinel
+    #     ``PRINCIPAL#<sub>/TIMER`` with ``attribute_not_exists(PK)``; put the
+    #     entry; ConditionCheck that the ``TASK#`` item exists (the FK's twin);
+    #     ADD this runner to ``TRUN#<task>`` and ``ADD rv :1`` conditioned on
+    #     ``attribute_not_exists(rv) OR rv = :read_rv``; put the idempotency item.
+    #     A switch writes the sentinel ONCE (a Put conditioned on
+    #     ``entry_id = :old``): one transaction cannot touch an item twice.
+    # * NO STATUS CHANGE MISSES A RUNNER. Anything that stops the timers on a task
+    #   (a status change leaving ``in_progress``, delete_task, TIME-5) reads them
+    #   AFTER taking its own guard on the task, and start serialises against it:
+    #   - Postgres: start takes ``SELECT ... FOR SHARE`` on the task row, which
+    #     conflicts with ``FOR UPDATE`` AND ``FOR NO KEY UPDATE`` (supersede), and
+    #     the stopper reads running entries only after locking the task row.
+    #   - DynamoDB: the stopper reads ``TRUN#`` with ConsistentRead and includes
+    #     it in its transaction conditioned on ``rv = :read_rv``, or, when it read
+    #     the item as ABSENT, on ``attribute_not_exists(rv)``. ``TRUN#`` is never
+    #     deleted while its task exists (rv must not restart: ABA); only
+    #     delete_task's transaction deletes it. A cancelled stopper re-reads and
+    #     retries a bounded number of times (like ``_RELATION_FLIP_ATTEMPTS``)
+    #     and never surfaces 412: the caller's If-Match was right.
+    #   - At most ``TIMER_MAX_RUNNERS_PER_TASK`` people time one task; the next
+    #     start on it is refused with ``Conflict`` on both backends, so a
+    #     status-change transaction stays far below the 100-item limit (each
+    #     runner adds about two items).
+    # * STALE SENTINELS. A sentinel is trusted only while the entry it names
+    #   exists, is still running, and carries the same ``project_public_id`` as
+    #   the project's META (all ConsistentRead). Otherwise it is stale (a
+    #   project deleted part-way, slug reuse, an old backup): start replaces it
+    #   conditioned on ``entry_id = <the stale id>`` AND re-checks the staleness
+    #   in the same transaction (ConditionCheck the entry ``attribute_not_exists
+    #   (PK) OR attribute_exists(ended_at)``, or META ``public_id <> :pid``).
+    #   ``get_running_timer`` applies the same rule and the same cap and returns
+    #   ``None`` for a stale sentinel, as Postgres does after a project delete.
+    # * PROJECT IDENTITY ON EVERY ITEM. ``TE#`` and ``TRUN#`` items (and the
+    #   sentinel) carry ``project_public_id``; readers drop any whose value does
+    #   not match META. ``delete_project`` has a documented window in which a
+    #   child write lands after the sweep, and an entry stranded there must never
+    #   show in the reports of a new project that reuses the slug.
+    # * STOP is idempotent by entry id and can never stop the NEXT timer: close
+    #   the entry with ``attribute_not_exists(ended_at)`` (Postgres: ``WHERE
+    #   ended_at IS NULL``); delete the sentinel conditioned on
+    #   ``attribute_not_exists(PK) OR entry_id = :e``; remove the runner from
+    #   ``TRUN#`` conditioned on ``attribute_not_exists(PK) OR rv = :read_rv``,
+    #   skipping the update (never re-creating the item) when it is absent. A
+    #   missing sentinel or ``TRUN#`` (a part-done project delete, an import)
+    #   must never make a stop impossible. A repeated stop returns the same
+    #   closed entry.
+    # * DELETES. ``delete_task`` and ``delete_project`` stop every running timer
+    #   on what they delete, sentinel included. On DynamoDB the sentinel is
+    #   OUTSIDE the project partition, so ``delete_project``'s partition sweep
+    #   alone strands it: it deletes the sentinels named by the running ``TE#``
+    #   items it reads BEFORE any ``TE#``/``TRUN#`` chunk goes. The stale rule is
+    #   the backstop for a crash in between.
     # * Server clock only. ``ended_at = max(now, started_at)``. A running entry
     #   older than ``TIMER_MAX_HOURS`` (default 12, H10) is closed at
     #   ``started_at + cap`` with ``source="cap"`` by the next start, by stop and
-    #   by ``reap-timers`` (TIME-6); reports apply the same cap on read.
-    # * ``principal_sub`` is keyword-only and is the server-verified identity
-    #   (``current_identity()``), never a body field when auth is on. Agents never
-    #   start timers (H10): the caller of ``start_timer`` must be a human
-    #   principal, which the HTTP/service layer decides. The idempotency endpoint
-    #   label is scoped by principal, as for locks.
-    # * ``delete_task`` and ``delete_project`` stop every running timer on what
-    #   they delete, sentinel included, in the transaction(s) that delete it. On
-    #   DynamoDB the sentinel is OUTSIDE the project partition, so
-    #   ``delete_project``'s partition sweep alone strands it; read ``TRUN#``
-    #   items first. The stale-sentinel rule above is the backstop for a crash.
-    # * A ``TRUN#`` item is only as large as the people timing that task, and
-    #   every runner adds two items to a status-change transaction (100-item
-    #   limit). A nested map path cannot be SET on an item that does not exist
-    #   yet; a string set of ``<sub>#<entry_id>`` (ADD/DELETE) plus ``ADD rv :1``
-    #   does not have that problem.
-    # * An entry with ``invoiced_at`` set is LOCKED (Q2): update and delete
-    #   raise ``Conflict``. A running entry cannot be invoiced. Deleting a
-    #   RUNNING entry removes its sentinel and ``TRUN#`` entry in the same
-    #   transaction, exactly as stop does.
+    #   by ``reap-timers``; reports apply the same cap on read.
+    # * IDENTITY. ``principal_sub`` is keyword-only and is the verified Cognito
+    #   ``sub`` (``current_identity()``). Whenever ANY auth is configured
+    #   (Cognito or ``API_KEYS``) and there is no verified sub, timer and entry
+    #   mutations are refused: do NOT copy the locks fallback to a body holder,
+    #   which would let any API-key holder book time as anyone. A body principal
+    #   is accepted only with auth completely off (local dev), and must pass
+    #   ``keys.require_principal_sub``. Agents never start timers (H10): the
+    #   caller of ``start_timer`` must be a human principal, decided by the
+    #   HTTP/service layer from an explicit agent marker (an open point, see
+    #   BOARDS_DEEPDIVE.md §7.4), never from the agent ``owner`` slug. The
+    #   idempotency endpoint label is scoped by principal, as for locks.
+    # * OWNERSHIP AND SCOPE. ``stop_timer`` refuses an entry whose
+    #   ``principal_sub`` is not the caller's with ``NotFound`` (no existence
+    #   oracle). Whose entries a caller may edit or delete (their own; others'
+    #   only with billing on the project, TIME-4) is the HTTP layer's check,
+    #   made against ``TimeEntryDTO.project``. Every by-id read and write is
+    #   scoped to the project: Postgres filters on ``project_id`` (DynamoDB is
+    #   scoped by its PK). A ``Conflict`` for a timer running in ANOTHER project
+    #   must not reveal that entry to a caller without billing there.
+    # * GSI READERS keep only items of ``type == "time_entry"`` whose
+    #   ``project_public_id`` matches META. Slugs and owners may contain ``#``,
+    #   so a GSI2 ``#TUSER#`` partition can equal another project's ``#OWN#``
+    #   partition (security P2-1, reproduced); the key alone proves nothing.
+    # * EDITS. ``update_time_entry`` never changes ``ended_at`` between NULL and
+    #   not NULL (only start, stop, the cap and delete do; Postgres would refuse
+    #   a reopen on the index, DynamoDB would silently allow a second running
+    #   timer), and ``task_pubid`` and ``principal_sub`` are immutable: those
+    #   attempts are ``Conflict``. An entry with ``invoiced_at`` set is LOCKED
+    #   (Q2): update and delete raise ``Conflict``. A running entry cannot be
+    #   invoiced. Deleting a RUNNING entry removes its sentinel and its ``TRUN#``
+    #   runner in the same transaction, exactly as stop does.
+    # * COPY AND IMPORT write a running entry together with its sentinel and
+    #   ``TRUN#`` runner in ONE transaction (never the sentinel first, which a
+    #   concurrent start would judge stale). A running entry for a principal who
+    #   already has a running timer is refused with ``Conflict`` on both backends.
     # * Per-person time is money-adjacent (H1, ACCESS-11): every route that
     #   serves it is a money route (``guard_money_blueprint``), and every
     #   serializer field named like time must be stripped for callers without
     #   billing and allow-listed in ``tests/test_money_isolation.py``.
-    # * Copy and import must also write the sentinel and ``TRUN#`` entry for a
-    #   running entry on DynamoDB, or the copied timer is not exclusive.
     def start_timer(self, slug: str, task_pubid: str, *, principal_sub: str,
                     principal_label: str | None = None, source: str = "manual",
                     switch: bool = False, idempotency_key: str | None = None,
                     serialize=None) -> IdempotentOutcome: ...  # NotFound; Conflict (timer running)
     """Start ``principal_sub``'s timer on the task. ``result`` is the running
-    TimeEntryDTO. Already running on THIS task: the existing entry, nothing
-    written. Running on another task: ``Conflict`` carrying the running entry,
+    TimeEntryDTO with ``is_new`` True for a fresh start (201) and False when it
+    was already running on THIS task (the existing entry, nothing written; 200). Running on another task: ``Conflict`` carrying the running entry,
     unless ``switch`` (automatic starts always switch), which stops it and starts
     this one atomically."""
 
@@ -746,7 +805,8 @@ class StorageBackend(Protocol):
     def get_running_timer(self, principal_sub: str) -> TimeEntryDTO | None: ...
     """The principal's one running entry anywhere in the deployment, read
     exactly (Postgres: the partial index; DynamoDB: ConsistentRead of the
-    sentinel, then of the entry), or ``None``."""
+    sentinel, then of the entry and META), or ``None``, including for a stale
+    sentinel. A running entry past the cap is reported as capped."""
 
     def get_time_entry(self, slug: str, entry_id: str) -> TimeEntryDTO: ...  # NotFound
     def list_time_entries(self, slug: str, *, start: datetime, end: datetime,

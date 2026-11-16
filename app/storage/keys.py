@@ -292,24 +292,42 @@ def project_client_prefix() -> str:
 #   It lives in the per-principal partition, never under any ``P#``, because the
 #   rule spans projects. It stores the running entry's id, the project slug AND
 #   the project's ``public_id`` (a stale sentinel can then never be mistaken for
-#   a timer in a new project that reuses the slug), and the task pubid.
+#   a timer in a new project that reuses the slug), and the task pubid. The
+#   ``TE#`` and ``TRUN#`` items carry ``project_public_id`` too, and readers drop
+#   any that do not match META: an item stranded by an interrupted
+#   ``delete_project`` must never surface in a new project with the same slug.
 # * The per-task RUNNING INDEX ``PK=P#<slug>, SK=TRUN#<task_pubid>`` maps each
-#   principal with a running timer on that task to their entry id, with a
-#   counter ``rv`` every write conditions on. A status change reads it with
+#   principal with a running timer on that task to their entry id (a string
+#   set of ``<sub>#<entry_id>``: ADD creates the item, a nested map path could
+#   not be SET on a missing one), with a counter ``rv`` every write conditions
+#   on. It is never deleted while its task exists (``rv`` must not restart). A status change reads it with
 #   ConsistentRead and stops every listed timer inside its own transaction
 #   (H10). ``TRUN#`` shares no prefix with ``TASK#`` or any other SK family.
 #
 # Every id here is a canonical uuid (``_require_uuid``); the principal must
 # pass ``require_principal_sub``. A slug is not validated anywhere, so a reader
 # of a GSI partition keeps only items whose ``type`` it expects.
+#: Longest principal accepted in a time key (characters). The Postgres CHECK
+#: ``ck_time_entries_principal`` uses the same number.
+PRINCIPAL_SUB_MAX = 256
+
+
 def require_principal_sub(sub: str) -> str:
-    """A principal in a key is non-empty and has no ``#`` (it is the last
+    """A principal in a key is non-empty, at most ``PRINCIPAL_SUB_MAX``
+    characters, valid UTF-8 with no NUL, and has no ``#`` (it is the last
     segment of the GSI2 partition key and the tail of the sentinel's PK). The
-    Postgres CHECK ``ck_time_entries_principal`` is the same rule, so both
-    backends refuse the same principals. Cognito subs are uuids; this only
-    bites a body-supplied principal when auth is off."""
-    if not isinstance(sub, str) or not sub or "#" in sub:
-        raise ValueError("principal_sub must be a non-empty string without '#'")
+    Postgres CHECK ``ck_time_entries_principal`` is the same rule (a Postgres
+    TEXT cannot hold NUL or a lone surrogate at all), so both backends refuse
+    the same principals with a validation error rather than a key-size or
+    encoding failure. Cognito subs are uuids; this only bites a body-supplied
+    principal when auth is off."""
+    if (not isinstance(sub, str) or not sub or len(sub) > PRINCIPAL_SUB_MAX
+            or "#" in sub or "\x00" in sub):
+        raise ValueError("principal_sub must be 1-256 characters, without '#' or NUL")
+    try:
+        sub.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError("principal_sub must be valid UTF-8") from None
     return sub
 
 

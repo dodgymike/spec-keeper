@@ -973,9 +973,10 @@ class TimeEntry(Base):
         # the task's deletion, like ``ix_status_intervals_task_entered``.
         Index("ix_time_entries_task_pubid_started",
               "project_id", "task_public_id", "started_at"),
-        # Entries by person (GSI2 ``#TUSER#``) and by date (GSI4 ``#FEED#TE``).
-        Index("ix_time_entries_principal_started",
-              "project_id", "principal_sub", "started_at"),
+        # Entries by person: across projects ("My time"), and per project
+        # (GSI2 ``#TUSER#``) with a ``project_id`` filter. Then by date (GSI4
+        # ``#FEED#TE``).
+        Index("ix_time_entries_principal_started", "principal_sub", "started_at"),
         Index("ix_time_entries_project_started", "project_id", "started_at"),
         CheckConstraint("ended_at >= started_at", name="ck_time_entries_order"),
         CheckConstraint(
@@ -988,7 +989,8 @@ class TimeEntry(Base):
         # The same rule as ``keys.require_principal_sub`` on DynamoDB: a
         # principal is non-empty and has no ``#``, so it can never forge a
         # neighbouring key segment there.
-        CheckConstraint("principal_sub <> '' AND strpos(principal_sub, '#') = 0",
+        CheckConstraint("principal_sub <> '' AND strpos(principal_sub, '#') = 0 "
+                        "AND char_length(principal_sub) <= 256",
                         name="ck_time_entries_principal"),
         CheckConstraint("version >= 1", name="ck_time_entries_version"),
     )
