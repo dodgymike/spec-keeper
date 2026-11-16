@@ -8784,3 +8784,27 @@ names a project that does not exist yet and is not a valid slug". `README.md` qu
   per call and its own retries replay it, so DynamoDB returns success. Its doc P3 applied (a re-sent DELETE's 404
   means it landed). Remaining P3s (pin `pubid` across retries; delete-vs-supersede and delete-vs-claim race
   tests) filed as follow-ups.
+## 2026-11-16 — 5a96bfd4: DynamoDB task-list reads keep only type == task (feature-runner, storage-adapter lane, wave 3)
+
+- **Task:** `5a96bfd4-529a-49c0-b7ca-15b465566675` (P1, security P2-1 on TIME-2; blocks TIME-3). Branch
+  `agent/owner-gsi-type-task`, based directly on `main` @ `ead19d1` (it needs TIME-2's key design and touches a
+  function no other lane branch changes, so it is independent of the frozen BOARDS-PRE-6/7 stack).
+- **Change:** `DynamoBackend._filtered_sorted_tasks.keep` now requires `type == "task"` for every row, on all three
+  read paths (owner GSI2, status GSI1, base partition). Before, the owner path relied on the owner attribute alone,
+  so an item in a colliding GSI2 partition (a `#` in a slug/owner makes `P#<slug>#OWN#<owner>` equal a TIME-2
+  `P#<slug>#TUSER#<sub>`) carrying a matching owner was served as a task row.
+- **Tests:** new `tests/test_owner_list_type_filter.py` seeds, on DynamoDB, a time-entry-shaped item in the owner's
+  GSI2 partition with the same owner attribute; `?owner=`, `?status=` and the unfiltered list return only the real
+  task on both backends. On the old code DynamoDB returns the seeded item as a task.
+- **Consumer surface:** none — no route, field, status or parameter changes; a list never contained non-task rows
+  by contract, this enforces it.
+- **Gates:** reviewer APPROVE; security APPROVE (closes its TIME-2 P2-1; checked claim GSI1, GSI3 lookups, exports,
+  feeds — no other reader can surface a non-task item); data-reviewer APPROVE (every task writer sets
+  `type: task`; X-Total-Count is computed after the filter); reliability-reviewer APPROVE (a task without `type` was
+  already hidden from the unfiltered board, so nothing vanishes in a new way). Test hardened per data-reviewer:
+  seeds are built from the real key functions (the GSI2 collision is asserted), a second seed sits in the todo
+  GSI1 partition so the status path is exercised, and X-Total-Count is asserted; the DynamoDB case fails on the old
+  code.
+- **Follow-ups:** reject `#` in project slug / task owner / task key (root cause of GSI-prefix collisions); DynamoDB
+  GSI3 key-partition collision gives a false 409 on create_task (pre-existing parity bug); Jira-sync update should be
+  conditional on the item existing; a read-only audit of the deployed table for task items without `type`.
