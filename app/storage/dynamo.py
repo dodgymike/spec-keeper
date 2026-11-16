@@ -1300,14 +1300,13 @@ class DynamoBackend:
         to_delete = {(r["PK"], r["SK"]) for r in rows}
         for r in rows:
             # K.task_prefix(pubid) has no trailing delimiter, so a non-UUID
-            # public_id (unvalidated on the JSON import path, see
-            # app/schemas.py:952) can make the sweep above match rows filed
+            # public_id can make the sweep above match rows filed
             # under a DIFFERENT task that merely shares this prefix. Only
             # compute a counterpart for rows that actually name THIS task, so
             # we never delete an edge under a task the caller never asked to
-            # delete. (The prefix-collision itself is a separate, already
-            # in-flight fix on branch agent/task-ident-prefix -- not touched
-            # here.)
+            # delete. Since STATUSLOG-5 the JSON import canonicalises public_id
+            # (app/specmd.py validate_doc_task), so this guard only protects
+            # data written before that.
             if r.get("src") != pubid and r.get("dst") != pubid:
                 continue
             rtype = r.get("type")
@@ -3710,7 +3709,7 @@ class DynamoBackend:
         same batched write path (``batch_writer``). Runtime state (owner/lease/
         version) is NOT taken from the payload — a fresh import starts each task
         unowned at version 1."""
-        from ..specmd import validate_doc_task
+        from ..specmd import canonical_public_id, validate_doc_task
 
         self._project_item(slug)
         created_epics = updated_epics = 0
@@ -3753,8 +3752,12 @@ class DynamoBackend:
                 created_epics += 1
 
         # --- tasks: bulk-load existing partition, dedup by public_id -------
+        # STATUSLOG-5: keyed by the CANONICAL id, since the incoming ids are
+        # canonicalised by validate_doc_task. A legacy item stored verbatim
+        # (upper-case/unhyphenated, before STATUSLOG-5) is then still matched
+        # and updated in place at its own SK, never duplicated.
         existing_tasks = {
-            it["public_id"]: it for it in self._query(
+            canonical_public_id(it["public_id"]): it for it in self._query(
                 KeyConditionExpression=Key("PK").eq(K.pk(slug))
                 & Key("SK").begins_with("TASK#"),
                 FilterExpression=Attr("type").eq("task"),
@@ -3773,7 +3776,7 @@ class DynamoBackend:
             except ValueError as exc:
                 failed.append({
                     "task_key_or_line": t.get("key") or t.get("title")
-                    or t.get("public_id") or "<unknown>",
+                    or str(t.get("public_id") or "")[:64] or "<unknown>",
                     "error": str(exc),
                 })
                 continue
@@ -3810,6 +3813,9 @@ class DynamoBackend:
                 unchanged_tasks += 1  # no write, no version bump
                 continue
             else:
+                # STATUSLOG-5: deliberately keeps a legacy item's own public_id
+                # spelling — its SK and its child rows (notes, commits, edges)
+                # are keyed on it; rewriting it would orphan them.
                 item = existing
                 item.update({
                     "key": t.get("key"), "epic_key": t.get("epic_key"),

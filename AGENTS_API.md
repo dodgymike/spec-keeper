@@ -1034,6 +1034,13 @@ curl -s -X POST $B/projects/corsearch/import \
 - **Idempotent on `public_id`.** Each task upserts by its `public_id` (preserved on create), so
   keyless tasks dedup by their stable id and round-trip losslessly; re-importing an unchanged
   document makes **no writes** (all `unchanged`), and a changed field re-imports as one `update`.
+  A supplied `public_id` must be a UUID (STATUSLOG-5): a non-UUID one is reported in `failed` (207) and
+  not written, on both backends; any accepted spelling (upper-case, braced, unhyphenated, `urn:uuid:`) is
+  stored in canonical lowercase form, so it matches the existing task instead of creating a second one.
+  An empty or absent `public_id` still means "mint a fresh one"; whitespace or any other non-UUID value is
+  rejected. Two spellings of one UUID in a single document collapse to one row (last wins, no `failed`
+  entry), and on DynamoDB a task stored before this change under a non-canonical id is still matched and
+  updated in place.
 - Same structured `{total,created,updated,unchanged,failed}` result, same **207**-on-`failed`, same
   **413** body cap, same **batched** write path (Postgres bulk upsert / DynamoDB `BatchWriteItem`),
   identical on both backends.
