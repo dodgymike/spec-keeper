@@ -3174,3 +3174,32 @@ e11815c0-4779-4879-b6d3-e5b290ccd7d4.
   the legacy check would fail open west of UTC on Postgres only, a parity bug.
 - **A `copy_backend` migration invalidates outstanding enrollment tokens.** It regenerates
   `public_id` and `created_at`. This fails closed; mint fresh tokens after a cutover.
+## 2026-11-15 — BOARDS-PRE-4 / STATUSLOG-6: what `supersedes` does to the destination task
+
+Context: the two adapters disagreed (deep-dive L4). DynamoDB cleared the destination's owner/lease
+and bumped its version; Postgres only set `status`/`superseded_by`, with no row lock, no version
+bump and no change entry, and a code comment calling that deliberate. Tasks BOARDS-PRE-4
+(`b0e6f921-c47f-4c8c-a5f7-a321f507502b`) and STATUSLOG-6 (`2f2057b3-d357-407b-ad33-12b18081fb18`).
+
+- **Target is the DynamoDB behaviour plus a destination change entry, on both backends** (the
+  deep-dive's recommendation). A NEW supersedes edge sets `status=superseded` and `superseded_by`,
+  clears `owner` and `lease_expires_at`, bumps `version` once, and records one destination change
+  entry after the source's, all in the same transaction as the edge. Postgres also closes the
+  destination's active lease-history row as `released` (DynamoDB keeps leases inline).
+- **Why clear the owner:** a superseded task is terminal. Leaving the owner made it look like
+  in-flight work under `?owner=` and was only safe because `complete` checks terminal status. The
+  status term still rejects a late `complete` (409 `already_complete`), unchanged.
+- **Re-adding an existing edge is a destination no-op on both.** Postgres already behaved this way;
+  DynamoDB re-flipped and re-bumped on every duplicate POST, so it now checks the edge first. It also
+  no longer rewrites an existing edge (any kind), so `created_at` keeps its original value as on
+  Postgres; the edge is still re-written if its incoming mirror item is missing, so a re-POST keeps
+  healing a half-written edge.
+- **Postgres takes the destination row lock before the duplicate-edge check**, so concurrent
+  duplicate supersedes serialise and the second sees the first's edge. DynamoDB has no If-Match on
+  this route, so a lost destination version guard is re-read and retried (8 attempts, jittered)
+  rather than surfaced; this is the twin of Postgres blocking on the lock. Out of attempts (or a
+  non-retryable cancellation) is a retry-safe **503**, like epic PATCH, never a 409.
+- **The Postgres destination lock is `FOR NO KEY UPDATE`, not `FOR UPDATE`.** The edge INSERT and
+  `superseded_by_task_id` reference the source, so their foreign-key checks take `FOR KEY SHARE` on
+  it, which `FOR UPDATE` blocks: "A supersedes B" racing "B supersedes A" deadlocked (500 on
+  Postgres, 201 on DynamoDB). `NO KEY UPDATE` still serialises against every other task mutation.

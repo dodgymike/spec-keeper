@@ -166,6 +166,17 @@ def _delete_project_rank(sk: str) -> int:
     return 1
 
 
+# BOARDS-PRE-4: bounded re-read-and-retry of a ``supersedes`` destination flip
+# whose version guard lost to a concurrent write (the request has no If-Match).
+_RELATION_FLIP_ATTEMPTS = 8
+
+
+class _DstFlipLost(Exception):
+    """Internal signal: ``add_relation``'s version-guarded destination flip was
+    cancelled by a concurrent write (or a transient TransactionConflict), so the
+    caller re-reads and retries. Never escapes the adapter."""
+
+
 class _IdemReplay(Exception):
     """Internal signal: a concurrent request with the SAME Idempotency-Key committed
     first, so this call must replay its stored outcome instead of acting. Never
@@ -1860,13 +1871,36 @@ class DynamoBackend:
 
     def add_relation(self, slug: str, ident: str, target: str, kind: str) -> str:
         self._project_item(slug)
+        kind_enum = RelationKind(kind)
+        # BOARDS-PRE-4: a ``supersedes`` flip is version-guarded on the
+        # destination, and the request carries no If-Match, so losing that guard
+        # to a concurrent write is not the caller's conflict: re-read and retry,
+        # the twin of Postgres blocking on the destination's row lock and then
+        # proceeding against the committed row. Bounded so a pathological
+        # hot-spot surfaces as a retry-safe 503 rather than spinning (the same
+        # shape as ``update_epic``); re-adding an edge that now exists is a
+        # destination no-op, so a client retry is safe.
+        for attempt in range(_RELATION_FLIP_ATTEMPTS):
+            try:
+                return self._add_relation_once(slug, ident, target, kind_enum)
+            except _DstFlipLost:
+                if attempt + 1 < _RELATION_FLIP_ATTEMPTS:
+                    _txn_backoff(attempt)  # jittered, so racers de-synchronise
+        _log.warning("supersede out of attempts: project=%s dst=%s attempts=%d",
+                     slug, target, _RELATION_FLIP_ATTEMPTS)
+        raise BackendUnavailable(
+            f"Relation to '{target}' did not commit after "
+            f"{_RELATION_FLIP_ATTEMPTS} attempts (concurrent updates); retry.")
+
+    def _add_relation_once(self, slug: str, ident: str, target: str,
+                           kind_enum: RelationKind) -> str:
         src = self._get_task_base(slug, ident, consistent=True)
         dst = self._get_task_base(slug, target, consistent=True)
-        kind_enum = RelationKind(kind)
         created = _now_iso()
+        rel_sk = K.relation_sk(src["public_id"], kind_enum.value, dst["public_id"])
         rel = {
             "PK": K.pk(slug),
-            "SK": K.relation_sk(src["public_id"], kind_enum.value, dst["public_id"]),
+            "SK": rel_sk,
             "type": "relation", "kind": kind_enum.value,
             "src": src["public_id"], "dst": dst["public_id"],
             "created_at": created,
@@ -1884,33 +1918,67 @@ class DynamoBackend:
         }
         src_disp = src.get("key") or src["public_id"]
         dst_disp = dst.get("key") or dst["public_id"]
+        # Parity with Postgres, which writes only when the edge is NEW: re-adding
+        # an existing edge keeps its original ``created_at`` (any kind), and an
+        # existing supersedes edge leaves the destination untouched (no second
+        # version bump, no destination change entry). The edge items are still
+        # re-written when the RELIN mirror is missing, so a re-POST keeps
+        # healing a half-written (ghost) edge as it did before.
+        rel_exists = self._get(K.pk(slug), rel_sk, consistent=True) is not None
+        edge_complete = rel_exists and self._get(
+            K.pk(slug), rel_in["SK"], consistent=True) is not None
+        flip = kind_enum == RelationKind.supersedes and not rel_exists
         # One change for the relation's subject (source) task, written in the same
-        # TransactWriteItems as the relation (and the dst flip, for supersedes).
+        # TransactWriteItems as the relation (plus one for the destination when
+        # it is flipped, matching Postgres' two record_change calls in order).
         seq = self._next_change_seq(slug)
         change = self._change_item(
             slug, seq, "task", src["public_id"], "upsert",
             int(_pyify(src["version"])), task_snapshot(self._task_dto(src)))
-        if kind_enum == RelationKind.supersedes:
-            cur_v = int(_pyify(dst["version"]))
-            dst["status"] = TaskStatus.superseded.value
-            dst["superseded_by"] = src["public_id"]
-            dst["version"] = cur_v + 1
-            dst["updated_at"] = _now_iso()
-            dst["owner"] = None
-            dst["lease_expires_at"] = None
-            self._apply_task_gsi(dst)
-            self._transact([
-                (rel, None, None, None),
-                (rel_in, None, None, None),
-                (dst, "#v = :expected", {"#v": "version"}, {":expected": cur_v}),
-                (change, None, None, None),
-            ])
-        else:
-            self._transact([
-                (rel, None, None, None),
-                (rel_in, None, None, None),
-                (change, None, None, None),
-            ])
+        if not flip:
+            edge = [] if edge_complete else [(rel, None, None, None),
+                                             (rel_in, None, None, None)]
+            self._transact(edge + [(change, None, None, None)])
+            return f"{src_disp} {kind_enum.value} {dst_disp}"
+        cur_v = int(_pyify(dst["version"]))
+        dst["status"] = TaskStatus.superseded.value
+        dst["superseded_by"] = src["public_id"]
+        dst["version"] = cur_v + 1
+        dst["updated_at"] = _now_iso()
+        dst["owner"] = None
+        dst["lease_expires_at"] = None
+        self._apply_task_gsi(dst)
+        dst_seq = self._next_change_seq(slug)
+        dst_change = self._change_item(
+            slug, dst_seq, "task", dst["public_id"], "upsert",
+            cur_v + 1, task_snapshot(self._task_dto(dst)))
+        puts = [
+            (rel, None, None, None),
+            (rel_in, None, None, None),
+            (dst, "#v = :expected", {"#v": "version"}, {":expected": cur_v}),
+            (change, None, None, None),
+            (dst_change, None, None, None),
+        ]
+        dst_idx = next(i for i, p in enumerate(puts) if p[0] is dst)
+        try:
+            self._transact(puts)
+        except Conflict as exc:
+            # Retry a lost version guard on the destination, or a transient
+            # cancellation (TransactionConflict, throttling); anything else
+            # (validation, an item-size limit) is a 503 at once. An empty
+            # ``reasons`` (a bare ConditionalCheckFailedException) can only be
+            # the one condition in this transaction, so it retries too. The
+            # destination's index is looked up, not hard-coded, so adding an
+            # action above it cannot silently retarget the classifier.
+            reasons = getattr(exc, "cancellation_reasons", None) or []
+            codes = [(r or {}).get("Code") for r in reasons]
+            dst_lost = not reasons or (len(codes) > dst_idx and codes[dst_idx] == _CCF)
+            transient = any(c == _TXN_CONFLICT or "Throttl" in (c or "")
+                            or c == "ProvisionedThroughputExceeded" for c in codes)
+            if not (dst_lost or transient):
+                raise BackendUnavailable(
+                    f"Relation to '{target}' was rejected: {codes}") from exc
+            raise _DstFlipLost() from exc
         return f"{src_disp} {kind_enum.value} {dst_disp}"
 
     def delete_relation(self, slug: str, ident: str, target: str, kind: str, *,

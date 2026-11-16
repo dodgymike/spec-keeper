@@ -819,6 +819,14 @@ curl -s -H 'Content-Type: application/json' \
   -d '{"target":"RULEPERF-4","kind":"supersedes"}'   # blocks | supersedes | relates | follow_up
 ```
 `supersedes` also sets the target's status to `superseded` and links it back.
+It also **clears the target's `owner` and lease** (a superseded task is finished — an agent that had
+claimed it loses it from `?owner=<me>` and can no longer renew it) and **bumps the target's `version`**
+by one, with a change-feed entry for the target, identically on both backends. Re-sending an edge
+that already exists leaves the target untouched. So an `If-Match` you hold for the target is stale
+after a supersede — re-read it before the next mutation.
+A concurrent write to the target is absorbed (Postgres waits on the row lock; DynamoDB re-reads
+and retries). Only under sustained contention or throttling can DynamoDB return **503**, with nothing
+written — retry it; re-sending an edge that now exists is a no-op for the target.
 
 Remove one edge (the reverse of the create above) — `target` and `kind` are **required query
 parameters**, not a JSON body:

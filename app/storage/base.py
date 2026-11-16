@@ -427,9 +427,11 @@ class StorageBackend(Protocol):
     #
     # ``TERMINAL_STATUSES`` (``done``, ``superseded``, ``cancelled``) — not a
     # bare ``status != done`` — because ``supersedes`` flips the destination
-    # task to ``superseded`` while LEAVING owner/lease intact, so an agent
-    # still holding a superseded task must not be able to complete it and
-    # silently resurrect replaced work.
+    # task to ``superseded``, and a finished task must not be completable by
+    # anyone (it would silently resurrect replaced work). Since BOARDS-PRE-4
+    # the flip also clears the destination's owner/lease on both backends, so
+    # with ``owner IS NULL`` the ownership term would otherwise let ANY caller
+    # through — the status term is what rejects it.
     #
     # Raises NotFound (unknown project/task), VersionConflict (412, ``If-Match``
     # mismatch — checked FIRST, unrelated to this guard), LeaseNotHeld (409

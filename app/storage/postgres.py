@@ -323,7 +323,8 @@ class PostgresBackend:
             raise NotFound(f"Epic '{key}' not found.")
         return epic
 
-    def _task(self, project_id: int, ident: str, *, for_update: bool = False) -> Task:
+    def _task(self, project_id: int, ident: str, *, for_update: bool = False,
+              no_key: bool = False) -> Task:
         """Resolve a task by key or public_id.
 
         ``for_update=True`` takes a ``SELECT ... FOR UPDATE`` row lock (BOARDS-PRE-1)
@@ -334,11 +335,18 @@ class PostgresBackend:
         update; DynamoDB's conditional write 412s it). Under READ COMMITTED the
         blocked racer wakes to the winner's COMMITTED row, so it sees the bumped
         version and 412s. ``populate_existing`` makes the locked re-read
-        overwrite any stale copy already in the session's identity map."""
+        overwrite any stale copy already in the session's identity map.
+
+        ``no_key=True`` (with ``for_update``) takes ``FOR NO KEY UPDATE``
+        instead: it still conflicts with itself and with ``FOR UPDATE``, but NOT
+        with the ``FOR KEY SHARE`` a foreign-key check takes on a referenced
+        row. Use it when the transaction will also write a row referencing
+        ANOTHER task (``supersedes``), or two such writes forming a cycle
+        deadlock on each other's FK check."""
         def _select(*where):
             stmt = sa.select(Task).where(Task.project_id == project_id, *where)
             if for_update:
-                stmt = stmt.with_for_update().execution_options(
+                stmt = stmt.with_for_update(key_share=no_key).execution_options(
                     populate_existing=True)
             return db.session.execute(stmt).scalar_one_or_none()
 
@@ -863,7 +871,8 @@ class PostgresBackend:
         #     completing it again would silently attribute it to whoever calls
         #     complete last, or resurrect work a ``supersedes`` relation already
         #     replaced (``supersedes`` flips the destination to ``superseded``
-        #     but deliberately leaves its owner/lease alone).
+        #     and, since BOARDS-PRE-4, also clears its owner/lease — the status
+        #     term is still what rejects a late complete).
         #   * The ownership term: nobody owns the task (``owner IS NULL``), or
         #     the asserted ``agent`` matches the current owner. There is
         #     deliberately NO lease-liveness term (``lease_expires_at <= now``)
@@ -1107,8 +1116,19 @@ class PostgresBackend:
     def add_relation(self, slug: str, ident: str, target: str, kind: str) -> str:
         project = self._project(slug)
         src = self._task(project.id, ident)
-        dst = self._task(project.id, target)
         kind_enum = RelationKind(kind)
+        # BOARDS-PRE-4 / STATUSLOG-6: ``supersedes`` mutates the destination task,
+        # so it takes the row lock every version-bumping mutation takes (see
+        # ``_task``). The lock is taken BEFORE the duplicate-edge check below, so
+        # a concurrent duplicate supersede blocks here and then sees the winner's
+        # committed edge (READ COMMITTED) -> a destination no-op, instead of both
+        # racers passing the check and double-flipping the destination.
+        # ``no_key``: the edge INSERT and ``superseded_by_task_id`` both reference
+        # the SOURCE, so their FK checks take KEY SHARE on it; a plain FOR UPDATE
+        # here would deadlock "A supersedes B" against a concurrent "B supersedes
+        # A" (reliability-reviewer, reproduced 14/25).
+        is_sup = kind_enum == RelationKind.supersedes
+        dst = self._task(project.id, target, for_update=is_sup, no_key=is_sup)
         exists = db.session.execute(
             sa.select(TaskRelation).where(
                 TaskRelation.src_task_id == src.id,
@@ -1120,15 +1140,30 @@ class PostgresBackend:
             db.session.add(TaskRelation(
                 src_task_id=src.id, dst_task_id=dst.id, kind=kind_enum
             ))
-            if kind_enum == RelationKind.supersedes:
-                dst.status = TaskStatus.superseded
-                dst.superseded_by_task_id = src.id
+        flipped = exists is None and kind_enum == RelationKind.supersedes
+        if flipped:
+            # Identical destination effects on both backends (BOARDS-PRE-4): a
+            # superseded task is finished, so its owner and lease are cleared
+            # (and its active lease-history row closed), and the flip bumps
+            # ``version`` and records a change entry like every other task
+            # mutation. Re-adding an EXISTING supersedes edge leaves the
+            # destination untouched on both backends.
+            dst.status = TaskStatus.superseded
+            dst.superseded_by_task_id = src.id
+            dst.owner = None
+            dst.lease_expires_at = None
+            dst.version += 1
+            close_active_lease(dst.id, LeaseState.released)
         message = f"{src.display_id} {kind_enum.value} {dst.display_id}"
         db.session.flush()
-        # Record one change for the relation's subject (source) task, in the same
-        # transaction as the relation write.
+        # One change for the relation's subject (source) task, plus one for the
+        # destination when it was flipped, in the same transaction as the
+        # relation write.
         record_change(project.id, "task", src.public_id, "upsert",
                       version=src.version, snapshot=task_snapshot(_task_dto(src)))
+        if flipped:
+            record_change(project.id, "task", dst.public_id, "upsert",
+                          version=dst.version, snapshot=task_snapshot(_task_dto(dst)))
         db.session.commit()
         return message
 

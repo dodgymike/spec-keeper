@@ -8244,3 +8244,52 @@ wave-9 deploy record (uncommitted in the deploy-w9 worktree) was left alone.
 
 **Branch.** `deploy/wave-10-b48a6f1`, worktree `/mnt/sdb4/mike/mike/source/deploy-w10/wt`, base
 `main` @ `b48a6f1`.
+## 2026-11-15 — BOARDS-PRE-4 + STATUSLOG-6: supersede has identical destination effects on both backends (feature-runner, storage-adapter lane, wave 3)
+
+- **Tasks:** BOARDS-PRE-4 `b0e6f921-c47f-4c8c-a5f7-a321f507502b`, with STATUSLOG-6
+  `2f2057b3-d357-407b-ad33-12b18081fb18` folded in (same code path). Branch `agent/boards-pre-4-supersede-parity`,
+  rebased onto `main` @ `0f9325f` (CLIENT-1, then ACCESS-11).
+- **Change:** a NEW `supersedes` edge now, on both backends, sets the destination `superseded` + `superseded_by`,
+  clears `owner`/`lease_expires_at`, bumps `version` once and records a destination change entry after the source's,
+  all in the edge's transaction. Postgres locks the destination `FOR NO KEY UPDATE` before the duplicate-edge check
+  and closes its active lease row as `released`. DynamoDB checks the edge first (re-adding an existing edge of any
+  kind is a destination no-op and keeps `created_at`; a missing RELIN mirror is still healed), and re-reads/retries
+  a lost destination version guard (8, jittered), ending in a retry-safe 503.
+- **Gates (all spawned, all re-verified on the final diff):**
+  - reviewer: CHANGES-REQUESTED (B1 claim-order flake in the new test on DynamoDB; N1-N3) -> fixed -> APPROVE.
+  - reliability-reviewer: CHANGES-REQUESTED (P1: plain `FOR UPDATE` on the destination deadlocked "A supersedes B"
+    vs "B supersedes A" against the FK KEY SHARE on the source, 14/25, a 500 on Postgres only; P2: 409 on retry
+    exhaustion/throttling) -> fixed with `FOR NO KEY UPDATE` and 503 -> APPROVE (0/25 mutual, 0/15 3-cycle).
+  - data-reviewer: APPROVE, then APPROVE on the final diff (its P1-A, DynamoDB rewriting an existing edge's
+    `created_at`, was fixed here).
+  - security: APPROVE, then APPROVE on the final diff (redaction guard CLEAN).
+- **Agent-visible effect (judged NOT a claim-next/complete/release semantics change; reviewer concurred):** an agent
+  whose claimed task is superseded no longer sees it under `?owner=<me>`, its heartbeat gets 409 `lease_not_held`,
+  and an If-Match it held is stale. `complete` on a superseded task is still 409 `already_complete`. On Postgres a
+  superseded task later re-opened via `/status todo` is now claimable by anyone (previously only by the old owner),
+  which is what DynamoDB always did.
+- **Tests:** new `tests/test_supersede_parity.py` (7 tests x 2 backends; 7/10 failed on unmodified `main`; the
+  mutual-supersede test fails on Postgres with plain `FOR UPDATE`). Repeated 12x green. Related set (10 files)
+  309 passed, 49 skipped, 2 xfailed. Full suite after the rebase onto `7f09a10`, both backends (own Postgres
+  :55767 + DynamoDB Local :8767): **1911 passed, 145 skipped, 2 xfailed, 0 failed** (main: 1897 + the 14 new).
+  ACCESS-11 then merged (`0f9325f`, `app/helpers.py` + docs only, no overlap); after rebasing onto it,
+  `test_supersede_parity` + `test_money_isolation` + `test_tasks_api` + `test_task_complete_guard`: 162 passed.
+- **Consumer surface:** `AGENTS_API.md` -> existing section "Relations", under the line "`supersedes` also sets the
+  target's status to `superseded` and links it back." — added: "It also **clears the target's `owner` and lease** …
+  and **bumps the target's `version`** by one, with a change-feed entry for the target, identically on both
+  backends …" plus the 503 line. `app/blueprints/tasks.py` `TaskRelations.post` declares `alt_response(503)`.
+- **Decision:** `DECISIONS.md` "2026-11-15 — BOARDS-PRE-4 / STATUSLOG-6: what `supersedes` does to the destination
+  task".
+- **Follow-ups (spec-keeper), each linked `follow_up` from PRE-4:**
+  - `3961c535-4343-405b-be16-ce86976960e4` (P2) release must reject a terminal task (409 `already_complete`); a
+    superseded task can otherwise be released back to `todo`. **Changes release semantics: needs human
+    authorisation.** Cross-referenced with the design question `3b0fef06-826c-4534-9d65-e0ace78fdd12`.
+  - `95f11dc9-08b2-454b-b177-59a4ac75cfaf` (P3) supersede policy for cycles and already-terminal destinations.
+  - `7c0b9069-34f6-459a-b3d3-2456887d5c85` (P2) Postgres concurrent duplicate non-supersedes edge -> 500.
+  - `c078a282-ffad-4a62-bf82-caa2df65d7f3` (P2) DynamoDB add_relation non-flip branch is outside the retry.
+  - `960f271b-b92a-4f70-9062-7596563d17e3` (P2) parity tests share one boto3 Table across threads.
+  - `6b4178ff-43a3-413b-96c3-3712ef7ce3e1` (P3) app-level throttling retries on top of botocore's.
+  - Notes appended to existing tasks: `a1a9bda9-c382-48e8-8fac-4304fa7c4e35` (source existence ConditionCheck),
+    `99e7455a-2133-44ee-be86-1eed37a2b3a0` (change-seq commit order; data-reviewer rates P1, task is P2),
+    `38b3f707-fe68-474e-ab48-5abffcf3abb9` (RelationIn.target length cap; security rates P2, task is P3),
+    `530bc833-be32-4f74-9ae8-6ea7d1ea8cc6` (STATUSLOG-2 must write the interval on the supersede flip).
