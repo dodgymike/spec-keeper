@@ -8447,3 +8447,61 @@ stale.
 
 **Branch.** `deploy/wave-11-9086bc6`, worktree `/mnt/sdb4/mike/mike/source/deploy-w11/wt`, base
 `main` @ `9086bc6`.
+
+## 2026-11-16 — feature-runner: TIME-2 time-entry schema (task 8100583e-bff9-45e2-bc74-2d0ca9474cde)
+
+- **Branch / commits:** `agent/time-2-schema`, worktree `/mnt/sdb4/mike/mike/source/wt-time2/wt`, rebased onto `main` @
+  `c552fc4`, preflight exit 0. Code: `6f27b2d` (schema), `0b94218` (gate fixes), `6b582b3` (re-verify fixes), plus this
+  log commit (which also carries a one-line DECISIONS wording fix the data-reviewer suggested at final re-verify).
+- **Backlog:** spec-keeper assigned TIME-2 to `feature-runner` by PATCH (`in_progress`, If-Match v4).
+- **Reservation:** namespace `migration`, value **5**, made via the server. Alembic revision `k5timeentries`,
+  `down_revision = j4clients`; single head.
+- **What landed (schema only, no adapter):**
+  - Postgres `time_entries`: the partial unique index `uq_one_running_timer(principal_sub) WHERE ended_at IS NULL`
+    (H9, deployment-wide); CHECKs for order (`ended_at >= started_at`), the `source` vocabulary, `invoiced_at` only on a
+    finished entry (Q2 lock), principal (non-empty, no `#`, at most 256 characters) and version; project CASCADE, task
+    SET NULL; indexes by task, by task pubid, by person `(principal_sub, started_at)` and by date.
+  - DynamoDB encoders: entry `P#<slug>/TE#<entry_id>`; sentinel `PRINCIPAL#<sub>/TIMER`; per-task running index
+    `P#<slug>/TRUN#<task>`; GSI1 `#TTASK#`, GSI2 `#TUSER#`, GSI4 `#FEED#TE`; `time_entry_gsi_sk`/`_range`;
+    `require_principal_sub`.
+  - `TimeEntryDTO` (with `project` and the transport-only `is_new`); `TIMER_MAX_RUNNERS_PER_TASK = 10`; the
+    `StorageBackend` declarations with the contract block "time entries and running timers" that TIME-3/4/5/6 inherit.
+  - Deviations from the design (the `PRINCIPAL#` sentinel instead of `U#`, and the `TE#<id>` SK with date reads on GSI4)
+    are in DECISIONS.md, and `BOARDS_DEEPDIVE.md` §7 and §10 now describe the as-built keys.
+- **Tests:** `tests/test_time_entries_schema.py`: key guards and disjointness, sort order, PG constraints, one running
+  timer per person across projects, delete behaviour, migration up/down/up matching the models, and dormant time data
+  on BOTH backends (invisible to every existing read incl. export, `?owner=`, `?status=`, `/changes`,
+  `/me/project-folders`; survives a task delete; removed with its project). Full suite on `6b582b3` with
+  `TEST_BACKENDS=postgres,dynamodb` (own containers `fr-time2-pg` :55912, `fr-time2-ddb` 127.0.0.1:8912, own DB per
+  run): **2038 passed, 159 skipped, 2 xfailed, 0 failed**. An earlier full run on `1962170` with `-x` stopped on one
+  failure, `test_reservation_seed.py::test_autoseed_racing_first_call_never_collides_or_lowballs[dynamodb]` (a 503
+  from DynamoDB Local while four gates ran their own containers); that file passed in isolation (109 passed) and the
+  final full run had 0 failures.
+- **Gates (all spawned, concurrently, each re-verified the final edit it had findings on):**
+  - reviewer: APPROVE with P2-a (record deviations) and P2-b (`is_new`); both closed; re-verify APPROVE.
+  - security: APPROVE with five P2s; four closed, P2-1 (GSI2 `#TUSER#`/`#OWN#` collision via `#` in slugs,
+    reproduced) deferred to two P1 follow-ups that must land before TIME-3; re-verify APPROVE.
+  - data-reviewer: CHANGES-REQUESTED (four contract P1s), then CHANGES-REQUESTED again on the fix (absent-META stale arm;
+    Postgres runner cap racy under `FOR SHARE`), then APPROVE on `6b582b3`.
+  - reliability-reviewer: APPROVE with contract amendments F1-F9, then APPROVE with P3 N1-N4 (folded in), then final
+    APPROVE on `6b582b3`; its remaining P3 wording is a note on TIME-3.
+  - data-reviewer reported that its first test attempt in round one ran against a DynamoDB Local on 127.0.0.1:8947 it did
+    not own (most likely the security gate's, which used that port), creating and deleting only its own `spec-test-*`
+    table. No impact was observed; later rounds checked ports with `ss` first.
+  - documentation: not spawned. Justification below.
+- **Consumer surface:** none. This task adds no route, response field, request parameter, header, env var or CLI flag;
+  the OpenAPI document is unchanged (no `schemas.py` edit; DTO fields are not dumped), so the ACCESS-11 field tripwire is
+  untouched. The contract for TIME-3/4/5/6 lives in the `TimeEntry` docstring (`app/models.py`), the new "time entries and
+  running timers" block in `app/storage/base.py` (after the "status intervals" section) and the TIME-2 key comments in
+  `app/storage/keys.py`. The `AGENTS_API.md` recipe is owed by TIME-4, which adds the timer routes beside the
+  "Money isolation is structural" section.
+- **Follow-ups filed (spec-keeper):**
+  - `d02c8c45-2802-4082-8db8-3fdfa551913d` (P1, before TIME-3): forbid `#` in project slugs.
+  - `5a96bfd4-529a-49c0-b7ca-15b465566675` (P1, before TIME-3): the DynamoDB owner-GSI task reader keeps only `type == task`.
+  - `4739155e-2f75-4c51-8950-a9ef0efe15be` (P2): store the cap deadline on each running entry.
+  - `c52e5520-8c0f-4cf0-9547-3a269966dc92` (P3): existence-guarded upgrade for additive migrations.
+  - Notes on TIME-3 (parity tests, preconditions, P3 wording), TIME-4 (identity under API_KEYS, agent marker, `is_new`,
+    the open "My time across left projects" question), TIME-5 (in_progress-exit inventory, bounded retry) and TIME-6
+    (cap and stale-sentinel alarms).
+- **For the integrator:** any other branch adding a revision on `j4clients` must re-point onto `k5timeentries` (or this
+  one onto it), keeping a single head.

@@ -3252,8 +3252,8 @@ sharpen `BOARDS_DEEPDIVE.md` §7 and §10 (now updated to match):
 - **Every DynamoDB time item carries the project `public_id`**, and readers drop mismatches, so items stranded by an
   interrupted `delete_project` never surface under a reused slug. A sentinel is stale unless its entry exists, runs and
   matches META; `get_running_timer` returns `None` for it, as Postgres would.
-- **`invoiced_at` lands now (Q2): set = locked**, only on a finished entry (CHECK). `principal_sub` is non-empty and
-  `#`-free on both backends (CHECK + `keys.require_principal_sub`). A fourth Postgres index keys by task `public_id`
+- **`invoiced_at` lands now (Q2): set = locked**, only on a finished entry (CHECK). `principal_sub` is non-empty,
+  `#`-free and at most 256 characters on both backends (CHECK + `keys.require_principal_sub`). A fourth Postgres index keys by task `public_id`
   (entries outlive a deleted task); the per-person index is `(principal_sub, started_at)` so a cross-project "My time"
   read has an index.
 - The rest of the contract (stop tolerant of a missing sentinel/`TRUN#`, edits never reopen or move an entry,
