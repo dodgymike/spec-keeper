@@ -1772,7 +1772,8 @@ class DynamoBackend:
         repeated or racing close can never move an end that is already set."""
         end, is_cap = T.close_at(_dt(it["started_at"]), at)
         expr = "SET ended_at = :e, updated_at = :u, #v = #v + :one"
-        vals = {":e": K.interval_ts(end), ":u": K.interval_ts(at), ":one": 1}
+        vals = {":e": K.interval_ts(end), ":u": K.interval_ts(at), ":one": 1,
+                ":rv_v": it["version"]}
         if is_cap:
             expr += ", #src = :cap"
             vals[":cap"] = "cap"
@@ -1784,7 +1785,13 @@ class DynamoBackend:
             "Key": {"PK": _ser.serialize(K.pk(slug)),
                     "SK": _ser.serialize(K.time_entry_sk(it["public_id"]))},
             "UpdateExpression": expr,
-            "ConditionExpression": "attribute_exists(PK) AND attribute_not_exists(ended_at)",
+            # TIME-5 (reliability P2-1): AND the version as read, so an edit
+            # of ``started_at`` landing after the read cancels this close (the
+            # caller re-reads and retries) instead of committing an end
+            # computed from the stale start (an uncapped or negative span).
+            # Postgres has the same guarantee from the entry's row lock.
+            "ConditionExpression": "attribute_exists(PK) AND attribute_not_exists(ended_at)"
+                                   " AND #v = :rv_v",
             "ExpressionAttributeNames": names,
             "ExpressionAttributeValues": self._av(vals),
         }}
@@ -3100,7 +3107,15 @@ class DynamoBackend:
             pubid = cand["public_id"]
             failed_at_version = None
             last_transient = None
-            for _attempt in range(_CLAIM_CANDIDATE_ATTEMPTS):
+            # TIME-5 (reliability P2-2): a cancellation caused ONLY by a timer
+            # action (a concurrent timer write moved TRUN#/a sentinel/an entry)
+            # says nothing about this candidate, so it retries on its own
+            # bounded budget (``timers.START_ATTEMPTS``) instead of spending the
+            # candidate's attempts and silently handing a human the NEXT task.
+            _attempt = -1
+            timer_losses = 0
+            while (_attempt + 1) - timer_losses < _CLAIM_CANDIDATE_ATTEMPTS:
+                _attempt += 1
                 if idem is not None:
                     # Keyed: the stored body needs notes + commits BEFORE the
                     # write, so read the whole task partition strongly.
@@ -3205,8 +3220,9 @@ class DynamoBackend:
                                                       clock.interval))
                 # TIME-5: a person claiming a todo task starts their timer
                 # (a reclaim stays in_progress and starts nothing). LAST, after
-                # the idempotency main record at index 2. A cancellation here
-                # reads as transient below (index 0 did not fail) and retries.
+                # the idempotency main record at index 2. A cancellation at
+                # one of these indexes alone retries on its own budget below.
+                timer_from = len(actions)
                 actions.extend(self._timer_status_actions(
                     slug, {"public_id": project_pubid}, fresh,
                     TaskStatus.in_progress, T.now()))
@@ -3220,6 +3236,15 @@ class DynamoBackend:
                             raise _IdemReplay(replay) from exc
                     reasons = getattr(exc, "cancellation_reasons", None) or []
                     code = reasons[0].get("Code") if reasons else _CCF
+                    codes = [(r or {}).get("Code") for r in reasons]
+                    if (code != _CCF and _CCF in codes[timer_from:]
+                            and _CCF not in codes[:timer_from]
+                            and timer_losses < T.START_ATTEMPTS):
+                        timer_losses += 1
+                        failed_at_version = None
+                        last_transient = None
+                        _txn_backoff(min(timer_losses, 4))
+                        continue
                     # A failed condition at this version: re-read once — a
                     # concurrent edit (version moved) is retried, a lost race
                     # (status moved) or a still-live lease breaks out above.

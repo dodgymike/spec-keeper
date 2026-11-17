@@ -114,8 +114,13 @@ def test_agents_never_start_timers(app, client, project, human):
     human["sub"] = None
     task = _task(client)
     assert client.post(f"{BASE}/claim-next", json={"agent": "a1"}).status_code == 200
-    assert _status(client, _task(client), "in_progress").status_code == 200
-    assert _entries(app, task) == []
+    second = _task(client)
+    assert _status(client, second, "in_progress").status_code == 200
+    third = _task(client)
+    assert client.post(f"{BASE}/{third}/release",
+                       json={"reset_to": "in_progress"}).status_code == 200
+    for t in (task, second, third):
+        assert _entries(app, t) == []
 
 
 def test_reclaim_and_noop_start_nothing(app, client, project, human):
@@ -341,23 +346,17 @@ class _noop:
         return False
 
 
-@pytest.mark.parametrize("if_match", [False, True])
-def test_dynamodb_lost_timer_condition_is_retried_never_412(app, client, project,
-                                                           human, monkeypatch,
-                                                           if_match):
-    """A cancellation AT A TIMER INDEX (a start moved TRUN#) is not the
-    caller's conflict: re-read and retry, with or without If-Match."""
-    if app._backend != "dynamodb":
-        pytest.skip("DynamoDB cancellation classification")
+def _lose_timer_index_once(app, monkeypatch, *, min_actions):
+    """Cancel the next transaction of at least ``min_actions`` actions with a
+    ConditionalCheckFailed at its LAST index only (a timer action: they always
+    go last), as a concurrent start moving TRUN# would."""
     import app.storage.dynamo as dyn
-    task, other = _two_runners(app, client, human)
-    cur = client.get(f"{BASE}/{task}").get_json()
     real = app.storage._transact_raw
     fired = []
 
     def lose_once(actions):
-        if not fired and len(actions) > 4:
-            fired.append(1)
+        if not fired and len(actions) >= min_actions:
+            fired.append(len(actions))
             exc = dyn.Conflict("transaction condition failed")
             exc.cancellation_reasons = [{"Code": "None"}] * (len(actions) - 1) + [
                 {"Code": "ConditionalCheckFailed"}]
@@ -366,11 +365,108 @@ def test_dynamodb_lost_timer_condition_is_retried_never_412(app, client, project
 
     monkeypatch.setattr(app.storage, "_transact_raw", lose_once)
     monkeypatch.setattr(dyn, "_txn_backoff", lambda attempt: None)
+    return fired
+
+
+@pytest.mark.parametrize("path", ["status", "patch", "release", "complete",
+                                  "supersede"])
+@pytest.mark.parametrize("if_match", [False, True])
+def test_dynamodb_lost_timer_condition_is_retried_never_412(app, client, project,
+                                                           human, monkeypatch,
+                                                           if_match, path):
+    """A cancellation AT A TIMER INDEX (a start moved TRUN#) is not the
+    caller's conflict: re-read and retry, with or without If-Match, on every
+    path that stops timers; never 412, lease_not_held or already_complete."""
+    if app._backend != "dynamodb":
+        pytest.skip("DynamoDB cancellation classification")
+    task, other = _two_runners(app, client, human)
+    human["sub"] = None                       # an agent moves it
+    cur = client.get(f"{BASE}/{task}").get_json()
+    src = _task(client) if path == "supersede" else None
+    fired = _lose_timer_index_once(app, monkeypatch, min_actions=5)
     headers = {"If-Match": f'"v{cur["version"]}"'} if if_match else {}
-    r = _status(client, task, "blocked", **headers)
-    assert r.status_code == 200, r.get_json()
-    assert fired and r.get_json()["version"] == cur["version"] + 1
+    if path == "status":
+        r = _status(client, task, "blocked", **headers)
+    elif path == "patch":
+        r = client.patch(f"{BASE}/{task}", json={"status": "blocked"}, headers=headers)
+    elif path == "release":
+        r = client.post(f"{BASE}/{task}/release", json={"reset_to": "todo"},
+                        headers=headers)
+    elif path == "complete":
+        r = client.post(f"{BASE}/{task}/complete", json={}, headers=headers)
+    else:
+        r = client.post(f"{BASE}/{src}/relations",
+                        json={"target": task, "kind": "supersedes"})
+    assert r.status_code in (200, 201), r.get_json()
+    assert fired
+    after = client.get(f"{BASE}/{task}").get_json()
+    assert after["version"] == cur["version"] + 1          # one bump, not two
     assert _live(app, task) == []
+
+
+def test_dynamodb_human_claim_keeps_its_candidate_after_timer_losses(
+        app, client, project, human, monkeypatch):
+    """Reliability P2-2: timer-only cancellations on a human's claim retry the
+    SAME candidate on their own budget; they never hand over the next task
+    and never 503 while the candidate is winnable."""
+    if app._backend != "dynamodb":
+        pytest.skip("DynamoDB cancellation classification")
+    import app.storage.dynamo as dyn
+    best = _task(client, priority="P0")
+    _task(client, priority="P3")
+    real = app.storage._transact_raw
+    fired = []
+
+    def lose(actions):
+        # the claim transaction carries the timer start (sentinel, entry,
+        # TRUN#) after update/change/event/interval
+        if len(fired) < dyn._CLAIM_CANDIDATE_ATTEMPTS + 2 and len(actions) >= 6:
+            fired.append(1)
+            exc = dyn.Conflict("transaction condition failed")
+            exc.cancellation_reasons = [{"Code": "None"}] * (len(actions) - 1) + [
+                {"Code": "ConditionalCheckFailed"}]
+            raise exc
+        return real(actions)
+
+    monkeypatch.setattr(app.storage, "_transact_raw", lose)
+    monkeypatch.setattr(dyn, "_txn_backoff", lambda attempt: None)
+    r = client.post(f"{BASE}/claim-next", json={"agent": "board"})
+    assert r.status_code == 200, r.get_json()
+    assert r.get_json()["public_id"] == best
+    assert len(fired) == dyn._CLAIM_CANDIDATE_ATTEMPTS + 2
+    assert _running(app, human["sub"]).task_pubid == best
+
+
+def test_dynamodb_stopper_never_closes_from_a_stale_start(app, client, project,
+                                                         human, monkeypatch):
+    """Reliability P2-1: an edit of a running entry's started_at landing
+    between the stopper's read and its commit cancels the close (version
+    guard), and the retry closes from the NEW start: capped, never an
+    uncapped or negative span. Postgres gets this from the entry row lock."""
+    if app._backend != "dynamodb":
+        pytest.skip("the race window exists only on DynamoDB")
+    import app.storage.dynamo as dyn
+    task = _task(client)
+    assert _status(client, task, "in_progress").status_code == 200
+    run = _running(app, human["sub"])
+    new_start = run.started_at - timedelta(hours=20)
+    real = app.storage._transact_raw
+    fired = []
+
+    def edit_then_commit(actions):
+        if not fired and len(actions) >= 5:
+            fired.append(1)
+            _call(app, "update_time_entry", SLUG, run.public_id,
+                  {"started_at": new_start}, expected_version=run.version)
+        return real(actions)
+
+    monkeypatch.setattr(app.storage, "_transact_raw", edit_then_commit)
+    monkeypatch.setattr(dyn, "_txn_backoff", lambda attempt: None)
+    assert _status(client, task, "blocked").status_code == 200
+    closed = _call(app, "get_time_entry", SLUG, run.public_id)
+    assert fired and closed.started_at == new_start
+    assert closed.source == "cap"
+    assert closed.ended_at == new_start + timedelta(hours=T.DEFAULT_TIMER_MAX_HOURS)
 
 
 def test_start_racing_complete_leaves_no_timer_running(app, client, project, human):

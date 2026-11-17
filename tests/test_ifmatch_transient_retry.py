@@ -55,10 +55,10 @@ def _inject(app, monkeypatch, code, times, before_raise=None):
     orig = storage._transact
     seen = {"n": 0, "passthrough": False}
 
-    def fake(puts):
+    def fake(puts, raw=()):
         item = puts[0][0]
         if seen["passthrough"] or item.get("type") != "task":
-            return orig(puts)
+            return orig(puts, raw)
         seen["n"] += 1
         if seen["n"] <= times:
             if before_raise is not None and seen["n"] == 1:
@@ -71,7 +71,7 @@ def _inject(app, monkeypatch, code, times, before_raise=None):
             exc.cancellation_reasons = (
                 [{"Code": code}] + [{"Code": "None"}] * (len(puts) - 1))
             raise exc
-        return orig(puts)
+        return orig(puts, raw)
     monkeypatch.setitem(vars(storage), "_transact", fake)
     return seen
 

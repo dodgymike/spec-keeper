@@ -3617,9 +3617,16 @@ Decided by: feature-runner, with reviewer, security, data-reviewer and reliabili
     - complete: the fresh re-read finds nothing of the caller's.
     - claim: index 0 did not fail, so it retries as transient.
     - supersede: a new `timer_lost` term.
+- **Gate fixes (reliability P2-1, P2-2).**
+  - A DynamoDB entry close is now conditioned on the entry `version` as read. Before this, an edit of a running
+    entry's `started_at` landing between the stopper's read and its commit closed it from the stale start, giving an
+    uncapped or negative span. Now the close cancels and the path re-reads. Postgres has the same guarantee from the
+    entry row lock.
+  - A human's claim whose cancellation comes ONLY from timer actions retries the same candidate on its own budget
+    (`timers.START_ATTEMPTS`). It no longer spends the candidate's 3 attempts and hands over the next task.
 - **Worst-case transaction, measured on DynamoDB Local.**
   - complete with a commit and 10 runners is 26 items: task, commit, event, change, interval, 10 closes, 10
-    sentinel deletes, TRUN#.
+    sentinel deletes, TRUN#. Supersede is 27 (data-reviewer).
   - A keyed claim that switches from another project stays far below 100.
   - Every path leaving `in_progress` now costs one extra ConsistentRead of `TRUN#` and a ConditionCheck, even with
     no timers.
@@ -3627,3 +3634,6 @@ Decided by: feature-runner, with reviewer, security, data-reviewer and reliabili
   - The per-project `timer_rules` setting from the task's acceptance text. It needs a migration and a project schema
     field; this task ships the H10 defaults as the only rules.
   - Import. A task imported out of `in_progress` does not stop its timers yet.
+  - Parity gap, pre-existing from TIME-3 delete and now on every move off `in_progress` (data-reviewer P2-1):
+    DynamoDB's stopper refuses with 503 when a task has more than 10 running entries, while Postgres closes them all.
+    Only copy or import can produce that state.
