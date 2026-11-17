@@ -14,8 +14,10 @@ Manager secret every agent signs in from — authoritative for Terraform-managed
 agents) OR is an **enrolled agent** (a row in the agent-enrollments table, whose
 deterministic Cognito alias is re-derived exactly as ``app/blueprints/enroll.py``
 does). Roster/enrolment aliases are resolved to the immutable Cognito ``sub`` via
-``AdminGetUser`` and matched on ``sub`` as well as alias, so an agent cannot
-dodge the match by renaming itself.
+``AdminGetUser`` and matched on ``sub`` as well as alias. The pool signs in by
+e-mail, so an agent that rewrites its own e-mail stops resolving under its alias:
+every roster entry and every REDEEMED enrolment that does not resolve is
+reported, and ``--apply`` refuses while any remain (it never guesses).
 
 Every other user is a human CANDIDATE, and is ADDED only if all of these hold:
 
@@ -23,8 +25,9 @@ Every other user is a human CANDIDATE, and is ADDED only if all of these hold:
 - already holds a permission group (admin/write/read) — a pending user is
   skipped, because ``/approve`` with ``human: true`` marks it;
 - ``email_verified`` is true — a user that changed its own e-mail
-  (``UpdateUserAttributes``) loses verification, so an agent that renamed itself
-  out of the roster's alias lands here, not in the ADD list;
+  (``UpdateUserAttributes``) loses verification until it proves the new
+  mailbox (defence in depth only; the unresolved-alias refusal is the real
+  guard against a renamed agent);
 - its e-mail is NOT on the synthetic agent domain. This never DECIDES "human";
   it only refuses to auto-mark an identity that looks like an agent but is
   absent from both agent sources (an inconsistency a human must look at).
@@ -35,9 +38,12 @@ Flags / safety
 --------------
 - Dry-run by DEFAULT: prints every user it WOULD add, and why, and every skip.
   Writes nothing. ``--apply`` is required to call ``AdminAddUserToGroup``.
-- ``--apply`` refuses (exit 2) if any roster entry cannot be resolved to a pool
-  user (the agent list would be incomplete) or the marker group does not exist
-  yet (apply the Terraform first).
+- ``--apply`` refuses (exit 2) if any roster entry or redeemed enrolment cannot
+  be resolved to a pool user (the agent list would be incomplete) or the marker
+  group does not exist yet (apply the Terraform first).
+- Output names users by Cognito username (a sub UUID) and a masked e-mail whose
+  domain is still shown: keep it on the operator console, never paste it into
+  AGENT_LOG.md or a task note.
 - Idempotent: users already in the marker group are skipped; re-runs are no-ops.
 - Read-only on the secret: only each roster record's ``username`` is read. No
   password, token, or secret value is ever printed. E-mails are masked and the
@@ -137,8 +143,8 @@ def roster_aliases(secret: dict) -> dict[str, str]:
 
 
 # Mirrors app/blueprints/enroll.py (_sanitize_localpart / _provisioned_username /
-# _DIGEST_HEX / _LOCALPART_MAX) and admin._hash. tests/test_backfill_humans.py
-# pins this copy against the real function so it cannot drift.
+# _DIGEST_HEX / _LOCALPART_MAX) and admin._hash. tests/test_human_marker.py
+# (test_enrolled_alias_matches_server_derivation) pins this copy so it cannot drift.
 _LOCALPART_MAX = 20
 _DIGEST_HEX = 16
 
@@ -160,9 +166,12 @@ def enrolled_alias(agent_name: str, project_slug: str, domain: str) -> str:
     ).lower()
 
 
-def enrollment_aliases(rows, domain: str) -> set[str]:
+def enrollment_aliases(rows, domain: str, *, redeemed_only: bool = False) -> set[str]:
+    """Derived Cognito aliases for enrolment rows (``redeemed_only``: status=used)."""
     out: set[str] = set()
     for it in rows or []:
+        if redeemed_only and it.get("status") != "used":
+            continue
         name, slug = it.get("agent_name"), it.get("project_slug")
         if name and slug:
             out.add(enrolled_alias(str(name), str(slug), domain))
@@ -227,7 +236,10 @@ def scan_enrollments(table_name: str) -> list[dict]:
     import boto3
 
     table = boto3.resource("dynamodb", region_name=REGION).Table(table_name)
-    kwargs = {"ProjectionExpression": "agent_name, project_slug"}
+    kwargs = {
+        "ProjectionExpression": "agent_name, project_slug, #s",
+        "ExpressionAttributeNames": {"#s": "status"},  # reserved word
+    }
     rows: list[dict] = []
     while True:
         resp = table.scan(**kwargs)
@@ -237,13 +249,49 @@ def scan_enrollments(table_name: str) -> list[dict]:
         kwargs["ExclusiveStartKey"] = resp["LastEvaluatedKey"]
 
 
-def resolve_sub(idp, alias: str) -> str | None:
-    """Cognito ``sub`` for a sign-in alias, or None if no such user."""
+def resolve_sub(idp, alias: str, pool_id: str | None = None) -> str | None:
+    """Cognito ``sub`` for a sign-in alias, or None if no such user. Any other
+    error (throttle, auth) propagates: the run aborts before any write."""
+    from botocore.exceptions import ClientError
+
     try:
-        got = idp.admin_get_user(UserPoolId=POOL_ID, Username=alias)
-    except idp.exceptions.UserNotFoundException:
-        return None
+        got = idp.admin_get_user(UserPoolId=pool_id or POOL_ID, Username=alias)
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") == "UserNotFoundException":
+            return None
+        raise
     return _attrs(got, "UserAttributes").get("sub")
+
+
+def resolve_agents(idp, roster: dict[str, str], enroll_rows, domain: str,
+                   pool_id: str | None = None):
+    """Resolve every agent alias to its immutable ``sub``.
+
+    Returns ``(agent_subs, agent_aliases, unresolved)``. ``unresolved`` lists every
+    alias that SHOULD name a live pool user but does not: every roster entry and
+    every REDEEMED enrolment (status=used). The pool signs in by e-mail, so an
+    agent that rewrote its e-mail no longer resolves under its alias and would
+    otherwise fall through to the human checks; ``--apply`` refuses while this
+    list is non-empty. An unredeemed enrolment has no user yet, so its ``None``
+    is expected and not reported."""
+    redeemed = enrollment_aliases(enroll_rows, domain, redeemed_only=True)
+    every_enrolled = enrollment_aliases(enroll_rows, domain)
+    agent_aliases = set(roster.values()) | every_enrolled
+    agent_subs: set[str] = set()
+    unresolved: list[str] = []
+    for key, alias in sorted(roster.items()):
+        sub = resolve_sub(idp, alias, pool_id)
+        if sub:
+            agent_subs.add(sub)
+        else:
+            unresolved.append(f"roster entry {key!r}")
+    for alias in sorted(every_enrolled):
+        sub = resolve_sub(idp, alias, pool_id)
+        if sub:
+            agent_subs.add(sub)
+        elif alias in redeemed:
+            unresolved.append(f"redeemed enrolment {alias.split('@', 1)[0]!r}")
+    return agent_subs, agent_aliases, unresolved
 
 
 def list_users(idp) -> list[dict]:
@@ -288,28 +336,16 @@ def main(argv=None) -> int:
     idp = boto3.client("cognito-idp", region_name=REGION)
     try:
         roster = roster_aliases(load_secret(SECRET_ID))
-        enrolled = enrollment_aliases(scan_enrollments(ENROLLMENTS_TABLE), AGENT_DOMAIN)
+        rows = scan_enrollments(ENROLLMENTS_TABLE)
     except Exception as exc:  # noqa: BLE001 - generic: never surface secret material
         print(f"ERROR: could not load the agent lists ({type(exc).__name__}).", file=sys.stderr)
         return 2
 
-    agent_aliases = set(roster.values()) | enrolled
-    agent_subs: set[str] = set()
-    unresolved: list[str] = []
-    for key, alias in sorted(roster.items()):
-        sub = resolve_sub(idp, alias)
-        if sub:
-            agent_subs.add(sub)
-        else:
-            unresolved.append(key)
-    for alias in sorted(enrolled):
-        sub = resolve_sub(idp, alias)  # None is normal: an unredeemed enrolment
-        if sub:
-            agent_subs.add(sub)
-    print(f"Agents: roster={len(roster)} (unresolved={len(unresolved)}) "
-          f"enrolled-aliases={len(enrolled)} resolved-subs={len(agent_subs)}")
-    for key in unresolved:
-        print(f"  ! roster entry {key!r} has no pool user under its alias")
+    agent_subs, agent_aliases, unresolved = resolve_agents(idp, roster, rows, AGENT_DOMAIN)
+    print(f"Agents: roster={len(roster)} enrolment-rows={len(rows)} "
+          f"resolved-subs={len(agent_subs)} unresolved={len(unresolved)}")
+    for what in unresolved:
+        print(f"  ! {what} has no pool user under its alias (renamed e-mail? deleted?)")
 
     decisions = classify(
         list_users(idp), agent_subs=agent_subs, agent_aliases=agent_aliases,
@@ -326,7 +362,8 @@ def main(argv=None) -> int:
         print(f"\nDRY-RUN: nothing written. --apply would add {len(to_add)} user(s).")
         return 0
     if unresolved:
-        print("\nREFUSING --apply: unresolved roster entries (the agent list is incomplete).",
+        print("\nREFUSING --apply: unresolved roster/redeemed-enrolment aliases (the "
+              "agent list is incomplete; resolve them by hand first).",
               file=sys.stderr)
         return 2
     try:

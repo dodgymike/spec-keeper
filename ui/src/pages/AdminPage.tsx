@@ -370,11 +370,17 @@ function UsersPanel({ state, onChanged }: { state: UsersState; onChanged: () => 
                         <button
                           type="button"
                           disabled={isRowBusy}
+                          aria-label={`Approve ${u.email ?? u.username} as a person`}
                           onClick={() =>
                             // human: true — this panel lists humans only; it is the
                             // dashboard path that adds the spec-humans marker (53e2f746).
-                            void run(u.username, `Approved ${u.username}`, () =>
-                              approveUser(u.username, { human: true }),
+                            // Confirmed because the panel's isAgent filter is e-mail-based
+                            // and an agent can rewrite its own e-mail.
+                            void run(
+                              u.username,
+                              `Approved ${u.username}`,
+                              () => approveUser(u.username, { human: true }),
+                              `Approve ${u.email ?? u.username} as a person? Grants spec-readers and adds spec-humans.`
                             )
                           }
                         >

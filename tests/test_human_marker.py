@@ -114,8 +114,13 @@ def test_jwt_end_to_end_marker_read_from_verified_token(cognito_app, rsa_key, _p
 # --------------------------------------------------------------------------- #
 # approve path
 # --------------------------------------------------------------------------- #
+def _add_person(fake, name, *, groups=(), verified=True):
+    fake.add_user(name, email=name, groups=groups)
+    fake.users[name]["attributes"]["email_verified"] = "true" if verified else "false"
+
+
 def test_approve_human_true_adds_marker_first(fake_cognito):
-    fake_cognito.add_user("h@x.io", email="h@x.io", groups=[])
+    _add_person(fake_cognito, "h@x.io")
     app = tau._app(COGNITO_USER_POOL_ID=tau.POOL_ID)
     r = app.test_client().post(
         "/api/v1/admin/users/h@x.io/approve", json={"group": "spec-writers", "human": True}
@@ -136,11 +141,12 @@ def test_approve_default_does_not_mark_human(fake_cognito):
     assert r.status_code == 204
     assert fake_cognito.users["bot@x.io"]["groups"] == {"spec-writers"}
     r = app.test_client().post("/api/v1/admin/users/bot@x.io/approve", json={"human": False})
+    assert r.status_code == 204
     assert "spec-humans" not in fake_cognito.users["bot@x.io"]["groups"]
 
 
 def test_approve_human_is_idempotent(fake_cognito):
-    fake_cognito.add_user("h@x.io", email="h@x.io", groups=[])
+    _add_person(fake_cognito, "h@x.io")
     app = tau._app(COGNITO_USER_POOL_ID=tau.POOL_ID)
     for _ in range(2):
         r = app.test_client().post("/api/v1/admin/users/h@x.io/approve", json={"human": True})
@@ -149,7 +155,7 @@ def test_approve_human_is_idempotent(fake_cognito):
 
 
 def test_group_field_cannot_name_the_marker(fake_cognito):
-    fake_cognito.add_user("h@x.io", email="h@x.io", groups=[])
+    _add_person(fake_cognito, "h@x.io")
     app = tau._app(COGNITO_USER_POOL_ID=tau.POOL_ID)
     r = app.test_client().post(
         "/api/v1/admin/users/h@x.io/approve", json={"group": "spec-humans"}
@@ -160,7 +166,7 @@ def test_group_field_cannot_name_the_marker(fake_cognito):
 
 def test_approve_refuses_marker_that_names_a_permission_group(fake_cognito):
     """AUTH_GROUP_HUMAN=spec-admins must not turn `human: true` into a promote."""
-    fake_cognito.add_user("h@x.io", email="h@x.io", groups=[])
+    _add_person(fake_cognito, "h@x.io")
     app = tau._app(COGNITO_USER_POOL_ID=tau.POOL_ID, AUTH_GROUP_HUMAN="spec-admins")
     r = app.test_client().post("/api/v1/admin/users/h@x.io/approve", json={"human": True})
     assert r.status_code == 500
@@ -332,3 +338,118 @@ def test_cli_refuses_marker_naming_a_permission_group():
 def test_cli_help_needs_no_config():
     r = _run({}, "--help")
     assert r.returncode == 0 and "--apply" in r.stdout
+
+
+def test_approve_human_refuses_unverified_email(fake_cognito):
+    """An account that rewrote its own e-mail lost verification: never mark it."""
+    _add_person(fake_cognito, "renamed@x.io", verified=False)
+    app = tau._app(COGNITO_USER_POOL_ID=tau.POOL_ID)
+    r = app.test_client().post("/api/v1/admin/users/renamed@x.io/approve", json={"human": True})
+    assert r.status_code == 409
+    assert fake_cognito.users["renamed@x.io"]["groups"] == set()
+    # Approving WITHOUT the marker still works for it.
+    r = app.test_client().post("/api/v1/admin/users/renamed@x.io/approve", json={})
+    assert r.status_code == 204
+    assert fake_cognito.users["renamed@x.io"]["groups"] == {"spec-readers"}
+
+
+def test_approve_human_503_when_marker_group_missing(fake_cognito, monkeypatch):
+    from botocore.exceptions import ClientError
+    _add_person(fake_cognito, "h@x.io")
+    real = fake_cognito.admin_add_user_to_group
+
+    def add(UserPoolId, Username, GroupName):
+        if GroupName == "spec-humans":
+            raise ClientError({"Error": {"Code": "ResourceNotFoundException"}},
+                              "AdminAddUserToGroup")
+        return real(UserPoolId, Username, GroupName)
+
+    monkeypatch.setattr(fake_cognito, "admin_add_user_to_group", add)
+    app = tau._app(COGNITO_USER_POOL_ID=tau.POOL_ID)
+    r = app.test_client().post("/api/v1/admin/users/h@x.io/approve", json={"human": True})
+    assert r.status_code == 503
+    assert fake_cognito.users["h@x.io"]["groups"] == set()
+
+
+def test_approve_partial_failure_leaves_user_pending_and_retry_converges(fake_cognito, monkeypatch):
+    from botocore.exceptions import ClientError
+    _add_person(fake_cognito, "h@x.io")
+    real = fake_cognito.admin_add_user_to_group
+    state = {"fail": True}
+
+    def add(UserPoolId, Username, GroupName):
+        if GroupName == "spec-readers" and state["fail"]:
+            raise ClientError({"Error": {"Code": "TooManyRequestsException"}},
+                              "AdminAddUserToGroup")
+        return real(UserPoolId, Username, GroupName)
+
+    monkeypatch.setattr(fake_cognito, "admin_add_user_to_group", add)
+    app = tau._app(COGNITO_USER_POOL_ID=tau.POOL_ID)
+    c = app.test_client()
+    r = c.post("/api/v1/admin/users/h@x.io/approve", json={"human": True})
+    assert r.status_code == 500
+    assert fake_cognito.users["h@x.io"]["groups"] == {"spec-humans"}
+    assert c.get("/api/v1/admin/users").get_json()[0]["status"] == "pending"
+    state["fail"] = False
+    assert c.post("/api/v1/admin/users/h@x.io/approve", json={"human": True}).status_code == 204
+    assert fake_cognito.users["h@x.io"]["groups"] == {"spec-readers", "spec-humans"}
+
+
+@pytest.mark.parametrize("action", ["block", "reject"])
+def test_block_and_reject_strip_the_marker(fake_cognito, action):
+    _add_person(fake_cognito, "h@x.io", groups=["spec-writers", "spec-humans"])
+    app = tau._app(COGNITO_USER_POOL_ID=tau.POOL_ID)
+    r = app.test_client().post(f"/api/v1/admin/users/h@x.io/{action}")
+    assert r.status_code == 204
+    assert fake_cognito.users["h@x.io"]["groups"] == set()
+
+
+# --------------------------------------------------------------------------- #
+# backfill: live alias resolution (resolve_agents) against a fake pool
+# --------------------------------------------------------------------------- #
+class _FakeIdp:
+    def __init__(self, by_alias):
+        self.by_alias = by_alias  # alias -> sub
+
+    def admin_get_user(self, UserPoolId, Username):
+        from botocore.exceptions import ClientError
+        if Username not in self.by_alias:
+            raise ClientError({"Error": {"Code": "UserNotFoundException"}}, "AdminGetUser")
+        return {"Username": self.by_alias[Username],
+                "UserAttributes": [{"Name": "sub", "Value": self.by_alias[Username]}]}
+
+
+def test_resolve_agents_reports_renamed_redeemed_enrolment():
+    """A REDEEMED enrolled agent whose alias no longer resolves (it rewrote its
+    e-mail) must be reported, so --apply refuses; an UNREDEEMED one is normal."""
+    redeemed = {"agent_name": "renamer", "project_slug": "p1", "status": "used"}
+    pending = {"agent_name": "later", "project_slug": "p1", "status": "active"}
+    ok = {"agent_name": "fine", "project_slug": "p1", "status": "used"}
+    roster = {"spec-keeper": "spec-keeper@agents.spec-server.internal"}
+    idp = _FakeIdp({
+        "spec-keeper@agents.spec-server.internal": "sub-keeper",
+        bh.enrolled_alias("fine", "p1", _DOMAIN): "sub-fine",
+        # "renamer" absent: renamed itself away from its alias.
+    })
+    subs, aliases, unresolved = bh.resolve_agents(
+        idp, roster, [redeemed, pending, ok], _DOMAIN, pool_id="p")
+    assert subs == {"sub-keeper", "sub-fine"}
+    assert len(unresolved) == 1 and "renamer" in unresolved[0]
+    assert bh.enrolled_alias("later", "p1", _DOMAIN) in aliases
+
+
+def test_resolve_agents_reports_unresolved_roster_entry():
+    subs, _, unresolved = bh.resolve_agents(
+        _FakeIdp({}), {"gone": "gone@agents.spec-server.internal"}, [], _DOMAIN, pool_id="p")
+    assert subs == set() and unresolved == ["roster entry 'gone'"]
+
+
+def test_resolve_sub_propagates_non_notfound_errors():
+    from botocore.exceptions import ClientError
+
+    class _Throttled:
+        def admin_get_user(self, **kw):
+            raise ClientError({"Error": {"Code": "TooManyRequestsException"}}, "AdminGetUser")
+
+    with pytest.raises(ClientError):
+        bh.resolve_sub(_Throttled(), "x@y", pool_id="p")

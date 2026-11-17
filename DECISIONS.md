@@ -3438,3 +3438,22 @@ Sharpens the CLIENT-1 entry and `BOARDS_DEEPDIVE.md` §5. Gates: reviewer, secur
   backends. That is deliberately not idempotent, because idempotence would create an existence oracle.
 - **Attach** ConditionChecks the project META `public_id` (so it never strands an attachment under a deleted or
   re-created project) and the client not being archived. On Postgres the client row is taken `FOR SHARE`.
+## 2026-11-17 — 53e2f746: the spec-humans marker is opt-in on approve, agents come from two sources, and block strips it
+
+The human decided that an admin-assigned Cognito group `spec-humans`, read from the verified `cognito:groups`, is the
+only human-vs-agent signal. Implementation choices made under that decision:
+- **`/admin/users/{u}/approve` adds the marker only with `"human": true` (default false).** The orchestrator's brief
+  said "add it on approve". The dashboard's Agents panel re-grants unblocked agents through the same endpoint, so
+  adding it unconditionally would mark agents human. The Users panel sends `human: true` behind a confirm. The server
+  refuses `human: true` with 409 when the target's e-mail is unverified: an account that rewrote its own e-mail
+  (`UpdateUserAttributes`) loses verification, and that is how an agent would reach the e-mail-filtered Users panel.
+- **The backfill treats two sources as agents:** the agent-credentials roster and the agent-enrollments table.
+  ONBOARD-3 self-enrolled agents are not in the roster, so the brief's "not in the roster" rule alone would have marked
+  them human. Aliases are resolved to `sub`. Any roster entry or redeemed enrolment that no longer resolves blocks
+  `--apply`, because that agent may have renamed its e-mail. The agent e-mail suffix only ever holds a candidate back
+  for review; it never decides "human".
+- **Block and reject strip the marker** along with the permission groups. A wrongly marked account is then corrected
+  by block → unblock → re-approve, with no console access needed (security gate P2-2).
+- **`caller_is_human()` per auth mode:** JWT returns the group test, and false with no verified claims. `API_KEYS`
+  returns false, because a shared key carries no identity. Fully open (local dev) returns true, because open mode
+  already grants admin to anyone. Security confirmed all three.

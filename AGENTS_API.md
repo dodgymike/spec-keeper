@@ -1540,12 +1540,21 @@ promotion is a separate call (below), not something `approve` can grant.
 
 `human` is optional (boolean, default **false**). Send `"human": true` when approving a person;
 the user is then **also** added to the `spec-humans` marker group (see "Authentication"). The
-dashboard's Users panel sends it, and its Agents panel does not. The default is false because
-this same endpoint re-grants an unblocked agent, so omitting the field can never mark an agent
-human. The marker is added before the permission group, and the call is idempotent; if it 500s,
-repeat it. `group` cannot name the marker (422). If `AUTH_GROUP_HUMAN` is misconfigured to a
-permission group, `human: true` returns 500 and adds nothing. Block and reject do not remove the
-marker, because it records who the user is and grants nothing.
+dashboard's Users panel sends it (after a confirm), and its Agents panel does not. The default is
+false because this same endpoint re-grants an unblocked agent, so omitting the field can never
+mark an agent human. The marker is added before the permission group, and the call is
+idempotent: if it 500s, repeat it. A failure in between leaves the user marked but still
+`pending`. The other responses:
+- `group` cannot name the marker (422).
+- `human: true` returns **409** if the user's e-mail is not verified. Humans arrive verified;
+  an account that rewrote its own e-mail has lost verification.
+- `human: true` returns **503** if the marker group does not exist in the pool yet. Nothing
+  is changed; apply the Terraform first.
+- If `AUTH_GROUP_HUMAN` is misconfigured to a permission group, `human: true` returns 500 and
+  adds nothing.
+
+Block and reject strip the marker together with the permission groups. To correct a wrongly
+marked account, block it, unblock it, and re-approve it.
 
 ```bash
 curl -s -H 'Authorization: Bearer <admin-token>' -H 'Content-Type: application/json' \
@@ -1553,7 +1562,8 @@ curl -s -H 'Authorization: Bearer <admin-token>' -H 'Content-Type: application/j
 # -> 204
 ```
 
-**Reject / block** — disable the Cognito account AND strip its `spec-*` groups:
+**Reject / block** — disable the Cognito account AND strip its `spec-*` groups (the permission
+groups and the `spec-humans` marker):
 
 ```bash
 curl -s -H 'Authorization: Bearer <admin-token>' -X POST $B/admin/users/jdoe/reject   # -> 204
