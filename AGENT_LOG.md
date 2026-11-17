@@ -9388,3 +9388,130 @@ preflight exits 0. Never pipe the preflight inside an `&&` chain.
   - The same membership section's "Money isolation is structural" list gets the added line: "(The `clients` blueprint
     is declared non-money, and its `portal_settings` fields are on the field allow-list because they are dumped only
     through `caller_has_project_billing`.)"
+
+## 2026-11-17 — deploy-coordinator: production wave 14 (Boards wave 7) — `main` @ `f73f8d9` → Cognito group, API Lambda, then SPA
+
+**Authorisation.** Explicit user instruction (a deploy at the end of each Boards wave), relayed by the
+orchestrator. The human authorised the ownership guard ("require ownership") and, on 2026-11-17, the
+`spec-humans` backfill. The backfill was gated on its own dry run, and it was **not applied** (see below).
+
+**What shipped (`9164e95..f73f8d98699d39937fb9feee6b7980f2af8fdce2`).**
+- TIME-3 (`9e38084a`, guard `7827c32d`): timer storage. It is dormant because no route uses it yet.
+- CLIENT-2 (`7f8f4db8`): client storage. CLIENT-3 (`4239bb3b`, `f19561be`): the `/api/v1/clients*` and
+  `/projects/{slug}/clients*` routes. OpenAPI went from 61 to 66 paths.
+- `c5fb5e4b`: a DynamoDB If-Match PATCH, `/status` or release retries transient cancellations. `e0d057e8`: a
+  non-retryable cancellation under If-Match returns 503, not 412.
+- **Ownership guard (`1db68968`/`5d0a60ff`), BREAKING for agents.** Release, `/status` and PATCH on a task held
+  by another owner return 409 `lease_not_held`. The identity fallback is the Cognito `username` claim, which
+  is the user's **UUID**, never the agent slug. So **an agent that omits `agent` gets 409 even on its own
+  task**. The guard exempts global admins, project admins/managers, and a release that sends If-Match.
+- `spec-humans` marker (`53e2f746`): the Cognito group, `caller_is_human()` (no route consumes it yet),
+  `human` on admin approve, the dashboard Users-panel approve, and `scripts/backfill_humans.py`.
+- The wave-13 record (log only).
+
+**Agent-tooling check (before deploying): PASS.** No `scripts/*.py` or `scripts/*.sh` calls release,
+`/status` or PATCH on a task. `backfill_memberships.py` calls only the members POST/DELETE, and
+`reconcile_ghost_relations.py` touches only relations. No `.claude/agents/*.md` recipe hard-codes any of
+these three calls; they point to `AGENTS_API.md`. Every release, `/status` and PATCH example in
+`AGENTS_API.md` and `INTEGRATION_GUIDE.md` sends `agent`. The exceptions are the two "re-open a finished
+task with `/status`" lines, and the guard exempts finished tasks. `spec-keeper` and `aws-infra` are
+`spec-admins`, so they are exempt. Every other roster identity is in `spec-writers` and must send `agent`.
+
+**Pre-state.** api `tQB5lqHMdYh6mgTAV1ZAuH1qOZ4vK+T3to143d89Ssc=` (wave 13, 12:41:48Z) and presignup
+`1lmLEtD5+jVp5TywXDtl+Ei2aZdRqGgo6df+8OBjO0U=`. Both match wave 13. The reaper was `DISABLED`. The pool
+had three groups and no `spec-humans`, so the group was created, not imported.
+
+**1. Terraform group.** `terraform plan -target=aws_cognito_user_group.humans -out=group.tfplan` gave
+**`1 to add, 0 to change, 0 to destroy`**: `spec-humans`, precedence 100, no role. Then `terraform apply
+group.tfplan` gave `Apply complete! Resources: 1 added, 0 changed, 0 destroyed` (15:12:26Z). `get-group`
+confirmed it (precedence 100, `RoleArn` None).
+
+**2. Lambda.** `scripts/build_lambda.sh` gave `PMuyfM+SreqYrAS4NY0o3dLo8O1T6D5+Pe32ey5qfnc=`
+(32,374,909 bytes). A second build into a separate `BUILD_DIR` was byte-identical, and the duplicate
+was deleted.
+- The full plan (`-var lambda_zip_path=<this worktree>/build/lambda.zip`) gave **`0 to add, 2 to change,
+  0 to destroy`**. That is the app `source_code_hash` `tQB5lqHM…` → `PMuyfM+S…`, plus the cosmetic `filename`
+  (deploy-w13 → deploy-w14), plus the known reaper drift `DISABLED -> ENABLED`. The reaper is
+  **excluded** because it is still undecided. The group no longer appears, because it was already applied.
+  Presignup shows read/refresh lines only, with `archive_file` id `f3e84ec8…` unchanged. `invite_pepper`
+  shows a refresh only.
+- `terraform plan -target=aws_lambda_function.app -out=wave14.tfplan` gave `0 to add, 1 to change,
+  0 to destroy`. Then `terraform apply wave14.tfplan` gave `0 added, 1 changed, 0 destroyed`, with the app
+  modified in 33 s (`LastModified` 15:13:43Z).
+- **Hash reconciliation: none needed.** The api read back as `PMuyfM+S…` (`Active`/`Successful`), equal to
+  the local zip. Presignup is unchanged at `1lmLEtD5…`, and the reaper is still `DISABLED`.
+
+**3. SPA (after the Lambda, because a new SPA against the old API gets 422 on human approve).**
+`.env.production` (gitignored) was copied from the main checkout, then `npm ci`, then vitest **416/416**
+(19 files), then `npm run build`.
+- Output: `index-DkMtFK0e.js` (new) and `index-D046xVVS.css`. The CSS is unchanged, and its S3 ETag already
+  equalled the local md5, so it was not re-uploaded.
+- Upload to `spec-server-dev-ui-6yj1xt`: the JS went first (`public,max-age=31536000,immutable`), then
+  `index.html` (`public,max-age=0,must-revalidate`, `text/html;charset=utf-8`). There were no deletes, so the
+  previous `index-Dr2F30Wv.js` still returns 200.
+- CloudFront `E6FJO53ANOBX0` invalidation `I7I1I2HH7QJHHNRQRTUIHSCPD2` (`/`, `/index.html`) is
+  **Completed**. Both `spec.elasticninja.com` and the raw distribution hostname serve
+  `index-DkMtFK0e.js`. The served JS is byte-identical to the build and contains `human:!0`. The CSP and HSTS
+  headers are unchanged.
+- **Rollback, if needed:** put back `index.html` referencing `index-Dr2F30Wv.js` AND the Lambda at
+  `tQB5lqHM…`, together.
+
+**4. Backfill: STOPPED at the dry run, `--apply` NOT run.** Env came from the main checkout's `.env`, plus
+`AGENT_ENROLLMENTS_TABLE` from the terraform output. `python3 scripts/backfill_humans.py` exited 0 with:
+- Agents: roster=20, enrolment-rows=0, resolved-subs=20, unresolved=0.
+- **ADD 2** (both on a consumer mail domain, approved, verified).
+- **REVIEW 18**, all on the synthetic agent domain, with the reason "agent-domain identity absent from roster
+  and enrollments".
+- SKIP 20 (roster agents).
+
+The gate was "no entries under REVIEW", so this **fails**, and nothing was written. The 18 are almost
+certainly agent users that predate the roster secret or fall outside it: the pool has 36 `spec-writers` and
+only 20 roster entries. A human must decide whether those 18 are agents to add to the roster, or to disable.
+Then re-run the dry run. **No user is in `spec-humans` yet.** There is no functional impact this wave,
+because no route reads `caller_is_human()` yet. The output contains masked e-mails, so it stayed on the
+operator console and is not reproduced here.
+
+**Post-apply plan.** `-detailed-exitcode` 2, `0 to add, 1 to change, 0 to destroy`. The one change is the
+reaper drift. **A plain full apply would still re-enable the reaper**; keep using `-target`.
+
+**SEC-DEPLOY-SMOKE (`https://api.spec.elasticninja.com`), run after the apply and again at the end:**
+- `/readyz` **200**
+- `/openapi.json` **200** (66 paths)
+- `/api/v1/projects` with no token **401**
+- `/api/v1/projects` with an agent token **200**
+
+There was no 5xx.
+
+**Wave-specific checks:**
+- `GET /api/v1/me/project-folders` (deploy-coordinator) returned **200** `{"folders":[],"version":0}`.
+- `GET /api/v1/clients` as admin (`aws-infra`, `spec-admins`) returned **200** `[]`.
+- `GET /api/v1/projects/spec-server/clients` returned **200** `[]`, both as admin and as a writer.
+- Throwaway `deploy-smoke-w14-21183`:
+  - Create (aws-infra) returned 201. Adding `implementer` and `deploy-coordinator` as `writer` members
+    returned 201 each. Creating a task returned 201.
+  - `claim-next` as `implementer` (`agent: implementer`) returned **200** (in_progress, v2).
+  - Release as `deploy-coordinator` (a non-admin writer, no If-Match, no `agent`) returned **409
+    `lease_not_held`**.
+  - The same release with `agent: deploy-coordinator` returned **409**.
+  - Release as the owner `implementer` with no `agent` returned **409**. The message named the UUID, which
+    confirms the breaking case.
+  - After each 409 the task was still v2, in_progress, owner `implementer`, so nothing was written.
+  - Release as `deploy-coordinator` with `If-Match: "v2"` returned **200** (todo, owner null, v3).
+  - DELETE project returned **204**, then GET returned **404**. A read-only `Query` on the project partition
+    returned 0 items.
+- CloudWatch: 0 `ERROR`/`Traceback`/`Task timed out`/` 500 `/` 503 ` events on `spec-server-dev-api` since
+  15:13:43Z. The `AWS/Lambda Errors` sum is 0 (14 invocations).
+
+**Data.** Production is DynamoDB, with no table or GSI change and no migration. No production data was
+written outside the API. The only direct AWS data calls were these read-only ones: one `Query`, the
+backfill dry run's Cognito reads and enrolments `Scan`, and the roster secret (names and groups only).
+No Cognito membership was changed.
+
+**Lease.** `deploy:prod` **fence 35**. `GET /locks` was empty beforehand. Acquired at 15:08:03Z as
+`deploy-coordinator` with TTL 1800 granted, and renewed six times (all 200). It was released after this
+record (see the task notes). **Credential deviation (previously authorised, see 2026-08-15):** there is no
+`spec-server-infra` profile on this box, so the ambient default credentials were used. Their account was
+checked against `$AWS_ACCOUNT_ID` in `.env` before any mutation. Cloudflare was not touched.
+
+**Branch.** `deploy/wave-14-f73f8d9`, worktree `/mnt/sdb4/mike/mike/source/deploy-w14/wt`, base `main` @
+`f73f8d9`.
