@@ -478,6 +478,9 @@ class StorageBackend(Protocol):
     # VersionConflict (412) before anything is written, as for PATCH/status.
     # 3961c535: a task already in TERMINAL_STATUSES raises AlreadyComplete
     # (409 ``already_complete``), checked after If-Match, nothing written.
+    # 6bd5fecf: ``reset_to`` must be an open (non-terminal) status; validated at
+    # the API boundary by ``ReleaseIn`` (422). Callers outside the blueprint
+    # must re-check — neither adapter does.
     def release_task(self, slug: str, ident: str, reset_to: str,
                      expected_version: str | None = None) -> TaskDTO: ...
     # Heartbeat for the PER-TASK lease that ``claim-next`` takes (LOCK-10) —

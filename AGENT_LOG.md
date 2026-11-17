@@ -8866,3 +8866,24 @@ names a project that does not exist yet and is not a valid slug". `README.md` qu
   CHANGES-REQUESTED.
 - **Follow-ups:** the gates' P2/P3 findings (complete should return `_written_dto`; parity for a repeated commit_sha;
   ClientRequestToken, where the gates disagree and `6061c084` should be verified first) are filed or noted by spec-keeper.
+
+## 2026-11-17 — 6bd5fecf: release reset_to accepts only open statuses (feature-runner, storage lane, wave 5)
+
+- **Task:** `6bd5fecf-6d92-4d1a-87a1-0c09f145eefb` (P2). Human authorisation 2026-11-16: limit release reset_to to the
+  open statuses todo, in_progress, blocked and deferred; finishing a task goes through complete.
+- **Change:** `ReleaseIn.reset_to` validates against `RELEASE_RESET_VALUES` (every status not in TERMINAL_STATUSES).
+  done, superseded, cancelled or anything else gives 422 before either adapter runs, so nothing is written on either
+  backend. The `app/storage/base.py` contract comment says adapters do not re-check (defence in depth is filed as
+  `c68c11b4`).
+- **Tests:** `tests/test_release_reset_to.py` (both backends; 422 with nothing written, open statuses still work, default
+  todo, 422 before If-Match and the finished guard, OpenAPI enum pinned). Covered by the narrow stack run recorded in the
+  adde6a5b entry.
+- **Consumer surface:** `AGENTS_API.md`, section "The workflow → API mapping" (the task-operation table): the Release row now
+  lists "`reset_to` not open -> 422". Paragraph "**Release**": added "`reset_to` must be an open status ... is 422 and
+  writes nothing ... An agent giving work back should use `todo` ..." and the check order. OpenAPI: the ReleaseIn
+  reset_to enum and description.
+- **Gates (2026-11-17):** reviewer, security, data-reviewer and reliability-reviewer all APPROVE. There were no
+  CHANGES-REQUESTED. reviewer and reliability-reviewer disagree on where 401 sits in the documented check order; that is
+  filed as a docs follow-up.
+- **Follow-ups:** `db87b16f` (ownerless in_progress is never reclaimed; human decision), `c68c11b4`. spec-keeper files
+  the UI resetTo type narrowing, and the /status and release ownership gap (security P2, needs a human decision).
