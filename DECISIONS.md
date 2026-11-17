@@ -3503,6 +3503,7 @@ only human-vs-agent signal. Implementation choices made under that decision:
 - **`caller_is_human()` per auth mode:** JWT returns the group test, and false with no verified claims. `API_KEYS`
   returns false, because a shared key carries no identity. Fully open (local dev) returns true, because open mode
   already grants admin to anyone. Security confirmed all three.
+
 ## 2026-11-17 — CLIENT-3: who is a "client manager", and how the clients routes avoid an existence oracle (tasks 4239bb3b-2d0c-4374-b137-d07216863077, f19561be-ce1b-48e1-a542-c04bbb2a4918)
 
 Routes: `app/blueprints/clients.py`. Sharpens the CLIENT-2 entry above and `BOARDS_DEEPDIVE.md` §5/§6.

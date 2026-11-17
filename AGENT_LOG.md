@@ -9297,3 +9297,72 @@ deployed package set. Roll the SPA back together with the Lambda.
 meanwhile. I had piped `scripts/worktree_preflight.sh | tail`, which masked its exit code 1 behind `&&`. The commit
 was only on the branch, nothing was merged, and the branch was rebased onto `main@2b24ef6`, after which the
 preflight exits 0. Never pipe the preflight inside an `&&` chain.
+## 2026-11-17 — CLIENT-3 (+ P1 f19561be): clients HTTP routes and per-project client list (feature-runner, Boards wave 7)
+
+- **Tasks:** CLIENT-3 `4239bb3b-2d0c-4374-b137-d07216863077` and P1 `f19561be-ce1b-48e1-a542-c04bbb2a4918`, folded
+  together and completed against one commit. Assigned by spec-keeper (blocked -> todo -> in_progress, If-Match).
+- **Branch and worktree:** branch `agent/client-3-routes`, worktree `/mnt/sdb4/mike/mike/source/wt-client3/wt`.
+  Started from the CLIENT-2 tip `f223c8e`.
+- **Rebased three times, not once as briefed.** `main` moved three times while the gates ran:
+  - the CLIENT-2 and TIME-3 merges (`2b24ef6`);
+  - the ownership-guard and DynamoDB If-Match merges (`9d81599`);
+  - the spec-humans merge (`1196624`), which adds `caller_is_human`/`human_group` to `helpers.py` and changes nothing
+    this blueprint imports.
+
+  The stale-base pre-flight refused the commit each time. `git range-diff` shows every rebase faithful: only
+  DECISIONS.md context differs, and no line from the other lanes was removed. The code commits on the final base are
+  `cf2ff01` (routes), `5bfade6` (gate fixes, DECISIONS, docs) and `1cf3d36` (the final doc and test edits; content
+  identical to the gate-approved `37e6783`).
+- **Change:** `app/blueprints/clients.py` (new) adds the clients routes:
+  - `GET`/`POST /api/v1/clients`, `GET`/`PATCH /api/v1/clients/{id}`, `POST /api/v1/clients/{id}/archive`;
+  - `GET /api/v1/projects/{slug}/clients`;
+  - `PUT`/`DELETE /api/v1/projects/{slug}/clients/{id}`.
+
+  The other files:
+  - `app/schemas.py`: `ClientIn`, `ClientPatch`, `ClientQuery`, `ProjectClientQuery`, `ClientOut`,
+    `ClientPortalSettingsOut`, `ProjectClientOut`. They delegate to `app/storage/clients.py`.
+  - `app/__init__.py`: registration.
+  - `tests/test_money_isolation.py`: `clients` declared non-money, and three justified `portal_settings` field
+    allow-list entries. The tripwire was not weakened (security and reviewer).
+  - `tests/test_clients_api.py`: new.
+- **f19561be obligations:**
+  - The global ops need a client manager. A non-manager gets `404 Client not found.`, byte-identical to an unknown or
+    malformed id. This is the first `before_request` hook, so it runs before the body is parsed.
+  - The hook exempts exactly one named endpoint (the project list GET).
+  - Attach and detach also need billing on the project. That came from the security gate's P1: otherwise a bare
+    `spec-admins` token, admin agents included, could bind any client to any project.
+  - `ValueError` -> 422 with fixed messages.
+  - `portal_settings` is shown only to callers with billing on THAT project, as exactly-true booleans.
+  - `limit` is capped at 1-1000 on both list routes.
+  - The busy 409 carries `Retry-After: 1`, and a retried detach is documented as 404.
+- **Client-manager decision:** a token whose groups grant `admin` (also an API_KEYS key, or the open local mode).
+  A project `manager` membership does NOT qualify. This is the CLIENT-3 acceptance text, so no human decision was
+  needed for this part; it is recorded in `DECISIONS.md`. What still needs a human is in the "Open for a human" list
+  there:
+  - (a1) global admins listing names and currencies (judged defensible);
+  - (a2) PATCH currency without billing (not judged defensible; decide before BILLING);
+  - (b) the attach billing rule.
+- **Tests (TEST_BACKENDS=postgres,dynamodb, own Postgres on :55471 and DynamoDB Local on :8071):**
+  - `tests/test_clients_api.py` + `tests/test_money_isolation.py`: 158 passed.
+  - Full suite at `37e6783` (base `9d81599`): 2728 passed, 253 skipped, 0 failed.
+  - On the final base `1196624`: the clients, money-isolation, membership-roles, human-marker and clients-parity
+    files were re-run on both backends: 505 passed, 41 skipped, 0 failed.
+- **Gates (all spawned; every CHANGES-REQUESTED was re-verified on the committed final edit):**
+  - reviewer: APPROVE -> CHANGES-REQUESTED (the detach-404 recipe looped for a caller without billing) -> APPROVE on
+    `37e6783`;
+  - security: CHANGES-REQUESTED (P1 attach without billing) -> APPROVE `9a2675f` -> APPROVE (P2s closed, final edit);
+  - data-reviewer: APPROVE (P2 follow-ups);
+  - reliability-reviewer: APPROVE (P2/P3 follow-ups).
+- **Declined:** the reviewer's P2-3, calling `parse_client_id` on PUT/DELETE. The storage contract looks the project
+  up first, and the gate keeps non-holders away from storage. The reviewer accepted this.
+- **Consumer surface:** all in `AGENTS_API.md`.
+  - Pre-existing "## Authentication" permission table, a new row after the `/projects/{slug}/members` row: "| `/clients`,
+    `/clients/{client_id}`, `/clients/{client_id}/archive` (all methods); `PUT`/`DELETE
+    /projects/{slug}/clients/{client_id}`; `GET /projects/{slug}/clients` | The three global routes need **client
+    manager** = admin ...".
+  - A new "### Clients and project attachments" placed directly after the pre-existing "### Project membership roles
+    and the billing permission". Its first line: "Clients are global (one per customer, with a name and an ISO 4217
+    currency). They are archived,". The 409 and retried-detach 404 rules are in it, next to the routes that emit them.
+  - The same membership section's "Money isolation is structural" list gets the added line: "(The `clients` blueprint
+    is declared non-money, and its `portal_settings` fields are on the field allow-list because they are dumped only
+    through `caller_has_project_billing`.)"
