@@ -85,7 +85,7 @@ def test_complete_loser_to_release_and_reclaim_is_412_not_lease_not_held(
     assert client.post(f"{BASE}/claim-next", json={"agent": "alice"}).status_code == 200
 
     def release_and_reclaim(c):
-        assert c.post(f"{BASE}/C-3/release", json={}).status_code == 200
+        assert c.post(f"{BASE}/C-3/release", json={"agent": "alice"}).status_code == 200
         r = c.post(f"{BASE}/claim-next", json={"agent": "bob"})
         assert r.status_code == 200 and r.get_json()["owner"] == "bob", r.get_json()
 

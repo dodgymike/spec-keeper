@@ -64,6 +64,7 @@ from .base import (
     reserve_autoseed_scan_exceeded_message,
     reserve_occupied_message,
     shaped_prefix_candidates,
+    task_held_by_other,
 )
 from .changelog import (CHANGELOG_NAMESPACE, epic_snapshot, project_snapshot,
                         task_snapshot)
@@ -1380,7 +1381,8 @@ class DynamoBackend:
         return self._dto_for(slug, base)
 
     def update_task(self, slug: str, ident: str, patch: dict,
-                    expected_version: str | None) -> TaskDTO:
+                    expected_version: str | None, *, agent: str | None = None,
+                    require_owner: bool = False) -> TaskDTO:
         meta = self._project_item(slug)
         # BOARDS-PRE-8: without If-Match a lost version guard is re-read and
         # retried (Postgres serialises on the row lock instead of 412ing).
@@ -1393,8 +1395,9 @@ class DynamoBackend:
             base = self._get_task_base(slug, ref[0], consistent=True)
             ref[0] = base["public_id"]
             cur_v = int(_pyify(base["version"]))
-            pins = _unversioned_pins(base)
+            pins = _owner_guard(base, agent, require_owner)
             _check_version(cur_v, expected_version)
+            _check_owner(base, agent, require_owner)
             now = _now()
             # STATUSLOG-2: from the item AS READ (old status, old epic).
             upd = (self._status_change(slug, base, patch["status"], source="patch",
@@ -2165,7 +2168,9 @@ class DynamoBackend:
         return self._dto_for(slug, base, consistent=True), pubid
 
     def release_task(self, slug: str, ident: str, reset_to: str,
-                     expected_version: str | None = None) -> TaskDTO:
+                     expected_version: str | None = None, *,
+                     agent: str | None = None,
+                     require_owner: bool = False) -> TaskDTO:
         meta = self._project_item(slug)
         terminal = tuple(t.value for t in TERMINAL_STATUSES)
         # BOARDS-PRE-8: without If-Match a lost version guard is re-read and
@@ -2179,7 +2184,7 @@ class DynamoBackend:
             base = self._get_task_base(slug, ref[0], consistent=True)
             ref[0] = base["public_id"]
             cur_v = int(_pyify(base["version"]))
-            pins = _unversioned_pins(base)
+            pins = _owner_guard(base, agent, require_owner)
             # BOARDS-PRE-6: the If-Match check, then the write stays guarded on the
             # version just read, so a concurrent change in between also 412s.
             _check_version(cur_v, expected_version)
@@ -2188,6 +2193,8 @@ class DynamoBackend:
             if base.get("status") in terminal:
                 raise AlreadyComplete.for_release(
                     base.get("key") or base["public_id"], status=base["status"])
+            # 1db68968: ownership, after the finished check (Postgres order).
+            _check_owner(base, agent, require_owner, release=True)
             # STATUSLOG-2: a release that changes the status closes the old
             # interval (a board take-over with reset_to=in_progress is a human
             # move INTO in_progress, BOARDUI-6); reset_to == status writes none.
@@ -2290,7 +2297,8 @@ class DynamoBackend:
         return self._dto_for(slug, _pyify(resp["Attributes"]), consistent=True)
 
     def set_status(self, slug: str, ident: str, status: str, note, has_note: bool,
-                   expected_version: str | None) -> TaskDTO:
+                   expected_version: str | None, *, agent: str | None = None,
+                   require_owner: bool = False) -> TaskDTO:
         meta = self._project_item(slug)
         # BOARDS-PRE-8: without If-Match a lost version guard is re-read and
         # retried (Postgres serialises on the row lock instead of 412ing).
@@ -2303,8 +2311,9 @@ class DynamoBackend:
             base = self._get_task_base(slug, ref[0], consistent=True)
             ref[0] = base["public_id"]
             cur_v = int(_pyify(base["version"]))
-            pins = _unversioned_pins(base)
+            pins = _owner_guard(base, agent, require_owner)
             _check_version(cur_v, expected_version)
+            _check_owner(base, agent, require_owner)
             now = _now()
             upd = self._status_change(slug, base, status, source="set_status", now=now)
             base["status"] = TaskStatus(status).value
@@ -4559,6 +4568,30 @@ def _unversioned_pins(item: dict) -> dict:
     """The ``_UNVERSIONED_TASK_ATTRS`` of a task item as just read (None when
     absent). Take it BEFORE changing the item, so the pins name what was READ."""
     return {a: item.get(a) for a in _UNVERSIONED_TASK_ATTRS}
+
+
+def _owner_guard(item: dict, agent, require_owner: bool) -> dict:
+    """``_unversioned_pins`` plus, when the 1db68968 ownership guard applies, a
+    pin on ``owner`` as read. Every owner change already bumps ``version`` (claim,
+    release, PATCH, complete), so this is belt-and-braces: the write can only
+    commit against the owner ``_check_owner`` approved, whatever writes a future
+    path adds. A lost pin re-reads and re-checks via ``_retry_unguarded``."""
+    pins = _unversioned_pins(item)
+    if require_owner:
+        pins["owner"] = item.get("owner")
+    return pins
+
+
+def _check_owner(item: dict, agent, require_owner: bool, *,
+                 release: bool = False) -> None:
+    """1db68968 / 5d0a60ff: twin of ``PostgresBackend._check_owner``, on the
+    item as read by this attempt (its write is conditioned on that read)."""
+    if require_owner and task_held_by_other(
+            item.get("owner"), item.get("status"), agent,
+            (t.value for t in TERMINAL_STATUSES)):
+        raise LeaseNotHeld.for_change(item.get("key") or item["public_id"],
+                                      agent=agent, owner=item["owner"],
+                                      release=release)
 
 
 def _pinned_condition(expected: int, pins: dict):

@@ -63,6 +63,30 @@ RESERVE_OCCUPIED_MAX_ATTEMPTS = 8
 TIMER_MAX_RUNNERS_PER_TASK = 10
 
 
+def task_held_by_other(owner: str | None, status: str | None, agent: str | None,
+                       terminal: Iterable[str]) -> bool:
+    """1db68968 / 5d0a60ff: the ownership guard on release, ``/status`` and PATCH.
+
+    True when the task as READ is held by someone other than the asserted
+    ``agent``: it has an ``owner``, that owner is not ``agent``, and it is not
+    finished. ONE definition shared by both adapters (backend parity), each
+    evaluating it on its own locked (Postgres) or version-conditioned
+    (DynamoDB) read.
+
+    * No owner -> not held: anyone with ``write`` may change it.
+    * ``agent`` ``None`` (the caller asserted nobody) never equals an owner, so
+      it is refused on any held task — the strictest reading, as ``complete``.
+    * Lease liveness is NOT consulted, exactly as ``complete``: a lapsed lease
+      is reclaimed by ``claim-next`` or taken over deliberately, never by a
+      stranger's blind write one expiry later.
+    * A finished task (``terminal``) is not held: ``POST /status done`` leaves
+      ``owner`` behind, and that leftover must not lock a reopen.
+
+    Callers that may bypass it (a project admin/manager, or a release that
+    sent ``If-Match`` — the Boards take-over, decision H5) simply do not ask."""
+    return bool(owner) and owner != agent and status not in tuple(terminal)
+
+
 def reserve_occupied_message(namespace: str, attempts: int) -> str:
     """The 409 body when ``attempts`` consecutive allocations in ``namespace``
     all collided with a value already occupied by a pre-existing reservation.
@@ -397,8 +421,14 @@ class StorageBackend(Protocol):
     populated. Identical contract on both backends."""
     def create_task(self, slug: str, data: dict) -> TaskDTO: ...             # Conflict/NotFound
     def get_task(self, slug: str, ident: str) -> TaskDTO: ...                # NotFound
+    # 1db68968 / 5d0a60ff: with ``require_owner`` the write is refused with
+    # LeaseNotHeld (409 ``lease_not_held``) when ``task_held_by_other`` is true
+    # of the task as read (under the row lock / version-conditioned read), after
+    # the If-Match check. Same for ``release_task`` and ``set_status``. Default
+    # ``False`` = no guard (an admin/manager, or a release with If-Match).
     def update_task(self, slug: str, ident: str, patch: dict,
-                    expected_version: str | None) -> TaskDTO: ...            # VersionConflict
+                    expected_version: str | None, *, agent: str | None = None,
+                    require_owner: bool = False) -> TaskDTO: ...            # VersionConflict
     def delete_task(self, slug: str, ident: str) -> None: ...
 
     # --- tasks: the two atomic guarantees + lifecycle -------------------
@@ -482,7 +512,9 @@ class StorageBackend(Protocol):
     # the API boundary by ``ReleaseIn`` (422). Callers outside the blueprint
     # must re-check — neither adapter does.
     def release_task(self, slug: str, ident: str, reset_to: str,
-                     expected_version: str | None = None) -> TaskDTO: ...
+                     expected_version: str | None = None, *,
+                     agent: str | None = None,
+                     require_owner: bool = False) -> TaskDTO: ...
     # Heartbeat for the PER-TASK lease that ``claim-next`` takes (LOCK-10) —
     # distinct from the advisory resource lease's ``renew_lock`` above, which
     # guards a caller-named resource OUTSIDE the server. One guarded write; the
@@ -511,7 +543,9 @@ class StorageBackend(Protocol):
     def renew_task_lease(self, slug: str, ident: str, *, agent: str,
                          lease_ttl: int | None = None) -> TaskDTO: ...
     def set_status(self, slug: str, ident: str, status: str, note: str | None,
-                   has_note: bool, expected_version: str | None) -> TaskDTO: ...
+                   has_note: bool, expected_version: str | None, *,
+                   agent: str | None = None,
+                   require_owner: bool = False) -> TaskDTO: ...
     def add_commit(self, slug: str, ident: str, data: dict) -> TaskDTO: ...
     def list_task_notes(self, slug: str, ident: str) -> list[NoteDTO]: ...
     def append_task_note(self, slug: str, ident: str, data: dict) -> NoteDTO: ...

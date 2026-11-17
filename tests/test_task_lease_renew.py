@@ -391,7 +391,7 @@ def test_renew_after_status_set_terminal_is_409(client, project, terminal_status
     # test_tasks_api.py); this is deliberately the plain single-task path so
     # all three terminal statuses are exercised identically here.
     set_status = client.post(f"{BASE}/R-1/status",
-                             json={"status": terminal_status})
+                             json={"agent": "alice", "status": terminal_status})
     assert set_status.status_code == 200, set_status.get_json()
     assert set_status.get_json()["status"] == terminal_status
 
@@ -420,7 +420,7 @@ def test_renew_still_works_after_status_set_parked(client, project, parkable_sta
     before_expiry = _as_utc(claimed.get_json()["lease_expires_at"])
 
     set_status = client.post(f"{BASE}/R-1/status",
-                             json={"status": parkable_status})
+                             json={"agent": "alice", "status": parkable_status})
     assert set_status.status_code == 200, set_status.get_json()
     assert set_status.get_json()["status"] == parkable_status
 

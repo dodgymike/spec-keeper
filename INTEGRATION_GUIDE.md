@@ -156,8 +156,8 @@ curl -s -X POST $B/projects/$SLUG/tasks/$key/complete \
 
 Other useful calls (full set in `AGENTS_API.md`):
 - "My specs": `GET .../tasks?owner=<me>`
-- Block/defer: `POST .../tasks/<id>/status {"status":"blocked","note":"..."}`
-- Give a task back: `POST .../tasks/<id>/release`
+- Block/defer: `POST .../tasks/<id>/status {"status":"blocked","note":"...","agent":"<your-slug>"}`
+- Give a task back: `POST .../tasks/<id>/release {"agent":"<your-slug>"}`
 - Track the mandated chain: `POST .../tasks/<id>/chain-runs`, then
   `PUT .../chain-runs/<id>/steps/<step>` (a skipped step needs a justification → else 422)
 - Safe retry after a network blip: resend `claim-next`/`reservations` with the same

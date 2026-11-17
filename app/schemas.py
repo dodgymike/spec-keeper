@@ -687,6 +687,24 @@ def validate_task_owner(value: str) -> str:
     return value
 
 
+#: 1db68968 / 5d0a60ff: the agent a release, ``/status`` or PATCH acts as.
+_ACTING_AGENT_DESCRIPTION = (
+    "The agent you assert you are, CHECKED against the task's stored owner. A "
+    "task held by another owner (owner set, not finished) cannot be changed: "
+    "409 'lease_not_held'. A task with no owner, or a finished one, needs no "
+    "assertion. Exempt: a project admin or manager (or global admin); and a "
+    "release that sends If-Match (the deliberate take-over). Falls back to the "
+    "verified identity (username, then sub) when omitted — on the DEPLOYED "
+    "server that is a project-namespaced alias, never an agent slug, so send "
+    "this. Not a verified identity: an integrity aid against accidental "
+    "clobbering, like complete's 'agent'.")
+
+
+def _acting_agent_field():
+    return fields.Str(allow_none=True, validate=TASK_OWNER_VALIDATORS,
+                      metadata={"description": _ACTING_AGENT_DESCRIPTION})
+
+
 class TaskPatch(Schema):
     title = fields.Str(validate=validate.Length(max=MAX_TITLE_LEN))
     description = fields.Str(allow_none=True, validate=validate.Length(max=MAX_TEXT_LEN))
@@ -699,6 +717,7 @@ class TaskPatch(Schema):
     position = fields.Float()
     owner = fields.Str(allow_none=True, validate=TASK_OWNER_VALIDATORS)
     epic_key = fields.Str(allow_none=True)
+    agent = _acting_agent_field()   # not a task field: popped by the route
 
 
 class TaskQuery(Schema):
@@ -773,6 +792,7 @@ class CompleteIn(Schema):
 class StatusIn(Schema):
     status = fields.Str(required=True, validate=validate.OneOf(STATUS_VALUES))
     note = fields.Str(allow_none=True, validate=validate.Length(max=MAX_TEXT_LEN))  # -> status_note
+    agent = _acting_agent_field()
 
 
 class ReleaseIn(Schema):
@@ -784,6 +804,7 @@ class ReleaseIn(Schema):
                   "(todo, in_progress, blocked, deferred); done, superseded or "
                   "cancelled is a 422 — finish a task with /complete."},
     )
+    agent = _acting_agent_field()
 
 
 class TaskRenewIn(Schema):

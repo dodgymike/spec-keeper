@@ -218,7 +218,7 @@ def test_null_owner_still_unassigns(client, project):
     claimed = client.post(f"{BASE}/claim-next", json={"agent": "alice"})
     assert claimed.status_code == 200, claimed.get_data(as_text=True)[:400]
 
-    unassigned = client.patch(f"{BASE}/NO-1", json={"owner": None})
+    unassigned = client.patch(f"{BASE}/NO-1", json={"agent": "alice", "owner": None})
     assert unassigned.status_code == 200, unassigned.get_data(as_text=True)[:400]
     assert unassigned.get_json()["owner"] is None
 

@@ -19,10 +19,11 @@ import pytest
 BASE = "/api/v1/projects/demo/tasks"
 
 _OPS = {
-    "patch": lambda c, key, h: c.patch(f"{BASE}/{key}", json={"description": "new"},
+    "patch": lambda c, key, h: c.patch(f"{BASE}/{key}", json={"description": "new", "agent": "alice"},
                                        headers=h),
     "status": lambda c, key, h: c.post(f"{BASE}/{key}/status",
-                                       json={"status": "blocked", "note": "n"},
+                                       json={"status": "blocked", "note": "n",
+                                             "agent": "alice"},
                                        headers=h),
     "release": lambda c, key, h: c.post(f"{BASE}/{key}/release",
                                         json={"reset_to": "todo"}, headers=h),
@@ -103,7 +104,8 @@ def test_stale_if_match_behind_a_transient_cancellation_is_still_412(
     claimed = _claimed(client)
 
     def racing_patch():
-        r = app.test_client().patch(f"{BASE}/IT-1", json={"title": "other"})
+        r = app.test_client().patch(f"{BASE}/IT-1",
+                                     json={"title": "other", "agent": "alice"})
         assert r.status_code == 200, r.get_json()
     seen = _inject(app, monkeypatch, "TransactionConflict", times=1,
                    before_raise=racing_patch)

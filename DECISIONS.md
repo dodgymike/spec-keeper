@@ -3393,3 +3393,36 @@ is conditioned on). Decisions that sharpen `BOARDS_DEEPDIVE.md` §4 and the task
   pre-existing 412 (without If-Match it is 503). data-reviewer rates moving it to 503 P1; it is outside the
   authorisation text, so it is a follow-up for spec-keeper to file and needs its own authorisation. Pinned by
   `test_non_retryable_cancellation_under_if_match_keeps_its_412`.
+
+## 2026-11-17 — 1db68968 + 5d0a60ff: release, /status and PATCH refuse a task held by another owner
+
+- **Authorised** by the project owner on 2026-11-17 (`kind=decision` notes by orchestrator on both tasks): "release,
+  /status and PATCH that change a task held by another owner are refused (409 or 403) unless the caller is a project
+  admin/manager or uses the explicit Boards take-over (release with If-Match)." One fix for both tasks.
+- **409 `lease_not_held`, not 403.** The refusal is about the task's STATE (who holds it, an unauthenticated slug),
+  not the caller's permission: 403 already means "your token/membership does not grant this" and is decided before the
+  task is read. 409 `lease_not_held` is what `complete` and `renew` already return for the same condition, is served
+  by the existing handler on both backends, and is what the board already maps to "An agent picked this task up.
+  Reloaded." (`ui/src/lib/boardMoves.ts` `recoverFromMoveError`); a 403 there would read as "You can't change tasks
+  in this project".
+- **Held** (`app/storage/base.py` `task_held_by_other`, one definition for both adapters): `owner` set, not equal to
+  the asserted `agent`, and the task not finished. Lease liveness is not consulted (same reason as `complete`: a
+  liveness term reopens the race one expiry later). A finished task is not held, so a `/status done` that left
+  `owner` behind cannot lock the board's reopen (`/status` with no release, BOARDUI-6).
+- **Caller identity:** optional body `agent` on all three routes, else the verified username/sub, else nobody —
+  the same resolution as `complete` minus `on_behalf_of` (not accepted here; 422). An integrity aid against accidental
+  clobbering, not an identity boundary: binding slugs to principals is still the open part of 1db68968's description.
+- **Override:** global `spec-admins` (already a member-bypassing admin everywhere, ISO-4), or a membership role of
+  `admin`/`manager` in the project. No override without a verified principal (API_KEYS, local open mode). On the
+  deployed roster that exempts the `spec-keeper` and `aws-infra` agent principals (both in `spec-admins`).
+- **Take-over:** a release WITH `If-Match` skips the guard (decision H5); If-Match does not exempt PATCH or `/status`.
+- **Order:** If-Match (412) first, then (release) finished (409 `already_complete`), then ownership (409
+  `lease_not_held`), all under the Postgres row lock / on the DynamoDB version-conditioned read; DynamoDB also pins
+  `owner` as read when the guard applies.
+- **Not changed (out of the authorisation):** `/status done` still does not clear owner/lease; import still accepts
+  terminal statuses; `complete` is untouched; claim-next is untouched.
+- **Declined (reliability-reviewer F2):** enforcing the guard on an admin/manager who explicitly sends `agent`. It would
+  protect admins from their own blind re-send, but it refuses an admin, which the authorisation exempts. Instead
+  `AGENTS_API.md` states the safe re-send rule (same If-Match, or re-read and re-send only if you are still owner).
+- **Not guarded (security P2-1, documented):** `DELETE .../tasks/{id}`, a `supersedes` relation, import. A follow-up
+  decides whether they should be.

@@ -208,7 +208,7 @@ def test_release_writes_an_interval_only_when_the_status_changes(
     t = _mk(client, "RL-1")
     client.post(f"{BASE}/claim-next", json={"agent": "alice"})
     # reset_to == current status (in_progress): a pure take-over, no interval.
-    r = client.post(f"{BASE}/RL-1/release", json={"reset_to": "in_progress"})
+    r = client.post(f"{BASE}/RL-1/release", json={"agent": "alice", "reset_to": "in_progress"})
     assert r.status_code == 200, r.get_json()
     assert [i.source for i in _hist(app, t["public_id"])] == ["claim"]
     r = client.post(f"{BASE}/RL-1/release", json={})

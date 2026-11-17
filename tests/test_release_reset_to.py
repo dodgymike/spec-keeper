@@ -43,7 +43,7 @@ def test_release_to_a_non_open_status_is_422_and_writes_nothing(app, client, pro
 @pytest.mark.parametrize("reset_to", ["todo", "in_progress", "blocked", "deferred"])
 def test_release_to_an_open_status_still_works(app, client, project, reset_to):
     claimed = _claimed(client)
-    r = client.post(f"{BASE}/RS-1/release", json={"reset_to": reset_to})
+    r = client.post(f"{BASE}/RS-1/release", json={"agent": "alice", "reset_to": reset_to})
     assert r.status_code == 200, r.get_json()
     body = r.get_json()
     assert body["status"] == reset_to
@@ -54,7 +54,7 @@ def test_release_to_an_open_status_still_works(app, client, project, reset_to):
 
 def test_release_defaults_to_todo(app, client, project):
     _claimed(client)
-    r = client.post(f"{BASE}/RS-1/release", json={})
+    r = client.post(f"{BASE}/RS-1/release", json={"agent": "alice"})
     assert r.status_code == 200, r.get_json()
     assert r.get_json()["status"] == "todo"
 

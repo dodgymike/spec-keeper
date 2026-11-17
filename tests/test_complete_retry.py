@@ -53,7 +53,7 @@ def test_complete_without_if_match_racing_a_patch_succeeds(app, client, project,
 
     def side():
         return app.test_client().patch(f"{BASE}/CP-1",
-                                       json={"description": "other"}).status_code
+                                       json={"agent": "alice", "description": "other"}).status_code
     finish = interleave(side)
     r = _complete(client)
     assert r.status_code == 200, r.get_json()
@@ -74,7 +74,7 @@ def test_complete_with_stale_if_match_after_a_racing_patch_is_412(
 
     def side():
         return app.test_client().patch(f"{BASE}/CP-1",
-                                       json={"description": "other"}).status_code
+                                       json={"agent": "alice", "description": "other"}).status_code
     finish = interleave(side)
     r = _complete(client, **{"If-Match": f'"v{claimed["version"]}"'})
     assert finish() == 200
@@ -148,7 +148,7 @@ def test_complete_racing_release_and_reclaim_by_another_is_409(app, client, proj
 
     def side():
         c = app.test_client()
-        assert c.post(f"{BASE}/CP-1/release", json={"reset_to": "todo"}).status_code == 200
+        assert c.post(f"{BASE}/CP-1/release", json={"agent": "alice", "reset_to": "todo"}).status_code == 200
         assert c.post(f"{BASE}/claim-next", json={"agent": "bob"}).status_code == 200
     finish = interleave(side)
     r = _complete(client)

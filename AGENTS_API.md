@@ -101,6 +101,9 @@ enforced whether `PROJECT_ISOLATION_ENFORCED` is on or off. In `API_KEYS` mode t
 caller identity, so billing is always denied. In the open local mode (no auth at all) every
 route, billing included, is open.
 
+**Changing a task held by another owner** (`release`, `status`, `PATCH`; otherwise 409 `lease_not_held`): members
+with role `admin` or `manager`, and global `spec-admins`, may; `staff` and `writer` may not.
+
 **Managing members:**
 - **Global admins** may add, update and remove any member, as before.
 - **Writing role `manager` or `billing: true`** also requires the caller's verified `sub` to be
@@ -242,9 +245,9 @@ the caller posts them.
 | Reserve a migration/table/queue number | `POST /projects/{slug}/reservations` |
 | Take a lease on a resource the server doesn't own (deploy wave, worktree, file) | `POST /projects/{slug}/locks` |
 | Attach a commit / test result | `POST /projects/{slug}/tasks/{id}/commits` |
-| Block / defer / supersede | `POST /projects/{slug}/tasks/{id}/status` |
+| Block / defer / supersede | `POST /projects/{slug}/tasks/{id}/status` (task held by another owner → **409** `lease_not_held`; send `agent`) |
 | **Flip the checkbox to done** | `POST /projects/{slug}/tasks/{id}/complete` |
-| Give a task back unfinished | `POST /projects/{slug}/tasks/{id}/release` (optional `If-Match`; `reset_to` not open → **422**; stale → **412**; finished task → **409** `already_complete`) |
+| Give a task back unfinished | `POST /projects/{slug}/tasks/{id}/release` (optional `If-Match`; `reset_to` not open → **422**; stale → **412**; finished task → **409** `already_complete`; task held by another owner → **409** `lease_not_held`, so send `agent`) |
 | "My specs" | `GET /projects/{slug}/tasks?owner=<me>` |
 
 `{id}` is either the human key (`RULEPERF-9c`) or the task's `public_id`.
@@ -257,7 +260,19 @@ An agent giving work back should use `todo`: a task released to `in_progress` ha
 `claim-next` never hands it out again (on the board that state means a human is working on it). Release also
 refuses a **finished** task — `done`, `superseded` or `cancelled` — with **409** `{"code":"already_complete"}` and
 writes nothing, on both backends, so a superseded task can never be handed out by `claim-next` again. The checks run
-in this order: body (422), permission and unknown task (403/404), `If-Match` (stale → 412), finished task (409).
+in this order: body (422), permission and unknown task (403/404), `If-Match` (stale → 412), finished task (409),
+then ownership (409 `lease_not_held`).
+**Ownership:** a release of a task held by ANOTHER owner is refused with **409** `{"code":"lease_not_held"}` and
+writes nothing, on both backends. "Held by another" = the task has an `owner`, it differs from the agent you assert,
+and the task is not finished; lease liveness is not consulted (an expired lease is still held, as in `complete`). Assert
+who you are with the optional body field `agent` (`{"reset_to":"todo","agent":"<your-slug>"}`); it falls back to the
+verified identity, which on the deployed server is a namespaced alias and never your slug, so **always send `agent`**.
+A release of your OWN claimed task without `agent` (and without `If-Match`) now 409s. An unowned task needs no
+assertion. Exempt: project members with role `admin` or `manager` and global `spec-admins` callers (on the deployed
+server the `spec-keeper` and `aws-infra` principals are in `spec-admins`), and the deliberate Boards take-over, a
+release that sends a matching `If-Match` (stale is 412 as before), which releases whoever holds it. In `API_KEYS` mode
+and the local auth-off mode nobody is exempt by role: send `agent`, or `If-Match` to take over. `on_behalf_of` is not
+accepted here (422); only `/complete` has it.
 **On a 409 `already_complete` from a release,
 the task was finished or superseded by someone else: stop working on it and do not re-open it** — re-opening
 finished work (`POST .../status`) is a human or spec-keeper decision, not a way to get your release through.
@@ -336,8 +351,10 @@ curl -s -H 'Content-Type: application/json' \
   heartbeat bumps no `version`, that write still succeeds even if it sent `If-Match` from before the
   beat; it gets 412 when the `version` really moved. On DynamoDB, a write that keeps losing
   this race can return **503** after its retries. In that case nothing was written: re-send a `PATCH` or
-  `POST .../status` as is, but for a `POST .../release` re-read the task and re-send **with** `If-Match` from
-  the fresh read (a blind re-send could release another agent's fresh claim; see "Optimistic locking"). (Before
+  `POST .../status` as is. For a `POST .../release`: if it sent `If-Match`, re-send with the SAME `If-Match`; if
+  it sent none, re-read and re-send only if the fresh read still shows YOU as `owner`, with `agent` and the
+  `If-Match` from that read (see "Optimistic locking"; admins/managers and `spec-admins` are exempt from the
+  ownership guard, so for them that re-read is the ONLY protection against releasing another agent's fresh claim). (Before
   this fix, DynamoDB could put the old expiry back, and `claim-next` would then hand your task to a
   second agent although you had renewed.)
 - Only tasks claimed via `claim-next` have a lease. A task "claimed" by
@@ -422,9 +439,11 @@ overwrite B's in-progress work and attribute A's commit to it. Now that 409s ins
 - A task assigned via `PATCH {"owner": ...}` has an owner but no lease (see "Keep a claimed task's
   lease alive" above) — it now also requires the `agent`/`on_behalf_of` assertion to be completed.
 - **This is an integrity aid against ACCIDENTAL stale completion, not an enforcement boundary**:
-  `POST .../release`, `PATCH {"owner": ...}`, and `POST .../status` remain unguarded by ownership, so a
-  determined caller can still take a task and complete it regardless — `owner` is an
-  unauthenticated agent slug, not a verified principal.
+  `POST .../release`, `POST .../status` and `PATCH` now carry the same owner-slug guard (409
+  `lease_not_held`, `agent` in the body), but a determined caller can still assert another's slug, or take a
+  task over with a release sending `If-Match`, and complete it — `owner` is an unauthenticated agent slug,
+  not a verified principal. `DELETE .../tasks/{id}`, adding a `supersedes` relation (which flips the
+  destination to superseded and clears its owner), and import are NOT owner-guarded.
 - A **`done` task can no longer be "completed" again to record a commit**: the `complete` guard's
   terminal-status term (`status NOT IN {done, superseded, cancelled}`) rejects it regardless of
   `owner`, so a subsequent `complete` 409s `already_complete` and records nothing. Use `complete`
@@ -720,10 +739,15 @@ curl -s -H 'Content-Type: application/json' \
 2. `PATCH .../tasks/{id}` with header `If-Match: "v3"`.
 3. If another agent changed it meanwhile → **412 Precondition Failed**. Re-read and retry.
 
+`PATCH` is ownership-guarded: changing a task held by another owner is **409** `lease_not_held`, nothing written. Send
+`agent` in the body (not a task field, not stored); `If-Match` does NOT exempt a PATCH (take over with a release first).
+Assigning an unowned task (`{"owner":"x"}`) still works; handing over a held one needs the owner
+(`{"owner":"bob","agent":"alice"}`) or an admin/manager. See "The workflow → API mapping" → Release.
+
 `If-Match` is optional (lenient for single-agent use) but recommended whenever you read-then-write.
-It is honoured by `PATCH`, `POST .../status`, `POST .../complete` and (since BOARDS-PRE-6) `POST .../release`: a release carrying a stale `If-Match` returns **412** and writes nothing, so a board drag-back cannot clobber a concurrent change. A release with no `If-Match` is unconditional, as before.
-On a 412 from a release you **retried after a timeout**, re-read the task first: if `owner` is null and `status` equals your `reset_to`, your first release already landed — do not re-send it (and never re-send it without `If-Match`, which could undo another agent's fresh claim). A 409 `already_complete` on the retry means the task was finished meanwhile: stop.
-The check is atomic on both backends: among concurrent writers sending the same `If-Match`, exactly one succeeds and the rest get 412, so re-read and retry. The loser of a concurrent `/complete` that sent `If-Match` gets 412 on both backends (BOARDS-PRE-7; DynamoDB used to return 409 `already_complete`). A `PATCH`, `POST .../status` or `POST .../release` sent **without** `If-Match` never gets 412 on either backend (BOARDS-PRE-8): concurrent unconditional writes all succeed, each bumping `version` once (Postgres serialises on the row lock; DynamoDB re-reads and retries). On DynamoDB only, an unconditional write that keeps losing to concurrent writers can return **503** after its retries; nothing was written. The same holds for a `PATCH`, `/status` or `/release` sent **with** `If-Match` whose version is still current but which keeps losing to a lease heartbeat or Jira write-back (those bump no `version`, so they are retried rather than 412'd; 39d1ef7d). Since c5fb5e4b a transient backend conflict on those three routes (throttling, a transaction conflict) is retried the same way with or without `If-Match`, so it never produces a 412; out of retries is the 503 above. (On DynamoDB only, a rare non-retryable backend rejection of an `If-Match` write, such as an item-size limit, still surfaces as 412; tracked as a follow-up.) A `PATCH` or `/status` is safe to re-send; for a release, re-read and re-send **with** `If-Match` from the fresh read (see the retried-release note above). On DynamoDB those retries can leave gaps in the change `seq`; follow the cursor, never `seq + 1`. `DELETE .../tasks/{id}` is serialised the same way (STATUSLOG-7): of several concurrent deletes exactly one gets 204 and the rest 404 (one delete tombstone in the change feed), and a delete racing a PATCH or status write still deletes the task — Postgres waits on the row lock, DynamoDB re-reads and retries (503 after its retries on DynamoDB only; nothing was deleted, re-send it). A DELETE you re-send after a timeout that returns 404 means the first one landed: treat that 404 as success. `POST .../complete` behaves the same way since adde6a5b: without `If-Match` it never 412s on a race, and on DynamoDB it can 503 after its retries with nothing written (see "Complete a task").
+It is honoured by `PATCH`, `POST .../status`, `POST .../complete` and (since BOARDS-PRE-6) `POST .../release`: a release carrying a stale `If-Match` returns **412** and writes nothing, so a board drag-back cannot clobber a concurrent change. A release with no `If-Match` skips only the version check; it still goes through the ownership guard (see "Release").
+On a 412 from a release you **retried after a timeout**, re-read the task first: if `owner` is null and `status` equals your `reset_to`, your first release already landed — do not re-send it. Re-send only if the fresh read still shows YOU as `owner`, with `agent` and the `If-Match` from that read (pinning that version also pins you as owner). Admins/managers and `spec-admins` are exempt from the ownership guard, so for them this re-read check is the ONLY protection against releasing another agent's fresh claim. A 409 `already_complete` on the retry means the task was finished meanwhile: stop.
+The check is atomic on both backends: among concurrent writers sending the same `If-Match`, exactly one succeeds and the rest get 412, so re-read and retry. The loser of a concurrent `/complete` that sent `If-Match` gets 412 on both backends (BOARDS-PRE-7; DynamoDB used to return 409 `already_complete`). A `PATCH`, `POST .../status` or `POST .../release` sent **without** `If-Match` never gets 412 on either backend (BOARDS-PRE-8): concurrent unconditional writes all succeed, each bumping `version` once (Postgres serialises on the row lock; DynamoDB re-reads and retries). On DynamoDB only, an unconditional write that keeps losing to concurrent writers can return **503** after its retries; nothing was written. The same holds for a `PATCH`, `/status` or `/release` sent **with** `If-Match` whose version is still current but which keeps losing to a lease heartbeat or Jira write-back (those bump no `version`, so they are retried rather than 412'd; 39d1ef7d). Since c5fb5e4b a transient backend conflict on those three routes (throttling, a transaction conflict) is retried the same way with or without `If-Match`, so it never produces a 412; out of retries is the 503 above. (On DynamoDB only, a rare non-retryable backend rejection of an `If-Match` write, such as an item-size limit, still surfaces as 412; tracked as a follow-up.) A `PATCH` or `/status` is safe to re-send; for a release that got 503: if it sent `If-Match`, re-send with the SAME `If-Match` (a 503 wrote nothing; a 412 then means the task moved, so stop); otherwise re-read first and re-send only if the fresh read still shows YOU as `owner`, with `agent` and the `If-Match` from that read (pinning that version also pins you as owner). Admins/managers and `spec-admins` are exempt from the ownership guard, so for them that re-read is the ONLY protection against releasing another agent's fresh claim. On DynamoDB those retries can leave gaps in the change `seq`; follow the cursor, never `seq + 1`. `DELETE .../tasks/{id}` is serialised the same way (STATUSLOG-7): of several concurrent deletes exactly one gets 204 and the rest 404 (one delete tombstone in the change feed), and a delete racing a PATCH or status write still deletes the task — Postgres waits on the row lock, DynamoDB re-reads and retries (503 after its retries on DynamoDB only; nothing was deleted, re-send it). A DELETE you re-send after a timeout that returns 404 means the first one landed: treat that 404 as success. `POST .../complete` behaves the same way since adde6a5b: without `If-Match` it never 412s on a race, and on DynamoDB it can 503 after its retries with nothing written (see "Complete a task").
 
 ### Projects and epics — no version, `If-Match` ignored
 
@@ -959,9 +983,16 @@ Each row carries `scope`, `task`, `epic`, `author`, `body`, and `created_at`.
 ```bash
 curl -s -H 'Content-Type: application/json' \
   -X POST $B/projects/corsearch/tasks/EC2-PROD-SCALE/status \
-  -d '{"status":"blocked","note":"blocked on RISE AWS access"}'
+  -d '{"status":"blocked","note":"blocked on RISE AWS access","agent":"alice"}'
 ```
 Statuses: `todo`, `in_progress`, `blocked`, `deferred`, `done`, `superseded`, `cancelled`.
+
+`/status` is ownership-guarded: on a task held by another owner it returns **409** `{"code":"lease_not_held"}` and
+writes nothing. Assert yourself with the optional body field `agent` (`{"status":"blocked","agent":"<your-slug>"}`);
+without it the verified identity is used, which on the deployed server is not your slug. A task with no owner, or a
+finished one (`done`/`superseded`/`cancelled`, so a reopen works for anyone with write), needs no assertion.
+Project `admin`/`manager` members and global `spec-admins` are exempt. `If-Match` does NOT exempt `/status`; take
+the task over with a release first.
 
 Time spent in each status is recorded server-side, from the server clock, in the same transaction as every status change (claim, complete, release, `POST .../status`, `PATCH` of `status`, supersede, delete); the actor is taken from the verified token, never from the request body. The read API is STATUSLOG-3 and is not shipped yet; import records no intervals (it restarts the status clock).
 
@@ -1862,5 +1893,6 @@ These are dump-only (never settable via POST/PATCH).
 - Record a `proof_cmd` and a `commit_sha` on completion (definition-of-done).
 - Complete only tasks you own: send `agent` matching the task's stored `owner` (or, deliberately,
   `on_behalf_of` naming the current owner) — `complete` now 409s `lease_not_held` otherwise. On the
-  deployed server you must send `agent` explicitly (see "Complete a task" above).
+  deployed server you must send `agent` explicitly (see "Complete a task" above). The same applies to
+  `release`, `status` and `PATCH` on a task you hold.
 - Keep your in-flight work under your own `owner`.

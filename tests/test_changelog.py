@@ -88,7 +88,7 @@ def test_release_task_emits_one_upsert(client, project, app):
     _mk_task(client)
     client.post(f"{BASE}/claim-next", json={"agent": "alice"})
     before = _head(app)
-    r = client.post(f"{BASE}/T-1/release", json={"reset_to": "todo"})
+    r = client.post(f"{BASE}/T-1/release", json={"agent": "alice", "reset_to": "todo"})
     assert r.status_code == 200
     ch = _one_new_change(app, before, entity_type="task", op="upsert")
     assert ch.snapshot["owner"] is None
