@@ -10,7 +10,9 @@ written. ``/complete`` already behaves this way (adde6a5b,
 ``DynamoBackend._retry_unguarded``.
 
 The cancellations are injected, so these tests are DynamoDB-only by nature
-(Postgres has no transient transaction cancellation to inject).
+(Postgres has no transient transaction cancellation to inject), except the
+Postgres parity arm of e0d057e8 at the bottom: a non-version backend failure
+under a current If-Match is never 412 on either backend.
 """
 from __future__ import annotations
 
@@ -143,18 +145,62 @@ def test_current_if_match_out_of_attempts_is_503_and_writes_nothing(
 
 
 @pytest.mark.parametrize("op", sorted(_OPS))
-def test_non_retryable_cancellation_under_if_match_keeps_its_412(
+def test_non_retryable_cancellation_under_if_match_is_503_and_writes_nothing(
         app, client, project, monkeypatch, op):
-    """Pins the DELIBERATE scope edge of c5fb5e4b: only transient cancellations
-    are retried under If-Match. A non-retryable one (ValidationError) keeps its
-    pre-existing 412, after ONE attempt, with nothing written. Moving this to
-    503 is a separate follow-up; change this test only together with it."""
+    """e0d057e8 (human-authorised 2026-11-17): a non-retryable cancellation
+    (ValidationError, e.g. an item-size limit) under a CURRENT If-Match is not a
+    version conflict, so it is a retry-safe 503 after ONE attempt, never a 412,
+    and nothing is written. 412 means only that the If-Match is stale."""
     claimed = _claimed(client)
+    head = client.get("/api/v1/projects/demo/changes/head").get_json()["cursor"]
     seen = _inject(app, monkeypatch, "ValidationError", times=10**6)
     r = _OPS[op](client, "IT-1", {"If-Match": f'"v{claimed["version"]}"'})
     monkeypatch.undo()
-    assert r.status_code == 412, r.get_json()
-    assert seen["n"] == 1
+    assert r.status_code == 503, r.get_data(as_text=True)[:300]
+    # The neutral SEC-FIX-6 body: the cancellation codes never reach the client.
+    assert r.get_json()["message"] == "Backend temporarily unavailable."
+    assert seen["n"] == 1                       # not retried: it cannot succeed
     final = client.get(f"{BASE}/IT-1").get_json()
     assert final["version"] == claimed["version"]
     assert final["owner"] == "alice" and final["status"] == "in_progress"
+    changes = client.get(f"/api/v1/projects/demo/changes?since={head}").get_json()
+    assert changes["changes"] == []
+    # Retry-safe: the same If-Match is still current, so a re-send succeeds.
+    r2 = _OPS[op](client, "IT-1", {"If-Match": f'"v{claimed["version"]}"'})
+    assert r2.status_code == 200, r2.get_json()
+    assert _EXPECT[op](r2.get_json()), r2.get_json()
+
+
+@pytest.mark.parametrize("op", sorted(_OPS))
+def test_non_version_backend_failure_under_if_match_is_never_412_on_postgres(
+        app, client, project, monkeypatch, op):
+    """Parity arm of e0d057e8. Postgres has no transaction cancellation to
+    inject, so fail the write's own change-feed insert with a non-retryable
+    driver error under a CURRENT If-Match. Postgres does not map it to 412
+    either: it is an unhandled storage error (500, as the AGENTS_API.md
+    optimistic-locking section states) and the transaction rolls back,
+    so nothing is written."""
+    if app._backend != "postgres":
+        pytest.skip("Postgres arm; the DynamoDB arm is the test above")
+    import sqlalchemy.exc as sa_exc
+
+    claimed = _claimed(client)
+    head = client.get("/api/v1/projects/demo/changes/head").get_json()["cursor"]
+
+    def boom(*a, **k):
+        raise sa_exc.DataError("INSERT INTO changes", {}, Exception("value too long"))
+    monkeypatch.setattr("app.storage.postgres.record_change", boom)
+    try:
+        r = _OPS[op](client, "IT-1", {"If-Match": f'"v{claimed["version"]}"'})
+        status = r.status_code
+    except sa_exc.DataError:        # TESTING propagates unhandled errors
+        status = 500
+    monkeypatch.undo()
+    assert status != 412 and status >= 500, status
+    final = client.get(f"{BASE}/IT-1").get_json()
+    assert final["version"] == claimed["version"]
+    assert final["owner"] == "alice" and final["status"] == "in_progress"
+    changes = client.get(f"/api/v1/projects/demo/changes?since={head}").get_json()
+    assert changes["changes"] == []
+    r2 = _OPS[op](client, "IT-1", {"If-Match": f'"v{claimed["version"]}"'})
+    assert r2.status_code == 200, r2.get_json()

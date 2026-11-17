@@ -2798,9 +2798,11 @@ class DynamoBackend:
         every success bumps ``version`` exactly once. Only a lost guard or a
         transient cancellation (TransactionConflict, throttling) is retried; any
         other cancellation (e.g. ValidationError, an item-size limit) cannot
-        succeed on retry: without If-Match it is a 503 at once; with If-Match it
-        keeps its pre-existing 412 (a filed follow-up, not c5fb5e4b's scope).
-        Out of attempts -> a 503, never a 412 the caller cannot have caused."""
+        succeed on retry and is a 503 at once, with or without If-Match
+        (e0d057e8): it is not a version conflict, so it must not be a 412, and
+        the cancelled transaction wrote nothing. A 412 therefore means only
+        that the caller's If-Match is stale (decided by the re-read). Out of
+        attempts -> a 503, never a 412 the caller cannot have caused."""
         for i in range(_UNGUARDED_ATTEMPTS):
             try:
                 return attempt()
@@ -2810,23 +2812,16 @@ class DynamoBackend:
                 retryable = (not reasons or any(
                     c in (_CCF, _TXN_CONFLICT) or "Throttl" in (c or "")
                     or c == "ProvisionedThroughputExceeded" for c in codes))
-                if expected_version is not None:
-                    # 39d1ef7d: WITH If-Match a lost CONDITION is re-read too.
-                    # The If-Match check at the top of the next attempt still
-                    # 412s if the version moved; if only an unversioned
-                    # attribute moved (a lease renewal, a Jira write-back) the
-                    # caller's precondition still holds, and Postgres would
-                    # succeed, so retry. c5fb5e4b: a transient cancellation
-                    # (TransactionConflict, throttling) is retried the same way,
-                    # as complete_task does since adde6a5b; the re-read's
-                    # If-Match check still decides any 412. Any other
-                    # cancellation keeps its pre-existing 412 (unchanged here).
-                    if not retryable:
-                        raise
-                else:
-                    if not retryable:
-                        raise BackendUnavailable(
-                            f"The {what} was rejected: {codes}") from exc
+                # With If-Match, a retried attempt re-reads and its If-Match
+                # check still 412s if the version moved (39d1ef7d: a lost pin
+                # on an unversioned attribute, c5fb5e4b: a transient
+                # cancellation, both retried because the caller's precondition
+                # may still hold). e0d057e8: any other cancellation is not a
+                # version conflict and cannot succeed on retry, so it is a
+                # retry-safe 503 on BOTH branches, never a 412.
+                if not retryable:
+                    raise BackendUnavailable(
+                        f"The {what} was rejected: {codes}") from exc
                 if i + 1 < _UNGUARDED_ATTEMPTS:
                     _txn_backoff(i)
         _log.warning("%s out of attempts: project=%s task=%s attempts=%d",

@@ -9229,3 +9229,26 @@ checked against `$AWS_ACCOUNT_ID` in `.env` before any mutation. Cloudflare was 
   lifts clobber protection — code change DECLINED (refusing an admin exceeds the authorisation), the safe re-send rule
   documented instead; F3 stale docs (AGENTS_API.md release "unconditional", `/status` curl, INTEGRATION_GUIDE.md
   one-liners) — fixed; F4 race test — added; F5 lazy membership read — follow-up. Re-verification on the task notes.
+
+## 2026-11-17 — e0d057e8: DynamoDB If-Match non-retryable cancellation is 503, not 412 (feature-runner, Boards wave 7)
+
+- **Task:** on DynamoDB, a PATCH / status / release with If-Match that hits a non-retryable cancellation returns a
+  retry-safe 503 with nothing written; 412 means only a stale If-Match. Human-authorised (orchestrator decision note).
+- **Change:** `app/storage/dynamo.py` `_retry_unguarded`: the If-Match branch's re-raise of `_GuardLost` (412) is
+  replaced by the same `BackendUnavailable` the no-If-Match branch already raised. No other caller and no claim,
+  complete, renew or other release semantics touched (three callers: PATCH, release, status).
+- **Tests:** `tests/test_ifmatch_transient_retry.py`: the old `..._keeps_its_412` test is replaced by
+  `..._is_503_and_writes_nothing` (one attempt, neutral SEC-FIX-6 body, no version bump, empty change feed, same-If-Match
+  re-send 200), plus a Postgres parity arm (never 412, >=500, nothing written, empty change feed). Red-first: 3 DynamoDB
+  failures on the old adapter. test-engineer role done in-thread (justification: one test file, red-first shown, and
+  every gate was asked to check test strength).
+- **Postgres:** unchanged, by decision (see DECISIONS.md). Follow-up filed for the 503/500 storage-failure split.
+- **Consumer surface:** `AGENTS_API.md` → "## Keep a claimed task's lease alive (heartbeat)": the race bullet now says
+  "it gets 412 only when the `version` really moved (e0d057e8: 412 always means your `If-Match` is stale)" plus the
+  outright-rejection 503 and bounded-retry advice. "## Optimistic locking (avoid lost updates)": the "still surfaces as
+  412; tracked as a follow-up" sentence is replaced by "Since e0d057e8 a 412 on those three routes means only that your
+  `If-Match` is stale ...". OpenAPI: the 503 `alt_response` on PATCH, `/status`, `/release` and the release 412.
+- **Gates (2026-11-17):** security APPROVE (P2-a bounded-retry advice: applied); reliability-reviewer APPROVE (same
+  doc clause: applied; P2 5xx alarm: follow-up); data-reviewer APPROVE (P1-by-rule pre-existing 503/500 split:
+  follow-up; P3 Postgres arm change-feed assertion: applied); reviewer CHANGES-REQUESTED (R1 uncommitted tree, R2
+  DECISIONS entry): both fixed. Re-verification of the final commit by all four gates recorded on the task notes.
