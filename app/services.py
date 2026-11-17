@@ -515,7 +515,7 @@ def import_doc(project_id: int, doc: dict) -> dict:
         except ValueError as exc:
             failed.append({
                 "task_key_or_line": t.get("key") or t.get("title")
-                or t.get("public_id") or "<unknown>",
+                or str(t.get("public_id") or "")[:64] or "<unknown>",
                 "error": str(exc),
             })
             continue

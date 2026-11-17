@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import uuid as _uuid_mod
 from collections import deque
 from dataclasses import dataclass, field
 
@@ -76,12 +77,40 @@ def validate_parsed_task(pt: "ParsedTask") -> None:
         )
 
 
+def canonical_public_id(pid) -> str:
+    """The canonical (lowercase, hyphenated) form of a UUID-shaped id, or the
+    value unchanged if it does not parse (STATUSLOG-5)."""
+    try:
+        return str(_uuid_mod.UUID(str(pid)))
+    except (ValueError, AttributeError, TypeError):
+        return pid
+
+
 def validate_doc_task(task: dict) -> None:
     """Validate one task from a full-fidelity JSON document (PORT-8) before it is
     written. Shared by the Postgres and DynamoDB adapters so a malformed task
     fails identically on both backends (parity). Unlike ``validate_parsed_task``
     the ``key`` may be absent/None — keyless tasks are first-class in this
-    transport (they dedup on ``public_id``). Raises ``TaskValidationError``."""
+    transport (they dedup on ``public_id``). Raises ``TaskValidationError``.
+
+    STATUSLOG-5: a supplied ``public_id`` must be a UUID, and is CANONICALISED
+    IN PLACE (lowercase, hyphenated) before either adapter uses it. Postgres
+    stores the column as a UUID (a non-UUID used to fail the cast deep in the
+    write); DynamoDB stored the string verbatim, so ``ABC…``/braced/unhyphenated
+    forms became a second, unreachable identity whose status-interval keys the
+    key encoders refuse. Both now reject it into ``failed`` identically, and an
+    upper-case or unhyphenated UUID dedups against the canonical stored task."""
+    pid = task.get("public_id")
+    if pid:  # absent / None / "" still means "mint one", as before
+        try:
+            canonical = str(_uuid_mod.UUID(str(pid)))
+        except (ValueError, AttributeError, TypeError):
+            label = task.get("key") or task.get("title")
+            raise TaskValidationError(
+                (f"task {label!r} has" if label else "a task has")
+                + f" an invalid public_id {str(pid)[:64]!r}: it must be a UUID"
+            ) from None
+        task["public_id"] = canonical
     title = task.get("title")
     if not (title or "").strip():
         ident = task.get("key") or task.get("public_id") or "<unknown>"

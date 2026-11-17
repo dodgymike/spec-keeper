@@ -8730,3 +8730,30 @@ names a project that does not exist yet and is not a valid slug". `README.md` qu
 - **Follow-ups:** the same post-commit re-read remains on DynamoDB claim-next (keyless), complete, renew (discards
   ALL_NEW) and add_commit; Postgres task timestamps serialise without an offset on GET but with one on write
   responses (pre-existing parity gap); `_written_dto` can 404 a committed write on a racing DELETE (pre-existing).
+## 2026-11-16 — STATUSLOG-5: imported task public_id is validated and canonicalised as a UUID on both backends (feature-runner, storage-adapter lane, wave 3)
+
+- **Task:** STATUSLOG-5 `8e85c551-99c7-4c13-b640-8f87975ab8e8`. Branch `agent/statuslog-5-import-public-id`, stacked on
+  the 3961c535 branch.
+- **Change:** `app/specmd.py:validate_doc_task` (shared by both adapters' JSON import) now rejects a non-UUID
+  `public_id` with `TaskValidationError` (-> `failed`, 207) and rewrites an accepted one to canonical lowercase in
+  place, before either adapter dedups or writes. Postgres used to fail a non-UUID on the UUID column cast; DynamoDB
+  stored the string verbatim, creating a second identity that the status-interval key encoders refuse. Empty or
+  absent `public_id` still mints one. No change to claim/complete/release.
+- **Deployed count (task asks for it):** read-only API pass over the 8 projects visible to spec-keeper, 8813 tasks:
+  **0** have a non-canonical `public_id`, so no backfill is needed.
+- **Tests:** new `tests/test_import_public_id.py` (non-UUID -> failed; upper/braced/unhyphenated/urn forms stored
+  canonical and reachable; a variant of an existing id updates rather than duplicates; empty still mints) on both
+  backends; 13 cases fail on the unchanged validator.
+  Full suite on both backends (on BOARDS-PRE-8): **2069 passed, 156 skipped, 0 failed**.
+- **Consumer surface:** `AGENTS_API.md` -> "Lossless full-fidelity JSON transport (PORT-8)", under the existing
+  "**Idempotent on `public_id`.**" bullet — added "A supplied `public_id` must be a UUID (STATUSLOG-5) …".
+- **Gates:** reviewer APPROVE; security APPROVE; data-reviewer APPROVE (parity probes: same-UUID spellings in one
+  payload collapse last-wins on both; non-string -> 422 on both) then APPROVE on the final diff;
+  reliability-reviewer CHANGES-REQUESTED (DynamoDB `import_doc` keyed existing tasks by the raw stored id, so a
+  legacy non-canonical item would be duplicated on re-import) -> fixed with `canonical_public_id` keying + a
+  legacy-seed test that fails without it -> APPROVE. Nits applied: truncated `failed[]` fallback, "task None"
+  message, stale `delete_task` comment, docs (whitespace rejected, same-UUID collapse, legacy matched).
+- **Count caveat:** the 0-of-8813 count covers only projects visible to spec-keeper; a full-table read-only audit
+  (admin token or aws-infra Scan) is filed as a follow-up together with two pre-existing P1 parity bugs found by
+  data-reviewer (cross-project `public_id` import: Postgres 500 vs DynamoDB duplicate; GET by a variant spelling:
+  Postgres 200 vs DynamoDB 404).
