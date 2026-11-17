@@ -3317,3 +3317,20 @@ claim, reclaim, delete and import as unconditioned on DynamoDB.
 - **Postgres delete flushes before recording the tombstone**, so its cascades and FK actions lock child and
   neighbour rows before the change counter, the order every other mutation uses; otherwise a delete deadlocked
   with a PATCH of the task it supersedes (data-reviewer, reproduced).
+
+## 2026-11-17 — 39d1ef7d / adde6a5b: DynamoDB full-item task Puts pin the attributes other writers change without a version bump
+
+Context: the lease heartbeat, the Jira write-back and the `superseded_by` clear update a task item in place without
+bumping `version`, so a full-item Put built from an earlier read silently restored their old values (a renewed lease was
+undone and claim-next reclaimed a live task). Human authorisation (2026-11-16): "retry or conflict instead of
+overwriting, matching Postgres".
+
+- **Pin, not scoped UpdateItem.** The guarded Put keeps its shape and adds one condition term per unversioned attribute
+  (equal to the value read, or absent/NULL). It is a smaller change than rewriting each mutator as a scoped update, and the
+  BOARDS-PRE-8 retry loop absorbs the extra losses.
+- **A lost pin under If-Match is retried, not 412'd.** The heartbeat bumps no version, so the caller's If-Match still
+  holds and Postgres returns 200; the re-read's If-Match check decides any 412. A transient-only cancellation under
+  If-Match keeps its 412 on PATCH/status/release (not authorised; `c5fb5e4b`). complete retries it (adde6a5b authorised
+  that).
+- **Scope:** PATCH, status, release (39d1ef7d) and complete (adde6a5b). The supersedes destination flip and the import
+  upsert still clobber and are filed (`d7ce6859`, `21c13b5d`).

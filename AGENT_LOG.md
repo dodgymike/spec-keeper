@@ -8808,3 +8808,35 @@ names a project that does not exist yet and is not a valid slug". `README.md` qu
 - **Follow-ups:** reject `#` in project slug / task owner / task key (root cause of GSI-prefix collisions); DynamoDB
   GSI3 key-partition collision gives a false 409 on create_task (pre-existing parity bug); Jira-sync update should be
   conditional on the item existing; a read-only audit of the deployed table for task items without `type`.
+
+## 2026-11-17 — 39d1ef7d: DynamoDB task writes no longer undo a concurrent lease renewal (feature-runner, storage lane, wave 5)
+
+- **Task:** `39d1ef7d-9bd6-4d55-b7a5-fb676ac37b90` (P1). Human authorisation 2026-11-16 (kind=decision note by
+  orchestrator): such writes must retry or conflict instead of overwriting, matching Postgres. Resumed after the previous
+  runner died mid-lane; its uncommitted work was committed as found, and every gate verdict and test result from before the
+  restart was treated as not given and re-run.
+- **Change:** DynamoDB PATCH / status / release did a full-item Put guarded only on `version`, while the lease heartbeat,
+  the Jira write-back and the `superseded_by` clear change attributes without a version bump, so a write that read before
+  a renew put the old `lease_expires_at` back and claim-next could hand the task to a second agent. The guarded Put now
+  also pins `_UNVERSIONED_TASK_ATTRS` (lease_expires_at, jira_issue_key, jira_sync_error, superseded_by) to the values
+  read; a lost guard (`_GuardLost`) is re-read and retried by `_retry_unguarded`, 503 after `_UNGUARDED_ATTEMPTS` with
+  nothing written. Retries re-read by the resolved public_id. Postgres unchanged.
+- **Scope reading (disclosed for the human):** the decision note says "no-If-Match write", but a write WITH a still-current
+  If-Match also clobbered the lease (200). It is now retried on a lost pin rather than 412'd, because a 412 there would be
+  one Postgres never gives; a real version move still 412s. Pinning the Jira fields and `superseded_by` is the same defect
+  class. A transient-only cancellation under If-Match keeps its pre-existing 412 (filed `c5fb5e4b`, needs authorisation).
+  The reviewer gate judged this inside the authorisation.
+- **Tests:** `tests/test_unversioned_clobber.py`, which interleaves renew, Jira write-back and the supersedes-edge delete
+  between a mutation's read and write on both backends, and covers NULL-typed pins and 503 on exhaustion. See the stack
+  test results in the adde6a5b / 6bd5fecf entries.
+- **Consumer surface:** `AGENTS_API.md`, section "Claim exactly one task": added "Your heartbeat survives concurrent
+  writes to the task on both backends ...". Section "Keep a claimed task's lease alive (heartbeat)": added the bullet
+  "A write racing your heartbeat never undoes it (39d1ef7d) ...", including the 503 advice (re-send PATCH/status;
+  re-read and re-send a release with If-Match). Section "Optimistic locking": added "The same holds for a PATCH, /status
+  or /release sent with If-Match ... (39d1ef7d)". The OpenAPI 503 descriptions on PATCH, status and release were updated.
+- **Gates (re-run 2026-11-17):** reviewer APPROVE. security APPROVE. data-reviewer APPROVE. reliability-reviewer
+  CHANGES-REQUESTED (the heartbeat section advised re-sending any 503 blind, including a release) -> fixed -> re-verified
+  APPROVE.
+- **Follow-ups:** existing `21c13b5d`, `d7ce6859`, `ddd321aa`, `efd707c0`, `2852133d`, `c5fb5e4b` (data-reviewer rates it
+  P1), `6061c084`. New ones are filed by spec-keeper from the gate reports (retry resolution by public_id, botocore
+  timeouts, log codes, test hardening).

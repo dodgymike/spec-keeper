@@ -178,6 +178,26 @@ class _DstFlipLost(Exception):
     caller re-reads and retries. Never escapes the adapter."""
 
 
+#: 39d1ef7d: task attributes written IN PLACE without a ``version`` bump —
+#: ``renew_task_lease`` (the lease), ``record_jira_sync`` (the two Jira fields),
+#: and the ``superseded_by`` REMOVE on delete / delete_relation. A full-item
+#: task Put built from an earlier read would silently put back their old values
+#: (e.g. undo a lease renewal, so claim-next reclaims a task whose holder just
+#: heartbeated), because the version guard alone cannot see them move. The
+#: guarded Put of PATCH / status / release therefore also pins each to the value
+#: it read (``complete_task`` gets the same in adde6a5b; ``add_relation``'s
+#: supersedes flip is a filed follow-up). Postgres needs no twin: its ORM
+#: writes only changed columns, under the row lock.
+_UNVERSIONED_TASK_ATTRS = ("lease_expires_at", "jira_issue_key",
+                           "jira_sync_error", "superseded_by")
+
+
+class _GuardLost(VersionConflict):
+    """Internal: a task Put's write-time guard (version, or a pinned unversioned
+    attribute) failed. ``_retry_unguarded`` re-reads and retries it; if it ever
+    escaped it would still map to 412 like its parent."""
+
+
 class _IdemReplay(Exception):
     """Internal signal: a concurrent request with the SAME Idempotency-Key committed
     first, so this call must replay its stored outcome instead of acting. Never
@@ -1234,9 +1254,16 @@ class DynamoBackend:
         self._project_item(slug)
         # BOARDS-PRE-8: without If-Match a lost version guard is re-read and
         # retried (Postgres serialises on the row lock instead of 412ing).
+        # 39d1ef7d: a retry re-reads by the public_id the first read resolved,
+        # never the key again (a key freed and reused inside the backoff window
+        # must not redirect the write), as delete_task does.
+        ref = [ident]
+
         def _attempt():
-            base = self._get_task_base(slug, ident, consistent=True)
+            base = self._get_task_base(slug, ref[0], consistent=True)
+            ref[0] = base["public_id"]
             cur_v = int(_pyify(base["version"]))
+            pins = _unversioned_pins(base)
             _check_version(cur_v, expected_version)
             data = dict(patch)
             if "epic_key" in data:
@@ -1249,7 +1276,7 @@ class DynamoBackend:
             base["version"] = cur_v + 1
             base["updated_at"] = _now_iso()
             self._apply_task_gsi(base)
-            self._put_task_versioned_with_change(slug, base, cur_v)
+            self._put_task_versioned_with_change(slug, base, cur_v, pins=pins)
             return self._written_dto(slug, base)
         return self._retry_unguarded(expected_version, _attempt, "task PATCH", slug, ident)
 
@@ -1421,8 +1448,11 @@ class DynamoBackend:
     def _retry_unguarded(self, expected_version, attempt, what, slug, ident):
         """BOARDS-PRE-8: run one read-modify-write ``attempt`` of a task mutation.
 
-        With ``If-Match`` the caller asked for the version check, so a lost
-        version guard is the caller's 412 and is surfaced as-is. WITHOUT it the
+        With ``If-Match`` the caller asked for the version check: a lost guard
+        is re-read, and the If-Match check on the re-read 412s if the version
+        moved; if only an attribute other writers change without a version bump
+        moved (39d1ef7d: a lease renewal, a Jira write-back) it retries, because
+        the caller's precondition still holds. WITHOUT it the
         caller asked for an unconditional write, as on Postgres (where the row
         lock serialises racers and every one succeeds): a lost guard means only
         that someone else wrote first, so re-read and retry, jittered, up to
@@ -1433,20 +1463,29 @@ class DynamoBackend:
         other cancellation (e.g. ValidationError, an item-size limit) cannot
         succeed on retry and is a 503 at once. Out of attempts -> a 503, never a
         412 the caller cannot have caused."""
-        if expected_version is not None:
-            return attempt()
         for i in range(_UNGUARDED_ATTEMPTS):
             try:
                 return attempt()
-            except VersionConflict as exc:
+            except _GuardLost as exc:
                 reasons = getattr(exc.__cause__, "cancellation_reasons", None) or []
                 codes = [(r or {}).get("Code") for r in reasons]
-                retryable = (not reasons or any(
-                    c in (_CCF, _TXN_CONFLICT) or "Throttl" in (c or "")
-                    or c == "ProvisionedThroughputExceeded" for c in codes))
-                if not retryable:
-                    raise BackendUnavailable(
-                        f"The {what} was rejected: {codes}") from exc
+                if expected_version is not None:
+                    # 39d1ef7d: WITH If-Match a lost CONDITION is re-read too.
+                    # The If-Match check at the top of the next attempt still
+                    # 412s if the version moved; if only an unversioned
+                    # attribute moved (a lease renewal, a Jira write-back) the
+                    # caller's precondition still holds, and Postgres would
+                    # succeed, so retry. A transient cancellation under If-Match
+                    # keeps its pre-existing 412 (not in this task's scope).
+                    if reasons and _CCF not in codes:
+                        raise
+                else:
+                    retryable = (not reasons or any(
+                        c in (_CCF, _TXN_CONFLICT) or "Throttl" in (c or "")
+                        or c == "ProvisionedThroughputExceeded" for c in codes))
+                    if not retryable:
+                        raise BackendUnavailable(
+                            f"The {what} was rejected: {codes}") from exc
                 if i + 1 < _UNGUARDED_ATTEMPTS:
                     _txn_backoff(i)
         _log.warning("%s out of attempts: project=%s task=%s attempts=%d",
@@ -1455,23 +1494,30 @@ class DynamoBackend:
             f"The {what} did not commit after {_UNGUARDED_ATTEMPTS} attempts "
             "(concurrent updates); retry.")
 
-    def _put_task_versioned_with_change(self, slug: str, item: dict, expected: int):
+    def _put_task_versioned_with_change(self, slug: str, item: dict, expected: int,
+                                        *, pins: dict):
         """Version-guarded task Put + its change entry in ONE TransactWriteItems
         (UI-DELTA), so the mutation and the change commit all-or-nothing. ``item``
         already carries the bumped version; a lost update (someone else bumped
-        first) cancels the whole transaction -> VersionConflict, and NO change is
-        written."""
+        first) cancels the whole transaction -> ``_GuardLost``, and NO change is
+        written.
+
+        ``pins`` (from ``_unversioned_pins`` on the item AS READ, before the
+        caller changed it) extends the guard to the attributes other writers
+        change without a version bump (39d1ef7d), so a concurrent lease renewal
+        or Jira write-back also cancels this Put instead of being overwritten."""
         seq = self._next_change_seq(slug)
         change = self._change_item(
             slug, seq, "task", item["public_id"], "upsert",
             int(_pyify(item["version"])), task_snapshot(self._task_dto(item)))
+        cond, names, values = _pinned_condition(expected, pins)
         try:
             self._transact([
-                (item, "#v = :expected", {"#v": "version"}, {":expected": expected}),
+                (item, cond, names, values),
                 (change, None, None, None),
             ])
         except Conflict as exc:
-            raise VersionConflict("Version conflict: re-read and retry.") from exc
+            raise _GuardLost("Version conflict: re-read and retry.") from exc
 
     # ----- tasks: atomic guarantees + lifecycle ------------------------ #
     def claim_next(self, slug: str, agent: str, *, epic=None, priority_max=None,
@@ -1869,9 +1915,16 @@ class DynamoBackend:
         terminal = tuple(t.value for t in TERMINAL_STATUSES)
         # BOARDS-PRE-8: without If-Match a lost version guard is re-read and
         # retried (Postgres serialises on the row lock instead of 412ing).
+        # 39d1ef7d: a retry re-reads by the public_id the first read resolved,
+        # never the key again (a key freed and reused inside the backoff window
+        # must not redirect the write), as delete_task does.
+        ref = [ident]
+
         def _attempt():
-            base = self._get_task_base(slug, ident, consistent=True)
+            base = self._get_task_base(slug, ref[0], consistent=True)
+            ref[0] = base["public_id"]
             cur_v = int(_pyify(base["version"]))
+            pins = _unversioned_pins(base)
             # BOARDS-PRE-6: the If-Match check, then the write stays guarded on the
             # version just read, so a concurrent change in between also 412s.
             _check_version(cur_v, expected_version)
@@ -1886,7 +1939,7 @@ class DynamoBackend:
             base["version"] = cur_v + 1
             base["updated_at"] = _now_iso()
             self._apply_task_gsi(base)
-            self._put_task_versioned_with_change(slug, base, cur_v)
+            self._put_task_versioned_with_change(slug, base, cur_v, pins=pins)
             return self._written_dto(slug, base)
         return self._retry_unguarded(expected_version, _attempt, "task release", slug, ident)
 
@@ -1979,9 +2032,16 @@ class DynamoBackend:
         self._project_item(slug)
         # BOARDS-PRE-8: without If-Match a lost version guard is re-read and
         # retried (Postgres serialises on the row lock instead of 412ing).
+        # 39d1ef7d: a retry re-reads by the public_id the first read resolved,
+        # never the key again (a key freed and reused inside the backoff window
+        # must not redirect the write), as delete_task does.
+        ref = [ident]
+
         def _attempt():
-            base = self._get_task_base(slug, ident, consistent=True)
+            base = self._get_task_base(slug, ref[0], consistent=True)
+            ref[0] = base["public_id"]
             cur_v = int(_pyify(base["version"]))
+            pins = _unversioned_pins(base)
             _check_version(cur_v, expected_version)
             base["status"] = TaskStatus(status).value
             if has_note:
@@ -1991,7 +2051,7 @@ class DynamoBackend:
             base["version"] = cur_v + 1
             base["updated_at"] = _now_iso()
             self._apply_task_gsi(base)
-            self._put_task_versioned_with_change(slug, base, cur_v)
+            self._put_task_versioned_with_change(slug, base, cur_v, pins=pins)
             return self._written_dto(slug, base)
         return self._retry_unguarded(expected_version, _attempt, "task status", slug, ident)
 
@@ -4123,6 +4183,35 @@ def _patch_update_expr(patch: dict, now_iso: str):
     if removes:
         expr += " REMOVE " + ", ".join(removes)
     return expr, names, vals
+
+
+def _unversioned_pins(item: dict) -> dict:
+    """The ``_UNVERSIONED_TASK_ATTRS`` of a task item as just read (None when
+    absent). Take it BEFORE changing the item, so the pins name what was READ."""
+    return {a: item.get(a) for a in _UNVERSIONED_TASK_ATTRS}
+
+
+def _pinned_condition(expected: int, pins: dict):
+    """``(ConditionExpression, names, values)`` for a full-item task Put: the
+    version guard plus each pinned attribute still equal to its read value, or
+    still absent/NULL if it was read as absent (an import can store NULL; the
+    put path strips None, so either form means "no value"). Attribute names go
+    through ``#u<i>`` aliases and every value binds via ``:u<i>`` — nothing is
+    formatted into the expression but generated placeholder names."""
+    parts = ["#v = :expected"]
+    names = {"#v": "version"}
+    values: dict = {":expected": expected}
+    for i, (attr, val) in enumerate(pins.items()):
+        alias = f"#u{i}"
+        names[alias] = attr
+        if val is None:
+            parts.append(f"(attribute_not_exists({alias}) OR "
+                         f"attribute_type({alias}, :nulltype))")
+            values[":nulltype"] = "NULL"
+        else:
+            parts.append(f"{alias} = :u{i}")
+            values[f":u{i}"] = val
+    return " AND ".join(parts), names, values
 
 
 def _is_conditional(exc: ClientError) -> bool:
