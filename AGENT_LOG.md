@@ -9106,3 +9106,30 @@ checked against `$AWS_ACCOUNT_ID` in `.env` before any mutation. Cloudflare was 
 
 **Branch.** `deploy/wave-13-9164e95`, worktree `/mnt/sdb4/mike/mike/source/deploy-w13/wt`, base `main` @
 `9164e95`.
+## 2026-11-17 — TIME-3 + guard 7827c32d: time-entry and running-timer storage on both backends (feature-runner, Boards wave 7)
+
+- **Task:** TIME-3 `9e38084a-7b83-436b-8e12-18981076296e` with its P1 guard `7827c32d-e164-42c1-a7ab-f80c191b7d2a`, one
+  commit. TIME-3 was `blocked`; spec-keeper unblocked it (its preconditions d02c8c45 and 5a96bfd4 are on main) and
+  set owner `feature-runner` by PATCH (no targeted claim exists). Base `main@9164e95`.
+- **Change:** new `app/storage/timers.py` (shared guards, cap, edit rules, runner set); both adapters implement
+  `start_timer` (now with a required `actor_kind`), `stop_timer`, `get_running_timer`, `get_time_entry`,
+  `list_time_entries`, `list_task_time_entries`, `create_time_entry`, `update_time_entry`, `delete_time_entry`;
+  `delete_task` stops every running timer inside its STATUSLOG-2 transaction (the reusable stopper TIME-5 will call);
+  DynamoDB `delete_project` deletes sentinels after the `TE#`/`TRUN#` group, only for entries in that sweep's snapshot.
+  New errors `TimerRunning` (409), `InvalidInput` (422), `NotPermitted` (403) with handlers in `app/__init__.py`.
+- **Scope:** auto start/stop on status changes is TIME-5 (backlog `b7ab11a7`), not done here; the orchestrator's
+  brief asked to join H10 with STATUSLOG-2, and reviewer agreed it is TIME-5's (TIME-3 joins only `delete_task`'s
+  status transaction). No claim-next/complete/release semantics changed.
+- **Tests:** new `tests/test_timers_storage.py`, TEST_BACKENDS=postgres,dynamodb (own Postgres :55471 and DynamoDB
+  Local :8051 on 127.0.0.1): 65 passed, 7 skipped (DynamoDB-only item states skip on Postgres). Full-suite result in
+  the task's completion proof.
+- **Gates (all spawned, each CHANGES-REQUESTED re-verified by the same gate on the final code):** reviewer
+  CHANGES-REQUESTED (P2 retry-budget parity) -> APPROVE; security APPROVE -> re-verified APPROVE; data-reviewer
+  CHANGES-REQUESTED (2 P1 parity: create 404 on txn conflict, retry budget) -> APPROVE -> APPROVE on final edit;
+  reliability-reviewer CHANGES-REQUESTED (P1 partial delete_project orphan runner: its own TIME-2 ordering was wrong)
+  -> CHANGES-REQUESTED (new P2: sweep-snapshot race introduced by the fix) -> APPROVE.
+- **Consumer surface:** `README.md` — under the pre-existing "## Configuration (`.env`)" table, a row for
+  `TIMER_MAX_HOURS` after `LOCK_MAX_TTL`; `.env.example` — a commented `TIMER_MAX_HOURS=12` after `LOCK_MAX_TTL`.
+  The storage contract (`app/storage/base.py`, "time entries and running timers") and the error table in
+  `app/storage/errors.py` carry the rest. No HTTP route yet (TIME-4), so nothing in `AGENTS_API.md`.
+- **Decisions:** `DECISIONS.md` TIME-3 entry (scope line with TIME-5, explicit actor_kind, sentinel ordering reversed).

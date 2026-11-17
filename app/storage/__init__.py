@@ -12,10 +12,13 @@ from .base import StorageBackend
 from .errors import (
     BackendUnavailable,
     Conflict,
+    InvalidInput,
     LockHeld,
     LockNotHeld,
     NotFound,
+    NotPermitted,
     StorageError,
+    TimerRunning,
     VersionConflict,
 )
 
@@ -29,6 +32,9 @@ __all__ = [
     "LockNotHeld",
     "VersionConflict",
     "BackendUnavailable",
+    "InvalidInput",
+    "NotPermitted",
+    "TimerRunning",
 ]
 
 

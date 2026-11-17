@@ -55,9 +55,11 @@ from ..models import (
 from . import keys as K
 from . import locks as L
 from . import status_clock as SC
+from . import timers as T
 from .base import (
     RESERVE_AUTOSEED_MAX_ITEMS,
     RESERVE_OCCUPIED_MAX_ATTEMPTS,
+    TIMER_MAX_RUNNERS_PER_TASK,
     ListPage,
     folders_conflict_message,
     max_task_key_number,
@@ -88,15 +90,18 @@ from .dto import (
     ReservationDTO,
     StatusIntervalDTO,
     TaskDTO,
+    TimeEntryDTO,
 )
 from .errors import (
     AlreadyComplete,
     BackendUnavailable,
     Conflict,
+    InvalidInput,
     LeaseNotHeld,
     LockHeld,
     LockNotHeld,
     NotFound,
+    TimerRunning,
     VersionConflict,
 )
 from .locks import LOCK_FENCE_NAMESPACE
@@ -161,12 +166,23 @@ def _delete_project_rank(sk: str) -> int:
     asks. Memberships go last so that, during a delete that stopped part-way,
     the project's members keep the access they already had to what is left;
     re-running the DELETE itself needs the global admin permission, which
-    bypasses membership, so this ordering is not what makes a retry possible."""
+    bypasses membership, so this ordering is not what makes a retry possible.
+    Time entries and ``TRUN#`` items go after the tasks (TIME-3)."""
     if sk.startswith(K.project_client_prefix()):
         return 0
     if sk.startswith(K.member_prefix()):
-        return 2
+        return 3
+    # TIME-3: time entries and the per-task running index go only after every
+    # TASK# chunk (a TRUN# must never go while its task exists, or rv restarts:
+    # ABA). The sentinels their running entries name are deleted right AFTER
+    # this group, never before (an orphaned running entry never repairs
+    # itself; a stale sentinel does).
+    if sk.startswith(K.time_entry_prefix()) or sk.startswith(K.task_running_prefix()):
+        return _TIME_RANK
     return 1
+
+
+_TIME_RANK = 2
 
 
 # BOARDS-PRE-4: bounded re-read-and-retry of a ``supersedes`` destination flip
@@ -622,6 +638,22 @@ class DynamoBackend:
                 break
             if sweep == _DELETE_PROJECT_MAX_SWEEPS - 1:
                 raise BackendUnavailable(partial)  # writes keep landing
+            # TIME-3: the running-timer sentinels live OUTSIDE this partition,
+            # so the sweep alone would strand them. Read the running entries
+            # now and delete the sentinels they name AFTER the TE# group goes
+            # (reliability P1-1): deleting them first let a person start a
+            # second timer while the entry was still running, through every
+            # 503 a budget-limited delete returns. A crash between the TE#
+            # chunk and the sentinel deletes leaves a STALE sentinel instead,
+            # which the next start repairs (its entry is gone).
+            te_snapshot = {sk for sk in rest if sk.startswith(K.time_entry_prefix())}
+            # Only entries in THIS sweep's snapshot: one started after the
+            # snapshot read is not deleted by this sweep, so its sentinel must
+            # survive it too (reliability re-verify); the next sweep takes both.
+            running = ([(sub, eid) for sub, eid in self._project_running_entries(pk)
+                        if T.require_entry_id(eid)
+                        and K.time_entry_sk(eid) in te_snapshot]
+                       if te_snapshot else [])
             groups: dict[int, list[str]] = {}
             for sk in rest:
                 groups.setdefault(_delete_project_rank(sk), []).append(sk)
@@ -638,6 +670,9 @@ class DynamoBackend:
                             for sk in keys[i:i + _DELETE_PROJECT_CHUNK]:
                                 bw.delete_item(Key={"PK": pk, "SK": sk})
                         chunks_sent += 1
+                    if rank == _TIME_RANK and running:
+                        self._drop_sentinels(running)
+                        running = []
             except (ClientError, BotoCoreError) as exc:
                 raise BackendUnavailable(partial) from exc
         try:
@@ -1218,6 +1253,712 @@ class DynamoBackend:
                 if r.get("type") == "status_interval"
                 and r.get("project_public_id") == meta.get("public_id")]
 
+    # ----- time entries and running timers (TIME-3) --------------------- #
+    # Contract: base.py "time entries and running timers"; shared rules:
+    # ``timers``. H9 is the sentinel ``PRINCIPAL#<sub>/TIMER``; the per-task
+    # running index ``TRUN#<task>`` (a runner set plus a counter ``rv`` that
+    # EVERY write conditions on and increments) is how a stopper sees every
+    # runner. Every item carries ``project_public_id``; readers drop
+    # mismatches. A cancelled transaction re-reads and retries (bounded),
+    # never 412.
+    def _te_meta(self, slug: str) -> dict:
+        T.require_slug(slug)
+        meta = self._get(K.pk(slug), K.project_sk(), consistent=True)
+        if meta is None:
+            raise NotFound(f"Project '{slug}' not found.")
+        return meta
+
+    def _te_get(self, slug: str, pid, entry_id):
+        """The entry by id in ``slug`` (ConsistentRead), or None when absent or
+        stranded from another incarnation of the slug."""
+        eid = T.require_entry_id(entry_id)
+        if eid is None:
+            return None
+        it = self._get(K.pk(slug), K.time_entry_sk(eid), consistent=True)
+        if (it is None or it.get("type") != "time_entry"
+                or it.get("project_public_id") != pid):
+            return None
+        return it
+
+    @staticmethod
+    def _te_dto(it, slug: str, *, is_new: bool = False) -> TimeEntryDTO:
+        return TimeEntryDTO(
+            public_id=it["public_id"], project=slug, task_pubid=it["task_pubid"],
+            principal_sub=it["principal_sub"],
+            principal_label=it.get("principal_label"),
+            started_at=_dt(it["started_at"]), ended_at=_dt(it.get("ended_at")),
+            source=it["source"], note=it.get("note"),
+            invoiced_at=_dt(it.get("invoiced_at")),
+            version=int(_pyify(it["version"])),
+            created_at=_dt(it["created_at"]), updated_at=_dt(it["updated_at"]),
+            is_new=is_new)
+
+    @staticmethod
+    def _te_gsi(slug: str, task_pubid: str, sub: str, started_at, eid: str) -> dict:
+        sk = K.time_entry_gsi_sk(started_at, eid)
+        return {"GSI1PK": K.gsi1_time_task_pk(slug, task_pubid), "GSI1SK": sk,
+                "GSI2PK": K.gsi2_time_user_pk(slug, sub), "GSI2SK": sk,
+                "GSI4PK": K.gsi4_feed_pk(slug, K.FEED_TIME_ENTRY), "GSI4SK": sk}
+
+    def _te_new_item(self, slug: str, pid, task_pubid: str, sub: str, *,
+                     label, started_at, ended_at, source: str, note, at) -> dict:
+        eid = _uuid()
+        return {
+            "PK": K.pk(slug), "SK": K.time_entry_sk(eid), "type": "time_entry",
+            "public_id": eid, "project_public_id": pid, "task_pubid": task_pubid,
+            "principal_sub": sub, "principal_label": label,
+            "started_at": K.interval_ts(started_at),
+            "ended_at": K.interval_ts(ended_at) if ended_at is not None else None,
+            "source": source, "note": note, "invoiced_at": None, "version": 1,
+            "created_at": K.interval_ts(at), "updated_at": K.interval_ts(at),
+            **self._te_gsi(slug, task_pubid, sub, started_at, eid),
+        }
+
+    def _av(self, values: dict) -> dict:
+        return {k: _ser.serialize(_ddbify(v)) for k, v in values.items()}
+
+    def _te_close_action(self, slug: str, it, at) -> dict:
+        """Close a running entry: ``attribute_not_exists(ended_at)`` so a
+        repeated or racing close can never move an end that is already set."""
+        end, is_cap = T.close_at(_dt(it["started_at"]), at)
+        expr = "SET ended_at = :e, updated_at = :u, #v = #v + :one"
+        vals = {":e": K.interval_ts(end), ":u": K.interval_ts(at), ":one": 1}
+        if is_cap:
+            expr += ", #src = :cap"
+            vals[":cap"] = "cap"
+        names = {"#v": "version"}
+        if is_cap:
+            names["#src"] = "source"
+        return {"Update": {
+            "TableName": self.table_name,
+            "Key": {"PK": _ser.serialize(K.pk(slug)),
+                    "SK": _ser.serialize(K.time_entry_sk(it["public_id"]))},
+            "UpdateExpression": expr,
+            "ConditionExpression": "attribute_exists(PK) AND attribute_not_exists(ended_at)",
+            "ExpressionAttributeNames": names,
+            "ExpressionAttributeValues": self._av(vals),
+        }}
+
+    def _sentinel_release_actions(self, sub: str, eid: str) -> list:
+        """Release ``sub``'s sentinel for entry ``eid`` (stop, delete-entry, the
+        stopper). Read it (ConsistentRead): when it names ``eid``, delete it
+        conditioned on still naming it; when it is absent or names another
+        entry, leave it OUT (reliability P1-1). A sentinel can never come to
+        name an old entry id, so leaving it out is safe, and a sentinel that
+        moved on (an interrupted delete, an import) must never make a stop,
+        an entry delete or a task delete impossible."""
+        sent = self._get(K.timer_pk(sub), K.timer_sk(), consistent=True)
+        if sent is None or sent.get("entry_id") != eid:
+            return []
+        return [{"Delete": {
+            "TableName": self.table_name,
+            "Key": {"PK": _ser.serialize(K.timer_pk(sub)),
+                    "SK": _ser.serialize(K.timer_sk())},
+            "ConditionExpression": "entry_id = :e",
+            "ExpressionAttributeValues": self._av({":e": eid}),
+        }}]
+
+    def _trun_read(self, slug: str, task_pubid: str):
+        return self._get(K.pk(slug), K.task_running_sk(task_pubid), consistent=True)
+
+    def _trun_rv_condition(self, read) -> tuple[str, dict]:
+        if read is None or "rv" not in read:
+            # Absent, or a hand-written/imported item without a counter.
+            return "attribute_not_exists(rv)", {}
+        return "rv = :rv", {":rv": read.get("rv", 0)}
+
+    def _trun_write_action(self, slug: str, task_pubid: str, read, pid,
+                           runners: set[str]) -> dict:
+        """Rewrite ``TRUN#<task>``'s runner set, conditioned on the ``rv`` read
+        (or on its absence) and ADD rv 1: an UpdateItem, never a Put (a Put
+        would restart rv: ABA). Also re-stamps ``project_public_id``, which is
+        how a stale TRUN# from an earlier incarnation of the slug is
+        overwritten rather than skipped."""
+        cond, vals = self._trun_rv_condition(read)
+        vals = dict(vals)
+        vals[":one"] = 1
+        vals[":pid"] = pid
+        vals[":t"] = "task_running"
+        vals[":task"] = task_pubid
+        sets = "SET project_public_id = :pid, #type = :t, task_pubid = :task"
+        if runners:
+            sets += ", runners = :r"
+            vals[":r"] = set(runners)
+            expr = f"{sets} ADD rv :one"
+        else:
+            expr = f"{sets} REMOVE runners ADD rv :one"
+        return {"Update": {
+            "TableName": self.table_name,
+            "Key": {"PK": _ser.serialize(K.pk(slug)),
+                    "SK": _ser.serialize(K.task_running_sk(task_pubid))},
+            "UpdateExpression": expr,
+            "ConditionExpression": cond,
+            "ExpressionAttributeNames": {"#type": "type"},
+            "ExpressionAttributeValues": self._av(vals),
+        }}
+
+    def _trun_runners(self, read, pid) -> set[str]:
+        """The runner set of a TRUN# as read; empty for an absent or stale one."""
+        if read is None or read.get("project_public_id") != pid:
+            return set()
+        return {str(v) for v in (read.get("runners") or ())}
+
+    def _sentinel_state(self, sub: str):
+        """``(sentinel, live_entry, entry_slug, stale_check)`` for ``sub``, all
+        ConsistentRead. ``live_entry`` is set only when the entry the sentinel
+        names exists, runs, is this principal's and matches its project's
+        META. Otherwise the sentinel is stale and ``stale_check`` is the
+        ConditionCheck that re-proves the staleness inside the replacing
+        transaction (the ``attribute_not_exists`` arm is required: a comparison
+        against a missing item is false)."""
+        sent = self._get(K.timer_pk(sub), K.timer_sk(), consistent=True)
+        if sent is None:
+            return None, None, None, None
+        eslug = sent.get("project")
+        try:
+            T.require_slug(eslug)
+        except InvalidInput:
+            eslug = None  # never build a key from a non-conforming stored slug
+        eid = T.require_entry_id(sent.get("entry_id"))
+        entry = meta = None
+        if isinstance(eslug, str) and eid:
+            entry = self._get(K.pk(eslug), K.time_entry_sk(eid), consistent=True)
+            meta = self._get(K.pk(eslug), K.project_sk(), consistent=True)
+        live = (entry is not None and entry.get("type") == "time_entry"
+                and not entry.get("ended_at")
+                and entry.get("principal_sub") == sub
+                and meta is not None
+                and entry.get("project_public_id") == meta.get("public_id"))
+        if live:
+            return sent, entry, eslug, None
+        if not (isinstance(eslug, str) and eid):
+            check = None  # a malformed sentinel: ``entry_id = :old`` alone
+        elif entry is None or entry.get("ended_at"):
+            check = {"ConditionCheck": {
+                    "TableName": self.table_name,
+                    "Key": {"PK": _ser.serialize(K.pk(eslug)),
+                            "SK": _ser.serialize(K.time_entry_sk(eid))},
+                    "ConditionExpression":
+                        "attribute_not_exists(PK) OR attribute_exists(ended_at)",
+                }}
+        elif meta is None or entry.get("project_public_id") != meta.get("public_id"):
+            check = {"ConditionCheck": {
+                "TableName": self.table_name,
+                "Key": {"PK": _ser.serialize(K.pk(eslug)),
+                        "SK": _ser.serialize(K.project_sk())},
+                "ConditionExpression": "attribute_not_exists(PK) OR public_id <> :pid",
+                "ExpressionAttributeValues": self._av(
+                    {":pid": entry.get("project_public_id") or ""}),
+            }}
+        else:
+            # A running entry of another principal, or not an entry at all
+            # (corruption): ``entry_id = :old`` alone guards the replacement.
+            check = None
+        return sent, None, eslug, check
+
+    def _live_runners(self, slug: str, pid, runners: set[str]) -> set[str]:
+        """Drop phantom runners (their entry is gone, closed or stranded): a
+        stop that left an absent TRUN# out of its transaction, then an import,
+        can otherwise leave one counting against the cap forever."""
+        live = set()
+        for r in runners:
+            eid_sub = T.parse_runners([r])
+            for eid, rsub in eid_sub.items():
+                it = self._get(K.pk(slug), K.time_entry_sk(eid), consistent=True)
+                if (it is not None and it.get("project_public_id") == pid
+                        and not it.get("ended_at") and it.get("principal_sub") == rsub):
+                    live.add(r)
+        return live
+
+    def _timer_stop_actions(self, slug: str, meta: dict, task_pubid: str, at, *,
+                            delete_index: bool = False) -> list:
+        """THE STOPPER: the actions that stop every running timer on a task,
+        for the caller's own transaction. Reads TRUN# (ConsistentRead) and
+        conditions on its rv (or its absence), so a start that commits first
+        cancels the caller, which re-reads. ``delete_index`` deletes TRUN#
+        (only delete_task may: rv must not restart while the task exists).
+        Used by delete_task; TIME-5 calls it from a status change. At most
+        ``1 + 2 * TIMER_MAX_RUNNERS_PER_TASK`` actions."""
+        if not SC.is_trackable(task_pubid):
+            return []  # a non-uuid task id can never have had a timer
+        pid = meta.get("public_id")
+        read = self._trun_read(slug, task_pubid)
+        actions = []
+        subs: set[str] = set()
+        closes = 0
+        for eid, rsub in sorted(T.parse_runners(self._trun_runners(read, pid)).items()):
+            it = self._get(K.pk(slug), K.time_entry_sk(eid), consistent=True)
+            if (it is None or it.get("project_public_id") != pid
+                    or it.get("ended_at") or it.get("principal_sub") != rsub):
+                continue  # phantom (or corrupt): nothing running to stop
+            actions.append(self._te_close_action(slug, it, at))
+            closes += 1
+            if rsub not in subs:  # one action per sentinel item, ever
+                subs.add(rsub)
+                actions.extend(self._sentinel_release_actions(rsub, eid))
+        if closes > TIMER_MAX_RUNNERS_PER_TASK:
+            # Only an import could put more running entries here than start
+            # allows; refuse rather than build a transaction past the 100-item
+            # limit. Counts CLOSES, not principals.
+            raise BackendUnavailable(
+                f"task {task_pubid} has {closes} running timers, more than "
+                f"{TIMER_MAX_RUNNERS_PER_TASK}; stop some first.")
+        cond, vals = self._trun_rv_condition(read)
+        key = {"PK": _ser.serialize(K.pk(slug)),
+               "SK": _ser.serialize(K.task_running_sk(task_pubid))}
+        if delete_index:
+            op = {"Delete": {"TableName": self.table_name, "Key": key,
+                             "ConditionExpression": cond}}
+            if vals:
+                op["Delete"]["ExpressionAttributeValues"] = self._av(vals)
+            actions.append(op)
+        elif read is not None and actions:
+            actions.append(self._trun_write_action(slug, task_pubid, read,
+                                                   pid, set()))
+        else:
+            op = {"ConditionCheck": {"TableName": self.table_name, "Key": key,
+                                     "ConditionExpression": cond}}
+            if vals:
+                op["ConditionCheck"]["ExpressionAttributeValues"] = self._av(vals)
+            actions.append(op)
+        return actions
+
+    def _project_running_entries(self, pk: str) -> list[tuple[str, str]]:
+        """delete_project: ``(sub, entry_id)`` of every running entry in the
+        partition (ConsistentRead), read before its TE# chunk goes."""
+        rows = self._query(
+            KeyConditionExpression=Key("PK").eq(pk)
+            & Key("SK").begins_with(K.time_entry_prefix()),
+            ConsistentRead=True,
+            ProjectionExpression="public_id, principal_sub, ended_at, #t",
+            ExpressionAttributeNames={"#t": "type"})
+        out = []
+        for r in rows:
+            if r.get("type") != "time_entry" or r.get("ended_at"):
+                continue
+            try:
+                K.require_principal_sub(r.get("principal_sub"))
+            except ValueError:
+                continue
+            out.append((r["principal_sub"], r.get("public_id")))
+        return out
+
+    def _drop_sentinels(self, running: list[tuple[str, str]]) -> None:
+        """Delete each sentinel only while it still names that entry: never a
+        timer the person started since."""
+        for sub, eid in running:
+            try:
+                _retry_txn_conflict(
+                    self.table.delete_item,
+                    Key={"PK": K.timer_pk(sub), "SK": K.timer_sk()},
+                    ConditionExpression="entry_id = :e",
+                    ExpressionAttributeValues={":e": eid})
+            except ClientError as exc:
+                if not _is_conditional(exc):
+                    raise
+
+    @staticmethod
+    def _timer_retryable(exc) -> bool:
+        reasons = getattr(exc, "cancellation_reasons", None) or []
+        codes = [(r or {}).get("Code") for r in reasons]
+        return (not reasons or all(
+            c in (None, "None", _CCF, _TXN_CONFLICT) or "Throttl" in (c or "")
+            or c == "ProvisionedThroughputExceeded" for c in codes))
+
+    def start_timer(self, slug: str, task_pubid: str, *, principal_sub: str,
+                    actor_kind: str, principal_label=None, source: str = "manual",
+                    switch: bool = False, idempotency_key=None,
+                    serialize=None) -> IdempotentOutcome:
+        meta = self._te_meta(slug)
+        sub = T.require_principal(principal_sub)
+        T.require_human(actor_kind)
+        if source not in ("manual", "auto"):
+            raise InvalidInput("source must be manual or auto.")
+        label = T.clean_label(principal_label)
+        pid = meta.get("public_id")
+        if T.require_entry_id(task_pubid) is None:
+            raise NotFound(f"Task '{task_pubid}' not found.")
+        endpoint = T.start_idem_endpoint(sub, task_pubid)
+        if idempotency_key:
+            stored = self._lookup_idem(slug, endpoint, idempotency_key, consistent=True)
+            if stored is not None:
+                return IdempotentOutcome(replay_body=stored["response_json"],
+                                         replay_status=int(stored["status_code"]))
+        for attempt in range(_TIMER_TXN_ATTEMPTS):
+            task = self._get(K.pk(slug), K.task_sk(task_pubid), consistent=True)
+            if task is None or task.get("type", "task") != "task":
+                raise NotFound(f"Task '{task_pubid}' not found.")
+            if task.get("status") in _TERMINAL:
+                raise Conflict(f"Task is '{task['status']}'; a finished task "
+                               "cannot be timed.")
+            at = T.now()
+            sent, running, rslug, stale_check = self._sentinel_state(sub)
+            actions: list = []
+            truns: dict[tuple, list] = {}   # (slug, task) -> [read, pid, runners]
+            sentinel_cond = "attribute_not_exists(PK)"
+            sentinel_vals: dict = {}
+            if sent is not None and sent.get("entry_id") is None:
+                # Malformed (no entry_id): ``entry_id = :old`` could never hold.
+                sentinel_cond = "attribute_exists(PK) AND attribute_not_exists(entry_id)"
+            elif sent is not None:
+                sentinel_cond = "entry_id = :old"
+                sentinel_vals = {":old": sent.get("entry_id")}
+            if running is not None:
+                past_cap = T.is_past_cap(_dt(running["started_at"]), at)
+                if (not past_cap and running.get("task_pubid") == task_pubid
+                        and rslug == slug):
+                    dto = self._te_dto(running, slug)
+                    if idempotency_key and serialize is not None:
+                        out = self._timer_commit(
+                            slug, endpoint, idempotency_key, serialize, dto, [])
+                        if out is not None:
+                            return out
+                        if attempt + 1 < _TIMER_TXN_ATTEMPTS:
+                            _txn_backoff(attempt)
+                        continue
+                    return IdempotentOutcome(result=dto)
+                if not past_cap and not switch:
+                    raise TimerRunning(self._te_dto(running, rslug))
+                # Switch (or a forgotten timer past the cap): close it in this
+                # transaction and take its runner out of its TRUN#.
+                actions.append(self._te_close_action(rslug, running, at))
+                okey = (rslug, running["task_pubid"])
+                oread = self._trun_read(rslug, running["task_pubid"])
+                opid = running.get("project_public_id")
+                oruns = self._trun_runners(oread, opid)
+                oruns.discard(T.runner(sub, running["public_id"]))
+                truns[okey] = [oread, opid, oruns, oread is not None]
+            elif stale_check is not None:
+                actions.append(stale_check)
+            key = (slug, task_pubid)
+            if key in truns:
+                read, _, runners, _ = truns[key]
+            else:
+                read = self._trun_read(slug, task_pubid)
+                runners = self._trun_runners(read, pid)
+            runners = {r for r in runners if not r.startswith(f"{sub}#")}
+            if len(runners) >= TIMER_MAX_RUNNERS_PER_TASK:
+                runners = self._live_runners(slug, pid, runners)
+            if len(runners) >= TIMER_MAX_RUNNERS_PER_TASK:
+                raise Conflict(f"At most {TIMER_MAX_RUNNERS_PER_TASK} people can "
+                               "time one task at once.")
+            item = self._te_new_item(slug, pid, task_pubid, sub, label=label,
+                                     started_at=at, ended_at=None, source=source,
+                                     note=None, at=at)
+            eid = item["public_id"]
+            runners.add(T.runner(sub, eid))
+            truns[key] = [read, pid, runners, True]
+            sentinel = {"PK": K.timer_pk(sub), "SK": K.timer_sk(), "type": "timer",
+                        "entry_id": eid, "project": slug, "project_public_id": pid,
+                        "task_pubid": task_pubid, "principal_sub": sub}
+            put_sentinel = {"Put": {"TableName": self.table_name,
+                                    "Item": _serialize_for_txn(sentinel),
+                                    "ConditionExpression": sentinel_cond}}
+            if sentinel_vals:
+                put_sentinel["Put"]["ExpressionAttributeValues"] = self._av(sentinel_vals)
+            actions = [
+                put_sentinel,
+                {"Put": {"TableName": self.table_name,
+                         "Item": _serialize_for_txn(item),
+                         "ConditionExpression": "attribute_not_exists(PK)"}},
+                # The FK's twin: the task still exists and is not finished.
+                {"ConditionCheck": {
+                    "TableName": self.table_name,
+                    "Key": {"PK": _ser.serialize(K.pk(slug)),
+                            "SK": _ser.serialize(K.task_sk(task_pubid))},
+                    "ConditionExpression": "attribute_exists(PK) AND NOT (#s IN ("
+                        + ", ".join(f":t{i}" for i in range(len(_TERMINAL))) + "))",
+                    "ExpressionAttributeNames": {"#s": "status"},
+                    "ExpressionAttributeValues": self._av(
+                        {f":t{i}": v for i, v in enumerate(sorted(_TERMINAL))}),
+                }},
+                *actions,
+            ]
+            for (tslug, tpub), (tread, tpid, truns_set, write) in truns.items():
+                if write:
+                    actions.append(self._trun_write_action(tslug, tpub, tread,
+                                                           tpid, truns_set))
+            dto = self._te_dto(item, slug, is_new=True)
+            out = self._timer_commit(slug, endpoint, idempotency_key, serialize,
+                                     dto, actions)
+            if out is not None:
+                return out
+            if attempt + 1 < _TIMER_TXN_ATTEMPTS:
+                _txn_backoff(attempt)
+        _log.warning("start_timer out of attempts: project=%s task=%s", slug, task_pubid)
+        raise BackendUnavailable("start_timer did not settle after "
+                                 f"{_TIMER_TXN_ATTEMPTS} attempts; retry.")
+
+    def _timer_commit(self, slug, endpoint, idempotency_key, serialize, dto,
+                      actions) -> IdempotentOutcome | None:
+        """Commit ``actions`` (plus the idempotency record, LAST, so its index
+        is known). Returns the outcome, or None when the transaction was
+        cancelled by a race the caller should re-read and retry."""
+        idem_index = len(actions)
+        if idempotency_key and serialize is not None:
+            actions = actions + self._idem_put_actions(
+                slug, endpoint, idempotency_key, serialize(dto),
+                201 if dto.is_new else 200)
+        if not actions:
+            return IdempotentOutcome(result=dto)
+        try:
+            self._transact_raw(actions)
+        except Conflict as exc:
+            if idempotency_key and serialize is not None:
+                replay = self._idem_replay_after_cancel(
+                    slug, endpoint, idempotency_key, exc, index=idem_index)
+                if replay is not None:
+                    return replay
+            if not self._timer_retryable(exc):
+                raise BackendUnavailable(
+                    "time-entry transaction rejected: "
+                    f"{getattr(exc, 'cancellation_reasons', None)!r}") from exc
+            return None
+        return IdempotentOutcome(result=dto)
+
+    def _te_remove_actions(self, slug: str, pid, it, *, remove_op: dict) -> list:
+        """``remove_op`` (a close or a Delete of a RUNNING entry) plus the
+        sentinel delete and the TRUN# runner removal, as stop does. TRUN# is
+        left out when the read found none, or found it without this runner."""
+        sub, eid = it["principal_sub"], it["public_id"]
+        actions = [remove_op, *self._sentinel_release_actions(sub, eid)]
+        read = self._trun_read(slug, it["task_pubid"])
+        runners = self._trun_runners(read, pid)
+        mine = T.runner(sub, eid)
+        if read is not None and mine in runners:
+            runners.discard(mine)
+            actions.append(self._trun_write_action(slug, it["task_pubid"], read,
+                                                   pid, runners))
+        return actions
+
+    def stop_timer(self, slug: str, entry_id: str, *, principal_sub: str) -> TimeEntryDTO:
+        meta = self._te_meta(slug)
+        sub = T.require_principal(principal_sub)
+        pid = meta.get("public_id")
+        for attempt in range(_TIMER_TXN_ATTEMPTS):
+            it = self._te_get(slug, pid, entry_id)
+            if it is None or it.get("principal_sub") != sub:
+                raise NotFound("Time entry not found.")
+            if it.get("ended_at"):
+                return self._te_dto(it, slug)
+            actions = self._te_remove_actions(
+                slug, pid, it, remove_op=self._te_close_action(slug, it, T.now()))
+            try:
+                self._transact_raw(actions)
+            except Conflict as exc:
+                if not self._timer_retryable(exc):
+                    raise BackendUnavailable(
+                        f"stop_timer rejected: {exc.cancellation_reasons!r}") from exc
+                if attempt + 1 < _TIMER_TXN_ATTEMPTS:
+                    _txn_backoff(attempt)
+                continue
+            done = self._te_get(slug, pid, entry_id)
+            if done is not None:
+                return self._te_dto(done, slug)
+        _log.warning("stop_timer did not settle: project=%s entry=%s", slug, entry_id)
+        raise BackendUnavailable(f"stop_timer did not settle after "
+                                 f"{_TIMER_TXN_ATTEMPTS} attempts; retry.")
+
+    def get_running_timer(self, principal_sub: str) -> TimeEntryDTO | None:
+        sub = T.require_principal(principal_sub)
+        _sent, running, rslug, _check = self._sentinel_state(sub)
+        if running is None:
+            return None
+        return T.capped(self._te_dto(running, rslug))
+
+    def get_time_entry(self, slug: str, entry_id: str) -> TimeEntryDTO:
+        meta = self._te_meta(slug)
+        it = self._te_get(slug, meta.get("public_id"), entry_id)
+        if it is None:
+            raise NotFound("Time entry not found.")
+        return T.capped(self._te_dto(it, slug))
+
+    def list_time_entries(self, slug: str, *, start, end,
+                          principal_sub=None) -> list[TimeEntryDTO]:
+        meta = self._te_meta(slug)
+        pid = meta.get("public_id")
+        lo, hi = K.time_entry_gsi_range(T.aware(start), T.aware(end))
+        if principal_sub is not None:
+            sub = T.require_principal(principal_sub)
+            rows = self._query(
+                IndexName=K.GSI2,
+                KeyConditionExpression=Key("GSI2PK").eq(K.gsi2_time_user_pk(slug, sub))
+                & Key("GSI2SK").between(lo, hi))
+        else:
+            sub = None
+            rows = self._query(
+                IndexName=K.GSI4,
+                KeyConditionExpression=Key("GSI4PK").eq(
+                    K.gsi4_feed_pk(slug, K.FEED_TIME_ENTRY))
+                & Key("GSI4SK").between(lo, hi))
+        at = T.now()
+        # The key alone proves nothing (a legacy '#' slug can collide with
+        # another project's partition): keep only this project's entries.
+        return [T.capped(self._te_dto(r, slug), at) for r in rows
+                if r.get("type") == "time_entry"
+                and r.get("project_public_id") == pid
+                and (sub is None or r.get("principal_sub") == sub)]
+
+    def list_task_time_entries(self, slug: str, task_pubid: str) -> list[TimeEntryDTO]:
+        meta = self._te_meta(slug)
+        if T.require_entry_id(task_pubid) is None:
+            return []
+        pid = meta.get("public_id")
+        rows = self._query(
+            IndexName=K.GSI1,
+            KeyConditionExpression=Key("GSI1PK").eq(K.gsi1_time_task_pk(slug, task_pubid)))
+        at = T.now()
+        return [T.capped(self._te_dto(r, slug), at) for r in rows
+                if r.get("type") == "time_entry"
+                and r.get("project_public_id") == pid
+                and r.get("task_pubid") == task_pubid]
+
+    def create_time_entry(self, slug: str, task_pubid: str, data: dict, *,
+                          principal_sub: str, principal_label=None) -> TimeEntryDTO:
+        meta = self._te_meta(slug)
+        sub = T.require_principal(principal_sub)
+        extra = set(data) - {"started_at", "ended_at", "note"}
+        if extra:
+            raise InvalidInput(f"Unknown time-entry field(s): {', '.join(sorted(extra))}.")
+        at = T.now()
+        started, ended = T.check_manual_times(data.get("started_at"),
+                                              data.get("ended_at"), at)
+        note = T.clean_note(data.get("note"))
+        if T.require_entry_id(task_pubid) is None:
+            raise NotFound(f"Task '{task_pubid}' not found.")
+        item = self._te_new_item(slug, meta.get("public_id"), task_pubid, sub,
+                                 label=T.clean_label(principal_label),
+                                 started_at=started, ended_at=ended, source="edit",
+                                 note=note, at=at)
+        actions = [
+            {"Put": {"TableName": self.table_name,
+                     "Item": _serialize_for_txn(item),
+                     "ConditionExpression": "attribute_not_exists(PK)"}},
+            {"ConditionCheck": {
+                "TableName": self.table_name,
+                "Key": {"PK": _ser.serialize(K.pk(slug)),
+                        "SK": _ser.serialize(K.task_sk(task_pubid))},
+                "ConditionExpression": "attribute_exists(PK)"}},
+        ]
+        for attempt in range(_TIMER_TXN_ATTEMPTS):
+            try:
+                self._transact_raw(actions)
+                return self._te_dto(item, slug)
+            except Conflict as exc:
+                reasons = getattr(exc, "cancellation_reasons", None) or []
+                codes = [(r or {}).get("Code") for r in reasons]
+                if not reasons or (len(codes) > 1 and codes[1] == _CCF):
+                    raise NotFound(f"Task '{task_pubid}' not found.") from exc
+                if not self._timer_retryable(exc):
+                    raise BackendUnavailable(
+                        f"create_time_entry rejected: {reasons!r}") from exc
+                if attempt + 1 < _TIMER_TXN_ATTEMPTS:
+                    _txn_backoff(attempt)
+        _log.warning("create_time_entry out of attempts: project=%s task=%s",
+                     slug, task_pubid)
+        raise BackendUnavailable("create_time_entry did not settle; retry.")
+
+    def _te_guarded(self, slug: str, pid, entry_id, expected_version: int):
+        """Read for an edit/delete: NotFound, then 412 on a stale version."""
+        it = self._te_get(slug, pid, entry_id)
+        if it is None:
+            raise NotFound("Time entry not found.")
+        v = int(_pyify(it["version"]))
+        if v != int(expected_version):
+            raise VersionConflict(f"Version conflict: time entry is at v{v}, "
+                                  f"you sent v{expected_version}. Re-read and retry.")
+        return it
+
+    def update_time_entry(self, slug: str, entry_id: str, patch: dict, *,
+                          expected_version: int) -> TimeEntryDTO:
+        meta = self._te_meta(slug)
+        pid = meta.get("public_id")
+        for attempt in range(_TIMER_TXN_ATTEMPTS):
+            it = self._te_guarded(slug, pid, entry_id, expected_version)
+            cur = self._te_dto(it, slug)
+            at = T.now()
+            changes = T.plan_update(cur, patch, at)
+            sets = ["updated_at = :u", "#v = :nv"]
+            removes = []
+            vals: dict = {":u": K.interval_ts(at), ":nv": cur.version + 1,
+                          ":ev": cur.version}
+            names = {"#v": "version"}
+            for f, v in changes.items():
+                names[f"#{f}"] = f  # alias every name: no reserved-word surprises
+                if f in ("started_at", "ended_at", "invoiced_at"):
+                    sets.append(f"#{f} = :{f}")
+                    vals[f":{f}"] = K.interval_ts(v)
+                elif v is None:
+                    removes.append(f"#{f}")
+                else:
+                    sets.append(f"#{f} = :{f}")
+                    vals[f":{f}"] = v
+            if "started_at" in changes:
+                gsk = K.time_entry_gsi_sk(changes["started_at"], cur.public_id)
+                sets.append("GSI1SK = :gsk, GSI2SK = :gsk, GSI4SK = :gsk")
+                vals[":gsk"] = gsk
+            expr = "SET " + ", ".join(sets)
+            if removes:
+                expr += " REMOVE " + ", ".join(removes)
+            running = cur.ended_at is None
+            cond = ("attribute_exists(PK) AND #v = :ev AND attribute_not_exists(invoiced_at) AND "
+                    + ("attribute_not_exists(ended_at)" if running
+                       else "attribute_exists(ended_at)"))
+            try:
+                self._transact_raw([{"Update": {
+                    "TableName": self.table_name,
+                    "Key": {"PK": _ser.serialize(K.pk(slug)),
+                            "SK": _ser.serialize(K.time_entry_sk(cur.public_id))},
+                    "UpdateExpression": expr, "ConditionExpression": cond,
+                    "ExpressionAttributeNames": names,
+                    "ExpressionAttributeValues": self._av(vals)}}])
+            except Conflict as exc:
+                if not self._timer_retryable(exc):
+                    raise BackendUnavailable(
+                        f"update_time_entry rejected: {exc.cancellation_reasons!r}") from exc
+                if attempt + 1 < _TIMER_TXN_ATTEMPTS:
+                    _txn_backoff(attempt)
+                continue  # the re-read answers 404 / 412 / 409 or retries
+            done = self._te_get(slug, pid, cur.public_id)
+            if done is not None:
+                return self._te_dto(done, slug)
+            raise NotFound("Time entry not found.")
+        _log.warning("update_time_entry did not settle: project=%s entry=%s", slug, entry_id)
+        raise BackendUnavailable("update_time_entry did not settle; retry.")
+
+    def delete_time_entry(self, slug: str, entry_id: str, *,
+                          expected_version: int) -> None:
+        meta = self._te_meta(slug)
+        pid = meta.get("public_id")
+        for attempt in range(_TIMER_TXN_ATTEMPTS):
+            it = self._te_guarded(slug, pid, entry_id, expected_version)
+            if it.get("invoiced_at"):
+                raise Conflict("This time entry has been invoiced and is locked.")
+            running = not it.get("ended_at")
+            op = {"Delete": {
+                "TableName": self.table_name,
+                "Key": {"PK": _ser.serialize(K.pk(slug)),
+                        "SK": _ser.serialize(K.time_entry_sk(it["public_id"]))},
+                "ConditionExpression": ("#v = :ev AND attribute_not_exists(invoiced_at) AND "
+                                        + ("attribute_not_exists(ended_at)" if running
+                                           else "attribute_exists(ended_at)")),
+                "ExpressionAttributeNames": {"#v": "version"},
+                "ExpressionAttributeValues": self._av({":ev": int(_pyify(it["version"]))}),
+            }}
+            actions = (self._te_remove_actions(slug, pid, it, remove_op=op)
+                       if running else [op])
+            try:
+                self._transact_raw(actions)
+                return
+            except Conflict as exc:
+                if not self._timer_retryable(exc):
+                    raise BackendUnavailable(
+                        f"delete_time_entry rejected: {exc.cancellation_reasons!r}") from exc
+                if attempt + 1 < _TIMER_TXN_ATTEMPTS:
+                    _txn_backoff(attempt)
+        _log.warning("delete_time_entry did not settle: project=%s entry=%s", slug, entry_id)
+        raise BackendUnavailable("delete_time_entry did not settle; retry.")
+
     # ----- tasks: CRUD ------------------------------------------------- #
     def _filtered_sorted_tasks(self, slug: str, flt: dict) -> list[dict]:
         """The WHOLE filtered+sorted (but un-paged) row set for ``list_tasks``.
@@ -1450,6 +2191,11 @@ class DynamoBackend:
             upd = self._status_change(slug, base, None, source="delete", now=_now())
             interval = ([self._interval_put(slug, meta.get("public_id"), upd.interval)]
                         if upd is not None and upd.interval is not None else [])
+            # TIME-3: stop every running timer on the task and delete its
+            # TRUN# in the SAME transaction, conditioned on the rv read here;
+            # a start that lands first cancels this and the loop re-reads.
+            timers = self._timer_stop_actions(slug, meta, pubid, T.now(),
+                                              delete_index=True)
             try:
                 self._transact_raw([
                     {"Delete": {
@@ -1464,6 +2210,7 @@ class DynamoBackend:
                     {"Put": {"TableName": self.table_name,
                              "Item": _serialize_for_txn(change)}},
                     *interval,
+                    *timers,
                 ])
                 break
             except Conflict as exc:
@@ -4513,6 +5260,13 @@ _PROJECT_PATCH_ATTEMPTS = 8  # BOARDS-PRE-5: same retry shape as epic PATCH
 # BOARDS-PRE-8: no-If-Match task PATCH/status/release retries on a lost version
 # guard. 10, not 8: N racers need up to N rounds, and the race tests run 8.
 _UNGUARDED_ATTEMPTS = 10
+
+# TIME-3: bounded re-read-and-retry of a time-entry transaction cancelled by a
+# race the caller did not cause (another runner, a stopper, a TransactionConflict).
+# Generous enough for TIMER_MAX_RUNNERS_PER_TASK + 1 people starting on one task
+# at once: each round, at least one of them commits.
+_TIMER_TXN_ATTEMPTS = T.START_ATTEMPTS
+_TERMINAL = frozenset(s.value for s in TERMINAL_STATUSES)
 
 
 # Keys, index keys and identity attributes a PATCH may never name. The Marshmallow

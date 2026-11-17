@@ -695,8 +695,24 @@ class StorageBackend(Protocol):
     ``P#<slug>#STTASK#<pubid>``."""
 
     # --- time entries and running timers (TIME; declared in TIME-2) -----
-    # Neither adapter implements these yet (TIME-3); the HTTP surface is TIME-4,
-    # the automatic start/stop on status changes TIME-5, ``reap-timers`` TIME-6.
+    # Implemented on both adapters in TIME-3, with the shared rules in
+    # ``app/storage/timers.py``. The HTTP surface is TIME-4, the automatic
+    # start/stop on status changes TIME-5, ``reap-timers`` TIME-6.
+    # TIME-3 additions (task 7827c32d and the TIME-3 brief):
+    # * Every method taking ``slug`` refuses a slug that does not match
+    #   ``schemas.PROJECT_SLUG_RE`` with ``InvalidInput`` (422), on reads too,
+    #   because ``copy_backend``/import can bring a legacy ``#`` slug back.
+    # * ``principal_sub`` must be a canonical lowercase uuid (a Cognito sub),
+    #   else ``InvalidInput``. ``start_timer`` takes an explicit ``actor_kind``
+    #   (``timers.ACTOR_HUMAN``/``ACTOR_AGENT``) and refuses anything but human
+    #   with ``NotPermitted`` (403): the storage layer never guesses.
+    # * Start on a task in a TERMINAL status is ``Conflict``.
+    # * Running on another task without ``switch`` is ``TimerRunning`` (409,
+    #   ``code="timer_running"``), whose ``entry`` the HTTP layer may show only
+    #   to a caller with billing on ``entry.project``.
+    # * A manual start or stop by a person is not a status change, and a status
+    #   change does not yet touch timers: that wiring is TIME-5, which calls the
+    #   same stopper ``delete_task`` uses here.
     # The schema and keys are ``models.TimeEntry`` and the TIME-2 block in
     # ``keys.py``. Rules the implementations owe, on BOTH backends (gates:
     # data-reviewer P1-1..4, reliability-reviewer F1-F9):
@@ -765,8 +781,10 @@ class StorageBackend(Protocol):
     #   show in the reports of a new project that reuses the slug.
     # * STOP is idempotent by entry id and can never stop the NEXT timer: close
     #   the entry with ``attribute_not_exists(ended_at)`` (Postgres: ``WHERE
-    #   ended_at IS NULL``); delete the sentinel conditioned on
-    #   ``attribute_not_exists(PK) OR entry_id = :e``; remove the runner from
+    #   ended_at IS NULL``); read the sentinel and, only when it names this
+    #   entry, delete it conditioned on ``entry_id = :e`` (absent, or naming
+    #   another entry: leave it out; a sentinel can never come to name an old
+    #   entry, and a moved-on one must never make a stop impossible); remove the runner from
     #   ``TRUN#`` conditioned on ``rv = :read_rv`` (with ``ADD rv :1``) when the
     #   read found it, and leave ``TRUN#`` out of the transaction when the read
     #   found none; an UpdateItem must never re-create the item. A cancel
@@ -777,9 +795,13 @@ class StorageBackend(Protocol):
     # * DELETES. ``delete_task`` and ``delete_project`` stop every running timer
     #   on what they delete, sentinel included. On DynamoDB the sentinel is
     #   OUTSIDE the project partition, so ``delete_project``'s partition sweep
-    #   alone strands it: on EVERY sweep it deletes the sentinels named by the
-    #   running ``TE#`` items it read, before any ``TE#``/``TRUN#`` chunk of that
-    #   sweep goes. The stale rule is the backstop for a crash in between.
+    #   alone strands it: on EVERY sweep it reads the running ``TE#`` items and
+    #   deletes the sentinels they name (each conditioned on still naming that
+    #   entry) right AFTER the ``TE#``/``TRUN#`` group goes, never before
+    #   (TIME-3, reliability P1-1: deleting first let a person start a second
+    #   timer while the old entry still ran, through every budget-limited 503,
+    #   and left that entry unstoppable). A crash in between leaves a STALE
+    #   sentinel, which the stale rule repairs on the next start.
     # * Server clock only. ``ended_at = max(now, started_at)``. A running entry
     #   older than ``TIMER_MAX_HOURS`` (default 12, H10) is closed at
     #   ``started_at + cap`` with ``source="cap"`` by the next start, by stop and
@@ -824,9 +846,10 @@ class StorageBackend(Protocol):
     #   serializer field named like time must be stripped for callers without
     #   billing and allow-listed in ``tests/test_money_isolation.py``.
     def start_timer(self, slug: str, task_pubid: str, *, principal_sub: str,
-                    principal_label: str | None = None, source: str = "manual",
-                    switch: bool = False, idempotency_key: str | None = None,
-                    serialize=None) -> IdempotentOutcome: ...  # NotFound; Conflict (timer running)
+                    actor_kind: str, principal_label: str | None = None,
+                    source: str = "manual", switch: bool = False,
+                    idempotency_key: str | None = None,
+                    serialize=None) -> IdempotentOutcome: ...  # NotFound; TimerRunning; Conflict; NotPermitted; InvalidInput
     """Start ``principal_sub``'s timer on the task. ``result`` is the running
     TimeEntryDTO with ``is_new`` True for a fresh start (201) and False when it
     was already running on THIS task (the existing entry, nothing written;
