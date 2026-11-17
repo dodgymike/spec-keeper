@@ -82,6 +82,7 @@ which takes priority over no auth.
 | `GET`/`POST /admin/agent-enrollments`, `DELETE /admin/agent-enrollments/{token_hash}` | admin (all methods — mint/list/revoke of agent-enrollment tokens is admin-only) |
 | `POST /signup`, `GET /validate`, `GET /agent-enrollments`, `POST /agent-enrollments/preview`, `POST /agent-enrollments/redeem` | **none — always public**, in every auth mode (see above) |
 | `GET`/`POST /projects/{slug}/members`, `DELETE /projects/{slug}/members/{principal_sub}` | admin, **or** a `manager` member of `{slug}` whose groups grant write (staff members only). Writing role `manager` or `billing: true` also needs a billing grantor. See "Project membership roles and the billing permission" below |
+| `/clients`, `/clients/{client_id}`, `/clients/{client_id}/archive` (all methods); `PUT`/`DELETE /projects/{slug}/clients/{client_id}`; `GET /projects/{slug}/clients` | The three global routes need **client manager** = admin (a token whose groups grant admin; any key in `API_KEYS` mode; open in local mode), otherwise `404 Client not found.`. `PUT`/`DELETE` need client manager **and** billing on `{slug}`. `GET /projects/{slug}/clients` needs read (project isolation applies). See "Clients and project attachments" below |
 | `GET` / `PUT /me/project-folders` | read (both methods — every role manages its OWN layout, overriding the `write` a `PUT` would otherwise need; see "Per-user project folders" under "Optimistic locking") |
 
 A request succeeds if ANY of the caller's groups grant the required permission — e.g. a
@@ -190,11 +191,75 @@ route MUST be guarded, or `tests/test_money_isolation.py` fails:
   project and is returned before validation, so there is no 422 either. `API_KEYS` mode is denied
   (404). Open local mode (auth off) is allowed. The isolation flag being off does not relax this.
   A storage failure during the check is a 503 (DynamoDB) or 500 (Postgres), never an allow.
-- No money, time, report or portal route exists yet. The `SPEC.md` export (markdown and
+- No money, time, report or portal route exists yet. (The `clients` blueprint is declared non-money, and its `portal_settings` fields are on the field allow-list because they are dumped only through `caller_has_project_billing`.) The `SPEC.md` export (markdown and
   `?format=json`), `/events`, `/changes`, `/changes/head` and `/notes` carry no membership or billing
   data, and a JSON import that carries rate or time-entry keys stores none of them. The `billing` flag in the members list is
   membership metadata, visible only to global admins and managers of that project, and is needed to
   revoke grants.
+
+### Clients and project attachments
+
+Clients are global (one per customer, with a name and an ISO 4217 currency). They are archived,
+never deleted. An archived client stays attached and listed on its projects but cannot be attached
+again.
+
+- **Routes.** `GET /clients` (`include_archived`, `limit` 1-1000 default 200, `offset`; bare array
+  with `X-Has-More`, `X-Total-Count`, `Link`: follow `Link`, never compute the next offset from
+  `limit`; on DynamoDB the global list is eventually consistent for a moment after a create or
+  archive), `POST /clients` 201, `GET /clients/{client_id}`, `PATCH /clients/{client_id}`
+  (name and/or currency), `POST /clients/{client_id}/archive` (idempotent, 200),
+  `GET /projects/{slug}/clients`, `PUT /projects/{slug}/clients/{client_id}` attach (idempotent,
+  204), `DELETE /projects/{slug}/clients/{client_id}` detach (204).
+- **Who.** A "client manager" is a global admin token for now. A project `manager` membership is
+  not one: clients are global, so a list would expose other projects' clients. Attach and detach
+  ALSO need billing on that project (role `manager` or `billing: true`); a bare `spec-admins` or
+  admin agent without it is refused (decision H1: attachment is client-visible configuration).
+  `API_KEYS` mode can manage clients but cannot attach (no identity, so no billing).
+- **No existence oracle.** Anyone else gets `404 {"message":"Client not found."}`, byte-identical to
+  an unknown or malformed id, returned before the body is read. Ids must be canonical lower-case
+  uuids; an upper-case id is the same 404. A missing or invalid token is still 401. Attaching an
+  unknown or archived client is that same 404.
+- **Validation.** 422 with fixed messages: currency must match `^[A-Z]{3}$`; name is 1-255 chars as
+  sent, trimmed, no control characters. `portal_settings` is NOT accepted on create or patch (422
+  unknown field); there is no write route for it yet.
+- **`portal_settings`** appears on `GET /projects/{slug}/clients` rows only when the caller holds
+  billing on THAT project (absent, not null, otherwise, global admins included). It is always
+  exactly `{"show_hours": bool, "show_amounts": bool}`. Readers must test each flag for exactly
+  `true`. `show_amounts` is only true together with `show_hours`. Both default to false (H3).
+- **Detach and attach errors.**
+  - 409 "Client is still set on this project, one of its epics or one of its tasks; clear those
+    first." is NOT retryable until those references are cleared.
+  - 409 with `Retry-After` ("Client attachment was changed by a concurrent request; retry.") IS
+    retryable, and is also possible on attach. Retry only when `Retry-After` is present: wait that
+    long plus a random 0-1 s, with a capped number of attempts.
+  - On DynamoDB a detach that misses its deadline is a retryable 503.
+  - A DELETE that returns 404 with message `Client not found.` means one of two things, and the
+    body does not say which (on purpose: no existence oracle). Either the client is not attached
+    now, because an earlier attempt of yours succeeded (possibly a retry your HTTP library made
+    silently; many retry DELETE/PUT on 502/503/504) or someone else detached it. Or you may not
+    detach here: you lack client-manager rights or billing on `{slug}`. Under auth an unknown
+    project looks the same. Confirm with `GET /projects/{slug}/clients`. If the client is absent,
+    you are done. If it is still listed, re-issue the DELETE at most ONCE. A second 404 while it is
+    still listed is a permission failure: stop and escalate, never loop. (`404 Project '<slug>' not
+    found.` only appears in the open local mode.) Detach is deliberately not idempotent, because
+    an idempotent 204 would reveal whether a client exists.
+- No client principals exist yet (ACCESS-5). `GET /projects/{slug}/clients` lists every client on
+  the project and must never be opened to them.
+
+```bash
+# Client manager (global admin) creates a client:
+curl -s -X POST $B/clients -H 'Content-Type: application/json' \
+  -d '{"name":"Acme Ltd","currency":"GBP"}'
+# -> 201 {"public_id":"<uuid>","name":"Acme Ltd","currency":"GBP","archived_at":null,...}
+# Attach (admin AND billing on lookhere) -> 204; detach -> 204
+curl -s -X PUT    $B/projects/lookhere/clients/<uuid>
+curl -s -X DELETE $B/projects/lookhere/clients/<uuid>
+# Project list (read); rows carry portal_settings only for a billing holder:
+curl -s "$B/projects/lookhere/clients"
+# -> [{"public_id":"<uuid>","name":"Acme Ltd","currency":"GBP",...,
+#      "portal_settings":{"show_hours":false,"show_amounts":false}}]
+# Anyone else on /clients*: 404 {"message":"Client not found."}
+```
 
 ### Authenticating to the deployed server
 

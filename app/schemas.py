@@ -210,6 +210,84 @@ class MemberOut(Schema):
 
 
 # --------------------------------------------------------------------------- #
+# Clients (CLIENT-3). The field rules live in ONE place, app/storage/clients.py,
+# which both adapters also call; these schemas delegate to it, so anything the
+# storage check refuses is a 422 here. The HTTP layer is stricter in one place:
+# ``Length(max=255)`` measures the RAW name, storage measures it after trimming
+# (do not "fix" that with a pre_load strip: strip() also removes \t/\n, which
+# storage rejects as control characters). ``portal_settings`` is NOT writable here:
+# it is client-visible configuration, which under H1 needs billing on a project,
+# and the global client routes have no project. Unknown fields keep marshmallow's
+# default RAISE, so sending it is a 422.
+# --------------------------------------------------------------------------- #
+class _ClientFieldsMixin:
+    _client_partial = False
+
+    @validates_schema
+    def _shared_rules(self, data, **kwargs):
+        from .storage.clients import validate_client_fields
+        try:
+            validate_client_fields(data, partial=self._client_partial)
+        except ValueError as exc:  # fixed messages; never echo the input
+            raise ValidationError(str(exc)) from None
+
+
+class ClientIn(_ClientFieldsMixin, Schema):
+    name = fields.Str(required=True, validate=validate.Length(min=1, max=255), metadata={
+        "description": "Display name, at most 255 characters as sent; surrounding spaces are "
+                       "trimmed before storing. No control characters."})
+    currency = fields.Str(required=True, validate=validate.Regexp(r"^[A-Z]{3}$"), metadata={
+        "description": "One ISO 4217 code, three upper-case letters (e.g. GBP)."})
+
+
+class ClientPatch(_ClientFieldsMixin, Schema):
+    _client_partial = True
+    name = fields.Str(validate=validate.Length(min=1, max=255))
+    currency = fields.Str(validate=validate.Regexp(r"^[A-Z]{3}$"))
+
+
+class ClientQuery(Schema):
+    include_archived = fields.Bool(load_default=False, metadata={
+        "description": "Include archived clients (never deleted, only archived)."})
+    limit = fields.Int(load_default=200, validate=validate.Range(min=1, max=1000))
+    offset = fields.Int(load_default=0, validate=validate.Range(min=0))
+
+
+class ProjectClientQuery(Schema):
+    limit = fields.Int(load_default=200, validate=validate.Range(min=1, max=1000))
+    offset = fields.Int(load_default=0, validate=validate.Range(min=0))
+
+
+class ClientOut(Schema):
+    """A client. Deliberately NOT ``portal_settings``: see ``ProjectClientOut``."""
+    public_id = fields.Str(dump_only=True, metadata={"description": "Canonical lower-case uuid."})
+    name = fields.Str(dump_only=True)
+    currency = fields.Str(dump_only=True)
+    archived_at = fields.DateTime(dump_only=True, allow_none=True, metadata={
+        "description": "Set once archived. Archived clients stay attached and listed on "
+                       "their projects but cannot be newly attached."})
+    created_at = fields.DateTime(dump_only=True)
+    updated_at = fields.DateTime(dump_only=True)
+
+
+class ClientPortalSettingsOut(Schema):
+    """What the client is shown of time and money (H3). Both false by default.
+    Normalised server-side: a value counts as on only when it is exactly ``true``,
+    and ``show_amounts`` is on only together with ``show_hours``."""
+    show_hours = fields.Bool(dump_only=True)
+    show_amounts = fields.Bool(dump_only=True)
+
+
+class ProjectClientOut(ClientOut):
+    portal_settings = fields.Nested(ClientPortalSettingsOut, dump_only=True, metadata={
+        "description": (
+            "Present ONLY when the caller holds billing on THIS project (role manager, or "
+            "billing: true). Absent, not null, for everyone else, including global admins "
+            "(decision H1). Test each flag for exactly true."
+        )})
+
+
+# --------------------------------------------------------------------------- #
 # Per-user project folders (/me/project-folders) — a PERSONAL layout keyed on the
 # server-verified caller, never project data. The caps bound the stored document
 # to ~217 KB worst case (100 x 64 astral-plane chars, each 12 bytes as an escaped

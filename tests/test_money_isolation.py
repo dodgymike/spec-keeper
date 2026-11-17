@@ -369,7 +369,12 @@ def test_no_existing_route_is_a_money_route_today(backend):
 #: for a money route added to an existing blueprint.
 _MONEY_BLUEPRINTS: frozenset[str] = frozenset()
 _NON_MONEY_BLUEPRINTS = frozenset({
-    "admin", "agents", "api-docs", "chains", "enroll", "epics", "health",
+    # "clients" (CLIENT-3): names and currencies, no amounts. Its one money-adjacent
+    # field, ProjectClientOut.portal_settings, is serialized only through
+    # helpers.caller_has_project_billing (see _FIELD_ALLOW_LIST below and
+    # tests/test_clients_api.py); its global routes have no <slug>, so a blueprint
+    # money guard would 404 them for everyone.
+    "admin", "agents", "api-docs", "chains", "clients", "enroll", "epics", "health",
     "jira_config", "jira_sync_retry", "locks", "log", "me", "members", "ports",
     "projects", "reservations", "signup", "tasks",
 })
@@ -569,6 +574,13 @@ _FIELD_ALLOW_LIST = {
     # Advisory-lease / enrollment-token lifetimes: a server TTL, not per-person time.
     "LockAcquireIn.ttl_seconds", "LockRenewIn.ttl_seconds", "LockOut.ttl_seconds",
     "EnrollmentIn.ttl_seconds",
+    # CLIENT-3 (H3): what a client is shown of time/money. Not an amount, but
+    # client-visible configuration, so it is dumped ONLY when
+    # helpers.caller_has_project_billing(slug) is true (absent otherwise, global
+    # admins included), each flag normalised to "exactly true". Proven by
+    # tests/test_clients_api.py::test_portal_settings_only_for_billing.
+    "ProjectClientOut.portal_settings",
+    "ClientPortalSettingsOut.show_hours", "ClientPortalSettingsOut.show_amounts",
 }
 
 

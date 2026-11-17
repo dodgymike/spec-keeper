@@ -56,6 +56,7 @@ def create_app(config_object: type = Config) -> Flask:
     from .blueprints.admin import blp as admin_blp  # HA-2
     from .blueprints.agents import blp as agents_blp
     from .blueprints.chains import blp as chains_blp  # LOG-3
+    from .blueprints.clients import blp as clients_blp  # CLIENT-3
     from .blueprints.enroll import blp as enroll_blp  # ONBOARD-3 public redeem
     from .blueprints.epics import blp as epics_blp
     from .blueprints.jira_config import blp as jira_config_blp  # JIRA-5
@@ -74,6 +75,7 @@ def create_app(config_object: type = Config) -> Flask:
     api.register_blueprint(agents_blp)
     api.register_blueprint(epics_blp)
     api.register_blueprint(members_blp)  # ISO-3 project-membership management
+    api.register_blueprint(clients_blp)  # CLIENT-3 clients + project attachments
     api.register_blueprint(me_blp)  # /me/project-folders (per-user layout)
     api.register_blueprint(tasks_blp)
     api.register_blueprint(reservations_blp)
