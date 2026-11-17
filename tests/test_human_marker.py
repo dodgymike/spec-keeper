@@ -22,6 +22,7 @@ import sys
 import uuid
 
 import pytest
+from botocore.exceptions import ClientError
 from flask import g
 
 from app import helpers
@@ -386,8 +387,9 @@ def test_approve_partial_failure_leaves_user_pending_and_retry_converges(fake_co
     monkeypatch.setattr(fake_cognito, "admin_add_user_to_group", add)
     app = tau._app(COGNITO_USER_POOL_ID=tau.POOL_ID)
     c = app.test_client()
-    r = c.post("/api/v1/admin/users/h@x.io/approve", json={"human": True})
-    assert r.status_code == 500
+    # TestConfig propagates exceptions (TESTING); deployed, this is a 500.
+    with pytest.raises(ClientError):
+        c.post("/api/v1/admin/users/h@x.io/approve", json={"human": True})
     assert fake_cognito.users["h@x.io"]["groups"] == {"spec-humans"}
     assert c.get("/api/v1/admin/users").get_json()[0]["status"] == "pending"
     state["fail"] = False
@@ -424,6 +426,9 @@ def test_resolve_agents_reports_renamed_redeemed_enrolment():
     e-mail) must be reported, so --apply refuses; an UNREDEEMED one is normal."""
     redeemed = {"agent_name": "renamer", "project_slug": "p1", "status": "used"}
     pending = {"agent_name": "later", "project_slug": "p1", "status": "active"}
+    # Redeemed, then revoked: status flipped, used_at kept, Cognito user live.
+    revoked = {"agent_name": "revoker", "project_slug": "p1", "status": "revoked",
+               "used_at": 1763380000}
     ok = {"agent_name": "fine", "project_slug": "p1", "status": "used"}
     roster = {"spec-keeper": "spec-keeper@agents.spec-server.internal"}
     idp = _FakeIdp({
@@ -432,9 +437,11 @@ def test_resolve_agents_reports_renamed_redeemed_enrolment():
         # "renamer" absent: renamed itself away from its alias.
     })
     subs, aliases, unresolved = bh.resolve_agents(
-        idp, roster, [redeemed, pending, ok], _DOMAIN, pool_id="p")
+        idp, roster, [redeemed, pending, ok, revoked], _DOMAIN, pool_id="p")
     assert subs == {"sub-keeper", "sub-fine"}
-    assert len(unresolved) == 1 and "renamer" in unresolved[0]
+    assert len(unresolved) == 2
+    assert any("renamer" in u for u in unresolved)
+    assert any("revoker" in u for u in unresolved)
     assert bh.enrolled_alias("later", "p1", _DOMAIN) in aliases
 
 

@@ -167,10 +167,16 @@ def enrolled_alias(agent_name: str, project_slug: str, domain: str) -> str:
 
 
 def enrollment_aliases(rows, domain: str, *, redeemed_only: bool = False) -> set[str]:
-    """Derived Cognito aliases for enrolment rows (``redeemed_only``: status=used)."""
+    """Derived Cognito aliases for enrolment rows.
+
+    ``redeemed_only`` keeps rows that were ever redeemed: ``used_at`` is set OR
+    status is ``used``. The admin revoke flips status to ``revoked`` without a
+    ``#s = active`` condition and never clears ``used_at``, so status alone would
+    let a redeemed-then-revoked agent (whose Cognito user stays live) slip out of
+    the unresolved-alias refusal."""
     out: set[str] = set()
     for it in rows or []:
-        if redeemed_only and it.get("status") != "used":
+        if redeemed_only and it.get("used_at") is None and it.get("status") != "used":
             continue
         name, slug = it.get("agent_name"), it.get("project_slug")
         if name and slug:
@@ -237,7 +243,7 @@ def scan_enrollments(table_name: str) -> list[dict]:
 
     table = boto3.resource("dynamodb", region_name=REGION).Table(table_name)
     kwargs = {
-        "ProjectionExpression": "agent_name, project_slug, #s",
+        "ProjectionExpression": "agent_name, project_slug, #s, used_at",
         "ExpressionAttributeNames": {"#s": "status"},  # reserved word
     }
     rows: list[dict] = []

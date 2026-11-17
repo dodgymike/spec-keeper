@@ -9171,3 +9171,71 @@ checked against `$AWS_ACCOUNT_ID` in `.env` before any mutation. Cloudflare was 
   comment under the existing `detach_client` declaration covering retryable BUSY, the non-idempotent retried detach and
   the GSI5 reader re-check. The documentation agent was not spawned for that reason, which is this skip's one-line
   justification.
+
+## 2026-11-17 — 53e2f746: `spec-humans`, the positive human-vs-agent marker (feature-runner)
+
+**Task.** The human decided on 2026-11-17 that an admin-assigned Cognito group `spec-humans`, read from the verified
+token's `cognito:groups`, is the only human-vs-agent signal. This task adds the group, a config knob, a helper, the
+approve-path assignment and a backfill script. The work is code and Terraform source only: nothing was applied,
+deployed, merged or backfilled. Branch `agent/human-group-53e2f746`, own worktree
+`/mnt/sdb4/mike/mike/source/wt-humangroup/wt`, rebased onto `main@30fa546` after TIME-3 landed. Claimed via a
+spec-keeper `PATCH owner=feature-runner,status=in_progress` (v1 to v2).
+
+**What changed**
+- **Terraform:** `aws_cognito_user_group.humans` (`infra/terraform/cognito.tf`). It is a separate resource, so it can
+  be `-target`ed. `terraform fmt -check` and `validate` both pass. No IAM change: `iam.tf` already grants
+  `cognito-idp:AdminAddUserToGroup` on the pool ARN.
+- **App:**
+  - `AUTH_GROUP_HUMAN` in `app/config.py`.
+  - `app.helpers.caller_is_human()` / `human_group()`. Under JWT it is the group test, and false with no verified
+    claims. It is false under `API_KEYS` and true in open local mode. It fails closed if the marker names a
+    permission group.
+  - `AdminApproveIn.human` (default false). Marker first, then the permission group. Returns 409 on an unverified
+    e-mail and 503 if the group is missing.
+  - Block and reject strip the marker.
+- **UI:** the Users-panel Approve sends `human: true` behind a confirm and an aria-label. The Agents panel is
+  unchanged.
+- **`scripts/backfill_humans.py`:**
+  - Dry-run by default; `--apply` is opt-in.
+  - Agents come from the roster plus agent-enrollments, resolved to `sub`, never from the e-mail suffix.
+  - `--apply` refuses on any unresolved roster entry or redeemed enrolment (`used_at` set or status `used`), or on
+    a missing group.
+- **Tests:** `tests/test_human_marker.py`.
+
+**Gates.** All were spawned concurrently, and each re-verified after the fixes.
+
+| Gate | First pass | Re-verification |
+|---|---|---|
+| reviewer | APPROVE with P2s (stale path, missing assert) | APPROVE (f2abc20) |
+| security | CHANGES-REQUESTED: P1, renamed enrolled agent reachable by the backfill | SECURE (f2abc20) |
+| reliability-reviewer | APPROVE, on condition of the deploy order | APPROVE (f2abc20) |
+| ui-reviewer | CHANGES-REQUESTED: confirm on Approve | APPROVE (f2abc20) |
+
+Security and reliability independently raised one residual on f2abc20: a redeemed-then-revoked enrolment escaped
+the refusal. It is fixed in the final commit by keying on `used_at`, with a test.
+
+data-reviewer was not run: no `app/storage/**`, models or migrations were touched.
+
+implementer, test-engineer and documentation were not spawned separately. feature-runner did the implementation,
+tests and docs inline, and the independent gates above reviewed all three.
+
+**Deploy order (reliability condition).** Terraform group, then Lambda, then SPA. A new SPA against an old API
+returns 422 on every human approval: `AdminApproveIn` is `unknown=RAISE`, verified by reliability under the
+deployed package set. Roll the SPA back together with the Lambda.
+
+**Consumer-facing surfaces**
+- `AGENTS_API.md`:
+  - Under "Authentication" (the existing group/permission table), a `spec-humans` marker-group table, plus the
+    per-mode `caller_is_human()` values.
+  - Under "Admin: user lifecycle" → "Approve a pending user", the `human` field with its 409/503/500/422 behaviour.
+  - Under "Reject / block", "(the permission groups and the `spec-humans` marker)".
+- `README.md`:
+  - Config table, below `COGNITO_ISSUER`: the row `| AUTH_GROUP_HUMAN | spec-humans | ... |`.
+  - "Admin: user lifecycle (HA-5)": the `"human": true` clause.
+- `.env.example`: `AUTH_GROUP_HUMAN=spec-humans` under the `AUTH_GROUP_*` block.
+- Decision record in `DECISIONS.md`.
+
+**Process slip (recorded, not hidden).** The third commit initially went onto a stale base: CLIENT-2 had landed
+meanwhile. I had piped `scripts/worktree_preflight.sh | tail`, which masked its exit code 1 behind `&&`. The commit
+was only on the branch, nothing was merged, and the branch was rebased onto `main@2b24ef6`, after which the
+preflight exits 0. Never pipe the preflight inside an `&&` chain.
