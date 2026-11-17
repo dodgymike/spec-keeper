@@ -177,7 +177,9 @@ class TaskItem(MethodView):
         "every internal retry (BOARDS-PRE-8) — with no If-Match, or with a "
         "still-current If-Match losing to a lease heartbeat or Jira write-back, "
         "which bump no version (39d1ef7d), or to a transient backend conflict "
-        "(c5fb5e4b). Nothing was written; safe to retry."))
+        "(c5fb5e4b); or the backend rejected it outright (e.g. an item-size "
+        "limit), with or without If-Match (e0d057e8). Nothing was written; "
+        "safe to retry, but a rejection can recur: bound your retries."))
     def patch(self, data, slug, ident):
         """Update task fields. Honours ``If-Match`` (412 on version conflict).
 
@@ -361,7 +363,8 @@ class TaskRelease(MethodView):
     @blp.alt_response(412, description=(
         "If-Match was sent and does not match the task's current version: the "
         "task changed since you read it. Nothing was written; re-read and "
-        "retry. Without If-Match the release is unconditional, as before."))
+        "retry. A 412 means only a stale If-Match: a backend failure is a 503 "
+        "(e0d057e8). Without If-Match the release is unconditional, as before."))
     @blp.alt_response(409, description=(
         "code=already_complete — the task is done, superseded or cancelled. A "
         "finished task is never released back to an open status; nothing was "
@@ -374,8 +377,11 @@ class TaskRelease(MethodView):
         "DynamoDB only: the release kept losing to concurrent writes through "
         "every internal retry (BOARDS-PRE-8) — with no If-Match, or with a "
         "still-current If-Match losing to a lease heartbeat or Jira write-back "
-        "(39d1ef7d) or to a transient backend conflict (c5fb5e4b). Nothing was "
-        "written. If you sent If-Match, re-send with the SAME If-Match (a 412 "
+        "(39d1ef7d) or to a transient backend conflict (c5fb5e4b); or the "
+        "backend rejected it outright (e.g. an item-size limit), with or "
+        "without If-Match (e0d057e8; a rejection can recur, so bound your "
+        "retries). Nothing was written. If you sent "
+        "If-Match, re-send with the SAME If-Match (a 412 "
         "then means the task moved: stop). Never take a fresh If-Match from a "
         "re-read to re-send: that can release another agent's fresh claim."))
     def post(self, data, slug, ident):
@@ -481,7 +487,9 @@ class TaskStatusUpdate(MethodView):
         "every internal retry (BOARDS-PRE-8) — with no If-Match, or with a "
         "still-current If-Match losing to a lease heartbeat or Jira write-back, "
         "which bump no version (39d1ef7d), or to a transient backend conflict "
-        "(c5fb5e4b). Nothing was written; safe to retry."))
+        "(c5fb5e4b); or the backend rejected it outright (e.g. an item-size "
+        "limit), with or without If-Match (e0d057e8). Nothing was written; "
+        "safe to retry, but a rejection can recur: bound your retries."))
     def post(self, data, slug, ident):
         """Set an explicit status (blocked/deferred/superseded/...) with a note.
 

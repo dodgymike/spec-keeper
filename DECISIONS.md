@@ -3503,3 +3503,22 @@ only human-vs-agent signal. Implementation choices made under that decision:
 - **`caller_is_human()` per auth mode:** JWT returns the group test, and false with no verified claims. `API_KEYS`
   returns false, because a shared key carries no identity. Fully open (local dev) returns true, because open mode
   already grants admin to anyone. Security confirmed all three.
+
+## 2026-11-17 — e0d057e8: a non-retryable cancellation under If-Match is 503, not 412 (PATCH / status / release, DynamoDB)
+
+- **Authorised** by the project owner on 2026-11-17 (`kind=decision` note by orchestrator on e0d057e8): "a
+  PATCH/status/release with If-Match that hits a non-retryable backend cancellation (not a version conflict) returns a
+  retry-safe 503, not 412. 412 means only that the caller's If-Match is stale." Supersedes the "Deliberately NOT
+  changed" bullet of the c5fb5e4b entry above. Do not edit that entry; this one replaces it.
+- `_retry_unguarded` now raises `BackendUnavailable` for a non-retryable cancellation on BOTH branches (with and without
+  If-Match), after one attempt. The `retryable` predicate is unchanged: any ConditionalCheckFailed on any item is still
+  retried, and the re-read's `_check_version` still decides every 412. Pinned by
+  `test_non_retryable_cancellation_under_if_match_is_503_and_writes_nothing` (red-first: 3 DynamoDB failures on 903362b).
+- **Parity reading:** Postgres was not changed. The invariant both backends now hold is "a non-version failure is never
+  412 and writes nothing". Postgres surfaces the equivalent driver error as an unhandled 500, rolled back
+  (`test_non_version_backend_failure_under_if_match_is_never_412_on_postgres`). The 503-vs-500 split for storage
+  failures already existed and is not widened here. All four gates agreed it belongs in a follow-up (data-reviewer
+  rates it P1 under the parity rule), not in this task.
+- Edge case accepted: if the version moved AND DynamoDB reports only a non-retryable code, the caller gets 503 rather
+  than 412; a re-send with the same If-Match then gets the correct 412. Nothing is written either way. `/complete`
+  re-reads before classifying, so it would give 412 there.
