@@ -4016,7 +4016,8 @@ class DynamoBackend:
         an interval at a version already used. A lost condition re-reads the
         item and rebuilds it (bounded, like BOARDS-PRE-8); a task deleted in the
         meantime stays deleted. Created tasks stay batched. Returns how many
-        updates turned out unnecessary on a re-read (counted unchanged)."""
+        updates turned out unnecessary or impossible on a re-read (counted
+        unchanged, as Postgres counts them)."""
         became_unchanged = 0
         for read, build in updates:
             for attempt in range(_UNGUARDED_ATTEMPTS):
@@ -4050,7 +4051,10 @@ class DynamoBackend:
                     raise BackendUnavailable(str(exc)) from exc
                 read = self._get(read["PK"], read["SK"], consistent=True)
                 if read is None:
-                    break           # deleted since the import's read
+                    # Deleted since the import's read: it stays deleted and,
+                    # as on Postgres, is counted unchanged (nothing written).
+                    became_unchanged += 1
+                    break
                 if attempt + 1 < _UNGUARDED_ATTEMPTS:
                     _txn_backoff(attempt)
             else:

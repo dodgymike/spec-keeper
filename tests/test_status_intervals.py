@@ -326,6 +326,42 @@ def test_import_racing_a_transition_never_reuses_a_version(
     assert versions == [t["version"], t["version"] + 2]
 
 
+def test_import_racing_a_delete_leaves_it_deleted_on_both_backends(
+        app, client, project, monkeypatch):
+    """data-reviewer: a delete committed between the import's read and its
+    write. Before, Postgres 500'd the whole import (0-row UPDATE) and DynamoDB
+    returned 200 counting an update it never wrote."""
+    import app.services as svc
+    import app.specmd as specmd
+
+    _mk(client, "DR-1")
+    _mk(client, "DR-2")
+    doc = client.get(f"/api/v1/projects/{SLUG}/export?format=json").get_json()
+    for row in doc["tasks"]:
+        row["title"] = row["title"] + " (imported)"
+    fired = []
+    real = specmd.validate_doc_task
+
+    def hooked(task_row):
+        if not fired:
+            fired.append(1)
+            th = threading.Thread(target=lambda: fired.append(
+                app.test_client().delete(f"{BASE}/DR-1").status_code))
+            th.start()
+            th.join()
+        return real(task_row)
+
+    monkeypatch.setattr(specmd, "validate_doc_task", hooked)
+    monkeypatch.setattr(svc, "validate_doc_task", hooked)
+    r = client.post(f"/api/v1/projects/{SLUG}/import", json=doc)
+    assert r.status_code == 200, r.get_data(as_text=True)[:300]
+    assert fired == [1, 204]
+    body = r.get_json()
+    assert (body["created"], body["updated"], body["unchanged"]) == (0, 1, 1)
+    assert client.get(f"{BASE}/DR-1").status_code == 404
+    assert client.get(f"{BASE}/DR-2").get_json()["title"] == "DR-2 (imported)"
+
+
 _SPEC = """# Demo
 
 ## To Do
@@ -522,6 +558,40 @@ def test_dynamodb_status_change_rolls_back_when_its_interval_cannot_be_written(
     assert _hist(app, t["public_id"]) == []
     _, st, _ = _clock(app, t["public_id"])
     assert st == "todo"
+
+
+def test_dynamodb_retried_complete_records_the_state_it_committed_from(
+        app, client, project, monkeypatch):
+    """c87e7e2f merge gate (adde6a5b retry x STATUSLOG-2): a completion whose
+    first attempt loses to a concurrent status change re-reads and retries;
+    the interval must describe the status and version the RETRY committed
+    from, not the first read."""
+    if app._backend != "dynamodb":
+        pytest.skip("DynamoDB retry loop (Postgres serialises on the row lock)")
+    t = _mk(client, "MG-1")
+    assert _status(client, "MG-1", "in_progress").status_code == 200
+    storage = app.storage
+    real = storage._transact
+    fired = []
+
+    def racing(puts):
+        if not fired:
+            fired.append(1)
+            # Lands between complete's read and its write.
+            storage.set_status(SLUG, "MG-1", "blocked", None, False, None)
+        return real(puts)
+
+    monkeypatch.setattr(storage, "_transact", racing)
+    r = client.post(f"{BASE}/MG-1/complete", json={})
+    assert r.status_code == 200, r.get_json()
+    monkeypatch.setattr(storage, "_transact", real)
+    ivs = _hist(app, t["public_id"])
+    assert [(i.source, i.status.value, i.to_status.value, i.task_version)
+            for i in ivs] == [
+        ("set_status", "todo", "in_progress", t["version"]),
+        ("set_status", "in_progress", "blocked", t["version"] + 1),
+        ("complete", "blocked", "done", t["version"] + 2)]
+    assert ivs[2].entered_at == ivs[1].left_at
 
 
 @pytest.mark.postgres_only

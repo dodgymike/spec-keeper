@@ -8990,7 +8990,9 @@ touched.
 - **Tasks:** STATUSLOG-2 `31546037-4d45-40bb-b1dc-c56e66ca10df`, with STATUSLOG-8 `530bc833-be32-4f74-9ae8-6ea7d1ea8cc6`
   (the writer contract) folded in; also closes the STATUSLOG-7 data-reviewer rider (monotonic import version) and
   deep-dive L6 (DynamoDB `claimed` event inside the claim transaction, with `task_pubid`). Branch
-  `agent/statuslog-2-interval-writer`, from `main` @ `649f971`, rebased onto `650202e`.
+  `agent/statuslog-2-interval-writer`, from `main` @ `649f971`, rebased onto `bcd514f` (after the 39d1ef7d /
+  adde6a5b / 6bd5fecf lane landed; both sides kept, and the DynamoDB complete clock is recomputed per retry attempt
+  inside `_complete_attempt`, which closes merge gate `c87e7e2f-0544-41b8-85e2-81aa89861615`).
 - **Change:** new shared contract `app/storage/status_clock.py` (transition / clamp / single clock / mismatch / corrupt
   degrade / verified actor / metric line). Postgres: `services.apply_status_change` + `insert_status_interval`
   (`INSERT ... ON CONFLICT DO NOTHING` -> 412) on create, PATCH, /status, claim, complete, release, supersede, delete;

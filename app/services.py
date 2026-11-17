@@ -470,7 +470,7 @@ def import_spec(project_id: int, parsed: ParsedSpec) -> dict:
     # lock the rows this import will CHANGE (as judged on the unlocked read),
     # re-read them, and let the loop below re-judge them on the locked state,
     # so a transition committed since the bulk read is seen, not merged with.
-    _lock_changed(project_id, [
+    vanished = _lock_changed(project_id, [
         existing_tasks[k] for k, pt in deduped.items()
         if k in existing_tasks and not _task_unchanged(
             existing_tasks[k], pt, TaskStatus(pt.status),
@@ -483,6 +483,9 @@ def import_spec(project_id: int, parsed: ParsedSpec) -> dict:
         priority = Priority(pt.priority) if pt.priority else None
         desired_tags = list(dict.fromkeys(pt.tags or []))
         task = existing_tasks.get(key)
+        if task is not None and task.id in vanished:
+            unchanged_tasks += 1  # deleted since the bulk read: stays deleted
+            continue
         if task is None:
             db.session.add(Task(
                 project_id=project_id, key=pt.key, title=pt.title,
@@ -620,7 +623,7 @@ def import_doc(project_id: int, doc: dict) -> dict:
             keyless_rows.append(t)
 
     # See import_spec: lock and re-read the rows this import will change.
-    _lock_changed(project_id, [
+    vanished = _lock_changed(project_id, [
         existing_tasks[pid] for pid, t in deduped.items()
         if pid in existing_tasks and not _doc_task_unchanged(
             existing_tasks[pid], t,
@@ -643,6 +646,11 @@ def import_doc(project_id: int, doc: dict) -> dict:
         desired_tags = list(dict.fromkeys(t.get("tags") or []))
 
         task = existing_tasks.get(pubid)
+        if task is not None and task.id in vanished:
+            # Deleted since the bulk read: it stays deleted (never re-created
+            # under its old public_id), counted like DynamoDB counts it.
+            unchanged_tasks += 1
+            continue
         if task is None:
             db.session.add(Task(
                 project_id=project_id, public_id=pubid, key=t.get("key"),
@@ -688,21 +696,26 @@ def import_doc(project_id: int, doc: dict) -> dict:
     }
 
 
-def _lock_changed(project_id: int, tasks: list) -> None:
+def _lock_changed(project_id: int, tasks: list) -> set:
     """Row-lock ``tasks`` (in id order, so two imports cannot deadlock) and
     refresh them in place from the locked rows. ``FOR NO KEY UPDATE``: it
     still serialises against every task mutation but not against the
     ``KEY SHARE`` a supersede's FK check takes. Only the rows being changed
-    are locked, so claim-next (SKIP LOCKED) keeps serving the rest."""
+    are locked, so claim-next (SKIP LOCKED) keeps serving the rest.
+
+    Returns the ids that VANISHED (deleted since the bulk read): the caller
+    skips them -- updating one would be a 0-row UPDATE (StaleDataError, a 500),
+    and the JSON import must not re-create it."""
     ids = sorted(t.id for t in tasks)
     if not ids:
-        return
-    db.session.execute(
+        return set()
+    locked = db.session.execute(
         sa.select(Task).where(Task.project_id == project_id, Task.id.in_(ids))
         .order_by(Task.id).with_for_update(key_share=True)
         .options(selectinload(Task.tags))
         .execution_options(populate_existing=True)
     ).scalars().all()
+    return set(ids) - {t.id for t in locked}
 
 
 def _import_clock(task, status, now) -> dict:
