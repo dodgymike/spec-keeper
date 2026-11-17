@@ -880,7 +880,12 @@ class DynamoBackend:
         cid = CL.parse_client_id(client_id)
         now = _now_iso()
         try:
-            resp = self.table.update_item(
+            # attach_client writes the client item in its transaction (8f18886d),
+            # so this plain UpdateItem can hit TransactionConflictException, which
+            # botocore does not retry; retry it as Postgres's FOR UPDATE would
+            # block behind attach's FOR SHARE and then succeed (b41e3855).
+            resp = _retry_txn_conflict(
+                self.table.update_item,
                 Key={"PK": K.client_pk(cid), "SK": K.client_sk()},
                 UpdateExpression="SET #arc = :now, #upd = :now",
                 ConditionExpression="attribute_exists(PK) AND attribute_not_exists(#arc)",

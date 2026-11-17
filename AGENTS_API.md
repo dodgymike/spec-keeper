@@ -207,7 +207,10 @@ again.
   with `X-Has-More`, `X-Total-Count`, `Link`: follow `Link`, never compute the next offset from
   `limit`; on DynamoDB the global list is eventually consistent for a moment after a create or
   archive), `POST /clients` 201, `GET /clients/{client_id}`, `PATCH /clients/{client_id}`
-  (name and/or currency), `POST /clients/{client_id}/archive` (idempotent, 200),
+  (name and/or currency), `POST /clients/{client_id}/archive` (idempotent, 200; an archive
+  racing a concurrent attach waits for it on both backends and returns 200: if the attach
+  committed first the client stays attached, if the archive did the attach is the 404; only
+  sustained contention on DynamoDB returns a retry-safe 503),
   `GET /projects/{slug}/clients`, `PUT /projects/{slug}/clients/{client_id}` attach (idempotent,
   204), `DELETE /projects/{slug}/clients/{client_id}` detach (204).
 - **Who.** A "client manager" is a global admin token for now. A project `manager` membership is

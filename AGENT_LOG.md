@@ -9447,3 +9447,30 @@ preflight exits 0. Never pipe the preflight inside an `&&` chain.
     next to the route that emits them, plus a curl example in that section's code block.
   - Pre-existing permission-table row for `/clients`: added "; a `PATCH /clients/{client_id}` whose body contains
     `currency` needs client manager **and** billing on every project the client is attached to".
+
+## 2026-11-17 — feature-runner — b41e3855: DynamoDB archive_client retries TransactionConflict
+
+- **Task (one sentence):** since 8f18886d, `attach_client` writes the client item inside its transaction, so
+  DynamoDB `archive_client`'s plain UpdateItem racing an attach got TransactionConflictException (a 503) where
+  Postgres blocks and succeeds; wrap it in `_retry_txn_conflict` like name-only `update_client`.
+- **Branch:** `agent/archive-client-txn-retry-b41e3855`, stacked on `ab720f0` (8f18886d, unmerged).
+- **Change:** `app/storage/dynamo.py` `archive_client` only. Postgres already matched (archive's FOR UPDATE waits
+  behind attach's FOR SHARE), so there is no Postgres change.
+- **Tests:** `tests/test_clients_parity.py` section h2 adds 3 DynamoDB tests (one injected conflict retried; sustained
+  conflict -> BackendUnavailable; the conflicting attach commits first, then archive lands and the attachment
+  survives) and 1 Postgres parity test (archive blocks behind an in-flight FOR SHARE + insert, then succeeds). All 3
+  DynamoDB tests FAIL with the dynamo.py change reverted. TEST_BACKENDS=postgres,dynamodb on private containers.
+- **Gates (spawned concurrently):** reviewer APPROVE; data-reviewer APPROVE (parity holds in every ordering; no other
+  client-item writer lacks the retry); reliability-reviewer APPROVE (TransactionConflict on a non-transactional write
+  is never applied, so the retry is unambiguous; exhaustion is a scrubbed 503). No CHANGES-REQUESTED.
+- **Security skipped (justification):** the change only wraps an existing parameterized UpdateItem in an existing
+  retry helper; no input handling, auth, query construction or error-message surface changes (orchestrator scoped
+  security to "anything beyond the retry").
+- **Follow-ups (P3, from gates):** assert the exact attempt count (`== _LOCK_TXN_ATTEMPTS`) in the sustained-conflict
+  test, and assert attach_seq unchanged plus a later attach NotFound in the attach-first test; a Postgres test that
+  drives the real `attach_client` FOR SHARE rather than hand-writing it; client-item contention exhaustion is 503 on
+  archive / unfenced update_client but 409 on the fenced currency path (pick one or document; 5xx alarm noise).
+- **Consumer surface:** `AGENTS_API.md`, pre-existing "### Clients and project attachments" -> "**Routes.**" bullet,
+  the `POST /clients/{client_id}/archive` entry now reads "(idempotent, 200; an archive racing a concurrent attach
+  waits for it on both backends and returns 200: if the attach committed first the client stays attached, if the
+  archive did the attach is the 404; only sustained contention on DynamoDB returns a retry-safe 503)".
