@@ -3380,3 +3380,16 @@ is conditioned on). Decisions that sharpen `BOARDS_DEEPDIVE.md` §4 and the task
   transaction is a keyed claim: update + change + up to 10 IDEM parts + event + interval, far under 100 items.
 - **A task with a non-canonical public id** (DynamoDB import before STATUSLOG-5) gets no clock and no intervals
   rather than a 500 from the key layer.
+
+## 2026-11-17 — c5fb5e4b: DynamoDB retries transient cancellations under a current If-Match (PATCH / status / release)
+
+- **Authorised** by the project owner on 2026-11-17 (`kind=decision` note by orchestrator on c5fb5e4b). Supersedes the
+  "a transient-only cancellation under If-Match keeps its 412" carve-out in the 39d1ef7d entry above.
+- `_retry_unguarded` now applies ONE `retryable` predicate (no reasons, ConditionalCheckFailed, TransactionConflict,
+  throttling, ProvisionedThroughputExceeded) with and without If-Match. Under If-Match a retryable cancellation
+  re-reads; the re-read's `_check_version` still decides 412, so a stale If-Match can never become a 200. Exhaustion is
+  the existing retry-safe 503. Matches Postgres (200) and `/complete` (adde6a5b).
+- **Deliberately NOT changed:** a NON-retryable cancellation (ValidationError, item-size limit) under If-Match keeps its
+  pre-existing 412 (without If-Match it is 503). data-reviewer rates moving it to 503 P1; it is outside the
+  authorisation text, so it is a follow-up for spec-keeper to file and needs its own authorisation. Pinned by
+  `test_non_retryable_cancellation_under_if_match_keeps_its_412`.

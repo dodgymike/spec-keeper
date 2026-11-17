@@ -170,7 +170,8 @@ class TaskItem(MethodView):
         "DynamoDB only: the write kept losing to concurrent writes through "
         "every internal retry (BOARDS-PRE-8) — with no If-Match, or with a "
         "still-current If-Match losing to a lease heartbeat or Jira write-back, "
-        "which bump no version (39d1ef7d). Nothing was written; safe to retry."))
+        "which bump no version (39d1ef7d), or to a transient backend conflict "
+        "(c5fb5e4b). Nothing was written; safe to retry."))
     def patch(self, data, slug, ident):
         """Update task fields. Honours ``If-Match`` (412 on version conflict)."""
         require_project_perm(slug, "write")
@@ -330,7 +331,7 @@ class TaskRelease(MethodView):
         "DynamoDB only: the release kept losing to concurrent writes through "
         "every internal retry (BOARDS-PRE-8) — with no If-Match, or with a "
         "still-current If-Match losing to a lease heartbeat or Jira write-back "
-        "(39d1ef7d). Nothing was "
+        "(39d1ef7d) or to a transient backend conflict (c5fb5e4b). Nothing was "
         "written. Do not re-send it blind: re-read the task and re-send with "
         "If-Match from the fresh read, or you may release a fresh claim."))
     def post(self, data, slug, ident):
@@ -421,7 +422,8 @@ class TaskStatusUpdate(MethodView):
         "DynamoDB only: the write kept losing to concurrent writes through "
         "every internal retry (BOARDS-PRE-8) — with no If-Match, or with a "
         "still-current If-Match losing to a lease heartbeat or Jira write-back, "
-        "which bump no version (39d1ef7d). Nothing was written; safe to retry."))
+        "which bump no version (39d1ef7d), or to a transient backend conflict "
+        "(c5fb5e4b). Nothing was written; safe to retry."))
     def post(self, data, slug, ident):
         """Set an explicit status (blocked/deferred/superseded/...) with a note."""
         require_project_perm(slug, "write")
