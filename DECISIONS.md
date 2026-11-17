@@ -3334,3 +3334,12 @@ overwriting, matching Postgres".
   that).
 - **Scope:** PATCH, status, release (39d1ef7d) and complete (adde6a5b). The supersedes destination flip and the import
   upsert still clobber and are filed (`d7ce6859`, `21c13b5d`).
+
+## 2026-11-17 — 6bd5fecf: release reset_to keeps in_progress (human decision over the task's proposal)
+
+The task proposed limiting `reset_to` to todo, blocked and deferred. The human authorisation (2026-11-16) allows the open
+statuses todo, in_progress, blocked and deferred, so the human's set is implemented. Rejecting `in_progress` would break
+the board take-over move (BOARDUI-6, `release reset_to=in_progress`). The trade-off is that an ownerless, leaseless
+`in_progress` task is never reclaimed by claim-next on either backend; that is filed for a human decision (`db87b16f`).
+The rule is enforced in the `ReleaseIn` schema only (the single validated entry point); adapter defence in depth is
+`c68c11b4`.

@@ -28,7 +28,8 @@ from .jira_url import (
     JiraUrlError,
     validate_jira_base_url,
 )
-from .models import Priority, RelationKind, TaskStatus, LeaseState  # noqa: F401
+from .models import (Priority, RelationKind, TaskStatus, LeaseState,  # noqa: F401
+                     TERMINAL_STATUSES)
 from .storage.base import RESERVE_SEED_MAX
 from .storage.changelog import CHANGELOG_NAMESPACE
 from .storage.locks import LOCK_FENCE_NAMESPACE
@@ -54,6 +55,14 @@ def _jira_allowed_suffixes():
     return configured or DEFAULT_ALLOWED_HOST_SUFFIXES
 
 STATUS_VALUES = [s.value for s in TaskStatus]
+#: 6bd5fecf: the statuses ``POST .../release`` may reset to — the OPEN ones
+#: (todo, in_progress, blocked, deferred). A terminal reset_to would finish a
+#: task while skipping complete's ownership guard and recording no commit;
+#: finishing goes through ``/complete``. Derived from TERMINAL_STATUSES: a new
+#: terminal status must be added there (the 409 guards and renew already need
+#: it); a new open status becomes a release target by default. The OpenAPI enum
+#: test pins the set, so any growth is a deliberate decision.
+RELEASE_RESET_VALUES = [s.value for s in TaskStatus if s not in TERMINAL_STATUSES]
 PRIORITY_VALUES = [p.value for p in Priority]
 RELATION_VALUES = [r.value for r in RelationKind]
 # Roles an AGENT can be enrolled at (ISO-1 / ONBOARD-2). Deliberately NOT widened by
@@ -769,8 +778,11 @@ class StatusIn(Schema):
 class ReleaseIn(Schema):
     reset_to = fields.Str(
         load_default="todo",
-        validate=validate.OneOf(STATUS_VALUES),
-        metadata={"description": "Status to set on release (default todo)."},
+        validate=validate.OneOf(RELEASE_RESET_VALUES),
+        metadata={"description":
+                  "Status to set on release (default todo). Open statuses only "
+                  "(todo, in_progress, blocked, deferred); done, superseded or "
+                  "cancelled is a 422 — finish a task with /complete."},
     )
 
 

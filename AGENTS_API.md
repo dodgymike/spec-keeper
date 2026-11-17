@@ -244,15 +244,21 @@ the caller posts them.
 | Attach a commit / test result | `POST /projects/{slug}/tasks/{id}/commits` |
 | Block / defer / supersede | `POST /projects/{slug}/tasks/{id}/status` |
 | **Flip the checkbox to done** | `POST /projects/{slug}/tasks/{id}/complete` |
-| Give a task back unfinished | `POST /projects/{slug}/tasks/{id}/release` (optional `If-Match`; stale → **412**; finished task → **409** `already_complete`) |
+| Give a task back unfinished | `POST /projects/{slug}/tasks/{id}/release` (optional `If-Match`; `reset_to` not open → **422**; stale → **412**; finished task → **409** `already_complete`) |
 | "My specs" | `GET /projects/{slug}/tasks?owner=<me>` |
 
 `{id}` is either the human key (`RULEPERF-9c`) or the task's `public_id`.
 
 **Release** (`POST .../release`, body `{"reset_to": "todo"}` by default) clears the owner and lease and sets the
-status you give it. It refuses a **finished** task — `done`, `superseded` or `cancelled` — with **409**
-`{"code":"already_complete"}` and writes nothing, on both backends, so a superseded task can never be handed out
-by `claim-next` again. `If-Match` is checked first (stale → 412). **On a 409 `already_complete` from a release,
+status you give it. `reset_to` must be an **open** status — `todo`, `in_progress`, `blocked` or `deferred`; `done`,
+`superseded`, `cancelled` (or anything else) is **422** and writes nothing, on both backends (6bd5fecf). A 422 is not
+retryable: change the body. Finish a task with `POST .../complete`, which records your commit and checks ownership.
+An agent giving work back should use `todo`: a task released to `in_progress` has no owner and no lease, so
+`claim-next` never hands it out again (on the board that state means a human is working on it). Release also
+refuses a **finished** task — `done`, `superseded` or `cancelled` — with **409** `{"code":"already_complete"}` and
+writes nothing, on both backends, so a superseded task can never be handed out by `claim-next` again. The checks run
+in this order: body (422), permission and unknown task (403/404), `If-Match` (stale → 412), finished task (409).
+**On a 409 `already_complete` from a release,
 the task was finished or superseded by someone else: stop working on it and do not re-open it** — re-opening
 finished work (`POST .../status`) is a human or spec-keeper decision, not a way to get your release through.
 
