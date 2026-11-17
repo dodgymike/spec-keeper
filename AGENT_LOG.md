@@ -8808,3 +8808,102 @@ names a project that does not exist yet and is not a valid slug". `README.md` qu
 - **Follow-ups:** reject `#` in project slug / task owner / task key (root cause of GSI-prefix collisions); DynamoDB
   GSI3 key-partition collision gives a false 409 on create_task (pre-existing parity bug); Jira-sync update should be
   conditional on the item existing; a read-only audit of the deployed table for task items without `type`.
+
+## 2026-11-17 — deploy-coordinator: production wave 12 (Boards wave 5) — `main` @ `649f971` → API Lambda only (no SPA)
+
+**Authorisation.** Explicit user instruction (a deploy at the end of each Boards wave), relayed by the
+orchestrator. The release/complete semantics changes were authorised by the human on 2026-11-16 (notes on
+each task) and are documented in `AGENTS_API.md`.
+
+**What shipped (`9086bc6..649f971`).**
+- Slug validation `75fe77b` (tasks `d02c8c45`, `0df21f0b`): `POST /projects` and the enrollment mint refuse
+  a non-conforming slug with 422.
+- BOARDS-PRE-6 `1d7c0ad` (`c6216022`, `95d40290`): release honours `If-Match`, and a stale one gets 412.
+- BOARDS-PRE-7 `819a4fa` (`a2a05b89`): a DynamoDB `/complete` race loser that sent `If-Match` gets 412.
+- BOARDS-PRE-8 `e062495` (`d284282a`): a DynamoDB racer with no `If-Match` (PATCH/status/release) gets 200,
+  or 503 once internal retries are exhausted.
+- `458d980` (`3961c535`): releasing a finished task returns 409 `already_complete`.
+- `a1e591e` (`0047dc1e`): DynamoDB PATCH/status/release return the DTO they wrote.
+- STATUSLOG-5 `badcadf` (`8e85c551`): import validates `public_id` as a UUID and canonicalises it.
+- STATUSLOG-7 `26936cd` (`48734af9`, `784a8cfe`): task delete is version-conditioned. A concurrent second
+  DELETE gets 404, and DynamoDB can return 503.
+- `649f971` (`5a96bfd4`): the DynamoDB owner-GSI task reader keeps only `type == task` items.
+- These are dormant or log-only in production:
+  - TIME-2 `ead19d1` (`8100583e`): the `time_entries` schema. It adds the Postgres migration
+    `k5timeentries`, which production does not need because it runs DynamoDB. On DynamoDB it adds only key
+    builders on the existing GSI1/2/4, with no table or GSI change.
+  - BOARDUI-6 `4fdff2f` (`27e6aa7c`).
+  - The wave-11 record and the BOARDS deep-dive notes.
+
+**SPA: NOT deployed (decision).** `git diff 9086bc6..649f971 -- ui/` touches `ui/README.md` and
+`ui/src/lib/boardMoves{,.test}.ts`. Nothing in `ui/src` imports `boardMoves`, so it is tree-shaken out.
+The diff also touches `ui/src/api/tasksWrite.ts`, but only in a doc comment (the release caveat now says
+release honours `If-Match`), plus one test in `tasksWrite.test.ts`. The shipped bundle is unaffected, so
+`index-Dr2F30Wv.js` (wave 11) stays live. Order was therefore moot: there was no UI dependency.
+`git diff -- infra/ presignup_lambda/` is empty.
+
+**Pre-state.** api `TuIgwxMOMm1FZ8nUrGShqKXufX2L8/iqSzuroNZlac8=` (wave 11, 2026-11-16 06:44:12Z) and
+presignup `1lmLEtD5+jVp5TywXDtl+Ei2aZdRqGgo6df+8OBjO0U=`. Both match wave 11's record. The reaper was
+`DISABLED`.
+
+**Build.** `scripts/build_lambda.sh` gave `QHr0NYMXPy1YVICTU7P03jY2q4+gIGjlUjyeBKhyJo4=` (32,321,970 bytes).
+A second build into a separate `BUILD_DIR`/`OUTPUT_ZIP` was byte-identical, so the build is deterministic.
+The duplicate was deleted.
+
+**Plan (full, `-var lambda_zip_path=<this worktree>/build/lambda.zip`): `0 to add, 2 to change,
+0 to destroy`.** That is exactly the allowed set:
+- `aws_lambda_function.app`: `source_code_hash` `TuIgwxMO…` → `QHr0NYMX…`, plus the cosmetic `filename`
+  change (deploy-w11 → deploy-w12). No env change.
+- `aws_scheduler_schedule.reaper` `DISABLED -> ENABLED`, the known drift. It is still undecided, so it was
+  **excluded**.
+
+Presignup and `random_password.invite_pepper` showed only read/refresh lines. The presignup `archive_file`
+id `f3e84ec8…` is identical to waves 10 and 11.
+
+**Apply (targeted, from a saved planfile).**
+`terraform plan -var lambda_zip_path=… -target=aws_lambda_function.app -out=wave12.tfplan` gave
+`0 to add, 1 to change, 0 to destroy`. Then `terraform apply wave12.tfplan` gave
+`Apply complete! Resources: 0 added, 1 changed, 0 destroyed` (app modified in 34 s, at 08:58:43Z).
+
+**Hash reconciliation: none needed.** The api read back as `QHr0NYMX…` (`Active`/`Successful`), equal to the
+local zip. Presignup is unchanged at `1lmLEtD5…` (`LastModified` 2026-11-15 18:29:51Z). The reaper is still
+`DISABLED`.
+
+**Post-apply plan.** `-detailed-exitcode` 2, `0 to add, 1 to change, 0 to destroy`. The one change is the
+reaper drift. **A plain full apply would still re-enable the reaper**; keep using `-target` until the user
+decides.
+
+**Data.** Production is DynamoDB. No table or GSI changes and no migrations. No production data was written
+outside the API.
+
+**SEC-DEPLOY-SMOKE (`https://api.spec.elasticninja.com`), run after the apply and again at the end:**
+- `/readyz` **200**
+- `/openapi.json` **200** (61 paths)
+- `/api/v1/projects` with no token **401**
+- `/api/v1/projects` with an agent token **200**
+
+There was no 5xx.
+
+**Wave-specific checks** (as the `aws-infra` roster identity, spec-admins):
+- `GET /api/v1/me/project-folders` returned **200** `{"folders":[],"version":0}`.
+- `POST /api/v1/projects {"slug":"bad#slug"}` returned **422** with the slug-shape message. Then
+  `GET /projects/bad%23slug` returned **404**, and the project list (8 projects) has no new entry.
+- Throwaway `deploy-smoke-w12-25aa25`: create returned 201, and creating a task returned 201 (v1, todo).
+  Then:
+  - Release with stale `If-Match: "v6"` returned **412** ("task is at v1").
+  - Release with `If-Match: "v1"` returned **200** (todo, owner `null`, v2, the written DTO).
+  - Complete returned **200** (done, v3).
+  - Release after complete returned **409** `already_complete`.
+  - DELETE project returned **204**, then GET returned **404**.
+- CloudWatch: 0 `ERROR`/`Traceback`/`Task timed out`/` 500 ` log events on `spec-server-dev-api` since
+  08:58:43Z. The `AWS/Lambda Errors` sum is 0 (23 invocations).
+
+**Lease.** `deploy:prod` **fence 33**. `GET /locks` was empty beforehand. Acquired at 08:55:03Z as
+`deploy-coordinator` with TTL 1800 granted, and renewed at 08:57:52Z and 08:59:56Z (both 200). It was
+released after this record (see the task notes). **Credential deviation (previously authorised, see
+2026-08-15):** there is no `spec-server-infra` profile on this box, so the ambient default credentials were
+used; their account was checked against `$AWS_ACCOUNT_ID` in `.env` before any mutation. Cloudflare was not
+touched.
+
+**Branch.** `deploy/wave-12-649f971`, worktree `/mnt/sdb4/mike/mike/source/deploy-w12/wt`, base `main` @
+`649f971`.
