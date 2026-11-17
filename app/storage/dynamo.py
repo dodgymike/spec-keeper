@@ -698,7 +698,9 @@ class DynamoBackend:
     # ----- clients (CLIENT-2) ------------------------------------------- #
     # Shared rules (validators, fixed messages, sort order) live in
     # app/storage/clients.py so Postgres behaves identically. Item shapes:
-    #   client      PK=CLIENT#<id>  SK=META          (+ GSI5PK=CLIENTS)
+    #   client      PK=CLIENT#<id>  SK=META          (+ GSI5PK=CLIENTS; attach_seq
+    #               and the string set attached_slugs, both written only by
+    #               attach_client, never shrunk: the currency fence, 8f18886d)
     #   attachment  PK=P#<slug>     SK=PCLIENT#<id>  (project_public_id, optional
     #               ``detaching`` token, + GSI5PK=CLIENT#<id>#PROJECTS)
     @staticmethod
@@ -751,7 +753,46 @@ class DynamoBackend:
             raise self._client_unavailable(exc) from None
         return self._client_dto(_strip_none(item))
 
-    def update_client(self, client_id: str, patch: dict) -> ClientDTO:
+    def _client_attached_projects(self, cid: str, client_item) -> set[tuple[str, str]]:
+        """``(slug, project public_id)`` of every project ``cid`` is attached to
+        NOW (8f18886d), excluding stranded attachments. Candidates are the client
+        item's ``attached_slugs`` (written by every attach in its transaction, so
+        it is never behind a committed attach) UNION the GSI5 reverse lookup
+        (covers attachments made before ``attached_slugs`` existed). The GSI only
+        ever ADDS candidates: each candidate is confirmed by consistent reads of
+        the project META and the ``PCLIENT#`` item (``_attachment``, the same
+        check detach uses), so a GSI row that is stale, or a slug left in
+        ``attached_slugs`` by a detach or a project delete, is dropped. A
+        detaching-marked attachment still counts (fail closed: it is attached
+        until the delete lands).
+
+        Two separate consistent GetItems (META, then ``PCLIENT#``), not the
+        TransactGetItems keys.py asks of exact readers: a torn read here can only
+        DROP an attachment through a detach or a project delete (a legitimate
+        shrink), or through a delete + re-create + re-attach, and that re-attach
+        bumps ``attach_seq``, which ``update_client``'s fence catches. Only an
+        attach can grow the set, and every attach is seq-fenced."""
+        cand = set(client_item.get("attached_slugs") or ())
+        cand.update(r["GSI5SK"] for r in self._query(
+            IndexName=K.GSI5,
+            KeyConditionExpression=Key("GSI5PK").eq(K.gsi5_client_projects_pk(cid))))
+        out = set()
+        for slug in cand:
+            meta = self._get(K.pk(slug), K.project_sk(), consistent=True)
+            if meta is not None and self._attachment(slug, cid, meta["public_id"]):
+                out.add((slug, meta["public_id"]))
+        return out
+
+    def list_client_projects(self, client_id: str) -> list[tuple[str, str]]:
+        cid = CL.parse_client_id(client_id)
+        try:
+            it = self._get(K.client_pk(cid), K.client_sk(), consistent=True)
+            return [] if it is None else sorted(self._client_attached_projects(cid, it))
+        except (ClientError, BotoCoreError) as exc:
+            raise self._client_unavailable(exc) from None
+
+    def update_client(self, client_id: str, patch: dict, *,
+                      attached_within: frozenset | None = None) -> ClientDTO:
         clean = CL.validate_client_fields(patch, partial=True)
         cid = CL.parse_client_id(client_id)
         names = {"#upd": "updated_at"}
@@ -768,10 +809,17 @@ class DynamoBackend:
         expr = "SET " + ", ".join(sets)
         if removes:
             expr += " REMOVE " + ", ".join(removes)
+        key = {"PK": K.client_pk(cid), "SK": K.client_sk()}
+        if attached_within is not None:
+            return self._update_client_fenced(cid, key, expr, names, values,
+                                              attached_within)
         try:
-            resp = self.table.update_item(
-                Key={"PK": K.client_pk(cid), "SK": K.client_sk()},
-                UpdateExpression=expr, ConditionExpression="attribute_exists(PK)",
+            # attach_client now writes the client item in its transaction, so a
+            # plain UpdateItem racing it gets TransactionConflictException (not
+            # retried by botocore); retry it as Postgres would block and succeed.
+            resp = _retry_txn_conflict(
+                self.table.update_item,
+                Key=key, UpdateExpression=expr, ConditionExpression="attribute_exists(PK)",
                 ExpressionAttributeNames=names, ExpressionAttributeValues=values,
                 ReturnValues="ALL_NEW")
         except ClientError as exc:
@@ -781,6 +829,52 @@ class DynamoBackend:
         except BotoCoreError as exc:
             raise self._client_unavailable(exc) from None
         return self._client_dto(resp["Attributes"])
+
+    def _update_client_fenced(self, cid, key, expr, names, values,
+                              attached_within: frozenset) -> ClientDTO:
+        """The 8f18886d fence. Each pass reads ``attach_seq`` FIRST, then the
+        attachments: an attach committed before that read is in
+        ``attached_slugs`` (same transaction as its bump); one committed after it
+        changes ``attach_seq``, so the conditional write fails instead of
+        landing. A failed write (condition, or a TransactionConflict with an
+        in-flight attach) re-reads and re-validates, so an attach that left the
+        set inside ``attached_within`` (a mark clear, an idempotent re-put)
+        succeeds as it does on Postgres, which blocks and re-reads. A set that
+        grew is ``Conflict(CLIENT_ATTACH_CHANGED)``; so is running out of
+        attempts (retryable 409, never a 503 for contention)."""
+        for attempt in range(_CLIENT_ATTACH_ATTEMPTS):
+            if attempt:
+                _txn_backoff(attempt)
+            try:
+                it = self._get(key["PK"], key["SK"], consistent=True)
+                if it is None:
+                    raise NotFound(CL.CLIENT_NOT_FOUND)
+                current = self._client_attached_projects(cid, it)
+            except (ClientError, BotoCoreError) as exc:
+                raise self._client_unavailable(exc) from None
+            if not current <= attached_within:
+                raise Conflict(CL.CLIENT_ATTACH_CHANGED)
+            n = {**names, "#seq": "attach_seq"}
+            v = dict(values)
+            if "attach_seq" in it:
+                cond = "attribute_exists(PK) AND #seq = :seq"
+                v[":seq"] = it["attach_seq"]
+            else:
+                cond = "attribute_exists(PK) AND attribute_not_exists(#seq)"
+            try:
+                resp = self.table.update_item(
+                    Key=key, UpdateExpression=expr, ConditionExpression=cond,
+                    ExpressionAttributeNames=n, ExpressionAttributeValues=v,
+                    ReturnValues="ALL_NEW")
+                return self._client_dto(resp["Attributes"])
+            except ClientError as exc:
+                code = exc.response.get("Error", {}).get("Code", "")
+                if not (_is_conditional(exc) or code == "TransactionConflictException"):
+                    raise self._client_unavailable(exc) from None
+                # Re-read: client gone -> NotFound; seq moved -> re-validate.
+            except BotoCoreError as exc:
+                raise self._client_unavailable(exc) from None
+        raise Conflict(CL.CLIENT_ATTACH_CHANGED)
 
     def archive_client(self, client_id: str) -> ClientDTO:
         cid = CL.parse_client_id(client_id)
@@ -913,13 +1007,22 @@ class DynamoBackend:
                     "ExpressionAttributeNames": {"#pid": "public_id"},
                     "ExpressionAttributeValues": {":pid": _ser.serialize(pid)}}},
                 # Never attach a client that was archived (or vanished) meanwhile.
-                {"ConditionCheck": {
+                # 8f18886d: in the same step, bump the client's attach_seq and
+                # record the slug, so a concurrent currency PATCH (which fences
+                # on attach_seq and reads attached_slugs consistently) cannot
+                # miss this attach. Stays at index 2 (the NotFound mapping below).
+                {"Update": {
                     "TableName": self.table_name,
                     "Key": {"PK": _ser.serialize(K.client_pk(cid)),
                             "SK": _ser.serialize(K.client_sk())},
+                    "UpdateExpression": "ADD #seq :one, #slugs :slug",
                     "ConditionExpression":
                         "attribute_exists(PK) AND attribute_not_exists(#arc)",
-                    "ExpressionAttributeNames": {"#arc": "archived_at"}}},
+                    "ExpressionAttributeNames": {"#arc": "archived_at",
+                                                 "#seq": "attach_seq",
+                                                 "#slugs": "attached_slugs"},
+                    "ExpressionAttributeValues": {":one": _ser.serialize(1),
+                                                  ":slug": _ser.serialize({slug})}}},
             ]
             try:
                 self._transact_raw(actions)

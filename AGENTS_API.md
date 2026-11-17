@@ -82,7 +82,7 @@ which takes priority over no auth.
 | `GET`/`POST /admin/agent-enrollments`, `DELETE /admin/agent-enrollments/{token_hash}` | admin (all methods — mint/list/revoke of agent-enrollment tokens is admin-only) |
 | `POST /signup`, `GET /validate`, `GET /agent-enrollments`, `POST /agent-enrollments/preview`, `POST /agent-enrollments/redeem` | **none — always public**, in every auth mode (see above) |
 | `GET`/`POST /projects/{slug}/members`, `DELETE /projects/{slug}/members/{principal_sub}` | admin, **or** a `manager` member of `{slug}` whose groups grant write (staff members only). Writing role `manager` or `billing: true` also needs a billing grantor. See "Project membership roles and the billing permission" below |
-| `/clients`, `/clients/{client_id}`, `/clients/{client_id}/archive` (all methods); `PUT`/`DELETE /projects/{slug}/clients/{client_id}`; `GET /projects/{slug}/clients` | The three global routes need **client manager** = admin (a token whose groups grant admin; any key in `API_KEYS` mode; open in local mode), otherwise `404 Client not found.`. `PUT`/`DELETE` need client manager **and** billing on `{slug}`. `GET /projects/{slug}/clients` needs read (project isolation applies). See "Clients and project attachments" below |
+| `/clients`, `/clients/{client_id}`, `/clients/{client_id}/archive` (all methods); `PUT`/`DELETE /projects/{slug}/clients/{client_id}`; `GET /projects/{slug}/clients` | The three global routes need **client manager** = admin (a token whose groups grant admin; any key in `API_KEYS` mode; open in local mode), otherwise `404 Client not found.`. `PUT`/`DELETE` need client manager **and** billing on `{slug}`; a `PATCH /clients/{client_id}` whose body contains `currency` needs client manager **and** billing on every project the client is attached to. `GET /projects/{slug}/clients` needs read (project isolation applies). See "Clients and project attachments" below |
 | `GET` / `PUT /me/project-folders` | read (both methods — every role manages its OWN layout, overriding the `write` a `PUT` would otherwise need; see "Per-user project folders" under "Optimistic locking") |
 
 A request succeeds if ANY of the caller's groups grant the required permission — e.g. a
@@ -215,6 +215,17 @@ again.
   ALSO need billing on that project (role `manager` or `billing: true`); a bare `spec-admins` or
   admin agent without it is refused (decision H1: attachment is client-visible configuration).
   `API_KEYS` mode can manage clients but cannot attach (no identity, so no billing).
+- **Changing a client's currency** (a `PATCH /clients/{client_id}` body that contains `currency`,
+  even its current value) ALSO needs billing (role `manager` or `billing: true`, with write) on
+  EVERY project the client is attached to now. An unattached client needs only a client manager. A
+  plain global admin, an admin agent included, cannot change the currency of an attached client.
+  The refusal is the same `404 Client not found.`, and nothing in the body is written (a combined
+  name + currency PATCH renames nothing). A name-only PATCH needs only a client manager, so send
+  only the fields you change. If the client is attached to another project while the update runs,
+  the response is 409 with `Retry-After: 1` ("Client attachments changed during the currency
+  update; retry.") and nothing is written; the retry re-checks billing against the new
+  attachments, so it may then be the 404. In `API_KEYS` mode only an unattached client's currency
+  can change. Decision 8f18886d (2026-11-17); attach/detach and the global client list are unchanged.
 - **No existence oracle.** Anyone else gets `404 {"message":"Client not found."}`, byte-identical to
   an unknown or malformed id, returned before the body is read. Ids must be canonical lower-case
   uuids; an upper-case id is the same 404. A missing or invalid token is still 401. Attaching an
@@ -251,6 +262,9 @@ again.
 curl -s -X POST $B/clients -H 'Content-Type: application/json' \
   -d '{"name":"Acme Ltd","currency":"GBP"}'
 # -> 201 {"public_id":"<uuid>","name":"Acme Ltd","currency":"GBP","archived_at":null,...}
+# Change the currency of a client attached to lookhere: admin AND billing on
+# EVERY project it is attached to, else 404 {"message":"Client not found."}
+curl -s -X PATCH $B/clients/<uuid> -H 'Content-Type: application/json' -d '{"currency":"EUR"}'
 # Attach (admin AND billing on lookhere) -> 204; detach -> 204
 curl -s -X PUT    $B/projects/lookhere/clients/<uuid>
 curl -s -X DELETE $B/projects/lookhere/clients/<uuid>

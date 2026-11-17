@@ -3571,3 +3571,45 @@ Routes: `app/blueprints/clients.py`. Sharpens the CLIENT-2 entry above and `BOAR
 - **The blueprint is declared non-money** in the ACCESS-11 registry. Its global routes have no `<slug>`, so a
   blueprint money guard would 404 them for everyone. The three `portal_settings` fields are on the field allow-list,
   justified by the billing gate and a test of it.
+
+## 2026-11-17 — Client currency needs billing on every attached project (task 8f18886d-5c02-44d0-9d54-7d3fbfbc4eb8)
+
+Human decision of 2026-11-17 on the three CLIENT-3 open questions above (a `kind=decision` note on the task).
+Implemented in `app/blueprints/clients.py` (`_require_currency_billing`) and both adapters' `update_client`.
+
+- **(a1) unchanged:** global admins, admin agents included, may list every client's name and currency.
+- **(a2) a currency change needs billing (`write`) on EVERY project the client is attached to.** An unattached
+  client needs only a client manager. A name-only PATCH keeps the client-manager rule. The trigger is the
+  PRESENCE of `currency` in the body, not a change of value: comparing against the stored value would make the
+  rule depend on a read the caller cannot see, and a client that echoes the full object on a rename is then
+  told the truth (404) rather than succeeding by accident until the day the value differs.
+- **The refusal is the gate's `404 Client not found.`, not 403.** It is the one denial this blueprint gives
+  (non-managers, attach/detach without billing). A 403 would tell the caller "this client exists AND is attached
+  somewhere you lack billing", a fact about project attachments, which H1 treats as client-visible configuration
+  gated by billing. The caller already passed the client-manager gate and so knows the client exists; the 404
+  adds nothing beyond that, while a distinct 403 would be a new signal. The cost is a confusing 404 on an id the
+  caller can GET; `AGENTS_API.md` says what it means.
+- **Race (attach between check and write): fenced in storage on both backends, never re-checked in the route.**
+  The route lists the CURRENT attachments as `(slug, project public_id)` pairs, checks billing on each slug, and
+  passes the pair set to `update_client(..., attached_within=set)`, which refuses with a retryable 409
+  (`CLIENT_ATTACH_CHANGED`, `Retry-After: 1`) if, at the write, the client is attached anywhere outside that set.
+  Pairs, not slugs (all three of security, data-reviewer and reliability-reviewer raised it): a project deleted and
+  re-created under a checked slug is a different project, so it is outside the set and refused.
+  - *Postgres:* the write already holds the client row `FOR UPDATE`; `attach_client` takes `FOR SHARE` on that
+    row before inserting, so no attach can commit between the re-read and the commit, and one that committed
+    while we waited is visible (READ COMMITTED). No schema change.
+  - *DynamoDB:* the reverse GSI is eventually consistent, so it cannot be the source of truth. `attach_client`'s
+    transaction now UPDATES the client item (same condition as the old ConditionCheck, same index) with
+    `ADD attach_seq :1, attached_slugs :{slug}`. The currency write reads `attach_seq` first, then the candidates
+    (`attached_slugs` UNION the GSI, which covers attachments made before this change), confirms each with
+    consistent reads of META + `PCLIENT#` (stranded and detached ones drop out), and conditions the write on
+    `attach_seq` unchanged. A failed condition (or a TransactionConflict) re-reads and re-validates, at most
+    `_CLIENT_ATTACH_ATTEMPTS` times: a bump that left the set unchanged then succeeds, as Postgres does after
+    blocking; a grown set, or exhausted attempts, is the 409 (never a 503 for contention). Any future writer of a
+    `PCLIENT#` item MUST bump `attach_seq`/`attached_slugs` in the same transaction (`app/storage/base.py`). `attached_slugs` is never shrunk: detach and project delete leave stale slugs, which
+    the consistent confirmation discards. A concurrent DETACH only shrinks the set, so it is not fenced.
+  - Rejected: a route-level re-check after the write (lands the write first), a lease (advisory, and the
+    attacher does not take it), and a transaction over all attachment items (unknown keys).
+- **(b) unchanged:** attach/detach need global admin AND billing on that project. Already pinned by
+  `test_attach_detach_need_client_manager_and_billing` (bare admin and billing non-admins refused, admin+billing
+  allowed); no new test needed.

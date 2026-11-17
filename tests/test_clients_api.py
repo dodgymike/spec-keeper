@@ -462,3 +462,308 @@ def test_head_on_the_project_list_needs_read(capp, h):
     assert c.head(f"/api/v1/projects/{slug}/clients").status_code == 401
     assert c.head(f"/api/v1/projects/{slug}/clients", headers=h["stranger"]).status_code == 404
     assert c.head(f"/api/v1/projects/{slug}/clients", headers=h["writer"]).status_code == 200
+
+
+# --------------------------------------------------------------------------- #
+# Decision a2 (8f18886d): changing a client's CURRENCY needs billing on EVERY
+# project the client is attached to; an unattached client needs only a client
+# manager; a name-only PATCH keeps the manager rule. The refusal is the
+# unknown-client 404. Decision a1 (admins list every client) and b (attach and
+# detach need admin AND billing on that project) are unchanged and pinned by
+# test_client_manager_crud_round_trip / test_attach_detach_need_client_manager_and_billing.
+# --------------------------------------------------------------------------- #
+def _boss2(c, h, rsa_key, slug):
+    """A second client manager holding billing (manager) on ``slug`` only."""
+    r = c.post(f"/api/v1/projects/{slug}/members",
+               json={"principal_sub": "boss2-sub", "role": "manager"}, headers=h["grantor"])
+    assert r.status_code == 201, r.get_json()
+    return _tok(rsa_key, "boss2-sub", [G_ADMIN])
+
+
+def _currency(c, h, cid):
+    return c.get(f"/api/v1/clients/{cid}", headers=h["admin"]).get_json()["currency"]
+
+
+def test_currency_of_unattached_client_needs_only_a_client_manager(capp, h):
+    c = capp.test_client()
+    cid = _client(c, h)
+    r = c.patch(f"/api/v1/clients/{cid}", json={"currency": "EUR"}, headers=h["admin"])
+    assert r.status_code == 200 and r.get_json()["currency"] == "EUR"
+
+
+def test_currency_of_attached_client_needs_billing_on_every_project(capp, h, rsa_key):
+    c = capp.test_client()
+    p1, p2 = _proj(c, h), _proj(c, h)
+    cid = _client(c, h)
+    _attach(c, h, p1, cid)
+    _attach(c, h, p2, cid)
+    boss2 = _boss2(c, h, rsa_key, p1)  # billing on p1, NOT on p2
+    unknown = c.get(f"/api/v1/clients/{uuid.uuid4()}", headers=h["admin"]).get_data()
+
+    for who, hdr in (("admin", h["admin"]), ("boss2", boss2)):
+        for body in ({"currency": "EUR"},
+                     {"currency": "GBP"},                      # unchanged value: still refused
+                     {"name": "Renamed", "currency": "EUR"}):  # nothing at all is written
+            r = c.patch(f"/api/v1/clients/{cid}", json=body, headers=hdr)
+            assert (r.status_code, r.get_data()) == (404, unknown), (who, body)
+    got = c.get(f"/api/v1/clients/{cid}", headers=h["admin"]).get_json()
+    assert (got["name"], got["currency"]) == ("Acme", "GBP")
+
+    # A name-only PATCH keeps today's rule: any client manager.
+    r = c.patch(f"/api/v1/clients/{cid}", json={"name": "Acme 2"}, headers=h["admin"])
+    assert r.status_code == 200 and r.get_json()["name"] == "Acme 2"
+
+    # Billing on BOTH projects: allowed.
+    r = c.patch(f"/api/v1/clients/{cid}", json={"currency": "EUR"}, headers=h["boss"])
+    assert r.status_code == 200 and r.get_json()["currency"] == "EUR"
+
+    # Detached from p2, the client is covered by boss2's billing on p1; detached
+    # from both, a plain admin may change it again (the check reads the CURRENT
+    # attachments, including after a detach on DynamoDB).
+    assert c.delete(f"/api/v1/projects/{p2}/clients/{cid}", headers=h["boss"]).status_code == 204
+    r = c.patch(f"/api/v1/clients/{cid}", json={"currency": "USD"}, headers=boss2)
+    assert r.status_code == 200 and r.get_json()["currency"] == "USD"
+    assert c.patch(f"/api/v1/clients/{cid}", json={"currency": "JPY"},
+                   headers=h["admin"]).status_code == 404
+    assert c.delete(f"/api/v1/projects/{p1}/clients/{cid}", headers=h["boss"]).status_code == 204
+    r = c.patch(f"/api/v1/clients/{cid}", json={"currency": "JPY"}, headers=h["admin"])
+    assert r.status_code == 200 and r.get_json()["currency"] == "JPY"
+
+
+def test_billing_holder_without_admin_still_gets_the_gate_404(capp, h):
+    """Billing on every project is ADDED to the client-manager rule, never a
+    substitute for it."""
+    c = capp.test_client()
+    slug = _proj(c, h)
+    cid = _client(c, h)
+    _attach(c, h, slug, cid)
+    r = c.patch(f"/api/v1/clients/{cid}", json={"currency": "EUR"},
+                headers=h["staff_billing"])
+    assert r.status_code == 404 and r.get_json() == NF
+
+
+def test_attach_between_check_and_write_is_a_retryable_409(capp, h, monkeypatch):
+    """The race: the billing check passes against the attachments it read, then
+    the client is attached to a project the caller has NO billing on before
+    the write. The write must not land (both backends), and the retry is
+    refused by the check."""
+    c = capp.test_client()
+    p1, p2 = _proj(c, h), _setup(c, h)  # boss has billing on p1 only
+    cid = _client(c, h)
+    _attach(c, h, p1, cid)
+    store = capp.storage
+    real = store.list_client_projects
+
+    def then_attach(client_id):
+        out = real(client_id)
+        store.attach_client(p2, client_id)  # lands after the check, before the write
+        return out
+    monkeypatch.setattr(store, "list_client_projects", then_attach)
+    r = c.patch(f"/api/v1/clients/{cid}", json={"currency": "EUR"}, headers=h["boss"])
+    assert r.status_code == 409, r.get_json()
+    assert r.get_json()["message"] == CL.CLIENT_ATTACH_CHANGED
+    assert r.headers.get("Retry-After") == "1"
+    monkeypatch.setattr(store, "list_client_projects", real)
+    assert _currency(c, h, cid) == "GBP"
+    r = c.patch(f"/api/v1/clients/{cid}", json={"currency": "EUR"}, headers=h["boss"])
+    assert r.status_code == 404 and r.get_json() == NF
+    assert _currency(c, h, cid) == "GBP"
+
+
+def test_postgres_currency_write_waits_for_an_in_flight_attach(capp, h, backend):
+    """Postgres: an attach holding FOR SHARE on the client row (uncommitted)
+    blocks the currency write's FOR UPDATE; once it commits, the write re-reads
+    the attachments, sees the new project, and refuses (409), never writes."""
+    if backend != "postgres":
+        pytest.skip("Postgres row-lock ordering")
+    import threading
+
+    import sqlalchemy as sa
+
+    from app.extensions import db
+
+    c = capp.test_client()
+    p1, p2 = _proj(c, h), _setup(c, h)
+    cid = _client(c, h)
+    _attach(c, h, p1, cid)
+    with capp.app_context():
+        conn = db.engine.connect()
+    tx = conn.begin()
+    try:
+        cpk = conn.execute(sa.text("SELECT id FROM clients WHERE public_id = :c FOR SHARE"),
+                           {"c": cid}).scalar_one()
+        ppk = conn.execute(sa.text("SELECT id FROM projects WHERE slug = :s"),
+                           {"s": p2}).scalar_one()
+        conn.execute(sa.text("INSERT INTO project_clients (project_id, client_id, created_at) "
+                             "VALUES (:p, :c, now())"), {"p": ppk, "c": cpk})
+        out = {}
+
+        def patch():
+            out["r"] = capp.test_client().patch(
+                f"/api/v1/clients/{cid}", json={"currency": "EUR"}, headers=h["boss"])
+        t = threading.Thread(target=patch, daemon=True)
+        t.start()
+        t.join(1.0)
+        assert t.is_alive(), "the currency write did not wait for the attach's row lock"
+        tx.commit()
+    finally:
+        if tx.is_active:
+            tx.rollback()
+        conn.close()
+    t.join(10)
+    assert not t.is_alive()
+    assert out["r"].status_code == 409, out["r"].get_json()
+    assert out["r"].get_json()["message"] == CL.CLIENT_ATTACH_CHANGED
+    assert _currency(c, h, cid) == "GBP"
+
+
+def test_dynamo_attach_seq_fences_the_currency_write(capp, h, backend, monkeypatch):
+    """DynamoDB: an attach committed AFTER the fence read but before the write
+    moves ``attach_seq``, so the conditional write fails -> retryable Conflict."""
+    if backend != "dynamodb":
+        pytest.skip("DynamoDB attach_seq fence")
+    c = capp.test_client()
+    p1, p2 = _proj(c, h), _setup(c, h)
+    cid = _client(c, h)
+    _attach(c, h, p1, cid)
+    store = capp.storage
+    with capp.app_context():
+        within = frozenset(store.list_client_projects(cid))
+    real = store._client_attached_projects
+
+    def then_attach(client_id, item):
+        out = real(client_id, item)
+        store.attach_client(p2, client_id)
+        return out
+    monkeypatch.setattr(store, "_client_attached_projects", then_attach)
+    with capp.app_context():
+        with pytest.raises(Conflict) as ei:
+            store.update_client(cid, {"currency": "EUR"}, attached_within=within)
+    assert str(ei.value) == CL.CLIENT_ATTACH_CHANGED
+    assert _currency(c, h, cid) == "GBP"
+
+
+def test_dynamo_check_does_not_trust_the_gsi_alone(capp, h, backend, monkeypatch):
+    """DynamoDB: the reverse GSI is eventually consistent. With it returning
+    nothing (an attach not yet propagated), the client item's ``attached_slugs``
+    still makes the check see the attachment."""
+    if backend != "dynamodb":
+        pytest.skip("DynamoDB GSI lag")
+    c = capp.test_client()
+    slug = _proj(c, h)
+    cid = _client(c, h)
+    _attach(c, h, slug, cid)
+    store = capp.storage
+    real_query = store._query
+
+    def lagging(**kw):
+        if kw.get("IndexName") == "GSI5" and "PROJECTS" in str(
+                kw["KeyConditionExpression"].get_expression()["values"]):
+            return []
+        return real_query(**kw)
+    monkeypatch.setattr(store, "_query", lagging)
+    with capp.app_context():
+        assert [s for s, _pid in store.list_client_projects(cid)] == [slug]
+    r = c.patch(f"/api/v1/clients/{cid}", json={"currency": "EUR"}, headers=h["admin"])
+    assert r.status_code == 404 and r.get_json() == NF
+
+
+def test_dynamo_seq_move_that_keeps_the_set_still_succeeds(capp, h, backend, monkeypatch):
+    """DynamoDB parity with Postgres (which blocks, re-reads and succeeds): an
+    attach_seq bump that leaves the attachment set unchanged (a mark clear, an
+    idempotent re-put) makes the fenced write re-validate and land, not 409."""
+    if backend != "dynamodb":
+        pytest.skip("DynamoDB attach_seq re-validation")
+    from app.storage import keys as K
+    c = capp.test_client()
+    p1 = _proj(c, h)
+    cid = _client(c, h)
+    _attach(c, h, p1, cid)
+    store = capp.storage
+    real = store._client_attached_projects
+    calls = []
+
+    def bump_once(client_id, item):
+        out = real(client_id, item)
+        if len(calls) == 1:  # the first FENCED pass, after it read attach_seq
+            store.table.update_item(
+                Key={"PK": K.client_pk(cid), "SK": K.client_sk()},
+                UpdateExpression="ADD attach_seq :one",
+                ExpressionAttributeValues={":one": 1})
+        calls.append(1)
+        return out
+    monkeypatch.setattr(store, "_client_attached_projects", bump_once)
+    r = c.patch(f"/api/v1/clients/{cid}", json={"currency": "EUR"}, headers=h["boss"])
+    assert r.status_code == 200 and r.get_json()["currency"] == "EUR"
+    assert len(calls) >= 3  # route list + two fenced passes
+
+
+def test_dynamo_exhausted_txn_conflict_is_the_retryable_409(capp, h, backend, monkeypatch):
+    """Sustained TransactionConflict on the fenced write is contention, so the
+    retryable 409, never a 503."""
+    if backend != "dynamodb":
+        pytest.skip("DynamoDB TransactionConflict mapping")
+    from botocore.exceptions import ClientError
+    from app.storage import dynamo as D
+    monkeypatch.setattr(D, "_txn_backoff", lambda attempt: None)
+    c = capp.test_client()
+    cid = _client(c, h)
+    store = capp.storage
+
+    class _Tbl:
+        def __getattr__(self, name):
+            return getattr(real_tbl, name)
+
+        def update_item(self, **kw):
+            raise ClientError({"Error": {"Code": "TransactionConflictException",
+                                         "Message": "x"}}, "UpdateItem")
+    real_tbl = store.table
+    monkeypatch.setattr(store, "table", _Tbl())
+    r = c.patch(f"/api/v1/clients/{cid}", json={"currency": "EUR"}, headers=h["admin"])
+    assert r.status_code == 409, r.get_json()
+    assert r.get_json()["message"] == CL.CLIENT_ATTACH_CHANGED
+    assert r.headers.get("Retry-After") == "1"
+
+
+def test_slug_reused_by_a_new_project_is_outside_the_fence(capp, h):
+    """Both backends: billing was checked on project X; X is deleted, a NEW
+    project re-uses its slug and the client is attached to it before the write.
+    The fence compares (slug, project public_id), so the write is refused."""
+    c = capp.test_client()
+    p1 = _proj(c, h)
+    cid = _client(c, h)
+    _attach(c, h, p1, cid)
+    store = capp.storage
+    with capp.app_context():
+        within = frozenset(store.list_client_projects(cid))
+    assert c.delete(f"/api/v1/projects/{p1}", headers=h["grantor"]).status_code in (200, 204)
+    assert c.post("/api/v1/projects", json={"slug": p1, "name": "P"},
+                  headers=h["grantor"]).status_code == 201
+    with capp.app_context():
+        store.attach_client(p1, cid)
+        assert [s for s, _ in store.list_client_projects(cid)] == [p1]
+        assert frozenset(store.list_client_projects(cid)) != within
+        with pytest.raises(Conflict) as ei:
+            store.update_client(cid, {"currency": "EUR"}, attached_within=within)
+    assert str(ei.value) == CL.CLIENT_ATTACH_CHANGED
+    assert _currency(c, h, cid) == "GBP"
+
+
+def test_dynamo_detaching_marked_attachment_still_needs_billing(capp, h, backend):
+    """A detach in progress (DynamoDB ``detaching`` mark held) is still an
+    attachment until the delete lands (fail closed), as on Postgres, where the
+    row exists until the detach commits."""
+    if backend != "dynamodb":
+        pytest.skip("DynamoDB detaching mark")
+    from app.storage import keys as K
+    c = capp.test_client()
+    slug = _proj(c, h)
+    cid = _client(c, h)
+    _attach(c, h, slug, cid)
+    capp.storage.table.update_item(
+        Key={"PK": K.pk(slug), "SK": K.project_client_sk(cid)},
+        UpdateExpression="SET detaching = :t", ExpressionAttributeValues={":t": "tok"})
+    r = c.patch(f"/api/v1/clients/{cid}", json={"currency": "EUR"}, headers=h["admin"])
+    assert r.status_code == 404 and r.get_json() == NF
+    r = c.patch(f"/api/v1/clients/{cid}", json={"currency": "EUR"}, headers=h["boss"])
+    assert r.status_code == 200
