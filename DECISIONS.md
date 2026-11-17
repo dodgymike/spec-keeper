@@ -3519,10 +3519,14 @@ Routes: `app/blueprints/clients.py`. Sharpens the CLIENT-2 entry above and `BOAR
   otherwise bind any client to any project. The attachment is what client visibility will be derived from (ACCESS-5,
   PORTAL), so H1 treats it as client-visible configuration. This fails closed whichever way the open question below
   is decided. `API_KEYS` mode therefore cannot attach (no identity, so no billing), and while `BILLING_GRANTOR_SUBS`
-  is empty nobody can attach on the deployed server.
+  is empty nobody can newly be granted the billing that attach needs. An existing `manager` membership still
+  carries it.
 - **Open for a human (security gate, P1 policy):**
-  - (a) whether global admins, admin agents included, may list every client's name and currency and change a client's
-    currency. The gate's view is that this is defensible: names are data about a client, not data shown to one.
+  - (a1) whether global admins, admin agents included, may list every client's name and currency. The gate's view is
+    that this is defensible: names are data about a client, not data shown to one.
+  - (a2) whether a global admin without billing may change a client's currency (`PATCH /clients/{id}`). That is a
+    money-affecting write. It has no effect today, because no money route exists yet. The gate does NOT judge it
+    defensible, and it must be decided before BILLING lands.
   - (b) whether the billing requirement on attach/detach is the intended rule, or should be relaxed.
 - **A non-manager gets `404 Client not found.`, never 403**, on every global client route, byte-identical to an
   unknown or malformed id. The check is the blueprint's first `before_request` hook, so it runs before the body is

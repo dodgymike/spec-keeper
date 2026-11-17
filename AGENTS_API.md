@@ -233,12 +233,16 @@ again.
     retryable, and is also possible on attach. Retry only when `Retry-After` is present: wait that
     long plus a random 0-1 s, with a capped number of attempts.
   - On DynamoDB a detach that misses its deadline is a retryable 503.
-  - A DELETE that returns 404 with message `Client not found.` means the client is not attached
-    now. That may be an earlier attempt of yours, possibly a retry your HTTP library made for you
-    silently (many retry DELETE/PUT on 502/503/504), or a concurrent detach. Confirm with
-    `GET /projects/{slug}/clients`: absent means done; present means re-issue the DELETE. A 404
-    `Project '<slug>' not found.` is a real failure. Detach is deliberately not idempotent (an
-    idempotent 204 would reveal whether a client exists).
+  - A DELETE that returns 404 with message `Client not found.` means one of two things, and the
+    body does not say which (on purpose: no existence oracle). Either the client is not attached
+    now, because an earlier attempt of yours succeeded (possibly a retry your HTTP library made
+    silently; many retry DELETE/PUT on 502/503/504) or someone else detached it. Or you may not
+    detach here: you lack client-manager rights or billing on `{slug}`. Under auth an unknown
+    project looks the same. Confirm with `GET /projects/{slug}/clients`. If the client is absent,
+    you are done. If it is still listed, re-issue the DELETE at most ONCE. A second 404 while it is
+    still listed is a permission failure: stop and escalate, never loop. (`404 Project '<slug>' not
+    found.` only appears in the open local mode.) Detach is deliberately not idempotent, because
+    an idempotent 204 would reveal whether a client exists.
 - No client principals exist yet (ACCESS-5). `GET /projects/{slug}/clients` lists every client on
   the project and must never be opened to them.
 

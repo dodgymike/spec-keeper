@@ -316,8 +316,9 @@ def test_portal_settings_only_for_billing(capp, h):
                   headers=h["grantor"]).status_code == 201
     _proj(c, h, other)
     for sub in ("writer-sub", "manager-sub"):  # manager-sub: billing on `slug`, plain writer here
-        c.post(f"/api/v1/projects/{other}/members",
-               json={"principal_sub": sub, "role": "writer"}, headers=h["grantor"])
+        r = c.post(f"/api/v1/projects/{other}/members",
+                   json={"principal_sub": sub, "role": "writer"}, headers=h["grantor"])
+        assert r.status_code == 201, r.get_json()
     _attach(c, h, other, on)
     for who in ("manager", "writer"):
         rows = c.get(f"/api/v1/projects/{other}/clients", headers=h[who]).get_json()
