@@ -9133,3 +9133,41 @@ checked against `$AWS_ACCOUNT_ID` in `.env` before any mutation. Cloudflare was 
   The storage contract (`app/storage/base.py`, "time entries and running timers") and the error table in
   `app/storage/errors.py` carry the rest. No HTTP route yet (TIME-4), so nothing in `AGENTS_API.md`.
 - **Decisions:** `DECISIONS.md` TIME-3 entry (scope line with TIME-5, explicit actor_kind, sentinel ordering reversed).
+## 2026-11-17 — CLIENT-2: client CRUD and project attach/detach on both backends (feature-runner, Boards wave 7)
+
+- **Task:** CLIENT-2 `7f8f4db8-cb81-4559-aac8-2d871bb7ab98`. Branch `agent/client-2-storage`, from `main` @ `9164e95`,
+  in its own worktree; code commit `de2691e`. Assigned by spec-keeper (blocked -> todo -> in_progress, PATCH with If-Match).
+- **Change:** new `app/storage/clients.py` holds the shared rules: the currency, portal_settings and name validator; fixed
+  messages, with one `NotFound("Client not found.")` for unknown, unattached, malformed, stranded and archived-on-attach
+  ids; `sort_clients`; and `CLIENT_ATTR`. Both adapters implement `list_clients`, `get_client`, `create_client`,
+  `update_client`, `archive_client` (idempotent; never deleted), `list_project_clients`, `attach_client` (idempotent;
+  archived refused) and `detach_client`.
+  - Postgres: the RESTRICT FKs serialise detach against override writes. 23503 maps to `CLIENT_REFERENCED`, 40P01/40001
+    to busy, and a 0-row delete to NotFound. `_attached_client_pk` is the one-lookup resolver for CLIENT-4.
+  - DynamoDB: a token-guarded detach mark (no TTL, `detaching_at` recorded) is taken over after a crash. It is followed
+    by three ConsistentRead prefix reads (META, EPIC#, TASK#) and a token-guarded delete. The SET, REMOVE and Delete
+    retry on TransactionConflict. A lost race re-runs the whole protocol up to 4 times. One 6 s deadline applies per
+    call. Every exit removes our mark or logs a warning keyed on sha256(id)[:12].
+  - DynamoDB `_attachment_condition_check` is the ConditionCheck that every client_id-writing transaction (CLIENT-4/6/7)
+    must carry. Attach heals stranded items and clears marks, guarded by ConditionChecks that META is present and the
+    client is not archived.
+- **Tests:** new `tests/test_clients_parity.py`. Coverage:
+  - CRUD, validation-before-write, and the existence oracle;
+  - Postgres two-connection races and DynamoDB scripted interleavings (an override inside the mark window, live
+    takeover, attach clearing a mark, a META re-create, attach vs archive);
+  - crash recovery, TransactionConflict and lost responses, deadlines, and caplog redaction.
+  
+  `test_clients_parity.py` + `test_clients_schema.py` on Postgres + DynamoDB Local: 209 passed, 46 skipped (the skips
+  are backend-specific halves). Full suite on both backends at `de2691e`: 2483 passed, 227 skipped, 0 failed.
+- **Gates (all spawned, three rounds, each re-verified on the final sha `de2691e`):** reviewer APPROVE, security
+  APPROVE, data-reviewer APPROVE, reliability-reviewer APPROVE with an explicit safety sign-off on the DynamoDB detach
+  race, conditional on CLIENT-4/6/7 carrying `_attachment_condition_check` on every write that names a client. One
+  decision was split between gates: a lost-race detach whose delete finds the item already gone now returns NotFound
+  (the reviewer, for strict parity with Postgres's 0-row DELETE) rather than success with a documented divergence (the
+  data-reviewer's first proposal). The data-reviewer then accepted NotFound.
+- **Consumer surface:** none in this task. There is no route, status code, response field, parameter, env var or CLI
+  flag: the methods are storage-only and the HTTP routes are CLIENT-3 (`4239bb3b`). The contract is recorded where its
+  consumers (CLIENT-3/4/6/7 implementers) read it: the clients block of `app/storage/base.py`, plus a "contract notes"
+  comment under the existing `detach_client` declaration covering retryable BUSY, the non-idempotent retried detach and
+  the GSI5 reader re-check. The documentation agent was not spawned for that reason, which is this skip's one-line
+  justification.

@@ -275,7 +275,8 @@ class StorageBackend(Protocol):
     # Clients span projects; a project uses one through an attachment. Every
     # ``client_id`` here is the client's ``public_id`` (a canonical uuid; the
     # DynamoDB keys refuse anything else). Clients are archived, never deleted.
-    # Neither adapter implements these yet. Authorization and client
+    # Implemented in CLIENT-2 by both adapters; the validators, fixed error
+    # messages and sort order are in app/storage/clients.py. Authorization and client
     # confinement are the HTTP layer's job (CLIENT-3, ACCESS-5/6); an unknown
     # and an unattached client must be indistinguishable to a caller who may
     # not list all clients (no existence oracle). Rules the implementations owe:
@@ -317,6 +318,18 @@ class StorageBackend(Protocol):
     # mean to change client_id, and import. A write that SETs only the patched
     # attributes and never touches client_id cannot re-introduce a detached
     # override; since BOARDS-PRE-3 that is how update_project/update_epic write.
+    # Contract notes (both backends, CLIENT-2 round 2):
+    # * attach_client is idempotent EXCEPT an archived (or unknown) client, which
+    #   is NotFound. Under contention attach/detach may raise a retryable
+    #   Conflict(CLIENT_DETACH_BUSY) (409) on both backends.
+    # * A retried detach after a lost response returns NotFound (deliberately NOT
+    #   idempotent: that would be an existence oracle). So does a detach that
+    #   loses to a concurrent detach that already removed the attachment (the
+    #   DynamoDB conditional delete finding the item absent == Postgres's 0-row
+    #   DELETE): NotFound on both backends.
+    # * An override write may see a transient NotFound while a detach is in flight.
+    # * Any reader of the GSI5 CLIENT#<id>#PROJECTS partition must re-check the
+    #   item's project_public_id against the project META (stranded attachments).
 
     # --- agents ---------------------------------------------------------
     def list_agents(self, slug: str) -> list[AgentDTO]: ...

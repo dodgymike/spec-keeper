@@ -1,0 +1,101 @@
+"""Shared client rules for BOTH storage adapters (CLIENT-2).
+
+No database code lives here: the validators, the fixed error messages and the
+deterministic sort order that Postgres and DynamoDB must agree on. CLIENT-3's
+schema, CLIENT-6's import and CLIENT-7's copy_backend call the same helpers.
+"""
+from __future__ import annotations
+
+import re
+import unicodedata
+import uuid
+
+from .errors import NotFound
+
+#: The ONE message for an unknown, unattached, archived-on-attach, stranded or
+#: malformed client id. It never names the id (no existence oracle).
+CLIENT_NOT_FOUND = "Client not found."
+#: Detach refused: a project, epic or task still names the client.
+CLIENT_REFERENCED = ("Client is still set on this project, one of its epics or "
+                     "one of its tasks; clear those first.")
+#: Detach/attach lost a race with another attach/detach of the same attachment.
+CLIENT_DETACH_BUSY = ("Client attachment was changed by a concurrent request; "
+                      "retry.")
+
+#: The ONE attribute name an override is stored under on a DynamoDB project
+#: META / EPIC / TASK item. The detach reference check reads exactly this; CLIENT-4
+#: MUST store the override under this name or detach will not see it.
+CLIENT_ATTR = "client_id"
+
+#: What a client may be shown (H3): hours, or hours + amounts. Default off.
+PORTAL_SETTINGS_KEYS = frozenset({"show_hours", "show_amounts"})
+
+_CURRENCY_RE = re.compile(r"\A[A-Z]{3}\Z")
+_FIELDS = frozenset({"name", "currency", "portal_settings"})
+_NAME_MAX = 255
+
+
+def validate_currency(v) -> str:
+    if not isinstance(v, str) or not _CURRENCY_RE.match(v):
+        raise ValueError("currency must be a 3-letter upper-case ISO 4217 code.")
+    return v
+
+
+def validate_portal_settings(v) -> dict | None:
+    """``None`` means the defaults (show nothing). Otherwise a dict of allow-listed
+    keys with real boolean values; ``show_amounts`` needs ``show_hours``. Returns
+    a NEW plain dict."""
+    if v is None:
+        return None
+    if not isinstance(v, dict):
+        raise ValueError("portal_settings must be an object or null.")
+    if not set(v) <= PORTAL_SETTINGS_KEYS:
+        raise ValueError("portal_settings has an unknown key.")
+    for val in v.values():
+        if type(val) is not bool:
+            raise ValueError("portal_settings values must be booleans.")
+    if v.get("show_amounts") and not v.get("show_hours"):
+        raise ValueError("portal_settings show_amounts requires show_hours.")
+    return dict(v)
+
+
+def validate_client_fields(data, *, partial: bool) -> dict:
+    """Validate and clean a create (``partial=False``) or patch body."""
+    if not isinstance(data, dict):
+        raise ValueError("client fields must be an object.")
+    if not set(data) <= _FIELDS:
+        raise ValueError("unknown client field.")
+    if not partial:
+        for req in ("name", "currency"):
+            if req not in data:
+                raise ValueError(f"{req} is required.")
+    out: dict = {}
+    if "name" in data:
+        n = data["name"]
+        if not isinstance(n, str) or not n.strip() or len(n.strip()) > _NAME_MAX:
+            raise ValueError("name must be a non-empty string of at most 255 characters.")
+        if any(unicodedata.category(ch).startswith("C") for ch in n):
+            raise ValueError("name must not contain control or non-printable characters.")
+        out["name"] = n.strip()
+    if "currency" in data:
+        out["currency"] = validate_currency(data["currency"])
+    if "portal_settings" in data:
+        out["portal_settings"] = validate_portal_settings(data["portal_settings"])
+    return out
+
+
+def sort_clients(dtos) -> list:
+    """The one order both adapters return clients in (never ORDER BY name in
+    SQL: collation differs from Python's)."""
+    return sorted(dtos, key=lambda d: (d.name.casefold(), d.name, d.public_id))
+
+
+def parse_client_id(v) -> str:
+    """Canonical lowercase uuid string, else ``NotFound(CLIENT_NOT_FOUND)``."""
+    if isinstance(v, str):
+        try:
+            if str(uuid.UUID(v)) == v:
+                return v
+        except (ValueError, AttributeError, TypeError):
+            pass
+    raise NotFound(CLIENT_NOT_FOUND)

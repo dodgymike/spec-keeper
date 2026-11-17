@@ -35,6 +35,7 @@ import random
 import time
 import uuid
 import zlib
+import hashlib
 from datetime import datetime, timedelta, timezone
 from functools import reduce
 from operator import or_
@@ -52,6 +53,7 @@ from ..models import (
     TaskStatus,
     TERMINAL_STATUSES,
 )
+from . import clients as CL
 from . import keys as K
 from . import locks as L
 from . import status_clock as SC
@@ -74,6 +76,7 @@ from .dto import (
     ChainRunDTO,
     ChainStepDTO,
     ChangeDTO,
+    ClientDTO,
     CommitRefDTO,
     CounterDTO,
     DecisionDTO,
@@ -125,6 +128,17 @@ _log = logging.getLogger(__name__)
 # version) or the cancellation was transient; a candidate that is genuinely no
 # longer claimable moves on at once. The bound keeps a hot item from pinning a call.
 _CLAIM_CANDIDATE_ATTEMPTS = 3
+# CLIENT-2: bounded retries of the attach transaction.
+_CLIENT_ATTACH_ATTEMPTS = 4
+#: Wall-clock budget (monotonic seconds) of one whole ``detach_client`` CALL (all
+#: passes). Total detach wall time must stay well under the App Lambda timeout
+#: (infra/terraform/lambda.tf ``lambda_timeout_seconds`` = 15), leaving room for
+#: the mark release.
+_CLIENT_DETACH_BUDGET_S = 6.0
+
+
+class _RefBudgetExceeded(Exception):
+    """Internal: the detach reference check ran past ``_CLIENT_DETACH_BUDGET_S``."""
 # BOARDS-PRE-2: bounded retries of the idempotent lock-acquire transaction when it
 # is cancelled with ``TransactionConflict`` (another transaction in flight on the
 # same lock item) — the plain ``PutItem`` path it replaces could not see that code.
@@ -679,6 +693,434 @@ class DynamoBackend:
             self.table.delete_item(Key={"PK": pk, "SK": meta_sk})
         except (ClientError, BotoCoreError) as exc:
             raise BackendUnavailable(partial) from exc
+
+    # ----- clients (CLIENT-2) ------------------------------------------- #
+    # Shared rules (validators, fixed messages, sort order) live in
+    # app/storage/clients.py so Postgres behaves identically. Item shapes:
+    #   client      PK=CLIENT#<id>  SK=META          (+ GSI5PK=CLIENTS)
+    #   attachment  PK=P#<slug>     SK=PCLIENT#<id>  (project_public_id, optional
+    #               ``detaching`` token, + GSI5PK=CLIENT#<id>#PROJECTS)
+    @staticmethod
+    def _client_dto(it) -> ClientDTO:
+        ps = it.get("portal_settings")
+        return ClientDTO(
+            public_id=it["public_id"], name=it["name"], currency=it["currency"],
+            portal_settings=dict(ps) if ps is not None else None,
+            archived_at=_dt(it.get("archived_at")),
+            created_at=_dt(it["created_at"]), updated_at=_dt(it["updated_at"]),
+        )
+
+    @staticmethod
+    def _client_unavailable(exc) -> BackendUnavailable:
+        # Never surface the DynamoDB error text.
+        return BackendUnavailable("Storage backend unavailable.")
+
+    def list_clients(self, *, include_archived: bool = False) -> list[ClientDTO]:
+        """GSI5 is eventually consistent (as ``list_projects``): a just-created
+        client may be missing, an archive may lag. Postgres is read-your-writes."""
+        rows = self._query(IndexName=K.GSI5,
+                           KeyConditionExpression=Key("GSI5PK").eq(K.gsi5_clients_pk()))
+        return CL.sort_clients([self._client_dto(r) for r in rows
+                                if include_archived or not r.get("archived_at")])
+
+    def get_client(self, client_id: str) -> ClientDTO:
+        cid = CL.parse_client_id(client_id)
+        it = self._get(K.client_pk(cid), K.client_sk(), consistent=True)
+        if it is None:
+            raise NotFound(CL.CLIENT_NOT_FOUND)
+        return self._client_dto(it)
+
+    def create_client(self, data: dict) -> ClientDTO:
+        clean = CL.validate_client_fields(data, partial=False)
+        cid, now = _uuid(), _now_iso()
+        item = {
+            "PK": K.client_pk(cid), "SK": K.client_sk(), "type": "client",
+            "public_id": cid, "name": clean["name"], "currency": clean["currency"],
+            "portal_settings": clean.get("portal_settings"),
+            "created_at": now, "updated_at": now,
+            "GSI5PK": K.gsi5_clients_pk(), "GSI5SK": K.gsi5_client_sk(cid),
+        }
+        try:
+            self._put(item, condition=Attr("PK").not_exists())
+        except ClientError as exc:
+            if _is_conditional(exc):
+                raise Conflict("Client could not be created; retry.") from None
+            raise self._client_unavailable(exc) from None
+        except BotoCoreError as exc:
+            raise self._client_unavailable(exc) from None
+        return self._client_dto(_strip_none(item))
+
+    def update_client(self, client_id: str, patch: dict) -> ClientDTO:
+        clean = CL.validate_client_fields(patch, partial=True)
+        cid = CL.parse_client_id(client_id)
+        names = {"#upd": "updated_at"}
+        values = {":upd": _now_iso()}
+        sets, removes = ["#upd = :upd"], []
+        for i, (k, v) in enumerate(clean.items()):
+            alias = f"#f{i}"
+            names[alias] = k
+            if v is None:
+                removes.append(alias)
+            else:
+                values[f":f{i}"] = _ddbify(v)
+                sets.append(f"{alias} = :f{i}")
+        expr = "SET " + ", ".join(sets)
+        if removes:
+            expr += " REMOVE " + ", ".join(removes)
+        try:
+            resp = self.table.update_item(
+                Key={"PK": K.client_pk(cid), "SK": K.client_sk()},
+                UpdateExpression=expr, ConditionExpression="attribute_exists(PK)",
+                ExpressionAttributeNames=names, ExpressionAttributeValues=values,
+                ReturnValues="ALL_NEW")
+        except ClientError as exc:
+            if _is_conditional(exc):
+                raise NotFound(CL.CLIENT_NOT_FOUND) from None
+            raise self._client_unavailable(exc) from None
+        except BotoCoreError as exc:
+            raise self._client_unavailable(exc) from None
+        return self._client_dto(resp["Attributes"])
+
+    def archive_client(self, client_id: str) -> ClientDTO:
+        cid = CL.parse_client_id(client_id)
+        now = _now_iso()
+        try:
+            resp = self.table.update_item(
+                Key={"PK": K.client_pk(cid), "SK": K.client_sk()},
+                UpdateExpression="SET #arc = :now, #upd = :now",
+                ConditionExpression="attribute_exists(PK) AND attribute_not_exists(#arc)",
+                ExpressionAttributeNames={"#arc": "archived_at", "#upd": "updated_at"},
+                ExpressionAttributeValues={":now": now}, ReturnValues="ALL_NEW")
+            return self._client_dto(resp["Attributes"])
+        except ClientError as exc:
+            if not _is_conditional(exc):
+                raise self._client_unavailable(exc) from None
+        except BotoCoreError as exc:
+            raise self._client_unavailable(exc) from None
+        # Already archived (idempotent: return the stored DTO) or absent.
+        it = self._get(K.client_pk(cid), K.client_sk(), consistent=True)
+        if it is None:
+            raise NotFound(CL.CLIENT_NOT_FOUND)
+        return self._client_dto(it)
+
+    def _attachment(self, slug: str, client_id: str, project_public_id: str):
+        """Consistent read of the attachment, or ``None``. An item whose stored
+        ``project_public_id`` is not the live project's is a STRANDED attachment
+        (partial delete + slug reuse): treated as NOT attached everywhere."""
+        it = self._get(K.pk(slug), K.project_client_sk(client_id), consistent=True)
+        if it is None or it.get("project_public_id") != project_public_id:
+            return None
+        return it
+
+    def _attachment_condition_check(self, slug: str, client_id: str,
+                                    project_public_id: str) -> dict:
+        """A ``TransactWriteItems`` ConditionCheck: the client is attached to THIS
+        project and NOT being detached. EVERY write whose resulting item names
+        client X (CLIENT-4 override writes, CLIENT-6 import, any whole-item re-put
+        that carries ``client_id``) MUST include this in the same transaction. A
+        cancellation caused by it maps to ``NotFound(CLIENT_NOT_FOUND)``."""
+        return {"ConditionCheck": {
+            "TableName": self.table_name,
+            "Key": {"PK": _ser.serialize(K.pk(slug)),
+                    "SK": _ser.serialize(K.project_client_sk(client_id))},
+            "ConditionExpression":
+                "attribute_exists(PK) AND attribute_not_exists(#det) AND #ppid = :ppid",
+            "ExpressionAttributeNames": {"#det": "detaching",
+                                         "#ppid": "project_public_id"},
+            "ExpressionAttributeValues": {":ppid": _ser.serialize(project_public_id)},
+        }}
+
+    def list_project_clients(self, slug: str) -> list[ClientDTO]:
+        pid = self._get(K.pk(slug), K.project_sk(), consistent=True)
+        if pid is None:
+            raise NotFound(f"Project '{slug}' not found.")
+        pid = pid["public_id"]
+        rows = self._query(
+            KeyConditionExpression=Key("PK").eq(K.pk(slug))
+            & Key("SK").begins_with(K.project_client_prefix()),
+            ConsistentRead=True)
+        out = []
+        for r in rows:
+            if r.get("project_public_id") != pid:
+                continue  # stranded
+            cl = self._get(K.client_pk(r["client_id"]), K.client_sk(), consistent=True)
+            if cl is not None:
+                out.append(self._client_dto(cl))
+        return CL.sort_clients(out)
+
+    def attach_client(self, slug: str, client_id: str) -> None:
+        """Idempotent, except an archived (or unknown) client -> NotFound. May
+        raise ``Conflict(CLIENT_DETACH_BUSY)`` (retryable 409) under contention."""
+        for attempt in range(_CLIENT_ATTACH_ATTEMPTS):
+            if attempt:
+                _txn_backoff(attempt)
+            try:
+                meta = self._get(K.pk(slug), K.project_sk(), consistent=True)
+                if meta is None:
+                    raise NotFound(f"Project '{slug}' not found.")
+                cid = CL.parse_client_id(client_id)  # after the project lookup
+                pid = meta["public_id"]
+                cl = self._get(K.client_pk(cid), K.client_sk(), consistent=True)
+                if cl is None or cl.get("archived_at"):
+                    raise NotFound(CL.CLIENT_NOT_FOUND)
+                att = self._get(K.pk(slug), K.project_client_sk(cid), consistent=True)
+            except (ClientError, BotoCoreError) as exc:
+                raise self._client_unavailable(exc) from None
+            if (att is not None and att.get("project_public_id") == pid
+                    and "detaching" not in att):
+                return  # already attached: idempotent no-op
+            names = {"#ppid": "project_public_id", "#det": "detaching"}
+            values: dict = {}
+            created_at = _now_iso()
+            if att is None:
+                cond = "attribute_not_exists(PK)"
+                names = {}
+            else:
+                if att.get("project_public_id") == pid and att.get("created_at"):
+                    created_at = att["created_at"]  # clearing a mark: keep it
+                if "project_public_id" in att:
+                    cond = "#ppid = :old_ppid"
+                    values[":old_ppid"] = att["project_public_id"]
+                else:
+                    cond = "attribute_not_exists(#ppid)"
+                if "detaching" in att:
+                    cond += " AND #det = :old_tok"
+                    values[":old_tok"] = att["detaching"]
+                else:
+                    cond += " AND attribute_not_exists(#det)"
+            put = {"TableName": self.table_name,
+                   "Item": _serialize_for_txn({
+                       "PK": K.pk(slug), "SK": K.project_client_sk(cid),
+                       "type": "project_client", "client_id": cid,
+                       "project_public_id": pid, "created_at": created_at,
+                       "GSI5PK": K.gsi5_client_projects_pk(cid),
+                       "GSI5SK": K.gsi5_sk(slug)}),
+                   "ConditionExpression": cond}
+            if names:
+                put["ExpressionAttributeNames"] = names
+            if values:
+                put["ExpressionAttributeValues"] = {
+                    k: _ser.serialize(v) for k, v in values.items()}
+            actions = [
+                {"Put": put},
+                # Never strand an attachment under a deleted / re-created project.
+                {"ConditionCheck": {
+                    "TableName": self.table_name,
+                    "Key": {"PK": _ser.serialize(K.pk(slug)),
+                            "SK": _ser.serialize(K.project_sk())},
+                    "ConditionExpression": "attribute_exists(PK) AND #pid = :pid",
+                    "ExpressionAttributeNames": {"#pid": "public_id"},
+                    "ExpressionAttributeValues": {":pid": _ser.serialize(pid)}}},
+                # Never attach a client that was archived (or vanished) meanwhile.
+                {"ConditionCheck": {
+                    "TableName": self.table_name,
+                    "Key": {"PK": _ser.serialize(K.client_pk(cid)),
+                            "SK": _ser.serialize(K.client_sk())},
+                    "ConditionExpression":
+                        "attribute_exists(PK) AND attribute_not_exists(#arc)",
+                    "ExpressionAttributeNames": {"#arc": "archived_at"}}},
+            ]
+            try:
+                self._transact_raw(actions)
+                return
+            except Conflict as exc:
+                reasons = getattr(exc, "cancellation_reasons", None) or []
+                if len(reasons) > 2 and (reasons[2] or {}).get("Code") == _CCF:
+                    raise NotFound(CL.CLIENT_NOT_FOUND) from None
+                continue  # CCF / TransactionConflict / throttling: re-read, retry
+            except (BackendUnavailable, ClientError, BotoCoreError):
+                raise self._client_unavailable(None) from None
+        raise Conflict(CL.CLIENT_DETACH_BUSY)
+
+    def _client_referenced(self, slug: str, client_id: str,
+                           deadline: float | None = None) -> bool:
+        """True if the project META, or any epic or task of the project, names
+        ``client_id``. Strongly consistent, bounded to the project partition
+        (never a Scan); stops at the first page with a match.
+
+        CLIENT-4 MUST store an override under exactly ``CL.CLIENT_ATTR`` on the
+        META / EPIC / TASK item, or this check will not see it. ``deadline`` is a
+        ``time.monotonic()`` instant; passing it between pages raises
+        ``_RefBudgetExceeded``."""
+        try:
+            meta = self._get(K.pk(slug), K.project_sk(), consistent=True)
+        except (ClientError, BotoCoreError) as exc:
+            raise self._client_unavailable(exc) from None
+        if meta is not None and meta.get(CL.CLIENT_ATTR) == client_id:
+            return True
+        for prefix, typ in (("EPIC#", "epic"), ("TASK#", "task")):
+            kwargs = {
+                "KeyConditionExpression": Key("PK").eq(K.pk(slug))
+                & Key("SK").begins_with(prefix),
+                "FilterExpression": Attr("type").eq(typ)
+                & Attr(CL.CLIENT_ATTR).eq(client_id),
+                "ProjectionExpression": "PK",
+                "ConsistentRead": True,
+            }
+            while True:
+                if deadline is not None and time.monotonic() > deadline:
+                    raise _RefBudgetExceeded()
+                try:
+                    resp = self.table.query(**kwargs)
+                except (ClientError, BotoCoreError) as exc:
+                    raise self._client_unavailable(exc) from None
+                if resp.get("Items"):
+                    return True
+                lek = resp.get("LastEvaluatedKey")
+                if not lek:
+                    break
+                kwargs["ExclusiveStartKey"] = lek
+        return False
+
+    def _detach_release_mark(self, key, token, slug, cid) -> None:
+        """Best-effort, bounded: REMOVE our mark. Ends with the mark removed, no
+        longer ours, or a warning that it may still be held. Never raises, never
+        logs the raw client id or backend error text."""
+        for attempt in range(_CLIENT_ATTACH_ATTEMPTS):
+            if attempt:
+                _txn_backoff(attempt)
+            try:
+                _retry_txn_conflict(
+                    self.table.update_item,
+                    Key=key, UpdateExpression="REMOVE #det, #dat",
+                    ConditionExpression="#det = :tok",
+                    ExpressionAttributeNames={"#det": "detaching",
+                                              "#dat": "detaching_at"},
+                    ExpressionAttributeValues={":tok": token})
+                return
+            except ClientError as exc:
+                if _is_conditional(exc):
+                    return  # another detach/attach owns the mark now
+            except BotoCoreError:
+                pass
+        self._detach_mark_warning(slug, cid)
+
+    @staticmethod
+    def _detach_mark_warning(slug, cid) -> None:
+        _log.warning("client detach exited while its mark may still be held: "
+                     "project=%s client=%s",
+                     slug, hashlib.sha256(cid.encode()).hexdigest()[:12])
+
+    def detach_client(self, slug: str, client_id: str) -> None:
+        """Detach with a token-guarded ``detaching`` mark (no TTL).
+
+        a. attachment must exist and belong to this project, else 404.
+        b. SET ``detaching`` = token (+ ``detaching_at``) on the attachment,
+           taking over a mark left by a crashed detach. From here on every
+           override write's ``_attachment_condition_check`` fails.
+        c. strongly consistent reference check (META, EPIC#, TASK#), time-boxed
+           by the per-call ``_CLIENT_DETACH_BUDGET_S`` deadline.
+        d. referenced -> best-effort clear of our mark, ``Conflict(CLIENT_REFERENCED)``;
+           else delete the attachment conditioned on our token.
+
+        If a concurrent attach/detach changes the attachment under us the whole
+        protocol re-runs from (a), at most ``_CLIENT_ATTACH_ATTEMPTS`` times with
+        backoff (like Postgres serialising); only then ``Conflict(CLIENT_DETACH_BUSY)``.
+        Every attempt ends with our mark removed, deleted, no longer ours, or a
+        logged warning that it may still be held (fail closed: overrides are
+        refused until a later detach takes over or an attach clears it)."""
+        try:
+            meta = self._get(K.pk(slug), K.project_sk(), consistent=True)
+        except (ClientError, BotoCoreError) as exc:
+            raise self._client_unavailable(exc) from None
+        if meta is None:
+            raise NotFound(f"Project '{slug}' not found.")
+        cid = CL.parse_client_id(client_id)  # after the project lookup
+        pid = meta["public_id"]
+        deadline = time.monotonic() + _CLIENT_DETACH_BUDGET_S  # ONE per call
+        for attempt in range(_CLIENT_ATTACH_ATTEMPTS):
+            if attempt:
+                _txn_backoff(attempt)
+            if time.monotonic() > deadline:  # no mark of ours is held here
+                raise BackendUnavailable("Detach did not finish in time; retry.")
+            if not self._detach_once(slug, cid, pid, deadline):
+                return
+        raise Conflict(CL.CLIENT_DETACH_BUSY)
+
+    def _detach_once(self, slug: str, cid: str, pid: str,
+                     deadline: float | None = None) -> bool:
+        """One pass of the protocol. Returns True when it lost a race and the
+        caller should re-run from (a); False on success."""
+        try:
+            att = self._attachment(slug, cid, pid)
+        except (ClientError, BotoCoreError) as exc:
+            raise self._client_unavailable(exc) from None
+        if att is None:
+            raise NotFound(CL.CLIENT_NOT_FOUND)
+        key = {"PK": K.pk(slug), "SK": K.project_client_sk(cid)}
+        token = _uuid()
+        names = {"#det": "detaching", "#dat": "detaching_at",
+                 "#ppid": "project_public_id"}
+        values = {":tok": token, ":dat": _now_iso(), ":pid": pid}
+        cond = "attribute_exists(PK) AND #ppid = :pid AND "
+        if "detaching" in att:
+            cond += "#det = :old"
+            values[":old"] = att["detaching"]
+        else:
+            cond += "attribute_not_exists(#det)"
+        try:
+            _retry_txn_conflict(
+                self.table.update_item,
+                Key=key, UpdateExpression="SET #det = :tok, #dat = :dat",
+                ConditionExpression=cond, ExpressionAttributeNames=names,
+                ExpressionAttributeValues=values)
+        except ClientError as exc:
+            if not _is_conditional(exc):
+                # Response may be lost: token-guarded, safe if the SET never landed.
+                self._detach_release_mark(key, token, slug, cid)
+                raise self._client_unavailable(exc) from None
+            try:
+                cur = self._attachment(slug, cid, pid)
+            except (ClientError, BotoCoreError, BackendUnavailable):
+                self._detach_mark_warning(slug, cid)
+                raise self._client_unavailable(None) from None
+            if cur is None:
+                raise NotFound(CL.CLIENT_NOT_FOUND) from None
+            if cur.get("detaching") != token:
+                return True  # lost the race: re-run from (a)
+            # Our own SET landed (lost response + SDK retry): continue.
+        except BotoCoreError as exc:
+            self._detach_release_mark(key, token, slug, cid)
+            raise self._client_unavailable(exc) from None
+
+        try:
+            referenced = self._client_referenced(slug, cid, deadline)
+        except _RefBudgetExceeded:
+            self._detach_release_mark(key, token, slug, cid)
+            raise BackendUnavailable("Detach did not finish in time; retry.") from None
+        except Exception:
+            self._detach_release_mark(key, token, slug, cid)
+            raise
+        if referenced:
+            self._detach_release_mark(key, token, slug, cid)
+            raise Conflict(CL.CLIENT_REFERENCED)
+
+        try:
+            _retry_txn_conflict(
+                self.table.delete_item,
+                Key=key, ConditionExpression="#det = :tok",
+                ExpressionAttributeNames={"#det": "detaching"},
+                ExpressionAttributeValues={":tok": token})
+        except ClientError as exc:
+            if not _is_conditional(exc):
+                self._detach_release_mark(key, token, slug, cid)
+                raise self._client_unavailable(exc) from None
+            try:
+                cur = self._get(key["PK"], key["SK"], consistent=True)
+            except (ClientError, BotoCoreError, BackendUnavailable):
+                raise self._client_unavailable(None) from None
+            if cur is None:
+                # Item absent: a takeover finished the detach, delete_project
+                # swept it, or the project was deleted/re-created without a
+                # re-attach. The end state is identical (not attached), but OUR
+                # delete did not remove it: NotFound, like Postgres's 0-row DELETE.
+                raise NotFound(CL.CLIENT_NOT_FOUND) from None
+            # The mark is no longer ours (an attach cleared it): re-run.
+            return True
+        except BotoCoreError as exc:
+            self._detach_release_mark(key, token, slug, cid)
+            raise self._client_unavailable(exc) from None
+        return False
 
     # ----- agents ------------------------------------------------------ #
     def _agent_dto(self, slug, it) -> AgentDTO:
