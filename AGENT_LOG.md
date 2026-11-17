@@ -8757,3 +8757,30 @@ names a project that does not exist yet and is not a valid slug". `README.md` qu
   (admin token or aws-infra Scan) is filed as a follow-up together with two pre-existing P1 parity bugs found by
   data-reviewer (cross-project `public_id` import: Postgres 500 vs DynamoDB duplicate; GET by a variant spelling:
   Postgres 200 vs DynamoDB 404).
+## 2026-11-16 — STATUSLOG-7: version-conditioned task delete on both backends (feature-runner, storage-adapter lane, wave 3)
+
+- **Task:** STATUSLOG-7 `48734af9-d728-4560-b268-98af8d712e13`. Branch `agent/statuslog-7-conditioned-delete`.
+- **Scope found:** the claim/reclaim half (version pin + consistent re-read before skipping a stale candidate) had
+  already landed in BOARDS-PRE-2. Remaining: delete (done here) and the import decision (DECISIONS.md: import stays
+  a batch and writes no intervals; STATUSLOG-2 resets the status clock on import).
+- **Change:** DynamoDB `delete_task` strong-reads, deletes under `#v = :expected`, and on a lost guard re-reads
+  (gone -> 404) and retries (`_UNGUARDED_ATTEMPTS`), 503 on exhaustion; Postgres `delete_task` takes the row lock
+  first. DELETE route declares 404/503. No claim/complete/release change.
+- **Tests:** new `tests/test_delete_race.py` (4 racing deletes -> one 204, three 404, one tombstone; delete racing
+  PATCH x8 -> never 5xx, task gone). On the old code: Postgres DEADLOCKS (500, reproducing `784a8cfe`) and DynamoDB
+  gives several 204s. Related files: 94 passed, 2 skipped.
+  Added after reviewer's CHANGES-REQUESTED (the claim/reclaim half had no race test): three DynamoDB-only tests that
+  bump a candidate's version between the GSI read and the pinned claim write — a todo candidate and an expired
+  in_progress candidate are re-read and won (two writes, version +2), one renewed meanwhile is skipped (204). A
+  mutation that skips a candidate after any failed write fails the first two.
+- **Consumer surface:** `AGENTS_API.md` -> "Optimistic locking (avoid lost updates)", after the no-If-Match
+  paragraph's seq-gap sentence — added "`DELETE .../tasks/{id}` is serialised the same way (STATUSLOG-7) …".
+- **Decision:** `DECISIONS.md` "2026-11-16 — STATUSLOG-7: which DynamoDB task writes carry a version condition".
+- **Gates:** security APPROVE (log line now uses the resolved pubid); reliability-reviewer APPROVE (traced Postgres
+  lock order: the old delete took the changelog counter BEFORE the task row, inverting every other mutation's
+  task->counter order — the cause of `784a8cfe` and of an unreported delete-vs-supersede deadlock; the row lock
+  fixes both). Its P2 "a lost delete response re-sent by botocore would 404 and skip the child sweep" is already
+  covered: botocore auto-fills `ClientRequestToken` (an idempotency token, verified in the installed model) once
+  per call and its own retries replay it, so DynamoDB returns success. Its doc P3 applied (a re-sent DELETE's 404
+  means it landed). Remaining P3s (pin `pubid` across retries; delete-vs-supersede and delete-vs-claim race
+  tests) filed as follow-ups.

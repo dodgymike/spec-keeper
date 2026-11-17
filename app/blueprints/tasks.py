@@ -179,6 +179,12 @@ class TaskItem(MethodView):
         return task, 200, etag_headers(task)
 
     @blp.response(204)
+    @blp.alt_response(404, description=(
+        "No such task — including when a concurrent DELETE removed it first "
+        "(STATUSLOG-7: of N racing deletes, exactly one gets 204)."))
+    @blp.alt_response(503, description=(
+        "DynamoDB only: the delete kept losing to concurrent writes to the task "
+        "through every internal retry. Nothing was deleted; re-send it."))
     def delete(self, slug, ident):
         """Delete a task."""
         require_project_perm(slug, "write")
