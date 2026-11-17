@@ -62,6 +62,8 @@ def h(rsa_key):
     return {
         "grantor": _tok(rsa_key, GRANTOR, [G_ADMIN]),
         "admin": _tok(rsa_key, ADMIN, [G_ADMIN]),       # global admin, no membership
+        # Client manager (admin group) holding billing (manager role) on the project.
+        "boss": _tok(rsa_key, "boss-sub", [G_ADMIN]),
         "manager": _tok(rsa_key, "manager-sub", [G_WRITE]),
         "staff": _tok(rsa_key, "staff-sub", [G_WRITE]),
         "staff_billing": _tok(rsa_key, "staff-billing-sub", [G_WRITE]),
@@ -90,8 +92,17 @@ def _client(c, h, name="Acme", currency="GBP"):
     return r.get_json()["public_id"]
 
 
+def _proj(c, h, slug=None):
+    """``_setup``'s project, plus ``boss-sub`` as its manager (billing)."""
+    slug = slug or _setup(c, h)
+    r = c.post(f"/api/v1/projects/{slug}/members",
+               json={"principal_sub": "boss-sub", "role": "manager"}, headers=h["grantor"])
+    assert r.status_code == 201, r.get_json()
+    return slug
+
+
 def _attach(c, h, slug, cid):
-    r = c.put(f"/api/v1/projects/{slug}/clients/{cid}", headers=h["admin"])
+    r = c.put(f"/api/v1/projects/{slug}/clients/{cid}", headers=h["boss"])
     assert r.status_code == 204, r.get_json()
 
 
@@ -132,7 +143,7 @@ def test_list_is_capped_and_paged(capp, h):
     assert c.get("/api/v1/clients?limit=1001", headers=h["admin"]).status_code == 422
     assert c.get("/api/v1/clients?limit=0", headers=h["admin"]).status_code == 422
 
-    slug = _setup(c, h)
+    slug = _proj(c, h)
     for cid in ids:
         _attach(c, h, slug, cid)
     r = c.get(f"/api/v1/projects/{slug}/clients?limit=1", headers=h["writer"])
@@ -161,7 +172,7 @@ def _global_calls(cid, slug):
 @pytest.mark.parametrize("who", ["manager", "staff_billing", "writer", "reader", "stranger"])
 def test_non_managers_get_the_unknown_client_404(capp, h, who):
     c = capp.test_client()
-    slug = _setup(c, h)
+    slug = _proj(c, h)
     real = _client(c, h)
     _attach(c, h, slug, real)
     unknown = c.get(f"/api/v1/clients/{uuid.uuid4()}", headers=h["admin"])
@@ -177,6 +188,26 @@ def test_non_managers_get_the_unknown_client_404(capp, h, who):
     assert names == ["Acme"]
 
 
+@pytest.mark.parametrize("who", ["admin", "grantor", "manager", "staff_billing"])
+def test_attach_detach_need_client_manager_and_billing(capp, h, who):
+    """A bare global admin (an admin agent) has no billing on the project; a
+    billing member has no admin group. Both get the unknown-client 404 (H1)."""
+    c = capp.test_client()
+    slug = _proj(c, h)
+    cid = _client(c, h)
+    unknown = c.get(f"/api/v1/clients/{uuid.uuid4()}", headers=h["admin"]).get_data()
+    r = c.put(f"/api/v1/projects/{slug}/clients/{cid}", headers=h[who])
+    assert (r.status_code, r.get_data()) == (404, unknown)
+    _attach(c, h, slug, cid)
+    r = c.delete(f"/api/v1/projects/{slug}/clients/{cid}", headers=h[who])
+    assert (r.status_code, r.get_data()) == (404, unknown)
+    # ...and on a project that does not exist, the same body.
+    r = c.put(f"/api/v1/projects/{slug}zz/clients/{cid}", headers=h["boss"])
+    assert (r.status_code, r.get_data()) == (404, unknown)
+    assert c.get(f"/api/v1/projects/{slug}/clients", headers=h["writer"]).get_json()[0][
+        "public_id"] == cid
+
+
 def test_missing_token_is_401(capp):
     c = capp.test_client()
     for method, path, body in _global_calls(str(uuid.uuid4()), "p"):
@@ -190,7 +221,7 @@ def test_missing_token_is_401(capp):
 ])
 def test_malformed_ids_match_unknown(capp, h, bad):
     c = capp.test_client()
-    slug = _setup(c, h)
+    slug = _proj(c, h)
     cid = _client(c, h)
     unknown = c.get(f"/api/v1/clients/{uuid.uuid4()}", headers=h["admin"]).get_data()
     for method, path in [("get", f"/api/v1/clients/{bad(cid)}"),
@@ -199,22 +230,22 @@ def test_malformed_ids_match_unknown(capp, h, bad):
                          ("put", f"/api/v1/projects/{slug}/clients/{bad(cid)}"),
                          ("delete", f"/api/v1/projects/{slug}/clients/{bad(cid)}")]:
         r = getattr(c, method)(path, json={"name": "N"} if method == "patch" else None,
-                               headers=h["admin"])
+                               headers=h["boss"])
         assert (r.status_code, r.get_data()) == (404, unknown), (method, path)
 
 
 def test_attach_unknown_archived_and_unattached_detach_are_identical(capp, h):
     c = capp.test_client()
-    slug = _setup(c, h)
+    slug = _proj(c, h)
     archived = _client(c, h, name="Old")
     c.post(f"/api/v1/clients/{archived}/archive", headers=h["admin"])
     live = _client(c, h, name="Live")
     bodies = set()
     for cid in (archived, str(uuid.uuid4())):
-        r = c.put(f"/api/v1/projects/{slug}/clients/{cid}", headers=h["admin"])
+        r = c.put(f"/api/v1/projects/{slug}/clients/{cid}", headers=h["boss"])
         assert r.status_code == 404
         bodies.add(r.get_data())
-    r = c.delete(f"/api/v1/projects/{slug}/clients/{live}", headers=h["admin"])
+    r = c.delete(f"/api/v1/projects/{slug}/clients/{live}", headers=h["boss"])
     assert r.status_code == 404
     bodies.add(r.get_data())
     assert len(bodies) == 1
@@ -222,21 +253,21 @@ def test_attach_unknown_archived_and_unattached_detach_are_identical(capp, h):
 
 def test_attach_is_idempotent_and_retried_detach_is_404(capp, h):
     c = capp.test_client()
-    slug = _setup(c, h)
+    slug = _proj(c, h)
     cid = _client(c, h)
     _attach(c, h, slug, cid)
     _attach(c, h, slug, cid)
     rows = c.get(f"/api/v1/projects/{slug}/clients", headers=h["writer"]).get_json()
     assert [x["public_id"] for x in rows] == [cid]
-    assert c.delete(f"/api/v1/projects/{slug}/clients/{cid}", headers=h["admin"]).status_code == 204
-    r = c.delete(f"/api/v1/projects/{slug}/clients/{cid}", headers=h["admin"])
+    assert c.delete(f"/api/v1/projects/{slug}/clients/{cid}", headers=h["boss"]).status_code == 204
+    r = c.delete(f"/api/v1/projects/{slug}/clients/{cid}", headers=h["boss"])
     assert r.status_code == 404 and r.get_json() == NF
     assert c.get(f"/api/v1/projects/{slug}/clients", headers=h["writer"]).get_json() == []
 
 
 def test_archived_client_stays_listed_on_its_project(capp, h):
     c = capp.test_client()
-    slug = _setup(c, h)
+    slug = _proj(c, h)
     cid = _client(c, h)
     _attach(c, h, slug, cid)
     c.post(f"/api/v1/clients/{cid}/archive", headers=h["admin"])
@@ -246,7 +277,7 @@ def test_archived_client_stays_listed_on_its_project(capp, h):
 
 def test_project_list_respects_isolation(capp, h):
     c = capp.test_client()
-    slug = _setup(c, h)
+    slug = _proj(c, h)
     _attach(c, h, slug, _client(c, h))
     missing = c.get(f"/api/v1/projects/{slug}x/clients", headers=h["stranger"])
     r = c.get(f"/api/v1/projects/{slug}/clients", headers=h["stranger"])
@@ -260,7 +291,7 @@ def test_project_list_respects_isolation(capp, h):
 # --------------------------------------------------------------------------- #
 def test_portal_settings_only_for_billing(capp, h):
     c = capp.test_client()
-    slug = _setup(c, h)
+    slug = _proj(c, h)
     on, off = _client(c, h, name="On"), _client(c, h, name="Off")
     with capp.app_context():
         capp.storage.update_client(on, {"portal_settings": {"show_hours": True,
@@ -283,13 +314,14 @@ def test_portal_settings_only_for_billing(capp, h):
     other = f"o-{uuid.uuid4().hex[:8]}"
     assert c.post("/api/v1/projects", json={"slug": other, "name": "O"},
                   headers=h["grantor"]).status_code == 201
-    c.post(f"/api/v1/projects/{other}/members",
-           json={"principal_sub": "writer-sub", "role": "writer"}, headers=h["grantor"])
+    _proj(c, h, other)
+    for sub in ("writer-sub", "manager-sub"):  # manager-sub: billing on `slug`, plain writer here
+        c.post(f"/api/v1/projects/{other}/members",
+               json={"principal_sub": sub, "role": "writer"}, headers=h["grantor"])
     _attach(c, h, other, on)
-    # The manager of `slug` is not a member of `other`: isolation 404.
-    assert c.get(f"/api/v1/projects/{other}/clients", headers=h["manager"]).status_code == 404
-    rows = c.get(f"/api/v1/projects/{other}/clients", headers=h["writer"]).get_json()
-    assert len(rows) == 1 and "portal_settings" not in rows[0]
+    for who in ("manager", "writer"):
+        rows = c.get(f"/api/v1/projects/{other}/clients", headers=h[who]).get_json()
+        assert len(rows) == 1 and "portal_settings" not in rows[0], who
 
 
 def test_portal_settings_cannot_be_written_on_the_global_routes(capp, h):
@@ -352,13 +384,13 @@ def test_storage_value_error_is_422(capp, h, monkeypatch):
 @pytest.mark.parametrize("method", ["put", "delete"])
 def test_conflicts_are_409_and_only_busy_is_retryable(capp, h, monkeypatch, msg, retry, method):
     c = capp.test_client()
-    slug = _setup(c, h)
+    slug = _proj(c, h)
     cid = _client(c, h)
 
     def busy(*a, **k):
         raise Conflict(msg)
     monkeypatch.setattr(capp.storage, "attach_client" if method == "put" else "detach_client", busy)
-    r = getattr(c, method)(f"/api/v1/projects/{slug}/clients/{cid}", headers=h["admin"])
+    r = getattr(c, method)(f"/api/v1/projects/{slug}/clients/{cid}", headers=h["boss"])
     assert r.status_code == 409 and r.get_json()["message"] == msg
     assert ("Retry-After" in r.headers) is retry
 
@@ -400,3 +432,32 @@ def test_openapi_documents_the_routes(capp):
         assert p in paths, p
     assert "portal_settings" in spec["components"]["schemas"]["ProjectClientOut"]["properties"]
     assert "portal_settings" not in spec["components"]["schemas"]["ClientOut"]["properties"]
+
+
+# --------------------------------------------------------------------------- #
+# The gate's exemption is by endpoint name, and pinned
+# --------------------------------------------------------------------------- #
+def test_only_the_project_list_get_skips_the_gate(capp):
+    from app.blueprints.clients import _PROJECT_READ_ENDPOINTS
+    endpoints = {r.endpoint for r in capp.url_map.iter_rules()
+                 if r.endpoint.startswith("clients.")}
+    assert _PROJECT_READ_ENDPOINTS == {"clients.ProjectClients"} <= endpoints
+    rule = next(r for r in capp.url_map.iter_rules() if r.endpoint == "clients.ProjectClients")
+    assert rule.methods - {"HEAD", "OPTIONS"} == {"GET"}
+
+
+def test_cors_preflight_passes_and_carries_no_data(capp):
+    c = capp.test_client()
+    for path in (f"/api/v1/clients/{uuid.uuid4()}", "/api/v1/clients",
+                 "/api/v1/projects/p/clients/" + str(uuid.uuid4())):
+        r = c.options(path)
+        assert r.status_code not in (401, 404), path
+        assert b"Client" not in r.get_data() and b"public_id" not in r.get_data()
+
+
+def test_head_on_the_project_list_needs_read(capp, h):
+    c = capp.test_client()
+    slug = _proj(c, h)
+    assert c.head(f"/api/v1/projects/{slug}/clients").status_code == 401
+    assert c.head(f"/api/v1/projects/{slug}/clients", headers=h["stranger"]).status_code == 404
+    assert c.head(f"/api/v1/projects/{slug}/clients", headers=h["writer"]).status_code == 200

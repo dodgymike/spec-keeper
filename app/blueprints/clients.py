@@ -19,6 +19,12 @@ Who may call what (task f19561be, decision recorded in DECISIONS.md):
     a valid key in ``API_KEYS`` mode, or anyone in the open local mode. A project
     ``manager`` membership does NOT qualify: it is project-scoped, and a client
     list would let a manager of project A enumerate the clients of project B.
+  * Attach and detach additionally need **billing on that project**
+    (``caller_has_project_billing(slug, "write")``, no global-admin bypass): the
+    attachment decides which projects a client is tied to, which is
+    client-visible configuration under H1. So a bare ``spec-admins`` token, an
+    admin agent included, cannot bind a client to a project, and ``API_KEYS``
+    mode (no identity, no billing) cannot attach at all.
   * Everyone else gets ``404 Client not found.``, byte-identical to an unknown or
     malformed id, never a 403: these routes resolve ids globally and would
     otherwise be an existence oracle over every client. A missing or invalid
@@ -32,8 +38,8 @@ Who may call what (task f19561be, decision recorded in DECISIONS.md):
 
 The gate is the blueprint's first ``before_request`` hook, so it runs before
 any body is parsed: a non-manager gets the same 404 whatever it sends. It
-covers every route on this blueprint except a project-scoped GET, so a route
-added later is gated by default.
+covers every route on this blueprint except the GET named in
+``_PROJECT_READ_ENDPOINTS``, so a route added later is gated by default.
 
 Errors: ``ValueError`` from ``app/storage/clients.py`` -> 422 with its fixed
 message. ``409`` on detach is either "still referenced" (not retryable until the
@@ -106,16 +112,27 @@ def caller_is_client_manager() -> bool:
     return _PERM_ADMIN in _verify_cognito_caller(cfg, issuer)
 
 
+#: The ONLY endpoints the gate lets through to their own project-read check. An
+#: explicit list, so a route added later is gated by default.
+_PROJECT_READ_ENDPOINTS = frozenset({"clients.ProjectClients"})
+
+
 @blp.before_request
 def _client_manager_gate():
-    """First hook: every route but a project-scoped GET needs a client manager."""
+    """First hook. Every route except ``_PROJECT_READ_ENDPOINTS`` GET/HEAD needs a
+    client manager; attach/detach (any route with a ``<slug>``) additionally need
+    billing on THAT project, because which client is bound to which project is
+    client-visible configuration (H1). Every denial is the unknown-client 404."""
     rule = request.url_rule
     if (request.method == "OPTIONS" and rule is not None
             and getattr(rule, "provide_automatic_options", False)):
         return None
-    if request.method in ("GET", "HEAD") and "slug" in (request.view_args or {}):
+    if request.method in ("GET", "HEAD") and request.endpoint in _PROJECT_READ_ENDPOINTS:
         return None
     if not caller_is_client_manager():
+        raise NotFound(CL.CLIENT_NOT_FOUND)
+    slug = (request.view_args or {}).get("slug")
+    if slug is not None and not caller_has_project_billing(slug, "write"):
         raise NotFound(CL.CLIENT_NOT_FOUND)
     return None
 
@@ -166,7 +183,11 @@ class ClientsCollection(MethodView):
     @blp.arguments(ClientQuery, location="query")
     @blp.response(200, ClientOut(many=True), headers=_LIST_HEADERS)
     def get(self, args):
-        """List every client, sorted by name. Client managers only (else 404)."""
+        """List every client, sorted by name. Client managers only (else 404).
+
+        On DynamoDB this reads an eventually consistent index, so a client
+        created or archived a moment ago may briefly be missing or still listed
+        (``GET /clients/{id}`` is consistent)."""
         rows = current_app.storage.list_clients(include_archived=args["include_archived"])
         return _page(_CLIENT_OUT_MANY, rows, args)
 
@@ -230,6 +251,7 @@ class ProjectClientItem(MethodView):
     def delete(self, slug, client_id):
         """Detach a client. 409 while the project, an epic or a task still names
         it, or (retryable) when a concurrent attach/detach won. 404 for an
-        unattached client, including a retry after a lost response."""
+        unattached client, including a retry after a lost response. On DynamoDB
+        a detach that cannot finish within its deadline is a retryable 503."""
         _call_409(current_app.storage.detach_client, slug, client_id)
         return ""

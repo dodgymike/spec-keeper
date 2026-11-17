@@ -211,8 +211,11 @@ class MemberOut(Schema):
 
 # --------------------------------------------------------------------------- #
 # Clients (CLIENT-3). The field rules live in ONE place, app/storage/clients.py,
-# which both adapters also call; these schemas delegate to it so the HTTP 422 and
-# the storage check can never disagree. ``portal_settings`` is NOT writable here:
+# which both adapters also call; these schemas delegate to it, so anything the
+# storage check refuses is a 422 here. The HTTP layer is stricter in one place:
+# ``Length(max=255)`` measures the RAW name, storage measures it after trimming
+# (do not "fix" that with a pre_load strip: strip() also removes \t/\n, which
+# storage rejects as control characters). ``portal_settings`` is NOT writable here:
 # it is client-visible configuration, which under H1 needs billing on a project,
 # and the global client routes have no project. Unknown fields keep marshmallow's
 # default RAISE, so sending it is a 422.
@@ -231,7 +234,8 @@ class _ClientFieldsMixin:
 
 class ClientIn(_ClientFieldsMixin, Schema):
     name = fields.Str(required=True, validate=validate.Length(min=1, max=255), metadata={
-        "description": "Display name; surrounding whitespace is trimmed. No control characters."})
+        "description": "Display name, at most 255 characters as sent; surrounding spaces are "
+                       "trimmed before storing. No control characters."})
     currency = fields.Str(required=True, validate=validate.Regexp(r"^[A-Z]{3}$"), metadata={
         "description": "One ISO 4217 code, three upper-case letters (e.g. GBP)."})
 

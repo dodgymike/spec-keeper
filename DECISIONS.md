@@ -3503,3 +3503,48 @@ only human-vs-agent signal. Implementation choices made under that decision:
 - **`caller_is_human()` per auth mode:** JWT returns the group test, and false with no verified claims. `API_KEYS`
   returns false, because a shared key carries no identity. Fully open (local dev) returns true, because open mode
   already grants admin to anyone. Security confirmed all three.
+## 2026-11-17 — CLIENT-3: who is a "client manager", and how the clients routes avoid an existence oracle (tasks 4239bb3b-2d0c-4374-b137-d07216863077, f19561be-ce1b-48e1-a542-c04bbb2a4918)
+
+Routes: `app/blueprints/clients.py`. Sharpens the CLIENT-2 entry above and `BOARDS_DEEPDIVE.md` §5/§6.
+
+- **"Client manager" means a token whose groups grant `admin` (`spec-admins`), for now.** The same holds in
+  `API_KEYS` mode (any valid key) and in the open local mode. No new role or group was added. A project `manager`
+  membership does NOT qualify. Clients are global on the shared server (H1), so any route that lists clients or
+  resolves a client id is global. Letting the manager of project A use it would let them enumerate project B's
+  clients. This is the CLIENT-3 acceptance text ("gated to global admin for now; the manager role widens it in
+  ACCESS"), so no human decision was needed. Widening it to managers needs a manager-scoped client view (clients
+  attached to projects they manage), which is filed as a follow-up.
+- **Attach and detach ALSO need billing on that project** (`caller_has_project_billing(slug, "write")`, no
+  global-admin bypass). The security gate found that a bare `spec-admins` token, which admin agents hold, could
+  otherwise bind any client to any project. The attachment is what client visibility will be derived from (ACCESS-5,
+  PORTAL), so H1 treats it as client-visible configuration. This fails closed whichever way the open question below
+  is decided. `API_KEYS` mode therefore cannot attach (no identity, so no billing), and while `BILLING_GRANTOR_SUBS`
+  is empty nobody can attach on the deployed server.
+- **Open for a human (security gate, P1 policy):**
+  - (a) whether global admins, admin agents included, may list every client's name and currency and change a client's
+    currency. The gate's view is that this is defensible: names are data about a client, not data shown to one.
+  - (b) whether the billing requirement on attach/detach is the intended rule, or should be relaxed.
+- **A non-manager gets `404 Client not found.`, never 403**, on every global client route, byte-identical to an
+  unknown or malformed id. The check is the blueprint's first `before_request` hook, so it runs before the body is
+  parsed (no 422 either). A missing or invalid token is still 401, which says nothing about any client. The only
+  route exempt from the hook is named explicitly (`GET /projects/{slug}/clients`, gated by project `read` and
+  isolation), so a route added later is gated by default.
+- **Attaching an unknown, archived or malformed client is a 404 with that same body, not the 422 in the task text.**
+  The deep-dive's "identical 422" is about SETTING an override on a project, epic or task (CLIENT-4). Attach is
+  restricted to client managers with billing, and the property that matters is that the response is identical whether or not the client exists.
+  Detaching an unattached client, including a retry after a lost response, is the same 404.
+- **`portal_settings` is read-only over HTTP in this task.** It is client-visible configuration, which H1 puts behind
+  billing on a project. So it appears only on `GET /projects/{slug}/clients`, and only for a caller holding billing on
+  THAT project (`caller_has_project_billing`, no global-admin bypass). It is normalised to exactly
+  `{show_hours, show_amounts}`, each true only when stored as exactly `true`, with amounts only together with hours.
+  The global create and patch routes reject it (422). Who may write it is an open question, because a client spans
+  projects: a billing holder on project A changing it would change what the client sees on project B. That is
+  filed as a follow-up and needs a human decision.
+- **Archived clients:** they stay attached and listed (CLIENT-2) but cannot be attached again. Recommendation for
+  ACCESS-5/PORTAL-2: a user of an archived client loses portal access (fail closed). Nothing in CLIENT-3 grants
+  portal access.
+- **Busy vs referenced 409:** both adapters raise `Conflict` with the fixed `CLIENT_DETACH_BUSY` message for the
+  retryable case. The route adds `Retry-After: 1` to that case only. "Still referenced" carries no `Retry-After`.
+- **The blueprint is declared non-money** in the ACCESS-11 registry. Its global routes have no `<slug>`, so a
+  blueprint money guard would 404 them for everyone. The three `portal_settings` fields are on the field allow-list,
+  justified by the billing gate and a test of it.
