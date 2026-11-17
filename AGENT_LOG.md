@@ -9388,3 +9388,18 @@ preflight exits 0. Never pipe the preflight inside an `&&` chain.
   - The same membership section's "Money isolation is structural" list gets the added line: "(The `clients` blueprint
     is declared non-money, and its `portal_settings` fields are on the field allow-list because they are dumped only
     through `caller_has_project_billing`.)"
+
+## 2026-11-17 — deep-diver — isolation access audit (b405a9ac), read-only
+
+- **Task:** who loses access under `PROJECT_ISOLATION_ENFORCED`? Read-only audit; no flag, membership or Cognito
+  changes were made.
+- **Output:** `ISOLATION_AUDIT_DEEPDIVE.md`.
+- **Headline:** the flag is already `true` on the live Lambda, set by ISO-6 `3875307` on 2026-07-22.
+  - 0 membership 403s on writes in 30 days of access logs.
+  - 26 label-attributed (principal, project) pairs. These are not evidenced as real lockouts.
+  - 252 group-only pairs; recommended role: none.
+  - 0 projects without a non-admin member.
+  - Proposed backfill is conditional and was not executed.
+- **Chain:** the doc is investigation output only, with no code change. Reviewer and security were skipped because
+  there is no app-code diff.
+- **Consumer surface:** none. No route, field, flag or env var was added.
