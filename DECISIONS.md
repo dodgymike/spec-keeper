@@ -3380,3 +3380,32 @@ is conditioned on). Decisions that sharpen `BOARDS_DEEPDIVE.md` §4 and the task
   transaction is a keyed claim: update + change + up to 10 IDEM parts + event + interval, far under 100 items.
 - **A task with a non-canonical public id** (DynamoDB import before STATUSLOG-5) gets no clock and no intervals
   rather than a 500 from the key layer.
+## 2026-11-17 — TIME-3: time-entry storage on both backends; guard 7827c32d; who is human (task 9e38084a-7b83-436b-8e12-18981076296e)
+
+Decided by: feature-runner, with reviewer, security, data-reviewer and reliability-reviewer (each re-verified).
+
+- **Scope line with TIME-5.** TIME-3 implements the storage methods, plus the STOPPER that `delete_task` runs inside
+  its STATUSLOG-2 transaction (Postgres `_stop_task_timers` under the task's `FOR UPDATE`; DynamoDB
+  `_timer_stop_actions`, ≤ 1 + 2×10 actions, conditioned on `TRUN#` `rv`). Auto start/stop on status changes
+  (claim, complete, release, `/status`, PATCH, supersede) is TIME-5, which reuses that stopper. Until TIME-5 lands, a
+  timer started on a task that is then completed keeps running (≤ the 12 h cap). Nothing can start a timer before
+  TIME-4, so TIME-4 must not ship before TIME-5 (reliability-reviewer). Start on a task in a terminal status is 409.
+- **Human vs agent is an explicit input.** `start_timer(..., actor_kind=...)` refuses anything but `"human"` with
+  `NotPermitted` (403), failing closed. The storage layer never guesses. The only agent signal today is the synthetic
+  `<slug>@<ENROLL_AGENT_DOMAIN>` email/username, which is NOT in the access token (the pool uses email as alias, so
+  the token `username` is a uuid) and is a user-writable attribute: security rates it unsafe as the basis (P1 for
+  TIME-4). A positive, admin-assigned marker carried in `cognito:groups` is needed first (follow-up filed).
+- **Guard 7827c32d.** Every time method taking a slug refuses one outside `PROJECT_SLUG_RE` with `InvalidInput` (422),
+  reads included, on both backends, because `copy_backend`/import can bring a `#` slug back. `principal_sub` must be a
+  canonical lowercase uuid (`timers.require_principal`) on top of `keys.require_principal_sub`.
+- **Sentinel ordering reversed from TIME-2 (reliability P1-1).** `delete_project` deletes the sentinels of the running
+  entries it read AFTER the `TE#`/`TRUN#` group goes, not before: deleting first let a person start a second timer
+  through every budget-limited 503 and left the old entry unstoppable; deleting after leaves at worst a stale
+  sentinel, which the next start repairs. Stop, entry delete and the stopper delete a sentinel only when it names
+  the entry (else leave it out): a moved-on sentinel never makes a stop impossible.
+- **One retry budget** (`timers.START_ATTEMPTS = 16`) on both backends (parity). `invoiced_at` is not settable by an
+  edit (irreversible lock, Q2): only the invoicing work will set it.
+- **"My time" in projects a person left** is not blocked at the storage layer: entries keep `principal_sub` and the
+  per-person index; a cross-project per-person read is TIME-4's to add.
+- New errors: `TimerRunning` (409; carries the running entry for the HTTP layer to show only with billing on its
+  project; its message names nothing), `InvalidInput` (422), `NotPermitted` (403). New env var `TIMER_MAX_HOURS`.

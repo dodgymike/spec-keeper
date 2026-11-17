@@ -20,6 +20,7 @@ import dataclasses
 import uuid as _uuid
 from collections.abc import Mapping
 from datetime import timedelta
+from datetime import timezone as _timezone
 
 import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -57,6 +58,7 @@ from ..models import (
     TaskRelation,
     TaskStatus,
     TERMINAL_STATUSES,
+    TimeEntry,
     UserProjectFolders,
     utcnow,
 )
@@ -76,8 +78,10 @@ from ..services import (
 from ..specmd import render_spec
 from . import locks as L
 from . import status_clock as SC
+from . import timers as T
 from .base import (
     RESERVE_AUTOSEED_MAX_ITEMS,
+    TIMER_MAX_RUNNERS_PER_TASK,
     ListPage,
     folders_conflict_message,
     max_task_key_number,
@@ -106,15 +110,18 @@ from .dto import (
     ReservationDTO,
     StatusIntervalDTO,
     TaskDTO,
+    TimeEntryDTO,
 )
 from .errors import (
     AlreadyComplete,
     BackendUnavailable,
     Conflict,
+    InvalidInput,
     LeaseNotHeld,
     LockHeld,
     LockNotHeld,
     NotFound,
+    TimerRunning,
     VersionConflict,
 )
 
@@ -190,6 +197,21 @@ def _status_interval_dto(r: StatusInterval) -> StatusIntervalDTO:
         entered_at=r.entered_at, left_at=r.left_at, to_status=r.to_status,
         actor_sub=r.actor_sub, actor_label=r.actor_label, source=r.source,
         task_version=r.task_version)
+
+
+def _utc(dt):
+    return dt.astimezone(_timezone.utc) if dt is not None else None
+
+
+def _time_entry_dto(r: TimeEntry, slug: str, *, is_new: bool = False) -> TimeEntryDTO:
+    """A ``time_entries`` row as stored (NOT capped; readers apply
+    ``timers.capped``). Times normalised to aware UTC, as DynamoDB returns them."""
+    return TimeEntryDTO(
+        public_id=str(r.public_id), project=slug, task_pubid=str(r.task_public_id),
+        principal_sub=r.principal_sub, principal_label=r.principal_label,
+        started_at=_utc(r.started_at), ended_at=_utc(r.ended_at), source=r.source,
+        note=r.note, invoiced_at=_utc(r.invoiced_at), version=int(r.version),
+        created_at=_utc(r.created_at), updated_at=_utc(r.updated_at), is_new=is_new)
 
 
 def _task_core_dto(t: Task) -> TaskDTO:
@@ -837,6 +859,11 @@ class PostgresBackend:
         # flush error) and a concurrent PATCH serialises against this delete.
         task = self._task(project.id, ident, for_update=True)
         pubid = task.public_id
+        # TIME-3: stop every running timer on the task in this transaction,
+        # under the row lock that start_timer's FOR NO KEY UPDATE conflicts
+        # with, so no start can slip in between. The FK would otherwise only
+        # SET NULL the task pointer and leave the timers running.
+        self._stop_task_timers(task, T.now())
         # STATUSLOG-2: close the open interval (to_status NULL) in this
         # transaction, under the row lock. Delete does not bump the version, so
         # the interval carries the version the task died at.
@@ -2034,6 +2061,296 @@ class PostgresBackend:
         dto = _decision_dto(decision)
         db.session.commit()
         return dto
+
+    # ----- time entries and running timers (TIME-3) ---------------------
+    # Contract: base.py "time entries and running timers"; shared rules:
+    # ``timers``. H9 is the partial unique index ``uq_one_running_timer``: the
+    # running row IS the lock. Start serialises against every stopper by
+    # taking ``FOR NO KEY UPDATE`` on the task row.
+    def _te_project(self, slug: str) -> Project:
+        T.require_slug(slug)
+        return self._project(slug)
+
+    def _te_row(self, project_id: int, entry_id, *, lock: bool = False):
+        eid = T.require_entry_id(entry_id)
+        if eid is None:
+            return None
+        stmt = sa.select(TimeEntry).where(TimeEntry.project_id == project_id,
+                                          TimeEntry.public_id == eid)
+        if lock:
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
+        return db.session.execute(stmt).scalar_one_or_none()
+
+    @staticmethod
+    def _close_entry(row: TimeEntry, at) -> None:
+        """Close a running row: ``max(now, started_at)``, or the cap."""
+        end, is_cap = T.close_at(_utc(row.started_at), at)
+        row.ended_at = end
+        if is_cap:
+            row.source = "cap"
+        row.version = int(row.version) + 1
+        row.updated_at = at
+
+    def _stop_task_timers(self, task: Task, at) -> int:
+        """THE STOPPER: close every running entry on ``task``. The caller holds
+        the task row lock (``FOR UPDATE``), which conflicts with start's ``FOR
+        NO KEY UPDATE``, so the set read here is complete. Used by delete_task;
+        TIME-5 calls it from a status change leaving ``in_progress``."""
+        rows = db.session.execute(
+            sa.select(TimeEntry).where(TimeEntry.task_id == task.id,
+                                       TimeEntry.ended_at.is_(None))
+            .order_by(TimeEntry.id)
+            .with_for_update().execution_options(populate_existing=True)
+        ).scalars().all()
+        for row in rows:
+            self._close_entry(row, at)
+        if rows:
+            db.session.flush()
+        return len(rows)
+
+    def start_timer(self, slug: str, task_pubid: str, *, principal_sub: str,
+                    actor_kind: str, principal_label=None, source: str = "manual",
+                    switch: bool = False, idempotency_key=None,
+                    serialize=None) -> IdempotentOutcome:
+        project = self._te_project(slug)
+        sub = T.require_principal(principal_sub)
+        T.require_human(actor_kind)
+        if source not in ("manual", "auto"):
+            raise InvalidInput("source must be manual or auto.")
+        label = T.clean_label(principal_label)
+        pid = project.id
+        if T.require_entry_id(task_pubid) is None:
+            raise NotFound(f"Task '{task_pubid}' not found.")
+        endpoint = T.start_idem_endpoint(sub, task_pubid)
+        if idempotency_key:
+            existing = lookup_idempotent(pid, endpoint, idempotency_key)
+            if existing is not None:
+                return _replay(existing)
+        # Bounded like DynamoDB (parity, reviewer P2): one racer wins each
+        # round. Relies on READ COMMITTED (the default; nothing here sets
+        # another level): after a lost unique-index race the re-read must see
+        # the winner's committed row, and FOR UPDATE's re-check must drop a
+        # running row a concurrent switch closed.
+        for _attempt in range(T.START_ATTEMPTS):
+            # The task row lock: conflicts with every stopper (FOR UPDATE) and
+            # with another start, so the runner count below is exact; not with
+            # an FK's KEY SHARE. Held only for this short transaction.
+            task = db.session.execute(
+                sa.select(Task).where(Task.project_id == pid,
+                                      Task.public_id == task_pubid)
+                .with_for_update(key_share=True)
+                .execution_options(populate_existing=True)
+            ).scalar_one_or_none()
+            if task is None:
+                db.session.rollback()
+                raise NotFound(f"Task '{task_pubid}' not found.")
+            if task.status in TERMINAL_STATUSES:
+                status = task.status.value
+                db.session.rollback()
+                raise Conflict(f"Task is '{status}'; a finished task cannot be timed.")
+            at = T.now()
+            running = db.session.execute(
+                sa.select(TimeEntry).where(TimeEntry.principal_sub == sub,
+                                           TimeEntry.ended_at.is_(None))
+                .with_for_update().execution_options(populate_existing=True)
+            ).scalar_one_or_none()
+            if running is not None:
+                past_cap = T.is_past_cap(_utc(running.started_at), at)
+                if (not past_cap and str(running.task_public_id) == task_pubid
+                        and running.project_id == pid):
+                    dto = _time_entry_dto(running, slug)
+                    return self._start_outcome(pid, endpoint, idempotency_key,
+                                               serialize, dto)
+                if not past_cap and not switch:
+                    other = db.session.get(Project, running.project_id)
+                    dto = _time_entry_dto(running, other.slug)
+                    db.session.rollback()
+                    raise TimerRunning(dto)
+                self._close_entry(running, at)
+                db.session.flush()
+            live = db.session.execute(
+                sa.select(sa.func.count()).select_from(TimeEntry).where(
+                    TimeEntry.task_id == task.id, TimeEntry.ended_at.is_(None))
+            ).scalar_one()
+            if live >= TIMER_MAX_RUNNERS_PER_TASK:
+                db.session.rollback()
+                raise Conflict(f"At most {TIMER_MAX_RUNNERS_PER_TASK} people can "
+                               "time one task at once.")
+            row = TimeEntry(project_id=pid, task_id=task.id,
+                            task_public_id=task_pubid, principal_sub=sub,
+                            principal_label=label, started_at=at, ended_at=None,
+                            source=source, note=None, version=1,
+                            created_at=at, updated_at=at)
+            sp = db.session.begin_nested()
+            try:
+                db.session.add(row)
+                db.session.flush()
+                sp.commit()
+            except IntegrityError as exc:
+                sp.rollback()
+                diag = getattr(getattr(exc, "orig", None), "diag", None)
+                constraint = getattr(diag, "constraint_name", None)
+                sqlstate = getattr(getattr(exc, "orig", None), "sqlstate", None)
+                if constraint == "uq_one_running_timer":
+                    # Lost the H9 race to a start that committed after our
+                    # read: re-read (we still hold the task lock) and answer
+                    # as that start's outcome dictates.
+                    continue
+                db.session.rollback()
+                if sqlstate == "23503":  # foreign_key_violation
+                    raise NotFound(f"Task '{task_pubid}' not found.") from exc
+                raise
+            dto = _time_entry_dto(row, slug, is_new=True)
+            return self._start_outcome(pid, endpoint, idempotency_key, serialize, dto)
+        db.session.rollback()
+        raise BackendUnavailable("start_timer: the running-timer race did not "
+                                 "settle; retry.")
+
+    def _start_outcome(self, pid, endpoint, idempotency_key, serialize, dto):
+        if idempotency_key and serialize is not None:
+            stored, won = store_idempotent(pid, endpoint, idempotency_key,
+                                           serialize(dto), 201 if dto.is_new else 200)
+            if not won:
+                return _replay(stored)
+        db.session.commit()
+        return IdempotentOutcome(result=dto)
+
+    def stop_timer(self, slug: str, entry_id: str, *, principal_sub: str) -> TimeEntryDTO:
+        project = self._te_project(slug)
+        sub = T.require_principal(principal_sub)
+        row = self._te_row(project.id, entry_id, lock=True)
+        if row is None or row.principal_sub != sub:
+            db.session.rollback()
+            raise NotFound("Time entry not found.")
+        if row.ended_at is None:
+            self._close_entry(row, T.now())
+            db.session.flush()
+        dto = _time_entry_dto(row, slug)
+        db.session.commit()
+        return dto
+
+    def get_running_timer(self, principal_sub: str) -> TimeEntryDTO | None:
+        sub = T.require_principal(principal_sub)
+        found = db.session.execute(
+            sa.select(TimeEntry, Project.slug).join(
+                Project, Project.id == TimeEntry.project_id).where(
+                TimeEntry.principal_sub == sub, TimeEntry.ended_at.is_(None))
+        ).first()
+        if found is None:
+            return None
+        return T.capped(_time_entry_dto(found[0], found[1]))
+
+    def get_time_entry(self, slug: str, entry_id: str) -> TimeEntryDTO:
+        project = self._te_project(slug)
+        row = self._te_row(project.id, entry_id)
+        if row is None:
+            raise NotFound("Time entry not found.")
+        return T.capped(_time_entry_dto(row, slug))
+
+    def list_time_entries(self, slug: str, *, start, end,
+                          principal_sub=None) -> list[TimeEntryDTO]:
+        project = self._te_project(slug)
+        start, end = T.aware(start), T.aware(end)
+        where = [TimeEntry.project_id == project.id,
+                 TimeEntry.started_at >= start, TimeEntry.started_at <= end]
+        if principal_sub is not None:
+            where.append(TimeEntry.principal_sub == T.require_principal(principal_sub))
+        rows = db.session.execute(
+            sa.select(TimeEntry).where(*where)
+            .order_by(TimeEntry.started_at, TimeEntry.public_id)
+        ).scalars().all()
+        at = T.now()
+        return [T.capped(_time_entry_dto(r, slug), at) for r in rows]
+
+    def list_task_time_entries(self, slug: str, task_pubid: str) -> list[TimeEntryDTO]:
+        project = self._te_project(slug)
+        if T.require_entry_id(task_pubid) is None:
+            return []
+        rows = db.session.execute(
+            sa.select(TimeEntry).where(TimeEntry.project_id == project.id,
+                                       TimeEntry.task_public_id == task_pubid)
+            .order_by(TimeEntry.started_at, TimeEntry.public_id)
+        ).scalars().all()
+        at = T.now()
+        return [T.capped(_time_entry_dto(r, slug), at) for r in rows]
+
+    def create_time_entry(self, slug: str, task_pubid: str, data: dict, *,
+                          principal_sub: str, principal_label=None) -> TimeEntryDTO:
+        project = self._te_project(slug)
+        sub = T.require_principal(principal_sub)
+        extra = set(data) - {"started_at", "ended_at", "note"}
+        if extra:
+            raise InvalidInput(f"Unknown time-entry field(s): {', '.join(sorted(extra))}.")
+        at = T.now()
+        started, ended = T.check_manual_times(data.get("started_at"),
+                                              data.get("ended_at"), at)
+        note = T.clean_note(data.get("note"))
+        if T.require_entry_id(task_pubid) is None:
+            raise NotFound(f"Task '{task_pubid}' not found.")
+        # KEY SHARE: the task cannot be deleted under us (the FK's own lock),
+        # without blocking status changes.
+        task = db.session.execute(
+            sa.select(Task).where(Task.project_id == project.id,
+                                  Task.public_id == task_pubid)
+            .with_for_update(read=True, key_share=True)
+        ).scalar_one_or_none()
+        if task is None:
+            db.session.rollback()
+            raise NotFound(f"Task '{task_pubid}' not found.")
+        row = TimeEntry(project_id=project.id, task_id=task.id,
+                        task_public_id=task_pubid, principal_sub=sub,
+                        principal_label=T.clean_label(principal_label),
+                        started_at=started, ended_at=ended, source="edit",
+                        note=note, version=1, created_at=at, updated_at=at)
+        db.session.add(row)
+        db.session.flush()
+        dto = _time_entry_dto(row, slug)
+        db.session.commit()
+        return dto
+
+    def update_time_entry(self, slug: str, entry_id: str, patch: dict, *,
+                          expected_version: int) -> TimeEntryDTO:
+        project = self._te_project(slug)
+        row = self._te_row(project.id, entry_id, lock=True)
+        if row is None:
+            db.session.rollback()
+            raise NotFound("Time entry not found.")
+        if int(row.version) != int(expected_version):
+            v = row.version
+            db.session.rollback()
+            raise VersionConflict(f"Version conflict: time entry is at v{v}, "
+                                  f"you sent v{expected_version}. Re-read and retry.")
+        try:
+            changes = T.plan_update(_time_entry_dto(row, slug), patch, T.now())
+        except Exception:
+            db.session.rollback()
+            raise
+        for k, v in changes.items():
+            setattr(row, k, v)
+        row.version = int(row.version) + 1
+        row.updated_at = T.now()
+        db.session.flush()
+        dto = _time_entry_dto(row, slug)
+        db.session.commit()
+        return dto
+
+    def delete_time_entry(self, slug: str, entry_id: str, *,
+                          expected_version: int) -> None:
+        project = self._te_project(slug)
+        row = self._te_row(project.id, entry_id, lock=True)
+        if row is None:
+            db.session.rollback()
+            raise NotFound("Time entry not found.")
+        if int(row.version) != int(expected_version):
+            v = row.version
+            db.session.rollback()
+            raise VersionConflict(f"Version conflict: time entry is at v{v}, "
+                                  f"you sent v{expected_version}. Re-read and retry.")
+        if row.invoiced_at is not None:
+            db.session.rollback()
+            raise Conflict("This time entry has been invoiced and is locked.")
+        db.session.delete(row)
+        db.session.commit()
 
     # ----- change-log (UI-DELTA) ---------------------------------------
     def changes_head(self, slug: str) -> int:

@@ -10,7 +10,10 @@ per type so status codes stay identical across backends:
       LockNotHeld       -> 409   (not the lease's holder;  code="lock_not_held")
         LeaseNotHeld    -> 409   (not the TASK lease's owner/no lease/expired; code="lease_not_held")
         AlreadyComplete -> 409   (task already done;       code="already_complete")
+      TimerRunning      -> 409   (TIME-3: the principal's timer runs on another task; code="timer_running")
     VersionConflict     -> 412   (optimistic-lock / If-Match mismatch)
+    InvalidInput        -> 422   (TIME-3: a value the storage layer refuses, e.g. a non-conforming project slug)
+    NotPermitted        -> 403   (TIME-3: the actor may not do this at all, e.g. an agent starting a timer)
     BackendUnavailable  -> 503   (Postgres down / DynamoDB throttle after retries)
 
 The two lock errors are ``Conflict`` SUBCLASSES on purpose: Flask resolves an
@@ -200,6 +203,34 @@ class AlreadyComplete(LockNotHeld):
                    f"work out again). Re-open it with POST /status first if "
                    f"that is really what you mean.")
         return cls(f"task:{display}", message)
+
+
+class TimerRunning(Conflict):
+    """TIME-3: ``start_timer`` without ``switch`` while the principal's one
+    running timer (H9) is on ANOTHER task (-> 409, code="timer_running").
+
+    ``entry`` is the running ``TimeEntryDTO``. It may belong to a different
+    project: per-person time is money-adjacent (ACCESS-11), so the HTTP layer
+    decides whether the caller may see it (billing on ``entry.project``) and
+    must not put it in the body otherwise. ``str(err)`` never names it."""
+
+    code = "timer_running"
+
+    def __init__(self, entry):
+        super().__init__("A timer is already running on another task. Stop it, "
+                         "or start this one with switch to stop it and start "
+                         "this one atomically.")
+        self.entry = entry
+
+
+class InvalidInput(StorageError):
+    """TIME-3: a value the storage layer refuses (-> 422). The message is safe
+    to return to the caller verbatim."""
+
+
+class NotPermitted(StorageError):
+    """TIME-3: the actor may not perform this operation at all (-> 403), e.g. an
+    agent starting a timer (H10). The message is safe to return verbatim."""
 
 
 class VersionConflict(StorageError):

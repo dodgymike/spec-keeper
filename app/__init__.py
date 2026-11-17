@@ -12,9 +12,11 @@ from .storage import make_storage
 from .storage.errors import (
     BackendUnavailable,
     Conflict,
+    InvalidInput,
     LockHeld,
     LockNotHeld,
     NotFound,
+    NotPermitted,
     VersionConflict,
 )
 
@@ -437,6 +439,9 @@ def _register_error_handlers(app: Flask) -> None:
     app.register_error_handler(LockNotHeld, _lock_conflict)
     app.register_error_handler(VersionConflict, _handler(412))
     app.register_error_handler(BackendUnavailable, _backend_unavailable)
+    # TIME-3: storage-layer refusals whose message is safe to return verbatim.
+    app.register_error_handler(InvalidInput, _handler(422))
+    app.register_error_handler(NotPermitted, _handler(403))
 
     def _too_large(err):  # PORT-6: oversize import body -> a useful 413, not 500.
         limit = app.config.get("MAX_CONTENT_LENGTH")
