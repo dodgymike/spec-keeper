@@ -286,7 +286,8 @@ curl -s -H 'Content-Type: application/json' \
   uses `FOR UPDATE SKIP LOCKED`, so N simultaneous callers get N distinct tasks.
 - Expect to hold this task for more than about `LEASE_DEFAULT_TTL / 3`? See "Keep a claimed
   task's lease alive (heartbeat)" below — beat the heartbeat or `claim-next` will hand the same
-  task to another agent once your lease expires.
+  task to another agent once your lease expires. Your heartbeat survives concurrent writes to the
+  task on both backends: a PATCH or status write racing it cannot put the old expiry back.
 
 ## Keep a claimed task's lease alive (heartbeat)
 
@@ -322,6 +323,18 @@ curl -s -H 'Content-Type: application/json' \
 - **Does NOT bump `version`** and does not change the task's `ETag`/`updated_at` — deliberate, so
   a heartbeat never invalidates a cached ETag. Don't send `If-Match` on a renew (it is not
   honoured) and don't expect `version` to move.
+- **A write racing your heartbeat never undoes it** (39d1ef7d), on either backend. A `PATCH` or
+  `POST .../status` that read the task before your beat landed keeps your renewed
+  `lease_expires_at`. (A `POST .../release` still ends the lease, as it always does.) Postgres waits
+  on the row lock. DynamoDB detects the race, re-reads, and applies the write again. Because the
+  heartbeat bumps no `version`, that write still succeeds even if it sent `If-Match` from before the
+  beat; it gets 412 when the `version` really moved (and, rarely, on DynamoDB, when an `If-Match` write
+  meets a transient transaction conflict: re-read and retry). On DynamoDB, a write that keeps losing
+  this race can return **503** after its retries. In that case nothing was written: re-send a `PATCH` or
+  `POST .../status` as is, but for a `POST .../release` re-read the task and re-send **with** `If-Match` from
+  the fresh read (a blind re-send could release another agent's fresh claim; see "Optimistic locking"). (Before
+  this fix, DynamoDB could put the old expiry back, and `claim-next` would then hand your task to a
+  second agent although you had renewed.)
 - Only tasks claimed via `claim-next` have a lease. A task "claimed" by
   `PATCH /tasks/{id} {"owner": ...}` has no lease — it cannot be renewed (409) and is also never
   reclaimed, so it needs no heartbeat.
@@ -695,7 +708,7 @@ curl -s -H 'Content-Type: application/json' \
 `If-Match` is optional (lenient for single-agent use) but recommended whenever you read-then-write.
 It is honoured by `PATCH`, `POST .../status`, `POST .../complete` and (since BOARDS-PRE-6) `POST .../release`: a release carrying a stale `If-Match` returns **412** and writes nothing, so a board drag-back cannot clobber a concurrent change. A release with no `If-Match` is unconditional, as before.
 On a 412 from a release you **retried after a timeout**, re-read the task first: if `owner` is null and `status` equals your `reset_to`, your first release already landed — do not re-send it (and never re-send it without `If-Match`, which could undo another agent's fresh claim). A 409 `already_complete` on the retry means the task was finished meanwhile: stop.
-The check is atomic on both backends: among concurrent writers sending the same `If-Match`, exactly one succeeds and the rest get 412, so re-read and retry. The loser of a concurrent `/complete` that sent `If-Match` gets 412 on both backends (BOARDS-PRE-7; DynamoDB used to return 409 `already_complete`). A `PATCH`, `POST .../status` or `POST .../release` sent **without** `If-Match` never gets 412 on either backend (BOARDS-PRE-8): concurrent unconditional writes all succeed, each bumping `version` once (Postgres serialises on the row lock; DynamoDB re-reads and retries). On DynamoDB only, an unconditional write that keeps losing to concurrent writers can return **503** after its retries; nothing was written. A `PATCH` or `/status` is safe to re-send; for a release, re-read and re-send **with** `If-Match` from the fresh read (see the retried-release note above). On DynamoDB those retries can leave gaps in the change `seq`; follow the cursor, never `seq + 1`. `DELETE .../tasks/{id}` is serialised the same way (STATUSLOG-7): of several concurrent deletes exactly one gets 204 and the rest 404 (one delete tombstone in the change feed), and a delete racing a PATCH or status write still deletes the task — Postgres waits on the row lock, DynamoDB re-reads and retries (503 after its retries on DynamoDB only; nothing was deleted, re-send it). A DELETE you re-send after a timeout that returns 404 means the first one landed: treat that 404 as success. (`POST .../complete` without `If-Match` racing an unrelated write can still see 412 on DynamoDB — follow-up `adde6a5b`.)
+The check is atomic on both backends: among concurrent writers sending the same `If-Match`, exactly one succeeds and the rest get 412, so re-read and retry. The loser of a concurrent `/complete` that sent `If-Match` gets 412 on both backends (BOARDS-PRE-7; DynamoDB used to return 409 `already_complete`). A `PATCH`, `POST .../status` or `POST .../release` sent **without** `If-Match` never gets 412 on either backend (BOARDS-PRE-8): concurrent unconditional writes all succeed, each bumping `version` once (Postgres serialises on the row lock; DynamoDB re-reads and retries). On DynamoDB only, an unconditional write that keeps losing to concurrent writers can return **503** after its retries; nothing was written. The same holds for a `PATCH`, `/status` or `/release` sent **with** `If-Match` whose version is still current but which keeps losing to a lease heartbeat or Jira write-back (those bump no `version`, so they are retried rather than 412'd; 39d1ef7d). A `PATCH` or `/status` is safe to re-send; for a release, re-read and re-send **with** `If-Match` from the fresh read (see the retried-release note above). On DynamoDB those retries can leave gaps in the change `seq`; follow the cursor, never `seq + 1`. `DELETE .../tasks/{id}` is serialised the same way (STATUSLOG-7): of several concurrent deletes exactly one gets 204 and the rest 404 (one delete tombstone in the change feed), and a delete racing a PATCH or status write still deletes the task — Postgres waits on the row lock, DynamoDB re-reads and retries (503 after its retries on DynamoDB only; nothing was deleted, re-send it). A DELETE you re-send after a timeout that returns 404 means the first one landed: treat that 404 as success. (`POST .../complete` without `If-Match` racing an unrelated write can still see 412 on DynamoDB — follow-up `adde6a5b`.)
 
 ### Projects and epics — no version, `If-Match` ignored
 
