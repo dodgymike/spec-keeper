@@ -263,6 +263,9 @@ export type ApproveGroup = "spec-readers" | "spec-writers";
 // app.schemas.AdminApproveIn
 export interface AdminApproveIn {
   group?: ApproveGroup;
+  /** Also add the human-marker group (spec-humans). Server default false, so an
+   *  agent re-grant can never mark an agent human; only the human Users panel sends true. */
+  human?: boolean;
 }
 
 // app.schemas.InviteIn — mint a single-use invite.

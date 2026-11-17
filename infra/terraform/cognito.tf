@@ -382,6 +382,24 @@ resource "aws_cognito_user_group" "this" {
   description  = each.value.description
 }
 
+# The positive HUMAN marker (53e2f746, decision 2026-11-17). Deliberately a
+# SEPARATE resource, not a fourth key in the map above: it grants NO permission
+# (app/config.py AUTH_GROUP_HUMAN is not in the group->permission map) and must
+# be creatable on its own with
+#   terraform apply -target='aws_cognito_user_group.humans'
+# without touching the permission groups. Membership is admin-assigned only
+# (POST /api/v1/admin/users/<u>/approve with human=true, or
+# scripts/backfill_humans.py); agent users are never added (cognito.tf
+# aws_cognito_user_in_group.agent, app/blueprints/enroll.py). Precedence 100
+# sorts it after every permission group; no IAM role is attached, so it never
+# influences cognito:preferred_role.
+resource "aws_cognito_user_group" "humans" {
+  name         = "spec-humans"
+  user_pool_id = aws_cognito_user_pool.this.id
+  precedence   = 100
+  description  = "Human marker (staff/managers/clients). Grants no permission; read by caller_is_human()."
+}
+
 # ---------------------------------------------------------------------------
 # AGENT app client — single PUBLIC client (no secret) shared by all agent users.
 # USER_PASSWORD / SRP / REFRESH auth only. NO OAuth/hosted-UI flows, NO

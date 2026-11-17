@@ -36,7 +36,7 @@ from flask_smorest import Blueprint, abort
 
 from .. import signup as signup_lib  # HA-7 signup-queue primitives
 from .. import signup_aws  # HA-7 boto3 glue (signups table / SES)
-from ..helpers import current_identity, require_api_key, require_project_perm
+from ..helpers import current_identity, human_group, require_api_key, require_project_perm
 from ..storage.errors import Conflict, NotFound
 from ..schemas import (
     AdminAgentOut,
@@ -827,12 +827,32 @@ class ApproveUser(MethodView):
     @blp.arguments(AdminApproveIn)
     @blp.response(204)
     def post(self, data, username):
-        """Approve a pending user by adding a read/write group (default spec-readers)."""
+        """Approve a pending user by adding a read/write group (default spec-readers).
+
+        With ``human: true`` the user is ALSO added to the human-marker group
+        (``AUTH_GROUP_HUMAN``, default ``spec-humans``; 53e2f746) — the only
+        human-vs-agent signal (``app.helpers.caller_is_human``). The marker is
+        added FIRST: it grants no permission, so a failure between the two calls
+        leaves the user still pending (visibly un-approved, retry converges)
+        rather than approved-but-unmarked. ``human`` defaults to false, so the
+        agent re-grant path (same endpoint) can never mark an agent human."""
         require_api_key(required="admin")
         cfg = current_app.config
         client, pool_id = _require_pool(cfg)
         _get_user_or_404(client, pool_id, username)
         group = data.get("group") or cfg.get("AUTH_GROUP_READ", "spec-readers")
+        if data.get("human"):
+            marker = human_group(cfg)
+            if marker in _spec_groups(cfg):
+                # A marker that names a permission group would turn "mark human"
+                # into a privilege grant (e.g. spec-admins). Refuse outright.
+                abort(500, message=(
+                    "AUTH_GROUP_HUMAN is misconfigured: it names a permission "
+                    "group. Refusing to approve with human=true."
+                ))
+            client.admin_add_user_to_group(
+                UserPoolId=pool_id, Username=username, GroupName=marker
+            )
         client.admin_add_user_to_group(UserPoolId=pool_id, Username=username, GroupName=group)
         return ""
 

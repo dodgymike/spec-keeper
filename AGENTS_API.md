@@ -44,6 +44,21 @@ Auth is evaluated per request with a precedence ladder (`app/helpers.require_api
    A caller's effective permissions are the **union** over all its groups. A token with no
    recognized group has no permissions (403 on anything needing read or above).
 
+   | Marker group | Meaning |
+   |---|---|
+   | `spec-humans` (`AUTH_GROUP_HUMAN`) | The caller is a **human** (staff, manager or client). Grants **no** permission; read only by `app.helpers.caller_is_human()` for human-only behaviour (e.g. TIME-4's timer start). |
+
+   `spec-humans` is the **only** human-vs-agent signal. Never decide "human" from the
+   `@agents.spec-server.internal` e-mail suffix: e-mail is user-writable, and the suffix does
+   not appear in the access token. Only an admin can add the marker, via
+   `POST /admin/users/{username}/approve` with `"human": true` (see "Admin: user lifecycle"), or
+   the one-off `scripts/backfill_humans.py`. Agent enrolment never adds it. A user cannot add
+   itself, because Cognito group membership is admin-API-only. `caller_is_human()` returns the
+   following in each auth mode:
+   - Cognito JWT: true only if the verified token's groups contain the marker.
+   - `API_KEYS`: **false**, because a shared key carries no identity.
+   - Fully open (local dev): **true**, because open mode already grants everything.
+
    Agents authenticate as Cognito **users** (the old M2M client_credentials clients were retired),
    via `USER_PASSWORD_AUTH` — see "Authenticating to the deployed server" below for the recipe.
 2. **else `API_KEYS` configured** — the legacy static bearer token, unchanged: send
@@ -1522,6 +1537,21 @@ curl -s -H 'Authorization: Bearer <admin-token>' -H 'Content-Type: application/j
 ```
 `group` is optional (`"spec-readers"` or `"spec-writers"`; default `spec-readers`). Admin
 promotion is a separate call (below), not something `approve` can grant.
+
+`human` is optional (boolean, default **false**). Send `"human": true` when approving a person;
+the user is then **also** added to the `spec-humans` marker group (see "Authentication"). The
+dashboard's Users panel sends it, and its Agents panel does not. The default is false because
+this same endpoint re-grants an unblocked agent, so omitting the field can never mark an agent
+human. The marker is added before the permission group, and the call is idempotent; if it 500s,
+repeat it. `group` cannot name the marker (422). If `AUTH_GROUP_HUMAN` is misconfigured to a
+permission group, `human: true` returns 500 and adds nothing. Block and reject do not remove the
+marker, because it records who the user is and grants nothing.
+
+```bash
+curl -s -H 'Authorization: Bearer <admin-token>' -H 'Content-Type: application/json' \
+  -X POST $B/admin/users/jdoe/approve -d '{"group":"spec-writers","human":true}'
+# -> 204
+```
 
 **Reject / block** — disable the Cognito account AND strip its `spec-*` groups:
 
