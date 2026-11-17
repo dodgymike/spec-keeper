@@ -1106,7 +1106,11 @@ class DynamoBackend:
             )
 
         def keep(r):
-            if r.get("type") != "task" and "TASK#" in r["SK"] and "#" in r["SK"][5:]:
+            # Only task items are tasks (5a96bfd4). A GSI2 owner partition can
+            # collide with a TIME-2 time-entry partition through a '#' in a
+            # slug or owner, and the base-partition read also returns a task's
+            # child items; neither may ever be served as a task row.
+            if r.get("type") != "task":
                 return False
             if "status" in flt and r["status"] != flt["status"]:
                 return False
