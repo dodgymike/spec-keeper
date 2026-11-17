@@ -259,6 +259,12 @@ class TaskComplete(MethodView):
         "code=lease_not_held — the task is owned by another agent (or the "
         "request asserted no agent); code=already_complete — the task is "
         "already done, superseded, or cancelled."))
+    @blp.alt_response(503, description=(
+        "DynamoDB only: the completion kept losing races the caller did not "
+        "cause (a concurrent write with no If-Match sent, a lease heartbeat or "
+        "Jira write-back, or a transient backend conflict) through every "
+        "internal retry (adde6a5b), or the backend rejected it. Nothing was "
+        "written; safe to re-send."))
     def post(self, data, slug, ident):
         """Complete a task: flip to done, close its lease, record commit/proof.
 

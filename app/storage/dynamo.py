@@ -1781,13 +1781,52 @@ class DynamoBackend:
         combines the existing version check with the ownership guard, so this
         stays ONE conditional write — never read-then-write — inside the same
         ``TransactWriteItems`` that already covers the commit/event/change
-        items all-or-nothing."""
+        items all-or-nothing.
+
+        adde6a5b: a cancelled write that is not the caller's fault — the version
+        moved and the caller sent NO If-Match, an attribute other writers change
+        without a version bump moved (39d1ef7d), or a transient cancellation
+        (TransactionConflict, throttling) — is re-read and retried, bounded by
+        ``_UNGUARDED_ATTEMPTS`` with jittered backoff, and ends in a retry-safe
+        503 with nothing written. Postgres has none of these failures (it
+        serialises on the row lock), so its caller gets 200. A stale If-Match
+        is still 412, and a finished task or another owner still 409, both
+        decided from the fresh re-read each time."""
         self._project_item(slug)
-        base = self._get_task_base(slug, ident, consistent=True)
+        terminal = tuple(s.value for s in TERMINAL_STATUSES)
+        target = ident
+        for attempt in range(_UNGUARDED_ATTEMPTS):
+            done, target = self._complete_attempt(
+                slug, target, data, expected_version, agent=agent,
+                terminal=terminal)
+            if done is not None:
+                return done
+            if attempt + 1 < _UNGUARDED_ATTEMPTS:
+                _txn_backoff(attempt)
+        _log.warning("task complete out of attempts: project=%s task=%s attempts=%d",
+                     slug, target, _UNGUARDED_ATTEMPTS)
+        raise BackendUnavailable(
+            f"The task complete did not commit after {_UNGUARDED_ATTEMPTS} "
+            "attempts (concurrent updates); retry.")
+
+    def _complete_attempt(self, slug, target, data, expected_version, *, agent,
+                          terminal):
+        """ONE read + guarded TransactWriteItems of ``complete_task``.
+
+        Returns ``(dto, pubid)`` on success, ``(None, pubid)`` when the write
+        lost for a reason the caller did not cause (re-read and retry), and
+        raises 412 / 409 / 503 for everything else. ``pubid`` is what the next
+        attempt resolves by: never the key again, so a key freed and reused
+        inside the backoff window cannot redirect the completion (as
+        delete_task does)."""
+        base = self._get_task_base(slug, target, consistent=True)
         cur_v = int(_pyify(base["version"]))
         _check_version(cur_v, expected_version)
         pubid = base["public_id"]
-
+        # 39d1ef7d: the full-item Put below must not put back an attribute that
+        # another writer changed without a version bump (a Jira write-back, a
+        # cleared ``superseded_by``); pin them as read.
+        pins = _unversioned_pins(base)
         base["status"] = TaskStatus.done.value
         base["completed_at"] = _now_iso()
         base["updated_at"] = _now_iso()
@@ -1825,7 +1864,6 @@ class DynamoBackend:
         # representations are covered the same way. All values bind via
         # ExpressionAttributeValues, never formatted into the expression
         # string.
-        terminal = tuple(s.value for s in TERMINAL_STATUSES)
         terminal_values = {f":term{i}": v for i, v in enumerate(terminal)}
         terminal_clause = ", ".join(terminal_values)   # placeholders only
         cond = (f"#v = :expected AND NOT #status IN ({terminal_clause}) AND "
@@ -1836,6 +1874,10 @@ class DynamoBackend:
             cond += " OR #owner = :agent"
             values[":agent"] = agent
         cond += ")"
+        pin_parts, pin_names, pin_values = _pin_terms(pins)
+        cond = " AND ".join([cond, *pin_parts])
+        names.update(pin_names)
+        values.update(pin_values)
 
         puts = [(base, cond, names, values)]
         if data.get("commit_sha"):
@@ -1877,7 +1919,7 @@ class DynamoBackend:
             # the guarded Put above bundles version + terminal-status +
             # ownership into one ConditionExpression, and DynamoDB's
             # cancellation reason does not usefully disambiguate them.
-            fresh = self._get_task_base(slug, ident, consistent=True)
+            fresh = self._get_task_base(slug, pubid, consistent=True)
             display = fresh.get("key") or fresh["public_id"]
             # BOARDS-PRE-7: If-Match FIRST, as on Postgres (which checks it
             # under the row lock before the guards). A caller whose If-Match
@@ -1894,20 +1936,26 @@ class DynamoBackend:
             if fresh_owner and fresh_owner != agent:
                 raise LeaseNotHeld.for_completion(
                     display, agent=agent, owner=fresh_owner) from exc
-            # Remaining causes (BOARDS-PRE-7 narrowed this): either the version
-            # moved and the caller sent NO If-Match (BOARDS-PRE-8), or the
-            # version did not move and the cancellation was transient
-            # (TransactionConflict/throttling; follow-up filed). The
-            # ``#v = :expected`` term (kept as lost-update protection — ``_transact`` does a
-            # full-item Put from a stale read, so dropping it would silently
-            # lose a concurrent attribute write) failed against a concurrent
-            # write unrelated to ownership/status. This is a PRE-EXISTING,
-            # unchanged-by-this-task divergence from Postgres: a no-If-Match
-            # completion racing an unrelated attribute write can surface 412
-            # here but 200 on Postgres, because the ownership guard itself
-            # carries no version term on either backend.
-            raise VersionConflict("Version conflict: re-read and retry.") from exc
-        return self._dto_for(slug, base, consistent=True)
+            # Remaining causes, none of them the caller's: the version moved and
+            # the caller sent NO If-Match, a pinned unversioned attribute moved
+            # (39d1ef7d), or the cancellation was transient (TransactionConflict,
+            # throttling). adde6a5b: re-read and retry (Postgres serialises on
+            # the row lock and returns 200). Any other cancellation (a
+            # ValidationError, an item-size limit) cannot succeed on retry and
+            # is a 503 at once. The commit/event/change items above carry no
+            # condition, so the cancelled transaction wrote nothing at all; a
+            # retry only burns the change seq allocated above (a gap, which the
+            # change feed already tolerates).
+            reasons = getattr(exc, "cancellation_reasons", None) or []
+            codes = [(r or {}).get("Code") for r in reasons]
+            retryable = (not reasons or any(
+                c in (_CCF, _TXN_CONFLICT) or "Throttl" in (c or "")
+                or c == "ProvisionedThroughputExceeded" for c in codes))
+            if not retryable:
+                raise BackendUnavailable(
+                    f"The task complete was rejected: {codes}") from exc
+            return None, pubid
+        return self._dto_for(slug, base, consistent=True), pubid
 
     def release_task(self, slug: str, ident: str, reset_to: str,
                      expected_version: str | None = None) -> TaskDTO:
@@ -4198,9 +4246,18 @@ def _pinned_condition(expected: int, pins: dict):
     put path strips None, so either form means "no value"). Attribute names go
     through ``#u<i>`` aliases and every value binds via ``:u<i>`` — nothing is
     formatted into the expression but generated placeholder names."""
-    parts = ["#v = :expected"]
-    names = {"#v": "version"}
-    values: dict = {":expected": expected}
+    parts, names, values = _pin_terms(pins)
+    return (" AND ".join(["#v = :expected", *parts]),
+            {"#v": "version", **names}, {":expected": expected, **values})
+
+
+def _pin_terms(pins: dict):
+    """The per-attribute half of ``_pinned_condition``: ``([term], names,
+    values)`` with no version term, for a caller (``complete_task``) that
+    already builds its own version + guard condition."""
+    parts: list[str] = []
+    names: dict = {}
+    values: dict = {}
     for i, (attr, val) in enumerate(pins.items()):
         alias = f"#u{i}"
         names[alias] = attr
@@ -4211,7 +4268,7 @@ def _pinned_condition(expected: int, pins: dict):
         else:
             parts.append(f"{alias} = :u{i}")
             values[f":u{i}"] = val
-    return " AND ".join(parts), names, values
+    return parts, names, values
 
 
 def _is_conditional(exc: ClientError) -> bool:
