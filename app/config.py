@@ -358,6 +358,14 @@ class Config:
     AUTH_GROUP_ADMIN = os.environ.get("AUTH_GROUP_ADMIN", "spec-admins")
     AUTH_GROUP_WRITE = os.environ.get("AUTH_GROUP_WRITE", "spec-writers")
     AUTH_GROUP_READ = os.environ.get("AUTH_GROUP_READ", "spec-readers")
+    # The positive HUMAN marker (53e2f746, decision 2026-11-17). Membership grants
+    # NO permission — it is not in the group->permission map above — it only
+    # answers "is the verified caller a human?" (app.helpers.caller_is_human).
+    # Admin-assigned only: /approve with human=true adds it; agent enrolment never
+    # does. It is the ONLY human-vs-agent signal; the agent email suffix is
+    # user-writable and must never be used for that decision. A blank override
+    # falls back to the default (an empty group name would match nothing).
+    AUTH_GROUP_HUMAN = (os.environ.get("AUTH_GROUP_HUMAN") or "").strip() or "spec-humans"
 
     # --- Admin user-lifecycle API (HA-5) --------------------------------
     # Cognito user pool the admin endpoints (GET/POST /api/v1/admin/users...)

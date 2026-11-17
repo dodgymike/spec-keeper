@@ -1856,6 +1856,19 @@ class AdminApproveIn(Schema):
             + " Admin promotion is a separate /promote action."
         )},
     )
+    human = fields.Bool(
+        load_default=False,
+        metadata={"description": (
+            "If true, ALSO add the user to the human-marker group "
+            "(AUTH_GROUP_HUMAN, default 'spec-humans') -- the only "
+            "human-vs-agent signal the server trusts (it is read from the "
+            "verified token's cognito:groups). Defaults to false so approving "
+            "an AGENT (the same endpoint re-grants an unblocked agent) can "
+            "never mark it human by omission; the dashboard's human Users "
+            "panel sends true. The marker grants no permission on its own and "
+            "is idempotent (re-approving is safe)."
+        )},
+    )
 
 
 # --------------------------------------------------------------------------- #

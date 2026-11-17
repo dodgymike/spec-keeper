@@ -401,6 +401,49 @@ def caller_is_global_admin() -> bool:
     return admin_group in _token_groups(claims, current_app.config)
 
 
+def human_group(cfg) -> str:
+    """The configured human-marker group name (``AUTH_GROUP_HUMAN``)."""
+    return (cfg.get("AUTH_GROUP_HUMAN") or "").strip() or "spec-humans"
+
+
+def caller_is_human() -> bool:
+    """True only when the caller is positively marked HUMAN (53e2f746).
+
+    The marker is membership of ``AUTH_GROUP_HUMAN`` (default ``spec-humans``) in
+    the VERIFIED access token's ``cognito:groups`` — never a request body, header,
+    or the e-mail suffix (user-writable). Per auth mode:
+
+    - **Cognito JWT** (``COGNITO_ISSUER`` set): the group test above. No verified
+      claims on ``g`` (``require_api_key`` not yet run, or the call failed) =>
+      False — fail closed.
+    - **Static ``API_KEYS``** (issuer unset, keys set): **False**. A shared key
+      carries no identity, so nothing can prove a human is calling.
+    - **Fully open** (neither set — the local-only dev default): **True**. Open
+      mode already grants every permission, admin included, to any caller, so
+      treating the caller as human widens nothing; it lets local dev exercise
+      human-only paths.
+
+    Fails closed on a misconfiguration: if ``AUTH_GROUP_HUMAN`` names one of the
+    permission groups (admin/write/read), every reader/writer would read as human,
+    so the marker is ignored and this returns False under JWT auth."""
+    cfg = current_app.config
+    if cfg.get("COGNITO_ISSUER"):
+        claims = getattr(g, "cognito_claims", None)
+        if not claims:
+            return False
+        marker = human_group(cfg)
+        if marker in _group_permissions(cfg):
+            current_app.logger.error(
+                "AUTH_GROUP_HUMAN=%r collides with a permission group; "
+                "caller_is_human() fails closed", marker,
+            )
+            return False
+        return marker in _token_groups(claims, cfg)
+    if cfg.get("API_KEYS"):
+        return False
+    return True
+
+
 def require_project_perm(slug: str, perm: str) -> None:
     """Global capability gate + per-project authorization (ISO-4).
 
