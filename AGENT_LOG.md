@@ -9171,3 +9171,25 @@ checked against `$AWS_ACCOUNT_ID` in `.env` before any mutation. Cloudflare was 
   comment under the existing `detach_client` declaration covering retryable BUSY, the non-idempotent retried detach and
   the GSI5 reader re-check. The documentation agent was not spawned for that reason, which is this skip's one-line
   justification.
+## 2026-11-17 — c5fb5e4b: DynamoDB If-Match PATCH/status/release retry transient cancellations (feature-runner, Boards wave 6)
+
+- **Task:** `c5fb5e4b-f5df-474b-93fd-31939894095f` (human-authorised 2026-11-17). Branch
+  `agent/dynamo-ifmatch-transient-retry`, from STATUSLOG-2 tip `461b0ef`.
+- **Change:** `app/storage/dynamo.py` `_retry_unguarded`: one `retryable` predicate for both branches; under If-Match a
+  transient cancellation now re-reads and retries (200, as Postgres) instead of 412; a stale If-Match still 412s on the
+  re-read; exhaustion is the existing 503. Non-retryable under If-Match keeps its 412 (follow-up, see `DECISIONS.md`).
+  Postgres unchanged.
+- **Tests:** new `tests/test_ifmatch_transient_retry.py` (DynamoDB-only by nature: injected cancellations): 3 codes x 3
+  ops retried to 200 with one version bump and one change entry; stale If-Match behind a transient cancellation is 412
+  with only the racer's write; exhaustion is 503 with nothing written and re-send succeeds; ValidationError under
+  If-Match keeps 412 after one attempt. 12 of the original 15 fail on the pre-fix code. Stack run on postgres + DynamoDB
+  Local recorded in the task's completion proof.
+- **Consumer surface:** `AGENTS_API.md`, section "## Keep a claimed task's lease alive (heartbeat)": removed the
+  "(and, rarely, on DynamoDB, when an `If-Match` write meets a transient transaction conflict ...)" caveat; section
+  "## Optimistic locking (avoid lost updates)": added "Since c5fb5e4b a transient backend conflict on those three routes
+  ... is retried the same way with or without `If-Match`, so it never produces a 412 ...". OpenAPI: the 503
+  `alt_response` descriptions of PATCH, `/status` and `/release` in `app/blueprints/tasks.py`.
+- **Gates (2026-11-17):** security APPROVE (P2 doc overclaim, fixed); data-reviewer APPROVE (P1 follow-up:
+  non-retryable under If-Match -> 503; P2 change-feed assertion and docstring applied); reliability-reviewer APPROVE
+  (P2: failed-release re-send advice, handled with 1db68968's release docs; P3s filed); reviewer CHANGES-REQUESTED
+  (doc overclaim, docstring, uncommitted tree) -> fixed; re-verification recorded on the task's completion note.

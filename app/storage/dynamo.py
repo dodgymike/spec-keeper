@@ -2784,8 +2784,9 @@ class DynamoBackend:
         With ``If-Match`` the caller asked for the version check: a lost guard
         is re-read, and the If-Match check on the re-read 412s if the version
         moved; if only an attribute other writers change without a version bump
-        moved (39d1ef7d: a lease renewal, a Jira write-back) it retries, because
-        the caller's precondition still holds. WITHOUT it the
+        moved (39d1ef7d: a lease renewal, a Jira write-back) or the cancellation
+        was transient (c5fb5e4b: TransactionConflict, throttling) it retries,
+        because the caller's precondition still holds. WITHOUT it the
         caller asked for an unconditional write, as on Postgres (where the row
         lock serialises racers and every one succeeds): a lost guard means only
         that someone else wrote first, so re-read and retry, jittered, up to
@@ -2794,28 +2795,32 @@ class DynamoBackend:
         every success bumps ``version`` exactly once. Only a lost guard or a
         transient cancellation (TransactionConflict, throttling) is retried; any
         other cancellation (e.g. ValidationError, an item-size limit) cannot
-        succeed on retry and is a 503 at once. Out of attempts -> a 503, never a
-        412 the caller cannot have caused."""
+        succeed on retry: without If-Match it is a 503 at once; with If-Match it
+        keeps its pre-existing 412 (a filed follow-up, not c5fb5e4b's scope).
+        Out of attempts -> a 503, never a 412 the caller cannot have caused."""
         for i in range(_UNGUARDED_ATTEMPTS):
             try:
                 return attempt()
             except _GuardLost as exc:
                 reasons = getattr(exc.__cause__, "cancellation_reasons", None) or []
                 codes = [(r or {}).get("Code") for r in reasons]
+                retryable = (not reasons or any(
+                    c in (_CCF, _TXN_CONFLICT) or "Throttl" in (c or "")
+                    or c == "ProvisionedThroughputExceeded" for c in codes))
                 if expected_version is not None:
                     # 39d1ef7d: WITH If-Match a lost CONDITION is re-read too.
                     # The If-Match check at the top of the next attempt still
                     # 412s if the version moved; if only an unversioned
                     # attribute moved (a lease renewal, a Jira write-back) the
                     # caller's precondition still holds, and Postgres would
-                    # succeed, so retry. A transient cancellation under If-Match
-                    # keeps its pre-existing 412 (not in this task's scope).
-                    if reasons and _CCF not in codes:
+                    # succeed, so retry. c5fb5e4b: a transient cancellation
+                    # (TransactionConflict, throttling) is retried the same way,
+                    # as complete_task does since adde6a5b; the re-read's
+                    # If-Match check still decides any 412. Any other
+                    # cancellation keeps its pre-existing 412 (unchanged here).
+                    if not retryable:
                         raise
                 else:
-                    retryable = (not reasons or any(
-                        c in (_CCF, _TXN_CONFLICT) or "Throttl" in (c or "")
-                        or c == "ProvisionedThroughputExceeded" for c in codes))
                     if not retryable:
                         raise BackendUnavailable(
                             f"The {what} was rejected: {codes}") from exc

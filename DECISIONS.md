@@ -3438,3 +3438,16 @@ Sharpens the CLIENT-1 entry and `BOARDS_DEEPDIVE.md` §5. Gates: reviewer, secur
   backends. That is deliberately not idempotent, because idempotence would create an existence oracle.
 - **Attach** ConditionChecks the project META `public_id` (so it never strands an attachment under a deleted or
   re-created project) and the client not being archived. On Postgres the client row is taken `FOR SHARE`.
+
+## 2026-11-17 — c5fb5e4b: DynamoDB retries transient cancellations under a current If-Match (PATCH / status / release)
+
+- **Authorised** by the project owner on 2026-11-17 (`kind=decision` note by orchestrator on c5fb5e4b). Supersedes the
+  "a transient-only cancellation under If-Match keeps its 412" carve-out in the 39d1ef7d entry above.
+- `_retry_unguarded` now applies ONE `retryable` predicate (no reasons, ConditionalCheckFailed, TransactionConflict,
+  throttling, ProvisionedThroughputExceeded) with and without If-Match. Under If-Match a retryable cancellation
+  re-reads; the re-read's `_check_version` still decides 412, so a stale If-Match can never become a 200. Exhaustion is
+  the existing retry-safe 503. Matches Postgres (200) and `/complete` (adde6a5b).
+- **Deliberately NOT changed:** a NON-retryable cancellation (ValidationError, item-size limit) under If-Match keeps its
+  pre-existing 412 (without If-Match it is 503). data-reviewer rates moving it to 503 P1; it is outside the
+  authorisation text, so it is a follow-up for spec-keeper to file and needs its own authorisation. Pinned by
+  `test_non_retryable_cancellation_under_if_match_keeps_its_412`.
