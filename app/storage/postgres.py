@@ -24,7 +24,7 @@ from datetime import timedelta
 import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from flask import current_app, has_app_context
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import joinedload, selectinload
 from sqlalchemy.orm.exc import StaleDataError
 
@@ -35,6 +35,7 @@ from ..models import (
     ChainRun,
     ChainStep,
     Change,
+    Client,
     CommitRef,
     Counter,
     Decision,
@@ -46,6 +47,7 @@ from ..models import (
     LeaseState,
     Priority,
     Project,
+    ProjectClient,
     ProjectMember,
     RelationKind,
     Reservation,
@@ -74,6 +76,7 @@ from ..services import (
     reserve_number as _reserve_number_svc,
 )
 from ..specmd import render_spec
+from . import clients as CL
 from . import locks as L
 from . import status_clock as SC
 from .base import (
@@ -90,6 +93,7 @@ from .dto import (
     ChainRunDTO,
     ChainStepDTO,
     ChangeDTO,
+    ClientDTO,
     CommitRefDTO,
     CounterDTO,
     DecisionDTO,
@@ -469,6 +473,177 @@ class PostgresBackend:
         project = self._project(slug)
         db.session.delete(project)
         db.session.commit()
+
+    # ----- clients (CLIENT-2) ------------------------------------------- #
+    # Shared rules (validators, fixed messages, sort order) live in
+    # app/storage/clients.py so DynamoDB behaves identically.
+    @staticmethod
+    def _client_dto(c: Client) -> ClientDTO:
+        return ClientDTO(
+            public_id=str(c.public_id), name=c.name, currency=c.currency,
+            portal_settings=dict(c.portal_settings) if c.portal_settings is not None else None,
+            archived_at=c.archived_at, created_at=c.created_at, updated_at=c.updated_at,
+        )
+
+    @staticmethod
+    def _client_row(client_id: str, *, for_update: bool = False) -> Client:
+        cid = CL.parse_client_id(client_id)
+        stmt = sa.select(Client).where(Client.public_id == cid)
+        if for_update:
+            stmt = stmt.with_for_update()
+        row = db.session.execute(stmt).scalar_one_or_none()
+        if row is None:
+            raise NotFound(CL.CLIENT_NOT_FOUND)
+        return row
+
+    def list_clients(self, *, include_archived: bool = False) -> list[ClientDTO]:
+        stmt = sa.select(Client)
+        if not include_archived:
+            stmt = stmt.where(Client.archived_at.is_(None))
+        rows = db.session.execute(stmt).scalars().all()
+        return CL.sort_clients([self._client_dto(c) for c in rows])
+
+    def get_client(self, client_id: str) -> ClientDTO:
+        return self._client_dto(self._client_row(client_id))
+
+    def create_client(self, data: dict) -> ClientDTO:
+        clean = CL.validate_client_fields(data, partial=False)
+        ps = clean.get("portal_settings")
+        row = Client(name=clean["name"], currency=clean["currency"],
+                     portal_settings=ps if ps is not None else sa.null())
+        try:
+            db.session.add(row)
+            db.session.flush()
+            db.session.refresh(row)
+            dto = self._client_dto(row)
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+            raise
+        return dto
+
+    def update_client(self, client_id: str, patch: dict) -> ClientDTO:
+        clean = CL.validate_client_fields(patch, partial=True)
+        try:
+            row = self._client_row(client_id, for_update=True)
+            for k, v in clean.items():
+                if k == "portal_settings" and v is None:
+                    v = sa.null()
+                setattr(row, k, v)
+            row.updated_at = utcnow()
+            db.session.flush()
+            db.session.refresh(row)
+            dto = self._client_dto(row)
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+            raise
+        return dto
+
+    def archive_client(self, client_id: str) -> ClientDTO:
+        try:
+            row = self._client_row(client_id, for_update=True)
+            if row.archived_at is None:
+                now = utcnow()
+                row.archived_at = now
+                row.updated_at = now
+                db.session.flush()
+                db.session.refresh(row)
+            dto = self._client_dto(row)
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+            raise
+        return dto
+
+    def list_project_clients(self, slug: str) -> list[ClientDTO]:
+        project = self._project(slug)
+        rows = db.session.execute(
+            sa.select(Client).join(ProjectClient, ProjectClient.client_id == Client.id)
+            .where(ProjectClient.project_id == project.id)
+        ).scalars().all()
+        return CL.sort_clients([self._client_dto(c) for c in rows])
+
+    def attach_client(self, slug: str, client_id: str) -> None:
+        project = self._project(slug)
+        cid = CL.parse_client_id(client_id)
+        pk = db.session.execute(
+            sa.select(Client.id).where(Client.public_id == cid,
+                                       Client.archived_at.is_(None))
+            # FOR SHARE: serialises with archive_client's FOR UPDATE, so an attach
+            # cannot commit against a client that is being archived.
+            .with_for_update(read=True)
+        ).scalar_one_or_none()
+        if pk is None:
+            raise NotFound(CL.CLIENT_NOT_FOUND)
+        try:
+            db.session.execute(
+                pg_insert(ProjectClient)
+                .values(project_id=project.id, client_id=pk, created_at=utcnow())
+                .on_conflict_do_nothing()
+            )
+            db.session.commit()
+        except IntegrityError as exc:  # project (or client) deleted concurrently
+            db.session.rollback()
+            raise NotFound(f"Project '{slug}' not found.") from exc
+        except Exception:
+            db.session.rollback()
+            raise
+
+    @staticmethod
+    def _attached_client_pk(project_id: int, client_public_id: str) -> int:
+        """Resolve a client id THROUGH a project's attachment in ONE lookup
+        (``project_clients`` JOIN ``clients``). CLIENT-4 override writes MUST use
+        this, never a global client lookup followed by an FK error. Unknown,
+        unattached and malformed ids all raise the identical
+        ``NotFound(CLIENT_NOT_FOUND)``. Archived clients still resolve (they stay
+        attached; only a NEW attach refuses them)."""
+        cid = CL.parse_client_id(client_public_id)
+        pk = db.session.execute(
+            sa.select(Client.id)
+            .join(ProjectClient, ProjectClient.client_id == Client.id)
+            .where(ProjectClient.project_id == project_id, Client.public_id == cid)
+        ).scalar_one_or_none()
+        if pk is None:
+            raise NotFound(CL.CLIENT_NOT_FOUND)
+        return pk
+
+    def detach_client(self, slug: str, client_id: str) -> None:
+        """Remove the attachment. The composite FKs from projects/epics/tasks to
+        ``project_clients`` are ON DELETE RESTRICT, so a DELETE while any of them
+        still names the client fails with sqlstate 23503 -> ``Conflict``. The same
+        FKs take a KEY SHARE lock on the attachment row for every override write,
+        so detach and an override write are serialised by Postgres itself."""
+        project = self._project(slug)
+        try:
+            pk = self._attached_client_pk(project.id, client_id)
+            res = db.session.execute(
+                sa.delete(ProjectClient).where(
+                    ProjectClient.project_id == project.id,
+                    ProjectClient.client_id == pk)
+            )
+            if res.rowcount == 0:  # lost to a concurrent detach
+                db.session.rollback()
+                raise NotFound(CL.CLIENT_NOT_FOUND)
+            db.session.flush()
+            db.session.commit()
+        except IntegrityError as exc:
+            db.session.rollback()
+            code = getattr(exc.orig, "sqlstate", None) or getattr(exc.orig, "pgcode", None)
+            if code == "23503":
+                raise Conflict(CL.CLIENT_REFERENCED) from None
+            current_app.logger.error(
+                "detach_client: unexpected integrity error (sqlstate %s)", code)
+            raise BackendUnavailable("Storage backend unavailable.") from None
+        except OperationalError as exc:
+            db.session.rollback()
+            code = getattr(exc.orig, "sqlstate", None) or getattr(exc.orig, "pgcode", None)
+            if code in ("40P01", "40001"):  # deadlock / serialization failure
+                raise Conflict(CL.CLIENT_DETACH_BUSY) from None
+            raise
+        except Exception:
+            db.session.rollback()
+            raise
 
     # ----- agents ------------------------------------------------------
     def list_agents(self, slug: str) -> list[AgentDTO]:
