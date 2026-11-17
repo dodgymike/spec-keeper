@@ -3343,3 +3343,40 @@ the board take-over move (BOARDUI-6, `release reset_to=in_progress`). The trade-
 `in_progress` task is never reclaimed by claim-next on either backend; that is filed for a human decision (`db87b16f`).
 The rule is enforced in the `ReleaseIn` schema only (the single validated entry point); adapter defence in depth is
 `c68c11b4`.
+## 2026-11-17 — STATUSLOG-2 / STATUSLOG-8: the status-interval writer (tasks 31546037-4d45-40bb-b1dc-c56e66ca10df, 530bc833-be32-4f74-9ae8-6ea7d1ea8cc6)
+
+The writer contract is ONE module, `app/storage/status_clock.py`, called by both adapters on every status-changing
+path with the state read under that path's guard (Postgres row lock; DynamoDB strong read whose `version` the write
+is conditioned on). Decisions that sharpen `BOARDS_DEEPDIVE.md` §4 and the task's acceptance text:
+
+- **Create opens the clock and writes NO interval.** An interval is a CLOSED span; creation closes nothing. The
+  acceptance text listed create among the paths that "write exactly one closed interval"; that cannot hold under
+  the closed-interval model, so create sets `status_entered_at` / `status_entered_status` / `status_seconds = {}`.
+  `create` stays in `STATUS_INTERVAL_SOURCES` unused (removing it needs a migration).
+- **No status change, no interval, clock untouched**: a PATCH of other fields, a reclaim (stays `in_progress`, so
+  the "settle reclaim" question is: no interval, `reclaim` unused), a release whose `reset_to` equals the status, a
+  second supersede of an already-superseded task. A board take-over (`release` with `reset_to=in_progress`) from
+  `todo` writes a `release` interval (BOARDUI-6).
+- **Delete closes the open interval** with `to_status` NULL at the version the delete is conditioned on (delete
+  does not bump). On Postgres the interval is written with `task_id` NULL (the row is going; the FK would null it).
+- **Import writes no interval** (STATUSLOG-7): a created task opens a clock; an updated task whose status changes
+  restarts the clock for the new status and keeps `status_seconds`. **Rider closed:** the import's version bump is
+  now monotonic against the stored row — Postgres `version = tasks.version + 1` in SQL; DynamoDB updated tasks are
+  each a Put conditioned on the version they were built from, re-read and rebuilt on a lost condition (bounded,
+  then 503). Created tasks stay batched. Cost: one PutItem per UPDATED task on DynamoDB instead of 25 per batch.
+- **Writer contract (STATUSLOG-8):** one Python clock per transition (`left_at` = the next `entered_at`; on
+  DynamoDB also `updated_at`, while Postgres keeps the ORM's `onupdate` stamp); `left_at` clamped to `>= status_entered_at` and the next clock starts at the clamped value;
+  integer floored seconds, map rewritten whole; an interval only when `status_entered_status == status`, else no
+  interval and the clock restarts; DynamoDB timestamps (interval AND task clock) in `keys.interval_ts` form; a
+  Postgres `UNIQUE(task_id, task_version)` hit is `INSERT ... ON CONFLICT DO NOTHING` -> rollback -> 412. Clamps and
+  mismatches are one JSON log line each, `{"status_clock_event": "clamp"|"mismatch", ...}` — alert on the field.
+- **Actor:** `actor_sub` only from the verified token (`current_identity()`), read inside the shared module so no
+  caller can pass one; `actor_label` = verified username, else the agent slug the path acts for (claim's `agent`,
+  complete's `agent` — never `on_behalf_of`, which names the owner), else NULL.
+- **Epic recorded** is the epic the time was spent under (before a PATCH that also moves the epic).
+- **DynamoDB:** the interval item carries `project_public_id` and readers drop mismatches (the TIME-2 rule for a
+  slug reused after an interrupted `delete_project`). The `claimed` event moved inside the claim transaction with
+  `task_pubid` (deep-dive L6), after the idempotency actions so the IDEM main record keeps index 2. Largest
+  transaction is a keyed claim: update + change + up to 10 IDEM parts + event + interval, far under 100 items.
+- **A task with a non-canonical public id** (DynamoDB import before STATUSLOG-5) gets no clock and no intervals
+  rather than a 500 from the key layer.

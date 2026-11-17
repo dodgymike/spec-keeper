@@ -50,6 +50,7 @@ from ..models import (
     RelationKind,
     Reservation,
     ResourceLock,
+    StatusInterval,
     Tag,
     Task,
     TaskNote,
@@ -61,7 +62,10 @@ from ..models import (
 )
 from ..services import (
     _next_lock_fence,
+    apply_status_change,
     claim_next_task,
+    insert_status_interval,
+    task_epic_key,
     close_active_lease,
     import_doc as _import_doc_svc,
     import_spec as _import_spec_svc,
@@ -71,6 +75,7 @@ from ..services import (
 )
 from ..specmd import render_spec
 from . import locks as L
+from . import status_clock as SC
 from .base import (
     RESERVE_AUTOSEED_MAX_ITEMS,
     ListPage,
@@ -99,6 +104,7 @@ from .dto import (
     ProjectFoldersDTO,
     ProjectNoteDTO,
     ReservationDTO,
+    StatusIntervalDTO,
     TaskDTO,
 )
 from .errors import (
@@ -176,6 +182,14 @@ def _task_dto(t: Task) -> TaskDTO:
         notes=[_note_dto(n) for n in t.notes],
         created_at=t.created_at, updated_at=t.updated_at, completed_at=t.completed_at,
     )
+
+
+def _status_interval_dto(r: StatusInterval) -> StatusIntervalDTO:
+    return StatusIntervalDTO(
+        task_pubid=r.task_public_id, epic_key=r.epic_key, status=r.status,
+        entered_at=r.entered_at, left_at=r.left_at, to_status=r.to_status,
+        actor_sub=r.actor_sub, actor_label=r.actor_label, source=r.source,
+        task_version=r.task_version)
 
 
 def _task_core_dto(t: Task) -> TaskDTO:
@@ -765,6 +779,12 @@ class PostgresBackend:
         if data.get("priority"):
             data["priority"] = Priority(data["priority"])
         task = Task(project_id=project.id, epic_id=epic_id, **data)
+        # STATUSLOG-2: a new task opens its status clock; creation closes no
+        # interval.
+        clock = SC.opened(task.status or TaskStatus.todo, utcnow())
+        task.status_entered_at = clock.status_entered_at
+        task.status_entered_status = clock.status_entered_status
+        task.status_seconds = clock.status_seconds
         for key in tags:
             task.tags.append(self._get_or_create_tag(project.id, key))
         db.session.add(task)
@@ -785,13 +805,21 @@ class PostgresBackend:
         task = self._task(project.id, ident, for_update=True)
         self._check_version(task, expected_version)
         data = dict(patch)
+        new_epic_id = None
         if "epic_key" in data:
             ek = data.pop("epic_key")
-            task.epic_id = self._epic(project.id, ek).id if ek else None
-        if "status" in data:
-            data["status"] = TaskStatus(data["status"])
+            new_epic_id = self._epic(project.id, ek).id if ek else None
         if "priority" in data and data["priority"]:
             data["priority"] = Priority(data["priority"])
+        # STATUSLOG-2: the status goes through the clock (interval + clock in
+        # this transaction, pre-bump version). It runs BEFORE the epic moves,
+        # so the interval records the epic the time was spent under, the same
+        # as the DynamoDB adapter.
+        if "status" in data:
+            apply_status_change(task, TaskStatus(data.pop("status")),
+                                source="patch", now=utcnow(), project_slug=slug)
+        if "epic_key" in patch:
+            task.epic_id = new_epic_id
         for k, v in data.items():
             setattr(task, k, v)
         task.version += 1
@@ -809,6 +837,11 @@ class PostgresBackend:
         # flush error) and a concurrent PATCH serialises against this delete.
         task = self._task(project.id, ident, for_update=True)
         pubid = task.public_id
+        # STATUSLOG-2: close the open interval (to_status NULL) in this
+        # transaction, under the row lock. Delete does not bump the version, so
+        # the interval carries the version the task died at.
+        apply_status_change(task, None, source="delete", now=utcnow(),
+                            project_slug=slug)
         db.session.delete(task)
         # Flush BEFORE record_change (data-reviewer, STATUSLOG-7): the ORM
         # cascades and the FK actions (e.g. SET NULL on a superseded
@@ -839,6 +872,7 @@ class PostgresBackend:
         task = claim_next_task(
             project_id=project.id, agent=agent, epic_id=epic_id,
             priority_max=pmax, component=component, lease_ttl=lease_ttl,
+            project_slug=slug,
         )
         if task is None:
             db.session.commit()
@@ -918,6 +952,25 @@ class PostgresBackend:
         values = dict(status=TaskStatus.done, completed_at=now,
                      lease_expires_at=None, owner=None,
                      version=Task.version + 1)
+        # STATUSLOG-2: the clock and interval come from the state read under
+        # the row lock above (the Core UPDATE cannot change it in between), and
+        # are written only if the guarded UPDATE matches. The task is not in a
+        # terminal status here or the guard rejects it, so this always closes
+        # the interval of a non-done status.
+        clock = SC.transition(
+            project=slug, task_pubid=task.public_id,
+            epic_key=task_epic_key(task),
+            from_status=task.status, to_status=TaskStatus.done,
+            task_version=task.version, entered_at=task.status_entered_at,
+            entered_status=task.status_entered_status,
+            seconds=task.status_seconds, now=now, source="complete",
+            # The label is the agent that says it IS the completer, never
+            # ``on_behalf_of`` (which names the owner, not the caller).
+            actor=SC.current_actor(data.get("agent") or None))
+        if clock is not None:
+            values.update(status_entered_at=clock.status_entered_at,
+                          status_entered_status=clock.status_entered_status,
+                          status_seconds=clock.status_seconds)
         if data.get("proof_cmd"):
             values["proof_cmd"] = data["proof_cmd"]
         stmt = (
@@ -943,6 +996,8 @@ class PostgresBackend:
             raise LeaseNotHeld.for_completion(
                 fresh.display_id, agent=agent, owner=fresh.owner)
         db.session.expire(task)   # the Core UPDATE bypassed the identity map
+        if clock is not None and clock.interval is not None:
+            insert_status_interval(project.id, task.id, clock.interval)
 
         if data.get("commit_sha"):
             db.session.add(CommitRef(
@@ -977,7 +1032,11 @@ class PostgresBackend:
             display, status = task.display_id, task.status.value
             db.session.rollback()
             raise AlreadyComplete.for_release(display, status=status)
-        task.status = TaskStatus(reset_to)
+        # STATUSLOG-2: a release that changes the status writes the interval
+        # (a board take-over with reset_to=in_progress from todo is a human
+        # move INTO in_progress, BOARDUI-6); reset_to == status writes none.
+        apply_status_change(task, TaskStatus(reset_to), source="release",
+                            now=utcnow(), project_slug=slug)
         task.owner = None
         task.lease_expires_at = None
         task.version += 1
@@ -1087,11 +1146,13 @@ class PostgresBackend:
         project = self._project(slug)
         task = self._task(project.id, ident, for_update=True)
         self._check_version(task, expected_version)
-        task.status = TaskStatus(status)
+        now = utcnow()
+        apply_status_change(task, TaskStatus(status), source="set_status",
+                            now=now, project_slug=slug)
         if has_note:
             task.status_note = note
         if task.status == TaskStatus.done:
-            task.completed_at = utcnow()
+            task.completed_at = now
         task.version += 1
         db.session.flush()
         dto = _task_dto(task)
@@ -1178,7 +1239,11 @@ class PostgresBackend:
             # ``version`` and records a change entry like every other task
             # mutation. Re-adding an EXISTING supersedes edge leaves the
             # destination untouched on both backends.
-            dst.status = TaskStatus.superseded
+            # STATUSLOG-2: the destination's interval, under its row lock and
+            # before its version bump; a destination already superseded (by
+            # another source) changes no status and writes none.
+            apply_status_change(dst, TaskStatus.superseded, source="supersede",
+                                now=utcnow(), project_slug=slug)
             dst.superseded_by_task_id = src.id
             dst.owner = None
             dst.lease_expires_at = None
@@ -1915,6 +1980,35 @@ class PostgresBackend:
                 if len(batch) < _ITER_BATCH:
                     break
                 last_id = batch[-1][0].id
+
+    # ----- status intervals (STATUSLOG-2; contract on StorageBackend) ----
+    def list_status_intervals(self, slug: str, *, start, end) -> list[StatusIntervalDTO]:
+        project = self._project(slug)
+        rows = db.session.execute(
+            sa.select(StatusInterval).where(
+                StatusInterval.project_id == project.id,
+                StatusInterval.left_at >= start,
+                StatusInterval.entered_at <= end,
+            ).order_by(StatusInterval.left_at, StatusInterval.task_public_id,
+                       StatusInterval.task_version)
+        ).scalars().all()
+        return [_status_interval_dto(r) for r in rows]
+
+    def list_task_status_intervals(self, slug: str,
+                                   task_pubid: str) -> list[StatusIntervalDTO]:
+        project = self._project(slug)
+        # The DynamoDB key layer accepts only a canonical uuid; anything else
+        # has no history there, so it has none here either (and a non-uuid
+        # would be a DataError against the UUID column).
+        if not SC.is_trackable(task_pubid):
+            return []
+        rows = db.session.execute(
+            sa.select(StatusInterval).where(
+                StatusInterval.project_id == project.id,
+                StatusInterval.task_public_id == task_pubid,
+            ).order_by(StatusInterval.entered_at, StatusInterval.task_version)
+        ).scalars().all()
+        return [_status_interval_dto(r) for r in rows]
 
     def list_decisions(self, slug: str) -> list[DecisionDTO]:
         project = self._project(slug)

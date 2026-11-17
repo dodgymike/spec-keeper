@@ -17,6 +17,7 @@ from datetime import timedelta
 
 import sqlalchemy as sa
 from flask import current_app
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload
 
@@ -31,6 +32,7 @@ from .models import (
     Priority,
     RESERVATION_VALUE_UQ,
     Reservation,
+    StatusInterval,
     Tag,
     Task,
     TaskStatus,
@@ -40,7 +42,8 @@ from .models import (
 from .specmd import ParsedSpec, validate_doc_task, validate_parsed_task
 from .storage.base import RESERVE_OCCUPIED_MAX_ATTEMPTS, reserve_occupied_message
 from .storage.changelog import CHANGELOG_NAMESPACE
-from .storage.errors import Conflict
+from .storage import status_clock as SC
+from .storage.errors import Conflict, VersionConflict
 from .storage.locks import LOCK_FENCE_NAMESPACE
 
 
@@ -231,6 +234,76 @@ def reserve_number(project_id: int, namespace: str, reserved_by=None,
     raise Conflict(reserve_occupied_message(namespace, RESERVE_OCCUPIED_MAX_ATTEMPTS))
 
 
+def apply_status_change(task: Task, new_status, *, source: str, now,
+                        project_slug: str | None = None,
+                        label_hint: str | None = None) -> None:
+    """Set ``task.status`` and write its status clock + closed interval in the
+    CURRENT transaction (STATUSLOG-2; the contract is ``storage.status_clock``).
+
+    Call it with the task row LOCKED (every caller holds ``FOR UPDATE`` / ``FOR
+    NO KEY UPDATE`` / ``SKIP LOCKED``) and BEFORE bumping ``task.version``: the
+    pre-transition version is the interval's identity. ``new_status=None``
+    closes the open interval for a DELETE (``to_status`` NULL); the caller then
+    deletes the row. A no-op when the status does not change.
+
+    The interval is an ``INSERT ... ON CONFLICT DO NOTHING`` on
+    ``uq_status_intervals_task_version``: a second interval for the same
+    ``(task, version)`` means another writer already transitioned FROM this
+    version, i.e. what we read is stale, so roll back and 412 rather than 500."""
+    upd = SC.transition(
+        project=project_slug or str(task.project_id), task_pubid=task.public_id,
+        epic_key=task_epic_key(task),
+        from_status=task.status, to_status=new_status,
+        task_version=task.version, entered_at=task.status_entered_at,
+        entered_status=task.status_entered_status, seconds=task.status_seconds,
+        now=now, source=source, actor=SC.current_actor(label_hint))
+    if new_status is not None:
+        task.status = TaskStatus(new_status)
+    if upd is None:
+        return
+    if new_status is not None:
+        task.status_entered_at = upd.status_entered_at
+        task.status_entered_status = upd.status_entered_status
+        task.status_seconds = upd.status_seconds
+    if upd.interval is not None:
+        insert_status_interval(task.project_id,
+                               None if new_status is None else task.id,
+                               upd.interval)
+
+
+def task_epic_key(task: Task) -> str | None:
+    """The task's epic key, read by id rather than through ``task.epic``:
+    loading the relationship would leave it stale for a PATCH that then moves
+    the task to another epic."""
+    if task.epic_id is None:
+        return None
+    return db.session.execute(sa.select(Epic.key).where(
+        Epic.id == task.epic_id)).scalar_one_or_none()
+
+
+def insert_status_interval(project_id: int, task_id: int | None, iv) -> None:
+    """Write one closed interval (a ``StatusIntervalDTO``) in the current
+    transaction; see ``apply_status_change`` for the conflict mapping.
+    ``task_id`` is None for a DELETE's interval: the row is about to go, and the
+    FK would set it NULL anyway."""
+    row = db.session.execute(
+        pg_insert(StatusInterval).values(
+            project_id=project_id, task_public_id=iv.task_pubid, task_id=task_id,
+            epic_key=iv.epic_key, status=iv.status, entered_at=iv.entered_at,
+            left_at=iv.left_at, to_status=iv.to_status, actor_sub=iv.actor_sub,
+            actor_label=iv.actor_label, source=iv.source,
+            task_version=iv.task_version,
+        ).on_conflict_do_nothing(
+            constraint="uq_status_intervals_task_version",
+        ).returning(StatusInterval.id)
+    ).first()
+    if row is None:
+        db.session.rollback()
+        raise VersionConflict(
+            "Version conflict: this task already changed status from "
+            f"v{iv.task_version}. Re-read and retry.")
+
+
 def _priority_sql_order():
     """SQL ORDER BY fragment: P0..P3 first (in order), NULL priority last."""
     return sa.case(
@@ -245,7 +318,8 @@ def _priority_sql_order():
 def claim_next_task(project_id: int, agent: str, epic_id=None,
                     priority_max: Priority | None = None,
                     component: str | None = None,
-                    lease_ttl: int | None = None) -> Task | None:
+                    lease_ttl: int | None = None,
+                    project_slug: str | None = None) -> Task | None:
     """Atomically claim the next claimable (todo) task. Returns the task, or
     None if none are available. The row is locked with FOR UPDATE SKIP LOCKED
     so concurrent callers never collide."""
@@ -297,7 +371,11 @@ def claim_next_task(project_id: int, agent: str, epic_id=None,
     # first so the one-active-lease invariant holds.
     close_active_lease(task.id, LeaseState.expired)
 
-    task.status = TaskStatus.in_progress
+    # STATUSLOG-2: todo -> in_progress closes the todo interval (under the
+    # SKIP LOCKED row lock, before the version bump). A reclaim keeps the
+    # status at in_progress, so it writes no interval and keeps the clock.
+    apply_status_change(task, TaskStatus.in_progress, source="claim", now=now,
+                        project_slug=project_slug, label_hint=agent)
     task.owner = agent
     task.lease_expires_at = expires
     task.version += 1
@@ -323,6 +401,7 @@ def import_spec(project_id: int, parsed: ParsedSpec) -> dict:
     created_epics = updated_epics = 0
     created_tasks = updated_tasks = unchanged_tasks = 0
     failed: list[dict] = []
+    now = utcnow()
 
     # --- epics: bulk-load existing, upsert in memory -----------------------
     existing_epics = {
@@ -387,12 +466,26 @@ def import_spec(project_id: int, parsed: ParsedSpec) -> dict:
             continue
         deduped[pt.key] = pt
 
+    # Parity with DynamoDB's re-read-and-rebuild (data-reviewer, STATUSLOG-2):
+    # lock the rows this import will CHANGE (as judged on the unlocked read),
+    # re-read them, and let the loop below re-judge them on the locked state,
+    # so a transition committed since the bulk read is seen, not merged with.
+    vanished = _lock_changed(project_id, [
+        existing_tasks[k] for k, pt in deduped.items()
+        if k in existing_tasks and not _task_unchanged(
+            existing_tasks[k], pt, TaskStatus(pt.status),
+            Priority(pt.priority) if pt.priority else None,
+            epics_by_key[pt.epic_key].id if pt.epic_key in epics_by_key else None,
+            list(dict.fromkeys(pt.tags or [])))])
     for key, pt in deduped.items():
         epic_id = epics_by_key[pt.epic_key].id if pt.epic_key in epics_by_key else None
         status = TaskStatus(pt.status)
         priority = Priority(pt.priority) if pt.priority else None
         desired_tags = list(dict.fromkeys(pt.tags or []))
         task = existing_tasks.get(key)
+        if task is not None and task.id in vanished:
+            unchanged_tasks += 1  # deleted since the bulk read: stays deleted
+            continue
         if task is None:
             db.session.add(Task(
                 project_id=project_id, key=pt.key, title=pt.title,
@@ -400,6 +493,7 @@ def import_spec(project_id: int, parsed: ParsedSpec) -> dict:
                 component=pt.component, proof_cmd=pt.proof_cmd,
                 section=pt.section, position=pt.position, epic_id=epic_id,
                 tags=[_tag(k) for k in desired_tags],
+                **_import_clock(None, status, now),
             ))
             created_tasks += 1
         elif _task_unchanged(task, pt, status, priority, epic_id, desired_tags):
@@ -407,7 +501,7 @@ def import_spec(project_id: int, parsed: ParsedSpec) -> dict:
         else:
             task.title = pt.title
             task.description = pt.description
-            task.status = status
+            _import_status(task, status, now)
             task.priority = priority
             task.component = pt.component
             task.proof_cmd = pt.proof_cmd
@@ -415,7 +509,10 @@ def import_spec(project_id: int, parsed: ParsedSpec) -> dict:
             task.position = pt.position
             task.epic_id = epic_id
             task.tags = [_tag(k) for k in desired_tags]
-            task.version += 1
+            # STATUSLOG-7 rider: bump from the STORED row in SQL, not from the
+            # unlocked read above, so a transition committed since that read
+            # can never see its version reused (UNIQUE(task_id, task_version)).
+            task.version = Task.version + 1
             updated_tasks += 1
     db.session.flush()
     return {
@@ -445,6 +542,7 @@ def import_doc(project_id: int, doc: dict) -> dict:
     created_epics = updated_epics = 0
     created_tasks = updated_tasks = unchanged_tasks = 0
     failed: list[dict] = []
+    now = utcnow()
 
     # --- epics: bulk-load existing, upsert by key (epics require a key) -----
     existing_epics = {
@@ -524,6 +622,18 @@ def import_doc(project_id: int, doc: dict) -> dict:
         else:
             keyless_rows.append(t)
 
+    # See import_spec: lock and re-read the rows this import will change.
+    vanished = _lock_changed(project_id, [
+        existing_tasks[pid] for pid, t in deduped.items()
+        if pid in existing_tasks and not _doc_task_unchanged(
+            existing_tasks[pid], t,
+            TaskStatus(t["status"]) if t.get("status") else TaskStatus.todo,
+            Priority(t["priority"]) if t.get("priority") else None,
+            (epics_by_key[t["epic_key"]].id
+             if t.get("epic_key") and t["epic_key"] in epics_by_key else None),
+            t.get("section") or "backlog",
+            t.get("position", 1000.0) if t.get("position") is not None else 1000.0,
+            list(dict.fromkeys(t.get("tags") or [])))])
     for t in list(deduped.values()) + keyless_rows:
         pubid = t.get("public_id") or _uuid()
         epic_key = t.get("epic_key")
@@ -536,6 +646,11 @@ def import_doc(project_id: int, doc: dict) -> dict:
         desired_tags = list(dict.fromkeys(t.get("tags") or []))
 
         task = existing_tasks.get(pubid)
+        if task is not None and task.id in vanished:
+            # Deleted since the bulk read: it stays deleted (never re-created
+            # under its old public_id), counted like DynamoDB counts it.
+            unchanged_tasks += 1
+            continue
         if task is None:
             db.session.add(Task(
                 project_id=project_id, public_id=pubid, key=t.get("key"),
@@ -547,6 +662,7 @@ def import_doc(project_id: int, doc: dict) -> dict:
                 created_at=t.get("created_at") or utcnow(),
                 updated_at=t.get("updated_at") or utcnow(),
                 completed_at=t.get("completed_at"),
+                **_import_clock(None, status, now),
             ))
             created_tasks += 1
         elif _doc_task_unchanged(task, t, status, priority, epic_id, section,
@@ -556,7 +672,7 @@ def import_doc(project_id: int, doc: dict) -> dict:
             task.key = t.get("key")
             task.title = t["title"]
             task.description = t.get("description")
-            task.status = status
+            _import_status(task, status, now)
             task.priority = priority
             task.component = t.get("component")
             task.proof_cmd = t.get("proof_cmd")
@@ -567,7 +683,10 @@ def import_doc(project_id: int, doc: dict) -> dict:
             task.tags = [_tag(k) for k in desired_tags]
             if t.get("completed_at") is not None:
                 task.completed_at = t.get("completed_at")
-            task.version += 1
+            # STATUSLOG-7 rider: bump from the STORED row in SQL, not from the
+            # unlocked read above, so a transition committed since that read
+            # can never see its version reused (UNIQUE(task_id, task_version)).
+            task.version = Task.version + 1
             updated_tasks += 1
     db.session.flush()
     return {
@@ -575,6 +694,50 @@ def import_doc(project_id: int, doc: dict) -> dict:
         "tasks_created": created_tasks, "tasks_updated": updated_tasks,
         "tasks_unchanged": unchanged_tasks, "failed": failed,
     }
+
+
+def _lock_changed(project_id: int, tasks: list) -> set:
+    """Row-lock ``tasks`` (in id order, so two imports cannot deadlock) and
+    refresh them in place from the locked rows. ``FOR NO KEY UPDATE``: it
+    still serialises against every task mutation but not against the
+    ``KEY SHARE`` a supersede's FK check takes. Only the rows being changed
+    are locked, so claim-next (SKIP LOCKED) keeps serving the rest.
+
+    Returns the ids that VANISHED (deleted since the bulk read): the caller
+    skips them -- updating one would be a 0-row UPDATE (StaleDataError, a 500),
+    and the JSON import must not re-create it."""
+    ids = sorted(t.id for t in tasks)
+    if not ids:
+        return set()
+    locked = db.session.execute(
+        sa.select(Task).where(Task.project_id == project_id, Task.id.in_(ids))
+        .order_by(Task.id).with_for_update(key_share=True)
+        .options(selectinload(Task.tags))
+        .execution_options(populate_existing=True)
+    ).scalars().all()
+    return set(ids) - {t.id for t in locked}
+
+
+def _import_clock(task, status, now) -> dict:
+    """Clock columns for an imported task. An import is a restore/sync
+    transport, not a status transition (DECISIONS.md STATUSLOG-7): it writes no
+    interval, and when it sets a status it restarts the clock for that status.
+    Closed time already recorded (``status_seconds``) is kept on an update."""
+    clock = SC.opened(status, now) if task is None else SC.reset(status, now)
+    out = {"status_entered_at": clock.status_entered_at,
+           "status_entered_status": clock.status_entered_status}
+    if task is None:
+        out["status_seconds"] = clock.status_seconds
+    return out
+
+
+def _import_status(task, status, now) -> None:
+    """Set an imported status on an existing task, restarting its clock only
+    when the status actually changes (an unchanged status keeps its clock)."""
+    if task.status != status:
+        for col, val in _import_clock(task, status, now).items():
+            setattr(task, col, val)
+    task.status = status
 
 
 def _doc_task_unchanged(task, t, status, priority, epic_id, section, position,

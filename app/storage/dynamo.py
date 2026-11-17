@@ -54,6 +54,7 @@ from ..models import (
 )
 from . import keys as K
 from . import locks as L
+from . import status_clock as SC
 from .base import (
     RESERVE_AUTOSEED_MAX_ITEMS,
     RESERVE_OCCUPIED_MAX_ATTEMPTS,
@@ -85,6 +86,7 @@ from .dto import (
     ProjectFoldersDTO,
     ProjectNoteDTO,
     ReservationDTO,
+    StatusIntervalDTO,
     TaskDTO,
 )
 from .errors import (
@@ -1092,6 +1094,130 @@ class DynamoBackend:
             slug, base["public_id"], consistent=consistent)
         return self._task_dto(base, commits, notes)
 
+    # ----- tasks: status clock + intervals (STATUSLOG-2) ---------------- #
+    # The writer contract lives in ``status_clock``; these only translate it
+    # to items. Every caller passes the task item AS READ (before changing
+    # it), and writes the interval Put in the SAME TransactWriteItems as a task
+    # write conditioned on ``#v = <that read's version>`` -- the version the
+    # interval records -- so a status change and its interval are
+    # all-or-nothing, and two writers can never both close the same interval.
+    def _status_change(self, slug: str, read: dict, to_status, *, source: str,
+                       now: datetime, label_hint: str | None = None):
+        """``status_clock.transition`` over a task item as read."""
+        return SC.transition(
+            project=slug, task_pubid=read["public_id"],
+            epic_key=read.get("epic_key"),
+            from_status=read["status"], to_status=to_status,
+            task_version=int(_pyify(read["version"])),
+            # Raw, not ``_dt``: the shared contract parses it and degrades a
+            # malformed value to "no clock" instead of raising.
+            entered_at=read.get("status_entered_at"),
+            entered_status=read.get("status_entered_status"),
+            seconds=_pyify(read.get("status_seconds")),
+            now=now, source=source, actor=SC.current_actor(label_hint))
+
+    @staticmethod
+    def _clock_attrs(upd) -> dict:
+        """The task-item clock attributes for a ``ClockUpdate``. Timestamps use
+        ``keys.interval_ts`` (fixed-width UTC); ``status_seconds`` is the whole
+        integer map, rewritten in full."""
+        out = {"status_entered_at": K.interval_ts(upd.status_entered_at),
+               "status_entered_status": TaskStatus(upd.status_entered_status).value}
+        if upd.status_seconds is not None:
+            out["status_seconds"] = {k: int(v) for k, v in upd.status_seconds.items()}
+        return out
+
+    def _interval_item(self, slug: str, project_pubid, iv) -> dict:
+        return {
+            "PK": K.pk(slug),
+            "SK": K.status_interval_sk(iv.left_at, iv.task_pubid, iv.task_version),
+            "type": "status_interval",
+            # Items stranded by an interrupted delete_project must never surface
+            # under a reused slug: readers keep only the current META's id.
+            "project_public_id": project_pubid,
+            "task_pubid": iv.task_pubid, "epic_key": iv.epic_key,
+            "status": TaskStatus(iv.status).value,
+            "entered_at": K.interval_ts(iv.entered_at),
+            "left_at": K.interval_ts(iv.left_at),
+            "to_status": TaskStatus(iv.to_status).value if iv.to_status else None,
+            "actor_sub": iv.actor_sub, "actor_label": iv.actor_label,
+            "source": iv.source, "task_version": int(iv.task_version),
+            "GSI1PK": K.gsi1_status_task_pk(slug, iv.task_pubid),
+            "GSI1SK": K.gsi1_status_task_sk(iv.entered_at, iv.task_version),
+        }
+
+    def _interval_put(self, slug: str, project_pubid, iv) -> dict:
+        """The interval as a ``TransactWriteItems`` Put action. Its condition is
+        defence in depth only: the version-conditioned task write in the same
+        transaction is what guarantees one interval per (task, version)."""
+        return {"Put": {
+            "TableName": self.table_name,
+            "Item": _serialize_for_txn(self._interval_item(slug, project_pubid, iv)),
+            "ConditionExpression": "attribute_not_exists(PK)",
+        }}
+
+    def _interval_tuple(self, slug: str, project_pubid, iv) -> tuple:
+        """The interval for ``_transact`` (``(item, cond, names, values)``)."""
+        return (self._interval_item(slug, project_pubid, iv),
+                "attribute_not_exists(PK)", None, None)
+
+    def _apply_clock(self, slug: str, meta: dict, item: dict, upd) -> list:
+        """Write a ``ClockUpdate`` onto a task item about to be Put, and return
+        the ``_transact`` tuples to add to that Put's transaction (the interval,
+        or nothing). ``upd is None`` (no status change) leaves the clock alone."""
+        if upd is None:
+            return []
+        item.update(self._clock_attrs(upd))
+        if upd.interval is None:
+            return []
+        return [self._interval_tuple(slug, meta.get("public_id"), upd.interval)]
+
+    @staticmethod
+    def _interval_dto(it) -> StatusIntervalDTO:
+        return StatusIntervalDTO(
+            task_pubid=it["task_pubid"], epic_key=it.get("epic_key"),
+            status=TaskStatus(it["status"]),
+            entered_at=_dt(it["entered_at"]), left_at=_dt(it["left_at"]),
+            to_status=TaskStatus(it["to_status"]) if it.get("to_status") else None,
+            actor_sub=it.get("actor_sub"), actor_label=it.get("actor_label"),
+            source=it["source"], task_version=int(_pyify(it["task_version"])))
+
+    def list_status_intervals(self, slug: str, *, start, end) -> list[StatusIntervalDTO]:
+        meta = self._project_item(slug)
+        # Upper bound: the END of the STINT# collection, not ``now``. It reads
+        # the same items as ``now`` would (nothing closes in the future) except
+        # an interval whose ``left_at`` was clamped forward to another server's
+        # clock, which Postgres (``left_at >= start`` only) returns too. Still
+        # bounded: ``STINT#~`` sorts before every ``TASK#`` item. Cost is
+        # O(intervals closed since ``start``), the bound DECISIONS.md STATUSLOG-1
+        # chose over the deep-dive's ``to + MAX_INTERVAL`` (there is no maximum
+        # interval); STATUSLOG-3 / STATUSLOG-9 add paging and a maximum span.
+        lo = K.status_interval_range(start, start)[0]
+        hi = K.status_interval_prefix() + "~"
+        rows = self._query(
+            KeyConditionExpression=Key("PK").eq(K.pk(slug))
+            & Key("SK").between(lo, hi),
+        )
+        end_ts = K.interval_ts(end)
+        return [self._interval_dto(r) for r in rows
+                if r.get("type") == "status_interval"
+                and r.get("project_public_id") == meta.get("public_id")
+                and r["entered_at"] <= end_ts]
+
+    def list_task_status_intervals(self, slug: str,
+                                   task_pubid: str) -> list[StatusIntervalDTO]:
+        meta = self._project_item(slug)
+        if not SC.is_trackable(task_pubid):
+            return []
+        rows = self._query(
+            IndexName=K.GSI1,
+            KeyConditionExpression=Key("GSI1PK").eq(
+                K.gsi1_status_task_pk(slug, task_pubid)),
+        )
+        return [self._interval_dto(r) for r in rows
+                if r.get("type") == "status_interval"
+                and r.get("project_public_id") == meta.get("public_id")]
+
     # ----- tasks: CRUD ------------------------------------------------- #
     def _filtered_sorted_tasks(self, slug: str, flt: dict) -> list[dict]:
         """The WHOLE filtered+sorted (but un-paged) row set for ``list_tasks``.
@@ -1214,7 +1340,8 @@ class DynamoBackend:
             if existing:
                 raise Conflict(f"Task key '{key}' already exists.")
         pubid = _uuid()
-        now = _now_iso()
+        now_dt = _now()
+        now = now_dt.isoformat()
         item = {
             "PK": K.pk(slug), "SK": K.task_sk(pubid), "type": "task",
             "project_slug": slug, "public_id": pubid, "key": key,
@@ -1230,6 +1357,9 @@ class DynamoBackend:
             "tags": tags, "created_by": data.get("created_by"),
             "created_at": now, "updated_at": now, "completed_at": None,
         }
+        # STATUSLOG-2: a new task opens its status clock; creation closes no
+        # interval.
+        item.update(self._clock_attrs(SC.opened(item["status"], now_dt)))
         self._apply_task_gsi(item)
         # Write the task and its change entry all-or-nothing (UI-DELTA). The
         # attribute_not_exists(PK) guard still trips on a (near-impossible) pubid
@@ -1251,7 +1381,7 @@ class DynamoBackend:
 
     def update_task(self, slug: str, ident: str, patch: dict,
                     expected_version: str | None) -> TaskDTO:
-        self._project_item(slug)
+        meta = self._project_item(slug)
         # BOARDS-PRE-8: without If-Match a lost version guard is re-read and
         # retried (Postgres serialises on the row lock instead of 412ing).
         # 39d1ef7d: a retry re-reads by the public_id the first read resolved,
@@ -1265,6 +1395,11 @@ class DynamoBackend:
             cur_v = int(_pyify(base["version"]))
             pins = _unversioned_pins(base)
             _check_version(cur_v, expected_version)
+            now = _now()
+            # STATUSLOG-2: from the item AS READ (old status, old epic).
+            upd = (self._status_change(slug, base, patch["status"], source="patch",
+                                       now=now)
+                   if "status" in patch else None)
             data = dict(patch)
             if "epic_key" in data:
                 ek = data.pop("epic_key")
@@ -1274,14 +1409,16 @@ class DynamoBackend:
             for k, v in data.items():
                 base[k] = v
             base["version"] = cur_v + 1
-            base["updated_at"] = _now_iso()
+            base["updated_at"] = now.isoformat()
+            extra = self._apply_clock(slug, meta, base, upd)
             self._apply_task_gsi(base)
-            self._put_task_versioned_with_change(slug, base, cur_v, pins=pins)
+            self._put_task_versioned_with_change(slug, base, cur_v, pins=pins,
+                                                 extra=extra)
             return self._written_dto(slug, base)
         return self._retry_unguarded(expected_version, _attempt, "task PATCH", slug, ident)
 
     def delete_task(self, slug: str, ident: str) -> None:
-        self._project_item(slug)
+        meta = self._project_item(slug)
         # STATUSLOG-7: the Delete is conditioned on the version just read
         # (strong read), which also requires the item to still exist. A delete
         # that lost to a concurrent write re-reads and retries (bounded, as
@@ -1307,6 +1444,12 @@ class DynamoBackend:
             # never surface as a task.
             seq = self._next_change_seq(slug)
             change = self._change_item(slug, seq, "task", pubid, "delete")
+            # STATUSLOG-2: close the open interval (no to_status) in the same
+            # transaction, at the version the Delete is conditioned on (a
+            # delete does not bump it).
+            upd = self._status_change(slug, base, None, source="delete", now=_now())
+            interval = ([self._interval_put(slug, meta.get("public_id"), upd.interval)]
+                        if upd is not None and upd.interval is not None else [])
             try:
                 self._transact_raw([
                     {"Delete": {
@@ -1320,6 +1463,7 @@ class DynamoBackend:
                     }},
                     {"Put": {"TableName": self.table_name,
                              "Item": _serialize_for_txn(change)}},
+                    *interval,
                 ])
                 break
             except Conflict as exc:
@@ -1495,7 +1639,7 @@ class DynamoBackend:
             "(concurrent updates); retry.")
 
     def _put_task_versioned_with_change(self, slug: str, item: dict, expected: int,
-                                        *, pins: dict):
+                                        *, pins: dict, extra=()):
         """Version-guarded task Put + its change entry in ONE TransactWriteItems
         (UI-DELTA), so the mutation and the change commit all-or-nothing. ``item``
         already carries the bumped version; a lost update (someone else bumped
@@ -1515,6 +1659,9 @@ class DynamoBackend:
             self._transact([
                 (item, cond, names, values),
                 (change, None, None, None),
+                # STATUSLOG-2: the status interval, if this write changes the
+                # status; committed with the version-guarded Put or not at all.
+                *extra,
             ])
         except Conflict as exc:
             raise _GuardLost("Version conflict: re-read and retry.") from exc
@@ -1523,7 +1670,7 @@ class DynamoBackend:
     def claim_next(self, slug: str, agent: str, *, epic=None, priority_max=None,
                    component=None, lease_ttl=None, idempotency_key=None,
                    serialize=None) -> IdempotentOutcome:
-        self._project_item(slug)
+        meta = self._project_item(slug)
         if idempotency_key:
             # Strong read (reliability P3): a fast retry inside replication lag
             # would otherwise miss the record and redo work the transaction's
@@ -1547,7 +1694,8 @@ class DynamoBackend:
         try:
             won = self._claim_candidate(slug, agent, expires, epic=epic,
                                         component=component,
-                                        priority_max=priority_max, idem=idem)
+                                        priority_max=priority_max, idem=idem,
+                                        project_pubid=meta.get("public_id"))
         except _IdemReplay as replay:
             return replay.outcome
         if won is None:
@@ -1561,13 +1709,13 @@ class DynamoBackend:
                         replay_body=stored["response_json"],
                         replay_status=int(stored["status_code"]))
             return IdempotentOutcome()
-        base, dto = won
-        self._emit_event(slug, "claimed", agent=agent,
-                         message=f"{agent} claimed {base.get('key') or base['public_id']}")
+        # The ``claimed`` event is written INSIDE the claim's transaction and
+        # carries ``task_pubid`` (STATUSLOG-2 / deep-dive L6), as on Postgres.
+        _base, dto = won
         return IdempotentOutcome(result=dto)
 
     def _claim_candidate(self, slug, agent, expires, *, epic, component,
-                         priority_max, idem=None):
+                         priority_max, idem=None, project_pubid=None):
         exp_iso = expires.isoformat()
         now_iso = _now_iso()
 
@@ -1594,6 +1742,7 @@ class DynamoBackend:
                       "AND #status = :cur",
             values={":cur": "todo"},
             forward=True, idem=idem, transient=transient,
+            project_pubid=project_pubid,
         )
         if won is not None:
             return won
@@ -1613,6 +1762,7 @@ class DynamoBackend:
             condition="#status = :cur AND lease_expires_at < :now",
             values={":cur": "in_progress", ":now": now_iso},
             forward=True, idem=idem, transient=transient,
+            project_pubid=project_pubid,
         )
         if won is None and transient:
             # Reliability P2: at least one candidate was left unresolved by
@@ -1627,7 +1777,7 @@ class DynamoBackend:
 
     def _try_claim_partition(self, slug, *, status, agent, exp_iso, extra_filter,
                              condition, values, forward, idem=None,
-                             transient=None):
+                             transient=None, project_pubid=None):
         """Claim the first winnable candidate of one GSI1 status partition.
 
         Returns ``(won_base, dto)`` or ``None``; raises ``_IdemReplay`` when
@@ -1694,6 +1844,31 @@ class DynamoBackend:
                     # this very version: genuinely not winnable -> next candidate.
                     break
                 vals = dict(base_values)
+                # STATUSLOG-2: one clock per attempt, for updated_at, the
+                # interval and the new status clock. todo -> in_progress closes
+                # the todo interval; a reclaim (in_progress already) closes none
+                # and keeps its clock. Pinned to ``cur_v`` like the claim.
+                now = _now()
+                vals[":now2"] = now.isoformat()
+                clock = self._status_change(slug, fresh, TaskStatus.in_progress,
+                                            source="claim", now=now,
+                                            label_hint=agent)
+                clock_attrs = self._clock_attrs(clock) if clock is not None else {}
+                attempt_upd = upd
+                if clock_attrs:
+                    # Fail loudly if the base expression is ever reworded, rather
+                    # than silently dropping the clock while writing the interval.
+                    assert upd.count(" ADD #v :one") == 1, upd
+                    attempt_upd = upd.replace(
+                        " ADD #v :one",
+                        ", status_entered_at = :sea, status_entered_status = :ses"
+                        + (", status_seconds = :sss"
+                           if "status_seconds" in clock_attrs else "")
+                        + " ADD #v :one")
+                    vals[":sea"] = clock_attrs["status_entered_at"]
+                    vals[":ses"] = clock_attrs["status_entered_status"]
+                    if "status_seconds" in clock_attrs:
+                        vals[":sss"] = clock_attrs["status_seconds"]
                 vals[":g1pk"] = K.gsi1_status_pk(slug, "in_progress")
                 vals[":g2pk"] = K.gsi2_owner_pk(slug, agent)
                 vals[":g2sk"] = K.gsi2_sk(pubid)
@@ -1713,6 +1888,7 @@ class DynamoBackend:
                 won_base["lease_expires_at"] = exp_iso
                 won_base["updated_at"] = vals[":now2"]
                 won_base["version"] = cur_v + 1
+                won_base.update(clock_attrs)
                 dto = (self._task_dto(won_base, commits, notes)
                        if idem is not None else None)
                 change = self._change_item(
@@ -1723,7 +1899,7 @@ class DynamoBackend:
                         "TableName": self.table_name,
                         "Key": {"PK": _ser.serialize(K.pk(slug)),
                                 "SK": _ser.serialize(K.task_sk(pubid))},
-                        "UpdateExpression": upd,
+                        "UpdateExpression": attempt_upd,
                         "ConditionExpression": pinned_condition,
                         "ExpressionAttributeNames": names,
                         "ExpressionAttributeValues": {
@@ -1736,6 +1912,19 @@ class DynamoBackend:
                     key, serialize = idem
                     actions.extend(self._idem_put_actions(
                         slug, "claim-next", key, serialize(dto), 200))
+                # AFTER the idempotency actions, whose main record must stay at
+                # index 2: the claimed event (deep-dive L6: inside the claim's
+                # transaction, with task_pubid) and the closed interval.
+                display = fresh.get("key") or pubid
+                actions.append({"Put": {
+                    "TableName": self.table_name,
+                    "Item": _serialize_for_txn(self._event_item(
+                        slug, "claimed", now.isoformat(), _uuid(), agent=agent,
+                        message=f"{agent} claimed {display}",
+                        task_pubid=pubid, task_key=fresh.get("key")))}})
+                if clock is not None and clock.interval is not None:
+                    actions.append(self._interval_put(slug, project_pubid,
+                                                      clock.interval))
                 try:
                     self._transact_raw(actions)
                 except Conflict as exc:
@@ -1792,13 +1981,13 @@ class DynamoBackend:
         serialises on the row lock), so its caller gets 200. A stale If-Match
         is still 412, and a finished task or another owner still 409, both
         decided from the fresh re-read each time."""
-        self._project_item(slug)
+        meta = self._project_item(slug)
         terminal = tuple(s.value for s in TERMINAL_STATUSES)
         target = ident
         for attempt in range(_UNGUARDED_ATTEMPTS):
             done, target = self._complete_attempt(
                 slug, target, data, expected_version, agent=agent,
-                terminal=terminal)
+                terminal=terminal, meta=meta)
             if done is not None:
                 return done
             if attempt + 1 < _UNGUARDED_ATTEMPTS:
@@ -1810,7 +1999,7 @@ class DynamoBackend:
             "attempts (concurrent updates); retry.")
 
     def _complete_attempt(self, slug, target, data, expected_version, *, agent,
-                          terminal):
+                          terminal, meta):
         """ONE read + guarded TransactWriteItems of ``complete_task``.
 
         Returns ``(dto, pubid)`` on success, ``(None, pubid)`` when the write
@@ -1827,14 +2016,27 @@ class DynamoBackend:
         # another writer changed without a version bump (a Jira write-back, a
         # cleared ``superseded_by``); pin them as read.
         pins = _unversioned_pins(base)
+        # STATUSLOG-2: computed HERE, from THIS attempt's read, so a retried
+        # completion records the status and version it actually committed
+        # from (the interval rides this attempt's guarded transaction:
+        # ``#v = :expected`` below is the version it records). One clock for
+        # completed_at and the interval. A terminal task fails the guard, so
+        # this always closes the interval of a non-done status when it commits.
+        now = _now()
+        # The label is the agent that says it IS the completer, never
+        # ``on_behalf_of`` (which names the owner, not the caller).
+        upd = self._status_change(slug, base, TaskStatus.done, source="complete",
+                                  now=now, label_hint=data.get("agent") or None)
+
         base["status"] = TaskStatus.done.value
-        base["completed_at"] = _now_iso()
-        base["updated_at"] = _now_iso()
+        base["completed_at"] = now.isoformat()
+        base["updated_at"] = now.isoformat()
         base["lease_expires_at"] = None
         base["owner"] = None
         if data.get("proof_cmd"):
             base["proof_cmd"] = data["proof_cmd"]
         base["version"] = cur_v + 1
+        interval_puts = self._apply_clock(slug, meta, base, upd)
         self._apply_task_gsi(base)
 
         # THE guard, folded into the same conditional Put as the version
@@ -1888,7 +2090,6 @@ class DynamoBackend:
                  "created_at": _now_iso()},
                 None, None, None,
             ))
-        now = _now()
         ts = now.isoformat()
         uid = _uuid()
         payload = {k: v for k, v in data.items() if v}
@@ -1911,6 +2112,7 @@ class DynamoBackend:
                               task_snapshot(self._task_dto(base))),
             None, None, None,
         ))
+        puts.extend(interval_puts)
         try:
             self._transact(puts)
         except Conflict as exc:
@@ -1959,7 +2161,7 @@ class DynamoBackend:
 
     def release_task(self, slug: str, ident: str, reset_to: str,
                      expected_version: str | None = None) -> TaskDTO:
-        self._project_item(slug)
+        meta = self._project_item(slug)
         terminal = tuple(t.value for t in TERMINAL_STATUSES)
         # BOARDS-PRE-8: without If-Match a lost version guard is re-read and
         # retried (Postgres serialises on the row lock instead of 412ing).
@@ -1981,13 +2183,20 @@ class DynamoBackend:
             if base.get("status") in terminal:
                 raise AlreadyComplete.for_release(
                     base.get("key") or base["public_id"], status=base["status"])
+            # STATUSLOG-2: a release that changes the status closes the old
+            # interval (a board take-over with reset_to=in_progress is a human
+            # move INTO in_progress, BOARDUI-6); reset_to == status writes none.
+            now = _now()
+            upd = self._status_change(slug, base, reset_to, source="release", now=now)
             base["status"] = TaskStatus(reset_to).value
             base["owner"] = None
             base["lease_expires_at"] = None
             base["version"] = cur_v + 1
-            base["updated_at"] = _now_iso()
+            base["updated_at"] = now.isoformat()
+            extra = self._apply_clock(slug, meta, base, upd)
             self._apply_task_gsi(base)
-            self._put_task_versioned_with_change(slug, base, cur_v, pins=pins)
+            self._put_task_versioned_with_change(slug, base, cur_v, pins=pins,
+                                                 extra=extra)
             return self._written_dto(slug, base)
         return self._retry_unguarded(expected_version, _attempt, "task release", slug, ident)
 
@@ -2077,7 +2286,7 @@ class DynamoBackend:
 
     def set_status(self, slug: str, ident: str, status: str, note, has_note: bool,
                    expected_version: str | None) -> TaskDTO:
-        self._project_item(slug)
+        meta = self._project_item(slug)
         # BOARDS-PRE-8: without If-Match a lost version guard is re-read and
         # retried (Postgres serialises on the row lock instead of 412ing).
         # 39d1ef7d: a retry re-reads by the public_id the first read resolved,
@@ -2091,15 +2300,19 @@ class DynamoBackend:
             cur_v = int(_pyify(base["version"]))
             pins = _unversioned_pins(base)
             _check_version(cur_v, expected_version)
+            now = _now()
+            upd = self._status_change(slug, base, status, source="set_status", now=now)
             base["status"] = TaskStatus(status).value
             if has_note:
                 base["status_note"] = note
             if base["status"] == TaskStatus.done.value:
-                base["completed_at"] = _now_iso()
+                base["completed_at"] = now.isoformat()
             base["version"] = cur_v + 1
-            base["updated_at"] = _now_iso()
+            base["updated_at"] = now.isoformat()
+            extra = self._apply_clock(slug, meta, base, upd)
             self._apply_task_gsi(base)
-            self._put_task_versioned_with_change(slug, base, cur_v, pins=pins)
+            self._put_task_versioned_with_change(slug, base, cur_v, pins=pins,
+                                                 extra=extra)
             return self._written_dto(slug, base)
         return self._retry_unguarded(expected_version, _attempt, "task status", slug, ident)
 
@@ -2158,7 +2371,7 @@ class DynamoBackend:
         return self._note_dto(note_item)
 
     def add_relation(self, slug: str, ident: str, target: str, kind: str) -> str:
-        self._project_item(slug)
+        meta = self._project_item(slug)
         kind_enum = RelationKind(kind)
         # BOARDS-PRE-4: a ``supersedes`` flip is version-guarded on the
         # destination, and the request carries no If-Match, so losing that guard
@@ -2170,7 +2383,8 @@ class DynamoBackend:
         # destination no-op, so a client retry is safe.
         for attempt in range(_RELATION_FLIP_ATTEMPTS):
             try:
-                return self._add_relation_once(slug, ident, target, kind_enum)
+                return self._add_relation_once(slug, ident, target, kind_enum,
+                                               project_pubid=meta.get("public_id"))
             except _DstFlipLost:
                 if attempt + 1 < _RELATION_FLIP_ATTEMPTS:
                     _txn_backoff(attempt)  # jittered, so racers de-synchronise
@@ -2181,7 +2395,7 @@ class DynamoBackend:
             f"{_RELATION_FLIP_ATTEMPTS} attempts (concurrent updates); retry.")
 
     def _add_relation_once(self, slug: str, ident: str, target: str,
-                           kind_enum: RelationKind) -> str:
+                           kind_enum: RelationKind, *, project_pubid=None) -> str:
         src = self._get_task_base(slug, ident, consistent=True)
         dst = self._get_task_base(slug, target, consistent=True)
         created = _now_iso()
@@ -2229,12 +2443,19 @@ class DynamoBackend:
             self._transact(edge + [(change, None, None, None)])
             return f"{src_disp} {kind_enum.value} {dst_disp}"
         cur_v = int(_pyify(dst["version"]))
+        # STATUSLOG-2: the destination's interval, from its item as read and
+        # pinned to ``cur_v`` by the guarded Put below; a destination already
+        # superseded (by another source) changes no status and writes none.
+        now = _now()
+        clock = self._status_change(slug, dst, TaskStatus.superseded,
+                                    source="supersede", now=now)
         dst["status"] = TaskStatus.superseded.value
         dst["superseded_by"] = src["public_id"]
         dst["version"] = cur_v + 1
-        dst["updated_at"] = _now_iso()
+        dst["updated_at"] = now.isoformat()
         dst["owner"] = None
         dst["lease_expires_at"] = None
+        dst_interval = self._apply_clock(slug, {"public_id": project_pubid}, dst, clock)
         self._apply_task_gsi(dst)
         dst_seq = self._next_change_seq(slug)
         dst_change = self._change_item(
@@ -2246,6 +2467,7 @@ class DynamoBackend:
             (dst, "#v = :expected", {"#v": "version"}, {":expected": cur_v}),
             (change, None, None, None),
             (dst_change, None, None, None),
+            *dst_interval,
         ]
         dst_idx = next(i for i, p in enumerate(puts) if p[0] is dst)
         try:
@@ -3666,7 +3888,8 @@ class DynamoBackend:
         created_epics = updated_epics = 0
         created_tasks = updated_tasks = unchanged_tasks = 0
         failed: list[dict] = []
-        now = _now_iso()
+        now_dt = _now()
+        now = now_dt.isoformat()
 
         # --- epics: bulk-load existing partition, upsert, batch-write ------
         existing_epics = {
@@ -3697,6 +3920,10 @@ class DynamoBackend:
                 KeyConditionExpression=Key("PK").eq(K.pk(slug))
                 & Key("SK").begins_with("TASK#"),
                 FilterExpression=Attr("type").eq("task"),
+                # Strong (reliability-reviewer): a re-sent import after a 503
+                # must see the tasks the first attempt created, or it re-creates
+                # them at version 1 and a later interval reuses a version.
+                ConsistentRead=True,
             ) if it.get("key")
         }
         # De-duplicate within this import by key (last wins), mirroring the old
@@ -3712,6 +3939,7 @@ class DynamoBackend:
             deduped[pt.key] = pt
 
         task_writes = []
+        task_updates = []
         for key, pt in deduped.items():
             # De-duplicate parsed tags (order-preserving) to match the Postgres
             # many-to-many, which holds each (task, tag) association only once.
@@ -3729,23 +3957,27 @@ class DynamoBackend:
                     "section": pt.section, "owner": None, "lease_expires_at": None,
                     "position": pt.position, "version": 1, "tags": desired_tags,
                     "created_at": now, "updated_at": now, "completed_at": None,
+                    **self._clock_attrs(SC.opened(pt.status, now_dt)),
                 }
                 created_tasks += 1
             elif self._task_item_unchanged(existing, pt):
                 unchanged_tasks += 1  # no write, no version bump
                 continue
             else:
-                item = existing
-                item.update({
-                    "epic_key": pt.epic_key, "title": pt.title,
-                    "description": pt.description, "status": pt.status,
-                    "priority": pt.priority, "component": pt.component,
-                    "proof_cmd": pt.proof_cmd, "section": pt.section,
-                    "position": pt.position, "tags": desired_tags,
-                    "updated_at": now,
-                    "version": int(_pyify(item.get("version", 1))) + 1,
-                })
+                def _build(read, pt=pt, desired_tags=desired_tags):
+                    if self._task_item_unchanged(read, pt):
+                        return None
+                    return self._import_updated_item(read, {
+                        "epic_key": pt.epic_key, "title": pt.title,
+                        "description": pt.description, "status": pt.status,
+                        "priority": pt.priority, "component": pt.component,
+                        "proof_cmd": pt.proof_cmd, "section": pt.section,
+                        "position": pt.position, "tags": desired_tags,
+                        "updated_at": now,
+                    }, now_dt)
+                task_updates.append((existing, _build))
                 updated_tasks += 1
+                continue
             self._apply_task_gsi(item)
             task_writes.append(item)
 
@@ -3754,11 +3986,82 @@ class DynamoBackend:
                 bw.put_item(Item=_strip_none(_ddbify(item)))
             for item in task_writes:
                 bw.put_item(Item=_strip_none(_ddbify(item)))
+        moved = self._import_put_updates(task_updates)
+        updated_tasks -= moved
+        unchanged_tasks += moved
         return {
             "epics_created": created_epics, "epics_updated": updated_epics,
             "tasks_created": created_tasks, "tasks_updated": updated_tasks,
             "tasks_unchanged": unchanged_tasks, "failed": failed,
         }
+
+    def _import_updated_item(self, read: dict, fields: dict, now: datetime) -> dict:
+        """An existing task item as an import rewrites it: ``fields`` applied,
+        ``version`` bumped from the item AS READ (the write below is conditioned
+        on it), and the status clock restarted when the status changes (an
+        import writes no interval; DECISIONS.md STATUSLOG-7)."""
+        item = dict(read)
+        item.update(fields)
+        item["version"] = int(_pyify(read.get("version", 1))) + 1
+        if read.get("status") != item.get("status"):
+            item.update(self._clock_attrs(SC.reset(item["status"], now)))
+        self._apply_task_gsi(item)
+        return item
+
+    def _import_put_updates(self, updates) -> int:
+        """Write import UPDATES of existing tasks, each a Put conditioned on the
+        version it was built from (STATUSLOG-7 rider): an unconditioned
+        read-then-+1 could move a task's version BACKWARDS past a transition
+        committed since the import's read, so the next transition would record
+        an interval at a version already used. A lost condition re-reads the
+        item and rebuilds it (bounded, like BOARDS-PRE-8); a task deleted in the
+        meantime stays deleted. Created tasks stay batched. Returns how many
+        updates turned out unnecessary or impossible on a re-read (counted
+        unchanged, as Postgres counts them)."""
+        became_unchanged = 0
+        for read, build in updates:
+            for attempt in range(_UNGUARDED_ATTEMPTS):
+                item = build(read)
+                if item is None:
+                    became_unchanged += 1
+                    break
+                try:
+                    if "version" in read:
+                        # 39d1ef7d: also pin the attributes other writers change
+                        # without a version bump (a lease renewal, a Jira
+                        # write-back), so this full-item Put cannot undo them.
+                        cond, names, values = _pinned_condition(
+                            int(_pyify(read["version"])), _unversioned_pins(read))
+                        self.table.put_item(
+                            Item=_strip_none(_ddbify(item)),
+                            ConditionExpression=cond,
+                            ExpressionAttributeNames=names,
+                            ExpressionAttributeValues=_ddbify(values))
+                    else:
+                        self._put(item, Attr("version").not_exists())
+                    break
+                except ClientError as exc:
+                    code = exc.response.get("Error", {}).get("Code", "")
+                    # A lost condition, or a transaction (claim, complete,
+                    # PATCH) in flight on this item: both re-read and retry.
+                    if not (_is_conditional(exc)
+                            or code == "TransactionConflictException"):
+                        raise BackendUnavailable(str(exc)) from exc
+                except BotoCoreError as exc:  # pragma: no cover - infra
+                    raise BackendUnavailable(str(exc)) from exc
+                read = self._get(read["PK"], read["SK"], consistent=True)
+                if read is None:
+                    # Deleted since the import's read: it stays deleted and,
+                    # as on Postgres, is counted unchanged (nothing written).
+                    became_unchanged += 1
+                    break
+                if attempt + 1 < _UNGUARDED_ATTEMPTS:
+                    _txn_backoff(attempt)
+            else:
+                raise BackendUnavailable(
+                    f"Import of task {item.get('public_id')!r} did not commit after "
+                    f"{_UNGUARDED_ATTEMPTS} attempts (concurrent updates); retry.")
+        return became_unchanged
 
     @staticmethod
     def _task_item_unchanged(existing: dict, pt) -> bool:
@@ -3870,7 +4173,8 @@ class DynamoBackend:
         created_epics = updated_epics = 0
         created_tasks = updated_tasks = unchanged_tasks = 0
         failed: list[dict] = []
-        now = _now_iso()
+        now_dt = _now()
+        now = now_dt.isoformat()
 
         # --- epics: bulk-load existing partition, upsert by key ------------
         existing_epics = {
@@ -3916,6 +4220,7 @@ class DynamoBackend:
                 KeyConditionExpression=Key("PK").eq(K.pk(slug))
                 & Key("SK").begins_with("TASK#"),
                 FilterExpression=Attr("type").eq("task"),
+                ConsistentRead=True,      # see import_spec
             )
         }
         # De-duplicate within this import by public_id (last wins), parity with
@@ -3941,6 +4246,7 @@ class DynamoBackend:
                 keyless_rows.append(t)
 
         task_writes = []
+        task_updates = []
         for t in list(deduped.values()) + keyless_rows:
             pubid = t.get("public_id") or _uuid()
             section = t.get("section") or "backlog"
@@ -3962,6 +4268,7 @@ class DynamoBackend:
                     "created_at": _iso(t.get("created_at")) or now,
                     "updated_at": _iso(t.get("updated_at")) or now,
                     "completed_at": _iso(t.get("completed_at")),
+                    **self._clock_attrs(SC.opened(t.get("status") or "todo", now_dt)),
                 }
                 created_tasks += 1
             elif self._doc_item_unchanged(existing, t, section, position, desired_tags):
@@ -3971,21 +4278,28 @@ class DynamoBackend:
                 # STATUSLOG-5: deliberately keeps a legacy item's own public_id
                 # spelling — its SK and its child rows (notes, commits, edges)
                 # are keyed on it; rewriting it would orphan them.
-                item = existing
-                item.update({
-                    "key": t.get("key"), "epic_key": t.get("epic_key"),
-                    "title": t["title"], "description": t.get("description"),
-                    "status": t.get("status") or "todo",
-                    "priority": t.get("priority"), "component": t.get("component"),
-                    "proof_cmd": t.get("proof_cmd"),
-                    "status_note": t.get("status_note"), "section": section,
-                    "position": position, "tags": desired_tags,
-                    "updated_at": now,
-                    "version": int(_pyify(item.get("version", 1))) + 1,
-                })
-                if t.get("completed_at") is not None:
-                    item["completed_at"] = _iso(t.get("completed_at"))
+                def _build(read, t=t, section=section, position=position,
+                           desired_tags=desired_tags):
+                    if self._doc_item_unchanged(read, t, section, position,
+                                                desired_tags):
+                        return None
+                    fields = {
+                        "key": t.get("key"), "epic_key": t.get("epic_key"),
+                        "title": t["title"], "description": t.get("description"),
+                        "status": t.get("status") or "todo",
+                        "priority": t.get("priority"),
+                        "component": t.get("component"),
+                        "proof_cmd": t.get("proof_cmd"),
+                        "status_note": t.get("status_note"), "section": section,
+                        "position": position, "tags": desired_tags,
+                        "updated_at": now,
+                    }
+                    if t.get("completed_at") is not None:
+                        fields["completed_at"] = _iso(t.get("completed_at"))
+                    return self._import_updated_item(read, fields, now_dt)
+                task_updates.append((existing, _build))
                 updated_tasks += 1
+                continue
             self._apply_task_gsi(item)
             task_writes.append(item)
 
@@ -3994,6 +4308,9 @@ class DynamoBackend:
                 bw.put_item(Item=_strip_none(_ddbify(item)))
             for item in task_writes:
                 bw.put_item(Item=_strip_none(_ddbify(item)))
+        moved = self._import_put_updates(task_updates)
+        updated_tasks -= moved
+        unchanged_tasks += moved
         return {
             "epics_created": created_epics, "epics_updated": updated_epics,
             "tasks_created": created_tasks, "tasks_updated": updated_tasks,

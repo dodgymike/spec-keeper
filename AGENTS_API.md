@@ -964,6 +964,8 @@ curl -s -H 'Content-Type: application/json' \
 ```
 Statuses: `todo`, `in_progress`, `blocked`, `deferred`, `done`, `superseded`, `cancelled`.
 
+Time spent in each status is recorded server-side, from the server clock, in the same transaction as every status change (claim, complete, release, `POST .../status`, `PATCH` of `status`, supersede, delete); the actor is taken from the verified token, never from the request body. The read API is STATUSLOG-3 and is not shipped yet; import records no intervals (it restarts the status clock).
+
 ## Migrate a SPEC.md in and out (round-trip)
 
 Adopt incrementally: import an existing `SPEC.md`, run file-and-server in parallel, then go
@@ -1071,8 +1073,14 @@ curl -s -X POST $B/projects/corsearch/import \
   entry), and on DynamoDB a task stored before this change under a non-canonical id is still matched and
   updated in place.
 - Same structured `{total,created,updated,unchanged,failed}` result, same **207**-on-`failed`, same
-  **413** body cap, same **batched** write path (Postgres bulk upsert / DynamoDB `BatchWriteItem`),
-  identical on both backends.
+  **413** body cap, same **batched** write path for created tasks (Postgres bulk upsert / DynamoDB
+  `BatchWriteItem`), identical on both backends; updated tasks on DynamoDB, see the next bullet.
+- **DynamoDB writes updated tasks one at a time.** An import that *updates* existing tasks writes each
+  one with a version condition, re-reading and retrying if the task changed concurrently; created tasks
+  are still batched. Under sustained concurrent writes to the same task it can return a retry-safe
+  **503** (`Import of task ... did not commit after N attempts`) — re-send the same document. Because
+  updated tasks go one request each, a large re-import with many changed tasks is slower on DynamoDB
+  (STATUSLOG-2).
 - **Runtime state is excluded** by design: `owner`, `lease_expires_at` and the optimistic-lock
   `version` are not carried — a fresh import starts each task unowned at `version` 1. Epics dedup on
   their `key` (their `public_id` is minted fresh on import). Because a task's `public_id` is globally
@@ -1108,6 +1116,10 @@ derives it from the task's `public_id` (not the internal integer surrogate), and
 the `task_pubid` stored on the event item. The old integer `task_id` field was removed: it was a
 Postgres-only surrogate that was always `null` on DynamoDB and was never a stable cross-backend
 pointer.
+
+The `claimed` event written by `claim-next` carries the claimed task's `public_id` on both backends, so
+`GET /events?task=<key or id>` returns it on DynamoDB as well as Postgres. On DynamoDB it is committed in
+the claim's own transaction, so a claim can no longer exist without its event (STATUSLOG-2).
 
 ```bash
 # Free-form note:
