@@ -574,12 +574,12 @@ def test_dynamodb_retried_complete_records_the_state_it_committed_from(
     real = storage._transact
     fired = []
 
-    def racing(puts):
+    def racing(puts, raw=()):
         if not fired:
             fired.append(1)
             # Lands between complete's read and its write.
             storage.set_status(SLUG, "MG-1", "blocked", None, False, None)
-        return real(puts)
+        return real(puts, raw)
 
     monkeypatch.setattr(storage, "_transact", racing)
     r = client.post(f"{BASE}/MG-1/complete", json={})

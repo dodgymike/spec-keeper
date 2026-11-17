@@ -410,7 +410,7 @@ class DynamoBackend:
                 return items[:n]
             kwargs["ExclusiveStartKey"] = lek
 
-    def _transact(self, puts):
+    def _transact(self, puts, raw=()):
         """``TransactWriteItems`` of Put actions.
 
         ``puts`` is a list of (item, condition_expr, names, values) tuples where
@@ -418,6 +418,13 @@ class DynamoBackend:
         ExpressionAttributeNames, values is a plain-python dict of
         ExpressionAttributeValues (serialised here).
         """
+        self._transact_raw([*self._put_actions(puts), *raw])
+
+    def _put_actions(self, puts) -> list:
+        """``_transact``'s ``(item, cond, names, values)`` tuples as raw Put
+        actions. ``_transact``'s ``raw`` (pre-built Update/Delete/ConditionCheck
+        actions, TIME-5's timer actions) follows them in the same transaction,
+        so a caller's indexes into ``puts`` still classify a cancellation."""
         actions = []
         for item, cond, names, values in puts:
             put = {"TableName": self.table_name, "Item": _serialize_for_txn(item)}
@@ -430,7 +437,7 @@ class DynamoBackend:
                     k: _ser.serialize(_ddbify(v)) for k, v in values.items()
                 }
             actions.append({"Put": put})
-        self._transact_raw(actions)
+        return actions
 
     def _transact_raw(self, actions):
         """``TransactWriteItems`` of pre-built action dicts (Put/Update/Delete).
@@ -2035,75 +2042,23 @@ class DynamoBackend:
                 raise Conflict(f"Task is '{task['status']}'; a finished task "
                                "cannot be timed.")
             at = T.now()
-            sent, running, rslug, stale_check = self._sentinel_state(sub)
-            actions: list = []
-            truns: dict[tuple, list] = {}   # (slug, task) -> [read, pid, runners]
-            sentinel_cond = "attribute_not_exists(PK)"
-            sentinel_vals: dict = {}
-            if sent is not None and sent.get("entry_id") is None:
-                # Malformed (no entry_id): ``entry_id = :old`` could never hold.
-                sentinel_cond = "attribute_exists(PK) AND attribute_not_exists(entry_id)"
-            elif sent is not None:
-                sentinel_cond = "entry_id = :old"
-                sentinel_vals = {":old": sent.get("entry_id")}
-            if running is not None:
-                past_cap = T.is_past_cap(_dt(running["started_at"]), at)
-                if (not past_cap and running.get("task_pubid") == task_pubid
-                        and rslug == slug):
-                    dto = self._te_dto(running, slug)
-                    if idempotency_key and serialize is not None:
-                        out = self._timer_commit(
-                            slug, endpoint, idempotency_key, serialize, dto, [])
-                        if out is not None:
-                            return out
-                        if attempt + 1 < _TIMER_TXN_ATTEMPTS:
-                            _txn_backoff(attempt)
-                        continue
-                    return IdempotentOutcome(result=dto)
-                if not past_cap and not switch:
-                    raise TimerRunning(self._te_dto(running, rslug))
-                # Switch (or a forgotten timer past the cap): close it in this
-                # transaction and take its runner out of its TRUN#.
-                actions.append(self._te_close_action(rslug, running, at))
-                okey = (rslug, running["task_pubid"])
-                oread = self._trun_read(rslug, running["task_pubid"])
-                opid = running.get("project_public_id")
-                oruns = self._trun_runners(oread, opid)
-                oruns.discard(T.runner(sub, running["public_id"]))
-                truns[okey] = [oread, opid, oruns, oread is not None]
-            elif stale_check is not None:
-                actions.append(stale_check)
-            key = (slug, task_pubid)
-            if key in truns:
-                read, _, runners, _ = truns[key]
-            else:
-                read = self._trun_read(slug, task_pubid)
-                runners = self._trun_runners(read, pid)
-            runners = {r for r in runners if not r.startswith(f"{sub}#")}
-            if len(runners) >= TIMER_MAX_RUNNERS_PER_TASK:
-                runners = self._live_runners(slug, pid, runners)
-            if len(runners) >= TIMER_MAX_RUNNERS_PER_TASK:
-                raise Conflict(f"At most {TIMER_MAX_RUNNERS_PER_TASK} people can "
-                               "time one task at once.")
-            item = self._te_new_item(slug, pid, task_pubid, sub, label=label,
-                                     started_at=at, ended_at=None, source=source,
-                                     note=None, at=at)
-            eid = item["public_id"]
-            runners.add(T.runner(sub, eid))
-            truns[key] = [read, pid, runners, True]
-            sentinel = {"PK": K.timer_pk(sub), "SK": K.timer_sk(), "type": "timer",
-                        "entry_id": eid, "project": slug, "project_public_id": pid,
-                        "task_pubid": task_pubid, "principal_sub": sub}
-            put_sentinel = {"Put": {"TableName": self.table_name,
-                                    "Item": _serialize_for_txn(sentinel),
-                                    "ConditionExpression": sentinel_cond}}
-            if sentinel_vals:
-                put_sentinel["Put"]["ExpressionAttributeValues"] = self._av(sentinel_vals)
+            plan = self._start_plan(slug, pid, task_pubid, sub, label=label,
+                                    source=source, switch=switch, at=at)
+            if plan[0] == "running":
+                running, rslug = plan[1], plan[2]
+                dto = self._te_dto(running, slug)
+                if idempotency_key and serialize is not None:
+                    out = self._timer_commit(
+                        slug, endpoint, idempotency_key, serialize, dto, [])
+                    if out is not None:
+                        return out
+                    if attempt + 1 < _TIMER_TXN_ATTEMPTS:
+                        _txn_backoff(attempt)
+                    continue
+                return IdempotentOutcome(result=dto)
+            _, head, tail, item = plan
             actions = [
-                put_sentinel,
-                {"Put": {"TableName": self.table_name,
-                         "Item": _serialize_for_txn(item),
-                         "ConditionExpression": "attribute_not_exists(PK)"}},
+                *head,
                 # The FK's twin: the task still exists and is not finished.
                 {"ConditionCheck": {
                     "TableName": self.table_name,
@@ -2115,12 +2070,8 @@ class DynamoBackend:
                     "ExpressionAttributeValues": self._av(
                         {f":t{i}": v for i, v in enumerate(sorted(_TERMINAL))}),
                 }},
-                *actions,
+                *tail,
             ]
-            for (tslug, tpub), (tread, tpid, truns_set, write) in truns.items():
-                if write:
-                    actions.append(self._trun_write_action(tslug, tpub, tread,
-                                                           tpid, truns_set))
             dto = self._te_dto(item, slug, is_new=True)
             out = self._timer_commit(slug, endpoint, idempotency_key, serialize,
                                      dto, actions)
@@ -2131,6 +2082,132 @@ class DynamoBackend:
         _log.warning("start_timer out of attempts: project=%s task=%s", slug, task_pubid)
         raise BackendUnavailable("start_timer did not settle after "
                                  f"{_TIMER_TXN_ATTEMPTS} attempts; retry.")
+
+    def _start_plan(self, slug: str, pid, task_pubid: str, sub: str, *, label,
+                    source: str, switch: bool, at):
+        """ONE attempt's reads and actions for starting ``sub``'s timer on the
+        task, shared by ``start_timer`` and the automatic start (TIME-5).
+
+        Returns ``("running", entry, entry_slug)`` when the person already
+        times THIS task (nothing to write), else ``("new", head, tail, item)``:
+        ``head`` is the sentinel Put and the entry Put, ``tail`` the switch's
+        close (and stale-sentinel check) and the ``TRUN#`` writes. The caller
+        puts its own guard on the task between them: ``start_timer`` a
+        ConditionCheck; a status change its version-guarded task write (one
+        transaction cannot touch the task item twice). Raises
+        ``TimerRunning`` (running elsewhere, no ``switch``) and ``Conflict``
+        (the per-task runner cap)."""
+        sent, running, rslug, stale_check = self._sentinel_state(sub)
+        actions: list = []
+        truns: dict[tuple, list] = {}   # (slug, task) -> [read, pid, runners, write]
+        sentinel_cond = "attribute_not_exists(PK)"
+        sentinel_vals: dict = {}
+        if sent is not None and sent.get("entry_id") is None:
+            # Malformed (no entry_id): ``entry_id = :old`` could never hold.
+            sentinel_cond = "attribute_exists(PK) AND attribute_not_exists(entry_id)"
+        elif sent is not None:
+            sentinel_cond = "entry_id = :old"
+            sentinel_vals = {":old": sent.get("entry_id")}
+        if running is not None:
+            past_cap = T.is_past_cap(_dt(running["started_at"]), at)
+            if (not past_cap and running.get("task_pubid") == task_pubid
+                    and rslug == slug):
+                return ("running", running, rslug)
+            if not past_cap and not switch:
+                raise TimerRunning(self._te_dto(running, rslug))
+            # Switch (or a forgotten timer past the cap): close it in this
+            # transaction and take its runner out of its TRUN#.
+            actions.append(self._te_close_action(rslug, running, at))
+            okey = (rslug, running["task_pubid"])
+            oread = self._trun_read(rslug, running["task_pubid"])
+            opid = running.get("project_public_id")
+            oruns = self._trun_runners(oread, opid)
+            oruns.discard(T.runner(sub, running["public_id"]))
+            truns[okey] = [oread, opid, oruns, oread is not None]
+        elif stale_check is not None:
+            actions.append(stale_check)
+        key = (slug, task_pubid)
+        if key in truns:
+            read, _, runners, _ = truns[key]
+        else:
+            read = self._trun_read(slug, task_pubid)
+            runners = self._trun_runners(read, pid)
+        runners = {r for r in runners if not r.startswith(f"{sub}#")}
+        if len(runners) >= TIMER_MAX_RUNNERS_PER_TASK:
+            runners = self._live_runners(slug, pid, runners)
+        if len(runners) >= TIMER_MAX_RUNNERS_PER_TASK:
+            raise Conflict(f"At most {TIMER_MAX_RUNNERS_PER_TASK} people can "
+                           "time one task at once.")
+        item = self._te_new_item(slug, pid, task_pubid, sub, label=label,
+                                 started_at=at, ended_at=None, source=source,
+                                 note=None, at=at)
+        eid = item["public_id"]
+        runners.add(T.runner(sub, eid))
+        truns[key] = [read, pid, runners, True]
+        sentinel = {"PK": K.timer_pk(sub), "SK": K.timer_sk(), "type": "timer",
+                    "entry_id": eid, "project": slug, "project_public_id": pid,
+                    "task_pubid": task_pubid, "principal_sub": sub}
+        put_sentinel = {"Put": {"TableName": self.table_name,
+                                "Item": _serialize_for_txn(sentinel),
+                                "ConditionExpression": sentinel_cond}}
+        if sentinel_vals:
+            put_sentinel["Put"]["ExpressionAttributeValues"] = self._av(sentinel_vals)
+        head = [
+            put_sentinel,
+            {"Put": {"TableName": self.table_name,
+                     "Item": _serialize_for_txn(item),
+                     "ConditionExpression": "attribute_not_exists(PK)"}},
+        ]
+        tail = list(actions)
+        for (tslug, tpub), (tread, tpid, truns_set, write) in truns.items():
+            if write:
+                tail.append(self._trun_write_action(tslug, tpub, tread,
+                                                    tpid, truns_set))
+        return ("new", head, tail, item)
+
+    def _timer_status_actions(self, slug: str, meta: dict, read: dict,
+                              to_status, at) -> list:
+        """TIME-5 (H10): the timer actions a status change of the task item
+        ``read`` (AS READ) to ``to_status`` adds to ITS OWN TransactWriteItems,
+        after every action whose index the caller classifies (the task write,
+        the idempotency main record). Decision: ``timers.status_effect``.
+
+        * Leaving ``in_progress`` (or finishing): THE STOPPER, conditioned on
+          ``TRUN#`` ``rv`` (or its absence), so a start that commits first
+          cancels the status change, whose loop re-reads and retries; never
+          412 (the caller's If-Match was right).
+        * Entering ``in_progress``, mover a verified human
+          (``timers.auto_starter``): ``_start_plan`` with ``switch`` and
+          WITHOUT start's task ConditionCheck: the version-guarded task write
+          in the same transaction is the task's guard. Already timing this
+          task, or the runner cap reached: nothing (the move still commits).
+        At most ``1 + 2 * TIMER_MAX_RUNNERS_PER_TASK`` actions (stop) or 6
+        (start: sentinel, entry, old close, stale check, two TRUN#)."""
+        if not T.slug_ok(slug):
+            return []
+        pubid = read.get("public_id")
+        if not SC.is_trackable(pubid):
+            return []  # a non-uuid task id can never have had a timer
+        stop, start = T.status_effect(read.get("status"), to_status)
+        if stop:
+            return self._timer_stop_actions(slug, meta, pubid, at)
+        if not start:
+            return []
+        starter = T.auto_starter()
+        if starter is None:
+            return []
+        sub, label = starter
+        try:
+            plan = self._start_plan(slug, meta.get("public_id"), pubid, sub,
+                                    label=label, source=T.AUTO_SOURCE,
+                                    switch=True, at=at)
+        except Conflict:
+            T.auto_start_skipped("runner_cap", project=slug, task_pubid=pubid)
+            return []
+        if plan[0] == "running":
+            return []
+        _, head, tail, _item = plan
+        return [*head, *tail]
 
     def _timer_commit(self, slug, endpoint, idempotency_key, serialize, dto,
                       actions) -> IdempotentOutcome | None:
@@ -2586,6 +2663,10 @@ class DynamoBackend:
             upd = (self._status_change(slug, base, patch["status"], source="patch",
                                        now=now)
                    if "status" in patch else None)
+            # TIME-5: from the item AS READ, before it is changed below.
+            timers = (self._timer_status_actions(slug, meta, base, patch["status"],
+                                                 T.now())
+                      if "status" in patch else [])
             data = dict(patch)
             if "epic_key" in data:
                 ek = data.pop("epic_key")
@@ -2599,7 +2680,7 @@ class DynamoBackend:
             extra = self._apply_clock(slug, meta, base, upd)
             self._apply_task_gsi(base)
             self._put_task_versioned_with_change(slug, base, cur_v, pins=pins,
-                                                 extra=extra)
+                                                 extra=extra, timers=timers)
             return self._written_dto(slug, base)
         return self._retry_unguarded(expected_version, _attempt, "task PATCH", slug, ident)
 
@@ -2831,7 +2912,7 @@ class DynamoBackend:
             "(concurrent updates); retry.")
 
     def _put_task_versioned_with_change(self, slug: str, item: dict, expected: int,
-                                        *, pins: dict, extra=()):
+                                        *, pins: dict, extra=(), timers=()):
         """Version-guarded task Put + its change entry in ONE TransactWriteItems
         (UI-DELTA), so the mutation and the change commit all-or-nothing. ``item``
         already carries the bumped version; a lost update (someone else bumped
@@ -2854,7 +2935,12 @@ class DynamoBackend:
                 # STATUSLOG-2: the status interval, if this write changes the
                 # status; committed with the version-guarded Put or not at all.
                 *extra,
-            ])
+            ],
+                # TIME-5: the timer stop/start actions (``_timer_status_actions``),
+                # LAST. A start that moved TRUN# cancels this; the caller's
+                # retry loop re-reads (a lost condition is retried under If-Match
+                # too, and the re-read's If-Match check decides any 412).
+                raw=timers)
         except Conflict as exc:
             raise _GuardLost("Version conflict: re-read and retry.") from exc
 
@@ -3117,6 +3203,13 @@ class DynamoBackend:
                 if clock is not None and clock.interval is not None:
                     actions.append(self._interval_put(slug, project_pubid,
                                                       clock.interval))
+                # TIME-5: a person claiming a todo task starts their timer
+                # (a reclaim stays in_progress and starts nothing). LAST, after
+                # the idempotency main record at index 2. A cancellation here
+                # reads as transient below (index 0 did not fail) and retries.
+                actions.extend(self._timer_status_actions(
+                    slug, {"public_id": project_pubid}, fresh,
+                    TaskStatus.in_progress, T.now()))
                 try:
                     self._transact_raw(actions)
                 except Conflict as exc:
@@ -3219,6 +3312,10 @@ class DynamoBackend:
         # ``on_behalf_of`` (which names the owner, not the caller).
         upd = self._status_change(slug, base, TaskStatus.done, source="complete",
                                   now=now, label_hint=data.get("agent") or None)
+        # TIME-5: completing stops every running timer on the task, in this
+        # transaction (from the item AS READ; re-read on every attempt).
+        timers = self._timer_status_actions(slug, meta, base, TaskStatus.done,
+                                            T.now())
 
         base["status"] = TaskStatus.done.value
         base["completed_at"] = now.isoformat()
@@ -3306,7 +3403,10 @@ class DynamoBackend:
         ))
         puts.extend(interval_puts)
         try:
-            self._transact(puts)
+            # TIME-5: the timer actions go LAST; a cancellation at one of them
+            # (a start moved TRUN#) is classified below like any other lost
+            # condition the caller did not cause: re-read and retry.
+            self._transact(puts, raw=timers)
         except Conflict as exc:
             # Classify from a FRESH re-read, in the same order the Postgres
             # adapter does, so both backends agree on the double-submit path:
@@ -3384,6 +3484,9 @@ class DynamoBackend:
             # move INTO in_progress, BOARDUI-6); reset_to == status writes none.
             now = _now()
             upd = self._status_change(slug, base, reset_to, source="release", now=now)
+            # TIME-5: a take-over into in_progress is a human move (BOARDUI-6);
+            # releasing out of in_progress stops every timer on the task.
+            timers = self._timer_status_actions(slug, meta, base, reset_to, T.now())
             base["status"] = TaskStatus(reset_to).value
             base["owner"] = None
             base["lease_expires_at"] = None
@@ -3392,7 +3495,7 @@ class DynamoBackend:
             extra = self._apply_clock(slug, meta, base, upd)
             self._apply_task_gsi(base)
             self._put_task_versioned_with_change(slug, base, cur_v, pins=pins,
-                                                 extra=extra)
+                                                 extra=extra, timers=timers)
             return self._written_dto(slug, base)
         return self._retry_unguarded(expected_version, _attempt, "task release", slug, ident)
 
@@ -3500,6 +3603,7 @@ class DynamoBackend:
             _check_owner(base, agent, require_owner)
             now = _now()
             upd = self._status_change(slug, base, status, source="set_status", now=now)
+            timers = self._timer_status_actions(slug, meta, base, status, T.now())
             base["status"] = TaskStatus(status).value
             if has_note:
                 base["status_note"] = note
@@ -3510,7 +3614,7 @@ class DynamoBackend:
             extra = self._apply_clock(slug, meta, base, upd)
             self._apply_task_gsi(base)
             self._put_task_versioned_with_change(slug, base, cur_v, pins=pins,
-                                                 extra=extra)
+                                                 extra=extra, timers=timers)
             return self._written_dto(slug, base)
         return self._retry_unguarded(expected_version, _attempt, "task status", slug, ident)
 
@@ -3647,6 +3751,10 @@ class DynamoBackend:
         now = _now()
         clock = self._status_change(slug, dst, TaskStatus.superseded,
                                     source="supersede", now=now)
+        # TIME-5: a superseded task is finished: stop every timer on it in this
+        # transaction (from the destination AS READ).
+        timers = self._timer_status_actions(slug, {"public_id": project_pubid},
+                                            dst, TaskStatus.superseded, T.now())
         dst["status"] = TaskStatus.superseded.value
         dst["superseded_by"] = src["public_id"]
         dst["version"] = cur_v + 1
@@ -3668,8 +3776,9 @@ class DynamoBackend:
             *dst_interval,
         ]
         dst_idx = next(i for i, p in enumerate(puts) if p[0] is dst)
+        timer_from = len(puts)   # TIME-5: the timer actions start here
         try:
-            self._transact(puts)
+            self._transact(puts, raw=timers)
         except Conflict as exc:
             # Retry a lost version guard on the destination, or a transient
             # cancellation (TransactionConflict, throttling); anything else
@@ -3681,9 +3790,12 @@ class DynamoBackend:
             reasons = getattr(exc, "cancellation_reasons", None) or []
             codes = [(r or {}).get("Code") for r in reasons]
             dst_lost = not reasons or (len(codes) > dst_idx and codes[dst_idx] == _CCF)
+            # TIME-5: a lost TRUN#/entry/sentinel condition (a start or stop
+            # committed first) is not the caller's either: re-read and retry.
+            timer_lost = any(c == _CCF for c in codes[timer_from:])
             transient = any(c == _TXN_CONFLICT or "Throttl" in (c or "")
                             or c == "ProvisionedThroughputExceeded" for c in codes)
-            if not (dst_lost or transient):
+            if not (dst_lost or timer_lost or transient):
                 raise BackendUnavailable(
                     f"Relation to '{target}' was rejected: {codes}") from exc
             raise _DstFlipLost() from exc

@@ -22,6 +22,9 @@ What lives here, and why it is shared:
   running entry ends: ``max(now, started_at)``, or ``started_at + cap`` with
   ``source="cap"`` once it has run longer than ``TIMER_MAX_HOURS``. Reads use
   ``capped`` so reports show the same end.
+* **Automatic start/stop** (TIME-5, H10). ``status_effect`` decides what a
+  status change does to timers and ``auto_starter`` who (if anyone) it starts
+  one for; both adapters run the result inside the status transaction.
 * **Edits** (Q2 and the contract's EDITS rule): ``plan_update`` validates a
   PATCH against the entry as read, and ``check_manual_times`` validates a
   hand-entered span.
@@ -29,6 +32,8 @@ What lives here, and why it is shared:
 from __future__ import annotations
 
 import hashlib
+import json
+import logging
 import os
 import re
 import uuid
@@ -65,6 +70,8 @@ START_ATTEMPTS = 16
 
 #: Idempotency endpoint prefix for ``start_timer``.
 START_ENDPOINT = "timer-start"
+
+_log = logging.getLogger(__name__)
 
 _NOTE_MAX = 4000
 _LABEL_MAX = 256
@@ -261,6 +268,91 @@ def plan_update(entry, patch: dict, at: datetime) -> dict:
     if "principal_label" in patch:
         out["principal_label"] = clean_label(patch["principal_label"])
     return out
+
+
+# --------------------------------------------------------------------------- #
+# automatic start/stop on a status change (TIME-5, decision H10)
+# --------------------------------------------------------------------------- #
+#: ``source`` of an entry started by a status change.
+AUTO_SOURCE = "auto"
+
+_IN_PROGRESS = "in_progress"
+_TERMINAL = ("done", "superseded", "cancelled")
+
+
+def _status_value(status) -> str | None:
+    if status is None:
+        return None
+    return getattr(status, "value", status)
+
+
+def status_effect(from_status, to_status) -> tuple[bool, bool]:
+    """``(stop, start)`` for a status change, on BOTH backends (H10).
+
+    * STOP every running timer on the task when it leaves ``in_progress``, or
+      when it becomes finished (``done``/``superseded``/``cancelled``) from any
+      status: a finished task can never be timed (start refuses it), so a timer
+      started by hand on a ``todo`` task stops when that task is completed.
+    * START the mover's timer when the task moves INTO ``in_progress`` from any
+      other status (and only then: a reclaim or a no-op PATCH starts nothing).
+      Whether the mover is a person is ``auto_starter``'s question.
+    * No status change (``from == to``): nothing. ``to_status=None`` (a delete)
+      is not handled here: ``delete_task`` runs the stopper itself."""
+    f, t = _status_value(from_status), _status_value(to_status)
+    if t is None or f == t:
+        return False, False
+    stop = t != _IN_PROGRESS and (f == _IN_PROGRESS or t in _TERMINAL)
+    start = t == _IN_PROGRESS
+    return stop, start
+
+
+def slug_ok(slug) -> bool:
+    """A status change on a project whose slug fails the create-time pattern
+    (task 7827c32d) touches no timers on either backend: no timer can be
+    started there, and the status change itself must not start failing."""
+    try:
+        require_slug(slug)
+    except InvalidInput:
+        return False
+    return True
+
+
+def auto_start_skipped(reason: str, *, project: str, task_pubid: str) -> None:
+    """A move into ``in_progress`` that started no timer although the mover is
+    a person (the per-task runner cap). The status change still commits: a
+    timer is never a reason to refuse a move. One JSON line, alert on the
+    ``timer_event`` field (the ``status_clock_event`` convention)."""
+    _log.warning("%s", json.dumps({"timer_event": "auto_start_skipped",
+                                   "reason": reason, "project": project,
+                                   "task": task_pubid}))
+
+
+def auto_starter() -> tuple[str, str | None] | None:
+    """``(principal_sub, principal_label)`` of the person whose timer a move
+    into ``in_progress`` starts, or ``None`` (start nothing).
+
+    Only a VERIFIED HUMAN starts a timer (H10; the marker is 53e2f746's
+    ``caller_is_human``, which reads only the verified access token's
+    ``cognito:groups``, never a body, header or ``owner`` slug). The sub comes
+    from the same verified claims (``current_identity``) and must be a
+    canonical lowercase uuid. So: an agent, a static ``API_KEYS`` caller, a
+    local open-mode caller (no verified sub), a CLI or test call outside a
+    request: ``None``. There is no parameter through which a caller can name
+    the starter. Storage calls this during the request, after the blueprint's
+    ``require_project_perm`` has run ``require_api_key`` (which sets the
+    claims), as ``status_clock.current_actor`` does."""
+    try:
+        from flask import has_request_context
+        if not has_request_context():
+            return None
+        from ..helpers import caller_is_human, current_identity
+        if not caller_is_human():
+            return None
+        ident = current_identity() or {}
+        sub = require_principal(ident.get("sub"))
+    except (InvalidInput, ValueError, RuntimeError):
+        return None
+    return sub, clean_label(ident.get("username"))
 
 
 # --------------------------------------------------------------------------- #

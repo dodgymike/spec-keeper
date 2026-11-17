@@ -3571,3 +3571,59 @@ Routes: `app/blueprints/clients.py`. Sharpens the CLIENT-2 entry above and `BOAR
 - **The blueprint is declared non-money** in the ACCESS-11 registry. Its global routes have no `<slug>`, so a
   blueprint money guard would 404 them for everyone. The three `portal_settings` fields are on the field allow-list,
   justified by the billing gate and a test of it.
+## 2026-11-17 — TIME-5: timers start and stop inside the status transaction (task b7ab11a7-1a29-48b5-a098-38e4da028a5d)
+
+Decided by: feature-runner, with reviewer, security, data-reviewer and reliability-reviewer. This sharpens H10,
+`BOARDS_DEEPDIVE.md` §7.4 and the TIME-3 scope line.
+
+- **One shared decision, `timers.status_effect(from, to)`, used on both backends.**
+  - A task leaving `in_progress` STOPS every timer on it.
+  - Moving into a finished status (`done`, `superseded` or `cancelled`) from ANY status also stops every timer. A
+    finished task can never be timed, because start refuses it with 409. So a timer started by hand on a `todo` task
+    stops when that task is completed. This is the TIME-3 gate's "a start racing complete leaves no timer running".
+  - An open-to-open move (todo → blocked) leaves a manual timer alone.
+  - Moving INTO `in_progress` from any other status starts the mover's timer. A reclaim, a no-op move, or a PATCH of
+    other fields starts nothing.
+- **Who starts a timer is `timers.auto_starter()`, with no parameter.**
+  - The mover must pass `caller_is_human()` (53e2f746: the `spec-humans` group in the VERIFIED access token).
+  - The mover's `sub` must come from the same verified claims and be a canonical lowercase uuid.
+  - Agents, static `API_KEYS` callers, open-mode callers (no verified sub) and calls outside a request start
+    nothing.
+  - Storage reads it during the request, after `require_project_perm` has run `require_api_key`. This is the same
+    pattern as `status_clock.current_actor`.
+  - `owner` / `agent` never count: a human claiming with `agent: "board"` times as themself.
+- **A timer never refuses a move**, so agent-visible responses and status codes are unchanged. The move still
+  commits and starts nothing in these cases:
+  - The person is already timing this task.
+  - The per-task runner cap is reached. This is logged as `{"timer_event": "auto_start_skipped"}`.
+  - The project slug does not conform (7827c32d).
+
+  Automatic starts always switch. A forgotten timer is closed at the 12 h cap (`source=cap`) by the switch or by the
+  stopper, through the same `timers.close_at`.
+- **Postgres.** `services.apply_status_change` is the funnel for PATCH, status, release, claim and supersede; it
+  calls `apply_timer_rules` under the caller's row lock. complete calls it after its guarded Core UPDATE matches.
+  The stopper and close moved from `postgres.py` into `services.py` (`stop_task_timers`, `close_time_entry`), and
+  the adapter methods delegate to them. A lost H9 race in the auto-start (the person's own start elsewhere committed
+  after the read) re-reads and retries, bounded by `START_ATTEMPTS`, then 503.
+- **DynamoDB.**
+  - `start_timer`'s per-attempt body became `_start_plan`, shared with the automatic start. The automatic start
+    drops start's task ConditionCheck: the version-guarded task write in the same transaction is the guard, and one
+    transaction cannot touch an item twice.
+  - `_timer_status_actions` appends the timer actions LAST, after every action a path classifies by index (the task
+    write; claim's idempotency main record at index 2).
+  - `_transact(puts, raw=())` carries them.
+  - A cancellation at a timer index re-reads and retries on every path, never 412:
+    - PATCH, status and release: a lost condition is retried under If-Match too.
+    - complete: the fresh re-read finds nothing of the caller's.
+    - claim: index 0 did not fail, so it retries as transient.
+    - supersede: a new `timer_lost` term.
+- **Worst-case transaction, measured on DynamoDB Local.**
+  - complete with a commit and 10 runners is 26 items: task, commit, event, change, interval, 10 closes, 10
+    sentinel deletes, TRUN#.
+  - A keyed claim that switches from another project stays far below 100.
+  - Every path leaving `in_progress` now costs one extra ConsistentRead of `TRUN#` and a ConditionCheck, even with
+    no timers.
+- **Not in this task (follow-ups filed):**
+  - The per-project `timer_rules` setting from the task's acceptance text. It needs a migration and a project schema
+    field; this task ships the H10 defaults as the only rules.
+  - Import. A task imported out of `in_progress` does not stop its timers yet.

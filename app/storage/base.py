@@ -757,9 +757,23 @@ class StorageBackend(Protocol):
     # * Running on another task without ``switch`` is ``TimerRunning`` (409,
     #   ``code="timer_running"``), whose ``entry`` the HTTP layer may show only
     #   to a caller with billing on ``entry.project``.
-    # * A manual start or stop by a person is not a status change, and a status
-    #   change does not yet touch timers: that wiring is TIME-5, which calls the
-    #   same stopper ``delete_task`` uses here.
+    # * A manual start or stop by a person is not a status change.
+    # * TIME-5 (H10): every status change touches timers IN ITS OWN
+    #   TRANSACTION, on both backends (``timers.status_effect``): leaving
+    #   ``in_progress``, or finishing the task from any status, runs the same
+    #   stopper ``delete_task`` uses (any caller, agent included); moving INTO
+    #   ``in_progress`` starts the mover's timer (``source="auto"``, always
+    #   switching) only when ``timers.auto_starter`` names a verified human
+    #   (the ``spec-humans`` marker in the verified token, 53e2f746) -- agents,
+    #   ``API_KEYS`` and open-mode callers never start one. Paths: PATCH,
+    #   ``/status``, claim-next (not a reclaim), complete, release (a
+    #   take-over with ``reset_to=in_progress`` is a human move, BOARDUI-6),
+    #   supersede (the destination), delete. Import does not (follow-up). A
+    #   timer never refuses a move: already timing the task or the runner cap
+    #   reached starts nothing; a project with a non-conforming slug touches no
+    #   timers. DynamoDB appends the timer actions AFTER every action the path
+    #   classifies by index; a cancellation at a timer index re-reads and
+    #   retries (never 412). Agent-visible responses are unchanged.
     # The schema and keys are ``models.TimeEntry`` and the TIME-2 block in
     # ``keys.py``. Rules the implementations owe, on BOTH backends (gates:
     # data-reviewer P1-1..4, reliability-reviewer F1-F9):
