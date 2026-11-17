@@ -9010,3 +9010,99 @@ touched.
   (DynamoDB writes updated tasks one at a time, may 503, re-send). Decisions in `DECISIONS.md` (STATUSLOG-2 entry).
 - **Gates:** see the completion note on the task (reviewer, security, data-reviewer, reliability-reviewer, each
   re-verified after fixes).
+
+## 2026-11-17 — deploy-coordinator: production wave 13 (Boards wave 6) — `main` @ `9164e95` → API Lambda only (no SPA)
+
+**Authorisation.** Explicit user instruction (a deploy at the end of each Boards wave), relayed by the
+orchestrator. The human authorised the release/complete semantics changes, which are documented in
+`AGENTS_API.md`.
+
+**What shipped (`649f971..9164e95`).**
+- `490ecf5` (`39d1ef7d`): DynamoDB PATCH, `/status` and release pin the lease, Jira and `superseded_by`
+  fields, retry when a pin is lost, and return 503 once retries run out. A caller that sends `If-Match` can
+  see a 503 under sustained contention.
+- `f8f43a5` (`adde6a5b`): a DynamoDB `/complete` retries transient and no-If-Match races. A stale `If-Match`
+  still gets 412, and a non-retryable cancellation returns 503.
+- `40a8e7f` (`6bd5fecf`): release `reset_to` accepts only open statuses, and anything else gets 422.
+- STATUSLOG-2 / STATUSLOG-8 `3031cf6`, `461b0ef` (`c87e7e2f`): every status change writes a status interval
+  in the same transaction, so **production now records status history**. The DynamoDB `claimed` event
+  commits inside the claim transaction, and DynamoDB import updates are conditioned and can return 503.
+  **Rollback is the Lambda image only. Never run `downgrade`.** Writes by the old code show up as clock
+  mismatches and write no interval.
+- The wave-12 record (log only).
+
+**No data-model change (confirmed).** The diff touches no `migrations/`, `infra/` or `presignup_lambda/`
+file. Interval items are `PK=P#<slug>`, `SK=STINT#<left_at>#<task>#<version>`, and they also carry the
+existing GSI1 attributes. There is no new table or GSI, and no migration.
+
+**SPA: NOT deployed (decision).** `git diff 649f971..9164e95 -- ui/` is **empty**, so `index-Dr2F30Wv.js`
+(wave 11) stays live.
+
+**Pre-state.** api `QHr0NYMXPy1YVICTU7P03jY2q4+gIGjlUjyeBKhyJo4=` (wave 12, 08:58:43Z) and presignup
+`1lmLEtD5+jVp5TywXDtl+Ei2aZdRqGgo6df+8OBjO0U=`. Both match wave 12's record. The reaper was `DISABLED`.
+
+**Build.** `scripts/build_lambda.sh` gave `tQB5lqHMdYh6mgTAV1ZAuH1qOZ4vK+T3to143d89Ssc=` (32,337,124 bytes).
+A second build into a separate `BUILD_DIR`/`OUTPUT_ZIP` was byte-identical. The duplicate was deleted.
+
+**Plan (full, `-var lambda_zip_path=<this worktree>/build/lambda.zip`): `0 to add, 2 to change,
+0 to destroy`.** That is exactly the allowed set:
+- `aws_lambda_function.app`: `source_code_hash` `QHr0NYMX…` → `tQB5lqHM…`, plus the cosmetic `filename`
+  change (deploy-w12 → deploy-w13). No env change.
+- `aws_scheduler_schedule.reaper` `DISABLED -> ENABLED`, the known drift. It is still undecided, so it was
+  **excluded**.
+
+Presignup and `random_password.invite_pepper` showed only read/refresh lines. The presignup `archive_file`
+id `f3e84ec8…` is identical to waves 10–12.
+
+**Apply (targeted, from a saved planfile).**
+`terraform plan -var lambda_zip_path=… -target=aws_lambda_function.app -out=wave13.tfplan` gave
+`0 to add, 1 to change, 0 to destroy`. Then `terraform apply wave13.tfplan` gave
+`Apply complete! Resources: 0 added, 1 changed, 0 destroyed` (app modified in 34 s, at 12:41:48Z).
+
+**Hash reconciliation: none needed.** The api read back as `tQB5lqHM…` (`Active`/`Successful`), equal to the
+local zip. Presignup is unchanged at `1lmLEtD5…` (`LastModified` 2026-11-15 18:29:51Z). The reaper is still
+`DISABLED`.
+
+**Post-apply plan.** `-detailed-exitcode` 2, `0 to add, 1 to change, 0 to destroy`. The one change is the
+reaper drift. **A plain full apply would still re-enable the reaper**; keep using `-target` until the user
+decides.
+
+**SEC-DEPLOY-SMOKE (`https://api.spec.elasticninja.com`), run after the apply and again at the end:**
+- `/readyz` **200**
+- `/openapi.json` **200** (61 paths)
+- `/api/v1/projects` with no token **401**
+- `/api/v1/projects` with an agent token **200**
+
+There was no 5xx.
+
+**Wave-specific checks** (as the `aws-infra` roster identity):
+- `GET /api/v1/me/project-folders` returned **200** `{"folders":[],"version":0}`.
+- Throwaway `deploy-smoke-w13-669721`: create returned 201, and creating a task returned 201 (v1, todo).
+  Then:
+  - `claim-next` on that project returned **200** (in_progress, owner `aws-infra`, v2).
+  - Release with `If-Match: "v2"` returned **200** (todo, owner `null`, v3).
+  - Release with `{"reset_to":"done"}` returned **422**.
+  - Complete returned **200** (done, v4).
+- **Interval read-back** was read-only: a DynamoDB `Query` on `PK=P#<slug>` with `begins_with(SK,"STINT#")`
+  returned **3 items**, contiguous, one per transition:
+  - `todo→in_progress` (`claim`, v1)
+  - `in_progress→todo` (`release`, v2)
+  - `todo→done` (`complete`, v3)
+
+  The rejected 422 wrote nothing.
+- DELETE project returned **204**, then GET returned **404**. A `Query` on the project partition then returned
+  0 items, so the delete removed the interval items too.
+- CloudWatch: 0 `ERROR`/`Traceback`/`Task timed out`/` 500 `/` 503 ` log events on `spec-server-dev-api` since
+  12:41:48Z. The `AWS/Lambda Errors` sum is 0 (18 invocations).
+
+**Data.** Production is DynamoDB, with no table or GSI change and no migration. No production data was
+written outside the API. The only direct DynamoDB calls were the two read-only `Query` calls above.
+
+**Lease.** `deploy:prod` **fence 34**. `GET /locks` was empty beforehand. Acquired at 12:37:41Z as
+`deploy-coordinator` with TTL 1800 granted, and renewed at 12:41Z and 12:43Z (both 200). It was released after
+this record (see the task notes). **Credential deviation (previously authorised, see 2026-08-15):** there is no
+`spec-server-infra` profile on this box, so the ambient default credentials were used. Their account was
+checked against `$AWS_ACCOUNT_ID` in `.env` before any mutation. Cloudflare was not touched.
+
+**Branch.** `deploy/wave-13-9164e95`, worktree `/mnt/sdb4/mike/mike/source/deploy-w13/wt`, base `main` @
+`9164e95`.
