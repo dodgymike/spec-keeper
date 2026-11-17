@@ -9515,3 +9515,22 @@ checked against `$AWS_ACCOUNT_ID` in `.env` before any mutation. Cloudflare was 
 
 **Branch.** `deploy/wave-14-f73f8d9`, worktree `/mnt/sdb4/mike/mike/source/deploy-w14/wt`, base `main` @
 `f73f8d9`.
+
+### 2026-11-17 addendum (wave 14): the `spec-humans` backfill decision, and `--apply` blocked
+
+**Decision (human, relayed by the orchestrator, 2026-11-17).** The 18 REVIEW identities are **agents**. They
+are on the synthetic agent domain but absent from both the roster secret and the enrolments table. They stay
+**out of** `spec-humans`, and they are **not** disabled.
+
+**Re-run dry run (15:24Z, under `deploy:prod` fence 36).** It exited 0 with ADD **2**, REVIEW **18** (all
+synthetic-domain), SKIP **20**, and unresolved 0. The username→verdict mapping is identical to the first dry
+run.
+
+**Code check.** `--apply` calls `AdminAddUserToGroup` only for `verdict == ADD` (`to_add`,
+`scripts/backfill_humans.py:366`). It never adds a REVIEW or SKIP user.
+
+**`--apply` was NOT run.** The operator's tool-permission system denied the command, and I tried no other way
+to write the memberships. A read-only `list-users-in-group spec-humans` shows **0 members**. Added: **0**.
+Fence 36 was released at 15:25:05Z. **Still open:** an operator with permission must run
+`python3 scripts/backfill_humans.py --apply`. Re-run the dry run first and expect 2/18/20. Then verify that
+the group has exactly 2 members and none of the 18.
