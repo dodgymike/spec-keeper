@@ -8840,3 +8840,29 @@ names a project that does not exist yet and is not a valid slug". `README.md` qu
 - **Follow-ups:** existing `21c13b5d`, `d7ce6859`, `ddd321aa`, `efd707c0`, `2852133d`, `c5fb5e4b` (data-reviewer rates it
   P1), `6061c084`. New ones are filed by spec-keeper from the gate reports (retry resolution by public_id, botocore
   timeouts, log codes, test hardening).
+
+## 2026-11-17 — adde6a5b: DynamoDB /complete retries races the caller did not cause (feature-runner, storage lane, wave 5)
+
+- **Task:** `adde6a5b-8c2e-4449-990e-31fe89ad572b` (P2). Human authorisation 2026-11-16: DynamoDB /complete retries
+  internally on transient races and on no-If-Match races instead of returning 412. A stale If-Match still gets 412.
+- **Change:** `complete_task` loops over `_complete_attempt`, bounded by `_UNGUARDED_ATTEMPTS` with jittered backoff.
+  Each attempt re-reads (by public_id after the first), checks If-Match, and writes one TransactWriteItems whose task Put
+  is guarded on version, not-terminal, owner and the 39d1ef7d pins. A cancellation is classified from a fresh read: stale
+  If-Match gives 412, a finished task gives 409 already_complete, another owner gives 409 lease_not_held, and anything
+  else is retried (ConditionalCheckFailed, TransactionConflict, throttling). A non-retryable cancellation (ValidationError,
+  item size; previously 412) or exhaustion is a 503 with nothing written. `_pin_terms` was factored out of
+  `_pinned_condition`. Postgres unchanged.
+- **Tests:** `tests/test_complete_retry.py` covers racing PATCH, stale If-Match, Jira write-back and heartbeat races on
+  both backends; release plus re-claim by another agent during the retry gives 409; and injected transient, exhausted
+  and non-retryable cancellations. The narrow run at the stack tip (39d1ef7d + adde6a5b + 6bd5fecf on cc03289) used
+  the clobber, complete-retry, release-reset, complete-race, If-Match-race, release-If-Match, release-terminal,
+  complete-guard, lease-renew and written-DTO test files with TEST_BACKENDS=postgres,dynamodb: 202 passed, 20 skipped
+  (backend-specific skips), 0 failed.
+- **Consumer surface:** `AGENTS_API.md`, section "Complete a task (definition-of-done)": added the bullets "Without
+  If-Match, a race you did not cause never surfaces as 412 (adde6a5b)" and "503 (DynamoDB only) ...". Section "Optimistic
+  locking": replaced the "follow-up adde6a5b" sentence with "POST .../complete behaves the same way since adde6a5b ...".
+  OpenAPI: a 503 alt_response on POST /complete.
+- **Gates (2026-11-17):** reviewer, security, data-reviewer and reliability-reviewer all APPROVE. There were no
+  CHANGES-REQUESTED.
+- **Follow-ups:** the gates' P2/P3 findings (complete should return `_written_dto`; parity for a repeated commit_sha;
+  ClientRequestToken, where the gates disagree and `6061c084` should be verified first) are filed or noted by spec-keeper.
