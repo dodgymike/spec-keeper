@@ -9193,3 +9193,39 @@ checked against `$AWS_ACCOUNT_ID` in `.env` before any mutation. Cloudflare was 
   non-retryable under If-Match -> 503; P2 change-feed assertion and docstring applied); reliability-reviewer APPROVE
   (P2: failed-release re-send advice, handled with 1db68968's release docs; P3s filed); reviewer CHANGES-REQUESTED
   (doc overclaim, docstring, uncommitted tree) -> fixed; re-verification recorded on the task's completion note.
+## 2026-11-17 — 1db68968 + 5d0a60ff: ownership guard on release, /status and PATCH (feature-runner, Boards wave 6)
+
+- **Tasks:** `1db68968-0d8e-4ec7-b146-56daab63af33` and `5d0a60ff-1774-47c6-9e34-6f769499d687` (one fix, one commit;
+  human-authorised 2026-11-17). Branch `agent/task-owner-guard`, stacked on `agent/dynamo-ifmatch-transient-retry`.
+- **Change:** both adapters refuse release / `/status` / PATCH of a task held by another owner with 409
+  `lease_not_held` (shared predicate `task_held_by_other`, shared message `LeaseNotHeld.for_change`); optional `agent`
+  on `ReleaseIn`/`StatusIn`/`TaskPatch`; override `helpers.caller_may_override_task_owner` (global admin, project
+  admin/manager); release with If-Match is the take-over. See `DECISIONS.md`.
+- **Tests:** new `tests/test_task_owner_guard.py` (both backends: each route, owner, unowned, expired lease, finished
+  with leftover owner, take-over, 412-before-409, `on_behalf_of` 422, exact message, OpenAPI, Cognito admin/manager/
+  global-admin vs staff/writer/other-project manager, API_KEYS). 26 existing call sites in 11 test files (including c5fb5e4b's `tests/test_ifmatch_transient_retry.py`, whose
+  PATCH/status ops act as the claimant) now assert
+  `"agent": "alice"` where the owner is the intended actor (each failed with the new 409 and nothing else). The
+  test-engineer role was done by feature-runner in-thread (justification: the test edits are mechanical owner
+  assertions, and every gate was asked to check none was weakened).
+- **UI:** no change needed. The board's take-over is release-with-If-Match (exempt); reopen of a finished task is
+  `/status` with no release (a finished task is not held); a card claimed after the board loaded now gets 409
+  `lease_not_held`, which `recoverFromMoveError` already reloads with "An agent picked this task up."
+- **Consumer surface:** `AGENTS_API.md` — "## The workflow → API mapping": the `/status` and release table rows gain
+  "task held by another owner → **409** `lease_not_held`; send `agent`", and the "**Release**" paragraph gains the check
+  order's ownership step plus an "Ownership" paragraph (definition, `agent`, exemptions, take-over). "## Status
+  keywords": "`/status` is ownership-guarded: ... **409** `{"code":"lease_not_held"}` ...". "## Optimistic locking
+  (avoid lost updates)": "`PATCH` is ownership-guarded: ... `If-Match` does NOT exempt a PATCH ...", and the
+  retried-release / 503 advice now says re-send with the SAME `If-Match` (reliability-reviewer F1 on c5fb5e4b). "## Keep
+  a claimed task's lease alive (heartbeat)": same 503 advice. "## Complete a task": the "remain unguarded" caveat
+  replaced. "### Project membership roles and the billing permission": "**Changing a task held by another owner** ...
+  `admin` or `manager`, and global `spec-admins`, may; `staff` and `writer` may not." "## Conventions agents must
+  honour": the "Complete only tasks you own" bullet. OpenAPI: `agent` on `ReleaseIn`/`StatusIn`/`TaskPatch` and the
+  409 `alt_response` on PATCH, `/status`, `/release`.
+- **Gates (2026-11-17, on 55c6f11):** reviewer APPROVE; security APPROVE (P2-1 doc: delete/supersede/import are not
+  guarded — documented; P2-2 membership-read-failure test — added; P2-3 noted); data-reviewer APPROVE (P2 tests:
+  NULL-typed owner, no-side-effect refusal — added; mid-write race — added); reliability-reviewer CHANGES-REQUESTED: F1
+  409 message steered deployed owners to the take-over — fixed (both shapes lead with `agent`); F2 admin bypass also
+  lifts clobber protection — code change DECLINED (refusing an admin exceeds the authorisation), the safe re-send rule
+  documented instead; F3 stale docs (AGENTS_API.md release "unconditional", `/status` curl, INTEGRATION_GUIDE.md
+  one-liners) — fixed; F4 race test — added; F5 lazy membership read — follow-up. Re-verification on the task notes.

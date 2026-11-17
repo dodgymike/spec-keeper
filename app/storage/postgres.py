@@ -90,6 +90,7 @@ from .base import (
     max_task_key_number,
     reserve_autoseed_scan_exceeded_message,
     shaped_prefix_candidates,
+    task_held_by_other,
 )
 from .changelog import epic_snapshot, project_snapshot, task_snapshot
 from .dto import (
@@ -417,6 +418,24 @@ class PostgresBackend:
                 f"Version conflict: task is at v{task.version}, you sent "
                 f"If-Match {expected!r}. Re-read and retry."
             )
+
+    @staticmethod
+    def _check_owner(task: Task, agent: str | None, require_owner: bool, *,
+                     release: bool = False) -> None:
+        """1db68968 / 5d0a60ff: refuse a change to a task held by another owner
+        (``task_held_by_other``). Evaluated on the row as read under
+        ``FOR UPDATE``, so no concurrent claim can slip in between."""
+        if not require_owner:
+            return
+        status = task.status.value if task.status is not None else None
+        if not task_held_by_other(task.owner, status, agent,
+                                  (t.value for t in TERMINAL_STATUSES)):
+            return
+        # Capture BEFORE the rollback, which expires the ORM object.
+        display, owner = task.display_id, task.owner
+        db.session.rollback()
+        raise LeaseNotHeld.for_change(display, agent=agent, owner=owner,
+                                      release=release)
 
     def _get_or_create_tag(self, project_id: int, key: str) -> Tag:
         tag = db.session.execute(
@@ -997,10 +1016,12 @@ class PostgresBackend:
         return _task_dto(self._task(project.id, ident))
 
     def update_task(self, slug: str, ident: str, patch: dict,
-                    expected_version: str | None) -> TaskDTO:
+                    expected_version: str | None, *, agent: str | None = None,
+                    require_owner: bool = False) -> TaskDTO:
         project = self._project(slug)
         task = self._task(project.id, ident, for_update=True)
         self._check_version(task, expected_version)
+        self._check_owner(task, agent, require_owner)
         data = dict(patch)
         new_epic_id = None
         if "epic_key" in data:
@@ -1218,7 +1239,9 @@ class PostgresBackend:
         return dto
 
     def release_task(self, slug: str, ident: str, reset_to: str,
-                     expected_version: str | None = None) -> TaskDTO:
+                     expected_version: str | None = None, *,
+                     agent: str | None = None,
+                     require_owner: bool = False) -> TaskDTO:
         project = self._project(slug)
         task = self._task(project.id, ident, for_update=True)
         # BOARDS-PRE-6: checked under the row lock, so a stale board card's
@@ -1234,6 +1257,8 @@ class PostgresBackend:
             display, status = task.display_id, task.status.value
             db.session.rollback()
             raise AlreadyComplete.for_release(display, status=status)
+        # 1db68968: ownership, under the same lock, after the finished check.
+        self._check_owner(task, agent, require_owner, release=True)
         # STATUSLOG-2: a release that changes the status writes the interval
         # (a board take-over with reset_to=in_progress from todo is a human
         # move INTO in_progress, BOARDUI-6); reset_to == status writes none.
@@ -1344,10 +1369,12 @@ class PostgresBackend:
         return dto
 
     def set_status(self, slug: str, ident: str, status: str, note, has_note: bool,
-                   expected_version: str | None) -> TaskDTO:
+                   expected_version: str | None, *, agent: str | None = None,
+                   require_owner: bool = False) -> TaskDTO:
         project = self._project(slug)
         task = self._task(project.id, ident, for_update=True)
         self._check_version(task, expected_version)
+        self._check_owner(task, agent, require_owner)
         now = utcnow()
         apply_status_change(task, TaskStatus(status), source="set_status",
                             now=now, project_slug=slug)

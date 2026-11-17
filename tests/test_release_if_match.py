@@ -85,8 +85,8 @@ def test_release_with_matching_if_match_succeeds(app, client, project):
 def test_release_without_if_match_is_unchanged(app, client, project):
     t = _claimed(client)
     # A concurrent change bumps the version; a release with no header still wins.
-    assert client.patch(f"{BASE}/REL-1", json={"title": "edited"}).status_code == 200
-    r = client.post(f"{BASE}/REL-1/release", json={"reset_to": "blocked"})
+    assert client.patch(f"{BASE}/REL-1", json={"agent": "alice", "title": "edited"}).status_code == 200
+    r = client.post(f"{BASE}/REL-1/release", json={"agent": "alice", "reset_to": "blocked"})
     assert r.status_code == 200, r.get_json()
     assert r.get_json()["status"] == "blocked"
     assert r.get_json()["version"] == t["version"] + 2
@@ -96,7 +96,7 @@ def test_release_after_concurrent_patch_with_old_if_match_is_412(app, client, pr
     """The board drag-back case: a card read at v<n>, someone edits the task,
     then the stale card is dragged back -> 412, the edit survives."""
     t = _claimed(client)
-    assert client.patch(f"{BASE}/REL-1", json={"title": "edited"}).status_code == 200
+    assert client.patch(f"{BASE}/REL-1", json={"agent": "alice", "title": "edited"}).status_code == 200
     r = client.post(f"{BASE}/REL-1/release", json={},
                     headers={"If-Match": f'"v{t["version"]}"'})
     assert r.status_code == 412, r.get_json()

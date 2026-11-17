@@ -729,6 +729,35 @@ def is_money_guarded(app, rule) -> bool:
     )
 
 
+#: Project membership roles that may change a task held by another owner
+#: (1db68968 / 5d0a60ff, authorised 2026-11-17: "a project admin/manager").
+_OWNER_OVERRIDE_ROLES = frozenset({"admin", ROLE_MANAGER})
+
+
+def caller_may_override_task_owner(slug: str) -> bool:
+    """True iff the VERIFIED caller may release / set the status of / PATCH a
+    task held by another owner without being that owner (1db68968 / 5d0a60ff).
+
+    * A global ``spec-admins`` caller -> True. It already bypasses project
+      membership everywhere (ISO-4), so it is an admin of every project.
+    * A member of ``slug`` whose role is ``admin`` or ``manager`` -> True.
+    * Anyone else -> False, including every caller with no verified identity:
+      API_KEYS mode (a shared key names nobody) and the local open mode. Those
+      callers prove ownership by asserting the owner's agent slug, or take the
+      task over with a release that sends ``If-Match``.
+
+    Identity comes ONLY from the verified token (never the body). The route's
+    ``require_project_perm(slug, "write")`` must already have run. May raise
+    ``BackendUnavailable`` (503) on the membership read: never swallow it into a
+    grant."""
+    if not current_app.config.get("COGNITO_ISSUER"):
+        return False
+    if caller_is_global_admin():
+        return True
+    membership = _caller_membership(slug)
+    return membership is not None and membership.role in _OWNER_OVERRIDE_ROLES
+
+
 def caller_is_billing_grantor() -> bool:
     """True iff the verified caller may grant ``manager`` or ``billing``.
 

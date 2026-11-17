@@ -163,6 +163,30 @@ class LeaseNotHeld(LockNotHeld):
         return cls(f"task:{display}", message)
 
 
+    @classmethod
+    def for_change(cls, display: str, *, agent: str | None, owner: str,
+                   release: bool = False) -> "LeaseNotHeld":
+        """1db68968 / 5d0a60ff: a release, ``/status`` or PATCH refused because
+        the task is held by another owner. Byte-identical on both backends:
+        built from the same read the guard was evaluated on, no timestamp."""
+        verb = "released" if release else "changed"
+        # Lead with the owner's fix, ``agent``, in BOTH shapes: on the deployed
+        # server the identity fallback is a namespaced alias, so an owner that
+        # omits ``agent`` lands in the second shape, and must not be steered
+        # to the take-over (reliability-reviewer F1 on 55c6f11).
+        fix = ("If it is your task, send 'agent' with your agent slug. If it is "
+               "not, ")
+        how = ("take it over deliberately: send the release with the If-Match "
+               "of a read you have checked" if release else
+               "take it over first with a release that sends If-Match")
+        who = ("the request named no agent" if agent is None
+               else f"not {agent!r}")
+        message = (f"Task '{display}' is held by {owner!r}, {who}, so it "
+                   f"cannot be {verb}. {fix}{how}, or ask a project admin or "
+                   f"manager.")
+        return cls(f"task:{display}", message)
+
+
 class AlreadyComplete(LockNotHeld):
     """Re-completion rejected: the task is already terminal (-> 409, code="already_complete").
 

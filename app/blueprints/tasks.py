@@ -12,6 +12,7 @@ from flask.views import MethodView
 from flask_smorest import Blueprint, abort
 
 from ..helpers import (
+    caller_may_override_task_owner,
     current_identity,
     etag_headers,
     expected_version_from_request,
@@ -166,6 +167,11 @@ class TaskItem(MethodView):
 
     @blp.arguments(TaskPatch)
     @blp.response(200, TaskOut)
+    @blp.alt_response(409, description=(
+        "code=lease_not_held — the task is held by another owner than the "
+        "asserted 'agent' and you are not a project admin or manager "
+        "(1db68968 / 5d0a60ff). Nothing was written. Release it with If-Match "
+        "first to take it over deliberately."))
     @blp.alt_response(503, description=(
         "DynamoDB only: the write kept losing to concurrent writes through "
         "every internal retry (BOARDS-PRE-8) — with no If-Match, or with a "
@@ -173,10 +179,17 @@ class TaskItem(MethodView):
         "which bump no version (39d1ef7d), or to a transient backend conflict "
         "(c5fb5e4b). Nothing was written; safe to retry."))
     def patch(self, data, slug, ident):
-        """Update task fields. Honours ``If-Match`` (412 on version conflict)."""
+        """Update task fields. Honours ``If-Match`` (412 on version conflict).
+
+        Ownership-guarded (1db68968 / 5d0a60ff): a task held by another owner
+        is 409 ``lease_not_held`` unless you assert its owner in ``agent`` or
+        are a project admin/manager. ``If-Match`` does not exempt a PATCH —
+        take the task over with a release first."""
         require_project_perm(slug, "write")
+        patch = dict(data)
+        guard = _owner_guard(slug, patch.pop("agent", None))
         task = current_app.storage.update_task(
-            slug, ident, data, expected_version_from_request()
+            slug, ident, patch, expected_version_from_request(), **guard
         )
         return task, 200, etag_headers(task)
 
@@ -192,6 +205,32 @@ class TaskItem(MethodView):
         require_project_perm(slug, "write")
         current_app.storage.delete_task(slug, ident)
         return ""
+
+
+def _acting_agent(asserted: str | None) -> str | None:
+    """Who a release / ``/status`` / PATCH asserts it acts as (1db68968).
+
+    Same resolution as ``_completing_agent`` (minus ``on_behalf_of``, which
+    these routes do not accept): the body's ``agent``, else the verified
+    identity (username, then sub), else ``None`` — which can never equal an
+    owner, so it is refused on any held task. Like every task-owner check here
+    it compares an unauthenticated agent SLUG: an integrity aid against
+    accidental clobbering, not an identity boundary (see ``_renew_agent``)."""
+    asserted = (asserted or "").strip()
+    if asserted:
+        return asserted
+    identity = current_identity() or {}
+    inferred = identity.get("username") or identity.get("sub")
+    return str(inferred) if inferred else None
+
+
+def _owner_guard(slug: str, asserted: str | None, *, take_over: bool = False) -> dict:
+    """Storage kwargs for the ownership guard (1db68968 / 5d0a60ff, authorised
+    2026-11-17). The guard is OFF for a project admin/manager (or global admin)
+    and for the Boards take-over — a release that sent ``If-Match`` (decision
+    H5); the membership read is skipped for the take-over."""
+    require = not take_over and not caller_may_override_task_owner(slug)
+    return {"agent": _acting_agent(asserted), "require_owner": require}
 
 
 def _completing_agent(data: dict) -> str | None:
@@ -294,9 +333,10 @@ class TaskComplete(MethodView):
         writer can achieve the same effect via plain ``agent`` — a task's
         ``owner`` is an unauthenticated agent slug, not a verified principal.
         This endpoint is an integrity aid against ACCIDENTAL stale
-        completion, not an enforcement boundary: ``POST /release``,
-        ``PATCH {"owner": ...}`` and ``POST /status`` remain unguarded, so a
-        determined caller can still take a task and complete it.
+        completion, not an enforcement boundary. Since 1db68968 / 5d0a60ff
+        ``POST /release``, ``PATCH`` and ``POST /status`` carry the same
+        owner-slug guard, but a determined writer can still assert the owner's
+        slug, or take the task over with a release that sends ``If-Match``.
 
         ``If-Match`` is unrelated to this guard and still governs only 412
         (optimistic-lock version mismatch), checked first."""
@@ -326,22 +366,34 @@ class TaskRelease(MethodView):
         "code=already_complete — the task is done, superseded or cancelled. A "
         "finished task is never released back to an open status; nothing was "
         "written. Re-open it with POST /status if that is really what you "
-        "mean."))
+        "mean. code=lease_not_held — sent WITHOUT If-Match, the task is held by "
+        "another owner than the asserted 'agent' and you are not a project "
+        "admin or manager (1db68968); nothing was written. Re-read it and "
+        "re-send with If-Match to take it over deliberately."))
     @blp.alt_response(503, description=(
         "DynamoDB only: the release kept losing to concurrent writes through "
         "every internal retry (BOARDS-PRE-8) — with no If-Match, or with a "
         "still-current If-Match losing to a lease heartbeat or Jira write-back "
         "(39d1ef7d) or to a transient backend conflict (c5fb5e4b). Nothing was "
-        "written. Do not re-send it blind: re-read the task and re-send with "
-        "If-Match from the fresh read, or you may release a fresh claim."))
+        "written. If you sent If-Match, re-send with the SAME If-Match (a 412 "
+        "then means the task moved: stop). Never take a fresh If-Match from a "
+        "re-read to re-send: that can release another agent's fresh claim."))
     def post(self, data, slug, ident):
         """Release a claimed task without completing it (back to todo).
 
         Honours an optional ``If-Match`` (BOARDS-PRE-6), like PATCH and
-        ``/status``: a stale version is 412 on both backends."""
+        ``/status``: a stale version is 412 on both backends.
+
+        Ownership-guarded (1db68968): WITHOUT ``If-Match`` a task held by
+        another owner is 409 ``lease_not_held`` unless ``agent`` names its
+        owner or you are a project admin/manager. WITH a matching ``If-Match``
+        it is the deliberate Boards take-over (decision H5) and releases
+        whoever holds it."""
         require_project_perm(slug, "write")
+        expected = expected_version_from_request()
+        guard = _owner_guard(slug, data.get("agent"), take_over=expected is not None)
         task = current_app.storage.release_task(
-            slug, ident, data["reset_to"], expected_version_from_request())
+            slug, ident, data["reset_to"], expected, **guard)
         return task, 200, etag_headers(task)
 
 
@@ -366,8 +418,9 @@ def _renew_agent(data: dict) -> str:
     Residual risk, and its bound: a project WRITER can extend another agent's
     task lease by naming it in the body, which can only DELAY that task's
     automatic reclaim by claim-next — it can never let the writer take the
-    task. The same writer can already release/complete/re-own ANY task today
-    with no identity check at all, so this adds no new capability. The proper
+    task. The same writer can already release/complete/re-own ANY task by
+    asserting its owner's slug (or by the If-Match take-over, 1db68968), so
+    this adds no new capability. The proper
     fix — binding agent slugs to verified principals across claim/patch-owner/
     renew — is filed as a follow-up and belongs to the whole task surface, not
     to this one route."""
@@ -418,6 +471,11 @@ class TaskRenew(MethodView):
 class TaskStatusUpdate(MethodView):
     @blp.arguments(StatusIn)
     @blp.response(200, TaskOut)
+    @blp.alt_response(409, description=(
+        "code=lease_not_held — the task is held by another owner than the "
+        "asserted 'agent' and you are not a project admin or manager "
+        "(5d0a60ff). Nothing was written. Release it with If-Match first to "
+        "take it over deliberately."))
     @blp.alt_response(503, description=(
         "DynamoDB only: the write kept losing to concurrent writes through "
         "every internal retry (BOARDS-PRE-8) — with no If-Match, or with a "
@@ -425,11 +483,16 @@ class TaskStatusUpdate(MethodView):
         "which bump no version (39d1ef7d), or to a transient backend conflict "
         "(c5fb5e4b). Nothing was written; safe to retry."))
     def post(self, data, slug, ident):
-        """Set an explicit status (blocked/deferred/superseded/...) with a note."""
+        """Set an explicit status (blocked/deferred/superseded/...) with a note.
+
+        Ownership-guarded (5d0a60ff): a task held by another owner is 409
+        ``lease_not_held`` unless ``agent`` names its owner or you are a
+        project admin/manager. ``If-Match`` does not exempt it."""
         require_project_perm(slug, "write")
+        guard = _owner_guard(slug, data.get("agent"))
         task = current_app.storage.set_status(
             slug, ident, data["status"], data.get("note"), "note" in data,
-            expected_version_from_request(),
+            expected_version_from_request(), **guard,
         )
         return task, 200, etag_headers(task)
 

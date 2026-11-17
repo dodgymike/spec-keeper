@@ -79,7 +79,7 @@ def test_refused_release_keeps_owner_lease_and_lease_history(app, client, projec
     exactly as they were."""
     _mk(client, "FIN-4")
     assert client.post(f"{BASE}/claim-next", json={"agent": "alice"}).status_code == 200
-    assert client.post(f"{BASE}/FIN-4/status", json={"status": "done"}).status_code == 200
+    assert client.post(f"{BASE}/FIN-4/status", json={"agent": "alice", "status": "done"}).status_code == 200
     before = client.get(f"{BASE}/FIN-4").get_json()
     assert before["owner"] == "alice" and before["lease_expires_at"] is not None
 

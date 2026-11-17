@@ -125,7 +125,7 @@ def test_patch_keeps_a_concurrent_lease_renewal(app, client, project, interleave
     claimed = _claimed_task(client)
     finish = interleave(_renew(app))
     headers = {"If-Match": f'"v{claimed["version"]}"'} if if_match else {}
-    r = client.patch(f"{BASE}/CL-1", json={"title": "edited"}, headers=headers)
+    r = client.patch(f"{BASE}/CL-1", json={"agent": "alice", "title": "edited"}, headers=headers)
     # Renew bumps no version, so an If-Match taken before it still holds: 200 on
     # both backends, never a 412 the caller could not have caused.
     assert r.status_code == 200, r.get_json()
@@ -141,7 +141,7 @@ def test_status_write_keeps_a_concurrent_lease_renewal(app, client, project,
                                                        interleave):
     claimed = _claimed_task(client)
     finish = interleave(_renew(app))
-    r = client.post(f"{BASE}/CL-1/status", json={"status": "blocked", "note": "x"})
+    r = client.post(f"{BASE}/CL-1/status", json={"agent": "alice", "status": "blocked", "note": "x"})
     assert r.status_code == 200, r.get_json()
     renewed = finish()
     final = client.get(f"{BASE}/CL-1").get_json()
@@ -160,7 +160,7 @@ def test_renewed_lease_is_not_reclaimable_after_a_racing_patch(app, client, proj
     assert client.post(f"{BASE}/claim-next",
                        json={"agent": "alice", "lease_ttl": 3}).status_code == 200
     finish = interleave(_renew(app))
-    assert client.patch(f"{BASE}/CL-1", json={"title": "e"}).status_code == 200
+    assert client.patch(f"{BASE}/CL-1", json={"agent": "alice", "title": "e"}).status_code == 200
     finish()
     time.sleep(3.5)  # past the ORIGINAL 3 s lease
     r = client.post(f"{BASE}/claim-next", json={"agent": "bob"})
@@ -180,7 +180,7 @@ def test_release_racing_a_renewal_still_releases(app, client, project, interleav
             f"{BASE}/CL-1/renew", json={"agent": "alice", "lease_ttl": 3600}
         ).status_code
     finish = interleave(side)
-    r = client.post(f"{BASE}/CL-1/release", json={"reset_to": "todo"})
+    r = client.post(f"{BASE}/CL-1/release", json={"agent": "alice", "reset_to": "todo"})
     assert r.status_code == 200, r.get_json()
     assert finish() in (200, 409)
     final = client.get(f"{BASE}/CL-1").get_json()
@@ -197,7 +197,7 @@ def test_patch_keeps_a_concurrent_jira_write_back(app, client, project, interlea
         with app.app_context():
             current_app.storage.record_jira_sync("demo", "CL-1", issue_key="SPEC-7")
     finish = interleave(side)
-    assert client.patch(f"{BASE}/CL-1", json={"title": "edited"}).status_code == 200
+    assert client.patch(f"{BASE}/CL-1", json={"agent": "alice", "title": "edited"}).status_code == 200
     finish()
     final = client.get(f"{BASE}/CL-1").get_json()
     assert final["title"] == "edited"
@@ -212,9 +212,9 @@ def test_if_match_still_412s_when_the_version_really_moved(app, client, project,
 
     def side():
         return app.test_client().patch(f"{BASE}/CL-1",
-                                       json={"description": "other"}).status_code
+                                       json={"agent": "alice", "description": "other"}).status_code
     finish = interleave(side)
-    r = client.patch(f"{BASE}/CL-1", json={"title": "mine"},
+    r = client.patch(f"{BASE}/CL-1", json={"agent": "alice", "title": "mine"},
                      headers={"If-Match": f'"v{claimed["version"]}"'})
     side_code = finish()
     assert side_code == 200
@@ -319,12 +319,12 @@ def test_pin_lost_every_attempt_is_503_and_writes_nothing(app, client, project,
     monkeypatch.setattr(D, "_txn_backoff", lambda attempt: None)
     headers = {"If-Match": f'"v{claimed["version"]}"'} if if_match else {}
     if op == "patch":
-        r = client.patch(f"{BASE}/CL-1", json={"title": "x"}, headers=headers)
+        r = client.patch(f"{BASE}/CL-1", json={"agent": "alice", "title": "x"}, headers=headers)
     elif op == "status":
-        r = client.post(f"{BASE}/CL-1/status", json={"status": "blocked"},
+        r = client.post(f"{BASE}/CL-1/status", json={"agent": "alice", "status": "blocked"},
                         headers=headers)
     else:
-        r = client.post(f"{BASE}/CL-1/release", json={"reset_to": "todo"},
+        r = client.post(f"{BASE}/CL-1/release", json={"agent": "alice", "reset_to": "todo"},
                         headers=headers)
     monkeypatch.undo()
     assert r.status_code == 503, r.get_data(as_text=True)[:300]
