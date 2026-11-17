@@ -666,9 +666,11 @@ class StorageBackend(Protocol):
     # --- status intervals (STATUSLOG; declared in STATUSLOG-1) ----------
     # Read side of the status-interval log. Intervals are WRITTEN only inside the
     # status-changing operations themselves (same transaction /
-    # TransactWriteItems, from STATUSLOG-2), never through a public append
-    # method, so a status change and its interval are all-or-nothing. Neither
-    # adapter implements these yet (STATUSLOG-3).
+    # TransactWriteItems, STATUSLOG-2), never through a public append method,
+    # so a status change and its interval are all-or-nothing. The writer
+    # contract (which paths write one, clamp, single clock, actor, mismatch,
+    # 412) is ``app/storage/status_clock.py``. Both adapters implement these
+    # reads (STATUSLOG-2); the HTTP surface is STATUSLOG-3.
     def list_status_intervals(self, slug: str, *, start: datetime,
                               end: datetime) -> list[StatusIntervalDTO]: ...  # NotFound (project)
     """Every CLOSED interval in project ``slug`` that OVERLAPS ``[start, end]``

@@ -173,7 +173,13 @@ def _assert_inherits_nothing(app, client, old_ids):
             pid = db.session.execute(
                 sa.select(Project.id).where(Project.slug == SLUG)).scalar_one()
             counts = _pg_rows_by_project(app)
-            assert counts.get("status_intervals", {}) == {}
+            # The new task's claim writes its own interval (STATUSLOG-2); no
+            # interval of an OLD task may survive.
+            assert counts.get("status_intervals", {}) == {pid: 1}
+            assert not db.session.execute(sa.text(
+                "SELECT count(*) FROM status_intervals "
+                "WHERE task_public_id::text = ANY(:ids)"),
+                {"ids": list(old_ids)}).scalar()
             if "project_clients" in counts:
                 assert counts["project_clients"] == {}
             leftovers = {t: c for t, c in counts.items()

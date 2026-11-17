@@ -8985,3 +8985,26 @@ touched.
   filed as a docs follow-up.
 - **Follow-ups:** `db87b16f` (ownerless in_progress is never reclaimed; human decision), `c68c11b4`. spec-keeper files
   the UI resetTo type narrowing, and the /status and release ownership gap (security P2, needs a human decision).
+## 2026-11-17 — STATUSLOG-2 + STATUSLOG-8: status intervals written atomically on every status change (feature-runner, Boards wave 6)
+
+- **Tasks:** STATUSLOG-2 `31546037-4d45-40bb-b1dc-c56e66ca10df`, with STATUSLOG-8 `530bc833-be32-4f74-9ae8-6ea7d1ea8cc6`
+  (the writer contract) folded in; also closes the STATUSLOG-7 data-reviewer rider (monotonic import version) and
+  deep-dive L6 (DynamoDB `claimed` event inside the claim transaction, with `task_pubid`). Branch
+  `agent/statuslog-2-interval-writer`, from `main` @ `649f971`, rebased onto `650202e`.
+- **Change:** new shared contract `app/storage/status_clock.py` (transition / clamp / single clock / mismatch / corrupt
+  degrade / verified actor / metric line). Postgres: `services.apply_status_change` + `insert_status_interval`
+  (`INSERT ... ON CONFLICT DO NOTHING` -> 412) on create, PATCH, /status, claim, complete, release, supersede, delete;
+  imports open/restart the clock, bump `version` in SQL and lock+re-read the rows they change. DynamoDB: interval Put in
+  the same TransactWriteItems as the version-conditioned task write on every path; imports condition updated-task Puts
+  on the read version (re-read on loss or TransactionConflict, then 503) and bulk-read strongly. Both adapters implement
+  `list_status_intervals` / `list_task_status_intervals` (acceptance: "storage read methods ... exist").
+- **Tests:** new `tests/test_status_intervals.py` (every path, contract, races, import races for JSON and SPEC.md,
+  DynamoDB rollback when the interval Put fails, corrupt clock, stranded-slug filter); `tests/test_delete_project_resume.py`
+  adjusted (the recreated project's claim now writes its own interval). Full suite Postgres + DynamoDB Local:
+  2182 passed, 169 skipped (pre-review snapshot); final runs in the task's completion proof.
+- **Consumer surface:** `AGENTS_API.md` — under "## Log your work and record decisions" (the `claimed` event carries
+  `task_pubid` on both backends); under "## Status keywords" (status time recorded server-side on every status change,
+  actor from the verified token; import records none); under "### Lossless full-fidelity JSON transport (PORT-8)"
+  (DynamoDB writes updated tasks one at a time, may 503, re-send). Decisions in `DECISIONS.md` (STATUSLOG-2 entry).
+- **Gates:** see the completion note on the task (reviewer, security, data-reviewer, reliability-reviewer, each
+  re-verified after fixes).
