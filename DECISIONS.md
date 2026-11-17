@@ -3380,3 +3380,32 @@ is conditioned on). Decisions that sharpen `BOARDS_DEEPDIVE.md` §4 and the task
   transaction is a keyed claim: update + change + up to 10 IDEM parts + event + interval, far under 100 items.
 - **A task with a non-canonical public id** (DynamoDB import before STATUSLOG-5) gets no clock and no intervals
   rather than a 500 from the key layer.
+
+## 2026-11-17 — CLIENT-2: client storage on both backends; how DynamoDB closes the detach race (task 7f8f4db8-cb81-4559-aac8-2d871bb7ab98)
+
+Sharpens the CLIENT-1 entry and `BOARDS_DEEPDIVE.md` §5. Gates: reviewer, security, data-reviewer, reliability-reviewer
+(safety sign-off on the race).
+
+- **One shared module (`app/storage/clients.py`) owns the rules:** the validator, the fixed messages and the sort order.
+  The Postgres CHECKs are only a backstop, and CLIENT-3/6/7 must call the same helpers. `portal_settings` allows only
+  `show_hours` and `show_amounts`, each a real bool. `show_amounts` requires `show_hours` (H3: hours, or hours +
+  amounts). NULL means nothing is shown.
+- **Existence oracle:** unknown, unattached, malformed, stranded and archived-on-attach ids all raise the same
+  `NotFound("Client not found.")`, which never echoes the id. A project is looked up before the client id is parsed,
+  on both backends. Archived clients stay attached and listed, but cannot be newly attached.
+- **The DynamoDB detach is a mark protocol, not a counter.**
+  1. Set `detaching=<per-pass uuid>` (and `detaching_at`) on `PCLIENT#X`, taking over any existing mark.
+  2. Run ConsistentRead reads of META and of the `EPIC#` and `TASK#` prefixes, filtered on `client_id`.
+  3. Delete conditioned on our token, or remove our mark and return 409.
+  
+  This is safe because the mark is present continuously from SET to delete, and every override transaction
+  ConditionChecks `attribute_exists AND attribute_not_exists(detaching) AND project_public_id = :pid`.
+  - A lost race re-runs the protocol, at most 4 times.
+  - One 6 s deadline applies per call, under the 15 s Lambda.
+  - A mark left by a crash is recovered by any later detach (takeover) or attach (clear). It fails closed meanwhile:
+    overrides naming the client get a transient NotFound.
+- **Contention outcomes:** `Conflict(CLIENT_DETACH_BUSY)` is a possible, retryable 409 of attach and detach on both
+  backends. A detach that loses to a concurrent detach, or that retries after a lost response, gets NotFound on both
+  backends. That is deliberately not idempotent, because idempotence would create an existence oracle.
+- **Attach** ConditionChecks the project META `public_id` (so it never strands an attachment under a deleted or
+  re-created project) and the client not being archived. On Postgres the client row is taken `FOR SHARE`.
