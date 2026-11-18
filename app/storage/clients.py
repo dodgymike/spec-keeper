@@ -21,6 +21,11 @@ CLIENT_REFERENCED = ("Client is still set on this project, one of its epics or "
 #: Detach/attach lost a race with another attach/detach of the same attachment.
 CLIENT_DETACH_BUSY = ("Client attachment was changed by a concurrent request; "
                       "retry.")
+#: A currency change lost a race with an attach (8f18886d): the client gained a
+#: project the caller's billing check did not cover. Retryable; the retry
+#: re-runs the check against the new attachments.
+CLIENT_ATTACH_CHANGED = ("Client attachments changed during the currency "
+                         "update; retry.")
 
 #: The ONE attribute name an override is stored under on a DynamoDB project
 #: META / EPIC / TASK item. The detach reference check reads exactly this; CLIENT-4

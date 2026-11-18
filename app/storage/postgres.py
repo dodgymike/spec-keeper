@@ -566,10 +566,38 @@ class PostgresBackend:
             raise
         return dto
 
-    def update_client(self, client_id: str, patch: dict) -> ClientDTO:
+    @staticmethod
+    def _client_projects(client_pk: int) -> set[tuple[str, str]]:
+        """``(slug, project public_id)`` of every project the client is attached to."""
+        return {(slug, str(pid)) for slug, pid in db.session.execute(
+            sa.select(Project.slug, Project.public_id)
+            .join(ProjectClient, ProjectClient.project_id == Project.id)
+            .where(ProjectClient.client_id == client_pk)
+        ).all()}
+
+    def list_client_projects(self, client_id: str) -> list[tuple[str, str]]:
+        cid = CL.parse_client_id(client_id)
+        pk = db.session.execute(
+            sa.select(Client.id).where(Client.public_id == cid)).scalar_one_or_none()
+        return [] if pk is None else sorted(self._client_projects(pk))
+
+    def update_client(self, client_id: str, patch: dict, *,
+                      attached_within: frozenset | None = None) -> ClientDTO:
         clean = CL.validate_client_fields(patch, partial=True)
         try:
             row = self._client_row(client_id, for_update=True)
+            # 8f18886d: re-read the attachments while holding the client row's
+            # FOR UPDATE. attach_client takes FOR SHARE on that row before it
+            # inserts, so no attach can commit between this read and our commit;
+            # one that committed while we waited for the lock is visible here
+            # (READ COMMITTED: a fresh snapshot per statement). This DEPENDS on
+            # READ COMMITTED: under REPEATABLE READ the snapshot taken by the
+            # route's earlier list_client_projects would be reused and miss it.
+            # Pairs, not slugs: a project deleted and re-created under the same
+            # slug is a different project (a new public_id), so it is refused.
+            if (attached_within is not None
+                    and not self._client_projects(row.id) <= attached_within):
+                raise Conflict(CL.CLIENT_ATTACH_CHANGED)
             for k, v in clean.items():
                 if k == "portal_settings" and v is None:
                     v = sa.null()

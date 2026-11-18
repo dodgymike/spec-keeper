@@ -25,6 +25,13 @@ Who may call what (task f19561be, decision recorded in DECISIONS.md):
     client-visible configuration under H1. So a bare ``spec-admins`` token, an
     admin agent included, cannot bind a client to a project, and ``API_KEYS``
     mode (no identity, no billing) cannot attach at all.
+  * Changing a client's **currency** (``PATCH /clients/<id>`` with ``currency``
+    in the body) additionally needs billing (``write``) on EVERY project the
+    client is attached to (decision a2, task 8f18886d); an unattached client
+    needs only the client manager. A plain global admin cannot change the
+    currency of an attached client. A name-only PATCH keeps the manager rule.
+    The check is fenced against a concurrent attach (``attached_within``), and
+    losing that race is a retryable 409.
   * Everyone else gets ``404 Client not found.``, byte-identical to an unknown or
     malformed id, never a 403: these routes resolve ids globally and would
     otherwise be an existence oracle over every client. A missing or invalid
@@ -144,22 +151,42 @@ def _page(schema, rows, args):
                               total=len(rows))
 
 
-def _call_422(fn, *a):
+def _call_422(fn, *a, **kw):
     """Map the storage validator's ``ValueError`` (fixed messages) to 422."""
     try:
-        return fn(*a)
+        return fn(*a, **kw)
     except ValueError as exc:
         abort(422, message=str(exc))
 
 
-def _call_409(fn, *a):
-    """Add ``Retry-After`` to the retryable busy 409; other 409s pass through."""
+#: The 409s a caller may simply retry; only these carry ``Retry-After``.
+_RETRYABLE_409 = frozenset({CL.CLIENT_DETACH_BUSY, CL.CLIENT_ATTACH_CHANGED})
+
+
+def _call_409(fn, *a, **kw):
+    """Add ``Retry-After`` to a retryable 409; other 409s pass through."""
     try:
-        return fn(*a)
+        return fn(*a, **kw)
     except Conflict as exc:
-        if str(exc) == CL.CLIENT_DETACH_BUSY:
-            abort(409, message=CL.CLIENT_DETACH_BUSY, headers={"Retry-After": "1"})
+        if str(exc) in _RETRYABLE_409:
+            abort(409, message=str(exc), headers={"Retry-After": "1"})
         raise
+
+
+def _require_currency_billing(cid: str) -> frozenset:
+    """Decision a2 (8f18886d): changing a client's currency needs billing
+    (``write``) on EVERY project the client is attached to now; an unattached
+    client needs only the client manager the gate already checked. The refusal is
+    the unknown-client 404 the gate gives, never a 403. Returns the
+    ``(slug, project public_id)`` pairs checked, which the write then fences on
+    (``attached_within``), so an attach landing between this check and the write,
+    including onto a project re-created under a checked slug, is a retryable 409,
+    never a silent bypass."""
+    projects = current_app.storage.list_client_projects(cid)
+    for slug, _pid in projects:
+        if not caller_has_project_billing(slug, "write"):
+            raise NotFound(CL.CLIENT_NOT_FOUND)
+    return frozenset(projects)
 
 
 def _portal_view(ps) -> dict:
@@ -211,9 +238,20 @@ class ClientItem(MethodView):
     @blp.arguments(ClientPatch)
     @blp.response(200, ClientOut)
     def patch(self, data, client_id):
-        """Rename a client or change its currency. Client managers only."""
+        """Rename a client or change its currency. Client managers only.
+
+        A body that names ``currency`` (even the current value) also needs
+        billing on EVERY project the client is attached to, else the same 404 as
+        an unknown client. Send only the fields you change: a rename that echoes
+        ``currency`` is held to the currency rule. 409 with ``Retry-After`` when
+        the client was attached to another project during the update; the retry
+        re-runs the billing check."""
         cid = CL.parse_client_id(client_id)
-        return _call_422(current_app.storage.update_client, cid, data)
+        if "currency" not in data:
+            return _call_422(current_app.storage.update_client, cid, data)
+        within = _require_currency_billing(cid)
+        return _call_422(_call_409, current_app.storage.update_client, cid, data,
+                         attached_within=within)
 
 
 @blp.route("/clients/<client_id>/archive")

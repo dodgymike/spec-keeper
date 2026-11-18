@@ -319,7 +319,24 @@ class StorageBackend(Protocol):
     def list_clients(self, *, include_archived: bool = False) -> list[ClientDTO]: ...
     def get_client(self, client_id: str) -> ClientDTO: ...                    # NotFound
     def create_client(self, data: dict) -> ClientDTO: ...
-    def update_client(self, client_id: str, patch: dict) -> ClientDTO: ...    # NotFound
+    def update_client(self, client_id: str, patch: dict, *,
+                      attached_within: frozenset | None = None) -> ClientDTO: ...  # NotFound; Conflict
+    # attached_within (8f18886d): when given, the write is refused with
+    # ``Conflict(CL.CLIENT_ATTACH_CHANGED)`` if, AT THE WRITE, the client is
+    # attached to any project outside this set of ``(slug, project public_id)``
+    # pairs (a slug re-used by a new project is outside it). The check and the write
+    # must be atomic against attach_client: Postgres re-reads the attachments
+    # under the client row's FOR UPDATE (attach takes FOR SHARE on it); DynamoDB
+    # conditions the write on ``attach_seq``, which every attach bumps in its
+    # transaction. A concurrent DETACH only shrinks the set, so it is not fenced.
+    # INVARIANT for DynamoDB: ANY write that creates or re-puts a ``PCLIENT#``
+    # item (attach today; a CLIENT-6 import or copier later) MUST, in the SAME
+    # transaction, ``ADD attach_seq :1, attached_slugs :{slug}`` on the client
+    # item, or it silently bypasses this fence on DynamoDB only (a parity bug).
+    def list_client_projects(self, client_id: str) -> list[tuple[str, str]]: ...  # NotFound (malformed)
+    # Sorted ``(slug, project public_id)`` of the projects the client is attached to NOW, read
+    # consistently (DynamoDB: never the eventually consistent GSI alone).
+    # Stranded attachments are excluded; an unknown client is ``[]``.
     def archive_client(self, client_id: str) -> ClientDTO: ...                # NotFound; idempotent
     def list_project_clients(self, slug: str) -> list[ClientDTO]: ...         # NotFound (project)
     def attach_client(self, slug: str, client_id: str) -> None: ...           # NotFound; idempotent

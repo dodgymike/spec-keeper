@@ -9606,3 +9606,61 @@ two lines after the gates.
 
 **Test proof:** see the final report and the task's completion `test_summary`. Every run used private containers
 `t5-pg` (:55531) and `t5-ddb` (:8131) with `TEST_BACKENDS=postgres,dynamodb`.
+## 2026-11-17 — feature-runner: client currency needs billing on every attached project (task 8f18886d-5c02-44d0-9d54-7d3fbfbc4eb8, P1, Boards wave 8)
+
+- **Task (one sentence):** implement the human decision of 2026-11-17 on the CLIENT-3 open questions. (a2) a `PATCH
+  /api/v1/clients/{id}` whose body contains `currency` needs billing on EVERY project the client is attached to
+  (unattached: client manager only). (a1) and (b) are unchanged. The refusal is oracle-safe, and it holds against an
+  attach racing the check on both backends.
+- **Branch:** `agent/client-currency-billing-8f18886d`. Started at the CLIENT-3 tip `33ca7c8` and rebased ONCE onto
+  `main` @ `f73f8d9` after CLIENT-3 landed (a fast-forward: the branch had no commits of its own).
+- **Ownership:** spec-keeper PATCHed the task to `in_progress`, owner `feature-runner` (v1 -> v2), so that
+  `claim-next` would not hand it out while it was in flight.
+- **Change:**
+  - `app/blueprints/clients.py`: `_require_currency_billing` lists the current attachments as `(slug, project
+    public_id)` pairs, checks `caller_has_project_billing(slug, "write")` on each (else the gate's `404 Client not
+    found.`), and fences the write with `update_client(..., attached_within=pairs)`. `_RETRYABLE_409` adds the new
+    `CLIENT_ATTACH_CHANGED` 409 with `Retry-After: 1`.
+  - Storage, both adapters: new `list_client_projects`, and `update_client(attached_within=)`.
+    - Postgres: re-reads the attachments under the client row's existing `FOR UPDATE`, which attach's `FOR SHARE`
+      serialises with. Correct under READ COMMITTED; no schema change.
+    - DynamoDB: attach's transaction now UPDATEs the client META (`ADD attach_seq :1, attached_slugs :{slug}`),
+      replacing the old ConditionCheck with the same condition at the same index. The fenced write reads `attach_seq`
+      first, then the candidates (`attached_slugs` UNION GSI5, each confirmed by consistent reads), conditions the
+      write on `attach_seq`, and re-validates up to `_CLIENT_ATTACH_ATTEMPTS` times. A grown set, or exhausted
+      contention, is the 409.
+- **Tests (TEST_BACKENDS=postgres,dynamodb; my own Postgres on :55588 db `specserver_test_feature_runner_8f18_a`, my own
+  DynamoDB Local on 127.0.0.1:8188):**
+  - Pre-rebase, final code: `tests/test_clients_api.py` + `test_clients_parity.py` + `test_clients_schema.py`: 311
+    passed, 52 skipped (every skip is a backend-specific test on the other backend), 0 failed.
+  - Mutation check: with the fence disabled (`attached_within=None`, no `attached_slugs`, no seq condition), the 5
+    race tests failed. The reviewer independently ran 5 more mutations (slugs instead of pairs, no loop, TxnConflict ->
+    503, no seq condition, ignore the detaching mark); each failed exactly the test that names it.
+  - Post-rebase on `f73f8d9`: clients API/parity/schema + `test_money_isolation.py` + `test_membership_roles.py` +
+    `test_ifmatch_transient_retry.py`: 517 passed, 74 skipped, 0 failed.
+- **Gates (all four spawned concurrently, then all four re-verified the FINAL code after the P2 fixes):**
+  - reviewer: APPROVE (P2: doc wording, writer invariant, detaching-mark test) -> APPROVE on the final code, with 5
+    mutations run.
+  - security: APPROVE, **AGREE on 404 over 403** (a 403 would add a signal the blueprint never gives; the 404 adds
+    nothing past the admin gate) -> APPROVE on the final code, P2-1 closed.
+  - data-reviewer: APPROVE, no parity divergence -> APPROVE on the final code (parity table re-checked).
+  - reliability-reviewer: APPROVE, **AGREE with the race approach** -> APPROVE on the final code, still AGREE.
+  - P2s fixed before commit: (slug, project public_id) fence (all three of security/data/reliability); DynamoDB
+    re-validate on a same-set seq bump (parity with Postgres); exhausted TransactionConflict -> 409, not 503; READ
+    COMMITTED and two-GetItem comments; base.py invariant for any `PCLIENT#` writer; AGENTS_API wording "whose body
+    contains `currency`"; tests for slug reuse (both backends) and the detaching mark.
+- **(b) pinned already:** `test_attach_detach_need_client_manager_and_billing`. No new test; the reviewer confirmed.
+- **Follow-ups (to file via spec-keeper):** DynamoDB `archive_client` `_retry_txn_conflict` (P2; more likely now that
+  attach writes the client item; land before deploy); shrink `attached_slugs` on detach plus a latency budget for the
+  fenced loop (P3); post-deploy backfill of `attach_seq`/`attached_slugs` (P3; mixed-version window); 409 observability
+  (P3); a stranded-attachment test (P3); a CLIENT-6 acceptance criterion for the `PCLIENT#` writer invariant (P2).
+- **Incident (no harm):** the security gate's first test run omitted `TEST_DATABASE_URL` and fell back to
+  `localhost:5432/specserver`. That port belongs to an unrelated container (`play-ledger-db-1`), which refused user
+  `spec`, so nothing was dropped. It re-ran on its own database.
+- **Consumer surface:** `AGENTS_API.md`.
+  - Pre-existing "### Clients and project attachments": a bullet added directly under "**Who.**": "- **Changing a
+    client's currency** (a `PATCH /clients/{client_id}` body that contains `currency`, even its current value) ALSO
+    needs billing ... on EVERY project the client is attached to now." It carries the 404 and the 409 + `Retry-After`
+    next to the route that emits them, plus a curl example in that section's code block.
+  - Pre-existing permission-table row for `/clients`: added "; a `PATCH /clients/{client_id}` whose body contains
+    `currency` needs client manager **and** billing on every project the client is attached to".
