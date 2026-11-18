@@ -253,15 +253,18 @@ class MemberChanged(Conflict):
 
     The members routes decide what a caller may do from the membership they
     READ; the write is then conditional on that membership being unchanged
-    (still absent, or the same role, billing and name). When it is not, nothing
-    is written and the caller must re-read and decide again. A ``Conflict``
+    (still absent, or the same role, billing and name). When it is not, this
+    request's write is refused and the caller must re-read and decide again.
+    (On DynamoDB a write that landed but whose response was lost can, after
+    botocore's automatic retry, fail its own condition, so the message does not
+    claim "nothing was written"; a re-read shows the true state.) A ``Conflict``
     subclass, so the existing generic 409 handler renders it and no new status
     code or body shape enters the contract."""
 
     def __init__(self, message: str | None = None):
         super().__init__(message or (
-            "The membership changed while this request was in flight; nothing "
-            "was written. Re-read it and retry."))
+            "The membership changed while this request was in flight. Re-read "
+            "it and retry."))
 
 
 class InvalidInput(StorageError):

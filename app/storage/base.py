@@ -395,7 +395,10 @@ class StorageBackend(Protocol):
     # caller read (see ``ANY_MEMBERSHIP``). ``expected=None`` on add: insert only
     # if still absent. ``expected=<MemberDTO>``: write only if the stored role,
     # billing (absent == False) and principal_name still equal it; on remove, an
-    # already-absent member is still the idempotent no-op. A mismatch writes
+    # already-absent member is still the idempotent no-op. WARNING:
+    # ``remove_member(expected=None)`` writes NOTHING even if the member now
+    # exists -- it means "I read it as absent", for a route whose decision was
+    # made from that read. Never pass it to mean "remove whatever is there". A mismatch writes
     # nothing and raises ``MemberChanged`` (409). The check and the write are ONE
     # atomic statement on both backends (Postgres ``INSERT .. ON CONFLICT DO
     # NOTHING`` / ``UPDATE|DELETE .. WHERE <fields>``; DynamoDB a

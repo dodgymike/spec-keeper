@@ -1327,7 +1327,8 @@ class DynamoBackend:
                 and exc.response.get("Error", {}).get("Code")
                 == "ConditionalCheckFailedException"):
             return MemberChanged()
-        return BackendUnavailable("Storage backend unavailable.")
+        # The 503 handler logs this text server-side and never returns it.
+        return BackendUnavailable(str(exc))
 
     def add_member(self, project_slug: str, principal_sub: str,
                    principal_name: str | None, role: str,
@@ -1338,14 +1339,17 @@ class DynamoBackend:
         if expected is not ANY_MEMBERSHIP and expected is not None:
             # 2484f2cf: one conditional UpdateItem. It keeps created_at and the
             # GSI6 keys in place, so no read is needed to rebuild the item.
-            names = {"#r": "role", "#b": "billing", "#n": "principal_name"}
-            values = {":r": role, ":b": bool(billing)}
-            expr = "SET #r = :r, #b = :b"
+            # Placeholders are prefixed so they can never meet the ones boto3
+            # generates for the Attr condition (#n0, :v0, ...).
+            names = {"#m_role": "role", "#m_billing": "billing",
+                     "#m_name": "principal_name"}
+            values = {":m_role": role, ":m_billing": bool(billing)}
+            expr = "SET #m_role = :m_role, #m_billing = :m_billing"
             if principal_name is None:
-                expr += " REMOVE #n"
+                expr += " REMOVE #m_name"
             else:
-                expr += ", #n = :n"
-                values[":n"] = principal_name
+                expr += ", #m_name = :m_name"
+                values[":m_name"] = principal_name
             try:
                 resp = self.table.update_item(
                     Key={"PK": pk, "SK": sk}, UpdateExpression=expr,
@@ -1354,7 +1358,7 @@ class DynamoBackend:
                     ConditionExpression=self._member_matches(expected),
                     ReturnValues="ALL_NEW")
             except (ClientError, BotoCoreError) as exc:
-                raise self._member_write_error(exc) from None
+                raise self._member_write_error(exc) from exc
             return self._member_dto(resp["Attributes"])
         if expected is None:
             existing = None
@@ -1375,7 +1379,7 @@ class DynamoBackend:
         try:
             self._put(item, condition=condition)
         except (ClientError, BotoCoreError) as exc:
-            raise self._member_write_error(exc) from None
+            raise self._member_write_error(exc) from exc
         return self._member_dto(item)
 
     def remove_member(self, project_slug: str, principal_sub: str, *,
@@ -1394,7 +1398,7 @@ class DynamoBackend:
             # idempotent: deleting an absent item is a no-op on DynamoDB.
             self.table.delete_item(**kwargs)
         except (ClientError, BotoCoreError) as exc:
-            raise self._member_write_error(exc) from None
+            raise self._member_write_error(exc) from exc
 
     def list_projects_for_principal(self, principal_sub: str) -> list[MemberDTO]:
         rows = self._query(

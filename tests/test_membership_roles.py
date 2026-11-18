@@ -28,6 +28,7 @@ Runs on every backend in ``TEST_BACKENDS`` (Postgres + DynamoDB Local).
 from __future__ import annotations
 
 import json
+import logging
 import os
 import time
 import uuid
@@ -659,3 +660,33 @@ def test_admin_delete_stays_unconditional(app_on, h, monkeypatch):
                     headers=h["admin"]).status_code == 204
     monkeypatch.undo()
     assert _member(c, h, slug, "staff-sub") is None
+
+
+def test_admin_delete_of_a_member_read_as_absent_is_a_no_op(app_on, h, monkeypatch):
+    """Read as absent, then created concurrently: the admin's DELETE is the 204
+    no-op at its read and never removes a member it did not see."""
+    c = app_on.test_client()
+    slug = _setup(c, h)
+    _inject_before(monkeypatch, app_on, "remove_member",
+                   lambda s: s.add_member(slug, "late-sub", None, "staff", billing=True))
+    assert c.delete(f"/api/v1/projects/{slug}/members/late-sub",
+                    headers=h["admin"]).status_code == 204
+    monkeypatch.undo()
+    assert _member(c, h, slug, "late-sub")["billing"] is True
+
+
+def test_a_lost_race_is_logged_as_a_warning(app_on, h, monkeypatch, caplog):
+    c = app_on.test_client()
+    slug = _setup(c, h)
+    _inject_before(monkeypatch, app_on, "add_member",
+                   lambda s: s.add_member(slug, "staff-sub", None, "staff", billing=True))
+    caplog.clear()  # drop _setup's own audit lines
+    with caplog.at_level(logging.INFO):
+        r = c.post(f"/api/v1/projects/{slug}/members",
+                   json={"principal_sub": "staff-sub", "role": "staff"}, headers=h["manager"])
+    assert r.status_code == 409
+    hits = [rec for rec in caplog.records
+            if rec.getMessage().startswith("member_change ")
+            and '"action": "upsert_conflict"' in rec.getMessage()]
+    assert len(hits) == 1 and hits[0].levelno == logging.WARNING
+    assert not [rec for rec in caplog.records if '"action": "upsert"' in rec.getMessage()]

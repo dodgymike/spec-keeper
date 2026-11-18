@@ -787,11 +787,12 @@ class PostgresBackend:
             # committed row after waiting on a concurrent writer's row lock, and
             # ON CONFLICT DO NOTHING waits on a concurrent insert of the key.
             t = ProjectMember.__table__
+            created_at = utcnow()
             if expected is None:
                 stmt = (pg_insert(t).values(
                     project_id=project.id, principal_sub=principal_sub,
                     principal_name=principal_name, role=role,
-                    billing=bool(billing), created_at=utcnow(),
+                    billing=bool(billing), created_at=created_at,
                 ).on_conflict_do_nothing(
                     index_elements=[t.c.project_id, t.c.principal_sub],
                 ).returning(*t.c))
@@ -802,11 +803,22 @@ class PostgresBackend:
                     self._member_matches(t, expected),
                 ).values(principal_name=principal_name, role=role,
                          billing=bool(billing)).returning(*t.c))
-            row = db.session.execute(stmt).first()
+            try:
+                row = db.session.execute(stmt).first()
+            except IntegrityError:
+                # Only the project FK can fail here (the unique key is ON
+                # CONFLICT): the project was deleted after _project() -> 404.
+                db.session.rollback()
+                raise NotFound(f"Project '{project_slug}' not found.") from None
             if row is None:
                 db.session.rollback()
                 raise MemberChanged()
             dto = _member_dto(row, project_slug)
+            if expected is None:
+                # The create body carries the aware instant written, exactly as
+                # the ORM create path did (the column is timestamp w/o tz), so
+                # the 201 matches DynamoDB's aware created_at.
+                dto = dataclasses.replace(dto, created_at=created_at)
             db.session.commit()
             return dto
         member = db.session.execute(

@@ -264,3 +264,46 @@ def test_cas_racers_from_one_read_have_exactly_one_winner(app, project, absent):
     assert len(won) == 1 and len(lost) == n - 1, (won, lost)
     with app.app_context():
         assert app.storage.get_membership("demo", "sub-race").principal_name == f"w{won[0]}"
+
+
+def test_cas_create_returns_an_aware_created_at(app, project):
+    """The create body's created_at is tz-aware on both backends, as the
+    unconditional create path always was (data-reviewer P1, 2484f2cf)."""
+    with app.app_context():
+        m = app.storage.add_member("demo", "sub-tz", None, "staff", expected=None)
+        assert m.created_at.tzinfo is not None
+    r = app.test_client().post("/api/v1/projects/demo/members",
+                               json={"principal_sub": "sub-tz2", "role": "staff"})
+    assert r.status_code == 201
+    assert r.get_json()["created_at"].endswith("+00:00"), r.get_json()
+
+
+def test_dynamo_member_write_errors_are_backend_unavailable(app, project, monkeypatch):
+    """A non-condition ClientError on any member write is BackendUnavailable
+    (-> 503 with the neutral body), never a raw ClientError 500."""
+    if app.config.get("STORAGE_BACKEND") != "dynamodb":
+        pytest.skip("DynamoDB-only: Postgres errors are covered by its own path")
+    from botocore.exceptions import ClientError
+    from app.storage import BackendUnavailable
+
+    def boom(**_kw):
+        raise ClientError({"Error": {"Code": "ProvisionedThroughputExceededException",
+                                     "Message": "secret-ish detail"}}, "Op")
+
+    with app.app_context():
+        s = app.storage
+        s.add_member("demo", "sub-e", None, "staff")
+        seen = s.get_membership("demo", "sub-e")
+        for meth in ("put_item", "update_item", "delete_item"):
+            monkeypatch.setattr(s.table, meth, boom)
+        for call in (lambda: s.add_member("demo", "sub-n", None, "staff"),
+                     lambda: s.add_member("demo", "sub-n", None, "staff", expected=None),
+                     lambda: s.add_member("demo", "sub-e", "X", "staff", expected=seen),
+                     lambda: s.remove_member("demo", "sub-e"),
+                     lambda: s.remove_member("demo", "sub-e", expected=seen)):
+            with pytest.raises(BackendUnavailable):
+                call()
+    r = app.test_client().post("/api/v1/projects/demo/members",
+                               json={"principal_sub": "sub-h", "role": "staff"})
+    assert r.status_code == 503
+    assert "secret-ish" not in r.get_data(as_text=True)
