@@ -62,6 +62,14 @@ RESERVE_OCCUPIED_MAX_ATTEMPTS = 8
 #: ``TransactWriteItems`` limit (BOARDS_DEEPDIVE.md §7.4).
 TIMER_MAX_RUNNERS_PER_TASK = 10
 
+#: 2484f2cf: the default ``expected`` for ``add_member`` / ``remove_member`` --
+#: write unconditionally (agent enrollment, the membership backfill). Pass
+#: ``expected=None`` ("must still be absent") or the ``MemberDTO`` you read
+#: ("must still have this role, billing and name") to make the write a
+#: compare-and-set that raises ``MemberChanged`` (409) instead of overwriting a
+#: concurrent change.
+ANY_MEMBERSHIP = object()
+
 
 def task_held_by_other(owner: str | None, status: str | None, agent: str | None,
                        terminal: Iterable[str]) -> bool:
@@ -382,10 +390,22 @@ class StorageBackend(Protocol):
     def get_membership(self, project_slug: str,
                        principal_sub: str) -> MemberDTO | None: ...          # NotFound (project)
     def list_members(self, project_slug: str) -> list[MemberDTO]: ...        # NotFound (project)
+    #
+    # 2484f2cf: ``expected`` makes the write a compare-and-set against what the
+    # caller read (see ``ANY_MEMBERSHIP``). ``expected=None`` on add: insert only
+    # if still absent. ``expected=<MemberDTO>``: write only if the stored role,
+    # billing (absent == False) and principal_name still equal it; on remove, an
+    # already-absent member is still the idempotent no-op. A mismatch writes
+    # nothing and raises ``MemberChanged`` (409). The check and the write are ONE
+    # atomic statement on both backends (Postgres ``INSERT .. ON CONFLICT DO
+    # NOTHING`` / ``UPDATE|DELETE .. WHERE <fields>``; DynamoDB a
+    # ``ConditionExpression`` on the Put/Update/Delete), never read-then-write.
     def add_member(self, project_slug: str, principal_sub: str,
                    principal_name: str | None, role: str,
-                   billing: bool = False) -> MemberDTO: ...  # NotFound; idempotent upsert (full replace)
-    def remove_member(self, project_slug: str, principal_sub: str) -> None: ...  # NotFound (project); idempotent
+                   billing: bool = False, *,
+                   expected=ANY_MEMBERSHIP) -> MemberDTO: ...  # NotFound; MemberChanged; idempotent upsert (full replace)
+    def remove_member(self, project_slug: str, principal_sub: str, *,
+                      expected=ANY_MEMBERSHIP) -> None: ...  # NotFound (project); MemberChanged; idempotent
     def list_projects_for_principal(self,
                                     principal_sub: str) -> list[MemberDTO]: ...
 

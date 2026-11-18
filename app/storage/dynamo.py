@@ -59,6 +59,7 @@ from . import locks as L
 from . import status_clock as SC
 from . import timers as T
 from .base import (
+    ANY_MEMBERSHIP,
     RESERVE_AUTOSEED_MAX_ITEMS,
     RESERVE_OCCUPIED_MAX_ATTEMPTS,
     TIMER_MAX_RUNNERS_PER_TASK,
@@ -104,6 +105,7 @@ from .errors import (
     LeaseNotHeld,
     LockHeld,
     LockNotHeld,
+    MemberChanged,
     NotFound,
     TimerRunning,
     VersionConflict,
@@ -1298,30 +1300,101 @@ class DynamoBackend:
         rows.sort(key=lambda r: r["principal_sub"])
         return [self._member_dto(r) for r in rows]
 
+    @staticmethod
+    def _member_matches(expected: MemberDTO):
+        """Condition: the stored item still has ``expected``'s role, billing and
+        name (2484f2cf). Mirrors the Postgres predicate: a missing ``billing``
+        is False (legacy items) and a missing ``principal_name`` is None (it is
+        stripped on write). Values bind via boto3's ExpressionAttributeValues."""
+        cond = Attr("role").eq(expected.role)
+        if expected.billing:
+            cond = cond & Attr("billing").eq(True)
+        else:
+            cond = cond & (Attr("billing").not_exists() | Attr("billing").eq(False))
+        if expected.principal_name is None:
+            cond = cond & (Attr("principal_name").not_exists()
+                           | Attr("principal_name").attribute_type("NULL"))
+        else:
+            cond = cond & Attr("principal_name").eq(expected.principal_name)
+        return cond
+
+    @staticmethod
+    def _member_write_error(exc) -> Exception:
+        """A failed member write -> ``MemberChanged`` for a lost condition, else
+        the neutral ``BackendUnavailable`` (parity with Postgres: never a raw
+        ``ClientError`` -> 500, never the DynamoDB error text)."""
+        if (isinstance(exc, ClientError)
+                and exc.response.get("Error", {}).get("Code")
+                == "ConditionalCheckFailedException"):
+            return MemberChanged()
+        return BackendUnavailable("Storage backend unavailable.")
+
     def add_member(self, project_slug: str, principal_sub: str,
                    principal_name: str | None, role: str,
-                   billing: bool = False) -> MemberDTO:
+                   billing: bool = False, *,
+                   expected=ANY_MEMBERSHIP) -> MemberDTO:
         self._project_item(project_slug)
-        existing = self._get(K.pk(project_slug), K.member_sk(principal_sub))
+        pk, sk = K.pk(project_slug), K.member_sk(principal_sub)
+        if expected is not ANY_MEMBERSHIP and expected is not None:
+            # 2484f2cf: one conditional UpdateItem. It keeps created_at and the
+            # GSI6 keys in place, so no read is needed to rebuild the item.
+            names = {"#r": "role", "#b": "billing", "#n": "principal_name"}
+            values = {":r": role, ":b": bool(billing)}
+            expr = "SET #r = :r, #b = :b"
+            if principal_name is None:
+                expr += " REMOVE #n"
+            else:
+                expr += ", #n = :n"
+                values[":n"] = principal_name
+            try:
+                resp = self.table.update_item(
+                    Key={"PK": pk, "SK": sk}, UpdateExpression=expr,
+                    ExpressionAttributeNames=names,
+                    ExpressionAttributeValues=values,
+                    ConditionExpression=self._member_matches(expected),
+                    ReturnValues="ALL_NEW")
+            except (ClientError, BotoCoreError) as exc:
+                raise self._member_write_error(exc) from None
+            return self._member_dto(resp["Attributes"])
+        if expected is None:
+            existing = None
+            condition = Attr("PK").not_exists()  # insert only if still absent
+        else:
+            existing = self._get(pk, sk)
+            condition = None
         # idempotent upsert: keep the original created_at, update role/name.
         created_at = existing["created_at"] if existing else _now_iso()
         item = {
-            "PK": K.pk(project_slug), "SK": K.member_sk(principal_sub),
+            "PK": pk, "SK": sk,
             "type": "member", "project_slug": project_slug,
             "principal_sub": principal_sub, "principal_name": principal_name,
             "role": role, "billing": bool(billing), "created_at": created_at,
             "GSI6PK": K.gsi6_member_pk(principal_sub),
             "GSI6SK": K.gsi6_sk(project_slug),
         }
-        self._put(item)
+        try:
+            self._put(item, condition=condition)
+        except (ClientError, BotoCoreError) as exc:
+            raise self._member_write_error(exc) from None
         return self._member_dto(item)
 
-    def remove_member(self, project_slug: str, principal_sub: str) -> None:
+    def remove_member(self, project_slug: str, principal_sub: str, *,
+                      expected=ANY_MEMBERSHIP) -> None:
         self._project_item(project_slug)
-        # idempotent: deleting an absent item is a no-op on DynamoDB.
-        self.table.delete_item(
-            Key={"PK": K.pk(project_slug), "SK": K.member_sk(principal_sub)}
-        )
+        if expected is None:
+            # Read as absent: removing it is a no-op that linearizes at that
+            # read, so there is nothing to write (parity with Postgres).
+            return
+        kwargs = {"Key": {"PK": K.pk(project_slug), "SK": K.member_sk(principal_sub)}}
+        if expected is not ANY_MEMBERSHIP:
+            # Already gone is still the idempotent no-op; present must match.
+            kwargs["ConditionExpression"] = (
+                Attr("PK").not_exists() | self._member_matches(expected))
+        try:
+            # idempotent: deleting an absent item is a no-op on DynamoDB.
+            self.table.delete_item(**kwargs)
+        except (ClientError, BotoCoreError) as exc:
+            raise self._member_write_error(exc) from None
 
     def list_projects_for_principal(self, principal_sub: str) -> list[MemberDTO]:
         rows = self._query(

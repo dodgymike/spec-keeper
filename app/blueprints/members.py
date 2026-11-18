@@ -34,6 +34,11 @@ ACCESS-4 widens this in two narrow ways, and changes nothing else:
     not enough, so an admin agent cannot self-grant money visibility (H1).
     Revoking (DELETE, or a POST to a lesser role) needs no grantor.
 
+Race safety (2484f2cf): every POST, and a manager's DELETE, is a compare-and-set
+against the membership the route read and authorized from. If it changed in
+between, nothing is written and the route answers 409 (``MemberChanged``), so a
+decision made from a stale read can never overwrite a concurrent grant.
+
 Both backends raise ``NotFound`` (-> 404) for a missing project via the storage
 layer, so an unknown ``<slug>`` yields 404 without an explicit lookup here. With
 auth OFF (the local-only default, no ``COGNITO_ISSUER``) ``require_api_key`` is a
@@ -109,6 +114,9 @@ class MembersCollection(MethodView):
 
     @blp.arguments(MemberIn)
     @blp.response(201, MemberOut)
+    @blp.alt_response(409, description=(
+        "The membership changed between this request's read and its write "
+        "(2484f2cf). Nothing was written; re-read and retry."))
     def post(self, data, slug):
         """Add or update a member (idempotent upsert): 201 on create, 200 on
         update. 404 if the project does not exist.
@@ -120,7 +128,9 @@ class MembersCollection(MethodView):
 
         The membership is replaced whole: an omitted ``billing`` is false.
         403 when a manager steps outside staff-without-billing, or when the
-        result would carry billing and the caller is not a billing grantor."""
+        result would carry billing and the caller is not a billing grantor.
+        409 when the membership changed between this request's read and its
+        write (2484f2cf): nothing is written; re-read and retry."""
         scope = authorize_members_route(slug)
         storage = current_app.storage
         existing = storage.get_membership(slug, data["principal_sub"])
@@ -132,9 +142,13 @@ class MembersCollection(MethodView):
             abort(403, message=_MANAGER_SCOPE_MSG)
         if (role == ROLE_MANAGER or billing) and not caller_is_billing_grantor():
             abort(403, message=_GRANTOR_MSG)
+        # 2484f2cf: the write is conditional on ``existing`` being unchanged,
+        # so a concurrent grant is never silently overwritten by a decision
+        # made from a stale read; a lost race is MemberChanged -> 409, nothing
+        # written, re-read and retry.
         member = storage.add_member(
             slug, data["principal_sub"], data.get("principal_name"), role,
-            billing=billing,
+            billing=billing, expected=existing,
         )
         _audit("upsert", slug, scope, data["principal_sub"], existing, role, billing)
         return (member, 200) if existing is not None else member
@@ -143,17 +157,28 @@ class MembersCollection(MethodView):
 @blp.route("/<principal_sub>")
 class MemberItem(MethodView):
     @blp.response(204)
+    @blp.alt_response(409, description=(
+        "A manager's removal lost a race: the member changed after it was "
+        "checked (2484f2cf). Nothing was removed; re-read and retry."))
     def delete(self, slug, principal_sub):
         """Remove a member (idempotent). 404 if the project does not exist.
 
         A manager (ACCESS-4) may remove only staff members without billing;
-        removing an absent member stays an idempotent 204."""
+        removing an absent member stays an idempotent 204. A manager's removal
+        is 409 if the member changed after it was checked (2484f2cf)."""
         scope = authorize_members_route(slug)
         storage = current_app.storage
         existing = storage.get_membership(slug, principal_sub)  # NotFound -> 404
         if scope == "manager" and existing is not None and not _is_plain_staff(existing):
             abort(403, message=_MANAGER_SCOPE_MSG)
-        storage.remove_member(slug, principal_sub)
+        if scope == "manager":
+            # 2484f2cf: conditional on the plain-staff membership just checked,
+            # so a member promoted in the meantime is never removed (-> 409).
+            storage.remove_member(slug, principal_sub, expected=existing)
+        else:
+            # An admin may remove any member whatever its state, so there is no
+            # read-dependent decision to protect: unconditional, as before.
+            storage.remove_member(slug, principal_sub)
         if existing is not None:
             _audit("remove", slug, scope, principal_sub, existing, None, None)
         return ""
