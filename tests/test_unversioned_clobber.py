@@ -309,7 +309,7 @@ def test_pin_lost_every_attempt_is_503_and_writes_nothing(app, client, project,
     storage = app.storage
     calls = {"n": 0}
 
-    def fake(puts):
+    def fake(puts, raw=()):
         calls["n"] += 1
         exc = Conflict("transaction condition failed")
         exc.cancellation_reasons = [{"Code": "ConditionalCheckFailed"},

@@ -353,6 +353,7 @@ server the `spec-keeper` and `aws-infra` principals are in `spec-admins`), and t
 release that sends a matching `If-Match` (stale is 412 as before), which releases whoever holds it. In `API_KEYS` mode
 and the local auth-off mode nobody is exempt by role: send `agent`, or `If-Match` to take over. `on_behalf_of` is not
 accepted here (422); only `/complete` has it.
+**Timers:** a release that leaves `in_progress` stops every running timer on the task; a release with `reset_to: "in_progress"` by a verified human (the board take-over) starts that person's timer. Agents never start one. See "Status keywords" → Timers.
 **On a 409 `already_complete` from a release,
 the task was finished or superseded by someone else: stop working on it and do not re-open it** — re-opening
 finished work (`POST .../status`) is a human or spec-keeper decision, not a way to get your release through.
@@ -389,6 +390,7 @@ curl -s -H 'Content-Type: application/json' \
   task's lease alive (heartbeat)" below — beat the heartbeat or `claim-next` will hand the same
   task to another agent once your lease expires. Your heartbeat survives concurrent writes to the
   task on both backends: a PATCH or status write racing it cannot put the old expiry back.
+- A claim by a verified human (`spec-humans`) starts that person's timer; an agent's claim starts none. See "Status keywords" → Timers.
 
 ## Keep a claimed task's lease alive (heartbeat)
 
@@ -1075,6 +1077,14 @@ without it the verified identity is used, which on the deployed server is not yo
 finished one (`done`/`superseded`/`cancelled`, so a reopen works for anyone with write), needs no assertion.
 Project `admin`/`manager` members and global `spec-admins` are exempt. `If-Match` does NOT exempt `/status`; take
 the task over with a release first.
+
+**Timers (H10, automatic).** Time tracking starts and stops by itself, server-side, in the same transaction as the status change; there is nothing extra to call.
+- A verified human (a token carrying the `spec-humans` group, see "Authentication") moving a task INTO `in_progress` starts THAT person's timer (`source: "auto"`) and switches off any timer they run on another task. The ways in are `PATCH` of `status`, `POST .../status`, `POST .../tasks/claim-next`, and `POST .../release` with `reset_to: "in_progress"` (the board take-over). Reclaiming an expired lease starts nothing.
+- A task leaving `in_progress`, or becoming `done`, `superseded` or `cancelled` from any status, stops every running timer on it, whoever the caller is (agents included: complete, release, `/status`, `PATCH`, supersede, delete). A forgotten timer is closed at the `TIMER_MAX_HOURS` cap (12 h) with `source: "cap"`.
+- Agents (no `spec-humans`), static `API_KEYS` callers and local auth-off callers never start a timer, and nothing in a request body or header can start one or name whose it is.
+- Agent-visible responses and status codes are unchanged: the task response has no timer field, and a timer never refuses a move (if the person is already timing the task, or 10 people already are, the move succeeds and starts nothing). Under heavy concurrent timer activity on the same task a move can, like any write, end in a retry-safe 503; retry it.
+- A take-over of a task that is already `in_progress` (`release` with `reset_to: "in_progress"`) does not change the status, so it starts no timer; the person taking over starts their own timer (TIME-4).
+- Not yet shipped: a per-project `timer_rules` setting, and import does not stop timers.
 
 Time spent in each status is recorded server-side, from the server clock, in the same transaction as every status change (claim, complete, release, `POST .../status`, `PATCH` of `status`, supersede, delete); the actor is taken from the verified token, never from the request body. The read API is STATUSLOG-3 and is not shipped yet; import records no intervals (it restarts the status clock).
 

@@ -67,7 +67,9 @@ from ..models import (
 from ..services import (
     _next_lock_fence,
     apply_status_change,
+    apply_timer_rules,
     claim_next_task,
+    close_time_entry,
     insert_status_interval,
     task_epic_key,
     close_active_lease,
@@ -76,6 +78,7 @@ from ..services import (
     log_event,
     record_change,
     reserve_number as _reserve_number_svc,
+    stop_task_timers,
 )
 from ..specmd import render_spec
 from . import clients as CL
@@ -1218,6 +1221,10 @@ class PostgresBackend:
                     fresh.display_id, status=fresh.status.value)
             raise LeaseNotHeld.for_completion(
                 fresh.display_id, agent=agent, owner=fresh.owner)
+        # TIME-5 (H10): completing stops every running timer on the task, in
+        # this transaction, under the row lock taken above (before the expire,
+        # while ``task`` still holds the status it was completed FROM).
+        apply_timer_rules(task, task.status, TaskStatus.done, project_slug=slug)
         db.session.expire(task)   # the Core UPDATE bypassed the identity map
         if clock is not None and clock.interval is not None:
             insert_status_interval(project.id, task.id, clock.interval)
@@ -2286,29 +2293,14 @@ class PostgresBackend:
     @staticmethod
     def _close_entry(row: TimeEntry, at) -> None:
         """Close a running row: ``max(now, started_at)``, or the cap."""
-        end, is_cap = T.close_at(_utc(row.started_at), at)
-        row.ended_at = end
-        if is_cap:
-            row.source = "cap"
-        row.version = int(row.version) + 1
-        row.updated_at = at
+        close_time_entry(row, at)
 
     def _stop_task_timers(self, task: Task, at) -> int:
-        """THE STOPPER: close every running entry on ``task``. The caller holds
-        the task row lock (``FOR UPDATE``), which conflicts with start's ``FOR
-        NO KEY UPDATE``, so the set read here is complete. Used by delete_task;
-        TIME-5 calls it from a status change leaving ``in_progress``."""
-        rows = db.session.execute(
-            sa.select(TimeEntry).where(TimeEntry.task_id == task.id,
-                                       TimeEntry.ended_at.is_(None))
-            .order_by(TimeEntry.id)
-            .with_for_update().execution_options(populate_existing=True)
-        ).scalars().all()
-        for row in rows:
-            self._close_entry(row, at)
-        if rows:
-            db.session.flush()
-        return len(rows)
+        """THE STOPPER: close every running entry on ``task``
+        (``services.stop_task_timers``). The caller holds the task row lock.
+        Used by delete_task here; TIME-5's status changes reach the same
+        function through ``services.apply_timer_rules``."""
+        return stop_task_timers(task.id, at)
 
     def start_timer(self, slug: str, task_pubid: str, *, principal_sub: str,
                     actor_kind: str, principal_label=None, source: str = "manual",

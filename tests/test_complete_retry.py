@@ -182,7 +182,7 @@ def _inject(app, monkeypatch, codes, times):
     orig = storage._transact
     seen = {"n": 0}
 
-    def fake(puts):
+    def fake(puts, raw=()):
         item = puts[0][0]
         if item.get("type") == "task" and item.get("status") == "done":
             seen["n"] += 1
@@ -191,7 +191,7 @@ def _inject(app, monkeypatch, codes, times):
                 exc.cancellation_reasons = (
                     [{"Code": codes[0]}] + [{"Code": "None"}] * (len(puts) - 1))
                 raise exc
-        return orig(puts)
+        return orig(puts, raw)
     monkeypatch.setitem(vars(storage), "_transact", fake)
     return seen
 

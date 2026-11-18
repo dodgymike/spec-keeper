@@ -9534,3 +9534,75 @@ to write the memberships. A read-only `list-users-in-group spec-humans` shows **
 Fence 36 was released at 15:25:05Z. **Still open:** an operator with permission must run
 `python3 scripts/backfill_humans.py --apply`. Re-run the dry run first and expect 2/18/20. Then verify that
 the group has exactly 2 members and none of the 18.
+## 2026-11-17 — TIME-5: timers start and stop automatically inside the status transaction (feature-runner, task b7ab11a7-1a29-48b5-a098-38e4da028a5d)
+
+**Task:** decision H10.
+- A verified human (the `spec-humans` marker, 53e2f746) moving a task into `in_progress` starts their timer, always
+  switching from any other.
+- Leaving `in_progress`, or finishing the task from any status, stops every timer on it, whoever the caller is.
+- Agents never start timers. The 12 h cap applies.
+- This happens in the SAME transaction as the status change on both backends: PATCH, `/status`, claim-next,
+  complete, release (including take-over with `reset_to=in_progress`), supersede and delete.
+
+Branch `agent/time-5-auto-timers`, worktree `/mnt/sdb4/mike/mike/source/wt-time5/wt`. Work started from the
+human-marker branch `agent/human-group-53e2f746`. The final rebase (one, before reporting) replayed only the TIME-5
+commits onto `main@f73f8d9`. That base already contains:
+- the human marker 53e2f746;
+- the owner guard 1db68968;
+- c5fb5e4b;
+- e0d057e8;
+- CLIENT-3.
+
+An earlier base fix onto `main@9d81599` (uncommitted work, forced by the preflight) preceded the first commit. The
+task was claimed via spec-keeper (blocked → in_progress, owner feature-runner).
+
+**Scope cut (recorded, follow-ups filed):**
+- The per-project `timer_rules` setting from the acceptance text needs a migration and a schema field. Only the H10
+  defaults ship.
+- Import does not stop timers.
+
+**Gates.** The four gates ran concurrently on `ff457ba`.
+
+| Gate | First verdict | Final |
+|---|---|---|
+| reviewer | CHANGES-REQUESTED: `AGENTS_API.md` uncommitted. P3s: agent test gap; timer-CCF test only on `/status` | see re-verify below |
+| security | APPROVE, no P0-P2. P3: real-JWT test is Postgres-only; stop attribution; isolation before billing | APPROVE |
+| data-reviewer | APPROVE. P2-1: DynamoDB stopper 503s on more than 10 running entries while Postgres closes all (parity; only import or copy can reach it); P3: claim timer CCF; duplicate Postgres start loop | see re-verify below |
+| reliability-reviewer | APPROVE. P2-1: DynamoDB close not version-guarded (stale `started_at` gives an uncapped span, reproduced). P2-2: a human claim's timer CCFs spend the candidate's attempts (got P3 instead of P0, reproduced). P2-3: CCF tests on `/status` only | see re-verify below |
+
+**Fixed in the follow-up commit:**
+- The close action is guarded on the version.
+- A timer-only cancellation in claim gets its own retry budget.
+- The timer-CCF test now covers status, PATCH, release, complete and supersede, with and without If-Match.
+- Added a claim keeps-its-candidate test and a stale-start close test. Mutation-checked: both fail with their fix
+  reverted.
+- The agent test now asserts on all three moves.
+- The docs say a move can 503 under contention, and that a take-over of an `in_progress` task starts no timer.
+
+**Not fixed, filed:**
+- The DynamoDB more-than-10-running-entries parity gap. It is pre-existing from TIME-3 delete and unreachable
+  through the API.
+- Past-cap runners taking cap slots until TIME-6.
+- A `timer_event` alarm.
+- Stop attribution on entries.
+- A single Postgres start core.
+
+implementer and test-engineer were not spawned separately: feature-runner implemented and tested inline, and the
+independent gates reviewed both. The documentation agent wrote the `AGENTS_API.md` text, and feature-runner adjusted
+two lines after the gates.
+
+**Consumer-facing surfaces** (all under sections that already existed):
+- `AGENTS_API.md`:
+  - "## Status keywords": a "**Timers (H10, automatic).**" block (start / stop / agents never / responses
+    unchanged, can 503 under contention / take-over / not yet shipped).
+  - "## Claim exactly one task (collision-proof)": "- A claim by a verified human (`spec-humans`) starts that
+    person's timer; an agent's claim starts none."
+  - The release / take-over paragraph of the backlog recipe (after "only `/complete` has it."): "**Timers:** a
+    release that leaves `in_progress` stops every running timer on the task; a release with `reset_to:
+    "in_progress"` by a verified human ... starts that person's timer."
+- `README.md`: unchanged. Its `TIMER_MAX_HOURS` row already states the 12 h cap and `source: "cap"`.
+- Contract: the `app/storage/base.py` time-entries block, the "TIME-5 (H10)" bullet.
+- Decision: `DECISIONS.md` → "TIME-5: timers start and stop inside the status transaction".
+
+**Test proof:** see the final report and the task's completion `test_summary`. Every run used private containers
+`t5-pg` (:55531) and `t5-ddb` (:8131) with `TEST_BACKENDS=postgres,dynamodb`.

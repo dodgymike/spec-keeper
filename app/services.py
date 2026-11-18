@@ -36,6 +36,7 @@ from .models import (
     Tag,
     Task,
     TaskStatus,
+    TimeEntry,
     _uuid,
     utcnow,
 )
@@ -43,7 +44,9 @@ from .specmd import ParsedSpec, validate_doc_task, validate_parsed_task
 from .storage.base import RESERVE_OCCUPIED_MAX_ATTEMPTS, reserve_occupied_message
 from .storage.changelog import CHANGELOG_NAMESPACE
 from .storage import status_clock as SC
-from .storage.errors import Conflict, VersionConflict
+from .storage import timers as T
+from .storage.base import TIMER_MAX_RUNNERS_PER_TASK
+from .storage.errors import BackendUnavailable, Conflict, VersionConflict
 from .storage.locks import LOCK_FENCE_NAMESPACE
 
 
@@ -257,8 +260,12 @@ def apply_status_change(task: Task, new_status, *, source: str, now,
         task_version=task.version, entered_at=task.status_entered_at,
         entered_status=task.status_entered_status, seconds=task.status_seconds,
         now=now, source=source, actor=SC.current_actor(label_hint))
+    from_status = task.status
     if new_status is not None:
         task.status = TaskStatus(new_status)
+        # TIME-5 (H10): stop/start timers in this same transaction, under the
+        # caller's row lock. A delete (new_status None) runs the stopper itself.
+        apply_timer_rules(task, from_status, new_status, project_slug=project_slug)
     if upd is None:
         return
     if new_status is not None:
@@ -269,6 +276,113 @@ def apply_status_change(task: Task, new_status, *, source: str, now,
         insert_status_interval(task.project_id,
                                None if new_status is None else task.id,
                                upd.interval)
+
+
+# --------------------------------------------------------------------------- #
+# TIME-5: automatic timer start/stop inside the status transaction (H10)
+# --------------------------------------------------------------------------- #
+def _aware(dt):
+    from datetime import timezone
+    return dt.astimezone(timezone.utc) if dt is not None else None
+
+
+def close_time_entry(row: TimeEntry, at) -> None:
+    """Close a running row: ``max(now, started_at)``, or the cap (``source=cap``)."""
+    end, is_cap = T.close_at(_aware(row.started_at), at)
+    row.ended_at = end
+    if is_cap:
+        row.source = "cap"
+    row.version = int(row.version) + 1
+    row.updated_at = at
+
+
+def stop_task_timers(task_id: int, at) -> int:
+    """THE STOPPER (TIME-3): close every running entry on the task. The caller
+    holds the task row lock (``FOR UPDATE`` or ``FOR NO KEY UPDATE``), which
+    conflicts with start's ``FOR NO KEY UPDATE``, so the set read here is
+    complete. Each running row is locked too, so a concurrent switch that
+    closes it first is seen (READ COMMITTED re-check) and skipped."""
+    rows = db.session.execute(
+        sa.select(TimeEntry).where(TimeEntry.task_id == task_id,
+                                   TimeEntry.ended_at.is_(None))
+        .order_by(TimeEntry.id)
+        .with_for_update().execution_options(populate_existing=True)
+    ).scalars().all()
+    for row in rows:
+        close_time_entry(row, at)
+    if rows:
+        db.session.flush()
+    return len(rows)
+
+
+def auto_start_timer(task: Task, starter: tuple, at, *, project_slug=None) -> bool:
+    """Start ``starter``'s timer on ``task`` (``source=auto``), switching from
+    any timer they run elsewhere, in the CURRENT transaction. The caller holds
+    the task row lock, which serialises this against ``start_timer`` and every
+    stopper on the task, so the runner count is exact.
+
+    Never refuses the status change for a timer reason: already timing this
+    task -> nothing; the per-task runner cap reached -> nothing (logged).
+    A lost H9 race (the person's own concurrent start elsewhere committed
+    after our read) re-reads and retries, bounded like ``start_timer``.
+    Returns True when an entry was started."""
+    sub, label = starter
+    for _attempt in range(T.START_ATTEMPTS):
+        running = db.session.execute(
+            sa.select(TimeEntry).where(TimeEntry.principal_sub == sub,
+                                       TimeEntry.ended_at.is_(None))
+            .with_for_update().execution_options(populate_existing=True)
+        ).scalar_one_or_none()
+        if running is not None:
+            past_cap = T.is_past_cap(_aware(running.started_at), at)
+            if not past_cap and running.task_id == task.id:
+                return False  # already timing this task
+        live = db.session.execute(
+            sa.select(sa.func.count()).select_from(TimeEntry).where(
+                TimeEntry.task_id == task.id, TimeEntry.ended_at.is_(None))
+        ).scalar_one()
+        if running is not None and running.task_id == task.id:
+            live -= 1  # the person's own (capped) entry here closes below
+        if live >= TIMER_MAX_RUNNERS_PER_TASK:
+            T.auto_start_skipped("runner_cap", project=str(project_slug),
+                                 task_pubid=str(task.public_id))
+            return False
+        if running is not None:
+            close_time_entry(running, at)   # switch (or a forgotten timer)
+            db.session.flush()
+        row = TimeEntry(project_id=task.project_id, task_id=task.id,
+                        task_public_id=task.public_id, principal_sub=sub,
+                        principal_label=label, started_at=at, ended_at=None,
+                        source=T.AUTO_SOURCE, note=None, version=1,
+                        created_at=at, updated_at=at)
+        sp = db.session.begin_nested()
+        try:
+            db.session.add(row)
+            db.session.flush()
+            sp.commit()
+        except IntegrityError as exc:
+            sp.rollback()
+            diag = getattr(getattr(exc, "orig", None), "diag", None)
+            if getattr(diag, "constraint_name", None) == "uq_one_running_timer":
+                continue  # re-read: the winner's committed row is visible now
+            raise
+        return True
+    raise BackendUnavailable("The automatic timer start did not settle; retry.")
+
+
+def apply_timer_rules(task: Task, from_status, to_status, *, project_slug=None) -> None:
+    """H10 for one status change of a LOCKED task, in the current transaction:
+    the shared decision is ``timers.status_effect``; the starter is
+    ``timers.auto_starter`` (a verified human, never an agent)."""
+    if project_slug is not None and not T.slug_ok(project_slug):
+        return
+    stop, start = T.status_effect(from_status, to_status)
+    if stop:
+        stop_task_timers(task.id, T.now())
+    elif start:
+        starter = T.auto_starter()
+        if starter is not None:
+            auto_start_timer(task, starter, T.now(), project_slug=project_slug)
 
 
 def task_epic_key(task: Task) -> str | None:
