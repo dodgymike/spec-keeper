@@ -1001,6 +1001,114 @@ def test_postgres_attach_blocks_on_uncommitted_archive_then_not_found(app, world
         eng.dispose()
 
 
+# --- h2. archive vs an in-flight attach (b41e3855) -------------------------- #
+# attach_client writes the client item inside its transaction (8f18886d), so
+# archive_client's single-item write can collide with it. Postgres blocks on
+# the row lock and succeeds; DynamoDB must retry TransactionConflict, not 503.
+def test_dynamo_archive_retries_txn_conflict_once(app, world, monkeypatch):
+    _need_dyn(app)
+    b = app.storage
+    st = _once_conflict(b, monkeypatch, "update_item",
+                        lambda e: e.startswith("SET #arc"))
+    with app.app_context():
+        dto = b.archive_client(world.cid)
+    assert dto.archived_at is not None
+    assert st["raised"] == 1
+    assert sum(1 for e in st["seen"] if e.startswith("SET #arc")) == 2   # retried
+    with app.app_context():
+        assert b.get_client(world.cid).archived_at == dto.archived_at
+
+
+def test_dynamo_archive_sustained_txn_conflict_is_unavailable(app, world, monkeypatch):
+    _need_dyn(app)
+    b = app.storage
+    st = {"n": 0}
+
+    def fn(**kw):
+        st["n"] += 1
+        raise _cerr("TransactionConflictException")
+
+    monkeypatch.setattr(b.table, "update_item", fn)
+    with app.app_context(), pytest.raises(BackendUnavailable):
+        b.archive_client(world.cid)
+    assert st["n"] > 1                        # bounded retries, then 503
+
+
+def test_dynamo_archive_txn_conflict_with_an_attach_then_archived(app, world, monkeypatch):
+    """The conflicting attach commits first; the retried archive then lands and
+    the attachment survives (archive never detaches), as on Postgres."""
+    _need_dyn(app)
+    b = app.storage
+    cid = _new_client(app, name="Racer").public_id
+    real = b.table.update_item
+    st = {"raised": 0}
+
+    def fn(**kw):
+        if st["raised"] == 0 and kw.get("UpdateExpression", "").startswith("SET #arc"):
+            st["raised"] += 1
+            b.attach_client(world.slug, cid)          # the in-flight attach commits
+            raise _cerr("TransactionConflictException")
+        return real(**kw)
+
+    monkeypatch.setattr(b.table, "update_item", fn)
+    with app.app_context():
+        dto = b.archive_client(cid)
+    assert st["raised"] == 1 and dto.archived_at is not None
+    att = _raw_att(app, world.slug, cid)
+    assert att is not None and "detaching" not in att
+
+
+@pytest.mark.postgres_only
+def test_postgres_archive_blocks_on_in_flight_attach_then_archived(app, world):
+    """Parity reference: archive's FOR UPDATE waits behind attach's FOR SHARE,
+    then succeeds; the attachment the attach made survives."""
+    cid = _new_client(app, name="Racer").public_id
+    pid, kid = _pg_ids(app, world.slug, cid)
+    eng = sa.create_engine(app.config["SQLALCHEMY_DATABASE_URI"])
+    holding, release, outcome = threading.Event(), threading.Event(), {}
+
+    def attacher():
+        try:
+            with eng.connect() as conn:
+                conn.execute(sa.text("SELECT id FROM clients WHERE id = :k FOR SHARE"),
+                             {"k": kid})
+                conn.execute(sa.text(
+                    "INSERT INTO project_clients (project_id, client_id, created_at) "
+                    "VALUES (:p, :k, now())"), {"p": pid, "k": kid})
+                holding.set()
+                release.wait(JOIN_TIMEOUT)
+                conn.commit()
+        except Exception as exc:  # noqa: BLE001
+            outcome["att_err"] = exc
+            holding.set()
+
+    def archive():
+        with app.app_context():
+            try:
+                outcome["archive"] = app.storage.archive_client(cid)
+            except Exception as exc:  # noqa: BLE001
+                outcome["archive"] = exc
+
+    t1 = threading.Thread(target=attacher, daemon=True)
+    t1.start()
+    try:
+        assert holding.wait(JOIN_TIMEOUT) and "att_err" not in outcome
+        t2 = threading.Thread(target=archive, daemon=True)
+        t2.start()
+        t2.join(1.5)
+        assert t2.is_alive(), "archive must block behind the in-flight attach"
+        release.set()
+        t1.join(JOIN_TIMEOUT)
+        t2.join(JOIN_TIMEOUT)
+        assert not t1.is_alive() and not t2.is_alive()
+        assert "att_err" not in outcome, outcome
+        assert getattr(outcome["archive"], "archived_at", None) is not None, outcome
+        assert _att_count(app, cid) == 1
+    finally:
+        release.set()
+        eng.dispose()
+
+
 # --- i. Postgres detach error mapping --------------------------------------- #
 @pytest.mark.postgres_only
 def test_postgres_detach_delete_zero_rows_is_not_found(app, world, monkeypatch):
