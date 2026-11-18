@@ -9691,3 +9691,51 @@ two lines after the gates.
   the `POST /clients/{client_id}/archive` entry now reads "(idempotent, 200; an archive racing a concurrent attach
   waits for it on both backends and returns 200: if the attach committed first the client stays attached, if the
   archive did the attach is the 404; only sustained contention on DynamoDB returns a retry-safe 503)".
+## 2026-11-18 — feature-runner: compare-and-set membership writes on both backends (task 2484f2cf-c108-4867-8fb3-4748f8881a49, P2, ACCESS)
+
+- **Task:** the members routes (`app/blueprints/members.py`) authorized from a read and then wrote unconditionally,
+  so a stale-read write (a manager's, or an admin's) could silently undo a concurrent grant. This blocked setting
+  `BILLING_GRANTOR_SUBS` in production.
+- **Change:** `add_member` / `remove_member` take `expected` (default `ANY_MEMBERSHIP` = unconditional, still used
+  by enrollment and the backfill). Every POST, and a manager's DELETE, passes the membership the route read. The
+  check and the write are one statement on each backend: Postgres `INSERT .. ON CONFLICT DO NOTHING` and
+  `UPDATE|DELETE .. WHERE role, billing, principal_name`; DynamoDB a ConditionExpression on the Put/Update/Delete.
+  A mismatch raises `MemberChanged` (a `Conflict`), which the route returns as 409 and logs as a WARNING
+  `member_change *_conflict`. A DELETE that read the member as absent is a no-op for every caller. DynamoDB member
+  write errors are now `BackendUnavailable` (503), as on Postgres. No migration and no reservation.
+- **Deviation, recorded in `DECISIONS.md` (2026-11-18 — 2484f2cf):** a lost race is 409, not the task text's 403.
+  All four gates agreed.
+- **Not changed:** `POST` still replaces the row whole (an omitted `billing` is false). Changing that is a
+  consumer-visible semantics change, so it is proposed as a follow-up rather than done here.
+- **Tests (TEST_BACKENDS=postgres,dynamodb, own Postgres :55484 with a per-run database, own DynamoDB Local
+  :8084 at 127.0.0.1):**
+  - New: `tests/test_members_parity.py`, the `cas_*` storage tests, including an 8-thread barrier race with
+    exactly one winner, tz, and BackendUnavailable.
+  - New: `tests/test_membership_roles.py`, HTTP tests with the race injected for POST and DELETE, the admin
+    absent-delete no-op, and the conflict log.
+  - Mutation check: removing `expected=` from the route fails all 8 HTTP race tests.
+  - Full suite on `main@e6d106d`: 2875 passed, 269 skipped, 0 failed. On `main@d37c801`: 2916 passed, 275 skipped.
+    After the final rebase onto `main@79163f6`: 2920 passed, 279 skipped, 0 failed (`f3e92d2`).
+- **Gates (all spawned concurrently; each CHANGES-REQUESTED re-verified on the final edit `ee8ab59`):**
+  - reviewer: CHANGES-REQUESTED (P1: the 403->409 change was unrecorded; P2: no BackendUnavailable test) ->
+    APPROVE.
+  - security: APPROVE. No escalation through the race: the grantor check depends only on the request body and the
+    caller's sub. The caller-authority TOCTOU is P2 -> APPROVE on the final edit.
+  - data-reviewer: CHANGES-REQUESTED (P1: the Postgres 201 `created_at` regressed to naive) -> APPROVE.
+  - reliability-reviewer: APPROVE (F1-F5) -> APPROVE on the final edit.
+- **Rebases:** three, not the one asked for, because three named overlaps landed while this ran: onto `e6d106d`
+  (TIME-5, forced by the pre-flight), `d37c801` (client currency) and `79163f6` (archive retry). range-diff
+  shows the code unchanged (patch 1 is identical; patch 2 differs only in DECISIONS.md context lines).
+- **Follow-ups (filed via spec-keeper):**
+  - P1: Postgres member `created_at` is naive on GET, list and update while DynamoDB's is aware (pre-existing
+    parity gap).
+  - P2: on DynamoDB, a write that landed is reported as a false 409 and audited as a conflict. Fix with ALL_OLD on
+    condition failure, treating "already equals desired" as success.
+  - P2: `remove_member` should return the deleted pre-image, so an admin DELETE audits the truth.
+  - P2: re-check the caller's own manager role at write time.
+  - P2 (decision): `POST /members` whole-row replace, and enrollment's billing reset.
+  - P3: make the Postgres unconditional `add_member` a single statement.
+- **Consumer surface:** `AGENTS_API.md`, pre-existing "### Project membership roles and the billing permission" ->
+  "**Managing members:**". Added the bullet "- **409 when the member changed mid-request.** Every `POST`, and a
+  manager's `DELETE`, writes only if ...", with the 409 body, right after the existing "`POST` replaces the
+  membership whole" bullet. The OpenAPI `alt_response(409)` is on both members routes.
