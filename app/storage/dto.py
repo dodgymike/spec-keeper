@@ -263,8 +263,9 @@ class TimeEntryDTO:
     ``owner`` slug); ``principal_label`` is a display label only. ``source`` is
     one of ``models.TIME_ENTRY_SOURCES``. ``invoiced_at`` set means the entry is
     locked (Q2). ``version`` is the If-Match ETag. Per-person time is
-    money-adjacent: serve it only to callers with billing on the project
-    (ACCESS-11). Built identically by both adapters from TIME-3."""
+    money-adjacent: serve it to its own person, and to anyone else only with
+    billing on the project (ACCESS-11, TIME-4). Built identically by both
+    adapters from TIME-3."""
     public_id: str
     project: str                  # the owning project's slug (billing is checked on it)
     task_pubid: str

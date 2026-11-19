@@ -9892,3 +9892,30 @@ two lines after the gates.
   table row "Block / defer / supersede" became "Block / defer / supersede / reopen ... reopening a finished task ->
   send `"reopen": true`"; the "## Relations" resurrect recipes now read `{"status":"todo","reopen":true}`. Also the
   `StatusIn.reopen` OpenAPI description, and `ui/README.md` board-moves section next to `setTaskStatus`.
+## 2026-11-19 — feature-runner: TIME-4 timer and time-entry routes (task 32c5b0fb-cfcb-4fd6-a990-45bf08875255)
+
+- Branch `agent/time-4-timer-routes` (worktree `/mnt/sdb4/mike/mike/source/fr-time4/wt`), rebased once onto
+  `main` @ 8578853 (7dd9ba19 merged). Commits: 789531d (routes + own-time guard + tripwire), 376b2ad (gate fixes:
+  `POST /me/timer/stop`, exact `_OWN_TIME_RULES`, replay ETag, tests), and a final docs/tests-only commit (two 401
+  assertions, doc nits from the re-verify gates, this entry).
+- Routes: `POST /projects/{slug}/tasks/{task}/timer`, `POST /projects/{slug}/time-entries/{id}/stop`,
+  `GET /me/timer`, `POST /me/timer/stop`, `GET|POST /projects/{slug}/time-entries`,
+  `GET|PATCH|DELETE /projects/{slug}/time-entries/{id}`. Guard `helpers.guard_own_time_blueprint`.
+- Chain: spec-keeper (claim; task moved blocked -> in_progress, stale tags not editable), implementer (feature-runner),
+  test-engineer (feature-runner wrote tests/test_timers_api.py and the tripwire walk; no separate test-engineer agent:
+  the four gates each ran the suites independently), reviewer, security, data-reviewer, reliability-reviewer
+  (all APPROVE on e82bcbc, all re-verified APPROVE on 376b2ad; none CHANGES-REQUESTED), documentation (agent wrote
+  the AGENTS_API block; later amendments by feature-runner were re-read by the re-verify gates). The final commit is
+  docs/tests only and was not re-gated (no runtime code changed after 376b2ad).
+- Tests: full suite on the pre-rebase base 2910 passed, 278 skipped, 0 failed; after rebase
+  test_timers_api + test_money_isolation + test_membership_roles + test_clients_api 360 passed, 7 skipped; final
+  test_timers_api 42 passed (Postgres + DynamoDB Local).
+- Consumer surface: `AGENTS_API.md`, pre-existing section "Status keywords" -> the "**Timers (H10, automatic).**"
+  block; added directly under it: "**Timers and time entries (TIME-4, people only).** Routes for a person to start,
+  stop and edit their own timer and time entries. Under `/api/v1`:". Also the `spec-humans` row of the
+  "Authentication" table ("required for every timer and time-entry route, TIME-4").
+- Decision: `DECISIONS.md` 2026-11-19 TIME-4 entry (own time needs no billing; own-time guard; `/me/timer` guard).
+- Follow-ups filed: b8be1537 (My-time index), ac0969ba (backfill), 2b70ccec (GET /me/time-entries), 6d143a3b
+  (keyset paging), c225ccd8 (copy/import time entries), 608853a4 (membership memo), 6b2ec6ee (billing close of
+  another's running entry), 0ebdd19f (/me/timer/stop edges), f62f6694 (did-not-settle alarm), cfd836f3 (HUMAN
+  DECISION HD-1/HD-2), 21e9f907 (tags not editable).

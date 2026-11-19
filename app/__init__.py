@@ -17,6 +17,7 @@ from .storage.errors import (
     LockNotHeld,
     NotFound,
     NotPermitted,
+    TimerRunning,
     VersionConflict,
 )
 
@@ -70,6 +71,7 @@ def create_app(config_object: type = Config) -> Flask:
     from .blueprints.reservations import blp as reservations_blp
     from .blueprints.signup import blp as signup_blp  # HA-7
     from .blueprints.tasks import blp as tasks_blp
+    from .blueprints.timers import blp as timers_blp  # TIME-4
 
     api.register_blueprint(projects_blp)
     api.register_blueprint(agents_blp)
@@ -88,6 +90,7 @@ def create_app(config_object: type = Config) -> Flask:
     api.register_blueprint(enroll_blp)  # ONBOARD-3 public agent-enrollment redeem
     api.register_blueprint(jira_config_blp)  # JIRA-5
     api.register_blueprint(jira_sync_retry_blp)  # JIRA-11
+    api.register_blueprint(timers_blp)  # TIME-4 timers + time entries (own-time guard)
 
     _register_cli(app)
     return app
@@ -444,6 +447,23 @@ def _register_error_handlers(app: Flask) -> None:
     # TIME-3: storage-layer refusals whose message is safe to return verbatim.
     app.register_error_handler(InvalidInput, _handler(422))
     app.register_error_handler(NotPermitted, _handler(403))
+
+    def _timer_running(err):
+        """TIME-4: ``409 code=timer_running``. ``entry`` is the running entry ONLY
+        when it is the verified caller's own (it always is for a start: H9 is per
+        person), so no path can ever put someone else's time in this body."""
+        from .helpers import current_identity
+        from .schemas import TimeEntryOut
+        from .storage.timers import capped
+        body = {"code": err.code, "status": HTTP_STATUS_CODES.get(409, "Conflict"),
+                "message": str(err)}
+        sub = (current_identity() or {}).get("sub")
+        entry = getattr(err, "entry", None)
+        if entry is not None and sub and entry.principal_sub == sub:
+            body["entry"] = TimeEntryOut().dump(capped(entry))
+        return jsonify(body), 409
+
+    app.register_error_handler(TimerRunning, _timer_running)
 
     def _too_large(err):  # PORT-6: oversize import body -> a useful 413, not 500.
         limit = app.config.get("MAX_CONTENT_LENGTH")

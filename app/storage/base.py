@@ -946,9 +946,12 @@ class StorageBackend(Protocol):
     #   ``TRUN#`` runner in ONE transaction (never the sentinel first, which a
     #   concurrent start would judge stale). A running entry for a principal who
     #   already has a running timer is refused with ``Conflict`` on both backends.
-    # * Per-person time is money-adjacent (H1, ACCESS-11): every route that
-    #   serves it is a money route (``guard_money_blueprint``), and every
-    #   serializer field named like time must be stripped for callers without
+    # * Per-person time is money-adjacent (H1, ACCESS-11): ANOTHER person's
+    #   entries need billing on the project. A person's OWN time does not (human
+    #   decision 2026-11-16, TIME-4): the routes serve it behind
+    #   ``helpers.guard_own_time_blueprint`` (verified human member) and show
+    #   others' rows only after ``caller_has_project_billing``. Every serializer
+    #   field named like money or duration must be stripped for callers without
     #   billing and allow-listed in ``tests/test_money_isolation.py``.
     def start_timer(self, slug: str, task_pubid: str, *, principal_sub: str,
                     actor_kind: str, principal_label: str | None = None,

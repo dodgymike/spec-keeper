@@ -3766,3 +3766,47 @@ That entry is left as written; this one supersedes its "a grantor-made grant giv
   log-only; already stored as `principal_sub`), never the username or a token. The call never raises.
 - **Lenient boolean kept:** `fields.Bool` accepts `"true"`, `1`, etc., like every other boolean in
   `app/schemas.py`; the docs say "send a JSON true". Strict parsing was rejected for consistency (security P2-3).
+## 2026-11-19 — TIME-4: timer and time-entry routes; the own-time guard; `/me/timer` (task 32c5b0fb-cfcb-4fd6-a990-45bf08875255)
+
+Decided by: feature-runner, gates reviewer, security, data-reviewer, reliability-reviewer. Sharpens H1, ACCESS-11 and
+the TIME-3 HTTP-layer notes.
+
+- **A person's OWN time is not someone else's money.** H1 (2026-11-15) says time entries need billing; the later,
+  more specific human decision of 2026-11-16 ("My time": own entries visible, even in projects the person has left)
+  and H10 (staff start timers by moving tasks) mean staff must start, stop, read and correct their own time without
+  billing. So: own rows need no billing; ANY other person's rows need billing on the project (`write` to change them).
+- **A second, audited guard: `helpers.guard_own_time_blueprint`.** The billing-only `guard_money_blueprint` would 404
+  staff on their own timer, so the `timers` blueprint registers this guard instead, as its FIRST hook: global group
+  gate (401/403), a verified sub (else 401: `API_KEYS` and open mode have no person), `caller_is_human()` (else the
+  missing-project 404 on project routes, 403 on `/me`), a membership of `<slug>` whose role grants the method (else
+  the byte-identical missing-project 404; no global-admin bypass, independent of `PROJECT_ISOLATION_ENFORCED`), and a
+  canonical uuid sub. The view then serves own rows, or others' only after `caller_has_project_billing`.
+- **The tripwire learns the category without being loosened.** `tests/test_money_isolation.py` accepts the own-time
+  guard ONLY on blueprints listed in `_OWN_TIME_BLUEPRINTS` (exact, first hook checked), allows exactly the slug-less
+  rules in `_SLUGLESS_OWN_TIME_RULES`, and runs a second behavioural walk over them (global admins human or not, admin
+  agents, agents on a staff/manager/billing membership, human non-members: the missing-project 404 byte for byte;
+  `/me` routes: 403 for non-humans, 401 without a token). The two walks together must cover every money route. The
+  billing walk itself is unchanged for every other money route; its stand-in moved from `time-entries` (now a real
+  route) to `timesheets`.
+- **`GET /me/timer` (no slug): own data only.** It returns the caller's one running entry (H9, deployment-wide), from
+  whatever project, including one they have left; it shows nothing a `409 timer_running` to the same person would not.
+  Non-humans get 403. No human decision was needed beyond 2026-11-16's.
+- **`409 timer_running` carries `entry` only when it is the caller's own** (a dedicated handler checks the verified
+  sub; for a start it always is). This supersedes the TIME-3 note "strip unless billing", which predates applying the
+  own-time rule: stripping the caller's own entry would hide nothing `/me/timer` does not show.
+- **Stop is own-only even for billing holders** (storage's `stop_timer` contract). A manager can correct someone's
+  forgotten timer only by DELETE (PATCH cannot close a running entry: 409); otherwise the 12 h cap closes it at the
+  next start, stop or status change. A billing stop of another person's running entry is a follow-up.
+- **`POST /me/timer/stop` (no slug, own data only)** stops the caller's running entry wherever it runs, keyed on the
+  entry id `get_running_timer` returned (so it can never stop a timer started after that read). It exists because a
+  person removed from a project, or demoted to reader, could otherwise not stop their own timer there (security and
+  reliability gates, P2). It is the second entry in `_SLUGLESS_OWN_TIME_RULES`.
+- **Every own-time route is pinned exactly** (`_OWN_TIME_RULES` in `tests/test_money_isolation.py`): a route added to
+  the `timers` blueprint would inherit "any human member, no billing", so adding one is a security-gated edit.
+- **Lists**: `[start, end]` defaults to the last 31 days and is capped at 366 (422); zone-less times are 422;
+  paginated with `X-Has-More`/`Link`/`X-Total-Count`. DynamoDB lists read GSIs and are eventually consistent.
+- **Not in this task (follow-ups filed):** the cross-project "My time" list. DynamoDB indexes entries per project only
+  (GSI2 `P#<slug>#TUSER#<sub>`), so reading a person's entries across projects, including left ones, needs a new
+  per-person key on every `TE#` item plus a backfill of the auto-timer entries TIME-5 already wrote. That is a storage
+  key change and a data migration, not an HTTP change. Also not here: the task title recorded on an entry, and manual
+  entries booked to another person by a billing holder.

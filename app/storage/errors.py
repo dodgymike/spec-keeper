@@ -236,9 +236,10 @@ class TimerRunning(Conflict):
     running timer (H9) is on ANOTHER task (-> 409, code="timer_running").
 
     ``entry`` is the running ``TimeEntryDTO``. It may belong to a different
-    project: per-person time is money-adjacent (ACCESS-11), so the HTTP layer
-    decides whether the caller may see it (billing on ``entry.project``) and
-    must not put it in the body otherwise. ``str(err)`` never names it."""
+    project. The HTTP layer (``app/__init__.py`` ``_timer_running``, TIME-4) puts
+    it in the body ONLY when it is the verified caller's own entry (a person's
+    own time needs no billing, human decision 2026-11-16); never otherwise.
+    ``str(err)`` never names it."""
 
     code = "timer_running"
 

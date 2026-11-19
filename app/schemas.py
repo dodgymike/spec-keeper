@@ -2110,3 +2110,91 @@ class JiraConfigOut(Schema):
 class JiraSyncRetryOut(Schema):
     synced = fields.Int(metadata={"description": "Tasks where sync succeeded (error cleared)."})
     failed = fields.Int(metadata={"description": "Tasks where sync still failed."})
+
+
+# --------------------------------------------------------------------------- #
+# TIME-4: timers and time entries (app/blueprints/timers.py)
+# --------------------------------------------------------------------------- #
+#: Longest date range one time-entry list may span (TIME-3 gate: bound ranges).
+TIME_LIST_MAX_DAYS = 366
+#: Range used when the caller gives none: the last 31 days.
+TIME_LIST_DEFAULT_DAYS = 31
+
+
+class TimeEntryOut(Schema):
+    """One span of a person's time on a task. ``ended_at`` is null while the
+    timer runs. A running entry older than ``TIMER_MAX_HOURS`` is shown ended at
+    the cap with ``source: "cap"`` (it still holds the person's one timer until
+    the next start or stop closes it: decide "can I start" from
+    ``GET /me/timer``, never from ``ended_at``). ``locked`` is true once the
+    entry is invoiced: it can no longer be edited or deleted."""
+    id = fields.Str(attribute="public_id")
+    project = fields.Str(metadata={"description": "The owning project's slug."})
+    task_id = fields.Str(attribute="task_pubid", metadata={
+        "description": "The task's public id. Kept after the task is deleted."})
+    principal_sub = fields.Str(metadata={"description": "The person (verified Cognito sub)."})
+    principal_label = fields.Str(allow_none=True)
+    started_at = fields.DateTime()
+    ended_at = fields.DateTime(allow_none=True)
+    source = fields.Str(metadata={
+        "description": "manual (a timer start), auto (a status change), edit "
+                       "(entered by hand) or cap (closed at the forgotten-timer cap). "
+                       "Set by the server only."})
+    note = fields.Str(allow_none=True)
+    locked = fields.Method("_locked", metadata={
+        "description": "True once invoiced: no further edit or delete (409)."})
+    version = fields.Int(metadata={"description": "The ETag; send it as If-Match."})
+    created_at = fields.DateTime()
+    updated_at = fields.DateTime()
+
+    def _locked(self, obj) -> bool:
+        return getattr(obj, "invoiced_at", None) is not None
+
+
+class MyTimerOut(Schema):
+    running = fields.Nested(TimeEntryOut, allow_none=True, metadata={
+        "description": "Your one running timer anywhere in the deployment, or null."})
+
+
+class MyTimerStopOut(Schema):
+    stopped = fields.Nested(TimeEntryOut, allow_none=True, metadata={
+        "description": "The entry just stopped (or already stopped), or null when "
+                       "no timer was running."})
+
+
+class TimerStartIn(Schema):
+    switch = fields.Bool(load_default=False, metadata={
+        "description": "When your timer runs on ANOTHER task: stop it and start "
+                       "this one atomically, instead of answering 409 timer_running."})
+
+
+class TimeEntryQuery(Schema):
+    start = fields.AwareDateTime(metadata={
+        "description": "Entries that started at or after this time. Default: end - 31 days."})
+    end = fields.AwareDateTime(metadata={
+        "description": "Entries that started at or before this time. Default: now."})
+    principal_sub = fields.Str(validate=validate.Length(min=1, max=256), metadata={
+        "description": "Only this person's entries. Without billing on the project "
+                       "you see only your own, and naming anyone else is a 404."})
+    task_id = fields.Str(validate=validate.Length(min=1, max=256), metadata={
+        "description": "Only entries on this task (public id or key)."})
+    limit = fields.Int(load_default=200, validate=validate.Range(min=1, max=1000))
+    offset = fields.Int(load_default=0, validate=validate.Range(min=0))
+
+
+class TimeEntryCreateIn(Schema):
+    """A finished span entered by hand (``source: "edit"``), always booked to the
+    caller. Times must carry a zone; ``ended_at >= started_at``; neither in the
+    future. ``source``, ``principal_sub`` and ``project`` are refused (422)."""
+    task_id = fields.Str(required=True, validate=validate.Length(min=1, max=256))
+    started_at = fields.AwareDateTime(required=True)
+    ended_at = fields.AwareDateTime(required=True)
+    note = fields.Str(allow_none=True, validate=validate.Length(max=4000))
+
+
+class TimeEntryPatchIn(Schema):
+    """Change a finished entry's times or a note. An edit never starts or stops a
+    timer (409). ``source``, ``principal_sub``, ``task_id`` are refused (422)."""
+    started_at = fields.AwareDateTime()
+    ended_at = fields.AwareDateTime(allow_none=True)
+    note = fields.Str(allow_none=True, validate=validate.Length(max=4000))
