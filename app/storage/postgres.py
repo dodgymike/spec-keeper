@@ -86,6 +86,7 @@ from . import locks as L
 from . import status_clock as SC
 from . import timers as T
 from .base import (
+    ANY_MEMBERSHIP,
     RESERVE_AUTOSEED_MAX_ITEMS,
     TIMER_MAX_RUNNERS_PER_TASK,
     ListPage,
@@ -128,6 +129,7 @@ from .errors import (
     LeaseNotHeld,
     LockHeld,
     LockNotHeld,
+    MemberChanged,
     NotFound,
     TimerRunning,
     VersionConflict,
@@ -763,10 +765,62 @@ class PostgresBackend:
         ).scalars().all()
         return [_member_dto(m, project_slug) for m in rows]
 
+    @staticmethod
+    def _member_matches(t, expected: MemberDTO):
+        """SQL predicate: the stored row still has ``expected``'s role, billing
+        and name (2484f2cf). Bound parameters only."""
+        return sa.and_(
+            t.c.role == expected.role,
+            t.c.billing == bool(expected.billing),
+            t.c.principal_name.is_not_distinct_from(expected.principal_name),
+        )
+
     def add_member(self, project_slug: str, principal_sub: str,
                    principal_name: str | None, role: str,
-                   billing: bool = False) -> MemberDTO:
+                   billing: bool = False, *,
+                   expected=ANY_MEMBERSHIP) -> MemberDTO:
         project = self._project(project_slug)
+        if expected is not ANY_MEMBERSHIP:
+            # 2484f2cf: ONE conditional statement, so the route's decision and
+            # the write cannot be split by a concurrent grant. Under READ
+            # COMMITTED the UPDATE re-checks its WHERE against the latest
+            # committed row after waiting on a concurrent writer's row lock, and
+            # ON CONFLICT DO NOTHING waits on a concurrent insert of the key.
+            t = ProjectMember.__table__
+            created_at = utcnow()
+            if expected is None:
+                stmt = (pg_insert(t).values(
+                    project_id=project.id, principal_sub=principal_sub,
+                    principal_name=principal_name, role=role,
+                    billing=bool(billing), created_at=created_at,
+                ).on_conflict_do_nothing(
+                    index_elements=[t.c.project_id, t.c.principal_sub],
+                ).returning(*t.c))
+            else:
+                stmt = (sa.update(t).where(
+                    t.c.project_id == project.id,
+                    t.c.principal_sub == principal_sub,
+                    self._member_matches(t, expected),
+                ).values(principal_name=principal_name, role=role,
+                         billing=bool(billing)).returning(*t.c))
+            try:
+                row = db.session.execute(stmt).first()
+            except IntegrityError:
+                # Only the project FK can fail here (the unique key is ON
+                # CONFLICT): the project was deleted after _project() -> 404.
+                db.session.rollback()
+                raise NotFound(f"Project '{project_slug}' not found.") from None
+            if row is None:
+                db.session.rollback()
+                raise MemberChanged()
+            dto = _member_dto(row, project_slug)
+            if expected is None:
+                # The create body carries the aware instant written, exactly as
+                # the ORM create path did (the column is timestamp w/o tz), so
+                # the 201 matches DynamoDB's aware created_at.
+                dto = dataclasses.replace(dto, created_at=created_at)
+            db.session.commit()
+            return dto
         member = db.session.execute(
             sa.select(ProjectMember).where(
                 ProjectMember.project_id == project.id,
@@ -788,8 +842,30 @@ class PostgresBackend:
         db.session.commit()
         return dto
 
-    def remove_member(self, project_slug: str, principal_sub: str) -> None:
+    def remove_member(self, project_slug: str, principal_sub: str, *,
+                      expected=ANY_MEMBERSHIP) -> None:
         project = self._project(project_slug)
+        if expected is None:
+            # Read as absent: removing it is a no-op that linearizes at that
+            # read, so there is nothing to write (and nothing to overwrite).
+            return
+        if expected is not ANY_MEMBERSHIP:
+            t = ProjectMember.__table__
+            key = sa.and_(t.c.project_id == project.id,
+                          t.c.principal_sub == principal_sub)
+            gone = db.session.execute(
+                sa.delete(t).where(key, self._member_matches(t, expected))
+                .returning(t.c.id)
+            ).first()
+            if gone is None:
+                still_there = db.session.execute(
+                    sa.select(t.c.id).where(key)).first()
+                db.session.rollback()
+                if still_there is not None:
+                    raise MemberChanged()
+                return  # already removed by someone else: idempotent no-op
+            db.session.commit()
+            return
         member = db.session.execute(
             sa.select(ProjectMember).where(
                 ProjectMember.project_id == project.id,

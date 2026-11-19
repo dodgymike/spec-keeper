@@ -136,6 +136,17 @@ with role `admin` or `manager`, and global `spec-admins`, may; `staff` and `writ
 - **`principal_sub` is 1 to 128 characters** (a Cognito `sub` is 36); anything else is 422.
 - **`POST` replaces the membership whole.** An omitted `billing` is `false`, so re-posting a
   member without it revokes their billing grant.
+- **409 when the member changed mid-request.** Every `POST`, and a manager's `DELETE`, writes only
+  if the member's stored role, `billing` and name (or its absence) are still what the server read
+  when it checked your permission. If another write landed in between, your write is refused with
+  409 `{"code":409,"status":"Conflict","message":"The membership changed while this request was in
+  flight. Re-read it and retry."}`. `GET` the members list and decide again: a retry may now be 403
+  if the member became something you may not touch, or unnecessary if the member already holds
+  what you asked for (on DynamoDB a write whose response was lost can, after an automatic retry,
+  report 409 although it landed). This stops a write based on a stale read from silently undoing
+  a concurrent grant. A `DELETE` of a member the server read as absent is a 204 no-op for every
+  caller. An admin's `DELETE` of a present member is unconditional and never 409. There is no
+  `If-Match` or ETag on members, and no 412.
 
 ```bash
 # Grantor (spec-admins AND listed in BILLING_GRANTOR_SUBS) makes someone a manager:

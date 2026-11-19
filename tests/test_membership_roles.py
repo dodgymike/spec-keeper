@@ -28,6 +28,7 @@ Runs on every backend in ``TEST_BACKENDS`` (Postgres + DynamoDB Local).
 from __future__ import annotations
 
 import json
+import logging
 import os
 import time
 import uuid
@@ -589,3 +590,103 @@ def test_legacy_dynamo_member_item_without_billing_reads_false(app_on):
         })
         m = st.get_membership("lg", "old")
         assert m.billing is False and helpers.member_has_billing(m) is True
+
+
+# =========================================================================== #
+# 2484f2cf: a grant that lands between the route's read and its write is never
+# overwritten. The race is injected deterministically: the storage write is
+# wrapped so the "concurrent" grant commits just before it runs.
+# =========================================================================== #
+def _inject_before(monkeypatch, app, method, change):
+    real = getattr(app.storage, method)
+    fired = []
+
+    def wrapped(*a, **kw):
+        if not fired:  # the injected change itself goes straight through
+            fired.append(True)
+            change(app.storage)
+        return real(*a, **kw)
+
+    monkeypatch.setattr(app.storage, method, wrapped)
+
+
+@pytest.mark.parametrize("who,body", [
+    ("manager", {"principal_sub": "staff-sub", "principal_name": "S", "role": "staff"}),
+    ("admin", {"principal_sub": "staff-sub", "role": "writer"}),
+])
+def test_post_racing_a_grant_is_409_and_the_grant_survives(app_on, h, monkeypatch, who, body):
+    c = app_on.test_client()
+    slug = _setup(c, h)
+    _inject_before(monkeypatch, app_on, "add_member",
+                   lambda s: s.add_member(slug, "staff-sub", None, "staff", billing=True))
+    r = c.post(f"/api/v1/projects/{slug}/members", json=body, headers=h[who])
+    assert r.status_code == 409, r.get_json()
+    monkeypatch.undo()
+    m = _member(c, h, slug, "staff-sub")
+    assert (m["role"], m["billing"]) == ("staff", True)
+
+
+def test_manager_post_racing_a_create_is_409(app_on, h, monkeypatch):
+    c = app_on.test_client()
+    slug = _setup(c, h)
+    _inject_before(monkeypatch, app_on, "add_member",
+                   lambda s: s.add_member(slug, "fresh-sub", None, "manager"))
+    r = c.post(f"/api/v1/projects/{slug}/members",
+               json={"principal_sub": "fresh-sub", "role": "staff"}, headers=h["manager"])
+    assert r.status_code == 409, r.get_json()
+    monkeypatch.undo()
+    assert _member(c, h, slug, "fresh-sub")["role"] == "manager"
+
+
+def test_manager_delete_racing_a_promotion_is_409_and_keeps_the_member(app_on, h, monkeypatch):
+    c = app_on.test_client()
+    slug = _setup(c, h)
+    _inject_before(monkeypatch, app_on, "remove_member",
+                   lambda s: s.add_member(slug, "staff-sub", None, "manager"))
+    r = c.delete(f"/api/v1/projects/{slug}/members/staff-sub", headers=h["manager"])
+    assert r.status_code == 409, r.get_json()
+    monkeypatch.undo()
+    assert _member(c, h, slug, "staff-sub")["role"] == "manager"
+
+
+def test_admin_delete_stays_unconditional(app_on, h, monkeypatch):
+    """An admin may remove any member whatever its state, so its DELETE has no
+    read-dependent decision to protect and is not made conditional."""
+    c = app_on.test_client()
+    slug = _setup(c, h)
+    _inject_before(monkeypatch, app_on, "remove_member",
+                   lambda s: s.add_member(slug, "staff-sub", None, "staff", billing=True))
+    assert c.delete(f"/api/v1/projects/{slug}/members/staff-sub",
+                    headers=h["admin"]).status_code == 204
+    monkeypatch.undo()
+    assert _member(c, h, slug, "staff-sub") is None
+
+
+def test_admin_delete_of_a_member_read_as_absent_is_a_no_op(app_on, h, monkeypatch):
+    """Read as absent, then created concurrently: the admin's DELETE is the 204
+    no-op at its read and never removes a member it did not see."""
+    c = app_on.test_client()
+    slug = _setup(c, h)
+    _inject_before(monkeypatch, app_on, "remove_member",
+                   lambda s: s.add_member(slug, "late-sub", None, "staff", billing=True))
+    assert c.delete(f"/api/v1/projects/{slug}/members/late-sub",
+                    headers=h["admin"]).status_code == 204
+    monkeypatch.undo()
+    assert _member(c, h, slug, "late-sub")["billing"] is True
+
+
+def test_a_lost_race_is_logged_as_a_warning(app_on, h, monkeypatch, caplog):
+    c = app_on.test_client()
+    slug = _setup(c, h)
+    _inject_before(monkeypatch, app_on, "add_member",
+                   lambda s: s.add_member(slug, "staff-sub", None, "staff", billing=True))
+    caplog.clear()  # drop _setup's own audit lines
+    with caplog.at_level(logging.INFO):
+        r = c.post(f"/api/v1/projects/{slug}/members",
+                   json={"principal_sub": "staff-sub", "role": "staff"}, headers=h["manager"])
+    assert r.status_code == 409
+    hits = [rec for rec in caplog.records
+            if rec.getMessage().startswith("member_change ")
+            and '"action": "upsert_conflict"' in rec.getMessage()]
+    assert len(hits) == 1 and hits[0].levelno == logging.WARNING
+    assert not [rec for rec in caplog.records if '"action": "upsert"' in rec.getMessage()]

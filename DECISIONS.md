@@ -3679,3 +3679,35 @@ Implemented in `app/blueprints/clients.py` (`_require_currency_billing`) and bot
 - **(b) unchanged:** attach/detach need global admin AND billing on that project. Already pinned by
   `test_attach_detach_need_client_manager_and_billing` (bare admin and billing non-admins refused, admin+billing
   allowed); no new test needed.
+## 2026-11-18 — 2484f2cf: membership writes are compare-and-set on what the route read; a lost race is 409, not 403
+
+Context: ACCESS-4 (above, 2026-11-15) filed the read-then-write in the members routes as a known gap that must close
+before `BILLING_GRANTOR_SUBS` is set in production. Task 2484f2cf-c108-4867-8fb3-4748f8881a49.
+
+- **Field compare-and-set, not a version column.** `add_member` / `remove_member` take `expected` (default
+  `ANY_MEMBERSHIP` = unconditional). `None` means "still absent"; a `MemberDTO` means "still this role, billing and
+  principal_name". Each check and its write is ONE statement: Postgres `INSERT .. ON CONFLICT DO NOTHING` and
+  `UPDATE|DELETE .. WHERE <fields>`, and DynamoDB a `ConditionExpression` on the Put/Update/Delete. Every permission
+  decision on these routes depends only on existence, role and billing, so an A-B-A change gives the same decision
+  and is harmless. That makes this equivalent to a version check here, without a migration. `created_at` is
+  deliberately not compared (data-reviewer).
+- **Scope.** Every `POST` (managers AND admins) is conditional, so no stale-read write silently undoes a concurrent
+  grant. A manager's `DELETE` is conditional. A `DELETE` that read the member as absent is a no-op for every caller.
+  An admin's `DELETE` of a present member stays unconditional, because an admin may remove any member whatever its
+  state, so no decision depends on the read. Agent enrollment and the backfill stay unconditional and can only
+  write reader/writer/admin without billing.
+- **409, not the task text's 403.** The task asked for the manager-scope 403. At decision time the request WAS
+  authorized; what changed is the premise. A 403 would also be false for an admin `POST`. `MemberChanged` is a
+  `Conflict` subclass rendered by the existing 409 handler, so no new status or body shape is introduced. A retry
+  re-reads and gets the correct 403 or success. All four gates agreed (reviewer, security, data-reviewer,
+  reliability-reviewer). Security confirmed it is no oracle: only callers who can already list members reach it.
+- **The 409 message does not say "nothing was written".** On DynamoDB, botocore's automatic retry of a conditional
+  write that landed but lost its response fails its own condition (reliability F1). Treating "stored already equals
+  desired" as success is filed as a follow-up.
+- **`POST` still replaces the membership whole (omitted `billing` = false).** Not changed here: changing it is a
+  consumer-visible semantics change. It can only revoke, never grant (security), and the CAS means it can no longer
+  revoke a grant the caller did not read. It is filed as a follow-up for a decision, together with enrollment's
+  whole-row overwrite.
+- **Not closed here: the caller's OWN manager role is not re-checked at write time.** A manager demoted mid-request
+  can finish one write to a plain-staff member. That is a project write, not money, and is narrower than token
+  lifetime. Security and data-reviewer rated it P2, and it is filed as a follow-up.

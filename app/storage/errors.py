@@ -11,6 +11,7 @@ per type so status codes stay identical across backends:
         LeaseNotHeld    -> 409   (not the TASK lease's owner/no lease/expired; code="lease_not_held")
         AlreadyComplete -> 409   (task already done;       code="already_complete")
       TimerRunning      -> 409   (TIME-3: the principal's timer runs on another task; code="timer_running")
+      MemberChanged     -> 409   (2484f2cf: the membership changed between the route's read and its write)
     VersionConflict     -> 412   (optimistic-lock / If-Match mismatch)
     InvalidInput        -> 422   (TIME-3: a value the storage layer refuses, e.g. a non-conforming project slug)
     NotPermitted        -> 403   (TIME-3: the actor may not do this at all, e.g. an agent starting a timer)
@@ -245,6 +246,25 @@ class TimerRunning(Conflict):
                          "or start this one with switch to stop it and start "
                          "this one atomically.")
         self.entry = entry
+
+
+class MemberChanged(Conflict):
+    """A conditional membership write lost a race (2484f2cf) (-> 409).
+
+    The members routes decide what a caller may do from the membership they
+    READ; the write is then conditional on that membership being unchanged
+    (still absent, or the same role, billing and name). When it is not, this
+    request's write is refused and the caller must re-read and decide again.
+    (On DynamoDB a write that landed but whose response was lost can, after
+    botocore's automatic retry, fail its own condition, so the message does not
+    claim "nothing was written"; a re-read shows the true state.) A ``Conflict``
+    subclass, so the existing generic 409 handler renders it and no new status
+    code or body shape enters the contract."""
+
+    def __init__(self, message: str | None = None):
+        super().__init__(message or (
+            "The membership changed while this request was in flight. Re-read "
+            "it and retry."))
 
 
 class InvalidInput(StorageError):

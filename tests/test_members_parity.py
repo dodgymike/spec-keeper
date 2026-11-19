@@ -109,3 +109,201 @@ def test_members_route_wired_by_iso3(app, project):
     r = c.get("/api/v1/projects/demo/members")
     assert r.status_code == 200, r.get_json()
     assert r.get_json() == []
+
+
+# --------------------------------------------------------------------------- #
+# 2484f2cf: conditional (compare-and-set) membership writes.
+#
+# The members routes authorize from the membership they READ and then pass it as
+# ``expected``; the write must refuse (``MemberChanged`` -> 409) rather than
+# overwrite a change that landed in between. Driven at the storage layer so the
+# interleaving is deterministic, plus a barrier race for "exactly one winner".
+# --------------------------------------------------------------------------- #
+import threading  # noqa: E402
+
+import pytest  # noqa: E402
+
+from app.storage import MemberChanged  # noqa: E402
+
+
+def _state(m):
+    return None if m is None else (m.role, m.billing, m.principal_name)
+
+
+def test_cas_update_refuses_a_concurrent_grant(app, project):
+    """The ACCESS-4 race: a manager reads plain staff, a grantor grants billing,
+    the manager's write must NOT strip it."""
+    with app.app_context():
+        s = app.storage
+        s.add_member("demo", "sub-r", "Rae", "staff")
+        seen = s.get_membership("demo", "sub-r")
+        s.add_member("demo", "sub-r", "Rae", "staff", billing=True)  # the grant
+        with pytest.raises(MemberChanged):
+            s.add_member("demo", "sub-r", "Rae B", "staff", expected=seen)
+        assert _state(s.get_membership("demo", "sub-r")) == ("staff", True, "Rae")
+
+
+@pytest.mark.parametrize("change", [
+    ("manager", False, "Rae"),     # promoted
+    ("staff", True, "Rae"),        # billing granted
+    ("staff", False, "Renamed"),   # renamed
+    ("staff", False, None),        # name cleared
+])
+def test_cas_update_detects_each_field(app, project, change):
+    with app.app_context():
+        s = app.storage
+        s.add_member("demo", "sub-f", "Rae", "staff")
+        seen = s.get_membership("demo", "sub-f")
+        role, billing, name = change
+        s.add_member("demo", "sub-f", name, role, billing=billing)
+        with pytest.raises(MemberChanged):
+            s.add_member("demo", "sub-f", "X", "staff", expected=seen)
+        with pytest.raises(MemberChanged):
+            s.remove_member("demo", "sub-f", expected=seen)
+        assert _state(s.get_membership("demo", "sub-f")) == change
+
+
+def test_cas_update_succeeds_when_unchanged_and_keeps_created_at(app, project):
+    with app.app_context():
+        s = app.storage
+        first = s.add_member("demo", "sub-u", None, "staff")
+        seen = s.get_membership("demo", "sub-u")
+        m = s.add_member("demo", "sub-u", "Named", "staff", expected=seen)
+        assert _state(m) == ("staff", False, "Named")
+        seen2 = s.get_membership("demo", "sub-u")
+        assert _state(seen2) == ("staff", False, "Named")
+        assert seen2.created_at.replace(tzinfo=None) == first.created_at.replace(tzinfo=None)
+        # and back to a null name, matched from a non-null expectation
+        m = s.add_member("demo", "sub-u", None, "staff", expected=seen2)
+        assert _state(s.get_membership("demo", "sub-u")) == ("staff", False, None)
+
+
+def test_cas_insert_refuses_when_created_concurrently(app, project):
+    with app.app_context():
+        s = app.storage
+        assert s.get_membership("demo", "sub-i") is None
+        s.add_member("demo", "sub-i", None, "manager")  # lands in between
+        with pytest.raises(MemberChanged):
+            s.add_member("demo", "sub-i", None, "staff", expected=None)
+        assert _state(s.get_membership("demo", "sub-i")) == ("manager", False, None)
+        m = s.add_member("demo", "sub-j", "J", "staff", expected=None)
+        assert _state(m) == ("staff", False, "J")
+        assert _state(s.get_membership("demo", "sub-j")) == ("staff", False, "J")
+
+
+def test_cas_update_refuses_when_removed_concurrently(app, project):
+    with app.app_context():
+        s = app.storage
+        s.add_member("demo", "sub-d", None, "staff")
+        seen = s.get_membership("demo", "sub-d")
+        s.remove_member("demo", "sub-d")
+        with pytest.raises(MemberChanged):
+            s.add_member("demo", "sub-d", None, "staff", expected=seen)
+        assert s.get_membership("demo", "sub-d") is None
+
+
+def test_cas_remove(app, project):
+    """Matching -> removed; already gone -> idempotent no-op; expected=None
+    (read as absent) -> no write even if one has since appeared."""
+    with app.app_context():
+        s = app.storage
+        s.add_member("demo", "sub-x", None, "staff")
+        seen = s.get_membership("demo", "sub-x")
+        s.remove_member("demo", "sub-x", expected=seen)
+        assert s.get_membership("demo", "sub-x") is None
+        s.remove_member("demo", "sub-x", expected=seen)  # already gone: no-op
+        s.add_member("demo", "sub-y", None, "manager")
+        s.remove_member("demo", "sub-y", expected=None)
+        assert _state(s.get_membership("demo", "sub-y")) == ("manager", False, None)
+
+
+def test_cas_still_404s_a_missing_project(app, project):
+    from app.storage import NotFound
+    with app.app_context():
+        with pytest.raises(NotFound):
+            app.storage.add_member("nope", "s", None, "staff", expected=None)
+        with pytest.raises(NotFound):
+            app.storage.remove_member("nope", "s", expected=None)
+
+
+@pytest.mark.parametrize("absent", [True, False])
+def test_cas_racers_from_one_read_have_exactly_one_winner(app, project, absent):
+    """N threads write from the SAME read: exactly one lands, the rest get
+    MemberChanged, and the stored row is the winner's. A read-then-write
+    implementation lets several (or all) through."""
+    n = 8
+    with app.app_context():
+        if not absent:
+            app.storage.add_member("demo", "sub-race", None, "staff")
+        seen = app.storage.get_membership("demo", "sub-race")
+    start = threading.Barrier(n)
+    won, lost, other = [], [], []
+    guard = threading.Lock()
+
+    def worker(i):
+        with app.app_context():
+            start.wait(timeout=10)
+            try:
+                app.storage.add_member("demo", "sub-race", f"w{i}", "staff",
+                                       expected=seen)
+                out = won
+            except MemberChanged:
+                out = lost
+            except Exception as exc:  # pragma: no cover - surfaced below
+                out = other
+                i = repr(exc)
+            with guard:
+                out.append(i)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(n)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+    assert other == [], other
+    assert len(won) == 1 and len(lost) == n - 1, (won, lost)
+    with app.app_context():
+        assert app.storage.get_membership("demo", "sub-race").principal_name == f"w{won[0]}"
+
+
+def test_cas_create_returns_an_aware_created_at(app, project):
+    """The create body's created_at is tz-aware on both backends, as the
+    unconditional create path always was (data-reviewer P1, 2484f2cf)."""
+    with app.app_context():
+        m = app.storage.add_member("demo", "sub-tz", None, "staff", expected=None)
+        assert m.created_at.tzinfo is not None
+    r = app.test_client().post("/api/v1/projects/demo/members",
+                               json={"principal_sub": "sub-tz2", "role": "staff"})
+    assert r.status_code == 201
+    assert r.get_json()["created_at"].endswith("+00:00"), r.get_json()
+
+
+def test_dynamo_member_write_errors_are_backend_unavailable(app, project, monkeypatch):
+    """A non-condition ClientError on any member write is BackendUnavailable
+    (-> 503 with the neutral body), never a raw ClientError 500."""
+    if app.config.get("STORAGE_BACKEND") != "dynamodb":
+        pytest.skip("DynamoDB-only: Postgres errors are covered by its own path")
+    from botocore.exceptions import ClientError
+    from app.storage import BackendUnavailable
+
+    def boom(**_kw):
+        raise ClientError({"Error": {"Code": "ProvisionedThroughputExceededException",
+                                     "Message": "secret-ish detail"}}, "Op")
+
+    with app.app_context():
+        s = app.storage
+        s.add_member("demo", "sub-e", None, "staff")
+        seen = s.get_membership("demo", "sub-e")
+        for meth in ("put_item", "update_item", "delete_item"):
+            monkeypatch.setattr(s.table, meth, boom)
+        for call in (lambda: s.add_member("demo", "sub-n", None, "staff"),
+                     lambda: s.add_member("demo", "sub-n", None, "staff", expected=None),
+                     lambda: s.add_member("demo", "sub-e", "X", "staff", expected=seen),
+                     lambda: s.remove_member("demo", "sub-e"),
+                     lambda: s.remove_member("demo", "sub-e", expected=seen)):
+            with pytest.raises(BackendUnavailable):
+                call()
+    r = app.test_client().post("/api/v1/projects/demo/members",
+                               json={"principal_sub": "sub-h", "role": "staff"})
+    assert r.status_code == 503
+    assert "secret-ish" not in r.get_data(as_text=True)
