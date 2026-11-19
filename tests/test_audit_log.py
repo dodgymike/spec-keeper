@@ -471,6 +471,19 @@ def test_postgres_rows_cannot_be_updated_or_deleted(app, project):
         with pytest.raises(sa.exc.DBAPIError, match="append-only"):
             db.session.execute(sa.text("INSERT INTO tmp_audit_poke VALUES (1)"))
         db.session.rollback()
+        # ...even with an empty TEMP ``projects`` shadowing the real one (the
+        # function pins search_path and schema-qualifies the table).
+        db.session.execute(sa.text("CREATE TEMP TABLE projects (id int)"))
+        db.session.execute(sa.text("CREATE TEMP TABLE tmp_audit_poke (x int)"))
+        db.session.execute(sa.text(
+            "CREATE FUNCTION pg_temp.tmp_audit_del() RETURNS trigger LANGUAGE plpgsql "
+            "AS $$ BEGIN DELETE FROM public.audit_log; RETURN NEW; END; $$"))
+        db.session.execute(sa.text(
+            "CREATE TRIGGER tmp_audit_del AFTER INSERT ON tmp_audit_poke FOR EACH ROW "
+            "EXECUTE FUNCTION pg_temp.tmp_audit_del()"))
+        with pytest.raises(sa.exc.DBAPIError, match="append-only"):
+            db.session.execute(sa.text("INSERT INTO tmp_audit_poke VALUES (1)"))
+        db.session.rollback()
         # Deleting the PROJECT cascades through the trigger.
         db.session.execute(sa.text("DELETE FROM projects WHERE slug = :s"), {"s": project})
         db.session.commit()

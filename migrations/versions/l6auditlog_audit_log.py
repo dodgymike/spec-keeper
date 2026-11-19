@@ -48,11 +48,11 @@ depends_on = None
 # Frozen copies (a migration must not change when the models do).
 _FUNCTION_SQL = """
 CREATE OR REPLACE FUNCTION audit_log_append_only() RETURNS trigger
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp AS $$
 BEGIN
     IF TG_OP = 'DELETE' AND pg_trigger_depth() > 1
        AND OLD.project_id IS NOT NULL
-       AND NOT EXISTS (SELECT 1 FROM projects WHERE id = OLD.project_id) THEN
+       AND NOT EXISTS (SELECT 1 FROM public.projects WHERE id = OLD.project_id) THEN
         RETURN OLD;
     END IF;
     RAISE EXCEPTION 'audit_log is append-only'

@@ -3834,7 +3834,8 @@ entry yet; BILLING-2 (rates) is the first writer. Decisions that sharpen `BOARDS
   whole table and IAM cannot condition on a sort key, so only code review keeps writes off `AUDIT#` (a Streams sink or
   PITR would be the real tamper trail; not built). Postgres adds a `BEFORE UPDATE OR DELETE` row trigger that raises
   unless the DELETE is the project's cascade (depth > 1 AND the parent project row already gone, so another trigger
-  cannot use the exemption, and client-scope rows can never be deleted); it stops an application bug, not a database
+  cannot use the exemption, and client-scope rows can never be deleted; `public.projects` is schema-qualified and
+  `search_path` pinned, so a temporary table cannot shadow it); it stops an application bug, not a database
   owner. TRUNCATE is not trapped (the test suite's per-test wipe uses it). `delete_project` on DynamoDB deletes
   `AUDIT#` after the data it describes. Whether deleting a project should be ABLE to erase money history (a project
   admin without billing can) is filed for a human decision (security F1).
@@ -3844,8 +3845,9 @@ entry yet; BILLING-2 (rates) is the first writer. Decisions that sharpen `BOARDS
   float is refused rather than rounded; integers are bounded to 64 bits. A key naming a credential or contact data
   (`email`, `password`, `token`, `apiKey`, `phone`, plurals and compounds too) is refused. That is a tripwire, not the
   control: values are not inspected, so callers build snapshots from an explicit field allow-list and put no free text
-  (notes, labels) in them; an enforced per-entity allow-list is a follow-up for BILLING-2. DynamoDB stores the canonical JSON TEXT, not a map, so integers past 2^53 and empty values round
-  -trip exactly and both backends return equal dicts.
+  (notes, labels) in them; an enforced per-entity allow-list is a follow-up for BILLING-2. DynamoDB stores the
+  canonical JSON TEXT, not a map, so integers past 2^53 and empty values round-trip exactly and both backends return
+  equal dicts.
 - **Callers' rules are in the `app/storage/base.py` "audit log (ACCESS-2)" block** (reliability F1-F3, data P2-3):
   build the entry per attempt from the guarded read, add it last, never call a rollback-and-continue helper
   (`reserve_number`) after it, pin the project META condition to the same `public_id`, and treat a CCF at the audit

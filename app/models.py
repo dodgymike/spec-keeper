@@ -1044,16 +1044,18 @@ AUDIT_ENTITY_ID_RE = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 #: depth 2) whose parent project row is already gone (the cascade runs after the
 #: parent delete, so the row is invisible to it). Both are required, so a future
 #: trigger that deletes audit rows of a LIVE project, or any client-scope row,
-#: is still refused. TRUNCATE fires no row trigger (the test suite's per-test
+#: is still refused. ``projects`` is schema-qualified and ``search_path`` pinned
+#: (``pg_temp`` last), so a session's temporary ``projects`` table cannot shadow
+#: it and fake "parent gone" (security re-verify P3). TRUNCATE fires no row trigger (the test suite's per-test
 #: wipe relies on that). This guards against an application bug, not against a
 #: database owner, who can disable triggers.
 AUDIT_APPEND_ONLY_FUNCTION_SQL = """
 CREATE OR REPLACE FUNCTION audit_log_append_only() RETURNS trigger
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp AS $$
 BEGIN
     IF TG_OP = 'DELETE' AND pg_trigger_depth() > 1
        AND OLD.project_id IS NOT NULL
-       AND NOT EXISTS (SELECT 1 FROM projects WHERE id = OLD.project_id) THEN
+       AND NOT EXISTS (SELECT 1 FROM public.projects WHERE id = OLD.project_id) THEN
         RETURN OLD;
     END IF;
     RAISE EXCEPTION 'audit_log is append-only'
