@@ -56,6 +56,7 @@ from ..models import (
 from . import clients as CL
 from . import keys as K
 from . import locks as L
+from . import reopen as RO
 from . import status_clock as SC
 from . import timers as T
 from .base import (
@@ -3795,7 +3796,7 @@ class DynamoBackend:
 
     def set_status(self, slug: str, ident: str, status: str, note, has_note: bool,
                    expected_version: str | None, *, agent: str | None = None,
-                   require_owner: bool = False) -> TaskDTO:
+                   require_owner: bool = False, reopen: bool = False) -> TaskDTO:
         meta = self._project_item(slug)
         # BOARDS-PRE-8: without If-Match a lost version guard is re-read and
         # retried (Postgres serialises on the row lock instead of 412ing).
@@ -3803,6 +3804,9 @@ class DynamoBackend:
         # never the key again (a key freed and reused inside the backoff window
         # must not redirect the write), as delete_task does.
         ref = [ident]
+        # BOARDUI-5: the status the WINNING attempt committed from (a retried
+        # attempt re-reads, so only the last assignment is the real pre-image).
+        committed_from = [None]
 
         def _attempt():
             base = self._get_task_base(slug, ref[0], consistent=True)
@@ -3812,6 +3816,7 @@ class DynamoBackend:
             _check_version(cur_v, expected_version)
             _check_owner(base, agent, require_owner)
             now = _now()
+            committed_from[0] = base.get("status")
             upd = self._status_change(slug, base, status, source="set_status", now=now)
             timers = self._timer_status_actions(slug, meta, base, status, T.now())
             base["status"] = TaskStatus(status).value
@@ -3826,7 +3831,11 @@ class DynamoBackend:
             self._put_task_versioned_with_change(slug, base, cur_v, pins=pins,
                                                  extra=extra, timers=timers)
             return self._written_dto(slug, base)
-        return self._retry_unguarded(expected_version, _attempt, "task status", slug, ident)
+        dto = self._retry_unguarded(expected_version, _attempt, "task status", slug, ident)
+        RO.warn_if_unflagged(project=slug, task_pubid=dto.public_id,
+                             from_status=committed_from[0], to_status=status,
+                             reopen=reopen, agent=agent)
+        return dto
 
     def add_commit(self, slug: str, ident: str, data: dict) -> TaskDTO:
         self._project_item(slug)

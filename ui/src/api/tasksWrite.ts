@@ -145,10 +145,27 @@ export interface CompleteTaskBody {
   on_behalf_of?: string | null;
 }
 
+/** Options for {@link setTaskStatus}. */
+export interface SetTaskStatusOptions {
+  /**
+   * Send `reopen: true` when moving a finished task (done, superseded, cancelled)
+   * back to an open status (BOARDUI-5). The server accepts it now and will require
+   * it later. Omitted from the body unless given.
+   */
+  reopen?: boolean;
+}
+
 /** `POST .../status`: set an explicit status, optionally with a note (stored as `status_note`). */
-export function setTaskStatus(slug: string, task: TaskRef, status: TaskStatus, note?: string | null): Promise<Task> {
-  const body: { status: TaskStatus; note?: string | null } = { status };
+export function setTaskStatus(
+  slug: string,
+  task: TaskRef,
+  status: TaskStatus,
+  note?: string | null,
+  options: SetTaskStatusOptions = {},
+): Promise<Task> {
+  const body: { status: TaskStatus; note?: string | null; reopen?: boolean } = { status };
   if (note !== undefined) body.note = note;
+  if (options.reopen !== undefined) body.reopen = options.reopen;
   return writeTask("POST", slug, task, "/status", body);
 }
 

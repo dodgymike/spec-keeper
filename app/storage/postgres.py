@@ -83,6 +83,7 @@ from ..services import (
 from ..specmd import render_spec
 from . import clients as CL
 from . import locks as L
+from . import reopen as RO
 from . import status_clock as SC
 from . import timers as T
 from .base import (
@@ -1481,12 +1482,13 @@ class PostgresBackend:
 
     def set_status(self, slug: str, ident: str, status: str, note, has_note: bool,
                    expected_version: str | None, *, agent: str | None = None,
-                   require_owner: bool = False) -> TaskDTO:
+                   require_owner: bool = False, reopen: bool = False) -> TaskDTO:
         project = self._project(slug)
         task = self._task(project.id, ident, for_update=True)
         self._check_version(task, expected_version)
         self._check_owner(task, agent, require_owner)
         now = utcnow()
+        from_status = task.status        # under the row lock: what we commit FROM
         apply_status_change(task, TaskStatus(status), source="set_status",
                             now=now, project_slug=slug)
         if has_note:
@@ -1499,6 +1501,9 @@ class PostgresBackend:
         record_change(project.id, "task", task.public_id, "upsert",
                       version=task.version, snapshot=task_snapshot(dto))
         db.session.commit()
+        RO.warn_if_unflagged(project=slug, task_pubid=dto.public_id,
+                             from_status=from_status, to_status=status,
+                             reopen=reopen, agent=agent)
         return dto
 
     def add_commit(self, slug: str, ident: str, data: dict) -> TaskDTO:

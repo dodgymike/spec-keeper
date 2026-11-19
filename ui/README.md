@@ -412,7 +412,7 @@ All go through a shared `request()` helper (`src/api/client.ts`) that:
   screen.
 
 Task writes (BOARDUI-1) live in their own module, `src/api/tasksWrite.ts`:
-`setTaskStatus(slug, task, status, note?)`, `releaseTask(slug, task, resetTo?)`,
+`setTaskStatus(slug, task, status, note?, { reopen? })`, `releaseTask(slug, task, resetTo?)`,
 `completeTask(slug, task, body?)` and `patchTask(slug, task, patch)`. Each takes
 the task as last read (`{ public_id, version }`), resolves to the updated task
 (use its `version` for the next write), and always sends
@@ -440,19 +440,18 @@ follow `DECISIONS.md` H4/H5:
 - A drop on Done is `complete` with no commit fields. The board never sets
   `done` through `/status` or PATCH.
 - Moving a done or cancelled task to an open column is `set_status` with
-  `reopen: true`. It asks a `reopen` confirmation first. `setTaskStatus` does
-  not send `reopen` yet and the server does not accept it yet: BOARDUI-5 adds
-  both (without the flag the server will then answer 409 `reopen_required`).
-  Until then a reopen plan cannot run, so BOARDUI-7 depends on BOARDUI-5.
+  `reopen: true`. It asks a `reopen` confirmation first. Run it as
+  `setTaskStatus(slug, task, status, undefined, { reopen: op.reopen })`. The
+  server accepts the flag since BOARDUI-5 step 1 and does not yet require it;
+  a later step makes a reopen without it a 409 `reopen_required`.
 - Moving a task that has an `owner` asks a `take_over` confirmation first
   (`holder`, `leaseExpiresAt`, `leaseLive`). The prompt appears even when the
   lease has expired, because `complete` checks `owner` alone.
 - Take-over then releases the task. For an open target that is a single
   `release` with `reset_to` set to the target. For Done it is
   `release(reset_to: <current column>)` followed by `complete`.
-- A finished task is never released. Once task 3961c535 lands, release on a
-  terminal task is a 409 `already_complete`; until then it would silently
-  reopen the task.
+- A finished task is never released. Release on a terminal task is a 409
+  `already_complete` (3961c535).
 
 `confirmationCopy(confirm, toLabel, formatTime, now)` returns the dialog's
 `title`, `body`, button labels and the `holder` it displayed. It re-checks the
@@ -467,10 +466,9 @@ Run the ops in order and stop at the first failure. Pass each step the `Task`
 the previous step returned, so it sends the new `version`. Then map the error
 with `recoverFromMoveError(error, committedOps)`, where `committedOps` are the
 ops that already succeeded. It returns an `action` and a `message`:
-- `reload`: 412, or any 409. Never retry these automatically. Two more 412s
-  are on their way: a stale `If-Match` on release once BOARDS-PRE-6 merges
-  (until then release ignores it, as noted above), and a `/complete` race lost
-  on DynamoDB once BOARDS-PRE-7 merges.
+- `reload`: 412, or any 409. Never retry these automatically. A stale
+  `If-Match` on release (BOARDS-PRE-6) and a `/complete` race lost on DynamoDB
+  (BOARDS-PRE-7) are both 412s.
 - `read_only`: a permission 403.
 - `retry`: an edge-WAF 403. It becomes `reload` once a release has committed.
 - `remove`: 404.

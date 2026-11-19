@@ -11,8 +11,9 @@
  * - **H4** Dropping on Done calls `POST .../complete` with NO commit fields.
  *   The board never PATCHes a status. Moving a finished task (done or
  *   cancelled) back to an open column is a reopen: `POST .../status` with
- *   `reopen: true`, which the server requires (409 `reopen_required` without
- *   it, BOARDUI-5). A reopen asks the human to confirm first.
+ *   `reopen: true`. The server accepts the flag now and will require it (409
+ *   `reopen_required` without it once BOARDUI-5 enforces it). A reopen asks
+ *   the human to confirm first.
  * - **H5** A task with an `owner` belongs to an agent. Moving it asks
  *   "take over?" first, then releases the task (with `If-Match`) before the
  *   move. The prompt fires whenever `owner` is set, live lease or not, because
@@ -26,19 +27,17 @@
  *   Closed (superseded, cancelled, unknown) sits behind a toggle and is never a
  *   drop target.
  *
- * Server answers it plans for (approved 2026-11-16; NOT all on `main` yet):
- * - Every write sends `If-Match`; a stale version returns 412. For release this
- *   holds once BOARDS-PRE-6 (c6216022) merges; on `main` today release ignores
- *   `If-Match`, so BOARDUI-7 must not ship before it.
+ * Server answers it plans for (approved 2026-11-16):
+ * - Every write sends `If-Match`; a stale version returns 412, release included
+ *   (BOARDS-PRE-6, c6216022).
  * - Release on a terminal task (done, superseded, cancelled) returns 409
- *   `already_complete` once task 3961c535 lands. Until then release has no
- *   terminal guard and would silently reopen the task. Either way the planner
- *   never releases a finished task.
- * - On DynamoDB, losing a race to `/complete` returns 412 rather than 409 once
- *   BOARDS-PRE-7 (a2a05b89) merges. 412 and 409 both mean "reload" here, so
- *   neither is retried automatically and the difference does not matter.
- * - `reopen: true` on `/status` needs BOARDUI-5; `setTaskStatus` cannot send it
- *   yet, and the server answers 422 to it today.
+ *   `already_complete` (3961c535). The planner never releases a finished task.
+ * - On DynamoDB, losing a race to `/complete` returns 412, not 409 (BOARDS-PRE-7,
+ *   a2a05b89). 412 and 409 both mean "reload" here, so neither is retried
+ *   automatically.
+ * - `reopen: true` on `/status`: run a `set_status` op as
+ *   `setTaskStatus(slug, task, status, undefined, { reopen: op.reopen })`. The
+ *   server accepts the flag (BOARDUI-5 step 1) and will require it on a reopen.
  *
  * Running a plan: send the ops in order and stop at the first failure. Each
  * write bumps the task `version`, so step N+1 MUST use the `Task` returned by
@@ -72,7 +71,7 @@ export type MoveOp =
   | { kind: "release"; resetTo: OpenBoardStatus }
   /** `completeTask(slug, task, {})`: no commit fields (H4). */
   | { kind: "complete" }
-  /** `setTaskStatus(slug, task, status)`, plus `reopen: true` when moving a finished task back. */
+  /** `setTaskStatus(slug, task, status, undefined, { reopen })`; `reopen` is true when moving a finished task back. */
   | { kind: "set_status"; status: Exclude<OpenBoardStatus, "done">; reopen: boolean };
 
 /** Ask the human before running the ops. */
@@ -172,8 +171,8 @@ export function planMove({ task, from, to, caller, now }: MoveInput): MovePlan {
       // cancelled -> Done: complete on a terminal task is a 409 already_complete.
       return refuse("already_finished", "This task was cancelled. Move it to another column first, then to Done.", "none");
     }
-    // Never release a finished task: once 3961c535 lands that is a 409, and until
-    // then it would silently reopen the task. That holds even if a legacy
+    // Never release a finished task: that is a 409 already_complete (3961c535).
+    // That holds even if a legacy
     // `/status done` left an owner behind; the next move offers the take-over.
     return {
       kind: "ops",

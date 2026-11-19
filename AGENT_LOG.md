@@ -9844,3 +9844,51 @@ two lines after the gates.
   review the backfill dry-run list), 87d95ddd (P2, alarm on out-of-band `AdminAddUserToGroup` into `spec-humans`),
   04c59eb4 (P3, specific 403 message when `AUTH_GROUP_HUMAN` is misconfigured), 1ab741ed (P3, backfill skip-reason
   wording).
+## 2026-11-19 — feature-runner: BOARDUI-5 step 1, the optional reopen flag on /status (d6611a1b)
+
+- **Task:** BOARDUI-5 `d6611a1b-9315-4a41-8834-ca814ed2795b`, step 1 only of the human-staged plan (decision note
+  2026-11-19): `POST /tasks/{id}/status` accepts an optional boolean `reopen`, NOT enforced; a finished->open move
+  without it still commits and logs one `{"status_event":"reopen_without_flag",...}` WARNING. `/status` only; PATCH
+  untouched. Folded in `b3d7aecf` (UI `setTaskStatus` could not send `reopen`).
+- **Backlog:** spec-keeper unblocked BOARDUI-5 (its BOARDS-PRE-6 waits-dep was stale: PRE-6 and BOARDUI-4 are done)
+  and moved it to `in_progress`; it stays `in_progress` for step 3. Step 3 filed as
+  `faa8947f-75a1-45e2-b738-ff3055323b7d` (`blocked`; the dependency on microphone-array
+  `fcbfffab-86d2-4bed-9246-73b395d97f9e` is a status note + task note because a relation cannot cross projects —
+  `POST .../relations` resolved the target in the source project only and 404'd), with a `follow_up` edge from BOARDUI-5.
+- **Branch:** `agent/boardui-5-reopen-step1`, rebased three times (asked for once): mid-task when the preflight refused
+  a commit (docs-only upstream); onto `b6d2c8a` (members compare-and-set, same storage files; clean; full suite re-run);
+  and onto `8578853` (7dd9ba19 billing; overlap docs-only + `app/helpers.py`). PROCESS SLIP: the log commit was first
+  made with `scripts/worktree_preflight.sh | tail -2 && git commit` — the pipe took tail's exit 0, so it committed
+  despite STALE. Caught immediately, undone locally (`reset --soft`, never published), rebased, and recommitted with
+  a bare `scripts/worktree_preflight.sh && git commit`. Never pipe the preflight in front of `&&`.
+- **Change:** `app/storage/reopen.py` (new: `is_reopen`, `warn_if_unflagged`); `StatusIn.reopen`; `set_status(...,
+  reopen=)` on base + Postgres + DynamoDB, logging after commit from the committed pre-image (PG `FOR UPDATE` row;
+  DDB winning `_attempt`); 409 `already_complete` and release-409 text now say "sending reopen: true"; UI
+  `setTaskStatus(slug, task, status, note?, { reopen? })`; stale PRE-6/PRE-7/3961c535 text in `ui/README.md` and
+  `ui/src/lib/boardMoves.ts`.
+- **Tests:** `tests/test_reopen_flag.py` (warn/no-warn matrix, 412 and DynamoDB 503 log nothing, PATCH untouched,
+  no e-mail incl. NFKC lookalikes, forged-field label, telemetry/log failure never fails the write, two DynamoDB
+  retry-race tests, a reopen writes its STATUSLOG-2 interval, a human reopen into in_progress starts a TIME-5 timer).
+  TEST_BACKENDS=postgres,dynamodb on private containers: full suite on a3358a0 (onto main@b6d2c8a) 2989 passed, 282 skipped, 0 failed in 24m29s (pre-rebase on 79163f6: 2935 passed, 278 skipped); test_reopen_flag.py alone 69 passed, 3 skipped (postgres copies of the 3 DynamoDB-only tests); after the last rebase onto 8578853, the reopen-adjacent files (reopen_flag, task_complete_guard, status_intervals, timers_auto, task_owner_guard) 333 passed, 20 skipped. UI: `npm run build`
+  (tsc + vite) OK; vitest tasksWrite + boardMoves 174 passed.
+- **Gates (spawned concurrently, then re-spawned on the fix commit):** reviewer APPROVE -> re-verify APPROVE;
+  security APPROVE -> re-verify APPROVE; data-reviewer APPROVE (P2: no DDB retry-path test) -> re-verify APPROVE (P2
+  resolved); reliability-reviewer APPROVE -> re-verify APPROVE; ui-reviewer CHANGES-REQUESTED (stale prerequisite
+  text in boardMoves.ts) -> re-verify APPROVE. Every gate re-verified the final code edit.
+- **Not applied (recorded):** strict JSON-only Bool (security P2-3; kept consistent with every other `fields.Bool`);
+  a 409 `lease_not_held` no-log test — a reopen is unreachable as a COMMITTED 409 because `_check_owner` exempts
+  finished tasks; a DynamoDB retry attempt can still 409 but logs nothing because the warn runs after
+  `_retry_unguarded` returns (reliability-reviewer verified); the 503 test stands in.
+- **Follow-ups (P3, from gates, not filed as code):** `test_dynamodb_503_logs_nothing` docstring says "exhausts its
+  retries" but the 503 is immediate; add `assert fired` to the racer tests and assert the patched `warning` ran;
+  reflow `boardMoves.ts` ~174-176; redundant `.lower()` on "%40"; DynamoDB guarded task `TransactWriteItems` send no
+  `ClientRequestToken` (pre-existing; an ambiguous commit can undercount the warning and double-bump version).
+  Step 3 constraints carried to `faa8947f`: enforce at the pre-image capture point (PG before
+  `apply_status_change`, DDB in `_attempt`), `ReopenRequired` must not subclass `VersionConflict`, keep check order
+  version -> owner -> reopen; decide with the Logs Insights FIELD query `status_event = "reopen_without_flag"` within
+  the 30-day Lambda log retention; PATCH reopens are not counted (and are a bypass at enforcement, by human decision).
+- **Consumer surface:** `AGENTS_API.md`, pre-existing "## Status keywords" section, added the paragraph
+  "**Reopening a finished task: send `"reopen": true`.** ..." under the ownership paragraph; the pre-existing quick
+  table row "Block / defer / supersede" became "Block / defer / supersede / reopen ... reopening a finished task ->
+  send `"reopen": true`"; the "## Relations" resurrect recipes now read `{"status":"todo","reopen":true}`. Also the
+  `StatusIn.reopen` OpenAPI description, and `ui/README.md` board-moves section next to `setTaskStatus`.
