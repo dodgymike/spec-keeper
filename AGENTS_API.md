@@ -46,7 +46,7 @@ Auth is evaluated per request with a precedence ladder (`app/helpers.require_api
 
    | Marker group | Meaning |
    |---|---|
-   | `spec-humans` (`AUTH_GROUP_HUMAN`) | The caller is a **human** (staff, manager or client). Grants **no** permission on its own; read only by `app.helpers.caller_is_human()` for human-only behaviour (e.g. TIME-4's timer start), and **required by every billing check** (7dd9ba19; see "Project membership roles and the billing permission"). |
+   | `spec-humans` (`AUTH_GROUP_HUMAN`) | The caller is a **human** (staff, manager or client). Grants **no** permission on its own; read only by `app.helpers.caller_is_human()` for human-only behaviour (required for every timer and time-entry route, TIME-4), and **required by every billing check** (7dd9ba19; see "Project membership roles and the billing permission"). |
 
    `spec-humans` is the **only** human-vs-agent signal. Never decide "human" from the
    `@agents.spec-server.internal` e-mail suffix: e-mail is user-writable, and the suffix does
@@ -1144,8 +1144,22 @@ the task over with a release first.
 - A task leaving `in_progress`, or becoming `done`, `superseded` or `cancelled` from any status, stops every running timer on it, whoever the caller is (agents included: complete, release, `/status`, `PATCH`, supersede, delete). A forgotten timer is closed at the `TIMER_MAX_HOURS` cap (12 h) with `source: "cap"`.
 - Agents (no `spec-humans`), static `API_KEYS` callers and local auth-off callers never start a timer, and nothing in a request body or header can start one or name whose it is.
 - Agent-visible responses and status codes are unchanged: the task response has no timer field, and a timer never refuses a move (if the person is already timing the task, or 10 people already are, the move succeeds and starts nothing). Under heavy concurrent timer activity on the same task a move can, like any write, end in a retry-safe 503; retry it.
-- A take-over of a task that is already `in_progress` (`release` with `reset_to: "in_progress"`) does not change the status, so it starts no timer; the person taking over starts their own timer (TIME-4).
+- A take-over of a task that is already `in_progress` (`release` with `reset_to: "in_progress"`) does not change the status, so it starts no timer; the person taking over starts their own timer (see the TIME-4 block below).
 - Not yet shipped: a per-project `timer_rules` setting, and import does not stop timers.
+
+**Timers and time entries (TIME-4, people only).** Routes for a person to start, stop and edit their own timer and time entries. Under `/api/v1`:
+- `POST /projects/{slug}/tasks/{task}/timer` with `{"switch": bool}` starts your timer. 201 = started, 200 = already running on this task (nothing written). `Idempotency-Key` is honoured, scoped to you and the task.
+- `POST /projects/{slug}/time-entries/{id}/stop` stops your own entry. Idempotent, 200.
+- `GET /me/timer` returns `{"running": entry|null}`. Non-null means your one timer slot is taken, even if `ended_at` already shows the 12 h cap.
+- `GET /projects/{slug}/time-entries?start&end&principal_sub&task_id&limit&offset` lists entries that started in the range. Default is the last 31 days; a range over 366 days, or a time without a zone, is 422. Paged with `X-Has-More`, `Link` and `X-Total-Count`: follow `Link`, never compute the next offset.
+- `POST /projects/{slug}/time-entries` books a finished span to yourself (`source: "edit"`).
+- `GET`, `PATCH`, `DELETE /projects/{slug}/time-entries/{id}` read, edit and delete one entry. The response carries `ETag: "v<n>"`; `If-Match` that is stale is 412. Without `If-Match` the write is pinned to the version the server just read.
+- Who: a verified Cognito person with `spec-humans` AND a membership of the project whose role grants the method (GET read, otherwise write). Agents (admin agents included), global admins without a membership, and human non-members all get the byte-identical missing-project 404 on every project route. `/me/timer` answers a non-human 403. No verified person (`API_KEYS` mode, open local mode, no token) is 401. The person is always the verified sub: a body `principal_sub`, `source` or `project` is 422.
+- Own vs everyone: your own entries need no billing; anyone else's need billing on the project (manager role or a billing grant; write access to change them). Without billing a list is yours only, and naming another `principal_sub` is the missing-project 404. Another person's entry id answers exactly like a missing one ("Time entry not found."). Stop only ever stops YOUR entry, billing or not.
+- 409s: `code: "timer_running"` (your timer runs on another task; the body's `entry` is your running entry; retry with `switch: true`), a finished task, 10 people already timing the task, a locked (invoiced, `locked: true`) entry, and an edit that would start or stop a timer.
+- Lists read DynamoDB GSIs, which are eventually consistent: a just-written entry can be briefly missing from a list. By-id reads and `/me/timer` are strongly consistent.
+- Leaving a project: `/me/timer` still shows your running timer there, while the project routes now 404 you. To free the slot, start a timer elsewhere with `switch: true`; after the 12 h cap any start closes the old entry.
+- Not yet shipped: a cross-project "My time" list (needs a per-person DynamoDB index; follow-up), and task titles on entries.
 
 Time spent in each status is recorded server-side, from the server clock, in the same transaction as every status change (claim, complete, release, `POST .../status`, `PATCH` of `status`, supersede, delete); the actor is taken from the verified token, never from the request body. The read API is STATUSLOG-3 and is not shipped yet; import records no intervals (it restarts the status clock).
 

@@ -780,6 +780,99 @@ def is_money_guarded(app, rule) -> bool:
     )
 
 
+# --------------------------------------------------------------------------- #
+# TIME-4: the OWN-TIME guard, the one audited alternative to the money guard.
+#
+# A person's OWN time is not someone else's money: staff start, stop and read
+# their own timers and entries without billing (human decision of 2026-11-16,
+# "My time"). Everyone else's entries still need billing, but that is a
+# per-request choice the view makes (``caller_has_project_billing``), so these
+# routes cannot sit behind the billing-only ``guard_money_blueprint``. This
+# guard is their structural gate instead, and ``tests/test_money_isolation.py``
+# accepts it only on blueprints it lists by name, with a behavioural walk of
+# its own. It never grants anything the money guard would deny to a caller who
+# is not acting on their own data:
+#   * the global group gate first (401/403, ``require_api_key``);
+#   * a VERIFIED sub, else 401: no body, header or ``API_KEYS`` identity, and
+#     none in local open mode either (time needs a person to book it to);
+#   * a HUMAN caller (``caller_is_human``), else the missing-project 404 on a
+#     project route (oracle-safe, as the money guard) and 403 on a ``/me``
+#     route (there is no project to hide). Agents never track time (H10);
+#   * on a project route, a membership of ``<slug>`` whose role grants the
+#     method's permission, else the missing-project 404, byte-identical, for
+#     reads AND writes. No global-admin bypass and no ``PROJECT_ISOLATION_
+#     ENFORCED`` dependence (decision H1), exactly as billing;
+#   * the sub must be a canonical Cognito uuid, else 401.
+# The view then serves the caller's OWN rows, or anyone's only after
+# ``caller_has_project_billing``.
+# --------------------------------------------------------------------------- #
+_TIME_GUARD_ATTR = "__own_time_guarded__"
+_TIME_GUARD_HOOK_ATTR = "__own_time_guard_hook__"
+_NO_PERSON = ("Time tracking needs a signed-in person (a verified Cognito user); "
+              "API keys and open mode carry no identity.")
+
+
+def _require_own_time_access() -> str:
+    """Gate the current request as an own-time request. Returns the verified sub."""
+    from .storage.errors import InvalidInput
+    from .storage.timers import require_principal
+
+    perm = _money_perm_for_method(request.method)
+    require_api_key(required=perm)
+    sub = (current_identity() or {}).get("sub")
+    if not sub:
+        abort(401, message=_NO_PERSON)
+    slug = (request.view_args or {}).get("slug")
+    if slug is None:
+        if not caller_is_human():
+            abort(403, message="Only a person tracks time; agents never do.")
+    else:
+        if not caller_is_human():
+            raise _StorageNotFound(f"Project '{slug}' not found.")
+        membership = _caller_membership(slug)
+        if membership is None or perm not in _ROLE_PERMISSIONS.get(membership.role, frozenset()):
+            raise _StorageNotFound(f"Project '{slug}' not found.")
+    try:
+        return require_principal(sub)
+    except InvalidInput:
+        abort(401, message=_NO_PERSON)
+
+
+def own_time_sub() -> str:
+    """The verified, canonical sub the own-time guard admitted for this request."""
+    return g.own_time_sub
+
+
+def guard_own_time_blueprint(blp):
+    """Guard EVERY route of ``blp`` with the own-time gate (TIME-4). Returns ``blp``.
+
+    Call it before the blueprint is registered and before any other
+    ``before_request`` on it (the URL walk requires it to be the FIRST hook).
+    Flask's automatic ``OPTIONS`` answer passes through, as for the money guard."""
+    def _guard():
+        rule = request.url_rule
+        if (request.method == "OPTIONS" and rule is not None
+                and getattr(rule, "provide_automatic_options", False)):
+            return None
+        g.own_time_sub = _require_own_time_access()
+        return None
+    blp.before_request(_guard)
+    setattr(blp, _TIME_GUARD_ATTR, True)
+    setattr(blp, _TIME_GUARD_HOOK_ATTR, _guard)
+    return blp
+
+
+def is_own_time_guarded(app, rule) -> bool:
+    """True iff ``rule``'s blueprint was registered via ``guard_own_time_blueprint``
+    and that guard is the blueprint's FIRST ``before_request`` hook."""
+    bp_name = rule.endpoint.rpartition(".")[0]
+    bp = app.blueprints.get(bp_name) if bp_name else None
+    if bp is None or not getattr(bp, _TIME_GUARD_ATTR, False):
+        return False
+    hooks = app.before_request_funcs.get(bp_name) or []
+    return bool(hooks) and hooks[0] is getattr(bp, _TIME_GUARD_HOOK_ATTR, None)
+
+
 #: Project membership roles that may change a task held by another owner
 #: (1db68968 / 5d0a60ff, authorised 2026-11-17: "a project admin/manager").
 _OWNER_OVERRIDE_ROLES = frozenset({"admin", ROLE_MANAGER})

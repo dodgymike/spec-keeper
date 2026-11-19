@@ -9,6 +9,11 @@ response a non-member gets: a 404 byte-identical to a missing project.
 No TIME/BILLING/PORTAL route exists yet, so this module proves the STRUCTURAL
 part, which every one of those routes inherits:
 
+* the own-time category (TIME-4): blueprints listed in ``_OWN_TIME_BLUEPRINTS``
+  serve a person's OWN time without billing (human decision 2026-11-16) behind
+  ``helpers.guard_own_time_blueprint``; they are walked by their own
+  behavioural walk (every caller but a human member gets the missing-project
+  404) and the only slug-less money routes allowed are listed exactly;
 * the route walk: every registered route whose URL has a word (segments split on
   ``-``/``_``/``.``/camelCase) in ``helpers.MONEY_PATH_SEGMENTS`` is guarded (``guard_money_blueprint`` or
   ``money_route`` on every method) and is project-scoped (``<slug>``). It runs
@@ -110,7 +115,8 @@ class _RateIn(Schema):
 
 def _money_blueprints():
     guarded_bp = helpers.guard_money_blueprint(Blueprint(
-        "t_time", __name__, url_prefix="/api/v1/projects/<slug>/time-entries"))
+        # Not ``time-entries``: the real TIME-4 route owns that URL now.
+        "t_time", __name__, url_prefix="/api/v1/projects/<slug>/timesheets"))
 
     @guarded_bp.route("")
     class TimeEntries(MethodView):
@@ -251,7 +257,7 @@ def _assert_every_money_route_denies(app, c, h, slug):
     # the guard's, so adapter/guard message drift is caught too.
     reference = c.get(f"/api/v1/projects/{ghost}/tasks", headers=h["grantor"])
     assert reference.status_code == 404
-    rules = _money_rules(app)
+    rules = [r for r in _money_rules(app) if not _is_listed_own_time(app, r)]
     for rule in rules:
         url_real, url_ghost = _url(rule, slug), _url(rule, ghost)
         # The URL really routes to this rule (no werkzeug routing 404).
@@ -272,6 +278,94 @@ def _assert_every_money_route_denies(app, c, h, slug):
     return rules
 
 
+def _is_listed_own_time(app, rule) -> bool:
+    """A rule whose blueprint is LISTED in ``_OWN_TIME_BLUEPRINTS`` and carries
+    the own-time guard as its first hook. An own-time guard on any other
+    blueprint does not count, so it cannot be used to slip a money route past
+    the billing walk without editing this file."""
+    bp_name = rule.endpoint.rpartition(".")[0]
+    return bp_name in _OWN_TIME_BLUEPRINTS and helpers.is_own_time_guarded(app, rule)
+
+
+_HUMAN = "spec-humans"
+
+
+def _assert_every_own_time_route_denies(app, c, h, slug, rsa_key):
+    """The own-time twin of the billing walk (TIME-4). On a project route every
+    caller who is not a HUMAN MEMBER gets the missing-project 404, byte for byte,
+    before the body is parsed: global admins (human or not, no membership),
+    admin agents, non-human members (agents signed in to a manager's or staff
+    membership) and human non-members. On a slug-less route (the caller's own
+    data, no project) a non-human gets 403 and no data, and no token gets 401."""
+    ghost = "ghost-" + uuid.uuid4().hex[:8]
+    reference = c.get(f"/api/v1/projects/{ghost}/tasks", headers=h["grantor"])
+    assert reference.status_code == 404
+    callers = {k: h[k] for k in ("admin", "admin_agent", "billing_admin_agent",
+                                 "manager_agent") if k in h}
+    callers.update({
+        "human_global_admin": _tok(rsa_key, ADMIN, [G_ADMIN, _HUMAN]),
+        "human_stranger": _tok(rsa_key, "stranger-sub", [G_WRITE, _HUMAN]),
+        "agent_on_staff": _tok(rsa_key, "staff-sub", [G_WRITE]),
+        "agent_on_manager": _tok(rsa_key, "manager-sub", [G_WRITE]),
+        "agent_on_billing": _tok(rsa_key, "staff-billing-sub", [G_WRITE]),
+    })
+    non_human = ("admin", "admin_agent", "agent_on_staff", "agent_on_manager")
+    rules = [r for r in _money_rules(app) if _is_listed_own_time(app, r)]
+    assert rules, "the own-time walk walked nothing"
+    for rule in rules:
+        for method in _walk_methods(rule):
+            def send(url, headers, method=method):
+                kw = {"json": {"bogus": "x" * 5}} if method not in ("GET", "OPTIONS") else {}
+                return c.open(url, method=method, headers=headers or {}, **kw)
+            if "<slug>" not in rule.rule:
+                url = _url(rule, slug)
+                assert send(url, None).status_code == 401, (rule.rule, method)
+                for who in non_human:
+                    r = send(url, callers[who])
+                    assert r.status_code == 403, (rule.rule, method, who)
+                    assert b"running" not in r.get_data(), (rule.rule, method, who)
+                continue
+            missing = send(_url(rule, ghost), h["grantor"])
+            assert missing.status_code == 404, (rule.rule, method)
+            assert _norm(missing, ghost) == _norm(reference, ghost), (rule.rule, method)
+            for who, hdr in callers.items():
+                denied = send(_url(rule, slug), hdr)
+                assert denied.status_code == 404, (rule.rule, method, who)
+                assert _norm(denied, slug) == _norm(missing, ghost), (rule.rule, method, who)
+    return rules
+
+
+def test_an_own_time_guard_counts_only_first_and_only_when_listed():
+    app = Flask(__name__)
+    late = Blueprint("timers", __name__, url_prefix="/api/v1/projects/<slug>/timers")
+    late.before_request(lambda: None)  # a hook AHEAD of the own-time guard
+    helpers.guard_own_time_blueprint(late)
+
+    @late.route("")
+    class Late(MethodView):
+        def get(self, slug):
+            return "{}"
+
+    unlisted = helpers.guard_own_time_blueprint(
+        Blueprint("t_unlisted", __name__, url_prefix="/api/v1/projects/<slug>/rates"))
+
+    @unlisted.route("")
+    class Unlisted(MethodView):
+        def get(self, slug):
+            return "{}"
+
+    for bp in (late, unlisted):
+        app.register_blueprint(bp)
+    verdict = {r.rule: (helpers.is_own_time_guarded(app, r), _is_listed_own_time(app, r))
+               for r in _money_rules(app)}
+    assert verdict == {
+        "/api/v1/projects/<slug>/timers": (False, False),
+        "/api/v1/projects/<slug>/rates": (True, False),
+    }
+    # Neither is a money-guarded route either: the structural walk flags both.
+    assert not any(helpers.is_money_guarded(app, r) for r in _money_rules(app))
+
+
 # =========================================================================== #
 # The route walk: structural enforcement on the REAL app.
 # =========================================================================== #
@@ -279,23 +373,35 @@ def test_every_money_route_in_the_app_is_guarded_and_project_scoped(backend):
     app = _build(backend)
     try:
         rules = _money_rules(app, include_probes=False)
-        unguarded = [r.rule for r in rules if not helpers.is_money_guarded(app, r)]
+        unguarded = [r.rule for r in rules if not helpers.is_money_guarded(app, r)
+                     and not _is_listed_own_time(app, r)]
         assert unguarded == [], (
             "Money/time/report routes without the ACCESS-11 guard. Register the "
             "blueprint with helpers.guard_money_blueprint, or decorate every "
             f"method with helpers.money_route: {unguarded}")
-        unscoped = [r.rule for r in rules if "/projects/<slug>" not in r.rule]
+        unscoped = [r.rule for r in rules if "/projects/<slug>" not in r.rule
+                    and r.rule not in _SLUGLESS_OWN_TIME_RULES]
         assert unscoped == [], f"Money routes must be project-scoped: {unscoped}"
+        # The slug-less allow-list is exact: an entry that no longer exists, or
+        # one that lost the own-time guard, fails here too.
+        slugless = {r.rule for r in rules if "/projects/<slug>" not in r.rule}
+        assert slugless == _SLUGLESS_OWN_TIME_RULES, slugless
+        assert all(_is_listed_own_time(app, r) for r in rules if r.rule in slugless)
     finally:
         app._teardown()
 
 
-def test_every_money_route_in_the_app_denies_admins_like_a_missing_project(backend, h):
+def test_every_money_route_in_the_app_denies_admins_like_a_missing_project(backend, h, rsa_key):
     """Behavioural twin of the walk above, over whatever money routes exist."""
     app = _build(backend)
     try:
         c = app.test_client()
-        _assert_every_money_route_denies(app, c, h, _project(c, h))
+        slug = _project(c, h)
+        walked = _assert_every_money_route_denies(app, c, h, slug)
+        own = _assert_every_own_time_route_denies(app, c, h, slug, rsa_key)
+        # Together the two walks cover every money route in the app.
+        assert ({r.rule for r in walked} | {r.rule for r in own}
+                == {r.rule for r in _money_rules(app)})
     finally:
         app._teardown()
 
@@ -370,7 +476,14 @@ def test_no_existing_route_is_a_money_route_today(backend):
     It also proves the word matcher has no false positive on today's routes."""
     app = _build(backend)
     try:
-        assert [r.rule for r in _money_rules(app, include_probes=False)] == []
+        assert sorted(r.rule for r in _money_rules(app, include_probes=False)) == sorted([
+            # TIME-4 (own-time guard, see _OWN_TIME_BLUEPRINTS).
+            "/api/v1/me/timer",
+            "/api/v1/projects/<slug>/tasks/<task_id>/timer",
+            "/api/v1/projects/<slug>/time-entries",
+            "/api/v1/projects/<slug>/time-entries/<entry_id>",
+            "/api/v1/projects/<slug>/time-entries/<entry_id>/stop",
+        ])
     finally:
         app._teardown()
 
@@ -394,11 +507,33 @@ _NON_MONEY_BLUEPRINTS = frozenset({
 })
 
 
+#: TIME-4: blueprints that serve a person's OWN time (human decision 2026-11-16:
+#: staff see and book their own time without billing; everyone else's entries
+#: need billing, decided per request by ``helpers.caller_has_project_billing``).
+#: They are registered through ``helpers.guard_own_time_blueprint`` (verified
+#: sub, ``spec-humans``, membership of ``<slug>``, no global-admin bypass, the
+#: missing-project 404) instead of the billing-only money guard, and are walked
+#: by ``_assert_every_own_time_route_denies`` below plus tests/test_timers_api.py
+#: (own rows only; others' only with billing). Adding a name here is a security
+#: decision: it needs the security gate.
+_OWN_TIME_BLUEPRINTS = frozenset({"timers"})
+#: The only money-word routes allowed without ``<slug>``: they serve the
+#: verified caller's own data and nothing else (``GET /me/timer``: the caller's
+#: one running timer, H9). Exact: the structural walk fails on any drift.
+_SLUGLESS_OWN_TIME_RULES = frozenset({"/api/v1/me/timer"})
+
+
 def test_every_blueprint_is_classified_money_or_not(backend):
     app = _build(backend)
     try:
         names = set(app.blueprints)
-        unclassified = names - _MONEY_BLUEPRINTS - _NON_MONEY_BLUEPRINTS
+        assert not (_OWN_TIME_BLUEPRINTS & (_MONEY_BLUEPRINTS | _NON_MONEY_BLUEPRINTS))
+        for name in _OWN_TIME_BLUEPRINTS:
+            bp = app.blueprints[name]
+            assert getattr(bp, helpers._TIME_GUARD_ATTR, False), name
+            hooks = app.before_request_funcs.get(name) or []
+            assert hooks and hooks[0] is getattr(bp, helpers._TIME_GUARD_HOOK_ATTR), name
+        unclassified = names - _MONEY_BLUEPRINTS - _NON_MONEY_BLUEPRINTS - _OWN_TIME_BLUEPRINTS
         assert unclassified == set(), (
             "Classify each new blueprint in tests/test_money_isolation.py "
             f"(_MONEY_BLUEPRINTS or _NON_MONEY_BLUEPRINTS): {sorted(unclassified)}")
@@ -449,7 +584,7 @@ def test_explicit_perm_can_only_raise_the_requirement():
 # =========================================================================== #
 # Both guard forms, on both backends.
 # =========================================================================== #
-_ROUTES = ("time-entries", "rates")
+_ROUTES = ("timesheets", "rates")
 
 
 def test_stand_in_money_routes_deny_every_non_billing_caller(app_on, h):
@@ -527,7 +662,7 @@ def test_money_routes_need_a_token(app_on, h, route):
 def test_blueprint_guard_lets_cors_preflight_through(app_on, h):
     c = app_on.test_client()
     slug = _project(c, h)
-    r = c.open(f"/api/v1/projects/{slug}/time-entries", method="OPTIONS")
+    r = c.open(f"/api/v1/projects/{slug}/timesheets", method="OPTIONS")
     assert r.status_code == 200 and b"minutes" not in r.get_data()
 
 

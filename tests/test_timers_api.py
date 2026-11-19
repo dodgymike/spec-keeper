@@ -1,0 +1,365 @@
+"""TIME-4: the timer and time-entry routes (``app/blueprints/timers.py``).
+
+Who may do what, on both backends (``TEST_BACKENDS``):
+
+* a HUMAN member (``spec-humans`` + a membership) starts, stops, reads, books,
+  edits and deletes their OWN time without billing (human decision 2026-11-16);
+* anyone else's entries need billing on the project: a member without it sees
+  only their own, naming another person is the missing-project 404, and another
+  person's entry id answers exactly like a missing one;
+* agents (no ``spec-humans``), global admins without a membership and human
+  non-members get the missing-project 404 on every project route; ``/me/timer``
+  is the caller's own running timer and answers an agent 403;
+* ``API_KEYS`` callers carry no person: 401;
+* the caller can never name the principal or the ``source``.
+"""
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, timedelta, timezone
+
+import jwt
+import pytest
+from cryptography.hazmat.primitives.asymmetric import rsa
+
+from app import helpers
+from tests.test_membership_roles import (
+    G_ADMIN, G_WRITE, GRANTOR, KID, _BACKENDS, _build, _tok,
+)
+
+G_HUMAN = "spec-humans"
+STAFF, STAFF2, MANAGER, READER, AGENT, OUTSIDER = (str(uuid.uuid4()) for _ in range(6))
+
+
+@pytest.fixture(scope="module")
+def rsa_key():
+    return rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+
+@pytest.fixture(autouse=True)
+def _patch_jwks(monkeypatch, rsa_key):
+    algo = jwt.algorithms.RSAAlgorithm(jwt.algorithms.RSAAlgorithm.SHA256)
+    k = algo.to_jwk(rsa_key.public_key(), as_dict=True)
+    k.update({"kid": KID, "use": "sig", "alg": "RS256"})
+    monkeypatch.setattr(helpers, "_http_get_json", lambda uri: {"keys": [k]})
+    helpers._reset_jwks_cache()
+    yield
+    helpers._reset_jwks_cache()
+
+
+@pytest.fixture
+def h(rsa_key):
+    return {
+        "grantor": _tok(rsa_key, GRANTOR, [G_ADMIN, G_HUMAN]),
+        "staff": _tok(rsa_key, STAFF, [G_WRITE, G_HUMAN]),
+        "staff2": _tok(rsa_key, STAFF2, [G_WRITE, G_HUMAN]),
+        "manager": _tok(rsa_key, MANAGER, [G_WRITE, G_HUMAN]),
+        # Role reader, writer GROUP: the membership role is what refuses a start.
+        "reader": _tok(rsa_key, READER, [G_WRITE, G_HUMAN]),
+        # An admin agent: global admin + admin membership, NOT human.
+        "agent": _tok(rsa_key, AGENT, [G_ADMIN]),
+        # The staff member's own membership, signed in without the human marker.
+        "staff_agent": _tok(rsa_key, STAFF, [G_WRITE]),
+        "outsider": _tok(rsa_key, OUTSIDER, [G_WRITE, G_HUMAN]),
+        # A human global admin with no membership.
+        "human_admin": _tok(rsa_key, str(uuid.uuid4()), [G_ADMIN, G_HUMAN]),
+    }
+
+
+@pytest.fixture(params=_BACKENDS)
+def tapp(request):
+    # Not named ``app``: conftest's autouse cleaner would take it for the session app.
+    a = _build(request.param, enforced=True)
+    yield a
+    a._teardown()
+
+
+@pytest.fixture
+def c(tapp):
+    return tapp.test_client()
+
+
+def _project(c, h):
+    slug = f"time-{uuid.uuid4().hex[:8]}"
+    assert c.post("/api/v1/projects", json={"slug": slug, "name": "T"},
+                  headers=h["grantor"]).status_code == 201
+    for sub, role in ((STAFF, "staff"), (STAFF2, "staff"), (MANAGER, "manager"),
+                      (READER, "reader"), (AGENT, "admin")):
+        r = c.post(f"/api/v1/projects/{slug}/members",
+                   json={"principal_sub": sub, "role": role}, headers=h["grantor"])
+        assert r.status_code == 201, r.get_json()
+    return slug
+
+
+def _task(c, h, slug, title="t"):
+    r = c.post(f"/api/v1/projects/{slug}/tasks", json={"title": title}, headers=h["manager"])
+    assert r.status_code == 201, r.get_json()
+    return r.get_json()["public_id"]
+
+
+@pytest.fixture
+def slug(c, h):
+    return _project(c, h)
+
+
+def _start(c, h, slug, task, who="staff", **body):
+    return c.post(f"/api/v1/projects/{slug}/tasks/{task}/timer", json=body, headers=h[who])
+
+
+def _manual(c, h, slug, task, who="staff", hours_ago=3, minutes=30):
+    s = datetime.now(timezone.utc) - timedelta(hours=hours_ago)
+    r = c.post(f"/api/v1/projects/{slug}/time-entries", headers=h[who], json={
+        "task_id": task, "started_at": s.isoformat(),
+        "ended_at": (s + timedelta(minutes=minutes)).isoformat(), "note": "n"})
+    assert r.status_code == 201, r.get_json()
+    return r.get_json()
+
+
+def _missing_project(c, h, slug):
+    ghost = "ghost-" + uuid.uuid4().hex[:8]
+    r = c.get(f"/api/v1/projects/{ghost}/tasks", headers=h["grantor"])
+    assert r.status_code == 404
+    return r.get_data().replace(ghost.encode(), slug.encode())
+
+
+# --------------------------------------------------------------------------- #
+# start / stop / my timer
+# --------------------------------------------------------------------------- #
+def test_staff_start_is_idempotent_per_task_and_shows_in_my_timer(c, h, slug):
+    task = _task(c, h, slug)
+    r = _start(c, h, slug, task)
+    assert r.status_code == 201, r.get_json()
+    e = r.get_json()
+    assert e["principal_sub"] == STAFF and e["ended_at"] is None and e["source"] == "manual"
+    assert e["task_id"] == task and e["project"] == slug and e["locked"] is False
+    assert r.headers["ETag"] == f'"v{e["version"]}"'
+    again = _start(c, h, slug, task)
+    assert again.status_code == 200 and again.get_json()["id"] == e["id"]
+    mine = c.get("/api/v1/me/timer", headers=h["staff"])
+    assert mine.status_code == 200 and mine.get_json()["running"]["id"] == e["id"]
+    assert c.get("/api/v1/me/timer", headers=h["staff2"]).get_json() == {"running": None}
+
+
+def test_start_elsewhere_is_409_with_my_entry_then_switch(c, h, slug):
+    t1, t2 = _task(c, h, slug), _task(c, h, slug)
+    first = _start(c, h, slug, t1).get_json()
+    r = _start(c, h, slug, t2)
+    assert r.status_code == 409
+    body = r.get_json()
+    assert body["code"] == "timer_running" and body["entry"]["id"] == first["id"]
+    r = _start(c, h, slug, t2, switch=True)
+    assert r.status_code == 201 and r.get_json()["task_id"] == t2
+    old = c.get(f"/api/v1/projects/{slug}/time-entries/{first['id']}", headers=h["staff"])
+    assert old.get_json()["ended_at"] is not None
+
+
+def test_start_honours_idempotency_key(c, h, slug):
+    t1, t2 = _task(c, h, slug), _task(c, h, slug)
+    hk = {**h["staff"], "Idempotency-Key": "k-1"}
+    a = c.post(f"/api/v1/projects/{slug}/tasks/{t1}/timer", json={}, headers=hk)
+    b = c.post(f"/api/v1/projects/{slug}/tasks/{t1}/timer", json={}, headers=hk)
+    assert a.status_code == b.status_code == 201
+    assert a.get_json()["id"] == b.get_json()["id"]
+    # The key is scoped by person and task: another task is a real start (409).
+    assert c.post(f"/api/v1/projects/{slug}/tasks/{t2}/timer", json={},
+                  headers=hk).status_code == 409
+
+
+def test_stop_is_own_only_and_idempotent(c, h, slug):
+    task = _task(c, h, slug)
+    e = _start(c, h, slug, task).get_json()
+    url = f"/api/v1/projects/{slug}/time-entries/{e['id']}/stop"
+    missing = c.post(f"/api/v1/projects/{slug}/time-entries/{uuid.uuid4()}/stop",
+                     headers=h["staff2"])
+    for who in ("staff2", "manager"):  # billing does not let you stop another's timer
+        r = c.post(url, headers=h[who])
+        assert r.status_code == 404 and r.get_data() == missing.get_data(), who
+    r1 = c.post(url, headers=h["staff"])
+    assert r1.status_code == 200 and r1.get_json()["ended_at"] is not None
+    r2 = c.post(url, headers=h["staff"])
+    assert r2.status_code == 200 and r2.get_json()["ended_at"] == r1.get_json()["ended_at"]
+    assert c.get("/api/v1/me/timer", headers=h["staff"]).get_json() == {"running": None}
+
+
+def test_body_cannot_name_the_person_or_source(c, h, slug):
+    task = _task(c, h, slug)
+    for body in ({"principal_sub": STAFF2}, {"source": "auto"}, {"actor_kind": "human"}):
+        assert _start(c, h, slug, task, **body).status_code == 422, body
+    for extra in ({"principal_sub": STAFF2}, {"source": "auto"}, {"project": "x"}):
+        s = datetime.now(timezone.utc) - timedelta(hours=2)
+        r = c.post(f"/api/v1/projects/{slug}/time-entries", headers=h["staff"], json={
+            "task_id": task, "started_at": s.isoformat(),
+            "ended_at": (s + timedelta(minutes=5)).isoformat(), **extra})
+        assert r.status_code == 422, extra
+
+
+# --------------------------------------------------------------------------- #
+# who is refused
+# --------------------------------------------------------------------------- #
+def test_agents_admins_and_outsiders_get_the_missing_project_404(c, h, slug):
+    task = _task(c, h, slug)
+    entry = _manual(c, h, slug, task)
+    want = _missing_project(c, h, slug)
+    routes = [
+        ("post", f"/api/v1/projects/{slug}/tasks/{task}/timer", {}),
+        ("post", f"/api/v1/projects/{slug}/time-entries/{entry['id']}/stop", None),
+        ("get", f"/api/v1/projects/{slug}/time-entries", None),
+        ("post", f"/api/v1/projects/{slug}/time-entries", {"task_id": task}),
+        ("get", f"/api/v1/projects/{slug}/time-entries/{entry['id']}", None),
+        ("patch", f"/api/v1/projects/{slug}/time-entries/{entry['id']}", {"note": "x"}),
+        ("delete", f"/api/v1/projects/{slug}/time-entries/{entry['id']}", None),
+    ]
+    for who in ("agent", "staff_agent", "outsider", "human_admin"):
+        for method, url, body in routes:
+            r = getattr(c, method)(url, json=body, headers=h[who])
+            assert r.status_code == 404, (who, method, url, r.get_json())
+            assert r.get_data() == want, (who, method, url)
+    # Nothing was written or changed by any of them.
+    assert c.get(f"/api/v1/projects/{slug}/time-entries/{entry['id']}",
+                 headers=h["staff"]).get_json()["version"] == entry["version"]
+
+
+def test_my_timer_refuses_agents_and_needs_a_token(c, h):
+    assert c.get("/api/v1/me/timer").status_code == 401
+    for who in ("agent", "staff_agent"):
+        r = c.get("/api/v1/me/timer", headers=h[who])
+        assert r.status_code == 403 and b"running" not in r.get_data(), who
+
+
+def test_reader_member_reads_own_but_cannot_start(c, h, slug):
+    task = _task(c, h, slug)
+    assert _start(c, h, slug, task, who="reader").status_code == 404
+    r = c.get(f"/api/v1/projects/{slug}/time-entries", headers=h["reader"])
+    assert r.status_code == 200 and r.get_json() == []
+
+
+@pytest.mark.parametrize("backend", _BACKENDS)
+def test_api_keys_mode_has_no_person(backend):
+    app = _build(backend, enforced=False, cognito=False, api_keys=["k1"])
+    try:
+        c = app.test_client()
+        hk = {"Authorization": "Bearer k1"}
+        assert c.post("/api/v1/projects", json={"slug": "tk", "name": "T"},
+                      headers=hk).status_code == 201
+        t = c.post("/api/v1/projects/tk/tasks", json={"title": "t"},
+                   headers=hk).get_json()["public_id"]
+        assert c.post(f"/api/v1/projects/tk/tasks/{t}/timer", json={},
+                      headers=hk).status_code == 401
+        assert c.get("/api/v1/projects/tk/time-entries", headers=hk).status_code == 401
+        assert c.get("/api/v1/me/timer", headers=hk).status_code == 401
+    finally:
+        app._teardown()
+
+
+# --------------------------------------------------------------------------- #
+# lists
+# --------------------------------------------------------------------------- #
+def test_staff_list_is_own_only_and_billing_sees_everyone(c, h, slug):
+    task = _task(c, h, slug)
+    mine = _manual(c, h, slug, task, "staff")
+    theirs = _manual(c, h, slug, task, "staff2", hours_ago=4)
+    url = f"/api/v1/projects/{slug}/time-entries"
+    assert [e["id"] for e in c.get(url, headers=h["staff"]).get_json()] == [mine["id"]]
+    assert [e["id"] for e in c.get(f"{url}?task_id={task}",
+                                   headers=h["staff"]).get_json()] == [mine["id"]]
+    # Naming anyone else without billing: the missing-project 404.
+    r = c.get(f"{url}?principal_sub={STAFF2}", headers=h["staff"])
+    assert r.status_code == 404 and r.get_data() == _missing_project(c, h, slug)
+    assert c.get(f"{url}?principal_sub={STAFF}", headers=h["staff"]).status_code == 200
+    every = c.get(url, headers=h["manager"])
+    assert every.headers["X-Total-Count"] == "2"
+    assert [e["id"] for e in every.get_json()] == [theirs["id"], mine["id"]]
+    one = c.get(f"{url}?principal_sub={STAFF2}", headers=h["manager"]).get_json()
+    assert [e["id"] for e in one] == [theirs["id"]]
+    by_task = c.get(f"{url}?task_id={task}", headers=h["manager"]).get_json()
+    assert {e["id"] for e in by_task} == {mine["id"], theirs["id"]}
+
+
+def test_list_range_is_bounded_and_paginated(c, h, slug):
+    task = _task(c, h, slug)
+    ids = [_manual(c, h, slug, task, hours_ago=10 - i, minutes=5)["id"] for i in range(3)]
+    url = f"/api/v1/projects/{slug}/time-entries"
+    now = datetime.now(timezone.utc)
+    too_long = {"start": (now - timedelta(days=400)).isoformat(), "end": now.isoformat()}
+    assert c.get(url, query_string=too_long, headers=h["staff"]).status_code == 422
+    backwards = {"start": now.isoformat(), "end": (now - timedelta(days=1)).isoformat()}
+    assert c.get(url, query_string=backwards, headers=h["staff"]).status_code == 422
+    naive = {"start": "2026-01-01T00:00:00"}
+    assert c.get(url, query_string=naive, headers=h["staff"]).status_code == 422
+    p1 = c.get(f"{url}?limit=2", headers=h["staff"])
+    assert [e["id"] for e in p1.get_json()] == ids[:2]
+    assert p1.headers["X-Has-More"] == "true" and "offset=2" in p1.headers["Link"]
+    p2 = c.get(f"{url}?limit=2&offset=2", headers=h["staff"])
+    assert [e["id"] for e in p2.get_json()] == ids[2:] and p2.headers["X-Has-More"] == "false"
+
+
+# --------------------------------------------------------------------------- #
+# one entry: owner, or billing
+# --------------------------------------------------------------------------- #
+def test_entry_get_patch_delete_owner_or_billing(c, h, slug):
+    task = _task(c, h, slug)
+    e = _manual(c, h, slug, task)
+    url = f"/api/v1/projects/{slug}/time-entries/{e['id']}"
+    missing_url = f"/api/v1/projects/{slug}/time-entries/{uuid.uuid4()}"
+    missing = c.get(missing_url, headers=h["staff2"])
+    assert missing.status_code == 404
+    for method in ("get", "patch", "delete"):
+        r = getattr(c, method)(url, json={"note": "x"} if method == "patch" else None,
+                               headers=h["staff2"])
+        assert r.status_code == 404 and r.get_data() == missing.get_data(), method
+    got = c.get(url, headers=h["staff"])
+    assert got.status_code == 200 and got.headers["ETag"] == f'"v{e["version"]}"'
+    # Stale If-Match: 412, nothing written.
+    r = c.patch(url, json={"note": "y"}, headers={**h["staff"], "If-Match": '"v999"'})
+    assert r.status_code == 412
+    r = c.patch(url, json={"note": "mine"}, headers={**h["staff"], "If-Match": f'"v{e["version"]}"'})
+    assert r.status_code == 200 and r.get_json()["note"] == "mine"
+    v = r.get_json()["version"]
+    assert v > e["version"]
+    # An edit can never re-open a finished entry.
+    assert c.patch(url, json={"ended_at": None}, headers=h["staff"]).status_code == 409
+    # Billing edits another person's entry.
+    r = c.patch(url, json={"note": "by manager"}, headers=h["manager"])
+    assert r.status_code == 200 and r.get_json()["principal_sub"] == STAFF
+    assert c.delete(url, headers={**h["manager"], "If-Match": '"v1"'}).status_code == 412
+    assert c.delete(url, headers=h["manager"]).status_code == 204
+    assert c.get(url, headers=h["staff"]).status_code == 404
+
+
+def test_manual_entry_rules(c, h, slug):
+    task = _task(c, h, slug)
+    e = _manual(c, h, slug, task)
+    assert e["source"] == "edit" and e["principal_sub"] == STAFF and e["ended_at"]
+    now = datetime.now(timezone.utc)
+    url = f"/api/v1/projects/{slug}/time-entries"
+    for s, en in ((now - timedelta(hours=1), now - timedelta(hours=2)),   # ends before start
+                  (now, now + timedelta(hours=1))):                         # future
+        r = c.post(url, headers=h["staff"], json={
+            "task_id": task, "started_at": s.isoformat(), "ended_at": en.isoformat()})
+        assert r.status_code == 422, r.get_json()
+    r = c.post(url, headers=h["staff"], json={
+        "task_id": str(uuid.uuid4()), "started_at": (now - timedelta(hours=1)).isoformat(),
+        "ended_at": now.isoformat()})
+    assert r.status_code == 404
+
+
+def test_deleting_my_running_entry_frees_my_timer(c, h, slug):
+    task = _task(c, h, slug)
+    e = _start(c, h, slug, task).get_json()
+    assert c.delete(f"/api/v1/projects/{slug}/time-entries/{e['id']}",
+                    headers=h["staff"]).status_code == 204
+    assert c.get("/api/v1/me/timer", headers=h["staff"]).get_json() == {"running": None}
+    assert _start(c, h, slug, task).status_code == 201
+
+
+def test_my_timer_survives_leaving_the_project(c, h, slug):
+    """Human decision 2026-11-16: your own time stays yours after you leave.
+    The running entry is still shown to you by ``/me/timer``; the project routes
+    then answer you like a non-member."""
+    task = _task(c, h, slug)
+    e = _start(c, h, slug, task).get_json()
+    assert c.delete(f"/api/v1/projects/{slug}/members/{STAFF}",
+                    headers=h["grantor"]).status_code in (200, 204)
+    assert c.get("/api/v1/me/timer", headers=h["staff"]).get_json()["running"]["id"] == e["id"]
+    assert c.get(f"/api/v1/projects/{slug}/time-entries",
+                 headers=h["staff"]).status_code == 404
