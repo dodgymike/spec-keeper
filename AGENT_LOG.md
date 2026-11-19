@@ -9919,3 +9919,85 @@ two lines after the gates.
   (keyset paging), c225ccd8 (copy/import time entries), 608853a4 (membership memo), 6b2ec6ee (billing close of
   another's running entry), 0ebdd19f (/me/timer/stop edges), f62f6694 (did-not-settle alarm), cfd836f3 (HUMAN
   DECISION HD-1/HD-2), 21e9f907 (tags not editable).
+
+## 2026-11-19 — feature-runner — BOARDUI-7: Boards page (d5821fdd), plus a7d71212 and c2aa40dd
+
+- **Task (one sentence):** add a top-level Boards section (`/boards`, `/boards/:slug`) where writers move a project's
+  tasks through Created → In progress → Blocked → Deferred → Done (Closed behind a toggle) by HTML5 drag and drop or a
+  per-card "Move to…" menu, with optimistic updates that roll back on 412/409/403, using the BOARDUI-6 planner.
+- **Branch:** `agent/boardui-7-boards-page`, stacked on `f7b4f68` (a rebased copy of BOARDUI-5 step 1, d6611a1b,
+  `c996f31` on `agent/boardui-5-reopen-step1`). It must merge AFTER BOARDUI-5 step 1 (security P1 merge order). PRE-6
+  (c6216022) and 3961c535 are already on `main`. Commits: `ab70b98` (feature), `c3fef14` (gate fixes), plus this log
+  commit.
+- **Change:**
+  - `ui/src/pages/BoardsPage.tsx`/`.css`/`.test.tsx` (new).
+  - `ui/src/lib/boardRun.ts`/`.test.ts` (new): `runMoveOps`, `optimisticTask`, `mergeLoadedTasks`, `settleFailedMove`.
+  - `StatusBoard` made reusable.
+  - Routes and a "Boards" nav entry. The app header now wraps, so the page does not scroll sideways at 375px.
+  - No server or OpenAPI change.
+- **Server contract checked:** the board never sends `agent`. `/status` goes only to ownerless or finished tasks, which
+  `task_held_by_other` does not treat as held. `complete` goes only to ownerless tasks, or right after a release with
+  If-Match (the take-over, exempt from the guard). `reopen: true` is sent only on a reopen. No server gap found.
+- **Folded-in tasks (scope justification):**
+  - **a7d71212** (StatusBoard reusable: `useId` ids, own CSS rules, re-export removed, CoordinationPage comment
+    repointed). Its own text says to do it "before or within the first second StatusBoard caller (BOARDUI-7)", and it
+    touches the same lines as the new `cardExtras`/`columnExtras` props.
+  - **c2aa40dd** (stale server-status comments in `ui/src/lib/boardMoves.ts`). Comment-only. The orchestrator's brief
+    asked for it, and the comments describe the server contract this page relies on. Reviewer accepted it on the
+    condition that this entry names it and spec-keeper completes both tasks against the final SHA.
+- **Tests:**
+  - `npx vitest run`: 21 files, 500 tests passed.
+  - `npx tsc --noEmit`: clean.
+  - `vite build`: OK.
+  - Browser check: headless Chromium over CDP against a mock API (outside the repo, `/mnt/sdb4/mike/tmp/boardui7`):
+    - `scrollWidth == 375` at 375px in light and dark, menu open or closed.
+    - 0 `style=` attributes.
+    - Focus lands on Cancel in the take-over dialog.
+    - Success, 412 rollback (copy "Changed elsewhere — reloaded.", focus back on the card), reopen with `reopen: true`,
+      and take-over-to-Done (release v1 then complete v2) all behaved as intended.
+    - A real mouse drag moved a card.
+    - A foreign `text/plain` drop was ignored.
+- **Gates (spawned concurrently, independent of the author):**
+  - test-engineer added 34 tests and found no source bug.
+  - security: APPROVED (2 P2s, fixed in `c3fef14`, re-verified APPROVED).
+  - ui-reviewer: APPROVED (6 P2s; P2-1 to P2-5 and the copy fixed in `c3fef14`). Re-verifying `c3fef14` it APPROVED
+    and raised one new P2 caused by my re-announce fix: clearing the live region collapsed the visible message and
+    shifted the board ~51px for 50 ms. Fixed in `6a061f7` (sr-only live regions plus a never-emptied aria-hidden
+    visible line); re-verified APPROVED (0px shift between messages, repeat and alert announcements confirmed, no
+    double reading).
+  - reviewer: CHANGES-REQUESTED on `ab70b98`:
+    - P1: dirty tree.
+    - P1: failed-move decision untested.
+    - P2: wrong fallback when the re-read fails after a committed release.
+    - P2: scope.
+    - P2: repeated announcement not re-read.
+
+    All fixed in `c3fef14`, then re-verified APPROVED, with the condition that this log commit lands before merge.
+- **Follow-ups (P3):**
+  - `describeLease` shows huge minute counts for long leases ("expires in 37930548m"). Show hours or days instead.
+  - The Boards page has no loading skeleton.
+  - No fake-timer/page-level test pins the clear-then-set announcement or the visible/live split.
+  - The first move message pushes the board down once (~51px); a reserved `min-height` would remove it.
+  - The board loads at most 1000 tasks (same cap as the project page) and ignores `X-Has-More`.
+  - The TIME-4 timer indicator slot (`renderTimerIndicator`) stays empty until the timer routes exist.
+- **Consumer surface:** `ui/README.md`:
+  - New subsection "### Boards view", placed next to the pre-existing "### Project detail view" (whose status-board
+    paragraph it extends).
+  - The pre-existing "### Project detail view" status-board paragraph gained the line "Element ids come from `useId`,
+    so more than one board can share a page, and every rule the board uses lives in `StatusBoard.css` (a7d71212)".
+  - The pre-existing "## API client" board-moves section gained "The Boards view runs plans with
+    `runMoveOps(task, ops, writers)` in `src/lib/boardRun.ts`…".
+
+  Decisions: `DECISIONS.md` 2026-11-19 BOARDUI-7 entry.
+- **Addendum (re-application after integrator refusal):** BOARDUI-5 step 1 merged with its own gate fixes (`176c6ee`,
+  merge `2c29c72`), so the stacked copy `b4af81e` conflicted. Per the coordinator, the four BOARDUI-7 commits were
+  re-applied with cherry-pick onto `main` @ `1e38c91` (which also has TIME-4) on a fresh branch,
+  `agent/boardui-7-boards-page-v2`, dropping `b4af81e`.
+  - Only `ui/src/lib/boardMoves.ts` conflicted. The merged step-1 header comment was kept, and only the
+    ownership-guard bullet was added.
+  - The page uses step 1's `setTaskStatus(..., { reopen })` as merged, and `ui/src/api/tasksWrite.ts` is untouched.
+  - The TIME-4 timer indicator is left as the empty `renderTimerIndicator` hook, so no timer data is in this diff.
+  - Re-run: vitest 21 files / 500 tests passed, tsc clean, build OK. The headless-Chromium checks passed again: no
+    page scroll at 375px, success, 412 rollback, reopen, take-over to Done, a real drag, a foreign drop ignored, and
+    0px shift.
+  - reviewer and ui-reviewer re-verified the re-applied diff. Verdicts are in the task notes on d5821fdd.

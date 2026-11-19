@@ -21,9 +21,6 @@ import {
 import { TASK_PARAM, parseTaskParam } from "../lib/taskDetail";
 import "./ProjectDetailPage.css";
 
-// Re-exported so existing imports from this page keep working (BOARDUI-3 moved it).
-export { StatusTaskCard } from "../components/StatusBoard";
-
 type DetailState =
   | { status: "loading" }
   | { status: "error"; error: ApiError | Error }

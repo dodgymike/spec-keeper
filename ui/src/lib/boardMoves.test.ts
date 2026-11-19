@@ -376,7 +376,7 @@ describe("confirmationCopy", () => {
   it("asks to take over a live lease, with its expiry", () => {
     const c = confirmationCopy({ kind: "take_over", holder: "feature-runner", leaseExpiresAt: LIVE, leaseLive: true }, "Blocked", fmt, NOW);
     expect(c).toEqual({
-      title: "Take over from feature-runner?",
+      title: "Take over this task?",
       body: `feature-runner is working on this task until T(${LIVE}). Moving it removes the agent from the task.`,
       confirmLabel: "Take over and move",
       cancelLabel: "Cancel",
@@ -412,7 +412,7 @@ describe("confirmationCopy", () => {
     expect(c.holder).not.toMatch(/[\u202E\n\u0000]/u);
     expect(Array.from(c.holder ?? "").length).toBe(HOLDER_DISPLAY_MAX);
     expect(c.holder?.endsWith("…")).toBe(true);
-    expect(c.title).toBe(`Take over from ${c.holder}?`);
+    expect(c.title).toBe("Take over this task?");
     expect(c.title).not.toMatch(/[\u202E\n]/u);
     expect(c.body).not.toMatch(/[\u202E\n]/u);
     expect(c.body.startsWith(`${c.holder} is working`)).toBe(true);
@@ -421,7 +421,7 @@ describe("confirmationCopy", () => {
   it("capitalises the fallback at the start of a sentence only", () => {
     const live = confirmationCopy({ kind: "take_over", holder: "\u202E\n ", leaseExpiresAt: LIVE, leaseLive: true }, "Done", fmt, NOW);
     expect(live.holder).toBe(HOLDER_FALLBACK);
-    expect(live.title).toBe("Take over from an agent?");
+    expect(live.title).toBe("Take over this task?");
     expect(live.body).toBe(`An agent is working on this task until T(${LIVE}). Moving it removes the agent from the task.`);
     const expired = confirmationCopy({ kind: "take_over", holder: "", leaseExpiresAt: EXPIRED, leaseLive: false }, "Done", fmt, NOW);
     expect(expired.body).toBe(`An agent's lease ended at T(${EXPIRED}). Moving it removes the agent from the task.`);

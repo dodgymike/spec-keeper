@@ -172,9 +172,14 @@ superseded, cancelled, and any status this bundle does not recognise.
 The board is the shared, presentational `StatusBoard` / `StatusTaskCard` in
 `src/components/StatusBoard.tsx` (BOARDUI-3). The page owns the URL params, the
 announcer and the modal, and passes in the heading, the epic's tasks and a
-"Show all tasks" control. Element ids are fixed: render one board per page. The
-heading, column title/count/empty and control-button classes are still styled
-in `ProjectDetailPage.css`.
+"Show all tasks" control. Element ids come from `useId`, so more than one board
+can share a page, and every rule the board uses lives in `StatusBoard.css`
+(a7d71212); buttons a caller passes in `controls` are styled by the caller. The
+heading count includes closed tasks even while Closed is hidden. A card shows its
+owner cleaned by `displayHolder` (no bidi or control characters, at most 64
+characters), because `owner` is free text any writer can set. The Boards view
+adds drag and drop and card actions through the optional `cardExtras` and
+`columnExtras` props; without them the board renders as before.
 Background refreshes keep the current data on screen (skeleton only on first
 load) and show an inline "Refresh failed" note instead of replacing the page.
 
@@ -197,6 +202,62 @@ focus returns to the card (or to the page heading when the card is not on the
 board). The 30-second background refresh neither closes the modal nor moves
 focus; if the task's version has moved on, the modal quietly refetches it. On
 narrow screens (480px and below) the modal is full-screen.
+
+### Boards view
+
+"Boards" in the header opens `/boards`, a list of your projects. Pick one to open
+`/boards/<slug>`: its tasks as columns Created (`todo`) -> In progress ->
+Blocked -> Deferred -> Done, with "Show closed (n)" adding a Closed column
+(BOARDUI-7, `DECISIONS.md` Q3). It reuses `StatusBoard` and the task-detail
+modal. URL params:
+- `epic=<key>` (or `__none__` for tasks with no epic) and `q=<text>` (matches
+  the title, key or display id) filter the cards. An `epic` that matches no epic
+  shows as "Unknown epic".
+- `closed=1` shows the Closed column.
+- `task=<public_id>` opens the task-detail modal, as on the project page.
+
+A writer (`spec-writers` or `spec-admins`, or anyone when auth is off) moves a
+card with its "Move to…" button or by dragging it to another column (native
+HTML5 drag and drop; a drop that did not start on this board is ignored). That button is the keyboard and touch path. It lists
+every open column except the card's own; Closed is never offered, a superseded
+task has no moves, and a cancelled task cannot go straight to Done. Escape
+closes the list.
+
+Each move is planned by `planMove` and run by `runMoveOps`
+(`src/lib/boardRun.ts`):
+- Dropping on Done calls `complete`; the board never sets `done` through
+  `/status` (H4).
+- Moving a task an agent owns first asks "Take over this task?" (or "Move
+  this task?" once its lease has ended), then releases it with `If-Match` (H5).
+- Moving a done or cancelled task back asks "Reopen this task?", then sends
+  `/status` with `reopen: true`.
+- The confirmation is a modal `<dialog>`: focus starts on Cancel, Escape
+  cancels, and focus returns to the card. The task title and body are the
+  dialog's description. The agent name is shown as plain text in the body and
+  in a labelled, clipped frame.
+
+The card moves at once. While its writes run the card is `aria-busy`, it cannot
+be dragged, and its button reads "Moving…". If a write fails, the card goes
+back to where it was, or is re-read from the server when the outcome is unknown
+or an earlier step already committed (`recoverFromMoveError`, then
+`settleFailedMove` in `src/lib/boardRun.ts`). If that re-read fails too, the card
+shows the state after the steps that committed (for example taken over but not
+yet Done) and the whole board reloads. A 412 or 409 reads "Changed elsewhere —
+reloaded." (or a more specific 409 message) and is never retried. Results show
+in a line above the board and go to a screen-reader-only polite live region,
+prefixed with the task title ("Moved to Blocked.", "Taken over and moved to
+Done.", "Reopened and moved to Created."). A lost session or a permission 403
+goes to `role="alert"`, and a 403 also switches the board to read-only. The 30-second background refresh never
+overwrites a card whose write is still running, or a card the board holds at a
+newer version.
+
+Everyone else sees the board read-only: a "Read-only" badge, no drag handles
+and no "Move to…" buttons. This is cosmetic; the server enforces every write.
+The page has no inline styles, scrolls its columns inside the board rather than
+the page at 375px, and animates the drop highlight only without
+`prefers-reduced-motion`. The card actions row has a slot for the running-timer
+indicator (TIME-4). It renders nothing: the board does not call the timer routes
+yet (task 027b57a5).
 
 ### Coordination view (LOCK-9)
 
@@ -476,6 +537,10 @@ ops that already succeeded. It returns an `action` and a `message`:
   task before rolling back.
 - `sign_in`: 401.
 - `bug`: a client-side refusal or another 4xx.
+
+The Boards view runs plans with `runMoveOps(task, ops, writers)` in
+`src/lib/boardRun.ts`, which chains each returned `version` into the next write
+and reports the committed ops; `optimisticTask` is the card shown meanwhile.
 
 When `committedOps` holds a release, the take-over already happened. Reload
 the task instead of restoring the pre-drag snapshot; the message then leads

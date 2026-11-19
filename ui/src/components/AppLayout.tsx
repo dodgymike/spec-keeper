@@ -29,6 +29,14 @@ export function AppLayout({ children }: AppLayoutProps) {
             Projects
           </NavLink>
           <NavLink
+            to="/boards"
+            className={({ isActive }) =>
+              isActive ? "app-layout__link app-layout__link--active" : "app-layout__link"
+            }
+          >
+            Boards
+          </NavLink>
+          <NavLink
             to="/coordination"
             className={({ isActive }) =>
               isActive ? "app-layout__link app-layout__link--active" : "app-layout__link"

@@ -62,7 +62,7 @@ type CoordinationState =
 
 /**
  * How many minutes remain before a lease expires, or "expired" if past due.
- * Mirrors ProjectDetailPage's `describeLease` (the UI-3 lease-countdown logic).
+ * Mirrors `describeLease` in `components/StatusBoard.tsx` (the UI-3 lease-countdown logic).
  */
 function describeLease(leaseExpiresAt: string, now: number): { label: string; expired: boolean } {
   const remainingMs = new Date(leaseExpiresAt).getTime() - now;

@@ -35,6 +35,11 @@
  * - On DynamoDB, losing a race to `/complete` returns 412, not 409 (BOARDS-PRE-7,
  *   a2a05b89). 412 and 409 both mean "reload" here, so neither is retried
  *   automatically.
+ * - Release, `/status` and PATCH refuse a task held by another owner with 409
+ *   `lease_not_held` (1db68968, 5d0a60ff); a release WITH `If-Match` is the
+ *   take-over and is exempt. The board never sends `agent`: a human is never
+ *   the owner, so it only sends `/status` on an ownerless or finished task,
+ *   and takes a held task over through that exempt release.
  * - `reopen: true` on `/status`: run a `set_status` op as
  *   `setTaskStatus(slug, task, status, undefined, { reopen: op.reopen })`. The
  *   server accepts the flag (BOARDUI-5 step 1) and will require it on a reopen.
@@ -172,8 +177,8 @@ export function planMove({ task, from, to, caller, now }: MoveInput): MovePlan {
       return refuse("already_finished", "This task was cancelled. Move it to another column first, then to Done.", "none");
     }
     // Never release a finished task: that is a 409 already_complete (3961c535).
-    // That holds even if a legacy
-    // `/status done` left an owner behind; the next move offers the take-over.
+    // That holds even if a legacy `/status done` left an owner behind; the next
+    // move offers the take-over.
     return {
       kind: "ops",
       ops: [{ kind: "set_status", status: target, reopen: true }],
@@ -284,7 +289,7 @@ export function confirmationCopy(
   }
   const until = leaseExpiresAt && !Number.isNaN(Date.parse(leaseExpiresAt)) ? ` until ${formatTime(leaseExpiresAt)}` : "";
   return {
-    title: `Take over from ${holder}?`,
+    title: "Take over this task?",
     body: `${subject} is working on this task${until}. Moving it removes the agent from the task.`,
     confirmLabel: "Take over and move",
     cancelLabel: "Cancel",
