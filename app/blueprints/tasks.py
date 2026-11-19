@@ -368,9 +368,9 @@ class TaskRelease(MethodView):
     @blp.alt_response(409, description=(
         "code=already_complete — the task is done, superseded or cancelled. A "
         "finished task is never released back to an open status; nothing was "
-        "written. Re-open it with POST /status if that is really what you "
-        "mean. code=lease_not_held — sent WITHOUT If-Match, the task is held by "
-        "another owner than the asserted 'agent' and you are not a project "
+        "written. Re-open it with POST /status sending reopen: true if that is "
+        "really what you mean. code=lease_not_held — sent WITHOUT If-Match, the "
+        "task is held by another owner than the asserted 'agent' and you are not a project "
         "admin or manager (1db68968); nothing was written. Re-read it and "
         "re-send with If-Match to take it over deliberately."))
     @blp.alt_response(503, description=(
@@ -495,12 +495,17 @@ class TaskStatusUpdate(MethodView):
 
         Ownership-guarded (5d0a60ff): a task held by another owner is 409
         ``lease_not_held`` unless ``agent`` names its owner or you are a
-        project admin/manager. ``If-Match`` does not exempt it."""
+        project admin/manager. ``If-Match`` does not exempt it.
+
+        Reopen (BOARDUI-5 step 1): send ``reopen: true`` when moving a
+        finished task (done, superseded, cancelled) back to an open status; it
+        will become required. Not enforced yet: without it the move still
+        succeeds and the server logs a ``reopen_without_flag`` warning."""
         require_project_perm(slug, "write")
         guard = _owner_guard(slug, data.get("agent"))
         task = current_app.storage.set_status(
             slug, ident, data["status"], data.get("note"), "note" in data,
-            expected_version_from_request(), **guard,
+            expected_version_from_request(), reopen=data["reopen"], **guard,
         )
         return task, 200, etag_headers(task)
 

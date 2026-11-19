@@ -92,6 +92,16 @@ describe("request shape", () => {
     expect(call(fetchMock, 1).body).toEqual({ status: "todo", note: null });
   });
 
+  it("setTaskStatus sends reopen only when given (BOARDUI-5)", async () => {
+    const fetchMock = stubFetch([200, "{}"], [200, "{}"], [200, "{}"]);
+    await setTaskStatus("demo", REF, "todo", undefined, { reopen: true });
+    await setTaskStatus("demo", REF, "todo", "back to work", { reopen: false });
+    await setTaskStatus("demo", REF, "todo", undefined, {});
+    expect(call(fetchMock, 0).body).toEqual({ status: "todo", reopen: true });
+    expect(call(fetchMock, 1).body).toEqual({ status: "todo", note: "back to work", reopen: false });
+    expect(call(fetchMock, 2).body).toEqual({ status: "todo" });
+  });
+
   it("releaseTask POSTs to /release, with reset_to only when given", async () => {
     const fetchMock = stubFetch([200, "{}"], [200, "{}"]);
     await releaseTask("demo", REF);

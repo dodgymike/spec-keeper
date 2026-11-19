@@ -386,7 +386,7 @@ the caller posts them.
 | Reserve a migration/table/queue number | `POST /projects/{slug}/reservations` |
 | Take a lease on a resource the server doesn't own (deploy wave, worktree, file) | `POST /projects/{slug}/locks` |
 | Attach a commit / test result | `POST /projects/{slug}/tasks/{id}/commits` |
-| Block / defer / supersede | `POST /projects/{slug}/tasks/{id}/status` (task held by another owner → **409** `lease_not_held`; send `agent`) |
+| Block / defer / supersede / reopen | `POST /projects/{slug}/tasks/{id}/status` (task held by another owner → **409** `lease_not_held`; send `agent`; reopening a finished task → send `"reopen": true`) |
 | **Flip the checkbox to done** | `POST /projects/{slug}/tasks/{id}/complete` |
 | Give a task back unfinished | `POST /projects/{slug}/tasks/{id}/release` (optional `If-Match`; `reset_to` not open → **422**; stale → **412**; finished task → **409** `already_complete`; task held by another owner → **409** `lease_not_held`, so send `agent`) |
 | "My specs" | `GET /projects/{slug}/tasks?owner=<me>` |
@@ -417,7 +417,7 @@ accepted here (422); only `/complete` has it.
 **Timers:** a release that leaves `in_progress` stops every running timer on the task; a release with `reset_to: "in_progress"` by a verified human (the board take-over) starts that person's timer. Agents never start one. See "Status keywords" → Timers.
 **On a 409 `already_complete` from a release,
 the task was finished or superseded by someone else: stop working on it and do not re-open it** — re-opening
-finished work (`POST .../status`) is a human or spec-keeper decision, not a way to get your release through.
+finished work (`POST .../status` with `"reopen": true`) is a human or spec-keeper decision, not a way to get your release through.
 
 The "Read the backlog" and "My specs" rows above return **list** rows, which omit `notes` and
 `commits` entirely (see "Filtering" → "List rows omit `notes` and `commits`"); only the "Restate /
@@ -592,7 +592,7 @@ overwrite B's in-progress work and attribute A's commit to it. Now that 409s ins
 - A **`done` task can no longer be "completed" again to record a commit**: the `complete` guard's
   terminal-status term (`status NOT IN {done, superseded, cancelled}`) rejects it regardless of
   `owner`, so a subsequent `complete` 409s `already_complete` and records nothing. Use `complete`
-  directly the first time, or re-open the task via `POST .../status` before completing it again.
+  directly the first time, or re-open the task via `POST .../status` (with `"reopen": true`) before completing it again.
 
 ## Reserve a number (collision-proof)
 
@@ -1059,12 +1059,12 @@ delete removes both directions in one transaction, so it disappears from the sou
 AND the target's incoming list. Deleting a `supersedes` edge clears the destination task's
 `superseded_by` pointer but **deliberately leaves its status at `superseded`** — same as the
 `delete_task` cascade below, move it back explicitly with `POST /tasks/<id>/status
-{"status":"todo"}` if you want it worked on again.
+{"status":"todo","reopen":true}` if you want it worked on again.
 
 Deleting a task removes every relation edge touching it, in both directions, so a neighbour's
 `GET .../relations` never shows an edge to a deleted task. If the deleted task had superseded
 another, the superseded task's status stays `superseded` — it does not revert to `todo`; move it
-back explicitly with `POST /tasks/<id>/status {"status":"todo"}` if you want it worked on again.
+back explicitly with `POST /tasks/<id>/status {"status":"todo","reopen":true}` if you want it worked on again.
 Relation data written before that cleanup landed in `delete_task` may still contain stale edges
 or a stranded `superseded_by` pointer; `scripts/reconcile_ghost_relations.py` (dry-run by default)
 sweeps and cleans them in bulk. For a single known edge, `DELETE .../relations?target=...&kind=...`
@@ -1138,6 +1138,15 @@ without it the verified identity is used, which on the deployed server is not yo
 finished one (`done`/`superseded`/`cancelled`, so a reopen works for anyone with write), needs no assertion.
 Project `admin`/`manager` members and global `spec-admins` are exempt. `If-Match` does NOT exempt `/status`; take
 the task over with a release first.
+
+**Reopening a finished task: send `"reopen": true`.** Moving a `done`, `superseded` or `cancelled` task back to an
+open status (`todo`, `in_progress`, `blocked`, `deferred`) should carry the optional boolean body field `reopen`:
+`{"status":"todo","reopen":true}`. It **will become required** (BOARDUI-5): a later release will answer such a move
+without it with **409** `reopen_required`. Today it is **not enforced** — the move still succeeds — but the server logs a
+`{"status_event":"reopen_without_flag",...}` warning naming the project, the task and your `agent` label, so update
+your caller now. The flag is ignored on any other transition, and a non-boolean value is **422**. Only `/status`
+takes it; `PATCH` of `status` is unchanged and does not accept the field. A reopen behaves like any other status
+change otherwise: it writes its status interval, and a verified human reopening into `in_progress` starts their timer.
 
 **Timers (H10, automatic).** Time tracking starts and stops by itself, server-side, in the same transaction as the status change; there is nothing extra to call.
 - A verified human (a token carrying the `spec-humans` group, see "Authentication") moving a task INTO `in_progress` starts THAT person's timer (`source: "auto"`) and switches off any timer they run on another task. The ways in are `PATCH` of `status`, `POST .../status`, `POST .../tasks/claim-next`, and `POST .../release` with `reset_to: "in_progress"` (the board take-over). Reclaiming an expired lease starts nothing.

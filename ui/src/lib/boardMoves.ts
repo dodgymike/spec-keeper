@@ -11,8 +11,9 @@
  * - **H4** Dropping on Done calls `POST .../complete` with NO commit fields.
  *   The board never PATCHes a status. Moving a finished task (done or
  *   cancelled) back to an open column is a reopen: `POST .../status` with
- *   `reopen: true`, which the server requires (409 `reopen_required` without
- *   it, BOARDUI-5). A reopen asks the human to confirm first.
+ *   `reopen: true`. The server accepts the flag now and will require it (409
+ *   `reopen_required` without it once BOARDUI-5 enforces it). A reopen asks
+ *   the human to confirm first.
  * - **H5** A task with an `owner` belongs to an agent. Moving it asks
  *   "take over?" first, then releases the task (with `If-Match`) before the
  *   move. The prompt fires whenever `owner` is set, live lease or not, because
@@ -37,8 +38,9 @@
  * - On DynamoDB, losing a race to `/complete` returns 412 rather than 409 once
  *   BOARDS-PRE-7 (a2a05b89) merges. 412 and 409 both mean "reload" here, so
  *   neither is retried automatically and the difference does not matter.
- * - `reopen: true` on `/status` needs BOARDUI-5; `setTaskStatus` cannot send it
- *   yet, and the server answers 422 to it today.
+ * - `reopen: true` on `/status`: run a `set_status` op as
+ *   `setTaskStatus(slug, task, status, undefined, { reopen: op.reopen })`. The
+ *   server accepts the flag (BOARDUI-5 step 1) and will require it on a reopen.
  *
  * Running a plan: send the ops in order and stop at the first failure. Each
  * write bumps the task `version`, so step N+1 MUST use the `Task` returned by
@@ -72,7 +74,7 @@ export type MoveOp =
   | { kind: "release"; resetTo: OpenBoardStatus }
   /** `completeTask(slug, task, {})`: no commit fields (H4). */
   | { kind: "complete" }
-  /** `setTaskStatus(slug, task, status)`, plus `reopen: true` when moving a finished task back. */
+  /** `setTaskStatus(slug, task, status, undefined, { reopen })`; `reopen` is true when moving a finished task back. */
   | { kind: "set_status"; status: Exclude<OpenBoardStatus, "done">; reopen: boolean };
 
 /** Ask the human before running the ops. */

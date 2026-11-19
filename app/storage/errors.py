@@ -214,7 +214,8 @@ class AlreadyComplete(LockNotHeld):
         else:
             message = (f"Task '{display}' is already '{status}' — a "
                        f"finished task cannot be completed. Re-open it with "
-                       f"POST /status first if that is really what you mean.")
+                       f"POST /status sending reopen: true first if that is "
+                       f"really what you mean.")
         return cls(f"task:{display}", message)
 
     @classmethod
@@ -225,8 +226,8 @@ class AlreadyComplete(LockNotHeld):
         claim-next hand finished or replaced work out again."""
         message = (f"Task '{display}' is already '{status}' — a finished task "
                    f"cannot be released (that would hand finished or replaced "
-                   f"work out again). Re-open it with POST /status first if "
-                   f"that is really what you mean.")
+                   f"work out again). Re-open it with POST /status sending "
+                   f"reopen: true first if that is really what you mean.")
         return cls(f"task:{display}", message)
 
 

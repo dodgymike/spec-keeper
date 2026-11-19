@@ -871,6 +871,16 @@ class StatusIn(Schema):
     status = fields.Str(required=True, validate=validate.OneOf(STATUS_VALUES))
     note = fields.Str(allow_none=True, validate=validate.Length(max=MAX_TEXT_LEN))  # -> status_note
     agent = _acting_agent_field()
+    reopen = fields.Bool(
+        load_default=False,
+        metadata={"description":
+                  "Send reopen: true when moving a finished task (done, "
+                  "superseded or cancelled) back to an open status (todo, "
+                  "in_progress, blocked, deferred); it will become required "
+                  "(BOARDUI-5). Not enforced yet: a reopen without it still "
+                  "succeeds and is logged as a server warning. Ignored on any "
+                  "other transition."},
+    )
 
 
 class ReleaseIn(Schema):

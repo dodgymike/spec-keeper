@@ -308,8 +308,8 @@ def test_superseded_task_cannot_be_completed(client, project):
     assert body["resource"] == "task:OLD-1"
     assert body["message"] == (
         "Task 'OLD-1' is already 'superseded' — a finished task cannot be "
-        "completed. Re-open it with POST /status first if that is really "
-        "what you mean."
+        "completed. Re-open it with POST /status sending reopen: true first "
+        "if that is really what you mean."
     )
 
     still = client.get(f"{BASE}/OLD-1").get_json()
