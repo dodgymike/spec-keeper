@@ -242,12 +242,12 @@ back to where it was, or is re-read from the server when the outcome is unknown
 or an earlier step already committed (`recoverFromMoveError`, then
 `settleFailedMove` in `src/lib/boardRun.ts`). If that re-read fails too, the card
 shows the state after the steps that committed (for example taken over but not
-yet Done) and the whole board reloads. A 412 or 409
-reads "Changed elsewhere — reloaded." (or a more specific 409 message) and is
-never retried. Results show in a line above the board and go to a
-screen-reader-only polite live region, prefixed with the task title ("Moved to Blocked.", "Taken over and moved to Done.", "Reopened and
-moved to Created."). A lost session or a permission 403 goes to `role="alert"`, and a 403
-also switches the board to read-only. The 30-second background refresh never
+yet Done) and the whole board reloads. A 412 or 409 reads "Changed elsewhere —
+reloaded." (or a more specific 409 message) and is never retried. Results show
+in a line above the board and go to a screen-reader-only polite live region,
+prefixed with the task title ("Moved to Blocked.", "Taken over and moved to
+Done.", "Reopened and moved to Created."). A lost session or a permission 403
+goes to `role="alert"`, and a 403 also switches the board to read-only. The 30-second background refresh never
 overwrites a card whose write is still running, or a card the board holds at a
 newer version.
 
