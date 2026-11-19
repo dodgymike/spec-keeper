@@ -24,7 +24,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 
 from app import helpers
 from tests.test_membership_roles import (
-    G_ADMIN, G_WRITE, GRANTOR, KID, _BACKENDS, _build, _tok,
+    G_ADMIN, G_READ, G_WRITE, GRANTOR, KID, _BACKENDS, _build, _tok,
 )
 
 G_HUMAN = "spec-humans"
@@ -423,25 +423,223 @@ def test_deleting_my_running_entry_frees_my_timer(c, h, slug):
     assert _start(c, h, slug, task).status_code == 201
 
 
-def test_my_timer_survives_leaving_the_project_and_can_be_stopped(c, h, slug):
-    """Human decision 2026-11-16: your own time stays yours after you leave.
-    The running entry is still shown to you by ``/me/timer`` and stopped by
-    ``/me/timer/stop``; the project routes then answer you like a non-member."""
+def test_removing_a_member_stops_their_timer_and_hides_the_project(c, h, slug):
+    """cfd836f3 (human decision 2026-11-19): removal stops the person's running
+    timer on that project in the same transaction; afterwards they see nothing
+    of the project, ``/me/timer`` included. A billing holder still sees the
+    closed entry."""
     task = _task(c, h, slug)
     e = _start(c, h, slug, task).get_json()
     assert c.delete(f"/api/v1/projects/{slug}/members/{STAFF}",
                     headers=h["grantor"]).status_code in (200, 204)
-    assert c.get("/api/v1/me/timer", headers=h["staff"]).get_json()["running"]["id"] == e["id"]
-    assert c.get(f"/api/v1/projects/{slug}/time-entries",
-                 headers=h["staff"]).status_code == 404
-    assert c.post(f"/api/v1/projects/{slug}/time-entries/{e['id']}/stop",
-                  headers=h["staff"]).status_code == 404
-    r = c.post("/api/v1/me/timer/stop", headers=h["staff"])
-    assert r.status_code == 200
-    stopped = r.get_json()["stopped"]
-    assert stopped["id"] == e["id"] and stopped["ended_at"] is not None
     assert c.get("/api/v1/me/timer", headers=h["staff"]).get_json() == {"running": None}
     assert c.post("/api/v1/me/timer/stop", headers=h["staff"]).get_json() == {"stopped": None}
+    assert c.get(f"/api/v1/projects/{slug}/time-entries",
+                 headers=h["staff"]).status_code == 404
+    closed = c.get(f"/api/v1/projects/{slug}/time-entries/{e['id']}", headers=h["manager"])
+    assert closed.status_code == 200 and closed.get_json()["ended_at"] is not None
+
+
+def test_a_manager_removal_stops_the_timer_too(c, h, slug):
+    task = _task(c, h, slug)
+    e = _start(c, h, slug, task).get_json()
+    assert c.delete(f"/api/v1/projects/{slug}/members/{STAFF}",
+                    headers=h["manager"]).status_code == 204
+    assert c.get("/api/v1/me/timer", headers=h["staff"]).get_json() == {"running": None}
+    got = c.get(f"/api/v1/projects/{slug}/time-entries/{e['id']}", headers=h["manager"])
+    assert got.get_json()["ended_at"] is not None
+
+
+def test_a_removed_person_cannot_start_again(c, h, slug):
+    task = _task(c, h, slug)
+    assert c.delete(f"/api/v1/projects/{slug}/members/{STAFF}",
+                    headers=h["grantor"]).status_code == 204
+    r = _start(c, h, slug, task)
+    assert r.status_code == 404
+    assert r.get_data() == _missing_project(c, h, slug)
+
+
+def test_start_refuses_when_the_membership_goes_after_the_guard(tapp, c, h, slug,
+                                                                 monkeypatch):
+    """The route's start is member-checked IN the write (``require_member``):
+    a removal landing between the guard's read and the start is a 404, and no
+    timer runs."""
+    task = _task(c, h, slug)
+    real = tapp.storage.start_timer
+
+    def start_after_removal(*a, **kw):
+        assert kw.get("require_member") is True
+        tapp.storage.remove_member(slug, STAFF)
+        return real(*a, **kw)
+
+    monkeypatch.setattr(tapp.storage, "start_timer", start_after_removal)
+    assert _start(c, h, slug, task).status_code == 404
+    monkeypatch.undo()
+    with tapp.app_context():
+        assert tapp.storage.get_running_timer(STAFF) is None
+
+
+def test_a_timer_in_a_left_project_is_hidden_but_stoppable(tapp, c, h, slug):
+    """A running entry in a project the caller is not a member of (one that
+    slipped past the removal) shows nothing of that project: ``/me/timer``,
+    the 409 and ``/me/timer/stop`` all say ``hidden`` and nothing else."""
+    task = _task(c, h, slug)
+    with tapp.app_context():   # storage allows a non-member's timer; the route never does
+        hidden = tapp.storage.start_timer(slug, task, principal_sub=OUTSIDER,
+                                          actor_kind="human").result
+    mine = c.get("/api/v1/me/timer", headers=h["outsider"])
+    assert mine.status_code == 200 and mine.get_json() == {"running": None, "hidden": True}
+    other = _project(c, h)
+    assert c.post(f"/api/v1/projects/{other}/members", headers=h["grantor"],
+                  json={"principal_sub": OUTSIDER, "role": "staff"}).status_code == 201
+    t2 = _task(c, h, other)
+    r = _start(c, h, other, t2, who="outsider")
+    assert r.status_code == 409
+    body = r.get_json()
+    assert body["code"] == "timer_running" and body["hidden"] is True and "entry" not in body
+    for leak in (slug.encode(), task.encode(), hidden.public_id.encode()):
+        for resp in (mine, r):
+            assert leak not in resp.get_data()
+    stop = c.post("/api/v1/me/timer/stop", headers=h["outsider"])
+    assert stop.status_code == 200 and stop.get_json() == {"stopped": None, "hidden": True}
+    with tapp.app_context():
+        assert tapp.storage.get_time_entry(slug, hidden.public_id).ended_at is not None
+    assert c.get("/api/v1/me/timer", headers=h["outsider"]).get_json() == {"running": None}
+    assert _start(c, h, other, t2, who="outsider").status_code == 201
+
+
+def test_a_global_admins_auto_timer_outside_their_memberships_stays_visible(
+        rsa_key, tapp, c, h, slug):
+    """TIME-5 starts a timer for a human global admin who moves a task in a
+    project they are not a member of (they read every project). ``hidden`` is
+    "cannot see the project", not "not a member": it stays visible to them."""
+    admin_sub = str(uuid.uuid4())
+    admin = _tok(rsa_key, admin_sub, [G_ADMIN, G_HUMAN])
+    task = _task(c, h, slug)
+    with tapp.app_context():   # what TIME-5's auto-start writes for them
+        e = tapp.storage.start_timer(slug, task, principal_sub=admin_sub,
+                                     actor_kind="human", source="auto").result
+    mine = c.get("/api/v1/me/timer", headers=admin).get_json()
+    assert "hidden" not in mine and mine["running"]["id"] == e.public_id
+    r = c.post("/api/v1/me/timer/stop", headers=admin).get_json()
+    assert "hidden" not in r and r["stopped"]["id"] == e.public_id
+
+
+def test_timer_running_409_fails_closed_when_visibility_cannot_be_read(
+        tapp, c, h, slug, monkeypatch):
+    """A storage error inside the 409 handler cannot reach the 503 handler:
+    it degrades to ``hidden`` (never the entry, never a 500)."""
+    from app.storage.errors import BackendUnavailable
+    t1, t2 = _task(c, h, slug), _task(c, h, slug)
+    assert _start(c, h, slug, t1).status_code == 201
+
+    def boom(slug_):
+        raise BackendUnavailable("x")
+
+    monkeypatch.setattr(helpers, "caller_can_see_project", boom)
+    r = _start(c, h, slug, t2)
+    assert r.status_code == 409
+    body = r.get_json()
+    assert body["code"] == "timer_running" and body["hidden"] is True and "entry" not in body
+
+
+def test_the_hidden_stop_never_names_a_project_that_vanished(tapp, c, h, slug,
+                                                            monkeypatch):
+    """The project (or entry) goes between the read and the stop: the storage
+    404 names the slug, so the hidden branch swallows it (security P2)."""
+    from app.storage.errors import NotFound
+    task = _task(c, h, slug)
+    with tapp.app_context():
+        tapp.storage.start_timer(slug, task, principal_sub=OUTSIDER, actor_kind="human")
+
+    def vanished(*a, **kw):
+        raise NotFound(f"Project '{slug}' not found.")
+
+    monkeypatch.setattr(tapp.storage, "stop_timer", vanished)
+    r = c.post("/api/v1/me/timer/stop", headers=h["outsider"])
+    assert r.status_code == 200 and r.get_json() == {"stopped": None, "hidden": True}
+    assert slug.encode() not in r.get_data()
+
+
+def test_a_member_only_movers_auto_start_loses_to_a_removal_end_to_end(
+        tapp, c, h, slug, monkeypatch):
+    """Real JWT, isolation ON, nothing about the predicate patched: a staff
+    member's move into in_progress starts their timer; when their removal
+    lands inside the move, the move commits and no timer starts (reliability
+    and reviewer P3: the real ``starter_needs_membership``)."""
+    import threading
+    import time
+    task = _task(c, h, slug)
+    r = c.post(f"/api/v1/projects/{slug}/tasks/{task}/status",
+               json={"status": "in_progress"}, headers=h["staff"])
+    assert r.status_code == 200, r.get_json()
+    run = c.get("/api/v1/me/timer", headers=h["staff"]).get_json()["running"]
+    assert run["task_id"] == task and run["source"] == "auto"
+    assert c.post(f"/api/v1/projects/{slug}/tasks/{task}/status",
+                  json={"status": "todo"}, headers=h["staff"]).status_code == 200
+    storage = tapp.storage
+    if tapp._backend == "dynamodb":
+        real = storage._timer_status_actions
+
+        def remove_first(*a, **kw):
+            monkeypatch.setattr(storage, "_timer_status_actions", real)
+            storage.remove_member(slug, STAFF)
+            return real(*a, **kw)
+
+        monkeypatch.setattr(storage, "_timer_status_actions", remove_first)
+        r = c.post(f"/api/v1/projects/{slug}/tasks/{task}/status",
+                   json={"status": "in_progress"}, headers=h["staff"])
+    else:
+        import sqlalchemy as sa
+
+        from app.extensions import db
+        from app.models import Project, ProjectMember
+        from tests.test_member_removal_timer import _hold_until_a_lock_waiter
+        deleted, waited = threading.Event(), []
+
+        def remove_slowly():
+            with tapp.app_context():
+                pid = db.session.execute(
+                    sa.select(Project.id).where(Project.slug == slug)).scalar_one()
+                db.session.execute(sa.delete(ProjectMember).where(
+                    ProjectMember.project_id == pid,
+                    ProjectMember.principal_sub == STAFF))
+                deleted.set()
+                waited.append(_hold_until_a_lock_waiter())   # the move is blocked on us
+                db.session.commit()
+
+        t = threading.Thread(target=remove_slowly)
+        t.start()
+        assert deleted.wait(10)
+        r = c.post(f"/api/v1/projects/{slug}/tasks/{task}/status",
+                   json={"status": "in_progress"}, headers=h["staff"])
+        t.join(10)
+        assert waited == [True]   # the move really waited on the lock
+    assert r.status_code == 200, r.get_json()
+    with tapp.app_context():
+        assert storage.get_membership(slug, STAFF) is None
+        assert storage.get_running_timer(STAFF) is None
+
+
+def test_a_spec_readers_person_can_stop_but_not_start(rsa_key, c, h, slug):
+    """A global move to ``spec-readers`` must not leave a timer the person
+    cannot stop: ``POST /me/timer/stop`` needs only ``read``; nothing else
+    that writes does."""
+    task = _task(c, h, slug)
+    e = _start(c, h, slug, task).get_json()
+    demoted = _tok(rsa_key, STAFF, [G_READ, G_HUMAN])
+    assert c.get("/api/v1/me/timer", headers=demoted).get_json()["running"]["id"] == e["id"]
+    assert _start(c, h, slug, task, who="staff").status_code == 200   # still running
+    assert c.post(f"/api/v1/projects/{slug}/tasks/{task}/timer", json={},
+                  headers=demoted).status_code == 403
+    assert c.post(f"/api/v1/projects/{slug}/time-entries/{e['id']}/stop",
+                  headers=demoted).status_code == 403
+    r = c.post("/api/v1/me/timer/stop", headers=demoted)
+    assert r.status_code == 200 and r.get_json()["stopped"]["id"] == e["id"]
+    assert r.get_json()["stopped"]["ended_at"] is not None
+    # Still a person only: a reader-group token without the human marker is 403.
+    agent_reader = _tok(rsa_key, STAFF, [G_READ])
+    assert c.post("/api/v1/me/timer/stop", headers=agent_reader).status_code == 403
 
 
 def test_me_timer_stop_touches_only_my_timer(c, h, slug):

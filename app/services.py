@@ -30,6 +30,7 @@ from .models import (
     Lease,
     LeaseState,
     Priority,
+    ProjectMember,
     RESERVATION_VALUE_UQ,
     Reservation,
     StatusInterval,
@@ -325,8 +326,25 @@ def auto_start_timer(task: Task, starter: tuple, at, *, project_slug=None) -> bo
     task -> nothing; the per-task runner cap reached -> nothing (logged).
     A lost H9 race (the person's own concurrent start elsewhere committed
     after our read) re-reads and retries, bounded like ``start_timer``.
-    Returns True when an entry was started."""
+    Returns True when an entry was started.
+
+    cfd836f3: the starter's membership row, when there is one, is taken FOR KEY
+    SHARE BEFORE their running row (lock order task, membership, entry; a
+    removal takes membership, entry, and never the task, so no cycle). A
+    removal holding it makes us wait and then find no row. No row: a starter
+    who reads this project only through a membership (``timers.
+    starter_needs_membership``) gets no timer (the move still commits); one who
+    reads every project (global admin, isolation off) keeps TIME-5's start."""
     sub, label = starter
+    member = db.session.execute(
+        sa.select(ProjectMember.id).where(ProjectMember.project_id == task.project_id,
+                                          ProjectMember.principal_sub == sub)
+        .with_for_update(read=True, key_share=True)
+    ).first()
+    if member is None and T.starter_needs_membership():
+        T.auto_start_skipped("not_member", project=str(project_slug),
+                             task_pubid=str(task.public_id))
+        return False
     for _attempt in range(T.START_ATTEMPTS):
         running = db.session.execute(
             sa.select(TimeEntry).where(TimeEntry.principal_sub == sub,

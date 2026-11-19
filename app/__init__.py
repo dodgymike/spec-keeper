@@ -451,7 +451,9 @@ def _register_error_handlers(app: Flask) -> None:
     def _timer_running(err):
         """TIME-4: ``409 code=timer_running``. ``entry`` is the running entry ONLY
         when it is the verified caller's own (it always is for a start: H9 is per
-        person), so no path can ever put someone else's time in this body."""
+        person), so no path can ever put someone else's time in this body, and
+        only in a project the caller can still see (cfd836f3), else
+        ``hidden: true`` instead."""
         from .helpers import current_identity
         from .schemas import TimeEntryOut
         from .storage.timers import capped
@@ -460,7 +462,19 @@ def _register_error_handlers(app: Flask) -> None:
         sub = (current_identity() or {}).get("sub")
         entry = getattr(err, "entry", None)
         if entry is not None and sub and entry.principal_sub == sub:
-            body["entry"] = TimeEntryOut().dump(capped(entry))
+            # cfd836f3: never an entry in a project the caller has left.
+            # A storage error here cannot reach the 503 handler (it is raised
+            # inside an error handler): fail closed to ``hidden``.
+            from .helpers import caller_can_see_project
+            from .storage.errors import BackendUnavailable
+            try:
+                visible = caller_can_see_project(entry.project)
+            except BackendUnavailable:
+                visible = False
+            if visible:
+                body["entry"] = TimeEntryOut().dump(capped(entry))
+            else:
+                body["hidden"] = True
         return jsonify(body), 409
 
     app.register_error_handler(TimerRunning, _timer_running)

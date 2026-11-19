@@ -171,12 +171,18 @@ class MemberItem(MethodView):
     @blp.alt_response(409, description=(
         "A manager's removal lost a race: the member changed after it was "
         "checked (2484f2cf). Re-read and retry."))
+    @blp.alt_response(503, description=(
+        "DynamoDB only, under heavy timer activity by the removed person: the "
+        "removal and the stop of their running timer (cfd836f3) did not settle. "
+        "Nothing was written; retry."))
     def delete(self, slug, principal_sub):
         """Remove a member (idempotent). 404 if the project does not exist.
 
         A manager (ACCESS-4) may remove only staff members without billing;
         removing an absent member stays an idempotent 204. A manager's removal
-        is 409 if the member changed after it was checked (2484f2cf)."""
+        is 409 if the member changed after it was checked (2484f2cf).
+        Removal also stops the person's running timer in this project, in the
+        same transaction (cfd836f3)."""
         scope = authorize_members_route(slug)
         storage = current_app.storage
         existing = storage.get_membership(slug, principal_sub)  # NotFound -> 404

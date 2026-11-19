@@ -10001,3 +10001,47 @@ two lines after the gates.
     page scroll at 375px, success, 412 rollback, reopen, take-over to Done, a real drag, a foreign drop ignored, and
     0px shift.
   - reviewer and ui-reviewer re-verified the re-applied diff. Verdicts are in the task notes on d5821fdd.
+## 2026-11-19 — feature-runner: cfd836f3 removing a member stops their timer in the same transaction (task cfd836f3-8166-475a-9b3b-c07fdf4c1f06)
+
+- Human decision 2026-11-19 (HD-1/HD-2 from the TIME-4 gates). Branch `agent/member-removal-stops-timer-cfd836f3`
+  (worktree `/mnt/sdb4/mike/mike/source/fr-cfd8/wt`), started from TIME-4 `20cab1c`, rebased ONCE onto `main` @
+  `1e38c91` after TIME-4 landed (`git range-diff`: only AGENTS_API hunk context moved). Commits: storage + routes +
+  docs; gate fixes (member-checked auto-start, true FOR KEY SHARE, hidden = cannot see the project); final edit
+  (fail-closed `starter_needs_membership`, end-to-end and hidden-stop tests, race tests that wait for a real lock
+  waiter instead of a fixed sleep, this entry).
+- Surface: `remove_member` closes the person's running entry in that project in the removal's transaction (both
+  backends); `start_timer(require_member=True)` from the start route; TIME-5 auto-start membership-checked for
+  member-only movers; `GET /me/timer`, `POST /me/timer/stop` and the `409 timer_running` return `hidden: true`
+  (field absent otherwise) for a project the caller can no longer see; `POST /me/timer/stop` gated on `read`
+  (spec-readers, still spec-humans); `DELETE /projects/{slug}/members/{sub}` documents a retry-safe 503 (DynamoDB).
+  New helpers `caller_can_see_project`, `caller_sees_project_without_membership`, `timers.starter_needs_membership`.
+  No migration, no schema change, nothing reserved.
+- Chain: spec-keeper (task to in_progress, notes, completion, 4 follow-ups), implementer + test-engineer
+  (feature-runner: tests/test_member_removal_timer.py, tests/test_timers_api.py), documentation agent (AGENTS_API
+  first pass; corrections by feature-runner after gate findings, re-read by the re-verify gates), reviewer, security,
+  data-reviewer, reliability-reviewer, all concurrently. Round 1 on the first commit: security APPROVE, data APPROVE,
+  reviewer CHANGES-REQUESTED (P1: docs claimed hidden timers arise only by race/import; TIME-5 auto-timers of
+  non-member admins were hidden), reliability CHANGES-REQUESTED (lock was FOR NO KEY UPDATE; already-absent stop
+  unreachable over HTTP; auto-start residual; 409 handler 500). Every finding re-verified by the gate that raised it:
+  all four APPROVE on the gate-fix commit, APPROVE on the final edit, APPROVE on the race-test change.
+  (An earlier set of the same four gates, spawned before a coordinator restart, also approved the first commit with
+  P2s; their findings were folded into the fixes.)
+- Tests: full suite after the rebase, Postgres + DynamoDB Local, own DB `specserver_test_cfd8_full_<pid>`:
+  `3115 passed, 282 skipped, 5 warnings in 965.45s`, exit 0. Mutation checks: removing the start's membership lock,
+  the removal's sentinel ConditionCheck, either auto-start guard, or forcing the predicate False each fails the race
+  tests on that backend.
+- Consumer surface (pre-existing sections, lines added under them):
+  - `AGENTS_API.md` "Managing members:" -> "- **`DELETE` also stops the removed person's running timer in that
+    project.** In the same transaction as the removal ...".
+  - `AGENTS_API.md` "**Timers and time entries (TIME-4, people only).**" -> the `GET /me/timer` bullet ("... it
+    returns `{"running": null, "hidden": true}` ..."), the `POST /me/timer/stop` bullet ("Its global gate is only
+    the `read` group (spec-readers) ..."), the 409s bullet ("... the body has `"hidden": true` and no `entry` ..."),
+    and "- Leaving a project: removal stops your timer in that project ...".
+  - `AGENTS_API.md` "**Timers (H10, automatic).**" -> "- A person who can read the project only through a membership
+    ... gets an automatic timer only while they hold that membership ...".
+  - OpenAPI: `MyTimerOut.hidden` / `MyTimerStopOut.hidden` descriptions, the start route's 409 text, the members
+    DELETE 503 alt_response.
+- Decision: `DECISIONS.md` 2026-11-19 cfd836f3 entry (incl. the spec-readers handling and why a re-sent DELETE does
+  not sweep timers).
+- Follow-ups filed: 84a44cd1 (consistent visibility read, DynamoDB), 11ee45a5 (race + item-level tests),
+  6d926f00 (one-time sweep of non-member running timers), aa9c96e0 (HUMAN DECISION: auto-start only for members?).

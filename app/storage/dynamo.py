@@ -41,7 +41,7 @@ from functools import reduce
 from operator import or_
 
 import boto3
-from boto3.dynamodb.conditions import Attr, Key
+from boto3.dynamodb.conditions import Attr, ConditionExpressionBuilder, Key
 from boto3.dynamodb.types import Binary, TypeSerializer
 from botocore.exceptions import BotoCoreError, ClientError
 
@@ -1385,21 +1385,98 @@ class DynamoBackend:
 
     def remove_member(self, project_slug: str, principal_sub: str, *,
                       expected=ANY_MEMBERSHIP) -> None:
-        self._project_item(project_slug)
         if expected is None:
+            self._project_item(project_slug)
             # Read as absent: removing it is a no-op that linearizes at that
             # read, so there is nothing to write (parity with Postgres).
             return
-        kwargs = {"Key": {"PK": K.pk(project_slug), "SK": K.member_sk(principal_sub)}}
+        # ConsistentRead, as every timer path reads META: a stale public_id would
+        # miss this incarnation's running entry (data-reviewer P2).
+        meta = self._get(K.pk(project_slug), K.project_sk(), consistent=True)
+        if meta is None:
+            raise NotFound(f"Project '{project_slug}' not found.")
+        key = {"PK": K.pk(project_slug), "SK": K.member_sk(principal_sub)}
+        cond = None
         if expected is not ANY_MEMBERSHIP:
             # Already gone is still the idempotent no-op; present must match.
-            kwargs["ConditionExpression"] = (
-                Attr("PK").not_exists() | self._member_matches(expected))
+            cond = Attr("PK").not_exists() | self._member_matches(expected)
         try:
-            # idempotent: deleting an absent item is a no-op on DynamoDB.
-            self.table.delete_item(**kwargs)
-        except (ClientError, BotoCoreError) as exc:
-            raise self._member_write_error(exc) from exc
+            sub = T.require_principal(principal_sub)
+        except InvalidInput:
+            sub = None  # not a Cognito uuid: it can never have held a timer
+        if sub is None:
+            kwargs = {"Key": key}
+            if cond is not None:
+                kwargs["ConditionExpression"] = cond
+            try:
+                # idempotent: deleting an absent item is a no-op on DynamoDB.
+                self.table.delete_item(**kwargs)
+            except (ClientError, BotoCoreError) as exc:
+                raise self._member_write_error(exc) from exc
+            return
+        # cfd836f3: the membership Delete and the stop of this person's running
+        # timer in THIS project are ONE TransactWriteItems (at most 4 actions:
+        # the Delete, the entry close, the sentinel Delete, the TRUN# rewrite).
+        delete = {"TableName": self.table_name,
+                  "Key": {"PK": _ser.serialize(key["PK"]),
+                          "SK": _ser.serialize(key["SK"])}}
+        if cond is not None:
+            built = ConditionExpressionBuilder().build_expression(cond)
+            delete["ConditionExpression"] = built.condition_expression
+            delete["ExpressionAttributeNames"] = built.attribute_name_placeholders
+            if built.attribute_value_placeholders:
+                delete["ExpressionAttributeValues"] = self._av(
+                    built.attribute_value_placeholders)
+        for attempt in range(_TIMER_TXN_ATTEMPTS):
+            try:
+                actions = [{"Delete": delete},
+                           *self._member_timer_stop_actions(project_slug, meta,
+                                                            sub, T.now())]
+                self._transact_raw(actions)
+                return
+            except Conflict as exc:
+                reasons = getattr(exc, "cancellation_reasons", None) or []
+                if reasons and (reasons[0] or {}).get("Code") == _CCF:
+                    raise MemberChanged() from exc
+                if not self._timer_retryable(exc):
+                    raise BackendUnavailable(
+                        f"remove_member rejected: {reasons!r}") from exc
+            except (ClientError, BotoCoreError) as exc:
+                raise BackendUnavailable(str(exc)) from exc
+            if attempt + 1 < _TIMER_TXN_ATTEMPTS:
+                _txn_backoff(attempt)
+        _log.warning("remove_member did not settle: project=%s", project_slug)
+        raise BackendUnavailable("remove_member did not settle after "
+                                 f"{_TIMER_TXN_ATTEMPTS} attempts; retry.")
+
+    def _member_timer_stop_actions(self, slug: str, meta: dict, sub: str, at) -> list:
+        """cfd836f3: the actions that leave ``sub`` with no running timer in
+        ``slug``, for the removal's transaction. Running here: close it, release
+        the sentinel and drop the TRUN# runner (as stop does). Otherwise: a
+        ConditionCheck pinning the sentinel exactly as read, so a start that
+        commits after the read cancels the removal, which re-reads and closes
+        it. (A member-checked start that loses to the removal fails its own
+        ConditionCheck on the membership item: ``start_timer``.)"""
+        sent, running, rslug, _check = self._sentinel_state(sub)
+        pid = meta.get("public_id")
+        if (running is not None and rslug == slug
+                and running.get("project_public_id") == pid):
+            return self._te_remove_actions(
+                slug, pid, running,
+                remove_op=self._te_close_action(slug, running, at))
+        check = {"TableName": self.table_name,
+                 "Key": {"PK": _ser.serialize(K.timer_pk(sub)),
+                         "SK": _ser.serialize(K.timer_sk())}}
+        if sent is None:
+            check["ConditionExpression"] = "attribute_not_exists(PK)"
+        elif sent.get("entry_id") is None:
+            check["ConditionExpression"] = ("attribute_exists(PK) AND "
+                                            "attribute_not_exists(entry_id)")
+        else:
+            check["ConditionExpression"] = "entry_id = :old"
+            check["ExpressionAttributeValues"] = self._av(
+                {":old": sent.get("entry_id")})
+        return [{"ConditionCheck": check}]
 
     def list_projects_for_principal(self, principal_sub: str) -> list[MemberDTO]:
         rows = self._query(
@@ -2211,7 +2288,7 @@ class DynamoBackend:
     def start_timer(self, slug: str, task_pubid: str, *, principal_sub: str,
                     actor_kind: str, principal_label=None, source: str = "manual",
                     switch: bool = False, idempotency_key=None,
-                    serialize=None) -> IdempotentOutcome:
+                    serialize=None, require_member: bool = False) -> IdempotentOutcome:
         meta = self._te_meta(slug)
         sub = T.require_principal(principal_sub)
         T.require_human(actor_kind)
@@ -2221,13 +2298,23 @@ class DynamoBackend:
         pid = meta.get("public_id")
         if T.require_entry_id(task_pubid) is None:
             raise NotFound(f"Task '{task_pubid}' not found.")
+        if require_member and self._get(K.pk(slug), K.member_sk(sub),
+                                        consistent=True) is None:
+            # cfd836f3: before the idempotency replay too (parity with Postgres).
+            raise NotFound(f"Project '{slug}' not found.")
         endpoint = T.start_idem_endpoint(sub, task_pubid)
         if idempotency_key:
             stored = self._lookup_idem(slug, endpoint, idempotency_key, consistent=True)
             if stored is not None:
                 return IdempotentOutcome(replay_body=stored["response_json"],
                                          replay_status=int(stored["status_code"]))
+        member_key = {"PK": _ser.serialize(K.pk(slug)),
+                      "SK": _ser.serialize(K.member_sk(sub))}
         for attempt in range(_TIMER_TXN_ATTEMPTS):
+            if require_member and self._get(K.pk(slug), K.member_sk(sub),
+                                            consistent=True) is None:
+                # cfd836f3: not (or no longer) a member: the guard's 404.
+                raise NotFound(f"Project '{slug}' not found.")
             task = self._get(K.pk(slug), K.task_sk(task_pubid), consistent=True)
             if task is None or task.get("type", "task") != "task":
                 raise NotFound(f"Task '{task_pubid}' not found.")
@@ -2263,6 +2350,13 @@ class DynamoBackend:
                     "ExpressionAttributeValues": self._av(
                         {f":t{i}": v for i, v in enumerate(sorted(_TERMINAL))}),
                 }},
+                # cfd836f3: still a member when the start commits. A removal
+                # that commits first cancels this (the loop re-reads: 404); a
+                # removal that reads first is cancelled by our sentinel Put.
+                *([{"ConditionCheck": {
+                    "TableName": self.table_name, "Key": member_key,
+                    "ConditionExpression": "attribute_exists(PK)"}}]
+                  if require_member else []),
                 *tail,
             ]
             dto = self._te_dto(item, slug, is_new=True)
@@ -2374,8 +2468,9 @@ class DynamoBackend:
           WITHOUT start's task ConditionCheck: the version-guarded task write
           in the same transaction is the task's guard. Already timing this
           task, or the runner cap reached: nothing (the move still commits).
-        At most ``1 + 2 * TIMER_MAX_RUNNERS_PER_TASK`` actions (stop) or 6
-        (start: sentinel, entry, old close, stale check, two TRUN#)."""
+        At most ``1 + 2 * TIMER_MAX_RUNNERS_PER_TASK`` actions (stop) or 7
+        (start: sentinel, entry, old close, stale check, two TRUN#, and the
+        cfd836f3 membership check)."""
         if not T.slug_ok(slug):
             return []
         pubid = read.get("public_id")
@@ -2390,6 +2485,18 @@ class DynamoBackend:
         if starter is None:
             return []
         sub, label = starter
+        # cfd836f3: the starter's membership, read strongly and ConditionChecked
+        # in the status transaction, so a removal that commits first cancels it
+        # (every caller retries a cancellation in the timer actions) and the
+        # re-read skips the start. No membership: a starter who reads this
+        # project only through one gets no timer; one who reads every project
+        # (global admin, isolation off) keeps TIME-5's start.
+        member_key = {"PK": _ser.serialize(K.pk(slug)),
+                      "SK": _ser.serialize(K.member_sk(sub))}
+        is_member = self._get(K.pk(slug), K.member_sk(sub), consistent=True) is not None
+        if not is_member and T.starter_needs_membership():
+            T.auto_start_skipped("not_member", project=slug, task_pubid=pubid)
+            return []
         try:
             plan = self._start_plan(slug, meta.get("public_id"), pubid, sub,
                                     label=label, source=T.AUTO_SOURCE,
@@ -2400,7 +2507,10 @@ class DynamoBackend:
         if plan[0] == "running":
             return []
         _, head, tail, _item = plan
-        return [*head, *tail]
+        guard = ([{"ConditionCheck": {"TableName": self.table_name, "Key": member_key,
+                                      "ConditionExpression": "attribute_exists(PK)"}}]
+                 if is_member else [])
+        return [*head, *tail, *guard]
 
     def _timer_commit(self, slug, endpoint, idempotency_key, serialize, dto,
                       actions) -> IdempotentOutcome | None:

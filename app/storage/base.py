@@ -409,6 +409,20 @@ class StorageBackend(Protocol):
                    expected=ANY_MEMBERSHIP) -> MemberDTO: ...  # NotFound; MemberChanged; idempotent upsert (full replace)
     def remove_member(self, project_slug: str, principal_sub: str, *,
                       expected=ANY_MEMBERSHIP) -> None: ...  # NotFound (project); MemberChanged; idempotent
+    # cfd836f3 (human decision 2026-11-19): every remove that does not raise
+    # (and is not ``expected=None``, which writes nothing) also closes
+    # ``principal_sub``'s running time entry in THIS project (``max(now,
+    # started_at)``, or the cap), in the SAME transaction as the delete,
+    # including when the member was already absent at the write (a concurrent
+    # remover; over HTTP an absent READ is always ``expected=None``, so a
+    # re-sent DELETE never stops a timer). A timer elsewhere is left alone. A
+    # ``MemberChanged`` stops nothing. Race-free against
+    # ``start_timer(require_member=True)`` and against the automatic start
+    # (TIME-5) of a starter who has a membership, on both backends: Postgres
+    # orders the DELETE before the stopper, and both starts take FOR KEY SHARE
+    # on the membership row before the person's running row; DynamoDB pins the
+    # sentinel as read (or closes the entry) in the removal's transaction and
+    # both starts ConditionCheck the membership item.
     def list_projects_for_principal(self,
                                     principal_sub: str) -> list[MemberDTO]: ...
 
@@ -957,13 +971,17 @@ class StorageBackend(Protocol):
                     actor_kind: str, principal_label: str | None = None,
                     source: str = "manual", switch: bool = False,
                     idempotency_key: str | None = None,
-                    serialize=None) -> IdempotentOutcome: ...  # NotFound; TimerRunning; Conflict; NotPermitted; InvalidInput
+                    serialize=None,
+                    require_member: bool = False) -> IdempotentOutcome: ...  # NotFound; TimerRunning; Conflict; NotPermitted; InvalidInput
     """Start ``principal_sub``'s timer on the task. ``result`` is the running
     TimeEntryDTO with ``is_new`` True for a fresh start (201) and False when it
     was already running on THIS task (the existing entry, nothing written;
     200). Running on another task: ``Conflict`` carrying the running entry,
     unless ``switch`` (automatic starts always switch), which stops it and starts
-    this one atomically."""
+    this one atomically. ``require_member`` (cfd836f3; the start route passes
+    it): the start commits only while ``principal_sub`` holds a membership of
+    ``slug``, checked atomically with the write, else ``NotFound`` (the
+    project 404), so no start lands after a ``remove_member`` that missed it."""
 
     def stop_timer(self, slug: str, entry_id: str, *,
                    principal_sub: str) -> TimeEntryDTO: ...  # NotFound; idempotent
