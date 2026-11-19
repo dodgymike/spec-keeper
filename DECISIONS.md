@@ -3737,3 +3737,21 @@ That entry is left as written; this one supersedes its "a grantor-made grant giv
 - **Rollout consequence, accepted by the human:** `spec-humans` had 0 members in production when this was decided, so
   after deploy nobody holds billing until the `spec-humans` backfill runs. Nobody held billing in production before
   either, so nothing is lost.
+## 2026-11-19 — BOARDUI-5 step 1: the reopen flag is accepted and logged, not enforced (task d6611a1b-9315-4a41-8834-ca814ed2795b)
+
+- **Context:** the human decided on 2026-11-19 to stage BOARDUI-5 (decision note on the task): step 1 accepts
+  `reopen` on `POST /status` without enforcing it; step 2 updates microphone-array's fix-round recipe
+  (fcbfffab-86d2-4bed-9246-73b395d97f9e); step 3 (faa8947f-75a1-45e2-b738-ff3055323b7d) enforces 409
+  `reopen_required`. Finished = `TERMINAL_STATUSES`. `/status` only; PATCH stays open.
+- **Where the warning is decided:** inside each adapter's `set_status`, from the pre-image the write actually
+  committed from (Postgres: the `FOR UPDATE` row; DynamoDB: the winning `_attempt`'s consistent read), and
+  logged only AFTER commit. Rejected: deciding it in the blueprint from a separate read (racy, and would log
+  for writes that then 412/503). The post-commit call is telemetry only and must NOT be reused for step 3's
+  409; step 3 checks at the pre-image capture point, inside the lock / before the guarded Put (data-reviewer).
+- **What is logged:** `{"status_event":"reopen_without_flag","project","task","from_status","to_status",
+  "agent"?,"caller_sub"?}`, WARNING, one JSON line (the `lock_event` convention). `agent` is dropped if it
+  looks like an e-mail address (NFKC-folded "@" or "%40"), because `_acting_agent` falls back to the verified
+  username, which can be an address. `caller_sub` is the verified token's opaque `sub` (pseudonymous,
+  log-only; already stored as `principal_sub`), never the username or a token. The call never raises.
+- **Lenient boolean kept:** `fields.Bool` accepts `"true"`, `1`, etc., like every other boolean in
+  `app/schemas.py`; the docs say "send a JSON true". Strict parsing was rejected for consistency (security P2-3).
