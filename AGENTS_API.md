@@ -241,8 +241,17 @@ route MUST be guarded, or `tests/test_money_isolation.py` fails:
 - Money can also arrive as a FIELD of an existing serializer (a task list row, the JSON export, a
   feed). The same test fails on any Marshmallow field in `app/` whose name has a money or
   per-person-time word (the set above plus `minutes`, `duration`, `seconds`, `elapsed`, `spent`),
-  unless it is in the test's explicit allow-list. A money field may join that list only once it is
-  stripped for callers without billing via `caller_has_project_billing`, computed once per request.
+  unless it is effectively marked or in the test's explicit, justified allow-list. To mark a
+  response field, wrap it in `app.schemas.money_field(...)`, make it `dump_only`, and declare it on a
+  `BillingGatedSchema` subclass. The marker is published in OpenAPI as `x-money: true`. Its key is
+  ABSENT (never null) from the response unless `app.helpers.response_may_carry_money()` is true,
+  i.e. the caller has billing on the URL's project (a human with billing membership, no global-admin
+  bypass); the decision is cached once per request. It applies to every row of `many=True` and
+  inside `fields.Nested`. A route with no `<slug>`, or a dump outside a request, always strips, and
+  a route that dumps another project's rows must not rely on the marker. A storage failure is a
+  503, never a silent strip. The test fails a marker on a loadable field or a plain `Schema` (a
+  false marker). Money INPUT fields cannot be marked: put them on a money-guarded route and add a
+  justified allow-list entry (a marked field may not also be on the list).
 - The guard checks billing on the URL's `<slug>` only. A money route must still look its rows up
   scoped to that project, never by a bare id.
 - Behaviour for callers: a global `spec-admins` member with no membership, an admin agent (global
@@ -251,7 +260,7 @@ route MUST be guarded, or `tests/test_money_isolation.py` fails:
   project and is returned before validation, so there is no 422 either. `API_KEYS` mode is denied
   (404). Open local mode (auth off) is allowed. The isolation flag being off does not relax this.
   A storage failure during the check is a 503 (DynamoDB) or 500 (Postgres), never an allow.
-- No money, time, report or portal route exists yet. (The `clients` blueprint is declared non-money, and its `portal_settings` fields are on the field allow-list because they are dumped only through `caller_has_project_billing`.) The `SPEC.md` export (markdown and
+- No money, time, report or portal route exists yet. (The `clients` blueprint is declared non-money, and its `portal_settings`, `show_hours` and `show_amounts` response fields carry the `money_field` marker, so they are absent from `GET /projects/{slug}/clients` for callers without billing.) The `SPEC.md` export (markdown and
   `?format=json`), `/events`, `/changes`, `/changes/head` and `/notes` carry no membership or billing
   data, and a JSON import that carries rate or time-entry keys stores none of them. The `billing` flag in the members list is
   membership metadata, visible only to global admins and managers of that project, and is needed to

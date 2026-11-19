@@ -17,6 +17,7 @@ from marshmallow import (
     Schema,
     ValidationError,
     fields,
+    post_dump,
     post_load,
     pre_load,
     validate,
@@ -211,6 +212,53 @@ class MemberOut(Schema):
 
 
 # --------------------------------------------------------------------------- #
+# Money fields (4410e910). A field that carries an amount, a rate, per-person
+# time or client-visible billing configuration is marked with ``money_field`` and
+# declared on a ``BillingGatedSchema``. Its key is then dropped from every dump
+# (single rows, ``many=True`` list rows, nested schemas) unless
+# ``helpers.response_may_carry_money()``: billing on the URL's ``<slug>``, no
+# global-admin bypass, human callers only. The key is ABSENT, never null. The
+# marker is published in OpenAPI as ``x-money: true``.
+#
+# The marker governs RESPONSES only, so ``tests/test_money_isolation.py`` accepts
+# it only on a ``dump_only`` field of a ``BillingGatedSchema``. A money INPUT
+# field belongs on a money-guarded route (``helpers.guard_money_blueprint``) and
+# an explicit, justified entry in that test's ``_FIELD_ALLOW_LIST``.
+# --------------------------------------------------------------------------- #
+MONEY_FIELD_FLAG = "x-money"
+
+
+def money_field(field: fields.Field) -> fields.Field:
+    """Mark ``field`` as money; returns it. Declare it on a ``BillingGatedSchema``."""
+    field.metadata[MONEY_FIELD_FLAG] = True
+    return field
+
+
+def is_money_field(field: fields.Field) -> bool:
+    return field.metadata.get(MONEY_FIELD_FLAG) is True
+
+
+class BillingGatedSchema(Schema):
+    """A schema whose ``money_field`` keys are stripped for callers without billing.
+
+    The hook is a per-item ``post_dump``, so it runs for every row of a
+    ``many=True`` dump and inside every ``fields.Nested`` of this class. It never
+    mutates the schema, so a schema instance shared across requests is safe."""
+
+    @post_dump
+    def _strip_money_fields(self, data, **kwargs):
+        keys = [f.data_key if f.data_key is not None else name
+                for name, f in self.dump_fields.items() if is_money_field(f)]
+        if not keys or not any(k in data for k in keys):
+            return data
+        from .helpers import response_may_carry_money
+        if not response_may_carry_money():
+            for k in keys:
+                data.pop(k, None)
+        return data
+
+
+# --------------------------------------------------------------------------- #
 # Clients (CLIENT-3). The field rules live in ONE place, app/storage/clients.py,
 # which both adapters also call; these schemas delegate to it, so anything the
 # storage check refuses is a 422 here. The HTTP layer is stricter in one place:
@@ -271,21 +319,21 @@ class ClientOut(Schema):
     updated_at = fields.DateTime(dump_only=True)
 
 
-class ClientPortalSettingsOut(Schema):
+class ClientPortalSettingsOut(BillingGatedSchema):
     """What the client is shown of time and money (H3). Both false by default.
     Normalised server-side: a value counts as on only when it is exactly ``true``,
     and ``show_amounts`` is on only together with ``show_hours``."""
-    show_hours = fields.Bool(dump_only=True)
-    show_amounts = fields.Bool(dump_only=True)
+    show_hours = money_field(fields.Bool(dump_only=True))
+    show_amounts = money_field(fields.Bool(dump_only=True))
 
 
-class ProjectClientOut(ClientOut):
-    portal_settings = fields.Nested(ClientPortalSettingsOut, dump_only=True, metadata={
+class ProjectClientOut(ClientOut, BillingGatedSchema):
+    portal_settings = money_field(fields.Nested(ClientPortalSettingsOut, dump_only=True, metadata={
         "description": (
             "Present ONLY when the caller holds billing on THIS project (role manager, or "
             "billing: true). Absent, not null, for everyone else, including global admins "
             "(decision H1). Test each flag for exactly true."
-        )})
+        )}))
 
 
 # --------------------------------------------------------------------------- #

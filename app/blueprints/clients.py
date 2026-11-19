@@ -39,7 +39,8 @@ Who may call what (task f19561be, decision recorded in DECISIONS.md):
   * The one exception is ``GET /projects/<slug>/clients``: any caller with
     ``read`` on the project (per-project isolation applies). Its rows carry
     ``portal_settings`` only for a caller holding billing on THAT project
-    (``caller_has_project_billing``, no global-admin bypass). There are no client
+    (``caller_has_project_billing``, no global-admin bypass), applied by the
+    ``money_field`` marker on ``ProjectClientOut`` at dump time. There are no client
     principals yet (ACCESS-5); its fail-closed route allow-list must not admit
     this route, which lists every client on the project.
 
@@ -196,13 +197,12 @@ def _portal_view(ps) -> dict:
     return {"show_hours": hours, "show_amounts": hours and ps.get("show_amounts") is True}
 
 
-def _project_row(c, billing: bool) -> dict:
-    row = {"public_id": c.public_id, "name": c.name, "currency": c.currency,
-           "archived_at": c.archived_at, "created_at": c.created_at,
-           "updated_at": c.updated_at}
-    if billing:
-        row["portal_settings"] = _portal_view(c.portal_settings)
-    return row
+def _project_row(c) -> dict:
+    """``portal_settings`` is always built here and stripped on dump for a caller
+    without billing on the URL's project (``schemas.money_field``, 4410e910)."""
+    return {"public_id": c.public_id, "name": c.name, "currency": c.currency,
+            "archived_at": c.archived_at, "created_at": c.created_at,
+            "updated_at": c.updated_at, "portal_settings": _portal_view(c.portal_settings)}
 
 
 @blp.route("/clients")
@@ -272,8 +272,7 @@ class ProjectClients(MethodView):
         Needs ``read`` on the project. ``portal_settings`` only for billing holders."""
         require_project_perm(slug, "read")
         rows = current_app.storage.list_project_clients(slug)
-        billing = caller_has_project_billing(slug)  # once per request
-        return _page(_PROJECT_CLIENT_OUT_MANY, [_project_row(c, billing) for c in rows], args)
+        return _page(_PROJECT_CLIENT_OUT_MANY, [_project_row(c) for c in rows], args)
 
 
 @blp.route("/projects/<slug>/clients/<client_id>")

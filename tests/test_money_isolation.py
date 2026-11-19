@@ -50,7 +50,7 @@ from flask.views import MethodView
 from flask_smorest import Blueprint
 from marshmallow import Schema, fields
 
-from app import helpers
+from app import helpers, schemas
 from tests.test_membership_roles import (
     ADMIN,
     G_ADMIN,
@@ -497,8 +497,8 @@ def test_no_existing_route_is_a_money_route_today(backend):
 _MONEY_BLUEPRINTS: frozenset[str] = frozenset()
 _NON_MONEY_BLUEPRINTS = frozenset({
     # "clients" (CLIENT-3): names and currencies, no amounts. Its one money-adjacent
-    # field, ProjectClientOut.portal_settings, is serialized only through
-    # helpers.caller_has_project_billing (see _FIELD_ALLOW_LIST below and
+    # field, ProjectClientOut.portal_settings, is a schemas.money_field, stripped
+    # for callers without billing (4410e910; see the field tripwire below and
     # tests/test_clients_api.py); its global routes have no <slug>, so a blueprint
     # money guard would 404 them for everyone.
     "admin", "agents", "api-docs", "chains", "clients", "enroll", "epics", "health",
@@ -734,22 +734,16 @@ _MONEY_FIELD_WORDS = helpers.MONEY_PATH_SEGMENTS | {
     "minutes", "minute", "duration", "durations", "seconds", "elapsed", "spent",
 }
 
-#: ``Schema.field`` names that match a money word on purpose, with the reason.
-#: A new entry is allowed only for a field that is not money, or one that is
-#: serialized through ``helpers.caller_has_project_billing``.
+#: ``Schema.field`` names that match a money word and are NOT money-marked, each
+#: with the reason. A new entry is allowed only for a field that is not money
+#: (a TTL, a grant flag), or a money INPUT field of a money-guarded route. A money
+#: field in a response is marked instead (``schemas.money_field``, see below).
 _FIELD_ALLOW_LIST = {
     # The ACCESS-4 grant flag itself: membership metadata, not an amount.
     "MemberIn.billing", "MemberOut.billing",
     # Advisory-lease / enrollment-token lifetimes: a server TTL, not per-person time.
     "LockAcquireIn.ttl_seconds", "LockRenewIn.ttl_seconds", "LockOut.ttl_seconds",
     "EnrollmentIn.ttl_seconds",
-    # CLIENT-3 (H3): what a client is shown of time/money. Not an amount, but
-    # client-visible configuration, so it is dumped ONLY when
-    # helpers.caller_has_project_billing(slug) is true (absent otherwise, global
-    # admins included), each flag normalised to "exactly true". Proven by
-    # tests/test_clients_api.py::test_portal_settings_only_for_billing.
-    "ProjectClientOut.portal_settings",
-    "ClientPortalSettingsOut.show_hours", "ClientPortalSettingsOut.show_amounts",
     # STATUSLOG-3: the TASK's wall-clock time in each status, summed over every
     # actor -- never per person, never billable hours (those are time entries,
     # TIME-4). Same audience as the task's own status/updated_at. A per-PERSON
@@ -765,33 +759,115 @@ _FIELD_ALLOW_LIST = {
 }
 
 
-def _schema_fields():
+def _schema_classes():
     import marshmallow
 
     import app.schemas  # noqa: F401  (register every app schema)
 
-    seen, stack = {}, list(marshmallow.Schema.__subclasses__())
+    seen, stack = [], list(marshmallow.Schema.__subclasses__())
     while stack:
         cls = stack.pop()
         stack.extend(cls.__subclasses__())
-        if not cls.__module__.startswith("app."):
-            continue
-        for name in getattr(cls, "_declared_fields", {}):
-            seen[f"{cls.__name__}.{name}"] = name
+        if cls.__module__.startswith("app."):
+            seen.append(cls)
     return seen
 
 
+def _schema_fields():
+    return {f"{cls.__name__}.{name}": name for cls in _schema_classes()
+            for name in getattr(cls, "_declared_fields", {})}
+
+
+def _is_effectively_marked(cls, field) -> bool:
+    """A ``money_field`` counts only where the strip hook really runs: a
+    ``dump_only`` field declared on a ``BillingGatedSchema`` subclass. A marker
+    on a loadable field, or on a plain ``Schema``, is a false promise."""
+    return (schemas.is_money_field(field) and field.dump_only
+            and issubclass(cls, schemas.BillingGatedSchema))
+
+
+def _money_field_violations(classes, allow):
+    """``(unmarked, false_markers)``: money-named fields neither effectively
+    marked nor allow-listed, and markers that would not strip anything."""
+    unmarked, false_markers = [], []
+    for cls in classes:
+        for name, field in getattr(cls, "_declared_fields", {}).items():
+            qual = f"{cls.__name__}.{name}"
+            named = set(helpers._segment_tokens(name)) & _MONEY_FIELD_WORDS
+            if schemas.is_money_field(field) and not _is_effectively_marked(cls, field):
+                false_markers.append(qual)
+            elif named and not _is_effectively_marked(cls, field) and qual not in allow:
+                unmarked.append(qual)
+    return sorted(unmarked), sorted(false_markers)
+
+
 def test_no_serializer_field_is_named_like_money_outside_the_allow_list():
-    hits = sorted(
-        qual for qual, name in _schema_fields().items()
-        if set(helpers._segment_tokens(name)) & _MONEY_FIELD_WORDS
-        and qual not in _FIELD_ALLOW_LIST
-    )
-    assert hits == [], (
-        "Serializer fields named like money or per-person time. Strip them for "
-        "callers without billing (helpers.caller_has_project_billing, computed "
-        "once per request) and add them to _FIELD_ALLOW_LIST in "
-        f"tests/test_money_isolation.py, or rename them: {hits}")
+    unmarked, false_markers = _money_field_violations(_schema_classes(), _FIELD_ALLOW_LIST)
+    assert unmarked == [], (
+        "Serializer fields named like money or per-person time. Mark them "
+        "(schemas.money_field, dump_only, on a schemas.BillingGatedSchema) so "
+        "they are stripped for callers without billing, or, for a field that is "
+        "not money or a money INPUT of a money-guarded route, add them with a "
+        "reason to _FIELD_ALLOW_LIST in tests/test_money_isolation.py, or rename "
+        f"them: {unmarked}")
+    assert false_markers == [], (
+        "money_field markers the strip hook never applies (the field is "
+        "loadable, or its schema is not a BillingGatedSchema): " f"{false_markers}")
+
+
+def test_allow_list_holds_no_marked_field():
+    """A marked field needs no allow-list entry; one there would survive the
+    marker's removal unnoticed."""
+    marked = {f"{cls.__name__}.{name}" for cls in _schema_classes()
+              for name, f in getattr(cls, "_declared_fields", {}).items()
+              if schemas.is_money_field(f)}
+    assert not (_FIELD_ALLOW_LIST & marked), sorted(_FIELD_ALLOW_LIST & marked)
+
+
+def test_tripwire_rejects_unmarked_and_falsely_marked_money_fields():
+    """The tripwire is not vacuous: an unmarked money name fails, a marker on a
+    plain Schema or on a loadable field fails, and only an effective marker (or
+    an allow-list entry) passes."""
+    class Unmarked(schemas.BillingGatedSchema):
+        hourly_rate = fields.Int(dump_only=True)
+
+    class PlainSchema(Schema):
+        amount = schemas.money_field(fields.Int(dump_only=True))
+
+    class Loadable(schemas.BillingGatedSchema):
+        amount = schemas.money_field(fields.Int())
+
+    class Marked(schemas.BillingGatedSchema):
+        amount = schemas.money_field(fields.Int(dump_only=True))
+        minutes = schemas.money_field(fields.Int(dump_only=True, data_key="mins"))
+
+    classes = [Unmarked, PlainSchema, Loadable, Marked]
+    assert _money_field_violations(classes, set()) == (
+        ["Unmarked.hourly_rate"], ["Loadable.amount", "PlainSchema.amount"])
+    assert _money_field_violations(classes, {"Unmarked.hourly_rate"})[0] == []
+    assert _money_field_violations([Marked], set()) == ([], [])
+
+
+def test_marked_fields_are_published_in_openapi(backend):
+    app = _build(backend)
+    try:
+        spec = app.test_client().get("/openapi.json").get_json()
+        props = spec["components"]["schemas"]["ProjectClientOut"]["properties"]
+        assert props["portal_settings"].get("x-money") is True
+        assert "x-money" not in props["name"]
+    finally:
+        app._teardown()
+
+
+def test_money_fields_outside_a_request_are_stripped():
+    """Fail closed: a dump outside a request (a script, an export job) has no
+    caller, so nobody holds billing."""
+    class Out(schemas.BillingGatedSchema):
+        name = fields.Str(dump_only=True)
+        amount = schemas.money_field(fields.Int(dump_only=True, data_key="amt"))
+
+    assert Out().dump({"name": "n", "amount": 3}) == {"name": "n"}
+    assert Out(many=True).dump([{"name": "n", "amount": 3}]) == [{"name": "n"}]
 
 
 def test_field_allow_list_has_no_stale_entries():
@@ -821,3 +897,98 @@ def test_json_import_stores_no_money_keys(app_on, h):
     assert '"imported"' in text  # the task itself did land
     for needle in ('"rates"', '"time_entries"', '"rate"', '"minutes"', '"amount"'):
         assert needle not in text, needle
+
+
+# =========================================================================== #
+# The money-field marker (4410e910), behaviourally, on both backends.
+# =========================================================================== #
+class _PartOut(schemas.BillingGatedSchema):
+    label = fields.Str(dump_only=True)
+    cost = schemas.money_field(fields.Int(dump_only=True))
+
+
+class _WidgetOut(schemas.BillingGatedSchema):
+    name = fields.Str(dump_only=True)
+    price = schemas.money_field(fields.Int(dump_only=True, data_key="unit_price"))
+    # The container is NOT marked; the nested schema strips its own money.
+    parts = fields.Nested(_PartOut, many=True, dump_only=True)
+
+
+_WIDGETS = [{"name": "w1", "price": 7, "parts": [{"label": "a", "cost": 3}]},
+            {"name": "w2", "price": 9, "parts": []}]
+_WIDGETS_STRIPPED = [{"name": "w1", "parts": [{"label": "a"}]},
+                     {"name": "w2", "parts": []}]
+
+
+def _app_with_marked_route(backend):
+    """A NON-money route (no money word, not money-guarded) on the real app whose
+    rows carry marked fields: list rows, one row, nested rows, a ``data_key``,
+    and a slug-less route."""
+    app = _build(backend, enforced=True)
+    bp = Blueprint("t_marked", __name__, url_prefix="/api/v1")
+
+    @bp.route("/projects/<slug>/widgets")
+    class Widgets(MethodView):
+        @bp.response(200, _WidgetOut(many=True))
+        def get(self, slug):
+            helpers.require_project_perm(slug, "read")
+            return _WIDGETS
+
+    @bp.route("/projects/<slug>/widgets/one")
+    class Widget(MethodView):
+        @bp.response(200, _WidgetOut)
+        def get(self, slug):
+            helpers.require_project_perm(slug, "read")
+            return _WIDGETS[0]
+
+    @bp.route("/widgets-everywhere")
+    class Slugless(MethodView):
+        @bp.response(200, _WidgetOut(many=True))
+        def get(self):
+            helpers.require_api_key(required="read")
+            return _WIDGETS
+
+    app.register_blueprint(bp)
+    return app
+
+
+@pytest.fixture
+def app_marked(backend):
+    app = _app_with_marked_route(backend)
+    yield app
+    app._teardown()
+
+
+def test_marked_fields_reach_only_billing_holders(app_marked, h):
+    c = app_marked.test_client()
+    slug = _project(c, h)
+    for who in ("manager", "staff_billing"):
+        r = c.get(f"/api/v1/projects/{slug}/widgets", headers=h[who])
+        assert r.status_code == 200, who
+        assert r.get_json() == [
+            {"name": "w1", "unit_price": 7, "parts": [{"label": "a", "cost": 3}]},
+            {"name": "w2", "unit_price": 9, "parts": []}], who
+        one = c.get(f"/api/v1/projects/{slug}/widgets/one", headers=h[who]).get_json()
+        assert one["unit_price"] == 7 and one["parts"][0]["cost"] == 3, who
+    # Readers of the project without billing: a global admin (no membership),
+    # admin agents (one even holding a stored grant), a manager's membership
+    # without the human marker (7dd9ba19), staff and a writer. Keys ABSENT.
+    for who in ("admin", "admin_agent", "billing_admin_agent", "manager_agent",
+                "staff", "writer"):
+        r = c.get(f"/api/v1/projects/{slug}/widgets", headers=h[who])
+        assert r.status_code == 200, who
+        assert r.get_json() == _WIDGETS_STRIPPED, who
+        assert b"unit_price" not in r.get_data() and b"cost" not in r.get_data(), who
+        one = c.get(f"/api/v1/projects/{slug}/widgets/one", headers=h[who]).get_json()
+        assert one == _WIDGETS_STRIPPED[0], who
+
+
+def test_marked_fields_never_leave_a_slugless_route(app_marked, h):
+    """No ``<slug>``, no project, so nobody holds billing: a manager too."""
+    c = app_marked.test_client()
+    _project(c, h)
+    for who in ("grantor", "manager", "staff_billing"):
+        r = c.get("/api/v1/widgets-everywhere", headers=h[who])
+        assert r.status_code == 200, who
+        assert r.get_json() == _WIDGETS_STRIPPED, who
+
