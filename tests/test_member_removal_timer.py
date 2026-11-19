@@ -26,6 +26,30 @@ from tests.test_timers_storage import (
 )
 
 
+def _hold_until_a_lock_waiter(timeout: float = 10.0) -> bool:
+    """Postgres only: return once another session of this database is waiting
+    on a lock (the transaction we hold is blocking it), or after ``timeout``.
+    Replaces a fixed sleep, so a slow runner cannot commit before the other
+    side has reached its lock (gates: that would turn into a spurious 404)."""
+    import time
+
+    import sqlalchemy as sa
+
+    from app.extensions import db
+    deadline = time.monotonic() + timeout
+    # AUTOCOMMIT: pg_stat_activity is a snapshot cached for the life of a
+    # transaction, so polling inside one would keep re-reading the first view.
+    with db.engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+        while time.monotonic() < deadline:
+            waiting = conn.execute(sa.text(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = "
+                "current_database() AND wait_event_type = 'Lock'")).scalar()
+            if waiting:
+                return True
+            time.sleep(0.02)
+    return False
+
+
 def _member(app, sub, slug=SLUG, role="staff"):
     return _call(app, "add_member", slug, sub, None, role)
 
@@ -192,7 +216,7 @@ def test_a_start_landing_inside_the_removal_is_closed_by_it(app, client, project
 
         from app.extensions import db
         from app.models import Project, ProjectMember, Task, TimeEntry
-        locked, box = threading.Event(), {}
+        locked, box, waited = threading.Event(), {}, []
 
         def start_holding_the_member_lock():
             with app.app_context():
@@ -214,7 +238,7 @@ def test_a_start_landing_inside_the_removal_is_closed_by_it(app, client, project
                 db.session.flush()
                 box["eid"] = str(row.public_id)
                 locked.set()
-                time.sleep(0.5)   # the removal is now blocked on our lock
+                waited.append(_hold_until_a_lock_waiter())   # the other side waits on us
                 db.session.commit()
 
         t = threading.Thread(target=start_holding_the_member_lock)
@@ -222,6 +246,7 @@ def test_a_start_landing_inside_the_removal_is_closed_by_it(app, client, project
         assert locked.wait(10)
         _call(app, "remove_member", SLUG, sub)
         t.join(10)
+        assert waited == [True]   # the removal really waited on the lock
         eid = box["eid"]
     assert _call(app, "get_membership", SLUG, sub) is None
     assert _running(app, sub) is None
@@ -261,7 +286,7 @@ def test_a_removal_landing_inside_the_start_makes_it_refuse(app, client, project
 
         from app.extensions import db
         from app.models import Project, ProjectMember
-        deleted = threading.Event()
+        deleted, waited = threading.Event(), []
 
         def remove_slowly():
             with app.app_context():
@@ -271,7 +296,7 @@ def test_a_removal_landing_inside_the_start_makes_it_refuse(app, client, project
                     ProjectMember.project_id == pid,
                     ProjectMember.principal_sub == sub))
                 deleted.set()
-                time.sleep(0.5)   # the start is now blocked on the row lock
+                waited.append(_hold_until_a_lock_waiter())   # the other side waits on us
                 db.session.commit()
 
         t = threading.Thread(target=remove_slowly)
@@ -280,6 +305,7 @@ def test_a_removal_landing_inside_the_start_makes_it_refuse(app, client, project
         with pytest.raises(NotFound):
             _start(app, task, sub, require_member=True)
         t.join(10)
+        assert waited == [True]   # the start really waited on the lock
     assert _running(app, sub) is None
     assert _call(app, "list_task_time_entries", SLUG, task) == []
 
@@ -358,7 +384,7 @@ def test_a_removal_landing_inside_an_auto_start_leaves_no_timer(
 
         from app.extensions import db
         from app.models import Project, ProjectMember
-        deleted = threading.Event()
+        deleted, waited = threading.Event(), []
 
         def remove_slowly():
             with app.app_context():
@@ -368,7 +394,7 @@ def test_a_removal_landing_inside_an_auto_start_leaves_no_timer(
                     ProjectMember.project_id == pid,
                     ProjectMember.principal_sub == sub))
                 deleted.set()
-                time.sleep(0.5)   # the auto-start is now blocked on the row lock
+                waited.append(_hold_until_a_lock_waiter())   # the other side waits on us
                 db.session.commit()
 
         t = threading.Thread(target=remove_slowly)
@@ -376,6 +402,7 @@ def test_a_removal_landing_inside_an_auto_start_leaves_no_timer(
         assert deleted.wait(10)
         _move(client, task)
         t.join(10)
+        assert waited == [True]   # the auto-start really waited on the lock
     assert _call(app, "get_task", SLUG, task).status.value == "in_progress"
     assert _running(app, sub) is None
     assert _call(app, "list_task_time_entries", SLUG, task) == []

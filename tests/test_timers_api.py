@@ -543,6 +543,84 @@ def test_timer_running_409_fails_closed_when_visibility_cannot_be_read(
     assert body["code"] == "timer_running" and body["hidden"] is True and "entry" not in body
 
 
+def test_the_hidden_stop_never_names_a_project_that_vanished(tapp, c, h, slug,
+                                                            monkeypatch):
+    """The project (or entry) goes between the read and the stop: the storage
+    404 names the slug, so the hidden branch swallows it (security P2)."""
+    from app.storage.errors import NotFound
+    task = _task(c, h, slug)
+    with tapp.app_context():
+        tapp.storage.start_timer(slug, task, principal_sub=OUTSIDER, actor_kind="human")
+
+    def vanished(*a, **kw):
+        raise NotFound(f"Project '{slug}' not found.")
+
+    monkeypatch.setattr(tapp.storage, "stop_timer", vanished)
+    r = c.post("/api/v1/me/timer/stop", headers=h["outsider"])
+    assert r.status_code == 200 and r.get_json() == {"stopped": None, "hidden": True}
+    assert slug.encode() not in r.get_data()
+
+
+def test_a_member_only_movers_auto_start_loses_to_a_removal_end_to_end(
+        tapp, c, h, slug, monkeypatch):
+    """Real JWT, isolation ON, nothing about the predicate patched: a staff
+    member's move into in_progress starts their timer; when their removal
+    lands inside the move, the move commits and no timer starts (reliability
+    and reviewer P3: the real ``starter_needs_membership``)."""
+    import threading
+    import time
+    task = _task(c, h, slug)
+    r = c.post(f"/api/v1/projects/{slug}/tasks/{task}/status",
+               json={"status": "in_progress"}, headers=h["staff"])
+    assert r.status_code == 200, r.get_json()
+    run = c.get("/api/v1/me/timer", headers=h["staff"]).get_json()["running"]
+    assert run["task_id"] == task and run["source"] == "auto"
+    assert c.post(f"/api/v1/projects/{slug}/tasks/{task}/status",
+                  json={"status": "todo"}, headers=h["staff"]).status_code == 200
+    storage = tapp.storage
+    if tapp._backend == "dynamodb":
+        real = storage._timer_status_actions
+
+        def remove_first(*a, **kw):
+            monkeypatch.setattr(storage, "_timer_status_actions", real)
+            storage.remove_member(slug, STAFF)
+            return real(*a, **kw)
+
+        monkeypatch.setattr(storage, "_timer_status_actions", remove_first)
+        r = c.post(f"/api/v1/projects/{slug}/tasks/{task}/status",
+                   json={"status": "in_progress"}, headers=h["staff"])
+    else:
+        import sqlalchemy as sa
+
+        from app.extensions import db
+        from app.models import Project, ProjectMember
+        from tests.test_member_removal_timer import _hold_until_a_lock_waiter
+        deleted, waited = threading.Event(), []
+
+        def remove_slowly():
+            with tapp.app_context():
+                pid = db.session.execute(
+                    sa.select(Project.id).where(Project.slug == slug)).scalar_one()
+                db.session.execute(sa.delete(ProjectMember).where(
+                    ProjectMember.project_id == pid,
+                    ProjectMember.principal_sub == STAFF))
+                deleted.set()
+                waited.append(_hold_until_a_lock_waiter())   # the move is blocked on us
+                db.session.commit()
+
+        t = threading.Thread(target=remove_slowly)
+        t.start()
+        assert deleted.wait(10)
+        r = c.post(f"/api/v1/projects/{slug}/tasks/{task}/status",
+                   json={"status": "in_progress"}, headers=h["staff"])
+        t.join(10)
+        assert waited == [True]   # the move really waited on the lock
+    assert r.status_code == 200, r.get_json()
+    with tapp.app_context():
+        assert storage.get_membership(slug, STAFF) is None
+        assert storage.get_running_timer(STAFF) is None
+
+
 def test_a_spec_readers_person_can_stop_but_not_start(rsa_key, c, h, slug):
     """A global move to ``spec-readers`` must not leave a timer the person
     cannot stop: ``POST /me/timer/stop`` needs only ``read``; nothing else

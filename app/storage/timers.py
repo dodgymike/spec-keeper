@@ -332,15 +332,16 @@ def starter_needs_membership() -> bool:
     mover reads this project only through a membership (isolation on, not a
     global admin). A starter who can read every project keeps TIME-5's
     behaviour (a timer even without a membership). Outside a request: False
-    (``auto_starter`` already returns None there)."""
+    (``auto_starter`` already returns None there). Any other failure: True
+    (fail closed: a member-only mover gets no timer)."""
+    from flask import has_request_context
+    if not has_request_context():
+        return False
     try:
-        from flask import has_request_context
-        if not has_request_context():
-            return False
         from ..helpers import caller_sees_project_without_membership
         return not caller_sees_project_without_membership()
     except RuntimeError:
-        return False
+        return True
 
 
 def auto_starter() -> tuple[str, str | None] | None:
