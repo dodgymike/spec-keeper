@@ -9988,3 +9988,15 @@ two lines after the gates.
     `runMoveOps(task, ops, writers)` in `src/lib/boardRun.ts`…".
 
   Decisions: `DECISIONS.md` 2026-11-19 BOARDUI-7 entry.
+- **Addendum (re-application after integrator refusal):** BOARDUI-5 step 1 merged with its own gate fixes (`176c6ee`,
+  merge `2c29c72`), so the stacked copy `b4af81e` conflicted. Per the coordinator, the four BOARDUI-7 commits were
+  re-applied with cherry-pick onto `main` @ `1e38c91` (which also has TIME-4) on a fresh branch,
+  `agent/boardui-7-boards-page-v2`, dropping `b4af81e`.
+  - Only `ui/src/lib/boardMoves.ts` conflicted. The merged step-1 header comment was kept, and only the
+    ownership-guard bullet was added.
+  - The page uses step 1's `setTaskStatus(..., { reopen })` as merged, and `ui/src/api/tasksWrite.ts` is untouched.
+  - The TIME-4 timer indicator is left as the empty `renderTimerIndicator` hook, so no timer data is in this diff.
+  - Re-run: vitest 21 files / 500 tests passed, tsc clean, build OK. The headless-Chromium checks passed again: no
+    page scroll at 375px, success, 412 rollback, reopen, take-over to Done, a real drag, a foreign drop ignored, and
+    0px shift.
+  - reviewer and ui-reviewer re-verified the re-applied diff. Verdicts are in the task notes on d5821fdd.

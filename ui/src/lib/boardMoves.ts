@@ -177,8 +177,8 @@ export function planMove({ task, from, to, caller, now }: MoveInput): MovePlan {
       return refuse("already_finished", "This task was cancelled. Move it to another column first, then to Done.", "none");
     }
     // Never release a finished task: that is a 409 already_complete (3961c535).
-    // That holds even if a legacy
-    // `/status done` left an owner behind; the next move offers the take-over.
+    // That holds even if a legacy `/status done` left an owner behind; the next
+    // move offers the take-over.
     return {
       kind: "ops",
       ops: [{ kind: "set_status", status: target, reopen: true }],
