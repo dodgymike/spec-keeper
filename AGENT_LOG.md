@@ -9919,3 +9919,36 @@ two lines after the gates.
   (keyset paging), c225ccd8 (copy/import time entries), 608853a4 (membership memo), 6b2ec6ee (billing close of
   another's running entry), 0ebdd19f (/me/timer/stop edges), f62f6694 (did-not-settle alarm), cfd836f3 (HUMAN
   DECISION HD-1/HD-2), 21e9f907 (tags not editable).
+## 2026-11-19 — feature-runner: ACCESS-2 append-only audit_log in the audited change's transaction (task 5bd891e2-b7c9-4839-99b3-604541c31059)
+
+- Branch `agent/access-2-audit-log` (worktree `/mnt/sdb4/mike/mike/source/fr-access2/wt`), based on `main` @ 1e38c91
+  (unchanged at report time, so the single rebase was a no-op). Commits: 1238d84 (schema, helpers, read, tests),
+  5195009 (gate fixes), 187d4b8 (trigger search_path), d312673 (docs + test-only), and this entry.
+- Migration: reservation `migration` = 6 from the server; revision `l6auditlog`, down_revision `k5timeentries`
+  (single head).
+- Surface (storage only): table `audit_log` + trigger `trg_audit_log_append_only`; `app/storage/audit.py`
+  (`new_entry`, `canonical_json`, `forbidden_key`, `parse_scope`); `PostgresBackend._audit_add`,
+  `DynamoBackend._audit_put` (in-transaction helpers); `StorageBackend.list_audit_entries` (read by entity);
+  `AuditEntryDTO`; keys `audit_sk`/`audit_entity_prefix`/`audit_prefix`; DynamoDB `delete_project` ranks `AUDIT#` 3.
+- Chain: spec-keeper (claim by PATCH todo -> in_progress owner feature-runner; reservation; follow-ups; complete),
+  implementer + test-engineer (feature-runner wrote tests/test_audit_log.py; no separate test-engineer agent, the four
+  gates each ran the tests independently on their own DB and DynamoDB port), reviewer, security, data-reviewer,
+  reliability-reviewer (concurrently), documentation.
+  - First pass on 1238d84: reviewer APPROVE (P3s), security APPROVE (P2 F1-F4), data-reviewer APPROVE (P2-1..4),
+    reliability-reviewer CHANGES-REQUESTED (contract F1-F3).
+  - Re-verify on 5195009: all four APPROVE (reliability closed F1-F4). Security raised a new P3 (trigger search_path).
+  - Final edit 187d4b8 re-verified by security and data-reviewer: both APPROVE. d312673 is docs + a test-only
+    assertion (data-reviewer P3), not re-gated.
+- Tests: full suite on both backends (Postgres + DynamoDB Local) at d312673: 3136 passed, 287 skipped, 0 failed.
+  Earlier full run at 1238d84: 3114 passed, 286 skipped. tests/test_audit_log.py: 76 passed, 5 skipped.
+- Consumer surface: no route, status code, field, header, env var or flag (no HTTP surface until BILLING-2/3). The
+  consumer is the next storage implementer: `app/storage/base.py`, pre-existing `StorageBackend` Protocol between the
+  "status intervals" and "time entries and running timers" blocks, added the block headed
+  "# --- audit log (ACCESS-2) ---" with `list_audit_entries`. Also `BOARDS_DEEPDIVE.md` §10 Audit row (key) and
+  §8.1 Access bullet (pointer to the contract).
+- Decision: `DECISIONS.md` 2026-11-19 ACCESS-2 entry (entity-keyed SK, scopes, append-only per backend, actor, snapshots).
+- Follow-ups filed: c3cd9384 (HUMAN DECISION: may a project delete erase money audit history), a01a5866 (per-entity
+  snapshot allow-list), cdff25d2 (`audit` in MONEY_PATH_SEGMENTS), 92578a7a (reserve_number full rollback ->
+  savepoint), 1935b113 (page/cap the read, by-type read, billing-guard tests), 76f47ac6 (copy_backend copies
+  audit_log). Note posted on BILLING-2 17cad3b9 with its obligations (META pinned to public_id, entry per attempt,
+  audit Put last, CCF at audit index -> 503, missing-client parity test, version in snapshots).
