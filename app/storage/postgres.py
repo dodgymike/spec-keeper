@@ -861,10 +861,12 @@ class PostgresBackend:
             if gone is None:
                 still_there = db.session.execute(
                     sa.select(t.c.id).where(key)).first()
-                db.session.rollback()
                 if still_there is not None:
+                    db.session.rollback()
                     raise MemberChanged()
-                return  # already removed by someone else: idempotent no-op
+                # Already removed by someone else: the idempotent no-op, which
+                # still leaves no timer of theirs running here (cfd836f3).
+            self._stop_member_timer(project.id, principal_sub)
             db.session.commit()
             return
         member = db.session.execute(
@@ -875,7 +877,34 @@ class PostgresBackend:
         ).scalar_one_or_none()
         if member is not None:
             db.session.delete(member)
-            db.session.commit()
+            db.session.flush()
+        self._stop_member_timer(project.id, principal_sub)
+        db.session.commit()
+
+    @staticmethod
+    def _stop_member_timer(project_id: int, principal_sub: str) -> int:
+        """cfd836f3: close ``principal_sub``'s running entry in THIS project, in
+        the caller's (the removal's) transaction, AFTER the membership DELETE.
+
+        Ordering is what makes it race-free under READ COMMITTED: a member-
+        checked start (``start_timer(require_member=True)``) takes ``FOR KEY
+        SHARE`` on the membership row first. If the start holds it, the DELETE
+        waits for the start to commit and this statement (a new snapshot) then
+        sees and closes the new entry; if the DELETE holds it, the start's
+        re-check finds the row gone and refuses. H9 allows at most one running
+        entry per person; the row lock skips one a concurrent stop closed."""
+        rows = db.session.execute(
+            sa.select(TimeEntry).where(TimeEntry.project_id == project_id,
+                                       TimeEntry.principal_sub == principal_sub,
+                                       TimeEntry.ended_at.is_(None))
+            .with_for_update().execution_options(populate_existing=True)
+        ).scalars().all()
+        if rows:
+            at = T.now()
+            for row in rows:
+                close_time_entry(row, at)
+            db.session.flush()
+        return len(rows)
 
     def list_projects_for_principal(self, principal_sub: str) -> list[MemberDTO]:
         rows = db.session.execute(
@@ -2414,7 +2443,7 @@ class PostgresBackend:
     def start_timer(self, slug: str, task_pubid: str, *, principal_sub: str,
                     actor_kind: str, principal_label=None, source: str = "manual",
                     switch: bool = False, idempotency_key=None,
-                    serialize=None) -> IdempotentOutcome:
+                    serialize=None, require_member: bool = False) -> IdempotentOutcome:
         project = self._te_project(slug)
         sub = T.require_principal(principal_sub)
         T.require_human(actor_kind)
@@ -2429,6 +2458,21 @@ class PostgresBackend:
             existing = lookup_idempotent(pid, endpoint, idempotency_key)
             if existing is not None:
                 return _replay(existing)
+        if require_member:
+            # cfd836f3: the start is conditional on the membership, in THIS
+            # transaction. FOR KEY SHARE conflicts with a removal's DELETE
+            # (not with a role UPDATE), and it is taken FIRST, before the task
+            # row, so a removal (membership row, then running entries) can
+            # never wait in a cycle with a start (membership, task, entry).
+            member = db.session.execute(
+                sa.select(ProjectMember.id).where(
+                    ProjectMember.project_id == pid,
+                    ProjectMember.principal_sub == sub)
+                .with_for_update(key_share=True)
+            ).first()
+            if member is None:
+                db.session.rollback()
+                raise NotFound(f"Project '{slug}' not found.")
         # Bounded like DynamoDB (parity, reviewer P2): one racer wins each
         # round. Relies on READ COMMITTED (the default; nothing here sets
         # another level): after a lost unique-index race the re-read must see

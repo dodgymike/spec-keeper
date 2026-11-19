@@ -812,12 +812,22 @@ _NO_PERSON = ("Time tracking needs a signed-in person (a verified Cognito user);
               "API keys and open mode carry no identity.")
 
 
+#: cfd836f3: own-time endpoints whose global group gate is ``read`` although
+#: they are a POST. ``POST /me/timer/stop`` only ever CLOSES the caller's own
+#: running entry (never starts one, never touches anyone else's), so a person
+#: moved to ``spec-readers`` is never left with a timer they cannot stop. The
+#: human check and the verified sub below still apply in full.
+_OWN_TIME_READ_GATE_ENDPOINTS = frozenset({"timers.MyTimerStop"})
+
+
 def _require_own_time_access() -> str:
     """Gate the current request as an own-time request. Returns the verified sub."""
     from .storage.errors import InvalidInput
     from .storage.timers import require_principal
 
     perm = _money_perm_for_method(request.method)
+    if request.endpoint in _OWN_TIME_READ_GATE_ENDPOINTS:
+        perm = _PERM_READ
     require_api_key(required=perm)
     sub = (current_identity() or {}).get("sub")
     if not sub:
@@ -836,6 +846,14 @@ def _require_own_time_access() -> str:
         return require_principal(sub)
     except InvalidInput:
         abort(401, message=_NO_PERSON)
+
+
+def caller_is_project_member(slug: str) -> bool:
+    """True iff the VERIFIED caller holds a membership of ``slug`` (any role).
+    cfd836f3: ``/me/timer``, ``/me/timer/stop`` and the ``409 timer_running``
+    show a running entry only in a project the caller is still a member of.
+    May raise ``BackendUnavailable`` (503): never swallow it into a grant."""
+    return _caller_membership(slug) is not None
 
 
 def own_time_sub() -> str:

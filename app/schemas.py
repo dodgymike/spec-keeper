@@ -2151,15 +2151,22 @@ class TimeEntryOut(Schema):
         return getattr(obj, "invoiced_at", None) is not None
 
 
+_HIDDEN_DOC = ("Present (and true) only when your timer runs in a project you are "
+               "no longer a member of (cfd836f3). Nothing about that project is "
+               "shown; POST /me/timer/stop stops it.")
+
+
 class MyTimerOut(Schema):
     running = fields.Nested(TimeEntryOut, allow_none=True, metadata={
         "description": "Your one running timer anywhere in the deployment, or null."})
+    hidden = fields.Bool(metadata={"description": _HIDDEN_DOC})
 
 
 class MyTimerStopOut(Schema):
     stopped = fields.Nested(TimeEntryOut, allow_none=True, metadata={
         "description": "The entry just stopped (or already stopped), or null when "
-                       "no timer was running."})
+                       "no timer was running (or it was hidden)."})
+    hidden = fields.Bool(metadata={"description": _HIDDEN_DOC})
 
 
 class TimerStartIn(Schema):
