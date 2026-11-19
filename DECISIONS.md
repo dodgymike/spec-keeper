@@ -3810,3 +3810,33 @@ the TIME-3 HTTP-layer notes.
   per-person key on every `TE#` item plus a backfill of the auto-timer entries TIME-5 already wrote. That is a storage
   key change and a data migration, not an HTTP change. Also not here: the task title recorded on an entry, and manual
   entries booked to another person by a billing holder.
+## 2026-11-19 — ACCESS-2: the audit log is written inside the audited change's transaction, keyed by entity (task 5bd891e2-b7c9-4839-99b3-604541c31059)
+
+Schema + storage helpers only (`audit_log`, revision `l6auditlog`, reservation `migration` = 6). Nothing writes an
+entry yet; BILLING-2 (rates) is the first writer. Decisions that sharpen `BOARDS_DEEPDIVE.md` §8.1 and §10:
+
+- **No public append method.** An entry is written only by the adapter helpers, inside the audited change's own
+  transaction: Postgres `_audit_add` adds the row to the open session (the caller's commit/rollback decides both);
+  DynamoDB `_audit_put` returns one `Put` for the caller's `TransactWriteItems`. The status-interval pattern, chosen so
+  a change can never commit without its entry or the other way round. The only public method is the read,
+  `list_audit_entries`, which has no guard of its own: callers serve it only behind `require_project_billing`.
+- **DynamoDB key: `AUDIT#<entity_type>#<entity_id>#<at>#<entry_id>`, not the design's `AUDIT#<ts>#<uid>`.** The one read
+  the task needs is "this entity's history"; leading with the timestamp would make it a FilterExpression over every audit
+  item in the project. Leading with the entity makes it one ConsistentRead `begins_with` on the base partition, in the
+  same `(at, public_id)` order Postgres gives. No GSI. A project-wide "all changes by date" read is not served; it would
+  need a GSI and is not asked for.
+- **Scope: a project (`P#<slug>`, `project_id` CASCADE) or a client (`CLIENT#<id>`, `client_id` RESTRICT).** Client-scope
+  rates exist (§8.1), so BILLING-2 needs the client scope without a second migration. Deleting a project removes its
+  entries on both backends (parity with `delete_project`'s partition sweep); DynamoDB readers drop an entry whose
+  `project_public_id` no longer matches META, so a re-created slug inherits nothing.
+- **Append-only, enforced where each backend can.** Neither adapter has an update or delete method. DynamoDB conditions
+  the Put on `attribute_not_exists(PK)`. Postgres adds a `BEFORE UPDATE OR DELETE` row trigger that raises unless the
+  DELETE is the project's cascade (`pg_trigger_depth() > 1`); it stops an application bug, not a database owner.
+  TRUNCATE is not trapped (the test suite's per-test wipe uses it).
+- **Actor is the verified Cognito `sub` only** (a canonical lowercase uuid). Open local mode and `API_KEYS` mode have no
+  person, so they cannot write an audited change; this matches the own-time routes.
+- **Snapshots are JSON objects of allow-listed fields, no floats, 16 KB each.** Money is integer minor units (H6), so a
+  float is refused rather than rounded; integers are bounded to 64 bits. A key naming a credential or an email address
+  (`email`, `password`, `token`, `secret`, ...) is refused, so a careless caller cannot persist PII or a secret for the
+  life of the project. DynamoDB stores the canonical JSON TEXT, not a map, so integers past 2^53 and empty values round
+  -trip exactly and both backends return equal dicts.

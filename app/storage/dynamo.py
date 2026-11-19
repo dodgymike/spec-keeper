@@ -53,6 +53,7 @@ from ..models import (
     TaskStatus,
     TERMINAL_STATUSES,
 )
+from . import audit as AU
 from . import clients as CL
 from . import keys as K
 from . import locks as L
@@ -76,6 +77,7 @@ from .changelog import (CHANGELOG_NAMESPACE, epic_snapshot, project_snapshot,
                         task_snapshot)
 from .dto import (
     AgentDTO,
+    AuditEntryDTO,
     ChainRunDTO,
     ChainStepDTO,
     ChangeDTO,
@@ -4918,6 +4920,84 @@ class DynamoBackend:
         finally:
             L.log_reaped(slug, reaped=reaped)
         return reaped
+
+    # ----- audit log (ACCESS-2) ---------------------------------------- #
+    # Shared rules: app/storage/audit.py; contract: the "audit log" block in
+    # base.py. Item: PK=P#<slug> (or CLIENT#<id>),
+    # SK=AUDIT#<entity_type>#<entity_id>#<at>#<public_id>, no GSI attribute.
+    # Snapshots are stored as their canonical JSON TEXT (not a DynamoDB map):
+    # a map would turn integers into Decimals and drop empty values, and the
+    # text is exactly what was size-checked.
+    def _audit_put(self, entry: AU.AuditEntry, *, slug: str | None = None,
+                   project_public_id: str | None = None,
+                   client_id: str | None = None) -> dict:
+        """ONE ``Put`` action for the caller's own ``TransactWriteItems``, so
+        the change and its entry commit or cancel together. Project scope needs
+        ``slug`` AND the META ``project_public_id`` the caller read (readers drop
+        an entry whose id no longer matches META); client scope needs only
+        ``client_id``. Conditioned on ``attribute_not_exists(PK)``: an entry is
+        never overwritten."""
+        if (slug is None) == (client_id is None):
+            raise InvalidInput("an audit entry belongs to exactly one of a "
+                               "project or a client.")
+        if slug is not None:
+            if not project_public_id:
+                raise InvalidInput("a project audit entry needs the project's public_id.")
+            pk = K.pk(slug)
+            scope = {"scope": AU.SCOPE_PROJECT, "project_public_id": project_public_id}
+        else:
+            pk = K.client_pk(CL.parse_client_id(client_id))
+            scope = {"scope": AU.SCOPE_CLIENT, "client_id": CL.parse_client_id(client_id)}
+        item = {
+            "PK": pk,
+            "SK": K.audit_sk(entry.entity_type, entry.entity_id, entry.at,
+                             entry.public_id),
+            "type": "audit", "public_id": entry.public_id,
+            "entity_type": entry.entity_type, "entity_id": entry.entity_id,
+            "action": entry.action, "actor_sub": entry.actor_sub,
+            "before": entry.before_json, "after": entry.after_json,
+            "at": K.interval_ts(entry.at), **scope,
+        }
+        return {"Put": {"TableName": self.table_name,
+                        "Item": _serialize_for_txn(item),
+                        "ConditionExpression": "attribute_not_exists(PK)"}}
+
+    def list_audit_entries(self, *, project=None, client_id=None, entity_type,
+                           entity_id) -> list[AuditEntryDTO]:
+        kind, ident = AU.parse_scope(project, client_id)
+        AU.require_entity_type(entity_type)
+        if kind == AU.SCOPE_PROJECT:
+            meta = self._get(K.pk(ident), K.project_sk(), consistent=True)
+            if meta is None:
+                raise NotFound(f"Project '{ident}' not found.")
+            pk, pid = K.pk(ident), meta.get("public_id")
+        else:
+            cid = CL.parse_client_id(ident)
+            if self._get(K.client_pk(cid), K.client_sk(), consistent=True) is None:
+                raise NotFound(CL.CLIENT_NOT_FOUND)
+            pk, pid = K.client_pk(cid), None
+        if not AU.entity_id_ok(entity_id):
+            return []
+        rows = self._query(
+            KeyConditionExpression=Key("PK").eq(pk) & Key("SK").begins_with(
+                K.audit_entity_prefix(entity_type, entity_id)),
+            ConsistentRead=True)
+        out = []
+        for it in rows:
+            if it.get("type") != "audit" or it.get("scope") != kind:
+                continue
+            if kind == AU.SCOPE_PROJECT and it.get("project_public_id") != pid:
+                continue  # stranded by an interrupted delete_project
+            out.append(AuditEntryDTO(
+                public_id=it["public_id"],
+                project=ident if kind == AU.SCOPE_PROJECT else None,
+                client_id=ident if kind == AU.SCOPE_CLIENT else None,
+                entity_type=it["entity_type"], entity_id=it["entity_id"],
+                action=it["action"], actor_sub=it["actor_sub"],
+                before=json.loads(it["before"]) if it.get("before") is not None else None,
+                after=json.loads(it["after"]) if it.get("after") is not None else None,
+                at=_dt(it["at"])))
+        return out
 
     # ----- change-log (UI-DELTA) --------------------------------------- #
     def _next_change_seq(self, slug: str) -> int:

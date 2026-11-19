@@ -22,6 +22,7 @@ from typing import Iterable, Iterator, Protocol, runtime_checkable
 
 from .dto import (
     AgentDTO,
+    AuditEntryDTO,
     ChainRunDTO,
     ChainStepDTO,
     ChangeDTO,
@@ -784,6 +785,47 @@ class StorageBackend(Protocol):
     ``public_id`` so history outlives a deleted task. Postgres: the
     ``(project_id, task_public_id, entered_at)`` index; DynamoDB: GSI1
     ``P#<slug>#STTASK#<pubid>``."""
+
+    # --- audit log (ACCESS-2) ---------------------------------------------
+    # Append-only. An entry is WRITTEN only inside the transaction of the change
+    # it records, never through a public append method, so the change and its
+    # entry are all-or-nothing (the status-interval pattern above). The shared
+    # rules are ``app/storage/audit.py``: build the entry with
+    # ``audit.new_entry(actor_sub=<verified sub>, entity_type=..., entity_id=...,
+    # action=..., before=..., after=...)``, then, IN THE SAME TRANSACTION:
+    # * Postgres: ``self._audit_add(entry, project_id=<id>)`` (or
+    #   ``client_id=<clients.id>``) adds the row to the open session; the
+    #   caller's commit/rollback decides both. Never commit in between.
+    # * DynamoDB: append ``self._audit_put(entry, slug=<slug>,
+    #   project_public_id=<META public_id>)`` (or ``client_id=<public_id>``) to
+    #   the SAME ``TransactWriteItems`` as the change. It is ONE extra action
+    #   (a Put conditioned on ``attribute_not_exists(PK)``, so an entry can never
+    #   overwrite another): the caller's own actions stay within 99, and the
+    #   cancellation index of the audit action is the caller's to classify (a
+    #   CCF there is impossible short of a uuid4 collision; treat it as
+    #   retryable, never 412). The Put cannot check its scope: the caller's
+    #   transaction must already condition on the project META / client META it
+    #   writes under (Postgres has the FK; the audited write needs that check
+    #   for itself anyway).
+    # Every audited change writes exactly one entry; an entry never outlives a
+    # rolled-back change and a change never commits without its entry. There is
+    # no update or delete method on either backend (Postgres also refuses a row
+    # UPDATE or direct DELETE with a trigger); deleting a project removes its
+    # entries on both backends. Audit rows are money data: read them only behind
+    # ``require_project_billing`` (H1, ACCESS-11) -- this read has no guard of
+    # its own.
+    def list_audit_entries(self, *, project: str | None = None,
+                           client_id: str | None = None, entity_type: str,
+                           entity_id: str) -> list[AuditEntryDTO]: ...
+    """One entity's audit history in exactly one scope (``project`` slug XOR
+    ``client_id``; both or neither is ``InvalidInput``), ordered by
+    ``(at, public_id)``. ``NotFound`` when the project or client does not
+    exist; ``InvalidInput`` for an unknown ``entity_type``; an ``entity_id``
+    that is not a canonical uuid has no history (``[]``, no oracle). Postgres:
+    the ``(scope, entity_type, entity_id, at)`` index; DynamoDB: one
+    ConsistentRead ``begins_with(keys.audit_entity_prefix(...))`` on the
+    scope's partition, dropping project items whose ``project_public_id`` does
+    not match META (stranded by an interrupted ``delete_project``)."""
 
     # --- time entries and running timers (TIME; declared in TIME-2) -----
     # Implemented on both adapters in TIME-3, with the shared rules in

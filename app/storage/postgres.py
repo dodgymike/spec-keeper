@@ -17,6 +17,7 @@ returned DTO carries server-populated defaults (public_id, timestamps, version).
 from __future__ import annotations
 
 import dataclasses
+import json as _json
 import uuid as _uuid
 from collections.abc import Mapping
 from datetime import timedelta
@@ -33,6 +34,7 @@ from ..extensions import db
 from ..idempotency import lookup_idempotent, store_idempotent
 from ..models import (
     Agent,
+    AuditLog,
     ChainRun,
     ChainStep,
     Change,
@@ -81,6 +83,7 @@ from ..services import (
     stop_task_timers,
 )
 from ..specmd import render_spec
+from . import audit as AU
 from . import clients as CL
 from . import locks as L
 from . import reopen as RO
@@ -100,6 +103,7 @@ from .base import (
 from .changelog import epic_snapshot, project_snapshot, task_snapshot
 from .dto import (
     AgentDTO,
+    AuditEntryDTO,
     ChainRunDTO,
     ChainStepDTO,
     ChangeDTO,
@@ -2654,6 +2658,52 @@ class PostgresBackend:
             raise Conflict("This time entry has been invoiced and is locked.")
         db.session.delete(row)
         db.session.commit()
+
+    # ----- audit log (ACCESS-2) -----------------------------------------
+    # Shared rules: app/storage/audit.py; contract: the "audit log" block in
+    # base.py. The write is a helper for the audited change's OWN transaction.
+    @staticmethod
+    def _audit_add(entry: AU.AuditEntry, *, project_id: int | None = None,
+                   client_id: int | None = None) -> None:
+        """Add ``entry`` to the caller's open transaction (no flush, no commit:
+        the caller's commit or rollback decides the change and its entry
+        together). Exactly one of ``project_id``/``client_id`` (row ids)."""
+        if (project_id is None) == (client_id is None):
+            raise InvalidInput("an audit entry belongs to exactly one of a "
+                               "project or a client.")
+        db.session.add(AuditLog(
+            public_id=entry.public_id, project_id=project_id, client_id=client_id,
+            entity_type=entry.entity_type, entity_id=entry.entity_id,
+            action=entry.action, actor_sub=entry.actor_sub,
+            before=(_json.loads(entry.before_json)
+                    if entry.before_json is not None else sa.null()),
+            after=(_json.loads(entry.after_json)
+                   if entry.after_json is not None else sa.null()),
+            at=entry.at))
+
+    def list_audit_entries(self, *, project=None, client_id=None, entity_type,
+                           entity_id) -> list[AuditEntryDTO]:
+        kind, ident = AU.parse_scope(project, client_id)
+        AU.require_entity_type(entity_type)
+        if kind == AU.SCOPE_PROJECT:
+            scope_col, scope_id = AuditLog.project_id, self._project(ident).id
+        else:
+            scope_col, scope_id = AuditLog.client_id, self._client_row(ident).id
+        if not AU.entity_id_ok(entity_id):
+            return []
+        rows = db.session.execute(
+            sa.select(AuditLog).where(scope_col == scope_id,
+                                      AuditLog.entity_type == entity_type,
+                                      AuditLog.entity_id == entity_id)
+            .order_by(AuditLog.at, AuditLog.public_id)
+        ).scalars().all()
+        return [AuditEntryDTO(
+            public_id=str(r.public_id),
+            project=ident if kind == AU.SCOPE_PROJECT else None,
+            client_id=ident if kind == AU.SCOPE_CLIENT else None,
+            entity_type=r.entity_type, entity_id=r.entity_id, action=r.action,
+            actor_sub=r.actor_sub, before=r.before, after=r.after, at=_utc(r.at))
+            for r in rows]
 
     # ----- change-log (UI-DELTA) ---------------------------------------
     def changes_head(self, slug: str) -> int:
