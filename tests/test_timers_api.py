@@ -228,6 +228,7 @@ def test_agents_admins_and_outsiders_get_the_missing_project_404(c, h, slug):
 
 def test_my_timer_refuses_agents_and_needs_a_token(c, h):
     assert c.get("/api/v1/me/timer").status_code == 401
+    assert c.post("/api/v1/me/timer/stop").status_code == 401
     for who in ("agent", "staff_agent"):
         r = c.get("/api/v1/me/timer", headers=h[who])
         assert r.status_code == 403 and b"running" not in r.get_data(), who
@@ -280,6 +281,7 @@ def test_api_keys_mode_has_no_person(backend):
                       headers=hk).status_code == 401
         assert c.get("/api/v1/projects/tk/time-entries", headers=hk).status_code == 401
         assert c.get("/api/v1/me/timer", headers=hk).status_code == 401
+        assert c.post("/api/v1/me/timer/stop", headers=hk).status_code == 401
     finally:
         app._teardown()
 

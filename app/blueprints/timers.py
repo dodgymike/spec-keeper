@@ -177,7 +177,8 @@ class MyTimerStop(MethodView):
         ``{"stopped": null}`` when none runs (idempotent).
 
         No project membership is needed, so it also stops a timer left running
-        in a project you have left or where you are now a reader. It only ever
+        in a project you have left or where your project role is now reader (the
+        global group gate still needs write: a POST). It only ever
         stops the entry ``GET /me/timer`` shows you (stop is keyed on that entry
         id, so it can never stop a timer started after the read)."""
         sub = own_time_sub()
