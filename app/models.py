@@ -1028,6 +1028,133 @@ class TimeEntry(Base):
     )
 
 
+#: What an audit entry can be about (ACCESS-2). BILLING-2 writes ``rate``;
+#: time-entry edits write ``time_entry``. Extend this tuple (and the CHECK, by a
+#: migration) for a new audited entity.
+AUDIT_ENTITY_TYPES = ("rate", "time_entry")
+#: What happened to the entity. ``create`` carries only ``after``, ``delete``
+#: only ``before``, ``update`` both (``ck_audit_log_snapshots``).
+AUDIT_ACTIONS = ("create", "update", "delete")
+#: A canonical lowercase uuid: the only accepted ``audit_log.entity_id``.
+AUDIT_ENTITY_ID_RE = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+
+#: Postgres backstop for "append-only" (ACCESS-2). A row-level UPDATE or DELETE
+#: on ``audit_log`` raises, EXCEPT the ``ON DELETE CASCADE`` from deleting the
+#: entry's PROJECT: a DELETE fired by another trigger (the RI trigger runs it at
+#: depth 2) whose parent project row is already gone (the cascade runs after the
+#: parent delete, so the row is invisible to it). Both are required, so a future
+#: trigger that deletes audit rows of a LIVE project, or any client-scope row,
+#: is still refused. ``projects`` is schema-qualified and ``search_path`` pinned
+#: (``pg_temp`` last), so a session's temporary ``projects`` table cannot shadow
+#: it and fake "parent gone" (security re-verify P3). TRUNCATE fires no row trigger (the test suite's per-test
+#: wipe relies on that). This guards against an application bug, not against a
+#: database owner, who can disable triggers.
+AUDIT_APPEND_ONLY_FUNCTION_SQL = """
+CREATE OR REPLACE FUNCTION audit_log_append_only() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp AS $$
+BEGIN
+    IF TG_OP = 'DELETE' AND pg_trigger_depth() > 1
+       AND OLD.project_id IS NOT NULL
+       AND NOT EXISTS (SELECT 1 FROM public.projects WHERE id = OLD.project_id) THEN
+        RETURN OLD;
+    END IF;
+    RAISE EXCEPTION 'audit_log is append-only'
+        USING ERRCODE = 'check_violation';
+END;
+$$
+"""
+AUDIT_APPEND_ONLY_TRIGGER_SQL = (
+    "CREATE TRIGGER trg_audit_log_append_only BEFORE UPDATE OR DELETE ON audit_log "
+    "FOR EACH ROW EXECUTE FUNCTION audit_log_append_only()"
+)
+
+
+class AuditLog(Base):
+    """One append-only audit entry (ACCESS-2; ``BOARDS_DEEPDIVE.md`` §8.1, §10;
+    decision H6: every rate change is audited).
+
+    Written ONLY inside the transaction of the change it records (the adapter
+    helpers ``_audit_add``/``_audit_put``; the rules are
+    ``app/storage/audit.py``), so a change and its entry commit or roll back
+    together. Nothing updates or deletes a row: there is no such method, and the
+    ``trg_audit_log_append_only`` trigger refuses a row UPDATE or a direct
+    DELETE. Deleting the PROJECT removes its entries (CASCADE), as DynamoDB's
+    ``delete_project`` removes the partition; a client is never hard-deleted,
+    so ``client_id`` is RESTRICT.
+
+    An entry belongs to exactly one scope: a project (``project_id``) or, for
+    client-scope rates, a client (``client_id``). ``actor_sub`` is the VERIFIED
+    Cognito ``sub`` (never a display name or a body field); ``before``/``after``
+    are JSON-object snapshots of allow-listed fields, never floats, never a
+    credential or an email address. ``at`` is the server clock.
+
+    Read by entity only, and only behind the billing guard
+    (``require_project_billing``): audit rows are money data (H1, ACCESS-11).
+
+    DynamoDB twin: ``PK=P#<slug>`` (or ``CLIENT#<id>``),
+    ``SK=AUDIT#<entity_type>#<entity_id>#<at>#<public_id>`` -- one entity's
+    history is one ``begins_with`` range read on the base partition, in the same
+    ``(at, public_id)`` order the two indexes below give Postgres."""
+
+    __tablename__ = "audit_log"
+    __table_args__ = (
+        Index("ix_audit_log_project_entity", "project_id", "entity_type",
+              "entity_id", "at"),
+        Index("ix_audit_log_client_entity", "client_id", "entity_type",
+              "entity_id", "at"),
+        CheckConstraint("num_nonnulls(project_id, client_id) = 1",
+                        name="ck_audit_log_one_scope"),
+        CheckConstraint(
+            "entity_type IN (" + ", ".join(f"'{s}'" for s in AUDIT_ENTITY_TYPES) + ")",
+            name="ck_audit_log_entity_type",
+        ),
+        CheckConstraint(
+            "action IN (" + ", ".join(f"'{s}'" for s in AUDIT_ACTIONS) + ")",
+            name="ck_audit_log_action",
+        ),
+        CheckConstraint(
+            "(before IS NULL) = (action = 'create') "
+            "AND (after IS NULL) = (action = 'delete')",
+            name="ck_audit_log_snapshots",
+        ),
+        CheckConstraint(
+            "(before IS NULL OR jsonb_typeof(before) = 'object') "
+            "AND (after IS NULL OR jsonb_typeof(after) = 'object')",
+            name="ck_audit_log_snapshot_objects",
+        ),
+        CheckConstraint("actor_sub <> '' AND strpos(actor_sub, '#') = 0 "
+                        "AND char_length(actor_sub) <= 256",
+                        name="ck_audit_log_actor"),
+        # The DynamoDB key layer requires a canonical uuid; so does this.
+        CheckConstraint(f"entity_id ~ '{AUDIT_ENTITY_ID_RE}'",
+                        name="ck_audit_log_entity_id"),
+    )
+
+    id: Mapped[int] = mapped_column(sa.BigInteger, primary_key=True)
+    public_id: Mapped[str] = mapped_column(
+        PGUUID(as_uuid=False), default=_uuid, unique=True, nullable=False
+    )
+    project_id: Mapped[int | None] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE")
+    )
+    client_id: Mapped[int | None] = mapped_column(
+        ForeignKey("clients.id", ondelete="RESTRICT")
+    )
+    entity_type: Mapped[str] = mapped_column(sa.Text, nullable=False)
+    entity_id: Mapped[str] = mapped_column(sa.Text, nullable=False)
+    action: Mapped[str] = mapped_column(sa.Text, nullable=False)
+    actor_sub: Mapped[str] = mapped_column(sa.Text, nullable=False)
+    before: Mapped[dict | None] = mapped_column(JSONB)
+    after: Mapped[dict | None] = mapped_column(JSONB)
+    at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True), nullable=False)
+
+
+sa.event.listen(AuditLog.__table__, "after_create",
+                sa.DDL(AUDIT_APPEND_ONLY_FUNCTION_SQL).execute_if(dialect="postgresql"))
+sa.event.listen(AuditLog.__table__, "after_create",
+                sa.DDL(AUDIT_APPEND_ONLY_TRIGGER_SQL).execute_if(dialect="postgresql"))
+
+
 class Decision(Base):
     """ADR-style decision record (replaces DECISIONS.md)."""
 

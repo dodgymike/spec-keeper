@@ -361,6 +361,51 @@ def task_running_prefix() -> str:
     return "TRUN#"
 
 
+# Audit log (ACCESS-2; BOARDS_DEEPDIVE.md §8.1, §10). An entry lives in the
+# partition of its scope -- ``P#<slug>`` for a project, ``CLIENT#<id>`` for a
+# client-scope rate -- at
+#   ``SK=AUDIT#<entity_type>#<entity_id>#<at>#<public_id>``.
+# The design's first sketch was ``AUDIT#<at>#<uid>``; that would make the one
+# read the task needs ("this entity's history") a FilterExpression over every
+# audit item of the project. Leading with the entity makes it ONE
+# ``begins_with(audit_entity_prefix(...))`` range read on the base partition,
+# ConsistentRead, already in ``(at, public_id)`` order -- the order Postgres
+# gives with its ``(scope, entity_type, entity_id, at)`` index plus
+# ``ORDER BY at, public_id``. No GSI attribute: nothing reads audit items
+# across partitions. ``AUDIT#`` shares no prefix with any other SK family under
+# ``P#<slug>`` or ``CLIENT#<id>``, and ``delete_project`` removes it with the
+# partition (the twin of the Postgres CASCADE).
+#
+# ``entity_type`` is one of ``models.AUDIT_ENTITY_TYPES`` (no ``#``) and the
+# entity id and entry id are canonical uuids (``_require_uuid``), so no segment
+# can forge a neighbouring key. ``<at>`` goes through ``interval_ts``
+# (fixed-width UTC), so lexicographic order is chronological order. The item
+# attribute name ``at`` is RESERVED for audit items: no other item type may
+# use it, so a future "audit by date" GSI keyed on ``at`` is sparse by
+# construction and needs no backfill.
+def _require_audit_entity_type(entity_type: str) -> str:
+    from ..models import AUDIT_ENTITY_TYPES
+    if entity_type not in AUDIT_ENTITY_TYPES:
+        raise ValueError("unknown audit entity_type")
+    return entity_type
+
+
+def audit_entity_prefix(entity_type: str, entity_id: str) -> str:
+    """begins_with prefix returning ONE entity's audit history."""
+    return (f"AUDIT#{_require_audit_entity_type(entity_type)}"
+            f"#{_require_uuid(entity_id)}#")
+
+
+def audit_sk(entity_type: str, entity_id: str, at: datetime, entry_id: str) -> str:
+    return (f"{audit_entity_prefix(entity_type, entity_id)}{interval_ts(at)}"
+            f"#{_require_uuid(entry_id)}")
+
+
+def audit_prefix() -> str:
+    """begins_with prefix returning a partition's whole audit collection."""
+    return "AUDIT#"
+
+
 def event_sk(ts: str, uid: str) -> str:
     return f"EVT#{ts}#{uid}"
 

@@ -262,6 +262,28 @@ class StatusIntervalDTO:
 
 
 @dataclass(frozen=True)
+class AuditEntryDTO:
+    """One append-only audit entry (ACCESS-2). Exactly one of ``project`` (the
+    owning project's slug) and ``client_id`` (a client ``public_id``) is set.
+    ``actor_sub`` is the VERIFIED Cognito ``sub`` of whoever made the change.
+    ``before``/``after`` are the JSON-object snapshots (``None`` when the action
+    has none: ``create`` has no ``before``, ``delete`` no ``after``). ``at`` is
+    the server clock, aware UTC. Audit entries are money data: serve them only
+    behind the billing guard (H1, ACCESS-11). Built identically by both
+    adapters."""
+    public_id: str
+    project: str | None
+    client_id: str | None
+    entity_type: str
+    entity_id: str
+    action: str
+    actor_sub: str
+    before: dict | None
+    after: dict | None
+    at: datetime
+
+
+@dataclass(frozen=True)
 class TimeEntryDTO:
     """One span of a person's time on a task (TIME-2). ``ended_at`` is ``None``
     while the timer runs. ``task_pubid`` is the stable task pointer and outlives
