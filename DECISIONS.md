@@ -3737,3 +3737,14 @@ That entry is left as written; this one supersedes its "a grantor-made grant giv
 - **Rollout consequence, accepted by the human:** `spec-humans` had 0 members in production when this was decided, so
   after deploy nobody holds billing until the `spec-humans` backfill runs. Nobody held billing in production before
   either, so nothing is lost.
+
+## 2026-11-19 — 10a2e14f: marking a user human is a human-only, never-self act (403)
+
+- **Decision:** `POST /admin/users/{u}/approve` with `"human": true` requires `caller_is_human()` and a caller that is
+  not the target. Both refusals are **403**, not 404: the route is public and the caller has passed the `spec-admins`
+  gate, so a 404 hides nothing and would misread as "user not found"; 403 is the endpoint's existing permission
+  refusal. The human check runs before any Cognito call. API_KEYS refuses; open local mode allows.
+- **Bootstrap:** with `spec-humans` empty nobody can mark anyone through the API. That is intended; the first humans
+  come from the operator-run `scripts/backfill_humans.py` under the operator's own AWS credentials.
+- **Why:** follows the human decision of 2026-11-19 (7dd9ba19) that admin agents never hold billing; without this an
+  admin agent could mark itself human and so satisfy every billing check.

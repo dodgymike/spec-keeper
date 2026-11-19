@@ -50,9 +50,10 @@ Auth is evaluated per request with a precedence ladder (`app/helpers.require_api
 
    `spec-humans` is the **only** human-vs-agent signal. Never decide "human" from the
    `@agents.spec-server.internal` e-mail suffix: e-mail is user-writable, and the suffix does
-   not appear in the access token. Only an admin can add the marker, via
-   `POST /admin/users/{username}/approve` with `"human": true` (see "Admin: user lifecycle"), or
-   the one-off `scripts/backfill_humans.py`. Agent enrolment never adds it. A user cannot add
+   not appear in the access token. Through the API, only a human `spec-admins` caller, and never
+   for itself, can add the marker, via `POST /admin/users/{username}/approve` with
+   `"human": true` (see "Admin: user lifecycle"). Out of band, whoever holds Cognito-admin AWS
+   credentials can add it, e.g. with the one-off `scripts/backfill_humans.py`. Agent enrolment never adds it. A user cannot add
    itself, because Cognito group membership is admin-API-only. `caller_is_human()` returns the
    following in each auth mode:
    - Cognito JWT: true only if the verified token's groups contain the marker.
@@ -136,7 +137,8 @@ never human, which changes nothing because billing was already denied there.
 in production at the time of the decision. That loses nothing, because nobody held billing in
 production before the change either. To give a person billing, add them to `spec-humans` as
 well as granting the membership: use the backfill for people who are already approved, or
-`POST /admin/users/{u}/approve` with `"human": true`. A group change reaches the caller's
+`POST /admin/users/{u}/approve` with `"human": true`, called by a human admin for someone
+other than themselves (10a2e14f). A group change reaches the caller's
 access token on the next sign-in or token refresh. A removal from `spec-humans` takes effect
 only when the caller's current access token expires (up to 1 hour). A global sign-out stops
 the user getting a NEW token with the old groups, but it does not invalidate one already
@@ -145,10 +147,11 @@ billing at once, also remove the project membership (`DELETE /projects/{slug}/me
 or re-post it with a role other than `manager` and `billing: false`. A `manager` holds billing
 whatever its `billing` flag says, so re-posting a manager with `billing: false` revokes
 nothing. The membership is read from storage on every request, on both backends. On DynamoDB
-the change can take about a second to apply, because that read is eventually consistent. **Known gap (follow-up
-10a2e14f):** the rule is only as strong as who can add the marker. Today `approve` with
-`"human": true` is gated only by `spec-admins`, so any admin, an admin agent included, can
-mark any user human, itself included.
+the change can take about a second to apply, because that read is eventually consistent. **The gap that let an admin agent mark
+users human is closed (10a2e14f):** `approve` with `"human": true` now needs a caller who is
+both a `spec-admins` member and human, and who is not the target, so an admin agent cannot
+mark anyone human and nobody can mark themselves through the API. See "Admin: user lifecycle" for the
+responses and the bootstrap.
 
 **Changing a task held by another owner** (`release`, `status`, `PATCH`; otherwise 409 `lease_not_held`): members
 with role `admin` or `manager`, and global `spec-admins`, may; `staff` and `writer` may not.
@@ -1712,17 +1715,38 @@ dashboard's Users panel sends it (after a confirm), and its Agents panel does no
 false because this same endpoint re-grants an unblocked agent, so omitting the field can never
 mark an agent human. The marker is added before the permission group, and the call is
 idempotent: if it 500s, repeat it. A failure in between leaves the user marked but still
-`pending`. The other responses:
+`pending`. `human: true` also needs the caller to be a person, not only a `spec-admins`
+member. The other responses:
+- `human: true` returns **403** ("Only a person can mark a user human: ...") if the caller is
+  not human (`caller_is_human()`: the `spec-humans` group in the verified access token). This is
+  checked before any Cognito call and nothing changes, so an admin agent can never mark anyone
+  human. In `API_KEYS` mode the caller has no identity, so `human: true` is always 403. In the
+  open local mode (no Cognito, no `API_KEYS`) it is allowed, as `caller_is_human()` is True there.
+- `human: true` returns **403** ("You cannot mark yourself human...") if the caller is the
+  target, matched on the verified username or sub. Nothing changes.
+- `human` false or omitted is unchanged: an admin agent can still re-grant an unblocked agent.
 - `group` cannot name the marker (422).
 - `human: true` returns **409** if the user's e-mail is not verified. Humans arrive verified;
   an account that rewrote its own e-mail has lost verification.
 - `human: true` returns **503** if the marker group does not exist in the pool yet. Nothing
   is changed; apply the Terraform first.
 - If `AUTH_GROUP_HUMAN` is misconfigured to a permission group, `human: true` returns 500 and
-  adds nothing.
+  adds nothing, but only in open mode. Under JWT nobody is human then, so it is 403.
+- Bootstrap: while `spec-humans` is empty nobody can pass the human check, by design. The first
+  humans come from the operator-run `scripts/backfill_humans.py` (a dry-run unless `--apply`),
+  using the operator's own AWS credentials (Cognito admin API), never through this endpoint. A
+  group change reaches the token on the next sign-in or refresh, so the operator just backfilled
+  must sign in again before approving others. The backfill marks only users who are already
+  approved (in a permission group) and enabled: it skips pending and blocked users. So if the
+  first person is pending or blocked, first have any admin (an agent will do) `unblock` them if
+  needed and `approve` them **without** `human`, then run the backfill with `--apply`, then
+  have them sign in again. Every re-run re-marks every approved, verified non-agent, including
+  one whose marker was removed on purpose.
 
 Block and reject strip the marker together with the permission groups. To correct a wrongly
-marked account, block it, unblock it, and re-approve it.
+marked account, block it, unblock it, and re-approve it. The removal reaches the server only when
+the user's current access token expires (up to 1 hour): tokens are validated offline against the
+Cognito JWKS, so until then a blocked human admin can still mark others human.
 
 ```bash
 curl -s -H 'Authorization: Bearer <admin-token>' -H 'Content-Type: application/json' \

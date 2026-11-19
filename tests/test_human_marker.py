@@ -4,7 +4,8 @@ Covers:
   * ``app.helpers.caller_is_human`` in every auth mode (JWT / API_KEYS / open),
     reading ONLY the verified token's ``cognito:groups``;
   * ``POST /api/v1/admin/users/<u>/approve`` adds the marker only with
-    ``human: true`` (default false), marker first, never via ``group``;
+    ``human: true`` (default false), marker first, never via ``group``; and
+    ``human: true`` only from a HUMAN caller, never for itself (10a2e14f);
   * agent enrolment (``/agent-enrollments/redeem``) never adds the marker,
     including the re-enroll path;
   * ``scripts/backfill_humans.py`` classification against a fake roster, its
@@ -194,6 +195,151 @@ def test_approve_human_requires_admin(cognito_app, rsa_key, _patch_jwks, fake_co
     )
     assert r.status_code == 403
     assert "spec-humans" not in fake_cognito.users[tau.CALLER_USERNAME]["groups"]
+
+
+# --------------------------------------------------------------------------- #
+# human: true is human-only, and never self (10a2e14f)
+# --------------------------------------------------------------------------- #
+def _approve(app, username, body, tok=None, headers=None):
+    hdrs = dict(headers or {})
+    if tok is not None:
+        hdrs.update(tau._auth(tok))
+    return app.test_client().post(
+        f"/api/v1/admin/users/{username}/approve", json=body, headers=hdrs
+    )
+
+
+def test_admin_agent_cannot_mark_another_user_human(cognito_app, rsa_key, _patch_jwks,
+                                                     fake_cognito):
+    """spec-admins without spec-humans (an admin AGENT) is refused, 403, no write."""
+    _add_person(fake_cognito, "h@x.io")
+    tok = tau._mint(rsa_key, groups=["spec-admins"])
+    r = _approve(cognito_app, "h@x.io", {"human": True}, tok)
+    assert r.status_code == 403
+    assert "spec-humans" in r.get_json()["message"]
+    assert fake_cognito.users["h@x.io"]["groups"] == set()
+    assert fake_cognito.calls == []
+
+
+def test_admin_agent_cannot_mark_itself_human(cognito_app, rsa_key, _patch_jwks,
+                                              fake_cognito):
+    """The headline gap: an admin agent marking ITSELF human (then holding billing)."""
+    fake_cognito.add_user(tau.CALLER_USERNAME, email=tau.CALLER_USERNAME,
+                          sub=tau.CALLER_SUB, groups=["spec-admins"])
+    fake_cognito.users[tau.CALLER_USERNAME]["attributes"]["email_verified"] = "true"
+    tok = tau._mint(rsa_key, groups=["spec-admins"])
+    r = _approve(cognito_app, tau.CALLER_USERNAME, {"human": True}, tok)
+    assert r.status_code == 403
+    assert fake_cognito.users[tau.CALLER_USERNAME]["groups"] == {"spec-admins"}
+    assert fake_cognito.calls == []
+
+
+def test_non_human_refusal_happens_before_any_cognito_call(cognito_app, rsa_key,
+                                                           _patch_jwks, monkeypatch):
+    """Fail closed early: a refused caller never reaches the pool (no read either)."""
+    from app.blueprints import admin as admin_bp
+
+    def _boom(cfg):
+        raise AssertionError("Cognito must not be touched for a non-human caller")
+    monkeypatch.setattr(admin_bp, "_cognito_client", _boom)
+    tok = tau._mint(rsa_key, groups=["spec-admins"])
+    assert _approve(cognito_app, "anyone@x.io", {"human": True}, tok).status_code == 403
+
+
+def test_human_claim_in_body_or_header_is_ignored(cognito_app, rsa_key, _patch_jwks,
+                                                  fake_cognito):
+    _add_person(fake_cognito, "h@x.io")
+    tok = tau._mint(rsa_key, groups=["spec-admins"])
+    r = _approve(cognito_app, "h@x.io", {"human": True}, tok,
+                 headers={"X-Human": "1", "X-Cognito-Groups": "spec-humans"})
+    assert r.status_code == 403
+    assert fake_cognito.users["h@x.io"]["groups"] == set()
+
+
+def test_human_admin_can_mark_another_user_human(cognito_app, rsa_key, _patch_jwks,
+                                                 fake_cognito):
+    _add_person(fake_cognito, "h@x.io")
+    tok = tau._mint(rsa_key, groups=["spec-admins", "spec-humans"])
+    r = _approve(cognito_app, "h@x.io", {"human": True}, tok)
+    assert r.status_code == 204
+    assert fake_cognito.users["h@x.io"]["groups"] == {"spec-readers", "spec-humans"}
+
+
+def test_human_admin_cannot_mark_itself_human_by_username(cognito_app, rsa_key,
+                                                          _patch_jwks, fake_cognito):
+    fake_cognito.add_user(tau.CALLER_USERNAME, email=tau.CALLER_USERNAME,
+                          sub=tau.CALLER_SUB, groups=["spec-admins"])
+    fake_cognito.users[tau.CALLER_USERNAME]["attributes"]["email_verified"] = "true"
+    tok = tau._mint(rsa_key, groups=["spec-admins", "spec-humans"])
+    r = _approve(cognito_app, tau.CALLER_USERNAME, {"human": True}, tok)
+    assert r.status_code == 403
+    assert fake_cognito.calls == []
+
+
+def test_human_admin_cannot_mark_itself_human_by_sub_alias(cognito_app, rsa_key,
+                                                           _patch_jwks, fake_cognito):
+    """Self is matched on the immutable sub too, not only the path username."""
+    fake_cognito.add_user("alias@x.io", email="alias@x.io", sub=tau.CALLER_SUB,
+                          groups=["spec-admins"])
+    fake_cognito.users["alias@x.io"]["attributes"]["email_verified"] = "true"
+    tok = tau._mint(rsa_key, groups=["spec-admins", "spec-humans"])
+    r = _approve(cognito_app, "alias@x.io", {"human": True}, tok)
+    assert r.status_code == 403
+    assert fake_cognito.calls == []
+
+
+def test_self_check_precedes_the_unverified_email_409(cognito_app, rsa_key, _patch_jwks,
+                                                      fake_cognito):
+    """Self is refused as a permission failure (403), not the e-mail 409."""
+    fake_cognito.add_user(tau.CALLER_USERNAME, email=tau.CALLER_USERNAME,
+                          sub=tau.CALLER_SUB, groups=["spec-admins"])
+    fake_cognito.users[tau.CALLER_USERNAME]["attributes"]["email_verified"] = "false"
+    tok = tau._mint(rsa_key, groups=["spec-admins", "spec-humans"])
+    r = _approve(cognito_app, tau.CALLER_USERNAME, {"human": True}, tok)
+    assert r.status_code == 403
+    assert fake_cognito.calls == []
+
+
+def test_admin_agent_regrant_without_human_still_works(cognito_app, rsa_key, _patch_jwks,
+                                                      fake_cognito):
+    """The gate is on human: true only; the agent re-grant path is unchanged."""
+    fake_cognito.add_user("bot@x.io", email="bot@x.io", groups=[])
+    tok = tau._mint(rsa_key, groups=["spec-admins"])
+    r = _approve(cognito_app, "bot@x.io", {"group": "spec-writers"}, tok)
+    assert r.status_code == 204
+    assert fake_cognito.users["bot@x.io"]["groups"] == {"spec-writers"}
+
+
+def test_misconfigured_marker_under_jwt_refuses_with_403(fake_cognito, rsa_key,
+                                                         _patch_jwks):
+    """AUTH_GROUP_HUMAN naming a permission group: nobody is human, so 403, no write."""
+    _add_person(fake_cognito, "h@x.io")
+    app = tau._app(COGNITO_USER_POOL_ID=tau.POOL_ID, COGNITO_ISSUER=tau.ISSUER,
+                   COGNITO_JWKS_URI=tau.JWKS_URI, COGNITO_AUDIENCE=[tau.AUDIENCE],
+                   AUTH_GROUP_HUMAN="spec-admins")
+    tok = tau._mint(rsa_key, groups=["spec-admins"])
+    r = _approve(app, "h@x.io", {"human": True}, tok)
+    assert r.status_code == 403
+    assert fake_cognito.calls == []
+
+
+def test_api_keys_mode_refuses_human_true(fake_cognito):
+    """A shared key carries no identity: human: true is refused, human: false is not."""
+    _add_person(fake_cognito, "h@x.io")
+    app = tau._app(COGNITO_USER_POOL_ID=tau.POOL_ID, API_KEYS=["k"])
+    hdr = {"Authorization": "Bearer k"}
+    assert _approve(app, "h@x.io", {"human": True}, headers=hdr).status_code == 403
+    assert fake_cognito.calls == []
+    assert _approve(app, "h@x.io", {}, headers=hdr).status_code == 204
+    assert fake_cognito.users["h@x.io"]["groups"] == {"spec-readers"}
+
+
+def test_open_mode_allows_human_true(fake_cognito):
+    """Open local mode: caller_is_human() is True there, so the mark is allowed."""
+    _add_person(fake_cognito, "h@x.io")
+    app = tau._app(COGNITO_USER_POOL_ID=tau.POOL_ID)
+    assert _approve(app, "h@x.io", {"human": True}).status_code == 204
+    assert "spec-humans" in fake_cognito.users["h@x.io"]["groups"]
 
 
 # --------------------------------------------------------------------------- #

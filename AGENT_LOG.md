@@ -9798,3 +9798,49 @@ two lines after the gates.
     includes "**After this deploys, nobody holds billing until the `spec-humans` backfill runs**".
   - The existing marker-group table row for `spec-humans`: "...and **required by every billing check**".
   - `README.md`, the existing `AUTH_GROUP_HUMAN` env row: "every billing check requires it (7dd9ba19 ...)".
+
+## 2026-11-19 — feature-runner — 10a2e14f: approve with `human: true` is human-only and never self
+
+- **Task (one sentence):** `POST /admin/users/{u}/approve` with `"human": true` now requires a HUMAN caller
+  (`caller_is_human()`, the `spec-humans` group in the verified token) who is not the target, so an admin agent can no
+  longer mark anyone, itself included, human and so reach billing (closes the gap left by 7dd9ba19).
+- **Task id:** `10a2e14f-0d76-49bf-8be2-f98ceb2f9f55` (P1). Claimed by spec-keeper (PATCH owner=feature-runner,
+  status=in_progress, v1 -> v2). **Branch:** `agent/approve-human-requires-human-10a2e14f`, started from 7dd9ba19
+  (`7b49c31`) and rebased once onto `main` after it landed.
+- **Change:** `app/blueprints/admin.py` `ApproveUser.post`: right after `require_api_key(admin)` and before any Cognito
+  call, `human: true` with `not caller_is_human()` -> **403**; after the target read, `_caller_is_target` (verified
+  username or sub) -> **403**, before the misconfig 500, the unverified-email 409 and any write. `human` false/omitted
+  is unchanged (admin agents still re-grant agents). API_KEYS mode refuses (no identity); open local mode allows, as
+  `caller_is_human()` does. `app/schemas.py` `AdminApproveIn.human` description (OpenAPI) states the rule. No UI change:
+  the Users panel already shows the server's 403 message in its status line (`useRowAction` -> `ActionMessage`).
+- **403 vs 404 (put to security, which agreed):** the route is public in `/openapi.json` and the caller already passed
+  the `spec-admins` gate, so 404 hides nothing; 403 is what this endpoint already returns for every other permission
+  failure; a 404 would read as "user not found" in the dashboard. The 403 fires before the target lookup, so it does
+  not reveal whether the user exists.
+- **Bootstrap:** while `spec-humans` is empty nobody passes, by design. The bootstrap is the operator-run
+  `scripts/backfill_humans.py` with the operator's own AWS credentials; it only marks approved, enabled users, so a
+  pending/blocked first person is unblocked and approved WITHOUT human first, then backfilled, then signs in again.
+- **Tests:** 12 new tests in `tests/test_human_marker.py` (admin agent on another user and on itself, refusal before
+  any Cognito call, body/header humanity ignored, human admin on another user, human admin on itself by username, by
+  sub alias, and ahead of the unverified-email 409, agent re-grant without human, misconfigured marker under JWT ->
+  403, API_KEYS, open mode). Narrow slice `test_human_marker.py` + `test_admin_users.py` on both backends: 82 passed.
+  Full suite with `TEST_BACKENDS=postgres,dynamodb` on private containers, after the rebase onto `main` (8578853):
+  2948 passed, 279 skipped, 0 failed.
+- **Gates (spawned concurrently; every verdict re-verified on the final edit):**
+  - reviewer: APPROVE (nit "is True there" fixed; suggested self-before-409 test added). Re-verify: APPROVE.
+  - security: APPROVE, agreed 403 over 404 (two P2 doc wording nits fixed). Re-verify: APPROVE.
+  - reliability-reviewer: CHANGES-REQUESTED, docs only (bootstrap for a pending/blocked first human; README
+    `AUTH_GROUP_HUMAN` row still said 500 and "an admin adds it"; token-lag sentence). All fixed. Re-verify: APPROVE.
+  - data-reviewer not required (no storage-layer change); ui-reviewer not required (no UI change).
+- **Consumer surface:**
+  - `AGENTS_API.md` → "Admin: user lifecycle" → "Approve a pending user", under the existing list "The other
+    responses:", added: "`human: true` returns **403** ("Only a person can mark a user human: ...") if the caller is
+    not human ...", the self 403 bullet, and the "Bootstrap:" bullet.
+  - `AGENTS_API.md` → "Authentication" marker paragraph: "Through the API, only a human `spec-admins` caller, and never
+    for itself, can add the marker"; the billing-roles paragraph's "Known gap (follow-up 10a2e14f)" replaced by "The
+    gap ... is closed (10a2e14f)".
+  - `README.md` → configuration table, existing `AUTH_GROUP_HUMAN` row, and the admin-users paragraph.
+- **Follow-ups filed (spec-keeper):** 03c5723f (P2, admin agent can steer who is marked: invite confused deputy, and
+  review the backfill dry-run list), 87d95ddd (P2, alarm on out-of-band `AdminAddUserToGroup` into `spec-humans`),
+  04c59eb4 (P3, specific 403 message when `AUTH_GROUP_HUMAN` is misconfigured), 1ab741ed (P3, backfill skip-reason
+  wording).
