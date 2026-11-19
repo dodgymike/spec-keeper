@@ -2142,6 +2142,12 @@ class MyTimerOut(Schema):
         "description": "Your one running timer anywhere in the deployment, or null."})
 
 
+class MyTimerStopOut(Schema):
+    stopped = fields.Nested(TimeEntryOut, allow_none=True, metadata={
+        "description": "The entry just stopped (or already stopped), or null when "
+                       "no timer was running."})
+
+
 class TimerStartIn(Schema):
     switch = fields.Bool(load_default=False, metadata={
         "description": "When your timer runs on ANOTHER task: stop it and start "

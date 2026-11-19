@@ -160,9 +160,16 @@ def test_start_honours_idempotency_key(c, h, slug):
     b = c.post(f"/api/v1/projects/{slug}/tasks/{t1}/timer", json={}, headers=hk)
     assert a.status_code == b.status_code == 201
     assert a.get_json()["id"] == b.get_json()["id"]
+    assert b.headers["ETag"] == a.headers["ETag"]  # the replay carries it too
     # The key is scoped by person and task: another task is a real start (409).
     assert c.post(f"/api/v1/projects/{slug}/tasks/{t2}/timer", json={},
                   headers=hk).status_code == 409
+    # Another person sending the same key gets their OWN entry, never a replay.
+    other = c.post(f"/api/v1/projects/{slug}/tasks/{t1}/timer", json={},
+                   headers={**h["staff2"], "Idempotency-Key": "k-1"})
+    assert other.status_code == 201
+    assert other.get_json()["principal_sub"] == STAFF2
+    assert other.get_json()["id"] != a.get_json()["id"]
 
 
 def test_stop_is_own_only_and_idempotent(c, h, slug):
@@ -234,6 +241,32 @@ def test_reader_member_reads_own_but_cannot_start(c, h, slug):
 
 
 @pytest.mark.parametrize("backend", _BACKENDS)
+def test_open_mode_has_no_person(backend):
+    app = _build(backend, enforced=False, cognito=False)
+    try:
+        c = app.test_client()
+        assert c.post("/api/v1/projects", json={"slug": "to", "name": "T"}).status_code == 201
+        t = c.post("/api/v1/projects/to/tasks", json={"title": "t"}).get_json()["public_id"]
+        assert c.post(f"/api/v1/projects/to/tasks/{t}/timer", json={}).status_code == 401
+        assert c.get("/api/v1/projects/to/time-entries").status_code == 401
+        assert c.get("/api/v1/me/timer").status_code == 401
+        assert c.post("/api/v1/me/timer/stop").status_code == 401
+    finally:
+        app._teardown()
+
+
+def test_guard_fails_closed_when_membership_cannot_be_read(tapp, c, h, slug, monkeypatch):
+    from app.storage.errors import BackendUnavailable
+    task = _task(c, h, slug)
+
+    def boom(*a, **kw):
+        raise BackendUnavailable("down")
+    monkeypatch.setattr(tapp.storage, "get_membership", boom)
+    assert _start(c, h, slug, task).status_code == 503
+    assert c.get(f"/api/v1/projects/{slug}/time-entries", headers=h["staff"]).status_code == 503
+
+
+@pytest.mark.parametrize("backend", _BACKENDS)
 def test_api_keys_mode_has_no_person(backend):
     app = _build(backend, enforced=False, cognito=False, api_keys=["k1"])
     try:
@@ -288,9 +321,45 @@ def test_list_range_is_bounded_and_paginated(c, h, slug):
     assert c.get(url, query_string=naive, headers=h["staff"]).status_code == 422
     p1 = c.get(f"{url}?limit=2", headers=h["staff"])
     assert [e["id"] for e in p1.get_json()] == ids[:2]
-    assert p1.headers["X-Has-More"] == "true" and "offset=2" in p1.headers["Link"]
-    p2 = c.get(f"{url}?limit=2&offset=2", headers=h["staff"])
+    assert p1.headers["X-Has-More"] == "true"
+    # Follow Link verbatim (clients never compute the offset).
+    nxt = p1.headers["Link"].split(">")[0].lstrip("<")
+    p2 = c.get(nxt, headers=h["staff"])
+    assert p2.status_code == 200, p2.get_json()
     assert [e["id"] for e in p2.get_json()] == ids[2:] and p2.headers["X-Has-More"] == "false"
+
+
+def test_same_start_time_orders_by_id_on_both_lists(c, h, slug):
+    task = _task(c, h, slug)
+    s = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(hours=5)
+    url = f"/api/v1/projects/{slug}/time-entries"
+    ids = []
+    for _ in range(3):
+        r = c.post(url, headers=h["staff"], json={
+            "task_id": task, "started_at": s.isoformat(),
+            "ended_at": (s + timedelta(minutes=1)).isoformat()})
+        assert r.status_code == 201
+        ids.append(r.get_json()["id"])
+    assert [e["id"] for e in c.get(url, headers=h["staff"]).get_json()] == sorted(ids)
+    assert [e["id"] for e in c.get(f"{url}?task_id={task}",
+                                   headers=h["staff"]).get_json()] == sorted(ids)
+
+
+def test_deleted_tasks_entries_stay_listable_by_uuid(c, h, slug):
+    task = _task(c, h, slug)
+    e = _manual(c, h, slug, task)
+    assert c.delete(f"/api/v1/projects/{slug}/tasks/{task}",
+                    headers=h["manager"]).status_code in (200, 204)
+    rows = c.get(f"/api/v1/projects/{slug}/time-entries?task_id={task}",
+                 headers=h["staff"]).get_json()
+    assert [r["id"] for r in rows] == [e["id"]]
+
+
+def test_principal_filter_is_validated_on_both_list_paths(c, h, slug):
+    task = _task(c, h, slug)
+    url = f"/api/v1/projects/{slug}/time-entries"
+    for q in ("principal_sub=a%23b", f"principal_sub=a%23b&task_id={task}"):
+        assert c.get(f"{url}?{q}", headers=h["manager"]).status_code == 422, q
 
 
 # --------------------------------------------------------------------------- #
@@ -352,10 +421,10 @@ def test_deleting_my_running_entry_frees_my_timer(c, h, slug):
     assert _start(c, h, slug, task).status_code == 201
 
 
-def test_my_timer_survives_leaving_the_project(c, h, slug):
+def test_my_timer_survives_leaving_the_project_and_can_be_stopped(c, h, slug):
     """Human decision 2026-11-16: your own time stays yours after you leave.
-    The running entry is still shown to you by ``/me/timer``; the project routes
-    then answer you like a non-member."""
+    The running entry is still shown to you by ``/me/timer`` and stopped by
+    ``/me/timer/stop``; the project routes then answer you like a non-member."""
     task = _task(c, h, slug)
     e = _start(c, h, slug, task).get_json()
     assert c.delete(f"/api/v1/projects/{slug}/members/{STAFF}",
@@ -363,3 +432,24 @@ def test_my_timer_survives_leaving_the_project(c, h, slug):
     assert c.get("/api/v1/me/timer", headers=h["staff"]).get_json()["running"]["id"] == e["id"]
     assert c.get(f"/api/v1/projects/{slug}/time-entries",
                  headers=h["staff"]).status_code == 404
+    assert c.post(f"/api/v1/projects/{slug}/time-entries/{e['id']}/stop",
+                  headers=h["staff"]).status_code == 404
+    r = c.post("/api/v1/me/timer/stop", headers=h["staff"])
+    assert r.status_code == 200
+    stopped = r.get_json()["stopped"]
+    assert stopped["id"] == e["id"] and stopped["ended_at"] is not None
+    assert c.get("/api/v1/me/timer", headers=h["staff"]).get_json() == {"running": None}
+    assert c.post("/api/v1/me/timer/stop", headers=h["staff"]).get_json() == {"stopped": None}
+
+
+def test_me_timer_stop_touches_only_my_timer(c, h, slug):
+    t1, t2 = _task(c, h, slug), _task(c, h, slug)
+    mine = _start(c, h, slug, t1).get_json()
+    theirs = _start(c, h, slug, t2, who="staff2").get_json()
+    # A billing manager stopping "their" timer stops nothing of anyone else's.
+    assert c.post("/api/v1/me/timer/stop", headers=h["manager"]).get_json() == {"stopped": None}
+    assert c.post("/api/v1/me/timer/stop", headers=h["staff"]).get_json()["stopped"]["id"] == mine["id"]
+    assert c.get("/api/v1/me/timer", headers=h["staff2"]).get_json()["running"]["id"] == theirs["id"]
+    for who in ("agent", "staff_agent"):
+        r = c.post("/api/v1/me/timer/stop", headers=h[who])
+        assert r.status_code == 403 and b"stopped" not in r.get_data()

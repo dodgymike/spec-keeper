@@ -323,7 +323,8 @@ def _assert_every_own_time_route_denies(app, c, h, slug, rsa_key):
                 for who in non_human:
                     r = send(url, callers[who])
                     assert r.status_code == 403, (rule.rule, method, who)
-                    assert b"running" not in r.get_data(), (rule.rule, method, who)
+                    for leak in (b"running", b"stopped", b"principal_sub"):
+                        assert leak not in r.get_data(), (rule.rule, method, who)
                 continue
             missing = send(_url(rule, ghost), h["grantor"])
             assert missing.status_code == 404, (rule.rule, method)
@@ -387,6 +388,11 @@ def test_every_money_route_in_the_app_is_guarded_and_project_scoped(backend):
         slugless = {r.rule for r in rules if "/projects/<slug>" not in r.rule}
         assert slugless == _SLUGLESS_OWN_TIME_RULES, slugless
         assert all(_is_listed_own_time(app, r) for r in rules if r.rule in slugless)
+        # The own-time rules are exact too: every rule of a listed blueprint.
+        own_bps = {r.rule for r in app.url_map.iter_rules()
+                   if r.endpoint.rpartition(".")[0] in _OWN_TIME_BLUEPRINTS}
+        assert own_bps == _OWN_TIME_RULES, own_bps
+        assert {r.rule for r in rules if _is_listed_own_time(app, r)} == _OWN_TIME_RULES
     finally:
         app._teardown()
 
@@ -476,14 +482,8 @@ def test_no_existing_route_is_a_money_route_today(backend):
     It also proves the word matcher has no false positive on today's routes."""
     app = _build(backend)
     try:
-        assert sorted(r.rule for r in _money_rules(app, include_probes=False)) == sorted([
-            # TIME-4 (own-time guard, see _OWN_TIME_BLUEPRINTS).
-            "/api/v1/me/timer",
-            "/api/v1/projects/<slug>/tasks/<task_id>/timer",
-            "/api/v1/projects/<slug>/time-entries",
-            "/api/v1/projects/<slug>/time-entries/<entry_id>",
-            "/api/v1/projects/<slug>/time-entries/<entry_id>/stop",
-        ])
+        # TIME-4: the own-time routes (see _OWN_TIME_RULES); nothing else yet.
+        assert {r.rule for r in _money_rules(app, include_probes=False)} == _OWN_TIME_RULES
     finally:
         app._teardown()
 
@@ -520,7 +520,19 @@ _OWN_TIME_BLUEPRINTS = frozenset({"timers"})
 #: The only money-word routes allowed without ``<slug>``: they serve the
 #: verified caller's own data and nothing else (``GET /me/timer``: the caller's
 #: one running timer, H9). Exact: the structural walk fails on any drift.
-_SLUGLESS_OWN_TIME_RULES = frozenset({"/api/v1/me/timer"})
+_SLUGLESS_OWN_TIME_RULES = frozenset({"/api/v1/me/timer", "/api/v1/me/timer/stop"})
+#: EVERY route the own-time blueprints may carry, exactly. A route added to a
+#: listed blueprint inherits "any human member, no billing", so it must be added
+#: here on purpose, and that edit needs the security gate (a billing route
+#: belongs on a ``guard_money_blueprint`` blueprint instead).
+_OWN_TIME_RULES = frozenset({
+    "/api/v1/me/timer",
+    "/api/v1/me/timer/stop",
+    "/api/v1/projects/<slug>/tasks/<task_id>/timer",
+    "/api/v1/projects/<slug>/time-entries",
+    "/api/v1/projects/<slug>/time-entries/<entry_id>",
+    "/api/v1/projects/<slug>/time-entries/<entry_id>/stop",
+})
 
 
 def test_every_blueprint_is_classified_money_or_not(backend):

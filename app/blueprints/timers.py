@@ -3,6 +3,7 @@
   * ``POST   /projects/{slug}/tasks/{task}/timer``          start MY timer on a task
   * ``POST   /projects/{slug}/time-entries/{id}/stop``      stop MY running entry
   * ``GET    /me/timer``                                    MY running timer, any project
+  * ``POST   /me/timer/stop``                               stop MY running timer, any project
   * ``GET    /projects/{slug}/time-entries``                list (mine; everyone's with billing)
   * ``POST   /projects/{slug}/time-entries``                a finished entry, by hand
   * ``GET/PATCH/DELETE /projects/{slug}/time-entries/{id}`` one entry (mine; anyone's with billing)
@@ -19,8 +20,8 @@ else's entries need billing on the project (``caller_has_project_billing``,
 missing-project 404, and another person's entry id answers exactly as a missing
 one. Stop only ever stops the caller's own entry, even for a billing holder.
 
-``/me/timer`` has no slug, so no project membership can be checked: it returns
-only the caller's own running entry (H9: one per person, deployment-wide), from
+``/me/timer`` (and ``/me/timer/stop``) have no slug, so no project membership
+can be checked: they read and stop only the caller's own running entry (H9: one per person, deployment-wide), from
 whatever project it is in, including one the caller has since left (the same
 own-entries-only rule). It shows nothing a ``409 timer_running`` would not.
 
@@ -50,6 +51,7 @@ from ..schemas import (
     TIME_LIST_DEFAULT_DAYS,
     TIME_LIST_MAX_DAYS,
     MyTimerOut,
+    MyTimerStopOut,
     TimeEntryCreateIn,
     TimeEntryOut,
     TimeEntryPatchIn,
@@ -138,7 +140,9 @@ class TimerStart(MethodView):
             principal_label=_label(), switch=data["switch"],
             idempotency_key=idempotency_key_from_request(), serialize=_dump)
         if out.replay_body is not None:
-            return jsonify(out.replay_body), out.replay_status
+            headers = ({"ETag": f'"v{out.replay_body["version"]}"'}
+                       if isinstance(out.replay_body.get("version"), int) else {})
+            return jsonify(out.replay_body), out.replay_status, headers
         entry = out.result
         return T.capped(entry), (201 if entry.is_new else 200), _etag(entry)
 
@@ -165,6 +169,26 @@ class MyTimer(MethodView):
         return {"running": T.capped(entry) if entry is not None else None}
 
 
+@blp.route("/me/timer/stop")
+class MyTimerStop(MethodView):
+    @blp.response(200, MyTimerStopOut)
+    def post(self):
+        """Stop YOUR running timer, wherever it runs: ``{"stopped": entry}``, or
+        ``{"stopped": null}`` when none runs (idempotent).
+
+        No project membership is needed, so it also stops a timer left running
+        in a project you have left or where you are now a reader. It only ever
+        stops the entry ``GET /me/timer`` shows you (stop is keyed on that entry
+        id, so it can never stop a timer started after the read)."""
+        sub = own_time_sub()
+        running = current_app.storage.get_running_timer(sub)
+        if running is None:
+            return {"stopped": None}
+        entry = current_app.storage.stop_timer(running.project, running.public_id,
+                                               principal_sub=sub)
+        return {"stopped": T.capped(entry)}
+
+
 @blp.route("/projects/<slug>/time-entries")
 class TimeEntries(MethodView):
     @blp.arguments(TimeEntryQuery, location="query")
@@ -181,6 +205,8 @@ class TimeEntries(MethodView):
         if end - start > timedelta(days=TIME_LIST_MAX_DAYS):
             abort(422, message=f"The range may span at most {TIME_LIST_MAX_DAYS} days.")
         who = flt.get("principal_sub")
+        if who is not None:
+            who = T.require_principal(who)  # 422 for a non-uuid, on both list paths
         if not caller_has_project_billing(slug):
             if who is not None and who != sub:
                 raise NotFound(f"Project '{slug}' not found.")
