@@ -186,6 +186,14 @@ def _note_dto(n) -> NoteDTO:
     return NoteDTO(author=n.author, body=n.body, created_at=n.created_at)
 
 
+def _clock_fields(t: Task) -> dict:
+    """STATUSLOG-3: the task's status clock as a response shows it (the shared
+    read rule, ``status_clock.read_clock``; DynamoDB builds it the same way)."""
+    at, secs = SC.read_clock(t.status, t.status_entered_at,
+                             t.status_entered_status, t.status_seconds)
+    return {"status_entered_at": at, "status_seconds": secs}
+
+
 def _task_dto(t: Task) -> TaskDTO:
     return TaskDTO(
         public_id=t.public_id, display_id=t.display_id, key=t.key,
@@ -199,6 +207,7 @@ def _task_dto(t: Task) -> TaskDTO:
         commits=[_commit_dto(c) for c in t.commits],
         notes=[_note_dto(n) for n in t.notes],
         created_at=t.created_at, updated_at=t.updated_at, completed_at=t.completed_at,
+        **_clock_fields(t),
     )
 
 
@@ -241,6 +250,7 @@ def _task_core_dto(t: Task) -> TaskDTO:
         jira_issue_key=t.jira_issue_key, jira_sync_error=t.jira_sync_error,
         tags=[tag.key for tag in t.tags], commits=[], notes=[],
         created_at=t.created_at, updated_at=t.updated_at, completed_at=t.completed_at,
+        **_clock_fields(t),
     )
 
 

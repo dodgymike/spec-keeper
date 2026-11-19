@@ -750,6 +750,18 @@ _FIELD_ALLOW_LIST = {
     # tests/test_clients_api.py::test_portal_settings_only_for_billing.
     "ProjectClientOut.portal_settings",
     "ClientPortalSettingsOut.show_hours", "ClientPortalSettingsOut.show_amounts",
+    # STATUSLOG-3: the TASK's wall-clock time in each status, summed over every
+    # actor -- never per person, never billable hours (those are time entries,
+    # TIME-4). Same audience as the task's own status/updated_at. A per-PERSON
+    # time-in-status aggregate would be a money report and is NOT allowed here.
+    # Caveats (security gate): on a task one person alone ever worked it collapses
+    # to that person's time; under H7 a status rate times it is an amount, so any
+    # report that multiplies it must be billing-gated; and it must stay off the
+    # CLIENT-6 ClientTaskOut (79d91fd4) unless H3 "hours" is enabled. NOTE: the
+    # field walk cannot see per-person time built from TWO TIMESTAMPS PLUS AN
+    # ACTOR (status-history intervals); that is stripped by
+    # app/blueprints/tasks.py:_redact_actors, tested in test_status_history_api.
+    "TaskOut.status_seconds", "TaskListOut.status_seconds",
 }
 
 

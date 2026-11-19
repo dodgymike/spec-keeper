@@ -42,7 +42,7 @@ import json
 import logging
 import uuid
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 
 from ..models import TaskStatus
 from .dto import StatusIntervalDTO
@@ -183,6 +183,37 @@ def transition(*, project: str, task_pubid: str, epic_key: str | None,
     return ClockUpdate(status_entered_at=start, status_entered_status=to,
                        status_seconds=secs if secs is not None else {},
                        interval=interval)
+
+
+def read_clock(status, entered_at, entered_status,
+               seconds) -> tuple[datetime | None, dict | None]:
+    """The READ side (STATUSLOG-3): ``(status_entered_at, status_seconds)`` as a
+    task response shows them, from the three stored clock fields. Both adapters
+    build their ``TaskDTO`` through this, so the rule has one implementation.
+
+    * ``status_entered_at`` (aware UTC) is shown only when the clock is timing
+      the task's CURRENT status (``status_entered_status == status``). A
+      mismatched clock (a status written without the clock, e.g. by an older
+      Lambda after a rollback; an import restarts the clock) is timing a
+      status the task has left, so it reads as ``None``, not a wrong answer.
+    * ``status_seconds`` is the stored map of cumulative CLOSED whole seconds per
+      status (each interval floored, then summed), or ``None`` when no clock was
+      ever written. The open interval is not in it.
+    * A clock this code cannot parse degrades to ``(None, None)``, never a 500:
+      the same "degrade, never fail" rule ``transition`` applies."""
+    # Runs on EVERY task response (list pages included), so nothing a stored
+    # value can hold may escape: ArithmeticError covers OverflowError (a
+    # year-1/9999 offset in astimezone, int(inf) from a JSONB 1e400) and
+    # decimal.InvalidOperation (a huge DynamoDB number). Callers pass RAW
+    # stored values; conversion happens in here, inside the guard.
+    try:
+        at, ent, secs = _parse_clock(entered_at, entered_status, seconds)
+        current = TaskStatus(status)
+        if at is None or ent != current:
+            return None, secs
+        return at.astimezone(timezone.utc), secs
+    except (ValueError, TypeError, AttributeError, ArithmeticError):
+        return None, None
 
 
 def reset(status, now: datetime) -> ClockUpdate:

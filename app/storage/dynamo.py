@@ -1821,7 +1821,19 @@ class DynamoBackend:
             created_at=_dt(base.get("created_at")),
             updated_at=_dt(base.get("updated_at")),
             completed_at=_dt(base.get("completed_at")),
+            **self._clock_fields(base),
         )
+
+    @staticmethod
+    def _clock_fields(base) -> dict:
+        """STATUSLOG-3: the item's status clock as a response shows it (the
+        shared read rule, ``status_clock.read_clock``; Postgres builds it the
+        same way). RAW attributes in, Decimals included (no ``_pyify``, which
+        can raise on a huge number): the reader converts and degrades."""
+        at, secs = SC.read_clock(base["status"], base.get("status_entered_at"),
+                                 base.get("status_entered_status"),
+                                 base.get("status_seconds"))
+        return {"status_entered_at": at, "status_seconds": secs}
 
     def _written_dto(self, slug, written) -> TaskDTO:
         """The response DTO for a task item THIS call just wrote (0047dc1e).
