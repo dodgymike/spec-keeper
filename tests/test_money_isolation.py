@@ -764,23 +764,26 @@ def _schema_classes():
 
     import app.schemas  # noqa: F401  (register every app schema)
 
-    seen, stack = [], list(marshmallow.Schema.__subclasses__())
+    seen, ids, stack = [], set(), list(marshmallow.Schema.__subclasses__())
     while stack:
         cls = stack.pop()
         stack.extend(cls.__subclasses__())
+        if id(cls) in ids:  # multiple inheritance reaches a class twice
+            continue
+        ids.add(id(cls))
         if cls.__module__.startswith("app.") and not _superseded(cls):
             seen.append(cls)
     return seen
 
 
 def _superseded(cls) -> bool:
-    """True for a class an ``importlib.reload`` replaced (tests/test_admin_users.py
-    reloads ``app.schemas``): its module now binds that name to a NEWER class,
-    and the stale one still subclasses the stale ``BillingGatedSchema``. A class
-    its module does not bind at all is kept, never skipped."""
-    import sys
-    current = getattr(sys.modules.get(cls.__module__), cls.__name__, None)
-    return current is not None and current is not cls
+    """True only for a class left behind by an ``importlib.reload`` of
+    ``app.schemas`` (tests/test_admin_users.py does one): its MRO holds a STALE
+    ``BillingGatedSchema``, which no live class can subclass. Stale classes
+    without the gate are kept; they judge the same as their live copies."""
+    base = schemas.BillingGatedSchema
+    return any(b.__module__ == base.__module__ and b.__qualname__ == base.__qualname__
+               and b is not base for b in cls.__mro__)
 
 
 def _schema_fields():
@@ -788,16 +791,34 @@ def _schema_fields():
             for name in getattr(cls, "_declared_fields", {})}
 
 
+#: Class attributes every Schema subclass gets from Python, ``abc`` or
+#: marshmallow's metaclass, plus ``Meta``. Anything else a gated schema defines
+#: that ``Schema`` also has is an override of the dump machinery.
+_SCHEMA_BOOKKEEPING = frozenset({
+    "Meta", "opts", "_declared_fields", "_hooks", "_abc_impl",
+    "__abstractmethods__", "__dict__", "__doc__", "__module__", "__weakref__",
+})
+
+
+def _shadowed_schema_attrs(cls) -> set:
+    base = schemas.BillingGatedSchema
+    return {n for k in cls.__mro__ if k not in Schema.__mro__
+            for n in vars(k) if hasattr(Schema, n)} - _SCHEMA_BOOKKEEPING - (
+        {"_strip_money_fields"} if cls is base else set())
+
+
 def _strip_is_intact(cls) -> bool:
     """``cls`` runs the base strip hook, and nothing can undo or pre-empt it: the
-    hook is not overridden (an undecorated override drops it), ``dump`` is not
-    overridden, and it is the ONLY ``post_dump`` (marshmallow orders hooks by
-    name, so another one could copy a money value before the strip)."""
+    hook is not overridden (an undecorated override drops it), no ``Schema``
+    attribute is shadowed (``dump``, ``_serialize``, ``_invoke_dump_processors``,
+    ``get_attribute``, ``__init__``, ...), and it is the ONLY ``post_dump``
+    (marshmallow orders hooks by name, so another one could copy a money value
+    before the strip)."""
     base = schemas.BillingGatedSchema
     hooks = getattr(cls, "_hooks", {}).get("post_dump", [])
     return (issubclass(cls, base)
             and cls._strip_money_fields is base._strip_money_fields
-            and cls.dump is Schema.dump
+            and not _shadowed_schema_attrs(cls)
             and [h[0] for h in hooks] == ["_strip_money_fields"])
 
 
@@ -833,7 +854,7 @@ def _money_field_violations(classes, allow):
                 false_markers.append(qual)
             elif named and not _is_effectively_marked(cls, field) and qual not in allow:
                 unmarked.append(qual)
-    return sorted(unmarked), sorted(false_markers)
+    return sorted(set(unmarked)), sorted(set(false_markers))
 
 
 def test_no_serializer_field_is_named_like_money_outside_the_allow_list():
@@ -900,18 +921,84 @@ def test_tripwire_rejects_unmarked_and_falsely_marked_money_fields():
         def dump(self, obj, *, many=None):
             return dict(obj)
 
+    class SerializeOverride(schemas.BillingGatedSchema):
+        amount = schemas.money_field(fields.Int(dump_only=True))
+
+        def _serialize(self, obj, *, many=False):
+            out = super()._serialize(obj, many=many)
+            out["copy"] = obj["amount"]
+            return out
+
+    class ProcessorOverride(schemas.BillingGatedSchema):
+        amount = schemas.money_field(fields.Int(dump_only=True))
+
+        def _invoke_dump_processors(self, tag, data, *, many, original_data=None):
+            return data
+
+    class AttributeOverride(schemas.BillingGatedSchema):
+        other = fields.Int(dump_only=True)
+        amount = schemas.money_field(fields.Int(dump_only=True))
+
+        def get_attribute(self, obj, attr, default):
+            return obj["amount"]
+
+    class InitOverride(schemas.BillingGatedSchema):
+        amount = schemas.money_field(fields.Int(dump_only=True))
+
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            self.dump_fields["amount"].metadata.pop(schemas.MONEY_FIELD_FLAG)
+
     classes = [Unmarked, PlainSchema, Loadable, Marked, Alias, Override, EarlyHook,
-               DumpOverride]
+               DumpOverride, SerializeOverride, ProcessorOverride, AttributeOverride,
+               InitOverride]
     assert _money_field_violations(classes, set()) == (
         ["Alias.x", "Alias.y", "Unmarked.hourly_rate"],
-        ["DumpOverride.amount", "EarlyHook.amount", "Loadable.amount",
-         "Override.amount", "PlainSchema.amount"])
+        ["AttributeOverride.amount", "DumpOverride.amount", "EarlyHook.amount",
+         "InitOverride.amount", "Loadable.amount", "Override.amount",
+         "PlainSchema.amount", "ProcessorOverride.amount", "SerializeOverride.amount"])
     assert _money_field_violations(classes, {"Unmarked.hourly_rate", "Alias.x",
                                              "Alias.y"})[0] == []
     assert _money_field_violations([Marked], set()) == ([], [])
     # The probes really do leak, so the tripwire is what stops them.
     assert Override().dump({"amount": 5}) == {"amount": 5}
     assert EarlyHook().dump({"amount": 5}) == {"copy": 5}
+    assert SerializeOverride().dump({"amount": 5}) == {"copy": 5}
+    assert ProcessorOverride().dump({"amount": 5}) == {"amount": 5}
+    assert AttributeOverride().dump({"amount": 5}) == {"other": 5}
+    assert InitOverride().dump({"amount": 5}) == {"amount": 5}
+
+
+def test_reload_skip_never_hides_a_live_class():
+    """``_superseded`` skips only classes on a STALE gate: a live class that its
+    module rebinds, or a nested class sharing a module-level name, is walked."""
+    import sys
+    import types
+
+    mod = types.ModuleType("app.zz_probe_4410")
+    sys.modules[mod.__name__] = mod
+    try:
+        exec(
+            "from marshmallow import Schema, fields\n"
+            "class Leaky(Schema):\n    amount = fields.Int(dump_only=True)\n"
+            "LIVE = Leaky\n"
+            "class Leaky(Schema):\n    name = fields.Str()\n"
+            "class Inner(Schema):\n    name = fields.Str()\n"
+            "class Holder:\n"
+            "    class Inner(Schema):\n        hourly_rate = fields.Int(dump_only=True)\n",
+            mod.__dict__)
+        walked = [c for c in _schema_classes() if c.__module__ == mod.__name__]
+        assert mod.LIVE in walked and mod.Holder.Inner in walked
+        unmarked = _money_field_violations(walked, set())[0]
+        assert unmarked == ["Inner.hourly_rate", "Leaky.amount"]
+    finally:
+        # The probe classes live on in Schema.__subclasses__(); move them out of
+        # "app." so no later walk sees them.
+        for obj in (mod.__dict__.get("LIVE"), mod.__dict__.get("Leaky"),
+                    mod.__dict__.get("Inner"), getattr(mod.__dict__.get("Holder"), "Inner", None)):
+            if obj is not None:
+                obj.__module__ = "tests.gone_probe_4410"
+        del sys.modules[mod.__name__]
 
 
 def test_every_app_billing_gated_schema_keeps_the_strip_intact():
