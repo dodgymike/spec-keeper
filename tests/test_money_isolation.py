@@ -48,7 +48,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from flask import Flask, jsonify
 from flask.views import MethodView
 from flask_smorest import Blueprint
-from marshmallow import Schema, fields
+from marshmallow import Schema, fields, post_dump
 
 from app import helpers, schemas
 from tests.test_membership_roles import (
@@ -768,9 +768,19 @@ def _schema_classes():
     while stack:
         cls = stack.pop()
         stack.extend(cls.__subclasses__())
-        if cls.__module__.startswith("app."):
+        if cls.__module__.startswith("app.") and not _superseded(cls):
             seen.append(cls)
     return seen
+
+
+def _superseded(cls) -> bool:
+    """True for a class an ``importlib.reload`` replaced (tests/test_admin_users.py
+    reloads ``app.schemas``): its module now binds that name to a NEWER class,
+    and the stale one still subclasses the stale ``BillingGatedSchema``. A class
+    its module does not bind at all is kept, never skipped."""
+    import sys
+    current = getattr(sys.modules.get(cls.__module__), cls.__name__, None)
+    return current is not None and current is not cls
 
 
 def _schema_fields():
@@ -778,12 +788,37 @@ def _schema_fields():
             for name in getattr(cls, "_declared_fields", {})}
 
 
+def _strip_is_intact(cls) -> bool:
+    """``cls`` runs the base strip hook, and nothing can undo or pre-empt it: the
+    hook is not overridden (an undecorated override drops it), ``dump`` is not
+    overridden, and it is the ONLY ``post_dump`` (marshmallow orders hooks by
+    name, so another one could copy a money value before the strip)."""
+    base = schemas.BillingGatedSchema
+    hooks = getattr(cls, "_hooks", {}).get("post_dump", [])
+    return (issubclass(cls, base)
+            and cls._strip_money_fields is base._strip_money_fields
+            and cls.dump is Schema.dump
+            and [h[0] for h in hooks] == ["_strip_money_fields"])
+
+
 def _is_effectively_marked(cls, field) -> bool:
     """A ``money_field`` counts only where the strip hook really runs: a
-    ``dump_only`` field declared on a ``BillingGatedSchema`` subclass. A marker
-    on a loadable field, or on a plain ``Schema``, is a false promise."""
+    ``dump_only`` field declared on an intact ``BillingGatedSchema`` subclass. A
+    marker on a loadable field, a plain ``Schema``, or a schema that overrides
+    or pre-empts the hook is a false promise."""
     return (schemas.is_money_field(field) and field.dump_only
-            and issubclass(cls, schemas.BillingGatedSchema))
+            and _strip_is_intact(cls))
+
+
+def _money_names(name, field) -> set:
+    """Money words in the declared name, the ``attribute`` it reads and the
+    ``data_key`` it emits, so an alias cannot rename money past the tripwire."""
+    words = set()
+    for n in (name, field.attribute, field.data_key):
+        if isinstance(n, str):
+            for part in n.split("."):
+                words |= set(helpers._segment_tokens(part))
+    return words & _MONEY_FIELD_WORDS
 
 
 def _money_field_violations(classes, allow):
@@ -793,7 +828,7 @@ def _money_field_violations(classes, allow):
     for cls in classes:
         for name, field in getattr(cls, "_declared_fields", {}).items():
             qual = f"{cls.__name__}.{name}"
-            named = set(helpers._segment_tokens(name)) & _MONEY_FIELD_WORDS
+            named = _money_names(name, field)
             if schemas.is_money_field(field) and not _is_effectively_marked(cls, field):
                 false_markers.append(qual)
             elif named and not _is_effectively_marked(cls, field) and qual not in allow:
@@ -841,11 +876,51 @@ def test_tripwire_rejects_unmarked_and_falsely_marked_money_fields():
         amount = schemas.money_field(fields.Int(dump_only=True))
         minutes = schemas.money_field(fields.Int(dump_only=True, data_key="mins"))
 
-    classes = [Unmarked, PlainSchema, Loadable, Marked]
+    class Alias(schemas.BillingGatedSchema):
+        x = fields.Int(attribute="amount", dump_only=True)
+        y = fields.Int(data_key="cost_copy", dump_only=True)
+
+    class Override(schemas.BillingGatedSchema):
+        amount = schemas.money_field(fields.Int(dump_only=True))
+
+        def _strip_money_fields(self, data, **kwargs):  # drops the hook
+            return data
+
+    class EarlyHook(schemas.BillingGatedSchema):
+        amount = schemas.money_field(fields.Int(dump_only=True))
+
+        @post_dump
+        def _a_copy(self, data, **kwargs):  # runs before the strip
+            data["copy"] = data.get("amount")
+            return data
+
+    class DumpOverride(schemas.BillingGatedSchema):
+        amount = schemas.money_field(fields.Int(dump_only=True))
+
+        def dump(self, obj, *, many=None):
+            return dict(obj)
+
+    classes = [Unmarked, PlainSchema, Loadable, Marked, Alias, Override, EarlyHook,
+               DumpOverride]
     assert _money_field_violations(classes, set()) == (
-        ["Unmarked.hourly_rate"], ["Loadable.amount", "PlainSchema.amount"])
-    assert _money_field_violations(classes, {"Unmarked.hourly_rate"})[0] == []
+        ["Alias.x", "Alias.y", "Unmarked.hourly_rate"],
+        ["DumpOverride.amount", "EarlyHook.amount", "Loadable.amount",
+         "Override.amount", "PlainSchema.amount"])
+    assert _money_field_violations(classes, {"Unmarked.hourly_rate", "Alias.x",
+                                             "Alias.y"})[0] == []
     assert _money_field_violations([Marked], set()) == ([], [])
+    # The probes really do leak, so the tripwire is what stops them.
+    assert Override().dump({"amount": 5}) == {"amount": 5}
+    assert EarlyHook().dump({"amount": 5}) == {"copy": 5}
+
+
+def test_every_app_billing_gated_schema_keeps_the_strip_intact():
+    """Even a gated schema with no marked field of its own (it may be nested,
+    or gain one later) must not override, pre-empt or bypass the hook."""
+    broken = sorted(c.__name__ for c in _schema_classes()
+                    if issubclass(c, schemas.BillingGatedSchema)
+                    and not _strip_is_intact(c))
+    assert broken == []
 
 
 def test_marked_fields_are_published_in_openapi(backend):
@@ -992,3 +1067,16 @@ def test_marked_fields_never_leave_a_slugless_route(app_marked, h):
         assert r.status_code == 200, who
         assert r.get_json() == _WIDGETS_STRIPPED, who
 
+
+
+def test_billing_decision_is_not_shared_across_requests_in_one_app_context(app_marked, h):
+    """``g`` belongs to the app context, which an outer ``app.app_context()``
+    shares across requests: the decision must be cached per REQUEST, or a
+    billing holder's True would reach the next caller."""
+    c = app_marked.test_client()
+    slug = _project(c, h)
+    with app_marked.app_context():
+        r = c.get(f"/api/v1/projects/{slug}/widgets", headers=h["manager"])
+        assert r.get_json()[0].get("unit_price") == 7
+        r = c.get(f"/api/v1/projects/{slug}/widgets", headers=h["staff"])
+        assert r.get_json() == _WIDGETS_STRIPPED

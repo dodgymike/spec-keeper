@@ -224,12 +224,21 @@ class MemberOut(Schema):
 # it only on a ``dump_only`` field of a ``BillingGatedSchema``. A money INPUT
 # field belongs on a money-guarded route (``helpers.guard_money_blueprint``) and
 # an explicit, justified entry in that test's ``_FIELD_ALLOW_LIST``.
+#
+# The marker acts only where a gated schema is DUMPED. It does not reach output
+# built without one: idempotency replay bodies (stored once, replayed to the next
+# caller with the same key), ``EventOut.payload``, ``ChangeOut.snapshot``, the
+# ``export_doc`` / import / ``copy_backend`` documents, or a ``fields.Dict``/
+# ``Raw``/``Method``/``Function`` value. Keep money out of those paths.
 # --------------------------------------------------------------------------- #
 MONEY_FIELD_FLAG = "x-money"
 
 
 def money_field(field: fields.Field) -> fields.Field:
-    """Mark ``field`` as money; returns it. Declare it on a ``BillingGatedSchema``."""
+    """Mark ``field`` as money; returns it. Declare it on a ``BillingGatedSchema``.
+
+    Never ``fields.Pluck`` a marked key: for a caller without billing the key is
+    stripped first, so the pluck raises (a 500, fail-closed, not a leak)."""
     field.metadata[MONEY_FIELD_FLAG] = True
     return field
 
@@ -243,7 +252,10 @@ class BillingGatedSchema(Schema):
 
     The hook is a per-item ``post_dump``, so it runs for every row of a
     ``many=True`` dump and inside every ``fields.Nested`` of this class. It never
-    mutates the schema, so a schema instance shared across requests is safe."""
+    mutates the schema, so a schema instance shared across requests is safe.
+    A subclass must not override the hook or ``dump``, nor add another
+    ``post_dump`` (marshmallow orders hooks by name, so one could copy a value
+    before the strip): ``tests/test_money_isolation.py`` fails if it does."""
 
     @post_dump
     def _strip_money_fields(self, data, **kwargs):

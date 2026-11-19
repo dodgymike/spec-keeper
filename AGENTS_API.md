@@ -246,11 +246,15 @@ route MUST be guarded, or `tests/test_money_isolation.py` fails:
   `BillingGatedSchema` subclass. The marker is published in OpenAPI as `x-money: true`. Its key is
   ABSENT (never null) from the response unless `app.helpers.response_may_carry_money()` is true,
   i.e. the caller has billing on the URL's project (a human with billing membership, no global-admin
-  bypass); the decision is cached once per request. It applies to every row of `many=True` and
+  bypass); the decision is cached once per request (on the request, not `g`). It applies to every row of `many=True` and
   inside `fields.Nested`. A route with no `<slug>`, or a dump outside a request, always strips, and
   a route that dumps another project's rows must not rely on the marker. A storage failure is a
   503, never a silent strip. The test fails a marker on a loadable field or a plain `Schema` (a
-  false marker). Money INPUT fields cannot be marked: put them on a money-guarded route and add a
+  false marker), and any `BillingGatedSchema` that overrides the strip hook or `dump`, or adds
+  another `post_dump`. It also checks a field's `attribute` and `data_key`, not just its name. The
+  marker acts only where a gated schema is dumped, so keep money out of output built without one:
+  idempotency replay bodies, `EventOut.payload`, `ChangeOut.snapshot`, the JSON export/import and
+  `copy_backend` documents, and `fields.Dict`/`Raw`/`Method`/`Function` values. Money INPUT fields cannot be marked: put them on a money-guarded route and add a
   justified allow-list entry (a marked field may not also be on the list).
 - The guard checks billing on the URL's `<slug>` only. A money route must still look its rows up
   scoped to that project, never by a bare id.

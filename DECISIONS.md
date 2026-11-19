@@ -3986,12 +3986,18 @@ checked. CLIENT-3 hand-rolled that promise for `portal_settings`. Task 4410e910-
   manual `schema.dump` (`list_page_response`). It pops keys from the output and never mutates the
   schema, so module-level schema instances shared across requests stay safe.
 - **The decision is `caller_has_project_billing` on the URL's `<slug>`**
-  (`helpers.response_may_carry_money`, cached on `g` once per request). No `<slug>`, or no request
+  (`helpers.response_may_carry_money`, cached once per request on the request itself, not on `g`,
+  which an outer app context shares across requests). No `<slug>`, or no request
   context, strips: fail closed. It decides about the URL's project only; a route dumping another
   project's rows must not rely on it. Storage errors propagate (503); they never grant or strip.
 - **The tripwire checks the marker is effective, not just present.** A money-named field passes only
   if it is marked, `dump_only`, and declared on a `BillingGatedSchema`, or is on the justified
   allow-list. A marker on a loadable field or a plain `Schema` fails, because the hook would never
-  strip it. Money INPUT fields stay a route-guard concern (allow-list entry + money-guarded route).
+  strip it, and so does a gated schema that overrides the hook or `dump` or adds another
+  `post_dump` (security showed each one leaking). Names are checked on `attribute` and `data_key`
+  as well. Money INPUT fields stay a route-guard concern (allow-list entry + money-guarded route).
+- **The marker covers schema dumps only.** Idempotency replay, `EventOut.payload`,
+  `ChangeOut.snapshot`, export/import/`copy_backend` and schemaless fields bypass it; they are
+  documented as places money must not go, and filed as follow-ups for BILLING-2/3.
 - **`portal_settings` migrated to the marker**; its three allow-list entries are gone. Observable
   behaviour is unchanged (`tests/test_clients_api.py::test_portal_settings_only_for_billing`).

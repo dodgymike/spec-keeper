@@ -638,7 +638,7 @@ def response_may_carry_money() -> bool:
     The decision behind ``schemas.BillingGatedSchema``: a field marked with
     ``schemas.money_field`` is dumped only when this is True. It is
     ``caller_has_project_billing`` on the URL's ``<slug>``, computed once per
-    request and cached on ``g``. Fail-closed: False outside a request context
+    request and cached on the request. Fail-closed: False outside a request context
     (a CLI or script dump) and on a route with no ``<slug>`` (no project, so
     nobody can hold billing for it). The decision is about the URL's project:
     a route that dumps another project's rows must not rely on the marker.
@@ -651,7 +651,10 @@ def response_may_carry_money() -> bool:
     slug = (request.view_args or {}).get("slug")
     if not isinstance(slug, str) or not slug:
         return False
-    cache = g.setdefault("_money_visible", {})
+    # Cached on the REQUEST (its WSGI environ), not on ``g``: ``g`` belongs to the
+    # app context, which an outer ``app.app_context()`` shares across requests,
+    # so a ``g`` cache could hand one caller's answer to the next.
+    cache = request.environ.setdefault("spec.money_visible", {})
     if slug not in cache:
         cache[slug] = caller_has_project_billing(slug)
     return cache[slug]
