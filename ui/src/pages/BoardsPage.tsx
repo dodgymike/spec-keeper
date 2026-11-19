@@ -109,9 +109,9 @@ export function formatBoardTime(iso: string): string {
 }
 
 /**
- * Hook for the running-timer indicator (TIME-4). The timer routes are being
- * built in parallel and are NOT called yet; when they land, render the card's
- * indicator here (it sits in the card's actions row).
+ * Hook for the running-timer indicator (TIME-4). The timer routes exist but the
+ * board does not call them yet (task 027b57a5); render the card's indicator
+ * here (it sits in the card's actions row).
  */
 function renderTimerIndicator(_task: Task): ReactNode {
   return null;
@@ -683,7 +683,7 @@ interface CardActionsProps {
   open: boolean;
   onToggle: (open: boolean) => void;
   onPick: (to: OpenBoardStatus) => void;
-  /** The timer indicator slot (TIME-4); null until those routes exist. */
+  /** The timer indicator slot (TIME-4); null until the board calls the timer routes. */
   timer?: ReactNode;
 }
 

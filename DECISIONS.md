@@ -3810,6 +3810,7 @@ the TIME-3 HTTP-layer notes.
   per-person key on every `TE#` item plus a backfill of the auto-timer entries TIME-5 already wrote. That is a storage
   key change and a data migration, not an HTTP change. Also not here: the task title recorded on an entry, and manual
   entries booked to another person by a billing holder.
+
 ## 2026-11-19 — BOARDUI-7: Boards page choices (task d5821fdd-71aa-46a6-8983-7af61d360eca)
 
 Decided by: feature-runner, with reviewer, security and ui-reviewer agreeing (`ui/src/pages/BoardsPage.tsx`,

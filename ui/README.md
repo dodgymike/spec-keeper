@@ -256,7 +256,8 @@ and no "Move to…" buttons. This is cosmetic; the server enforces every write.
 The page has no inline styles, scrolls its columns inside the board rather than
 the page at 375px, and animates the drop highlight only without
 `prefers-reduced-motion`. The card actions row has a slot for the running-timer
-indicator (TIME-4); it renders nothing until those routes exist.
+indicator (TIME-4). It renders nothing: the board does not call the timer routes
+yet (task 027b57a5).
 
 ### Coordination view (LOCK-9)
 

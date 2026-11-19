@@ -9919,6 +9919,7 @@ two lines after the gates.
   (keyset paging), c225ccd8 (copy/import time entries), 608853a4 (membership memo), 6b2ec6ee (billing close of
   another's running entry), 0ebdd19f (/me/timer/stop edges), f62f6694 (did-not-settle alarm), cfd836f3 (HUMAN
   DECISION HD-1/HD-2), 21e9f907 (tags not editable).
+
 ## 2026-11-19 — feature-runner — BOARDUI-7: Boards page (d5821fdd), plus a7d71212 and c2aa40dd
 
 - **Task (one sentence):** add a top-level Boards section (`/boards`, `/boards/:slug`) where writers move a project's
