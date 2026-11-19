@@ -9691,3 +9691,17 @@ two lines after the gates.
   the `POST /clients/{client_id}/archive` entry now reads "(idempotent, 200; an archive racing a concurrent attach
   waits for it on both backends and returns 200: if the attach committed first the client stays attached, if the
   archive did the attach is the 404; only sustained contention on DynamoDB returns a retry-safe 503)".
+## 2026-11-17 — deep-diver — isolation access audit (b405a9ac), read-only
+
+- **Task:** who loses access under `PROJECT_ISOLATION_ENFORCED`? Read-only audit; no flag, membership or Cognito
+  changes were made.
+- **Output:** `ISOLATION_AUDIT_DEEPDIVE.md`.
+- **Headline:** the flag is already `true` on the live Lambda, set by ISO-6 `3875307` on 2026-07-22.
+  - 0 membership 403s on writes in 30 days of access logs.
+  - 26 label-attributed (principal, project) pairs. These are not evidenced as real lockouts.
+  - 252 group-only pairs; recommended role: none.
+  - 0 projects without a non-admin member.
+  - Proposed backfill is conditional and was not executed.
+- **Chain:** the doc is investigation output only, with no code change. Reviewer and security were skipped because
+  there is no app-code diff.
+- **Consumer surface:** none. No route, field, flag or env var was added.
