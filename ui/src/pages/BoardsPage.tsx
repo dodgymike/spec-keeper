@@ -219,6 +219,10 @@ export function BoardsPage() {
   const [busy, setBusy] = useState<ReadonlySet<string>>(() => new Set());
   const busyRef = useRef<Set<string>>(new Set());
   const [pending, setPending] = useState<PendingMove | null>(null);
+  // Two copies of the latest message: `shown` is the visible line (never
+  // emptied, so the board does not jump), `announcement` feeds the screen-reader
+  // live regions (cleared then set, so a repeated message is read again).
+  const [shown, setShown] = useState<Announcement>({ text: "", urgent: false });
   const [announcement, setAnnouncement] = useState<Announcement>({ text: "", urgent: false });
   const [forcedReadOnly, setForcedReadOnly] = useState(false);
   const [openMenu, setOpenMenu] = useState<string | null>(null);
@@ -304,6 +308,7 @@ export function BoardsPage() {
   useEffect(() => () => clearTimeout(announceTimer.current), []);
   const announce = useCallback((text: string, urgent = false) => {
     clearTimeout(announceTimer.current);
+    setShown({ text, urgent });
     setAnnouncement({ text: "", urgent: false });
     announceTimer.current = setTimeout(() => setAnnouncement({ text, urgent }), 50);
   }, []);
@@ -543,12 +548,19 @@ export function BoardsPage() {
         </div>
       </header>
 
-      {/* Always mounted, so screen readers announce the text when it changes. */}
-      <p className="boards-page__message" role="status" aria-live="polite">
+      {/* Live regions: screen-reader only and always mounted, so the text is
+          announced when it changes. The visible line below mirrors them. */}
+      <p className="sr-only" role="status" aria-live="polite">
         {announcement.urgent ? "" : announcement.text}
       </p>
-      <p className="boards-page__message boards-page__message--urgent" role="alert">
+      <p className="sr-only" role="alert">
         {announcement.urgent ? announcement.text : ""}
+      </p>
+      <p
+        className={shown.urgent ? "boards-page__message boards-page__message--urgent" : "boards-page__message"}
+        aria-hidden="true"
+      >
+        {shown.text}
       </p>
       <p className="boards-page__refresh-error" role="status">
         {state.status === "ready" && state.refreshFailed ? "Couldn't refresh the board. Showing what was loaded last." : ""}
