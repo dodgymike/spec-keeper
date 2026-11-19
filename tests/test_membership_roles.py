@@ -9,6 +9,9 @@ exists in code today:
 * staff and manager: read and write a project as a writer would, never admin;
 * billing: held by manager or an explicit grant, never by a global admin (with no
   membership, or with an admin membership), and denied in API_KEYS mode;
+* billing needs a HUMAN caller (the ``spec-humans`` marker, 7dd9ba19): a member
+  whose stored membership holds billing is still denied without the marker, so
+  no grant, a grantor's included, lets an agent hold billing;
 * managers manage staff members of THEIR projects only, never another role, never
   billing, and never another project;
 * manager/billing grants need ``BILLING_GRANTOR_SUBS``, so an admin token
@@ -48,6 +51,10 @@ JWKS_URI = ISSUER + "/.well-known/jwks.json"
 AUDIENCE = "roles-client-id"
 KID = "roles-key-1"
 G_READ, G_WRITE, G_ADMIN = "spec-readers", "spec-writers", "spec-admins"
+#: The human marker (``AUTH_GROUP_HUMAN`` default, 53e2f746). Billing needs it
+#: (7dd9ba19), so every token below that stands for a person carries it; the
+#: admin agent (``ADMIN``) does not.
+G_HUMAN = "spec-humans"
 
 GRANTOR = "grantor-sub"     # a human owner: global admin AND in BILLING_GRANTOR_SUBS
 ADMIN = "admin-agent-sub"   # a global admin that is NOT a grantor (an admin agent)
@@ -168,17 +175,23 @@ def app_off(backend):
 
 @pytest.fixture
 def h(rsa_key):
-    """Token headers by principal name."""
+    """Token headers by principal name. People carry the human marker; the
+    ``*_agent`` entries are the SAME subs without it (an agent signed in to a
+    membership that holds billing)."""
     return {
-        "grantor": _tok(rsa_key, GRANTOR, [G_ADMIN]),
+        "grantor": _tok(rsa_key, GRANTOR, [G_ADMIN, G_HUMAN]),
         "admin": _tok(rsa_key, ADMIN, [G_ADMIN]),
-        "manager": _tok(rsa_key, "manager-sub", [G_WRITE]),
-        "manager_ro": _tok(rsa_key, "manager-ro-sub", [G_READ]),
-        "staff": _tok(rsa_key, "staff-sub", [G_WRITE]),
-        "staff_billing": _tok(rsa_key, "staff-billing-sub", [G_WRITE]),
-        "reader_billing": _tok(rsa_key, "reader-billing-sub", [G_WRITE]),  # role reader
-        "writer": _tok(rsa_key, "writer-sub", [G_WRITE]),
-        "stranger": _tok(rsa_key, "stranger-sub", [G_WRITE]),
+        "manager": _tok(rsa_key, "manager-sub", [G_WRITE, G_HUMAN]),
+        "manager_ro": _tok(rsa_key, "manager-ro-sub", [G_READ, G_HUMAN]),
+        "staff": _tok(rsa_key, "staff-sub", [G_WRITE, G_HUMAN]),
+        "staff_billing": _tok(rsa_key, "staff-billing-sub", [G_WRITE, G_HUMAN]),
+        "reader_billing": _tok(rsa_key, "reader-billing-sub",  # role reader
+                               [G_WRITE, G_HUMAN]),
+        "writer": _tok(rsa_key, "writer-sub", [G_WRITE, G_HUMAN]),
+        "stranger": _tok(rsa_key, "stranger-sub", [G_WRITE, G_HUMAN]),
+        "manager_agent": _tok(rsa_key, "manager-sub", [G_WRITE]),
+        "staff_billing_agent": _tok(rsa_key, "staff-billing-sub", [G_WRITE]),
+        "reader_billing_agent": _tok(rsa_key, "reader-billing-sub", [G_WRITE]),
     }
 
 
@@ -263,14 +276,71 @@ def test_global_admin_with_admin_membership_is_denied_billing(app_on, h):
     assert c.get(f"/_t/billing/{slug}", headers=h["grantor"]).status_code == 404
 
 
-def test_global_admin_granted_manager_by_a_grantor_has_billing(app_on, h):
-    """The only route to billing for an admin is an explicit, grantor-made grant."""
+@pytest.mark.parametrize("body", [{"role": "manager"}, {"role": "admin", "billing": True}])
+def test_admin_agent_granted_billing_by_a_grantor_is_still_denied(app_on, h, rsa_key, body):
+    """7dd9ba19 (human decision 2026-11-19): admin agents NEVER hold billing.
+
+    Before it, an explicit grantor-made grant gave a global admin billing. Now
+    the grant is stored but does nothing for a caller without the human marker;
+    the same sub signed in as a person (with the marker) holds it."""
     c = app_on.test_client()
     slug = _setup(c, h)
     r = c.post(f"/api/v1/projects/{slug}/members",
-               json={"principal_sub": ADMIN, "role": "manager"}, headers=h["grantor"])
+               json={"principal_sub": ADMIN, **body}, headers=h["grantor"])
     assert r.status_code == 201, r.get_json()
-    assert c.get(f"/_t/billing/{slug}", headers=h["admin"]).status_code == 200
+    m = _member(c, h, slug, ADMIN)
+    assert m["role"] == "manager" or m["billing"] is True  # the grant is stored
+    assert c.get(f"/_t/has-billing/{slug}", headers=h["admin"]).get_json() == {"billing": False}
+    assert c.get(f"/_t/billing/{slug}", headers=h["admin"]).status_code == 404
+    assert c.post(f"/_t/billing-w/{slug}", headers=h["admin"]).status_code == 404
+    human = _tok(rsa_key, ADMIN, [G_ADMIN, G_HUMAN])
+    assert c.get(f"/_t/billing/{slug}", headers=human).status_code == 200
+    assert c.post(f"/_t/billing-w/{slug}", headers=human).status_code == 200
+
+
+@pytest.mark.parametrize("who", ["manager_agent", "staff_billing_agent", "reader_billing_agent"])
+def test_billing_membership_without_the_human_marker_is_denied(app_on, h, who):
+    """7dd9ba19: the stored membership holds billing, the token lacks
+    ``spec-humans`` -> no billing, read or write, and the denial is the
+    missing-project 404 byte for byte. Non-money reads are unaffected."""
+    c = app_on.test_client()
+    slug = _setup(c, h)
+    ghost = "roles-" + "0" * 8
+    assert c.get(f"/api/v1/projects/{slug}/tasks", headers=h[who]).status_code == 200
+    assert c.get(f"/_t/has-billing/{slug}", headers=h[who]).get_json() == {"billing": False}
+    missing = c.get(f"/_t/billing/{ghost}", headers=h[who])
+    for denied in (c.get(f"/_t/billing/{slug}", headers=h[who]),
+                   c.post(f"/_t/billing-w/{slug}", headers=h[who])):
+        assert denied.status_code == missing.status_code == 404
+        assert denied.get_data().replace(slug.encode(), b"S") == \
+            missing.get_data().replace(ghost.encode(), b"S")
+
+
+def test_billing_human_marker_colliding_with_a_permission_group_denies(app_on, h):
+    """A misconfigured ``AUTH_GROUP_HUMAN`` that names a permission group would
+    make every writer "human"; ``caller_is_human`` fails closed, so billing does too."""
+    c = app_on.test_client()
+    slug = _setup(c, h)
+    assert c.get(f"/_t/billing/{slug}", headers=h["manager"]).status_code == 200
+    app_on.config["AUTH_GROUP_HUMAN"] = G_WRITE
+    try:
+        for who in ("manager", "manager_agent", "staff_billing"):
+            assert c.get(f"/_t/billing/{slug}", headers=h[who]).status_code == 404, who
+    finally:
+        app_on.config["AUTH_GROUP_HUMAN"] = G_HUMAN
+
+
+def test_billing_human_marker_follows_auth_group_human(app_on, h, rsa_key):
+    """The marker is the CONFIGURED group, not the literal ``spec-humans``."""
+    c = app_on.test_client()
+    slug = _setup(c, h)
+    app_on.config["AUTH_GROUP_HUMAN"] = "lookhere-people"
+    try:
+        assert c.get(f"/_t/billing/{slug}", headers=h["manager"]).status_code == 404
+        renamed = _tok(rsa_key, "manager-sub", [G_WRITE, "lookhere-people"])
+        assert c.get(f"/_t/billing/{slug}", headers=renamed).status_code == 200
+    finally:
+        app_on.config["AUTH_GROUP_HUMAN"] = G_HUMAN
 
 
 def test_billing_write_needs_role_write_too(app_on, h):
@@ -289,6 +359,7 @@ def test_billing_is_enforced_even_when_isolation_is_off(app_off, h):
     slug = _setup(c, h)
     assert c.get(f"/_t/billing/{slug}", headers=h["stranger"]).status_code == 404
     assert c.get(f"/_t/billing/{slug}", headers=h["admin"]).status_code == 404
+    assert c.get(f"/_t/billing/{slug}", headers=h["manager_agent"]).status_code == 404
     assert c.get(f"/_t/billing/{slug}", headers=h["manager"]).status_code == 200
 
 
@@ -322,6 +393,7 @@ def test_api_keys_mode_has_no_identity_so_no_billing(backend):
         assert c.post("/api/v1/projects", json={"slug": "ak", "name": "A"},
                       headers=hk).status_code == 201
         assert c.get("/_t/billing/ak", headers=hk).status_code == 404
+        assert c.post("/_t/billing-w/ak", headers=hk).status_code == 404
         # And no manager/billing can be granted without an identity.
         r = c.post("/api/v1/projects/ak/members",
                    json={"principal_sub": "x", "role": "manager"}, headers=hk)
@@ -343,7 +415,9 @@ def test_grantor_list_without_cognito_refuses_to_boot():
 
 
 def test_open_local_mode_allows_billing_and_grants(backend):
-    """No Cognito and no API_KEYS: the documented local-only mode, all open."""
+    """No Cognito and no API_KEYS: the documented local-only mode, all open.
+    ``caller_is_human`` is True there (no principal to tell apart), so the
+    7dd9ba19 human requirement does not close local dev."""
     app = _build(backend, enforced=False, cognito=False)
     try:
         c = app.test_client()

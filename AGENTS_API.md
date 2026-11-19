@@ -46,7 +46,7 @@ Auth is evaluated per request with a precedence ladder (`app/helpers.require_api
 
    | Marker group | Meaning |
    |---|---|
-   | `spec-humans` (`AUTH_GROUP_HUMAN`) | The caller is a **human** (staff, manager or client). Grants **no** permission; read only by `app.helpers.caller_is_human()` for human-only behaviour (e.g. TIME-4's timer start). |
+   | `spec-humans` (`AUTH_GROUP_HUMAN`) | The caller is a **human** (staff, manager or client). Grants **no** permission on its own; read only by `app.helpers.caller_is_human()` for human-only behaviour (e.g. TIME-4's timer start), and **required by every billing check** (7dd9ba19; see "Project membership roles and the billing permission"). |
 
    `spec-humans` is the **only** human-vs-agent signal. Never decide "human" from the
    `@agents.spec-server.internal` e-mail suffix: e-mail is user-writable, and the suffix does
@@ -116,6 +116,39 @@ missing project, so it does not reveal that the project or its money exists. Bil
 enforced whether `PROJECT_ISOLATION_ENFORCED` is on or off. In `API_KEYS` mode there is no
 caller identity, so billing is always denied. In the open local mode (no auth at all) every
 route, billing included, is open.
+
+**Billing also needs a human caller (task 7dd9ba19, decided 2026-11-19).** Every billing check
+(every money route, the attach/detach and currency rules under "Clients and project
+attachments", and `portal_settings` on `GET /projects/{slug}/clients`) first requires the
+verified access token's `cognito:groups` to contain the human marker `AUTH_GROUP_HUMAN`
+(default `spec-humans`). This is checked when the request is made, so a membership with role
+`manager` or `billing: true` gives an agent nothing, even if a billing grantor made the grant.
+**Admin agents never hold billing.** A caller without the marker gets the same missing-project
+404 (or `404 Client not found.` on the clients routes, or no `portal_settings` key), never a
+403. The grant is still stored and still listed with `billing: true` on `GET .../members`. It
+takes effect only for a token that carries the marker. Only the token's groups count. A request
+body, header or e-mail address never does. If `AUTH_GROUP_HUMAN` is misconfigured to name one of
+the permission groups, nobody is treated as human, so nobody holds billing. In the open local
+mode the caller counts as human, so billing stays open there. In `API_KEYS` mode the caller is
+never human, which changes nothing because billing was already denied there.
+**After this deploys, nobody holds billing until the `spec-humans` backfill runs**
+(`scripts/backfill_humans.py`, a dry-run unless you pass `--apply`). The group had 0 members
+in production at the time of the decision. That loses nothing, because nobody held billing in
+production before the change either. To give a person billing, add them to `spec-humans` as
+well as granting the membership: use the backfill for people who are already approved, or
+`POST /admin/users/{u}/approve` with `"human": true`. A group change reaches the caller's
+access token on the next sign-in or token refresh. A removal from `spec-humans` takes effect
+only when the caller's current access token expires (up to 1 hour). A global sign-out stops
+the user getting a NEW token with the old groups, but it does not invalidate one already
+issued, because this server validates tokens offline against the Cognito JWKS. To cut off
+billing at once, also remove the project membership (`DELETE /projects/{slug}/members/{sub}`),
+or re-post it with a role other than `manager` and `billing: false`. A `manager` holds billing
+whatever its `billing` flag says, so re-posting a manager with `billing: false` revokes
+nothing. The membership is read from storage on every request, on both backends. On DynamoDB
+the change can take about a second to apply, because that read is eventually consistent. **Known gap (follow-up
+10a2e14f):** the rule is only as strong as who can add the marker. Today `approve` with
+`"human": true` is gated only by `spec-admins`, so any admin, an admin agent included, can
+mark any user human, itself included.
 
 **Changing a task held by another owner** (`release`, `status`, `PATCH`; otherwise 409 `lease_not_held`): members
 with role `admin` or `manager`, and global `spec-admins`, may; `staff` and `writer` may not.

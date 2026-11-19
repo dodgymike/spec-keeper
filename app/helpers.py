@@ -542,17 +542,24 @@ def caller_has_project_billing(slug: str, perm: str = _PERM_READ) -> bool:
     ``require_project_billing`` is the route gate built on it.
 
     Rules, all fail-closed:
+      * the caller must be HUMAN (``caller_is_human``: the ``spec-humans``
+        marker in the VERIFIED token, 53e2f746). Checked first, before any
+        membership read, so no membership grant, whoever made it, lets an
+        agent hold billing (decision of 2026-11-19, task 7dd9ba19);
       * a membership of ``slug`` whose role grants ``perm`` AND that holds
         billing (``member_has_billing``);
       * the verified token's global groups must still grant ``perm``;
       * global ``spec-admins`` grants NOTHING here: no bypass (decision H1);
       * no verified identity (API_KEYS mode, a missing token) -> False.
     The one exception is the local-only open mode (no Cognito, no API_KEYS),
-    where every route is open and there is no principal: True.
+    where every route is open, there is no principal, and ``caller_is_human``
+    is True: True.
 
     May raise ``BackendUnavailable`` (503). Never catch it to decide visibility:
     a swallowed storage error must not grant, nor silently strip fields."""
     cfg = current_app.config
+    if not caller_is_human():
+        return False
     if _auth_is_open(cfg):
         return True
     claims = getattr(g, "cognito_claims", None)
@@ -576,7 +583,8 @@ def require_project_billing(slug: str, perm: str = _PERM_READ) -> None:
     gate first (401/403 exactly as ``require_api_key(required=perm)``), then
     requires ``caller_has_project_billing(slug, perm)``. A membership that holds
     billing is a membership, so it also covers per-project isolation. The global
-    admin bypass does NOT apply.
+    admin bypass does NOT apply, and a caller without the ``spec-humans`` marker
+    (an agent) is denied whatever its membership says (7dd9ba19).
 
     A denial is a 404 raised through the storage ``NotFound`` path. That body is
     byte-identical to a genuinely missing project for reads AND writes, so a

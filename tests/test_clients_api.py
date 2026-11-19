@@ -28,6 +28,7 @@ from app.storage.errors import Conflict
 from tests.test_membership_roles import (
     ADMIN,
     G_ADMIN,
+    G_HUMAN,
     G_READ,
     G_WRITE,
     GRANTOR,
@@ -60,16 +61,19 @@ def _patch_jwks(monkeypatch, rsa_key):
 @pytest.fixture
 def h(rsa_key):
     return {
-        "grantor": _tok(rsa_key, GRANTOR, [G_ADMIN]),
+        "grantor": _tok(rsa_key, GRANTOR, [G_ADMIN, G_HUMAN]),
         "admin": _tok(rsa_key, ADMIN, [G_ADMIN]),       # global admin, no membership
         # Client manager (admin group) holding billing (manager role) on the project.
-        "boss": _tok(rsa_key, "boss-sub", [G_ADMIN]),
-        "manager": _tok(rsa_key, "manager-sub", [G_WRITE]),
-        "staff": _tok(rsa_key, "staff-sub", [G_WRITE]),
-        "staff_billing": _tok(rsa_key, "staff-billing-sub", [G_WRITE]),
-        "writer": _tok(rsa_key, "writer-sub", [G_WRITE]),
-        "reader": _tok(rsa_key, "reader-sub", [G_READ]),
-        "stranger": _tok(rsa_key, "stranger-sub", [G_WRITE]),
+        "boss": _tok(rsa_key, "boss-sub", [G_ADMIN, G_HUMAN]),
+        # The same membership signed in without the human marker: an admin agent
+        # a grantor made manager. Never billing (7dd9ba19).
+        "boss_agent": _tok(rsa_key, "boss-sub", [G_ADMIN]),
+        "manager": _tok(rsa_key, "manager-sub", [G_WRITE, G_HUMAN]),
+        "staff": _tok(rsa_key, "staff-sub", [G_WRITE, G_HUMAN]),
+        "staff_billing": _tok(rsa_key, "staff-billing-sub", [G_WRITE, G_HUMAN]),
+        "writer": _tok(rsa_key, "writer-sub", [G_WRITE, G_HUMAN]),
+        "reader": _tok(rsa_key, "reader-sub", [G_READ, G_HUMAN]),
+        "stranger": _tok(rsa_key, "stranger-sub", [G_WRITE, G_HUMAN]),
     }
 
 
@@ -188,7 +192,7 @@ def test_non_managers_get_the_unknown_client_404(capp, h, who):
     assert names == ["Acme"]
 
 
-@pytest.mark.parametrize("who", ["admin", "grantor", "manager", "staff_billing"])
+@pytest.mark.parametrize("who", ["admin", "grantor", "manager", "staff_billing", "boss_agent"])
 def test_attach_detach_need_client_manager_and_billing(capp, h, who):
     """A bare global admin (an admin agent) has no billing on the project; a
     billing member has no admin group. Both get the unknown-client 404 (H1)."""
@@ -304,8 +308,9 @@ def test_portal_settings_only_for_billing(capp, h):
         assert [x["portal_settings"] for x in rows] == [
             {"show_hours": False, "show_amounts": False},
             {"show_hours": True, "show_amounts": True}], who
-    # Global admins (H1), plain members: the key is ABSENT, not null.
-    for who in ("admin", "grantor", "writer", "staff"):
+    # Global admins (H1), plain members, and a billing membership used by an
+    # agent (no human marker, 7dd9ba19): the key is ABSENT, not null.
+    for who in ("admin", "grantor", "writer", "staff", "boss_agent"):
         rows = c.get(url, headers=h[who]).get_json()
         assert len(rows) == 2 and all("portal_settings" not in x for x in rows), who
         assert b"show_" not in c.get(url, headers=h[who]).get_data(), who
@@ -477,7 +482,7 @@ def _boss2(c, h, rsa_key, slug):
     r = c.post(f"/api/v1/projects/{slug}/members",
                json={"principal_sub": "boss2-sub", "role": "manager"}, headers=h["grantor"])
     assert r.status_code == 201, r.get_json()
-    return _tok(rsa_key, "boss2-sub", [G_ADMIN])
+    return _tok(rsa_key, "boss2-sub", [G_ADMIN, G_HUMAN])
 
 
 def _currency(c, h, cid):
@@ -528,6 +533,21 @@ def test_currency_of_attached_client_needs_billing_on_every_project(capp, h, rsa
     assert c.delete(f"/api/v1/projects/{p1}/clients/{cid}", headers=h["boss"]).status_code == 204
     r = c.patch(f"/api/v1/clients/{cid}", json={"currency": "JPY"}, headers=h["admin"])
     assert r.status_code == 200 and r.get_json()["currency"] == "JPY"
+
+
+def test_currency_change_by_an_agent_with_billing_is_refused(capp, h):
+    """7dd9ba19: an admin agent whose membership holds billing on every
+    attached project is still refused the currency change (it is not human),
+    with the gate's 404; the same membership used by a person succeeds."""
+    c = capp.test_client()
+    slug = _proj(c, h)
+    cid = _client(c, h)
+    _attach(c, h, slug, cid)
+    r = c.patch(f"/api/v1/clients/{cid}", json={"currency": "EUR"}, headers=h["boss_agent"])
+    assert r.status_code == 404 and r.get_json() == NF
+    assert _currency(c, h, cid) == "GBP"
+    r = c.patch(f"/api/v1/clients/{cid}", json={"currency": "EUR"}, headers=h["boss"])
+    assert r.status_code == 200 and r.get_json()["currency"] == "EUR"
 
 
 def test_billing_holder_without_admin_still_gets_the_gate_404(capp, h):
