@@ -384,7 +384,7 @@ which keeps the history and makes the change auditable.
   - Grand totals come from the exact sum, not from adding up rounded rows; this is documented in the response.
   - Never floats.
 - **Access:** reading and writing rates needs `billing` (manager or global admin). Every change writes an `audit_log` row
-  (`actor_sub` from the token, before, after, timestamp) in the same transaction (§10).
+  (`actor_sub` from the token, before, after, timestamp) in the same transaction (§10); caller rules are in the `app/storage/base.py` "audit log (ACCESS-2)" contract block.
 
 ### 8.2 Reports
 **Aggregation happens server-side.**
@@ -529,7 +529,7 @@ Neither can back billing.
 | Time entry | `time_entries` | `P#<slug>` / `TE#<entry_id>`; GSI2 `#TUSER#`, GSI1 `#TTASK#`, GSI4 `#FEED#TE` (TIME-2) |
 | Running timer | partial unique index | `PRINCIPAL#<sub>` / `TIMER` + `P#<slug>` / `TRUN#<task>` (TIME-2) |
 | Rate | `rates` (append-only) | `P#<slug>` / `RATE#<scope>#<scope_id>#<kind>#<effective_from>`; client-scope rates under `CLIENT#<id>` / `RATE#…` |
-| Audit | `audit_log` | `P#<slug>` / `AUDIT#<ts>#<uid>` (or `CLIENT#<id>` for client-scope) |
+| Audit | `audit_log` | `P#<slug>` / `AUDIT#<entity_type>#<entity_id>#<at>#<uid>` (or `CLIENT#<id>` for client-scope) (ACCESS-2: keyed by entity so an entity's history is one begins_with read) |
 | Agent run (telemetry) | `agent_runs` | `P#<slug>` / `RUN#<started_at>#<run_id>` + idempotent upsert by run_id |
 | Membership roles | extend the role enum: `staff`, `manager` | same attribute |
 | Note visibility | `task_notes.visibility` | attribute on the note item |

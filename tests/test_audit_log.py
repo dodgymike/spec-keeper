@@ -572,7 +572,10 @@ def test_migration_upgrade_downgrade_and_matches_models(app, monkeypatch):
                      "WHERE tablename = 'audit_log'")
         tq = sa.text("SELECT tgname, pg_get_triggerdef(oid) FROM pg_trigger "
                      "WHERE tgrelid = 'audit_log'::regclass AND NOT tgisinternal")
-        fq = sa.text("SELECT prosrc FROM pg_proc WHERE proname = 'audit_log_append_only'")
+        # The whole definition, so the SET search_path clause (proconfig) and the
+        # LANGUAGE are compared too, not only the body (data-reviewer P3).
+        fq = sa.text("SELECT pg_get_functiondef(oid) FROM pg_proc "
+                     "WHERE proname = 'audit_log_append_only'")
         with eng.connect() as conn:
             migrated = dict(conn.execute(q).all())
             m_idx, m_trg = dict(conn.execute(iq).all()), dict(conn.execute(tq).all())
@@ -586,6 +589,7 @@ def test_migration_upgrade_downgrade_and_matches_models(app, monkeypatch):
         assert m_idx == f_idx
         assert m_trg == f_trg and set(m_trg) == {"trg_audit_log_append_only"}
         assert m_fn == f_fn
+        assert "SET search_path TO 'pg_catalog', 'public', 'pg_temp'" in m_fn
         assert any("ON DELETE CASCADE" in d and "projects" in d for d in migrated.values())
         assert any("ON DELETE RESTRICT" in d and "clients" in d for d in migrated.values())
 
