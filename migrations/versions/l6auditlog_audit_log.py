@@ -16,11 +16,13 @@ of the change it records (``app/storage/audit.py``). With
 * exactly one scope, a project (``project_id`` ON DELETE CASCADE) or a client
   (``client_id`` ON DELETE RESTRICT; clients are never hard-deleted);
 * CHECKs on the entity type and action vocabularies, on which snapshots each
-  action carries, on the snapshots being JSON objects, and on ``actor_sub``;
+  action carries, on the snapshots being JSON objects, on ``actor_sub``, and on
+  ``entity_id`` being a canonical uuid;
 * the by-entity indexes, in the order the DynamoDB SK gives
   (``AUDIT#<entity_type>#<entity_id>#<at>#<public_id>``);
 * the ``trg_audit_log_append_only`` trigger: a row UPDATE, or a DELETE not
-  cascaded from deleting the project, raises.
+  cascaded from deleting the entry's project (depth > 1 AND the parent row
+  already gone), raises.
 
 Nothing writes the table until BILLING-2 (rates). The DynamoDB twin needs no
 DDL: items under ``P#<slug>`` or ``CLIENT#<id>`` with no GSI attribute.
@@ -48,7 +50,9 @@ _FUNCTION_SQL = """
 CREATE OR REPLACE FUNCTION audit_log_append_only() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
-    IF TG_OP = 'DELETE' AND pg_trigger_depth() > 1 THEN
+    IF TG_OP = 'DELETE' AND pg_trigger_depth() > 1
+       AND OLD.project_id IS NOT NULL
+       AND NOT EXISTS (SELECT 1 FROM projects WHERE id = OLD.project_id) THEN
         RETURN OLD;
     END IF;
     RAISE EXCEPTION 'audit_log is append-only'
@@ -94,6 +98,9 @@ def upgrade():
         sa.CheckConstraint("actor_sub <> '' AND strpos(actor_sub, '#') = 0 "
                            "AND char_length(actor_sub) <= 256",
                            name="ck_audit_log_actor"),
+        sa.CheckConstraint("entity_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-"
+                           "[0-9a-f]{4}-[0-9a-f]{12}$'",
+                           name="ck_audit_log_entity_id"),
     )
     op.create_index("ix_audit_log_project_entity", "audit_log",
                     ["project_id", "entity_type", "entity_id", "at"])

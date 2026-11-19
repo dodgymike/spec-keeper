@@ -1035,18 +1035,25 @@ AUDIT_ENTITY_TYPES = ("rate", "time_entry")
 #: What happened to the entity. ``create`` carries only ``after``, ``delete``
 #: only ``before``, ``update`` both (``ck_audit_log_snapshots``).
 AUDIT_ACTIONS = ("create", "update", "delete")
+#: A canonical lowercase uuid: the only accepted ``audit_log.entity_id``.
+AUDIT_ENTITY_ID_RE = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
 
 #: Postgres backstop for "append-only" (ACCESS-2). A row-level UPDATE or DELETE
-#: on ``audit_log`` raises, EXCEPT a DELETE fired by another trigger (depth > 1):
-#: that is the ``ON DELETE CASCADE`` from deleting the project, whose RI trigger
-#: runs the cascaded DELETE at trigger depth 2. TRUNCATE fires no row trigger
-#: (the test suite's per-test wipe relies on that). This guards against an
-#: application bug, not against a database owner, who can disable triggers.
+#: on ``audit_log`` raises, EXCEPT the ``ON DELETE CASCADE`` from deleting the
+#: entry's PROJECT: a DELETE fired by another trigger (the RI trigger runs it at
+#: depth 2) whose parent project row is already gone (the cascade runs after the
+#: parent delete, so the row is invisible to it). Both are required, so a future
+#: trigger that deletes audit rows of a LIVE project, or any client-scope row,
+#: is still refused. TRUNCATE fires no row trigger (the test suite's per-test
+#: wipe relies on that). This guards against an application bug, not against a
+#: database owner, who can disable triggers.
 AUDIT_APPEND_ONLY_FUNCTION_SQL = """
 CREATE OR REPLACE FUNCTION audit_log_append_only() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
-    IF TG_OP = 'DELETE' AND pg_trigger_depth() > 1 THEN
+    IF TG_OP = 'DELETE' AND pg_trigger_depth() > 1
+       AND OLD.project_id IS NOT NULL
+       AND NOT EXISTS (SELECT 1 FROM projects WHERE id = OLD.project_id) THEN
         RETURN OLD;
     END IF;
     RAISE EXCEPTION 'audit_log is append-only'
@@ -1116,6 +1123,9 @@ class AuditLog(Base):
         CheckConstraint("actor_sub <> '' AND strpos(actor_sub, '#') = 0 "
                         "AND char_length(actor_sub) <= 256",
                         name="ck_audit_log_actor"),
+        # The DynamoDB key layer requires a canonical uuid; so does this.
+        CheckConstraint(f"entity_id ~ '{AUDIT_ENTITY_ID_RE}'",
+                        name="ck_audit_log_entity_id"),
     )
 
     id: Mapped[int] = mapped_column(sa.BigInteger, primary_key=True)

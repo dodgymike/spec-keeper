@@ -95,6 +95,12 @@ def test_new_entry_normalises():
     {"after": {"email": "x"}}, {"after": {"userEmail": "x"}},
     {"after": {"nested": {"api_token": "x"}}}, {"after": {"Password": "x"}},
     {"after": {"x": [{"client-secret": 1}]}},
+    # Plurals, trailing digits, compounds and separators (security F2).
+    *({"after": {k: "x"}} for k in (
+        "emails", "tokens", "passwords", "secrets", "password2", "useremail",
+        "emailaddress", "e_mail", "apiKey", "api_key", "jwt", "bearer",
+        "Authorization", "sessionId", "pwd", "totp", "invite_code", "phone",
+        "refreshToken", "IDToken", "ownerPepper")),
     {"after": {"s": "x" * (AU.SNAPSHOT_MAX_BYTES + 1)}},
     {"after": {"a": {"a": {"a": {"a": {"a": {"a": {"a": {"a": 1}}}}}}}}},
     {"at": datetime(2026, 1, 1)},                       # naive
@@ -114,8 +120,10 @@ def test_snapshot_limits_are_inclusive():
     seven = {"a": {"a": {"a": {"a": {"a": {"a": {"a": 1}}}}}}}
     assert AU.canonical_json(seven, "after")
     # Words, not substrings: these are ordinary rate/time fields.
-    assert AU.canonical_json({"currency": "EUR", "tokenized": 1,
-                              "principal_label": "x", "note": "y"}, "after")
+    assert AU.canonical_json({"currency": "EUR", "tokenized": 1, "version": 3,
+                              "amount_minor_per_hour": 1, "rate_kind": "tracked",
+                              "effective_from": "x", "scope_id": "y",
+                              "started_at": "z", "ended_at": "w"}, "after")
 
 
 def test_parse_scope():
@@ -303,6 +311,8 @@ def test_an_entry_is_never_overwritten(app, project):
     ent = _uid()
     e = _entry(entity_id=ent, at=T0)
     _audited_project_change(app, project, [e])
+    with app.app_context():
+        desc = app.storage.get_project(project).description
     clash = AU.AuditEntry(**{**e.__dict__, "after_json": '{"tampered":1}'})
     with pytest.raises((Conflict, sa.exc.IntegrityError)):
         _audited_project_change(app, project, [clash])
@@ -310,6 +320,9 @@ def test_an_entry_is_never_overwritten(app, project):
         from app.extensions import db
         with app.app_context():
             db.session.rollback()
+    # ...and the change bundled with the failed entry did not commit either.
+    with app.app_context():
+        assert app.storage.get_project(project).description == desc
     assert _list(app, project=project, entity_type="rate", entity_id=ent) == [
         _expected(e, project=project)]
 
@@ -386,6 +399,36 @@ def test_dynamo_reader_drops_an_entry_stranded_by_a_partial_delete(app, project)
     assert _list(app, project=project, entity_type="rate", entity_id=ent) == []
 
 
+def test_dynamo_delete_removes_audit_after_the_data_it_describes(app, client, project):
+    """data-reviewer P2-2: a delete that stops part-way never leaves audited
+    data (tasks, time entries, rates) without its history."""
+    if not _dyn(app):
+        pytest.skip("DynamoDB-only: Postgres deletes in one transaction.")
+    from app.storage.dynamo import _delete_project_rank
+    tid, eid = _uid(), _uid()
+    audit = K.audit_sk("rate", eid, T0, tid)
+    for data in (K.task_sk(tid), K.time_entry_sk(eid), K.task_running_sk(tid),
+                 K.status_interval_sk(T0, tid, 1), K.epic_sk("E")):
+        assert _delete_project_rank(data) < _delete_project_rank(audit), data
+    assert client.post(f"/api/v1/projects/{project}/tasks",
+                       json={"title": "T"}).status_code == 201
+    _audited_project_change(app, project, [_entry()])
+    dclient = app.storage.table.meta.client
+    sent = []
+    orig = dclient.batch_write_item
+
+    def batch(**kw):
+        sent.extend(r["DeleteRequest"]["Key"]["SK"]
+                    for reqs in kw["RequestItems"].values() for r in reqs)
+        return orig(**kw)
+
+    import unittest.mock as um
+    with um.patch.object(dclient, "batch_write_item", batch), app.app_context():
+        app.storage.delete_project(project)
+    first_audit = min(i for i, sk in enumerate(sent) if sk.startswith("AUDIT#"))
+    assert all(i < first_audit for i, sk in enumerate(sent) if sk.startswith("TASK#"))
+
+
 # --------------------------------------------------------------------------- #
 # Postgres only: append-only trigger, CHECKs, migration
 # --------------------------------------------------------------------------- #
@@ -416,6 +459,18 @@ def test_postgres_rows_cannot_be_updated_or_deleted(app, project):
         db.session.rollback()
         assert db.session.execute(sa.text(
             "SELECT count(*) FROM audit_log")).scalar_one() == 1
+        # A DELETE from inside some OTHER trigger (depth 2) is still refused
+        # while the project exists: the exemption is the project cascade only.
+        db.session.execute(sa.text("CREATE TEMP TABLE tmp_audit_poke (x int)"))
+        db.session.execute(sa.text(
+            "CREATE FUNCTION pg_temp.tmp_audit_del() RETURNS trigger LANGUAGE plpgsql "
+            "AS $$ BEGIN DELETE FROM audit_log; RETURN NEW; END; $$"))
+        db.session.execute(sa.text(
+            "CREATE TRIGGER tmp_audit_del AFTER INSERT ON tmp_audit_poke FOR EACH ROW "
+            "EXECUTE FUNCTION pg_temp.tmp_audit_del()"))
+        with pytest.raises(sa.exc.DBAPIError, match="append-only"):
+            db.session.execute(sa.text("INSERT INTO tmp_audit_poke VALUES (1)"))
+        db.session.rollback()
         # Deleting the PROJECT cascades through the trigger.
         db.session.execute(sa.text("DELETE FROM projects WHERE slug = :s"), {"s": project})
         db.session.commit()
@@ -442,6 +497,10 @@ def test_postgres_checks(app, project):
         for row in bad:
             with pytest.raises(sa.exc.IntegrityError):
                 db.session.execute(sql, dict(row, u=_uid(), e=_uid()))
+            db.session.rollback()
+        for bad_entity in ("x", _uid().upper(), "x#AUDIT#y", ""):
+            with pytest.raises(sa.exc.IntegrityError):
+                db.session.execute(sql, dict(ok, u=_uid(), e=bad_entity))
             db.session.rollback()
         db.session.execute(sql, dict(ok, u=_uid(), e=_uid()))
         db.session.execute(sql, dict(ok, p=None, c=cid, u=_uid(), e=_uid()))

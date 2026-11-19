@@ -790,30 +790,59 @@ class StorageBackend(Protocol):
     # Append-only. An entry is WRITTEN only inside the transaction of the change
     # it records, never through a public append method, so the change and its
     # entry are all-or-nothing (the status-interval pattern above). The shared
-    # rules are ``app/storage/audit.py``: build the entry with
-    # ``audit.new_entry(actor_sub=<verified sub>, entity_type=..., entity_id=...,
-    # action=..., before=..., after=...)``, then, IN THE SAME TRANSACTION:
+    # rules are ``app/storage/audit.py``. Every audited write MUST follow ALL of
+    # these rules (gates: reliability-reviewer F1-F3, data-reviewer P2-3):
+    # * BUILD THE ENTRY PER ATTEMPT, from the read the change is guarded on.
+    #   Call ``audit.new_entry(actor_sub=<verified sub>, entity_type=...,
+    #   entity_id=..., action=..., before=..., after=..., at=<the write's own
+    #   timestamp>)`` inside any retry loop, AFTER the re-read, and pin the
+    #   change to that read (a version condition / ``FOR UPDATE`` row lock, or
+    #   ``attribute_not_exists`` for a create), so ``before`` is exactly what
+    #   the change replaced. Snapshots should carry the entity's ``version`` so
+    #   the history can be ordered exactly (``at`` is a server clock and two
+    #   Lambdas' clocks can disagree). One ``AuditEntry`` is written ONCE, under
+    #   ONE scope (Postgres enforces ``public_id`` globally, DynamoDB per key).
     # * Postgres: ``self._audit_add(entry, project_id=<id>)`` (or
     #   ``client_id=<clients.id>``) adds the row to the open session; the
-    #   caller's commit/rollback decides both. Never commit in between.
+    #   caller's commit/rollback decides both. Add it LAST, immediately before
+    #   the commit, and never commit in between. NEVER call, after it, a
+    #   helper that does ``db.session.rollback()`` and carries on: that throws
+    #   away the change AND its entry while the caller still commits and
+    #   reports success. Today that is ``services.reserve_number``'s collision
+    #   retry; ``store_idempotent`` and ``insert_status_interval`` roll back but
+    #   then end the operation (replay / raise), which is safe.
     # * DynamoDB: append ``self._audit_put(entry, slug=<slug>,
-    #   project_public_id=<META public_id>)`` (or ``client_id=<public_id>``) to
-    #   the SAME ``TransactWriteItems`` as the change. It is ONE extra action
-    #   (a Put conditioned on ``attribute_not_exists(PK)``, so an entry can never
-    #   overwrite another): the caller's own actions stay within 99, and the
-    #   cancellation index of the audit action is the caller's to classify (a
-    #   CCF there is impossible short of a uuid4 collision; treat it as
-    #   retryable, never 412). The Put cannot check its scope: the caller's
-    #   transaction must already condition on the project META / client META it
-    #   writes under (Postgres has the FK; the audited write needs that check
-    #   for itself anyway).
+    #   project_public_id=<pid>)`` (or ``client_id=<public_id>``) as the LAST
+    #   action of the SAME ``TransactWriteItems`` as the change, so the indexes
+    #   the caller classifies cancellations by do not move. It is ONE extra
+    #   action (a Put conditioned on ``attribute_not_exists(PK)``): the caller's
+    #   own actions stay within 99. The Put cannot check its scope, so the SAME
+    #   transaction must condition on it: for a project, either META with
+    #   ``attribute_exists(PK) AND public_id = :pid`` -- the SAME ``pid`` passed
+    #   to ``_audit_put``, or the entry commits and is then filtered out of
+    #   every read -- or, when the transaction already writes META (one
+    #   transaction cannot touch an item twice), an item that exists only while
+    #   the project does (the audited item itself with ``attribute_exists(PK)``,
+    #   as ``update_time_entry`` does), with ``pid`` read from that META. For a
+    #   client, a ConditionCheck on ``CLIENT#<id>/META`` (Postgres has the FK).
+    #   A ConditionalCheckFailed AT THE AUDIT INDEX is never retried and never
+    #   a 412: with a fresh entry per attempt it means a uuid4 collision or a
+    #   reused entry whose earlier write already committed. Log it at ERROR and
+    #   answer 503 (``BackendUnavailable``).
     # Every audited change writes exactly one entry; an entry never outlives a
     # rolled-back change and a change never commits without its entry. There is
-    # no update or delete method on either backend (Postgres also refuses a row
-    # UPDATE or direct DELETE with a trigger); deleting a project removes its
-    # entries on both backends. Audit rows are money data: read them only behind
-    # ``require_project_billing`` (H1, ACCESS-11) -- this read has no guard of
-    # its own.
+    # no update or delete method on either backend. Postgres also refuses a row
+    # UPDATE, or a DELETE other than the cascade from deleting the project,
+    # with a trigger; DynamoDB has no backstop beyond the conditioned Put (IAM
+    # cannot condition on a sort key). Deleting a project removes its entries
+    # on both backends (DynamoDB deletes ``AUDIT#`` after the data it
+    # describes). Audit rows are money data and this read has no guard of its
+    # own: serve a PROJECT-scope read only behind ``require_project_billing``
+    # on that project (H1, ACCESS-11); a CLIENT-scope read has no project
+    # slug, so it needs billing on EVERY project the client is attached to,
+    # never a bare ``spec-admins`` (to be enforced by the first route that
+    # serves it). Unbounded: an HTTP route must page or cap it (an entry can
+    # be ~33 KB; the Lambda response cap is 6 MB).
     def list_audit_entries(self, *, project: str | None = None,
                            client_id: str | None = None, entity_type: str,
                            entity_id: str) -> list[AuditEntryDTO]: ...

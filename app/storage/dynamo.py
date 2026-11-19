@@ -192,6 +192,11 @@ def _delete_project_rank(sk: str) -> int:
         return 0
     if sk.startswith(K.member_prefix()):
         return 3
+    # ACCESS-2 (data-reviewer P2-2): audit entries go only after the data they
+    # describe (tasks, time entries, and BILLING-2's rates in rank 1), so a
+    # delete that stops part-way never leaves audited data without its history.
+    if sk.startswith(K.audit_prefix()):
+        return 3
     # TIME-3: time entries and the per-task running index go only after every
     # TASK# chunk (a TRUN# must never go while its task exists, or rv restarts:
     # ABA). The sentinels their running entries name are deleted right AFTER

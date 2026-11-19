@@ -361,7 +361,6 @@ def task_running_prefix() -> str:
     return "TRUN#"
 
 
-
 # Audit log (ACCESS-2; BOARDS_DEEPDIVE.md §8.1, §10). An entry lives in the
 # partition of its scope -- ``P#<slug>`` for a project, ``CLIENT#<id>`` for a
 # client-scope rate -- at
@@ -380,7 +379,10 @@ def task_running_prefix() -> str:
 # ``entity_type`` is one of ``models.AUDIT_ENTITY_TYPES`` (no ``#``) and the
 # entity id and entry id are canonical uuids (``_require_uuid``), so no segment
 # can forge a neighbouring key. ``<at>`` goes through ``interval_ts``
-# (fixed-width UTC), so lexicographic order is chronological order.
+# (fixed-width UTC), so lexicographic order is chronological order. The item
+# attribute name ``at`` is RESERVED for audit items: no other item type may
+# use it, so a future "audit by date" GSI keyed on ``at`` is sparse by
+# construction and needs no backfill.
 def _require_audit_entity_type(entity_type: str) -> str:
     from ..models import AUDIT_ENTITY_TYPES
     if entity_type not in AUDIT_ENTITY_TYPES:
@@ -402,6 +404,7 @@ def audit_sk(entity_type: str, entity_id: str, at: datetime, entry_id: str) -> s
 def audit_prefix() -> str:
     """begins_with prefix returning a partition's whole audit collection."""
     return "AUDIT#"
+
 
 def event_sk(ts: str, uid: str) -> str:
     return f"EVT#{ts}#{uid}"

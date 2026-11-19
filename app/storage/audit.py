@@ -23,9 +23,9 @@ backend. What lives here:
 * Snapshots are plain JSON with NO floats (money is integer minor units, H6),
   integers within a signed 64-bit range, no NUL, at most
   ``SNAPSHOT_MAX_BYTES`` of canonical UTF-8 JSON each, nested at most
-  ``SNAPSHOT_MAX_DEPTH`` deep, and no key that names a credential or an email
-  address (``FORBIDDEN_KEY_WORDS``). Callers pass an explicit allow-list of the
-  audited entity's fields, never a whole request body or DTO.
+  ``SNAPSHOT_MAX_DEPTH`` deep, and no key that names a credential or contact
+  data (``forbidden_key``). Callers pass an explicit allow-list of the audited
+  entity's fields, never a whole request body or DTO, and no free text.
 * ``canonical_json`` is the stored text form (sorted keys, no whitespace), so
   both backends store, size-check and return the same document.
 """
@@ -47,12 +47,21 @@ SNAPSHOT_MAX_BYTES = 16_384
 SNAPSHOT_MAX_DEPTH = 8
 #: Signed 64-bit, the range of a Postgres BIGINT (money is BIGINT minor units).
 _INT_MIN, _INT_MAX = -(2 ** 63), 2 ** 63 - 1
-#: A snapshot key containing one of these words (split on ``_``, ``-``, ``.``
-#: and camelCase) is refused: an audit row is kept for the life of its project
-#: and read by every billing holder, so it must never hold a credential or an
-#: email address.
-FORBIDDEN_KEY_WORDS = frozenset({"email", "password", "passwd", "secret", "token",
-                                 "pepper", "otp", "credential", "credentials"})
+#: Snapshot keys are refused if they name a credential or personal contact
+#: data: an audit row is kept for the life of its project, read by every billing
+#: holder, and cannot be redacted (append-only). Two tests, both on the key only:
+#: ``FORBIDDEN_KEY_FRAGMENTS`` anywhere in the key with separators removed
+#: (``e_mail``, ``userEmailAddress``, ``api-key``), and ``FORBIDDEN_KEY_WORDS``
+#: as a whole word (split on ``_ - .`` and camelCase, trailing digits and a
+#: plural ``s`` stripped: ``tokens``, ``password2``, ``sessionId``). This is a
+#: tripwire, not the control: values are not inspected, so callers MUST build
+#: snapshots from an explicit allow-list of the entity's fields and never put
+#: free text (notes, display labels) in one (per-entity allow-list: follow-up).
+FORBIDDEN_KEY_FRAGMENTS = frozenset({"email", "password", "passwd", "secret",
+                                     "credential", "apikey", "bearer",
+                                     "authorization", "pepper"})
+FORBIDDEN_KEY_WORDS = frozenset({"token", "otp", "totp", "pwd", "jwt", "session",
+                                 "cookie", "phone", "invite"})
 #: The two scopes an audit entry can live under.
 SCOPE_PROJECT = "project"
 SCOPE_CLIENT = "client"
@@ -110,9 +119,17 @@ def entity_id_ok(entity_id) -> bool:
 def _key_words(key: str) -> set[str]:
     words = set()
     for part in re.split(r"[_\-.\s]+", key):
-        words.update(w.lower() for w in _WORD_RE.findall(part))
-        words.add(part.lower())
+        for w in [*_WORD_RE.findall(part), part]:
+            w = re.sub(r"\d+$", "", w.lower())
+            words.update({w, w[:-1] if w.endswith("s") else w})
     return words
+
+
+def forbidden_key(key: str) -> bool:
+    """True iff a snapshot key names a credential or contact data (see above)."""
+    compact = re.sub(r"[^a-z0-9]", "", key.lower())
+    return (any(f in compact for f in FORBIDDEN_KEY_FRAGMENTS)
+            or bool(_key_words(key) & FORBIDDEN_KEY_WORDS))
 
 
 def _check_value(v, depth: int, field: str) -> None:
@@ -144,7 +161,7 @@ def _check_value(v, depth: int, field: str) -> None:
             if not isinstance(k, str):
                 raise InvalidInput(f"audit {field} keys must be strings.")
             _check_value(k, depth + 1, field)
-            if _key_words(k) & FORBIDDEN_KEY_WORDS:
+            if forbidden_key(k):
                 raise InvalidInput(f"audit {field} must not hold a credential "
                                    "or an email address.")
             _check_value(x, depth + 1, field)

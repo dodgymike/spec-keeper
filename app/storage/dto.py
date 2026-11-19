@@ -255,7 +255,6 @@ class StatusIntervalDTO:
     task_version: int
 
 
-
 @dataclass(frozen=True)
 class AuditEntryDTO:
     """One append-only audit entry (ACCESS-2). Exactly one of ``project`` (the
@@ -276,6 +275,7 @@ class AuditEntryDTO:
     before: dict | None
     after: dict | None
     at: datetime
+
 
 @dataclass(frozen=True)
 class TimeEntryDTO:
