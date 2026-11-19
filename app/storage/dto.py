@@ -125,6 +125,12 @@ class TaskDTO:
     #: then the project's). Never the effective client, which CLIENT-4 computes
     #: on read. Populated from CLIENT-4; until then always ``None``.
     client_id: str | None = None
+    #: STATUSLOG-3: the read view of the status clock, built by both adapters
+    #: through ``status_clock.read_clock`` (``None`` = no clock recorded, or a
+    #: clock that is not timing the current status). ``status_seconds`` is the
+    #: cumulative CLOSED whole seconds per status; the open interval is not in it.
+    status_entered_at: datetime | None = None
+    status_seconds: dict | None = None
 
 
 @dataclass(frozen=True)

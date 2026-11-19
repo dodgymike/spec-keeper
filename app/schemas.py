@@ -9,6 +9,7 @@ import os
 import re
 import unicodedata
 import uuid as _uuid_mod
+from datetime import timedelta
 
 from flask import current_app
 from marshmallow import (
@@ -589,6 +590,27 @@ class TaskOut(Schema):
     # null on the DynamoDB backend until the Jira feature is adapted to storage.
     jira_issue_key = fields.Str(allow_none=True, dump_only=True, metadata={"description": "Linked Jira issue key, e.g. PROJ-123."})
     jira_sync_error = fields.Str(allow_none=True, dump_only=True, metadata={"description": "Last Jira sync error message, if any."})
+    # STATUSLOG-3: the task's status clock (server clock, written in the same
+    # transaction as every status change). Per TASK, never per person: it is
+    # the task's wall-clock time in each status, whoever moved it. Allow-listed
+    # as not-money in tests/test_money_isolation.py for exactly that reason.
+    status_entered_at = fields.AwareDateTime(allow_none=True, dump_only=True, metadata={
+        "description": "When the task entered its CURRENT status (server clock). Set on "
+                       "every task created since status history began (an import restarts "
+                       "it). Null for an older task that has not changed status since, or "
+                       "when the recorded clock is not timing the current status (a status "
+                       "written without the clock, e.g. by an older server version after a "
+                       "rollback). Time in the current status so far is "
+                       "now - status_entered_at; it is NOT in status_seconds."})
+    status_seconds = fields.Dict(
+        keys=fields.Str(), values=fields.Int(), allow_none=True, dump_only=True, metadata={
+            "description": "Cumulative CLOSED time per status, in whole seconds: "
+                           "{status: seconds}. Each closed interval is floored to whole "
+                           "seconds before summing, so it can be up to one second per "
+                           "interval short of summing GET .../status-history. Statuses "
+                           "never left are absent; the open interval is not included. "
+                           "A task created since status history began starts at {}; null "
+                           "for an older task that has not changed status since."})
 
     class Meta:
         # Deliberately present (not just implicit) so TaskListOut.Meta below can
@@ -614,6 +636,84 @@ class TaskListOut(TaskOut):
         # comment on TaskOut.Meta above — while still adding the list-only
         # exclusion below.
         exclude = ("commits", "notes")
+
+
+# --------------------------------------------------------------------------- #
+# STATUSLOG-3 / STATUSLOG-9: a task's status history
+# (GET /projects/{slug}/tasks/{ident}/status-history)
+# --------------------------------------------------------------------------- #
+#: Longest ``[start, end]`` one status-history read may name (STATUSLOG-9).
+STATUS_HISTORY_MAX_DAYS = 366
+
+
+class StatusHistoryQuery(Schema):
+    """Optional time filter plus offset paging. An interval is returned when it
+    OVERLAPS ``[start, end]`` (``left_at >= start`` and ``entered_at <= end``),
+    unclipped. Times must carry a zone; ``end`` must not be before ``start``;
+    the two may be at most ``STATUS_HISTORY_MAX_DAYS`` apart."""
+    start = fields.AwareDateTime(metadata={
+        "description": "Only intervals that ended at or after this time (with a zone). "
+                       "Default: no lower bound."})
+    end = fields.AwareDateTime(metadata={
+        "description": "Only intervals that began at or before this time (with a zone). "
+                       "Default: no upper bound."})
+    limit = fields.Int(load_default=200, validate=validate.Range(min=1, max=1000))
+    offset = fields.Int(load_default=0, validate=validate.Range(min=0))
+
+    @validates_schema
+    def _range(self, data, **_kw):
+        start, end = data.get("start"), data.get("end")
+        if start is None or end is None:
+            return
+        if end < start:
+            raise ValidationError("end must not be before start.", "end")
+        if end - start > timedelta(days=STATUS_HISTORY_MAX_DAYS):
+            raise ValidationError(
+                f"The range may span at most {STATUS_HISTORY_MAX_DAYS} days.", "end")
+
+
+class StatusIntervalClientOut(Schema):
+    """One CLOSED status interval, as a CLIENT-role caller sees it (STATUSLOG-9).
+
+    An explicit ALLOW-LIST, deliberately NOT derived from ``StatusIntervalOut``:
+    a field added to the internal schema must never reach a client by
+    inheritance. It never carries ``actor_sub`` or ``actor_label``."""
+    task_id = fields.Str(attribute="task_pubid", metadata={
+        "description": "The task's public id."})
+    epic_key = fields.Str(allow_none=True, metadata={
+        "description": "The task's epic when it left the status."})
+    status = fields.Enum(TaskStatus, by_value=True, metadata={
+        "description": "The status the task was in."})
+    entered_at = fields.AwareDateTime(metadata={"description": "Entered that status (server clock)."})
+    left_at = fields.AwareDateTime(metadata={"description": "Left that status (server clock)."})
+    to_status = fields.Enum(TaskStatus, by_value=True, allow_none=True, metadata={
+        "description": "The status it moved to; null when the task was deleted."})
+    source = fields.Str(metadata={
+        "description": "The operation that ended the interval: patch, set_status, claim, "
+                       "complete, release, supersede or delete."})
+    task_version = fields.Int(metadata={
+        "description": "The task's version BEFORE the transition (unique per interval)."})
+
+
+class StatusIntervalOut(StatusIntervalClientOut):
+    """One CLOSED status interval, as every non-client reader sees it: the
+    client allow-list plus who ended it. The actor is per-person time (TIME-5
+    starts and stops the mover's timer on these transitions), so both actor
+    fields are null unless the caller holds billing on the project or the row
+    is the caller's own move. Open intervals are never listed (use the task's
+    ``status_entered_at``)."""
+    actor_sub = fields.Str(allow_none=True, metadata={
+        "description": "The VERIFIED Cognito sub of the caller who ended the interval. "
+                       "Null when there was no verified token (static API keys, local "
+                       "auth-off), AND null unless you hold billing on the project or it "
+                       "is your own sub (per-person time)."})
+    actor_label = fields.Str(allow_none=True, metadata={
+        "description": "A display label, NEVER an identity: the verified username when a "
+                       "token was present (under Cognito this can be an e-mail address), "
+                       "otherwise the agent slug the request ASSERTED (claim-next or "
+                       "complete 'agent'). When actor_sub is null it is an unverified "
+                       "claim. Do not authorise on it. Null under the same rule as "
+                       "actor_sub."})
 
 
 class TaskIn(Schema):

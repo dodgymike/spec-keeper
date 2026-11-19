@@ -390,6 +390,7 @@ the caller posts them.
 | Take a lease on a resource the server doesn't own (deploy wave, worktree, file) | `POST /projects/{slug}/locks` |
 | Attach a commit / test result | `POST /projects/{slug}/tasks/{id}/commits` |
 | Block / defer / supersede / reopen | `POST /projects/{slug}/tasks/{id}/status` (task held by another owner → **409** `lease_not_held`; send `agent`; reopening a finished task → send `"reopen": true`) |
+| How long has it been in each status? | `status_entered_at` / `status_seconds` on the task, or `GET /projects/{slug}/tasks/{id}/status-history` (see "Status keywords" → "Read time in status") |
 | **Flip the checkbox to done** | `POST /projects/{slug}/tasks/{id}/complete` |
 | Give a task back unfinished | `POST /projects/{slug}/tasks/{id}/release` (optional `If-Match`; `reset_to` not open → **422**; stale → **412**; finished task → **409** `already_complete`; task held by another owner → **409** `lease_not_held`, so send `agent`) |
 | "My specs" | `GET /projects/{slug}/tasks?owner=<me>` |
@@ -1177,7 +1178,26 @@ change otherwise: it writes its status interval, and a verified human reopening 
 - Leaving a project: `/me/timer` still shows your running timer there, while the project routes now 404 you. Stop it with `POST /me/timer/stop`.
 - Not yet shipped: a cross-project "My time" list (needs a per-person DynamoDB index; follow-up), and task titles on entries.
 
-Time spent in each status is recorded server-side, from the server clock, in the same transaction as every status change (claim, complete, release, `POST .../status`, `PATCH` of `status`, supersede, delete); the actor is taken from the verified token, never from the request body. The read API is STATUSLOG-3 and is not shipped yet; import records no intervals (it restarts the status clock).
+Time spent in each status is recorded server-side, from the server clock, in the same transaction as every status change (claim, complete, release, `POST .../status`, `PATCH` of `status`, supersede, delete); the actor is taken from the verified token, never from the request body. Import records no intervals (it restarts the status clock).
+
+**Read time in status (STATUSLOG-3).** Every task response (`GET .../tasks/{id}`, list rows, and the responses of create, `PATCH`, `/status`, claim-next, release and complete) carries two read-only fields:
+- `status_entered_at`: when the task entered its CURRENT status (server clock, UTC). Time in the current status so far is `now - status_entered_at`. A task created since status history began has it from creation (an import restarts it). It is `null` for an older task that has not changed status since, and when the recorded clock is timing a different status (a status written without the clock, e.g. by an older server version after a rollback).
+- `status_seconds`: cumulative CLOSED time per status in whole seconds, e.g. `{"todo": 5400, "in_progress": 7260}`. Statuses never left are absent, and the open interval is NOT included (add `now - status_entered_at` for the current status yourself). Each closed interval is floored to whole seconds before summing, so this can be up to one second per interval short of summing the history below. A task created since status history began starts at `{}`; `null` for an older task that has not changed status since. It is the TASK's time, summed over whoever moved it, never per-person time (people's own hours are the time entries above).
+
+```bash
+curl -s "$B/projects/corsearch/tasks/EC2-PROD-SCALE/status-history?limit=200"
+# -> 200 [{"task_id":"<uuid>","epic_key":"OPS","status":"todo","entered_at":"...+00:00",
+#          "left_at":"...+00:00","to_status":"in_progress","source":"claim","task_version":3,
+#          "actor_sub":null,"actor_label":null}, ...]      # actor: see "Who" below
+# Optional: &start=2026-11-01T00:00:00Z&end=2026-11-30T23:59:59Z (intervals overlapping that window)
+```
+- One row per CLOSED interval (one per status change: `source` is `claim`, `complete`, `release`, `set_status`, `patch`, `supersede` or `delete`), oldest first by `entered_at`. The open interval is never listed; it is the task's `status_entered_at`. `to_status` is `null` on the row a delete closed.
+- Paged like the task list: `limit` (default 200, max 1000) and `offset`, with `X-Has-More` (exact loop terminator), `Link: rel="next"` (follow it verbatim) and an advisory `X-Total-Count`. `(task_id, task_version)` is unique per row: de-duplicate on it when following `Link`, because on DynamoDB index lag can, rarely, repeat a row across pages (it never skips one). An empty array with `X-Has-More: false` means no recorded history.
+- `start`/`end` are optional, must carry a zone (`Z`, or `+00:00` percent-encoded as `%2B00:00`, since a raw `+` in a query string decodes to a space; a zone-less time is **422**), `end` must not be before `start`, and the two may be at most 366 days apart (**422**). A row is returned when it overlaps the window (`left_at >= start` and `entered_at <= end`), unclipped.
+- `actor_sub` is the verified Cognito sub of whoever made the change, or `null` (static API keys, local auth-off, or hidden from you: see "Who" below). `actor_label` is a display label, **never an identity**: the verified username when a token was present (under Cognito this can be an e-mail address), otherwise the agent slug the request asserted (claim-next / complete `agent`). When `actor_sub` is `null` the label is an unverified claim, so never authorise on it.
+- Who: anyone who can read the task (`read` on the project) gets the rows. The ACTOR is per-person time (a person's move into `in_progress` starts their timer and the move out stops it, see "Timers" above), so `actor_sub` and `actor_label` are **`null`** on every row unless you hold billing on the project (a `manager` or billing-granted membership AND the `spec-humans` marker; a global `spec-admins` group alone does not count, and agents never qualify) or the row is your OWN move (its `actor_sub` is your verified sub). The rows themselves (statuses and times) are the same for every reader. Client-role callers (a token in the `AUTH_GROUP_CLIENT` group, default `spec-clients`; client principals are not shipped yet) never receive the two keys at all. Local auth-off mode shows everything.
+- **404** for a task that does not exist, and for a task that was DELETED (its history is kept server-side, but the route answers exactly like a task that never existed). A key that was deleted and reused by a new task shows only the new task's history. A project you are not a member of is the usual missing-project 404.
+- Consistency: on DynamoDB the history is read from a global secondary index, which is eventually consistent. A status change made a moment ago can be missing from the history for a short while, even though the task's own `status_entered_at`/`status_seconds` already reflect it. Postgres is immediate. Status changes from before status history began (STATUSLOG-2), and those made by an import, have no rows.
 
 ## Migrate a SPEC.md in and out (round-trip)
 
@@ -1431,7 +1451,9 @@ for all three routes. Postgres does it in one database transaction. DynamoDB doe
 a claimed task, a reserved number or a held lease without the record that replays it. Retrying
 after a timeout replays the original response: the same task, the same number, or the original
 `201` with the same `fence` and an unchanged `expires_at`. It does not claim a second task, and it
-does not answer `200` as a re-acquire. Send the retry *after* the first attempt has failed or timed
+does not answer `200` as a re-acquire. A replayed body is the response AS ORIGINALLY SERIALIZED, so a field added
+to the task since then (e.g. `status_entered_at`/`status_seconds`) can be absent from it: read new
+fields with `.get`. Send the retry *after* the first attempt has failed or timed
 out, not in parallel with it. On DynamoDB, a timeout that lands inside a reservation can leave a gap
 in that namespace's sequence. It never produces a duplicate number.
 

@@ -444,6 +444,43 @@ def caller_is_human() -> bool:
     return True
 
 
+#: Default Cognito group a CLIENT principal will carry (``BOARDS_DEEPDIVE.md``
+#: §6.2), overridable with ``AUTH_GROUP_CLIENT``. Client principals do not exist
+#: yet (ACCESS-5); until then nobody is in it.
+CLIENT_GROUP = "spec-clients"
+
+
+def client_group(cfg) -> str:
+    """The configured client-marker group name (``AUTH_GROUP_CLIENT``)."""
+    return (cfg.get("AUTH_GROUP_CLIENT") or "").strip() or CLIENT_GROUP
+
+
+def caller_is_client() -> bool:
+    """True when the VERIFIED caller is a client-role principal (STATUSLOG-9).
+
+    The redaction hook for client-facing reads: a serializer that must never
+    reach a client (e.g. status-history ``actor_sub``/``actor_label``) switches
+    to its client allow-list schema when this is true. Read from the verified
+    token's ``cognito:groups`` only (``AUTH_GROUP_CLIENT``, default
+    ``CLIENT_GROUP``), never a body or header. If it names a permission group,
+    every reader is redacted: that misconfiguration fails closed.
+    A token carrying the client group is a client even if it ALSO carries a
+    permission group (redact on doubt). Under Cognito with no verified claims on
+    ``g`` this answers True (fail closed: redact). Static ``API_KEYS`` and open
+    local mode have no client principals: False.
+
+    ACCESS-5 owns the client principal itself (and may move this test to a
+    configurable group or the ``client_members`` table); every client-facing
+    redaction calls this one predicate, so that change lands in one place."""
+    cfg = current_app.config
+    if cfg.get("COGNITO_ISSUER"):
+        claims = getattr(g, "cognito_claims", None)
+        if not claims:
+            return True
+        return client_group(cfg) in _token_groups(claims, cfg)
+    return False
+
+
 def require_project_perm(slug: str, perm: str) -> None:
     """Global capability gate + per-project authorization (ISO-4).
 

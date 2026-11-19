@@ -7,11 +7,16 @@ The atomic guarantees live in the adapter, unchanged.
 """
 from __future__ import annotations
 
+import dataclasses
+from datetime import datetime
+
 from flask import Response, current_app, jsonify
 from flask.views import MethodView
 from flask_smorest import Blueprint, abort
 
 from ..helpers import (
+    caller_has_project_billing,
+    caller_is_client,
     caller_may_override_task_owner,
     current_identity,
     etag_headers,
@@ -31,7 +36,10 @@ from ..schemas import (
     RelationIn,
     RelationOut,
     ReleaseIn,
+    StatusHistoryQuery,
     StatusIn,
+    StatusIntervalClientOut,
+    StatusIntervalOut,
     TaskIn,
     TaskListOut,
     TaskOut,
@@ -534,6 +542,79 @@ class TaskNotes(MethodView):
         """Add a timestamped note (comment) to a task."""
         require_project_perm(slug, "write")
         return current_app.storage.append_task_note(slug, ident, data)
+
+
+#: STATUSLOG-3 / STATUSLOG-9: the two status-history serializers. A client-role
+#: caller (``helpers.caller_is_client``) gets the allow-list without the actor.
+_INTERVALS_OUT = StatusIntervalOut(many=True)
+_INTERVALS_CLIENT_OUT = StatusIntervalClientOut(many=True)
+
+
+def _redact_actors(slug: str, rows: list) -> list:
+    """STATUSLOG-3 (security gate P1): the actor of a status change is
+    per-person time. TIME-5 starts the MOVER's timer on a move into
+    ``in_progress`` and stops it on the move out, so an actor plus the interval
+    bounds rebuilds that person's auto-timer entries. So ``actor_sub`` /
+    ``actor_label`` are shown only to a caller holding billing on the project
+    (``caller_has_project_billing``: human, membership grant, no global-admin
+    bypass), or on rows whose ``actor_sub`` is the caller's OWN verified sub
+    (own time needs no billing, TIME-4). Everyone else gets both as null."""
+    if caller_has_project_billing(slug):
+        return rows
+    me = (current_identity() or {}).get("sub")
+    return [iv if (me and iv.actor_sub == str(me))
+            else dataclasses.replace(iv, actor_sub=None, actor_label=None)
+            for iv in rows]
+
+
+@blp.route("/<ident>/status-history")
+class TaskStatusHistory(MethodView):
+    @blp.arguments(StatusHistoryQuery, location="query")
+    @blp.response(200, StatusIntervalOut(many=True), headers=_LIST_TRUNCATION_HEADERS)
+    @blp.alt_response(404, description=(
+        "No such task -- or a task you cannot see. A DELETED task's history is "
+        "kept, but it answers exactly like a task that never existed."))
+    @blp.alt_response(422, description=(
+        "A time without a zone, end before start, or a range over 366 days."))
+    def get(self, flt, slug, ident):
+        """A task's CLOSED status intervals, oldest first (``entered_at``, then
+        ``task_version``), paginated: ``X-Has-More``, ``Link``, ``X-Total-Count``.
+
+        One interval per status change (claim, complete, release, ``/status``,
+        PATCH of ``status``, supersede, delete), written from the server clock
+        in the same transaction as the change. The open interval is not listed:
+        it is the task's ``status_entered_at``. An interval is returned when it
+        overlaps ``[start, end]``. ``actor_sub``/``actor_label`` are
+        per-person time: they are null unless you hold billing on the project
+        or the row is your own move, and client-role callers never receive the
+        keys at all. On DynamoDB the history is read from a
+        global secondary index, which is eventually consistent: a status change
+        made a moment ago can be missing for a short while (Postgres is
+        immediate). History recorded before status history began (STATUSLOG-2),
+        and status changes made by an import, are not in it."""
+        require_project_perm(slug, "read")
+        # The existence check IS the task read (the same call as task detail),
+        # so a task the caller cannot see -- including a deleted one whose
+        # intervals survive, keyed on its public id -- is the same 404 as a
+        # task that never existed: no existence oracle. History is always read
+        # by the RESOLVED public id, never by ``ident``, so a key reused by a
+        # new task cannot surface the old task's history.
+        task = current_app.storage.get_task(slug, ident)
+        start, end = flt.get("start"), flt.get("end")
+        rows = [iv for iv in current_app.storage.list_task_status_intervals(
+                    slug, task.public_id)
+                if (start is None or iv.left_at >= start)
+                and (end is None or iv.entered_at <= end)]
+        offset, limit = flt["offset"], flt["limit"]
+        page = rows[offset:offset + limit + 1]
+        if caller_is_client():
+            schema = _INTERVALS_CLIENT_OUT
+        else:
+            schema = _INTERVALS_OUT
+            page = _redact_actors(slug, page)
+        link = {k: (v.isoformat() if isinstance(v, datetime) else v)
+                for k, v in flt.items()}
+        return list_page_response(schema, page, link, total=len(rows))
 
 
 @blp.route("/<ident>/relations")

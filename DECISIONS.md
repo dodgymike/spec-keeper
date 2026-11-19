@@ -3810,3 +3810,49 @@ the TIME-3 HTTP-layer notes.
   per-person key on every `TE#` item plus a backfill of the auto-timer entries TIME-5 already wrote. That is a storage
   key change and a data migration, not an HTTP change. Also not here: the task title recorded on an entry, and manual
   entries booked to another person by a billing holder.
+## 2026-11-19 — STATUSLOG-3 / STATUSLOG-9: the status-history read API; who sees the actor; no oracle (tasks 67e0b40d-2ccc-4b2b-ac6d-65476e5a623c, 8a1e4761-3d90-4e9b-abe7-8f8392fc5aec)
+
+Decided by: feature-runner, gates reviewer, security, data-reviewer, reliability-reviewer. Sharpens `BOARDS_DEEPDIVE.md`
+§4 / §6.3, H1/H3 and ACCESS-11 for the status log.
+
+- **The rows are task data; the ACTOR on a row is per-person time.** `GET .../tasks/{ident}/status-history` and the
+  task's `status_seconds` follow TASK read (`require_project_perm(slug, "read")`). But the first draft also showed
+  `actor_sub`/`actor_label` to every reader, and security (P1) showed that is wrong: TIME-5 starts the MOVER's timer
+  on a move into `in_progress` and stops it on the move out, so an actor plus the interval bounds rebuilds that
+  person's auto-timer entries, bypassing TIME-4's own-time guard (and H1 for global admin agents). So
+  `tasks._redact_actors` nulls both actor fields on every row unless `caller_has_project_billing(slug)` (human +
+  billing membership, no global-admin bypass) or the row's `actor_sub` is the caller's own verified sub. Open local
+  mode shows everything (billing is open there). Cost: staff and agents no longer see which AGENT moved a card;
+  recording `actor_is_human` on the interval so agent-actor rows can be shown is a storage follow-up. The field walk
+  cannot see per-person time built from two timestamps plus an actor, so this rule is pinned by tests in
+  `tests/test_status_history_api.py`, not by the tripwire. `status_seconds` is per task, summed over all actors, and is
+  allow-listed in the ACCESS-11 field walk on that basis (`TaskOut`/`TaskListOut.status_seconds`), with the caveats
+  recorded beside the entry (single-person collapse, H7 status rates, keep it off `ClientTaskOut` unless H3 hours).
+- **Client role: an allow-list schema behind one predicate.** `helpers.caller_is_client()` (verified token carries
+  the `AUTH_GROUP_CLIENT` group, default `spec-clients`, BOARDS_DEEPDIVE §6.2: configurable like the other groups so
+  ACCESS-5 provisioning it under another name cannot fail open; True on Cognito with no claims; False for API keys and
+  open mode) switches the serializer to `StatusIntervalClientOut`, an explicit allow-list that `StatusIntervalOut` extends
+  (adding a field to the internal schema cannot reach a client). A client token that also carries a permission group
+  is still redacted. Client principals are ACCESS-5; tests use a stand-in token. Whether a client may see the history
+  at all, and the per-task `status_seconds` under H3 (hours are opt-in), belong to ACCESS-5 / CLIENT-6 (79d91fd4).
+- **No existence oracle by construction.** The route's existence check IS `storage.get_task` (the task-detail read),
+  and history is then read by the RESOLVED public id. A deleted task, whose intervals survive keyed on its public id,
+  is the same 404 as one that never existed; a reused key shows only the new task's history. Any future visibility
+  predicate on task detail (CLIENT-4 effective-client scoping) therefore applies here, provided it is applied inside
+  `get_task` or passed the same way to this call.
+- **Paging in the blueprint, over the per-task read.** `list_task_status_intervals` returns one task's whole history;
+  the route filters `[start, end]` (overlap: `left_at >= start AND entered_at <= end`, the project-range rule) and
+  slices `offset/limit+1` for `X-Has-More`, as TIME-4 does. Cost is O(that task's intervals), one per status change.
+  The STATUSLOG-9 "maximum span" (366 days, aware times, `end >= start`) is enforced in `StatusHistoryQuery` when both
+  bounds are given; on this per-task route it does not bound read cost (the task's history is read whole). It is what
+  must bound the project-wide `list_status_intervals` read when that gets an HTTP surface (not shipped here).
+- **`status_entered_at` is shown only while the clock times the CURRENT status** (`status_clock.read_clock`, shared by
+  both adapters' DTO builders). A mismatched clock (a status written without the clock, e.g. by an older
+  Lambda after a rollback; import restarts the clock) reads as null rather than a wrong time; a corrupt
+  clock reads as null/null, never a 500. The reader takes RAW stored values (DynamoDB Decimals included, no
+  `_pyify`) and converts inside its guard, which also catches `ArithmeticError` (reliability P1: an overflowing
+  timestamp offset, `int(inf)` from a JSONB `1e400`, `decimal.InvalidOperation` from `_pyify` on a huge number would
+  otherwise 500 every list page holding the task). The write side (`transition` / dynamo `_status_change`) has the
+  same hole; it is filed as a follow-up, not fixed here. `status_seconds` stays the stored closed-seconds map.
+- **Documented, not fixed:** the per-task read is eventually consistent on DynamoDB (GSI1) and immediate on Postgres;
+  `status_seconds` is floored per interval. The change-log snapshot (`/changes`) does not carry the clock fields.

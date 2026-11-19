@@ -9919,3 +9919,38 @@ two lines after the gates.
   (keyset paging), c225ccd8 (copy/import time entries), 608853a4 (membership memo), 6b2ec6ee (billing close of
   another's running entry), 0ebdd19f (/me/timer/stop edges), f62f6694 (did-not-settle alarm), cfd836f3 (HUMAN
   DECISION HD-1/HD-2), 21e9f907 (tags not editable).
+## 2026-11-19 — feature-runner: STATUSLOG-3 + STATUSLOG-9 status-history read API and time-in-status fields (tasks 67e0b40d-2ccc-4b2b-ac6d-65476e5a623c, 8a1e4761-3d90-4e9b-abe7-8f8392fc5aec)
+
+- Branch `agent/statuslog-3-history-read` (worktree `/mnt/sdb4/mike/mike/source/fr-statuslog3/wt`), on `main` @ 1e38c91
+  (main had not moved, so the one rebase was a no-op). Boards wave 10. One commit for both tasks: STATUSLOG-9 constrains
+  a route that exists only once STATUSLOG-3 lands, and the route without its redaction and 404 rule would be the leak
+  STATUSLOG-9 exists to prevent (the reviewer agreed with the fold).
+- Surface: `GET /api/v1/projects/{slug}/tasks/{ident}/status-history` (`start`, `end`, `limit`, `offset`; `X-Has-More`,
+  `Link`, `X-Total-Count`); `TaskOut`/`TaskListOut.status_entered_at` and `.status_seconds`; env var `AUTH_GROUP_CLIENT`
+  (default `spec-clients`); helpers `caller_is_client()`, `client_group()`; storage `status_clock.read_clock()` used by
+  both adapters' DTO builders. No schema change, no migration, nothing reserved.
+- Chain: spec-keeper (feature-runner acting as spec-keeper with the spec-keeper token: follow-ups and completion),
+  implementer + test-engineer + documentation done by the feature-runner itself (not separate agents; the four gates
+  re-read the code, tests and docs and ran the tests independently), reviewer, security, data-reviewer,
+  reliability-reviewer spawned concurrently. First round: data-reviewer APPROVE; reviewer CHANGES-REQUESTED (doc
+  falsehoods: "null after an import", null conditions, `+` in query strings, Link test did not prove the filter
+  survives); security CHANGES-REQUESTED (P1: actor + interval bounds rebuild other humans' TIME-5 auto-timer entries for
+  non-billing readers, agents and global admins; my "history is not money" premise was wrong; P2 hard-coded client
+  group); reliability CHANGES-REQUESTED (P1: `read_clock` could still raise OverflowError/InvalidOperation and 500
+  every list page). All fixed; all four re-verified on the final code: APPROVE x4.
+- Tests: `tests/test_status_history_api.py` (new, 69 on both backends); full suite on the final code,
+  `TEST_BACKENDS=postgres,dynamodb`, own Postgres DB + own DynamoDB Local on 127.0.0.1: 3129 passed, 282 skipped,
+  0 failed (21m16s).
+- Consumer surface: `AGENTS_API.md`, pre-existing section "## Status keywords": the sentence "The read API is
+  STATUSLOG-3 and is not shipped yet" was replaced, and added under it: "**Read time in status (STATUSLOG-3).** Every
+  task response ... carries two read-only fields:" plus the status-history recipe. Also a new row in the pre-existing
+  "The workflow → API mapping" table ("How long has it been in each status?"), a replay-body sentence in the
+  pre-existing "Make claim/reserve safe to retry (idempotency)", and an `AUTH_GROUP_CLIENT` row in README.md
+  "Configuration" next to `AUTH_GROUP_HUMAN` (plus `.env.example`).
+- Decision: DECISIONS.md 2026-11-19 STATUSLOG-3 / STATUSLOG-9 entry (actor is per-person time: billing or own row only;
+  client allow-list predicate; no oracle via get_task; span cap honesty; read rule).
+- Follow-ups filed: 6c27a541 (write-side ArithmeticError/_pyify, P2), c33d8b8f (actor_is_human), 32ed58ee (storage
+  paging + lean existence read), be7ce358 (/changes snapshot), 76488b53 (project-wide range read must require a span),
+  413c72ec (corrupt interval item), 03a3b7c5 (nits), 542bd98c (DynamoDB task read ignores project_public_id, P2);
+  CLIENT-4 rider posted as a note on da0b7c48. Not fixed: list rows grew ~150 B, which moves the CLAUDE.md "Open" #6
+  headroom estimate from ~2,100 to ~2,000 tasks.
