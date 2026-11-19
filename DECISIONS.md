@@ -3811,7 +3811,7 @@ the TIME-3 HTTP-layer notes.
   key change and a data migration, not an HTTP change. Also not here: the task title recorded on an entry, and manual
   entries booked to another person by a billing holder.
 
-## 2026-11-19 — cfd836f3: removing a member stops their timer in the same transaction; `/me` hides left projects; spec-readers can stop their own timer
+## 2026-11-19 — cfd836f3: removing a member stops their timer in the same transaction; `/me` hides projects you can no longer see; spec-readers can stop their own timer
 
 Human decision 2026-11-19 (on task cfd836f3-8166-475a-9b3b-c07fdf4c1f06, HD-1/HD-2 from the TIME-4 gates): removing a
 person's membership of a project STOPS their running timer on that project in the SAME transaction as the removal;
@@ -3821,32 +3821,44 @@ timer" bullet above.
 
 - **Storage contract (both backends):** every `remove_member` that does not raise (and is not `expected=None`, which
   still writes nothing) also closes the principal's running entry IN THAT PROJECT (`max(now, started_at)` or the cap),
-  in the removal's transaction, including when the member was already absent. A timer in another project is left
-  alone. `MemberChanged` stops nothing. Postgres: the membership `DELETE` first, then the stopper (`FOR UPDATE` on the
-  running row) in one transaction. DynamoDB: one `TransactWriteItems` of the member `Delete` (with 2484f2cf's condition
-  when `expected`) plus either the stop actions (entry close, sentinel delete, `TRUN#` rewrite: 4 items in all) or a
-  `ConditionCheck` pinning the person's sentinel as read. Far under the 100-item limit.
-- **Race with a concurrent start, closed atomically rather than by the read side.** The start route now passes
-  `start_timer(require_member=True)`. Postgres takes `FOR KEY SHARE` on the membership row FIRST (it conflicts with the
-  removal's `DELETE`, not with a role `UPDATE`): a start holding it makes the `DELETE` wait and the stopper's new
-  READ COMMITTED snapshot then sees and closes the entry; a `DELETE` holding it makes the start find the row gone (the
-  missing-project 404). Lock order (membership, task, entry for start; membership, entry for removal) has no cycle.
-  DynamoDB: the start `ConditionCheck`s the membership item; the removal's sentinel check (or the sentinel `Delete`)
-  cancels a removal a start beat to commit, which re-reads and closes it. Deterministic interleaving tests pin both
-  orders on both backends (`tests/test_member_removal_timer.py`).
-- **Residual, handled on the read side:** the automatic start (TIME-5, a status move by a human) is NOT member-checked:
-  TIME-5 starts timers for non-member humans today (global admins, isolation off) and changing that is out of scope. An
-  auto-start racing the removal, or an entry written by import/copy, can therefore leave a running timer in a project
-  the person is not a member of. For such an entry `/me/timer` returns `{"running": null, "hidden": true}`,
-  `/me/timer/stop` stops it and returns `{"stopped": null, "hidden": true}`, and a `409 timer_running` carries
-  `"hidden": true` instead of `entry`. `hidden` is absent otherwise, so existing response shapes are unchanged. The
-  12 h cap bounds it if the person never acts. "Member" is any role (`helpers.caller_is_project_member`); no admin
-  bypass, as everywhere in own time.
+  in the removal's transaction, including when the member was already absent at the write (a concurrent remover). A
+  timer in another project is left alone. `MemberChanged` stops nothing. Postgres: the membership `DELETE` first, then
+  the stopper (`FOR UPDATE` on the running row) in one transaction. DynamoDB: META read strongly, then one
+  `TransactWriteItems` of the member `Delete` (with 2484f2cf's condition when `expected`) plus either the stop actions
+  (entry close, sentinel delete, `TRUN#` rewrite: 4 items in all) or a `ConditionCheck` pinning the person's sentinel
+  as read. Under timer contention it retries and can end in a retry-safe 503 (documented on the route).
+- **Over HTTP a re-sent `DELETE` never stops a timer.** The route reads the member and passes `expected=None` when
+  it reads them as absent (2484f2cf), for every caller, admins included. Kept deliberately: `expected=None` means "I
+  read it as absent, write nothing", and a stop there could not be made atomic with that absence on Postgres (there is
+  no row to lock). With both starts member-checked (below) no API path leaves a removed person a running timer, so
+  the remedy would only serve timers from before this change; the person (`POST /me/timer/stop`) or the cap ends those.
+- **Both ways a timer starts are membership-checked atomically, so no start lands after a removal.**
+  - The start route passes `start_timer(require_member=True)`, checked before the idempotency replay. Postgres takes
+    `FOR KEY SHARE` (`with_for_update(read=True, key_share=True)`; `key_share=True` alone is FOR NO KEY UPDATE, which
+    the first draft used: reliability gate) on the membership row FIRST. It conflicts with the removal's `DELETE`,
+    not with a role `UPDATE` or another KEY SHARE. DynamoDB `ConditionCheck`s the member item.
+  - The automatic start (TIME-5) does the same for a mover who reads the project only through a membership
+    (`timers.starter_needs_membership`: isolation on, not a global admin). Postgres: `FOR KEY SHARE` on the
+    membership row after the task lock and before the running row; no row means no timer (the move still commits).
+    DynamoDB: a strong membership read, and a `ConditionCheck` in the status transaction (every caller already
+    retries a cancellation in the timer actions); absent means no timer. A mover who reads every project (global
+    admin, isolation off) keeps TIME-5's start without a membership: changing that is a separate decision.
+  - Lock order: start = membership, task, entry; auto-start = task, membership, entry; removal = membership, entry
+    (never the task). No cycle; KEY SHARE locks do not conflict with each other. Deterministic interleaving tests pin
+    both commit orders for both starts on both backends (`tests/test_member_removal_timer.py`), mutation-checked.
+- **"Hidden" means "can no longer see the project", not "not a member".** `helpers.caller_can_see_project`: a
+  membership (any role), or the global-admin / isolation-off read of every project. For a timer in a project the
+  caller cannot see, `/me/timer` returns `{"running": null, "hidden": true}`, `/me/timer/stop` stops it and returns
+  `{"stopped": null, "hidden": true}` (a `NotFound` there is swallowed so it cannot name the project), and the
+  `409 timer_running` carries `"hidden": true` instead of `entry` (a storage error in that handler also fails closed
+  to `hidden`, since it cannot reach the 503 handler). `hidden` is absent otherwise. A global admin's auto-timer in a
+  project they are not a member of therefore stays visible (the first draft hid it: reviewer P1). Remaining sources
+  of a hidden timer: one from before this change, a former global admin's, or one written outside the API.
 - **spec-readers (Cognito group changes are outside our storage, so no transaction can cover them):** `POST
-  /me/timer/stop` is gated on the global `read` permission (`helpers._OWN_TIME_READ_GATE_ENDPOINTS`), still requiring
-  a verified `spec-humans` person. Justification: the route can only CLOSE the caller's own running entry (keyed on the
-  entry `get_running_timer` just read), never start one and never touch anyone else's, so the widening is the least
-  write that removes the stranded-timer case; refusing it would leave money-adjacent time accruing for up to 12 h. A
-  demoted person keeps their project membership, so `/me/timer` still shows the entry to them. Starting, the per-project
-  stop route and every other write still need `write`. Auto-stopping on demotion would need a Cognito event hook
-  (Lambda trigger) writing to our storage: not built; the cap closes anything the person does not stop.
+  /me/timer/stop` is gated on the global `read` permission (`helpers._OWN_TIME_READ_GATE`, keyed on endpoint AND
+  `POST`), still requiring a verified `spec-humans` person. Justification: the route can only CLOSE the caller's own
+  running entry (keyed on the entry `get_running_timer` just read), never start one and never touch anyone else's, so
+  the widening is the least write that removes the stranded-timer case; refusing it would leave money-adjacent time
+  accruing for up to 12 h. A demoted person keeps their project membership, so `/me/timer` still shows the entry.
+  Starting, the per-project stop route and every other write still need `write`. Auto-stopping on demotion would need
+  a Cognito event hook writing to our storage: not built; the cap closes anything the person does not stop.

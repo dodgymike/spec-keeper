@@ -2453,26 +2453,27 @@ class PostgresBackend:
         pid = project.id
         if T.require_entry_id(task_pubid) is None:
             raise NotFound(f"Task '{task_pubid}' not found.")
-        endpoint = T.start_idem_endpoint(sub, task_pubid)
-        if idempotency_key:
-            existing = lookup_idempotent(pid, endpoint, idempotency_key)
-            if existing is not None:
-                return _replay(existing)
         if require_member:
             # cfd836f3: the start is conditional on the membership, in THIS
             # transaction. FOR KEY SHARE conflicts with a removal's DELETE
-            # (not with a role UPDATE), and it is taken FIRST, before the task
+            # (not with a role UPDATE, nor with another KEY SHARE), and it is
+            # taken FIRST, before the idempotency replay and before the task
             # row, so a removal (membership row, then running entries) can
             # never wait in a cycle with a start (membership, task, entry).
             member = db.session.execute(
                 sa.select(ProjectMember.id).where(
                     ProjectMember.project_id == pid,
                     ProjectMember.principal_sub == sub)
-                .with_for_update(key_share=True)
+                .with_for_update(read=True, key_share=True)
             ).first()
             if member is None:
                 db.session.rollback()
                 raise NotFound(f"Project '{slug}' not found.")
+        endpoint = T.start_idem_endpoint(sub, task_pubid)
+        if idempotency_key:
+            existing = lookup_idempotent(pid, endpoint, idempotency_key)
+            if existing is not None:
+                return _replay(existing)
         # Bounded like DynamoDB (parity, reviewer P2): one racer wins each
         # round. Relies on READ COMMITTED (the default; nothing here sets
         # another level): after a lost unique-index race the re-read must see

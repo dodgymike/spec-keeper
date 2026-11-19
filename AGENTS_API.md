@@ -187,11 +187,15 @@ with role `admin` or `manager`, and global `spec-admins`, may; `staff` and `writ
   transaction as the removal (one `TransactWriteItems` on DynamoDB), their running time entry in
   THIS project is closed at `max(now, started_at)`, or at the 12 h cap with `source: "cap"`. A
   timer in another project is untouched. A 409 stops nothing. A `DELETE` the server read as absent
-  is still the 204 no-op that writes nothing, so it stops no timer; an admin's unconditional
-  `DELETE` of an absent member does stop any timer of theirs in the project. The timer start route
-  (`POST /projects/{slug}/tasks/{task}/timer`) re-checks the membership inside its write, so a
-  removal that lands mid-request makes the start answer the missing-project 404 and nothing runs.
-  See "Timers and time entries" for what the removed person then sees.
+  is the 204 no-op that writes nothing, for every caller admins included, so re-sending a `DELETE`
+  never stops a timer (the person stops it with `POST /me/timer/stop`, or the 12 h cap does). A
+  `DELETE` of a member read as present stops their timer even if they were removed concurrently
+  before the write. Both ways a timer starts are membership-checked inside their write: the start
+  route (`POST /projects/{slug}/tasks/{task}/timer`) answers the missing-project 404, and an automatic
+  start by a status move (TIME-5) starts nothing while the move still commits, so a removal can
+  never miss a timer that was starting at the same moment. On DynamoDB the removal can, under heavy
+  timer activity by the same person, end in a retry-safe 503: retry it. See "Timers and time
+  entries" for what the removed person then sees.
 
 ```bash
 # Grantor (spec-admins AND listed in BILLING_GRANTOR_SUBS) makes someone a manager:
@@ -1168,12 +1172,13 @@ change otherwise: it writes its status interval, and a verified human reopening 
 - Agents (no `spec-humans`), static `API_KEYS` callers and local auth-off callers never start a timer, and nothing in a request body or header can start one or name whose it is.
 - Agent-visible responses and status codes are unchanged: the task response has no timer field, and a timer never refuses a move (if the person is already timing the task, or 10 people already are, the move succeeds and starts nothing). Under heavy concurrent timer activity on the same task a move can, like any write, end in a retry-safe 503; retry it.
 - A take-over of a task that is already `in_progress` (`release` with `reset_to: "in_progress"`) does not change the status, so it starts no timer; the person taking over starts their own timer (see the TIME-4 block below).
+- A person who can read the project only through a membership (isolation on, not a global admin) gets an automatic timer only while they hold that membership; it is checked in the same transaction (cfd836f3). A global `spec-admins` person, or anyone with `PROJECT_ISOLATION_ENFORCED` off, still gets one in a project they are not a member of.
 - Not yet shipped: a per-project `timer_rules` setting, and import does not stop timers.
 
 **Timers and time entries (TIME-4, people only).** Routes for a person to start, stop and edit their own timer and time entries. Under `/api/v1`:
 - `POST /projects/{slug}/tasks/{task}/timer` with `{"switch": bool}` starts your timer. 201 = started, 200 = already running on this task (nothing written). `Idempotency-Key` is honoured, scoped to you and the task.
 - `POST /projects/{slug}/time-entries/{id}/stop` stops your own entry. Idempotent, 200.
-- `GET /me/timer` returns `{"running": entry|null}`. Non-null means your one timer slot is taken, even if `ended_at` already shows the 12 h cap. For a timer in a project you are no longer a member of it returns `{"running": null, "hidden": true}` (no project, task, entry id or times); `POST /me/timer/stop` frees the slot. `hidden` is absent, not false, in the normal case.
+- `GET /me/timer` returns `{"running": entry|null}`. Non-null means your one timer slot is taken, even if `ended_at` already shows the 12 h cap. For a timer in a project you can no longer see (not a member, and not a global admin; with isolation off you see every project) it returns `{"running": null, "hidden": true}` (no project, task, entry id or times); `POST /me/timer/stop` frees the slot. `hidden` is absent, not false, in the normal case.
 - `POST /me/timer/stop` stops YOUR running timer wherever it runs and returns `{"stopped": entry|null}` (null: nothing was running). It needs no project membership, so it also stops a timer in a project where your role is now reader. For a timer in a project you have left it stops it but shows nothing: `{"stopped": null, "hidden": true}` (`hidden` is absent in the normal case). Its global gate is only the `read` group (spec-readers), still a verified `spec-humans` person, so a person moved to `spec-readers` can still stop their own timer; starting, the per-project stop route and every other write still need write. (Cognito group changes are not in our storage, so a demotion cannot stop the timer in a transaction; this route plus the 12 h cap is the handling.) Any body is ignored. Idempotent: a retry after a lost response returns `null`; the entry returned may already have been closed by a concurrent switch, so `GET /me/timer` to confirm nothing runs. If the entry is deleted between its read and the stop, the answer is 404 "Time entry not found." (nothing runs).
 - `GET /projects/{slug}/time-entries?start&end&principal_sub&task_id&limit&offset` lists entries that started in the range. Default is the last 31 days; a range over 366 days, or a time without a zone, is 422. Paged with `X-Has-More`, `Link` and `X-Total-Count`: follow `Link`, never compute the next offset.
 - `POST /projects/{slug}/time-entries` books a finished span to yourself (`source: "edit"`).
@@ -1183,7 +1188,7 @@ change otherwise: it writes its status interval, and a verified human reopening 
 - 409s: `code: "timer_running"` (your timer runs on another task; the body's `entry` is your running entry; retry with `switch: true`; if that timer is in a project you have left, the body has `"hidden": true` and no `entry`, and `switch: true` still closes it), a finished task, 10 people already timing the task, a locked (invoiced, `locked: true`) entry, and an edit that would start or stop a timer.
 - Lists read DynamoDB GSIs, which are eventually consistent: for a short while a just-written entry can be missing from a list, a just-deleted one can still be listed (and then 404 by id), and a just-edited `started_at` can list in its old place. By-id reads and `/me/timer` are strongly consistent; Postgres lists are immediately consistent.
 - Paging is by offset (the `Link` pins `start` and `end`). A create, delete or `started_at` edit inside the range while you page can shift entries across pages (one skipped or repeated); re-list from the first page when you need an exact snapshot.
-- Leaving a project: removal stops your timer in that project (see "Managing members"), and afterwards you see nothing of the project: a timer there reads as `hidden: true` on `GET /me/timer`, `POST /me/timer/stop` and the `timer_running` 409 (above). That only happens to a timer that slipped past the removal (an automatic start by a status move racing it) or one written by import/copy; the 12 h cap bounds it otherwise.
+- Leaving a project: removal stops your timer in that project, and a start or automatic start racing it starts nothing (see "Managing members"). Afterwards you see nothing of the project: a timer there would read as `hidden: true` on `GET /me/timer`, `POST /me/timer/stop` and the `timer_running` 409 (above). Since this change no start lands after a removal, so a hidden timer is one that predates it (a removal before cfd836f3 deployed), one a global admin started in a project they are not a member of and kept after losing `spec-admins`, or one written outside the API (a data repair, a future import). `POST /me/timer/stop` frees it and the 12 h cap bounds it. A global admin's automatic timer in a project they are not a member of is NOT hidden: they can see every project.
 - Not yet shipped: a cross-project "My time" list (needs a per-person DynamoDB index; follow-up), and task titles on entries.
 
 Time spent in each status is recorded server-side, from the server clock, in the same transaction as every status change (claim, complete, release, `POST .../status`, `PATCH` of `status`, supersede, delete); the actor is taken from the verified token, never from the request body. The read API is STATUSLOG-3 and is not shipped yet; import records no intervals (it restarts the status clock).

@@ -817,7 +817,7 @@ _NO_PERSON = ("Time tracking needs a signed-in person (a verified Cognito user);
 #: running entry (never starts one, never touches anyone else's), so a person
 #: moved to ``spec-readers`` is never left with a timer they cannot stop. The
 #: human check and the verified sub below still apply in full.
-_OWN_TIME_READ_GATE_ENDPOINTS = frozenset({"timers.MyTimerStop"})
+_OWN_TIME_READ_GATE = frozenset({("timers.MyTimerStop", "POST")})
 
 
 def _require_own_time_access() -> str:
@@ -826,7 +826,7 @@ def _require_own_time_access() -> str:
     from .storage.timers import require_principal
 
     perm = _money_perm_for_method(request.method)
-    if request.endpoint in _OWN_TIME_READ_GATE_ENDPOINTS:
+    if (request.endpoint, request.method) in _OWN_TIME_READ_GATE:
         perm = _PERM_READ
     require_api_key(required=perm)
     sub = (current_identity() or {}).get("sub")
@@ -848,11 +848,27 @@ def _require_own_time_access() -> str:
         abort(401, message=_NO_PERSON)
 
 
-def caller_is_project_member(slug: str) -> bool:
-    """True iff the VERIFIED caller holds a membership of ``slug`` (any role).
-    cfd836f3: ``/me/timer``, ``/me/timer/stop`` and the ``409 timer_running``
-    show a running entry only in a project the caller is still a member of.
-    May raise ``BackendUnavailable`` (503): never swallow it into a grant."""
+def caller_sees_project_without_membership() -> bool:
+    """True iff the caller can read EVERY project regardless of membership:
+    ``PROJECT_ISOLATION_ENFORCED`` off, or a global ``spec-admins`` caller (the
+    ISO-4 bypass in ``require_project_perm``). The global group gate is the
+    route's own job."""
+    if not current_app.config.get("PROJECT_ISOLATION_ENFORCED"):
+        return True
+    return caller_is_global_admin()
+
+
+def caller_can_see_project(slug: str) -> bool:
+    """True iff the VERIFIED caller can read project ``slug`` at all: it sees
+    every project (``caller_sees_project_without_membership``) or holds a
+    membership of it (any role). cfd836f3: ``/me/timer``, ``/me/timer/stop`` and
+    the ``409 timer_running`` show a running entry only in a project the caller
+    can still see, so a removed person sees nothing of it, while a global admin
+    or an isolation-off caller keeps seeing a timer TIME-5 auto-started for them
+    in a project they are not a member of. May raise ``BackendUnavailable``
+    (503): never swallow it into a grant."""
+    if caller_sees_project_without_membership():
+        return True
     return _caller_membership(slug) is not None
 
 

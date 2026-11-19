@@ -413,12 +413,16 @@ class StorageBackend(Protocol):
     # (and is not ``expected=None``, which writes nothing) also closes
     # ``principal_sub``'s running time entry in THIS project (``max(now,
     # started_at)``, or the cap), in the SAME transaction as the delete,
-    # including when the member was already absent. A timer elsewhere is left
-    # alone. A ``MemberChanged`` stops nothing. Race-free against
-    # ``start_timer(require_member=True)`` on both backends: Postgres orders
-    # the DELETE before the stopper and the start locks the membership row
-    # first; DynamoDB pins the sentinel as read (or closes the entry) in the
-    # removal's transaction and the start ConditionChecks the membership item.
+    # including when the member was already absent at the write (a concurrent
+    # remover; over HTTP an absent READ is always ``expected=None``, so a
+    # re-sent DELETE never stops a timer). A timer elsewhere is left alone. A
+    # ``MemberChanged`` stops nothing. Race-free against
+    # ``start_timer(require_member=True)`` and against the automatic start
+    # (TIME-5) of a starter who has a membership, on both backends: Postgres
+    # orders the DELETE before the stopper, and both starts take FOR KEY SHARE
+    # on the membership row before the person's running row; DynamoDB pins the
+    # sentinel as read (or closes the entry) in the removal's transaction and
+    # both starts ConditionCheck the membership item.
     def list_projects_for_principal(self,
                                     principal_sub: str) -> list[MemberDTO]: ...
 

@@ -202,7 +202,7 @@ def test_a_start_landing_inside_the_removal_is_closed_by_it(app, client, project
                     sa.select(ProjectMember.id).where(
                         ProjectMember.project_id == pid,
                         ProjectMember.principal_sub == sub)
-                    .with_for_update(key_share=True)).one()
+                    .with_for_update(read=True, key_share=True)).one()
                 tid = db.session.execute(
                     sa.select(Task.id).where(Task.public_id == task)).scalar_one()
                 at = T.now()
@@ -282,3 +282,112 @@ def test_a_removal_landing_inside_the_start_makes_it_refuse(app, client, project
         t.join(10)
     assert _running(app, sub) is None
     assert _call(app, "list_task_time_entries", SLUG, task) == []
+
+
+# --------------------------------------------------------------------------- #
+# The automatic start (TIME-5) is member-checked too (reliability/reviewer gates)
+# --------------------------------------------------------------------------- #
+@pytest.fixture
+def member_mover(monkeypatch):
+    """The request's mover is the verified human ``who["sub"]`` who reads the
+    project only through a membership (isolation on, not a global admin)."""
+    who = {"sub": _sub(), "needs": True}
+    monkeypatch.setattr(T, "auto_starter", lambda: (who["sub"], "Ann"))
+    monkeypatch.setattr(T, "starter_needs_membership", lambda: who["needs"])
+    return who
+
+
+def _move(client, task, status="in_progress"):
+    r = client.post(f"/api/v1/projects/{SLUG}/tasks/{task}/status",
+                    json={"status": status})
+    assert r.status_code == 200, r.get_json()
+
+
+def test_auto_start_needs_the_membership_when_that_is_how_the_mover_sees(
+        app, client, project, member_mover):
+    task = _task(client)
+    _move(client, task)                       # not a member: the move commits,
+    assert _running(app, member_mover["sub"]) is None   # no timer
+    _move(client, task, "todo")
+    _member(app, member_mover["sub"])
+    _move(client, task)
+    run = _running(app, member_mover["sub"])
+    assert run is not None and run.task_pubid == task and run.source == "auto"
+
+
+def test_auto_start_for_a_mover_who_sees_every_project_is_unchanged(
+        app, client, project, member_mover):
+    """A global admin / isolation-off human keeps TIME-5's start without a
+    membership (the hidden rule then does not hide it: tests/test_timers_api)."""
+    member_mover["needs"] = False
+    task = _task(client)
+    _move(client, task)
+    assert _running(app, member_mover["sub"]).task_pubid == task
+
+
+def test_a_removal_landing_inside_an_auto_start_leaves_no_timer(
+        app, client, project, member_mover, monkeypatch):
+    """The removal commits after the status change read the membership and
+    before it commits. DynamoDB: the status transaction's membership
+    ConditionCheck cancels it; the retry skips the start. Postgres: the removal
+    holds the membership row, the auto-start's FOR KEY SHARE waits and then
+    finds no row. Either way the MOVE commits and no timer runs."""
+    import threading
+    import time
+
+    sub, task = member_mover["sub"], _task(client)
+    _member(app, sub)
+    if app._backend == "dynamodb":
+        storage = app.storage
+        real = storage._timer_status_actions
+        state = {"done": False}
+
+        def actions_then_remove(*a, **kw):
+            out = real(*a, **kw)
+            if not state["done"] and out:
+                state["done"] = True
+                storage.remove_member(SLUG, sub)
+            return out
+
+        monkeypatch.setattr(storage, "_timer_status_actions", actions_then_remove)
+        _move(client, task)
+        monkeypatch.undo()
+        assert state["done"]
+    else:
+        import sqlalchemy as sa
+
+        from app.extensions import db
+        from app.models import Project, ProjectMember
+        deleted = threading.Event()
+
+        def remove_slowly():
+            with app.app_context():
+                pid = db.session.execute(
+                    sa.select(Project.id).where(Project.slug == SLUG)).scalar_one()
+                db.session.execute(sa.delete(ProjectMember).where(
+                    ProjectMember.project_id == pid,
+                    ProjectMember.principal_sub == sub))
+                deleted.set()
+                time.sleep(0.5)   # the auto-start is now blocked on the row lock
+                db.session.commit()
+
+        t = threading.Thread(target=remove_slowly)
+        t.start()
+        assert deleted.wait(10)
+        _move(client, task)
+        t.join(10)
+    assert _call(app, "get_task", SLUG, task).status.value == "in_progress"
+    assert _running(app, sub) is None
+    assert _call(app, "list_task_time_entries", SLUG, task) == []
+
+
+def test_the_start_membership_lock_is_for_key_share():
+    """The lock mode the race argument rests on (reliability P2): FOR KEY
+    SHARE conflicts with a DELETE but not with a role UPDATE."""
+    import sqlalchemy as sa
+    from sqlalchemy.dialects import postgresql
+
+    from app.models import ProjectMember
+    sql = str(sa.select(ProjectMember.id).with_for_update(read=True, key_share=True)
+              .compile(dialect=postgresql.dialect()))
+    assert sql.rstrip().endswith("FOR KEY SHARE"), sql

@@ -508,6 +508,41 @@ def test_a_timer_in_a_left_project_is_hidden_but_stoppable(tapp, c, h, slug):
     assert _start(c, h, other, t2, who="outsider").status_code == 201
 
 
+def test_a_global_admins_auto_timer_outside_their_memberships_stays_visible(
+        rsa_key, tapp, c, h, slug):
+    """TIME-5 starts a timer for a human global admin who moves a task in a
+    project they are not a member of (they read every project). ``hidden`` is
+    "cannot see the project", not "not a member": it stays visible to them."""
+    admin_sub = str(uuid.uuid4())
+    admin = _tok(rsa_key, admin_sub, [G_ADMIN, G_HUMAN])
+    task = _task(c, h, slug)
+    with tapp.app_context():   # what TIME-5's auto-start writes for them
+        e = tapp.storage.start_timer(slug, task, principal_sub=admin_sub,
+                                     actor_kind="human", source="auto").result
+    mine = c.get("/api/v1/me/timer", headers=admin).get_json()
+    assert "hidden" not in mine and mine["running"]["id"] == e.public_id
+    r = c.post("/api/v1/me/timer/stop", headers=admin).get_json()
+    assert "hidden" not in r and r["stopped"]["id"] == e.public_id
+
+
+def test_timer_running_409_fails_closed_when_visibility_cannot_be_read(
+        tapp, c, h, slug, monkeypatch):
+    """A storage error inside the 409 handler cannot reach the 503 handler:
+    it degrades to ``hidden`` (never the entry, never a 500)."""
+    from app.storage.errors import BackendUnavailable
+    t1, t2 = _task(c, h, slug), _task(c, h, slug)
+    assert _start(c, h, slug, t1).status_code == 201
+
+    def boom(slug_):
+        raise BackendUnavailable("x")
+
+    monkeypatch.setattr(helpers, "caller_can_see_project", boom)
+    r = _start(c, h, slug, t2)
+    assert r.status_code == 409
+    body = r.get_json()
+    assert body["code"] == "timer_running" and body["hidden"] is True and "entry" not in body
+
+
 def test_a_spec_readers_person_can_stop_but_not_start(rsa_key, c, h, slug):
     """A global move to ``spec-readers`` must not leave a timer the person
     cannot stop: ``POST /me/timer/stop`` needs only ``read``; nothing else

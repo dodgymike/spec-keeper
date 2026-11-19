@@ -452,7 +452,7 @@ def _register_error_handlers(app: Flask) -> None:
         """TIME-4: ``409 code=timer_running``. ``entry`` is the running entry ONLY
         when it is the verified caller's own (it always is for a start: H9 is per
         person), so no path can ever put someone else's time in this body, and
-        only in a project the caller is still a member of (cfd836f3), else
+        only in a project the caller can still see (cfd836f3), else
         ``hidden: true`` instead."""
         from .helpers import current_identity
         from .schemas import TimeEntryOut
@@ -463,8 +463,15 @@ def _register_error_handlers(app: Flask) -> None:
         entry = getattr(err, "entry", None)
         if entry is not None and sub and entry.principal_sub == sub:
             # cfd836f3: never an entry in a project the caller has left.
-            from .helpers import caller_is_project_member
-            if caller_is_project_member(entry.project):
+            # A storage error here cannot reach the 503 handler (it is raised
+            # inside an error handler): fail closed to ``hidden``.
+            from .helpers import caller_can_see_project
+            from .storage.errors import BackendUnavailable
+            try:
+                visible = caller_can_see_project(entry.project)
+            except BackendUnavailable:
+                visible = False
+            if visible:
                 body["entry"] = TimeEntryOut().dump(capped(entry))
             else:
                 body["hidden"] = True

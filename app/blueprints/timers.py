@@ -24,13 +24,19 @@ one. Stop only ever stops the caller's own entry, even for a billing holder.
 the caller's own running entry (H9: one per person, deployment-wide), from
 whatever project it is in. Removing a membership stops the person's timer in
 that project in the same transaction (cfd836f3, human decision 2026-11-19), and
-after removal they see nothing of that project: an entry in a project the caller
-is no longer a member of (one that slipped past the removal, e.g. an automatic
-start racing it) is shown as ``running: null`` with ``hidden: true``, never its
+after removal they see nothing of that project. Both starts are membership-
+checked in their write, so none lands after a removal; an entry in a project
+the caller can no longer see anyway (one from before this change, a former
+global admin's, one written outside the API) is shown as ``running: null``
+with ``hidden: true``, never its
 project, task or times; ``/me/timer/stop`` still stops it (``stopped: null``,
-``hidden: true``), and the 12 h cap closes it otherwise. ``/me/timer/stop``
-needs only the ``read`` group (``helpers._OWN_TIME_READ_GATE_ENDPOINTS``), so a
-person moved to ``spec-readers`` can still stop their own timer.
+``hidden: true``), and the 12 h cap closes it otherwise. "Can still see" is
+``helpers.caller_can_see_project``: a membership, or the global-admin /
+isolation-off read of every project, so a timer TIME-5 auto-started for a global
+admin in a project they are not a member of stays visible to them.
+``/me/timer/stop`` needs only the ``read`` group
+(``helpers._OWN_TIME_READ_GATE``, POST only), so a person moved to
+``spec-readers`` can still stop their own timer.
 
 Lists read DynamoDB GSIs, which are eventually consistent: an entry written a
 moment ago may be missing from a list for a short while (the by-id routes and
@@ -48,7 +54,7 @@ from flask_smorest import Blueprint, abort
 
 from ..helpers import (
     caller_has_project_billing,
-    caller_is_project_member,
+    caller_can_see_project,
     current_identity,
     guard_own_time_blueprint,
     list_page_response,
@@ -134,8 +140,11 @@ class TimerStart(MethodView):
     @blp.alt_response(200, schema=TimeEntryOut,
                       description="Your timer was already running on this task (nothing written).")
     @blp.alt_response(409, description=(
-        "code=timer_running: your timer runs on another task; the body's `entry` is it. "
-        "Retry with switch=true. Also 409 for a finished task or 10 people already timing it."))
+        "code=timer_running: your timer runs on another task; the body's `entry` is it, "
+        "or `hidden: true` and no `entry` when that timer is in a project you can no "
+        "longer see (cfd836f3). Retry with switch=true (it closes either). Also 409 for "
+        "a finished task or 10 people already timing it. 404 (the missing project) if "
+        "your membership is removed while the start is in flight."))
     def post(self, data, slug, task_id):
         """Start YOUR timer on a task (a person only; agents get 404).
 
@@ -174,12 +183,12 @@ class MyTimer(MethodView):
 
         Non-null means your one timer slot is taken (even when the entry reads
         as ended at the 12 h cap). ``hidden: true`` (with ``running: null``)
-        means it is taken by a timer in a project you are no longer a member
-        of: nothing about it is shown; ``POST /me/timer/stop`` frees it."""
+        means it is taken by a timer in a project you can no longer see: nothing about it is shown;
+        ``POST /me/timer/stop`` frees it."""
         entry = current_app.storage.get_running_timer(own_time_sub())
         if entry is None:
             return {"running": None}
-        if not caller_is_project_member(entry.project):
+        if not caller_can_see_project(entry.project):
             return {"running": None, "hidden": True}
         return {"running": T.capped(entry)}
 
@@ -194,7 +203,7 @@ class MyTimerStop(MethodView):
         No project membership is needed, and the global group gate is only
         ``read`` (a ``spec-readers`` person can still stop their own timer), so
         it also stops a timer in a project where your role is now reader. In a
-        project you are no longer a member of it is stopped but not shown:
+        project you can no longer see it is stopped but not shown:
         ``{"stopped": null, "hidden": true}``. It only ever stops the entry
         ``GET /me/timer`` reads (stop is keyed on that entry id, so it can
         never stop a timer started after the read)."""
@@ -202,11 +211,16 @@ class MyTimerStop(MethodView):
         running = current_app.storage.get_running_timer(sub)
         if running is None:
             return {"stopped": None}
-        hidden = not caller_is_project_member(running.project)
+        hidden = not caller_can_see_project(running.project)
+        if hidden:
+            try:
+                current_app.storage.stop_timer(running.project, running.public_id,
+                                               principal_sub=sub)
+            except NotFound:
+                pass  # the project or entry went meanwhile: never name it
+            return {"stopped": None, "hidden": True}
         entry = current_app.storage.stop_timer(running.project, running.public_id,
                                                principal_sub=sub)
-        if hidden:
-            return {"stopped": None, "hidden": True}
         return {"stopped": T.capped(entry)}
 
 

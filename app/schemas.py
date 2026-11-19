@@ -2151,9 +2151,9 @@ class TimeEntryOut(Schema):
         return getattr(obj, "invoiced_at", None) is not None
 
 
-_HIDDEN_DOC = ("Present (and true) only when your timer runs in a project you are "
-               "no longer a member of (cfd836f3). Nothing about that project is "
-               "shown; POST /me/timer/stop stops it.")
+_HIDDEN_DOC = ("Present (and true) only when your timer runs in a project you can no "
+               "longer see: not a member, and not a global admin (cfd836f3). Nothing "
+               "about that project is shown; POST /me/timer/stop stops it.")
 
 
 class MyTimerOut(Schema):

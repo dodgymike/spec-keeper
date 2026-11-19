@@ -1390,7 +1390,11 @@ class DynamoBackend:
             # Read as absent: removing it is a no-op that linearizes at that
             # read, so there is nothing to write (parity with Postgres).
             return
-        meta = self._project_item(project_slug)
+        # ConsistentRead, as every timer path reads META: a stale public_id would
+        # miss this incarnation's running entry (data-reviewer P2).
+        meta = self._get(K.pk(project_slug), K.project_sk(), consistent=True)
+        if meta is None:
+            raise NotFound(f"Project '{project_slug}' not found.")
         key = {"PK": K.pk(project_slug), "SK": K.member_sk(principal_sub)}
         cond = None
         if expected is not ANY_MEMBERSHIP:
@@ -2294,6 +2298,10 @@ class DynamoBackend:
         pid = meta.get("public_id")
         if T.require_entry_id(task_pubid) is None:
             raise NotFound(f"Task '{task_pubid}' not found.")
+        if require_member and self._get(K.pk(slug), K.member_sk(sub),
+                                        consistent=True) is None:
+            # cfd836f3: before the idempotency replay too (parity with Postgres).
+            raise NotFound(f"Project '{slug}' not found.")
         endpoint = T.start_idem_endpoint(sub, task_pubid)
         if idempotency_key:
             stored = self._lookup_idem(slug, endpoint, idempotency_key, consistent=True)
@@ -2460,8 +2468,9 @@ class DynamoBackend:
           WITHOUT start's task ConditionCheck: the version-guarded task write
           in the same transaction is the task's guard. Already timing this
           task, or the runner cap reached: nothing (the move still commits).
-        At most ``1 + 2 * TIMER_MAX_RUNNERS_PER_TASK`` actions (stop) or 6
-        (start: sentinel, entry, old close, stale check, two TRUN#)."""
+        At most ``1 + 2 * TIMER_MAX_RUNNERS_PER_TASK`` actions (stop) or 7
+        (start: sentinel, entry, old close, stale check, two TRUN#, and the
+        cfd836f3 membership check)."""
         if not T.slug_ok(slug):
             return []
         pubid = read.get("public_id")
@@ -2476,6 +2485,18 @@ class DynamoBackend:
         if starter is None:
             return []
         sub, label = starter
+        # cfd836f3: the starter's membership, read strongly and ConditionChecked
+        # in the status transaction, so a removal that commits first cancels it
+        # (every caller retries a cancellation in the timer actions) and the
+        # re-read skips the start. No membership: a starter who reads this
+        # project only through one gets no timer; one who reads every project
+        # (global admin, isolation off) keeps TIME-5's start.
+        member_key = {"PK": _ser.serialize(K.pk(slug)),
+                      "SK": _ser.serialize(K.member_sk(sub))}
+        is_member = self._get(K.pk(slug), K.member_sk(sub), consistent=True) is not None
+        if not is_member and T.starter_needs_membership():
+            T.auto_start_skipped("not_member", project=slug, task_pubid=pubid)
+            return []
         try:
             plan = self._start_plan(slug, meta.get("public_id"), pubid, sub,
                                     label=label, source=T.AUTO_SOURCE,
@@ -2486,7 +2507,10 @@ class DynamoBackend:
         if plan[0] == "running":
             return []
         _, head, tail, _item = plan
-        return [*head, *tail]
+        guard = ([{"ConditionCheck": {"TableName": self.table_name, "Key": member_key,
+                                      "ConditionExpression": "attribute_exists(PK)"}}]
+                 if is_member else [])
+        return [*head, *tail, *guard]
 
     def _timer_commit(self, slug, endpoint, idempotency_key, serialize, dto,
                       actions) -> IdempotentOutcome | None:
