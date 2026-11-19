@@ -9753,3 +9753,48 @@ two lines after the gates.
   "**Managing members:**". Added the bullet "- **409 when the member changed mid-request.** Every `POST`, and a
   manager's `DELETE`, writes only if ...", with the 409 body, right after the existing "`POST` replaces the
   membership whole" bullet. The OpenAPI `alt_response(409)` is on both members routes.
+
+## 2026-11-19 — feature-runner — 7dd9ba19: admin agents never hold billing (billing needs the spec-humans marker at use time)
+
+- **Task (one sentence):** per the human decision of 2026-11-19, every billing check also requires the verified caller
+  to carry the `spec-humans` marker (`caller_is_human()`, 53e2f746), so no membership grant can let an agent read money.
+- **Branch:** `agent/billing-requires-human-7dd9ba19`. Claimed by spec-keeper (PATCH owner=feature-runner,
+  status=in_progress, v1 -> v2; there is no per-task claim route, so it holds no lease).
+- **Change:** `app/helpers.py` `caller_has_project_billing` returns False first when `not caller_is_human()`, before the
+  open-mode short-circuit and the membership read. Every billing gate goes through it: `require_project_billing`, both
+  ACCESS-11 guard forms, the CLIENT-3 attach/detach gate, the 8f18886d currency rule and `portal_settings`. No storage
+  change, so data-reviewer was not required. Per mode: JWT uses the marker test (a marker that collides with a
+  permission group fails closed); `API_KEYS` stays denied; open local mode stays open.
+- **Tests:** in `tests/test_membership_roles.py`, `tests/test_money_isolation.py` and `tests/test_clients_api.py`,
+  person tokens now carry `spec-humans` and new `*_agent` tokens reuse the same billing memberships without it. The
+  ACCESS-4 test `test_global_admin_granted_manager_by_a_grantor_has_billing` is inverted to
+  `test_admin_agent_granted_billing_by_a_grantor_is_still_denied`, which is the decision's change of semantics. The
+  ACCESS-11 behavioural walk's `_DENIED` set now includes `billing_admin_agent` and `manager_agent`, so every money
+  route proves the rule. New tests cover the marker colliding with a permission group, a renamed
+  `AUTH_GROUP_HUMAN`, and an agent's currency change being refused. The three structural tripwires are untouched.
+  Full suite with `TEST_BACKENDS=postgres,dynamodb` on private containers: 2895 passed, 278 skipped (backend-specific
+  skips), 0 failed.
+- **Gates (spawned concurrently):**
+  - reviewer: APPROVE.
+  - security: APPROVE. Bypass questions on API_KEYS, open mode, an agent added to spec-humans, and the token-claim
+    source were answered. The claim source is the verified access token only, with no pre-token-generation trigger.
+  - reliability-reviewer: APPROVE.
+  - The doc follow-ups were then fixed. Security returned CHANGES-REQUESTED twice on the wording: global sign-out does
+    not invalidate an issued access token, and re-posting a manager with `billing: false` revokes nothing. Both were
+    fixed and re-verified. Final edit: security APPROVE and reviewer APPROVE.
+- **Follow-ups filed (spec-keeper):**
+  - 10a2e14f (P1): approve with `human: true` lets any admin, an admin agent included, mark any user human. This is the
+    remaining hole in this rule.
+  - 9aba55be (P2): log a billing-denial reason.
+  - 29b5ad94 (P3): the grantor check should also require a human caller.
+  - a31cdbdb (P3): a test that a 503 propagates.
+  - b8cf11a6 (P3): Lambda open-mode boot guard and a warning when `COGNITO_TOKEN_USE` is empty.
+  - 1fb281fb (P3, ops): before deploy, verify the "nobody holds billing" premise; after deploy, run the spec-humans
+    backfill.
+- **Consumer surface:**
+  - `AGENTS_API.md`, the existing section "### Project membership roles and the billing permission". Added below its
+    Billing paragraph: "**Billing also needs a human caller (task 7dd9ba19, decided 2026-11-19).** Every billing
+    check ... first requires the verified access token's `cognito:groups` to contain the human marker ...". This
+    includes "**After this deploys, nobody holds billing until the `spec-humans` backfill runs**".
+  - The existing marker-group table row for `spec-humans`: "...and **required by every billing check**".
+  - `README.md`, the existing `AUTH_GROUP_HUMAN` env row: "every billing check requires it (7dd9ba19 ...)".

@@ -3711,3 +3711,29 @@ before `BILLING_GRANTOR_SUBS` is set in production. Task 2484f2cf-c108-4867-8fb3
 - **Not closed here: the caller's OWN manager role is not re-checked at write time.** A manager demoted mid-request
   can finish one write to a plain-staff member. That is a project write, not money, and is narrower than token
   lifetime. Security and data-reviewer rated it P2, and it is filed as a follow-up.
+
+## 2026-11-19 — 7dd9ba19: admin agents never hold billing; billing needs the spec-humans marker at use time
+
+Human decision of 2026-11-19 (a `kind=decision` note on task 7dd9ba19-0242-4a09-8b4e-986eeafde4bb). It resolves the
+P1 that the ACCESS-11 entry (2026-11-15) left for a human, and it changes ACCESS-4's tested semantics on purpose.
+That entry is left as written; this one supersedes its "a grantor-made grant gives a global admin billing" reading.
+
+- **The rule:** `caller_has_project_billing` requires `caller_is_human()` (53e2f746: the `AUTH_GROUP_HUMAN` group,
+  default `spec-humans`, in the VERIFIED access token's `cognito:groups`) before anything else, including the
+  open-mode short-circuit and the membership read. `require_project_billing`, both ACCESS-11 guard forms, the
+  CLIENT-3 attach/detach gate, the 8f18886d currency rule and `portal_settings` all reach billing through that one
+  predicate, so one check covers all of them. A stored grant (role `manager` or `billing: true`) is kept and still
+  listed, and it takes effect only for a marked token.
+- **Why at use time rather than at grant time:** the decision's intent is that "no membership grant can let an agent
+  read money". Refusing the grant would not cover an existing grant, a grant made to a sub that later turns out to
+  be an agent, or a grantor's mistake. The marker is the only human-vs-agent signal (53e2f746), and it is read only
+  from the verified token, never a body, header or e-mail.
+- **Per auth mode:** JWT = the marker test (and a marker colliding with a permission group fails closed: nobody is
+  human, nobody holds billing). `API_KEYS` = `caller_is_human()` is false, and billing was already denied there, so
+  nothing changes. Open local mode = `caller_is_human()` is true, and billing stays open there, as every route is.
+- **Not changed:** `caller_is_billing_grantor` (who may GRANT billing) still checks only `BILLING_GRANTOR_SUBS`. A
+  non-human grantor can make a grant that then does nothing for any non-human caller. The manager role's
+  member-management power (`authorize_members_route`) is role-based and not a billing check, and it reads no money.
+- **Rollout consequence, accepted by the human:** `spec-humans` had 0 members in production when this was decided, so
+  after deploy nobody holds billing until the `spec-humans` backfill runs. Nobody held billing in production before
+  either, so nothing is lost.

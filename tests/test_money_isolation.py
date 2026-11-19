@@ -20,7 +20,9 @@ part, which every one of those routes inherits:
   to an existing serializer (list rows, exports, feeds) turns this file red;
 * the walk is not vacuous: an unguarded or half-guarded money route is caught;
 * the behavioural walk: every money route, on every method, denies a global
-  admin, an admin agent and a non-member with the missing-project 404, BEFORE
+  admin, an admin agent (also one a grantor gave billing), a billing member
+  without the ``spec-humans`` marker (7dd9ba19) and a non-member with the
+  missing-project 404, BEFORE
   the request body is parsed. Run on the real app (all money routes that exist)
   and on a stand-in app carrying one route of each guard form;
 * the audit of today's surfaces that could carry money: the SPEC.md export
@@ -47,6 +49,7 @@ from app import helpers
 from tests.test_membership_roles import (
     ADMIN,
     G_ADMIN,
+    G_HUMAN,
     G_WRITE,
     GRANTOR,
     KID,
@@ -79,16 +82,21 @@ def _patch_jwks(monkeypatch, rsa_key):
 @pytest.fixture
 def h(rsa_key):
     return {
-        "grantor": _tok(rsa_key, GRANTOR, [G_ADMIN]),
+        "grantor": _tok(rsa_key, GRANTOR, [G_ADMIN, G_HUMAN]),
         # A global admin with NO membership of the project.
         "admin": _tok(rsa_key, ADMIN, [G_ADMIN]),
         # An admin agent: global admin AND an ``admin`` membership, no billing.
         "admin_agent": _tok(rsa_key, "admin-agent-member-sub", [G_ADMIN]),
-        "manager": _tok(rsa_key, "manager-sub", [G_WRITE]),
-        "staff": _tok(rsa_key, "staff-sub", [G_WRITE]),
-        "staff_billing": _tok(rsa_key, "staff-billing-sub", [G_WRITE]),
-        "writer": _tok(rsa_key, "writer-sub", [G_WRITE]),
-        "stranger": _tok(rsa_key, "stranger-sub", [G_WRITE]),
+        # An admin agent whose membership a grantor DID give billing (7dd9ba19:
+        # still denied, it is not human).
+        "billing_admin_agent": _tok(rsa_key, "admin-agent-billing-sub", [G_ADMIN]),
+        "manager": _tok(rsa_key, "manager-sub", [G_WRITE, G_HUMAN]),
+        # The manager's own membership, signed in WITHOUT the human marker.
+        "manager_agent": _tok(rsa_key, "manager-sub", [G_WRITE]),
+        "staff": _tok(rsa_key, "staff-sub", [G_WRITE, G_HUMAN]),
+        "staff_billing": _tok(rsa_key, "staff-billing-sub", [G_WRITE, G_HUMAN]),
+        "writer": _tok(rsa_key, "writer-sub", [G_WRITE, G_HUMAN]),
+        "stranger": _tok(rsa_key, "stranger-sub", [G_WRITE, G_HUMAN]),
     }
 
 
@@ -169,12 +177,14 @@ def app_off(backend):
 
 
 def _project(c, h):
-    """``_setup``'s project plus an enrolled admin agent (admin membership)."""
+    """``_setup``'s project plus an enrolled admin agent (admin membership) and
+    an admin agent a grantor gave billing (7dd9ba19: it must still be denied)."""
     slug = _setup(c, h)
-    r = c.post(f"/api/v1/projects/{slug}/members",
-               json={"principal_sub": "admin-agent-member-sub", "role": "admin"},
-               headers=h["grantor"])
-    assert r.status_code == 201, r.get_json()
+    for body in ({"principal_sub": "admin-agent-member-sub", "role": "admin"},
+                 {"principal_sub": "admin-agent-billing-sub", "role": "admin",
+                  "billing": True}):
+        r = c.post(f"/api/v1/projects/{slug}/members", json=body, headers=h["grantor"])
+        assert r.status_code == 201, r.get_json()
     return slug
 
 
@@ -225,7 +235,11 @@ def _walk_methods(rule):
     return sorted(methods)
 
 
-_DENIED = ("admin", "admin_agent", "stranger", "staff", "writer")
+#: Every caller a money route must refuse. ``billing_admin_agent`` and
+#: ``manager_agent`` hold billing in their STORED membership but lack the human
+#: marker (7dd9ba19), so this walk proves the use-time rule on every money route.
+_DENIED = ("admin", "admin_agent", "billing_admin_agent", "manager_agent",
+           "stranger", "staff", "writer")
 
 
 def _assert_every_money_route_denies(app, c, h, slug):
@@ -453,7 +467,7 @@ def test_stand_in_money_routes_deny_every_non_billing_caller(app_on, h):
 def test_a_view_defined_options_handler_is_guarded(app_on, h):
     c = app_on.test_client()
     slug = _project(c, h)
-    for who in ("admin", "admin_agent", "stranger"):
+    for who in ("admin", "admin_agent", "manager_agent", "stranger"):
         r = c.open(f"/api/v1/projects/{slug}/portal/1", method="OPTIONS", headers=h[who])
         assert r.status_code == 404 and b"leak" not in r.get_data(), who
     r = c.open(f"/api/v1/projects/{slug}/portal/1", method="OPTIONS", headers=h["manager"])
@@ -473,7 +487,8 @@ def test_billing_members_reach_the_money(app_on, h, route):
 
 
 @pytest.mark.parametrize("route", _ROUTES)
-def test_only_a_grantor_made_grant_lets_an_admin_agent_in(app_on, h, route):
+def test_no_grant_lets_an_admin_agent_in(app_on, h, rsa_key, route):
+    """7dd9ba19 (human decision 2026-11-19): admin agents never hold billing."""
     c = app_on.test_client()
     slug = _project(c, h)
     url = f"/api/v1/projects/{slug}/{route}"
@@ -483,6 +498,13 @@ def test_only_a_grantor_made_grant_lets_an_admin_agent_in(app_on, h, route):
                      "billing": True}, headers=h["admin_agent"])
     assert r.status_code == 403
     assert c.get(url, headers=h["admin_agent"]).status_code == 404
+    # A grantor-made grant does not let it in either: it is not human.
+    for method in ("get", "post"):
+        r = getattr(c, method)(url, json={"amount": 5}, headers=h["billing_admin_agent"])
+        assert r.status_code == 404, method
+    # The marker is what decides: the same sub, marked human, reaches the money.
+    human = _tok(rsa_key, "admin-agent-billing-sub", [G_ADMIN, G_HUMAN])
+    assert c.get(url, headers=human).status_code == 200
 
 
 @pytest.mark.parametrize("route", _ROUTES)
@@ -490,7 +512,7 @@ def test_isolation_off_does_not_open_the_money(app_off, h, route):
     c = app_off.test_client()
     slug = _project(c, h)
     url = f"/api/v1/projects/{slug}/{route}"
-    for who in ("admin", "admin_agent", "stranger"):
+    for who in ("admin", "admin_agent", "billing_admin_agent", "manager_agent", "stranger"):
         assert c.get(url, headers=h[who]).status_code == 404, who
     assert c.get(url, headers=h["manager"]).status_code == 200
 
