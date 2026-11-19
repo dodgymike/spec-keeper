@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import logging
+import unicodedata
 
 from ..models import TERMINAL_STATUSES, TaskStatus
 
@@ -48,14 +49,21 @@ def _safe_label(label) -> str | None:
     if label is None:
         return None
     text = str(label).strip()
-    if not text or "@" in text:
+    # NFKC folds lookalikes (fullwidth/small commercial at) to "@"; "%40" is
+    # the URL-encoded form (security P2-1).
+    folded = unicodedata.normalize("NFKC", text)
+    if not text or "@" in folded or "%40" in folded.lower():
         return None
     return text[:_LABEL_MAX]
 
 
 def _caller_sub() -> str | None:
     """The verified token's ``sub`` (an opaque uuid), or ``None`` outside a
-    request or with auth off. Never the username, which can be an e-mail."""
+    request or with auth off. Never the username, which can be an e-mail.
+
+    Logged as ``caller_sub``: pseudonymous, log-only (subject to the Lambda log
+    group's retention), and already stored server-side as the status-clock and
+    timer ``principal_sub``."""
     try:
         from flask import has_request_context
         if not has_request_context():

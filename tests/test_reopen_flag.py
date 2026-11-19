@@ -256,3 +256,97 @@ def test_agent_reopen_into_in_progress_starts_no_timer(app, client, project,
     t = _finished(client, "TA-1")
     assert _status(client, "TA-1", "in_progress", reopen=True).status_code == 200
     assert _call(app, "list_task_time_entries", SLUG, t["public_id"]) == []
+
+
+# --------------------------------------------------------------------------- #
+# gate follow-ups (reviewer / security / data-reviewer / reliability-reviewer)
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("label", ["bot＠agents.example",     # fullwidth at
+                                   "bot﹫agents.example",     # small at
+                                   "bot%40agents.example",
+                                   "bot%40AGENTS.example"])
+def test_lookalike_addresses_are_dropped_too(app, client, project, caplog, label):
+    _finished(client, "LK-1")
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        assert _status(client, "LK-1", "todo", agent=label).status_code == 200
+    (ev,) = _events(caplog)
+    assert "agent" not in ev
+
+
+def test_a_failing_log_call_never_fails_the_committed_write(
+        app, client, project, monkeypatch):
+    def boom(*a, **k):
+        raise RuntimeError("handler down")
+    monkeypatch.setattr(RO._log, "warning", boom)
+    _finished(client, "LF-1")
+    r = _status(client, "LF-1", "todo")
+    assert r.status_code == 200, r.get_json()
+    assert client.get(f"{BASE}/LF-1").get_json()["status"] == "todo"
+
+
+def _race_first_write(app, monkeypatch, racer):
+    """Run ``racer`` once, between the outer write's read and its write."""
+    storage = app.storage
+    real = storage._transact
+    fired = []
+
+    def racing(puts, raw=()):
+        if not fired:
+            fired.append(1)
+            racer(storage)
+        return real(puts, raw)
+
+    monkeypatch.setattr(storage, "_transact", racing)
+
+
+def test_dynamodb_retry_logs_nothing_when_a_racer_reopened_first(
+        app, client, project, monkeypatch, caplog):
+    """The outer attempt reads ``done``, loses its guard to a flagged reopen,
+    re-reads ``todo`` and commits todo->todo: no line (Postgres serialises on
+    the row lock and sees ``todo`` directly)."""
+    if app._backend != "dynamodb":
+        pytest.skip("DynamoDB retry loop (Postgres serialises on the row lock)")
+    t = _finished(client, "DR-1")
+    _race_first_write(app, monkeypatch, lambda s: s.set_status(
+        SLUG, "DR-1", "todo", None, False, None, reopen=True))
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        r = _status(client, "DR-1", "todo")
+    assert r.status_code == 200, r.get_json()
+    assert r.get_json()["version"] == t["version"] + 2
+    assert _events(caplog) == []
+
+
+def test_dynamodb_retry_logs_the_pre_image_it_committed_from(
+        app, client, project, monkeypatch, caplog):
+    """The outer attempt reads ``done``, loses to done->cancelled (no line:
+    finished->finished), re-reads ``cancelled`` and reopens from THAT: exactly
+    one line, naming ``cancelled``, never the first read's ``done``."""
+    if app._backend != "dynamodb":
+        pytest.skip("DynamoDB retry loop (Postgres serialises on the row lock)")
+    t = _finished(client, "DR-2")
+    _race_first_write(app, monkeypatch, lambda s: s.set_status(
+        SLUG, "DR-2", "cancelled", None, False, None))
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        r = _status(client, "DR-2", "todo")
+    assert r.status_code == 200, r.get_json()
+    assert r.get_json()["version"] == t["version"] + 2
+    (ev,) = _events(caplog)
+    assert ev["from_status"] == "cancelled" and ev["to_status"] == "todo"
+
+
+def test_dynamodb_503_logs_nothing(app, client, project, monkeypatch, caplog):
+    """A write that exhausts its retries (503) committed nothing: no line."""
+    if app._backend != "dynamodb":
+        pytest.skip("DynamoDB-only retry exhaustion")
+    from app.storage.errors import BackendUnavailable
+    _finished(client, "DU-1")
+
+    def unavailable(*a, **k):
+        raise BackendUnavailable("injected")
+    monkeypatch.setattr(app.storage, "_put_task_versioned_with_change", unavailable)
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        r = _status(client, "DU-1", "todo")
+    assert r.status_code == 503, r.get_json()
+    assert _events(caplog) == []
+    monkeypatch.undo()
+    assert client.get(f"{BASE}/DU-1").get_json()["status"] == "done"

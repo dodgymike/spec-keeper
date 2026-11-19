@@ -1143,8 +1143,10 @@ the task over with a release first.
 open status (`todo`, `in_progress`, `blocked`, `deferred`) should carry the optional boolean body field `reopen`:
 `{"status":"todo","reopen":true}`. It **will become required** (BOARDUI-5): a later release will answer such a move
 without it with **409** `reopen_required`. Today it is **not enforced** — the move still succeeds — but the server logs a
-`{"status_event":"reopen_without_flag",...}` warning naming the project, the task and your `agent` label, so update
-your caller now. The flag is ignored on any other transition, and a non-boolean value is **422**. Only `/status`
+`{"status_event":"reopen_without_flag",...}` warning naming the project, the task and your `agent` label (omitted if it
+looks like an e-mail address; the verified token's opaque `sub` is logged as `caller_sub` instead, never a username or
+token), so update your caller now — send `agent` to be identifiable. The flag is ignored on any other transition. Send
+a JSON `true`; a value that cannot be read as a boolean (e.g. `"perhaps"`) is **422**. Only `/status`
 takes it; `PATCH` of `status` is unchanged and does not accept the field. A reopen behaves like any other status
 change otherwise: it writes its status interval, and a verified human reopening into `in_progress` starts their timer.
 

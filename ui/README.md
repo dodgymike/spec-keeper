@@ -442,7 +442,7 @@ follow `DECISIONS.md` H4/H5:
 - Moving a done or cancelled task to an open column is `set_status` with
   `reopen: true`. It asks a `reopen` confirmation first. Run it as
   `setTaskStatus(slug, task, status, undefined, { reopen: op.reopen })`. The
-  server accepts the flag today and does not yet require it (BOARDUI-5 step 1);
+  server accepts the flag since BOARDUI-5 step 1 and does not yet require it;
   a later step makes a reopen without it a 409 `reopen_required`.
 - Moving a task that has an `owner` asks a `take_over` confirmation first
   (`holder`, `leaseExpiresAt`, `leaseLive`). The prompt appears even when the

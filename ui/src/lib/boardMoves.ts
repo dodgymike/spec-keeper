@@ -27,17 +27,14 @@
  *   Closed (superseded, cancelled, unknown) sits behind a toggle and is never a
  *   drop target.
  *
- * Server answers it plans for (approved 2026-11-16; NOT all on `main` yet):
- * - Every write sends `If-Match`; a stale version returns 412. For release this
- *   holds once BOARDS-PRE-6 (c6216022) merges; on `main` today release ignores
- *   `If-Match`, so BOARDUI-7 must not ship before it.
+ * Server answers it plans for (approved 2026-11-16):
+ * - Every write sends `If-Match`; a stale version returns 412, release included
+ *   (BOARDS-PRE-6, c6216022).
  * - Release on a terminal task (done, superseded, cancelled) returns 409
- *   `already_complete` once task 3961c535 lands. Until then release has no
- *   terminal guard and would silently reopen the task. Either way the planner
- *   never releases a finished task.
- * - On DynamoDB, losing a race to `/complete` returns 412 rather than 409 once
- *   BOARDS-PRE-7 (a2a05b89) merges. 412 and 409 both mean "reload" here, so
- *   neither is retried automatically and the difference does not matter.
+ *   `already_complete` (3961c535). The planner never releases a finished task.
+ * - On DynamoDB, losing a race to `/complete` returns 412, not 409 (BOARDS-PRE-7,
+ *   a2a05b89). 412 and 409 both mean "reload" here, so neither is retried
+ *   automatically.
  * - `reopen: true` on `/status`: run a `set_status` op as
  *   `setTaskStatus(slug, task, status, undefined, { reopen: op.reopen })`. The
  *   server accepts the flag (BOARDUI-5 step 1) and will require it on a reopen.
@@ -174,8 +171,8 @@ export function planMove({ task, from, to, caller, now }: MoveInput): MovePlan {
       // cancelled -> Done: complete on a terminal task is a 409 already_complete.
       return refuse("already_finished", "This task was cancelled. Move it to another column first, then to Done.", "none");
     }
-    // Never release a finished task: once 3961c535 lands that is a 409, and until
-    // then it would silently reopen the task. That holds even if a legacy
+    // Never release a finished task: that is a 409 already_complete (3961c535).
+    // That holds even if a legacy
     // `/status done` left an owner behind; the next move offers the take-over.
     return {
       kind: "ops",
