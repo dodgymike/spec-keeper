@@ -36,7 +36,13 @@ from flask_smorest import Blueprint, abort
 
 from .. import signup as signup_lib  # HA-7 signup-queue primitives
 from .. import signup_aws  # HA-7 boto3 glue (signups table / SES)
-from ..helpers import current_identity, human_group, require_api_key, require_project_perm
+from ..helpers import (
+    caller_is_human,
+    current_identity,
+    human_group,
+    require_api_key,
+    require_project_perm,
+)
 from ..storage.errors import Conflict, NotFound
 from ..schemas import (
     AdminAgentOut,
@@ -839,13 +845,35 @@ class ApproveUser(MethodView):
         added FIRST: it grants no permission, so a failure between the two calls
         leaves the user still pending (visibly un-approved, retry converges)
         rather than approved-but-unmarked. ``human`` defaults to false, so the
-        agent re-grant path (same endpoint) can never mark an agent human."""
+        agent re-grant path (same endpoint) can never mark an agent human.
+
+        ``human: true`` is itself human-only (10a2e14f): ``spec-admins`` is not
+        enough, or an admin AGENT could mark any user -- itself included --
+        human and so reach billing (decision of 2026-11-19, 7dd9ba19). The
+        caller must pass ``caller_is_human()`` (the ``spec-humans`` marker in
+        the VERIFIED token), checked before any Cognito call, and may never
+        target itself. Both refusals are the endpoint's ordinary permission
+        refusal, 403, and change nothing. ``API_KEYS`` mode is refused (no
+        identity); the open local mode is allowed, as ``caller_is_human`` is.
+        While ``spec-humans`` is empty nobody passes: the bootstrap is the
+        operator-run ``scripts/backfill_humans.py`` with the operator's own
+        AWS credentials, never this endpoint."""
         require_api_key(required="admin")
         cfg = current_app.config
+        if data.get("human") and not caller_is_human():
+            abort(403, message=(
+                "Only a person can mark a user human: your account is not in "
+                f"the '{human_group(cfg)}' group. Ask a human admin to approve "
+                "this user, or approve without human."
+            ))
         client, pool_id = _require_pool(cfg)
         target = _get_user_or_404(client, pool_id, username)
         group = data.get("group") or cfg.get("AUTH_GROUP_READ", "spec-readers")
         if data.get("human"):
+            if _caller_is_target(username, target):
+                abort(403, message=(
+                    "You cannot mark yourself human. Ask another human admin."
+                ))
             marker = human_group(cfg)
             if marker in _spec_groups(cfg):
                 # A marker that names a permission group would turn "mark human"

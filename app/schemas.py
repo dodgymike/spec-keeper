@@ -1944,7 +1944,11 @@ class AdminApproveIn(Schema):
             "an AGENT (the same endpoint re-grants an unblocked agent) can "
             "never mark it human by omission; the dashboard's human Users "
             "panel sends true. The marker grants no permission on its own and "
-            "is idempotent (re-approving is safe)."
+            "is idempotent (re-approving is safe). Only a HUMAN caller (one "
+            "already in the marker group) may send true, and never for itself: "
+            "otherwise 403 and nothing changes, so an admin agent cannot mark "
+            "anyone human. Refused under API_KEYS auth; allowed in open local "
+            "mode."
         )},
     )
 
