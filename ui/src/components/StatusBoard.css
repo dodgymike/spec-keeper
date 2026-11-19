@@ -1,7 +1,46 @@
-/* Status board (BOARDUI-3), moved unchanged from pages/ProjectDetailPage.css.
-   Only the status-board* / status-card* rules live here; the page-level
-   classes the board also uses (section title, column title/count/empty, the
-   group count) are still styled in ProjectDetailPage.css. */
+/* Status board (BOARDUI-3). Every rule the board uses lives here (a7d71212):
+   the title, count and column title/count/empty rules are copies of the
+   project page's `project-detail-page__section-title`, `task-list__group-count`
+   and `epic-board__column-*` rules, so the project page looks the same and the
+   board no longer depends on ProjectDetailPage.css being loaded. */
+
+.status-board__title {
+  font-size: var(--font-size-lg);
+  font-weight: 600;
+  margin-bottom: var(--space-3);
+}
+
+.status-board__count {
+  font-size: var(--font-size-xs);
+  font-weight: 700;
+  color: var(--color-text-muted);
+}
+
+.status-board__column-title {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  color: var(--color-text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  margin-bottom: var(--space-3);
+}
+
+.status-board__column-count {
+  font-size: var(--font-size-xs);
+  font-weight: 700;
+  color: var(--color-text);
+  background: var(--color-bg-raised);
+  border-radius: var(--radius-pill);
+  padding: 0 var(--space-2);
+}
+
+.status-board__column-empty {
+  color: var(--color-text-muted);
+  font-size: var(--font-size-sm);
+}
 
 .status-board__header {
   display: flex;
@@ -52,10 +91,6 @@
 .status-board__header > h2 {
   min-width: 0;
   overflow-wrap: anywhere;
-}
-
-.status-board__column .epic-board__column-count {
-  background: var(--color-bg-raised);
 }
 
 .status-board__column {

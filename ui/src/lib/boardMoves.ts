@@ -35,6 +35,11 @@
  * - On DynamoDB, losing a race to `/complete` returns 412, not 409 (BOARDS-PRE-7,
  *   a2a05b89). 412 and 409 both mean "reload" here, so neither is retried
  *   automatically.
+ * - Release, `/status` and PATCH refuse a task held by another owner with 409
+ *   `lease_not_held` (1db68968, 5d0a60ff); a release WITH `If-Match` is the
+ *   take-over and is exempt. The board never sends `agent`: a human is never
+ *   the owner, so it only sends `/status` on an ownerless or finished task,
+ *   and takes a held task over through that exempt release.
  * - `reopen: true` on `/status`: run a `set_status` op as
  *   `setTaskStatus(slug, task, status, undefined, { reopen: op.reopen })`. The
  *   server accepts the flag (BOARDUI-5 step 1) and will require it on a reopen.

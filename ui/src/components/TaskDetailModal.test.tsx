@@ -9,7 +9,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 
 import type { Epic, Task } from "../api/types";
-import { StatusTaskCard } from "../pages/ProjectDetailPage";
+import { StatusTaskCard } from "./StatusBoard";
 import { TaskDetailModal } from "./TaskDetailModal";
 
 const ID = "5749115e-8de1-464e-8a3a-01a062d546cf";

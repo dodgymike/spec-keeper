@@ -1,0 +1,353 @@
+/* Boards (BOARDUI-7). No inline styles anywhere: every state is a class (CSP).
+   Columns scroll inside the board's own container (StatusBoard.css), never
+   the page, so nothing here may be wider than the viewport at 375px. */
+
+.boards-page {
+  min-width: 0;
+}
+
+.boards-page__back {
+  margin-bottom: var(--space-3);
+  font-size: var(--font-size-sm);
+}
+
+.boards-page__header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  margin-bottom: var(--space-4);
+}
+
+.boards-page__title {
+  font-size: var(--font-size-2xl);
+  font-weight: 700;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.boards-page__header-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+}
+
+.boards-page__muted,
+.boards-page__hint {
+  font-size: var(--font-size-sm);
+  color: var(--color-text-muted);
+}
+
+.boards-page__hint {
+  margin-bottom: var(--space-3);
+}
+
+.boards-page__button {
+  min-height: 2.25rem;
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-raised);
+  color: var(--color-text);
+  font: inherit;
+  font-size: var(--font-size-sm);
+  cursor: pointer;
+}
+
+.boards-page__button:hover {
+  border-color: var(--color-accent);
+}
+
+.boards-page__button--primary {
+  border-color: var(--color-accent);
+  background: var(--color-accent);
+  color: var(--color-text-inverse);
+  font-weight: 600;
+}
+
+.boards-page__button--primary:hover {
+  border-color: var(--color-accent-strong);
+  background: var(--color-accent-strong);
+}
+
+.boards-page__button:focus-visible,
+.boards-page__field select:focus-visible,
+.boards-page__field input:focus-visible,
+.boards-page__project:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
+/* Move results. Empty paragraphs collapse, so they take no space until used. */
+.boards-page__message,
+.boards-page__refresh-error {
+  font-size: var(--font-size-sm);
+  overflow-wrap: anywhere;
+}
+
+.boards-page__message:not(:empty),
+.boards-page__refresh-error:not(:empty) {
+  margin-bottom: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-raised);
+}
+
+.boards-page__message--urgent:not(:empty) {
+  border-color: var(--color-status-blocked);
+  color: var(--color-status-blocked);
+  background: var(--color-status-blocked-bg);
+}
+
+.boards-page__error {
+  color: var(--color-status-blocked);
+  border-color: var(--color-status-blocked);
+}
+
+.boards-page__filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  margin-bottom: var(--space-3);
+}
+
+.boards-page__field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+  flex: 1 1 14rem;
+  max-width: 24rem;
+  font-size: var(--font-size-sm);
+}
+
+.boards-page__field select,
+.boards-page__field input {
+  min-height: 2.25rem;
+  width: 100%;
+  min-width: 0;
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-raised);
+  color: var(--color-text);
+  font: inherit;
+}
+
+/* --- /boards project list --- */
+
+.boards-page__projects {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 16rem), 1fr));
+  gap: var(--space-3);
+}
+
+.boards-page__project {
+  display: block;
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg);
+  background: var(--color-bg-raised);
+  color: var(--color-text);
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+
+.boards-page__project:hover {
+  border-color: var(--color-accent);
+}
+
+.boards-page__project-name {
+  display: block;
+  font-weight: 600;
+}
+
+.boards-page__project-slug {
+  display: block;
+  font-family: var(--font-family-mono);
+  font-size: var(--font-size-xs);
+  color: var(--color-text-muted);
+}
+
+/* --- cards and columns while moving --- */
+
+.board-card--draggable {
+  cursor: grab;
+}
+
+.board-card--dragging {
+  opacity: 0.5;
+}
+
+.board-card[aria-busy="true"] .card {
+  border-style: dashed;
+}
+
+.board-card__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 0 var(--space-3) var(--space-3);
+}
+
+/* Decorative: says "this card can be dragged". Hidden from assistive tech. */
+.board-card__grip::before {
+  content: "\2807\2807";
+  color: var(--color-text-muted);
+  font-size: var(--font-size-sm);
+  letter-spacing: -0.2em;
+}
+
+.board-card__move,
+.board-card__target {
+  min-height: 2.25rem;
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-raised);
+  color: var(--color-text);
+  font: inherit;
+  font-size: var(--font-size-xs);
+  cursor: pointer;
+}
+
+.board-card__move:hover:not(:disabled),
+.board-card__target:hover {
+  border-color: var(--color-accent);
+}
+
+.board-card__move:disabled {
+  cursor: progress;
+  color: var(--color-text-muted);
+}
+
+.board-card__move[aria-expanded="true"] {
+  border-color: var(--color-accent);
+}
+
+/* Inset rings: the board's scroll container must never clip them. */
+.board-card__move:focus-visible,
+.board-card__target:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: -2px;
+}
+
+/* Inline, not a popover: it can never be clipped by the column scroller. */
+.board-card__targets {
+  flex-basis: 100%;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+
+.board-card__target {
+  min-height: 2.75rem;
+}
+
+.board-column--droppable {
+  outline: 2px dashed var(--color-border-strong);
+  outline-offset: -2px;
+}
+
+.board-column--drop-over {
+  outline: 2px solid var(--color-accent);
+  background: var(--color-bg-raised);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .board-card--dragging,
+  .board-column--droppable {
+    transition: opacity 120ms ease, background-color 120ms ease, outline-color 120ms ease;
+  }
+}
+
+/* --- confirmation dialog --- */
+
+.board-confirm {
+  width: min(28rem, calc(100vw - 2 * var(--space-4)));
+  max-width: none;
+  padding: var(--space-5);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-lg);
+  background: var(--color-bg-raised);
+  color: var(--color-text);
+  box-shadow: 0 12px 40px rgba(16, 24, 40, 0.28);
+}
+
+.board-confirm::backdrop {
+  background: rgba(16, 24, 40, 0.55);
+}
+
+:root[data-theme="dark"] .board-confirm::backdrop {
+  background: rgba(0, 0, 0, 0.72);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .board-confirm::backdrop {
+    background: rgba(0, 0, 0, 0.72);
+  }
+}
+
+.board-confirm__title {
+  font-size: var(--font-size-lg);
+  font-weight: 600;
+  margin-bottom: var(--space-2);
+  overflow-wrap: anywhere;
+}
+
+.board-confirm__task {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+  margin-bottom: var(--space-2);
+}
+
+.board-confirm__body {
+  overflow-wrap: anywhere;
+  margin-bottom: var(--space-3);
+}
+
+/* The agent name: framed, labelled and clipped to one line. */
+.board-confirm__holder {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  margin: 0 0 var(--space-4);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-sunken);
+  min-width: 0;
+}
+
+.board-confirm__holder-label {
+  font-size: var(--font-size-xs);
+  color: var(--color-text-muted);
+  flex: none;
+}
+
+.board-confirm__holder-name {
+  margin: 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-family-mono);
+  font-size: var(--font-size-sm);
+}
+
+.board-confirm__buttons {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
