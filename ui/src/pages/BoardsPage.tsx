@@ -25,7 +25,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import type { DragEvent, KeyboardEvent, ReactNode } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import { ApiError, getProject, getTask, listEpics, listProjects, listTasks } from "../api/client";
-import { completeTask, releaseTask, setTaskStatus, TaskNotFoundError } from "../api/tasksWrite";
+import { completeTask, releaseTask, setTaskStatus } from "../api/tasksWrite";
 import type { Epic, Project, Task } from "../api/types";
 import { useAuth } from "../auth/AuthContext";
 import { isWriterUser } from "../auth/session";
@@ -43,7 +43,7 @@ import {
   type MoveOp,
   type OpenBoardStatus,
 } from "../lib/boardMoves";
-import { mergeLoadedTasks, optimisticTask, runMoveOps, type MoveWriters } from "../lib/boardRun";
+import { mergeLoadedTasks, optimisticTask, runMoveOps, settleFailedMove, type MoveWriters } from "../lib/boardRun";
 import { BOARD_COLUMNS, NO_EPIC_PARAM, filterTasksForEpic, type BoardColumnId } from "../lib/epicBoard";
 import { TASK_PARAM, parseTaskParam } from "../lib/taskDetail";
 import "./BoardsPage.css";
@@ -117,6 +117,11 @@ function renderTimerIndicator(_task: Task): ReactNode {
   return null;
 }
 
+/** True for a drag this page started (our payload type); outside content is ignored. */
+function isBoardDrag(event: DragEvent<HTMLElement>): boolean {
+  return Array.from(event.dataTransfer?.types ?? []).includes(DRAG_TYPE);
+}
+
 /** True when nothing has focus, or focus is somewhere inside the card for `publicId`. */
 function focusIsOnCardOrNowhere(publicId: string): boolean {
   const active = document.activeElement;
@@ -168,7 +173,7 @@ export function BoardsIndexPage() {
 /** The project list on `/boards`. Exported for render tests. */
 export function BoardsProjectList({ projects }: { projects: ReadonlyArray<Project> }) {
   if (projects.length === 0) {
-    return <p className="boards-page__muted">You don't have any projects yet.</p>;
+    return <p className="boards-page__muted">No projects.</p>;
   }
   return (
     <ul className="boards-page__projects">
@@ -293,7 +298,15 @@ export function BoardsPage() {
   const tasks = state.status === "ready" ? state.tasks : [];
   const visibleTasks = useMemo(() => filterBoardTasks(tasks, epicParam, query), [tasks, epicParam, query]);
 
-  const announce = useCallback((text: string, urgent = false) => setAnnouncement({ text, urgent }), []);
+  // Clear first, then set: an identical message twice in a row must change the
+  // live region's text, or screen readers stay silent the second time.
+  const announceTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(announceTimer.current), []);
+  const announce = useCallback((text: string, urgent = false) => {
+    clearTimeout(announceTimer.current);
+    setAnnouncement({ text: "", urgent: false });
+    announceTimer.current = setTimeout(() => setAnnouncement({ text, urgent }), 50);
+  }, []);
 
   const replaceTask = useCallback((next: Task) => {
     setState((prev) =>
@@ -333,30 +346,32 @@ export function BoardsPage() {
         if (result.ok) {
           replaceTask(result.task);
           const tookOver = result.committed.some((op) => op.kind === "release");
-          announce(`${title}: ${tookOver ? "Taken over and moved" : "Moved"} to ${columnLabel(to)}.`);
+          const reopened = result.committed.some((op) => op.kind === "set_status" && op.reopen);
+          const verb = tookOver ? "Taken over and moved" : reopened ? "Reopened and moved" : "Moved";
+          announce(`${title}: ${verb} to ${columnLabel(to)}.`);
           return;
         }
         const recovery = recoverFromMoveError(result.error, result.committed);
         announce(`${title}: ${recovery.message}`, recovery.action === "sign_in" || recovery.action === "read_only");
         if (recovery.action === "read_only") setForcedReadOnly(true);
-        if (recovery.action === "remove") {
+        const settle = settleFailedMove(snapshot, result.committed, recovery.action);
+        if (settle.kind === "remove") {
           dropTask(id);
           return;
         }
-        const reread = recovery.action === "reload" || recovery.action === "reconcile" || result.committed.length > 0;
-        if (!reread) {
-          replaceTask(snapshot);
+        if (settle.kind === "restore") {
+          replaceTask(settle.task);
           return;
         }
         try {
           replaceTask(await getTask(slug, id));
         } catch (error) {
-          if (error instanceof TaskNotFoundError || (error instanceof ApiError && error.status === 404)) {
+          if (error instanceof ApiError && error.status === 404) {
             dropTask(id);
           } else {
-            // Could not re-read: show what we knew before the move unless a
-            // write committed, and reload the whole board to settle it.
-            if (result.committed.length === 0) replaceTask(snapshot);
+            // Could not re-read: show the last state we know the server had,
+            // and reload the whole board to settle it.
+            replaceTask(settle.fallback);
             refresh();
           }
         }
@@ -474,7 +489,7 @@ export function BoardsPage() {
           ? `board-column--droppable${dropOver === column ? " board-column--drop-over" : ""}`
           : undefined,
         onDragOver: (event) => {
-          if (!droppable) return;
+          if (!droppable || !isBoardDrag(event)) return;
           event.preventDefault();
           event.dataTransfer.dropEffect = "move";
           if (dropOver !== column) setDropOver(column);
@@ -489,7 +504,7 @@ export function BoardsPage() {
           const drag = dragging;
           setDragging(null);
           setDropOver(null);
-          if (drag && droppable) requestMove(drag.id, drag.from, column);
+          if (drag && droppable && isBoardDrag(event)) requestMove(drag.id, drag.from, column);
         },
       };
     },
@@ -562,7 +577,7 @@ export function BoardsPage() {
           />
           <p className="boards-page__hint">
             {canWrite
-              ? "Drag a card to another column, or use its Move to… button."
+              ? "Use a card's Move to… button, or drag the card to another column."
               : "You can view this board but not move tasks."}
           </p>
           <StatusBoard
@@ -737,6 +752,7 @@ export function ConfirmMoveDialog({ confirm, toLabel, taskTitle, now, onResolve 
   const confirmed = useRef(false);
   const titleId = useId();
   const bodyId = useId();
+  const taskId = useId();
   const copy = confirmationCopy(confirm, toLabel, formatBoardTime, now);
 
   useEffect(() => {
@@ -766,13 +782,15 @@ export function ConfirmMoveDialog({ confirm, toLabel, taskTitle, now, onResolve 
       ref={dialogRef}
       className="board-confirm"
       aria-labelledby={titleId}
-      aria-describedby={bodyId}
+      aria-describedby={`${taskId} ${bodyId}`}
       onClose={handleClose}
     >
       <h2 className="board-confirm__title" id={titleId}>
         {copy.title}
       </h2>
-      <p className="board-confirm__task">{taskTitle}</p>
+      <p className="board-confirm__task" id={taskId}>
+        {taskTitle}
+      </p>
       <p className="board-confirm__body" id={bodyId}>
         {copy.body}
       </p>

@@ -3810,3 +3810,27 @@ the TIME-3 HTTP-layer notes.
   per-person key on every `TE#` item plus a backfill of the auto-timer entries TIME-5 already wrote. That is a storage
   key change and a data migration, not an HTTP change. Also not here: the task title recorded on an entry, and manual
   entries booked to another person by a billing holder.
+## 2026-11-19 — BOARDUI-7: Boards page choices (task d5821fdd-71aa-46a6-8983-7af61d360eca)
+
+Decided by: feature-runner, with reviewer, security and ui-reviewer agreeing (`ui/src/pages/BoardsPage.tsx`,
+`ui/src/lib/boardRun.ts`).
+
+- **A confirmed move runs with the task as it was when the move was asked for.** The take-over and reopen dialogs do
+  not re-plan at confirm time. The user agreed to take over a specific holder at a specific version. If the task
+  changed while the dialog was open, the stale `If-Match` gets a 412 and the board reloads. Re-planning could silently
+  take over from a different agent than the one the dialog showed.
+- **After a failed move the card is never left showing a state the server never had** (`settleFailedMove`):
+  - 404 removes the card.
+  - A definite "no" with nothing committed (permission 403, edge-WAF 403, 401, 4xx) restores the pre-move card.
+  - 412, 409, an unknown outcome, or any committed step re-reads the task. If the re-read fails, the card shows the
+    state after the committed ops only, and the board reloads.
+- **A background refresh never overwrites a card with a write in flight**, or a card held locally at a newer version
+  (`mergeLoadedTasks`).
+- **The board sends no `agent`.** A human is never `owner` (H5). `/status` goes only to ownerless or finished tasks, which
+  the ownership guard does not treat as held. A held task is taken over only through release with `If-Match`.
+- **Drops are accepted only for a drag that started on this board** (the `application/x-spec-task` type plus the page's
+  own drag state), never for outside content.
+- **StatusBoard (a7d71212):** the heading count keeps counting closed tasks while Closed is hidden. This leaves the
+  project page unchanged, and the toggle label shows the closed count anyway.
+- **The take-over dialog title no longer names the agent** ("Take over this task?", ui-reviewer). The cleaned name
+  appears in the body and in the labelled, clipped frame.

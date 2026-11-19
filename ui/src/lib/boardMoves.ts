@@ -289,7 +289,7 @@ export function confirmationCopy(
   }
   const until = leaseExpiresAt && !Number.isNaN(Date.parse(leaseExpiresAt)) ? ` until ${formatTime(leaseExpiresAt)}` : "";
   return {
-    title: `Take over from ${holder}?`,
+    title: "Take over this task?",
     body: `${subject} is working on this task${until}. Moving it removes the agent from the task.`,
     confirmLabel: "Take over and move",
     cancelLabel: "Cancel",

@@ -1,9 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 
+import { ApiError } from "../api/client";
 import type { Task } from "../api/types";
-import { TaskConflictError, TaskVersionConflictError } from "../api/tasksWrite";
+import { TaskConflictError, TaskForbiddenError, TaskNetworkError, TaskNotFoundError, TaskVersionConflictError } from "../api/tasksWrite";
 import { planMove, recoverFromMoveError, type MoveOp } from "./boardMoves";
-import { finalStatus, mergeLoadedTasks, optimisticTask, runMoveOps, type MoveWriters } from "./boardRun";
+import { finalStatus, mergeLoadedTasks, optimisticTask, runMoveOps, type MoveWriters, settleFailedMove } from "./boardRun";
 
 function task(over: Partial<Task> = {}): Task {
   return {
@@ -121,5 +122,203 @@ describe("mergeLoadedTasks", () => {
       ["c", "deferred"],
       ["e", "todo"],
     ]);
+  });
+});
+
+describe("planMove + runMoveOps, each plan shape", () => {
+  const caller = { user: null, authDisabled: true };
+  const NOW = Date.parse("2026-11-19T12:00:00Z");
+
+  async function run(t: Task, from: Parameters<typeof planMove>[0]["from"], to: Parameters<typeof planMove>[0]["to"], failAt?: Parameters<typeof fakeWriters>[0]) {
+    const plan = planMove({ task: t, from, to, caller, now: NOW });
+    if (plan.kind !== "ops") throw new Error(`expected ops, got ${plan.kind}`);
+    const fw = fakeWriters(failAt);
+    const result = await runMoveOps(t, plan.ops, fw.writers);
+    return { plan, result, ...fw };
+  }
+
+  it("plain move: one set_status with reopen false", async () => {
+    const { plan, result, calls } = await run(task({ status: "todo" }), "todo", "blocked");
+    expect(plan.kind === "ops" && plan.confirm).toBeNull();
+    expect(calls).toEqual([{ kind: "set_status", version: 3, arg: { status: "blocked", reopen: false } }]);
+    expect(result.ok && result.task.status).toBe("blocked");
+  });
+
+  it("Done from an ownerless task: a single complete", async () => {
+    const { calls, result } = await run(task({ status: "in_progress" }), "in_progress", "done");
+    expect(calls.map((c) => c.kind)).toEqual(["complete"]);
+    expect(result.ok && result.task.status).toBe("done");
+  });
+
+  it("take-over into an open column: ONE release carrying reset_to the target", async () => {
+    const { plan, calls, result } = await run(task({ status: "in_progress", owner: "agent-x" }), "in_progress", "blocked");
+    expect(plan.kind === "ops" && plan.confirm?.kind).toBe("take_over");
+    expect(calls).toEqual([{ kind: "release", version: 3, arg: "blocked" }]);
+    expect(result.ok && result.task).toMatchObject({ status: "blocked", owner: null });
+  });
+
+  it("take-over into Done: release resets to the CURRENT column, then complete carries release's version", async () => {
+    const { calls, result } = await run(task({ status: "blocked", owner: "agent-x", version: 9 }), "blocked", "done");
+    expect(calls).toEqual([
+      { kind: "release", version: 9, arg: "blocked" },
+      { kind: "complete", version: 10, arg: undefined },
+    ]);
+    expect(result.ok && result.task.version).toBe(11);
+    expect(result.ok && result.committed.map((o) => o.kind)).toEqual(["release", "complete"]);
+  });
+
+  it("reopen from done and from cancelled: set_status with reopen true, version passed", async () => {
+    for (const status of ["done", "cancelled"] as const) {
+      const { plan, calls } = await run(task({ status, version: 5 }), status === "done" ? "done" : "closed", "deferred");
+      expect(plan.kind === "ops" && plan.confirm).toEqual({ kind: "reopen", fromStatus: status });
+      expect(calls).toEqual([{ kind: "set_status", version: 5, arg: { status: "deferred", reopen: true } }]);
+    }
+  });
+
+  it("a failed complete after a committed release maps to reload with the Taken over prefix", async () => {
+    for (const error of [new TaskVersionConflictError("stale", {}), new TaskConflictError("held", {}, "lease_not_held"), new TaskConflictError("x", {}, "already_complete")]) {
+      const { result } = await run(task({ status: "todo", owner: "agent-x" }), "todo", "done", { kind: "complete", error });
+      expect(result.ok).toBe(false);
+      if (result.ok) continue;
+      expect(result.committed).toEqual([{ kind: "release", resetTo: "todo" }]);
+      const rec = recoverFromMoveError(result.error, result.committed);
+      expect(rec.action).toBe("reload");
+      expect(rec.message.startsWith("Taken over from the agent, but not moved to Done. ")).toBe(true);
+    }
+  });
+
+  it("a failed single-release take-over commits nothing and carries no prefix", async () => {
+    const { result } = await run(task({ status: "todo", owner: "agent-x" }), "todo", "blocked", {
+      kind: "release",
+      error: new TaskVersionConflictError("stale", {}),
+    });
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.committed).toEqual([]);
+      expect(recoverFromMoveError(result.error, result.committed).message).toBe("Changed elsewhere — reloaded.");
+    }
+  });
+});
+
+describe("runMoveOps edge cases", () => {
+  it("an empty plan returns the same task and commits nothing", async () => {
+    const t = task();
+    const { writers } = fakeWriters();
+    const result = await runMoveOps(t, [], writers);
+    expect(result).toEqual({ ok: true, task: t, committed: [] });
+    expect(writers.release).not.toHaveBeenCalled();
+  });
+
+  it("a rejected first op never calls the later writers", async () => {
+    const { writers } = fakeWriters({ kind: "release", error: new Error("boom") });
+    const result = await runMoveOps(task({ owner: "a" }), [{ kind: "release", resetTo: "todo" }, { kind: "complete" }], writers);
+    expect(result.ok).toBe(false);
+    expect(writers.complete).not.toHaveBeenCalled();
+  });
+
+  it("a synchronous throw from a writer is caught as a failure", async () => {
+    const { writers } = fakeWriters();
+    writers.complete = vi.fn(() => {
+      throw new Error("sync");
+    });
+    const result = await runMoveOps(task(), [{ kind: "complete" }], writers);
+    expect(result.ok).toBe(false);
+  });
+});
+
+describe("optimisticTask / finalStatus, more", () => {
+  it("finalStatus reads the last op", () => {
+    expect(finalStatus([{ kind: "complete" }])).toBe("done");
+    expect(finalStatus([{ kind: "release", resetTo: "deferred" }])).toBe("deferred");
+    expect(finalStatus([{ kind: "set_status", status: "blocked", reopen: true }])).toBe("blocked");
+  });
+
+  it("a plain set_status keeps owner and lease; no mutation of the input", () => {
+    const t = task({ owner: "a", lease_expires_at: "2026-11-19T10:00:00Z" });
+    const out = optimisticTask(t, [{ kind: "set_status", status: "blocked", reopen: false }]);
+    expect(out).toMatchObject({ owner: "a", lease_expires_at: "2026-11-19T10:00:00Z", status: "blocked" });
+    expect(t.status).toBe("todo");
+  });
+
+  it("a lone complete clears owner and lease", () => {
+    expect(optimisticTask(task({ owner: "a", lease_expires_at: "x" }), [{ kind: "complete" }])).toMatchObject({ status: "done", owner: null, lease_expires_at: null });
+  });
+});
+
+describe("mergeLoadedTasks, more", () => {
+  it("equal versions take the load; load order wins; empty load empties the board", () => {
+    const mine = task({ public_id: "a", title: "mine", version: 4 });
+    const theirs = task({ public_id: "a", title: "theirs", version: 4 });
+    expect(mergeLoadedTasks([mine], [theirs], new Set())[0].title).toBe("theirs");
+    expect(mergeLoadedTasks([mine], [], new Set(["a"]))).toEqual([]);
+  });
+
+  it("a busy card that was deleted server-side is dropped; load order is kept", () => {
+    const a = task({ public_id: "a" });
+    const b = task({ public_id: "b" });
+    const merged = mergeLoadedTasks([a, b], [task({ public_id: "b" }), task({ public_id: "c" })], new Set(["a"]));
+    expect(merged.map((t) => t.public_id)).toEqual(["b", "c"]);
+  });
+
+  it("a busy card keeps the exact local object", () => {
+    const mine = task({ public_id: "a", version: 1 });
+    const merged = mergeLoadedTasks([mine], [task({ public_id: "a", version: 99 })], new Set(["a"]));
+    expect(merged[0]).toBe(mine);
+  });
+});
+
+describe("settleFailedMove (what the board does with the card after a failed move)", () => {
+  const snapshot = task({ status: "in_progress", owner: "agent-x", lease_expires_at: "2026-11-19T10:00:00Z", version: 4 });
+  const release: MoveOp = { kind: "release", resetTo: "in_progress" };
+  const plain: MoveOp[] = [];
+  const failures: Array<[string, unknown]> = [
+    ["412", new TaskVersionConflictError("stale", {})],
+    ["409 lease_not_held", new TaskConflictError("held", {}, "lease_not_held")],
+    ["403 permission", new TaskForbiddenError("no", {}, false)],
+    ["403 edge WAF", new TaskForbiddenError("waf", undefined, true)],
+    ["401", new ApiError(401, "expired", {})],
+    ["422", new ApiError(422, "bad", {})],
+    ["network", new TaskNetworkError(new Error("offline"))],
+    ["503", new ApiError(503, "down", {})],
+  ];
+
+  it.each(failures)("%s with nothing committed", (_label, error) => {
+    const { action } = recoverFromMoveError(error, plain);
+    const settle = settleFailedMove(snapshot, plain, action);
+    if (action === "reload" || action === "reconcile") {
+      // Server state may differ from the snapshot: re-read, falling back to the snapshot.
+      expect(settle).toEqual({ kind: "reread", fallback: snapshot });
+    } else {
+      // A definite "no": put the pre-move card back.
+      expect(["retry", "bug", "sign_in", "read_only"]).toContain(action);
+      expect(settle).toEqual({ kind: "restore", task: snapshot });
+    }
+  });
+
+  it("412, 409 and network failures re-read; 403/401/422 restore", () => {
+    const action = (e: unknown) => settleFailedMove(snapshot, plain, recoverFromMoveError(e, plain).action).kind;
+    expect(action(failures[0][1])).toBe("reread");
+    expect(action(failures[1][1])).toBe("reread");
+    expect(action(failures[2][1])).toBe("restore");
+    expect(action(failures[3][1])).toBe("restore");
+    expect(action(failures[4][1])).toBe("restore");
+    expect(action(failures[5][1])).toBe("restore");
+    expect(action(failures[6][1])).toBe("reread");
+  });
+
+  it.each(failures)("%s after a committed release: always re-read, never roll the take-over back", (_label, error) => {
+    const { action } = recoverFromMoveError(error, [release]);
+    const settle = settleFailedMove(snapshot, [release], action);
+    expect(settle.kind).toBe("reread");
+    if (settle.kind !== "reread") return;
+    // If the re-read fails too, show the state after the release only: still in
+    // its column, no owner. Not the snapshot (owner back) and not Done.
+    expect(settle.fallback).toMatchObject({ status: "in_progress", owner: null, lease_expires_at: null });
+  });
+
+  it("404 removes the card, committed or not", () => {
+    const gone = new TaskNotFoundError("gone", {});
+    expect(settleFailedMove(snapshot, plain, recoverFromMoveError(gone, plain).action)).toEqual({ kind: "remove" });
+    expect(settleFailedMove(snapshot, [release], recoverFromMoveError(gone, [release]).action)).toEqual({ kind: "remove" });
   });
 });

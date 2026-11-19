@@ -12,7 +12,7 @@
  */
 import type { Task, TaskStatus } from "../api/types";
 import type { TaskRef } from "../api/tasksWrite";
-import type { MoveOp, OpenBoardStatus } from "./boardMoves";
+import type { MoveOp, MoveRecoveryAction, OpenBoardStatus } from "./boardMoves";
 
 /** The task writes a plan needs; the page passes the `tasksWrite.ts` helpers bound to its slug. */
 export interface MoveWriters {
@@ -89,3 +89,33 @@ export function mergeLoadedTasks(current: ReadonlyArray<Task>, loaded: ReadonlyA
   });
 }
 
+
+/**
+ * What the board does with a card after a move failed, given the recovery
+ * action (`recoverFromMoveError`) and the ops that committed first:
+ * - `remove`: the task is gone (404); drop the card.
+ * - `restore`: nothing committed and the failure is a definite "no"
+ *   (`retry`, `bug`, `sign_in`, `read_only`): put back the pre-move card.
+ * - `reread`: re-read the task (`getTask`) because the server state is not the
+ *   snapshot: it changed elsewhere (`reload`), the outcome is unknown
+ *   (`reconcile`), or an earlier op committed. If the re-read fails (other
+ *   than 404, which removes), show `fallback`: the snapshot when nothing
+ *   committed, otherwise the state after the committed ops only (e.g. taken
+ *   over but still in its column), never the full optimistic card.
+ */
+export type FailedMoveSettlement =
+  | { kind: "remove" }
+  | { kind: "restore"; task: Task }
+  | { kind: "reread"; fallback: Task };
+
+export function settleFailedMove(
+  snapshot: Task,
+  committed: ReadonlyArray<MoveOp>,
+  action: MoveRecoveryAction,
+): FailedMoveSettlement {
+  if (action === "remove") return { kind: "remove" };
+  if (action === "reload" || action === "reconcile" || committed.length > 0) {
+    return { kind: "reread", fallback: committed.length > 0 ? optimisticTask(snapshot, committed) : snapshot };
+  }
+  return { kind: "restore", task: snapshot };
+}

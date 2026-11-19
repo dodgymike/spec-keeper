@@ -182,7 +182,11 @@ describe("ConfirmMoveDialog", () => {
     );
     const labelled = /<dialog class="board-confirm" aria-labelledby="([^"]+)" aria-describedby="([^"]+)"/.exec(html);
     expect(labelled).toBeTruthy();
-    expect(html).toContain(`id="${labelled![1]}">Take over from agent-x?</h2>`);
+    expect(html).toContain(`id="${labelled![1]}">Take over this task?</h2>`);
+    // The task title is part of the description, so it is read when the dialog opens.
+    const [taskId, bodyId] = labelled![2].split(" ");
+    expect(html).toContain(`id="${taskId}">Draw the logo</p>`);
+    expect(html).toContain(`id="${bodyId}">agent-x is working on this task`);
     expect(html).toContain("Draw the logo");
     expect(html).toContain('<dt class="board-confirm__holder-label">Agent</dt><dd class="board-confirm__holder-name">agent-x</dd>');
     expect(html.indexOf(">Cancel<")).toBeLessThan(html.indexOf(">Take over and move<"));
@@ -257,6 +261,147 @@ describe("BoardsProjectList", () => {
   });
 
   it("says so when there are no projects", () => {
-    expect(renderToStaticMarkup(<MemoryRouter><BoardsProjectList projects={[]} /></MemoryRouter>)).toContain("any projects yet");
+    expect(renderToStaticMarkup(<MemoryRouter><BoardsProjectList projects={[]} /></MemoryRouter>)).toContain("No projects.");
+  });
+});
+
+describe("more pure pieces", () => {
+  it("moveTargets: every status of a fresh column set, in column order", () => {
+    expect(moveTargets("in_progress")).toEqual(["todo", "blocked", "deferred", "done"]);
+    expect(moveTargets("blocked")).toEqual(["todo", "in_progress", "deferred", "done"]);
+    expect(moveTargets("")).toEqual([]);
+  });
+
+  it("filterBoardTasks: combines epic and search, matches key, ignores an empty epic param", () => {
+    const tasks = [task(1, { title: "Alpha" }), task(2, { title: "Beta", epic_key: "OTHER" }), task(3, { title: "Alpha two", epic_key: null })];
+    expect(filterBoardTasks(tasks, "", "").map((t) => t.display_id)).toEqual(["T-1", "T-2", "T-3"]);
+    expect(filterBoardTasks(tasks, "EPIC", "alpha").map((t) => t.display_id)).toEqual(["T-1"]);
+    expect(filterBoardTasks(tasks, "__none__", "alpha").map((t) => t.display_id)).toEqual(["T-3"]);
+    expect(filterBoardTasks(tasks, null, "k-2").map((t) => t.display_id)).toEqual(["T-2"]);
+    expect(filterBoardTasks(tasks, null, "zzz")).toEqual([]);
+  });
+
+  it("normalizeBoardQuery: trims, lower-cases, undefined is empty, caps before trimming", () => {
+    expect(normalizeBoardQuery("  AbC ")).toBe("abc");
+    expect(normalizeBoardQuery(undefined)).toBe("");
+    expect(normalizeBoardQuery("   ")).toBe("");
+    expect(normalizeBoardQuery(" ".repeat(250) + "x")).toBe("");
+  });
+
+  it("formatBoardTime: garbage of every shape returns the fallback without throwing", () => {
+    for (const bad of ["x", " ", "2026-13-45", "NaN", "undefined", "9".repeat(400)]) {
+      expect(() => formatBoardTime(bad)).not.toThrow();
+    }
+    expect(formatBoardTime("2026-13-45")).toBe("an unknown time");
+    expect(formatBoardTime("+999999-01-01T00:00:00Z")).toBe("an unknown time");
+  });
+
+  it("columnLabel: all five open columns and Closed have a label", () => {
+    expect(columnLabel("blocked")).toBe("Blocked");
+    expect(columnLabel("deferred")).toBe("Deferred");
+    expect(columnLabel("done")).toBe("Done");
+    expect(columnLabel("closed")).toBeTruthy();
+  });
+
+  it("CardActions: a timer alone renders the row without a Move to… handle", () => {
+    const html = renderToStaticMarkup(
+      <CardActions labelId="k" targets={[]} busy={false} open={false} onToggle={vi.fn()} onPick={vi.fn()} timer={<span>timer</span>} />,
+    );
+    expect(html).toContain("<span>timer</span>");
+    expect(html).not.toContain("Move to");
+    expect(html).not.toContain("board-card__grip");
+  });
+});
+
+describe("ConfirmMoveDialog, more", () => {
+  const resolve = vi.fn();
+  const render = (confirm: Parameters<typeof ConfirmMoveDialog>[0]["confirm"], taskTitle = "T") =>
+    renderToStaticMarkup(<ConfirmMoveDialog confirm={confirm} toLabel="Done" taskTitle={taskTitle} now={NOW} onResolve={resolve} />);
+
+  it("live lease: take-over copy with an until time; expired: Move copy and the plain button", () => {
+    const live = render({ kind: "take_over", holder: "agent-x", leaseExpiresAt: "2026-11-19T13:00:00Z", leaseLive: false });
+    expect(live).toContain("Take over this task?");
+    expect(live).toContain(" until ");
+    expect(live).toContain(">Take over and move<");
+    const dead = render({ kind: "take_over", holder: "agent-x", leaseExpiresAt: "2026-11-19T11:00:00Z", leaseLive: true });
+    expect(dead).toContain("Move this task?");
+    expect(dead).toContain(">Move<");
+    expect(dead).not.toContain("Take over and move");
+  });
+
+  it("no lease at all counts as live and has no until clause", () => {
+    const html = render({ kind: "take_over", holder: "agent-x", leaseExpiresAt: null, leaseLive: true });
+    expect(html).toContain("Take over this task?");
+    expect(html).not.toContain(" until ");
+  });
+
+  it("a bad lease date does not render 'an unknown time' as a promise and does not throw", () => {
+    const html = render({ kind: "take_over", holder: "agent-x", leaseExpiresAt: "garbage", leaseLive: true });
+    expect(html).toContain("Take over this task?");
+    expect(html).not.toContain("unknown time");
+  });
+
+  it("hostile holder: bidi override, newlines, zero-width and control chars are stripped; markup is escaped", () => {
+    const html = render({ kind: "take_over", holder: "evil\u202Eagent\nline2\u200B\u0007<b>x</b>", leaseExpiresAt: null, leaseLive: true });
+    for (const bad of ["\u202E", "\u200B", "\u0007", "\n", "<b>"]) expect(html).not.toContain(bad);
+    expect(html).toContain("evilagent line2&lt;b&gt;x&lt;/b&gt;");
+  });
+
+  it("an all-invisible holder falls back to 'an agent' and the frame still renders", () => {
+    const html = render({ kind: "take_over", holder: "\u202E\u200B \n", leaseExpiresAt: null, leaseLive: true });
+    expect(html).toContain("Take over this task?");
+    expect(html).toContain('<dd class="board-confirm__holder-name">an agent</dd>');
+    expect(html).toContain("An agent is working on this task");
+  });
+
+  it("a very long holder is clipped", () => {
+    const html = render({ kind: "take_over", holder: "a".repeat(200), leaseExpiresAt: null, leaseLive: true });
+    expect(html).not.toContain("a".repeat(65));
+    expect(html).toContain("…");
+  });
+
+  it("reopen from done vs cancelled names the previous state", () => {
+    expect(render({ kind: "reopen", fromStatus: "done" })).toContain("This task is done. Moving it to Done reopens it.");
+    expect(render({ kind: "reopen", fromStatus: "cancelled" })).toContain("This task is cancelled.");
+  });
+
+  it("dialog markup is CSP-clean", () => {
+    expect(render({ kind: "reopen", fromStatus: "done" })).not.toContain("style=");
+  });
+});
+
+describe("BoardFilters, more", () => {
+  const epics: Epic[] = [{ public_id: "e", key: "EPIC", title: "Brand <b>", description: null, section: "to_do", position: 0 }];
+  const html = (epicParam: string | null, query = "") =>
+    renderToStaticMarkup(<BoardFilters epics={epics} epicParam={epicParam} query={query} onEpicChange={vi.fn()} onQueryChange={vi.fn()} />);
+
+  it("known epic, null and __none__ do not add an Unknown option; the right one is selected", () => {
+    for (const p of [null, "EPIC", "__none__"]) expect(html(p)).not.toContain("Unknown epic");
+    expect(html("EPIC")).toMatch(/<option value="EPIC" selected="">/);
+    expect(html("__none__")).toMatch(/<option value="__none__" selected="">/);
+  });
+
+  it("escapes epic titles, caps the search box and is CSP-clean", () => {
+    const out = html(null);
+    expect(out).toContain("Brand &lt;b&gt;");
+    expect(out).toContain('maxLength="200"');
+    expect(out).not.toContain("style=");
+  });
+
+  it("escapes a hostile query value", () => {
+    expect(html(null, '"><script>')).not.toContain("<script>");
+  });
+});
+
+describe("BoardsProjectList, more", () => {
+  it("renders one link per project and encodes a hostile slug in the href", () => {
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <BoardsProjectList projects={[{ slug: "a b/c", name: "A" } as Project, { slug: "z", name: "Z" } as Project]} />
+      </MemoryRouter>,
+    );
+    expect(html.split("<a ").length - 1).toBe(2);
+    expect(html).not.toContain('href="/boards/a b/c"');
+    expect(html).toContain('href="/boards/z"');
   });
 });

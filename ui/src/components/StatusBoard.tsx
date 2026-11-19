@@ -20,6 +20,7 @@
 import { useId, useMemo } from "react";
 import type { DragEvent, ReactNode } from "react";
 import type { Task } from "../api/types";
+import { displayHolder } from "../lib/boardMoves";
 import { bucketTasksByStatus, type BoardColumnId } from "../lib/epicBoard";
 import { Badge } from "./Badge";
 import { Card } from "./Card";
@@ -212,7 +213,7 @@ export function StatusTaskCard({ task, now, showStatus, onOpen, actions }: Statu
         <span className="status-card__meta" id={`${idBase}-meta`}>
           {showStatus && <Badge label={task.status} status={task.status} />}
           {task.priority && <Badge label={task.priority} />}
-          {task.owner && <span className="status-card__owner">{task.owner}</span>}
+          {task.owner && <span className="status-card__owner">{displayHolder(task.owner)}</span>}
           {lease && <Badge label={lease.label} status={lease.expired ? "blocked" : "in_progress"} />}
         </span>
       </button>

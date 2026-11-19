@@ -136,3 +136,20 @@ describe("describeLease", () => {
     expect(describeLease("2026-11-15T11:00:00Z", NOW)).toEqual({ label: "lease expired", expired: true });
   });
 });
+
+describe("StatusTaskCard owner", () => {
+  it("shows the owner cleaned by displayHolder (no bidi or control characters)", () => {
+    const html = renderToStaticMarkup(
+      <StatusBoard
+        heading="H"
+        tasks={[task(7, { owner: "agent‮-x\n​bot" })]}
+        now={NOW}
+        showClosed={false}
+        onShowClosedChange={vi.fn()}
+        onOpenTask={vi.fn()}
+      />,
+    );
+    expect(html).toContain('<span class="status-card__owner">agent-x bot</span>');
+    expect(html).not.toMatch(/[‮​]/u);
+  });
+});
