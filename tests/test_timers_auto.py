@@ -628,3 +628,156 @@ def test_jwt_human_marker_end_to_end(monkeypatch):
     finally:
         client.delete(f"/api/v1/projects/{slug}", headers=h)
         helpers._reset_jwks_cache()
+
+
+# --------------------------------------------------------------------------- #
+# 03b83b3d: more running entries than the per-task cap (only an import can
+# write that state; start caps at TIMER_MAX_RUNNERS_PER_TASK). Both backends
+# commit the move and close every entry; DynamoDB used to answer 503.
+# --------------------------------------------------------------------------- #
+_OVER = TIMER_MAX_RUNNERS_PER_TASK + 3
+
+
+def _overfull(app, client, human, n=_OVER, status="in_progress"):
+    """A task in ``status`` with ``n`` running entries, by ``n`` people. The
+    start-side cap is lifted while they start, then restored."""
+    import app.services as svc
+    import app.storage.dynamo as dyn
+    import app.storage.postgres as pg
+    me = human["sub"]
+    human["sub"] = None                       # an agent moves it: no auto-timer
+    task = _task(client)
+    if status != "todo":
+        assert _status(client, task, status).status_code == 200
+    human["sub"] = me
+    mods = (svc, dyn, pg)
+    old = [m.TIMER_MAX_RUNNERS_PER_TASK for m in mods]
+    for m in mods:
+        m.TIMER_MAX_RUNNERS_PER_TASK = n + 5
+    try:
+        subs = [_sub() for _ in range(n)]
+        for s in subs:
+            _start(app, task, s)
+    finally:
+        for m, v in zip(mods, old):
+            m.TIMER_MAX_RUNNERS_PER_TASK = v
+    assert len(_live(app, task)) == n
+    return task, subs
+
+
+@pytest.mark.parametrize("path", ["status", "patch", "complete", "release",
+                                  "supersede", "delete"])
+def test_more_running_entries_than_the_cap_are_all_closed(app, client, project,
+                                                          human, path):
+    task, subs = _overfull(app, client, human)
+    human["sub"] = None
+    if path == "status":
+        r = _status(client, task, "todo")
+    elif path == "patch":
+        r = client.patch(f"{BASE}/{task}", json={"status": "blocked"})
+    elif path == "complete":
+        r = client.post(f"{BASE}/{task}/complete", json={})
+    elif path == "release":
+        r = client.post(f"{BASE}/{task}/release", json={"reset_to": "todo"})
+    elif path == "supersede":
+        src = _task(client)
+        r = client.post(f"{BASE}/{src}/relations",
+                        json={"target": task, "kind": "supersedes"})
+    else:
+        r = client.delete(f"{BASE}/{task}")
+    assert r.status_code in (200, 201, 204), r.get_data(as_text=True)[:300]
+    assert _live(app, task) == []
+    for s in subs:
+        assert _running(app, s) is None       # every sentinel released too
+    for e in _entries(app, task):
+        assert e.ended_at is not None and e.ended_at >= e.started_at
+    if app._backend == "dynamodb" and path != "delete":
+        with app.app_context():
+            trun = app.storage._trun_read(SLUG, task)
+            runners = app.storage._trun_runners(trun, app.storage._project_item(SLUG)
+                                                ["public_id"]) if trun else set()
+        assert not runners
+
+
+def test_overfull_complete_that_will_not_commit_closes_nothing(app, client,
+                                                               project, human):
+    """A completion refused by its guard (owned by someone else) is a 409 on
+    both backends and leaves every entry running: DynamoDB's overflow pre-pass
+    never runs for a completion that cannot commit."""
+    human["sub"] = None
+    task = _task(client)
+    assert client.post(f"{BASE}/claim-next", json={"agent": "owner-a"}).get_json()[
+        "public_id"] == task
+    import app.services as svc
+    import app.storage.dynamo as dyn
+    import app.storage.postgres as pg
+    mods = (svc, dyn, pg)
+    old = [m.TIMER_MAX_RUNNERS_PER_TASK for m in mods]
+    for m in mods:
+        m.TIMER_MAX_RUNNERS_PER_TASK = _OVER + 5
+    try:
+        for _ in range(_OVER):
+            _start(app, task, _sub())
+    finally:
+        for m, v in zip(mods, old):
+            m.TIMER_MAX_RUNNERS_PER_TASK = v
+    r = client.post(f"{BASE}/{task}/complete", json={"agent": "someone-else"})
+    assert r.status_code == 409, r.get_json()
+    assert len(_live(app, task)) == _OVER
+
+
+@pytest.mark.parametrize("corrupt", ["unparseable", "missing"])
+def test_dynamodb_corrupt_started_at_closes_at_now(app, client, project, human, corrupt):
+    """03b83b3d: an unparseable ``started_at`` (only an import or a hand edit
+    writes one) closes the entry at the stop time, never a 500."""
+    if app._backend != "dynamodb":
+        pytest.skip("Postgres stores started_at as a typed timestamp.")
+    human["sub"] = None
+    task = _task(client)
+    assert _status(client, task, "in_progress").status_code == 200
+    sub = _sub()
+    run = _start(app, task, sub)
+    with app.app_context():
+        st = app.storage
+        key = {"PK": K.pk(SLUG), "SK": K.time_entry_sk(run.public_id)}
+        if corrupt == "missing":
+            st.table.update_item(Key=key, UpdateExpression="REMOVE started_at")
+        else:
+            st.table.update_item(Key=key, UpdateExpression="SET started_at = :s",
+                                 ExpressionAttributeValues={":s": "not-a-timestamp"})
+    r = _status(client, task, "todo")
+    assert r.status_code == 200, r.get_data(as_text=True)[:300]
+    assert _running(app, sub) is None
+    with app.app_context():
+        it = st._get(K.pk(SLUG), K.time_entry_sk(run.public_id), consistent=True)
+    assert it.get("ended_at")
+
+
+def test_dynamodb_cancelled_overflow_close_is_decided_again(app, client, project,
+                                                           human, monkeypatch):
+    """reliability P2-3: a pre-pass close cancelled by a race is ignored and
+    the re-read decides again; the move still closes every entry."""
+    if app._backend != "dynamodb":
+        pytest.skip("DynamoDB-only pre-pass.")
+    from app.storage.errors import Conflict
+    task, subs = _overfull(app, client, human)
+    human["sub"] = None
+    st = app.storage
+    real = st._transact_raw
+    state = {"cancelled": 0}
+
+    def first_close_cancelled(actions):
+        if state["cancelled"] == 0 and len(actions) <= 2:
+            state["cancelled"] += 1
+            exc = Conflict("transaction condition failed")
+            exc.cancellation_reasons = [{"Code": "ConditionalCheckFailed"}]
+            raise exc
+        return real(actions)
+
+    monkeypatch.setattr(st, "_transact_raw", first_close_cancelled)
+    assert _status(client, task, "todo").status_code == 200
+    monkeypatch.undo()
+    assert state["cancelled"] == 1
+    assert _live(app, task) == []
+    for s in subs:
+        assert _running(app, s) is None

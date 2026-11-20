@@ -4143,3 +4143,27 @@ a project that has audit entries requires a HUMAN caller (`spec-humans`) with bi
   memberships get their own last delete rank (after `AUDIT#`), with a consistent `AUDIT#` re-check
   right before it when erasure is not allowed, so a refusal mid-delete keeps the memberships a billing
   human needs to finish the delete, and no chunk mixes audit entries and memberships.
+
+## 2026-11-20 — 03b83b3d: DynamoDB closes more than 10 running timers on a move, like Postgres
+
+Context: since TIME-5 every move off `in_progress`, every complete, supersede and delete runs the
+DynamoDB stopper, which raised `BackendUnavailable` (503) when a task had more than
+`TIMER_MAX_RUNNERS_PER_TASK` (10) running entries, to keep its transaction under the 100-item limit.
+Postgres closes them all. Only an import can create the state. P1 by the backend-parity rule (task
+03b83b3d-95d6-4678-97a7-afb9ce56a950).
+
+- **Pre-pass, then the in-transaction stopper.** `_timer_stop_actions` reads the live entries; while
+  there are more than 10, it closes every one beyond the 10th in its own `TransactWriteItems` (the close,
+  guarded `attribute_not_exists(ended_at)` and on the version read, plus that person's sentinel release
+  when it names the entry), then re-reads. A cancelled pre-pass close (a concurrent stop or edit) is
+  ignored and decided again by the re-read; the loop is bounded (`_STOP_OVERFLOW_ROUNDS`, then 503).
+  The remaining at most 10 go in the caller's transaction as before; its `TRUN#` write empties the runner
+  set, dropping the pre-closed ones. The stopper's worst case stays `1 + 2 * 10` actions.
+- **Accepted divergence on failure.** Pre-pass closes commit before the caller's transaction, so a move
+  that then fails (412, a lost race that runs out of retries) leaves those overflow entries closed while
+  Postgres would roll them back. Only the import-only overflow is affected, and closing early never
+  double-counts time. To avoid it where it is predictable, `complete` builds no timer actions at all when
+  its read already fails the completion guard (finished, or owned by someone else): that completion is
+  refused at the task Put either way (409 on both backends, nothing closed).
+- **A corrupt `started_at`** (missing or unparseable; Postgres cannot store one) closes the entry at the
+  stop time instead of raising a 500 from the close builder.

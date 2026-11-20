@@ -220,6 +220,11 @@ def _delete_project_rank(sk: str) -> int:
 _TIME_RANK = 2
 _MEMBER_RANK = 4
 
+#: 03b83b3d: rounds of "close the overflow, re-read" the stopper allows before
+#: a 503. Each round closes every overflow entry it read, so one round settles
+#: unless a concurrent writer keeps changing the entries.
+_STOP_OVERFLOW_ROUNDS = 5
+
 
 # BOARDS-PRE-4: bounded re-read-and-retry of a ``supersedes`` destination flip
 # whose version guard lost to a concurrent write (the request has no If-Match).
@@ -2232,7 +2237,13 @@ class DynamoBackend:
     def _te_close_action(self, slug: str, it, at) -> dict:
         """Close a running entry: ``attribute_not_exists(ended_at)`` so a
         repeated or racing close can never move an end that is already set."""
-        end, is_cap = T.close_at(_dt(it["started_at"]), at)
+        try:
+            end, is_cap = T.close_at(_dt(it.get("started_at")), at)
+        except (TypeError, ValueError, OverflowError):
+            # 03b83b3d: a missing, unparseable or out-of-range ``started_at`` (only an import
+            # or a hand edit can write one) closes the entry at ``at``, never
+            # a 500 that would block every move off the task.
+            end, is_cap = at, False
         expr = "SET ended_at = :e, updated_at = :u, #v = #v + :one"
         vals = {":e": K.interval_ts(end), ":u": K.interval_ts(at), ":one": 1,
                 ":rv_v": it["version"]}
@@ -2397,31 +2408,49 @@ class DynamoBackend:
         cancels the caller, which re-reads. ``delete_index`` deletes TRUN#
         (only delete_task may: rv must not restart while the task exists).
         Used by delete_task; TIME-5 calls it from a status change. At most
-        ``1 + 2 * TIMER_MAX_RUNNERS_PER_TASK`` actions."""
+        ``1 + 2 * TIMER_MAX_RUNNERS_PER_TASK`` actions.
+
+        03b83b3d (parity with Postgres, which closes them all): more running
+        entries than ``TIMER_MAX_RUNNERS_PER_TASK`` (only an import can put
+        them there; start caps at it) are not a 503. The overflow is closed
+        first, one entry per transaction (``_close_overflow_entry``: the close
+        is ``attribute_not_exists(ended_at)``-guarded, so idempotent), then
+        everything is re-read and the rest go in the caller's transaction.
+        Those pre-pass closes commit even if the caller's transaction then
+        fails (a 412, a lost guard): a timer on such a task is closed early,
+        never left running or closed twice."""
         if not SC.is_trackable(task_pubid):
             return []  # a non-uuid task id can never have had a timer
         pid = meta.get("public_id")
-        read = self._trun_read(slug, task_pubid)
+        for _round in range(_STOP_OVERFLOW_ROUNDS):
+            read = self._trun_read(slug, task_pubid)
+            live = []
+            for eid, rsub in sorted(T.parse_runners(self._trun_runners(read, pid)).items()):
+                it = self._get(K.pk(slug), K.time_entry_sk(eid), consistent=True)
+                if (it is None or it.get("project_public_id") != pid
+                        or it.get("ended_at") or it.get("principal_sub") != rsub):
+                    continue  # phantom (or corrupt): nothing running to stop
+                live.append((eid, rsub, it))
+            if len(live) <= TIMER_MAX_RUNNERS_PER_TASK:
+                break
+            overflow = live[TIMER_MAX_RUNNERS_PER_TASK:]
+            _log.warning("%s", json.dumps({"timer_event": "overflow_closed",
+                                           "project": slug, "task": task_pubid,
+                                           "running": len(live), "closing": len(overflow)}))
+            for eid, rsub, it in overflow:
+                self._close_overflow_entry(slug, eid, rsub, it, at)
+        else:
+            _log.warning("%s", json.dumps({"timer_event": "overflow_unsettled",
+                                           "project": slug, "task": task_pubid}))
+            raise BackendUnavailable(
+                f"task {task_pubid}: closing its running timers did not settle; retry.")
         actions = []
         subs: set[str] = set()
-        closes = 0
-        for eid, rsub in sorted(T.parse_runners(self._trun_runners(read, pid)).items()):
-            it = self._get(K.pk(slug), K.time_entry_sk(eid), consistent=True)
-            if (it is None or it.get("project_public_id") != pid
-                    or it.get("ended_at") or it.get("principal_sub") != rsub):
-                continue  # phantom (or corrupt): nothing running to stop
+        for eid, rsub, it in live:
             actions.append(self._te_close_action(slug, it, at))
-            closes += 1
             if rsub not in subs:  # one action per sentinel item, ever
                 subs.add(rsub)
                 actions.extend(self._sentinel_release_actions(rsub, eid))
-        if closes > TIMER_MAX_RUNNERS_PER_TASK:
-            # Only an import could put more running entries here than start
-            # allows; refuse rather than build a transaction past the 100-item
-            # limit. Counts CLOSES, not principals.
-            raise BackendUnavailable(
-                f"task {task_pubid} has {closes} running timers, more than "
-                f"{TIMER_MAX_RUNNERS_PER_TASK}; stop some first.")
         cond, vals = self._trun_rv_condition(read)
         key = {"PK": _ser.serialize(K.pk(slug)),
                "SK": _ser.serialize(K.task_running_sk(task_pubid))}
@@ -2441,6 +2470,24 @@ class DynamoBackend:
                 op["ConditionCheck"]["ExpressionAttributeValues"] = self._av(vals)
             actions.append(op)
         return actions
+
+    def _close_overflow_entry(self, slug: str, eid: str, rsub: str, it, at) -> None:
+        """03b83b3d: close ONE running entry beyond the per-task runner cap in
+        its own transaction (the close plus its sentinel release), ahead of
+        the stopper. Idempotent: the close is conditioned on
+        ``attribute_not_exists(ended_at)`` and the version read, so a repeat,
+        or a race with a stop or an edit, cancels it (ignored here: the
+        stopper re-reads and decides again). TRUN# is not touched; the
+        stopper's own TRUN# write drops the closed entries from its set."""
+        try:
+            self._transact_raw([self._te_close_action(slug, it, at),
+                                *self._sentinel_release_actions(rsub, eid)])
+        except Conflict as exc:
+            if not self._timer_retryable(exc):   # as stop_timer (reliability P2-2)
+                raise BackendUnavailable(
+                    "time-entry transaction rejected: "
+                    f"{getattr(exc, 'cancellation_reasons', None)!r}") from exc
+            return
 
     def _project_running_entries(self, pk: str) -> list[tuple[str, str]]:
         """delete_project: ``(sub, entry_id)`` of every running entry in the
@@ -3832,8 +3879,17 @@ class DynamoBackend:
                                   now=now, label_hint=data.get("agent") or None)
         # TIME-5: completing stops every running timer on the task, in this
         # transaction (from the item AS READ; re-read on every attempt).
-        timers = self._timer_status_actions(slug, meta, base, TaskStatus.done,
-                                            T.now())
+        # 03b83b3d: when the read already fails THE guard below (finished, or
+        # owned by someone else), build no timer actions: the transaction is
+        # refused at the task Put either way, and the stopper's overflow
+        # pre-pass must not close anything for a completion that will not
+        # commit (Postgres rolls back and closes nothing).
+        owner = base.get("owner")
+        doomed = (base.get("status") in terminal
+                  or (isinstance(owner, str) and not (agent and owner == agent)))
+        timers = ([] if doomed else
+                  self._timer_status_actions(slug, meta, base, TaskStatus.done,
+                                             T.now()))
 
         base["status"] = TaskStatus.done.value
         base["completed_at"] = now.isoformat()
