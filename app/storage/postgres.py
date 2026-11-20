@@ -137,6 +137,7 @@ from .errors import (
     LockNotHeld,
     MemberChanged,
     NotFound,
+    NotPermitted,
     TimerRunning,
     VersionConflict,
 )
@@ -531,10 +532,48 @@ class PostgresBackend:
         db.session.commit()
         return dto
 
-    def delete_project(self, slug: str) -> None:
+    def delete_project(self, slug: str, *, allow_audit_erasure: bool = False) -> None:
         project = self._project(slug)
-        db.session.delete(project)
-        db.session.commit()
+        try:
+            # c3cd9384 (reliability P2-1): keep the pre-existing lock order --
+            # children (the ORM cascade over epics and tasks) BEFORE the
+            # project row -- so a claim/complete/timer start that holds a task
+            # row and then takes KEY SHARE on the project (its FK insert) can
+            # never form a cycle with this delete. A bounded lock wait, and a
+            # deadlock or lock timeout is a retry-safe 503 (rolled back).
+            db.session.execute(sa.text("SET LOCAL lock_timeout = '5s'"))
+            for child in [*project.epics, *project.tasks]:
+                db.session.delete(child)
+            db.session.flush()
+            # The children are gone: drop the loaded collections, or the
+            # project's own cascade below would DELETE them again (0 rows).
+            db.session.expire(project, ["epics", "tasks"])
+            # c3cd9384: THEN lock the project row. An audit insert's FK check
+            # takes KEY SHARE on it, so one in flight finishes before the
+            # EXISTS below reads (a fresh snapshot per statement), and a later
+            # one waits for this delete and then fails its FK.
+            db.session.execute(
+                sa.select(Project.id).where(Project.id == project.id).with_for_update())
+            if not allow_audit_erasure and db.session.execute(
+                sa.select(sa.exists().where(AuditLog.project_id == project.id))
+            ).scalar():
+                db.session.rollback()
+                raise NotPermitted(AU.AUDITED_PROJECT_DELETE_MSG)
+            db.session.delete(project)
+            db.session.commit()
+        except OperationalError as exc:
+            db.session.rollback()
+            code = getattr(exc.orig, "sqlstate", None) or getattr(exc.orig, "pgcode", None)
+            if code in ("40P01", "40001", "55P03"):  # deadlock / serialization / lock timeout
+                raise BackendUnavailable(
+                    f"Project '{slug}' delete was blocked by concurrent writes; "
+                    "nothing was deleted, repeat the DELETE.") from None
+            raise
+        except NotPermitted:
+            raise
+        except Exception:
+            db.session.rollback()
+            raise
 
     # ----- clients (CLIENT-2) ------------------------------------------- #
     # Shared rules (validators, fixed messages, sort order) live in

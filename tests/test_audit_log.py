@@ -381,10 +381,158 @@ def test_project_delete_removes_entries_and_a_new_project_inherits_none(app, cli
     ent = _uid()
     _audited_project_change(app, project, [_entry(entity_id=ent)])
     with app.app_context():
-        app.storage.delete_project(project)
+        app.storage.delete_project(project, allow_audit_erasure=True)
     assert client.post("/api/v1/projects",
                        json={"slug": project, "name": "Again"}).status_code == 201
     assert _list(app, project=project, entity_type="rate", entity_id=ent) == []
+
+
+def test_project_delete_with_entries_is_refused_unless_allowed(app, client, project):
+    """c3cd9384: without ``allow_audit_erasure`` a project that has audit
+    entries is NOT deleted, on both backends: NotPermitted, and the project,
+    its tasks and its entries are all still there."""
+    from app.storage.errors import NotPermitted
+    ent = _uid()
+    assert client.post(f"/api/v1/projects/{project}/tasks",
+                       json={"title": "T"}).status_code == 201
+    _audited_project_change(app, project, [_entry(entity_id=ent)])
+    with app.app_context():
+        with pytest.raises(NotPermitted) as exc:
+            app.storage.delete_project(project)
+        assert str(exc.value) == AU.AUDITED_PROJECT_DELETE_MSG
+        assert app.storage.get_project(project).slug == project
+    assert len(client.get(f"/api/v1/projects/{project}/tasks").get_json()) == 1
+    assert len(_list(app, project=project, entity_type="rate", entity_id=ent)) == 1
+
+
+def test_project_delete_without_entries_needs_no_permission(app, project):
+    with app.app_context():
+        app.storage.delete_project(project)
+        from app.storage.errors import NotFound
+        with pytest.raises(NotFound):
+            app.storage.get_project(project)
+
+
+def test_dynamo_entry_landing_mid_delete_stops_it_and_is_kept(app, client, project):
+    """c3cd9384: an audit entry written after a sweep's snapshot is not in it,
+    so that sweep cannot delete it; the next sweep sees it and refuses. The
+    project (META) and the entry survive."""
+    if not _dyn(app):
+        pytest.skip("DynamoDB-only: Postgres checks under the project row lock.")
+    from app.storage.errors import NotPermitted
+    assert client.post(f"/api/v1/projects/{project}/tasks",
+                       json={"title": "T"}).status_code == 201
+    ent = _uid()
+    st = app.storage
+    real = st._query
+    state = {"n": 0}
+
+    def query_then_audit(**kw):
+        out = real(**kw)
+        state["n"] += 1
+        if state["n"] == 1:   # the first sweep's snapshot has no audit entry
+            assert not any(r["SK"].startswith("AUDIT#") for r in out)
+            _audited_project_change(app, project, [_entry(entity_id=ent)])
+        return out
+
+    import unittest.mock as um
+    member = _uid()
+    with app.app_context():
+        st.add_member(project, member, None, "staff", billing=True)
+    with um.patch.object(st, "_query", query_then_audit), app.app_context():
+        with pytest.raises(NotPermitted):
+            st.delete_project(project)
+    with app.app_context():
+        assert st.get_project(project).slug == project
+        # reliability P2-2: the re-check before the membership rank refuses
+        # with the members intact, so a billing member can still finish it.
+        assert st.get_membership(project, member) is not None
+    assert len(_list(app, project=project, entity_type="rate", entity_id=ent)) == 1
+
+
+def test_dynamo_members_are_deleted_in_their_own_last_rank(app):
+    """reliability P2-3: no delete chunk mixes audit entries and memberships."""
+    if not _dyn(app):
+        pytest.skip("DynamoDB-only.")
+    from app.storage.dynamo import _delete_project_rank
+    audit = K.audit_sk("rate", _uid(), T0, _uid())
+    others = [K.task_sk(_uid()), K.time_entry_sk(_uid()), audit, K.epic_sk("E")]
+    assert all(_delete_project_rank(K.member_sk("s")) > _delete_project_rank(o)
+               for o in others)
+
+
+def test_postgres_delete_lock_errors_are_a_retry_safe_503(app, client, project, monkeypatch):
+    """reliability P2-1: a deadlock or lock timeout in the delete rolls back
+    and answers 503 (the documented repeat-the-DELETE code), never a 500."""
+    if _dyn(app):
+        pytest.skip("Postgres-only.")
+    import sqlalchemy as sa
+    from sqlalchemy.exc import OperationalError
+
+    from app.extensions import db
+    from app.storage.errors import BackendUnavailable
+
+    class _Orig(Exception):
+        sqlstate = "40P01"
+
+    assert client.post(f"/api/v1/projects/{project}/epics",
+                       json={"key": "E", "title": "E"}).status_code in (200, 201)
+    assert client.post(f"/api/v1/projects/{project}/tasks",
+                       json={"title": "T", "epic_key": "E"}).status_code == 201
+    real = db.session.execute
+
+    def boom(stmt, *a, **kw):
+        if "FOR UPDATE" in str(stmt):
+            raise OperationalError("x", {}, _Orig())
+        return real(stmt, *a, **kw)
+
+    with app.app_context():
+        monkeypatch.setattr(db.session, "execute", boom)
+        with pytest.raises(BackendUnavailable):
+            app.storage.delete_project(project)
+        monkeypatch.undo()
+        assert app.storage.get_project(project).slug == project
+    # the flushed child deletes were rolled back too (data-reviewer P2-B)
+    assert len(client.get(f"/api/v1/projects/{project}/tasks").get_json()) == 1
+    assert client.get(f"/api/v1/projects/{project}/epics/E").status_code == 200
+
+
+def test_postgres_audit_insert_racing_the_delete_is_never_lost(app, client, project):
+    """c3cd9384: the delete holds the project row FOR UPDATE before it checks
+    for entries; an audited write that commits first is seen and refuses the
+    delete; one that starts after waits on the lock and then fails its FK."""
+    if _dyn(app):
+        pytest.skip("Postgres-only: DynamoDB is covered by the mid-delete test.")
+    import threading
+
+    import sqlalchemy as sa
+
+    from app.extensions import db
+    from app.models import Project
+    from app.storage.errors import NotPermitted
+    ent = _uid()
+    started, result = threading.Event(), {}
+
+    def audited_write_holding_the_fk_lock():
+        with app.app_context():
+            pid = db.session.execute(
+                sa.select(Project.id).where(Project.slug == project)).scalar_one()
+            app.storage._audit_add(_entry(entity_id=ent), project_id=pid)
+            db.session.flush()           # FK check: KEY SHARE on the project row
+            started.set()
+            from tests.test_member_removal_timer import _hold_until_a_lock_waiter
+            result["waited"] = _hold_until_a_lock_waiter()
+            db.session.commit()
+
+    t = threading.Thread(target=audited_write_holding_the_fk_lock)
+    t.start()
+    assert started.wait(10)
+    with app.app_context():
+        with pytest.raises(NotPermitted):
+            app.storage.delete_project(project)
+    t.join(10)
+    assert result.get("waited") is True
+    assert len(_list(app, project=project, entity_type="rate", entity_id=ent)) == 1
 
 
 def test_dynamo_reader_drops_an_entry_stranded_by_a_partial_delete(app, project):
@@ -424,7 +572,7 @@ def test_dynamo_delete_removes_audit_after_the_data_it_describes(app, client, pr
 
     import unittest.mock as um
     with um.patch.object(dclient, "batch_write_item", batch), app.app_context():
-        app.storage.delete_project(project)
+        app.storage.delete_project(project, allow_audit_erasure=True)
     first_audit = min(i for i, sk in enumerate(sent) if sk.startswith("AUDIT#"))
     assert all(i < first_audit for i, sk in enumerate(sent) if sk.startswith("TASK#"))
 

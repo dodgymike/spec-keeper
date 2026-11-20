@@ -4102,3 +4102,44 @@ included, keep their stored value; billing changes only when sent.
   membership-based authorization read, and the members `DELETE`'s absent-read no-op, immediate.
 - **`scripts/backfill_memberships.py` now sends `billing: false` explicitly** (reviewer P1): its
   re-run reset of `billing` on agent memberships (H1) relied on the old whole replace.
+## 2026-11-20 — c3cd9384: deleting a project with audit-log entries needs a human with billing; refused with 403
+
+Context: ACCESS-2's audit log is the money history H6 requires (rate changes, time-entry edits). Its
+rows CASCADE with their project on Postgres and the DynamoDB delete sweeps `AUDIT#` items, while a
+project delete needed only project admin, so an admin agent or a non-billing admin could erase it
+(ACCESS-2 security F1). Human decision 2026-11-20 (task c3cd9384-c6ef-41a0-a279-beb2cf910bb1): deleting
+a project that has audit entries requires a HUMAN caller (`spec-humans`) with billing on that project.
+
+- **The test is `caller_has_project_billing(slug, "write")`**, the one predicate every money write
+  uses (human marker first, then a membership with billing whose role and groups grant write; global
+  `spec-admins` grants nothing; open local mode allows; `API_KEYS` mode denies). The route computes it
+  after the existing admin gate and passes it as `allow_audit_erasure`; the storage decides whether
+  entries exist, inside the delete.
+- **Refusal code: 403, fixed message (`audit.AUDITED_PROJECT_DELETE_MSG`), via `NotPermitted`.**
+  Not 404: the caller already passed the admin gate and can read the project, so there is no
+  existence to hide, and a 404 means "gone" in the documented DynamoDB repeat-until-204-or-404 delete
+  loop, so a client would stop and believe the project deleted. Not 409: the state is not one the
+  caller can change (the log is append-only) and 409 invites a re-read-and-retry. 403 is "you are
+  authenticated and may administer this project, but you lack the permission this particular
+  operation needs", the code the rest of the billing-grant surface already uses for a missing grantor.
+  The message tells an admin that audit entries exist; that is a fact about money history, never an
+  amount, and only callers who already administer the project can see it.
+- **Fail closed in storage.** `delete_project(slug, *, allow_audit_erasure=False)`: the default
+  refuses, so any other caller (scripts, tests) must opt in. Postgres takes the project row `FOR
+  UPDATE` before `EXISTS(audit_log)`, so an audit insert in flight (its FK holds `KEY SHARE`) is seen
+  and a later one fails its FK; nothing is deleted on refusal. DynamoDB checks every sweep's
+  consistent snapshot before deleting any key of it; only snapshot keys are deleted, so no audit item
+  is ever deleted unless allowed. The price is that an entry landing during a multi-sweep delete stops
+  it part-way (project and entries kept, documented). DynamoDB counts any `AUDIT#` item in the
+  partition, including one stranded by an earlier interrupted delete; Postgres cannot strand rows.
+- **Membership TOCTOU.** The billing read happens before the delete, not inside it: a billing grant
+  revoked in that window lets one in-flight delete through. The window is the same as for every other
+  billing-gated write today and is accepted here.
+- **Gate fixes (reliability-reviewer P2s).** Postgres keeps the pre-existing lock order: the ORM
+  children (epics, tasks) are deleted and flushed first, then the project row is locked `FOR UPDATE`, so
+  a claim/complete/timer start that holds a task row and then takes `KEY SHARE` on the project cannot
+  form a cycle with the delete; `lock_timeout` 5 s, and a deadlock / serialization failure / lock
+  timeout rolls back and is a 503 (the documented repeat-the-DELETE code), never a 500. DynamoDB
+  memberships get their own last delete rank (after `AUDIT#`), with a consistent `AUDIT#` re-check
+  right before it when erasure is not allowed, so a refusal mid-delete keeps the memberships a billing
+  human needs to finish the delete, and no chunk mixes audit entries and memberships.

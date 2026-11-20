@@ -6,6 +6,7 @@ from flask.views import MethodView
 from flask_smorest import Blueprint
 
 from ..helpers import (
+    caller_has_project_billing,
     caller_is_global_admin,
     current_identity,
     require_api_key,
@@ -116,12 +117,30 @@ class ProjectItem(MethodView):
         return current_app.storage.update_project(slug, data)
 
     @blp.response(204)
+    @blp.alt_response(503, description=(
+        "Retry-safe: repeat the DELETE until 204 or 404. DynamoDB: the batched "
+        "delete stopped part-way (time budget or a storage error); the project "
+        "still exists with some contents gone. Postgres: blocked by concurrent "
+        "writes (a deadlock or a lock wait over 5 s); nothing was deleted."))
+    @blp.alt_response(403, description=(
+        "c3cd9384: the project has audit-log entries and the caller is not a "
+        "human (spec-humans) with billing on it. Admin agents and admins without "
+        "billing are refused; nothing was deleted (on DynamoDB, an entry written "
+        "during the delete can stop it part-way: the project and every audit "
+        "entry remain)."))
     def delete(self, slug):
         """Delete a project and everything it owns.
 
         A later project with the same slug does not inherit them (see
         AGENTS_API.md for the remaining gaps). On DynamoDB the delete runs in
-        batches; after any 5xx or a timeout, repeat it until 204 or 404."""
+        batches; on Postgres it can be blocked by concurrent writes (503,
+        nothing deleted). On either backend, after any 5xx or a timeout,
+        repeat it until 204 or 404 (never repeat a 403).
+
+        c3cd9384 (human decision 2026-11-20): a project with audit-log entries
+        (money history, H6) is deleted only by a HUMAN caller with billing on
+        it; anyone else gets 403 and the project is kept."""
         require_project_perm(slug, "admin")
-        current_app.storage.delete_project(slug)
+        current_app.storage.delete_project(
+            slug, allow_audit_erasure=caller_has_project_billing(slug, "write"))
         return ""
