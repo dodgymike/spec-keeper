@@ -47,6 +47,16 @@ class ClientDTO:
 
 
 @dataclass(frozen=True)
+class ClientMemberDTO:
+    """A client USER linked to a client (ACCESS-5). ``principal_sub`` is the
+    verified Cognito ``sub``; a principal is linked to at most one client.
+    ``client_id`` is the client's ``public_id``."""
+    principal_sub: str
+    client_id: str
+    created_at: datetime
+
+
+@dataclass(frozen=True)
 class AgentDTO:
     public_id: str
     project: str | None          # the owning project's slug

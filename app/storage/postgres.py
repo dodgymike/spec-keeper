@@ -39,6 +39,7 @@ from ..models import (
     ChainStep,
     Change,
     Client,
+    ClientMember,
     CommitRef,
     Counter,
     Decision,
@@ -108,6 +109,7 @@ from .dto import (
     ChainStepDTO,
     ChangeDTO,
     ClientDTO,
+    ClientMemberDTO,
     CommitRefDTO,
     CounterDTO,
     DecisionDTO,
@@ -733,6 +735,92 @@ class PostgresBackend:
         except Exception:
             db.session.rollback()
             raise
+
+    # ----- client users (ACCESS-5) -------------------------------------- #
+    def _client_member_dto(self, sub: str) -> ClientMemberDTO | None:
+        row = db.session.execute(
+            sa.select(ClientMember.principal_sub, Client.public_id, ClientMember.created_at)
+            .join(Client, Client.id == ClientMember.client_id)
+            .where(ClientMember.principal_sub == sub)
+        ).first()
+        if row is None:
+            return None
+        return ClientMemberDTO(principal_sub=row[0], client_id=str(row[1]),
+                               created_at=row[2])
+
+    def add_client_member(self, client_id: str, principal_sub: str) -> ClientMemberDTO:
+        sub = CL.parse_member_sub(principal_sub)
+        cid = CL.parse_client_id(client_id)
+        try:
+            pk = db.session.execute(
+                sa.select(Client.id).where(Client.public_id == cid,
+                                           Client.archived_at.is_(None))
+                # FOR SHARE: serialises with archive_client's FOR UPDATE, so a
+                # link cannot commit against a client that is being archived.
+                .with_for_update(read=True)
+            ).scalar_one_or_none()
+            if pk is None:
+                raise NotFound(CL.CLIENT_NOT_FOUND)
+            # The PK on principal_sub is the one-client-per-principal rule. A
+            # racing insert of the same sub blocks here until it commits, then
+            # DO NOTHING; the re-read below sees whichever link won.
+            db.session.execute(
+                pg_insert(ClientMember)
+                .values(principal_sub=sub, client_id=pk, created_at=utcnow())
+                .on_conflict_do_nothing(index_elements=["principal_sub"]))
+            dto = self._client_member_dto(sub)
+            if dto is None or dto.client_id != cid:
+                raise Conflict(CL.CLIENT_MEMBER_TAKEN)
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+            raise
+        return dto
+
+    def remove_client_member(self, client_id: str, principal_sub: str) -> None:
+        sub = CL.parse_member_sub(principal_sub)
+        cid = CL.parse_client_id(client_id)
+        try:
+            db.session.execute(
+                sa.delete(ClientMember).where(
+                    ClientMember.principal_sub == sub,
+                    ClientMember.client_id == sa.select(Client.id)
+                    .where(Client.public_id == cid).scalar_subquery()))
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+            raise
+
+    def get_client_member(self, principal_sub: str) -> ClientMemberDTO | None:
+        try:
+            sub = CL.parse_member_sub(principal_sub)
+        except InvalidInput:
+            return None
+        return self._client_member_dto(sub)
+
+    def list_client_members(self, client_id: str) -> list[ClientMemberDTO]:
+        cid = CL.parse_client_id(client_id)
+        rows = db.session.execute(
+            sa.select(ClientMember.principal_sub, ClientMember.created_at)
+            .join(Client, Client.id == ClientMember.client_id)
+            .where(Client.public_id == cid)
+        ).all()
+        return CL.sort_client_members(
+            ClientMemberDTO(principal_sub=r[0], client_id=cid, created_at=r[1])
+            for r in rows)
+
+    def client_attached(self, slug: str, client_id: str) -> bool:
+        try:
+            cid = CL.parse_client_id(client_id)
+        except NotFound:
+            return False
+        return db.session.execute(
+            sa.select(sa.literal(1))
+            .select_from(ProjectClient)
+            .join(Project, Project.id == ProjectClient.project_id)
+            .join(Client, Client.id == ProjectClient.client_id)
+            .where(Project.slug == slug, Client.public_id == cid)
+        ).first() is not None
 
     # ----- agents ------------------------------------------------------
     def list_agents(self, slug: str) -> list[AgentDTO]:

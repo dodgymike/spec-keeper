@@ -7,9 +7,9 @@ fields, on both backends (``TEST_BACKENDS``).
   (aware times, ``end >= start``, at most 366 days apart).
 * No existence oracle: a deleted task (whose intervals survive) answers exactly
   like a task that never existed, and a non-member gets the missing-project 404.
-* Client-role callers (stand-in: a token carrying ``helpers.CLIENT_GROUP``;
-  client principals themselves are ACCESS-5) never receive ``actor_sub`` or
-  ``actor_label``; every other reader does.
+* Client-role callers (a token carrying ``helpers.CLIENT_GROUP``) are confined
+  off this route (ACCESS-5); where a route is allow-listed for them they never
+  receive ``actor_sub`` or ``actor_label``; every other reader does.
 * ``TaskOut`` / ``TaskListOut`` carry ``status_entered_at`` (only while the clock
   times the CURRENT status) and ``status_seconds`` (closed whole seconds), the
   same on every response that returns a task.
@@ -371,9 +371,28 @@ def test_staff_sees_own_moves_but_not_others(japp, jh):
     assert rows[1][0] == STAFF                        # their own move
 
 
-def test_client_role_never_receives_actor_fields(japp, jh):
+def test_client_token_is_confined_off_the_history_route(japp, jh):
+    """ACCESS-5: the history route is not on the client allow-list, so a client
+    token gets the unknown-URL 404 there, membership or not."""
     c = japp.test_client()
     slug, _ = _jproject(c, jh)
+    r = _jhist(c, slug, "J-1", jh["client"])
+    assert r.status_code == 404
+    assert r.get_json() == {"code": 404, "status": "Not Found"}
+
+
+def test_client_role_never_receives_actor_fields(japp, jh, monkeypatch):
+    """The redaction itself, for when a portal route allow-lists the history
+    (ACCESS-5 confines clients; their read then needs an attached client)."""
+    monkeypatch.setattr(helpers, "CLIENT_ALLOWED_ENDPOINTS",
+                        helpers.CLIENT_ALLOWED_ENDPOINTS
+                        | {("tasks.TaskStatusHistory", "GET")})
+    c = japp.test_client()
+    slug, _ = _jproject(c, jh)
+    with japp.app_context():
+        cid = japp.storage.create_client({"name": "Acme", "currency": "EUR"}).public_id
+        japp.storage.attach_client(slug, cid)
+        japp.storage.add_client_member(cid, CLIENTISH)
     internal = _jhist(c, slug, "J-1", jh["reader"])
     redacted = _jhist(c, slug, "J-1", jh["client"])
     assert redacted.status_code == 200, redacted.get_json()

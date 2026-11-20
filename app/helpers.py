@@ -133,6 +133,10 @@ def _verify_cognito_caller(cfg, issuer: str) -> frozenset[str]:
     # HA-5 admin endpoints refuse to block/delete/demote the caller themselves).
     # Never populated from an unverified source — only from a passed signature.
     g.cognito_claims = claims
+    # ACCESS-5: the authoritative client confinement. Every authenticated route
+    # verifies here, so no route off the allow-list can serve a client even if
+    # the early app-level hook (``client_confinement_hook``) was skipped.
+    _confine_client(claims, cfg)
     _enforce_principal_throttle(cfg, claims)  # SEC-DOS-2: per-sub, fail-open
     return frozenset(
         _effective_permissions(_token_groups(claims, cfg), _group_permissions(cfg))
@@ -445,8 +449,8 @@ def caller_is_human() -> bool:
 
 
 #: Default Cognito group a CLIENT principal will carry (``BOARDS_DEEPDIVE.md``
-#: §6.2), overridable with ``AUTH_GROUP_CLIENT``. Client principals do not exist
-#: yet (ACCESS-5); until then nobody is in it.
+#: §6.2), overridable with ``AUTH_GROUP_CLIENT``. ACCESS-5: a token carrying it
+#: is confined to ``CLIENT_ALLOWED_ENDPOINTS`` (everything else 404s).
 CLIENT_GROUP = "spec-clients"
 
 
@@ -469,9 +473,10 @@ def caller_is_client() -> bool:
     ``g`` this answers True (fail closed: redact). Static ``API_KEYS`` and open
     local mode have no client principals: False.
 
-    ACCESS-5 owns the client principal itself (and may move this test to a
-    configurable group or the ``client_members`` table); every client-facing
-    redaction calls this one predicate, so that change lands in one place."""
+    ACCESS-5 keeps the test on the group (not on ``client_members``): the group
+    is what confines the token (``_confine_client``), so a client with no link
+    yet is still a client. Every client-facing redaction calls this one
+    predicate."""
     cfg = current_app.config
     if cfg.get("COGNITO_ISSUER"):
         claims = getattr(g, "cognito_claims", None)
@@ -479,6 +484,120 @@ def caller_is_client() -> bool:
             return True
         return client_group(cfg) in _token_groups(claims, cfg)
     return False
+
+
+# --------------------------------------------------------------------------- #
+# ACCESS-5: client principals and their confinement (BOARDS_DEEPDIVE §6.2, H2)
+# --------------------------------------------------------------------------- #
+#: The ONLY ``(endpoint, method)`` pairs a client-group token may reach. Every
+#: other route -- including any route added later -- answers a client exactly
+#: as an unknown URL does (404), whatever memberships or other groups the
+#: token carries. HEAD is checked as GET. Fail closed: a portal route
+#: (PORTAL-2) must be added here explicitly, and only after its serializer is a
+#: client allow-list (ACCESS-7) and its reads are client-scoped (ACCESS-6).
+#: Deliberately NOT here: ``clients.ProjectClients`` (``GET
+#: /projects/{slug}/clients`` lists every client on a project: CLIENT-3).
+CLIENT_ALLOWED_ENDPOINTS = frozenset({
+    ("health.healthz", "GET"),
+    ("health.readyz", "GET"),
+    ("api-docs.openapi_json", "GET"),
+})
+
+
+def _client_not_found() -> NoReturn:
+    """The client confinement denial: byte-identical to an unknown URL's 404
+    (flask-smorest's ``{"code": 404, "status": "Not Found"}``), so it reveals
+    neither that the route exists nor anything about the resource named."""
+    abort(404)
+
+
+def _token_is_client(claims: dict, cfg) -> bool:
+    return client_group(cfg) in _token_groups(claims, cfg)
+
+
+def _confine_client(claims: dict, cfg) -> None:
+    """404 a VERIFIED client-group token on any route off the allow-list."""
+    if not _token_is_client(claims, cfg):
+        return
+    method = request.method.upper()
+    if method == "HEAD":
+        method = "GET"
+    if (request.endpoint, method) not in CLIENT_ALLOWED_ENDPOINTS:
+        _client_not_found()
+
+
+def client_confinement_hook() -> None:
+    """App-level ``before_request`` (registered in ``create_app`` before every
+    blueprint): confine a client token BEFORE routing errors, blueprint hooks or
+    request-body parsing can answer differently (405, 422, a blueprint's own
+    404 body), so a client sees one uniform 404 off the allow-list.
+
+    Only under Cognito, and only for a token whose signature verifies: groups
+    are read from VERIFIED claims, never an unverified payload or a header. A
+    token that does not verify is left to the route's own auth (401), or to a
+    public route, exactly as before. It stashes nothing on ``g``; the route's
+    own ``require_api_key`` verifies again and re-applies ``_confine_client``."""
+    from werkzeug.exceptions import HTTPException
+
+    cfg = current_app.config
+    issuer = cfg.get("COGNITO_ISSUER")
+    if not issuer:
+        return
+    token = _bearer_token()
+    if not token:
+        return
+    try:
+        claims = _decode_and_verify(token, cfg, issuer)
+    except HTTPException:
+        return
+    _confine_client(claims, cfg)
+
+
+def caller_client_member():
+    """The VERIFIED client caller's ``client_members`` link, or None.
+
+    None unless Cognito is on, the verified token carries the client group and
+    has a ``sub``, and that sub is linked. Never read from a body or header."""
+    cfg = current_app.config
+    if not cfg.get("COGNITO_ISSUER"):
+        return None
+    claims = getattr(g, "cognito_claims", None)
+    if not claims or not _token_is_client(claims, cfg):
+        return None
+    sub = claims.get("sub")
+    if not sub:
+        return None
+    return current_app.storage.get_client_member(sub)
+
+
+def client_can_see_project(slug: str) -> bool:
+    """True iff the VERIFIED client caller may see project ``slug`` (H2).
+
+    Visibility comes ONLY from the caller's ``client_members`` link plus a
+    CURRENT attachment of that client to the project, re-read on every call
+    (never cached, never from a membership). Fails closed: not a client, no
+    verified sub, no link, an unknown or ARCHIVED client (CLIENT-3: a user of an
+    archived client loses portal access), or no attachment -> False. May raise
+    ``BackendUnavailable`` (503); never catch it to decide visibility."""
+    link = caller_client_member()
+    if link is None:
+        return False
+    try:
+        client = current_app.storage.get_client(link.client_id)
+    except _StorageNotFound:
+        return False
+    if client.archived_at is not None:
+        return False
+    return current_app.storage.client_attached(slug, link.client_id)
+
+
+def _require_client_project(slug: str, perm: str) -> None:
+    """The project gate for a client caller (reached only on an allow-listed
+    route). Clients read; they never write or administer through a project
+    gate. Every denial is the missing-project 404, so a client cannot tell a
+    project it may not see from one that does not exist."""
+    if perm != _PERM_READ or not client_can_see_project(slug):
+        raise _StorageNotFound(f"Project '{slug}' not found.")
 
 
 def require_project_perm(slug: str, perm: str) -> None:
@@ -504,8 +623,21 @@ def require_project_perm(slug: str, perm: str) -> None:
     skipped entirely, so behaviour == ``require_api_key(required=perm)`` == today.
 
     The caller identity is read ONLY from the verified token, NEVER from a request
-    body/header/param."""
-    require_api_key(required=perm)
+    body/header/param.
+
+    ACCESS-5: a client-group token never passes on a membership or a global
+    group (both would be a misconfiguration for a client). Its only way in is
+    ``_require_client_project``: read, on a project its client is attached to."""
+    cfg = current_app.config
+    if cfg.get("COGNITO_ISSUER"):
+        granted = _verify_cognito_caller(cfg, cfg["COGNITO_ISSUER"])
+        if _token_is_client(g.cognito_claims, cfg):
+            _require_client_project(slug, perm)
+            return
+        if perm not in granted:
+            _abort_group_denied(perm)
+    else:
+        require_api_key(required=perm)
 
     if not current_app.config.get("PROJECT_ISOLATION_ENFORCED"):
         return  # dormant: identical to require_api_key(required=perm)
@@ -583,6 +715,8 @@ def caller_has_project_billing(slug: str, perm: str = _PERM_READ) -> bool:
         marker in the VERIFIED token, 53e2f746). Checked first, before any
         membership read, so no membership grant, whoever made it, lets an
         agent hold billing (decision of 2026-11-19, task 7dd9ba19);
+      * the caller must NOT be a client (``caller_is_client``, ACCESS-5): clients
+        are humans but hold no billing (H3: they see nothing by default);
       * a membership of ``slug`` whose role grants ``perm`` AND that holds
         billing (``member_has_billing``);
       * the verified token's global groups must still grant ``perm``;
@@ -597,6 +731,8 @@ def caller_has_project_billing(slug: str, perm: str = _PERM_READ) -> bool:
     cfg = current_app.config
     if not caller_is_human():
         return False
+    if caller_is_client():
+        return False  # ACCESS-5 / H3: a client holds no billing, human or not
     if _auth_is_open(cfg):
         return True
     claims = getattr(g, "cognito_claims", None)
