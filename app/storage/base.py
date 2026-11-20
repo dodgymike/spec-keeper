@@ -1139,7 +1139,15 @@ class StorageBackend(Protocol):
     project 404), so no start lands after a ``remove_member`` that missed it."""
 
     def stop_timer(self, slug: str, entry_id: str, *,
-                   principal_sub: str) -> TimeEntryDTO: ...  # NotFound; idempotent
+                   principal_sub: str,
+                   cap_only: bool = False) -> TimeEntryDTO: ...  # NotFound; idempotent
+    """Close the entry (``timers.close_at``) and return it. ``cap_only``
+    (TIME-6, ``flask reap-timers``): close it ONLY if, on the entry as locked
+    (Postgres ``FOR UPDATE``) or strongly read and version-conditioned
+    (DynamoDB), it has run past ``TIMER_MAX_HOURS``; otherwise return it
+    unchanged, still running. The reaper decides from an eventually consistent
+    list, so this re-check is what stops it closing a live timer whose
+    ``started_at`` a PATCH moved forward after that list."""
     def get_running_timer(self, principal_sub: str) -> TimeEntryDTO | None: ...
     """The principal's one running entry anywhere in the deployment, read
     exactly (Postgres: the partial index; DynamoDB: ConsistentRead of the

@@ -2361,6 +2361,15 @@ class DynamoBackend:
     def _av(self, values: dict) -> dict:
         return {k: _ser.serialize(_ddbify(v)) for k, v in values.items()}
 
+    @staticmethod
+    def _te_past_cap(it, at) -> bool:
+        """TIME-6: has this running entry run past the cap? An unparseable
+        ``started_at`` is not past it: the reaper leaves such an entry alone."""
+        try:
+            return T.is_past_cap(_dt(it.get("started_at")), at)
+        except (TypeError, ValueError, OverflowError):
+            return False
+
     def _te_close_action(self, slug: str, it, at) -> dict:
         """Close a running entry: ``attribute_not_exists(ended_at)`` so a
         repeated or racing close can never move an end that is already set."""
@@ -2925,7 +2934,8 @@ class DynamoBackend:
                                                    pid, runners))
         return actions
 
-    def stop_timer(self, slug: str, entry_id: str, *, principal_sub: str) -> TimeEntryDTO:
+    def stop_timer(self, slug: str, entry_id: str, *, principal_sub: str,
+                   cap_only: bool = False) -> TimeEntryDTO:
         meta = self._te_meta(slug)
         sub = T.require_principal(principal_sub)
         pid = meta.get("public_id")
@@ -2935,8 +2945,14 @@ class DynamoBackend:
                 raise NotFound("Time entry not found.")
             if it.get("ended_at"):
                 return self._te_dto(it, slug)
+            at = T.now()
+            # TIME-6: ``cap_only`` decides on this strong read; the close is
+            # conditioned on its ``version``, so a PATCH of ``started_at``
+            # after it cancels the close and the re-read decides again.
+            if cap_only and not self._te_past_cap(it, at):
+                return self._te_dto(it, slug)
             actions = self._te_remove_actions(
-                slug, pid, it, remove_op=self._te_close_action(slug, it, T.now()))
+                slug, pid, it, remove_op=self._te_close_action(slug, it, at))
             try:
                 self._transact_raw(actions)
             except Conflict as exc:
