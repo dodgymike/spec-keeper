@@ -837,6 +837,52 @@ class StatusInterval(Base):
     task_version: Mapped[int] = mapped_column(nullable=False)
 
 
+class DeletedTask(Base):
+    """What a DELETED task was attributed to when it died (task faffc225).
+
+    Time entries and status intervals outlive their task (both are keyed on
+    the stable ``task_public_id``), but the task's own client override, and
+    for tracked time its epic, went with the row. So ``delete_task`` writes
+    this one row in its transaction: the task's ``epic_key`` (pinned to its
+    own project, as the live read pins it) and RAW client override as they
+    stood at the delete, i.e. exactly what a report read one instant earlier
+    would have used. Reports (``report_tuples`` step 6) read it for a task
+    that has no live row, so a deleted task's time keeps the cascade
+    ``task ?? epic ?? project`` instead of falling back to the project.
+
+    ``client_id`` references ``clients`` (never hard-deleted) and NOT
+    ``project_clients``: this is history, not an override, so it neither
+    blocks ``detach_client`` nor is cleared by it. Consumers resolve it against
+    the live attachments, as they must every raw override
+    (``ReportTupleDTO``). One row per ``(project, task_public_id)``: a task
+    re-imported under its old id and deleted again overwrites it; a live task
+    always wins over it. No snapshot of the epic's client: the report reads
+    the epic's CURRENT override, as it does for a live task. Removed with the
+    project (CASCADE). DynamoDB twin: ``PK=P#<slug>, SK=TGONE#<task_pubid>``
+    (``keys.task_gone_sk``), written in the delete's TransactWriteItems."""
+
+    __tablename__ = "deleted_tasks"
+    __table_args__ = (
+        UniqueConstraint("project_id", "task_public_id",
+                         name="uq_deleted_tasks_project_task"),
+    )
+
+    id: Mapped[int] = mapped_column(sa.BigInteger, primary_key=True)
+    project_id: Mapped[int] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
+    )
+    task_public_id: Mapped[str] = mapped_column(
+        PGUUID(as_uuid=False), nullable=False
+    )
+    epic_key: Mapped[str | None] = mapped_column(sa.Text)
+    client_id: Mapped[int | None] = mapped_column(
+        ForeignKey("clients.id", ondelete="RESTRICT")
+    )
+    deleted_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False
+    )
+
+
 class Client(Base):
     """A client of the studio (CLIENT-1; ``BOARDS_DEEPDIVE.md`` §5 and §10).
 

@@ -43,15 +43,26 @@ this ORDER:
    a task is read AFTER the intervals, so a transition landing between the two
    reads can leave one closed slice in neither place for that run (a re-run
    recovers it).
+6. Tasks still missing are deleted: their **deleted-task records** are read
+   by key (task faffc225; Postgres ``deleted_tasks``, one ``IN`` select;
+   DynamoDB ``TGONE#<pubid>`` by ``BatchGetItem`` with ``ConsistentRead``).
+   ``delete_task`` writes one in its transaction, carrying the task's epic and
+   raw client override at the delete, so a deleted task's time keeps the
+   cascade ``task ?? epic ?? project`` (the epic's CURRENT override, as for a
+   live task) instead of falling back to the project's client. A task deleted
+   before that record existed has none and still falls back. On DynamoDB steps
+   5 and 6 are two reads, not one snapshot: a delete committing between them
+   can leave its task in neither for that run, which then falls back the same
+   way (a re-run recovers it). Postgres has no such window.
 
 Never a Scan. Every row a bounded read returns counts toward the ``Budget``
 (default ``MAX_SOURCE_ITEMS``): epics, tasks, entries and overlapping
-intervals, plus tasks found by the step-5 re-read. Past it the read stops and
-``ReportTooLarge`` (422) is raised, never a partial result. Both backends count
-the same rows, except that DynamoDB also counts a stranded or wrong-type item
-it then discards (after an interrupted ``delete_project``) and a task GSI1
-returns from two status partitions mid-move: it can 422 a hair earlier, never
-return a different total.
+intervals, plus tasks found by the step-5 re-read and records found by step 6.
+Past it the read stops and ``ReportTooLarge`` (422) is raised, never a partial
+result. Both backends count the same rows, except that DynamoDB also counts a
+stranded or wrong-type item it then discards (after an interrupted
+``delete_project``) and a task GSI1 returns from two status partitions
+mid-move: it can 422 a hair earlier, never return a different total.
 
 Consistency. The reads have no shared snapshot (Postgres READ COMMITTED
 statements; DynamoDB GSI reads are eventually consistent). The task read is
@@ -142,6 +153,14 @@ class TaskSrc(NamedTuple):
     version: int
 
 
+class GoneSrc(NamedTuple):
+    """A deleted task's record as read (step 6): its ``epic_key`` and RAW
+    client override at the delete. Used only when no live task has the id."""
+    task_pubid: str
+    epic_key: str | None
+    client_id: str | None
+
+
 def entry_lookback() -> timedelta:
     """How far before ``start`` entries are read: the running-timer cap
     (``TIMER_MAX_HOURS``), but never less than ``MIN_ENTRY_LOOKBACK``. Since
@@ -230,16 +249,20 @@ def build(slug: str, *, project_client_id: str | None,
           epic_clients: dict, epic_keys: set, tasks: Iterable[TaskSrc],
           entries: Iterable[EntrySrc], intervals: Iterable[IntervalSrc],
           start: datetime, end: datetime, now: datetime,
-          include: frozenset) -> list[ReportTupleDTO]:
+          include: frozenset,
+          gone: Iterable[GoneSrc] = ()) -> list[ReportTupleDTO]:
     """The tuples for one project, sorted by ``(kind, start, end, task_pubid,
     principal_sub, status)``. ``start``/``end``/``now`` are aware UTC. Nothing
     ends after ``now``. ``tasks`` may name a task twice (a GSI read mid-move):
-    the higher version wins."""
+    the higher version wins. ``gone`` (step 6) attributes a task that has no
+    live row: its epic and client override at the delete; a live task with
+    the same id always wins."""
     by_task: dict[str, TaskSrc] = {}
     for t in tasks:
         cur = by_task.get(t.task_pubid)
         if cur is None or t.version > cur.version:
             by_task[t.task_pubid] = t
+    by_gone = {g.task_pubid: g for g in gone}
     end = min(end, now)
     out: list[ReportTupleDTO] = []
 
@@ -251,13 +274,17 @@ def build(slug: str, *, project_client_id: str | None,
         if c is None:
             return
         t = by_task.get(task_pubid)
-        epic_key = known(t.epic_key if t is not None else snapshot_epic)
+        g = by_gone.get(task_pubid) if t is None else None
+        # Attribution: the live task; else what it was at the delete; else
+        # (deleted before records existed) the interval's own epic snapshot.
+        src = t if t is not None else g
+        epic_key = known(src.epic_key if src is not None else snapshot_epic)
         out.append(ReportTupleDTO(
             project=slug, kind=kind, task_pubid=task_pubid, epic_key=epic_key,
             principal_sub=principal, status=status,
             start=c[0], end=c[1], seconds=c[2], open=is_open,
             task_exists=t is not None,
-            task_client_id=t.client_id if t is not None else None,
+            task_client_id=src.client_id if src is not None else None,
             epic_client_id=epic_clients.get(epic_key) if epic_key else None,
             project_client_id=project_client_id))
 

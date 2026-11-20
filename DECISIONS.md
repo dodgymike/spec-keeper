@@ -4420,3 +4420,46 @@ hand-entered span or a PATCH of `started_at`.
 - **Not done:** the live audit of existing over-long rows. The time-entry routes serve humans only and direct AWS reads
   were refused for this agent, so it needs an operator (see the AGENT_LOG entry). Any row found stays undercounted
   until it is split.
+## 2026-11-20 — faffc225 (+ 9be0e876): a deleted task's time keeps its client, via a record written at the delete
+
+**Context.** Time entries and status intervals outlive their task. `report_tuples` (BILLING-4) attributed a deleted
+task's time with no task override and, for tracked time, no epic, so its effective client fell back to the project's
+client although the task (or its epic) had its own. The task offered two fixes: snapshot the task/epic client on every
+entry and interval at write time, or refuse to delete a task with un-invoiced entries.
+
+**Decision: neither. A third option: one deleted-task record per task, written in `delete_task`'s own transaction.**
+- It carries the task's `epic_key` and RAW client override AT THE DELETE (Postgres `deleted_tasks`, alembic
+  `n9deletedtasks`, migration number 9 reserved from the server; DynamoDB `PK=P#<slug>, SK=TGONE#<pubid>`). The report
+  reads it (new step 6, by key, counted in the budget) only for a task with no live row. The cascade then runs as it
+  would have one instant before the delete: task override, else the epic's CURRENT override, else the project's.
+- **Why not write-time snapshots.** `ReportTupleDTO` attribution is deliberately CURRENT state, not as of the work: a
+  reassignment moves past time to the new client on a re-run. Snapshots on entries and intervals would make a deleted
+  task as-of-each-write while live tasks stay current, and a snapshot taken before a later override change would be
+  wrong at the delete. They would also need a column on two tables and a change in every entry/interval writer (start,
+  auto-start, manual create, every status transition). The record is ONE write in ONE place, and it captures exactly
+  the state the live rule last used.
+- **Why not refuse the delete.** Nothing is invoiced yet (`invoiced_at` is never set), so this would refuse deleting
+  any timed task. It does not help status time either, since every task that ever changed status has intervals. On
+  DynamoDB, "no entries exist" can only be read from an eventually consistent GSI, so the check would race a create.
+- **History, not an override.** Postgres references `clients` (never hard-deleted), NOT `project_clients`, and
+  DynamoDB stores `gone_client_id`, NOT `client_id`. So a record never blocks `detach_client`, is never cleared by it,
+  and no CLIENT-2 override check applies to it. It may therefore name a client detached since; consumers resolve the
+  raw ids against live attachments, as `ReportTupleDTO` already requires.
+- **Identity.** One record per `(project, task_public_id)`, upserted on Postgres and an unconditional Put on DynamoDB.
+  A task re-imported under its old id is live again, and the live row always wins. Deleting it again overwrites the
+  record. The DynamoDB key sits outside `TASK#<pubid>`, so the delete's own child sweep cannot remove it. Removed with
+  the project (CASCADE / partition sweep). Not exported, imported or copied, and neither are the entries and intervals
+  it attributes.
+- **By key, not id.** The record stores the epic KEY, as status-interval snapshots do. Epics can be neither deleted
+  nor re-keyed, so the key cannot come to name another epic. The DynamoDB import, unlike Postgres, can store an
+  `epic_key` naming no epic. The record copies it as the live task does: `known()` ignores it until an epic with
+  that key is created. This divergence is inherited from the import (follow-up), not introduced here.
+- **Backfill is possible, not done here.** Tasks deleted before this change have no record and still fall back
+  (epic snapshot for status intervals, else the project's client). Every task write's change-log upsert snapshot
+  carries `epic_key` and the raw `client_id` (`changelog.task_snapshot`), so a one-off backfill can rebuild a
+  record from the last upsert before each delete tombstone (follow-up, data-reviewer P2-1).
+- **Two alembic heads, resolved at the rebase (data-reviewer P1-2).** Lane B's `n8rates` (BILLING-2) also revised
+  `m7clientmembers` and landed first, so `n9deletedtasks` now revises `n8rates`: `down_revision`, the docstring's
+  `Revises:` line and the rollback `alembic stamp n8rates` line. `tests/test_migrations_single_head.py` guards it.
+- **9be0e876 folded in.** `ReportTupleDTO.effective_client_id` now calls `clients.effective_client_id`, the one
+  implementation of the cascade.

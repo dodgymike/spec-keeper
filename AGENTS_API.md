@@ -1214,7 +1214,11 @@ AND the target's incoming list. Deleting a `supersedes` edge clears the destinat
 {"status":"todo","reopen":true}` if you want it worked on again.
 
 Deleting a task removes every relation edge touching it, in both directions, so a neighbour's
-`GET .../relations` never shows an edge to a deleted task. If the deleted task had superseded
+`GET .../relations` never shows an edge to a deleted task. A deleted task's time entries and status
+history survive the delete and stay attributed (in billing reports) to the client it had when it was
+deleted: its own override, else its epic's current client, else the project's. Tasks deleted before
+deleted-task records existed (alembic `n9deletedtasks`) have none and still fall back to the project's
+client. If the deleted task had superseded
 another, the superseded task's status stays `superseded` — it does not revert to `todo`; move it
 back explicitly with `POST /tasks/<id>/status {"status":"todo","reopen":true}` if you want it worked on again.
 Relation data written before that cleanup landed in `delete_task` may still contain stale edges

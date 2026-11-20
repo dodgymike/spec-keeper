@@ -11118,3 +11118,39 @@ spec-keeper also posted the 6f8752fc and 3a39d3a6 decision notes as plain notes:
   configured `TIMER_MAX_HOURS` and guard overflow; four gates noted the per-call warning, and it fires only on a
   misconfiguration production does not have. `32530642` (P3), the base.py COPY AND IMPORT bullet. `127153f2` (P3), a
   lower `MAX_ENTRY_SPAN` to shrink the lookback, which is a product decision.
+## 2026-11-20 — feature-runner (wave 14, storage lane C): faffc225 deleted tasks keep their client (+ 9be0e876)
+
+- **Tasks.** `faffc225-1914-4076-8749-902573a4f599` (P1, blocks BILLING-5), folding in
+  `9be0e876-4f46-4414-8c6a-8d404b49e603` (`ReportTupleDTO.effective_client_id` uses the shared `clients` rule). Branch
+  `agent/deleted-task-client-faffc225`, stacked on `agent/time-entry-lookback-cap-0a1b557d`.
+- **Design.** A deleted-task record written in `delete_task`'s own transaction, not either option the task suggested.
+  The DECISIONS.md entry explains why (attribution is current state; write-time snapshots would contradict it; refusing
+  the delete fails for status time and for every timed task).
+- **Change.** `app/models.py` `DeletedTask`; migration `n9deletedtasks` (revises `m7clientmembers`); Postgres and
+  DynamoDB `delete_task` write the record; `report_tuples` step 6 reads it; `report.build(gone=...)`;
+  `keys.task_gone_sk`/`task_gone_prefix`; the DynamoDB `delete_project` rank puts `TGONE#` with the time items; and the
+  DynamoDB by-key report reads share `_rpt_batch_get`.
+- **Reserved.** namespace `migration`, value **9** (from `POST /reservations`, not read-max-plus-one).
+- **Consumer surface.**
+  - `AGENTS_API.md` → the existing paragraph "Deleting a task removes every relation edge touching it" gains the
+    sentences on a deleted task's time staying attributed to its client.
+  - `README.md` → "Key tables:" gains `deleted_tasks` (with its DynamoDB item).
+  - The `ReportTupleDTO` docstring and the base.py `delete_task` / report contract state the detached-client rule.
+- **Tests.** Both backends (`TEST_BACKENDS=postgres,dynamodb`, DynamoDB Local `-inMemory -sharedDb` on 127.0.0.1,
+  per-run database), on top of 0a1b557d at `882c4b7`: report/deleted-tasks/delete-project-resume/time-entries-schema/
+  single-head/client-cascade/clients-parity/timers-storage/audit-log/import-public-id/status-intervals-schema
+  **542 passed, 99 skipped**. Every new test ran on both backends, except three deliberate single-backend cases: the
+  alembic round trip (Postgres), and the legacy non-uuid delete and the stranded record (DynamoDB).
+- **Gates.** First round: reviewer, security and performance-reviewer APPROVE; data-reviewer and reliability-reviewer
+  CHANGES-REQUESTED. Both raised the same P1, which I had also found: DynamoDB `delete_task` 500'd on a legacy non-uuid
+  task id, because `task_gone_sk` requires a uuid. It is now guarded by `SC.is_trackable` and tested. data-reviewer's
+  second P1 is the double alembic head with lane B's `n8rates` (BILLING-2), which also revises `m7clientmembers`. It is
+  not on `main` yet, so it is an integration step; see "Merge note" below. The P2/P3s were folded in or filed. All five
+  then re-verified the final diff: APPROVE ×5.
+- **Merge note for the integrator.** Whichever of `n8rates` and `n9deletedtasks` lands second must be re-parented onto
+  the other: `down_revision`, the docstring's `Revises:` line and the rollback `alembic stamp` lines. Then re-run
+  `tests/test_migrations_single_head.py`.
+- **Follow-ups filed.** `d851eae2` (P2, gates BILLING-5: a record can name a client detached since; it also covers
+  `totals(by=client)`), `75df6bc4` (P2, backfill records from the change log), `e6d1f270` (P2, DynamoDB import keeps an
+  `epic_key` naming no epic), `7b3e3024` (P3, `deleted_tasks.client_id` index), `96fae5f1` (P3, a `gone_missing` log
+  line).

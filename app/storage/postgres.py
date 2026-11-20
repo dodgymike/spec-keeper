@@ -44,6 +44,7 @@ from ..models import (
     CommitRef,
     Counter,
     Decision,
+    DeletedTask,
     Epic,
     EpicNote,
     Event,
@@ -1604,6 +1605,23 @@ class PostgresBackend:
         # the interval carries the version the task died at.
         apply_status_change(task, None, source="delete", now=utcnow(),
                             project_slug=slug)
+        # faffc225: record what the task was attributed to, so the time entries
+        # and intervals that outlive it keep task ?? epic ?? project. Read under
+        # the row lock; the epic hop is pinned to the task's own project, as
+        # the report's live read pins it. One row per pubid (upsert).
+        # The epic key is a scalar subquery inside the upsert: no extra round
+        # trip (apply_status_change above already looked it up once).
+        gone_epic = (None if task.epic_id is None else
+                     sa.select(Epic.key).where(Epic.id == task.epic_id,
+                                               Epic.project_id == task.project_id)
+                     .scalar_subquery())
+        gone = {"epic_key": gone_epic, "client_id": task.client_id,
+                "deleted_at": utcnow()}
+        db.session.execute(
+            pg_insert(DeletedTask)
+            .values(project_id=project.id, task_public_id=pubid, **gone)
+            .on_conflict_do_update(constraint="uq_deleted_tasks_project_task",
+                                   set_=gone))
         db.session.delete(task)
         # Flush BEFORE record_change (data-reviewer, STATUSLOG-7): the ORM
         # cascades and the FK actions (e.g. SET NULL on a superseded
@@ -2853,10 +2871,25 @@ class PostgresBackend:
                 .where(Task.project_id == project.id,
                        Task.public_id.in_(missing[i:i + 100]))
                 .order_by(Task.id)))
+        # 6. Still missing: deleted. What each was attributed to (faffc225).
+        have = {t.task_pubid for t in tasks}
+        dead = [p for p in missing if p not in have]
+        gone: dict = {}
+        for i in range(0, len(dead), 100):
+            for r in bounded(
+                    sa.select(DeletedTask.task_public_id, DeletedTask.epic_key,
+                              Client.public_id)
+                    .outerjoin(Client, Client.id == DeletedTask.client_id)
+                    .where(DeletedTask.project_id == project.id,
+                           DeletedTask.task_public_id.in_(dead[i:i + 100]))
+                    .order_by(DeletedTask.id)):
+                gone[str(r[0])] = RP.GoneSrc(
+                    task_pubid=str(r[0]), epic_key=r[1],
+                    client_id=str(r[2]) if r[2] is not None else None)
         return RP.build(slug,
                         project_client_id=str(project_client) if project_client else None,
                         epic_clients=epic_clients, epic_keys=epic_keys, tasks=tasks,
-                        entries=entries, intervals=intervals,
+                        entries=entries, intervals=intervals, gone=gone.values(),
                         start=start, end=end, now=at, include=inc)
 
     # ----- status intervals (STATUSLOG-2; contract on StorageBackend) ----

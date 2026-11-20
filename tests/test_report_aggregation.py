@@ -323,14 +323,79 @@ def test_dynamo_never_scans_and_drops_stranded_items(app, world, monkeypatch):
                                                        ("tracked", 3600)]
 
 
-def test_deleted_task_tracked_time_falls_back_and_is_flagged(app, world, client):
-    a = world["a"]
+def test_deleted_task_keeps_its_epic_and_client(app, world, client):
+    """faffc225: a deleted task's time keeps task ?? epic ?? project from its
+    deleted-task record, for tracked AND status time, and the record neither
+    blocks a detach of the task's client nor changes once it is detached."""
+    a, b = world["a"], world["b"]
     _entry(app, a, S1, d(2, 9), d(2, 10))
-    assert client.delete(f"/api/v1/projects/{SLUG}/tasks/{a}").status_code in (200, 204)
+    _entry(app, b, S2, d(2, 11), d(2, 12))
+    _interval(app, b, "todo", d(3, 0), d(3, 2), version=1)
+    for t in (a, b):
+        assert client.delete(f"/api/v1/projects/{SLUG}/tasks/{t}").status_code in (200, 204)
+    rows = {(r.kind, r.task_pubid): r for r in _report(app)}
+    ra, rb = rows[("tracked", a)], rows[("tracked", b)]
+    assert (ra.task_exists, ra.epic_key, ra.task_client_id, ra.epic_client_id,
+            ra.effective_client_id, ra.seconds) == (False, "E1", None, world["c2"],
+                                                    world["c2"], 3600)
+    assert (rb.task_exists, rb.epic_key, rb.task_client_id,
+            rb.effective_client_id, rb.seconds) == (False, None, world["c3"],
+                                                    world["c3"], 3600)
+    sb = rows[("status", b)]
+    assert (sb.task_exists, sb.task_client_id, sb.effective_client_id,
+            sb.seconds) == (False, world["c3"], world["c3"], 7200)
+    # History, not an override: c3 can be detached, and the raw id stays.
+    _call(app, "detach_client", SLUG, world["c3"])
+    rb2 = next(r for r in _report(app, include={"tracked"}) if r.task_pubid == b)
+    assert rb2.task_client_id == world["c3"]
+
+
+def test_deleted_task_record_follows_the_last_delete(app, world, client):
+    """A re-import under the old id is live again (the live task wins); a
+    second delete overwrites the record with the task's state at THAT delete."""
+    b = world["b"]
+    _entry(app, b, S1, d(2, 9), d(2, 10))
+    assert client.delete(f"/api/v1/projects/{SLUG}/tasks/{b}").status_code in (200, 204)
     (r,) = _report(app, include={"tracked"})
-    assert (r.task_exists, r.epic_key, r.task_client_id, r.epic_client_id,
-            r.effective_client_id, r.seconds) == (False, None, None, None,
-                                                   world["c1"], 3600)
+    assert (r.task_exists, r.task_client_id) == (False, world["c3"])
+    doc = {"format": "spec-server-full/v1",
+           "project": {"slug": SLUG, "name": SLUG}, "epics": [],
+           "tasks": [{"public_id": b, "key": None, "title": "back", "status": "todo",
+                      "section": "backlog", "position": 1.0, "tags": [],
+                      "epic_key": "E1"}]}
+    r = client.post(f"/api/v1/projects/{SLUG}/import", json=doc)
+    assert r.status_code in (200, 201, 207) and r.get_json()["created"] == 1, r.get_json()
+    (r,) = _report(app, include={"tracked"})
+    assert (r.task_exists, r.task_client_id, r.epic_key) == (True, None, "E1")
+    assert client.delete(f"/api/v1/projects/{SLUG}/tasks/{b}").status_code in (200, 204)
+    (r,) = _report(app, include={"tracked"})
+    assert (r.task_exists, r.task_client_id, r.epic_key, r.effective_client_id) == (
+        False, None, "E1", world["c2"])
+
+
+def test_task_deleted_without_a_record_falls_back(app, world):
+    """A task deleted before deleted-task records existed (here: an entry
+    naming a task id that never had one) falls back to the project client."""
+    with app.app_context():
+        if app._backend == "postgres":
+            pid = db.session.execute(sa.select(Project.id).where(
+                Project.slug == SLUG)).scalar_one()
+            db.session.add(TimeEntry(
+                project_id=pid, task_id=None, task_public_id=DELETED,
+                principal_sub=S1, started_at=d(2, 9), ended_at=d(2, 10),
+                source="edit", version=1, created_at=d(2, 10), updated_at=d(2, 10)))
+            db.session.commit()
+        else:
+            meta = app._dynamo_table.get_item(
+                Key={"PK": K.pk(SLUG), "SK": "META"})["Item"]
+            item = app.storage._te_new_item(
+                SLUG, meta["public_id"], DELETED, S1, label=None, started_at=d(2, 9),
+                ended_at=d(2, 10), source="edit", note=None, at=d(2, 10))
+            app._dynamo_table.put_item(Item={k: v for k, v in item.items()
+                                             if v is not None})
+    (r,) = _report(app, include={"tracked"})
+    assert (r.task_exists, r.epic_key, r.task_client_id, r.effective_client_id) == (
+        False, None, None, world["c1"])
 
 
 def test_seconds_floor_once_per_slice_and_zero_slices_dropped(app, world):

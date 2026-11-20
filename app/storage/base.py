@@ -589,6 +589,19 @@ class StorageBackend(Protocol):
                     expected_version: str | None, *, agent: str | None = None,
                     require_owner: bool = False,
                     client_change_allowed: bool = True) -> TaskDTO: ...      # VersionConflict; NotPermitted
+    # delete_task (faffc225): in the SAME transaction as the delete, write the
+    # task's deleted-task record (its epic key and RAW client override as read
+    # under the row lock / version-pinned read; Postgres ``deleted_tasks``
+    # upserted on (project, task_public_id), DynamoDB ``TGONE#<pubid>`` Put),
+    # so reports keep attributing its surviving time entries and intervals.
+    # It is history, not an override: Postgres references ``clients`` (not
+    # ``project_clients``), DynamoDB stores it as ``gone_client_id`` (not
+    # ``client_id``), so it never blocks or is cleared by ``detach_client``,
+    # and it may name a client detached since: report consumers must treat
+    # such a slice as unattributed, never bill or show it to that client and
+    # never re-cascade it (``ReportTupleDTO``).
+    # Removed with the project; never exported, imported or copied (neither
+    # are the time entries and intervals it attributes).
     def delete_task(self, slug: str, ident: str) -> None: ...
 
     # --- tasks: the two atomic guarantees + lifecycle -------------------
@@ -900,7 +913,8 @@ class StorageBackend(Protocol):
     # returns counts toward the ``budget`` and past it ``ReportTooLarge``
     # (422) is raised, never a partial list. DynamoDB keeps only items of the
     # right ``type`` whose ``project_public_id`` matches META (time entries,
-    # intervals), as the other readers do. The result is eventually
+    # intervals, deleted-task records), as the other readers do. A deleted
+    # task is attributed from its deleted-task record (step 6, faffc225). The result is eventually
     # consistent; open slices are provisional and invoicing prices closed
     # slices only.
     # MONEY-ADJACENT (H1, ACCESS-11, H3): tracked tuples are per-person time.

@@ -258,7 +258,9 @@ Key tables: `projects`, `agents` (project-scoped), `epics`, `tasks` (status enum
 component, `owner`, `version`, lease, `section`, `jira_issue_key`, `jira_sync_error`), `tags`,
 `task_relations`, `commit_refs`, `counters` + `reservations` (atomic numbering), `leases` (one
 active per task), `events`, `decisions`, `chain_runs` + `chain_steps`, `idempotency_keys`,
-`jira_project_config` (per-project Jira credentials + transition cache).
+`jira_project_config` (per-project Jira credentials + transition cache), `deleted_tasks` (one
+record per deleted task — its epic key and raw client override at delete time — so billing keeps
+attributing its time to the right client; DynamoDB item `SK=TGONE#<pubid>`).
 
 ## Running the tests
 
