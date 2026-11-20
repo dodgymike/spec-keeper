@@ -164,12 +164,15 @@ def test_reaping_frees_the_task_for_a_new_start(app, client):
 
 
 def test_limit_skips_entries_already_closed_at_the_cap(app, client):
-    """An entry already closed at the cap, listed first, does not use the limit."""
-    _s1, old, _ = _forgotten(app, client, hours_ago=40)
+    """An entry already closed at the cap, listed first, does not use the limit.
+    Both are non-members, so the window list (``started_at`` order) is the only
+    source and the closed 40 h entry comes before the running 20 h one."""
+    _s1, old, _ = _forgotten(app, client, hours_ago=40, member=False)
     assert "total: 1 timer(s)" in _reap(app).output
-    _s2, new, _ = _forgotten(app, client, hours_ago=20)
+    _s2, new, _ = _forgotten(app, client, hours_ago=20, member=False)
     r = _reap(app, "--limit", "1")
     assert "total: 1 timer(s)" in r.output, r.output
+    assert "limit of" not in r.output
     assert _entry(app, new).version == 2 and _entry(app, old).version == 2
 
 
