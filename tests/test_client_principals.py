@@ -334,3 +334,80 @@ def test_boot_refuses_a_client_group_that_names_another_group(bad):
                                        "COGNITO_ISSUER": ISSUER, "AUTH_GROUP_CLIENT": bad})
     with pytest.raises(RuntimeError, match="AUTH_GROUP_CLIENT"):
         create_app(cfg)
+
+
+# --------------------------------------------------------------------------- #
+# gate follow-ups: no global permission for a client token, one verification
+# per request, the hook's failure is final, member-txn retry classification
+# --------------------------------------------------------------------------- #
+def test_client_token_holds_no_global_permission_even_with_admin_groups(japp, toks, allow):
+    """Security P2-2: an allow-listed route that checks a global group (here the
+    client-manager gate, which needs ``admin``) never treats a client token that
+    also carries spec-admins as an admin."""
+    allow(("clients.ClientsCollection", "GET"))
+    c = japp.test_client()
+    assert c.get("/api/v1/clients", headers=toks["grantor"]).status_code == 200
+    r = c.get("/api/v1/clients", headers=toks["client_admin"])
+    assert r.status_code == 404 and r.get_json()["message"] == CL.CLIENT_NOT_FOUND
+    from flask import g
+    with japp.test_request_context("/"):
+        g.cognito_claims = {"sub": CLIENT_SUB, "cognito:groups": [G_CLIENT, G_ADMIN]}
+        assert helpers.caller_is_global_admin() is False
+        g.cognito_claims = {"sub": GRANTOR, "cognito:groups": [G_ADMIN]}
+        assert helpers.caller_is_global_admin() is True
+
+
+def _count_verifies(monkeypatch, fail_first=False):
+    real = helpers._decode_and_verify
+    calls = []
+    armed = [fail_first]
+
+    def wrapped(token, cfg, issuer):
+        calls.append(1)
+        if armed[0]:
+            armed[0] = False
+            from flask_smorest import abort
+            abort(401, message="Unknown token signing key.")
+        return real(token, cfg, issuer)
+    monkeypatch.setattr(helpers, "_decode_and_verify", wrapped)
+    return calls
+
+
+def test_one_verification_per_request(japp, toks, monkeypatch):
+    c = japp.test_client()
+    slug, _ = _setup(c, japp, toks)
+    calls = _count_verifies(monkeypatch)
+    assert c.get(f"/api/v1/projects/{slug}/tasks", headers=toks["writer"]).status_code == 200
+    assert len(calls) == 1
+
+
+def test_a_failed_hook_verification_is_final_for_the_request(japp, toks, monkeypatch):
+    """If the hook cannot verify the token (a JWKS blip), the route reuses that
+    failure instead of verifying again: one verification, and the same 401.
+
+    Known, pre-existing and NOT client-specific (follow-up filed): smorest
+    parses the body before the handler's auth runs, so an UNVERIFIABLE token
+    with a malformed body gets the parser's 400, as any anonymous caller does.
+    Nothing there identifies the caller as a client or reaches a handler."""
+    c = japp.test_client()
+    slug, _ = _setup(c, japp, toks)
+    calls = _count_verifies(monkeypatch, fail_first=True)
+    r = c.post(f"/api/v1/projects/{slug}/tasks", headers=toks["client"],
+               json={"title": "x", "key": "C-8"})
+    assert r.status_code == 401, r.get_data()
+    assert len(calls) == 1
+    calls.clear()
+    # Once the token verifies again, a client is confined before body parsing.
+    r = c.post(f"/api/v1/projects/{slug}/tasks", headers=toks["client"],
+               data="{not json", content_type="application/json")
+    assert r.status_code == 404 and len(calls) == 1
+
+
+def test_member_txn_retry_classification():
+    from app.storage.dynamo import _member_txn_retryable
+    ok = {"Code": "None"}
+    assert _member_txn_retryable([])
+    assert _member_txn_retryable([{"Code": "ConditionalCheckFailed"}, ok, ok])
+    assert _member_txn_retryable([ok, ok, {"Code": "TransactionConflict"}])
+    assert not _member_txn_retryable([{"Code": "ThrottlingError"}, ok, ok])
+    assert not _member_txn_retryable([ok, {"Code": "ValidationError"}, ok])

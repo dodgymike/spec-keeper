@@ -1305,7 +1305,9 @@ class DynamoBackend:
                 reasons = getattr(exc, "cancellation_reasons", None) or []
                 if len(reasons) > 2 and (reasons[2] or {}).get("Code") == _CCF:
                     raise NotFound(CL.CLIENT_NOT_FOUND) from None
-                continue  # a racing link (index 0) or a transient: re-read
+                if not _member_txn_retryable(reasons):
+                    raise self._client_unavailable(None) from None
+                continue  # a racing link (index 0) or a txn conflict: re-read
             except (BackendUnavailable, ClientError, BotoCoreError):
                 raise self._client_unavailable(None) from None
         raise Conflict(CL.CLIENT_MEMBER_BUSY)
@@ -1335,8 +1337,11 @@ class DynamoBackend:
             try:
                 self._transact_raw(actions)
                 return
-            except Conflict:
-                continue  # re-read: already gone, relinked, or transient
+            except Conflict as exc:
+                if not _member_txn_retryable(
+                        getattr(exc, "cancellation_reasons", None) or []):
+                    raise self._client_unavailable(None) from None
+                continue  # re-read: already gone, relinked, or a txn conflict
             except (BackendUnavailable, ClientError, BotoCoreError):
                 raise self._client_unavailable(None) from None
         raise Conflict(CL.CLIENT_MEMBER_BUSY)
@@ -6334,6 +6339,15 @@ def _idem_part_sk(endpoint: str, key: str, n: int) -> str:
 def _bin(v):
     """Raw bytes of a read Binary attribute (boto3 returns ``Binary``)."""
     return v.value if isinstance(v, Binary) else v
+
+
+def _member_txn_retryable(reasons) -> bool:
+    """ACCESS-5: retry a cancelled client-member transaction only for a failed
+    condition or a transaction conflict. Throttling, validation or item-size
+    reasons are a backend problem (503), not contention (409 BUSY). No reasons
+    at all (a bare ConditionalCheckFailedException) counts as a condition."""
+    codes = {(r or {}).get("Code") for r in reasons} - {None, "None"}
+    return codes <= {_CCF, "TransactionConflict"}
 
 
 def _txn_backoff(attempt: int) -> None:

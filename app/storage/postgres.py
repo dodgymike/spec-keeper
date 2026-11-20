@@ -769,7 +769,12 @@ class PostgresBackend:
                 .values(principal_sub=sub, client_id=pk, created_at=utcnow())
                 .on_conflict_do_nothing(index_elements=["principal_sub"]))
             dto = self._client_member_dto(sub)
-            if dto is None or dto.client_id != cid:
+            if dto is None:
+                # A racing link committed and was removed again between our
+                # DO NOTHING and this read: the principal is free now. Retryable,
+                # as DynamoDB's retry loop would find it free too.
+                raise Conflict(CL.CLIENT_MEMBER_BUSY)
+            if dto.client_id != cid:
                 raise Conflict(CL.CLIENT_MEMBER_TAKEN)
             db.session.commit()
         except Exception:

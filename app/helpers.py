@@ -128,16 +128,21 @@ def _verify_cognito_caller(cfg, issuer: str) -> frozenset[str]:
     token = _bearer_token()
     if not token:
         abort(401, message="Missing bearer token.")
-    claims = _decode_and_verify(token, cfg, issuer)
+    claims = _hook_verified(token) or _decode_and_verify(token, cfg, issuer)
     # Stash the verified claims so handlers can identify the caller (e.g. the
     # HA-5 admin endpoints refuse to block/delete/demote the caller themselves).
     # Never populated from an unverified source — only from a passed signature.
     g.cognito_claims = claims
+    _enforce_principal_throttle(cfg, claims)  # SEC-DOS-2: per-sub, fail-open
     # ACCESS-5: the authoritative client confinement. Every authenticated route
     # verifies here, so no route off the allow-list can serve a client even if
     # the early app-level hook (``client_confinement_hook``) was skipped.
-    _confine_client(claims, cfg)
-    _enforce_principal_throttle(cfg, claims)  # SEC-DOS-2: per-sub, fail-open
+    _confine_client(claims, cfg, throttle=False)
+    if _token_is_client(claims, cfg):
+        # A client holds NO global permission, whatever other groups its token
+        # carries: every permission-based check (client manager, admin routes,
+        # the group gate) treats it as having none.
+        return frozenset()
     return frozenset(
         _effective_permissions(_token_groups(claims, cfg), _group_permissions(cfg))
     )
@@ -174,8 +179,8 @@ def _enforce_principal_throttle(cfg, claims: dict) -> None:
     if not sub:
         return  # no verified principal to key on -> nothing to throttle
     admin_group = cfg.get("AUTH_GROUP_ADMIN", "spec-admins")
-    if admin_group in _token_groups(claims, cfg):
-        return  # global admins exempt (trusted operators)
+    if admin_group in _token_groups(claims, cfg) and not _token_is_client(claims, cfg):
+        return  # global admins exempt (trusted operators); never a client token
     limited, retry_after = check_rate_limit(cfg, sub)
     if limited:
         abort(
@@ -401,8 +406,11 @@ def caller_is_global_admin() -> bool:
     claims = getattr(g, "cognito_claims", None)
     if not claims:
         return False
-    admin_group = current_app.config.get("AUTH_GROUP_ADMIN", "spec-admins")
-    return admin_group in _token_groups(claims, current_app.config)
+    cfg = current_app.config
+    if _token_is_client(claims, cfg):
+        return False  # ACCESS-5: a client token is never an admin
+    admin_group = cfg.get("AUTH_GROUP_ADMIN", "spec-admins")
+    return admin_group in _token_groups(claims, cfg)
 
 
 def human_group(cfg) -> str:
@@ -515,15 +523,40 @@ def _token_is_client(claims: dict, cfg) -> bool:
     return client_group(cfg) in _token_groups(claims, cfg)
 
 
-def _confine_client(claims: dict, cfg) -> None:
-    """404 a VERIFIED client-group token on any route off the allow-list."""
+def _confine_client(claims: dict, cfg, *, throttle: bool = True) -> None:
+    """404 a VERIFIED client-group token on any route off the allow-list.
+
+    ``throttle``: apply the per-principal throttle before the 404, so a confined
+    client is rate-limited like any caller (the route-level path has already
+    throttled and passes False). Each denial logs one WARN line with the
+    endpoint and method only (never the token or the sub): a user who sees 404
+    everywhere is most likely in the client group by mistake, and group changes
+    apply only when their access token is refreshed."""
     if not _token_is_client(claims, cfg):
         return
     method = request.method.upper()
     if method == "HEAD":
         method = "GET"
     if (request.endpoint, method) not in CLIENT_ALLOWED_ENDPOINTS:
+        if throttle:
+            _enforce_principal_throttle(cfg, claims)
+        current_app.logger.warning(
+            "client_confined endpoint=%s method=%s", request.endpoint, method)
         _client_not_found()
+
+
+def _hook_verified(token: str):
+    """The claims ``client_confinement_hook`` verified for THIS token in THIS
+    request, or None if it did not run. If its verification failed, re-raise
+    that same failure, so a token the hook could not verify is never verified
+    differently later in the request (that would let a client reach body
+    parsing before the backstop confines it)."""
+    cached = getattr(g, "_hook_auth", None)
+    if cached is None or cached[0] != token:
+        return None
+    if isinstance(cached[1], Exception):
+        raise cached[1]
+    return cached[1]
 
 
 def client_confinement_hook() -> None:
@@ -535,8 +568,10 @@ def client_confinement_hook() -> None:
     Only under Cognito, and only for a token whose signature verifies: groups
     are read from VERIFIED claims, never an unverified payload or a header. A
     token that does not verify is left to the route's own auth (401), or to a
-    public route, exactly as before. It stashes nothing on ``g``; the route's
-    own ``require_api_key`` verifies again and re-applies ``_confine_client``."""
+    public route, exactly as before. The outcome (claims, or the failure) is
+    kept on ``g._hook_auth`` only, never ``g.cognito_claims``, so a public route
+    still sees no identity; the route's own ``require_api_key`` reuses it rather
+    than verifying twice, and re-applies ``_confine_client``."""
     from werkzeug.exceptions import HTTPException
 
     cfg = current_app.config
@@ -548,8 +583,10 @@ def client_confinement_hook() -> None:
         return
     try:
         claims = _decode_and_verify(token, cfg, issuer)
-    except HTTPException:
+    except HTTPException as exc:
+        g._hook_auth = (token, exc)
         return
+    g._hook_auth = (token, claims)
     _confine_client(claims, cfg)
 
 

@@ -4001,3 +4001,42 @@ checked. CLIENT-3 hand-rolled that promise for `portal_settings`. Task 4410e910-
   documented as places money must not go, and filed as follow-ups for BILLING-2/3.
 - **`portal_settings` migrated to the marker**; its three allow-list entries are gone. Observable
   behaviour is unchanged (`tests/test_clients_api.py::test_portal_settings_only_for_billing`).
+## 2026-11-20 — ACCESS-5: client principals are confined by GROUP, see a project only through an attachment, and get no data route yet (task 486d0dc1-afc0-4557-942f-21dd2cc3f6bb)
+
+Decided by: feature-runner, gates reviewer, security, data-reviewer, reliability-reviewer (all APPROVE). Implements
+H2 (`BOARDS_DEEPDIVE.md` §6.2) within H1/H3.
+
+- **Confinement keys on the verified `AUTH_GROUP_CLIENT` group, not on `client_members`.** The group is what Cognito
+  attaches to the token, so a client with no link yet (or a misconfigured one) is still confined. A client token
+  reaches only `helpers.CLIENT_ALLOWED_ENDPOINTS` (`(endpoint, method)` pairs; HEAD as GET). Everything else answers
+  the unknown-URL 404 (`{"code": 404, "status": "Not Found"}`), for every method, whatever other groups or
+  memberships it carries. It holds no global permission (`_verify_cognito_caller` returns none), is never a global
+  admin, never throttle-exempt, and never holds billing (`caller_has_project_billing`; 7dd9ba19, H3).
+- **Two layers.** An app-level `before_request` (`client_confinement_hook`, after the origin lock, before every
+  blueprint) verifies any bearer token and confines BEFORE routing errors, blueprint hooks and body parsing, so no
+  405/400/422 tells a client a route exists. `_verify_cognito_caller` re-applies it on every authenticated route (the
+  backstop). The hook keeps its outcome on `g._hook_auth` (never `g.cognito_claims`, so public routes still see no
+  identity); the route reuses it, so a token is verified once per request and a token the hook could not verify is
+  not verified differently later. Residual (security P2-1, pre-existing, not client-specific, follow-up filed): a
+  token that does NOT verify is unknown to be a client, and smorest parses the body before the handler's auth, so a
+  malformed body gets the parser's 400 rather than the 401, exactly as for an anonymous caller.
+- **The allow-list holds no data route.** Only health and `/openapi.json`. H3 says clients see nothing by default; the
+  redacted serializers are ACCESS-7, scoped reads ACCESS-6, the portal routes PORTAL-2. A route joins the list only
+  once all three apply to it. `GET /projects/{slug}/clients` stays off it (CLIENT-3 note, pinned by a test). Clients
+  can read `/openapi.json`, so the staff route map is visible to them; it is not a secret, and it makes any route-
+  existence oracle moot. Security asks that this is confirmed when PORTAL-2 is designed.
+- **Visibility = link + current attachment, re-read every call.** `require_project_perm` for a client token ignores
+  memberships, global groups and `PROJECT_ISOLATION_ENFORCED`: read only, and only while
+  `client_can_see_project(slug)` holds (a `client_members` link, the client exists and is NOT archived, the client is
+  attached to the live project now). Every denial is the missing-project 404. Attachments already require a global
+  admin with billing on the project (CLIENT-3 (b), confirmed 2026-11-17), which is the provenance this relies on.
+- **`client_members`: one client per principal, never a silent move.** Postgres PK on `principal_sub`; DynamoDB a
+  conditional put on `PRINCIPAL#<sub>/CLIENTOF` plus `CLIENT#<id>/CMEMBER#<sub>` in one transaction with a
+  ConditionCheck on the client item (atomic against archive, as Postgres's FOR SHARE). Re-linking the same client is
+  idempotent; another client is 409-class `CLIENT_MEMBER_TAKEN`; under contention both may give the retryable
+  `CLIENT_MEMBER_BUSY`. Archiving keeps the link and drops visibility. No HTTP route manages links yet (ACCESS-8).
+- **Boot refuses an `AUTH_GROUP_CLIENT` that names a permission group or `AUTH_GROUP_HUMAN`** (Cognito mode only):
+  either would confine every staff caller or make every client read as staff.
+- **Operational note (reliability P2):** a user in `spec-clients` by mistake sees 404 everywhere, and Cognito group
+  changes apply only at token refresh. Each denial logs `client_confined endpoint=... method=...` (no sub, no token).
+  Before the group is applied in production, confirm it is absent or empty in the live pool.
