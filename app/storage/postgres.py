@@ -1375,6 +1375,25 @@ class PostgresBackend:
             query = query.where(
                 sa.or_(Task.title.ilike(like), Task.description.ilike(like))
             )
+        if "client" in flt:
+            # CLIENT-5: effective client = task ?? epic ?? project, in SQL so the
+            # filter runs before the COUNT and the page. The epic hop is an
+            # ALIASED outer join (never clashes with joinedload(Task.epic)) that
+            # counts only an epic of the task's OWN project, as
+            # ``_task_client_ids``; a join, not a correlated subquery per row
+            # (data-reviewer: ~15x cheaper at 2k tasks). The project hop is the
+            # ``project`` row this request already loaded, the same value
+            # ``_task_client_ids`` shows on each row, so a row never matches on
+            # a client it does not display. An id with no client row compares
+            # NULL: no rows, never an error.
+            ec = aliased(Epic)
+            want = (sa.select(Client.id).where(Client.public_id == flt["client"])
+                    .scalar_subquery())
+            query = (query.outerjoin(ec, sa.and_(ec.id == Task.epic_id,
+                                                 ec.project_id == Task.project_id))
+                     .where(sa.func.coalesce(Task.client_id, ec.client_id,
+                                             sa.literal(project.client_id, sa.Integer))
+                            == want))
         return query
 
     def list_tasks(self, slug: str, flt: dict) -> list[TaskDTO]:

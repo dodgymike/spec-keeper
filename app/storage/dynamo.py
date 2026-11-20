@@ -3384,14 +3384,19 @@ class DynamoBackend:
         raise BackendUnavailable("delete_time_entry did not settle; retry.")
 
     # ----- tasks: CRUD ------------------------------------------------- #
-    def _filtered_sorted_tasks(self, slug: str, flt: dict) -> list[dict]:
+    def _filtered_sorted_tasks(self, slug: str, flt: dict) -> tuple[list[dict], dict | None]:
         """The WHOLE filtered+sorted (but un-paged) row set for ``list_tasks``.
 
         Factored out so ``list_tasks_page`` can reuse it: the total is simply
         ``len()`` of what this returns, BEFORE the offset/limit slice — free,
         since ``list_tasks`` already materializes and sorts every filtered row
-        before slicing. Never a second partition read."""
-        self._project_item(slug)
+        before slicing. Never a second partition read.
+
+        Returns ``(rows, eff)``: ``eff`` is the CLIENT-5 effective-client map the
+        ``client`` filter decided on (None without that filter), for the caller
+        to reuse on the page, so a row is shown with the very map that selected
+        it and META/``EPIC#`` are read once per request."""
+        meta = self._project_item(slug)
         epic_key = None
         if "epic" in flt:
             self._epic_item(slug, flt["epic"])  # 404 if absent
@@ -3441,19 +3446,28 @@ class DynamoBackend:
             return True
 
         rows = [r for r in rows if keep(r)]
+        eff = None
+        if "client" in flt:
+            # CLIENT-5: effective client over the WHOLE filtered set, before the
+            # caller slices it, so the total and has-more describe the filtered
+            # set (Postgres: COALESCE in the SQL). The META read above plus at
+            # most one EPIC# Query, eventually consistent like the list Query.
+            eff = self._effective_map(slug, rows, meta=meta)
+            rows = [r for r in rows if eff[r["public_id"]] == flt["client"]]
         rows.sort(key=lambda r: (_pyify(r.get("position", 1000.0)),
                                  r.get("created_at", ""), r["public_id"]))
-        return rows
+        return rows, eff
 
     def list_tasks(self, slug: str, flt: dict) -> list[TaskDTO]:
         """LIST projection: ``_task_dto`` builds straight off the already-fetched
         base item (scalar fields + ``tags``, no ``commits``/``notes``) — NOT
         ``_dto_for``, which fires one extra ``Query`` per row to hydrate those
         two collections. Matches the Postgres adapter's ``_task_core_dto`` use."""
-        rows = self._filtered_sorted_tasks(slug, flt)
+        rows, eff = self._filtered_sorted_tasks(slug, flt)
         offset, limit = flt["offset"], flt["limit"]
         rows = rows[offset:offset + limit]
-        eff = self._effective_map(slug, rows)
+        if eff is None:
+            eff = self._effective_map(slug, rows)
         return [self._task_dto(r, effective=eff[r["public_id"]]) for r in rows]
 
     def list_tasks_page(self, slug: str, flt: dict) -> ListPage:
@@ -3465,11 +3479,12 @@ class DynamoBackend:
         slice — no second partition read. Rows use ``_task_dto`` (LIST
         projection, no notes/commits, no per-row hydration query) — see
         ``list_tasks``."""
-        rows = self._filtered_sorted_tasks(slug, flt)
+        rows, eff = self._filtered_sorted_tasks(slug, flt)
         total = len(rows)
         offset, limit = flt["offset"], flt["limit"]
         page = rows[offset:offset + limit]
-        eff = self._effective_map(slug, page)
+        if eff is None:  # CLIENT-5: a client filter already built it
+            eff = self._effective_map(slug, page)
         return ListPage(items=[self._task_dto(r, effective=eff[r["public_id"]])
                                for r in page], total=total)
 

@@ -1028,6 +1028,16 @@ class TaskQuery(Schema):
     priority = fields.Str(validate=validate.OneOf(PRIORITY_VALUES))
     tag = fields.Str()
     q = fields.Str(metadata={"description": "Free-text match on title/description."})
+    client = fields.Str(
+        validate=validate.Regexp(
+            r"\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z",
+            error="Not a client id (a lower-case uuid)."),
+        metadata={"description": (
+            "CLIENT-5: only tasks whose EFFECTIVE client (task ?? epic ?? project) is this "
+            "client's public_id. Applied before limit/offset, so X-Total-Count, Link and "
+            "X-Has-More describe the filtered set. An id no task resolves to is an empty "
+            "list, never an error; a malformed one is 422.")},
+    )
     limit = fields.Int(load_default=200, validate=validate.Range(min=1, max=1000))
     offset = fields.Int(load_default=0, validate=validate.Range(min=0))
 

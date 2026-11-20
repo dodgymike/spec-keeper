@@ -406,8 +406,24 @@ again.
     `effective_client_id`: a project or epic change does not rewrite its tasks' snapshots, so a
     delta-synced client computes the effective client from its own cache of the project, epics
     and tasks.
-  - Not yet: filtering the task list by client (`?client=`, CLIENT-5), and carrying `client_id`
-    through the JSON export/import and `copy_backend` (CLIENT-6, CLIENT-7).
+  - **Filter the task list by client (CLIENT-5).** `GET /projects/{slug}/tasks?client=<public_id>`
+    returns only tasks whose **effective** client is that client (an inherited one counts: a task
+    in an epic of client B, or in a project of client B, matches `client=B`). It combines with
+    every other filter, and it is applied BEFORE `limit`/`offset`, so `X-Total-Count`, `X-Has-More`
+    and the `Link` next page (its query string keeps `client=`) all describe the filtered set. Read
+    permission is enough (every row already shows `effective_client_id`). An id no task resolves
+    to (unknown, or attached only to another project) is `200 []`, never an error (an archived
+    client still set as an override matches as usual); a value that is not a
+    lower-case uuid is `422` with `errors.query.client`. There is no "no client" filter yet. Each
+    returned row shows the `effective_client_id` it was selected on. On DynamoDB the filter, like
+    the list itself, is eventually consistent, so a task can match its old client for a moment
+    after a project or epic PATCH; Postgres sees every PATCH committed before the request. Paging caveat: one project
+    or epic `client_id` change moves EVERY task that inherits it into or out of the filtered set at
+    once, so a `Link` walk that spans such a change can skip or repeat many rows, not just one (the
+    general "offset paging is not a snapshot" rule, at a larger scale). For an exact set, restart
+    from `offset=0`, or follow `GET .../changes`.
+  - Not yet: carrying `client_id` through the JSON export/import and `copy_backend` (CLIENT-6,
+    CLIENT-7).
 - No client principals exist yet (ACCESS-5). `GET /projects/{slug}/clients` lists every client on
   the project and must never be opened to them.
 
@@ -1089,6 +1105,7 @@ GET /projects/{slug}/tasks?status=in_progress
 GET /projects/{slug}/tasks?epic=RULEPERF&priority=P0
 GET /projects/{slug}/tasks?tag=needs-approval
 GET /projects/{slug}/tasks?q=preview            # free-text on title/description
+GET /projects/{slug}/tasks?client=<uuid>        # effective client (CLIENT-5; see "Clients")
 ```
 
 `limit` (default 200, max 1000) and `offset` (default 0) paginate every filtered result.
