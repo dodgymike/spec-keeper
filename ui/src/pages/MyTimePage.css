@@ -1,0 +1,223 @@
+/* My time (TIME-7). No inline styles (CSP). A list of cards rather than a
+   table, so nothing scrolls sideways at 375px. */
+
+.my-time {
+  min-width: 0;
+}
+
+.my-time__title {
+  font-size: var(--font-size-2xl);
+  font-weight: 700;
+  margin-bottom: var(--space-3);
+}
+
+.my-time__intro {
+  margin-bottom: var(--space-4);
+  max-width: 60ch;
+}
+
+.my-time__muted {
+  font-size: var(--font-size-sm);
+  color: var(--color-text-muted);
+}
+
+.my-time__notice {
+  max-width: 60ch;
+}
+
+.my-time__notice > * + * {
+  margin-top: var(--space-2);
+}
+
+.my-time__notice-title {
+  font-size: var(--font-size-lg);
+  font-weight: 600;
+}
+
+.my-time__filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: var(--space-3);
+  margin-bottom: var(--space-3);
+}
+
+.my-time__field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+  max-width: 100%;
+  font-size: var(--font-size-sm);
+}
+
+.my-time__field label {
+  font-weight: 600;
+}
+
+.my-time__field select,
+.my-time__field input,
+.my-time__field textarea {
+  min-height: 2.25rem;
+  max-width: 100%;
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-raised);
+  color: var(--color-text);
+  font: inherit;
+}
+
+.my-time__field--wide {
+  flex-basis: 100%;
+}
+
+.my-time__field textarea {
+  width: 100%;
+  resize: vertical;
+}
+
+.my-time__button {
+  min-height: 2.25rem;
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-raised);
+  color: var(--color-text);
+  font: inherit;
+  font-size: var(--font-size-sm);
+  cursor: pointer;
+}
+
+.my-time__button--primary {
+  border-color: var(--color-accent);
+  background: var(--color-accent);
+  color: var(--color-text-inverse);
+  font-weight: 600;
+}
+
+.my-time__button--danger {
+  border-color: var(--color-status-blocked);
+  color: var(--color-status-blocked);
+  font-weight: 600;
+}
+
+.my-time__button[aria-disabled="true"] {
+  cursor: progress;
+  opacity: 0.7;
+}
+
+.my-time__button:focus-visible,
+.my-time__field select:focus-visible,
+.my-time__field input:focus-visible,
+.my-time__field textarea:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
+@media (hover: hover) {
+  .my-time__button:hover:not([aria-disabled="true"]) {
+    border-color: var(--color-accent);
+  }
+}
+
+.my-time__message {
+  min-height: 1.5em;
+  font-size: var(--font-size-sm);
+}
+
+.my-time__list-title {
+  font-size: var(--font-size-lg);
+  font-weight: 600;
+  margin: var(--space-3) 0;
+}
+
+.my-time__list {
+  list-style: none;
+  padding: 0;
+  margin: 0 0 var(--space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.my-time__entry {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-4);
+  padding: var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-raised);
+  min-width: 0;
+}
+
+.my-time__entry-main {
+  flex: 1 1 16rem;
+  min-width: 0;
+}
+
+.my-time__entry-main > * + * {
+  margin-top: var(--space-1);
+}
+
+.my-time__entry-task {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.my-time__entry-when,
+.my-time__entry-meta {
+  font-size: var(--font-size-sm);
+  color: var(--color-text-muted);
+}
+
+.my-time__entry-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.my-time__entry-person {
+  color: var(--color-text);
+}
+
+.my-time__entry-note {
+  font-size: var(--font-size-sm);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.my-time__entry-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--space-2);
+}
+
+.my-time__edit,
+.my-time__confirm {
+  flex-basis: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: var(--space-3);
+}
+
+.my-time__confirm p {
+  flex-basis: 100%;
+  font-weight: 600;
+}
+
+.my-time__problem {
+  flex-basis: 100%;
+  font-size: var(--font-size-sm);
+  color: var(--color-status-blocked);
+}
+
+.my-time__left-note {
+  margin-top: var(--space-4);
+  max-width: 60ch;
+}

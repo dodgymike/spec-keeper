@@ -314,3 +314,8 @@ html:has(dialog.task-detail[open]) {
     padding-bottom: calc(var(--space-5) + env(safe-area-inset-bottom));
   }
 }
+
+/* Optional controls under the badges (the Boards timer, TIME-7). */
+.task-detail__actions {
+  margin-top: var(--space-2);
+}

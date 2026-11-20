@@ -3,6 +3,8 @@ import { NavLink } from "react-router-dom";
 import { useAuth } from "../auth/AuthContext";
 import { isAdminUser } from "../auth/session";
 import { AutoRefreshControl } from "./AutoRefreshControl";
+import { useMyTimer } from "../hooks/useMyTimer";
+import { TimerPill } from "./TimerPill";
 import "./AppLayout.css";
 
 interface AppLayoutProps {
@@ -13,6 +15,10 @@ interface AppLayoutProps {
 export function AppLayout({ children }: AppLayoutProps) {
   const { status, user, signOut } = useAuth();
   const showAdmin = status === "signed-in" && isAdminUser(user);
+  const timer = useMyTimer();
+  // "My time" stays visible when time tracking is not on for the account yet
+  // (it is where that is explained); hidden only on a server without timers.
+  const showMyTime = status === "signed-in" && !(timer.phase === "off" && timer.reason === "unavailable");
 
   return (
     <div className="app-layout">
@@ -44,6 +50,16 @@ export function AppLayout({ children }: AppLayoutProps) {
           >
             Coordination
           </NavLink>
+          {showMyTime ? (
+            <NavLink
+              to="/time"
+              className={({ isActive }) =>
+                isActive ? "app-layout__link app-layout__link--active" : "app-layout__link"
+              }
+            >
+              My time
+            </NavLink>
+          ) : null}
           {showAdmin ? (
             <NavLink
               to="/admin"
@@ -65,6 +81,9 @@ export function AppLayout({ children }: AppLayoutProps) {
             </NavLink>
           ) : null}
         </nav>
+        {/* TIME-7: your running timer. Reads /me/timer whenever someone may be
+            signed in; renders nothing unless a timer runs. */}
+        <TimerPill sub={user?.sub ?? null} enabled={status !== "signed-out"} authDisabled={status === "disabled"} />
         {status === "signed-in" ? <AutoRefreshControl /> : null}
         <div className="app-layout__auth" role="status" aria-live="polite">
           {status === "signed-in" ? (
@@ -79,7 +98,10 @@ export function AppLayout({ children }: AppLayoutProps) {
           ) : null}
         </div>
       </header>
-      <main className="app-layout__content">{children}</main>
+      {/* Focusable only from script: the last-resort target when a control that held focus goes away. */}
+      <main className="app-layout__content" tabIndex={-1}>
+        {children}
+      </main>
     </div>
   );
 }

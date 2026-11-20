@@ -10755,3 +10755,44 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
   React SPA) — ... and **Boards** (header nav): `/boards` lists projects; `/boards/<slug>` shows one project's tasks as
   status columns ..."; `ui/README.md`, pre-existing "### Boards view": its first sentence now reads ""Boards" in the
   header nav sits between Projects and Coordination and is highlighted on `/boards` and `/boards/<slug>` ...".
+
+## 2026-11-20 — TIME-7 (e9ee7948) + 027b57a5: time-tracking UI (feature-runner, wave 13 UI lane)
+
+- Tasks: e9ee7948-6c10-4169-bf03-6e883ade7404 (TIME-7) with 027b57a5-fb2b-4935-be3d-16f0a4dcfe83 (board-card
+  running-timer indicator) folded in. Branch `agent/time-7-timer-ui`, stacked on `agent/boardui-8-boards-nav` 9c29c90
+  (base main d052191); must merge after it. UI only: no server, schema or storage change.
+- Change: `ui/src/api/timers.ts` (TIME-4 routes; own transport; `TimeRequestError.kind`; relative `Link` resolved
+  against the API base, same origin + list path only; `If-Match` on PATCH/DELETE; `Idempotency-Key` on start);
+  `ui/src/lib/myTimer.ts` (one shared timer store: person `generation` + write `epoch`, `refresh({fresh})`, write
+  tickets; pure `timerReducer`/`timerControlFor`/`writeFailureTurnsOff`); `ui/src/lib/timeEntries.ts`;
+  `ui/src/hooks/useMyTimer.ts`; `TimerButton` (cards: Start on In progress, Stop where it runs; modal: any open
+  task; "Switch timer here"); `TimerPill` (header; `/me/timer/stop`; capped and `hidden: true` states);
+  `MyTimePage` (`/time`; list/edit/delete with If-Match, 412 reload, billing view per d604a933, left-projects
+  hook `TimeSource` for 2b70ccec); BoardsPage reads `/me/timer` once per load and fresh after every committed move
+  (TIME-5); TaskDetailModal `actions` slot; AppLayout pill + "My time" nav; `<main tabIndex=-1>`.
+- The 403 state: `spec-humans` has 0 production members, so every real user gets 403 from `/me/timer` until the
+  backfill. The UI goes quiet (no pill, no buttons) and My time explains calmly; it makes no project time calls
+  then (they would 404 as "missing project"). Only a 403 from `/me/timer*` means this.
+- Implementer, test-engineer and documentation steps done by feature-runner; gates were spawned, not self-performed.
+- Chain round 1: reviewer CHANGES-REQUESTED (P1 a GET sent before a start/stop could overwrite it, incl. the
+  post-move re-read; P2 project-route 403 read as not-a-person; 401 never recovered; others' entries 404 copy;
+  truncation copy; tests; late write after sign-out), security CHANGES-REQUESTED (P1 the server's relative `Link`
+  was fetched against the dashboard origin with the bearer token; P2 late start shown to the next person; P2
+  billing banner when `me` is null), ui-reviewer CHANGES-REQUESTED (B1 focus lost on every start/stop: `disabled`
+  while busy + button remount; B2 pill stop error screen-reader only; B3 dark pill link 4.26:1; S1-S5; copy).
+  All fixed -> round 2: reviewer APPROVE (P3: a project-route 404/WAF on start turned timers off everywhere;
+  banner copy), security APPROVE (copy nit: forbidden shown as not-a-member), ui-reviewer APPROVE (polish: shorter
+  pill label at 375px, focus after a Stop reload, redundant refocus check). All applied in a final edit, which
+  all three gates re-verified.
+- Tests: `npx vitest run` 28 files / 577 tests green (505 before this task); `tsc --noEmit` clean; `npm run build`
+  clean. Headless Chromium against a same-origin mock API (production CSP): 136/136 checks at 375 light, 1280
+  light, 375 dark: 403 calm state, start/switch/stop from card, modal and pill with focus retained, hidden and
+  capped pills, My time edit with a 412 then success, delete with Escape, If-Match on every PATCH/DELETE,
+  Idempotency-Key on starts, no horizontal scroll, no CSP violations.
+- Follow-ups (filed by spec-keeper): card Start only on your own cards once a person-to-owner mapping exists;
+  2b70ccec (`GET /me/time-entries`) remains the hook for left projects.
+- Consumer surface: `ui/README.md`, pre-existing "### Boards view": replaced the "slot ... renders nothing (task
+  027b57a5)" sentence with the paragraph "Your timer on the board (TIME-7, 027b57a5). For a writer whose account
+  tracks time, ..."; beside it "### Time tracking: the timer pill and My time (TIME-7)"; pre-existing "## API client":
+  added "Timer and time-entry calls (TIME-7) live in `src/api/timers.ts` ...". `README.md`, pre-existing "## What's
+  included" Web dashboard bullet: added "**Time tracking** for people (`spec-humans`): a running-timer pill ...".

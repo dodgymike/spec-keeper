@@ -22,6 +22,8 @@ export interface TaskDetailModalProps {
   epics: readonly Epic[];
   /** Called once the dialog has closed (Escape, Close, or a backdrop click). */
   onClose: () => void;
+  /** Controls shown under the badges, e.g. the Boards page's timer (TIME-7). */
+  actions?: ReactNode;
   /** Initial fetch states; for render tests only (effects do not run under SSR). */
   initialDetail?: Load<Task>;
   initialRelations?: Load<TaskRelation[]>;
@@ -42,6 +44,7 @@ export function TaskDetailModal({
   summary,
   epics,
   onClose,
+  actions,
   initialDetail = { status: "loading" },
   initialRelations = { status: "loading" },
 }: TaskDetailModalProps) {
@@ -198,6 +201,7 @@ export function TaskDetailModal({
                 )}
               </div>
             )}
+            {actions ? <div className="task-detail__actions">{actions}</div> : null}
           </div>
           <button ref={closeRef} type="button" className="task-detail__close" onClick={requestClose}>
             Close

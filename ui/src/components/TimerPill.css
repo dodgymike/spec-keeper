@@ -1,0 +1,105 @@
+/* Header running-timer pill (TIME-7). No inline styles (CSP). It wraps onto
+   its own header line at 375px and its task title is clipped, so it never
+   widens the page. */
+
+.timer-pill {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-3);
+  min-width: 0;
+  max-width: 100%;
+  padding: var(--space-1) var(--space-1) var(--space-1) var(--space-3);
+  border: 1px solid var(--color-status-in_progress);
+  border-radius: var(--radius-pill);
+  background: var(--color-status-in_progress-bg);
+  color: var(--color-text);
+  font-size: var(--font-size-sm);
+}
+
+.timer-pill--capped {
+  border-color: var(--color-border-strong);
+  background: var(--color-bg-sunken);
+}
+
+.timer-pill__label {
+  font-weight: 600;
+  color: var(--color-status-in_progress);
+}
+
+.timer-pill--capped .timer-pill__label {
+  color: var(--color-text);
+}
+
+.timer-pill__task {
+  min-width: 0;
+  max-width: 16rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  /* accent-strong: the plain accent is 4.26:1 on the dark in-progress fill. */
+  color: var(--color-accent-strong);
+}
+
+.timer-pill__stop {
+  min-height: 2rem;
+  padding: 0 var(--space-3);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-pill);
+  background: var(--color-bg-raised);
+  color: var(--color-text);
+  font: inherit;
+  font-size: var(--font-size-sm);
+  cursor: pointer;
+}
+
+.timer-pill__stop[aria-disabled="true"] {
+  cursor: progress;
+  opacity: 0.7;
+}
+
+.timer-pill__stop:focus-visible,
+.timer-pill__task:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
+@media (hover: hover) {
+  .timer-pill__stop:hover:not([aria-disabled="true"]) {
+    border-color: var(--color-accent);
+  }
+}
+
+@media (max-width: 480px) {
+  /* Shorter at 375px: "1 h 5 min", the full phrase stays for screen readers. */
+  .timer-pill__prefix {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+  }
+
+  .timer-pill {
+    width: 100%;
+    border-radius: var(--radius-md);
+  }
+
+  .timer-pill__task {
+    max-width: 100%;
+    flex: 1 1 8rem;
+  }
+}
+
+.timer-pill__note,
+.timer-pill__error {
+  flex-basis: 100%;
+  font-size: var(--font-size-xs);
+  color: var(--color-text);
+}
+
+.timer-pill__error {
+  font-weight: 600;
+}
