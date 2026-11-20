@@ -229,10 +229,11 @@ def test_reopen_writes_its_interval(app, client, project, flag):
 
 
 @pytest.fixture
-def human(monkeypatch):
+def human(app, project, monkeypatch):
     """The TIME-5 stand-in for the verified human marker (as in
-    ``tests/test_timers_auto.py``)."""
+    ``tests/test_timers_auto.py``), a member of the project (aa9c96e0)."""
     who = {"sub": _sub(), "label": "Ann"}
+    _call(app, "add_member", SLUG, who["sub"], None, "staff")
     monkeypatch.setattr(T, "auto_starter", lambda: (who["sub"], who["label"]))
     return who
 

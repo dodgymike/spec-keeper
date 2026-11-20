@@ -510,9 +510,10 @@ def test_a_timer_in_a_left_project_is_hidden_but_stoppable(tapp, c, h, slug):
 
 def test_a_global_admins_auto_timer_outside_their_memberships_stays_visible(
         rsa_key, tapp, c, h, slug):
-    """TIME-5 starts a timer for a human global admin who moves a task in a
-    project they are not a member of (they read every project). ``hidden`` is
-    "cannot see the project", not "not a member": it stays visible to them."""
+    """Before aa9c96e0, TIME-5 started a timer for a human global admin who
+    moved a task in a project they are not a member of (they read every
+    project); such a timer may still be running. ``hidden`` is "cannot see the
+    project", not "not a member": it stays visible to them."""
     admin_sub = str(uuid.uuid4())
     admin = _tok(rsa_key, admin_sub, [G_ADMIN, G_HUMAN])
     task = _task(c, h, slug)
@@ -566,7 +567,7 @@ def test_a_member_only_movers_auto_start_loses_to_a_removal_end_to_end(
     """Real JWT, isolation ON, nothing about the predicate patched: a staff
     member's move into in_progress starts their timer; when their removal
     lands inside the move, the move commits and no timer starts (reliability
-    and reviewer P3: the real ``starter_needs_membership``)."""
+    and reviewer P3: the real in-transaction membership check)."""
     import threading
     import time
     task = _task(c, h, slug)
@@ -653,3 +654,36 @@ def test_me_timer_stop_touches_only_my_timer(c, h, slug):
     for who in ("agent", "staff_agent"):
         r = c.post("/api/v1/me/timer/stop", headers=h[who])
         assert r.status_code == 403 and b"stopped" not in r.get_data()
+
+
+# --------------------------------------------------------------------------- #
+# aa9c96e0 (human decision 2026-11-19): automatic timers start ONLY for members
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("who,enforced", [("human_admin", True),   # global admin
+                                          ("human_admin", False),
+                                          ("outsider", False)])    # isolation off
+def test_a_non_member_mover_moves_the_task_but_starts_no_timer(tapp, c, h, slug,
+                                                               who, enforced):
+    """Real JWT, nothing patched: a verified human who is not a member of the
+    project -- a global ``spec-admins`` person, or anyone while isolation is
+    off -- may move a task into ``in_progress`` (200), but no timer starts.
+    A member's move on the same task still starts theirs."""
+    task = _task(c, h, slug)
+    old = tapp.config["PROJECT_ISOLATION_ENFORCED"]
+    tapp.config["PROJECT_ISOLATION_ENFORCED"] = enforced
+    try:
+        r = c.post(f"/api/v1/projects/{slug}/tasks/{task}/status",
+                   json={"status": "in_progress"}, headers=h[who])
+        assert r.status_code == 200, r.get_json()
+        assert r.get_json()["status"] == "in_progress"
+        assert c.get("/api/v1/me/timer", headers=h[who]).get_json() == {"running": None}
+        with tapp.app_context():
+            assert tapp.storage.list_task_time_entries(slug, task) == []
+    finally:
+        tapp.config["PROJECT_ISOLATION_ENFORCED"] = old
+    assert c.post(f"/api/v1/projects/{slug}/tasks/{task}/status",
+                  json={"status": "todo"}, headers=h["staff"]).status_code == 200
+    assert c.post(f"/api/v1/projects/{slug}/tasks/{task}/status",
+                  json={"status": "in_progress"}, headers=h["staff"]).status_code == 200
+    run = c.get("/api/v1/me/timer", headers=h["staff"]).get_json()["running"]
+    assert run["task_id"] == task and run["source"] == "auto"

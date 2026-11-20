@@ -2653,13 +2653,12 @@ class DynamoBackend:
         # cfd836f3: the starter's membership, read strongly and ConditionChecked
         # in the status transaction, so a removal that commits first cancels it
         # (every caller retries a cancellation in the timer actions) and the
-        # re-read skips the start. No membership: a starter who reads this
-        # project only through one gets no timer; one who reads every project
-        # (global admin, isolation off) keeps TIME-5's start.
+        # re-read skips the start. No membership: no timer, for every starter
+        # (aa9c96e0: a global admin and an isolation-off caller included).
         member_key = {"PK": _ser.serialize(K.pk(slug)),
                       "SK": _ser.serialize(K.member_sk(sub))}
         is_member = self._get(K.pk(slug), K.member_sk(sub), consistent=True) is not None
-        if not is_member and T.starter_needs_membership():
+        if not is_member:
             T.auto_start_skipped("not_member", project=slug, task_pubid=pubid)
             return []
         try:
@@ -2672,9 +2671,8 @@ class DynamoBackend:
         if plan[0] == "running":
             return []
         _, head, tail, _item = plan
-        guard = ([{"ConditionCheck": {"TableName": self.table_name, "Key": member_key,
-                                      "ConditionExpression": "attribute_exists(PK)"}}]
-                 if is_member else [])
+        guard = [{"ConditionCheck": {"TableName": self.table_name, "Key": member_key,
+                                     "ConditionExpression": "attribute_exists(PK)"}}]
         return [*head, *tail, *guard]
 
     def _timer_commit(self, slug, endpoint, idempotency_key, serialize, dto,

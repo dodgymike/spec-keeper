@@ -41,10 +41,12 @@ BASE = f"/api/v1/projects/{SLUG}/tasks"
 
 
 @pytest.fixture
-def human(monkeypatch):
+def human(app, project, monkeypatch):
     """Make every request's mover the verified human ``who["sub"]`` (or an
-    agent, ``who["sub"] = None``)."""
+    agent, ``who["sub"] = None``), a MEMBER of the project: only a member
+    gets an automatic timer (aa9c96e0)."""
     who = {"sub": _sub(), "label": "Ann"}
+    _call(app, "add_member", SLUG, who["sub"], None, "staff")
 
     def starter():
         return None if who["sub"] is None else (who["sub"], who["label"])
