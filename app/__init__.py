@@ -46,6 +46,7 @@ def create_app(config_object: type = Config) -> Flask:
     # Storage abstraction (SLS-2 / DEC-4): blueprints call current_app.storage.
     app.storage = make_storage(app.config)
     _register_origin_lock(app)
+    _register_client_confinement(app)
     _register_error_handlers(app)
     _register_cors(app)
 
@@ -230,6 +231,22 @@ def _validate_config(app: Flask) -> None:
             "COGNITO_ISSUER, or turn PROJECT_ISOLATION_ENFORCED off."
         )
 
+    # ACCESS-5: AUTH_GROUP_CLIENT confines every token that carries it. If it
+    # named a permission group or the human marker, every such caller would be
+    # confined (404 everywhere) or every client would read as staff. Refuse to
+    # boot rather than come up in either state.
+    if app.config.get("COGNITO_ISSUER"):
+        from .helpers import client_group, human_group
+        cfg = app.config
+        clash = {cfg.get("AUTH_GROUP_ADMIN", "spec-admins"),
+                 cfg.get("AUTH_GROUP_WRITE", "spec-writers"),
+                 cfg.get("AUTH_GROUP_READ", "spec-readers"), human_group(cfg)}
+        if client_group(cfg) in clash:
+            raise RuntimeError(
+                "AUTH_GROUP_CLIENT names a permission group or AUTH_GROUP_HUMAN; "
+                "the client group must be its own group (it confines every token "
+                "that carries it). Set AUTH_GROUP_CLIENT to a distinct group.")
+
     # ACCESS-4: billing grantors are verified Cognito subs. Without Cognito the
     # list can never match anyone, and in the no-auth local mode every caller is
     # treated as a grantor anyway. A configured list therefore signals a deploy
@@ -347,6 +364,19 @@ def _register_origin_lock(app: Flask) -> None:
             return None
         # enforce: generic 403 with no hint that an origin header is expected.
         abort(403, message="Forbidden.")
+
+
+def _register_client_confinement(app: Flask) -> None:
+    """ACCESS-5: confine ``spec-clients`` tokens to the client allow-list.
+
+    An app-level ``before_request`` registered after the origin lock and before
+    every blueprint, so it runs before routing errors, blueprint hooks and
+    request-body parsing: a client token off ``helpers.CLIENT_ALLOWED_ENDPOINTS``
+    gets one uniform 404. ``helpers._verify_cognito_caller`` re-applies the same
+    check on every authenticated route (the authoritative backstop)."""
+    from .helpers import client_confinement_hook
+
+    app.before_request(client_confinement_hook)
 
 
 #: Floor for the ``Retry-After`` on a lease 409 (LOCK-4). The honest answer is

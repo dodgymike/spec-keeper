@@ -27,6 +27,7 @@ from .dto import (
     ChainStepDTO,
     ChangeDTO,
     ClientDTO,
+    ClientMemberDTO,
     CounterDTO,
     DecisionDTO,
     EpicDTO,
@@ -381,6 +382,38 @@ class StorageBackend(Protocol):
     # * An override write may see a transient NotFound while a detach is in flight.
     # * Any reader of the GSI5 CLIENT#<id>#PROJECTS partition must re-check the
     #   item's project_public_id against the project META (stranded attachments).
+
+    # --- client users (ACCESS-5) -----------------------------------------
+    # A principal (verified Cognito ``sub``) is linked to AT MOST ONE client.
+    # Postgres: ``client_members`` PK(principal_sub). DynamoDB: the per-principal
+    # ``PRINCIPAL#<sub>/CLIENTOF`` item (authoritative, conditional put) plus
+    # ``CLIENT#<id>/CMEMBER#<sub>``, in one TransactWriteItems. Rules, both backends:
+    # * add: the client must exist and NOT be archived, else
+    #   ``NotFound(CLIENT_NOT_FOUND)`` (malformed id too). Re-adding the same link
+    #   is an idempotent no-op returning the stored DTO; a principal already
+    #   linked to ANOTHER client is ``Conflict(CLIENT_MEMBER_TAKEN)``, never a
+    #   silent move. An invalid sub is ``InvalidInput``. Atomic against
+    #   archive_client (Postgres FOR SHARE on the client row; DynamoDB a
+    #   ConditionCheck on the client item in the same transaction).
+    # * remove: idempotent; removes the link only if it names THIS client.
+    # * Contention: add may raise the retryable ``Conflict(CLIENT_MEMBER_BUSY)``
+    #   (409) on BOTH backends (Postgres: a racing link committed and vanished
+    #   before the re-read; DynamoDB: its retry budget ran out). remove may raise
+    #   it on DynamoDB only (Postgres remove is a single DELETE). A DynamoDB
+    #   cancellation that is not a failed condition or a TransactionConflict
+    #   (throttling, validation, item size) is ``BackendUnavailable`` (503).
+    # * get: ``None`` when unlinked (consistent read). The visibility rule that
+    #   uses it (archived client => nothing) is ``helpers.client_can_see_project``.
+    # * ``client_attached(slug, client_id)``: the exact, consistent "is this
+    #   client attached to this live project now" read (stranded DynamoDB
+    #   attachments excluded; a detaching-marked one still counts, as the row
+    #   still exists on Postgres until the detach commits). False for an unknown
+    #   project or a malformed id: no exception, so no oracle.
+    def add_client_member(self, client_id: str, principal_sub: str) -> ClientMemberDTO: ...
+    def remove_client_member(self, client_id: str, principal_sub: str) -> None: ...
+    def get_client_member(self, principal_sub: str) -> ClientMemberDTO | None: ...
+    def list_client_members(self, client_id: str) -> list[ClientMemberDTO]: ...  # NotFound (malformed)
+    def client_attached(self, slug: str, client_id: str) -> bool: ...
 
     # --- agents ---------------------------------------------------------
     def list_agents(self, slug: str) -> list[AgentDTO]: ...

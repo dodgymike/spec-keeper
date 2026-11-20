@@ -366,9 +366,12 @@ class Config:
     # user-writable and must never be used for that decision. A blank override
     # falls back to the default (an empty group name would match nothing).
     AUTH_GROUP_HUMAN = (os.environ.get("AUTH_GROUP_HUMAN") or "").strip() or "spec-humans"
-    # The CLIENT-role marker (STATUSLOG-9; client principals are ACCESS-5). A
-    # token carrying it is served client allow-list serializers
-    # (app.helpers.caller_is_client). Grants nothing. Blank -> the default.
+    # The CLIENT-role marker (STATUSLOG-9, ACCESS-5). Grants nothing: a token
+    # carrying it is CONFINED to app.helpers.CLIENT_ALLOWED_ENDPOINTS (every other
+    # route 404s, whatever other groups or memberships it has), never holds
+    # billing, and is served client allow-list serializers
+    # (app.helpers.caller_is_client). Must differ from the permission groups and
+    # AUTH_GROUP_HUMAN (boot refuses otherwise). Blank -> the default.
     AUTH_GROUP_CLIENT = (os.environ.get("AUTH_GROUP_CLIENT") or "").strip() or "spec-clients"
 
     # --- Admin user-lifecycle API (HA-5) --------------------------------

@@ -83,6 +83,7 @@ from .dto import (
     ChainStepDTO,
     ChangeDTO,
     ClientDTO,
+    ClientMemberDTO,
     CommitRefDTO,
     CounterDTO,
     DecisionDTO,
@@ -1248,6 +1249,132 @@ class DynamoBackend:
             self._detach_release_mark(key, token, slug, cid)
             raise self._client_unavailable(exc) from None
         return False
+
+    # ----- client users (ACCESS-5) -------------------------------------- #
+    # Items: ``PRINCIPAL#<sub>/CLIENTOF`` {client_id} -- the AUTHORITATIVE link,
+    # whose ``attribute_not_exists(PK)`` put is the one-client-per-principal
+    # rule (Postgres: the PK) -- and ``CLIENT#<id>/CMEMBER#<sub>`` for the
+    # per-client listing. Both are written and deleted in ONE TransactWriteItems.
+    @staticmethod
+    def _client_member_dto(it) -> ClientMemberDTO:
+        return ClientMemberDTO(principal_sub=it["principal_sub"],
+                               client_id=it["client_id"],
+                               created_at=_dt(it["created_at"]))
+
+    def add_client_member(self, client_id: str, principal_sub: str) -> ClientMemberDTO:
+        sub = CL.parse_member_sub(principal_sub)
+        cid = CL.parse_client_id(client_id)
+        for attempt in range(_CLIENT_ATTACH_ATTEMPTS):
+            if attempt:
+                _txn_backoff(attempt)
+            # Same order as Postgres: an unknown/archived client is NotFound even
+            # when the link already exists; then an existing link decides.
+            cl = self._get(K.client_pk(cid), K.client_sk(), consistent=True)
+            if cl is None or cl.get("archived_at"):
+                raise NotFound(CL.CLIENT_NOT_FOUND)
+            cur = self._get(K.principal_pk(sub), K.client_of_sk(), consistent=True)
+            if cur is not None:
+                if cur.get("client_id") == cid:
+                    return self._client_member_dto(cur)  # idempotent
+                raise Conflict(CL.CLIENT_MEMBER_TAKEN)
+            now = _now_iso()
+            link = {"PK": K.principal_pk(sub), "SK": K.client_of_sk(),
+                    "type": "client_of", "principal_sub": sub, "client_id": cid,
+                    "created_at": now}
+            member = {"PK": K.client_pk(cid), "SK": K.client_member_sk(sub),
+                      "type": "client_member", "principal_sub": sub,
+                      "client_id": cid, "created_at": now}
+            actions = [
+                {"Put": {"TableName": self.table_name,
+                         "Item": _serialize_for_txn(link),
+                         "ConditionExpression": "attribute_not_exists(PK)"}},
+                {"Put": {"TableName": self.table_name,
+                         "Item": _serialize_for_txn(member)}},
+                # Atomic against archive_client (Postgres: FOR SHARE).
+                {"ConditionCheck": {
+                    "TableName": self.table_name,
+                    "Key": {"PK": _ser.serialize(K.client_pk(cid)),
+                            "SK": _ser.serialize(K.client_sk())},
+                    "ConditionExpression":
+                        "attribute_exists(PK) AND attribute_not_exists(#arc)",
+                    "ExpressionAttributeNames": {"#arc": "archived_at"}}},
+            ]
+            try:
+                self._transact_raw(actions)
+                return self._client_member_dto(link)
+            except Conflict as exc:
+                reasons = getattr(exc, "cancellation_reasons", None) or []
+                if len(reasons) > 2 and (reasons[2] or {}).get("Code") == _CCF:
+                    raise NotFound(CL.CLIENT_NOT_FOUND) from None
+                if not _member_txn_retryable(reasons):
+                    raise self._client_unavailable(None) from None
+                continue  # a racing link (index 0) or a txn conflict: re-read
+            except (BackendUnavailable, ClientError, BotoCoreError):
+                raise self._client_unavailable(None) from None
+        raise Conflict(CL.CLIENT_MEMBER_BUSY)
+
+    def remove_client_member(self, client_id: str, principal_sub: str) -> None:
+        sub = CL.parse_member_sub(principal_sub)
+        cid = CL.parse_client_id(client_id)
+        for attempt in range(_CLIENT_ATTACH_ATTEMPTS):
+            if attempt:
+                _txn_backoff(attempt)
+            cur = self._get(K.principal_pk(sub), K.client_of_sk(), consistent=True)
+            if cur is None or cur.get("client_id") != cid:
+                return  # idempotent: not linked to THIS client
+            actions = [
+                {"Delete": {
+                    "TableName": self.table_name,
+                    "Key": {"PK": _ser.serialize(K.principal_pk(sub)),
+                            "SK": _ser.serialize(K.client_of_sk())},
+                    "ConditionExpression": "#cid = :cid",
+                    "ExpressionAttributeNames": {"#cid": "client_id"},
+                    "ExpressionAttributeValues": {":cid": _ser.serialize(cid)}}},
+                {"Delete": {
+                    "TableName": self.table_name,
+                    "Key": {"PK": _ser.serialize(K.client_pk(cid)),
+                            "SK": _ser.serialize(K.client_member_sk(sub))}}},
+            ]
+            try:
+                self._transact_raw(actions)
+                return
+            except Conflict as exc:
+                if not _member_txn_retryable(
+                        getattr(exc, "cancellation_reasons", None) or []):
+                    raise self._client_unavailable(None) from None
+                continue  # re-read: already gone, relinked, or a txn conflict
+            except (BackendUnavailable, ClientError, BotoCoreError):
+                raise self._client_unavailable(None) from None
+        raise Conflict(CL.CLIENT_MEMBER_BUSY)
+
+    def get_client_member(self, principal_sub: str) -> ClientMemberDTO | None:
+        try:
+            sub = CL.parse_member_sub(principal_sub)
+        except InvalidInput:
+            return None
+        it = self._get(K.principal_pk(sub), K.client_of_sk(), consistent=True)
+        return None if it is None else self._client_member_dto(it)
+
+    def list_client_members(self, client_id: str) -> list[ClientMemberDTO]:
+        cid = CL.parse_client_id(client_id)
+        rows = self._query(
+            KeyConditionExpression=Key("PK").eq(K.client_pk(cid))
+            & Key("SK").begins_with(K.client_member_prefix()),
+            ConsistentRead=True)
+        return CL.sort_client_members(self._client_member_dto(r) for r in rows
+                                      if r.get("type") == "client_member")
+
+    def client_attached(self, slug: str, client_id: str) -> bool:
+        try:
+            cid = CL.parse_client_id(client_id)
+        except NotFound:
+            return False
+        meta = self._get(K.pk(slug), K.project_sk(), consistent=True)
+        if meta is None:
+            return False
+        # Stranded attachments (another project's public_id) are not attached;
+        # a detaching-marked one still is, as on Postgres until detach commits.
+        return self._attachment(slug, cid, meta["public_id"]) is not None
 
     # ----- agents ------------------------------------------------------ #
     def _agent_dto(self, slug, it) -> AgentDTO:
@@ -6358,6 +6485,15 @@ def _idem_part_sk(endpoint: str, key: str, n: int) -> str:
 def _bin(v):
     """Raw bytes of a read Binary attribute (boto3 returns ``Binary``)."""
     return v.value if isinstance(v, Binary) else v
+
+
+def _member_txn_retryable(reasons) -> bool:
+    """ACCESS-5: retry a cancelled client-member transaction only for a failed
+    condition or a transaction conflict. Throttling, validation or item-size
+    reasons are a backend problem (503), not contention (409 BUSY). No reasons
+    at all (a bare ConditionalCheckFailedException) counts as a condition."""
+    codes = {(r or {}).get("Code") for r in reasons} - {None, "None"}
+    return codes <= {_CCF, "TransactionConflict"}
 
 
 def _txn_backoff(attempt: int) -> None:

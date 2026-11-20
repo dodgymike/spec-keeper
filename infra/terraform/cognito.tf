@@ -400,6 +400,24 @@ resource "aws_cognito_user_group" "humans" {
   description  = "Human marker (staff/managers/clients). Grants no permission; read by caller_is_human()."
 }
 
+# The CLIENT principal group (ACCESS-5, decision H2). Like `humans`, a SEPARATE
+# resource that grants NO permission (app/config.py AUTH_GROUP_CLIENT is not in
+# the group->permission map), creatable on its own with
+#   terraform apply -target='aws_cognito_user_group.clients'
+# A token carrying it is CONFINED server-side to app.helpers.CLIENT_ALLOWED_ENDPOINTS:
+# every other route answers 404, whatever other groups or project memberships
+# the user has. A client user's project visibility comes only from the
+# client_members link plus the client's project attachments. Precedence 110
+# sorts it after every other group; no IAM role, so it never influences
+# cognito:preferred_role. The name must match AUTH_GROUP_CLIENT (default
+# spec-clients; the Lambda sets no override).
+resource "aws_cognito_user_group" "clients" {
+  name         = "spec-clients"
+  user_pool_id = aws_cognito_user_pool.this.id
+  precedence   = 110
+  description  = "Client principals (lookhere portal). Grants no permission; confined to the client route allow-list."
+}
+
 # ---------------------------------------------------------------------------
 # AGENT app client — single PUBLIC client (no secret) shared by all agent users.
 # USER_PASSWORD / SRP / REFRESH auth only. NO OAuth/hosted-UI flows, NO

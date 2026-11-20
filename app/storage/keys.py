@@ -268,6 +268,25 @@ def project_client_prefix() -> str:
     return "PCLIENT#"
 
 
+# Client users (ACCESS-5; BOARDS_DEEPDIVE.md §10). The AUTHORITATIVE lookup
+# "which client is this principal" is ONE item in the per-principal partition,
+# ``PK=PRINCIPAL#<sub>, SK=CLIENTOF`` (never under any ``P#``), whose
+# ``attribute_not_exists(PK)`` put makes "one client per principal" a condition.
+# The per-client listing is ``PK=CLIENT#<id>, SK=CMEMBER#<sub>``, written in the
+# same TransactWriteItems. ``CMEMBER#`` shares no prefix with any other SK under
+# ``CLIENT#<id>`` (``META``, ``RATE#``, ``AUDIT#``).
+def client_of_sk() -> str:
+    return "CLIENTOF"
+
+
+def client_member_sk(sub: str) -> str:
+    return f"CMEMBER#{require_principal_sub(sub)}"
+
+
+def client_member_prefix() -> str:
+    return "CMEMBER#"
+
+
 # Time entries and running timers (TIME-2; BOARDS_DEEPDIVE.md §7.1-§7.2).
 #
 # * The ENTRY lives at ``PK=P#<slug>, SK=TE#<entry_id>``. It is OUTSIDE the

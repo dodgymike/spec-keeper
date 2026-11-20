@@ -926,6 +926,38 @@ class ProjectClient(Base):
     )
 
 
+class ClientMember(Base):
+    """A client USER linked to a Client (ACCESS-5; ``BOARDS_DEEPDIVE.md`` §6.2, §10).
+
+    ``principal_sub`` is the verified Cognito ``sub`` of a principal in the
+    ``spec-clients`` group (``AUTH_GROUP_CLIENT``). It is the primary key, so a
+    principal belongs to AT MOST ONE client. A client principal's project
+    visibility comes only from this link plus ``project_clients``, never from a
+    project membership (``helpers.client_can_see_project``), and only while the
+    client is not archived.
+
+    ``client_id`` is ON DELETE RESTRICT: clients are archived, never hard-deleted.
+    DynamoDB twin: ``PK=PRINCIPAL#<sub>, SK=CLIENTOF`` (the authoritative lookup)
+    plus ``PK=CLIENT#<id>, SK=CMEMBER#<sub>`` (the per-client listing), written
+    together in one ``TransactWriteItems``."""
+
+    __tablename__ = "client_members"
+    __table_args__ = (
+        Index("ix_client_members_client", "client_id"),
+        CheckConstraint("principal_sub <> '' AND strpos(principal_sub, '#') = 0 "
+                        "AND char_length(principal_sub) <= 256",
+                        name="ck_client_members_principal"),
+    )
+
+    principal_sub: Mapped[str] = mapped_column(sa.Text, primary_key=True)
+    client_id: Mapped[int] = mapped_column(
+        ForeignKey("clients.id", ondelete="RESTRICT"), nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), default=utcnow, nullable=False
+    )
+
+
 #: How an entry's current bounds were set (TIME-2; ``BOARDS_DEEPDIVE.md`` §7.1):
 #: ``manual`` = started by the person, ``auto`` = started by a status change
 #: (H10), ``edit`` = created or edited by hand, ``cap`` = closed by the

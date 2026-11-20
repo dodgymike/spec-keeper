@@ -10,7 +10,7 @@ import re
 import unicodedata
 import uuid
 
-from .errors import NotFound
+from .errors import InvalidInput, NotFound
 
 #: The ONE message for an unknown, unattached, archived-on-attach, stranded or
 #: malformed client id. It never names the id (no existence oracle).
@@ -26,6 +26,12 @@ CLIENT_DETACH_BUSY = ("Client attachment was changed by a concurrent request; "
 #: re-runs the check against the new attachments.
 CLIENT_ATTACH_CHANGED = ("Client attachments changed during the currency "
                          "update; retry.")
+
+#: ACCESS-5: a principal can be linked to one client only; re-linking it to
+#: another needs the old link removed first (never a silent move).
+CLIENT_MEMBER_TAKEN = "Principal is already linked to another client."
+#: DynamoDB only, after its retry budget: the link kept changing underneath.
+CLIENT_MEMBER_BUSY = "Client membership was changed by a concurrent request; retry."
 
 #: The ONE attribute name an override is stored under on a DynamoDB project
 #: META / EPIC / TASK item. The detach reference check reads exactly this; CLIENT-4
@@ -104,3 +110,18 @@ def parse_client_id(v) -> str:
         except (ValueError, AttributeError, TypeError):
             pass
     raise NotFound(CLIENT_NOT_FOUND)
+
+
+def parse_member_sub(v) -> str:
+    """A client user's principal: the same rule as ``keys.require_principal_sub``
+    (and the Postgres ``ck_client_members_principal``), so both backends refuse
+    the same values with ``InvalidInput`` (422) rather than a key or CHECK error."""
+    from .keys import require_principal_sub
+    try:
+        return require_principal_sub(v)
+    except ValueError as exc:
+        raise InvalidInput(str(exc)) from None
+
+
+def sort_client_members(dtos) -> list:
+    return sorted(dtos, key=lambda d: d.principal_sub)
