@@ -10152,3 +10152,48 @@ two lines after the gates.
   rules), 058d6670 (P2, tripwire deliberate-bypass gaps). Reviewer P3s not filed: `_SCHEMA_BOOKKEEPING` needs
   `__firstlineno__`/`__static_attributes__`/`__annotations__` at a Python 3.13 upgrade (fails closed); `_superseded`
   assumes no gated schema outside `app.schemas`.
+## 2026-11-20 — feature-runner: BILLING-4 report aggregation tuples on both backends (task 60e5d3e7-30f2-439b-8d4c-5be8696f7735)
+
+- Branch `agent/billing-4-report-tuples` (worktree `/mnt/sdb4/mike/mike/source/fr-billing4/wt`), from `main` @ 88f812c,
+  rebased ONCE onto `main` @ cf96311 (4410e910 money-field marker; no conflicts). Commits after the rebase (gates
+  reviewed the pre-rebase shas in brackets): 72cd03a [253b297] implementation + tests, 2b3b8d8 [cf4a704] gate
+  fixes, 539f552 [029ff3a] DECISIONS + BOARDS_DEEPDIVE pointers, 5a074df [f91f40e] final edit (re-created task
+  history, Postgres step-5 re-read, BatchGet backoff), and this entry.
+- Surface (storage only, read-only): `StorageBackend.report_tuples(slug, *, start, end, include, principal_sub, now,
+  budget) -> list[ReportTupleDTO]` on both adapters; shared rules `app/storage/report.py` (`check_range`,
+  `check_include`, `Budget`, `build`, `totals`, `entry_lookback`, `MAX_SOURCE_ITEMS = 20_000`); `ReportTupleDTO`
+  (`app/storage/dto.py`); `ReportTooLarge(InvalidInput)` -> 422 (`app/storage/errors.py`). No migration, no
+  reservation, no route.
+- Chain: spec-keeper (claim by PATCH todo -> in_progress owner feature-runner, v6; follow-ups; complete);
+  implementer + test-engineer = feature-runner (no separate agents: the five gates each re-ran
+  tests/test_report_aggregation.py independently on their own Postgres DB and DynamoDB Local port, and
+  reliability-reviewer wrote an independent probe); reviewer, security, data-reviewer, performance-reviewer,
+  reliability-reviewer (concurrently); documentation.
+  - Round 1 on 253b297: reviewer APPROVE (P2s), security APPROVE (P2s), data-reviewer CHANGES-REQUESTED (P1 torn
+    read double count, P1 GSI1 lag misattribution, P1 dangling epic_key), reliability-reviewer CHANGES-REQUESTED (P1
+    torn read), performance-reviewer CHANGES-REQUESTED (P0 50k bound times out the 512 MB Lambda; P1 unbounded
+    interval read; P1 shared budget).
+  - Round 2 on 029ff3a: reviewer, security, data-reviewer, performance-reviewer APPROVE; reliability-reviewer
+    CHANGES-REQUESTED (P1: delete then re-import under the same public id dropped all closed status history,
+    reproduced on both backends; data-reviewer had raised the same as a P2).
+  - Final edit f91f40e: reliability-reviewer APPROVE (probe passes on both backends), data-reviewer APPROVE,
+    reviewer APPROVE, security APPROVE, performance-reviewer APPROVE. Every CHANGES-REQUESTED was re-verified by
+    the gate that raised it, on the final code.
+- Tests: tests/test_report_aggregation.py 56 tests: 54 passed, 2 skipped (TEST_BACKENDS=postgres,dynamodb; the skips are
+  the two DynamoDB-only tests on the Postgres param). Full suite on both backends (own Postgres DB + own DynamoDB Local on 127.0.0.1) at f91f40e: 3314 passed, 289 skipped, 0 failed (26 min). Postgres step-5 found-task path has no test (data-reviewer P2, reviewer P3): a mid-read task create is hard to stage; folded into 4f9d0db3.
+- Consumer surface: no route, status code on the wire, response field, request parameter, header, env var or CLI
+  flag (BILLING-5 builds the reports endpoint). The consumer is the BILLING-5 implementer: `app/storage/base.py`,
+  pre-existing `StorageBackend` Protocol between the "status intervals" and "audit log (ACCESS-2)" blocks, added the
+  block headed "# --- report tuples (BILLING-4) ---" with `report_tuples` and its money-guard rules; plus
+  `BOARDS_DEEPDIVE.md` §4 interval layout, §8.2 "Cross-project reports", the endpoint-sketch limits and "Estimated
+  cost": "As built in BILLING-4 (2026-11-20)" pointers; and an obligations note posted on BILLING-5 (01cc80db).
+- Decision: DECISIONS.md 2026-11-20 BILLING-4 entry (slices not per-task sums; status time has no person; raw
+  overrides + current-state attribution; 20k CPU-sized bound; bounded reads; lookback limit; torn-read rule).
+- Follow-ups filed: 0a1b557d-d805-4a5a-b467-afd02bc54131 (TIME: cap finished entry span at the lookback, P1, blocks
+  BILLING-5), faffc225-1914-4076-8749-902573a4f599 (deleted-task client attribution, P1, blocks BILLING-5),
+  061273c8-9b2b-4d77-a12c-d456dfeffa12 (BILLING-5 design: read only referenced tasks, P1, blocks BILLING-5),
+  e99c8ccd-4c14-4589-8149-8c1fbdd7ba14 (bound the interval read by rows scanned, P2),
+  4f9d0db3-8dd3-435e-a786-22d3a09b9534 (harden the report task re-read: requested-key budget, deadline, re-run
+  the interval read after it, Postgres found-task test, P2), d29d89be-f799-40e5-b6e2-7eab1667ecce (DynamoDB
+  import_doc dangling epic_key parity, P1), 9be0e876-4f46-4414-8c6a-8d404b49e603 (effective_client_id via
+  CL.effective_client_id after CLIENT-4, P2).

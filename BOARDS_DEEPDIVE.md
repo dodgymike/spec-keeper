@@ -132,7 +132,9 @@ That gives:
   `tasks.status_seconds JSONB`.
 - **DynamoDB:** `PK=P#<slug>, SK=STINT#<left_at>#<task_pubid>#<uid>`, deliberately **outside `TASK#`** (see the §2
   layout row). There is no TTL. A report query is `SK BETWEEN STINT#<from> AND STINT#<to + MAX_INTERVAL>`, clipped to
-  the range afterwards. Open intervals come from the task items the report already reads. Per-task history uses GSI1
+  the range afterwards. **As built in BILLING-4 (2026-11-20)** there is no `to + MAX_INTERVAL` bound (an interval has
+  no maximum length): the read is `SK BETWEEN STINT#<from> AND` the end of the `STINT#` collection, `ConsistentRead`,
+  with a `FilterExpression` on `entered_at < to` (`app/storage/report.py`). Open intervals come from the task items the report already reads. Per-task history uses GSI1
   with `GSI1PK=P#<slug>#STTASK#<pubid>`, sorted by `entered_at`. GSI1 projects ALL (`dynamodb.tf:131`), so this needs
   no new GSI, and the prefix cannot collide with the `#ST#` claim keys. data-reviewer must confirm that.
 
@@ -402,7 +404,10 @@ so the backends cannot round differently.
 
 **Cross-project reports:**
 - the caller's projects come from GSI6 (membership) or, for managers, the project list;
-- then two Queries per project, run through a small thread pool;
+- then two Queries per project, run through a small thread pool; **as built in BILLING-4 (2026-11-20)** a project's
+  `report_tuples` makes more than two reads (epics, one GSI1 Query per task status, entries, intervals, plus a
+  consistent re-read of missing tasks), see `app/storage/report.py`; one shared `report.Budget` bounds the whole
+  request, and a boto3 resource must not be shared across the threads;
 - **never a Scan.**
 
 **Endpoint sketch:**
@@ -421,6 +426,12 @@ GET /api/v1/projects/{slug}/reports    and    GET /api/v1/reports   (cross-proje
   404 for clients/out-of-scope (oracle-safe);  403 never leaks existence
 ```
 
+**As built in BILLING-4 (2026-11-20):** the source-item bound is `report.MAX_SOURCE_ITEMS = 20_000`, not 200k (200k is
+unreachable on the 512 MB Lambda, ~45 s of parse). It counts epics, tasks, entries and overlapping intervals, and
+every report reads all of a project's tasks. The storage method raises `ReportTooLarge` (422, `code`
+`report_too_large`) and never a partial list; the route must put `code` on the wire. Only `tracked` and `status` exist
+as `include` kinds so far. See `app/storage/report.py`.
+
 - **Who sees what:**
   - `billing` callers see everything.
   - Staff see only their own `tracked_seconds`, with no money (the `principal` filter is forced to themselves).
@@ -435,7 +446,9 @@ GET /api/v1/projects/{slug}/reports    and    GET /api/v1/reports   (cross-proje
   - response bytes per `group_by`.
 
   Add a materialised summary only if p95 exceeds about 2 s.
-- **Estimated cost:** about 150 RCU per 90-day project report, fractions of a cent (H).
+- **Estimated cost:** about 150 RCU per 90-day project report, fractions of a cent (H). *(As built in BILLING-4
+  (2026-11-20): not measured, and low. Every report reads all of the project's task items and a consistent range of
+  intervals, so cost scales with task count and the 20k source-item bound, not only the date range.)*
 
 ## 9. Telemetry contract requirements (for the orchestrator to negotiate; NOT a contract)
 

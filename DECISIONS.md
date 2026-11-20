@@ -4001,3 +4001,35 @@ checked. CLIENT-3 hand-rolled that promise for `portal_settings`. Task 4410e910-
   documented as places money must not go, and filed as follow-ups for BILLING-2/3.
 - **`portal_settings` migrated to the marker**; its three allow-list entries are gone. Observable
   behaviour is unchanged (`tests/test_clients_api.py::test_portal_settings_only_for_billing`).
+
+## 2026-11-20 — BILLING-4: report tuples are clipped slices from bounded reads, with one shared rule set (task 60e5d3e7-30f2-439b-8d4c-5be8696f7735)
+
+`StorageBackend.report_tuples(slug, start, end, include, principal_sub, now, budget)` on both adapters; every rule
+lives in `app/storage/report.py`, so the adapters only read. Decisions that sharpen `BOARDS_DEEPDIVE.md` §8.2:
+
+- **One tuple per source SLICE, not per task.** Each time entry, closed interval and open interval yields one
+  `ReportTupleDTO` clipped to `[start, end)` with its own `start`/`end`/`seconds`, so BILLING-3 can price a slice at
+  its own time (H6 effective-dated rates). `report.totals(by=...)` is the one grouping. Seconds are floored once per
+  slice; zero-second slices are dropped.
+- **Status time has no person.** `principal_sub` is `None` on status tuples (time-in-status is the task's; the
+  interval actor is per-person data, STATUSLOG-3). The single-person collapse (an `in_progress` slice equals the
+  mover's auto-timer) is written into the contract for BILLING-5 and the portal (security).
+- **Effective client without CLIENT-4.** Tuples carry the RAW task/epic/project client overrides as stored at read
+  time plus `effective_client_id` (`task ?? epic ?? project`). Attribution is current-state, not as-of. A deleted
+  task's slices carry `task_exists=False` and lose the task's override; BILLING-5 must not price them against a
+  client until that is fixed (follow-up faffc225-1914-4076-8749-902573a4f599, blocks BILLING-5). An `epic_key` naming no epic reads as `None` on both backends.
+- **The read bound is CPU, not memory.** `MAX_SOURCE_ITEMS = 20_000` matched rows (epics + tasks + entries +
+  overlapping intervals), not §8.2's 200k: at 512 MB (~0.29 vCPU) botocore parses ~214 µs/item (performance-reviewer,
+  measured), so 50k would time out before it could 422. Past the bound: `ReportTooLarge` (422), never a partial
+  list. A cross-project report shares one thread-safe `report.Budget`.
+- **Bounded reads, no Scan.** Entries by START time in `[start - max(TIMER_MAX_HOURS, 7 d), end)`; closed intervals
+  with `left_at >= start AND entered_at < end` (no maximum interval length exists, so `left_at` is unbounded above,
+  as STATUSLOG-1 chose; the `entered_at` filter keeps old narrow reports cheap); tasks through the GSI1 status
+  partitions on DynamoDB (task items only, not notes). Every report still reads all of a project's tasks.
+- **Known limit: entries longer than the lookback.** A finished entry (hand-entered, or stretched by PATCH) that
+  started before the lookback is not read and is undercounted. A write-side span cap is filed (0a1b557d-d805-4a5a-b467-afd02bc54131) and
+  blocks BILLING-5 from billing.
+- **Torn reads are resolved in shared code.** The task read is the snapshot: a closed interval with `task_version >=`
+  the task's read version is dropped (its time is inside the open slice). Intervals are read last, `ConsistentRead`
+  on DynamoDB; tasks GSI1 missed are re-read by key, consistently. The result is still eventually consistent: open
+  slices are provisional and invoicing must price closed slices only and re-run.

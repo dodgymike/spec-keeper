@@ -14,6 +14,8 @@ per type so status codes stay identical across backends:
       MemberChanged     -> 409   (2484f2cf: the membership changed between the route's read and its write)
     VersionConflict     -> 412   (optimistic-lock / If-Match mismatch)
     InvalidInput        -> 422   (TIME-3: a value the storage layer refuses, e.g. a non-conforming project slug)
+      ReportTooLarge    -> 422   (BILLING-4: a report read would exceed its source-item bound; ``code`` is
+                                  for the route to send: the generic 422 handler does not put it on the wire)
     NotPermitted        -> 403   (TIME-3: the actor may not do this at all, e.g. an agent starting a timer)
     BackendUnavailable  -> 503   (Postgres down / DynamoDB throttle after retries)
 
@@ -272,6 +274,15 @@ class MemberChanged(Conflict):
 class InvalidInput(StorageError):
     """TIME-3: a value the storage layer refuses (-> 422). The message is safe
     to return to the caller verbatim."""
+
+
+class ReportTooLarge(InvalidInput):
+    """BILLING-4: a report's range reads would exceed
+    ``report.MAX_SOURCE_ITEMS`` (-> 422 through the ``InvalidInput`` handler).
+    Raised instead of returning a partial result: a truncated report would
+    silently under-bill. The caller narrows the date range."""
+
+    code = "report_too_large"
 
 
 class NotPermitted(StorageError):

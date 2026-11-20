@@ -262,6 +262,69 @@ class StatusIntervalDTO:
 
 
 @dataclass(frozen=True)
+class ReportTupleDTO:
+    """One clipped slice of time for a report (BILLING-4), built by the shared
+    ``app/storage/report.py`` from both adapters' range reads, so the two
+    backends return identical lists.
+
+    ``kind`` is ``"tracked"`` (a person's time entry; ``principal_sub`` set,
+    ``status`` ``None``) or ``"status"`` (a task's time in ``status``;
+    ``principal_sub`` always ``None``: time-in-status is the task's, not a
+    person's). ``start``/``end`` are aware UTC, already clipped to the report
+    range ``[start, end)``; ``seconds`` is that span in whole seconds (floored
+    once per slice, never 0). One tuple per source item (time entry, closed
+    interval, or the task's open interval), so later code can price each slice
+    at its own time (H6 effective-dated rates; a slice that crosses a rate
+    change is BILLING-3's to split) and group however it needs
+    (``report.totals``). ``open`` is True when the source is still running at
+    the read's ``now`` (a timer under the cap, or the task's current status):
+    its unclipped end is ``now``, so a later read can grow it. Open slices
+    are provisional: invoicing prices closed slices only.
+
+    Effective client (CLIENT-4's rule, computed on read and never stored):
+    ``task_client_id ?? epic_client_id ?? project_client_id`` -- the
+    ``effective_client_id`` property. These are the RAW client ``public_id``
+    overrides as stored at READ time (current state, not as-of the work:
+    re-running last month after a reassignment moves the time to the new
+    client). Resolve them against the project's live attachments before
+    scoping anything by client. ``epic_key`` is ``None`` when it names no
+    existing epic. ``task_exists`` is False when the task has been deleted:
+    then ``task_client_id`` is ``None`` and ``epic_key`` is the interval's
+    snapshot (status) or ``None`` (tracked), so ``effective_client_id`` may
+    fall back to the project's client although the task had its own.
+    BILLING-5 must not price such a slice against a client until that
+    attribution is fixed (follow-up).
+
+    Money-adjacent (H1, ACCESS-11, H3): a tracked tuple is a person's time.
+    Serve tuples only behind ``require_project_billing``, or for staff with
+    ``principal_sub`` forced to their own verified sub and ``include=
+    {"tracked"}``. A client (portal) surface may only show totals grouped by
+    client/project/epic/task, never by principal, and only when the client's
+    ``show_hours`` is set. Status tuples carry no person, but an
+    ``in_progress`` slice equals the mover's TIME-5 auto-timer on a task one
+    person works alone (the STATUSLOG-3 single-person collapse): serve status
+    slices to a non-billing caller only at the level STATUSLOG-3 allows."""
+    project: str
+    kind: str
+    task_pubid: str
+    epic_key: str | None
+    principal_sub: str | None
+    status: str | None
+    start: datetime
+    end: datetime
+    seconds: int
+    open: bool
+    task_exists: bool
+    task_client_id: str | None
+    epic_client_id: str | None
+    project_client_id: str | None
+
+    @property
+    def effective_client_id(self) -> str | None:
+        return self.task_client_id or self.epic_client_id or self.project_client_id
+
+
+@dataclass(frozen=True)
 class AuditEntryDTO:
     """One append-only audit entry (ACCESS-2). Exactly one of ``project`` (the
     owning project's slug) and ``client_id`` (a client ``public_id``) is set.

@@ -58,6 +58,7 @@ from . import clients as CL
 from . import keys as K
 from . import locks as L
 from . import reopen as RO
+from . import report as RP
 from . import status_clock as SC
 from . import timers as T
 from .base import (
@@ -1984,6 +1985,151 @@ class DynamoBackend:
         return [self._interval_dto(r) for r in rows
                 if r.get("type") == "status_interval"
                 and r.get("project_public_id") == meta.get("public_id")]
+
+    # ----- report tuples (BILLING-4; contract on StorageBackend, rules: report)
+    #: Attributes a report reads off a task item (aliased: ``type``, ``status``
+    #: and ``version`` are reserved words; the client attribute is CLIENT_ATTR).
+    _RPT_TASK_PROJ = ("#t, public_id, #s, epic_key, #c, status_entered_at, "
+                      "status_entered_status, #v")
+    _RPT_TASK_NAMES = {"#t": "type", "#s": "status", "#c": CL.CLIENT_ATTR,
+                       "#v": "version"}
+    #: BatchGetItem rounds before unprocessed keys fail the report closed.
+    _RPT_BATCH_ATTEMPTS = 5
+
+    def _rpt_task_src(self, r):
+        return RP.TaskSrc(
+            task_pubid=r["public_id"], epic_key=r.get("epic_key"),
+            client_id=str(r[CL.CLIENT_ATTR]) if r.get(CL.CLIENT_ATTR) else None,
+            status=r["status"],
+            open_since=SC.read_clock(r["status"], r.get("status_entered_at"),
+                                     r.get("status_entered_status"), None)[0],
+            version=int(_pyify(r.get("version", 1))))
+
+    def _rpt_tasks_by_key(self, slug: str, pubids, budget) -> list:
+        """Task items by key with ConsistentRead (the GSI1 read can miss a
+        task mid-move). Absent keys are deleted tasks. Unprocessed keys are
+        retried a bounded number of times, then the report fails closed (503)
+        rather than misattribute a live task as deleted."""
+        found = []
+        keys = [{"PK": K.pk(slug), "SK": K.task_sk(p)} for p in sorted(pubids)]
+        for i in range(0, len(keys), 100):
+            pending = keys[i:i + 100]
+            for attempt in range(self._RPT_BATCH_ATTEMPTS):
+                if attempt:  # UnprocessedKeys: back off (capped, jittered)
+                    time.sleep(random.uniform(0, min(1.0, 0.05 * 2 ** attempt)))
+                try:
+                    resp = self._resource.batch_get_item(RequestItems={
+                        self.table_name: {
+                            "Keys": pending, "ConsistentRead": True,
+                            "ProjectionExpression": self._RPT_TASK_PROJ,
+                            "ExpressionAttributeNames": self._RPT_TASK_NAMES}})
+                except (ClientError, BotoCoreError) as exc:  # pragma: no cover
+                    raise BackendUnavailable(str(exc)) from exc
+                rows = resp.get("Responses", {}).get(self.table_name, [])
+                budget.take(len(rows), project=slug)
+                found.extend(r for r in rows if r.get("type") == "task")
+                pending = (resp.get("UnprocessedKeys", {})
+                           .get(self.table_name, {}).get("Keys", []))
+                if not pending:
+                    break
+            else:
+                raise BackendUnavailable("report: task reads were throttled; retry.")
+        return [self._rpt_task_src(r) for r in found]
+
+    def report_tuples(self, slug: str, *, start, end, include=None,
+                      principal_sub=None, now=None, budget=None) -> list:
+        meta = self._te_meta(slug)
+        pid = meta.get("public_id")
+        start, end = RP.check_range(start, end)
+        inc = RP.check_include(include)
+        sub = T.require_principal(principal_sub) if principal_sub is not None else None
+        at = T.aware(now) if now is not None else T.now()
+        budget = budget if budget is not None else RP.Budget()
+
+        def bounded(**kwargs):
+            # Every item a Query returns counts, so the bound is on what is
+            # read and matched, as on Postgres.
+            rows = self._query(max_items=budget.remaining, **kwargs)
+            budget.take(len(rows), project=slug)
+            return rows
+
+        # 1. Epics (the FilterExpression drops epic notes before they count).
+        epic_keys, epic_clients = set(), {}
+        for r in bounded(
+                KeyConditionExpression=Key("PK").eq(K.pk(slug))
+                & Key("SK").begins_with("EPIC#"),
+                FilterExpression=Attr("type").eq("epic"),
+                ProjectionExpression="#t, #k, #c",
+                ExpressionAttributeNames={"#t": "type", "#k": "key",
+                                          "#c": CL.CLIENT_ATTR}):
+            if r.get("type") != "epic":
+                continue
+            epic_keys.add(r["key"])
+            if r.get(CL.CLIENT_ATTR):
+                epic_clients[r["key"]] = str(r[CL.CLIENT_ATTR])
+        # 2. Tasks through their GSI1 status partitions: task items only,
+        # never the notes/commits/relations that share the TASK# prefix.
+        tasks = []
+        for st in TaskStatus:
+            for r in bounded(
+                    IndexName=K.GSI1,
+                    KeyConditionExpression=Key("GSI1PK").eq(K.gsi1_status_pk(slug, st.value)),
+                    ProjectionExpression=self._RPT_TASK_PROJ,
+                    ExpressionAttributeNames=self._RPT_TASK_NAMES):
+                if r.get("type") == "task" and r.get("status") == st.value:
+                    tasks.append(self._rpt_task_src(r))
+        # 3. Entries by start time: "<ts>#<id>" > "<ts>", so started_at < end.
+        entries = []
+        if RP.KIND_TRACKED in inc:
+            lo = K.interval_ts(start - RP.entry_lookback())
+            hi = K.interval_ts(end)
+            proj = {"ProjectionExpression": ("#t, project_public_id, public_id, "
+                                             "task_pubid, principal_sub, "
+                                             "started_at, ended_at"),
+                    "ExpressionAttributeNames": {"#t": "type"}}
+            if sub is not None:
+                rows = bounded(IndexName=K.GSI2, KeyConditionExpression=Key("GSI2PK").eq(
+                    K.gsi2_time_user_pk(slug, sub)) & Key("GSI2SK").between(lo, hi), **proj)
+            else:
+                rows = bounded(IndexName=K.GSI4, KeyConditionExpression=Key("GSI4PK").eq(
+                    K.gsi4_feed_pk(slug, K.FEED_TIME_ENTRY))
+                    & Key("GSI4SK").between(lo, hi), **proj)
+            entries = [RP.EntrySrc(r["public_id"], r["task_pubid"], r["principal_sub"],
+                                   _dt(r["started_at"]), _dt(r.get("ended_at")))
+                       for r in rows
+                       if r.get("type") == "time_entry"
+                       and r.get("project_public_id") == pid
+                       and (sub is None or r.get("principal_sub") == sub)]
+        # 4. Overlapping closed intervals, LAST and strongly consistent, so a
+        # change the task read already saw is here too.
+        intervals = []
+        if RP.KIND_STATUS in inc:
+            rows = bounded(
+                KeyConditionExpression=Key("PK").eq(K.pk(slug)) & Key("SK").between(
+                    K.status_interval_range(start, start)[0],
+                    K.status_interval_prefix() + "~"),
+                FilterExpression=Attr("entered_at").lt(K.interval_ts(end)),
+                ConsistentRead=True,
+                ProjectionExpression=("#t, project_public_id, task_pubid, epic_key, "
+                                      "#s, entered_at, left_at, task_version"),
+                ExpressionAttributeNames={"#t": "type", "#s": "status"})
+            intervals = [RP.IntervalSrc(r["task_pubid"], r.get("epic_key"), r["status"],
+                                        _dt(r["entered_at"]), _dt(r["left_at"]),
+                                        int(_pyify(r["task_version"])))
+                         for r in rows
+                         if r.get("type") == "status_interval"
+                         and r.get("project_public_id") == pid]
+        # 5. Tasks the reads name that GSI1 did not return: re-read by key.
+        have = {t.task_pubid for t in tasks}
+        missing = {x.task_pubid for x in (*entries, *intervals)
+                   if x.task_pubid not in have and SC.is_trackable(x.task_pubid)}
+        if missing:
+            tasks.extend(self._rpt_tasks_by_key(slug, missing, budget))
+        return RP.build(slug, project_client_id=(str(meta[CL.CLIENT_ATTR])
+                                                 if meta.get(CL.CLIENT_ATTR) else None),
+                        epic_clients=epic_clients, epic_keys=epic_keys, tasks=tasks,
+                        entries=entries, intervals=intervals,
+                        start=start, end=end, now=at, include=inc)
 
     # ----- time entries and running timers (TIME-3) --------------------- #
     # Contract: base.py "time entries and running timers"; shared rules:
