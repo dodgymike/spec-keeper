@@ -10474,6 +10474,57 @@ vitest **500/500** (21 files), then `npm run build`.
 - `/readyz` **200**
 - `/openapi.json` **200** (73 paths, was 72; the new one is `status-history`; both task schemas carry
   `status_entered_at`/`status_seconds`)
+## 2026-11-20 — deploy-coordinator: production wave 18 (Boards wave 11) — `main` @ `9a40806` → API Lambda only (no SPA)
+
+**Authorisation.** Explicit user instruction (a deploy at the end of each Boards wave), relayed by the
+orchestrator. Scope: the app Lambda only (`-target=aws_lambda_function.app`). The reaper stays excluded (still
+undecided), and so does `aws_cognito_user_group.clients` (its pre-check `aece19bb` has not run).
+
+**What shipped (`88f812c..9a40806a266b1dceb7b3bd95d2bda109375ae1f2`).**
+- `4410e910`: the field-level money marker (`x-money`, `BillingGatedSchema`). Marked response fields are stripped
+  for a caller without billing. CLIENT-3 `portal_settings` uses it. Live OpenAPI marks
+  `ProjectClientOut.portal_settings` and `ClientPortalSettingsOut.show_hours`/`show_amounts` with `x-money: true`.
+- BILLING-4 (`60e5d3e7`): read-only `report_tuples` storage on both backends. No route.
+- `b25d80dc`: idempotency-stored replay bodies never carry money fields.
+- ACCESS-5 (`486d0dc1`): the `spec-clients` confinement hook (a token carrying `AUTH_GROUP_CLIENT` reaches only
+  health and openapi), a boot guard against `AUTH_GROUP_CLIENT` naming a permission group or `AUTH_GROUP_HUMAN`, and
+  `client_members` storage. The Postgres migration `m7clientmembers` does not apply, because production is DynamoDB.
+  No table or GSI change was made, and no migration ran.
+- The wave-17 record (log only).
+
+**Pre-state.** api `XMQZgrCtEnferQ1co79FVS7ESEFoAYTvvZHG6FUtiD0=` (wave 17, 17:56:27Z), presignup
+`1lmLEtD5+jVp5TywXDtl+Ei2aZdRqGgo6df+8OBjO0U=`. Both match wave 17. Reaper schedule `DISABLED`. Pool groups are
+`spec-admins`, `spec-writers`, `spec-readers` and `spec-humans`, with no `spec-clients`. The api has no
+`AUTH_GROUP_*` env var set, so every group name is at its default.
+
+**Build.** `scripts/build_lambda.sh` gave `fWt4WyrcBSGoiUgnOVeIMvtXTzUe1yGw+L4s4cB2Q0E=` (32,437,282 bytes). A second
+build into a separate `BUILD_DIR` was byte-identical (`cmp`), and the duplicate was deleted.
+
+**Terraform.**
+- **Full plan** (`-var lambda_zip_path=<this worktree>/build/lambda.zip`): `1 to add, 2 to change, 0 to destroy`.
+  - The app `source_code_hash` `XMQZgrCt…` → `fWt4Wyrc…`, plus the cosmetic `filename` (deploy-w17 → deploy-w18).
+  - The known reaper drift `DISABLED -> ENABLED`, **excluded**.
+  - **New this wave:** `aws_cognito_user_group.clients` (`spec-clients`, precedence 110) as `+ create`,
+    **excluded, not applied**.
+  - Presignup (`archive_file` id `f3e84ec8…`, unchanged), `invite_pepper` and `aws_cognito_user_group.humans` showed
+    read/refresh lines only. Nothing else was in the plan.
+  - **A plain full apply is now doubly unsafe.** It would enable the reaper AND create `spec-clients` before
+    `aece19bb` has run. Keep using `-target`.
+- `terraform plan -target=aws_lambda_function.app -out=wave18.tfplan`: `0 to add, 1 to change, 0 to destroy`.
+- `terraform apply wave18.tfplan`: `Apply complete! Resources: 0 added, 1 changed, 0 destroyed` (34 s,
+  `LastModified` 20:12:33Z).
+- **Hash reconciliation: none needed.** The api read back as `fWt4Wyrc…` (`Active`/`Successful`), equal to the local
+  zip.
+- **Unchanged after the apply:** presignup is still `1lmLEtD5…`, the reaper is still `DISABLED`, and `spec-clients`
+  still does not exist. `spec-humans` is unchanged (precedence 100, no role, 0 members, last modified 2026-11-17).
+- **Post-apply plan:** `-detailed-exitcode` 2, `1 to add, 1 to change, 0 to destroy`. Those are exactly the two
+  excluded items, the `spec-clients` add and the reaper drift. The app Lambda is clean.
+
+**SPA: not deployed.** `git diff 88f812c..9a40806 -- ui/` is empty, so nothing in the SPA changed.
+
+**SEC-DEPLOY-SMOKE (`https://api.spec.elasticninja.com`), run after the apply:**
+- `/readyz` **200**
+- `/openapi.json` **200**, valid JSON, 73 paths (unchanged, because no route was added this wave)
 - `/api/v1/projects` with no token **401**
 - `/api/v1/projects` with an agent token **200**
 
@@ -10507,6 +10558,31 @@ config, Cognito `get-group`/`list-groups`/`list-users-in-group`, and CloudWatch.
 Cloudflare was not touched.
 
 **Lease.** `deploy:prod` **fence 39**. `GET /locks` was empty beforehand. Acquired at 17:52:15Z as
+**Wave-specific checks** (as `aws-infra`, a global admin with no billing because `spec-humans` is empty):
+- `GET /api/v1/clients`: **200** (0 rows).
+- `GET /api/v1/projects/spec-server/clients`: **200** (0 rows), so `portal_settings` is absent.
+  - **That check is vacuous**, because no client is attached to any project. Clients are never deleted, so none was
+    created in prod to make it non-vacuous.
+  - The strip is still evidenced by the live OpenAPI `x-money` marks above, and by the gate tests on the merged
+    branches.
+- Throwaway project `deploy-smoke-w18-9021`, created 201, with one task created 201.
+  - `claim-next` with `Idempotency-Key: w18-smoke-<uuid>` returned 200 (`in_progress`, owner `deploy-coordinator`,
+    v2).
+  - The replay with the same key returned 200 with a **byte-identical body**. This is a genuine replay: the project
+    had only one task, so a second real claim would have returned 204.
+  - The throwaway `/clients` returned 200 `[]`.
+- DELETE project **204**, then GET **404**.
+- **Boot:** one cold start after the apply, `Init Duration` 3,364 ms, and it served every request above. That means
+  the ACCESS-5 group-name guard passed with `AUTH_GROUP_CLIENT` at its default `spec-clients`.
+- **CloudWatch** on `spec-server-dev-api` since 20:12Z: **0** events matching each of `ERROR`, `Traceback`,
+  `Task timed out`, ` 500 `, ` 503 `, `WARNING`, `RuntimeError` and `AUTH_GROUP_CLIENT`. The `AWS/Lambda Errors` sum
+  is **0**.
+
+**Data.** No production data was written outside the API. The direct AWS calls were read-only: Lambda/scheduler
+config, Cognito `list-groups`/`get-group`/`list-users-in-group`, and CloudWatch. No Cognito membership or group was
+changed. Cloudflare was not touched.
+
+**Lease.** `deploy:prod` **fence 40**. `GET /locks` was empty beforehand. Acquired at 20:08:16Z as
 `deploy-coordinator` with TTL 1800 granted, heartbeat every 540 s, released after this record.
 **Credential deviation (previously authorised, see 2026-08-15):** there is no `spec-server-infra` profile on this
 box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT_ID` in `.env` before any mutation.
@@ -10515,3 +10591,9 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
 until it runs), the reaper enable decision, and creating `spec-clients` (ACCESS-5).
 
 **Branch.** `deploy/wave-17-88f812c`, worktree `/mnt/sdb4/mike/mike/source/deploy-w17/wt`, base `main` @ `88f812c`.
+**Still open (unchanged, plus one):**
+- `scripts/backfill_humans.py --apply`
+- the reaper enable decision
+- **creating `spec-clients`**, which waits on pre-check `aece19bb` and is now pending in the full plan
+
+**Branch.** `deploy/wave-18-9a40806`, worktree `/mnt/sdb4/mike/mike/source/deploy-w18/wt`, base `main` @ `9a40806`.
