@@ -10152,3 +10152,51 @@ two lines after the gates.
   rules), 058d6670 (P2, tripwire deliberate-bypass gaps). Reviewer P3s not filed: `_SCHEMA_BOOKKEEPING` needs
   `__firstlineno__`/`__static_attributes__`/`__annotations__` at a Python 3.13 upgrade (fails closed); `_superseded`
   assumes no gated schema outside `app.schemas`.
+## 2026-11-20 — feature-runner: ACCESS-5 client principals: spec-clients group, route allow-list, client_members (task 486d0dc1-afc0-4557-942f-21dd2cc3f6bb)
+
+- Branch `agent/access-5-client-principals` (worktree `/mnt/sdb4/mike/mike/source/fr-access5/wt`), started from `main` @
+  88f812c, rebased ONCE onto `main` @ cf96311 (money-field marker 4410e910 landed meanwhile; clean). Commits after the
+  rebase: 4774344 (feature), 9b20cd8 (gate follow-ups), 29fb869 (contract comment + DECISIONS wording), and this entry.
+  Pre-rebase shas: bedccd5, 470b218, f7c063f.
+- Migration: reservation `migration` = 7 from the server (spec-keeper); revision `m7clientmembers`, down_revision
+  `l6auditlog` (single head). Terraform: `aws_cognito_user_group.clients` (`spec-clients`, precedence 110, no IAM role)
+  in `infra/terraform/cognito.tf`, SOURCE ONLY, not applied; apply with a targeted apply of that resource after
+  aece19bb's pre-check.
+- Surface: confinement of `AUTH_GROUP_CLIENT` tokens to `helpers.CLIENT_ALLOWED_ENDPOINTS` (health + `/openapi.json`;
+  everything else the unknown-URL 404, before body parsing); `client_confinement_hook` (app-level before_request) +
+  backstop in `_verify_cognito_caller`; a client token has no global permission, is never a global admin, never
+  throttle-exempt, never holds billing; `require_project_perm` client branch (read only, via
+  `client_can_see_project`: link + non-archived client + current attachment); `caller_client_member`; boot refuses
+  `AUTH_GROUP_CLIENT` equal to a permission group or `AUTH_GROUP_HUMAN`; WARN `client_confined endpoint= method=` per
+  denial. Storage (both adapters): `add/remove/get/list_client_members`, `client_attached`; `ClientMemberDTO`; keys
+  `client_of_sk`/`client_member_sk`/`client_member_prefix`; `CLIENT_MEMBER_TAKEN`/`_BUSY`. No new HTTP route.
+- Chain: spec-keeper (claim by status + PATCH owner, no lease; reservation; follow-ups; complete), implementer +
+  test-engineer (feature-runner wrote tests/test_client_principals.py and updated tests/test_status_history_api.py; no
+  separate test-engineer agent: every gate ran the tests independently on its own DB and DynamoDB port), reviewer,
+  security, data-reviewer, reliability-reviewer (concurrently, twice), documentation (feature-runner; docs below).
+  - bedccd5: reviewer APPROVE (P3 double verify, throttle), security APPROVE (P2-1 backstop after body parsing, P2-2
+    other global-group checks honour a client's extra groups, P2-3 throttle), data-reviewer APPROVE (P2-1..4),
+    reliability-reviewer APPROVE (P2 silent 404, P3s).
+  - 470b218 (folds those in): security APPROVE, reliability-reviewer APPROVE, data-reviewer APPROVE (P3-a contract
+    comment), reviewer CHANGES-REQUESTED only because the P3-a edit was still uncommitted in the tree.
+  - f7c063f (comment/doc only): reviewer re-verified, APPROVE. No CHANGES-REQUESTED remains open.
+  - Security P2-1 is only PARTLY closed, honestly: an unverifiable bearer + malformed body still gets the parser's 400
+    (pre-existing, any caller); filed 7e4239da.
+- Tests (TEST_BACKENDS=postgres,dynamodb, own Postgres DB + own DynamoDB Local port each run):
+  - full suite at the rebased tip 29fb869: 3310 passed, 287 skipped, 0 failed (19m14s);
+  - full suite at f7c063f (pre-rebase): 3297 passed, 287 skipped, 0 failed; first run at bedccd5: 3290 passed;
+  - tests/test_client_principals.py: 35 passed on both backends.
+- Consumer surface: `AGENTS_API.md`, pre-existing section "## Authentication", the pre-existing "Marker group" table:
+  added the row `` `spec-clients` (`AUTH_GROUP_CLIENT`) | The caller is a **client** principal ... `` directly under the
+  `spec-humans` row (confinement, uniform 404, no billing, attachment-based visibility, boot refusal, no API to add a
+  user yet). Also the pre-existing status-history "Who:" bullet (client callers now get the unknown-URL 404 there),
+  `app/storage/base.py` (new "client users (ACCESS-5)" contract block before agents), and the `app/config.py`
+  `AUTH_GROUP_CLIENT` comment.
+- Decision: `DECISIONS.md` 2026-11-20 ACCESS-5 entry (confine by group; two layers; no data route on the allow-list;
+  visibility = link + attachment; one client per principal; boot guard; operational note).
+- Follow-ups filed (all `relates` ACCESS-5): 7e4239da (P2, 401 in the hook for an unverifiable bearer), aece19bb (P2,
+  check spec-clients empty before the targeted apply + alarm on client_confined), 977c99a1 (P2, orphan CMEMBER),
+  735f0bae (P2, attach_client retry classification), 4f1c8372 (P3, test gaps), 50fb22c0 (P3, cache the hook's
+  verification on the request, not g; cold-JWKS finality), e9f571bd (P3, Postgres internal retry on vanished link).
+  Notes posted on CLIENT-7 ee5956b9 (copy client_members) and PORTAL-2 068ce08e (allow-list rules; /openapi.json
+  visible to clients needs confirming at PORTAL-2 design).
