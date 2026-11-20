@@ -2,36 +2,63 @@
 
 Each adapter's ``report_tuples`` does ONLY the bounded range reads and hands
 plain source records to ``build``; clipping, the running-timer cap, the
-open-interval rule, attribution (epic and client overrides), the sort order and
-the read bound all live here, so Postgres and DynamoDB return identical lists
-by construction. Money is not here: rates and rounding are BILLING-2/3/5, run
-once over these tuples in shared service code (``BOARDS_DEEPDIVE.md`` §8.2).
+open-interval rule, the torn-read rule, attribution (epic and client
+overrides), the sort order and the read bound all live here, so Postgres and
+DynamoDB return identical lists by construction. Money is not here: rates and
+rounding are BILLING-2/3/5, run once over these tuples in shared service code
+(``BOARDS_DEEPDIVE.md`` §8.2).
 
-The reads (contract: the "report tuples" block in ``app/storage/base.py``):
+The reads (contract: the "report tuples" block in ``app/storage/base.py``), in
+this ORDER:
 
-* **Time entries** that STARTED in ``[start - entry_lookback(), end)``
-  (Postgres ``ix_time_entries_project_started``; DynamoDB GSI4 ``#FEED#TE``, or
-  GSI2 ``#TUSER#`` for one person). An entry that started earlier than the
-  lookback and ran into the range is NOT seen: a running timer is capped at
-  ``TIMER_MAX_HOURS`` so it always falls inside the lookback, but a hand-entered
-  span longer than the lookback is undercounted (a known limit; see
-  ``entry_lookback``).
-* **Closed status intervals** with ``left_at >= start`` (Postgres
-  ``ix_status_intervals_project_left``; DynamoDB one ``SK BETWEEN`` on
-  ``STINT#``). There is no maximum interval length, so the upper bound is the
-  end of the collection, as in ``list_status_intervals``.
-* **Task items** for the open interval and for attribution (Postgres one
-  select of a few columns; DynamoDB one GSI1 status-partition Query per
-  status, which reads task items only, never notes or commits).
-* **Epics** and the project, for the client overrides.
+1. **Epics** and the project, for the client overrides and the set of epic
+   keys that exist (a task's stored ``epic_key`` naming no epic is treated as
+   no epic on both backends: DynamoDB's import can store one, Postgres cannot).
+2. **Task items** for the open interval and for attribution (Postgres one
+   select of a few columns; DynamoDB one GSI1 status-partition Query per
+   status, which reads task items only, never notes or commits). Every task of
+   the project, whatever the range.
+3. **Time entries** that STARTED in ``[start - entry_lookback(), end)``
+   (Postgres ``ix_time_entries_project_started``; DynamoDB GSI4 ``#FEED#TE``,
+   or GSI2 ``#TUSER#`` for one person). An entry that started earlier than the
+   lookback and ran into the range is NOT seen: a running timer is capped at
+   ``TIMER_MAX_HOURS`` so it always falls inside the lookback, but a finished
+   span longer than the lookback (entered by hand, or stretched by a PATCH of
+   ``started_at``) is undercounted. KNOWN LIMIT: nothing caps a finished
+   entry's length yet; that write-side cap is a follow-up that must land
+   before BILLING-5 bills.
+4. **Closed status intervals** with ``left_at >= start AND entered_at < end``
+   (Postgres ``ix_status_intervals_project_left``; DynamoDB one ``SK
+   BETWEEN`` on ``STINT#`` to the end of the collection with ``ConsistentRead``
+   and a ``FilterExpression`` on ``entered_at``). There is no maximum interval
+   length, so ``left_at`` has no upper bound; the filter keeps an old, narrow
+   report from parsing and counting every interval closed since.
+5. DynamoDB only: tasks the entries/intervals name that the (eventually
+   consistent) GSI1 read did not return are re-read by key with
+   ``ConsistentRead``, so a task mid-move is never mistaken for a deleted one.
+   Postgres never misses one.
 
-Never a Scan. Every source row read counts toward ``MAX_SOURCE_ITEMS``; past it
-the read stops and ``ReportTooLarge`` (422) is raised, never a partial result.
-Both backends count the same read set (the ranges above, before the overlap
-filter), so the threshold is the same on both.
+Never a Scan. Every row a bounded read returns counts toward the ``Budget``
+(default ``MAX_SOURCE_ITEMS``): epics, tasks, entries and overlapping
+intervals. Past it the read stops and ``ReportTooLarge`` (422) is raised, never
+a partial result. Both backends count the same rows, except that DynamoDB also
+counts a stranded or wrong-type item it then discards (after an interrupted
+``delete_project``): it can 422 a hair earlier, never return a different total.
+
+Consistency. The reads have no shared snapshot (Postgres READ COMMITTED
+statements; DynamoDB GSI reads are eventually consistent). The task read is
+the snapshot: a closed interval whose ``task_version`` is ``>=`` the task's
+read ``version`` was written by a transition AFTER that read, and its time is
+already inside the task's open slice, so ``build`` drops it rather than count
+it twice. Open slices (``open=True``) are provisional by definition: invoicing
+must price closed slices only and re-run, never trust one read of a moving
+board.
 """
 from __future__ import annotations
 
+import json
+import logging
+import threading
 from datetime import datetime, timedelta, timezone
 from typing import Iterable, NamedTuple
 
@@ -46,20 +73,32 @@ KINDS = frozenset({KIND_TRACKED, KIND_STATUS})
 #: Longest report range (BOARDS_DEEPDIVE.md §8.2: span <= 366 days).
 MAX_SPAN = timedelta(days=366)
 
-#: Most source rows (entries + intervals + tasks) one report read may touch.
-#: Sized for the 512 MB / 15 s API Lambda, not for the HTTP response (BILLING-5
-#: bounds its own rows): ~50k projected items is a few MB of DynamoDB reads and
-#: well under a second of parsing. Raised as ``ReportTooLarge``, never truncated.
-MAX_SOURCE_ITEMS = 50_000
+#: Years a report range may fall in: keeps ``start - lookback`` from
+#: overflowing and every ``keys.interval_ts`` at its fixed four-digit width.
+MIN_YEAR, MAX_YEAR = 2000, 2999
+
+#: Most source rows (epics + tasks + entries + intervals) one report may read.
+#: Sized for the 512 MB / 15 s API Lambda (~0.29 vCPU), which is CPU-bound on
+#: botocore's parse: ~214 us per projected item measured at that CPU share
+#: (performance-reviewer, BILLING-4), so 20k items is ~4.4 s of parse plus
+#: ~0.8 s of build, a worst-case Duration near 6 s. The BOARDS_DEEPDIVE.md §8.2
+#: sketch's 200k is not reachable at 512 MB (~45 s). Raised as
+#: ``ReportTooLarge``, never truncated. A cross-project report passes ONE
+#: ``Budget`` to every project's call, so the bound is per request.
+MAX_SOURCE_ITEMS = 20_000
 
 #: Floor of the entry lookback; see ``entry_lookback``.
 MIN_ENTRY_LOOKBACK = timedelta(days=7)
 
 _SECOND = timedelta(seconds=1)
 
+_log = logging.getLogger(__name__)
+
 
 class EntrySrc(NamedTuple):
-    """A time entry as read (NOT capped)."""
+    """A time entry as read (NOT capped). ``entry_id`` dedupes an entry a GSI
+    page walk returned twice (its ``started_at`` edited mid-read)."""
+    entry_id: str
     task_pubid: str
     principal_sub: str
     started_at: datetime
@@ -67,23 +106,26 @@ class EntrySrc(NamedTuple):
 
 
 class IntervalSrc(NamedTuple):
-    """A closed status interval as read."""
+    """A closed status interval as read. ``task_version`` is the task's
+    version BEFORE the transition that closed it."""
     task_pubid: str
     epic_key: str | None
     status: str
     entered_at: datetime
     left_at: datetime
+    task_version: int
 
 
 class TaskSrc(NamedTuple):
     """A task as read. ``open_since`` is ``status_clock.read_clock``'s
     ``status_entered_at`` (``None`` when there is no clock for the current
-    status, so no open interval)."""
+    status, so no open interval). ``version`` is the task's version as read."""
     task_pubid: str
     epic_key: str | None
     client_id: str | None
     status: str
     open_since: datetime | None
+    version: int
 
 
 def entry_lookback() -> timedelta:
@@ -95,7 +137,10 @@ def entry_lookback() -> timedelta:
 def _aware(v, field: str) -> datetime:
     if not isinstance(v, datetime) or v.tzinfo is None:
         raise InvalidInput(f"{field} must be a time with a time zone.")
-    return v.astimezone(timezone.utc)
+    v = v.astimezone(timezone.utc)
+    if not MIN_YEAR <= v.year <= MAX_YEAR:
+        raise InvalidInput(f"{field} must fall in the years {MIN_YEAR} to {MAX_YEAR}.")
+    return v
 
 
 def check_range(start, end) -> tuple[datetime, datetime]:
@@ -120,25 +165,39 @@ def check_include(include) -> frozenset:
 
 
 class Budget:
-    """The shared source-row bound. ``take(n)`` after each read; an adapter
-    asks ``remaining`` for its per-read limit (reading at most one more row
-    than that is how it detects the overflow)."""
+    """The source-row bound. ``take(n)`` after each read; an adapter asks
+    ``remaining`` for its per-read limit (reading at most one more row than
+    that is how it detects the overflow). Thread-safe, so one instance can be
+    shared by a cross-project report's per-project calls (which must then not
+    share one boto3 resource across threads: it is not thread-safe). Once
+    exceeded it stays exceeded."""
 
     def __init__(self, cap: int | None = None):
         self.cap = MAX_SOURCE_ITEMS if cap is None else cap
         self.used = 0
+        self._lock = threading.Lock()
 
     @property
     def remaining(self) -> int:
-        return max(self.cap - self.used, 0)
+        with self._lock:
+            return max(self.cap - self.used, 0)
 
-    def take(self, n: int) -> None:
-        self.used += n
-        if self.used > self.cap:
+    def take(self, n: int, *, project: str | None = None) -> None:
+        with self._lock:
+            self.used += n
+            used, over = self.used, self.used > self.cap
+        if over:
+            # One JSON line (the ``status_clock_event`` convention): alert on
+            # the ``report_event`` field before users meet the 422 often.
+            _log.warning("%s", json.dumps({"report_event": "too_large",
+                                           "project": project, "used": used,
+                                           "cap": self.cap}))
             raise ReportTooLarge(
-                "This report would read more than "
-                f"{self.cap} time entries, status intervals and tasks; "
-                "narrow the date range.")
+                f"This report would read more than {self.cap} epics, tasks, "
+                "time entries and status intervals. Narrow the date range or "
+                "report on fewer projects; every report reads all of a "
+                "project's tasks, so a project with that many tasks cannot be "
+                "reported on in one call.")
 
 
 def _clip(a: datetime, b: datetime, start: datetime,
@@ -153,31 +212,46 @@ def _clip(a: datetime, b: datetime, start: datetime,
 
 
 def build(slug: str, *, project_client_id: str | None,
-          epic_clients: dict, tasks: Iterable[TaskSrc],
+          epic_clients: dict, epic_keys: set, tasks: Iterable[TaskSrc],
           entries: Iterable[EntrySrc], intervals: Iterable[IntervalSrc],
           start: datetime, end: datetime, now: datetime,
           include: frozenset) -> list[ReportTupleDTO]:
     """The tuples for one project, sorted by ``(kind, start, end, task_pubid,
-    principal_sub, status)``. ``start``/``end``/``now`` are aware UTC."""
-    by_task = {t.task_pubid: t for t in tasks}
+    principal_sub, status)``. ``start``/``end``/``now`` are aware UTC. Nothing
+    ends after ``now``. ``tasks`` may name a task twice (a GSI read mid-move):
+    the higher version wins."""
+    by_task: dict[str, TaskSrc] = {}
+    for t in tasks:
+        cur = by_task.get(t.task_pubid)
+        if cur is None or t.version > cur.version:
+            by_task[t.task_pubid] = t
+    end = min(end, now)
     out: list[ReportTupleDTO] = []
+
+    def known(epic_key):
+        return epic_key if epic_key in epic_keys else None
 
     def emit(kind, task_pubid, snapshot_epic, principal, status, a, b, is_open):
         c = _clip(a, b, start, end)
         if c is None:
             return
         t = by_task.get(task_pubid)
-        epic_key = t.epic_key if t is not None else snapshot_epic
+        epic_key = known(t.epic_key if t is not None else snapshot_epic)
         out.append(ReportTupleDTO(
             project=slug, kind=kind, task_pubid=task_pubid, epic_key=epic_key,
             principal_sub=principal, status=status,
             start=c[0], end=c[1], seconds=c[2], open=is_open,
+            task_exists=t is not None,
             task_client_id=t.client_id if t is not None else None,
             epic_client_id=epic_clients.get(epic_key) if epic_key else None,
             project_client_id=project_client_id))
 
     if KIND_TRACKED in include:
+        seen: set[str] = set()
         for e in entries:
+            if e.entry_id in seen:
+                continue
+            seen.add(e.entry_id)
             if e.ended_at is not None:
                 emit(KIND_TRACKED, e.task_pubid, None, e.principal_sub, None,
                      e.started_at, e.ended_at, False)
@@ -187,6 +261,9 @@ def build(slug: str, *, project_client_id: str | None,
                      e.started_at, stop, not is_cap)
     if KIND_STATUS in include:
         for iv in intervals:
+            t = by_task.get(iv.task_pubid)
+            if t is not None and iv.task_version >= t.version:
+                continue  # closed after the task was read: inside its open slice
             emit(KIND_STATUS, iv.task_pubid, iv.epic_key, None, iv.status,
                  iv.entered_at, iv.left_at, False)
         for t in by_task.values():
@@ -206,7 +283,8 @@ GROUP_FIELDS = frozenset({"project", "client", "epic", "task", "principal",
 def totals(tuples: Iterable[ReportTupleDTO], by) -> dict[tuple, int]:
     """Sum ``seconds`` grouped by ``by`` (a sequence of ``GROUP_FIELDS``;
     ``client`` is the effective client). Exact integer sums; the one grouping
-    both backends' tuples go through."""
+    both backends' tuples go through. Grouping by ``principal`` is per-person
+    time: never for a client (portal) caller, and for staff only their own."""
     by = tuple(by)
     bad = set(by) - GROUP_FIELDS
     if bad:

@@ -39,6 +39,7 @@ from .dto import (
     ProjectDTO,
     ProjectFoldersDTO,
     ProjectNoteDTO,
+    ReportTupleDTO,
     ReservationDTO,
     StatusIntervalDTO,
     TaskDTO,
@@ -801,26 +802,40 @@ class StorageBackend(Protocol):
     ``P#<slug>#STTASK#<pubid>``."""
 
     # --- report tuples (BILLING-4) -----------------------------------------
-    # Read-only. The shared rules (clipping, cap, attribution, sort, the read
-    # bound) are ``app/storage/report.py``; an adapter only does the bounded
-    # range reads listed there and calls ``report.build``. Never a Scan; every
-    # source row read counts toward ``report.MAX_SOURCE_ITEMS`` and past it
-    # ``ReportTooLarge`` (422) is raised, never a partial list. DynamoDB keeps
-    # only items of the right ``type`` whose ``project_public_id`` matches META
-    # (time entries, intervals), as the other readers do. MONEY-ADJACENT (H1,
-    # ACCESS-11): tracked tuples are per-person time. A route must serve them
-    # only behind ``require_project_billing``, or with ``principal_sub`` forced
-    # to the caller's own verified sub and ``include={"tracked"}`` for staff;
-    # never to a bare global admin or an admin agent (no billing bypass).
+    # Read-only. The shared rules (read order, clipping, cap, the torn-read
+    # rule, attribution, sort, the read bound) are ``app/storage/report.py``;
+    # an adapter only does the bounded range reads listed there, in that
+    # order, and calls ``report.build``. Never a Scan; every row a bounded read
+    # returns counts toward the ``budget`` and past it ``ReportTooLarge``
+    # (422) is raised, never a partial list. DynamoDB keeps only items of the
+    # right ``type`` whose ``project_public_id`` matches META (time entries,
+    # intervals), as the other readers do. The result is eventually
+    # consistent; open slices are provisional and invoicing prices closed
+    # slices only.
+    # MONEY-ADJACENT (H1, ACCESS-11, H3): tracked tuples are per-person time.
+    # A route must serve them only behind ``require_project_billing``, or for
+    # staff with ``principal_sub`` forced to the caller's own verified sub and
+    # ``include={"tracked"}``; never to a bare global admin or an admin agent
+    # (no billing bypass). A client (portal) surface may show only totals
+    # grouped by client/project/epic/task, never by principal, and only when
+    # the client's ``show_hours`` is set. Status tuples carry no person, but
+    # an ``in_progress`` slice equals the mover's auto-timer on a task one
+    # person works alone (STATUSLOG-3's single-person collapse): serve status
+    # slices to a non-billing caller only at the level STATUSLOG-3 allows.
     def report_tuples(self, slug: str, *, start: datetime, end: datetime,
                       include=None, principal_sub: str | None = None,
-                      now: datetime | None = None) -> list: ...  # NotFound (project); InvalidInput; ReportTooLarge
+                      now: datetime | None = None,
+                      budget=None) -> list[ReportTupleDTO]: ...  # NotFound (project); InvalidInput; ReportTooLarge
     """``ReportTupleDTO`` slices of project ``slug`` clipped to ``[start, end)``
-    (aware; ``end > start``; span <= 366 days), sorted as ``report.build``
-    sorts. ``include`` is a subset of ``{"tracked", "status"}`` (default both).
-    ``principal_sub`` keeps only that person's tracked time (DynamoDB GSI2
-    ``#TUSER#``); status tuples carry no principal and are unaffected. ``now``
-    (default the server clock) ends running timers and open intervals."""
+    (aware; ``end > start``; span <= 366 days; years 2000-2999), sorted as
+    ``report.build`` sorts. ``include`` is a subset of ``{"tracked",
+    "status"}`` (default both). ``principal_sub`` keeps only that person's
+    tracked time (DynamoDB GSI2 ``#TUSER#``); status tuples carry no principal
+    and are unaffected. ``now`` (default the server clock) ends running timers
+    and open intervals; routes leave it unset (a past ``now`` is not an as-of
+    view). ``budget`` (a ``report.Budget``, default a fresh one) lets a
+    cross-project report bound the whole request with one shared,
+    thread-safe budget."""
 
     # --- audit log (ACCESS-2) ---------------------------------------------
     # Append-only. An entry is WRITTEN only inside the transaction of the change
