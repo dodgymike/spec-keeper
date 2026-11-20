@@ -4001,3 +4001,25 @@ checked. CLIENT-3 hand-rolled that promise for `portal_settings`. Task 4410e910-
   documented as places money must not go, and filed as follow-ups for BILLING-2/3.
 - **`portal_settings` migrated to the marker**; its three allow-list entries are gone. Observable
   behaviour is unchanged (`tests/test_clients_api.py::test_portal_settings_only_for_billing`).
+
+## 2026-11-20 — Idempotency replay bodies are stored with money withheld, not re-stripped on replay
+
+Context: an idempotency replay body is stored once and returned verbatim (`jsonify`), not re-dumped,
+so it bypassed the 4410e910 money strip; and the `claim-next`/`reservations` key is scoped to
+`(project, endpoint, key)`, so a second caller reusing a key got the first caller's body. Task
+b25d80dc-ff95-4697-8c2c-12b6bd7f9338. Two fixes were offered: store pre-strip data and re-strip per
+replaying caller, or scope keys per caller and never store money.
+
+- **Chosen: never store money.** Every `serialize=` an idempotency-guarded view hands to storage is
+  wrapped in `app.idempotency.withhold_money`, which dumps inside `helpers.money_withheld()`; there
+  `response_may_carry_money()` is False whoever the caller is. The fresh response keeps the normal
+  per-caller strip. A structural test fails on any unwrapped `serialize=` in `app/`.
+- **Why not re-strip on replay.** It puts money at rest in `idempotency_keys` / `IDEM#` items,
+  outside every billing-guarded read path, and makes every replay path fail OPEN if it forgets to
+  re-strip. Re-stripping also needs the schema at replay time, which the stored dict no longer has.
+- **Why not scoping alone.** Scoping does not cover the same caller replaying after their billing
+  was revoked, which never-store does. Scoping `claim-next`/`reservations` per caller also changes
+  what agents see (a cross-agent replay would stop replaying), which needs human authorisation.
+  So 44ded2dc stays open and separate; this fix holds whether or not it lands.
+- **Cost.** A billing holder's own replay omits money-marked keys (GET the resource for them).
+  Agents never hold billing, so agents see no change. No replayed schema carries a marked field yet.

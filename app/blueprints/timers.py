@@ -60,7 +60,7 @@ from ..helpers import (
     list_page_response,
     own_time_sub,
 )
-from ..idempotency import idempotency_key_from_request
+from ..idempotency import idempotency_key_from_request, withhold_money
 from ..schemas import (
     TIME_LIST_DEFAULT_DAYS,
     TIME_LIST_MAX_DAYS,
@@ -155,7 +155,7 @@ class TimerStart(MethodView):
         out = current_app.storage.start_timer(
             slug, pubid, principal_sub=sub, actor_kind=T.ACTOR_HUMAN,
             principal_label=_label(), switch=data["switch"],
-            idempotency_key=idempotency_key_from_request(), serialize=_dump,
+            idempotency_key=idempotency_key_from_request(), serialize=withhold_money(_dump),
             require_member=True)
         if out.replay_body is not None:
             headers = ({"ETag": f'"v{out.replay_body["version"]}"'}

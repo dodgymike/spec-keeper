@@ -252,8 +252,10 @@ route MUST be guarded, or `tests/test_money_isolation.py` fails:
   503, never a silent strip. The test fails a marker on a loadable field or a plain `Schema` (a
   false marker), and any `BillingGatedSchema` that overrides the strip hook or `dump`, or adds
   another `post_dump`. It also checks a field's `attribute` and `data_key`, not just its name. The
-  marker acts only where a gated schema is dumped, so keep money out of output built without one:
-  idempotency replay bodies, `EventOut.payload`, `ChangeOut.snapshot`, the JSON export/import and
+  marker acts only where a gated schema is dumped, so keep money out of output built without one.
+  Idempotency replay bodies are stored with money withheld (`app.idempotency.withhold_money`,
+  b25d80dc), and every `serialize=` handed to storage must be wrapped in it (the structural test
+  enforces this). Also keep money out of: `EventOut.payload`, `ChangeOut.snapshot`, the JSON export/import and
   `copy_backend` documents, and `fields.Dict`/`Raw`/`Method`/`Function` values. Money INPUT fields cannot be marked: put them on a money-guarded route and add a
   justified allow-list entry (a marked field may not also be on the list).
 - The guard checks billing on the URL's `<slug>` only. A money route must still look its rows up
@@ -1480,7 +1482,9 @@ after a timeout replays the original response: the same task, the same number, o
 `201` with the same `fence` and an unchanged `expires_at`. It does not claim a second task, and it
 does not answer `200` as a re-acquire. A replayed body is the response AS ORIGINALLY SERIALIZED, so a field added
 to the task since then (e.g. `status_entered_at`/`status_seconds`) can be absent from it: read new
-fields with `.get`. Send the retry *after* the first attempt has failed or timed
+fields with `.get`. A replay never carries a money-marked (`x-money`) field, even for the original
+caller, on all four guarded routes (claim-next, reservations, lock acquire, timer). The first
+response keeps the normal per-caller strip. Read money fields with a GET on the resource. Send the retry *after* the first attempt has failed or timed
 out, not in parallel with it. On DynamoDB, a timeout that lands inside a reservation can leave a gap
 in that namespace's sequence. It never produces a duplicate number.
 

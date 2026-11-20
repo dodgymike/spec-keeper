@@ -24,7 +24,7 @@ from ..helpers import (
     list_page_response,
     require_project_perm,
 )
-from ..idempotency import idempotency_key_from_request
+from ..idempotency import idempotency_key_from_request, withhold_money
 from ..jira_sync import sync_task_completed, sync_task_created
 from ..schemas import (
     ClaimNextIn,
@@ -154,7 +154,7 @@ class ClaimNext(MethodView):
             component=data.get("component"),
             lease_ttl=data.get("lease_ttl"),
             idempotency_key=idempotency_key_from_request(),
-            serialize=lambda task: TaskOut().dump(task),
+            serialize=withhold_money(lambda task: TaskOut().dump(task)),
         )
         if result.replay_body is not None:
             return jsonify(result.replay_body), result.replay_status

@@ -10152,3 +10152,30 @@ two lines after the gates.
   rules), 058d6670 (P2, tripwire deliberate-bypass gaps). Reviewer P3s not filed: `_SCHEMA_BOOKKEEPING` needs
   `__firstlineno__`/`__static_attributes__`/`__annotations__` at a Python 3.13 upgrade (fails closed); `_superseded`
   assumes no gated schema outside `app.schemas`.
+
+## 2026-11-20 — feature-runner: b25d80dc idempotency replay bodies never carry money (before BILLING-2/3)
+
+- Task: b25d80dc-ff95-4697-8c2c-12b6bd7f9338 (P1). Branch `agent/idem-replay-money-b25d80dc`, based on the 4410e910
+  branch tip 85259fc (money marker). Claimed by PATCH (status in_progress, owner feature-runner, If-Match v1).
+- Fix: every `serialize=` an idempotency-guarded view hands to storage (claim-next, reservations, lock acquire, timer
+  start) is wrapped in `app.idempotency.withhold_money`, which dumps inside the new `helpers.money_withheld()`; there
+  `response_may_carry_money()` is False for every caller. Stored replay bodies never hold a money-marked key; the fresh
+  response keeps the per-caller strip. Chosen over "re-strip on replay" (money at rest, fails open) and over "scope keys
+  per caller" (does not cover billing revoked between call and retry; changes cross-agent claim-next replay, which
+  needs human authorisation). DECISIONS.md 2026-11-20 entry.
+- 44ded2dc (per-caller key scoping) NOT folded in: it would change claim-next semantics as agents see them. It stays
+  open; this fix holds whether or not it lands. Agents never hold billing, so agents see no change from this task.
+- Chain: spec-keeper (claim), implementer (feature-runner), test-engineer (feature-runner: tests/test_idempotency_money.py,
+  two-caller replay on both backends + a control that removes the wrapper and leaks + an AST structural test),
+  reviewer, security, data-reviewer, reliability-reviewer (concurrently), documentation.
+  - Verdicts: reviewer APPROVED, security APPROVED, data-reviewer APPROVED, reliability-reviewer APPROVED. All four
+    raised the same P2/P3: the structural test accepted `serialize=serialize` anywhere in app/. Fixed (pass-through
+    only under app/storage/, `**{"serialize": ...}` splat flagged, docstring aligned); planted both violations to prove
+    the test fails; final edit re-verified by security: VERIFIED.
+- Tests: tests/test_idempotency_money.py 11 passed (postgres + dynamodb). Gates ran test_money_isolation (86 passed)
+  and the test_idempotency* files (50 passed, 6 skipped). Full suite on both backends: exit 0.
+- Consumer surface: `AGENTS_API.md`, pre-existing section "Make claim/reserve safe to retry (idempotency)", added
+  under the "AS ORIGINALLY SERIALIZED" paragraph: "A replay never carries a money-marked (`x-money`) field, even for
+  the original caller, on all four guarded routes ...". Also the pre-existing money-marker bullet (ACCESS-11
+  section): "Idempotency replay bodies are stored with money withheld (`app.idempotency.withhold_money`, b25d80dc)".
+- Deploy order: ship this before BILLING-2/3 marks a field on a replayed schema (then no stored body can hold money).

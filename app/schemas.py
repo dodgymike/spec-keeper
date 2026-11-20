@@ -225,9 +225,11 @@ class MemberOut(Schema):
 # field belongs on a money-guarded route (``helpers.guard_money_blueprint``) and
 # an explicit, justified entry in that test's ``_FIELD_ALLOW_LIST``.
 #
-# The marker acts only where a gated schema is DUMPED. It does not reach output
-# built without one: idempotency replay bodies (stored once, replayed to the next
-# caller with the same key), ``EventOut.payload``, ``ChangeOut.snapshot``, the
+# The marker acts only where a gated schema is DUMPED. Idempotency replay bodies
+# are stored once and replayed verbatim to the next caller with the same key, so
+# they are dumped with money WITHHELD for everyone (``idempotency.withhold_money``,
+# b25d80dc): a replay never carries a marked key. It does not reach other output
+# built without a gated schema: ``EventOut.payload``, ``ChangeOut.snapshot``, the
 # ``export_doc`` / import / ``copy_backend`` documents, or a ``fields.Dict``/
 # ``Raw``/``Method``/``Function`` value. Keep money out of those paths.
 # --------------------------------------------------------------------------- #

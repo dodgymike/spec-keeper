@@ -47,6 +47,7 @@ from ..helpers import (
 from ..idempotency import (  # noqa: F401  (MAX_... re-exported, see below)
     MAX_IDEMPOTENCY_KEY_BYTES,
     idempotency_key_from_request,
+    withhold_money,
 )
 from ..schemas import (
     LockAcquireIn,
@@ -248,7 +249,7 @@ class LocksCollection(MethodView):
             # (``app/storage/locks.py:acquire_idem_endpoint``), so both adapters
             # get it right by construction instead of trusting this blueprint.
             idempotency_key=_acquire_idempotency_key(),
-            serialize=lambda lock: LockOut().dump(lock),
+            serialize=withhold_money(lambda lock: LockOut().dump(lock)),
         )
         if result.replay_body is not None:
             return jsonify(result.replay_body), result.replay_status

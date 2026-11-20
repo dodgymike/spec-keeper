@@ -6,7 +6,7 @@ from flask.views import MethodView
 from flask_smorest import Blueprint
 
 from ..helpers import require_project_perm
-from ..idempotency import idempotency_key_from_request
+from ..idempotency import idempotency_key_from_request, withhold_money
 from ..schemas import CounterOut, ReservationIn, ReservationOut
 
 blp = Blueprint(
@@ -74,7 +74,7 @@ class ReservationsCollection(MethodView):
             note=data.get("note"),
             initial_value=data.get("initial_value", 0),
             idempotency_key=idempotency_key_from_request(),
-            serialize=lambda res: ReservationOut().dump(res),
+            serialize=withhold_money(lambda res: ReservationOut().dump(res)),
         )
         if result.replay_body is not None:
             return jsonify(result.replay_body), result.replay_status
