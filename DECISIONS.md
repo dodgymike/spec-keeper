@@ -4072,3 +4072,33 @@ aa9c96e0-3546-441e-a63d-e2af9d3f2ada): automatic timers start ONLY for members.
   `auto_start_skipped` with `reason: not_member`. Agent-visible responses are unchanged.
 - **Existing timers are untouched.** A non-member admin's timer started before this change keeps
   running (and stays visible to them) until stopped or capped; no backfill closes it.
+
+## 2026-11-20 — 7fed3218: `POST /members` updates only the fields sent
+
+Context: `POST /projects/{slug}/members` replaced the membership whole, so re-posting a member without
+`billing` silently revoked their grant. Human decision 2026-11-19 (task
+7fed3218-78d3-4d94-bb24-16c540033e4d): an update changes only the fields sent; omitted fields, billing
+included, keep their stored value; billing changes only when sent.
+
+- **The merge lives in the route, under 2484f2cf's compare-and-set.** The route already reads the
+  membership to authorize; it now fills every omitted field (`role`, `principal_name`, `billing`) from
+  that read and writes with `expected=<that read>`. Storage `add_member` stays a full-row write on both
+  backends (no adapter change), so parity is untouched. A field kept from a read that has since changed
+  is refused with 409 `MemberChanged`, never written back: a partial update cannot re-grant a concurrent
+  revoke or revoke a concurrent grant.
+- **`MemberIn` no longer defaults anything.** `role` is optional in the schema; a create without it is
+  422 with the same body the schema gives for a missing required field. On a create an omitted
+  `billing` is false and an omitted name null, as before. `principal_name: null` clears a name.
+- **The grantor rule is about GRANTING.** A billing grantor is needed only when the write adds the
+  `manager` role or `billing: true` that the compare-and-set read does not already show. Before this
+  change a non-grantor admin could never write a row carrying billing because every POST rewrote it;
+  keeping the old "result carries money" rule would turn "rename a billing member" into a 403 for every
+  non-grantor admin. Keeping is not granting, and the CAS guarantees the money was already there.
+- **Agent enrollment is unchanged.** It calls storage `add_member` directly and deliberately writes
+  `billing=False` (an agent never holds billing, H1); it is not `POST /members`.
+- **DynamoDB `get_membership` is now a ConsistentRead** (data-reviewer P1). The route now decides
+  201/200/422/403 from that read, so a stale "absent" would be a 422 (and a stale billing a 403) where
+  Postgres gives 200; the CAS protects the data, not the status code. It also makes every
+  membership-based authorization read, and the members `DELETE`'s absent-read no-op, immediate.
+- **`scripts/backfill_memberships.py` now sends `billing: false` explicitly** (reviewer P1): its
+  re-run reset of `billing` on agent memberships (H1) relied on the old whole replace.

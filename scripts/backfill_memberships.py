@@ -22,10 +22,12 @@ What it does
 
 3. **Upsert** membership for each (project, agent) via
    ``POST /api/v1/projects/<slug>/members`` with body
-   ``{principal_sub, principal_name, role}``. The endpoint is an idempotent upsert,
-   so re-runs are no-ops (201 on first create, 200 on update). The upsert replaces the
-   membership whole (ACCESS-4), so a re-run resets ``billing`` to false on agent
-   memberships. That is intended: agents never hold billing (decision H1).
+   ``{principal_sub, principal_name, role, billing: false}``. The endpoint is an
+   idempotent upsert, so re-runs are no-ops (201 on first create, 200 on update).
+   ``billing: false`` is sent EXPLICITLY: since 7fed3218 a POST keeps any field it
+   omits, so this is what makes a re-run reset ``billing`` on agent memberships.
+   That is intended: agents never hold billing (decision H1). A revoke needs no
+   billing grantor.
 
 Flags
 -----
@@ -175,7 +177,8 @@ class Action:
     def describe(self) -> str:
         if self.verb == "DELETE":
             return f"DELETE {self.path()}  ({self.name})"
-        body = f'{{principal_sub: {self.sub}, principal_name: {self.name}, role: {self.role}}}'
+        body = (f'{{principal_sub: {self.sub}, principal_name: {self.name}, '
+                f'role: {self.role}, billing: false}}')
         return f"POST {self.path()}  {body}"
 
 
@@ -259,7 +262,9 @@ def execute(action: Action) -> tuple[bool, str]:
             ok = status in (200, 204)
         else:
             payload = json.dumps(
-                {"principal_sub": action.sub, "principal_name": action.name, "role": action.role}
+                # 7fed3218: billing sent explicitly (an omitted field is kept).
+                {"principal_sub": action.sub, "principal_name": action.name,
+                 "role": action.role, "billing": False}
             ).encode("utf-8")
             status, _ = agent_token.authorized_request(
                 "POST", f"{API_BASE}{action.path()}", data=payload,

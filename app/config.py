@@ -237,7 +237,8 @@ class Config:
 
     # --- Billing grantors (ACCESS-4, decision H1) ---------------------------
     # Comma-separated VERIFIED Cognito ``sub``s that may grant the money-bearing
-    # membership: role ``manager`` or ``billing: true`` on POST /members. The
+    # membership: role ``manager`` or ``billing: true`` on POST /members (to GRANT
+    # one the stored membership does not hold; keeping it needs none, 7fed3218). The
     # caller must ALSO pass the members route's global-admin gate. EMPTY (the
     # default) means nobody can grant them through the API: fail closed. Without
     # this list, any spec-admins token, including an admin AGENT, could

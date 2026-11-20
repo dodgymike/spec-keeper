@@ -468,14 +468,113 @@ def test_admin_who_is_not_a_grantor_keeps_todays_powers(app_on, h):
     assert c.get(f"/_t/billing/{slug}", headers=h["manager"]).status_code == 404
 
 
-def test_repost_without_billing_revokes_the_grant(app_on, h):
+def test_repost_without_billing_keeps_the_grant(app_on, h):
+    """7fed3218 (human decision 2026-11-19): an omitted ``billing`` keeps the
+    stored value; only an explicit ``billing: false`` revokes it."""
     c = app_on.test_client()
     slug = _setup(c, h)
     r = c.post(f"/api/v1/projects/{slug}/members",
                json={"principal_sub": "staff-billing-sub", "role": "staff"},
                headers=h["admin"])
+    assert r.status_code == 200 and r.get_json()["billing"] is True
+    assert c.get(f"/_t/billing/{slug}", headers=h["staff_billing"]).status_code == 200
+    r = c.post(f"/api/v1/projects/{slug}/members",
+               json={"principal_sub": "staff-billing-sub", "billing": False},
+               headers=h["admin"])
     assert r.status_code == 200 and r.get_json()["billing"] is False
+    assert r.get_json()["role"] == "staff"
     assert c.get(f"/_t/billing/{slug}", headers=h["staff_billing"]).status_code == 404
+
+
+def test_post_updates_only_the_fields_sent(app_on, h):
+    """7fed3218: role, principal_name and billing each keep their stored value
+    when omitted; a null principal_name clears it."""
+    c = app_on.test_client()
+    slug = _setup(c, h)
+    url = f"/api/v1/projects/{slug}/members"
+    assert c.post(url, json={"principal_sub": "staff-billing-sub", "principal_name": "Sam"},
+                  headers=h["grantor"]).status_code == 200
+    m = _member(c, h, slug, "staff-billing-sub")
+    assert (m["role"], m["billing"], m["principal_name"]) == ("staff", True, "Sam")
+    r = c.post(url, json={"principal_sub": "staff-billing-sub", "role": "writer"},
+               headers=h["grantor"])
+    assert r.status_code == 200, r.get_json()
+    assert (r.get_json()["role"], r.get_json()["billing"],
+            r.get_json()["principal_name"]) == ("writer", True, "Sam")
+    r = c.post(url, json={"principal_sub": "staff-billing-sub", "principal_name": None},
+               headers=h["grantor"])
+    assert r.status_code == 200
+    assert (r.get_json()["role"], r.get_json()["billing"],
+            r.get_json()["principal_name"]) == ("writer", True, None)
+    # An empty update writes back what was read: nothing changes.
+    r = c.post(url, json={"principal_sub": "staff-billing-sub"}, headers=h["grantor"])
+    assert r.status_code == 200
+    assert (r.get_json()["role"], r.get_json()["billing"]) == ("writer", True)
+
+
+def test_create_still_needs_a_role_and_defaults_billing_false(app_on, h):
+    c = app_on.test_client()
+    slug = _setup(c, h)
+    url = f"/api/v1/projects/{slug}/members"
+    r = c.post(url, json={"principal_sub": "new-sub"}, headers=h["grantor"])
+    assert r.status_code == 422
+    # The same body the schema gives for any other missing required field.
+    missing_sub = c.post(url, json={"role": "staff"}, headers=h["grantor"])
+    assert missing_sub.status_code == 422
+    assert set(r.get_json()) == set(missing_sub.get_json())
+    assert r.get_json()["errors"] == {"json": {"role": ["Missing data for required field."]}}
+    assert _member(c, h, slug, "new-sub") is None
+    r = c.post(url, json={"principal_sub": "new-sub", "role": "staff"}, headers=h["grantor"])
+    assert r.status_code == 201
+    assert r.get_json()["billing"] is False and r.get_json()["principal_name"] is None
+
+
+def test_non_grantor_may_keep_but_never_grant_money(app_on, h):
+    """Keeping a manager role or billing the stored membership already holds is
+    not a grant, so a non-grantor admin may rename such a member or change
+    their other fields; adding the manager role or billing is still 403."""
+    c = app_on.test_client()
+    slug = _setup(c, h)
+    url = f"/api/v1/projects/{slug}/members"
+    for sub in ("manager-sub", "staff-billing-sub"):
+        r = c.post(url, json={"principal_sub": sub, "principal_name": "Renamed"},
+                   headers=h["admin"])
+        assert r.status_code == 200, r.get_json()
+    m = _member(c, h, slug, "manager-sub")
+    assert (m["role"], m["principal_name"]) == ("manager", "Renamed")
+    assert _member(c, h, slug, "staff-billing-sub")["billing"] is True
+    # Explicitly re-sending what is stored is not a grant either.
+    assert c.post(url, json={"principal_sub": "staff-billing-sub", "billing": True},
+                  headers=h["admin"]).status_code == 200
+    # Granting is: billing onto a member without it, manager onto a non-manager.
+    for body in ({"principal_sub": "staff-sub", "billing": True},
+                 {"principal_sub": "staff-billing-sub", "role": "manager"},
+                 {"principal_sub": "writer-sub", "role": "manager"}):
+        r = c.post(url, json=body, headers=h["admin"])
+        assert r.status_code == 403 and "billing grantor" in r.get_json()["message"]
+    assert _member(c, h, slug, "staff-sub")["billing"] is False
+    assert _member(c, h, slug, "staff-billing-sub")["role"] == "staff"
+    assert _member(c, h, slug, "writer-sub")["role"] == "writer"
+
+
+def test_manager_partial_update_of_plain_staff(app_on, h):
+    c = app_on.test_client()
+    slug = _setup(c, h)
+    url = f"/api/v1/projects/{slug}/members"
+    r = c.post(url, json={"principal_sub": "staff-sub", "principal_name": "S"},
+               headers=h["manager"])
+    assert r.status_code == 200, r.get_json()
+    assert (r.get_json()["role"], r.get_json()["billing"]) == ("staff", False)
+    # Still nothing outside plain staff, omitted fields or not.
+    for body in ({"principal_sub": "staff-billing-sub", "principal_name": "X"},
+                 {"principal_sub": "writer-sub", "principal_name": "X"},
+                 {"principal_sub": "staff-sub", "billing": True}):
+        r = c.post(url, json=body, headers=h["manager"])
+        assert r.status_code == 403, (body, r.get_json())
+    # A create without a role is 422 for a manager too (managers list members).
+    assert c.post(url, json={"principal_sub": "brand-new"},
+                  headers=h["manager"]).status_code == 422
+    assert _member(c, h, slug, "staff-billing-sub")["principal_name"] is None
 
 
 def test_grantor_must_also_be_a_global_admin(backend, rsa_key):
@@ -617,9 +716,13 @@ def test_agent_enrollment_cannot_mint_lookhere_roles(role):
     assert "role" in errs
 
 
-def test_member_schema_accepts_new_roles_and_defaults_billing_false():
+def test_member_schema_accepts_new_roles_and_leaves_omitted_fields_out():
+    """7fed3218: the schema fills in nothing, so the route can tell an
+    omitted field (keep the stored value) from a sent one."""
     for role in ("reader", "writer", "admin", "staff", "manager"):
-        assert MemberIn().load({"principal_sub": "s", "role": role})["billing"] is False
+        assert MemberIn().load({"principal_sub": "s", "role": role}) == {
+            "principal_sub": "s", "role": role}
+    assert MemberIn().load({"principal_sub": "s"}) == {"principal_sub": "s"}
     assert "role" in MemberIn().validate({"principal_sub": "s", "role": "owner"})
 
 
@@ -698,6 +801,76 @@ def test_post_racing_a_grant_is_409_and_the_grant_survives(app_on, h, monkeypatc
     monkeypatch.undo()
     m = _member(c, h, slug, "staff-sub")
     assert (m["role"], m["billing"]) == ("staff", True)
+
+
+@pytest.mark.parametrize("body", [
+    {"principal_sub": "staff-billing-sub", "principal_name": "Renamed"},
+    {"principal_sub": "staff-billing-sub", "role": "writer"},
+])
+def test_partial_update_racing_a_revoke_is_409_and_never_regrants(app_on, h, monkeypatch, body):
+    """7fed3218 + 2484f2cf: an omitted billing is taken from the READ, so a
+    revoke that lands between the read and the write must not be undone by
+    writing the stale ``billing: true`` back: the CAS refuses it (409)."""
+    c = app_on.test_client()
+    slug = _setup(c, h)
+    _inject_before(monkeypatch, app_on, "add_member",
+                   lambda s: s.add_member(slug, "staff-billing-sub", None, "staff",
+                                          billing=False))
+    r = c.post(f"/api/v1/projects/{slug}/members", json=body, headers=h["grantor"])
+    assert r.status_code == 409, r.get_json()
+    monkeypatch.undo()
+    m = _member(c, h, slug, "staff-billing-sub")
+    assert (m["role"], m["billing"], m["principal_name"]) == ("staff", False, None)
+
+
+@pytest.mark.parametrize("who", ["grantor", "admin"])
+@pytest.mark.parametrize("race", ["revoke", "remove"])
+def test_partial_update_racing_a_revoke_or_removal_by_any_admin(app_on, h, monkeypatch,
+                                                                who, race):
+    """The same race with a NON-grantor admin, and with a DELETE: 409, never a
+    re-grant and never a re-created member (security P2-3, reliability P2-3)."""
+    c = app_on.test_client()
+    slug = _setup(c, h)
+    if race == "revoke":
+        change = lambda s: s.add_member(slug, "staff-billing-sub", None, "staff",  # noqa: E731
+                                        billing=False)
+    else:
+        change = lambda s: s.remove_member(slug, "staff-billing-sub")  # noqa: E731
+    _inject_before(monkeypatch, app_on, "add_member", change)
+    r = c.post(f"/api/v1/projects/{slug}/members",
+               json={"principal_sub": "staff-billing-sub", "principal_name": "N"},
+               headers=h[who])
+    assert r.status_code == 409, r.get_json()
+    monkeypatch.undo()
+    m = _member(c, h, slug, "staff-billing-sub")
+    if race == "revoke":
+        assert (m["billing"], m["principal_name"]) == (False, None)
+    else:
+        assert m is None
+
+
+def test_dynamo_membership_read_is_strongly_consistent(app_on):
+    """data-reviewer P1: the route decides 422/403/200 from this read, so on
+    DynamoDB it must be a ConsistentRead (Local is always consistent, so the
+    flag itself is pinned here)."""
+    if app_on._backend != "dynamodb":
+        pytest.skip("DynamoDB-only: Postgres reads committed data.")
+    st = app_on.storage
+    seen = []
+    real = st._get
+
+    def spy(pk, sk, *a, **kw):
+        seen.append((sk, kw.get("consistent", a[0] if a else False)))
+        return real(pk, sk, *a, **kw)
+
+    with app_on.app_context():
+        st.create_project({"slug": "cr", "name": "C"})
+        st.add_member("cr", "s1", None, "staff")
+        import unittest.mock as um
+        with um.patch.object(st, "_get", spy):
+            assert st.get_membership("cr", "s1").role == "staff"
+    from app.storage import keys as K
+    assert (K.member_sk("s1"), True) in seen
 
 
 def test_manager_post_racing_a_create_is_409(app_on, h, monkeypatch):
