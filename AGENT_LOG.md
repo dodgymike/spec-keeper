@@ -10796,3 +10796,40 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
   tracks time, ..."; beside it "### Time tracking: the timer pill and My time (TIME-7)"; pre-existing "## API client":
   added "Timer and time-entry calls (TIME-7) live in `src/api/timers.ts` ...". `README.md`, pre-existing "## What's
   included" Web dashboard bullet: added "**Time tracking** for people (`spec-humans`): a running-timer pill ...".
+
+## 2026-11-20 — feature-runner: 6f8752fc explicit client override / placement needs billing (storage lane A, wave 14)
+
+- **Task** `6f8752fc-67e9-4745-8988-894944e6bbf6` (human decision 2026-11-20, note on the task). Branch
+  `agent/client-gate-placement-6f8752fc`, gated and suite-run on `main` @ 78694e4, committed on `main` @ 98fbcb7
+  (the uncommitted change re-applied unchanged; main had gained TIME-6, TIME-7 and BOARDUI-8). Builds on CLIENT-4 /
+  cb325a28 (`a30c273`).
+- **Change.** Without billing on the project: any non-null task or epic `client_id` (create or PATCH, any value,
+  echo included) is 403; a task create under an epic whose `epic ?? project` client is not the project's own is 403
+  (closes delete + re-create under another client's epic). `client_id: null`, `epic_key` moves and the project's own
+  `client_id` stay effect-gated (cb325a28); `DELETE /tasks/{id}` stays write. Both adapters; the placement check skips
+  its snapshot for an epic with no override (Postgres ORM row; DynamoDB a STRONG GetItem) and 404s an epic that vanished
+  before the snapshot. The 403 body reads "Setting or changing which client ...". Interpretations (a)-(d) recorded in
+  `DECISIONS.md` and noted on the task for the owner to confirm.
+- **Gates (all ran as spawned agents, concurrently).** Round 1: data-reviewer APPROVED, security APPROVED,
+  reliability-reviewer APPROVED (P3s), reviewer CHANGES-REQUESTED (P1: the `AGENTS_API.md` create-task recipe still
+  described the old rule; P2: list interpretation (c) for the owner). Round 2 (fix batch incl. other gates' P2/P3s):
+  reviewer, security, data-reviewer APPROVED; reliability-reviewer CHANGES-REQUESTED: its own P3-2 skip-snapshot
+  suggestion was unsafe on real AWS because the DynamoDB epic read was eventually consistent (a billing holder's
+  epic PATCH returns 200, a lagging read misses it, a non-billing create lands under the new client). Security and
+  data-reviewer had approved that argument in round 2. Round 3 (epic read `consistent=True`): reliability-reviewer,
+  reviewer, security, data-reviewer all APPROVED the final edit.
+- **Tests.** Full suite on the final tree, `TEST_BACKENDS=postgres,dynamodb`, DynamoDB Local `-inMemory -sharedDb` on
+  127.0.0.1, per-run `TEST_DATABASE_URL`, `.git` read-only: **3544 passed, 315 skipped, 0 failed** (main: 3536/315;
+  +8 = 4 new tests x 2 backends). DynamoDB Local is always strongly consistent, so no test can pin the strong read
+  (follow-up 1cb13217).
+- **Follow-ups filed:** 410c020c (`_epic_item` type check / '#' in epic keys), 5d9d4b3d (pin the epic client in the
+  create write), 1cb13217 (tests: ConsistentRead spy, zero-snapshot spy, conflict-503, PG race), 198ae1d7 (DynamoDB
+  update_epic 403 before snapshot), 56c53850 (ungated create under a just-deleted epic); note on 8a73fa64 (import gate
+  check-then-act).
+- **Consumer surface:** `AGENTS_API.md`, pre-existing section "Clients and project attachments", bullet "Which client
+  the work is for: the override cascade (CLIENT-4)" -> its "Who" sub-bullet now opens "Who (decisions cb325a28 and
+  6f8752fc, 2026-11-20)" and adds "Tightened by decision 6f8752fc (2026-11-20): setting ANY explicit `client_id` on a
+  task or an epic ... needs billing"; pre-existing "Create a task" recipe -> "Any non-null `client_id` needs billing on
+  the project, even one equal to what the task would inherit, and so does an `epic_key` whose epic resolves to a client
+  other than the project's own"; pre-existing "Projects and epics — no version" paragraph -> the epic rule. OpenAPI:
+  `_CLIENT_OVERRIDE_DESCRIPTION` and `TaskIn.epic_key` description in `app/schemas.py`.

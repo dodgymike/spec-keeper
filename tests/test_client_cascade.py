@@ -540,6 +540,18 @@ def test_effect_changing_writes_need_billing(capp, h):
         ("post", f"{g.base}/epics", {"key": "EC", "title": "C", "client_id": g.b}),
         ("post", f"{g.base}/tasks", {"title": "n", "epic_key": "EA", "client_id": g.b}),
         ("post", f"{g.base}/tasks", {"title": "n", "epic_key": "EB", "client_id": g.a}),
+        # 6f8752fc (human decision 2026-11-20): ANY explicit override needs
+        # billing, even one that changes nothing today (it pins the level so a
+        # later project/epic change no longer reaches it) ...
+        ("patch", t, {"client_id": g.a}),                 # explicit = inherited A
+        ("patch", f"{g.base}/epics/EA", {"client_id": g.a}),   # epic = project's
+        ("patch", f"{g.base}/epics/EB", {"client_id": g.b}),   # echo of the stored one
+        ("post", f"{g.base}/epics", {"key": "ED", "title": "D", "client_id": g.a}),
+        ("post", f"{g.base}/tasks", {"title": "n", "client_id": g.a}),
+        ("post", f"{g.base}/tasks", {"title": "n", "epic_key": "EB", "client_id": g.b}),
+        # ... and so does creating a task whose effective client is not the
+        # project's (placement under an epic of another client).
+        ("post", f"{g.base}/tasks", {"title": "n", "epic_key": "EB"}),
     ]
     for who in NO_BILLING:
         for method, url, body in changing:
@@ -550,10 +562,17 @@ def test_effect_changing_writes_need_billing(capp, h):
     task = c.get(t, headers=h["staff"]).get_json()
     assert (task["version"], task["epic_key"], task["effective_client_id"]) == (1, "EA", g.a)
     assert c.get(f"{g.base}/epics/EC", headers=h["staff"]).status_code == 404
+    assert c.get(f"{g.base}/epics/ED", headers=h["staff"]).status_code == 404
+    # The refused creates wrote nothing: only T exists.
+    assert [x["public_id"] for x in c.get(f"{g.base}/tasks",
+                                         headers=h["staff"]).get_json()] == [g.tid]
     # A billing holder may make every one of them.
     for method, url, body in changing[:3]:
         r = getattr(c, method)(url, json=body, headers=h["staff_billing"])
         assert r.status_code == 200, (url, r.get_json())
+    for body in ({"title": "n", "epic_key": "EB"}, {"title": "n", "client_id": g.a}):
+        r = c.post(f"{g.base}/tasks", json=body, headers=h["staff_billing"])
+        assert r.status_code == 201, (body, r.get_json())
 
 
 def test_effect_preserving_writes_need_only_write(capp, h):
@@ -561,19 +580,24 @@ def test_effect_preserving_writes_need_only_write(capp, h):
     g = _gated_world(c, h)
     t = f"{g.base}/tasks/{g.tid}"
     staff = h["staff"]
+    # An epic whose own override EQUALS the project's client: a task placed
+    # under it is still for the project's client (6f8752fc).
+    assert c.post(f"{g.base}/epics", json={"key": "EQ", "title": "Q", "client_id": g.a},
+                  headers=h["boss"]).status_code == 201
     same = [
-        ("patch", t, {"client_id": g.a}),                 # explicit = inherited A
-        ("patch", t, {"client_id": None}),                # back to inheriting A
+        ("patch", t, {"client_id": None}),                # no override to clear
         ("patch", t, {"epic_key": None}),                 # out of EA: still A
         ("patch", t, {"epic_key": "EA"}),                 # back into EA: still A
-        ("patch", f"{g.base}/epics/EA", {"client_id": g.a}),   # epic = project's
+        ("patch", t, {"epic_key": "EQ"}),                 # EQ is A as well
         ("patch", f"{g.base}/epics/EA", {"client_id": None}),
-        ("patch", f"{g.base}/epics/EB", {"client_id": g.b}),   # unchanged
+        ("patch", f"{g.base}/epics/EQ", {"client_id": None}),  # unpin: still A
         ("patch", g.base, {"client_id": g.a}),
-        ("post", f"{g.base}/epics", {"key": "ED", "title": "D", "client_id": g.a}),
-        ("post", f"{g.base}/tasks", {"title": "n", "epic_key": "EB"}),   # placement
-        ("post", f"{g.base}/tasks", {"title": "n", "epic_key": "EB", "client_id": g.b}),
-        ("post", f"{g.base}/tasks", {"title": "n", "client_id": g.a}),
+        # 6f8752fc: a create that only inherits the project's client.
+        ("post", f"{g.base}/tasks", {"title": "n"}),
+        ("post", f"{g.base}/tasks", {"title": "n", "client_id": None}),
+        ("post", f"{g.base}/tasks", {"title": "n", "epic_key": "EA"}),
+        ("post", f"{g.base}/epics", {"key": "ED", "title": "D"}),
+        ("post", f"{g.base}/epics", {"key": "EE", "title": "E", "client_id": None}),
     ]
     for method, url, body in same:
         # A project PATCH needs project admin: a global admin WITHOUT billing.
@@ -585,6 +609,108 @@ def test_effect_preserving_writes_need_only_write(capp, h):
     assert r.status_code == 200 and r.get_json()["effective_client_id"] == g.b
     # Other fields never need billing.
     assert c.patch(t, json={"title": "x"}, headers=staff).status_code == 200
+
+
+def test_delete_and_recreate_under_another_clients_epic_needs_billing(capp, h):
+    """6f8752fc: the loophole the decision closes. A caller refused a move of T
+    from A to B cannot delete T and re-create it under B's epic, nor create it
+    in a project with no client of its own under an epic that names one."""
+    c = capp.test_client()
+    g = _gated_world(c, h)
+    t = f"{g.base}/tasks/{g.tid}"
+    staff = h["staff"]
+    r = c.patch(t, json={"epic_key": "EB"}, headers=staff)
+    assert (r.status_code, r.get_json()) == (403, DENIED)
+    assert c.delete(t, headers=staff).status_code == 204   # DELETE stays write
+    r = c.post(f"{g.base}/tasks", json={"title": "T", "epic_key": "EB"}, headers=staff)
+    assert (r.status_code, r.get_json()) == (403, DENIED)
+    # Project with NO client, epic naming B: the task's client would be B, not
+    # the project's (none), so the create needs billing.
+    r = c.patch(g.base, json={"client_id": None}, headers=h["boss"])
+    assert r.status_code == 200
+    r = c.post(f"{g.base}/tasks", json={"title": "T", "epic_key": "EB"}, headers=staff)
+    assert (r.status_code, r.get_json()) == (403, DENIED)
+    r = c.post(f"{g.base}/tasks", json={"title": "T", "epic_key": "EA"}, headers=staff)
+    assert r.status_code == 201 and r.get_json()["effective_client_id"] is None
+    # Order: a missing epic is still the 404, a malformed client the 422.
+    r = c.post(f"{g.base}/tasks", json={"title": "T", "epic_key": "NOPE"}, headers=staff)
+    assert r.status_code == 404
+    r = c.post(f"{g.base}/tasks", json={"title": "T", "client_id": "junk"}, headers=staff)
+    assert (r.status_code, r.get_json()["message"]) == (422, CL.CLIENT_NOT_FOUND)
+
+
+def test_gated_create_and_epic_order_and_no_oracle(capp, h):
+    """6f8752fc parity (data-reviewer P2-1, security P2-3): for a caller without
+    billing, entity 404 and duplicate 409 come first, a malformed id is the 422,
+    and ANY well-formed id (unknown, or a client attached elsewhere) is the same
+    403 on task create (with and without an epic), epic create and epic PATCH:
+    decided before the attachment, so it says nothing about other clients."""
+    c = capp.test_client()
+    g = _gated_world(c, h)
+    staff = h["staff"]
+    assert c.post(f"{g.base}/tasks", json={"title": "k", "key": "K1"},
+                  headers=staff).status_code == 201
+    junk = "junk"
+    first = [
+        ("post", f"{g.base}/epics", {"key": "EX", "title": "x", "client_id": junk}, 422),
+        ("patch", f"{g.base}/epics/EA", {"client_id": junk}, 422),
+        ("post", f"{g.base}/tasks", {"title": "n", "epic_key": "EB", "client_id": junk}, 422),
+        ("post", f"{g.base}/tasks", {"title": "n", "epic_key": "NOPE", "client_id": g.a}, 404),
+        ("patch", f"{g.base}/epics/NOPE", {"client_id": g.a}, 404),
+        ("post", f"{g.base}/epics", {"key": "EA", "title": "x", "client_id": g.a}, 409),
+        ("post", f"{g.base}/tasks", {"title": "n", "key": "K1", "client_id": g.a}, 409),
+    ]
+    for method, url, body, code in first:
+        r = getattr(c, method)(url, json=body, headers=staff)
+        assert r.status_code == code, (url, body, r.get_json())
+        if code == 422:
+            assert r.get_json()["message"] == CL.CLIENT_NOT_FOUND
+    other = CA._proj(c, h)
+    elsewhere = CA._client(c, h, name="Z")
+    CA._attach(c, h, other, elsewhere)
+    for cid in (str(uuid.uuid4()), elsewhere):
+        for method, url, body in (
+                ("post", f"{g.base}/tasks", {"title": "n", "client_id": cid}),
+                ("post", f"{g.base}/tasks", {"title": "n", "epic_key": "EA", "client_id": cid}),
+                ("post", f"{g.base}/epics", {"key": "EZ", "title": "z", "client_id": cid}),
+                ("patch", f"{g.base}/epics/EA", {"client_id": cid})):
+            r = getattr(c, method)(url, json=body, headers=staff)
+            assert (r.status_code, r.get_json()) == (403, DENIED), (url, body)
+
+
+def test_gated_create_epic_vanished_before_snapshot_is_404(capp, h, monkeypatch):
+    """reliability P3-1: an epic deleted between the existence check and the
+    client snapshot is the epic 404 on both backends, never a 500 (Postgres FK)
+    or a task with a dangling epic_key (DynamoDB)."""
+    c = capp.test_client()
+    g = _gated_world(c, h)
+    store = type(capp.storage)
+    if hasattr(store, "_client_snapshot"):  # Postgres
+        real = store._client_snapshot
+        monkeypatch.setattr(store, "_client_snapshot", staticmethod(
+            lambda pid, eids: (real(pid, eids)[0], {})))
+    else:  # DynamoDB
+        real = store._snapshot
+        monkeypatch.setattr(store, "_snapshot",
+                            lambda self, keys: [real(self, keys)[0], None])
+    r = c.post(f"{g.base}/tasks", json={"title": "n", "epic_key": "EB"}, headers=h["staff"])
+    assert r.status_code == 404 and r.get_json()["message"] == "Epic 'EB' not found."
+    assert [x["public_id"] for x in c.get(f"{g.base}/tasks",
+                                         headers=h["staff"]).get_json()] == [g.tid]
+
+
+def test_explicit_override_gate_comes_after_if_match_and_owner(capp, h):
+    """6f8752fc: the presence gate keeps the cb325a28 order (412, 409 first)."""
+    c = capp.test_client()
+    g = _gated_world(c, h)
+    t = f"{g.base}/tasks/{g.tid}"
+    r = c.patch(t, json={"client_id": g.a}, headers={**h["staff"], "If-Match": '"v0"'})
+    assert r.status_code == 412, r.get_json()
+    assert c.patch(t, json={"owner": "bot"}, headers=h["staff_billing"]).status_code == 200
+    r = c.patch(t, json={"client_id": g.a, "agent": "someone-else"}, headers=h["staff"])
+    assert r.status_code == 409 and r.get_json()["code"] == "lease_not_held", r.get_json()
+    r = c.patch(t, json={"client_id": g.a, "agent": "bot"}, headers=h["staff"])
+    assert (r.status_code, r.get_json()) == (403, DENIED)
 
 
 def test_effect_gate_ordering_and_no_oracle(capp, h):
