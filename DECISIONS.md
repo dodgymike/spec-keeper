@@ -4206,3 +4206,25 @@ Postgres closes them all. Only an import can create the state. P1 by the backend
   refused at the task Put either way (409 on both backends, nothing closed).
 - **A corrupt `started_at`** (missing or unparseable; Postgres cannot store one) closes the entry at the
   stop time instead of raising a 500 from the close builder.
+
+## 2026-11-20 — TIME-6: `flask reap-timers` closes running timers past the cap (task 8914f198-9b8b-48fe-90d1-16495bdd4cf0)
+
+- **On demand, like `reap-locks`.** A CLI, not a scheduled job. Reads already cap a forgotten timer, so the reaper
+  only stores the close: it frees the person's running slot and the task's runner place (10 per task). Scheduling
+  it in production is aws-infra work (36240253).
+- **One storage change: `stop_timer(..., cap_only=False)` on both adapters.** The reaper picks candidates from
+  reads that are capped and, on DynamoDB, eventually consistent. A plain stop after that read is check-then-write:
+  a PATCH that moves a running entry's `started_at` forward in between would let the reaper close a live timer at
+  `now`. `cap_only` makes the decision on the row as locked (Postgres `FOR UPDATE`) or as strongly read, with the
+  close conditioned on its version (DynamoDB). Below the cap it returns the entry unchanged. The kwarg defaults to
+  off and no HTTP route passes it. Gates agreed it is needed and is the smallest form of the fix.
+- **No new list method during the CLIENT-4 freeze.** Candidates come from two existing reads: each member's
+  `get_running_timer` (exact, any age) and `list_time_entries` over `[now - cap - lookback, now - cap]` reading
+  `source=cap` (default lookback 168 h, at most 366 days). Known gap: a running timer whose person has no
+  membership in a scanned project and that started before the window is not found. Reads still cap it, and the
+  person's next start closes it.
+- **Bounded per run.** `--limit` (default 500) caps closes, not reads. An entry already closed at the cap inside
+  the window is re-read every run. Each step's failure rolls back the Postgres session and echoes only the
+  exception type. The run carries on, then exits non-zero. Its count can include a racing stop at the cap.
+- **Deferred:** an exact running-entry enumeration plus a closed-by-this-call result (083c77c9, after CLIENT-4);
+  the same rollback and type-only echo for `reap-locks` (6dc12d62).
