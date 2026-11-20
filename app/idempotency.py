@@ -94,6 +94,27 @@ def idempotency_key_from_request() -> str | None:
     return key
 
 
+def withhold_money(serialize):
+    """Wrap an idempotency-guarded route's ``serialize=`` so the STORED body never
+    carries a ``schemas.money_field`` key, whoever the caller is (b25d80dc).
+
+    A stored body is replayed verbatim, not re-dumped, to every later request with
+    the same key: on ``claim-next`` and ``reservations`` that is any caller in the
+    project, and on every route it may be the original caller after their billing
+    was revoked. So the per-caller strip (``schemas.BillingGatedSchema``) cannot be
+    decided at store time, and the body is stored with money withheld for
+    everyone. The fresh (non-replayed) response is dumped separately and keeps the
+    normal per-caller strip. Every ``serialize=`` in ``app/`` (outside the
+    storage adapters, which only pass it on) must go through this:
+    ``tests/test_idempotency_money.py`` fails otherwise."""
+    from .helpers import money_withheld
+
+    def _dump(obj):
+        with money_withheld():
+            return serialize(obj)
+    return _dump
+
+
 def lookup_idempotent(project_id: int, endpoint: str, key: str) -> IdempotencyKey | None:
     """Return the stored row for this (project, endpoint, key), or None."""
     return db.session.execute(

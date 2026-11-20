@@ -35,6 +35,7 @@ import logging
 import re
 import threading
 import time
+from contextlib import contextmanager
 from typing import NoReturn
 from urllib.parse import quote, urlencode
 
@@ -632,6 +633,33 @@ def require_project_billing(slug: str, perm: str = _PERM_READ) -> None:
         raise _StorageNotFound(f"Project '{slug}' not found.")
 
 
+#: Request-environ counter set by ``money_withheld``; non-zero forces the strip.
+_MONEY_WITHHELD_ENV = "spec.money_withheld"
+
+
+@contextmanager
+def money_withheld():
+    """Inside this block, every ``money_field`` is stripped, whoever the caller is
+    (b25d80dc).
+
+    For a dump that is STORED and later served to a caller other than the one
+    whose billing was checked: an idempotency replay body is stored once and
+    replayed verbatim, to any caller who sends the same key, and after the
+    original caller may have lost billing (``app/idempotency.py:
+    withhold_money``). Nestable. Outside a request it changes nothing:
+    ``response_may_carry_money`` is already False there."""
+    if not has_request_context():
+        yield
+        return
+    env = request.environ
+    prev = env.get(_MONEY_WITHHELD_ENV, 0)
+    env[_MONEY_WITHHELD_ENV] = prev + 1
+    try:
+        yield
+    finally:
+        env[_MONEY_WITHHELD_ENV] = prev
+
+
 def response_may_carry_money() -> bool:
     """True iff the CURRENT response may include money-marked fields (4410e910).
 
@@ -639,7 +667,7 @@ def response_may_carry_money() -> bool:
     ``schemas.money_field`` is dumped only when this is True. It is
     ``caller_has_project_billing`` on the URL's ``<slug>``, computed once per
     request and cached on the request. Fail-closed: False outside a request context
-    (a CLI or script dump) and on a route with no ``<slug>`` (no project, so
+    (a CLI or script dump), inside ``money_withheld``, and on a route with no ``<slug>`` (no project, so
     nobody can hold billing for it). The decision is about the URL's project:
     a route that dumps another project's rows must not rely on the marker.
 
@@ -647,6 +675,8 @@ def response_may_carry_money() -> bool:
     does. It is never caught here: a storage error must neither grant nor
     silently strip."""
     if not has_request_context():
+        return False
+    if request.environ.get(_MONEY_WITHHELD_ENV):
         return False
     slug = (request.view_args or {}).get("slug")
     if not isinstance(slug, str) or not slug:
