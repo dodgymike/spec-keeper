@@ -10272,3 +10272,20 @@ two lines after the gates.
   verification on the request, not g; cold-JWKS finality), e9f571bd (P3, Postgres internal retry on vanished link).
   Notes posted on CLIENT-7 ee5956b9 (copy client_members) and PORTAL-2 068ce08e (allow-list rules; /openapi.json
   visible to clients needs confirming at PORTAL-2 design).
+
+## 2026-11-20 — aa9c96e0: automatic timers start only for members of the project (feature-runner, wave 12 lane)
+
+- Task: aa9c96e0-3546-441e-a63d-e2af9d3f2ada (human decision 2026-11-19). Branch `agent/auto-timer-members-only-aa9c96e0`,
+  first of a linear 4-task stack, rebased once onto main a823e39 (BILLING-4 + b25d80dc).
+- Change: `timers.starter_needs_membership` removed; `services.auto_start_timer` (Postgres) and
+  `DynamoBackend._timer_status_actions` skip the automatic start whenever the mover has no membership (global admin and
+  isolation-off included). cfd836f3's in-transaction check (FOR KEY SHARE / ConditionCheck) now gates every start.
+- Chain: spec-keeper (in_progress + notes), implementer, test-engineer (feature-runner), then reviewer, security,
+  data-reviewer, reliability-reviewer concurrently: all four APPROVE, no P0/P1; P2/P3 doc nits (stale
+  `starter_needs_membership` docstring, "by hand" wording) folded into the commit. documentation: in-commit.
+- Tests: new real-JWT `tests/test_timers_api.py::test_a_non_member_mover_moves_the_task_but_starts_no_timer` (global
+  admin iso on/off, outsider iso off) and the rewritten member-removal test; both fail on the old code. Full suite on
+  both backends: 3279 passed, 287 skipped. Stack-tip full suite: see 03b83b3d entry.
+- Consumer surface: `AGENTS_API.md`, pre-existing section "Timers (H10, automatic)", replaced the cfd836f3 bullet with
+  "Only a **member** of the project gets an automatic timer ... Since aa9c96e0 this holds for everyone ...", and the
+  "Leaving a project" bullet now says a move no longer starts a non-member admin's timer.

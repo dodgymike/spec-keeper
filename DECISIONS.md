@@ -4093,3 +4093,21 @@ H2 (`BOARDS_DEEPDIVE.md` §6.2) within H1/H3.
 - **Operational note (reliability P2):** a user in `spec-clients` by mistake sees 404 everywhere, and Cognito group
   changes apply only at token refresh. Each denial logs `client_confined endpoint=... method=...` (no sub, no token).
   Before the group is applied in production, confirm it is absent or empty in the live pool.
+## 2026-11-20 — aa9c96e0: automatic timers start only for members of the project
+
+Context: cfd836f3 member-checked the TIME-5 automatic start only for movers who read the project
+through a membership. A global `spec-admins` human, or anyone with `PROJECT_ISOLATION_ENFORCED` off,
+still got an auto-timer in a project they were not a member of, which they could then not stop or edit
+through the member-only project timer routes. Human decision 2026-11-19 (task
+aa9c96e0-3546-441e-a63d-e2af9d3f2ada): automatic timers start ONLY for members.
+
+- **One rule for every starter.** `services.auto_start_timer` (Postgres) and
+  `DynamoBackend._timer_status_actions` skip the start whenever the mover has no membership row; the
+  `timers.starter_needs_membership` predicate is gone. The membership read stays where cfd836f3 put it
+  (Postgres `FOR KEY SHARE` before the running row; DynamoDB a consistent read plus a `ConditionCheck`
+  in the status transaction, now always present when a start is planned), so a removal racing the move
+  still leaves no timer.
+- **The move is never refused.** A non-member's move commits exactly as before and logs
+  `auto_start_skipped` with `reason: not_member`. Agent-visible responses are unchanged.
+- **Existing timers are untouched.** A non-member admin's timer started before this change keeps
+  running (and stays visible to them) until stopped or capped; no backfill closes it.

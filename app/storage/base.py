@@ -963,7 +963,9 @@ class StorageBackend(Protocol):
     #   stopper ``delete_task`` uses (any caller, agent included); moving INTO
     #   ``in_progress`` starts the mover's timer (``source="auto"``, always
     #   switching) only when ``timers.auto_starter`` names a verified human
-    #   (the ``spec-humans`` marker in the verified token, 53e2f746) -- agents,
+    #   (the ``spec-humans`` marker in the verified token, 53e2f746) who is a
+    #   MEMBER of the project (aa9c96e0: a non-member global admin, or any
+    #   caller with isolation off, moves the task but starts nothing) -- agents,
     #   ``API_KEYS`` and open-mode callers never start one. Paths: PATCH,
     #   ``/status``, claim-next (not a reclaim), complete, release (a
     #   take-over with ``reset_to=in_progress`` is a human move, BOARDUI-6),

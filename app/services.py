@@ -331,17 +331,17 @@ def auto_start_timer(task: Task, starter: tuple, at, *, project_slug=None) -> bo
     cfd836f3: the starter's membership row, when there is one, is taken FOR KEY
     SHARE BEFORE their running row (lock order task, membership, entry; a
     removal takes membership, entry, and never the task, so no cycle). A
-    removal holding it makes us wait and then find no row. No row: a starter
-    who reads this project only through a membership (``timers.
-    starter_needs_membership``) gets no timer (the move still commits); one who
-    reads every project (global admin, isolation off) keeps TIME-5's start."""
+    removal holding it makes us wait and then find no row. No row: no timer
+    (the move still commits). aa9c96e0 (human decision 2026-11-19): that holds
+    for EVERY starter, a global admin and an isolation-off caller included;
+    only a member of the project gets an automatic timer."""
     sub, label = starter
     member = db.session.execute(
         sa.select(ProjectMember.id).where(ProjectMember.project_id == task.project_id,
                                           ProjectMember.principal_sub == sub)
         .with_for_update(read=True, key_share=True)
     ).first()
-    if member is None and T.starter_needs_membership():
+    if member is None:
         T.auto_start_skipped("not_member", project=str(project_slug),
                              task_pubid=str(task.public_id))
         return False

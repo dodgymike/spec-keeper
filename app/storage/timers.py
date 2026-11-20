@@ -327,23 +327,6 @@ def auto_start_skipped(reason: str, *, project: str, task_pubid: str) -> None:
                                    "task": task_pubid}))
 
 
-def starter_needs_membership() -> bool:
-    """cfd836f3: True when the automatic start must be member-checked: the
-    mover reads this project only through a membership (isolation on, not a
-    global admin). A starter who can read every project keeps TIME-5's
-    behaviour (a timer even without a membership). Outside a request: False
-    (``auto_starter`` already returns None there). Any other failure: True
-    (fail closed: a member-only mover gets no timer)."""
-    from flask import has_request_context
-    if not has_request_context():
-        return False
-    try:
-        from ..helpers import caller_sees_project_without_membership
-        return not caller_sees_project_without_membership()
-    except RuntimeError:
-        return True
-
-
 def auto_starter() -> tuple[str, str | None] | None:
     """``(principal_sub, principal_label)`` of the person whose timer a move
     into ``in_progress`` starts, or ``None`` (start nothing).

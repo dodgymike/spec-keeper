@@ -315,11 +315,10 @@ def test_a_removal_landing_inside_the_start_makes_it_refuse(app, client, project
 # --------------------------------------------------------------------------- #
 @pytest.fixture
 def member_mover(monkeypatch):
-    """The request's mover is the verified human ``who["sub"]`` who reads the
-    project only through a membership (isolation on, not a global admin)."""
-    who = {"sub": _sub(), "needs": True}
+    """The request's mover is the verified human ``who["sub"]``. Since
+    aa9c96e0 every starter is member-checked, however they read the project."""
+    who = {"sub": _sub()}
     monkeypatch.setattr(T, "auto_starter", lambda: (who["sub"], "Ann"))
-    monkeypatch.setattr(T, "starter_needs_membership", lambda: who["needs"])
     return who
 
 
@@ -341,14 +340,18 @@ def test_auto_start_needs_the_membership_when_that_is_how_the_mover_sees(
     assert run is not None and run.task_pubid == task and run.source == "auto"
 
 
-def test_auto_start_for_a_mover_who_sees_every_project_is_unchanged(
+def test_auto_start_for_a_mover_who_sees_every_project_needs_a_membership_too(
         app, client, project, member_mover):
-    """A global admin / isolation-off human keeps TIME-5's start without a
-    membership (the hidden rule then does not hide it: tests/test_timers_api)."""
-    member_mover["needs"] = False
+    """aa9c96e0 (human decision 2026-11-19): a person who reads every project
+    (a global admin, or anyone with isolation off -- the test app runs with
+    isolation off) moves the task, but without a membership no timer starts."""
+    from flask import current_app
+    with app.app_context():
+        assert not current_app.config.get("PROJECT_ISOLATION_ENFORCED")
     task = _task(client)
     _move(client, task)
-    assert _running(app, member_mover["sub"]).task_pubid == task
+    assert _running(app, member_mover["sub"]) is None
+    assert _call(app, "list_task_time_entries", SLUG, task) == []
 
 
 def test_a_removal_landing_inside_an_auto_start_leaves_no_timer(
