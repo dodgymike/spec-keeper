@@ -39,7 +39,7 @@ from typing import NoReturn
 from urllib.parse import quote, urlencode
 
 import sqlalchemy as sa
-from flask import Response, current_app, g, request
+from flask import Response, current_app, g, has_request_context, request
 from flask_smorest import abort
 
 from .extensions import db
@@ -630,6 +630,34 @@ def require_project_billing(slug: str, perm: str = _PERM_READ) -> None:
     require_api_key(required=perm)
     if not caller_has_project_billing(slug, perm):
         raise _StorageNotFound(f"Project '{slug}' not found.")
+
+
+def response_may_carry_money() -> bool:
+    """True iff the CURRENT response may include money-marked fields (4410e910).
+
+    The decision behind ``schemas.BillingGatedSchema``: a field marked with
+    ``schemas.money_field`` is dumped only when this is True. It is
+    ``caller_has_project_billing`` on the URL's ``<slug>``, computed once per
+    request and cached on the request. Fail-closed: False outside a request context
+    (a CLI or script dump) and on a route with no ``<slug>`` (no project, so
+    nobody can hold billing for it). The decision is about the URL's project:
+    a route that dumps another project's rows must not rely on the marker.
+
+    May raise ``BackendUnavailable`` (503), as ``caller_has_project_billing``
+    does. It is never caught here: a storage error must neither grant nor
+    silently strip."""
+    if not has_request_context():
+        return False
+    slug = (request.view_args or {}).get("slug")
+    if not isinstance(slug, str) or not slug:
+        return False
+    # Cached on the REQUEST (its WSGI environ), not on ``g``: ``g`` belongs to the
+    # app context, which an outer ``app.app_context()`` shares across requests,
+    # so a ``g`` cache could hand one caller's answer to the next.
+    cache = request.environ.setdefault("spec.money_visible", {})
+    if slug not in cache:
+        cache[slug] = caller_has_project_billing(slug)
+    return cache[slug]
 
 
 # --------------------------------------------------------------------------- #

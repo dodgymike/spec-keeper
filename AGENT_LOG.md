@@ -10113,3 +10113,42 @@ two lines after the gates.
   savepoint), 1935b113 (page/cap the read, by-type read, billing-guard tests), 76f47ac6 (copy_backend copies
   audit_log). Note posted on BILLING-2 17cad3b9 with its obligations (META pinned to public_id, entry per attempt,
   audit Put last, CCF at audit index -> 503, missing-client parity test, version in snapshots).
+## 2026-11-19 — feature-runner: field-level money marker (task 4410e910-67a6-4c3a-a21b-25c19b8b36c6)
+
+- Branch `agent/money-field-marker-4410e910` (worktree `/mnt/sdb4/mike/mike/source/fr-4410/wt`). Rebased onto `main`
+  @ 0d949ef, then, at the coordinator's direction after ACCESS-2, STATUSLOG-3/9 and cfd836f3 landed, once more onto
+  `main` @ 88f812c. Commits: 7b92034 (marker, hook, tripwire, portal_settings migration, docs), 49ecdeb (gate
+  hardening: hook pinning, alias names, per-request cache, reload-safe walk), 85259fc (tripwire: any shadowed Schema
+  attribute, stale-gate-only reload skip), and this AGENT_LOG-only commit. The second rebase had one conflict, in
+  `tests/test_money_isolation.py` `_FIELD_ALLOW_LIST`. It was resolved mechanically: the three CLIENT-3 entries, now
+  covered by the marker, were dropped, and STATUSLOG-3's `TaskOut.status_seconds`/`TaskListOut.status_seconds` block
+  was kept verbatim. Everything else auto-merged; the diff against 88f812c is the same 6 files with the same line
+  counts as before the rebase. Because the resolution was mechanical, reviewer and security were not re-spawned for it.
+- Surface: `app.schemas.money_field`, `is_money_field`, `MONEY_FIELD_FLAG` (`x-money` in OpenAPI),
+  `BillingGatedSchema` (per-item `post_dump` strip); `app.helpers.response_may_carry_money` (billing on the URL's
+  `<slug>`, cached on the request environ, fail-closed). `ProjectClientOut.portal_settings` and
+  `ClientPortalSettingsOut.show_hours/show_amounts` are now marked and off the allow-list; `GET /projects/{slug}/clients`
+  is unchanged for every caller.
+- Chain: spec-keeper (task fetched; completed by spec-keeper credentials), implementer + test-engineer
+  (feature-runner; the mutation run with the strip disabled failed 7 tests on both backends), documentation agent
+  (AGENTS_API block), reviewer, security, reliability-reviewer, all spawned concurrently: APPROVE on ecad603 with P2s,
+  APPROVE on the hardening d017d98, APPROVE on the final code edit de47a90 (= 85259fc after the rebases). No
+  CHANGES-REQUESTED was raised; every P2 was fixed and re-verified by the gate that raised it, except security's last
+  three deliberate-bypass P2s, which were filed (058d6670). Not run: data-reviewer (no `app/storage/**`/models/
+  migration change) and ui-reviewer (no UI).
+- Tests (TEST_BACKENDS=postgres,dynamodb, own Postgres :55441 with a per-run database, own DynamoDB Local :8041):
+  full suite on ecad603 1 failed / 3068 passed / 282 skipped. The failure was the new tripwire seeing classes left behind
+  by `tests/test_admin_users.py`'s `importlib.reload(app.schemas)`, fixed in the hardening commit. Full suite on
+  a7f7a2e (on 0d949ef): 3073 passed, 282 skipped, 0 failed. Final full suite on 85259fc (on 88f812c): 3273 passed,
+  287 skipped, 0 failed.
+- Consumer surface: `AGENTS_API.md`, the pre-existing money-isolation block ("Money isolation is structural
+  (ACCESS-11, decision H1)"), the bullet "Money can also arrive as a FIELD of an existing serializer": the added line
+  starts "unless it is effectively marked or in the test's explicit, justified allow-list. To mark a response field,
+  wrap it in `app.schemas.money_field(...)`". The "No money, time, report or portal route exists yet" bullet now says
+  `portal_settings` carries the marker. Also the `ProjectClientOut.portal_settings` OpenAPI description (`x-money`).
+- Decision: `DECISIONS.md` 2026-11-19 "4410e910: money FIELDS are marked and stripped at dump time".
+- Follow-ups filed: b25d80dc (P1, idempotency replay bypasses the strip; blocks BILLING-2/3), db650440 (P2,
+  schemaless outputs), cb85516e (P3, Postgres membership read 500 vs DynamoDB 503), bd317055 (P3, TimeEntryOut
+  rules), 058d6670 (P2, tripwire deliberate-bypass gaps). Reviewer P3s not filed: `_SCHEMA_BOOKKEEPING` needs
+  `__firstlineno__`/`__static_attributes__`/`__annotations__` at a Python 3.13 upgrade (fails closed); `_superseded`
+  assumes no gated schema outside `app.schemas`.
