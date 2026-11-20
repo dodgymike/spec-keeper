@@ -304,7 +304,19 @@ class StorageBackend(Protocol):
     def create_project(self, data: dict, *, creator_sub: str | None = None,
                        creator_name: str | None = None) -> ProjectDTO: ...     # Conflict; creator->admin member (atomic)
     def update_project(self, slug: str, patch: dict) -> ProjectDTO: ...       # NotFound
-    def delete_project(self, slug: str) -> None: ...                          # NotFound; cascade
+    def delete_project(self, slug: str, *,
+                       allow_audit_erasure: bool = False) -> None: ...        # NotFound; NotPermitted; cascade
+    # c3cd9384 (human decision 2026-11-20): a project with project-scope audit
+    # entries is deleted only with ``allow_audit_erasure=True`` (the route
+    # passes it for a human caller with billing on the project); otherwise
+    # ``NotPermitted`` (403, ``audit.AUDITED_PROJECT_DELETE_MSG``) and no audit
+    # entry is deleted. Postgres checks under the project row lock (``FOR
+    # UPDATE``, which an audit insert's FK ``KEY SHARE`` conflicts with), in
+    # the delete's own transaction, so nothing is deleted. DynamoDB checks
+    # every sweep's consistent snapshot before deleting any of it, so an audit
+    # item is never deleted unless allowed; an entry that lands during a
+    # multi-sweep delete stops it part-way with 403 (the project stays, with
+    # its audit entries). The default refuses: fail closed for every caller.
 
     # --- clients (CLIENT; declared in CLIENT-1, implemented in CLIENT-2) --
     # Clients span projects; a project uses one through an attachment. Every

@@ -65,6 +65,14 @@ FORBIDDEN_KEY_WORDS = frozenset({"token", "otp", "totp", "pwd", "jwt", "session"
 #: The two scopes an audit entry can live under.
 SCOPE_PROJECT = "project"
 SCOPE_CLIENT = "client"
+#: c3cd9384 (human decision 2026-11-20): deleting a project that has project-
+#: scope audit entries erases them, so it is refused (``NotPermitted`` -> 403)
+#: unless the route says the caller is a human with billing on the project.
+#: Fixed text, safe to return verbatim on both backends.
+AUDITED_PROJECT_DELETE_MSG = (
+    "This project has audit-log entries. Deleting it erases them, which needs "
+    "a human caller (spec-humans) with billing on this project."
+)
 
 _WORD_RE = re.compile(r"[A-Z]?[a-z0-9]+|[A-Z]+(?![a-z])")
 

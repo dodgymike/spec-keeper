@@ -10308,3 +10308,23 @@ two lines after the gates.
   whole" bullet with "POST on an existing member updates only the fields you send (7fed3218) ..."; recipe block lines
   "Rename a member, keeping their role and billing" / "Revoke billing explicitly"; emergency-revoke paragraph "always
   send "billing": false"; access table line 85; `MemberIn` field descriptions (OpenAPI).
+
+## 2026-11-20 — c3cd9384: deleting a project with audit-log entries needs a human with billing (feature-runner, wave 12 lane)
+
+- Task: c3cd9384-c6ef-41a0-a279-beb2cf910bb1 (human decision 2026-11-20). Branch `agent/audited-project-delete-c3cd9384`,
+  stacked on 7fed3218.
+- Change: route passes `allow_audit_erasure=caller_has_project_billing(slug, "write")`; storage
+  `delete_project(slug, *, allow_audit_erasure=False)` refuses with `NotPermitted` (403, fixed message) on both backends.
+  Refusal code 403 chosen and justified to security (accepted): not 404 (breaks the repeat-until-204-or-404 loop, no
+  existence to hide), not 409 (not caller-resolvable). Postgres: children first (old lock order), then project FOR UPDATE,
+  EXISTS(audit_log); lock_timeout 5 s, deadlock/lock timeout -> 503. DynamoDB: per-sweep snapshot check, MEMBER# own last
+  rank with an AUDIT# re-check.
+- Chain: reviewer, security, data-reviewer, reliability-reviewer: all APPROVE on the first commit; reliability P2s
+  (new deadlock with claim -> raw 500; members lost on a mid-delete refusal) acted on; re-verify: reliability APPROVE,
+  reviewer + data-reviewer CHANGES-REQUESTED (children deleted twice; 503 undocumented in OpenAPI; rollback test) ->
+  fixed -> final re-verify reviewer APPROVE, data-reviewer APPROVE.
+- Tests: tests/test_project_delete_audited.py (real JWT, iso on/off, both backends), tests/test_audit_log.py (refusal,
+  Postgres lock race, DynamoDB mid-delete keeps members, rank order, lock error -> 503 with rollback). Fail on old code.
+- Consumer surface: `AGENTS_API.md`, pre-existing `DELETE /projects/{slug}` paragraph (Projects section): added the
+  paragraph beneath it "**A project with audit-log entries needs a human with billing to delete it (c3cd9384 ...)**";
+  route `alt_response(403)` and `alt_response(503)` in OpenAPI.

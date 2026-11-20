@@ -112,6 +112,7 @@ from .errors import (
     LockNotHeld,
     MemberChanged,
     NotFound,
+    NotPermitted,
     TimerRunning,
     VersionConflict,
 )
@@ -188,12 +189,20 @@ def _delete_project_rank(sk: str) -> int:
     asks. Memberships go last so that, during a delete that stopped part-way,
     the project's members keep the access they already had to what is left;
     re-running the DELETE itself needs the global admin permission, which
-    bypasses membership, so this ordering is not what makes a retry possible.
+    bypasses membership -- except for a project with audit entries
+    (c3cd9384), whose delete needs a human with billing ON the project, so
+    there the memberships going last (after ``AUDIT#``) IS what lets the
+    billing member finish an interrupted delete.
     Time entries and ``TRUN#`` items go after the tasks (TIME-3)."""
     if sk.startswith(K.project_client_prefix()):
         return 0
     if sk.startswith(K.member_prefix()):
-        return 3
+        # c3cd9384 (reliability P2-2/P2-3): memberships are their OWN last
+        # rank, after the audit entries (rank 3), so no chunk mixes the two:
+        # a billing member who started a delete that stops part-way keeps the
+        # membership that lets them finish it, and a refused delete (an
+        # audit entry that landed mid-delete) re-checks before this rank.
+        return _MEMBER_RANK
     # ACCESS-2 (data-reviewer P2-2): audit entries go only after the data they
     # describe (tasks, time entries, and BILLING-2's rates in rank 1), so a
     # delete that stops part-way never leaves audited data without its history.
@@ -210,6 +219,7 @@ def _delete_project_rank(sk: str) -> int:
 
 
 _TIME_RANK = 2
+_MEMBER_RANK = 4
 
 
 # BOARDS-PRE-4: bounded re-read-and-retry of a ``supersedes`` destination flip
@@ -626,7 +636,7 @@ class DynamoBackend:
             f"Project '{slug}' update did not commit after {_PROJECT_PATCH_ATTEMPTS} "
             "attempts (concurrent updates); retry.")
 
-    def delete_project(self, slug: str) -> None:
+    def delete_project(self, slug: str, *, allow_audit_erasure: bool = False) -> None:
         """Delete every item in ``P#<slug>``, the ``META`` item LAST.
 
         DynamoDB cannot delete a whole partition atomically (TransactWriteItems
@@ -670,6 +680,13 @@ class DynamoBackend:
             rest = [r["SK"] for r in rows if r["SK"] != meta_sk]
             if not rest:
                 break
+            # c3cd9384: never delete an audit entry unless allowed. Checked on
+            # EVERY sweep's snapshot before any of it is deleted (only keys in
+            # the snapshot are deleted), so an entry that lands mid-delete is
+            # refused too rather than swept.
+            if not allow_audit_erasure and any(
+                    sk.startswith(K.audit_prefix()) for sk in rest):
+                raise NotPermitted(AU.AUDITED_PROJECT_DELETE_MSG)
             if sweep == _DELETE_PROJECT_MAX_SWEEPS - 1:
                 raise BackendUnavailable(partial)  # writes keep landing
             # TIME-3: the running-timer sentinels live OUTSIDE this partition,
@@ -694,6 +711,17 @@ class DynamoBackend:
             try:
                 for rank in sorted(groups):
                     keys = groups[rank]
+                    # c3cd9384: an audit entry that landed after this sweep's
+                    # snapshot must not cost the project its members: re-check
+                    # (consistently) right before they go, and refuse with
+                    # the memberships intact.
+                    if (rank == _MEMBER_RANK and not allow_audit_erasure
+                            and self._query_first(
+                                1, KeyConditionExpression=Key("PK").eq(pk)
+                                & Key("SK").begins_with(K.audit_prefix()),
+                                ConsistentRead=True,
+                                ProjectionExpression="PK, SK")):
+                        raise NotPermitted(AU.AUDITED_PROJECT_DELETE_MSG)
                     for i in range(0, len(keys), _DELETE_PROJECT_CHUNK):
                         if chunks_sent and time.monotonic() > deadline:
                             raise BackendUnavailable(partial)
