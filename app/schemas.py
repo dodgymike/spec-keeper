@@ -2450,7 +2450,8 @@ class TimeEntryQuery(Schema):
 class TimeEntryCreateIn(Schema):
     """A finished span entered by hand (``source: "edit"``), always booked to the
     caller. Times must carry a zone; ``ended_at >= started_at``; neither in the
-    future. ``source``, ``principal_sub`` and ``project`` are refused (422)."""
+    future; the span is at most 7 days (422). ``source``, ``principal_sub`` and
+    ``project`` are refused (422)."""
     task_id = fields.Str(required=True, validate=validate.Length(min=1, max=256))
     started_at = fields.AwareDateTime(required=True)
     ended_at = fields.AwareDateTime(required=True)
@@ -2459,7 +2460,8 @@ class TimeEntryCreateIn(Schema):
 
 class TimeEntryPatchIn(Schema):
     """Change a finished entry's times or a note. An edit never starts or stops a
-    timer (409). ``source``, ``principal_sub``, ``task_id`` are refused (422)."""
+    timer (409). Setting a time on a finished entry keeps its span within 7 days
+    (422). ``source``, ``principal_sub``, ``task_id`` are refused (422)."""
     started_at = fields.AwareDateTime()
     ended_at = fields.AwareDateTime(allow_none=True)
     note = fields.Str(allow_none=True, validate=validate.Length(max=4000))

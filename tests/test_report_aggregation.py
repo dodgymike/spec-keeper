@@ -14,7 +14,8 @@ import pytest
 import sqlalchemy as sa
 
 from app.extensions import db
-from app.models import Client, Epic, Project, StatusInterval, Task, TaskStatus
+from app.models import (Client, Epic, Project, StatusInterval, Task, TaskStatus,
+                        TimeEntry)
 from app.storage import keys as K
 from app.storage import report as RP
 from app.storage.dto import StatusIntervalDTO
@@ -341,14 +342,47 @@ def test_seconds_floor_once_per_slice_and_zero_slices_dropped(app, world):
         (S1, 1, timedelta(milliseconds=1500))]
 
 
+def _restart(app, entry_id, started_at):
+    """Move a stored entry's start back raw, past the write-side span cap (a
+    row written before task 0a1b557d, or outside the storage API)."""
+    if app._backend == "postgres":
+        with app.app_context():
+            db.session.execute(sa.update(TimeEntry).where(
+                TimeEntry.public_id == entry_id).values(started_at=started_at))
+            db.session.commit()
+        return
+    sk = K.time_entry_gsi_sk(started_at, entry_id)
+    app._dynamo_table.update_item(
+        Key={"PK": K.pk(SLUG), "SK": K.time_entry_sk(entry_id)},
+        UpdateExpression="SET started_at = :s, GSI1SK = :g, GSI2SK = :g, GSI4SK = :g",
+        ExpressionAttributeValues={":s": K.interval_ts(started_at), ":g": sk})
+
+
 def test_entry_lookback_edge(app, world):
     a = world["a"]
     edge = START - RP.entry_lookback()
-    _entry(app, a, S1, edge, START + timedelta(hours=1))
-    _entry(app, a, S2, edge - timedelta(microseconds=1), START + timedelta(hours=2))
+    e1 = _entry(app, a, S1, START - timedelta(hours=1), START + timedelta(hours=1))
+    e2 = _entry(app, a, S2, START - timedelta(hours=1), START + timedelta(hours=2))
+    _restart(app, e1.public_id, edge)
+    _restart(app, e2.public_id, edge - timedelta(microseconds=1))
     rows = _report(app, include={"tracked"})
-    # The second entry started one microsecond before the lookback: not read
-    # (the documented limit; a write-side span cap is the follow-up).
+    # Both rows are longer than the write-side cap (task 0a1b557d), so neither
+    # can be written through the API any more. The second started one
+    # microsecond before the lookback: not read (the documented limit).
+    assert [(r.principal_sub, r.seconds) for r in rows] == [(S1, 3600)]
+
+
+def test_longest_writable_entry_is_always_inside_the_lookback(app, world):
+    """Task 0a1b557d: the longest finished span a write may store, ending in
+    the range, started inside the lookback, so it is counted in full."""
+    from app.storage import timers as T
+    a = world["a"]
+    _entry(app, a, S1, START + timedelta(hours=1) - T.MAX_ENTRY_SPAN,
+           START + timedelta(hours=1))
+    with pytest.raises(InvalidInput):
+        _entry(app, a, S2, START + timedelta(hours=1) - T.MAX_ENTRY_SPAN
+               - timedelta(microseconds=1), START + timedelta(hours=1))
+    rows = _report(app, include={"tracked"})
     assert [(r.principal_sub, r.seconds) for r in rows] == [(S1, 3600)]
 
 

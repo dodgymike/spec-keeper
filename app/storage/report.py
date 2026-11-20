@@ -21,12 +21,15 @@ this ORDER:
 3. **Time entries** that STARTED in ``[start - entry_lookback(), end)``
    (Postgres ``ix_time_entries_project_started``; DynamoDB GSI4 ``#FEED#TE``,
    or GSI2 ``#TUSER#`` for one person). An entry that started earlier than the
-   lookback and ran into the range is NOT seen: a running timer is capped at
-   ``TIMER_MAX_HOURS`` so it always falls inside the lookback, but a finished
-   span longer than the lookback (entered by hand, or stretched by a PATCH of
-   ``started_at``) is undercounted. KNOWN LIMIT: nothing caps a finished
-   entry's length yet; that write-side cap is a follow-up that must land
-   before BILLING-5 bills.
+   lookback and ran into the range is NOT seen, so no entry may be longer
+   than the lookback: a running timer is capped at ``TIMER_MAX_HOURS``, and a
+   finished span is capped at ``timers.MAX_ENTRY_SPAN`` (= the
+   ``MIN_ENTRY_LOOKBACK`` floor) by ``check_manual_times`` and ``plan_update``
+   on both backends (task 0a1b557d), and ``timers.timer_max`` is clamped to
+   that cap, so the lookback is always exactly 7 days. Remaining limit: a row
+   stored longer before that cap (by hand, or stopped under a
+   ``TIMER_MAX_HOURS`` above 168) or written outside the storage API is still
+   undercounted.
 4. **Closed status intervals** with ``left_at >= start AND entered_at < end``
    (Postgres ``ix_status_intervals_project_left``; DynamoDB one ``SK
    BETWEEN`` on ``STINT#`` to the end of the collection with ``ConsistentRead``
@@ -96,8 +99,10 @@ MIN_YEAR, MAX_YEAR = 2000, 2999
 #: ``Budget`` to every project's call, so the bound is per request.
 MAX_SOURCE_ITEMS = 20_000
 
-#: Floor of the entry lookback; see ``entry_lookback``.
-MIN_ENTRY_LOOKBACK = timedelta(days=7)
+#: Floor of the entry lookback; see ``entry_lookback``. It IS the longest
+#: finished span a write may store (``timers.MAX_ENTRY_SPAN``), so the two
+#: cannot drift apart.
+MIN_ENTRY_LOOKBACK = T.MAX_ENTRY_SPAN
 
 _SECOND = timedelta(seconds=1)
 
@@ -139,7 +144,8 @@ class TaskSrc(NamedTuple):
 
 def entry_lookback() -> timedelta:
     """How far before ``start`` entries are read: the running-timer cap
-    (``TIMER_MAX_HOURS``), but never less than ``MIN_ENTRY_LOOKBACK``."""
+    (``TIMER_MAX_HOURS``), but never less than ``MIN_ENTRY_LOOKBACK``. Since
+    ``timer_max`` is clamped to ``MAX_ENTRY_SPAN`` this is that floor."""
     return max(T.timer_max(), MIN_ENTRY_LOOKBACK)
 
 

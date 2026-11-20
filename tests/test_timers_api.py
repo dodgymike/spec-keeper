@@ -404,7 +404,8 @@ def test_manual_entry_rules(c, h, slug):
     now = datetime.now(timezone.utc)
     url = f"/api/v1/projects/{slug}/time-entries"
     for s, en in ((now - timedelta(hours=1), now - timedelta(hours=2)),   # ends before start
-                  (now, now + timedelta(hours=1))):                         # future
+                  (now, now + timedelta(hours=1)),                          # future
+                  (now - timedelta(days=7, seconds=1), now)):               # > 7 days
         r = c.post(url, headers=h["staff"], json={
             "task_id": task, "started_at": s.isoformat(), "ended_at": en.isoformat()})
         assert r.status_code == 422, r.get_json()

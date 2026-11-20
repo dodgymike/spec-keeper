@@ -4400,3 +4400,23 @@ deliberate pin, so a later project/epic client change would then move that work.
   returns it), so a filtered list reads META once and `EPIC#` at most once. Postgres joins an aliased epic (not a
   correlated subquery per row: ~15x cheaper at 2k tasks, data-reviewer's EXPLAIN) and takes the project hop from the
   `project` row the request loaded, the same row `_task_client_ids` displays.
+## 2026-11-20 — 0a1b557d: a finished time entry may span at most 7 days, and the timer cap is clamped to it
+
+**Context.** `report_tuples` (BILLING-4) reads time entries by START time from `start - max(TIMER_MAX_HOURS, 7 days)`.
+A finished entry longer than that lookback which started before it was silently undercounted, and nothing bounded a
+hand-entered span or a PATCH of `started_at`.
+
+**Decision.**
+- `timers.MAX_ENTRY_SPAN = 7 days`, and `report.MIN_ENTRY_LOOKBACK` IS that constant, so they cannot drift apart. The
+  shared `check_manual_times` (create) and `plan_update` (PATCH of a finished entry) refuse a longer span with 422 on
+  both backends. `plan_update` checks only when a time actually changes, so editing the note of an older, longer row
+  (or re-sending its stored times in a whole-form PATCH) still works. Delete remains the way to fix such a row.
+- `timers.timer_max()` is clamped to `MAX_ENTRY_SPAN` (a `timer_max_clamped` warning logs the configured value).
+  Without the clamp, a stop under `TIMER_MAX_HOURS > 168` stored a span longer than 7 days, which was undercounted once
+  the setting was lowered again, and could not be corrected because the edit cap refused it (reliability-reviewer F1).
+  So the lookback is always exactly 7 days. `TIMER_MAX_HOURS` is unset in `infra/`, so production (12 h) is unchanged.
+- No CHECK constraint and no migration: a `NOT VALID` CHECK is still enforced on every UPDATE of an old row, so a
+  note-only PATCH would fail on Postgres only, which breaks parity (data-reviewer).
+- **Not done:** the live audit of existing over-long rows. The time-entry routes serve humans only and direct AWS reads
+  were refused for this agent, so it needs an operator (see the AGENT_LOG entry). Any row found stays undercounted
+  until it is split.

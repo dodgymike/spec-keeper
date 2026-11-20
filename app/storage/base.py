@@ -1251,6 +1251,15 @@ class StorageBackend(Protocol):
     #   (Q2): update and delete raise ``Conflict``. A running entry cannot be
     #   invoiced. Deleting a RUNNING entry removes its sentinel and its ``TRUN#``
     #   runner in the same transaction, exactly as stop does.
+    # * SPAN CAP (task 0a1b557d). ``create_time_entry``, and an
+    #   ``update_time_entry`` that sets ``started_at`` or ``ended_at`` on a
+    #   finished entry, refuse with ``InvalidInput`` (422) a span longer than
+    #   ``timers.MAX_ENTRY_SPAN`` (7 days, the report lookback floor), via the
+    #   shared ``check_manual_times`` / ``plan_update``. An edit that leaves an
+    #   older, longer row's times unchanged (a note, or the same times re-sent)
+    #   still passes. A stop or the cap ends a running entry within
+    #   ``timers.timer_max()``, which is clamped to the same 7 days whatever
+    #   ``TIMER_MAX_HOURS`` says, so no stored span outgrows the lookback.
     # * COPY AND IMPORT write a running entry together with its sentinel and
     #   ``TRUN#`` runner in ONE transaction (never the sentinel first, which a
     #   concurrent start would judge stale). A running entry for a principal who

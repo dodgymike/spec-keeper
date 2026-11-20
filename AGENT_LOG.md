@@ -11084,3 +11084,37 @@ another agent's task, so 90788b5e was worked unleased and spec-keeper completes 
 spec-keeper also posted the 6f8752fc and 3a39d3a6 decision notes as plain notes: the notes endpoint rejects `kind`.
 
 **Scope.** Code only. Not merged, not deployed.
+## 2026-11-20 — feature-runner (wave 14, storage lane C): 0a1b557d cap a finished time entry at the report lookback
+
+- **Task.** `0a1b557d-d805-4a5a-b467-afd02bc54131` (P1, blocks BILLING-5). Branch `agent/time-entry-lookback-cap-0a1b557d`,
+  worktree `/mnt/sdb4/mike/mike/source/fr-laneC/wt`, based on `main` @ `98fbcb7`.
+- **Change.** `app/storage/timers.py`: `MAX_ENTRY_SPAN` (7 days), `check_span`, called by `check_manual_times` and
+  `plan_update` (only when a time changes); `timer_max()` clamped to it. `app/storage/report.py`:
+  `MIN_ENTRY_LOOKBACK = T.MAX_ENTRY_SPAN`, and the KNOWN LIMIT note is replaced by the remaining limit. `base.py`: a
+  SPAN CAP contract bullet. No schema change, no migration, nothing reserved.
+- **Tests.** New: `test_finished_span_is_capped_at_the_report_lookback`,
+  `test_timer_cap_never_exceeds_the_finished_span_cap` (`tests/test_timers_storage.py`),
+  `test_longest_writable_entry_is_always_inside_the_lookback` (`tests/test_report_aggregation.py`), and a >7-day case in
+  `test_manual_entry_rules` (`tests/test_timers_api.py`). `test_entry_lookback_edge` now writes its over-long rows raw,
+  because the API refuses them. Both backends (`TEST_BACKENDS=postgres,dynamodb`, DynamoDB Local `-inMemory -sharedDb`
+  on 127.0.0.1, per-run database): full suite on the gate-approved diff **3540 passed, 315 skipped**; after the
+  follow-up edits and moving onto `main` @ `98fbcb7` (TIME-6 reap-timers landed, which also goes through `timer_max()`), the time/report/timer/reap files plus the single-head test **387 passed, 28 skipped**.
+- **Gates.** reviewer, security, data-reviewer, reliability-reviewer and performance-reviewer all APPROVED the first
+  diff. Their convergent P2/P3 notes were then folded in: the message is derived from the constant, the span is checked
+  only when a time changes, `timer_max` is clamped, and the report.py limit wording now matches base.py. All five then
+  re-verified the final diff: APPROVE ×5. reviewer's condition was that this entry state only facts; it now does.
+- **Live audit NOT done.** The task asks for a live read of existing rows. `GET /time-entries` serves verified humans
+  only (`guard_own_time_blueprint`), and direct AWS (DynamoDB) reads were refused for this agent by the permission
+  layer. An operator should run a read-only per-project `begins_with(TE#)` query on the production table for
+  `ended_at - started_at > 7 days` before BILLING-5 bills.
+- **Consumer surface.**
+  - `AGENTS_API.md` → "Timers and time entries (TIME-4, people only)": the `POST /projects/{slug}/time-entries` bullet
+    gains "A span over 7 days is 422; enter a longer one as several entries.", and the `GET`/`PATCH`/`DELETE` bullet
+    gains the PATCH 422 rule.
+  - `README.md` → the env-var table row `TIMER_MAX_HOURS` gains the clamp to 168.
+  - `.env.example` → the `TIMER_MAX_HOURS` line.
+  - `app/schemas.py` → the `TimeEntryCreateIn` / `TimeEntryPatchIn` docstrings, which feed OpenAPI.
+- **Follow-ups filed.** `76edf4d2` (P2), the operator audit of over-long rows. `3cad9de7` (P3), warn once per
+  configured `TIMER_MAX_HOURS` and guard overflow; four gates noted the per-call warning, and it fires only on a
+  misconfiguration production does not have. `32530642` (P3), the base.py COPY AND IMPORT bullet. `127153f2` (P3), a
+  lower `MAX_ENTRY_SPAN` to shrink the lookback, which is a product decision.

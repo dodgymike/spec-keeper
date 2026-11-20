@@ -293,6 +293,66 @@ def test_update_rules(app, client, project):
     assert up.note is None and up.version == 3
 
 
+def test_finished_span_is_capped_at_the_report_lookback(app, client, project):
+    """Task 0a1b557d: a finished span longer than MAX_ENTRY_SPAN (the report
+    lookback floor) is refused on create and on an edit of either time; exactly
+    the cap passes, and an edit leaving an older long row's times alone passes."""
+    from app.storage import report as RP
+    assert RP.MIN_ENTRY_LOOKBACK == T.MAX_ENTRY_SPAN
+    task, sub = _task(client), _sub()
+    e = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(hours=1)
+    cap = T.MAX_ENTRY_SPAN
+    with pytest.raises(InvalidInput, match="at most 7 days"):
+        _call(app, "create_time_entry", SLUG, task,
+              {"started_at": e - cap - timedelta(seconds=1), "ended_at": e},
+              principal_sub=sub)
+    dto = _call(app, "create_time_entry", SLUG, task,
+                {"started_at": e - cap, "ended_at": e}, principal_sub=sub)
+    assert dto.ended_at - dto.started_at == cap
+    for patch in ({"started_at": e - cap - timedelta(microseconds=1)},
+                  {"ended_at": e + timedelta(seconds=1)}):
+        with pytest.raises(InvalidInput, match="at most 7 days"):
+            _call(app, "update_time_entry", SLUG, dto.public_id, patch,
+                  expected_version=1)
+    # A row already longer than the cap (written before it): a note edit
+    # passes, any edit of its times that leaves it too long does not, and one
+    # that brings it within the cap does.
+    _backdate(app, SLUG, dto.public_id, e - cap - timedelta(days=1))
+    up = _call(app, "update_time_entry", SLUG, dto.public_id, {"note": "old"},
+               expected_version=1)
+    assert up.note == "old" and up.version == 2
+    # A full-form PATCH re-sending the unchanged times is a note edit too.
+    up = _call(app, "update_time_entry", SLUG, dto.public_id,
+               {"note": "form", "started_at": up.started_at, "ended_at": up.ended_at},
+               expected_version=2)
+    assert up.note == "form" and up.version == 3
+    with pytest.raises(InvalidInput):
+        _call(app, "update_time_entry", SLUG, dto.public_id,
+              {"ended_at": e - timedelta(seconds=1)}, expected_version=3)
+    up = _call(app, "update_time_entry", SLUG, dto.public_id,
+               {"started_at": e - timedelta(days=1)}, expected_version=3)
+    assert up.version == 4 and up.ended_at - up.started_at == timedelta(days=1)
+    # A running entry's start may move back: the timer cap bounds it instead.
+    run = _start(app, task, sub)
+    up = _call(app, "update_time_entry", SLUG, run.public_id,
+               {"started_at": run.started_at - cap - timedelta(days=1)},
+               expected_version=1)
+    assert up.ended_at is None
+
+
+def test_timer_cap_never_exceeds_the_finished_span_cap(monkeypatch):
+    """Task 0a1b557d: TIMER_MAX_HOURS above 168 is clamped, so a stop or the
+    cap can never store a span the report lookback would miss."""
+    from app.storage import report as RP
+    monkeypatch.setenv("TIMER_MAX_HOURS", "200")
+    assert T.timer_max() == T.MAX_ENTRY_SPAN
+    assert RP.entry_lookback() == T.MAX_ENTRY_SPAN
+    s = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    assert T.close_at(s, s + timedelta(days=30)) == (s + T.MAX_ENTRY_SPAN, True)
+    monkeypatch.setenv("TIMER_MAX_HOURS", "100")
+    assert T.timer_max() == timedelta(hours=100)
+
+
 def test_running_entry_cannot_be_closed_by_edit(app, client, project):
     task, sub = _task(client), _sub()
     e = _start(app, task, sub)
