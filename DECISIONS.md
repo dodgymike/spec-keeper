@@ -4314,3 +4314,24 @@ flagged on CLIENT-4 v2 and that the CLIENT-4 entry above accepted under cb325a28
   No one gains a way to point work at a client of their choosing. (d) The project's own `client_id` is unchanged.
 - The 403 body now reads "Setting or changing which client this work is for needs billing on this project (role
   manager, or billing: true)." ("Changing" alone misdescribed a same-value pin.) Same status and shape.
+
+## 2026-11-20 — CLIENT-5: `?client=` filters the task list on the effective client (task 1ca77984)
+
+- **The filter is on the EFFECTIVE client** (`task ?? epic ?? project`), the value every row shows, never on the
+  task's own override: "the work for client B" includes tasks that inherit B. Postgres computes it in SQL
+  (`COALESCE(tasks.client_id, <epic of the task's OWN project>.client_id, projects.client_id)` compared with the
+  client's integer id) inside `_task_query`, so the one filter feeds both the COUNT and the page. DynamoDB applies it in
+  `_filtered_sorted_tasks` over the whole filtered row set with `_effective_map` (the META item the list already
+  read, plus at most one `EPIC#` Query), before `list_tasks_page` slices, so `X-Total-Count`/`X-Has-More`/`Link` describe the filtered set on both.
+- **Read permission only.** Every list row already carries `effective_client_id`, so the filter reveals nothing a
+  reader cannot already see. An id no task resolves to is `200 []` (no existence oracle for clients); a malformed id
+  is a schema 422 (`errors.query.client`, lower-case canonical uuid, the same form `parse_client_id` accepts).
+- **Not here:** a "no client" filter (BOARDUI-9 can ask for one), and client-confined reads for client principals
+  (ACCESS-6). The STATUSLOG-3 rider on da0b7c48 (scoping must live INSIDE `get_task` on both adapters, or
+  `status-history` becomes an existence oracle) applies to ACCESS-6's confinement, not to this reader-chosen filter;
+  this change keeps the effective-client rule in the storage layer, where ACCESS-6 can reuse it for `get_task`.
+- **One decision per row (gates: data-reviewer, reliability-reviewer).** The value a row is filtered on is the value
+  it displays. DynamoDB builds the effective map ONCE per request and reuses it for the page (`_filtered_sorted_tasks`
+  returns it), so a filtered list reads META once and `EPIC#` at most once. Postgres joins an aliased epic (not a
+  correlated subquery per row: ~15x cheaper at 2k tasks, data-reviewer's EXPLAIN) and takes the project hop from the
+  `project` row the request loaded, the same row `_task_client_ids` displays.

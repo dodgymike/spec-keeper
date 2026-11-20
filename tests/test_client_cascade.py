@@ -436,6 +436,9 @@ def test_postgres_epic_hop_ignores_an_epic_of_another_project(app, client, w):
     row = next(r for r in _ok(client.get(f"{P}/tasks")) if r["key"] == "T-2")
     assert row["effective_client_id"] == w.a
     assert _ok(client.get(f"{P}/tasks/T-2"))["effective_client_id"] == w.a
+    # CLIENT-5: the SQL filter takes the same hop (never the foreign epic's client).
+    assert "T-2" in _keys(client, f"client={w.a}")
+    assert _keys(client, f"client={w.other}") == []
 
 
 # --------------------------------------------------------------------------- #
@@ -812,3 +815,117 @@ def test_postgres_gated_row_lock_does_not_block_fk_inserts(app, client, w, level
         release.set()
         t1.join(JOIN_TIMEOUT)
     assert out["gated"] == "ok", out
+
+
+# --------------------------------------------------------------------------- #
+# CLIENT-5: GET .../tasks?client=<public_id> filters on the EFFECTIVE client,
+# before pagination, on both backends.
+# --------------------------------------------------------------------------- #
+def _keys(c, qs):
+    r = c.get(f"{P}/tasks?{qs}")
+    assert r.status_code == 200, r.get_json()
+    return sorted(x["key"] for x in r.get_json())
+
+
+def _client_world(c, w):
+    """Project A; epic E overrides B. T-1 under E (B), T-2 inherits A, T-3 own
+    override B, T-4 under E with own override A, T-5 owned by bot (inherits A)."""
+    _ok(c.patch(P, json={"client_id": w.a}))
+    _ok(c.patch(f"{P}/epics/E", json={"client_id": w.b}))
+    _ok(c.post(f"{P}/tasks", json={"title": "T3", "key": "T-3", "client_id": w.b}), 201)
+    _ok(c.post(f"{P}/tasks", json={"title": "T4", "key": "T-4", "epic_key": "E",
+                                   "client_id": w.a}), 201)
+    _ok(c.post(f"{P}/tasks", json={"title": "T5", "key": "T-5"}), 201)
+    _ok(c.patch(f"{P}/tasks/T-5", json={"owner": "bot"}))
+
+
+def test_client_filter_matches_effective_client(client, w):
+    _client_world(client, w)
+    assert _keys(client, f"client={w.a}") == ["T-2", "T-4", "T-5"]
+    assert _keys(client, f"client={w.b}") == ["T-1", "T-3"]
+    # Every row the filter returns resolves to that client, and the rest do not.
+    rows = _ok(client.get(f"{P}/tasks"))
+    for cid in (w.a, w.b):
+        assert sorted(r["key"] for r in rows if r["effective_client_id"] == cid) == \
+            _keys(client, f"client={cid}")
+    # Every returned row DISPLAYS the client it was selected for.
+    for cid in (w.a, w.b):
+        assert {r["effective_client_id"]
+                for r in _ok(client.get(f"{P}/tasks?client={cid}"))} == {cid}
+    # A client attached elsewhere, or no client at all: an empty list, not an error.
+    # (The list is project-scoped anyway; the cross-project epic hop is proven by
+    # test_postgres_epic_hop_ignores_an_epic_of_another_project.)
+    assert _keys(client, f"client={w.other}") == []
+    assert _keys(client, f"client={uuid.uuid4()}") == []
+    # Combined with the other filters, on every DynamoDB read path (base, GSI1, GSI2).
+    assert _keys(client, f"client={w.b}&epic=E") == ["T-1"]
+    assert _keys(client, f"client={w.a}&epic=E") == ["T-4"]
+    assert _keys(client, f"client={w.a}&status=todo") == ["T-2", "T-4", "T-5"]
+    assert _keys(client, f"client={w.a}&owner=bot") == ["T-5"]
+    assert _keys(client, f"client={w.b}&owner=bot") == []
+    assert _keys(client, f"client={w.b}&q=T3") == ["T-3"]
+    _ok(client.patch(f"{P}/tasks/T-3", json={"priority": "P1"}))
+    _ok(client.post(f"{P}/tasks", json={"title": "T6", "key": "T-6", "tags": ["x"]}), 201)
+    assert _keys(client, f"client={w.b}&priority=P1") == ["T-3"]
+    assert _keys(client, f"client={w.a}&priority=P1") == []
+    assert _keys(client, f"client={w.a}&tag=x") == ["T-6"]
+    assert _keys(client, f"client={w.b}&tag=x") == []
+    # The filter follows a re-target: clearing the epic override moves T-1 to A.
+    _ok(client.patch(f"{P}/epics/E", json={"client_id": None}))
+    assert _keys(client, f"client={w.b}") == ["T-3"]
+    assert _keys(client, f"client={w.a}") == ["T-1", "T-2", "T-4", "T-5", "T-6"]
+    # No project client: only explicit levels match.
+    _ok(client.patch(P, json={"client_id": None}))
+    assert _keys(client, f"client={w.a}") == ["T-4"]
+
+
+def test_client_filter_archived_and_detached_clients(client, w):
+    """An archived client still set as an override matches as usual; a client
+    detached (allowed only once nothing names it) matches nothing."""
+    _client_world(client, w)
+    _ok(client.post(f"/api/v1/clients/{w.b}/archive"))
+    assert _keys(client, f"client={w.b}") == ["T-1", "T-3"]
+    _ok(client.patch(f"{P}/tasks/T-3", json={"client_id": None}))
+    _ok(client.patch(f"{P}/epics/E", json={"client_id": None}))
+    r = client.delete(f"{P}/clients/{w.b}")
+    assert r.status_code == 204, r.get_json()
+    assert _keys(client, f"client={w.b}") == []
+    assert _keys(client, f"client={w.a}") == ["T-1", "T-2", "T-3", "T-4", "T-5"]
+
+
+def test_client_filter_is_applied_before_pagination(client, w):
+    _client_world(client, w)
+    r = client.get(f"{P}/tasks?client={w.b}&limit=1")
+    assert r.status_code == 200
+    first = r.get_json()
+    assert len(first) == 1
+    assert r.headers["X-Total-Count"] == "2"
+    assert r.headers["X-Has-More"] == "true"
+    link = r.headers["Link"]
+    assert f"client={w.b}" in link and "offset=1" in link, link
+    nxt = link[link.index("<") + 1:link.index(">")]
+    r2 = client.get(nxt)
+    assert r2.status_code == 200
+    second = r2.get_json()
+    assert r2.headers["X-Has-More"] == "false" and "Link" not in r2.headers
+    assert r2.headers["X-Total-Count"] == "2"
+    assert sorted(x["key"] for x in first + second) == ["T-1", "T-3"]
+    # An offset past the filtered set is empty with the filtered total.
+    r3 = client.get(f"{P}/tasks?client={w.b}&offset=5")
+    assert (r3.get_json(), r3.headers["X-Total-Count"]) == ([], "2")
+
+
+@pytest.mark.parametrize("bad", ["junk", "", "A" * 36,
+                                 "6F8752FC-67E9-4745-8988-894944E6BBF6",
+                                 "6f8752fc67e947458988894944e6bbf6",
+                                 "6f8752fc-67e9-4745-8988-894944e6bbf6\n",
+                                 " 6f8752fc-67e9-4745-8988-894944e6bbf6",
+                                 "{6f8752fc-67e9-4745-8988-894944e6bbf6}"])
+def test_client_filter_rejects_a_malformed_id(client, w, bad):
+    r = client.get(f"{P}/tasks", query_string={"client": bad})
+    assert r.status_code == 422, r.get_json()
+    assert "client" in r.get_json()["errors"]["query"]
+
+
+def test_client_filter_on_a_missing_project_is_404(client, w):
+    assert client.get(f"/api/v1/projects/nope/tasks?client={w.a}").status_code == 404

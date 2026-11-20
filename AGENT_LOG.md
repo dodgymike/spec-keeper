@@ -10833,3 +10833,32 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
   the project, even one equal to what the task would inherit, and so does an `epic_key` whose epic resolves to a client
   other than the project's own"; pre-existing "Projects and epics — no version" paragraph -> the epic rule. OpenAPI:
   `_CLIENT_OVERRIDE_DESCRIPTION` and `TaskIn.epic_key` description in `app/schemas.py`.
+
+## 2026-11-20 — feature-runner: CLIENT-5 task list filter by effective client (1ca77984) (storage lane A, wave 14)
+
+- **Task** `1ca77984-f548-461e-a872-ca4ef23c64f7` (unblocked: CLIENT-4 is on `main` as a30c273). Branch
+  `agent/client-5-filter-1ca77984`, stacked on `agent/client-gate-placement-6f8752fc` (a2b2094) on `main` @ 98fbcb7.
+- **Change.** `GET /projects/{slug}/tasks?client=<public_id>` returns exactly the tasks whose EFFECTIVE client
+  (`task ?? epic ?? project`) is that client, filtered before `limit`/`offset` so `X-Total-Count`, `X-Has-More` and
+  `Link` describe the filtered set, on both backends. Postgres: `_task_query` (shared by the COUNT and the page) adds
+  an aliased outer join on the same-project epic plus the request's loaded `project.client_id`, compared with the
+  client's integer id by bound `public_id`. DynamoDB: `_filtered_sorted_tasks` builds `_effective_map` once over the
+  filtered set (META from `_project_item`) and returns it for the page, so a row displays the value it was selected
+  on. `TaskQuery.client` is a lower-case canonical uuid (`\A...\Z`), else 422; an id no task resolves to is `200 []`.
+  The STATUSLOG-3 rider on da0b7c48 (client scoping inside `get_task`) is ACCESS-6's confinement, not this
+  reader-chosen filter (all four gates agreed); recorded in `DECISIONS.md`.
+- **Gates (spawned concurrently).** Round 1: reviewer, security, data-reviewer, reliability-reviewer all APPROVED with
+  P2s. Folded in: DynamoDB effective map once per request (filter and display could disagree under a concurrent PATCH;
+  META read 3x), Postgres join instead of a correlated subquery per row (~15x cheaper at 2k tasks per data-reviewer's
+  EXPLAIN) with the project hop from the loaded row, the re-target paging caveat in `AGENTS_API.md`, archived/detached/
+  priority/tag tests and the newline/space/brace malformed ids. Round 2: all four re-verified and APPROVED; one
+  doc-only wording nit from reviewer and reliability-reviewer ("Postgres sees every PATCH committed before the
+  request") applied after.
+- **Tests.** Full suite on the final tree (before the doc-only nit), `TEST_BACKENDS=postgres,dynamodb`, DynamoDB
+  Local `-inMemory -sharedDb` on 127.0.0.1, per-run `TEST_DATABASE_URL`, `.git` read-only: **3608 passed, 315 skipped, 0 failed** (this run covers `main` @ 98fbcb7 + 6f8752fc + CLIENT-5).
+- **Consumer surface:** `AGENTS_API.md`, pre-existing section "Clients and project attachments", bullet "Which client
+  the work is for: the override cascade (CLIENT-4)" -> replaced its "Not yet: filtering the task list by client"
+  line with the sub-bullet "Filter the task list by client (CLIENT-5). `GET /projects/{slug}/tasks?client=<public_id>`
+  returns only tasks whose effective client is that client ..."; pre-existing section "Filtering ("my specs" and
+  more)" -> added `GET /projects/{slug}/tasks?client=<uuid>        # effective client (CLIENT-5; see "Clients")`.
+  OpenAPI: `TaskQuery.client` description in `app/schemas.py`.
