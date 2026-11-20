@@ -10328,3 +10328,87 @@ two lines after the gates.
 - Consumer surface: `AGENTS_API.md`, pre-existing `DELETE /projects/{slug}` paragraph (Projects section): added the
   paragraph beneath it "**A project with audit-log entries needs a human with billing to delete it (c3cd9384 ...)**";
   route `alt_response(403)` and `alt_response(503)` in OpenAPI.
+
+## 2026-11-20 — deploy-coordinator: production wave 19 (Boards wave 12) — `main` @ `d052191` → API Lambda only (no SPA)
+
+**Authorisation.** Explicit user instruction (a deploy at the end of each Boards wave), relayed by the
+orchestrator. The human decided every shipped behaviour on 2026-11-19/20. Scope: the app Lambda only
+(`-target=aws_lambda_function.app`). The reaper and `aws_cognito_user_group.clients` stay excluded.
+
+**What shipped (`9a40806..d0521915ae5d7f92340f73c00f651f0b2170bc97`).**
+- `aa9c96e0`: automatic timers start only for project members.
+- `7fed3218`: `POST /members` keeps the fields it is not sent, and a create without `role` returns 422.
+  **Consumer-visible.**
+- `c3cd9384`: deleting a project that has audit-log entries returns 403 unless the caller is a human with billing
+  on it. A Postgres lock timeout returns 503. Production has no audit entries yet, so deletes behave as before.
+- `03b83b3d`: on DynamoDB, more than 10 running timers on one task can be stopped, and a refused complete returns 409
+  instead of 503.
+- No route, table, GSI or migration change, and no migration ran.
+
+**Pre-state.** api `fWt4WyrcBSGoiUgnOVeIMvtXTzUe1yGw+L4s4cB2Q0E=` (wave 18, 20:12:33Z), presignup
+`1lmLEtD5+jVp5TywXDtl+Ei2aZdRqGgo6df+8OBjO0U=`. Both match wave 18. Reaper schedule `DISABLED`. Pool groups are
+`spec-admins`, `spec-writers`, `spec-readers` and `spec-humans`, with no `spec-clients`.
+
+**Build.** `scripts/build_lambda.sh` gave `AWfvUDf/4FjGevHy+gEFyRDo3DPkTimHKKZD0w32EXA=` (32,441,045 bytes). A second
+build into a separate `BUILD_DIR` was byte-identical (`cmp`), and the duplicate was deleted.
+
+**Terraform.**
+- **Full plan:** `1 to add, 2 to change, 0 to destroy`. That is exactly the allowed set:
+  - the app `source_code_hash` `fWt4Wyrc…` → `AWfvUDf/…`, plus the cosmetic `filename` (deploy-w18 → deploy-w19)
+  - the known reaper drift `DISABLED -> ENABLED`, **excluded**
+  - `aws_cognito_user_group.clients` `+ create`, **excluded, not applied**
+- Presignup (`archive_file` id `f3e84ec8…`, unchanged), `invite_pepper` and `aws_cognito_user_group.humans` showed
+  read/refresh lines only.
+- `terraform plan -target=aws_lambda_function.app -out=wave19.tfplan`: `0 to add, 1 to change, 0 to destroy`.
+- `terraform apply wave19.tfplan`: `Apply complete! Resources: 0 added, 1 changed, 0 destroyed` (34 s,
+  `LastModified` 21:08:43Z).
+- **Hash reconciliation: none needed.** The api read back as `AWfvUDf/…` (`Active`/`Successful`), equal to the local
+  zip.
+- **Unchanged after the apply:**
+  - presignup is still `1lmLEtD5…`
+  - the reaper is still `DISABLED`
+  - `spec-clients` still does not exist
+  - `spec-humans` is unchanged (precedence 100, no role, 0 members, last modified 2026-11-17)
+- **Post-apply plan:** `-detailed-exitcode` 2, `1 to add, 1 to change, 0 to destroy`. Those are exactly the two
+  excluded items. The app Lambda is clean.
+
+**SPA: not deployed.** `git diff 9a40806..d052191 -- ui/` is empty (and so is `infra/`).
+
+**SEC-DEPLOY-SMOKE (`https://api.spec.elasticninja.com`), run after the apply:**
+- `/readyz` **200**
+- `/openapi.json` **200**, valid JSON, 73 paths (unchanged)
+- `/api/v1/projects` with no token **401**
+- `/api/v1/projects` with an agent token **200**
+
+There was no 5xx.
+
+**Wave-specific checks** (admin = `aws-infra`) on the throwaway project `deploy-smoke-w19-3884`, created 201:
+1. `POST /members` adding `deploy-coordinator` (its verified sub) as `writer`: **201**, `role=writer`,
+   `billing=false`.
+2. A re-POST with ONLY `principal_name` changed: **200**, `role=writer`, `billing=false`, with the new name. The
+   member list agrees.
+   - Extra check: a create without `role` returned **422** (`role: Missing data for required field.`).
+3. A task created 201. As `deploy-coordinator`, `claim-next` returned **200** (`in_progress`, v2) and `complete`
+   returned **200** (`done`, v3).
+4. DELETE project **204** (there were no audit entries, because agents never auto-start timers), then GET **404**.
+- **CloudWatch** on `spec-server-dev-api` since 21:08Z:
+  - **0** events matching each of `ERROR`, `Traceback`, `Task timed out`, ` 500 `, ` 503 `, `WARNING` and
+    `RuntimeError`
+  - one cold start (`Init Duration` 4,160 ms)
+  - two `member_change` INFO lines, as expected
+  - an `AWS/Lambda Errors` sum of **0**
+
+**Data.** No production data was written outside the API. The direct AWS calls were read-only: Lambda/scheduler
+config, Cognito `list-groups`/`get-group`/`list-users-in-group`, and CloudWatch. Cloudflare was not touched.
+
+**Lease.** `deploy:prod` **fence 41**. `GET /locks` was empty beforehand (wave 18's fence 40 had been released).
+Acquired at 21:04:34Z as `deploy-coordinator` with TTL 1800 granted, heartbeat every 540 s, released after this record.
+**Credential deviation (previously authorised, see 2026-08-15):** there is no `spec-server-infra` profile on this
+box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT_ID` in `.env` before any mutation.
+
+**Still open (unchanged):**
+- `scripts/backfill_humans.py --apply`
+- the reaper enable decision
+- creating `spec-clients` (pre-check `aece19bb`)
+
+**Branch.** `deploy/wave-19-d052191`, worktree `/mnt/sdb4/mike/mike/source/deploy-w19/wt`, base `main` @ `d052191`.
