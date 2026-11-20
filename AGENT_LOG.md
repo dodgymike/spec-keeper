@@ -10474,6 +10474,48 @@ vitest **500/500** (21 files), then `npm run build`.
 - `/readyz` **200**
 - `/openapi.json` **200** (73 paths, was 72; the new one is `status-history`; both task schemas carry
   `status_entered_at`/`status_seconds`)
+- `/api/v1/projects` with no token **401**
+- `/api/v1/projects` with an agent token **200**
+
+There was no 5xx.
+
+**Wave-specific checks.** Throwaway project `deploy-smoke-w17-8274`. `aws-infra` (admin, no billing because
+`spec-humans` is empty) created it and added `deploy-coordinator` as a `writer`.
+- Create task as `deploy-coordinator`: 201 (`status_seconds` `{}`). `claim-next` as `deploy-coordinator`: 200
+  (`in_progress`, v2).
+- `/status` → `done` with `agent: deploy-coordinator`, **sent by `aws-infra`**: 200 (v3,
+  `status_seconds {"todo":1,"in_progress":3}`).
+- `GET .../status-history` as `deploy-coordinator`: **200**, two closed intervals.
+  - Row 1 (`todo` → `in_progress`, `source: claim`) was the agent's OWN move. Its actor is **shown**: `actor_sub` is
+    its sub. `actor_label` is also the sub, not the slug `deploy-coordinator`, because under Cognito the label is the
+    verified username, and agent usernames are sub-shaped.
+  - Row 2 (`in_progress` → `done`, `source: set_status`) was moved by `aws-infra`, so `actor_sub` and `actor_label`
+    are **null**.
+  - The same read as `aws-infra` is the mirror image (row 1 null, row 2 its own). The redaction is per-caller, and
+    the global admin gets no billing bypass.
+- `GET /tasks` shows `status_entered_at` and `status_seconds` on the row.
+- Add `reviewer` as `writer` 201, then DELETE that member **204**. Members afterwards are `deploy-coordinator`
+  (writer) and the creator (admin). The task still reads 200, v3.
+- `/me/timer` as an agent: 403 `"Only a person tracks time; agents never do."` The `hidden: true` path on the `/me`
+  timer routes needs a human principal and was not exercised.
+- DELETE project **204**, then GET **404**.
+- CloudWatch on `spec-server-dev-api` since 17:55Z: **0** events matching each of `ERROR`, `Traceback`,
+  `Task timed out`, ` 500 `, ` 503 `, `status_clock` and `WARNING`. The `AWS/Lambda Errors` sum is **0**.
+
+**Data.** No production data was written outside the API. The direct AWS calls were read-only: Lambda/scheduler
+config, Cognito `get-group`/`list-groups`/`list-users-in-group`, and CloudWatch. No Cognito membership was changed.
+Cloudflare was not touched.
+
+**Lease.** `deploy:prod` **fence 39**. `GET /locks` was empty beforehand. Acquired at 17:52:15Z as
+`deploy-coordinator` with TTL 1800 granted, heartbeat every 540 s, released after this record.
+**Credential deviation (previously authorised, see 2026-08-15):** there is no `spec-server-infra` profile on this
+box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT_ID` in `.env` before any mutation.
+
+**Still open (unchanged):** `scripts/backfill_humans.py --apply` (timers, human approval and billing are unreachable
+until it runs), the reaper enable decision, and creating `spec-clients` (ACCESS-5).
+
+**Branch.** `deploy/wave-17-88f812c`, worktree `/mnt/sdb4/mike/mike/source/deploy-w17/wt`, base `main` @ `88f812c`.
+
 ## 2026-11-20 — deploy-coordinator: production wave 18 (Boards wave 11) — `main` @ `9a40806` → API Lambda only (no SPA)
 
 **Authorisation.** Explicit user instruction (a deploy at the end of each Boards wave), relayed by the
@@ -10525,6 +10567,46 @@ build into a separate `BUILD_DIR` was byte-identical (`cmp`), and the duplicate 
 **SEC-DEPLOY-SMOKE (`https://api.spec.elasticninja.com`), run after the apply:**
 - `/readyz` **200**
 - `/openapi.json` **200**, valid JSON, 73 paths (unchanged, because no route was added this wave)
+- `/api/v1/projects` with no token **401**
+- `/api/v1/projects` with an agent token **200**
+
+There was no 5xx.
+
+**Wave-specific checks** (as `aws-infra`, a global admin with no billing because `spec-humans` is empty):
+- `GET /api/v1/clients`: **200** (0 rows).
+- `GET /api/v1/projects/spec-server/clients`: **200** (0 rows), so `portal_settings` is absent.
+  - **That check is vacuous**, because no client is attached to any project. Clients are never deleted, so none was
+    created in prod to make it non-vacuous.
+  - The strip is still evidenced by the live OpenAPI `x-money` marks above, and by the gate tests on the merged
+    branches.
+- Throwaway project `deploy-smoke-w18-9021`, created 201, with one task created 201.
+  - `claim-next` with `Idempotency-Key: w18-smoke-<uuid>` returned 200 (`in_progress`, owner `deploy-coordinator`,
+    v2).
+  - The replay with the same key returned 200 with a **byte-identical body**. This is a genuine replay: the project
+    had only one task, so a second real claim would have returned 204.
+  - The throwaway `/clients` returned 200 `[]`.
+- DELETE project **204**, then GET **404**.
+- **Boot:** one cold start after the apply, `Init Duration` 3,364 ms, and it served every request above. That means
+  the ACCESS-5 group-name guard passed with `AUTH_GROUP_CLIENT` at its default `spec-clients`.
+- **CloudWatch** on `spec-server-dev-api` since 20:12Z: **0** events matching each of `ERROR`, `Traceback`,
+  `Task timed out`, ` 500 `, ` 503 `, `WARNING`, `RuntimeError` and `AUTH_GROUP_CLIENT`. The `AWS/Lambda Errors` sum
+  is **0**.
+
+**Data.** No production data was written outside the API. The direct AWS calls were read-only: Lambda/scheduler
+config, Cognito `list-groups`/`get-group`/`list-users-in-group`, and CloudWatch. No Cognito membership or group was
+changed. Cloudflare was not touched.
+
+**Lease.** `deploy:prod` **fence 40**. `GET /locks` was empty beforehand. Acquired at 20:08:16Z as
+`deploy-coordinator` with TTL 1800 granted, heartbeat every 540 s, released after this record.
+**Credential deviation (previously authorised, see 2026-08-15):** there is no `spec-server-infra` profile on this
+box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT_ID` in `.env` before any mutation.
+
+**Still open (unchanged, plus one):**
+- `scripts/backfill_humans.py --apply`
+- the reaper enable decision
+- **creating `spec-clients`**, which waits on pre-check `aece19bb` and is now pending in the full plan
+
+**Branch.** `deploy/wave-18-9a40806`, worktree `/mnt/sdb4/mike/mike/source/deploy-w18/wt`, base `main` @ `9a40806`.
 
 ## 2026-11-20 — deploy-coordinator: production wave 19 (Boards wave 12) — `main` @ `d052191` → API Lambda only (no SPA)
 
@@ -10579,73 +10661,6 @@ build into a separate `BUILD_DIR` was byte-identical (`cmp`), and the duplicate 
 
 There was no 5xx.
 
-**Wave-specific checks.** Throwaway project `deploy-smoke-w17-8274`. `aws-infra` (admin, no billing because
-`spec-humans` is empty) created it and added `deploy-coordinator` as a `writer`.
-- Create task as `deploy-coordinator`: 201 (`status_seconds` `{}`). `claim-next` as `deploy-coordinator`: 200
-  (`in_progress`, v2).
-- `/status` → `done` with `agent: deploy-coordinator`, **sent by `aws-infra`**: 200 (v3,
-  `status_seconds {"todo":1,"in_progress":3}`).
-- `GET .../status-history` as `deploy-coordinator`: **200**, two closed intervals.
-  - Row 1 (`todo` → `in_progress`, `source: claim`) was the agent's OWN move. Its actor is **shown**: `actor_sub` is
-    its sub. `actor_label` is also the sub, not the slug `deploy-coordinator`, because under Cognito the label is the
-    verified username, and agent usernames are sub-shaped.
-  - Row 2 (`in_progress` → `done`, `source: set_status`) was moved by `aws-infra`, so `actor_sub` and `actor_label`
-    are **null**.
-  - The same read as `aws-infra` is the mirror image (row 1 null, row 2 its own). The redaction is per-caller, and
-    the global admin gets no billing bypass.
-- `GET /tasks` shows `status_entered_at` and `status_seconds` on the row.
-- Add `reviewer` as `writer` 201, then DELETE that member **204**. Members afterwards are `deploy-coordinator`
-  (writer) and the creator (admin). The task still reads 200, v3.
-- `/me/timer` as an agent: 403 `"Only a person tracks time; agents never do."` The `hidden: true` path on the `/me`
-  timer routes needs a human principal and was not exercised.
-- DELETE project **204**, then GET **404**.
-- CloudWatch on `spec-server-dev-api` since 17:55Z: **0** events matching each of `ERROR`, `Traceback`,
-  `Task timed out`, ` 500 `, ` 503 `, `status_clock` and `WARNING`. The `AWS/Lambda Errors` sum is **0**.
-
-**Data.** No production data was written outside the API. The direct AWS calls were read-only: Lambda/scheduler
-config, Cognito `get-group`/`list-groups`/`list-users-in-group`, and CloudWatch. No Cognito membership was changed.
-Cloudflare was not touched.
-
-**Lease.** `deploy:prod` **fence 39**. `GET /locks` was empty beforehand. Acquired at 17:52:15Z as
-**Wave-specific checks** (as `aws-infra`, a global admin with no billing because `spec-humans` is empty):
-- `GET /api/v1/clients`: **200** (0 rows).
-- `GET /api/v1/projects/spec-server/clients`: **200** (0 rows), so `portal_settings` is absent.
-  - **That check is vacuous**, because no client is attached to any project. Clients are never deleted, so none was
-    created in prod to make it non-vacuous.
-  - The strip is still evidenced by the live OpenAPI `x-money` marks above, and by the gate tests on the merged
-    branches.
-- Throwaway project `deploy-smoke-w18-9021`, created 201, with one task created 201.
-  - `claim-next` with `Idempotency-Key: w18-smoke-<uuid>` returned 200 (`in_progress`, owner `deploy-coordinator`,
-    v2).
-  - The replay with the same key returned 200 with a **byte-identical body**. This is a genuine replay: the project
-    had only one task, so a second real claim would have returned 204.
-  - The throwaway `/clients` returned 200 `[]`.
-- DELETE project **204**, then GET **404**.
-- **Boot:** one cold start after the apply, `Init Duration` 3,364 ms, and it served every request above. That means
-  the ACCESS-5 group-name guard passed with `AUTH_GROUP_CLIENT` at its default `spec-clients`.
-- **CloudWatch** on `spec-server-dev-api` since 20:12Z: **0** events matching each of `ERROR`, `Traceback`,
-  `Task timed out`, ` 500 `, ` 503 `, `WARNING`, `RuntimeError` and `AUTH_GROUP_CLIENT`. The `AWS/Lambda Errors` sum
-  is **0**.
-
-**Data.** No production data was written outside the API. The direct AWS calls were read-only: Lambda/scheduler
-config, Cognito `list-groups`/`get-group`/`list-users-in-group`, and CloudWatch. No Cognito membership or group was
-changed. Cloudflare was not touched.
-
-**Lease.** `deploy:prod` **fence 40**. `GET /locks` was empty beforehand. Acquired at 20:08:16Z as
-`deploy-coordinator` with TTL 1800 granted, heartbeat every 540 s, released after this record.
-**Credential deviation (previously authorised, see 2026-08-15):** there is no `spec-server-infra` profile on this
-box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT_ID` in `.env` before any mutation.
-
-**Still open (unchanged):** `scripts/backfill_humans.py --apply` (timers, human approval and billing are unreachable
-until it runs), the reaper enable decision, and creating `spec-clients` (ACCESS-5).
-
-**Branch.** `deploy/wave-17-88f812c`, worktree `/mnt/sdb4/mike/mike/source/deploy-w17/wt`, base `main` @ `88f812c`.
-**Still open (unchanged, plus one):**
-- `scripts/backfill_humans.py --apply`
-- the reaper enable decision
-- **creating `spec-clients`**, which waits on pre-check `aece19bb` and is now pending in the full plan
-
-**Branch.** `deploy/wave-18-9a40806`, worktree `/mnt/sdb4/mike/mike/source/deploy-w18/wt`, base `main` @ `9a40806`.
 **Wave-specific checks** (admin = `aws-infra`) on the throwaway project `deploy-smoke-w19-3884`, created 201:
 1. `POST /members` adding `deploy-coordinator` (its verified sub) as `writer`: **201**, `role=writer`,
    `billing=false`.
