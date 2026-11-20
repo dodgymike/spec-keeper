@@ -4206,3 +4206,59 @@ Postgres closes them all. Only an import can create the state. P1 by the backend
   refused at the task Put either way (409 on both backends, nothing closed).
 - **A corrupt `started_at`** (missing or unparseable; Postgres cannot store one) closes the entry at the
   stop time instead of raising a 500 from the close builder.
+## 2026-11-19 — CLIENT-4: client override writes and the computed effective client (tasks 8d6a8b35-dfc9-4e40-bbb2-7b9ba13d3d27, da0b7c48-ebd8-4bd1-8127-4ab4ee38132f)
+
+Sharpens `BOARDS_DEEPDIVE.md` §5 and the CLIENT-1/2/3 entries above. Gates: reviewer, security, data-reviewer,
+reliability-reviewer.
+
+- **An override write naming a bad client is 422, not CLIENT-3's 404.** Unknown, attached-only-elsewhere, malformed,
+  upper-case and being-detached ids all get `422 {"message":"Client not found."}` (storage `InvalidInput` via
+  `clients.override_rejected()`), byte-identical on both backends and on every race path (Postgres composite-FK
+  violation after a committed detach; DynamoDB attachment or META ConditionCheck failure). It is decided after the
+  project/epic/task lookup (404), `If-Match` (412) and the ownership guard (409). The CLIENT-3 entry reserved the 422
+  for this case, and the URL's entity exists: a 404 on `PATCH /tasks/{id}` reads as "the task is gone" to the board and
+  to agents. The da0b7c48 checklist's "map to NotFound" is satisfied in substance: the fixed body, never the id. The
+  request field is a plain string so marshmallow never answers a malformed uuid with its own body.
+- **Billing gates the EFFECT (human decision cb325a28, 2026-11-20).** The gated draft required billing for the mere
+  PRESENCE of `client_id`, and left `epic_key` moves ungated (security P2). The project owner decided instead: any
+  write that would change a task's effective client needs billing on the project; a write that leaves it unchanged
+  needs only write. Implemented as `client_change_allowed` (the route computes `caller_has_project_billing(slug,
+  "write")` only when the body carries `client_id`, or for a task PATCH `epic_key`) passed to storage, which decides
+  "would change" inside the write: task `task ?? epic ?? project` before vs after; epic `epic ?? project`; the project
+  client; a create's explicit `client_id` vs what it would inherit (placing a task under an epic is not a change).
+  The levels are read in ONE snapshot (Postgres one statement with the written row locked; DynamoDB
+  `TransactGetItems` with the written item pinned by `version`/`updated_at`), so a concurrent billing write
+  serialises before or after it. Refusal: `CL.change_refused()`, 403, after the malformed-id 422 and before the
+  attachment 422 on both backends. Import is gated coarsely (`ports._require_import_client_billing`): billing is
+  needed when the project or any epic names a client, because an import can move tasks and is not checked per task.
+  Gate fixes: the non-billing re-select of the written project/epic row is `FOR NO KEY UPDATE` (a `FOR UPDATE`
+  deadlocked with any concurrent writer holding the change-seq counter whose `changes` insert needs `KEY SHARE` on the
+  project; reproduced by data-reviewer and reliability-reviewer), and a row deleted meanwhile is 404 as on DynamoDB.
+  Accepted under the decision's wording, flagged for the owner (security P3): a caller without billing may pin an
+  override EQUAL to the inherited client (it then no longer follows a later project/epic change), and may delete a
+  task and re-create it under another client's epic (placement is not gated; `DELETE /tasks/{id}` is not).
+- **Effective client is computed on read on every task and epic response, never stored.** Postgres maps integer ids
+  to public ids with ONE query per request (`_client_pubids`; none without overrides) and takes the epic hop only for
+  an epic in the task's own project. DynamoDB resolves a single task with at most two consistent GetItems (epic,
+  META), short-circuiting on the task's own override, and a list page with one META GetItem plus one `EPIC#` Query.
+  `iter_tasks` (export, SPEC render) leaves it null on both. Projects expose `client_id` only (their effective client),
+  so the project change snapshot still equals `ProjectOut`.
+- **Change snapshots carry the override only** (task, epic and project), never the effective client.
+- **DynamoDB detach race.** Every write that SETS client X carries `_override_checks` (META `public_id` + the
+  `PCLIENT#X` attachment check) in its transaction; a project PATCH pins `public_id` on its own Update instead of the
+  META check. A TransactionConflict there is retried, bounded, then 503. Whole-item task re-puts that keep a read
+  `client_id` need no check, because every one is version-conditioned and every `client_id` change bumps `version`.
+  Epics have no version, so the DynamoDB import, which re-put existing epics whole from an eventually consistent read,
+  now writes every EXISTING epic as a SET of the import's own fields (`_import_epic_updates`; a SPEC.md import does
+  not touch `description`): it can neither resurrect a cleared override nor drop one set since its read (data-reviewer
+  and reliability-reviewer P1; Postgres's column-level import already behaved so). No CLIENT-4 path writes a
+  `PCLIENT#` item, so the 8f18886d `attach_seq` contract is untouched.
+- **Not a project-create field.** `POST /projects` does not take `client_id`: a new project has no attachments, so
+  attach, then PATCH. That avoids the insert-attach-update transaction the CLIENT-1 entry anticipated, and any new
+  `PCLIENT#` writer.
+- **Gate fixes.** The entity's own lost condition (index 0) wins over a failed client check on DynamoDB, so a race
+  gives the re-read's 412/404/409 as on Postgres, never the 422; a duplicate epic key is 409 before any client check
+  (reviewer, data-reviewer, reliability P1). `client_id` must be exactly 36 characters before parsing (security P3).
+- **Left to their own tasks:** the `?client=` filter (CLIENT-5), import/export and `copy_backend` round-trips of
+  `client_id` with `validate_client_fields`/`parse_client_id` (CLIENT-6/7), GSI5 reader re-checks and the
+  `portal_settings` none_as_null item from da0b7c48 (no CLIENT-4 code reads GSI5 or writes `portal_settings`).

@@ -10,7 +10,7 @@ import re
 import unicodedata
 import uuid
 
-from .errors import InvalidInput, NotFound
+from .errors import InvalidInput, NotFound, NotPermitted
 
 #: The ONE message for an unknown, unattached, archived-on-attach, stranded or
 #: malformed client id. It never names the id (no existence oracle).
@@ -125,3 +125,51 @@ def parse_member_sub(v) -> str:
 
 def sort_client_members(dtos) -> list:
     return sorted(dtos, key=lambda d: d.principal_sub)
+
+
+# --------------------------------------------------------------------------- #
+# CLIENT-4: the override cascade.
+# --------------------------------------------------------------------------- #
+def override_rejected() -> InvalidInput:
+    """The ONE error for an override write (``client_id`` on a project, epic or
+    task) naming a client that is unknown, not attached to that project, being
+    detached, or malformed: 422 with the fixed ``CLIENT_NOT_FOUND`` body, never
+    the id. A 422, not CLIENT-3's 404: the URL names a project/epic/task that
+    exists, and a 404 there would read as "that entity is gone". Both adapters
+    raise exactly this, AFTER the project/epic/task lookups (their 404s win)."""
+    return InvalidInput(CLIENT_NOT_FOUND)
+
+
+def parse_override_client_id(v) -> str | None:
+    """``None`` clears the override; anything else must be a canonical uuid
+    string, else ``override_rejected()`` (same body as unknown/unattached)."""
+    if v is None:
+        return None
+    if not isinstance(v, str) or len(v) != 36:  # canonical uuid length; bounds work
+        raise override_rejected()
+    try:
+        return parse_client_id(v)
+    except NotFound:
+        raise override_rejected() from None
+
+
+#: cb325a28: the fixed 403 for a write that would change a task's effective client
+#: without billing on the project. Decided after the client id is parsed and
+#: before it is resolved through the attachment, on both backends.
+CLIENT_CHANGE_NEEDS_BILLING = (
+    "Changing which client this work is for needs billing on this project "
+    "(role manager, or billing: true).")
+
+
+def change_refused() -> NotPermitted:
+    """cb325a28: the ONE refusal for a write that would change an effective client
+    when the caller lacks billing (``client_change_allowed=False``)."""
+    return NotPermitted(CLIENT_CHANGE_NEEDS_BILLING)
+
+
+def effective_client_id(task_override: str | None, epic_override: str | None,
+                        project_override: str | None) -> str | None:
+    """``task ?? epic ?? project``: computed on read, never stored (a project PATCH
+    would otherwise rewrite every task). Callers pass the epic override only for an
+    epic in the task's OWN project."""
+    return task_override or epic_override or project_override or None

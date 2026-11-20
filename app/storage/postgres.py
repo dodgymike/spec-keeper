@@ -16,6 +16,7 @@ returned DTO carries server-populated defaults (public_id, timestamps, version).
 """
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import json as _json
 import uuid as _uuid
@@ -27,7 +28,7 @@ import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from flask import current_app, has_app_context
 from sqlalchemy.exc import IntegrityError, OperationalError
-from sqlalchemy.orm import joinedload, selectinload
+from sqlalchemy.orm import aliased, joinedload, selectinload
 from sqlalchemy.orm.exc import StaleDataError
 
 from ..extensions import db
@@ -156,10 +157,50 @@ _ITER_BATCH = 500
 # --------------------------------------------------------------------------- #
 # ORM -> DTO converters
 # --------------------------------------------------------------------------- #
-def _project_dto(p: Project) -> ProjectDTO:
+# CLIENT-4: the composite override FKs to ``project_clients`` (models.py). An
+# IntegrityError naming one of them means the client was detached between the
+# override's attachment lookup and its write.
+_CLIENT_OVERRIDE_FKS = frozenset({
+    "fk_projects_client_attached", "fk_epics_client_attached", "fk_tasks_client_attached"})
+
+
+def _client_pubids(ids) -> dict:
+    """CLIENT-4: integer client id -> public_id for ``ids`` in ONE query, and no
+    query at all when none is set. Postgres stores the integer FK; the API speaks
+    public_ids. List paths build one map per request, never a lookup per row."""
+    want = {i for i in ids if i is not None}
+    if not want:
+        return {}
+    rows = db.session.execute(
+        sa.select(Client.id, Client.public_id).where(Client.id.in_(want))).all()
+    return {i: str(pub) for i, pub in rows}
+
+
+def _task_client_ids(t: Task) -> tuple:
+    """(task, epic, project) integer overrides of a task. The epic hop counts only
+    an epic in the task's OWN project: ``tasks.epic_id`` is a plain FK, so the
+    schema does not enforce it (CLIENT-1, security P2)."""
+    e = t.epic
+    epic_cid = e.client_id if e is not None and e.project_id == t.project_id else None
+    return t.client_id, epic_cid, t.project.client_id
+
+
+def _task_clients(t: Task, cmap=None) -> tuple:
+    """``(client_id, effective_client_id)`` public ids of a task."""
+    ids = _task_client_ids(t)
+    if cmap is None:
+        cmap = _client_pubids(ids)
+    own, epic_cid, project_cid = (cmap.get(i) if i is not None else None for i in ids)
+    return own, CL.effective_client_id(own, epic_cid, project_cid)
+
+
+def _project_dto(p: Project, cmap=None) -> ProjectDTO:
+    if cmap is None:
+        cmap = _client_pubids([p.client_id])
     return ProjectDTO(
         public_id=p.public_id, slug=p.slug, name=p.name, description=p.description,
         default_branch=p.default_branch, created_at=p.created_at, updated_at=p.updated_at,
+        client_id=cmap.get(p.client_id) if p.client_id is not None else None,
     )
 
 
@@ -178,10 +219,16 @@ def _member_dto(m: ProjectMember, slug: str) -> MemberDTO:
     )
 
 
-def _epic_dto(e: Epic) -> EpicDTO:
+def _epic_dto(e: Epic, cmap=None) -> EpicDTO:
+    project_cid = e.project.client_id
+    if cmap is None:
+        cmap = _client_pubids([e.client_id, project_cid])
+    own = cmap.get(e.client_id) if e.client_id is not None else None
     return EpicDTO(
         public_id=e.public_id, key=e.key, title=e.title, description=e.description,
-        section=e.section, position=e.position,
+        section=e.section, position=e.position, client_id=own,
+        effective_client_id=CL.effective_client_id(
+            own, None, cmap.get(project_cid) if project_cid is not None else None),
     )
 
 
@@ -202,7 +249,8 @@ def _clock_fields(t: Task) -> dict:
     return {"status_entered_at": at, "status_seconds": secs}
 
 
-def _task_dto(t: Task) -> TaskDTO:
+def _task_dto(t: Task, cmap=None) -> TaskDTO:
+    client_id, effective = _task_clients(t, cmap)
     return TaskDTO(
         public_id=t.public_id, display_id=t.display_id, key=t.key,
         epic_key=t.epic.key if t.epic else None,
@@ -216,6 +264,7 @@ def _task_dto(t: Task) -> TaskDTO:
         notes=[_note_dto(n) for n in t.notes],
         created_at=t.created_at, updated_at=t.updated_at, completed_at=t.completed_at,
         **_clock_fields(t),
+        client_id=client_id, effective_client_id=effective,
     )
 
 
@@ -242,12 +291,20 @@ def _time_entry_dto(r: TimeEntry, slug: str, *, is_new: bool = False) -> TimeEnt
         created_at=_utc(r.created_at), updated_at=_utc(r.updated_at), is_new=is_new)
 
 
-def _task_core_dto(t: Task) -> TaskDTO:
+def _task_core_dto(t: Task, cmap: dict, *, effective: bool = True) -> TaskDTO:
     """Like ``_task_dto`` but WITHOUT the per-task ``commits``/``notes`` fan-out.
     For the ``iter_tasks`` cursor pass and the ``list_tasks``/``list_tasks_page``
     LIST projection, which populate scalar fields + ``tags`` (both loaded eagerly
     by the caller) but leave the two note/commit collections empty — see the
-    ``iter_tasks`` Protocol contract and the list-endpoint docstrings."""
+    ``iter_tasks`` Protocol contract and the list-endpoint docstrings.
+
+    ``cmap`` is the caller's ONE per-request client map (``_client_pubids``).
+    ``effective=False`` (``iter_tasks``) leaves ``effective_client_id`` None, as
+    the DynamoDB adapter does there."""
+    if effective:
+        client_id, eff = _task_clients(t, cmap)
+    else:
+        client_id, eff = (cmap.get(t.client_id) if t.client_id is not None else None), None
     return TaskDTO(
         public_id=t.public_id, display_id=t.display_id, key=t.key,
         epic_key=t.epic.key if t.epic else None,
@@ -259,6 +316,7 @@ def _task_core_dto(t: Task) -> TaskDTO:
         tags=[tag.key for tag in t.tags], commits=[], notes=[],
         created_at=t.created_at, updated_at=t.updated_at, completed_at=t.completed_at,
         **_clock_fields(t),
+        client_id=client_id, effective_client_id=eff,
     )
 
 
@@ -476,7 +534,8 @@ class PostgresBackend:
         rows = db.session.execute(
             sa.select(Project).order_by(Project.slug)
         ).scalars().all()
-        return [_project_dto(p) for p in rows]
+        cmap = _client_pubids(p.client_id for p in rows)
+        return [_project_dto(p, cmap) for p in rows]
 
     def get_project(self, slug: str) -> ProjectDTO:
         return _project_dto(self._project(slug))
@@ -516,7 +575,8 @@ class PostgresBackend:
             raise Conflict(f"Project '{data['slug']}' already exists.") from exc
         return dto
 
-    def update_project(self, slug: str, patch: dict) -> ProjectDTO:
+    def update_project(self, slug: str, patch: dict, *,
+                       client_change_allowed: bool = True) -> ProjectDTO:
         """BOARDS-PRE-3: see ``_flush_patch`` — always bumps ``updated_at``
         (DynamoDB parity), returns the row as committed (a concurrent writer's
         field included), and maps a PATCH racing a DELETE to 404.
@@ -525,13 +585,35 @@ class PostgresBackend:
         same transaction, from the refreshed row (so the snapshot is what was
         committed), so a delta-synced client sees project-level changes."""
         project = self._project(slug)
+        patch = dict(patch)
+        if "client_id" in patch:  # CLIENT-4: resolved through the attachment
+            new = CL.parse_override_client_id(patch["client_id"])
+            if not client_change_allowed:
+                # cb325a28: the project's client IS its effective client. The
+                # row is locked so a concurrent PATCH cannot slip in between:
+                # FOR NO KEY UPDATE (key_share=True), which conflicts with any
+                # other UPDATE of the row but NOT with the FOR KEY SHARE every
+                # FK insert into the project takes (a FOR UPDATE here deadlocked
+                # with a writer holding the change-seq counter; data-reviewer and
+                # reliability-reviewer P1).
+                project = db.session.execute(
+                    sa.select(Project).where(Project.id == project.id)
+                    .with_for_update(key_share=True)
+                    .execution_options(populate_existing=True)).scalar_one_or_none()
+                if project is None:  # deleted meanwhile: 404, as DynamoDB
+                    db.session.rollback()
+                    raise NotFound(f"Project '{slug}' not found.")
+                if new != self._client_snapshot(project.id, ())[0]:
+                    self._refuse_change()
+            patch["client_id"] = self._override_pk(project.id, new)
         for k, v in patch.items():
             setattr(project, k, v)
-        self._flush_patch(project, f"Project '{slug}' not found.")
-        dto = _project_dto(project)
-        record_change(project.id, "project", project.public_id, "upsert",
-                      snapshot=project_snapshot(dto))
-        db.session.commit()
+        with self._override_write():
+            self._flush_patch(project, f"Project '{slug}' not found.")
+            dto = _project_dto(project)
+            record_change(project.id, "project", project.public_id, "upsert",
+                          snapshot=project_snapshot(dto))
+            db.session.commit()
         return dto
 
     def delete_project(self, slug: str, *, allow_audit_erasure: bool = False) -> None:
@@ -738,6 +820,68 @@ class PostgresBackend:
         if pk is None:
             raise NotFound(CL.CLIENT_NOT_FOUND)
         return pk
+
+    @staticmethod
+    def _client_snapshot(project_id: int, epic_ids) -> tuple:
+        """cb325a28: ``(project client public id, {epic id: client public id})``
+        for ``epic_ids`` of THIS project, read in ONE statement (one snapshot),
+        so an effect check never mixes two moments. An epic of another project
+        is absent (the epic hop only counts the task's own project)."""
+        ids = [i for i in epic_ids if i is not None]
+        pc, ec = aliased(Client), aliased(Client)
+        epic_on = sa.and_(Epic.project_id == Project.id, Epic.id.in_(ids)) if ids else sa.false()
+        rows = db.session.execute(
+            sa.select(Epic.id, pc.public_id, ec.public_id)
+            .select_from(Project)
+            .outerjoin(pc, pc.id == Project.client_id)
+            .outerjoin(Epic, epic_on)
+            .outerjoin(ec, ec.id == Epic.client_id)
+            .where(Project.id == project_id)).all()
+        proj = str(rows[0][1]) if rows and rows[0][1] is not None else None
+        return proj, {eid: (str(c) if c is not None else None)
+                      for eid, _, c in rows if eid is not None}
+
+    @staticmethod
+    def _refuse_change():
+        db.session.rollback()
+        raise CL.change_refused()
+
+    def _override_pk(self, project_id: int, value) -> int | None:
+        """CLIENT-4: an override write's ``client_id`` (a public id, or None to
+        clear) as the integer stored in the column, resolved THROUGH the project's
+        attachment. Unknown, unattached and malformed ids are all
+        ``CL.override_rejected()`` (422, one body)."""
+        cid = CL.parse_override_client_id(value)
+        if cid is None:
+            return None
+        try:
+            return self._attached_client_pk(project_id, cid)
+        except NotFound:
+            raise CL.override_rejected() from None
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _override_write():
+        """CLIENT-4: wrap an override write's flush + commit. The composite FK
+        rejects a client detached after ``_override_pk`` resolved it: that is the
+        same 422 as never attached. Losing a deadlock to a concurrent detach (each
+        waits on the other's attachment / referencing row) is a retry-safe 503:
+        the transaction rolled back and wrote nothing."""
+        try:
+            yield
+        except IntegrityError as exc:
+            db.session.rollback()
+            diag = getattr(exc.orig, "diag", None)
+            if getattr(diag, "constraint_name", None) in _CLIENT_OVERRIDE_FKS:
+                raise CL.override_rejected() from None
+            raise
+        except OperationalError as exc:
+            db.session.rollback()
+            code = getattr(exc.orig, "sqlstate", None) or getattr(exc.orig, "pgcode", None)
+            if code in ("40P01", "40001"):  # deadlock / serialization failure
+                raise BackendUnavailable(
+                    "The write lost a deadlock with a concurrent write; retry.") from None
+            raise
 
     def detach_client(self, slug: str, client_id: str) -> None:
         """Remove the attachment. The composite FKs from projects/epics/tasks to
@@ -1116,9 +1260,11 @@ class PostgresBackend:
             sa.select(Epic).where(Epic.project_id == project.id)
             .order_by(Epic.position, Epic.key)
         ).scalars().all()
-        return [_epic_dto(e) for e in rows]
+        cmap = _client_pubids([project.client_id, *(e.client_id for e in rows)])
+        return [_epic_dto(e, cmap) for e in rows]
 
-    def create_epic(self, slug: str, data: dict) -> EpicDTO:
+    def create_epic(self, slug: str, data: dict, *,
+                    client_change_allowed: bool = True) -> EpicDTO:
         project = self._project(slug)
         existing = db.session.execute(
             sa.select(Epic).where(
@@ -1127,31 +1273,62 @@ class PostgresBackend:
         ).scalar_one_or_none()
         if existing is not None:
             raise Conflict(f"Epic '{data['key']}' already exists.")
-        epic = Epic(project_id=project.id, **data)
+        data = dict(data)
+        new = CL.parse_override_client_id(data.pop("client_id", None))
+        # cb325a28: an epic created with its own client differing from the
+        # project's changes the client its tasks will be for.
+        if (new is not None and not client_change_allowed
+                and new != self._client_snapshot(project.id, ())[0]):
+            self._refuse_change()
+        client_pk = self._override_pk(project.id, new)
+        epic = Epic(project_id=project.id, client_id=client_pk, **data)
         db.session.add(epic)
-        db.session.flush()
-        dto = _epic_dto(epic)
-        record_change(project.id, "epic", epic.public_id, "upsert",
-                      snapshot=epic_snapshot(dto))
-        db.session.commit()
+        with self._override_write():
+            db.session.flush()
+            dto = _epic_dto(epic)
+            record_change(project.id, "epic", epic.public_id, "upsert",
+                          snapshot=epic_snapshot(dto))
+            db.session.commit()
         return dto
 
     def get_epic(self, slug: str, key: str) -> EpicDTO:
         project = self._project(slug)
         return _epic_dto(self._epic(project.id, key))
 
-    def update_epic(self, slug: str, key: str, patch: dict) -> EpicDTO:
+    def update_epic(self, slug: str, key: str, patch: dict, *,
+                    client_change_allowed: bool = True) -> EpicDTO:
         project = self._project(slug)
         epic = self._epic(project.id, key)
+        patch = dict(patch)
+        if "client_id" in patch:  # CLIENT-4: resolved through the attachment
+            new = CL.parse_override_client_id(patch["client_id"])
+            if not client_change_allowed:
+                # cb325a28: the epic's effective client (epic ?? project), with
+                # the epic row locked so a concurrent PATCH cannot slip in.
+                # FOR NO KEY UPDATE: see update_project (FK inserts into the
+                # epic, e.g. a task create under it, must not be blocked).
+                epic = db.session.execute(
+                    sa.select(Epic).where(Epic.id == epic.id)
+                    .with_for_update(key_share=True)
+                    .execution_options(populate_existing=True)).scalar_one_or_none()
+                if epic is None:  # deleted meanwhile: 404, as DynamoDB
+                    db.session.rollback()
+                    raise NotFound(f"Epic '{key}' not found.")
+                proj, epics = self._client_snapshot(project.id, (epic.id,))
+                if (CL.effective_client_id(epics.get(epic.id), None, proj)
+                        != CL.effective_client_id(new, None, proj)):
+                    self._refuse_change()
+            patch["client_id"] = self._override_pk(project.id, new)
         for k, v in patch.items():
             setattr(epic, k, v)
         # BOARDS-PRE-3: the refreshed row is what the change-log snapshot carries,
         # so a concurrent PATCH's committed fields are never replayed away.
-        self._flush_patch(epic, f"Epic '{key}' not found.")
-        dto = _epic_dto(epic)
-        record_change(project.id, "epic", epic.public_id, "upsert",
-                      snapshot=epic_snapshot(dto))
-        db.session.commit()
+        with self._override_write():
+            self._flush_patch(epic, f"Epic '{key}' not found.")
+            dto = _epic_dto(epic)
+            record_change(project.id, "epic", epic.public_id, "upsert",
+                          snapshot=epic_snapshot(dto))
+            db.session.commit()
         return dto
 
     def list_epic_notes(self, slug: str, key: str) -> list[NoteDTO]:
@@ -1207,7 +1384,8 @@ class PostgresBackend:
             .offset(flt["offset"]).limit(flt["limit"])
         )
         rows = db.session.execute(query).scalars().all()
-        return [_task_core_dto(t) for t in rows]
+        cmap = _client_pubids(i for t in rows for i in _task_client_ids(t))
+        return [_task_core_dto(t, cmap) for t in rows]
 
     def list_tasks_page(self, slug: str, flt: dict) -> ListPage:
         """Same filtering/ordering/paging as ``list_tasks``, plus a count
@@ -1233,7 +1411,8 @@ class PostgresBackend:
             .offset(flt["offset"]).limit(flt["limit"])
         )
         rows = db.session.execute(query).scalars().all()
-        return ListPage(items=[_task_core_dto(t) for t in rows], total=total)
+        cmap = _client_pubids(i for t in rows for i in _task_client_ids(t))
+        return ListPage(items=[_task_core_dto(t, cmap) for t in rows], total=total)
 
     def iter_tasks(self, slug: str):
         """Single O(n) keyset pass over every task (``id > last``). Eager-loads
@@ -1252,13 +1431,15 @@ class PostgresBackend:
             ).scalars().all()
             if not rows:
                 return
+            cmap = _client_pubids(t.client_id for t in rows)
             for t in rows:
-                yield _task_core_dto(t)
+                yield _task_core_dto(t, cmap, effective=False)
             if len(rows) < _ITER_BATCH:
                 return
             last_id = rows[-1].id
 
-    def create_task(self, slug: str, data: dict) -> TaskDTO:
+    def create_task(self, slug: str, data: dict, *,
+                    client_change_allowed: bool = True) -> TaskDTO:
         project = self._project(slug)
         data = dict(data)
         tags = data.pop("tags", [])
@@ -1278,6 +1459,15 @@ class PostgresBackend:
             data["status"] = TaskStatus(data["status"])
         if data.get("priority"):
             data["priority"] = Priority(data["priority"])
+        # CLIENT-4: after the project, epic and key checks (their 404/409 win).
+        new = CL.parse_override_client_id(data.pop("client_id", None))
+        if new is not None and not client_change_allowed:
+            # cb325a28: placing a task under an epic is not a change; an explicit
+            # client differing from what it would inherit is.
+            proj, epics = self._client_snapshot(project.id, (epic_id,))
+            if new != CL.effective_client_id(None, epics.get(epic_id), proj):
+                self._refuse_change()
+        data["client_id"] = self._override_pk(project.id, new)
         task = Task(project_id=project.id, epic_id=epic_id, **data)
         # STATUSLOG-2: a new task opens its status clock; creation closes no
         # interval.
@@ -1288,11 +1478,12 @@ class PostgresBackend:
         for key in tags:
             task.tags.append(self._get_or_create_tag(project.id, key))
         db.session.add(task)
-        db.session.flush()
-        dto = _task_dto(task)
-        record_change(project.id, "task", task.public_id, "upsert",
-                      version=task.version, snapshot=task_snapshot(dto))
-        db.session.commit()
+        with self._override_write():
+            db.session.flush()
+            dto = _task_dto(task)
+            record_change(project.id, "task", task.public_id, "upsert",
+                          version=task.version, snapshot=task_snapshot(dto))
+            db.session.commit()
         return dto
 
     def get_task(self, slug: str, ident: str) -> TaskDTO:
@@ -1301,7 +1492,8 @@ class PostgresBackend:
 
     def update_task(self, slug: str, ident: str, patch: dict,
                     expected_version: str | None, *, agent: str | None = None,
-                    require_owner: bool = False) -> TaskDTO:
+                    require_owner: bool = False,
+                    client_change_allowed: bool = True) -> TaskDTO:
         project = self._project(slug)
         task = self._task(project.id, ident, for_update=True)
         self._check_version(task, expected_version)
@@ -1313,6 +1505,23 @@ class PostgresBackend:
             new_epic_id = self._epic(project.id, ek).id if ek else None
         if "priority" in data and data["priority"]:
             data["priority"] = Priority(data["priority"])
+        # CLIENT-4: after the 412 and owner checks. Every PATCH bumps version
+        # below, so a client_id change does too.
+        if "client_id" in data:
+            data["client_id"] = CL.parse_override_client_id(data["client_id"])
+        if not client_change_allowed and ("client_id" in data or "epic_key" in patch):
+            # cb325a28: effective (task ?? epic ?? project) before vs after, the
+            # task row locked, the epic and project levels from ONE snapshot.
+            to_epic = new_epic_id if "epic_key" in patch else task.epic_id
+            proj, epics = self._client_snapshot(project.id, (task.epic_id, to_epic))
+            own = (_client_pubids([task.client_id]).get(task.client_id)
+                   if task.client_id is not None else None)
+            new_own = data["client_id"] if "client_id" in data else own
+            if (CL.effective_client_id(own, epics.get(task.epic_id), proj)
+                    != CL.effective_client_id(new_own, epics.get(to_epic), proj)):
+                self._refuse_change()
+        if "client_id" in data:
+            data["client_id"] = self._override_pk(project.id, data["client_id"])
         # STATUSLOG-2: the status goes through the clock (interval + clock in
         # this transaction, pre-bump version). It runs BEFORE the epic moves,
         # so the interval records the epic the time was spent under, the same
@@ -1325,11 +1534,12 @@ class PostgresBackend:
         for k, v in data.items():
             setattr(task, k, v)
         task.version += 1
-        db.session.flush()
-        dto = _task_dto(task)
-        record_change(project.id, "task", task.public_id, "upsert",
-                      version=task.version, snapshot=task_snapshot(dto))
-        db.session.commit()
+        with self._override_write():
+            db.session.flush()
+            dto = _task_dto(task)
+            record_change(project.id, "task", task.public_id, "upsert",
+                          version=task.version, snapshot=task_snapshot(dto))
+            db.session.commit()
         return dto
 
     def delete_task(self, slug: str, ident: str) -> None:

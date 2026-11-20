@@ -113,6 +113,38 @@ PROJECT_SLUG_MESSAGE = (
 PROJECT_SLUG_VALIDATOR = validate.Regexp(PROJECT_SLUG_RE, error=PROJECT_SLUG_MESSAGE)
 
 
+# --------------------------------------------------------------------------- #
+# CLIENT-4: the client override cascade. ``client_id`` is the OVERRIDE (null =
+# inherit); ``effective_client_id`` = task ?? epic ?? project, computed on read.
+# The writable field is a plain string ON PURPOSE: a uuid-typed field would answer
+# a malformed id with marshmallow's own 422 body, distinguishable from the storage
+# layer's fixed "Client not found." 422 for an unknown or unattached one.
+# --------------------------------------------------------------------------- #
+_CLIENT_OVERRIDE_DESCRIPTION = (
+    "Client override: the public_id of a client ATTACHED to this project, or null "
+    "to inherit. An unknown, unattached, being-detached or malformed id is 422 "
+    "{\"message\": \"Client not found.\"} (identical body in every case). "
+    "A value that would CHANGE a task's effective client (task ?? epic ?? project) "
+    "needs billing on the project (role manager, or billing: true), else 403; a value "
+    "that leaves it unchanged needs only write (decision cb325a28). Checked after a "
+    "malformed id (422) and before the attachment. A task change bumps version.")
+
+
+def _client_override_field():
+    return fields.Str(allow_none=True, metadata={"description": _CLIENT_OVERRIDE_DESCRIPTION})
+
+
+def _client_override_out():
+    return fields.Str(allow_none=True, dump_only=True, metadata={
+        "description": "This entity's OWN client override (null = inherits)."})
+
+
+def _effective_client_out(chain: str):
+    return fields.Str(allow_none=True, dump_only=True, metadata={
+        "description": f"The client this work is for: {chain}. Computed on read, "
+                       "never stored; null when no level names one."})
+
+
 class ProjectIn(Schema):
     slug = fields.Str(
         required=True,
@@ -135,12 +167,17 @@ class ProjectOut(Schema):
     default_branch = fields.Str()
     created_at = fields.DateTime(dump_only=True)
     updated_at = fields.DateTime(dump_only=True)
+    # CLIENT-4: also the project's effective client (the top of the cascade).
+    client_id = _client_override_out()
 
 
 class ProjectPatch(Schema):
     name = fields.Str()
     description = fields.Str(allow_none=True)
     default_branch = fields.Str()
+    # CLIENT-4: not on ProjectIn: a new project has no attachments yet, so attach
+    # the client (POST /projects/{slug}/clients/{id}), then PATCH this.
+    client_id = _client_override_field()
 
 
 # --------------------------------------------------------------------------- #
@@ -563,6 +600,7 @@ class EpicIn(Schema):
         validate=validate.OneOf(SECTION_VALUES),
     )
     position = fields.Float(load_default=1000.0)
+    client_id = _client_override_field()
 
 
 class EpicOut(Schema):
@@ -572,6 +610,8 @@ class EpicOut(Schema):
     description = fields.Str(allow_none=True)
     section = fields.Str()
     position = fields.Float()
+    client_id = _client_override_out()
+    effective_client_id = _effective_client_out("epic ?? project")
 
 
 class EpicPatch(Schema):
@@ -581,6 +621,7 @@ class EpicPatch(Schema):
         validate=validate.OneOf(SECTION_VALUES)
     )
     position = fields.Float()
+    client_id = _client_override_field()
 
 
 # --------------------------------------------------------------------------- #
@@ -679,6 +720,8 @@ class TaskOut(Schema):
                            "never left are absent; the open interval is not included. "
                            "A task created since status history began starts at {}; null "
                            "for an older task that has not changed status since."})
+    client_id = _client_override_out()
+    effective_client_id = _effective_client_out("task ?? epic ?? project")
 
     class Meta:
         # Deliberately present (not just implicit) so TaskListOut.Meta below can
@@ -801,6 +844,7 @@ class TaskIn(Schema):
     position = fields.Float(load_default=1000.0)
     created_by = fields.Str(allow_none=True)
     tags = fields.List(fields.Str(), load_default=list)
+    client_id = _client_override_field()
 
 
 #: Cap on a task's ``owner``/``agent`` — the agent slug the task-identity surface
@@ -962,7 +1006,10 @@ class TaskPatch(Schema):
     section = fields.Str(validate=validate.OneOf(SECTION_VALUES))
     position = fields.Float()
     owner = fields.Str(allow_none=True, validate=TASK_OWNER_VALIDATORS)
-    epic_key = fields.Str(allow_none=True)
+    epic_key = fields.Str(allow_none=True, metadata={"description": (
+        "Move the task to this epic (null = none). A move that changes the task's "
+        "effective client needs billing on the project, else 403 (decision cb325a28).")})
+    client_id = _client_override_field()
     agent = _acting_agent_field()   # not a task field: popped by the route
 
 

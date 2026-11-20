@@ -22,6 +22,7 @@ from ..helpers import (
     etag_headers,
     expected_version_from_request,
     list_page_response,
+    client_change_allowed,
     require_project_perm,
 )
 from ..idempotency import idempotency_key_from_request, withhold_money
@@ -125,7 +126,8 @@ class TasksCollection(MethodView):
     def post(self, data, slug):
         """Create a task."""
         require_project_perm(slug, "write")
-        task = current_app.storage.create_task(slug, data)
+        task = current_app.storage.create_task(
+            slug, data, client_change_allowed=client_change_allowed(slug, data))
         # Best-effort Jira auto-sync (never raises). No-op — and NO outbound Jira
         # call — when the project has no/disabled Jira config (a single cheap
         # get_jira_config singleton read). Re-read so the response reflects any
@@ -198,6 +200,10 @@ class TaskItem(MethodView):
         require_project_perm(slug, "write")
         patch = dict(data)
         guard = _owner_guard(slug, patch.pop("agent", None))
+        # cb325a28: a PATCH of client_id or epic_key may change the task's
+        # effective client; storage refuses that (403) without billing.
+        guard["client_change_allowed"] = client_change_allowed(
+            slug, data, ("client_id", "epic_key"))
         task = current_app.storage.update_task(
             slug, ident, patch, expected_version_from_request(), **guard
         )

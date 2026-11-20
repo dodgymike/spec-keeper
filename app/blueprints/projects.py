@@ -10,6 +10,7 @@ from ..helpers import (
     caller_is_global_admin,
     current_identity,
     require_api_key,
+    client_change_allowed,
     require_project_perm,
 )
 from ..schemas import ProjectHeadsOut, ProjectIn, ProjectOut, ProjectPatch
@@ -114,7 +115,8 @@ class ProjectItem(MethodView):
     def patch(self, data, slug):
         """Update a project."""
         require_project_perm(slug, "admin")
-        return current_app.storage.update_project(slug, data)
+        return current_app.storage.update_project(
+            slug, data, client_change_allowed=client_change_allowed(slug, data))
 
     @blp.response(204)
     @blp.alt_response(503, description=(

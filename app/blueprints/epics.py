@@ -5,7 +5,7 @@ from flask import current_app
 from flask.views import MethodView
 from flask_smorest import Blueprint
 
-from ..helpers import require_project_perm
+from ..helpers import client_change_allowed, require_project_perm
 from ..schemas import EpicIn, EpicOut, EpicPatch, NoteIn, NoteOut
 
 blp = Blueprint(
@@ -27,7 +27,8 @@ class EpicsCollection(MethodView):
     def post(self, data, slug):
         """Create an epic."""
         require_project_perm(slug, "write")
-        return current_app.storage.create_epic(slug, data)
+        return current_app.storage.create_epic(
+            slug, data, client_change_allowed=client_change_allowed(slug, data))
 
 
 @blp.route("/<key>")
@@ -43,7 +44,8 @@ class EpicItem(MethodView):
     def patch(self, data, slug, key):
         """Update an epic (move section, reorder, retitle)."""
         require_project_perm(slug, "write")
-        return current_app.storage.update_epic(slug, key, data)
+        return current_app.storage.update_epic(
+            slug, key, data, client_change_allowed=client_change_allowed(slug, data))
 
 
 @blp.route("/<key>/notes")

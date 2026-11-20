@@ -10328,3 +10328,89 @@ two lines after the gates.
 - Consumer surface: `AGENTS_API.md`, pre-existing `DELETE /projects/{slug}` paragraph (Projects section): added the
   paragraph beneath it "**A project with audit-log entries needs a human with billing to delete it (c3cd9384 ...)**";
   route `alt_response(403)` and `alt_response(503)` in OpenAPI.
+## 2026-11-19 — feature-runner: CLIENT-4 client override cascade (8d6a8b35) + checklist da0b7c48
+
+- Branch `agent/client-4-cascade-8d6a8b35` (worktree `/mnt/sdb4/mike/mike/source/fr-client4/wt`), based on `main`
+  @ 1e38c91, rebased onto `main` @ cfbe0ab (cfd836f3 + BOARDUI-7; no conflicts) and squashed to one commit
+  (9ef2480, against which both tasks were completed); then, on the coordinator's instruction, rebased once more onto
+  `main` @ 88f812c (STATUSLOG-3, ACCESS-2). Conflicts in schemas.py, dto.py, dynamo.py and postgres.py were all
+  mechanical keep-both: TaskOut/TaskDTO carry status_entered_at/status_seconds AND client_id/effective_client_id,
+  and both adapters' DTO builders apply `_clock_fields` AND the client fields. ACCESS-2 adds no action to any
+  transaction CLIENT-4 classifies by index, so no re-gate was needed. Full suite after that rebase: 3322 passed,
+  303 skipped, 0 failed (postgres + dynamodb). The gated code was 352bdbb then fd3ca30.
+- Surface: `client_id` writable on `PATCH /projects/{slug}`, `POST|PATCH .../epics[/{key}]`, `POST|PATCH .../tasks[/{id}]`;
+  `client_id` + `effective_client_id` (task ?? epic ?? project, computed on read) on TaskOut/TaskListOut/EpicOut,
+  `client_id` on ProjectOut; 422 "Client not found." for unknown/unattached/malformed/being-detached ids; 403 without
+  billing when the body carries `client_id`. Helpers: `clients.override_rejected/parse_override_client_id/
+  effective_client_id`, `helpers.require_client_override_billing`, Postgres `_client_pubids/_override_pk/
+  _override_write`, DynamoDB `_override_checks/_override_lost/_effective_for/_effective_map/_import_epic_updates`.
+  Change snapshots gain `client_id` (override only). No migration (CLIENT-1 made the columns); nothing reserved.
+- Chain: spec-keeper (claim by orchestrator brief; follow-ups + notes via spec-keeper agent), implementer + test-engineer
+  (feature-runner; tests/test_client_cascade.py), reviewer, security, data-reviewer, reliability-reviewer (all four on
+  352bdbb: security APPROVED, the other three CHANGES-REQUESTED; all fixed in fd3ca30; all four re-verified APPROVED on
+  fd3ca30), documentation (feature-runner wrote the AGENTS_API.md text; the re-verifying reviewer checked placement).
+  The last edit after the re-verify, an update of the obsolete CLIENT-1 "dormant client data is invisible" test, was
+  re-verified by the reviewer.
+- Tests (TEST_BACKENDS=postgres,dynamodb, own Postgres DB + own DynamoDB Local): full suite at fd3ca30 3120 passed,
+  298 skipped, 2 failed (both `test_clients_schema.py::test_dormant_client_data_is_invisible_and_cascades_with_project`,
+  whose premise CLIENT-4 intentionally ends; updated); then test_clients_schema + test_client_cascade 73 passed,
+  22 skipped.
+- Consumer surface: `AGENTS_API.md`, pre-existing section "Clients and project attachments" -> added bullet
+  "**Which client the work is for: the override cascade (CLIENT-4).**" (plus a curl example in its code block);
+  pre-existing "Create a task" -> `"client_id"` in the example and the paragraph "The response carries `client_id`...";
+  "Optimistic locking" -> "Every task PATCH bumps `version`, a `client_id` change included (CLIENT-4)."; "Projects and
+  epics — no version" -> "Both accept `client_id`, the client override..."; "Lossless full-fidelity JSON transport" ->
+  "**Client overrides are not carried yet** (CLIENT-6)".
+- Decision: `DECISIONS.md` 2026-11-19 CLIENT-4 entry (422 not 404; billing gate on presence; field not effect).
+- Follow-ups filed: ef606575 (stale detach mark, reliability condition), 0b2109ec (import epic ConsistentRead /
+  conditional put), 83d49165 (META dedupe), 9482aced (META contention), e31d5c39 (create_task post-commit reads),
+  0a4c6790 (Postgres 500 on duplicate commit sha, pre-existing), cb325a28 (HUMAN DECISION: billing gate / epic moves).
+  Notes posted on CLIENT-5/6/7 carrying da0b7c48's import/copy/filter obligations.
+- **Re-applied 2026-11-20** (integrator refused e8bf2a2: real conflict in `app/helpers.py` with 4410e910's
+  `response_may_carry_money`). New branch `agent/client-4-cascade-v2-8d6a8b35` from `main` @ cf96311, cherry-pick of
+  e8bf2a2; every app/test hunk except `helpers.py` verified byte-identical to the approved ones (diff of diffs);
+  `schemas.py` checked by hand (no removed line; TaskOut has the status clock AND the client fields). Both helpers
+  kept. The ACCESS-11 field tripwire passes with no allow-list change (`client` is not a money word).
+- **Folded in human decision cb325a28** (billing gates the EFFECT): `helpers.client_change_allowed` replaces the
+  presence gate `require_client_override_billing`; storage takes `client_change_allowed` and refuses with
+  `CL.change_refused()` (403) any write that would change an effective client, from one consistent snapshot
+  (Postgres `_client_snapshot`; DynamoDB `_snapshot` = TransactGetItems); import gated coarsely
+  (`ports._require_import_client_billing`). Consumer surface: `AGENTS_API.md` "Clients and project attachments" ->
+  the "**Who (decision cb325a28, 2026-11-20): billing gates the EFFECT.**" bullet (replaces the presence-gate text),
+  plus the "Create a task" paragraph. Re-gated by reviewer, security, data-reviewer, reliability-reviewer.
+- **v2 gate round** (on f7b9d65): security APPROVED; reviewer CHANGES-REQUESTED (OpenAPI `client_id` description still
+  described the presence gate; 412/409-before-403 test); data-reviewer and reliability-reviewer CHANGES-REQUESTED (P1,
+  reproduced: the non-billing re-select of the project/epic row used `FOR UPDATE`, which deadlocks with any writer
+  holding the change-seq counter whose `changes` insert needs `KEY SHARE` on the project; P1 parity: that re-select
+  500'd instead of 404 on a concurrent delete; P2 redundant DynamoDB reads). Fixed in 39baf65: `FOR NO KEY UPDATE`
+  + 404, one TransactGetItems snapshot, `_snapshot` retries only TransactionConflict, schema/docs text,
+  `test_postgres_gated_row_lock_does_not_block_fk_inserts` (red with `FOR UPDATE`, green now) and
+  `test_effect_gate_comes_after_if_match_and_owner`. **All four gates re-verified and APPROVED 39baf65**
+  (reviewer, security, data-reviewer, reliability-reviewer). Full suite at 39baf65 (postgres + dynamodb, DynamoDB
+  Local `-inMemory -sharedDb`): 3345 passed, 305 skipped, 0 failed. cb325a28 completed against 39baf65.
+  Follow-ups: 54b6b319 (PG 40P01/40001 -> logged 503), 8a73fa64 (per-task import gate), 8bd8febf (memoise
+  membership), 6f8752fc (HUMAN DECISION: delete + re-create, same-value pinning).
+- **v3 re-application 2026-11-20** (integrator refused v2: ACCESS-5 conflict in `app/storage/clients.py`). Branch
+  `agent/client-4-cascade-v3-8d6a8b35` from `main` @ 9a40806, cherry-pick of f7b9d65 + 39baf65, squashed. Both
+  conflicting hunks were keep-both: the errors import is the union (`InvalidInput, NotFound, NotPermitted`) and the
+  file end keeps ACCESS-5's `parse_member_sub`/`sort_client_members` followed by the CLIENT-4 override block. Every
+  other hunk is byte-identical to 39baf65's (diff of diffs). No semantic overlap with BILLING-4 (report_tuples reads
+  the same `CLIENT_ATTR` overrides with its own effective rule), b25d80dc (idempotency replay bodies) or ACCESS-5
+  (client_members, client_attached): no shared function, DTO builder or transaction. Re-checked by reviewer. v3 (96c452f): reviewer APPROVED; full suite 3447 passed, 307 skipped, 0 failed.
+- **v4 re-application 2026-11-20** (integrator refused v3: c3cd9384's `delete_project(..., allow_audit_erasure=)`
+  conflicted in the `StorageBackend` Protocol in `app/storage/base.py`). Branch `agent/client-4-cascade-v4-8d6a8b35` from
+  `main` @ d052191, cherry-pick of 96c452f. Resolution, per line: CLIENT-4's `update_project(..., *,
+  client_change_allowed=True)` and c3cd9384's `delete_project(..., *, allow_audit_erasure=False)` with its comment;
+  each method declared once. Every other hunk byte-identical to 96c452f (diff of diffs). Auto-merged overlaps checked:
+  `app/blueprints/projects.py` (PATCH passes `client_change_allowed`, DELETE passes `allow_audit_erasure`; separate
+  methods), both adapters' `delete_project`/`update_project` (Postgres delete locks children then the project `FOR
+  UPDATE`; the gated PATCH locks the project/epic `FOR NO KEY UPDATE` first and touches no task row, so they serialise
+  without a cycle), `MemberIn` (7fed3218, untouched by CLIENT-4) and `AGENTS_API.md`. v4 re-checks of the merged
+  `delete_project`/`update_project` paths: **reviewer APPROVED** (base.py: each method once, both signatures,
+  c3cd9384 comment intact; no revert; audit/delete/member tests 431 passed, 39 skipped) and **data-reviewer
+  APPROVED** (Postgres lock order: no undetected cycle, the one detected-deadlock window maps to a retry-safe 503 on
+  both sides; DynamoDB: attachments swept first plus per-write ConditionChecks, so no stranded override or
+  resurrection; probe of delete with overrides at all three levels passed on both backends). Full suite on v4
+  (postgres + dynamodb, DynamoDB Local `-inMemory -sharedDb`): 3536 passed, 315 skipped, 0 failed. Follow-ups:
+  9b93739f (fence DynamoDB delete's final META delete and change counter; overlaps two existing tasks) and
+  3b794da6 (both-backend test: delete a project with overrides at all three levels).

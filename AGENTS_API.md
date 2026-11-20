@@ -347,6 +347,58 @@ again.
     still listed is a permission failure: stop and escalate, never loop. (`404 Project '<slug>' not
     found.` only appears in the open local mode.) Detach is deliberately not idempotent, because
     an idempotent 204 would reveal whether a client exists.
+- **Which client the work is for: the override cascade (CLIENT-4).** A project, an epic and a task
+  each carry an optional `client_id` override (`null` = inherit). The client a task's work is for is
+  `effective_client_id = task.client_id ?? epic.client_id ?? project.client_id`, computed on every
+  read and never stored, so one project PATCH re-targets every inheriting task at once.
+  - **Responses.** `client_id` (the override) and `effective_client_id` are on every task response
+    (list rows and detail, create, PATCH, claim, status, release, renew, commit, complete) and
+    every epic response (an epic's effective client is `epic ?? project`). Projects carry
+    `client_id` only, which is also their effective client. Only the effective value says who the
+    work is for: never read a task's `client_id` alone.
+  - **Writes.** `PATCH /projects/{slug}` (not `POST /projects`: a new project has no attachments,
+    so attach first, then PATCH), `POST`/`PATCH .../epics[/{key}]` and `POST`/`PATCH
+    .../tasks[/{id}]` accept `client_id`: the `public_id` of a client ATTACHED to that project
+    (archived ones included), or `null` to clear. A task `client_id` change bumps `version` like
+    any PATCH and honours `If-Match` (412).
+  - **Who (decision cb325a28, 2026-11-20): billing gates the EFFECT.** Any write that would change a
+    task's effective client needs billing on the project (role `manager`, or `billing: true`, with
+    write), with no global-admin bypass, so agents, `API_KEYS` callers and bare global admins
+    cannot make one. That covers: a task's `client_id`; moving a task to another epic
+    (`epic_key`) when the epics resolve to different clients; an epic's `client_id` when it changes
+    `epic ?? project`; the project's `client_id`; creating an epic or a task with a `client_id`
+    different from what it would inherit; and a `POST .../import` into a project where the
+    project or any epic names a client (an import can move tasks; it is not checked per task).
+    A write that leaves every effective client as it was needs only write: echoing the current
+    value, setting an override equal to the inherited client, moving a task between epics of the
+    same client, creating a task under any epic. Otherwise `403 {"message":"Changing which client
+    this work is for needs billing on this project (role manager, or billing: true)."}` and
+    nothing is written. Order: the project/epic/task 404, `If-Match` 412 and ownership 409 come
+    first, then a malformed id (422), then this 403, then the attachment check (422) - so a
+    caller without billing gets the 403 for any client that differs, attached or not.
+  - **Errors.** An unknown id, a client attached only to another project, a malformed or
+    upper-case id, and a client that is being detached right now are all the SAME `422
+    {"code":422,"status":"Unprocessable Entity","message":"Client not found."}`; nothing is written.
+    It is a 422, not the 404 the routes above use, because the project, epic or task in the URL
+    exists. A 404 still means the project, epic or task is missing (it is checked first, as are a
+    stale `If-Match` (412) and the ownership guard (409)). The detaching case is transient: if
+    `GET /projects/{slug}/clients` still lists the client, retry once after a second; if it is
+    gone, it was detached. If the client stays listed and the 422 persists, a crashed detach may
+    have left its mark (DynamoDB only): a billing holder re-sending the attach (`PUT
+    .../clients/{client_id}`, idempotent) clears it, as does a new detach. On DynamoDB a write that keeps colliding with concurrent writes to the
+    same attachment can return a retry-safe 503; on Postgres so can one that deadlocks with a
+    concurrent detach. Nothing was written in either case.
+  - **Detach** is refused (409 "still set") while any of the three levels names the client: clear
+    the overrides first.
+  - **Consistency.** A task's effective client is read-your-writes on both backends. On DynamoDB an
+    epic's `effective_client_id` (from `GET`/list epics) can lag a project PATCH by a moment, like
+    other DynamoDB list reads; Postgres is immediate.
+  - **Change feed.** `GET .../changes` snapshots carry the OVERRIDE `client_id` only, never
+    `effective_client_id`: a project or epic change does not rewrite its tasks' snapshots, so a
+    delta-synced client computes the effective client from its own cache of the project, epics
+    and tasks.
+  - Not yet: filtering the task list by client (`?client=`, CLIENT-5), and carrying `client_id`
+    through the JSON export/import and `copy_backend` (CLIENT-6, CLIENT-7).
 - No client principals exist yet (ACCESS-5). `GET /projects/{slug}/clients` lists every client on
   the project and must never be opened to them.
 
@@ -366,6 +418,15 @@ curl -s "$B/projects/lookhere/clients"
 # -> [{"public_id":"<uuid>","name":"Acme Ltd","currency":"GBP",...,
 #      "portal_settings":{"show_hours":false,"show_amounts":false}}]
 # Anyone else on /clients*: 404 {"message":"Client not found."}
+# Bill the project's work to it, one epic and one task to another attached client
+# (billing on lookhere; a task change bumps version):
+curl -s -X PATCH $B/projects/lookhere -H 'Content-Type: application/json' -d '{"client_id":"<uuid>"}'
+curl -s -X PATCH $B/projects/lookhere/tasks/LH-7 -H 'Content-Type: application/json' \
+  -H 'If-Match: "v3"' -d '{"client_id":"<other-uuid>"}'
+# -> 200 {..., "version":4, "client_id":"<other-uuid>", "effective_client_id":"<other-uuid>"}
+curl -s -X PATCH $B/projects/lookhere/tasks/LH-7 -H 'Content-Type: application/json' -d '{"client_id":null}'
+# -> 200 {..., "client_id":null, "effective_client_id":"<uuid>"}   (inherited again)
+# Unknown / unattached / malformed: 422 {"message":"Client not found."}, nothing written
 ```
 
 ### Authenticating to the deployed server
@@ -921,15 +982,25 @@ curl -s -H 'Content-Type: application/json' \
     "priority":"P1",              // P0..P3 or omit
     "component":"BE",             // FE/BE/ML/AWS/... free text
     "proof_cmd":"pytest -k preview_cache",
-    "tags":["needs-approval"]
+    "tags":["needs-approval"],
+    "client_id":"<uuid>"          // optional override; a change of effective client needs billing (see "Clients")
   }'
 ```
+
+The response carries `client_id` (the task's own override, `null` = inherit) and
+`effective_client_id` (task ?? epic ?? project). A `client_id` that differs from what the task
+would inherit needs billing on the project (403 otherwise); one equal to it needs only write. An id
+not attached to the project is `422 {"message":"Client not found."}`. See "Clients and project
+attachments".
 
 ## Optimistic locking (avoid lost updates)
 
 1. `GET .../tasks/{id}` → read `version` (also returned as `ETag: "v3"`).
 2. `PATCH .../tasks/{id}` with header `If-Match: "v3"`.
 3. If another agent changed it meanwhile → **412 Precondition Failed**. Re-read and retry.
+
+Every task PATCH bumps `version`, a `client_id` change included (CLIENT-4). The 412 is checked before
+`client_id` is, so a stale `If-Match` wins over a bad client id.
 
 `PATCH` is ownership-guarded: changing a task held by another owner is **409** `lease_not_held`, nothing written. Send
 `agent` in the body (not a task field, not stored); `If-Match` does NOT exempt a PATCH (take over with a release first).
@@ -943,7 +1014,7 @@ The check is atomic on both backends: among concurrent writers sending the same 
 
 ### Projects and epics — no version, `If-Match` ignored
 
-Projects and epics carry no `version`/ETag and ignore `If-Match` (never 412). `PATCH` on `/projects/{slug}` and `/projects/{slug}/epics/{key}` is field-level on both backends: concurrent PATCHes of different fields both persist. Concurrent PATCHes of the same field are last-writer-wins, so a read-modify-write of one field by several agents is not protected. Every project PATCH, even an empty one, bumps the project's `updated_at`. A PATCH racing a project DELETE returns 404 and never recreates the row (epics have no DELETE route; they go with their project). The change-log snapshot an epic PATCH writes to `GET .../changes` always includes a concurrent PATCH's committed fields. A project PATCH likewise writes one `entity_type: "project"` upsert to `GET .../changes` (keyed by the project's `public_id`, snapshot = the `GET /projects/{slug}` body), on both backends, so a delta-synced client sees project changes; a feed consumer should ignore entity types it does not know rather than fail. A 503 on an epic or project PATCH usually means it lost repeated races to other PATCHes of the same epic or project (DynamoDB only); it is safe to retry. On DynamoDB, those retries can leave gaps in the change `seq`; follow the cursor, never `seq + 1`.
+Projects and epics carry no `version`/ETag and ignore `If-Match` (never 412). `PATCH` on `/projects/{slug}` and `/projects/{slug}/epics/{key}` is field-level on both backends: concurrent PATCHes of different fields both persist. Concurrent PATCHes of the same field are last-writer-wins, so a read-modify-write of one field by several agents is not protected. Both accept `client_id`, the client override (a change of the effective client needs billing; see "Clients and project attachments"); the project's and the epic's change-feed snapshots then carry that `client_id`. Every project PATCH, even an empty one, bumps the project's `updated_at`. A PATCH racing a project DELETE returns 404 and never recreates the row (epics have no DELETE route; they go with their project). The change-log snapshot an epic PATCH writes to `GET .../changes` always includes a concurrent PATCH's committed fields. A project PATCH likewise writes one `entity_type: "project"` upsert to `GET .../changes` (keyed by the project's `public_id`, snapshot = the `GET /projects/{slug}` body), on both backends, so a delta-synced client sees project changes; a feed consumer should ignore entity types it does not know rather than fail. A 503 on an epic or project PATCH usually means it lost repeated races to other PATCHes of the same epic or project (DynamoDB only); it is safe to retry. On DynamoDB, those retries can leave gaps in the change `seq`; follow the cursor, never `seq + 1`.
 
 `POST /projects` requires `slug` to match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}` (1-64 chars, ASCII letter or digit first, then letters, digits, `.`, `_`, `-`; the same pattern `/me/project-folders` uses). Anything else (`#`, `/`, whitespace, non-ASCII, over 64 chars) is **422** with `{"code":422,"errors":{"json":{"slug":["Project slug must be 1-64 characters: ..."]}},"status":"Unprocessable Entity"}` and nothing is created, on both backends. (`#` is rejected because DynamoDB keys embed the slug.) The rule applies at creation only: there is no project rename, and an existing project whose slug predates the rule (or arrived via `scripts/copy_backend.py`) stays readable, patchable, deletable and mintable. `POST /projects/{slug}/import` loads into an existing project; the document's own `project.slug` does not create one.
 
@@ -1365,6 +1436,9 @@ curl -s -X POST $B/projects/corsearch/import \
   their `key` (their `public_id` is minted fresh on import). Because a task's `public_id` is globally
   unique on Postgres, the JSON transport targets a **fresh** project/server; re-import into the same
   project is the idempotent no-op.
+- **Client overrides are not carried yet** (CLIENT-6): the export has no `client_id`, and an import
+  leaves every stored project, epic and task `client_id` as it was (on both backends). A migration
+  to a fresh server loses them; re-attach the clients and re-set the overrides there.
 - **Per-field validation is enforced on the JSON import too (SEC-FIX-7).** Each task's `status`,
   `priority` and `section` must be one of the allowed enum values (same lists as `POST /tasks`), and
   the free-text fields are length-capped (`title` ≤ 512, `description`/`status_note` ≤ 16384 — see

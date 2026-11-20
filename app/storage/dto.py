@@ -26,7 +26,7 @@ class ProjectDTO:
     created_at: datetime
     updated_at: datetime
     #: CLIENT-1: the project's own client override (the client's ``public_id``),
-    #: or ``None``. Populated from CLIENT-4; until then always ``None``.
+    #: or ``None``. A project's effective client IS this value (CLIENT-4).
     client_id: str | None = None
 
 
@@ -75,8 +75,10 @@ class EpicDTO:
     section: str
     position: float
     #: CLIENT-1: the epic's client override (``None`` = inherit the project's).
-    #: Populated from CLIENT-4; until then always ``None``.
     client_id: str | None = None
+    #: CLIENT-4: ``client_id ?? project.client_id``, computed on read, never
+    #: stored and never in a change snapshot.
+    effective_client_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -133,7 +135,7 @@ class TaskDTO:
     completed_at: datetime | None = None
     #: CLIENT-1: the task's OWN client override (``None`` = inherit the epic's,
     #: then the project's). Never the effective client, which CLIENT-4 computes
-    #: on read. Populated from CLIENT-4; until then always ``None``.
+    #: on read (``effective_client_id``).
     client_id: str | None = None
     #: STATUSLOG-3: the read view of the status clock, built by both adapters
     #: through ``status_clock.read_clock`` (``None`` = no clock recorded, or a
@@ -141,6 +143,10 @@ class TaskDTO:
     #: cumulative CLOSED whole seconds per status; the open interval is not in it.
     status_entered_at: datetime | None = None
     status_seconds: dict | None = None
+    #: CLIENT-4: ``client_id ?? epic.client_id ?? project.client_id``, computed
+    #: on read, never stored and never in a change snapshot. ``iter_tasks``
+    #: (export / SPEC render) leaves it ``None``.
+    effective_client_id: str | None = None
 
 
 @dataclass(frozen=True)
