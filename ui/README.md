@@ -258,9 +258,91 @@ Everyone else sees the board read-only: a "Read-only" badge, no drag handles
 and no "Move to…" buttons. This is cosmetic; the server enforces every write.
 The page has no inline styles, scrolls its columns inside the board rather than
 the page at 375px, and animates the drop highlight only without
-`prefers-reduced-motion`. The card actions row has a slot for the running-timer
-indicator (TIME-4). It renders nothing: the board does not call the timer routes
-yet (task 027b57a5).
+`prefers-reduced-motion`.
+
+Your timer on the board (TIME-7, 027b57a5). For a writer whose account tracks
+time, the card your timer runs on shows "Timer running · 12 min" and a "Stop
+timer" button in its actions row, and every In progress card offers "Start
+timer". The task modal offers the same for any open task. When your timer runs
+on another task (or in a project you have left), Start reads "Switch timer
+here": it stops that timer and starts this one in one step, which the button's
+description says. Readers, finished tasks and accounts without time tracking see
+nothing. The board reads `GET /me/timer` once per load or refresh (never per
+card) and again after every move, because moves start and stop timers on the
+server (TIME-5). Stop calls `POST .../time-entries/<id>/stop` for the exact
+entry shown, so it never stops a timer started elsewhere in the meantime.
+Results are announced like moves.
+
+### Time tracking: the timer pill and My time (TIME-7)
+
+Only a person tracks time: a Cognito user in `spec-humans`. Everyone else gets
+403 from `GET /me/timer`, and that is the expected answer for every agent and,
+until the `spec-humans` backfill runs, for every human too. The dashboard treats
+it as "time tracking is off for this account" (`src/lib/myTimer.ts`): no pill,
+no timer buttons, no error, and My time explains calmly that an administrator
+switches time tracking on for each person and to sign out and back in once it
+is on (the group is read from the sign-in token). "My time" stays in the nav
+for exactly that reason. It makes no project time calls then, because those
+answer a non-person with the missing-project 404. Only a JSON 403 from
+`/me/timer` or `/me/timer/stop` means this; a 403 from a project route is the
+write-group gate (`forbidden`) and is reported on the control (or on My time
+as "You can't see time on this project."), not as "off". Likewise a 404 or an
+edge block on a start says nothing about the account and never turns timers
+off (`writeFailureTurnsOff`). A
+404 (a server without timers, which also hides "My time") and a 401 are quiet
+"off" states too; a 401 keeps being re-read on the poll and when the tab comes
+back (a token refresh can fail for a moment), unless sign-in is turned off.
+
+- **Timer pill** (header, `src/components/TimerPill.tsx`): shown only while your
+  timer runs. It says how long ("Timer running · 1 h 5 min"; at 480px and below
+  just "1 h 5 min" on screen, the full phrase still read out), links to the task on its board, and has "Stop
+  timer" (`POST /me/timer/stop`, which works in any project, including one where
+  you are now a reader). A timer at the 12-hour cap reads "Timer stopped at the
+  12-hour limit" with "Clear timer". A `hidden: true` timer (in a project you have
+  left) reads "A timer is running in a project you've left." and names nothing.
+  It re-reads `/me/timer` on the dashboard auto-refresh cadence (default 60 s,
+  "Off" stops it) while the tab is visible and when it becomes visible again.
+  A failed stop shows inside the pill (`role="alert"`); a failed re-read adds
+  "May be out of date". When the pill goes away after a stop, focus moves to
+  the page heading. Signed out, it renders nothing.
+- **One shared state** (`myTimerStore`) feeds the pill, the board and My time.
+  A start or stop sets it from the response; each write takes a `ticket()` and
+  its result is dropped if a different person signed in meanwhile. Every write
+  and every board move then re-reads with `refresh({ fresh: true })`, which
+  never reuses a read that left before the change and discards that read's
+  answer, so a stale `GET /me/timer` can never undo a start or stop.
+- **Buttons keep focus.** While a request runs, timer and My time buttons are
+  `aria-disabled` (not `disabled`, which would drop focus) and say "Starting…",
+  "Stopping…", "Saving…" or "Deleting…". The card and modal button keeps its
+  place in the markup across Start/Stop, so focus stays on it; if it goes away,
+  focus moves to the card's Move to… button.
+- **My time** (`/time?project=<slug>&days=7|31|90|366`, "My time" in the nav when
+  signed in, `src/pages/MyTimePage.tsx`): your entries on one project, newest
+  first, with the total. Each shows the task (a link to it on its board), the
+  times, the duration, how it was made ("Timer", "Started when moved to In
+  progress", "Added by hand", "Stopped at the 12-hour limit") and the note. A
+  running entry of yours offers "Stop timer"; a finished one "Edit" (start, end,
+  note; Escape cancels) and "Delete" (asks first, focus on "Keep it", Escape
+  keeps it); both are named with the task ("Edit Draw the logo"). An invoiced
+  one shows "Invoiced" and nothing else. Edit and Delete send `If-Match` from
+  the version shown. A 412 reloads the list and asks you to make the change
+  again (never retried); an edit sends only the fields you changed. If the list
+  stops at its page cap, the heading says "in the first N entries" and the page
+  says the most recent ones may be missing (the server lists oldest first).
+- **Whose time** (decision d604a933): without billing on the project the server
+  returns only your entries. With billing it returns everyone's, so the page adds
+  "By <name>" on each entry, a "Show: Everyone / Only mine" filter and a line
+  saying why ("…so you can see everyone's time here, and change it if you have
+  write access."). The page never decides this; it shows what the server sent.
+  Changing someone else's entry also needs write access; without it the server
+  answers 404 and the entry says "You can see this person's time but not change
+  it." With no signed-in person (auth off) every entry is named and nothing
+  about billing is claimed.
+- **Projects you have left**: their entries are kept, but the per-project list
+  needs membership, so My time says "Time from projects you've left isn't shown
+  here yet. It is still saved." The hook is `TimeSource` in `MyTimePage.tsx` and the comment in
+  `src/api/timers.ts`: follow-up 2b70ccec adds `GET /me/time-entries`.
+- No inline styles; cards, not a table, so nothing scrolls sideways at 375px.
 
 ### Coordination view (LOCK-9)
 
@@ -491,6 +573,21 @@ rather than denying permission), `TaskNotFoundError` (404) and
 outcome is unknown, so re-read the task before rolling back. `message` is
 diagnostic: map the error class and `code` to UI copy. It uses the same base
 URL, auth header and single 401 refresh-and-retry as `request()`.
+
+Timer and time-entry calls (TIME-7) live in `src/api/timers.ts`: `getMyTimer()`,
+`stopMyTimer()`, `startTimer(slug, taskId, switchTimer)` (a fresh
+`Idempotency-Key` per call), `stopEntry(slug, entryId)`,
+`listTimeEntries(slug, { start, end })` (resolves the server's relative
+`Link: rel="next"` against the API base and follows it only to the same origin
+and list path, at most 10 pages, then `truncated: true`),
+`patchTimeEntry(slug, entry, patch)` and `deleteTimeEntry(slug, entry)` (both
+always send `If-Match: "v<version>"`). Failures are `TimeRequestError` with a
+`kind`: `not_person` (JSON 403 from `/me/timer*`: not a `spec-humans` person), `no_person` (401),
+`forbidden` (a JSON 403 from a project route: the write-group gate), `blocked`
+(the edge WAF's non-JSON 403), `not_found`, `timer_running` (409, with
+`hidden` and, when visible, your running `entry`), `conflict` (any other 409),
+`stale` (412), `invalid` (422), `network` and `server`. Map `kind` to copy;
+never render `message`.
 
 Board moves (BOARDUI-6) are planned by the pure `src/lib/boardMoves.ts`, which
 does no I/O. `planMove({ task, from, to, caller, now })` returns one of three

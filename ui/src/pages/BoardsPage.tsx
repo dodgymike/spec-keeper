@@ -33,7 +33,9 @@ import { Badge } from "../components/Badge";
 import { Card } from "../components/Card";
 import { StatusBoard, type StatusCardExtras, type StatusColumnExtras } from "../components/StatusBoard";
 import { TaskDetailModal } from "../components/TaskDetailModal";
+import { TimerButton } from "../components/TimerButton";
 import { formatRelativeTime, useLiveRefresh } from "../hooks/useLiveRefresh";
+import { useMyTimer } from "../hooks/useMyTimer";
 import {
   confirmationCopy,
   OPEN_BOARD_STATUSES,
@@ -44,6 +46,7 @@ import {
   type OpenBoardStatus,
 } from "../lib/boardMoves";
 import { mergeLoadedTasks, optimisticTask, runMoveOps, settleFailedMove, type MoveWriters } from "../lib/boardRun";
+import { myTimerStore, timerControlFor } from "../lib/myTimer";
 import { BOARD_COLUMNS, NO_EPIC_PARAM, filterTasksForEpic, type BoardColumnId } from "../lib/epicBoard";
 import { TASK_PARAM, parseTaskParam } from "../lib/taskDetail";
 import "./BoardsPage.css";
@@ -109,12 +112,17 @@ export function formatBoardTime(iso: string): string {
 }
 
 /**
- * Hook for the running-timer indicator (TIME-4). The timer routes exist but the
- * board does not call them yet (task 027b57a5); render the card's indicator
- * here (it sits in the card's actions row).
+ * Re-read YOUR timer (`GET /me/timer`), unless time tracking is settled off
+ * for the account (a 403, or a server without timers; neither changes until
+ * you sign in again). Called once per board load or refresh, never per card
+ * (027b57a5), and with `fresh` after a move commits: moves start and stop
+ * timers server-side (TIME-5), so a read that left before the move must not
+ * be reused or applied.
  */
-function renderTimerIndicator(_task: Task): ReactNode {
-  return null;
+export function refreshMyTimer(afterMove = false) {
+  const state = myTimerStore.getState();
+  if (state.phase === "off" && state.reason !== "no_person") return;
+  void myTimerStore.refresh({ fresh: afterMove });
 }
 
 /** True for a drag this page started (our payload type); outside content is ignored. */
@@ -229,6 +237,7 @@ export function BoardsPage() {
   const [dragging, setDragging] = useState<{ id: string; from: BoardColumnId } | null>(null);
   const [dropOver, setDropOver] = useState<BoardColumnId | null>(null);
   const [focusCard, setFocusCard] = useState<string | null>(null);
+  const timerState = useMyTimer();
 
   const authDisabled = authStatus === "disabled";
   // A permission 403 makes this board read-only until you open another one.
@@ -275,6 +284,7 @@ export function BoardsPage() {
           refreshFailed: false,
         }));
         markUpdated();
+        refreshMyTimer();
       },
       (error: unknown) => {
         if (cancelled) return;
@@ -348,6 +358,7 @@ export function BoardsPage() {
       setFocusCard(id);
       try {
         const result = await runMoveOps(snapshot, ops, writers);
+        if (result.ok || result.committed.length > 0) refreshMyTimer(true);
         if (result.ok) {
           replaceTask(result.task);
           const tookOver = result.committed.some((op) => op.kind === "release");
@@ -427,6 +438,24 @@ export function BoardsPage() {
     [pending, execute],
   );
 
+  // YOUR timer on a card or in the modal (TIME-7, 027b57a5): Stop where it
+  // runs; Start on in-progress cards and on any open task in the modal.
+  // Readers, and accounts without time tracking, see nothing.
+  const renderTimer = (task: Task, variant: "card" | "modal", labelId?: string): ReactNode => {
+    const control = timerControlFor({ state: timerState, slug, task, canWrite, variant });
+    if (!control) return null;
+    return (
+      <TimerButton
+        slug={slug}
+        task={task}
+        control={control}
+        variant={variant}
+        labelledBy={labelId}
+        onMessage={variant === "card" ? announce : undefined}
+      />
+    );
+  };
+
   // --- drag and drop ---------------------------------------------------------
   const canDropOn = useCallback(
     (column: BoardColumnId) => {
@@ -477,12 +506,13 @@ export function BoardsPage() {
               setOpenMenu(null);
               requestMove(task.public_id, column, to);
             }}
-            timer={renderTimerIndicator(task)}
+            timer={renderTimer(task, "card", labelId)}
           />
         ),
       };
     },
-    [busy, canWrite, dragging, openMenu, requestMove],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [busy, canWrite, dragging, openMenu, requestMove, timerState, slug, announce],
   );
 
   const columnExtras = useCallback(
@@ -623,6 +653,10 @@ export function BoardsPage() {
           summary={tasks.find((t) => t.public_id === openTaskId)}
           epics={epics}
           onClose={closeTask}
+          actions={(() => {
+            const task = tasks.find((t) => t.public_id === openTaskId);
+            return task ? renderTimer(task, "modal") : null;
+          })()}
         />
       )}
     </section>
@@ -683,7 +717,7 @@ interface CardActionsProps {
   open: boolean;
   onToggle: (open: boolean) => void;
   onPick: (to: OpenBoardStatus) => void;
-  /** The timer indicator slot (TIME-4); null until the board calls the timer routes. */
+  /** Your timer control for this card (TIME-7), or null for nothing. */
   timer?: ReactNode;
 }
 

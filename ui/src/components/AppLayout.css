@@ -93,3 +93,8 @@
   width: 100%;
   margin: 0 auto;
 }
+
+/* <main> takes focus only from script (tabIndex -1); no ring for that. */
+.app-layout__content:focus {
+  outline: none;
+}

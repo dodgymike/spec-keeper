@@ -150,7 +150,11 @@ same HA-7 guards) plus, for preview/redeem, the single-use-token semantics descr
   coordination (leases and locks), and **Boards** (header nav): `/boards` lists projects;
   `/boards/<slug>` shows one project's tasks as status columns. Writers move cards by drag and
   drop or the "Move to…" button (the UI hides these controls from readers; the server enforces
-  every write). See `ui/README.md` → "Boards view".
+  every write). See `ui/README.md` → "Boards view". **Time tracking** for people
+  (`spec-humans`): a running-timer pill in the header, Start/Stop timer on board cards and the
+  task modal, and **My time** (`/time`) to review, edit and delete your entries (everyone's, with
+  billing). Accounts that don't track time (agents, or people not yet marked) see none of it. See
+  `ui/README.md` → "Time tracking: the timer pill and My time".
 - **Alembic migrations**, **OpenAPI 3** + Swagger UI, **Docker** compose, and a **scheduled daily
   backup** (`scripts/backup.sh` via a launchd LaunchAgent).
 
