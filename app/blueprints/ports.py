@@ -11,7 +11,8 @@ from flask.views import MethodView
 from flask_smorest import Blueprint, abort
 from marshmallow import ValidationError
 
-from ..helpers import require_project_perm
+from ..helpers import caller_has_project_billing, require_project_perm
+from ..storage import clients as CL
 from ..schemas import ExportDocOut, ImportResultOut, MessageOut
 from ..specmd import normalize, parse_spec
 
@@ -19,6 +20,22 @@ blp = Blueprint(
     "ports", __name__, url_prefix="/api/v1/projects/<slug>",
     description="SPEC.md import/export round-trip (the migration bridge).",
 )
+
+
+def _require_import_client_billing(slug: str) -> None:
+    """cb325a28: an import can move existing tasks between epics, which changes
+    a task's effective client when the project or an epic names one. The import
+    paths do not evaluate that per task, so an import into such a project needs
+    billing (``caller_has_project_billing(slug, "write")``), else the same 403
+    as any other effective-client change. Where no level names a client, no
+    move can change one, so write is enough. (Coarse on purpose: refusing a
+    no-op import fails closed; a per-task check is a follow-up.)"""
+    storage = current_app.storage
+    if not (storage.get_project(slug).client_id
+            or any(e.client_id for e in storage.list_epics(slug))):
+        return
+    if not caller_has_project_billing(slug, "write"):
+        abort(403, message=CL.CLIENT_CHANGE_NEEDS_BILLING)
 
 
 def _import_result(counts: dict) -> dict:
@@ -83,6 +100,7 @@ class ImportSpec(MethodView):
         (``unchanged``); a malformed individual task is reported in ``failed``
         (HTTP 207), not a 500; an oversize body is rejected with 413, not a 500."""
         require_project_perm(slug, "write")
+        _require_import_client_billing(slug)
         ctype = (request.content_type or "").split(";", 1)[0].strip().lower()
         if ctype == "application/json":
             counts = _import_json(slug)

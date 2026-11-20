@@ -42,7 +42,7 @@ from operator import or_
 
 import boto3
 from boto3.dynamodb.conditions import Attr, ConditionExpressionBuilder, Key
-from boto3.dynamodb.types import Binary, TypeSerializer
+from boto3.dynamodb.types import Binary, TypeDeserializer, TypeSerializer
 from botocore.exceptions import BotoCoreError, ClientError
 
 from ..models import (
@@ -130,6 +130,7 @@ _LOCK_DEFAULT_TTL = int(os.environ.get("LOCK_DEFAULT_TTL",
 _LOCK_MAX_TTL = int(os.environ.get("LOCK_MAX_TTL", str(L.MAX_TTL_SECONDS)))
 _CLAIMABLE = {s.value for s in CLAIMABLE_STATUSES}
 _ser = TypeSerializer()
+_deser = TypeDeserializer()
 _log = logging.getLogger(__name__)
 
 # BOARDS-PRE-2: per-candidate attempts in ``_try_claim_partition``. A candidate is
@@ -510,6 +511,7 @@ class DynamoBackend:
             description=it.get("description"),
             default_branch=it.get("default_branch", "main"),
             created_at=_dt(it["created_at"]), updated_at=_dt(it["updated_at"]),
+            client_id=it.get(CL.CLIENT_ATTR),
         )
 
     def list_projects(self) -> list[ProjectDTO]:
@@ -567,7 +569,8 @@ class DynamoBackend:
             raise Conflict(f"Project '{slug}' already exists.") from exc
         return self._project_dto(item)
 
-    def update_project(self, slug: str, patch: dict) -> ProjectDTO:
+    def update_project(self, slug: str, patch: dict, *,
+                       client_change_allowed: bool = True) -> ProjectDTO:
         """BOARDS-PRE-3: the project Update SETs only the patched attributes (a
         ``None`` value REMOVEs the attribute, matching ``_strip_none`` on put), so
         two concurrent PATCHes of different fields both persist — the Postgres
@@ -588,6 +591,15 @@ class DynamoBackend:
             item = self._get(K.pk(slug), sk, consistent=True)
             if item is None:
                 raise NotFound(f"Project '{slug}' not found.")
+            if "client_id" in patch:  # CLIENT-4: after the project's 404
+                patch = {**patch,
+                         "client_id": CL.parse_override_client_id(patch["client_id"])}
+                # cb325a28: the project's client IS its effective client; the
+                # Update below pins the updated_at this decision read.
+                if (not client_change_allowed
+                        and patch["client_id"] != item.get(CL.CLIENT_ATTR)):
+                    raise CL.change_refused()
+            cid = patch.get("client_id")
             now = _now_iso()
             upd, names, vals = _patch_update_expr(patch, now)
             cond = "attribute_exists(PK)"
@@ -596,6 +608,11 @@ class DynamoBackend:
                 vals[":prev_upd"] = item["updated_at"]
             else:
                 cond += " AND attribute_not_exists(#upd)"
+            if cid:
+                # CLIENT-4: pin THIS project (the META check of _override_checks).
+                cond += " AND #pid = :pid"
+                names["#pid"] = "public_id"
+                vals[":pid"] = item["public_id"]
             new = dict(item)
             new.update(patch)
             new["updated_at"] = now
@@ -617,9 +634,14 @@ class DynamoBackend:
                 {"Put": {"TableName": self.table_name,
                          "Item": _serialize_for_txn(change)}},
             ]
+            if cid:  # CLIENT-4: index 2
+                actions.append(self._attachment_condition_check(
+                    slug, cid, item["public_id"]))
             try:
                 self._transact_raw(actions)
             except Conflict as exc:
+                if cid and self._override_lost(exc, 2, 1):
+                    raise CL.override_rejected() from None
                 reasons = getattr(exc, "cancellation_reasons", None) or []
                 codes = [r.get("Code") for r in reasons]
                 retryable = (not reasons or codes[0] == _CCF or _TXN_CONFLICT in codes
@@ -970,7 +992,9 @@ class DynamoBackend:
         project and NOT being detached. EVERY write whose resulting item names
         client X (CLIENT-4 override writes, CLIENT-6 import, any whole-item re-put
         that carries ``client_id``) MUST include this in the same transaction. A
-        cancellation caused by it maps to ``NotFound(CLIENT_NOT_FOUND)``."""
+        cancellation caused by it on an OVERRIDE write maps to
+        ``CL.override_rejected()`` (422, CLIENT-4), never a 404: see
+        ``_override_checks`` / ``_override_lost``."""
         return {"ConditionCheck": {
             "TableName": self.table_name,
             "Key": {"PK": _ser.serialize(K.pk(slug)),
@@ -981,6 +1005,67 @@ class DynamoBackend:
                                          "#ppid": "project_public_id"},
             "ExpressionAttributeValues": {":ppid": _ser.serialize(project_public_id)},
         }}
+
+    def _override_checks(self, slug: str, client_id: str,
+                         project_public_id: str) -> list:
+        """CLIENT-4: the two ConditionChecks EVERY override write naming
+        ``client_id`` carries in its transaction (CLIENT-2 detach protocol,
+        da0b7c48): the project META is still THIS project (never strand an
+        override under a deleted / re-created slug) and the attachment. A
+        cancellation at either index is ``CL.override_rejected()`` (see
+        ``_override_lost``). A project PATCH cannot ConditionCheck its own META
+        (one item per transaction), so it pins ``public_id`` on its Update and
+        uses only the second check."""
+        return [
+            {"ConditionCheck": {
+                "TableName": self.table_name,
+                "Key": {"PK": _ser.serialize(K.pk(slug)),
+                        "SK": _ser.serialize(K.project_sk())},
+                "ConditionExpression": "attribute_exists(PK) AND #pid = :pid",
+                "ExpressionAttributeNames": {"#pid": "public_id"},
+                "ExpressionAttributeValues": {":pid": _ser.serialize(project_public_id)}}},
+            self._attachment_condition_check(slug, client_id, project_public_id),
+        ]
+
+    def _snapshot(self, keys) -> list:
+        """cb325a28: ONE serializable read (``TransactGetItems``) of ``(PK, SK)``
+        keys, as plain dicts (``None`` when absent), so an effect check never
+        mixes two moments. A read cancelled by an in-flight transaction on one of
+        the items is retried (bounded), then a retry-safe 503."""
+        req = [{"Get": {"TableName": self.table_name,
+                        "Key": {"PK": _ser.serialize(pk), "SK": _ser.serialize(sk)}}}
+               for pk, sk in keys]
+        for attempt in range(_CLIENT_ATTACH_ATTEMPTS):
+            try:
+                resp = self._client.transact_get_items(TransactItems=req)
+                return [{k: _deser.deserialize(v) for k, v in r["Item"].items()}
+                        if r.get("Item") else None for r in resp["Responses"]]
+            except ClientError as exc:
+                code = exc.response.get("Error", {}).get("Code", "")
+                reasons = [(r or {}).get("Code") for r in
+                           exc.response.get("CancellationReasons") or []]
+                if (code != "TransactionCanceledException"
+                        or (reasons and _TXN_CONFLICT not in reasons)):
+                    raise BackendUnavailable(str(exc)) from exc
+            except BotoCoreError as exc:  # pragma: no cover - infra
+                raise BackendUnavailable(str(exc)) from exc
+            if attempt + 1 < _CLIENT_ATTACH_ATTEMPTS:
+                _txn_backoff(attempt)
+        raise BackendUnavailable("Client snapshot read kept conflicting; retry.")
+
+    @staticmethod
+    def _override_lost(exc, first: int, count: int) -> bool:
+        """True when the cancelled transaction failed a CLIENT-4 override check
+        (``ConditionalCheckFailed`` at index ``first`` .. ``first+count-1``) AND
+        the entity write at index 0 did not fail its own condition: a lost
+        version / pin / existence guard wins, so the caller's re-read decides
+        412 / 404 / 409 exactly as Postgres does (it checks those first). A
+        ``TransactionConflict`` at the check is NOT a loss: the caller retries."""
+        reasons = getattr(exc, "cancellation_reasons", None) or []
+        if reasons and (reasons[0] or {}).get("Code") == _CCF:
+            return False
+        return any((reasons[i] or {}).get("Code") == _CCF
+                   for i in range(first, min(first + count, len(reasons))))
 
     def list_project_clients(self, slug: str) -> list[ClientDTO]:
         pid = self._get(K.pk(slug), K.project_sk(), consistent=True)
@@ -1721,25 +1806,45 @@ class DynamoBackend:
             raise NotFound(f"Epic '{key}' not found.")
         return item
 
-    def _epic_dto(self, it) -> EpicDTO:
+    def _epic_dto(self, it, meta=None) -> EpicDTO:
+        """``meta`` (the project META item) resolves ``effective_client_id``
+        (CLIENT-4); without it (change snapshots) that stays None."""
+        own = it.get(CL.CLIENT_ATTR)
         return EpicDTO(
             public_id=it["public_id"], key=it["key"], title=it["title"],
             description=it.get("description"), section=it.get("section", "backlog"),
             position=_pyify(it.get("position", 1000.0)),
+            client_id=own,
+            effective_client_id=CL.effective_client_id(
+                own, None, meta.get(CL.CLIENT_ATTR) if meta else None),
         )
 
     def list_epics(self, slug: str) -> list[EpicDTO]:
-        self._project_item(slug)
+        meta = self._project_item(slug)
         rows = self._query(
             KeyConditionExpression=Key("PK").eq(K.pk(slug))
             & Key("SK").begins_with("EPIC#"),
             FilterExpression=Attr("type").eq("epic"),
         )
         rows.sort(key=lambda r: (_pyify(r.get("position", 1000.0)), r["key"]))
-        return [self._epic_dto(r) for r in rows]
+        return [self._epic_dto(r, meta) for r in rows]
 
-    def create_epic(self, slug: str, data: dict) -> EpicDTO:
-        self._project_item(slug)
+    def create_epic(self, slug: str, data: dict, *,
+                    client_change_allowed: bool = True) -> EpicDTO:
+        meta = self._project_item(slug)
+        # CLIENT-4: the duplicate-key 409 wins over a bad client id (Postgres
+        # checks the existing epic first); the conditional Put still backstops it.
+        if self._get(K.pk(slug), K.epic_sk(data["key"]), consistent=True) is not None:
+            raise Conflict(f"Epic '{data['key']}' already exists.")
+        cid = CL.parse_override_client_id(data.get("client_id"))
+        if cid:
+            meta = self._get(K.pk(slug), K.project_sk(), consistent=True)
+            if meta is None:
+                raise NotFound(f"Project '{slug}' not found.")
+            # cb325a28: an epic created with its own client differing from the
+            # project's changes the client its tasks will be for.
+            if not client_change_allowed and cid != meta.get(CL.CLIENT_ATTR):
+                raise CL.change_refused()
         now = _now_iso()
         item = {
             "PK": K.pk(slug), "SK": K.epic_sk(data["key"]), "type": "epic",
@@ -1749,23 +1854,44 @@ class DynamoBackend:
             "position": data.get("position", 1000.0),
             "created_at": now, "updated_at": now,
         }
-        seq = self._next_change_seq(slug)
-        change = self._change_item(slug, seq, "epic", item["public_id"], "upsert",
-                                   None, epic_snapshot(self._epic_dto(item)))
-        try:
-            self._transact([
-                (item, "attribute_not_exists(PK)", None, None),
-                (change, None, None, None),
-            ])
-        except Conflict as exc:
-            raise Conflict(f"Epic '{data['key']}' already exists.") from exc
-        return self._epic_dto(item)
+        if cid:
+            item[CL.CLIENT_ATTR] = cid
+        checks = self._override_checks(slug, cid, meta["public_id"]) if cid else []
+        for attempt in range(_EPIC_PATCH_ATTEMPTS):
+            seq = self._next_change_seq(slug)
+            change = self._change_item(slug, seq, "epic", item["public_id"], "upsert",
+                                       None, epic_snapshot(self._epic_dto(item)))
+            try:
+                self._transact([
+                    (item, "attribute_not_exists(PK)", None, None),
+                    (change, None, None, None),
+                ], raw=checks)
+                return self._epic_dto(item, meta)
+            except Conflict as exc:
+                if checks and self._override_lost(exc, 2, 2):
+                    raise CL.override_rejected() from None
+                codes = [(r or {}).get("Code") for r in
+                         (getattr(exc, "cancellation_reasons", None) or [])]
+                if not checks or (codes and codes[0] == _CCF):
+                    raise Conflict(f"Epic '{data['key']}' already exists.") from exc
+                # CLIENT-4: a TransactionConflict on the attachment (a concurrent
+                # override or detach mark) or throttling is transient: back off
+                # and retry; anything else (or out of attempts) is a 503.
+                transient = any(c == _TXN_CONFLICT or "Throttl" in (c or "")
+                                or c == "ProvisionedThroughputExceeded" for c in codes)
+                if transient and attempt + 1 < _EPIC_PATCH_ATTEMPTS:
+                    _txn_backoff(attempt)
+                    continue
+                raise BackendUnavailable(
+                    f"Epic '{data['key']}' create did not commit; retry.") from exc
+        raise AssertionError("unreachable")  # pragma: no cover
 
     def get_epic(self, slug: str, key: str) -> EpicDTO:
-        self._project_item(slug)
-        return self._epic_dto(self._epic_item(slug, key))
+        meta = self._project_item(slug)
+        return self._epic_dto(self._epic_item(slug, key), meta)
 
-    def update_epic(self, slug: str, key: str, patch: dict) -> EpicDTO:
+    def update_epic(self, slug: str, key: str, patch: dict, *,
+                    client_change_allowed: bool = True) -> EpicDTO:
         """BOARDS-PRE-3: the epic Update SETs only the patched attributes, so two
         concurrent PATCHes of different fields both persist (Postgres parity).
 
@@ -1784,12 +1910,35 @@ class DynamoBackend:
         throttling, ``ProvisionedThroughputExceeded``) is retried; any other
         cancellation raises at once. Out of attempts: 404 if the epic is gone,
         else 503 — retry-safe, the patch is idempotent field SETs."""
-        self._project_item(slug)
+        meta = self._project_item(slug)
         sk = K.epic_sk(key)
+        gated = "client_id" in patch and not client_change_allowed
         for attempt in range(_EPIC_PATCH_ATTEMPTS):
-            item = self._get(K.pk(slug), sk, consistent=True)
+            if gated:
+                # cb325a28: the epic and META from ONE snapshot (no separate
+                # reads); the Update below pins this item's updated_at.
+                item, snap_meta = self._snapshot([(K.pk(slug), sk),
+                                                  (K.pk(slug), K.project_sk())])
+            else:
+                item, snap_meta = self._get(K.pk(slug), sk, consistent=True), None
             if item is None:
                 raise NotFound(f"Epic '{key}' not found.")
+            if "client_id" in patch:  # CLIENT-4: after the epic's 404
+                patch = {**patch,
+                         "client_id": CL.parse_override_client_id(patch["client_id"])}
+                # Strong: the META check below must name the CURRENT project,
+                # and the response's effective client must see a fresh override.
+                meta = (snap_meta if gated
+                        else self._get(K.pk(slug), K.project_sk(), consistent=True))
+                if meta is None:
+                    raise NotFound(f"Project '{slug}' not found.")
+                if gated:
+                    # cb325a28: epic ?? project before vs after.
+                    proj = meta.get(CL.CLIENT_ATTR)
+                    if (CL.effective_client_id(item.get(CL.CLIENT_ATTR), None, proj)
+                            != CL.effective_client_id(patch["client_id"], None, proj)):
+                        raise CL.change_refused()
+            cid = patch.get("client_id")
             now = _now_iso()
             upd, names, vals = _patch_update_expr(patch, now)
             cond = "attribute_exists(PK)"
@@ -1805,6 +1954,8 @@ class DynamoBackend:
             seq = self._next_change_seq(slug)
             change = self._change_item(slug, seq, "epic", new["public_id"], "upsert",
                                        None, epic_snapshot(self._epic_dto(new)))
+            checks = (self._override_checks(slug, cid, meta["public_id"])
+                      if cid else [])
             actions = [
                 {"Update": {
                     "TableName": self.table_name,
@@ -1817,10 +1968,13 @@ class DynamoBackend:
                 }},
                 {"Put": {"TableName": self.table_name,
                          "Item": _serialize_for_txn(change)}},
+                *checks,  # CLIENT-4: indexes 2, 3
             ]
             try:
                 self._transact_raw(actions)
             except Conflict as exc:
+                if checks and self._override_lost(exc, 2, 2):
+                    raise CL.override_rejected() from None
                 reasons = getattr(exc, "cancellation_reasons", None) or []
                 codes = [r.get("Code") for r in reasons]
                 retryable = (not reasons or codes[0] == _CCF or _TXN_CONFLICT in codes
@@ -1833,7 +1987,7 @@ class DynamoBackend:
                 if attempt + 1 < _EPIC_PATCH_ATTEMPTS:
                     _txn_backoff(attempt)
                 continue
-            return self._epic_dto(new)
+            return self._epic_dto(new, meta)
         if self._get(K.pk(slug), sk, consistent=True) is None:
             raise NotFound(f"Epic '{key}' not found.")
         _log.warning("epic PATCH out of attempts: project=%s epic=%s attempts=%d",
@@ -1965,7 +2119,10 @@ class DynamoBackend:
             raise NotFound(f"Task '{ident}' not found.")
         return base
 
-    def _task_dto(self, base, commits=None, notes=None) -> TaskDTO:
+    def _task_dto(self, base, commits=None, notes=None, *,
+                  effective: str | None = None) -> TaskDTO:
+        """``effective`` is the resolved ``effective_client_id`` (CLIENT-4; see
+        ``_effective_for``). Change snapshots and ``iter_tasks`` leave it None."""
         commits = commits or []
         notes = notes or []
         commits = sorted(commits, key=lambda c: c["created_at"])
@@ -1996,6 +2153,8 @@ class DynamoBackend:
             updated_at=_dt(base.get("updated_at")),
             completed_at=_dt(base.get("completed_at")),
             **self._clock_fields(base),
+            client_id=base.get(CL.CLIENT_ATTR),
+            effective_client_id=effective,
         )
 
     @staticmethod
@@ -2009,6 +2168,53 @@ class DynamoBackend:
                                  base.get("status_seconds"))
         return {"status_entered_at": at, "status_seconds": secs}
 
+    def _effective_for(self, slug: str, item: dict) -> str | None:
+        """CLIENT-4: ``task ?? epic ?? project`` for ONE task item, computed on
+        read. Short-circuits on the task's own override; otherwise at most two
+        strongly consistent GetItems (the epic, then META), as Postgres reads them
+        in-transaction. An epic hop is always in the task's own project here (the
+        epic is keyed under the task's partition)."""
+        own = item.get(CL.CLIENT_ATTR)
+        if own:
+            return own
+        epic_cid = None
+        if item.get("epic_key"):
+            ep = self._get(K.pk(slug), K.epic_sk(item["epic_key"]), consistent=True)
+            if ep is not None and ep.get("type") == "epic":
+                epic_cid = ep.get(CL.CLIENT_ATTR)
+        if epic_cid:
+            return epic_cid
+        meta = self._get(K.pk(slug), K.project_sk(), consistent=True)
+        return CL.effective_client_id(None, None, meta.get(CL.CLIENT_ATTR) if meta else None)
+
+    def _effective_map(self, slug: str, rows: list, meta=None) -> dict:
+        """CLIENT-4: ``{task public_id: effective_client_id}`` for a LIST page:
+        at most one META GetItem and ONE ``EPIC#`` Query per request (only when a
+        row inherits), never a read per row. Eventually consistent, like the list
+        Query itself."""
+        inherit = [r for r in rows if not r.get(CL.CLIENT_ATTR)]
+        out = {r["public_id"]: r[CL.CLIENT_ATTR] for r in rows if r.get(CL.CLIENT_ATTR)}
+        if not inherit:
+            return out
+        epic_map: dict = {}
+        if any(r.get("epic_key") for r in inherit):
+            for ep in self._query(
+                    KeyConditionExpression=Key("PK").eq(K.pk(slug))
+                    & Key("SK").begins_with("EPIC#"),
+                    FilterExpression=Attr("type").eq("epic")
+                    & Attr(CL.CLIENT_ATTR).exists(),
+                    ProjectionExpression="#k, #c, #t",
+                    ExpressionAttributeNames={"#k": "key", "#c": CL.CLIENT_ATTR,
+                                              "#t": "type"}):
+                epic_map[ep["key"]] = ep[CL.CLIENT_ATTR]
+        if meta is None:
+            meta = self._get(K.pk(slug), K.project_sk())
+        project_cid = meta.get(CL.CLIENT_ATTR) if meta else None
+        for r in inherit:
+            out[r["public_id"]] = CL.effective_client_id(
+                None, epic_map.get(r.get("epic_key")), project_cid)
+        return out
+
     def _written_dto(self, slug, written) -> TaskDTO:
         """The response DTO for a task item THIS call just wrote (0047dc1e).
 
@@ -2021,12 +2227,14 @@ class DynamoBackend:
         strongly as before."""
         _, commits, notes = self._load_task_full(
             slug, written["public_id"], consistent=True)
-        return self._task_dto(written, commits, notes)
+        return self._task_dto(written, commits, notes,
+                              effective=self._effective_for(slug, written))
 
     def _dto_for(self, slug, base, *, consistent: bool = False) -> TaskDTO:
         base, commits, notes = self._load_task_full(
             slug, base["public_id"], consistent=consistent)
-        return self._task_dto(base, commits, notes)
+        return self._task_dto(base, commits, notes,
+                              effective=self._effective_for(slug, base))
 
     # ----- tasks: status clock + intervals (STATUSLOG-2) ---------------- #
     # The writer contract lives in ``status_clock``; these only translate it
@@ -3223,7 +3431,8 @@ class DynamoBackend:
         rows = self._filtered_sorted_tasks(slug, flt)
         offset, limit = flt["offset"], flt["limit"]
         rows = rows[offset:offset + limit]
-        return [self._task_dto(r) for r in rows]
+        eff = self._effective_map(slug, rows)
+        return [self._task_dto(r, effective=eff[r["public_id"]]) for r in rows]
 
     def list_tasks_page(self, slug: str, flt: dict) -> ListPage:
         """Same filtering/ordering/paging as ``list_tasks``, plus a count
@@ -3238,7 +3447,9 @@ class DynamoBackend:
         total = len(rows)
         offset, limit = flt["offset"], flt["limit"]
         page = rows[offset:offset + limit]
-        return ListPage(items=[self._task_dto(r) for r in page], total=total)
+        eff = self._effective_map(slug, page)
+        return ListPage(items=[self._task_dto(r, effective=eff[r["public_id"]])
+                               for r in page], total=total)
 
     def iter_tasks(self, slug: str):
         """Single O(n) pass over every task item in the project partition
@@ -3259,8 +3470,9 @@ class DynamoBackend:
                 continue
             yield self._task_dto(r)
 
-    def create_task(self, slug: str, data: dict) -> TaskDTO:
-        self._project_item(slug)
+    def create_task(self, slug: str, data: dict, *,
+                    client_change_allowed: bool = True) -> TaskDTO:
+        meta = self._project_item(slug)
         data = dict(data)
         tags = data.pop("tags", []) or []
         epic_key = data.pop("epic_key", None)
@@ -3295,19 +3507,65 @@ class DynamoBackend:
         # STATUSLOG-2: a new task opens its status clock; creation closes no
         # interval.
         item.update(self._clock_attrs(SC.opened(item["status"], now_dt)))
+        # CLIENT-4: after the project, epic and key checks (their 404/409 win).
+        cid = CL.parse_override_client_id(data.get("client_id"))
+        checks = []
+        if cid:
+            item[CL.CLIENT_ATTR] = cid
+            if client_change_allowed:
+                meta = self._get(K.pk(slug), K.project_sk(), consistent=True)
+                ep = None
+            else:
+                # cb325a28: placing a task under an epic is not a change; an
+                # explicit client differing from what it would inherit is. META
+                # and the epic from ONE snapshot.
+                snap = self._snapshot(
+                    [(K.pk(slug), K.project_sk())]
+                    + ([(K.pk(slug), K.epic_sk(epic_key))] if epic_key else []))
+                meta = snap[0]
+                ep = snap[1] if epic_key and (snap[1] or {}).get("type") == "epic" else None
+            if meta is None:
+                raise NotFound(f"Project '{slug}' not found.")
+            if not client_change_allowed and cid != CL.effective_client_id(
+                    None, (ep or {}).get(CL.CLIENT_ATTR), meta.get(CL.CLIENT_ATTR)):
+                raise CL.change_refused()
+            checks = self._override_checks(slug, cid, meta["public_id"])
         self._apply_task_gsi(item)
         # Write the task and its change entry all-or-nothing (UI-DELTA). The
         # attribute_not_exists(PK) guard still trips on a (near-impossible) pubid
         # collision; duplicate human keys are already rejected above before any
-        # seq is allocated, so the seq stays gap-free.
-        seq = self._next_change_seq(slug)
-        change = self._change_item(slug, seq, "task", pubid, "upsert", 1,
-                                   task_snapshot(self._task_dto(item)))
-        self._transact([
-            (item, "attribute_not_exists(PK)", None, None),
-            (change, None, None, None),
-        ])
-        return self._task_dto(item)
+        # seq is allocated. A retry below (CLIENT-4: a transient conflict on the
+        # client checks) allocates a fresh seq, leaving a harmless gap.
+        for attempt in range(_UNGUARDED_ATTEMPTS):
+            seq = self._next_change_seq(slug)
+            change = self._change_item(slug, seq, "task", pubid, "upsert", 1,
+                                       task_snapshot(self._task_dto(item)))
+            try:
+                self._transact([
+                    (item, "attribute_not_exists(PK)", None, None),
+                    (change, None, None, None),
+                ], raw=checks)
+                break
+            except Conflict as exc:
+                if not checks:
+                    raise
+                if self._override_lost(exc, 2, 2):
+                    raise CL.override_rejected() from None
+                codes = [(r or {}).get("Code") for r in
+                         (getattr(exc, "cancellation_reasons", None) or [])]
+                # A TransactionConflict on the attachment (a concurrent override
+                # or detach mark) is transient: back off and retry, bounded.
+                if codes and codes[0] == _CCF:
+                    raise
+                if not any(c == _TXN_CONFLICT or "Throttl" in (c or "")
+                           or c == "ProvisionedThroughputExceeded" for c in codes):
+                    raise BackendUnavailable(
+                        f"Task create was rejected: {codes}") from exc
+                if attempt + 1 >= _UNGUARDED_ATTEMPTS:
+                    raise BackendUnavailable(
+                        "Task create kept conflicting on its client; retry.") from exc
+                _txn_backoff(attempt)
+        return self._task_dto(item, effective=self._effective_for(slug, item))
 
     def get_task(self, slug: str, ident: str) -> TaskDTO:
         self._project_item(slug)
@@ -3316,7 +3574,8 @@ class DynamoBackend:
 
     def update_task(self, slug: str, ident: str, patch: dict,
                     expected_version: str | None, *, agent: str | None = None,
-                    require_owner: bool = False) -> TaskDTO:
+                    require_owner: bool = False,
+                    client_change_allowed: bool = True) -> TaskDTO:
         meta = self._project_item(slug)
         # BOARDS-PRE-8: without If-Match a lost version guard is re-read and
         # retried (Postgres serialises on the row lock instead of 412ing).
@@ -3342,11 +3601,59 @@ class DynamoBackend:
                                                  T.now())
                       if "status" in patch else [])
             data = dict(patch)
+            read_ek, read_own = base.get("epic_key"), base.get(CL.CLIENT_ATTR)
             if "epic_key" in data:
                 ek = data.pop("epic_key")
                 if ek:
                     self._epic_item(slug, ek)
                 base["epic_key"] = ek
+            if not client_change_allowed and ("client_id" in data or "epic_key" in patch):
+                # cb325a28: task ?? epic ?? project before vs after. The task as
+                # read is pinned by the version-guarded Put; META and the epics
+                # come from ONE snapshot.
+                new_own = (CL.parse_override_client_id(data["client_id"])
+                           if "client_id" in data else read_own)
+                new_ek = base.get("epic_key")
+                eks = [k for k in dict.fromkeys((read_ek, new_ek)) if k]
+                snap = self._snapshot([(K.pk(slug), K.project_sk())]
+                                      + [(K.pk(slug), K.epic_sk(k)) for k in eks])
+                if snap[0] is None:
+                    raise NotFound(f"Project '{slug}' not found.")
+                proj = snap[0].get(CL.CLIENT_ATTR)
+                eps = {k: (e or {}).get(CL.CLIENT_ATTR) if (e or {}).get("type") == "epic"
+                       else None for k, e in zip(eks, snap[1:])}
+                if (CL.effective_client_id(read_own, eps.get(read_ek), proj)
+                        != CL.effective_client_id(new_own, eps.get(new_ek), proj)):
+                    raise CL.change_refused()
+                snap_meta = snap[0]
+            else:
+                snap_meta = None
+            # CLIENT-4: after the 412 and owner checks; the version bump below
+            # covers a client_id change. The item is re-put WHOLE, so None must
+            # drop the attribute (the put strips None) and a value must carry
+            # the override checks.
+            checks = []
+            if "client_id" in data:
+                cid = CL.parse_override_client_id(data.pop("client_id"))
+                if cid:
+                    base[CL.CLIENT_ATTR] = cid
+                    fresh_meta = snap_meta or self._get(K.pk(slug), K.project_sk(),
+                                                        consistent=True)
+                    if fresh_meta is None:
+                        raise NotFound(f"Project '{slug}' not found.")
+                    checks = self._override_checks(slug, cid, fresh_meta["public_id"])
+                    meta_key = {"PK": _ser.serialize(K.pk(slug)),
+                                "SK": _ser.serialize(K.project_sk())}
+                    if any((a.get("ConditionCheck") or {}).get("Key") == meta_key
+                           for a in timers):
+                        # One item once per transaction (reliability P3-2): a TIME
+                        # stale-sentinel check already names this META. Dropping
+                        # ours is safe HERE: the version-conditioned task Put
+                        # already pins this project incarnation (a deleted and
+                        # re-created project has no such task item).
+                        checks = checks[1:]
+                else:
+                    base.pop(CL.CLIENT_ATTR, None)
             for k, v in data.items():
                 base[k] = v
             base["version"] = cur_v + 1
@@ -3354,7 +3661,8 @@ class DynamoBackend:
             extra = self._apply_clock(slug, meta, base, upd)
             self._apply_task_gsi(base)
             self._put_task_versioned_with_change(slug, base, cur_v, pins=pins,
-                                                 extra=extra, timers=timers)
+                                                 extra=extra, timers=timers,
+                                                 client_checks=checks)
             return self._written_dto(slug, base)
         return self._retry_unguarded(expected_version, _attempt, "task PATCH", slug, ident)
 
@@ -3586,7 +3894,8 @@ class DynamoBackend:
             "(concurrent updates); retry.")
 
     def _put_task_versioned_with_change(self, slug: str, item: dict, expected: int,
-                                        *, pins: dict, extra=(), timers=()):
+                                        *, pins: dict, extra=(), timers=(),
+                                        client_checks=()):
         """Version-guarded task Put + its change entry in ONE TransactWriteItems
         (UI-DELTA), so the mutation and the change commit all-or-nothing. ``item``
         already carries the bumped version; a lost update (someone else bumped
@@ -3596,7 +3905,11 @@ class DynamoBackend:
         ``pins`` (from ``_unversioned_pins`` on the item AS READ, before the
         caller changed it) extends the guard to the attributes other writers
         change without a version bump (39d1ef7d), so a concurrent lease renewal
-        or Jira write-back also cancels this Put instead of being overwritten."""
+        or Jira write-back also cancels this Put instead of being overwritten.
+
+        ``client_checks`` (CLIENT-4, ``_override_checks``) ride right after the
+        Puts and BEFORE the timer actions; failing one is ``override_rejected()``
+        at once (never retried as a lost guard)."""
         seq = self._next_change_seq(slug)
         change = self._change_item(
             slug, seq, "task", item["public_id"], "upsert",
@@ -3614,8 +3927,11 @@ class DynamoBackend:
                 # LAST. A start that moved TRUN# cancels this; the caller's
                 # retry loop re-reads (a lost condition is retried under If-Match
                 # too, and the re-read's If-Match check decides any 412).
-                raw=timers)
+                raw=[*client_checks, *timers])
         except Conflict as exc:
+            if client_checks and self._override_lost(
+                    exc, 2 + len(extra), len(client_checks)):
+                raise CL.override_rejected() from None
             raise _GuardLost("Version conflict: re-read and retry.") from exc
 
     # ----- tasks: atomic guarantees + lifecycle ------------------------ #
@@ -3849,7 +4165,8 @@ class DynamoBackend:
                 won_base["updated_at"] = vals[":now2"]
                 won_base["version"] = cur_v + 1
                 won_base.update(clock_attrs)
-                dto = (self._task_dto(won_base, commits, notes)
+                dto = (self._task_dto(won_base, commits, notes,
+                                      effective=self._effective_for(slug, won_base))
                        if idem is not None else None)
                 change = self._change_item(
                     slug, seq, "task", pubid, "upsert", won_base["version"],
@@ -6078,6 +6395,8 @@ class DynamoBackend:
             self._apply_task_gsi(item)
             task_writes.append(item)
 
+        epic_writes = self._import_epic_updates(  # CLIENT-4
+            slug, epic_writes, set(existing_epics), ("title", "section", "position"))
         with self.table.batch_writer() as bw:
             for item in epic_writes:
                 bw.put_item(Item=_strip_none(_ddbify(item)))
@@ -6091,6 +6410,39 @@ class DynamoBackend:
             "tasks_created": created_tasks, "tasks_updated": updated_tasks,
             "tasks_unchanged": unchanged_tasks, "failed": failed,
         }
+
+    def _import_epic_updates(self, slug: str, epic_writes: list, existing: set,
+                             fields: tuple) -> list:
+        """CLIENT-4 (da0b7c48): an import writes every EXISTING epic as a SET of
+        the import's own ``fields`` only (as ``update_epic`` writes), never a
+        whole-item re-put from its eventually consistent read. A whole re-put
+        could resurrect a ``client_id`` cleared since the read, naming a detached
+        client with no attachment check, or drop one set since the read (a lost
+        billing attribution). The stored ``client_id`` is left alone, as the
+        Postgres import's column-level update leaves it, and a concurrent edit of
+        a field the import does not own (``description`` for a SPEC.md import)
+        survives. Returns the epics to batch-put: the NEW ones. An existing epic
+        deleted meanwhile is skipped (its project is being deleted)."""
+        rest = []
+        for item in epic_writes:
+            if item.get("key") not in existing:
+                rest.append(item)
+                continue
+            upd, names, vals = _patch_update_expr(
+                {k: item.get(k) for k in fields}, item["updated_at"])
+            try:
+                _retry_txn_conflict(
+                    self.table.update_item,
+                    Key={"PK": item["PK"], "SK": item["SK"]},
+                    UpdateExpression=upd, ConditionExpression="attribute_exists(PK)",
+                    ExpressionAttributeNames=names,
+                    ExpressionAttributeValues=_ddbify(vals))
+            except ClientError as exc:
+                if not _is_conditional(exc):
+                    raise BackendUnavailable(str(exc)) from exc
+            except BotoCoreError as exc:  # pragma: no cover - infra
+                raise BackendUnavailable(str(exc)) from exc
+        return rest
 
     def _import_updated_item(self, read: dict, fields: dict, now: datetime) -> dict:
         """An existing task item as an import rewrites it: ``fields`` applied,
@@ -6400,6 +6752,9 @@ class DynamoBackend:
             self._apply_task_gsi(item)
             task_writes.append(item)
 
+        epic_writes = self._import_epic_updates(  # CLIENT-4
+            slug, epic_writes, set(existing_epics),
+            ("title", "description", "section", "position"))
         with self.table.batch_writer() as bw:
             for item in epic_writes:
                 bw.put_item(Item=_strip_none(_ddbify(item)))

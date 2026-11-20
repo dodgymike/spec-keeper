@@ -1,0 +1,688 @@
+"""CLIENT-4: client override writes and the computed ``effective_client_id``.
+
+``client_id`` is writable on a project (PATCH), an epic and a task (create +
+PATCH); ``effective_client_id = task ?? epic ?? project`` is computed on read on
+every task/epic response, list and detail, on BOTH backends. Also pins the
+da0b7c48 obligations this task owns: the identical 422 for unknown/unattached/
+malformed ids, a task's client change bumps ``version`` under If-Match, change
+snapshots carry the override only, the DynamoDB attachment ConditionCheck closes
+the detach race (and Postgres's FK does), and an import never writes back a stale
+epic override. Runs on every backend in ``TEST_BACKENDS``.
+"""
+from __future__ import annotations
+
+import uuid
+
+import pytest
+import sqlalchemy as sa
+
+from app.storage import clients as CL
+from app.storage import keys as K
+from app.storage.errors import Conflict
+
+P = "/api/v1/projects/demo"
+JOIN_TIMEOUT = 20
+REJECTED = {"code": 422, "status": "Unprocessable Entity", "message": CL.CLIENT_NOT_FOUND}
+
+
+def _dyn(app):
+    return app._backend == "dynamodb"
+
+
+def _new_client(c, name):
+    r = c.post("/api/v1/clients", json={"name": name, "currency": "GBP"})
+    assert r.status_code == 201, r.get_json()
+    return r.get_json()["public_id"]
+
+
+def _attach(c, slug, cid):
+    r = c.put(f"/api/v1/projects/{slug}/clients/{cid}")
+    assert r.status_code == 204, r.get_json()
+
+
+def _ok(r, code=200):
+    assert r.status_code == code, (r.status_code, r.get_json())
+    return r.get_json()
+
+
+@pytest.fixture
+def w(client, project):
+    """Project ``demo``: epic E, task T1 under E, task T2 with no epic, clients A
+    and B attached, client C attached to ANOTHER project only."""
+    a, b, other = _new_client(client, "A"), _new_client(client, "B"), _new_client(client, "C")
+    _attach(client, project, a)
+    _attach(client, project, b)
+    _ok(client.post("/api/v1/projects", json={"slug": "other", "name": "O"}), 201)
+    _attach(client, "other", other)
+    _ok(client.post(f"{P}/epics", json={"key": "E", "title": "Epic"}), 201)
+    t1 = _ok(client.post(f"{P}/tasks", json={"title": "T1", "key": "T-1", "epic_key": "E"}), 201)
+    t2 = _ok(client.post(f"{P}/tasks", json={"title": "T2", "key": "T-2"}), 201)
+    return type("W", (), {"a": a, "b": b, "other": other, "t1": t1, "t2": t2})
+
+
+def _eff(c):
+    """{key: (client_id, effective_client_id)} from the LIST and from each DETAIL;
+    asserts the two agree."""
+    rows = _ok(c.get(f"{P}/tasks"))
+    out = {}
+    for r in rows:
+        d = _ok(c.get(f"{P}/tasks/{r['public_id']}"))
+        assert (d["client_id"], d["effective_client_id"]) == \
+            (r["client_id"], r["effective_client_id"]), r["key"]
+        out[r["key"]] = (r["client_id"], r["effective_client_id"])
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# The cascade
+# --------------------------------------------------------------------------- #
+def test_cascade_task_epic_project_on_list_and_detail(client, w):
+    assert _eff(client) == {"T-1": (None, None), "T-2": (None, None)}
+    epic = _ok(client.get(f"{P}/epics/E"))
+    assert epic["client_id"] is None and epic["effective_client_id"] is None
+    assert _ok(client.get(P))["client_id"] is None
+
+    proj = _ok(client.patch(P, json={"client_id": w.a}))
+    assert proj["client_id"] == w.a
+    assert _eff(client) == {"T-1": (None, w.a), "T-2": (None, w.a)}
+    epics = _ok(client.get(f"{P}/epics"))
+    assert [(e["client_id"], e["effective_client_id"]) for e in epics] == [(None, w.a)]
+
+    ep = _ok(client.patch(f"{P}/epics/E", json={"client_id": w.b}))
+    assert (ep["client_id"], ep["effective_client_id"]) == (w.b, w.b)
+    assert _eff(client) == {"T-1": (None, w.b), "T-2": (None, w.a)}
+
+    # An override to a DIFFERENT client than the project's.
+    t2 = _ok(client.patch(f"{P}/tasks/T-2", json={"client_id": w.b}))
+    assert (t2["client_id"], t2["effective_client_id"]) == (w.b, w.b)
+    t1 = _ok(client.patch(f"{P}/tasks/T-1", json={"client_id": w.a}))
+    assert (t1["client_id"], t1["effective_client_id"]) == (w.a, w.a)
+    assert _eff(client) == {"T-1": (w.a, w.a), "T-2": (w.b, w.b)}
+
+    # Clearing falls back down the chain.
+    _ok(client.patch(f"{P}/tasks/T-1", json={"client_id": None}))
+    assert _eff(client)["T-1"] == (None, w.b)
+    _ok(client.patch(f"{P}/epics/E", json={"client_id": None}))
+    assert _eff(client)["T-1"] == (None, w.a)
+    # Moving a task out of its epic re-inherits.
+    _ok(client.patch(f"{P}/epics/E", json={"client_id": w.b}))
+    moved = _ok(client.patch(f"{P}/tasks/T-1", json={"epic_key": None}))
+    assert moved["effective_client_id"] == w.a
+    _ok(client.patch(P, json={"client_id": None}))
+    assert _eff(client) == {"T-1": (None, None), "T-2": (w.b, w.b)}
+
+
+def test_filtered_list_paths_compute_effective(client, w):
+    """The DynamoDB list has three read paths (base, GSI1 status, GSI2 owner)."""
+    _ok(client.patch(P, json={"client_id": w.a}))
+    _ok(client.patch(f"{P}/epics/E", json={"client_id": w.b}))
+    _ok(client.patch(f"{P}/tasks/T-2", json={"owner": "bot"}))
+    by_status = _ok(client.get(f"{P}/tasks?status=todo&epic=E"))
+    assert [(r["key"], r["effective_client_id"]) for r in by_status] == [("T-1", w.b)]
+    by_owner = _ok(client.get(f"{P}/tasks?owner=bot"))
+    assert [(r["key"], r["effective_client_id"]) for r in by_owner] == [("T-2", w.a)]
+    page = _ok(client.get(f"{P}/tasks?limit=1&offset=1"))
+    assert len(page) == 1 and page[0]["effective_client_id"] in (w.a, w.b)
+
+
+def test_every_task_mutation_response_carries_effective(client, w):
+    _ok(client.patch(P, json={"client_id": w.a}))
+    _ok(client.patch(f"{P}/epics/E", json={"client_id": w.b}))
+    claimed = _ok(client.post(f"{P}/tasks/claim-next", json={"agent": "bot"}))
+    exp = w.b if claimed["key"] == "T-1" else w.a
+    assert claimed["effective_client_id"] == exp
+    key = claimed["key"]
+    assert _ok(client.post(f"{P}/tasks/{key}/renew",
+                           json={"agent": "bot"}))["effective_client_id"] == exp
+    assert _ok(client.post(f"{P}/tasks/{key}/commits",
+                           json={"sha": "abc1234"}), 201)["effective_client_id"] == exp
+    assert _ok(client.post(f"{P}/tasks/{key}/status",
+                           json={"status": "blocked", "agent": "bot"}))["effective_client_id"] == exp
+    assert _ok(client.post(f"{P}/tasks/{key}/release",
+                           json={"agent": "bot"}))["effective_client_id"] == exp
+    again = _ok(client.post(f"{P}/tasks/claim-next", json={"agent": "bot2"}))
+    exp2 = w.b if again["key"] == "T-1" else w.a
+    done = _ok(client.post(f"{P}/tasks/{again['key']}/complete",
+                           json={"agent": "bot2", "commit_sha": "def5678"}))
+    assert done["effective_client_id"] == exp2
+    # Idempotent claim (DynamoDB builds this DTO separately for the record).
+    _ok(client.post(f"{P}/tasks", json={"title": "T3", "key": "T-3"}), 201)
+    keyed = client.post(f"{P}/tasks/claim-next", json={"agent": "bot3"},
+                        headers={"Idempotency-Key": "k-1"})
+    if keyed.status_code == 200:
+        assert keyed.get_json()["effective_client_id"] in (w.a, w.b)
+
+
+def test_create_epic_and_task_with_override(client, w):
+    ep = _ok(client.post(f"{P}/epics", json={"key": "F", "title": "F", "client_id": w.b}), 201)
+    assert (ep["client_id"], ep["effective_client_id"]) == (w.b, w.b)
+    t = _ok(client.post(f"{P}/tasks", json={"title": "x", "epic_key": "F", "client_id": w.a}), 201)
+    assert (t["client_id"], t["effective_client_id"]) == (w.a, w.a)
+    t = _ok(client.post(f"{P}/tasks", json={"title": "y", "epic_key": "F"}), 201)
+    assert (t["client_id"], t["effective_client_id"]) == (None, w.b)
+    t = _ok(client.post(f"{P}/tasks", json={"title": "z", "client_id": None}), 201)
+    assert (t["client_id"], t["effective_client_id"]) == (None, None)
+
+
+def test_project_create_does_not_take_client_id(client, w):
+    r = client.post("/api/v1/projects", json={"slug": "p2", "name": "P2", "client_id": w.a})
+    assert r.status_code == 422
+
+
+# --------------------------------------------------------------------------- #
+# Optimistic locking
+# --------------------------------------------------------------------------- #
+def test_task_client_change_bumps_version_and_honours_if_match(client, w):
+    v = w.t1["version"]
+    r = client.patch(f"{P}/tasks/T-1", json={"client_id": w.a},
+                     headers={"If-Match": f'"v{v}"'})
+    assert _ok(r)["version"] == v + 1 and r.headers["ETag"] == f'"v{v + 1}"'
+    stale = client.patch(f"{P}/tasks/T-1", json={"client_id": w.b},
+                         headers={"If-Match": f'"v{v}"'})
+    assert stale.status_code == 412
+    cur = _ok(client.get(f"{P}/tasks/T-1"))
+    assert cur["client_id"] == w.a and cur["version"] == v + 1
+    cleared = _ok(client.patch(f"{P}/tasks/T-1", json={"client_id": None},
+                               headers={"If-Match": f'"v{v + 1}"'}))
+    assert cleared["client_id"] is None and cleared["version"] == v + 2
+
+
+# --------------------------------------------------------------------------- #
+# Existence oracle: one 422 body for every bad id, nothing written
+# --------------------------------------------------------------------------- #
+def _bad_ids(w):
+    return {
+        "unknown": str(uuid.uuid4()),
+        "attached_elsewhere": w.other,
+        "malformed": "not-a-uuid",
+        "upper_case": w.a.upper(),
+        "empty": "",
+    }
+
+
+@pytest.mark.parametrize("kind", ["unknown", "attached_elsewhere", "malformed",
+                                  "upper_case", "empty"])
+def test_bad_client_id_is_one_identical_422_and_writes_nothing(app, client, w, kind):
+    bad = _bad_ids(w)[kind]
+    with app.app_context():
+        head = app.storage.changes_head("demo")
+    attempts = [
+        client.patch(P, json={"client_id": bad}),
+        client.patch(f"{P}/epics/E", json={"client_id": bad}),
+        client.post(f"{P}/epics", json={"key": "G", "title": "G", "client_id": bad}),
+        client.patch(f"{P}/tasks/T-1", json={"client_id": bad}),
+        client.post(f"{P}/tasks", json={"title": "n", "client_id": bad}),
+    ]
+    for r in attempts:
+        assert r.status_code == 422 and r.get_json() == REJECTED, r.get_json()
+        assert bad not in r.get_data(as_text=True) or bad == ""
+    with app.app_context():
+        assert app.storage.changes_head("demo") == head
+    assert _ok(client.get(f"{P}/tasks/T-1"))["version"] == w.t1["version"]
+    assert client.get(f"{P}/epics/G").status_code == 404
+    assert len(_ok(client.get(f"{P}/tasks"))) == 2
+
+
+def test_entity_404_wins_over_a_bad_client_id(client, w):
+    r = client.patch(f"{P}/tasks/NOPE-1", json={"client_id": "junk"})
+    assert r.status_code == 404 and "Client" not in r.get_json()["message"]
+    r = client.patch(f"{P}/epics/NOPE", json={"client_id": "junk"})
+    assert r.status_code == 404 and "Client" not in r.get_json()["message"]
+    r = client.patch("/api/v1/projects/nope", json={"client_id": "junk"})
+    assert r.status_code == 404
+    r = client.post(f"{P}/tasks", json={"title": "x", "epic_key": "NOPE", "client_id": "junk"})
+    assert r.status_code == 404
+
+
+@pytest.mark.parametrize("kind", ["malformed", "unknown", "attached_elsewhere"])
+def test_duplicate_epic_409_wins_over_a_bad_client_id(client, w, kind):
+    bad = _bad_ids(w)[kind]
+    r = client.post(f"{P}/epics", json={"key": "E", "title": "dup", "client_id": bad})
+    assert r.status_code == 409, r.get_json()
+    r = client.post(f"{P}/tasks", json={"title": "dup", "key": "T-1", "client_id": bad})
+    assert r.status_code == 409, r.get_json()
+
+
+def test_stale_if_match_412_wins_over_a_bad_client_id(client, w):
+    r = client.patch(f"{P}/tasks/T-1", json={"client_id": "junk"},
+                     headers={"If-Match": '"v999"'})
+    assert r.status_code == 412
+
+
+def test_archived_attached_client_can_still_be_named(client, w):
+    _ok(client.post(f"/api/v1/clients/{w.a}/archive"))
+    assert _ok(client.patch(f"{P}/tasks/T-1", json={"client_id": w.a}))["client_id"] == w.a
+
+
+# --------------------------------------------------------------------------- #
+# Change feed: the override only
+# --------------------------------------------------------------------------- #
+def test_change_snapshots_carry_the_override_only(app, client, w):
+    with app.app_context():
+        head = app.storage.changes_head("demo")
+    proj = _ok(client.patch(P, json={"client_id": w.a}))
+    _ok(client.patch(f"{P}/epics/E", json={"client_id": w.b}))
+    _ok(client.patch(f"{P}/tasks/T-2", json={"title": "T2 renamed"}))
+    _ok(client.patch(f"{P}/tasks/T-1", json={"client_id": w.a}))
+    with app.app_context():
+        ch = app.storage.list_changes("demo", head, 100)
+    assert [(c.entity_type, c.snapshot.get("client_id")) for c in ch] == [
+        ("project", w.a), ("epic", w.b), ("task", None), ("task", w.a)]
+    assert ch[0].snapshot == proj                 # BOARDS-PRE-5: = ProjectOut
+    for c in ch:
+        assert "effective_client_id" not in c.snapshot
+
+
+# --------------------------------------------------------------------------- #
+# Detach vs override (CLIENT-2 protocol, now through the real writes)
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("level", ["project", "epic", "task"])
+def test_detach_refused_while_an_override_names_it(app, client, w, level):
+    url = {"project": P, "epic": f"{P}/epics/E", "task": f"{P}/tasks/T-1"}[level]
+    _ok(client.patch(url, json={"client_id": w.a}))
+    with app.app_context(), pytest.raises(Conflict) as exc:
+        app.storage.detach_client("demo", w.a)
+    assert str(exc.value) == CL.CLIENT_REFERENCED
+    _ok(client.patch(url, json={"client_id": None}))
+    with app.app_context():
+        app.storage.detach_client("demo", w.a)
+    r = client.patch(url, json={"client_id": w.a})
+    assert r.status_code == 422 and r.get_json() == REJECTED
+
+
+@pytest.mark.parametrize("level", ["project", "epic", "task", "new_task", "new_epic"])
+def test_dynamo_override_inside_the_detach_window_is_rejected(app, client, w, level, monkeypatch):
+    """The mark is set, the reference check has not finished: the override's
+    attachment ConditionCheck fails, the write is the 422, and detach completes."""
+    if not _dyn(app):
+        pytest.skip("DynamoDB detach protocol")
+    store = app.storage
+    real = store._client_referenced
+    seen = {}
+
+    def during(slug, cid, deadline=None):
+        call = {
+            "project": lambda: client.patch(P, json={"client_id": cid}),
+            "epic": lambda: client.patch(f"{P}/epics/E", json={"client_id": cid}),
+            "task": lambda: client.patch(f"{P}/tasks/T-1", json={"client_id": cid}),
+            "new_task": lambda: client.post(f"{P}/tasks", json={"title": "n", "client_id": cid}),
+            "new_epic": lambda: client.post(f"{P}/epics",
+                                            json={"key": "N", "title": "N", "client_id": cid}),
+        }[level]
+        r = call()
+        seen["r"] = (r.status_code, r.get_json())
+        return real(slug, cid, deadline)
+
+    monkeypatch.setattr(store, "_client_referenced", during)
+    with app.app_context():
+        store.detach_client("demo", w.a)
+    assert seen["r"] == (422, REJECTED)
+    monkeypatch.setattr(store, "_client_referenced", real)
+    raw = app._dynamo_table
+    for sk in (K.project_sk(), K.epic_sk("E"), K.task_sk(w.t1["public_id"])):
+        assert CL.CLIENT_ATTR not in raw.get_item(Key={"PK": K.pk("demo"), "SK": sk},
+                                                  ConsistentRead=True)["Item"]
+    assert len(_ok(client.get(f"{P}/tasks"))) == 2
+    assert client.get(f"{P}/epics/N").status_code == 404
+
+
+def test_dynamo_transaction_conflict_on_the_check_is_retried(app, client, w, monkeypatch):
+    """A TransactionConflict on the attachment (concurrent bulk reassignment) is
+    transient: the write retries and succeeds rather than 422/409/503."""
+    if not _dyn(app):
+        pytest.skip("DynamoDB transactions")
+    store = app.storage
+    real = store._transact_raw
+    calls = {"n": 0}
+
+    def flaky(actions):
+        if any("ConditionCheck" in a for a in actions) and calls["n"] < 2:
+            calls["n"] += 1
+            exc = Conflict("transaction condition failed")
+            exc.cancellation_reasons = [{"Code": "None"}] * (len(actions) - 1) + [
+                {"Code": "TransactionConflict"}]
+            raise exc
+        return real(actions)
+
+    monkeypatch.setattr(store, "_transact_raw", flaky)
+    assert _ok(client.patch(f"{P}/tasks/T-1", json={"client_id": w.a}))["client_id"] == w.a
+    calls["n"] = 0
+    assert _ok(client.patch(f"{P}/epics/E", json={"client_id": w.a}))["client_id"] == w.a
+    calls["n"] = 0
+    assert _ok(client.patch(P, json={"client_id": w.a}))["client_id"] == w.a
+    calls["n"] = 0
+    assert _ok(client.post(f"{P}/tasks", json={"title": "n", "client_id": w.b}),
+               201)["client_id"] == w.b
+    calls["n"] = 0
+    assert _ok(client.post(f"{P}/epics", json={"key": "N", "title": "N", "client_id": w.b}),
+               201)["client_id"] == w.b
+
+
+@pytest.mark.parametrize("url", ["project", "epic", "task"])
+def test_dynamo_lost_entity_guard_wins_over_a_failed_client_check(app, client, w, url,
+                                                                monkeypatch):
+    """When the entity write's own condition (index 0: version / updated_at pin)
+    AND the client check both fail, the lost guard wins: the write re-reads and
+    retries (and would 412 on a stale If-Match), as on Postgres, never the 422."""
+    if not _dyn(app):
+        pytest.skip("DynamoDB cancellation reasons")
+    store = app.storage
+    real = store._transact_raw
+    calls = {"n": 0}
+
+    def both_fail_once(actions):
+        if any("ConditionCheck" in a for a in actions) and calls["n"] == 0:
+            calls["n"] += 1
+            exc = Conflict("transaction condition failed")
+            exc.cancellation_reasons = [{"Code": "ConditionalCheckFailed"}] + [
+                {"Code": "ConditionalCheckFailed"}] * (len(actions) - 1)
+            raise exc
+        return real(actions)
+
+    monkeypatch.setattr(store, "_transact_raw", both_fail_once)
+    target = {"project": P, "epic": f"{P}/epics/E", "task": f"{P}/tasks/T-1"}[url]
+    r = client.patch(target, json={"client_id": w.a})
+    assert r.status_code == 200 and r.get_json()["client_id"] == w.a, r.get_json()
+    assert calls["n"] == 1
+
+
+@pytest.mark.postgres_only
+@pytest.mark.parametrize("level", ["project", "epic", "task", "new_task"])
+def test_postgres_detach_committed_after_resolution_is_the_same_422(app, client, w, level,
+                                                                    monkeypatch):
+    """The attachment resolves, then a detach commits before the override's
+    UPDATE: the composite FK rejects it, mapped to the SAME 422, nothing written."""
+    from app.storage.postgres import PostgresBackend
+    real = PostgresBackend._attached_client_pk
+    eng = sa.create_engine(app.config["SQLALCHEMY_DATABASE_URI"])
+
+    def resolve_then_detach(project_id, cid):
+        pk = real(project_id, cid)
+        with eng.begin() as conn:
+            conn.execute(sa.text("DELETE FROM project_clients WHERE project_id = :p "
+                                 "AND client_id = :c"), {"p": project_id, "c": pk})
+        return pk
+
+    monkeypatch.setattr(PostgresBackend, "_attached_client_pk",
+                        staticmethod(resolve_then_detach))
+    try:
+        r = {"project": lambda: client.patch(P, json={"client_id": w.a}),
+             "epic": lambda: client.patch(f"{P}/epics/E", json={"client_id": w.a}),
+             "task": lambda: client.patch(f"{P}/tasks/T-1", json={"client_id": w.a}),
+             "new_task": lambda: client.post(f"{P}/tasks", json={"title": "n",
+                                                                  "client_id": w.a})}[level]()
+    finally:
+        eng.dispose()
+    assert (r.status_code, r.get_json()) == (422, REJECTED)
+    monkeypatch.setattr(PostgresBackend, "_attached_client_pk", staticmethod(real))
+    assert _ok(client.get(f"{P}/tasks/T-1"))["version"] == w.t1["version"]
+    assert len(_ok(client.get(f"{P}/tasks"))) == 2
+
+
+@pytest.mark.postgres_only
+def test_postgres_epic_hop_ignores_an_epic_of_another_project(app, client, w):
+    """``tasks.epic_id`` is a plain FK: a task pointing at another project's epic
+    must not inherit that epic's client (security P2 on CLIENT-1)."""
+    from app.extensions import db
+    _ok(client.post("/api/v1/projects/other/epics", json={"key": "X", "title": "X",
+                                                           "client_id": w.other}), 201)
+    with app.app_context():
+        db.session.execute(sa.text(
+            "UPDATE tasks SET epic_id = (SELECT e.id FROM epics e JOIN projects p "
+            "ON p.id = e.project_id WHERE p.slug = 'other' AND e.key = 'X') "
+            "WHERE key = 'T-2'"))
+        db.session.commit()
+    _ok(client.patch(P, json={"client_id": w.a}))
+    row = next(r for r in _ok(client.get(f"{P}/tasks")) if r["key"] == "T-2")
+    assert row["effective_client_id"] == w.a
+    assert _ok(client.get(f"{P}/tasks/T-2"))["effective_client_id"] == w.a
+
+
+# --------------------------------------------------------------------------- #
+# Import never writes back a stale epic override
+# --------------------------------------------------------------------------- #
+def test_import_keeps_an_epic_override(app, client, w):
+    _ok(client.patch(f"{P}/epics/E", json={"client_id": w.b}))
+    doc = _ok(client.get(f"{P}/export?format=json"))
+    doc["epics"][0]["title"] = "Epic renamed"
+    r = client.post(f"{P}/import", json=doc)
+    assert r.status_code in (200, 201), r.get_json()
+    ep = _ok(client.get(f"{P}/epics/E"))
+    assert (ep["title"], ep["client_id"]) == ("Epic renamed", w.b)
+
+
+def test_dynamo_import_never_resurrects_a_cleared_epic_override(app, client, w):
+    """The import's epic read is eventually consistent: a stale read still naming
+    X, written back after X was cleared and detached, would leave an override
+    naming a detached client with no attachment check. It is written as a SET of
+    the import's fields only."""
+    if not _dyn(app):
+        pytest.skip("DynamoDB import write path")
+    _ok(client.patch(f"{P}/epics/E", json={"client_id": w.a}))
+    raw = app._dynamo_table
+    stale = raw.get_item(Key={"PK": K.pk("demo"), "SK": K.epic_sk("E")},
+                         ConsistentRead=True)["Item"]
+    _ok(client.patch(f"{P}/epics/E", json={"client_id": None}))
+    with app.app_context():
+        app.storage.detach_client("demo", w.a)
+        stale = dict(stale, title="Imported", updated_at="2030-01-01T00:00:00+00:00")
+        rest = app.storage._import_epic_updates(
+            "demo", [stale], {"E"}, ("title", "description", "section", "position"))
+    assert rest == []
+    item = raw.get_item(Key={"PK": K.pk("demo"), "SK": K.epic_sk("E")},
+                        ConsistentRead=True)["Item"]
+    assert item["title"] == "Imported" and CL.CLIENT_ATTR not in item
+
+
+def test_dynamo_import_keeps_an_override_set_after_its_read(app, client, w):
+    """The reverse race: the import read E with NO override, a PATCH then set one;
+    the import's write must not drop it (Postgres's column-level import keeps it)."""
+    if not _dyn(app):
+        pytest.skip("DynamoDB import write path")
+    raw = app._dynamo_table
+    stale = raw.get_item(Key={"PK": K.pk("demo"), "SK": K.epic_sk("E")},
+                         ConsistentRead=True)["Item"]
+    _ok(client.patch(f"{P}/epics/E", json={"client_id": w.b, "description": "kept"}))
+    with app.app_context():
+        stale = dict(stale, title="Imported", updated_at="2030-01-01T00:00:00+00:00")
+        assert app.storage._import_epic_updates(
+            "demo", [stale], {"E"}, ("title", "section", "position")) == []
+    item = raw.get_item(Key={"PK": K.pk("demo"), "SK": K.epic_sk("E")},
+                        ConsistentRead=True)["Item"]
+    assert (item["title"], item[CL.CLIENT_ATTR], item["description"]) == \
+        ("Imported", w.b, "kept")
+
+
+
+# --------------------------------------------------------------------------- #
+# cb325a28 (human decision 2026-11-20): billing gates the EFFECT. A write that
+# would change a task's effective client needs billing on the project; a write
+# that leaves it unchanged needs only write.
+# --------------------------------------------------------------------------- #
+from tests import test_clients_api as CA  # noqa: E402
+from tests.test_clients_api import _patch_jwks, backend, capp, h, rsa_key  # noqa: E402,F401
+
+DENIED = {"code": 403, "status": "Forbidden", "message": CL.CLIENT_CHANGE_NEEDS_BILLING}
+NO_BILLING = ("staff", "writer", "boss_agent", "admin")
+
+
+def _gated_world(c, h):
+    """Project with clients A, B attached (A on the project), epics EA (inherits
+    A) and EB (override B), task T in EA. Returns a namespace."""
+    slug = CA._proj(c, h)
+    a, b = CA._client(c, h, name="A"), CA._client(c, h, name="B")
+    CA._attach(c, h, slug, a)
+    CA._attach(c, h, slug, b)
+    base = f"/api/v1/projects/{slug}"
+    boss = h["boss"]
+    assert c.patch(base, json={"client_id": a}, headers=boss).status_code == 200
+    for key, cid in (("EA", None), ("EB", b)):
+        r = c.post(f"{base}/epics", json={"key": key, "title": key, "client_id": cid},
+                   headers=boss)
+        assert r.status_code == 201, r.get_json()
+    r = c.post(f"{base}/tasks", json={"title": "T", "epic_key": "EA"}, headers=h["staff"])
+    assert r.status_code == 201, r.get_json()
+    return type("G", (), {"slug": slug, "a": a, "b": b, "base": base,
+                          "tid": r.get_json()["public_id"]})
+
+
+def test_effect_changing_writes_need_billing(capp, h):
+    c = capp.test_client()
+    g = _gated_world(c, h)
+    t = f"{g.base}/tasks/{g.tid}"
+    changing = [
+        ("patch", t, {"client_id": g.b}),                 # override to another client
+        ("patch", t, {"epic_key": "EB"}),                 # move into an epic of B
+        ("patch", f"{g.base}/epics/EA", {"client_id": g.b}),
+        ("patch", f"{g.base}/epics/EB", {"client_id": None}),   # EB falls back to A
+        ("patch", g.base, {"client_id": g.b}),
+        ("patch", g.base, {"client_id": None}),
+        ("post", f"{g.base}/epics", {"key": "EC", "title": "C", "client_id": g.b}),
+        ("post", f"{g.base}/tasks", {"title": "n", "epic_key": "EA", "client_id": g.b}),
+        ("post", f"{g.base}/tasks", {"title": "n", "epic_key": "EB", "client_id": g.a}),
+    ]
+    for who in NO_BILLING:
+        for method, url, body in changing:
+            if url == g.base and who in ("staff", "writer"):
+                continue  # a project PATCH needs project admin first
+            r = getattr(c, method)(url, json=body, headers=h[who])
+            assert (r.status_code, r.get_json()) == (403, DENIED), (who, url, body)
+    task = c.get(t, headers=h["staff"]).get_json()
+    assert (task["version"], task["epic_key"], task["effective_client_id"]) == (1, "EA", g.a)
+    assert c.get(f"{g.base}/epics/EC", headers=h["staff"]).status_code == 404
+    # A billing holder may make every one of them.
+    for method, url, body in changing[:3]:
+        r = getattr(c, method)(url, json=body, headers=h["staff_billing"])
+        assert r.status_code == 200, (url, r.get_json())
+
+
+def test_effect_preserving_writes_need_only_write(capp, h):
+    c = capp.test_client()
+    g = _gated_world(c, h)
+    t = f"{g.base}/tasks/{g.tid}"
+    staff = h["staff"]
+    same = [
+        ("patch", t, {"client_id": g.a}),                 # explicit = inherited A
+        ("patch", t, {"client_id": None}),                # back to inheriting A
+        ("patch", t, {"epic_key": None}),                 # out of EA: still A
+        ("patch", t, {"epic_key": "EA"}),                 # back into EA: still A
+        ("patch", f"{g.base}/epics/EA", {"client_id": g.a}),   # epic = project's
+        ("patch", f"{g.base}/epics/EA", {"client_id": None}),
+        ("patch", f"{g.base}/epics/EB", {"client_id": g.b}),   # unchanged
+        ("patch", g.base, {"client_id": g.a}),
+        ("post", f"{g.base}/epics", {"key": "ED", "title": "D", "client_id": g.a}),
+        ("post", f"{g.base}/tasks", {"title": "n", "epic_key": "EB"}),   # placement
+        ("post", f"{g.base}/tasks", {"title": "n", "epic_key": "EB", "client_id": g.b}),
+        ("post", f"{g.base}/tasks", {"title": "n", "client_id": g.a}),
+    ]
+    for method, url, body in same:
+        # A project PATCH needs project admin: a global admin WITHOUT billing.
+        r = getattr(c, method)(url, json=body, headers=h["admin"] if url == g.base else staff)
+        assert r.status_code in (200, 201), (url, body, r.get_json())
+    # A task with its own override can move between epics freely.
+    assert c.patch(t, json={"client_id": g.b}, headers=h["staff_billing"]).status_code == 200
+    r = c.patch(t, json={"epic_key": "EB"}, headers=staff)
+    assert r.status_code == 200 and r.get_json()["effective_client_id"] == g.b
+    # Other fields never need billing.
+    assert c.patch(t, json={"title": "x"}, headers=staff).status_code == 200
+
+
+def test_effect_gate_ordering_and_no_oracle(capp, h):
+    """Malformed -> 422 first; a well-formed id that would change the client is
+    the 403 whether or not it is attached anywhere (decided before the
+    attachment is resolved), so the 403 says nothing about other clients."""
+    c = capp.test_client()
+    g = _gated_world(c, h)
+    t = f"{g.base}/tasks/{g.tid}"
+    r = c.patch(t, json={"client_id": "junk"}, headers=h["staff"])
+    assert (r.status_code, r.get_json()["message"]) == (422, CL.CLIENT_NOT_FOUND)
+    for cid in (str(uuid.uuid4()), CA._client(c, h, name="Z")):
+        r = c.patch(t, json={"client_id": cid}, headers=h["staff"])
+        assert (r.status_code, r.get_json()) == (403, DENIED)
+    assert c.patch(f"{g.base}/tasks/NOPE", json={"client_id": g.b},
+                   headers=h["staff"]).status_code == 404
+
+
+def test_import_into_a_client_project_needs_billing(capp, h):
+    c = capp.test_client()
+    g = _gated_world(c, h)
+    doc = c.get(f"{g.base}/export?format=json", headers=h["staff"]).get_json()
+    r = c.post(f"{g.base}/import", json=doc, headers=h["staff"])
+    assert (r.status_code, r.get_json()) == (403, DENIED)
+    assert c.post(f"{g.base}/import", json=doc,
+                  headers=h["staff_billing"]).status_code == 200
+    # A project where no level names a client imports with write only.
+    other = CA._proj(c, h)
+    d2 = c.get(f"/api/v1/projects/{other}/export?format=json", headers=h["staff"]).get_json()
+    assert c.post(f"/api/v1/projects/{other}/import", json=d2,
+                  headers=h["staff"]).status_code == 200
+
+
+def test_effect_gate_comes_after_if_match_and_owner(capp, h):
+    c = capp.test_client()
+    g = _gated_world(c, h)
+    t = f"{g.base}/tasks/{g.tid}"
+    r = c.patch(t, json={"client_id": g.b}, headers={**h["staff"], "If-Match": '"v0"'})
+    assert r.status_code == 412, r.get_json()
+    assert c.patch(t, json={"owner": "bot"}, headers=h["staff_billing"]).status_code == 200
+    r = c.patch(t, json={"client_id": g.b, "agent": "someone-else"}, headers=h["staff"])
+    assert r.status_code == 409 and r.get_json()["code"] == "lease_not_held", r.get_json()
+
+
+@pytest.mark.postgres_only
+@pytest.mark.parametrize("level", ["project", "epic"])
+def test_postgres_gated_row_lock_does_not_block_fk_inserts(app, client, w, level, monkeypatch):
+    """The non-billing same-value PATCH locks the written row FOR NO KEY UPDATE.
+    While it holds that lock, a concurrent write that inserts rows referencing
+    the project / epic (a task create under the epic: tasks, changes, events)
+    must not wait on it; a FOR UPDATE here deadlocked with the change-seq
+    counter (data-reviewer / reliability-reviewer P1)."""
+    import threading
+
+    from app.storage.postgres import PostgresBackend
+    _ok(client.patch(P, json={"client_id": w.a}))
+    real = PostgresBackend._client_snapshot
+    locked, release = threading.Event(), threading.Event()
+    out = {}
+
+    def paused(project_id, epic_ids):
+        locked.set()
+        release.wait(JOIN_TIMEOUT)
+        return real(project_id, epic_ids)
+
+    monkeypatch.setattr(PostgresBackend, "_client_snapshot", staticmethod(paused))
+
+    def gated():
+        with app.app_context():
+            try:
+                if level == "project":
+                    app.storage.update_project("demo", {"client_id": w.a},
+                                               client_change_allowed=False)
+                else:
+                    app.storage.update_epic("demo", "E", {"client_id": None},
+                                            client_change_allowed=False)
+                out["gated"] = "ok"
+            except Exception as exc:  # noqa: BLE001
+                out["gated"] = exc
+
+    def writer():
+        with app.app_context():
+            try:
+                app.storage.create_task("demo", {"title": "concurrent", "epic_key": "E"})
+                out["writer"] = "ok"
+            except Exception as exc:  # noqa: BLE001
+                out["writer"] = exc
+
+    t1 = threading.Thread(target=gated, daemon=True)
+    t1.start()
+    try:
+        assert locked.wait(JOIN_TIMEOUT)
+        t2 = threading.Thread(target=writer, daemon=True)
+        t2.start()
+        t2.join(10)
+        assert not t2.is_alive(), "an FK insert waited on the gated PATCH's row lock"
+        assert out["writer"] == "ok", out
+    finally:
+        release.set()
+        t1.join(JOIN_TIMEOUT)
+    assert out["gated"] == "ok", out

@@ -202,11 +202,23 @@ def test_dormant_client_data_is_invisible_and_cascades_with_project(app, client,
     cid = _seed_dormant_client(app, project)
     assert _client_rows(app, cid) == (1, 1)
 
-    # No existing read returns or is changed by the client data.
-    assert client.get("/api/v1/projects").get_json() == before["projects"]
-    assert client.get(f"/api/v1/projects/{project}").get_json() == before["project"]
-    assert client.get(f"/api/v1/projects/{project}/epics").get_json() == before["epics"]
-    assert client.get(f"/api/v1/projects/{project}/tasks").get_json() == before["tasks"]
+    # Since CLIENT-4 the reads SHOW the overrides (client_id, and on epics/tasks
+    # effective_client_id) and are otherwise unchanged; export still omits them
+    # until CLIENT-6.
+    def _strip(rows):
+        rows = rows if isinstance(rows, list) else [rows]
+        return [{k: v for k, v in r.items() if k not in ("client_id", "effective_client_id")}
+                for r in rows]
+
+    for key, url in (("projects", "/api/v1/projects"), ("project", f"/api/v1/projects/{project}"),
+                     ("epics", f"/api/v1/projects/{project}/epics"),
+                     ("tasks", f"/api/v1/projects/{project}/tasks")):
+        after = client.get(url).get_json()
+        assert _strip(after) == _strip(before[key]), key
+        for row in (after if isinstance(after, list) else [after]):
+            assert row["client_id"] == cid, key
+            if key in ("epics", "tasks"):
+                assert row["effective_client_id"] == cid, key
     export_after = client.get(f"/api/v1/projects/{project}/export?format=json")
     assert export_after.status_code == 200
     assert cid not in export_after.get_data(as_text=True)

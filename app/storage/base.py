@@ -303,7 +303,8 @@ class StorageBackend(Protocol):
     def get_project(self, slug: str) -> ProjectDTO: ...                       # NotFound
     def create_project(self, data: dict, *, creator_sub: str | None = None,
                        creator_name: str | None = None) -> ProjectDTO: ...     # Conflict; creator->admin member (atomic)
-    def update_project(self, slug: str, patch: dict) -> ProjectDTO: ...       # NotFound
+    def update_project(self, slug: str, patch: dict, *,
+                       client_change_allowed: bool = True) -> ProjectDTO: ...  # NotFound; NotPermitted
     def delete_project(self, slug: str, *,
                        allow_audit_erasure: bool = False) -> None: ...        # NotFound; NotPermitted; cascade
     # c3cd9384 (human decision 2026-11-20): a project with project-scope audit
@@ -391,9 +392,49 @@ class StorageBackend(Protocol):
     #   loses to a concurrent detach that already removed the attachment (the
     #   DynamoDB conditional delete finding the item absent == Postgres's 0-row
     #   DELETE): NotFound on both backends.
-    # * An override write may see a transient NotFound while a detach is in flight.
+    # * An override write may see a transient rejection while a detach is in
+    #   flight (CLIENT-4: ``CL.override_rejected()``, 422, see below).
     # * Any reader of the GSI5 CLIENT#<id>#PROJECTS partition must re-check the
     #   item's project_public_id against the project META (stranded attachments).
+    #
+    # Override writes (CLIENT-4). ``client_id`` is accepted by update_project,
+    # create_epic/update_epic and create_task/update_task (None clears it):
+    # * Unknown, unattached, being-detached and malformed ids all raise
+    #   ``CL.override_rejected()`` = ``InvalidInput(CLIENT_NOT_FOUND)`` (422, one
+    #   body), AFTER the project/epic/task lookups, If-Match and owner checks. Not
+    #   CLIENT-3's 404: the URL's entity exists (DECISIONS.md CLIENT-4).
+    # * Postgres resolves through ``_attached_client_pk``; a detach that commits
+    #   in between trips the composite FK, mapped to the same 422.
+    # * DynamoDB: a write naming X carries ``_override_checks`` (META public_id +
+    #   ``_attachment_condition_check``) in its transaction; either failing is the
+    #   same 422; a TransactionConflict on them is retried, bounded. A project
+    #   PATCH pins ``public_id`` on its own Update instead of the META check.
+    #   The override is stored under exactly ``CL.CLIENT_ATTR``.
+    # * WHOLE-ITEM re-puts that keep a read ``client_id`` (claim/status/complete/
+    #   release/relations/import updates of a TASK) need no check because every
+    #   one is conditioned on ``version`` and every client_id change bumps
+    #   ``version``: a re-put whose read still named X can only commit if X was
+    #   never removed, so detach saw X and refused. EPICS have no version, so the
+    #   import writes every EXISTING epic as a SET of its own fields (never a
+    #   whole re-put from its eventually consistent read): ``_import_epic_updates``. Any NEW unversioned
+    #   whole-item writer of a task/epic/META carrying client_id must add the
+    #   checks or do the same.
+    # * cb325a28 (human decision 2026-11-20): ``client_change_allowed=False``
+    #   (the caller lacks billing) refuses, with ``CL.change_refused()`` (403),
+    #   any write that would CHANGE an effective client: a task's client_id or
+    #   epic_key (task ?? epic ?? project, before vs after), an epic's client_id
+    #   (epic ?? project), the project's client_id, and a create whose explicit
+    #   client_id differs from what it would inherit (creating a task under an
+    #   epic is placement, not a change). Same-value writes pass. Decided after
+    #   the client id is parsed (malformed -> 422) and before it is resolved
+    #   through the attachment, from ONE consistent snapshot of the levels read
+    #   (Postgres: one statement, the written row locked; DynamoDB:
+    #   TransactGetItems, the written item pinned by version / updated_at), so a
+    #   concurrent billing write serialises before or after it. Default True:
+    #   internal callers (import, copy) are not gated here.
+    # * effective_client_id = task ?? epic ?? project is computed on read and
+    #   never stored; change snapshots carry the override only. The epic hop on
+    #   Postgres requires ``epic.project_id = task.project_id``.
 
     # --- client users (ACCESS-5) -----------------------------------------
     # A principal (verified Cognito ``sub``) is linked to AT MOST ONE client.
@@ -494,9 +535,11 @@ class StorageBackend(Protocol):
 
     # --- epics ----------------------------------------------------------
     def list_epics(self, slug: str) -> list[EpicDTO]: ...
-    def create_epic(self, slug: str, data: dict) -> EpicDTO: ...              # Conflict
+    def create_epic(self, slug: str, data: dict, *,
+                    client_change_allowed: bool = True) -> EpicDTO: ...      # Conflict; NotPermitted
     def get_epic(self, slug: str, key: str) -> EpicDTO: ...                   # NotFound
-    def update_epic(self, slug: str, key: str, patch: dict) -> EpicDTO: ...   # NotFound
+    def update_epic(self, slug: str, key: str, patch: dict, *,
+                    client_change_allowed: bool = True) -> EpicDTO: ...      # NotFound; NotPermitted
     def list_epic_notes(self, slug: str, key: str) -> list[NoteDTO]: ...
     def append_epic_note(self, slug: str, key: str, data: dict) -> NoteDTO: ...
 
@@ -533,7 +576,8 @@ class StorageBackend(Protocol):
     (``commits``/``notes``) are NOT populated — they are the expensive per-task
     fan-out and aggregation callers don't need them; scalar fields and ``tags`` are
     populated. Identical contract on both backends."""
-    def create_task(self, slug: str, data: dict) -> TaskDTO: ...             # Conflict/NotFound
+    def create_task(self, slug: str, data: dict, *,
+                    client_change_allowed: bool = True) -> TaskDTO: ...      # Conflict/NotFound; NotPermitted
     def get_task(self, slug: str, ident: str) -> TaskDTO: ...                # NotFound
     # 1db68968 / 5d0a60ff: with ``require_owner`` the write is refused with
     # LeaseNotHeld (409 ``lease_not_held``) when ``task_held_by_other`` is true
@@ -542,7 +586,8 @@ class StorageBackend(Protocol):
     # ``False`` = no guard (an admin/manager, or a release with If-Match).
     def update_task(self, slug: str, ident: str, patch: dict,
                     expected_version: str | None, *, agent: str | None = None,
-                    require_owner: bool = False) -> TaskDTO: ...            # VersionConflict
+                    require_owner: bool = False,
+                    client_change_allowed: bool = True) -> TaskDTO: ...      # VersionConflict; NotPermitted
     def delete_task(self, slug: str, ident: str) -> None: ...
 
     # --- tasks: the two atomic guarantees + lifecycle -------------------

@@ -863,6 +863,25 @@ def response_may_carry_money() -> bool:
     return cache[slug]
 
 
+def client_change_allowed(slug: str, data, keys: tuple = ("client_id",)) -> bool:
+    """CLIENT-4 / cb325a28: may this write change a task's EFFECTIVE client?
+
+    Human decision 2026-11-20: gate the EFFECT, not the field. Any write that
+    would change a task's effective client (an override on the task, its epic or
+    the project, or moving the task to another epic) needs billing on the project
+    (``caller_has_project_billing(slug, "write")``: no global-admin bypass, so
+    agents, ``API_KEYS`` callers and bare global admins have none). A write that
+    leaves it unchanged needs only write. Storage decides "would change" inside
+    its transaction (it sees the state being written) and refuses with
+    ``NotPermitted(CL.CLIENT_CHANGE_NEEDS_BILLING)`` (403) when this is False.
+
+    Returns True without a membership read when the body carries none of
+    ``keys``: such a write cannot change an effective client."""
+    if not any(k in data for k in keys):
+        return True
+    return caller_has_project_billing(slug, _PERM_WRITE)
+
+
 # --------------------------------------------------------------------------- #
 # ACCESS-11: the money guard is STRUCTURAL, so a new route cannot forget it.
 #

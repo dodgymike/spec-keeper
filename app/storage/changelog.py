@@ -70,6 +70,10 @@ def task_snapshot(dto) -> dict:
         "created_at": _iso(dto.created_at),
         "updated_at": _iso(dto.updated_at),
         "completed_at": _iso(dto.completed_at),
+        # CLIENT-4: the OVERRIDE only, never the effective client: a project or
+        # epic PATCH would otherwise make every cached task snapshot stale. The
+        # UI computes the effective client from its own cache.
+        "client_id": dto.client_id,
     }
 
 
@@ -82,6 +86,7 @@ def epic_snapshot(dto) -> dict:
         "description": dto.description,
         "section": dto.section,
         "position": dto.position,
+        "client_id": dto.client_id,  # CLIENT-4: the override only
     }
 
 
@@ -96,4 +101,5 @@ def project_snapshot(dto) -> dict:
         "default_branch": dto.default_branch,
         "created_at": _iso(dto.created_at),
         "updated_at": _iso(dto.updated_at),
+        "client_id": dto.client_id,  # CLIENT-4 (BOARDS-PRE-5: = ProjectOut)
     }
