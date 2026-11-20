@@ -355,6 +355,30 @@ def test_missing_client_is_not_found_and_leaves_nothing(app, w):
             app.storage.list_rates(client_id=ghost)
 
 
+def test_dynamo_client_gone_at_write_is_not_found_and_leaves_nothing(
+        app, w, dyn_only, monkeypatch):
+    """The client ConditionCheck itself (reviewer P3): the pre-read is made to
+    see a ghost client, so the transaction's index-0 check is what refuses it."""
+    from boto3.dynamodb.conditions import Key
+    st = app.storage
+    ghost, real = _uid(), st._get
+
+    def sees_ghost(pk, sk, **kw):
+        if (pk, sk) == (K.client_pk(ghost), K.client_sk()):
+            return {"PK": pk, "SK": sk, "currency": "GBP"}
+        return real(pk, sk, **kw)
+    monkeypatch.setattr(st, "_get", sees_ghost)
+    with pytest.raises(NotFound) as ei:
+        _create(app, "client", ghost)
+    assert str(ei.value) == CL.CLIENT_NOT_FOUND
+    monkeypatch.setattr(st, "_get", real)
+    assert _count_rates_and_audit(app) == (0, 0)
+    with app.app_context():
+        got = app._dynamo_table.query(
+            KeyConditionExpression=Key("PK").eq(K.client_pk(ghost)))["Items"]
+    assert got == []
+
+
 def test_missing_owners_and_wrong_ids_are_not_found(app, w):
     cases = [("project", _uid(), "demo", "Project 'demo' not found."),
              ("project", w.bpid, "demo", "Project 'demo' not found."),
@@ -391,13 +415,45 @@ def test_slug_and_actor_rules(app, w):
 
 
 def test_failed_audit_entry_leaves_no_rate(app, w, monkeypatch):
-    """All-or-nothing: the entry is built and refused AFTER the rate was staged."""
+    """A refused audit entry (before any write reaches the database) leaves no
+    rate: this proves the ORDER of the steps on both backends. The database-level
+    all-or-nothing is proven by the Postgres flush test below and, on DynamoDB,
+    by ``test_dynamo_audit_put_refused_is_a_logged_503``."""
     def boom(**kw):
         raise InvalidInput("simulated audit refusal")
     monkeypatch.setattr(AU, "new_entry", boom)
     with pytest.raises(InvalidInput):
         _create(app, "project", w.pid)
     assert _count_rates_and_audit(app) == (0, 0)
+
+
+@pytest.mark.postgres_only
+def test_postgres_audit_row_failing_at_commit_rolls_back_the_flushed_rate(
+        app, w, monkeypatch):
+    """Database-level all-or-nothing (reviewer P2): the rate row is FLUSHED, then
+    the audit row breaks a CHECK (``actor_sub`` may not contain ``#``) when the
+    commit flushes it. The transaction rolls back: no rate, no audit row."""
+    import dataclasses
+
+    from sqlalchemy.exc import IntegrityError
+
+    from app.extensions import db
+    st = app.storage
+    real = st._audit_add
+    flushed = {}
+
+    def bad_audit(entry, **kw):
+        db.session.flush()  # the rate row is now in the database transaction
+        flushed["rates"] = db.session.execute(
+            sa.text("SELECT count(*) FROM rates")).scalar_one()
+        real(dataclasses.replace(entry, actor_sub="bad#sub"), **kw)
+    monkeypatch.setattr(st, "_audit_add", bad_audit)
+    with pytest.raises(IntegrityError):
+        _create(app, "project", w.pid)
+    assert flushed == {"rates": 1}
+    assert _count_rates_and_audit(app) == (0, 0)
+    with app.app_context():
+        assert app.storage.list_rates(project="demo") == []  # session usable
 
 
 def _resolve(app, kind="tracked", at=None, **ids):
@@ -445,6 +501,12 @@ def test_effective_dating_and_corrections(app, w):
         hist = app.storage.list_rates(project="demo", scope_type="project",
                                       scope_id=w.pid, rate_kind="tracked")
     assert hist == [old, fix, new, future]
+    # Each adapter's indexed read agrees with the reference rule ``RT.newest``
+    # over the full history, at every boundary (reviewer P3).
+    for at in (T0 - timedelta(microseconds=1), T0, T0 + timedelta(days=1),
+               T0 + timedelta(days=30) - timedelta(microseconds=1),
+               T0 + timedelta(days=30), T0 + timedelta(days=365)):
+        assert _resolve(app, at=at) == RT.newest(hist, at), at
     assert _count_rates_and_audit(app) == (4, 4)
 
 

@@ -14,9 +14,10 @@ What lives here (no database code):
 * ``snapshot`` -- the audit snapshot, built from an explicit field allow-list
   (never the request body or the whole DTO);
 * ``chain`` -- the scopes to try, most specific first;
-* ``sort_rows`` / ``newest`` -- the one ordering both adapters return, so a
-  history read and "the rate in force at T" are identical on both backends
-  whatever the database collation.
+* ``sort_rows`` -- the one history order both adapters return, whatever the
+  database collation; ``newest`` -- the reference "rate in force at T" rule.
+  The adapters answer that with an indexed read instead, and the parity tests
+  check both adapters against ``newest``.
 
 A rate is INSERT-ONLY. Changing a rate is a new row with a later (or, to correct
 a mistake, an explicitly back-dated) ``effective_from``; nothing is ever
