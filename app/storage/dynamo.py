@@ -1838,13 +1838,14 @@ class DynamoBackend:
             raise Conflict(f"Epic '{data['key']}' already exists.")
         cid = CL.parse_override_client_id(data.get("client_id"))
         if cid:
+            # 6f8752fc: ANY explicit epic override needs billing, even one
+            # equal to the project's client (it would stop following a later
+            # project change). Before the META read: nothing to compare.
+            if not client_change_allowed:
+                raise CL.change_refused()
             meta = self._get(K.pk(slug), K.project_sk(), consistent=True)
             if meta is None:
                 raise NotFound(f"Project '{slug}' not found.")
-            # cb325a28: an epic created with its own client differing from the
-            # project's changes the client its tasks will be for.
-            if not client_change_allowed and cid != meta.get(CL.CLIENT_ATTR):
-                raise CL.change_refused()
         now = _now_iso()
         item = {
             "PK": K.pk(slug), "SK": K.epic_sk(data["key"]), "type": "epic",
@@ -1932,6 +1933,9 @@ class DynamoBackend:
                         else self._get(K.pk(slug), K.project_sk(), consistent=True))
                 if meta is None:
                     raise NotFound(f"Project '{slug}' not found.")
+                if gated and patch["client_id"] is not None:
+                    # 6f8752fc: setting ANY explicit override needs billing.
+                    raise CL.change_refused()
                 if gated:
                     # cb325a28: epic ?? project before vs after.
                     proj = meta.get(CL.CLIENT_ATTR)
@@ -3494,8 +3498,16 @@ class DynamoBackend:
         data = dict(data)
         tags = data.pop("tags", []) or []
         epic_key = data.pop("epic_key", None)
+        epic_item = None
         if epic_key:
-            self._epic_item(slug, epic_key)  # 404 if absent
+            # STRONG read (reliability, 6f8752fc): the billing gate below skips
+            # its snapshot when this item shows no override, which is safe only
+            # on a read that sees every committed epic PATCH. An eventually
+            # consistent read could miss an override a billing holder just set
+            # and let a caller without billing place a task under it.
+            epic_item = self._get(K.pk(slug), K.epic_sk(epic_key), consistent=True)
+            if epic_item is None:
+                raise NotFound(f"Epic '{epic_key}' not found.")
         key = data.get("key")
         if key:
             existing = self._query(
@@ -3528,25 +3540,34 @@ class DynamoBackend:
         # CLIENT-4: after the project, epic and key checks (their 404/409 win).
         cid = CL.parse_override_client_id(data.get("client_id"))
         checks = []
+        if not client_change_allowed:
+            # 6f8752fc (human decision 2026-11-20): ANY explicit override needs
+            # billing, even one equal to what the task would inherit; so does a
+            # placement whose effective client (epic ?? project) is not the
+            # project's own, which closes delete + re-create under another
+            # client's epic. A plain inherit-the-project create needs write.
+            if cid:
+                raise CL.change_refused()
+            # An epic with no override inherits the project's client by
+            # definition: no snapshot (reliability P3-2; ``epic_item`` above is a
+            # strong read, as Postgres's). Otherwise META and the epic from ONE
+            # snapshot (Postgres: one statement).
+            if epic_item is not None and epic_item.get(CL.CLIENT_ATTR):
+                snap = self._snapshot([(K.pk(slug), K.project_sk()),
+                                       (K.pk(slug), K.epic_sk(epic_key))])
+                if snap[0] is None:
+                    raise NotFound(f"Project '{slug}' not found.")
+                if (snap[1] or {}).get("type") != "epic":  # deleted since the 404
+                    raise NotFound(f"Epic '{epic_key}' not found.")
+                proj = snap[0].get(CL.CLIENT_ATTR)
+                if CL.effective_client_id(
+                        None, snap[1].get(CL.CLIENT_ATTR), proj) != proj:
+                    raise CL.change_refused()
         if cid:
             item[CL.CLIENT_ATTR] = cid
-            if client_change_allowed:
-                meta = self._get(K.pk(slug), K.project_sk(), consistent=True)
-                ep = None
-            else:
-                # cb325a28: placing a task under an epic is not a change; an
-                # explicit client differing from what it would inherit is. META
-                # and the epic from ONE snapshot.
-                snap = self._snapshot(
-                    [(K.pk(slug), K.project_sk())]
-                    + ([(K.pk(slug), K.epic_sk(epic_key))] if epic_key else []))
-                meta = snap[0]
-                ep = snap[1] if epic_key and (snap[1] or {}).get("type") == "epic" else None
+            meta = self._get(K.pk(slug), K.project_sk(), consistent=True)
             if meta is None:
                 raise NotFound(f"Project '{slug}' not found.")
-            if not client_change_allowed and cid != CL.effective_client_id(
-                    None, (ep or {}).get(CL.CLIENT_ATTR), meta.get(CL.CLIENT_ATTR)):
-                raise CL.change_refused()
             checks = self._override_checks(slug, cid, meta["public_id"])
         self._apply_task_gsi(item)
         # Write the task and its change entry all-or-nothing (UI-DELTA). The
@@ -3625,6 +3646,12 @@ class DynamoBackend:
                 if ek:
                     self._epic_item(slug, ek)
                 base["epic_key"] = ek
+            if (not client_change_allowed and "client_id" in data
+                    and CL.parse_override_client_id(data["client_id"]) is not None):
+                # 6f8752fc: setting ANY explicit override needs billing, even
+                # one equal to the inherited client or to the stored override.
+                # Parsed first: a malformed id is the 422, as on Postgres.
+                raise CL.change_refused()
             if not client_change_allowed and ("client_id" in data or "epic_key" in patch):
                 # cb325a28: task ?? epic ?? project before vs after. The task as
                 # read is pinned by the version-guarded Put; META and the epics

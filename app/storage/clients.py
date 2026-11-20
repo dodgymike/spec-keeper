@@ -154,10 +154,12 @@ def parse_override_client_id(v) -> str | None:
 
 
 #: cb325a28: the fixed 403 for a write that would change a task's effective client
-#: without billing on the project. Decided after the client id is parsed and
-#: before it is resolved through the attachment, on both backends.
+#: without billing on the project, or (6f8752fc) that sets any explicit task/epic
+#: override or creates a task whose effective client is not the project's. Decided
+#: after the client id is parsed and before it is resolved through the attachment,
+#: on both backends.
 CLIENT_CHANGE_NEEDS_BILLING = (
-    "Changing which client this work is for needs billing on this project "
+    "Setting or changing which client this work is for needs billing on this project "
     "(role manager, or billing: true).")
 
 
