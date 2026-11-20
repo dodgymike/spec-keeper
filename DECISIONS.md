@@ -4316,7 +4316,10 @@ Storage only (`rates`, revision `n8rates`, reservation `migration` = 8); the rou
   work's client.
 - **Resolution is "most specific scope that has a rate".** A task rate of 0 still beats a project rate. `None` means
   no rate anywhere in the chain: 0 for `status:<s>` and `agent` (H7, H8). The caller supplies the chain (task, epic,
-  effective client), and nothing checks that the client is attached.
+  effective client). A `client_id` not attached to the project is `InvalidInput` (`rates.RATE_CLIENT_NOT_ATTACHED`,
+  security gate P2), so one project's pricing never reads another client's rates; nothing checks that the task or
+  epic still exists. The first hit wins even if its currency is not the priced work's client's: whether to fall
+  through instead is an open H7 question for a human.
 - **Append-only, enforced where each backend can.** Neither adapter has an update or delete method. Postgres has a
   `trg_rates_append_only` trigger, the same rule as `audit_log`'s: only the project cascade may delete a row. On
   DynamoDB the backstop is `attribute_not_exists(PK)` plus code review. A project delete takes its rates on both
