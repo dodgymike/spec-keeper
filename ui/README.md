@@ -205,7 +205,10 @@ narrow screens (480px and below) the modal is full-screen.
 
 ### Boards view
 
-"Boards" in the header opens `/boards`, a list of your projects. Pick one to open
+"Boards" in the header nav sits between Projects and Coordination and is
+highlighted on `/boards` and `/boards/<slug>` (BOARDUI-8,
+`src/components/AppLayout.test.tsx`). It opens `/boards`, a list of your
+projects. Pick one to open
 `/boards/<slug>`: its tasks as columns Created (`todo`) -> In progress ->
 Blocked -> Deferred -> Done, with "Show closed (n)" adding a Closed column
 (BOARDUI-7, `DECISIONS.md` Q3). It reuses `StatusBoard` and the task-detail

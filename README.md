@@ -158,6 +158,11 @@ same HA-7 guards) plus, for preview/redeem, the single-use-token semantics descr
 - **Jira sync** — optional push-only integration; creates Jira issues on task creation, transitions
   to Done on task completion. Per-project config with Fernet-encrypted API tokens, transition cache,
   and a manual retry endpoint for failures.
+- **Web dashboard** (`ui/`, a React SPA) — projects, epics and tasks, activity, progress charts,
+  coordination (leases and locks), and **Boards** (header nav): `/boards` lists projects;
+  `/boards/<slug>` shows one project's tasks as status columns. Writers move cards by drag and
+  drop or the "Move to…" button (the UI hides these controls from readers; the server enforces
+  every write). See `ui/README.md` → "Boards view".
 - **Alembic migrations**, **OpenAPI 3** + Swagger UI, **Docker** compose, and a **scheduled daily
   backup** (`scripts/backup.sh` via a launchd LaunchAgent).
 

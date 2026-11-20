@@ -10729,3 +10729,29 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
   - Same file, "Configuration" `TIMER_MAX_HOURS` row: "(later) the reap-timers job" becomes "by `flask reap-timers`".
   - `AGENTS_API.md`, pre-existing timers (H10) list, the "A task leaving `in_progress` ..." bullet: added "reads show
     it capped at once, and the next start, a stop, or an operator's `flask reap-timers` run ... stores the close".
+
+## 2026-11-20 — BOARDUI-8 (ce3da687): Boards nav and routes (feature-runner, wave 13 UI lane)
+
+- Task: ce3da687-7bef-45b9-926c-8a57a800ec4d. Branch `agent/boardui-8-boards-nav` from main `d052191`. spec-keeper
+  flipped it blocked -> todo (BOARDUI-7 d5821fdd done) and set it in_progress for feature-runner.
+- Finding: BOARDUI-7 (769963f) had already added both routes (`ui/src/App.tsx` `/boards`, `/boards/:slug`) and the
+  "Boards" NavLink (`ui/src/components/AppLayout.tsx`). The only unmet acceptance item was "README dashboard section
+  mentions it": `README.md` had no dashboard entry at all. So there is no route or nav source change; the task is
+  made provable by a test instead.
+- Change: `ui/src/components/AppLayout.test.tsx` (new, SSR): Boards sits between Projects and Coordination, is active
+  with `aria-current="page"` on `/boards` and `/boards/alpha`, Projects is not active on a board, and both routes
+  render the Boards pages. Mutation-checked: renaming the NavLink target, renaming the `:slug` route, and forcing
+  Projects active each fail it. `AppLayout.css`: `.app-layout__link:focus-visible` uses the accent outline
+  (ui-reviewer F3).
+- Implementer and test-engineer steps were done by feature-runner (a two-line docs task plus one test file);
+  documentation step likewise (README lines below). Independent gates were spawned, not self-performed.
+- Chain: reviewer APPROVE (P2: order-dependent negative regex; ui/README bookkeeping in prose), security APPROVE
+  (P2: say the UI gate is cosmetic in README), ui-reviewer APPROVE (Playwright at 375/768/1280 light+dark: no
+  horizontal scroll, aria-current on both board routes, contrast >= 5.6:1; copy fixes; F1-F3). All P2s and F3 applied;
+  final edit re-verified by all three gates.
+- Tests: `npx vitest run` 22 files / 505 tests green (500 on main + 5 new); `tsc --noEmit` clean; `npm run build` clean.
+- Follow-ups (filed by spec-keeper): project page <-> board links (F1); Projects nav not active on `/projects/*` (F2).
+- Consumer surface: `README.md`, pre-existing "## What's included" list: added the bullet "**Web dashboard** (`ui/`, a
+  React SPA) — ... and **Boards** (header nav): `/boards` lists projects; `/boards/<slug>` shows one project's tasks as
+  status columns ..."; `ui/README.md`, pre-existing "### Boards view": its first sentence now reads ""Boards" in the
+  header nav sits between Projects and Coordination and is highlighted on `/boards` and `/boards/<slug>` ...".
