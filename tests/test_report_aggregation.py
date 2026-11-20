@@ -517,7 +517,8 @@ def test_dynamo_task_missing_from_gsi1_is_reread_by_key(app, world):
     # Simulate GSI1 lag: the task is in no status partition.
     app._dynamo_table.update_item(Key={"PK": K.pk(SLUG), "SK": K.task_sk(b)},
                                   UpdateExpression="REMOVE GSI1PK, GSI1SK")
-    (r,) = _report(app, include={"tracked"})
+    # A status report, so step 2 really runs and misses it (061273c8).
+    (r,) = [x for x in _report(app, include=RP.KINDS) if x.kind == "tracked"]
     assert (r.task_exists, r.task_client_id) == (True, world["c3"])
 
 
@@ -548,3 +549,109 @@ def test_build_keeps_intervals_when_the_task_has_no_open_slice():
                     tasks=[t], entries=[], intervals=[iv], start=START, end=END,
                     now=NOW, include=RP.KINDS)
     assert [(r.start, r.end) for r in rows] == [(d(2, 0), d(3, 0))]
+
+
+# --------------------------------------------------------------------------- #
+# 061273c8: only the tasks a report needs are read
+# --------------------------------------------------------------------------- #
+def _finish(client, task):
+    r = client.post(f"/api/v1/projects/{SLUG}/tasks/{task}/status",
+                    json={"status": "done"})
+    assert r.status_code == 200, r.get_json()
+
+
+def test_finished_tasks_are_read_only_when_named(app, world, client):
+    """A finished task with nothing in range costs no read; one that an
+    in-range entry names is read by key and attributed as before."""
+    a, b = world["a"], world["b"]
+    extra = [_task(client) for _ in range(3)]
+    for t in extra:
+        _finish(client, t)
+    _entry(app, b, S1, d(2, 9), d(2, 10))
+    _finish(client, b)
+    budget = RP.Budget()
+    rows = _report(app, budget=budget)
+    # 1 epic + 1 open task (a) + 1 entry + b read by key; never the 3 extras.
+    assert budget.used == 4
+    (r,) = [x for x in rows if x.kind == "tracked"]
+    assert (r.task_pubid, r.task_exists, r.task_client_id) == (b, True, world["c3"])
+
+
+def test_tracked_only_report_reads_no_open_task_partition(app, world):
+    a = world["a"]
+    _entry(app, a, S1, d(2, 9), d(2, 10))
+    budget = RP.Budget()
+    (r,) = _report(app, include={"tracked"}, budget=budget)
+    assert budget.used == 3          # 1 epic + 1 entry + a by key
+    assert (r.task_exists, r.epic_key, r.epic_client_id) == (True, "E1", world["c2"])
+
+
+def test_time_in_a_terminal_status_is_not_reported(app, world, client):
+    """Neither a finished task's open slice nor a closed terminal interval
+    (one closed by a later reopen) is reported; its earlier work is."""
+    a = world["a"]
+    _interval(app, a, "in_progress", d(2, 0), d(2, 4), version=1)
+    _interval(app, a, "done", d(2, 4), d(3, 0), version=2)
+    _finish(client, a)
+    _set_clock(app, a, d(4, 0))
+    rows = [(r.status, r.start, r.end, r.open) for r in _report(app, include={"status"})
+            if r.task_pubid == a]
+    assert rows == [("in_progress", d(2, 0), d(2, 4), False)]
+    assert RP.TERMINAL_STATUSES == {"done", "superseded", "cancelled"}
+
+
+def test_by_key_reads_rereads_a_task_that_moved_since_step_2():
+    """The shared step-5 key set: named tasks step 2 missed, plus a step-2
+    task the torn-read rule would fire on. With the current row the closed
+    interval is kept; with only the stale row it was lost (data-reviewer P1)."""
+    t0, t1 = d(2, 0), d(2, 4)
+    stale = RP.TaskSrc("t", None, None, "in_progress", t0, 50)
+    fresh = RP.TaskSrc("t", None, None, "done", t1, 51)
+    iv = RP.IntervalSrc("t", None, "in_progress", t0, t1, 50)
+    done_iv = RP.IntervalSrc("u", None, "done", t0, t1, 1)
+    e = RP.EntrySrc("e", "v", S1, t0, t1)
+    assert RP.by_key_reads([stale], [e], [iv, done_iv]) == ["t", "v"]
+    assert RP.by_key_reads([fresh], [], [iv]) == []
+    kw = dict(project_client_id=None, epic_clients={}, epic_keys=set(), entries=[],
+              intervals=[iv], start=START, end=END, now=NOW, include={"status"})
+    rows = RP.build("p", tasks=[stale, fresh], **kw)
+    assert [(r.status, r.start, r.end, r.open) for r in rows] == [
+        ("in_progress", t0, t1, False)]
+    rows = RP.build("p", tasks=[stale], **kw)   # without the re-read
+    assert [(r.status, r.start, r.end, r.open) for r in rows] == [
+        ("in_progress", t0, NOW, True)]
+
+
+def test_dynamo_stale_gsi1_copy_after_a_move_to_done_keeps_the_closed_slice(
+        app, world, client, monkeypatch):
+    """GSI1 still shows a task that just moved into ``done`` in its old
+    partition. The interval its move closed is reported, not an open slice
+    to now: the same answer Postgres gives (data-reviewer P1, 061273c8)."""
+    if app._backend != "dynamodb":
+        pytest.skip("DynamoDB GSI1 lag")
+    a = world["a"]
+    _finish(client, a)
+    _set_clock(app, a, d(2, 4))
+    _set_version(app, a, HISTORY + 1)
+    _interval(app, a, "in_progress", d(2, 0), d(2, 4), version=HISTORY)
+    stale = {"type": "task", "public_id": a, "status": "in_progress",
+             "epic_key": "E1", "status_entered_at": K.interval_ts(d(2, 0)),
+             "status_entered_status": "in_progress", "version": HISTORY}
+    # Patch the CLASS, never the session-scoped instance: undoing an instance
+    # patch leaves the bound method behind as an instance attribute, which
+    # then shadows every later class-level patch (test_reservation_seed).
+    cls = type(app.storage)
+    real = cls._query
+    ip = K.gsi1_status_pk(SLUG, "in_progress")
+
+    def lagging(self, **kw):
+        rows = real(self, **kw)
+        cond = kw.get("KeyConditionExpression")
+        if kw.get("IndexName") == K.GSI1 and ip in repr(getattr(cond, "_values", "")):
+            rows = [*rows, dict(stale)]
+        return rows
+
+    monkeypatch.setattr(cls, "_query", lagging)
+    rows = [(r.status, r.start, r.end, r.open, r.epic_key)
+            for r in _report(app, include={"status"}) if r.task_pubid == a]
+    assert rows == [("in_progress", d(2, 0), d(2, 4), False, "E1")]

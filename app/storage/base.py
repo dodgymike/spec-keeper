@@ -914,7 +914,11 @@ class StorageBackend(Protocol):
     # (422) is raised, never a partial list. DynamoDB keeps only items of the
     # right ``type`` whose ``project_public_id`` matches META (time entries,
     # intervals, deleted-task records), as the other readers do. A deleted
-    # task is attributed from its deleted-task record (step 6, faffc225). The result is eventually
+    # task is attributed from its deleted-task record (step 6, faffc225).
+    # Task reads (061273c8): only the NON-terminal tasks, and only for a
+    # status report (they carry the open slices); every other task a tuple
+    # needs is read by key. So the read is bounded by a project's open work,
+    # never its history, and time in a terminal status is never reported. The result is eventually
     # consistent; open slices are provisional and invoicing prices closed
     # slices only.
     # MONEY-ADJACENT (H1, ACCESS-11, H3): tracked tuples are per-person time.

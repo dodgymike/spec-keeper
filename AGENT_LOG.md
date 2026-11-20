@@ -11154,3 +11154,44 @@ spec-keeper also posted the 6f8752fc and 3a39d3a6 decision notes as plain notes:
   `totals(by=client)`), `75df6bc4` (P2, backfill records from the change log), `e6d1f270` (P2, DynamoDB import keeps an
   `epic_key` naming no epic), `7b3e3024` (P3, `deleted_tasks.client_id` index), `96fae5f1` (P3, a `gone_missing` log
   line).
+
+## 2026-11-20 — feature-runner (wave 14, storage lane C): 061273c8 reports read only the tasks they need (BILLING-5 design)
+
+- **Task.** `061273c8-9b2b-4d77-a12c-d456dfeffa12` (P1, blocks BILLING-5). Branch `agent/report-referenced-tasks-061273c8`,
+  stacked on `agent/deleted-task-client-faffc225`.
+- **Decision.** Time in a terminal status is not reported, neither the open slice nor closed intervals. Step 2 reads
+  only non-terminal tasks, and only for a status report; every other task goes through the by-key step 5. See the
+  DECISIONS.md entry.
+- **Change.** `app/storage/report.py`: `TERMINAL_STATUSES`, the build filters, the step 2/5 text and the 422 text.
+  `postgres.py`/`dynamo.py` step 2. Contract text in `base.py` and `dto.py`. No schema change, no migration, nothing
+  reserved.
+- **Consumer surface.** No HTTP route serves report tuples yet (`AGENTS_API.md` still says "No money, time, report or
+  portal route exists yet"). Their consumer is BILLING-5, through the existing `ReportTupleDTO` docstring (it gains
+  "`status` is never a terminal one") and the base.py "report tuples (BILLING-4)" contract block (it gains the
+  task-read rule). The documentation gate found no other consumer text describing reports.
+- **Tests.** Both backends (`TEST_BACKENDS=postgres,dynamodb`, DynamoDB Local `-inMemory -sharedDb` on 127.0.0.1,
+  per-run database), on `9229e6a`: report-aggregation/deleted-tasks/client-cascade/clients-parity/
+  status-intervals-schema/timers-storage/single-head **424 passed, 77 skipped, 0 failed**. The new DynamoDB stale-GSI1
+  test ran on DynamoDB.
+- **Pre-existing failure found, not caused here.** `tests/test_client_cascade.py::test_postgres_detach_committed_after_resolution_is_the_same_422`
+  fails ×4 when `tests/test_clients_parity.py` runs before it. Reproduced identically on pristine `main` @ `98fbcb7`.
+  Each file passes alone and in the default order. Filed as `a34d905c`.
+- **Gates.** First round: reviewer, security, reliability-reviewer and performance-reviewer APPROVE; data-reviewer
+  CHANGES-REQUESTED. Its P1 was a parity break this task introduced. On DynamoDB, a stale GSI1 copy of a task that has
+  just moved into a terminal status (a partition no longer read) made the torn-read rule drop the closed interval
+  invoicing prices, while Postgres kept it. Fixed with the shared `report.by_key_reads`: step 5 re-reads by key every
+  step-2 task that moved since step 2, on both backends. Also folded in: positive `IN` on Postgres (performance);
+  terminal intervals no longer feed the by-key set (reviewer, performance); `REPORTED_STATUSES` (data); the GSI1-lag
+  test now runs step 2 (data); corrected gap and budget wording (reliability, data). All five then re-verified the
+  final diff: APPROVE ×5. performance-reviewer's and reviewer's last condition, the report.py step-2 docstring saying
+  `IN`, not `NOT IN`, was applied after their verdicts. It is docstring-only.
+- **Follow-ups filed.** `8fe06c93` (P2, HUMAN DECISION: terminal statuses can never be priced under H7, per security),
+  `9ab25b49` (P2, a task deleted after step 2 keeps its stale row; per data and reliability, and it predates this
+  task), `f0c2c3d7` (P2, overall deadline on the by-key reads), `250161ee` (P3, measure then maybe parallelise the
+  BatchGets), `b2bf1030` (P3, eventual-first by-key reads), `a34d905c` (P2, the order-dependent cascade test).
+- **Full-suite catch after commit (fixed in this commit).** The full stack run on both backends gave 3598 passed and
+  1 failed: `test_reservation_seed.py::test_dynamo_autoseed_reads_use_consistent_read[dynamodb]`. The cause was the
+  new stale-GSI1 test. It monkeypatched `_query` on the session-scoped storage INSTANCE, and undoing that leaves the
+  bound method behind as an instance attribute, which shadows later class-level patches. The test now patches the
+  class. Other tests patch other methods on the instance the same way; that is pre-existing and not changed here.
+  The test-only fix was re-verified by all five gates (see the completion note).

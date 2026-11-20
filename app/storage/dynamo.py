@@ -2477,10 +2477,14 @@ class DynamoBackend:
             epic_keys.add(r["key"])
             if r.get(CL.CLIENT_ATTR):
                 epic_clients[r["key"]] = str(r[CL.CLIENT_ATTR])
-        # 2. Tasks through their GSI1 status partitions: task items only,
-        # never the notes/commits/relations that share the TASK# prefix.
+        # 2. Open-slice tasks through their NON-terminal GSI1 status
+        # partitions (status reports only): task items only, never the
+        # notes/commits/relations that share the TASK# prefix. Every other
+        # task is read by key in step 5.
         tasks = []
         for st in TaskStatus:
+            if RP.KIND_STATUS not in inc or st.value in RP.TERMINAL_STATUSES:
+                continue
             for r in bounded(
                     IndexName=K.GSI1,
                     KeyConditionExpression=Key("GSI1PK").eq(K.gsi1_status_pk(slug, st.value)),
@@ -2529,10 +2533,13 @@ class DynamoBackend:
                          for r in rows
                          if r.get("type") == "status_interval"
                          and r.get("project_public_id") == pid]
-        # 5. Tasks the reads name that GSI1 did not return: re-read by key.
+        # 5. By key, the SHARED key set (RP.by_key_reads): tasks the reads
+        # name that GSI1 did not return (finished, mid-move, created since, or
+        # a tracked-only report) and step-2 tasks that moved since step 2,
+        # whose GSI1 copy may be stale (data-reviewer P1, 061273c8).
         have = {t.task_pubid for t in tasks}
-        missing = {x.task_pubid for x in (*entries, *intervals)
-                   if x.task_pubid not in have and SC.is_trackable(x.task_pubid)}
+        missing = {p for p in RP.by_key_reads(tasks, entries, intervals)
+                   if SC.is_trackable(p)}
         gone = []
         if missing:
             tasks.extend(self._rpt_tasks_by_key(slug, missing, budget))

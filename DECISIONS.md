@@ -4463,3 +4463,38 @@ entry and interval at write time, or refuse to delete a task with un-invoiced en
   `Revises:` line and the rollback `alembic stamp n8rates` line. `tests/test_migrations_single_head.py` guards it.
 - **9be0e876 folded in.** `ReportTupleDTO.effective_client_id` now calls `clients.effective_client_id`, the one
   implementation of the cascade.
+
+## 2026-11-20 — 061273c8 (BILLING-5 design): reports read open tasks plus the tasks they name; terminal-status time is not reported
+
+**Context.** Every `report_tuples` call read ALL of a project's tasks, so the task read was the latency floor and a
+project with about 20k tasks (`MAX_SOURCE_ITEMS`) could never be reported on, whatever the range. The task asked
+whether terminal-status open intervals belong in reports, and set the target: read only the tasks that in-range
+entries and intervals reference, plus tasks with an open slice overlapping the range.
+
+**Decision.**
+- **Time in a terminal status (`done`, `superseded`, `cancelled`) is not reported: neither the open slice nor a closed
+  interval** (`report.TERMINAL_STATUSES`). Time spent finished is not work, and no rate card should price it. Dropping
+  only the OPEN slice would make a past range unstable: reopening a task months later closes its `done` interval, and
+  every re-run of the old range would then gain that whole interval. Dropping both keeps a range's answer fixed by
+  what happened in it.
+- **Step 2 reads only NON-terminal tasks, and only for a status report.** Those are exactly the tasks that can have a
+  reported open slice. They are read BEFORE the intervals, so the torn-read rule keeps its snapshot. Every other task a
+  tuple needs (finished, created since, or any task of a tracked-only report) is read by key in step 5, which already
+  existed for GSI1 misses. On a typical board most tasks are finished, so the task read now scales with open work, not
+  history.
+- **No `status_entered_at < end` filter** in step 2, although it would match the target's "overlapping the range" more
+  tightly. On DynamoDB it would be a string-compare FilterExpression on a stored clock whose format an import or older
+  writer may not match. A miss there silently drops an open slice, while an extra open task only costs a read. Both
+  backends count the same rows either way.
+- **Moved tasks are re-read (data-reviewer P1).** A step-2 task that has moved since step 2 is re-read by key in step 5
+  (`report.by_key_reads`, shared by both backends), so the current row wins. The case is a reported interval that the
+  torn-read rule would otherwise drop. Without it, a DynamoDB GSI1 copy that is stale after a move into a terminal
+  status (that partition is no longer read) dropped the closed interval invoicing prices, while Postgres kept it: a
+  parity break. Postgres takes the same re-read, so the two backends read the same keys.
+- **Known gaps (documented in report.py step 5).** A transition landing between steps 4 and 5 can leave one closed
+  slice in neither place. A finished task reopened after step 2 (or one whose reopen GSI1 has not indexed yet), with
+  nothing in range naming it, shows no open slice for that run. A re-run recovers both. Open slices are provisional.
+- An interval with a status that is not a `TaskStatus` (only a DynamoDB import could store one) is not reported either
+  (`report.REPORTED_STATUSES`), matching the Postgres enum. Postgres step 2 uses a positive `IN` of the reported
+  statuses, so `ix_tasks_claim` serves it as index ranges.
+- The 422 `ReportTooLarge` message no longer says every task is read.

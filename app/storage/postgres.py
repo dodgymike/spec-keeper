@@ -395,6 +395,12 @@ def _chain_run_dto(r: ChainRun) -> ChainRunDTO:
 # --------------------------------------------------------------------------- #
 # Adapter
 # --------------------------------------------------------------------------- #
+#: Report step 2 (061273c8): the statuses whose tasks can carry a reported
+#: open slice. A positive IN so ``ix_tasks_claim (project_id, status, ...)``
+#: serves it as index ranges (a NOT IN would filter every heap row).
+_REPORTED_TASK_STATUSES = tuple(s for s in TaskStatus if s not in TERMINAL_STATUSES)
+
+
 class PostgresBackend:
     """The reference ``StorageBackend`` over Flask-SQLAlchemy's ``db.session``."""
 
@@ -2804,9 +2810,10 @@ class PostgresBackend:
             epic_keys.add(key)
             if cid is not None:
                 epic_clients[key] = str(cid)
-        # 2. Tasks: the snapshot. The epic hop is pinned to the task's own
-        # project (models.ProjectClient).
-        tasks = [RP.TaskSrc(
+        # 2. Open-slice tasks (non-terminal; status reports only): the
+        # snapshot. The epic hop is pinned to the task's own project
+        # (models.ProjectClient). Every other task is read by key in step 5.
+        tasks = [] if RP.KIND_STATUS not in inc else [RP.TaskSrc(
             task_pubid=str(r[0]), epic_key=r[1],
             client_id=str(r[2]) if r[2] is not None else None,
             status=TaskStatus(r[3]).value,
@@ -2819,7 +2826,8 @@ class PostgresBackend:
             .outerjoin(Epic, sa.and_(Epic.id == Task.epic_id,
                                      Epic.project_id == Task.project_id))
             .outerjoin(Client, Client.id == Task.client_id)
-            .where(Task.project_id == project.id).order_by(Task.id))]
+            .where(Task.project_id == project.id,
+                   Task.status.in_(_REPORTED_TASK_STATUSES)).order_by(Task.id))]
         # 3. Entries by start time.
         entries: list = []
         if RP.KIND_TRACKED in inc:
@@ -2849,11 +2857,11 @@ class PostgresBackend:
                                     StatusInterval.left_at >= start,
                                     StatusInterval.entered_at < end)
                              .order_by(StatusInterval.left_at, StatusInterval.id))]
-        # 5. Tasks the reads name that the task read did not see (created
-        # since): re-read by key, as DynamoDB does for GSI1 misses (parity).
+        # 5. By key, the SHARED key set (RP.by_key_reads): tasks the reads
+        # name that step 2 did not see (finished, created since, or a
+        # tracked-only report) and step-2 tasks that moved since step 2.
         have = {t.task_pubid for t in tasks}
-        missing = sorted({x.task_pubid for x in (*entries, *intervals)
-                          if x.task_pubid not in have})
+        missing = RP.by_key_reads(tasks, entries, intervals)
         for i in range(0, len(missing), 100):
             tasks.extend(RP.TaskSrc(
                 task_pubid=str(r[0]), epic_key=r[1],
@@ -2873,7 +2881,7 @@ class PostgresBackend:
                 .order_by(Task.id)))
         # 6. Still missing: deleted. What each was attributed to (faffc225).
         have = {t.task_pubid for t in tasks}
-        dead = [p for p in missing if p not in have]
+        dead = [p for p in missing if p not in have]  # a moved task is in have
         gone: dict = {}
         for i in range(0, len(dead), 100):
             for r in bounded(

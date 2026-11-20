@@ -287,7 +287,10 @@ class ReportTupleDTO:
     ``kind`` is ``"tracked"`` (a person's time entry; ``principal_sub`` set,
     ``status`` ``None``) or ``"status"`` (a task's time in ``status``;
     ``principal_sub`` always ``None``: time-in-status is the task's, not a
-    person's). ``start``/``end`` are aware UTC, already clipped to the report
+    person's). ``status`` is never a terminal one (``done``, ``superseded``,
+    ``cancelled``): time spent finished is not reported, open or closed
+    (``report.TERMINAL_STATUSES``, task 061273c8).
+    ``start``/``end`` are aware UTC, already clipped to the report
     range ``[start, end)``; ``seconds`` is that span in whole seconds (floored
     once per slice, never 0). One tuple per source item (time entry, closed
     interval, or the task's open interval), so later code can price each slice
