@@ -420,3 +420,32 @@ def test_dynamo_task_missing_from_gsi1_is_reread_by_key(app, world):
                                   UpdateExpression="REMOVE GSI1PK, GSI1SK")
     (r,) = _report(app, include={"tracked"})
     assert (r.task_exists, r.task_client_id) == (True, world["c3"])
+
+
+def test_recreated_task_keeps_its_history(app, world):
+    """Delete, then re-import under the same public id: the task restarts at
+    version 1, below its surviving intervals' task_version. Its history (entered
+    before the new clock) must still count; only an interval that entered at the
+    new clock (a transition after the read) is inside the open slice."""
+    a = world["a"]
+    _set_version(app, a, 1)
+    _set_clock(app, a, d(5, 0))
+    _interval(app, a, "todo", d(2, 0), d(3, 0), version=1)
+    _interval(app, a, "blocked", d(3, 0), d(4, 0), version=2)
+    _interval(app, a, "todo", d(5, 0), d(5, 1), version=3)   # after the read
+    rows = _report(app, include={"status"})
+    assert [(r.status, r.start, r.end, r.open) for r in rows] == [
+        ("todo", d(2, 0), d(3, 0), False),
+        ("blocked", d(3, 0), d(4, 0), False),
+        ("todo", d(5, 0), NOW, True),
+    ]
+
+
+def test_build_keeps_intervals_when_the_task_has_no_open_slice():
+    # No clock on the task as read: nothing covers a later interval, keep it.
+    t = RP.TaskSrc("t", None, None, "todo", None, 1)
+    iv = RP.IntervalSrc("t", None, "todo", d(2, 0), d(3, 0), 1)
+    rows = RP.build("p", project_client_id=None, epic_clients={}, epic_keys=set(),
+                    tasks=[t], entries=[], intervals=[iv], start=START, end=END,
+                    now=NOW, include=RP.KINDS)
+    assert [(r.start, r.end) for r in rows] == [(d(2, 0), d(3, 0))]

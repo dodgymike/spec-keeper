@@ -2014,7 +2014,9 @@ class DynamoBackend:
         keys = [{"PK": K.pk(slug), "SK": K.task_sk(p)} for p in sorted(pubids)]
         for i in range(0, len(keys), 100):
             pending = keys[i:i + 100]
-            for _ in range(self._RPT_BATCH_ATTEMPTS):
+            for attempt in range(self._RPT_BATCH_ATTEMPTS):
+                if attempt:  # UnprocessedKeys: back off (capped, jittered)
+                    time.sleep(random.uniform(0, min(1.0, 0.05 * 2 ** attempt)))
                 try:
                     resp = self._resource.batch_get_item(RequestItems={
                         self.table_name: {

@@ -2444,6 +2444,28 @@ class PostgresBackend:
                                     StatusInterval.left_at >= start,
                                     StatusInterval.entered_at < end)
                              .order_by(StatusInterval.left_at, StatusInterval.id))]
+        # 5. Tasks the reads name that the task read did not see (created
+        # since): re-read by key, as DynamoDB does for GSI1 misses (parity).
+        have = {t.task_pubid for t in tasks}
+        missing = sorted({x.task_pubid for x in (*entries, *intervals)
+                          if x.task_pubid not in have})
+        for i in range(0, len(missing), 100):
+            tasks.extend(RP.TaskSrc(
+                task_pubid=str(r[0]), epic_key=r[1],
+                client_id=str(r[2]) if r[2] is not None else None,
+                status=TaskStatus(r[3]).value,
+                open_since=SC.read_clock(r[3], r[4], r[5], None)[0],
+                version=int(r[6]),
+            ) for r in bounded(
+                sa.select(Task.public_id, Epic.key, Client.public_id, Task.status,
+                          Task.status_entered_at, Task.status_entered_status,
+                          Task.version)
+                .outerjoin(Epic, sa.and_(Epic.id == Task.epic_id,
+                                         Epic.project_id == Task.project_id))
+                .outerjoin(Client, Client.id == Task.client_id)
+                .where(Task.project_id == project.id,
+                       Task.public_id.in_(missing[i:i + 100]))
+                .order_by(Task.id)))
         return RP.build(slug,
                         project_client_id=str(project_client) if project_client else None,
                         epic_clients=epic_clients, epic_keys=epic_keys, tasks=tasks,

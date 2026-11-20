@@ -33,26 +33,35 @@ this ORDER:
    and a ``FilterExpression`` on ``entered_at``). There is no maximum interval
    length, so ``left_at`` has no upper bound; the filter keeps an old, narrow
    report from parsing and counting every interval closed since.
-5. DynamoDB only: tasks the entries/intervals name that the (eventually
-   consistent) GSI1 read did not return are re-read by key with
-   ``ConsistentRead``, so a task mid-move is never mistaken for a deleted one.
-   Postgres never misses one.
+5. Tasks the entries/intervals name that the task read did not return are
+   re-read by key (DynamoDB ``BatchGetItem`` with ``ConsistentRead``; Postgres
+   one ``public_id IN`` select), so a task mid-move on GSI1, or created after
+   the task read, is never mistaken for a deleted one. Known narrow gap: such
+   a task is read AFTER the intervals, so a transition landing between the two
+   reads can leave one closed slice in neither place for that run (a re-run
+   recovers it).
 
 Never a Scan. Every row a bounded read returns counts toward the ``Budget``
 (default ``MAX_SOURCE_ITEMS``): epics, tasks, entries and overlapping
-intervals. Past it the read stops and ``ReportTooLarge`` (422) is raised, never
-a partial result. Both backends count the same rows, except that DynamoDB also
-counts a stranded or wrong-type item it then discards (after an interrupted
-``delete_project``): it can 422 a hair earlier, never return a different total.
+intervals, plus tasks found by the step-5 re-read. Past it the read stops and
+``ReportTooLarge`` (422) is raised, never a partial result. Both backends count
+the same rows, except that DynamoDB also counts a stranded or wrong-type item
+it then discards (after an interrupted ``delete_project``) and a task GSI1
+returns from two status partitions mid-move: it can 422 a hair earlier, never
+return a different total.
 
 Consistency. The reads have no shared snapshot (Postgres READ COMMITTED
 statements; DynamoDB GSI reads are eventually consistent). The task read is
 the snapshot: a closed interval whose ``task_version`` is ``>=`` the task's
-read ``version`` was written by a transition AFTER that read, and its time is
-already inside the task's open slice, so ``build`` drops it rather than count
-it twice. Open slices (``open=True``) are provisional by definition: invoicing
-must price closed slices only and re-run, never trust one read of a moving
-board.
+read ``version`` AND which entered at or after the task's ``open_since`` was
+written by a transition AFTER that read, and its time is already inside the
+task's open slice, so ``build`` drops it rather than count it twice. Both
+conditions are needed: a task deleted and re-created under its old public id
+(an import) restarts at version 1, and its surviving history (entered before
+the new clock) must still count. Open slices (``open=True``) are provisional
+by definition: invoicing must price closed slices only, over a range that ends
+at or before ``now`` (a finished entry may end up to 60 s in the future and is
+cut at ``now``), and re-run, never trust one read of a moving board.
 """
 from __future__ import annotations
 
@@ -262,7 +271,9 @@ def build(slug: str, *, project_client_id: str | None,
     if KIND_STATUS in include:
         for iv in intervals:
             t = by_task.get(iv.task_pubid)
-            if t is not None and iv.task_version >= t.version:
+            if (t is not None and t.open_since is not None
+                    and iv.task_version >= t.version
+                    and iv.entered_at >= t.open_since):
                 continue  # closed after the task was read: inside its open slice
             emit(KIND_STATUS, iv.task_pubid, iv.epic_key, None, iv.status,
                  iv.entered_at, iv.left_at, False)
