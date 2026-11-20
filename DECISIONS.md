@@ -4017,7 +4017,7 @@ lives in `app/storage/report.py`, so the adapters only read. Decisions that shar
 - **Effective client without CLIENT-4.** Tuples carry the RAW task/epic/project client overrides as stored at read
   time plus `effective_client_id` (`task ?? epic ?? project`). Attribution is current-state, not as-of. A deleted
   task's slices carry `task_exists=False` and lose the task's override; BILLING-5 must not price them against a
-  client until that is fixed (follow-up). An `epic_key` naming no epic reads as `None` on both backends.
+  client until that is fixed (follow-up faffc225-1914-4076-8749-902573a4f599, blocks BILLING-5). An `epic_key` naming no epic reads as `None` on both backends.
 - **The read bound is CPU, not memory.** `MAX_SOURCE_ITEMS = 20_000` matched rows (epics + tasks + entries +
   overlapping intervals), not §8.2's 200k: at 512 MB (~0.29 vCPU) botocore parses ~214 µs/item (performance-reviewer,
   measured), so 50k would time out before it could 422. Past the bound: `ReportTooLarge` (422), never a partial
@@ -4027,8 +4027,8 @@ lives in `app/storage/report.py`, so the adapters only read. Decisions that shar
   as STATUSLOG-1 chose; the `entered_at` filter keeps old narrow reports cheap); tasks through the GSI1 status
   partitions on DynamoDB (task items only, not notes). Every report still reads all of a project's tasks.
 - **Known limit: entries longer than the lookback.** A finished entry (hand-entered, or stretched by PATCH) that
-  started before the lookback is not read and is undercounted. A write-side span cap is filed and blocks BILLING-5
-  from billing.
+  started before the lookback is not read and is undercounted. A write-side span cap is filed (0a1b557d-d805-4a5a-b467-afd02bc54131) and
+  blocks BILLING-5 from billing.
 - **Torn reads are resolved in shared code.** The task read is the snapshot: a closed interval with `task_version >=`
   the task's read version is dropped (its time is inside the open slice). Intervals are read last, `ConsistentRead`
   on DynamoDB; tasks GSI1 missed are re-read by key, consistently. The result is still eventually consistent: open
