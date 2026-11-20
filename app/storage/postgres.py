@@ -3334,6 +3334,12 @@ class PostgresBackend:
         client_id = RT.require_optional_id(client_id, "client_id")
         T.require_slug(slug)
         project = self._project(slug)
+        if client_id is not None and db.session.execute(
+                sa.select(ProjectClient.client_id)
+                .join(Client, Client.id == ProjectClient.client_id)
+                .where(ProjectClient.project_id == project.id,
+                       Client.public_id == client_id)).first() is None:
+            raise InvalidInput(RT.RATE_CLIENT_NOT_ATTACHED)
         for scope_type, scope_id in RT.chain(task_id=task_id, epic_id=epic_id,
                                             project_id=str(project.public_id),
                                             client_id=client_id):

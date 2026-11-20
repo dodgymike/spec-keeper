@@ -1031,7 +1031,12 @@ class StorageBackend(Protocol):
     #   idempotent: a re-sent create after a timeout inserts a second,
     #   identical rate (harmless to resolution, but a second audit entry).
     #   BILLING-3 must give the route an ``Idempotency-Key`` whose replay body
-    #   is dumped through ``idempotency.withhold_money`` (b25d80dc).
+    #   is dumped through ``idempotency.withhold_money`` (b25d80dc), and whose
+    #   record is written in the SAME transaction as the rate (a key stored
+    #   after the commit does not close the commit-then-timeout duplicate):
+    #   on DynamoDB its Put goes BEFORE the audit Put, which stays the last
+    #   action (``create_rate`` classifies the audit refusal by
+    #   ``len(actions) - 1``); on Postgres before ``_audit_add``.
     # * Resolution (H7): for each scope in task -> epic -> project -> client
     #   order, the rate in force at ``at`` is the newest ``effective_from <=
     #   at``, ties broken by the newest ``(created_at, public_id)``; the first
@@ -1039,9 +1044,14 @@ class StorageBackend(Protocol):
     #   anywhere in the chain: 0 for ``status:<s>`` and ``agent`` (off by
     #   default, H7/H8); what an unpriced ``tracked`` slice means is
     #   BILLING-5's call. The caller passes the chain it wants priced (from a
-    #   ``ReportTupleDTO``: task, epic, effective client); nothing checks that
-    #   the epic/task still exists (a deleted task's rate still prices its
-    #   time) or that the client is attached to the project.
+    #   ``ReportTupleDTO``: task, epic, effective client). A ``client_id``
+    #   that is not attached to the project is ``InvalidInput``
+    #   (``rates.RATE_CLIENT_NOT_ATTACHED``), so this project's billing never
+    #   reads another client's rates; nothing checks that the epic/task still
+    #   exists (a deleted task's rate still prices its time). The first hit
+    #   wins even when its currency is not the priced work's client's (a task
+    #   whose client differs from the project's): pricing must re-check the
+    #   currency, and whether to fall through is an open H7 question.
     # * Rates of a deleted project go with it on both backends (Postgres
     #   CASCADE; DynamoDB ``RATE#`` in the partition sweep, before ``AUDIT#``).
     #   Their audit entries make the project's delete need a human with
@@ -1076,7 +1086,8 @@ class StorageBackend(Protocol):
                      client_id: str | None = None) -> RateDTO | None: ...  # NotFound (project); InvalidInput
     """The rate in force at aware ``at`` for ``rate_kind`` on the chain task
     -> epic -> project ``slug`` -> client (ids are public ids; omitted ones are
-    skipped), by the resolution rule above, or ``None``. Postgres: one indexed
+    skipped; ``client_id`` must be attached to the project, else
+    ``InvalidInput``), by the resolution rule above, or ``None``. Postgres: one indexed
     ``ORDER BY ... DESC LIMIT 1`` per scope; DynamoDB: one ConsistentRead
     reverse ``SK BETWEEN`` range read per scope (``keys.rate_series_upto``),
     dropping items whose ``project_public_id`` does not match META."""

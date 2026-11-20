@@ -95,6 +95,13 @@ def test_validate_new_refuses(kw):
         RT.validate_new(_new(**kw))
 
 
+def test_unknown_field_message_is_fixed():
+    """Security P3-1: never echo caller-chosen keys."""
+    with pytest.raises(InvalidInput) as ei:
+        RT.validate_new(_new(**{"<script>" * 50: 1}))
+    assert str(ei.value) == RT.RATE_UNKNOWN_FIELD
+
+
 @pytest.mark.parametrize("missing", ["scope_type", "scope_id", "rate_kind",
                                      "amount_minor_per_hour", "currency"])
 def test_validate_new_requires(missing):
@@ -481,7 +488,15 @@ def test_resolve_errors(app, w):
                    {"rate_kind": "tracked", "at": T0, "client_id": w.a.upper()}):
             with pytest.raises(InvalidInput):
                 st.resolve_rate("demo", **kw)
-        assert st.resolve_rate("demo", rate_kind="tracked", at=T0, client_id=_uid()) is None
+        # Security P2-1: a client that is not attached to the project (unknown,
+        # or attached only elsewhere) is refused, the same text on both backends.
+        other = _new_client(app.test_client(), "Elsewhere", "EUR")
+        _create(app, "client", other, currency="EUR", eff=T0)
+        for cid in (_uid(), other):
+            with pytest.raises(InvalidInput) as ei:
+                st.resolve_rate("demo", rate_kind="tracked", at=T0, client_id=cid)
+            assert str(ei.value) == RT.RATE_CLIENT_NOT_ATTACHED
+        assert st.resolve_rate("demo", rate_kind="tracked", at=T0, client_id=w.a) is None
 
 
 def test_rate_survives_a_task_delete(app, client, w):
@@ -501,6 +516,10 @@ def test_project_delete_takes_rates_and_a_new_project_inherits_none(app, client,
     _ok(client.post("/api/v1/projects", json={"slug": "demo", "name": "Again"}), 201)
     with app.app_context():
         assert app.storage.list_rates(project="demo") == []
+        with pytest.raises(InvalidInput):  # A is not attached to the new project
+            app.storage.resolve_rate("demo", rate_kind="tracked", at=T0, client_id=w.a)
+    assert client.put(f"{P}/clients/{w.a}").status_code == 204
+    with app.app_context():
         assert app.storage.resolve_rate("demo", rate_kind="tracked", at=T0,
                                         task_id=w.t1, client_id=w.a) == cr
         assert app.storage.list_rates(client_id=w.a) == [cr]  # clients keep theirs
@@ -541,9 +560,37 @@ def test_dynamo_owner_gone_between_read_and_write_is_not_found(app, w, dyn_only,
         meta, cid = real(slug, scope_type, scope_id)
         return {**meta, "public_id": _uid()}, cid  # as if re-created meanwhile
     monkeypatch.setattr(st, "_rate_scope_client", stale)
-    with pytest.raises(NotFound):
-        _create(app, "task", w.t1)
+    for scope_type, sid in (("task", w.t1), ("epic", w.e), ("project", w.pid)):
+        with pytest.raises(NotFound) as ei:
+            _create(app, scope_type, sid)
+        # Reliability P1: the PROJECT message, as Postgres gives on the same race.
+        assert str(ei.value) == "Project 'demo' not found.", scope_type
     assert _count_rates_and_audit(app) == (0, 0)
+
+
+@pytest.mark.postgres_only
+def test_postgres_project_deleted_between_read_and_write_is_not_found(app, w,
+                                                                    monkeypatch):
+    """The Postgres twin of the race above (data-reviewer P3-3): the project is
+    deleted, by another connection, after the scope was read; the rate insert's
+    FK fails and it is the same NotFound text, nothing written, session usable."""
+    from app.extensions import db
+    st = app.storage
+    real = st._rate_scope_client
+
+    def deleted_meanwhile(slug, scope_type, scope_id):
+        out = real(slug, scope_type, scope_id)
+        with db.engine.connect() as other:
+            other.execute(sa.text("DELETE FROM projects WHERE slug = :s"), {"s": slug})
+            other.commit()
+        return out
+    monkeypatch.setattr(st, "_rate_scope_client", deleted_meanwhile)
+    with pytest.raises(NotFound) as ei:
+        _create(app, "task", w.t1)
+    assert str(ei.value) == "Project 'demo' not found."
+    assert _count_rates_and_audit(app) == (0, 0)
+    with app.app_context():
+        assert app.storage.list_rates(client_id=w.a) == []  # session still usable
 
 
 def test_dynamo_transaction_conflict_is_retried_then_503(app, w, dyn_only, monkeypatch):

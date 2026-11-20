@@ -61,6 +61,11 @@ _REQUIRED = _FIELDS - {"effective_from"}
 RATE_NO_CLIENT = ("This scope has no client, so a rate on it has no currency. "
                   "Set a client on it (or on the project) first.")
 RATE_CURRENCY_MISMATCH = "Rate currency must be the client's currency."
+RATE_UNKNOWN_FIELD = ("A rate accepts only scope_type, scope_id, rate_kind, "
+                      "amount_minor_per_hour, currency and effective_from.")
+#: ``resolve_rate`` names a client the project is not attached to (security
+#: P2-1): never read another client's rates through this project.
+RATE_CLIENT_NOT_ATTACHED = "client_id is not a client attached to this project."
 EPIC_NOT_FOUND = "Epic not found."
 TASK_NOT_FOUND = "Task not found."
 
@@ -131,9 +136,8 @@ def validate_new(data) -> dict:
     retroactive); an explicit past value is an audited back-dated correction."""
     if not isinstance(data, dict):
         raise InvalidInput("A rate must be an object.")
-    unknown = set(data) - _FIELDS
-    if unknown:
-        raise InvalidInput("Unknown rate field(s): " + ", ".join(sorted(unknown)) + ".")
+    if set(data) - _FIELDS:  # fixed text: never echo caller-chosen keys
+        raise InvalidInput(RATE_UNKNOWN_FIELD)
     missing = _REQUIRED - set(data)
     if missing:
         raise InvalidInput("Missing rate field(s): " + ", ".join(sorted(missing)) + ".")

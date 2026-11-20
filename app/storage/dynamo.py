@@ -5960,9 +5960,16 @@ class DynamoBackend:
                 codes = [(r or {}).get("Code") for r in
                          (getattr(exc, "cancellation_reasons", None) or [])]
                 if codes[:1] == ["ConditionalCheckFailed"]:
-                    # The owner went away between the read and the write.
-                    raise NotFound(RT.not_found_message(scope_type, slug)) from None
-                if len(codes) > 2 and codes[2] == "ConditionalCheckFailed":
+                    # The OWNER (project META / client META) went away between
+                    # the read and the write: the same message Postgres gives
+                    # for its FK failure on the same race.
+                    raise NotFound(RT.not_found_message(
+                        RT.SCOPE_CLIENT if slug is None else RT.SCOPE_PROJECT,
+                        slug)) from None
+                # The audit Put is always the LAST action (ACCESS-2 rule 3), so
+                # classify it by position, not by a fixed index.
+                audit_idx = len(actions) - 1
+                if len(codes) > audit_idx and codes[audit_idx] == "ConditionalCheckFailed":
                     _log.error("rate audit Put refused (entry %s): never retried",
                                entry.public_id)
                     raise BackendUnavailable(
@@ -6045,6 +6052,8 @@ class DynamoBackend:
         if meta is None:
             raise NotFound(RT.not_found_message(RT.SCOPE_PROJECT, slug))
         pid = meta["public_id"]
+        if client_id is not None and self._attachment(slug, client_id, pid) is None:
+            raise InvalidInput(RT.RATE_CLIENT_NOT_ATTACHED)
         for scope_type, scope_id in RT.chain(task_id=task_id, epic_id=epic_id,
                                             project_id=pid, client_id=client_id):
             if scope_type == RT.SCOPE_CLIENT:
