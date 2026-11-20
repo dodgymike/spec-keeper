@@ -58,6 +58,7 @@ from . import clients as CL
 from . import keys as K
 from . import locks as L
 from . import reopen as RO
+from . import report as RP
 from . import status_clock as SC
 from . import timers as T
 from .base import (
@@ -1984,6 +1985,92 @@ class DynamoBackend:
         return [self._interval_dto(r) for r in rows
                 if r.get("type") == "status_interval"
                 and r.get("project_public_id") == meta.get("public_id")]
+
+    # ----- report tuples (BILLING-4; contract on StorageBackend, rules: report)
+    def report_tuples(self, slug: str, *, start, end, include=None,
+                      principal_sub=None, now=None) -> list:
+        meta = self._te_meta(slug)
+        pid = meta.get("public_id")
+        start, end = RP.check_range(start, end)
+        inc = RP.check_include(include)
+        sub = T.require_principal(principal_sub) if principal_sub is not None else None
+        at = T.aware(now) if now is not None else T.now()
+        budget = RP.Budget()
+
+        def bounded(**kwargs):
+            # Every item the Query returns counts (no FilterExpression), so
+            # the bound is on what is read, as on Postgres.
+            rows = self._query(max_items=budget.remaining, **kwargs)
+            budget.take(len(rows))
+            return rows
+
+        def client_of(it):
+            v = it.get(CL.CLIENT_ATTR)
+            return str(v) if v else None
+
+        epic_clients = {}
+        for r in self._query(
+                KeyConditionExpression=Key("PK").eq(K.pk(slug))
+                & Key("SK").begins_with("EPIC#"),
+                FilterExpression=Attr("type").eq("epic"),
+                ProjectionExpression="#t, #k, client_id",
+                ExpressionAttributeNames={"#t": "type", "#k": "key"}):
+            if r.get("type") == "epic" and client_of(r):
+                epic_clients[r["key"]] = client_of(r)
+        # Task items through their GSI1 status partitions: task items only,
+        # never the notes/commits/relations that share the TASK# prefix.
+        tasks = []
+        for st in TaskStatus:
+            for r in bounded(
+                    IndexName=K.GSI1,
+                    KeyConditionExpression=Key("GSI1PK").eq(K.gsi1_status_pk(slug, st.value)),
+                    ProjectionExpression=("#t, public_id, #s, epic_key, client_id, "
+                                          "status_entered_at, status_entered_status"),
+                    ExpressionAttributeNames={"#t": "type", "#s": "status"}):
+                if r.get("type") != "task" or r.get("status") != st.value:
+                    continue
+                tasks.append(RP.TaskSrc(
+                    task_pubid=r["public_id"], epic_key=r.get("epic_key"),
+                    client_id=client_of(r), status=st.value,
+                    open_since=SC.read_clock(r["status"], r.get("status_entered_at"),
+                                             r.get("status_entered_status"), None)[0]))
+        entries = []
+        if RP.KIND_TRACKED in inc:
+            lo = K.interval_ts(start - RP.entry_lookback())
+            hi = K.interval_ts(end)  # "<ts>#<id>" > "<ts>": started_at < end
+            proj = {"ProjectionExpression": ("#t, project_public_id, task_pubid, "
+                                             "principal_sub, started_at, ended_at"),
+                    "ExpressionAttributeNames": {"#t": "type"}}
+            if sub is not None:
+                rows = bounded(IndexName=K.GSI2, KeyConditionExpression=Key("GSI2PK").eq(
+                    K.gsi2_time_user_pk(slug, sub)) & Key("GSI2SK").between(lo, hi), **proj)
+            else:
+                rows = bounded(IndexName=K.GSI4, KeyConditionExpression=Key("GSI4PK").eq(
+                    K.gsi4_feed_pk(slug, K.FEED_TIME_ENTRY))
+                    & Key("GSI4SK").between(lo, hi), **proj)
+            entries = [RP.EntrySrc(r["task_pubid"], r["principal_sub"],
+                                   _dt(r["started_at"]), _dt(r.get("ended_at")))
+                       for r in rows
+                       if r.get("type") == "time_entry"
+                       and r.get("project_public_id") == pid
+                       and (sub is None or r.get("principal_sub") == sub)]
+        intervals = []
+        if RP.KIND_STATUS in inc:
+            rows = bounded(
+                KeyConditionExpression=Key("PK").eq(K.pk(slug)) & Key("SK").between(
+                    K.status_interval_range(start, start)[0],
+                    K.status_interval_prefix() + "~"),
+                ProjectionExpression=("#t, project_public_id, task_pubid, epic_key, "
+                                      "#s, entered_at, left_at"),
+                ExpressionAttributeNames={"#t": "type", "#s": "status"})
+            intervals = [RP.IntervalSrc(r["task_pubid"], r.get("epic_key"), r["status"],
+                                        _dt(r["entered_at"]), _dt(r["left_at"]))
+                         for r in rows
+                         if r.get("type") == "status_interval"
+                         and r.get("project_public_id") == pid]
+        return RP.build(slug, project_client_id=client_of(meta),
+                        epic_clients=epic_clients, tasks=tasks, entries=entries,
+                        intervals=intervals, start=start, end=end, now=at, include=inc)
 
     # ----- time entries and running timers (TIME-3) --------------------- #
     # Contract: base.py "time entries and running timers"; shared rules:

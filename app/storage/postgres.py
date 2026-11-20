@@ -87,6 +87,7 @@ from . import audit as AU
 from . import clients as CL
 from . import locks as L
 from . import reopen as RO
+from . import report as RP
 from . import status_clock as SC
 from . import timers as T
 from .base import (
@@ -2368,6 +2369,72 @@ class PostgresBackend:
                 if len(batch) < _ITER_BATCH:
                     break
                 last_id = batch[-1][0].id
+
+    # ----- report tuples (BILLING-4; contract on StorageBackend, rules: report)
+    def report_tuples(self, slug: str, *, start, end, include=None,
+                      principal_sub=None, now=None) -> list:
+        project = self._te_project(slug)
+        start, end = RP.check_range(start, end)
+        inc = RP.check_include(include)
+        sub = T.require_principal(principal_sub) if principal_sub is not None else None
+        at = T.aware(now) if now is not None else T.now()
+        budget = RP.Budget()
+
+        def bounded(stmt):
+            rows = db.session.execute(stmt.limit(budget.remaining + 1)).all()
+            budget.take(len(rows))
+            return rows
+
+        project_client = None
+        if project.client_id is not None:
+            project_client = db.session.execute(
+                sa.select(Client.public_id).where(Client.id == project.client_id)
+            ).scalar_one_or_none()
+        epic_clients = {k: str(c) for k, c in db.session.execute(
+            sa.select(Epic.key, Client.public_id)
+            .join(Client, Client.id == Epic.client_id)
+            .where(Epic.project_id == project.id)).all()}
+        # The epic hop is pinned to the task's own project (models.ProjectClient).
+        tasks = [RP.TaskSrc(
+            task_pubid=str(r[0]), epic_key=r[1],
+            client_id=str(r[2]) if r[2] is not None else None,
+            status=TaskStatus(r[3]).value,
+            open_since=SC.read_clock(r[3], r[4], r[5], None)[0],
+        ) for r in bounded(
+            sa.select(Task.public_id, Epic.key, Client.public_id, Task.status,
+                      Task.status_entered_at, Task.status_entered_status)
+            .outerjoin(Epic, sa.and_(Epic.id == Task.epic_id,
+                                     Epic.project_id == Task.project_id))
+            .outerjoin(Client, Client.id == Task.client_id)
+            .where(Task.project_id == project.id).order_by(Task.id))]
+        entries: list = []
+        if RP.KIND_TRACKED in inc:
+            where = [TimeEntry.project_id == project.id,
+                     TimeEntry.started_at >= start - RP.entry_lookback(),
+                     TimeEntry.started_at < end]
+            if sub is not None:
+                where.append(TimeEntry.principal_sub == sub)
+            entries = [RP.EntrySrc(str(r[0]), r[1], _utc(r[2]), _utc(r[3]))
+                       for r in bounded(
+                           sa.select(TimeEntry.task_public_id, TimeEntry.principal_sub,
+                                     TimeEntry.started_at, TimeEntry.ended_at)
+                           .where(*where)
+                           .order_by(TimeEntry.started_at, TimeEntry.public_id))]
+        intervals: list = []
+        if RP.KIND_STATUS in inc:
+            intervals = [RP.IntervalSrc(str(r[0]), r[1], TaskStatus(r[2]).value,
+                                        _utc(r[3]), _utc(r[4]))
+                         for r in bounded(
+                             sa.select(StatusInterval.task_public_id,
+                                       StatusInterval.epic_key, StatusInterval.status,
+                                       StatusInterval.entered_at, StatusInterval.left_at)
+                             .where(StatusInterval.project_id == project.id,
+                                    StatusInterval.left_at >= start)
+                             .order_by(StatusInterval.left_at, StatusInterval.id))]
+        return RP.build(slug,
+                        project_client_id=str(project_client) if project_client else None,
+                        epic_clients=epic_clients, tasks=tasks, entries=entries,
+                        intervals=intervals, start=start, end=end, now=at, include=inc)
 
     # ----- status intervals (STATUSLOG-2; contract on StorageBackend) ----
     def list_status_intervals(self, slug: str, *, start, end) -> list[StatusIntervalDTO]:
