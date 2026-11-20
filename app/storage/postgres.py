@@ -54,6 +54,7 @@ from ..models import (
     Project,
     ProjectClient,
     ProjectMember,
+    Rate,
     RelationKind,
     Reservation,
     ResourceLock,
@@ -88,6 +89,7 @@ from ..specmd import render_spec
 from . import audit as AU
 from . import clients as CL
 from . import locks as L
+from . import rates as RT
 from . import reopen as RO
 from . import report as RP
 from . import status_clock as SC
@@ -125,6 +127,7 @@ from .dto import (
     ProjectDTO,
     ProjectFoldersDTO,
     ProjectNoteDTO,
+    RateDTO,
     ReservationDTO,
     StatusIntervalDTO,
     TaskDTO,
@@ -3209,6 +3212,148 @@ class PostgresBackend:
             entity_type=r.entity_type, entity_id=r.entity_id, action=r.action,
             actor_sub=r.actor_sub, before=r.before, after=r.after, at=_utc(r.at))
             for r in rows]
+
+    # ----- rates (BILLING-2) ---------------------------------------------
+    # Contract: the "rates (BILLING-2)" block in base.py; shared rules:
+    # app/storage/rates.py. Insert-only; each insert writes its audit entry in
+    # the same transaction (``_audit_add`` last, then commit).
+    @staticmethod
+    def _rate_dto(r: Rate) -> RateDTO:
+        return RateDTO(
+            public_id=str(r.public_id), scope_type=r.scope_type, scope_id=r.scope_id,
+            rate_kind=r.rate_kind, amount_minor_per_hour=int(r.amount_minor_per_hour),
+            currency=r.currency, effective_from=_utc(r.effective_from),
+            created_by_sub=r.created_by_sub, created_at=_utc(r.created_at))
+
+    def _rate_scope_client(self, slug: str, scope_type: str, scope_id: str):
+        """``(project, client_row_id)`` for a project/epic/task scope: the
+        scope's EFFECTIVE client (CLIENT-4), ``None`` when it has none."""
+        T.require_slug(slug)
+        project = self._project(slug)
+        if scope_type == RT.SCOPE_PROJECT:
+            if str(project.public_id) != scope_id:
+                raise NotFound(RT.not_found_message(scope_type, slug))
+            return project, project.client_id
+        if scope_type == RT.SCOPE_EPIC:
+            epic = db.session.execute(
+                sa.select(Epic).where(Epic.project_id == project.id,
+                                      Epic.public_id == scope_id)
+            ).scalar_one_or_none()
+            if epic is None:
+                raise NotFound(RT.EPIC_NOT_FOUND)
+            return project, CL.effective_client_id(epic.client_id, None,
+                                                   project.client_id)
+        task = db.session.execute(
+            sa.select(Task).where(Task.project_id == project.id,
+                                  Task.public_id == scope_id)
+        ).scalar_one_or_none()
+        if task is None:
+            raise NotFound(RT.TASK_NOT_FOUND)
+        return project, CL.effective_client_id(*_task_client_ids(task))
+
+    def create_rate(self, data: dict, *, actor_sub: str,
+                    slug: str | None = None) -> RateDTO:
+        try:
+            clean = RT.validate_new(data)
+            AU.require_actor(actor_sub)
+            scope_type, scope_id = clean["scope_type"], clean["scope_id"]
+            if scope_type == RT.SCOPE_CLIENT:
+                if slug is not None:
+                    raise InvalidInput("A client rate belongs to no project; "
+                                       "send no project slug.")
+                client = self._client_row(scope_id)
+                owner = {"client_id": client.id}
+                currency = client.currency
+            else:
+                if slug is None:
+                    raise InvalidInput("A project, epic or task rate needs its "
+                                       "project slug.")
+                project, cid = self._rate_scope_client(slug, scope_type, scope_id)
+                owner = {"project_id": project.id}
+                currency = None
+                if cid is not None:
+                    currency = db.session.execute(
+                        sa.select(Client.currency).where(Client.id == cid)
+                    ).scalar_one_or_none()
+            RT.check_currency(clean, currency)
+            now = AU.now()
+            row = Rate(public_id=str(_uuid.uuid4()), scope_type=scope_type,
+                       scope_id=scope_id, rate_kind=clean["rate_kind"],
+                       amount_minor_per_hour=clean["amount_minor_per_hour"],
+                       currency=clean["currency"],
+                       effective_from=clean["effective_from"] or now,
+                       created_by_sub=actor_sub, created_at=now, **owner)
+            db.session.add(row)
+            dto = self._rate_dto(row)
+            entry = AU.new_entry(actor_sub=actor_sub, entity_type="rate",
+                                 entity_id=dto.public_id, action="create",
+                                 after=RT.snapshot(dto), at=now)
+            self._audit_add(entry, **owner)  # LAST, then commit (ACCESS-2)
+            db.session.commit()
+            return dto
+        except IntegrityError as exc:
+            db.session.rollback()
+            # The project was deleted after it was read: its FK is gone.
+            diag = getattr(getattr(exc, "orig", None), "diag", None)
+            if (getattr(diag, "constraint_name", None) or "").endswith("project_id_fkey"):
+                raise NotFound(RT.not_found_message(RT.SCOPE_PROJECT, slug)) from None
+            raise
+        except Exception:
+            db.session.rollback()
+            raise
+
+    def _rate_owner_filter(self, project, client_id):
+        kind, ident = AU.parse_scope(project, client_id)
+        if kind == AU.SCOPE_PROJECT:
+            T.require_slug(ident)
+            return Rate.project_id == self._project(ident).id
+        return Rate.client_id == self._client_row(ident).id
+
+    def list_rates(self, *, project=None, client_id=None, scope_type=None,
+                   scope_id=None, rate_kind=None) -> list[RateDTO]:
+        stmt = sa.select(Rate).where(self._rate_owner_filter(project, client_id))
+        if scope_type is not None:
+            stmt = stmt.where(Rate.scope_type == RT.require_scope_type(scope_type))
+        if scope_id is not None:
+            if scope_type is None:
+                raise InvalidInput("scope_id needs scope_type.")
+            if not RT.scope_id_ok(scope_id):
+                return []
+            stmt = stmt.where(Rate.scope_id == scope_id)
+        if rate_kind is not None:
+            stmt = stmt.where(Rate.rate_kind == RT.require_kind(rate_kind))
+        rows = db.session.execute(stmt).scalars().all()
+        return RT.sort_rows([self._rate_dto(r) for r in rows])
+
+    def resolve_rate(self, slug: str, *, rate_kind: str, at, task_id=None,
+                     epic_id=None, client_id=None) -> RateDTO | None:
+        RT.require_kind(rate_kind)
+        at = RT.require_at(at)
+        task_id = RT.require_optional_id(task_id, "task_id")
+        epic_id = RT.require_optional_id(epic_id, "epic_id")
+        client_id = RT.require_optional_id(client_id, "client_id")
+        T.require_slug(slug)
+        project = self._project(slug)
+        for scope_type, scope_id in RT.chain(task_id=task_id, epic_id=epic_id,
+                                            project_id=str(project.public_id),
+                                            client_id=client_id):
+            if scope_type == RT.SCOPE_CLIENT:
+                owner = Rate.client_id == sa.select(Client.id).where(
+                    Client.public_id == scope_id).scalar_subquery()
+            else:
+                owner = Rate.project_id == project.id
+            row = db.session.execute(
+                sa.select(Rate).where(owner, Rate.scope_type == scope_type,
+                                      Rate.scope_id == scope_id,
+                                      Rate.rate_kind == rate_kind,
+                                      Rate.effective_from <= at)
+                .order_by(Rate.effective_from.desc(), Rate.created_at.desc(),
+                          Rate.public_id.desc())
+                .limit(1)
+            ).scalar_one_or_none()
+            if row is not None:
+                return self._rate_dto(row)
+        return None
 
     # ----- change-log (UI-DELTA) ---------------------------------------
     def changes_head(self, slug: str) -> int:

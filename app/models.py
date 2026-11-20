@@ -1187,6 +1187,117 @@ sa.event.listen(AuditLog.__table__, "after_create",
                 sa.DDL(AUDIT_APPEND_ONLY_TRIGGER_SQL).execute_if(dialect="postgresql"))
 
 
+#: BILLING-2: what a rate can be set on (H7 cascade, least to most specific).
+RATE_SCOPE_TYPES = ("client", "project", "epic", "task")
+#: BILLING-2 (H7, H8): the rate kinds. ``status:<s>`` prices time in status
+#: ``s``; ``agent`` prices agent run time. Both are off (0) unless a rate is set.
+RATE_KINDS = ("tracked", "agent", *(f"status:{s.value}" for s in TaskStatus))
+
+#: Postgres backstop for "rates are insert-only" (BILLING-2), the same rule as
+#: ``audit_log``'s: a row UPDATE, or a DELETE other than the ``ON DELETE
+#: CASCADE`` from deleting the rate's PROJECT, raises. Client-scope rows are
+#: never deleted (clients are never hard-deleted, ``client_id`` RESTRICT).
+RATES_APPEND_ONLY_FUNCTION_SQL = """
+CREATE OR REPLACE FUNCTION rates_append_only() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp AS $$
+BEGIN
+    IF TG_OP = 'DELETE' AND pg_trigger_depth() > 1
+       AND OLD.project_id IS NOT NULL
+       AND NOT EXISTS (SELECT 1 FROM public.projects WHERE id = OLD.project_id) THEN
+        RETURN OLD;
+    END IF;
+    RAISE EXCEPTION 'rates are append-only'
+        USING ERRCODE = 'check_violation';
+END;
+$$
+"""
+RATES_APPEND_ONLY_TRIGGER_SQL = (
+    "CREATE TRIGGER trg_rates_append_only BEFORE UPDATE OR DELETE ON rates "
+    "FOR EACH ROW EXECUTE FUNCTION rates_append_only()"
+)
+
+
+class Rate(Base):
+    """One effective-dated billing rate (BILLING-2; ``BOARDS_DEEPDIVE.md`` §8.1;
+    decisions H6, H7, H8). INSERT-ONLY: a change is a new row, so the history
+    is kept, and every row has exactly one ``audit_log`` entry (entity
+    ``rate``, entity id = the rate's ``public_id``, action ``create``) written
+    in the same transaction. Shared rules: ``app/storage/rates.py``.
+
+    ``scope_type``/``scope_id`` name what the rate is set on: a client (its
+    ``public_id``; the row has ``client_id`` and no ``project_id``), or the
+    project, an epic or a task (their ``public_id``; the row has
+    ``project_id``). ``scope_id`` is a plain uuid, not an FK: a rate outlives a
+    deleted epic or task exactly as on DynamoDB, and a rate of a deleted
+    project goes with it (CASCADE, like the DynamoDB partition). The rate in
+    force for a scope and kind at time T is the row with the newest
+    ``effective_from <= T``, ties broken by the newest ``(created_at,
+    public_id)``; the most specific scope that has one wins (task -> epic ->
+    project -> client). No row means 0 (H7/H8: ``status:<s>`` and ``agent``
+    are off by default).
+
+    Money (H1, ACCESS-11): read only behind the billing guard. ``currency`` is
+    the scope's effective client's currency at WRITE time; a later override or
+    currency change does not rewrite it, so pricing must re-check it.
+
+    DynamoDB twin: ``PK=P#<slug>`` (or ``CLIENT#<id>``), ``SK=RATE#<scope_type>
+    #<scope_id>#<rate_kind>#<effective_from>#<created_at>#<public_id>``."""
+
+    __tablename__ = "rates"
+    __table_args__ = (
+        Index("ix_rates_project_scope", "project_id", "scope_type", "scope_id",
+              "rate_kind", "effective_from"),
+        Index("ix_rates_client_scope", "client_id", "scope_type", "scope_id",
+              "rate_kind", "effective_from"),
+        # Backstops only: the storage layer validates all of these on BOTH
+        # backends (DynamoDB has no CHECK), so they should never fire.
+        CheckConstraint("num_nonnulls(project_id, client_id) = 1",
+                        name="ck_rates_one_owner"),
+        CheckConstraint("(scope_type = 'client') = (client_id IS NOT NULL)",
+                        name="ck_rates_client_scope"),
+        CheckConstraint(
+            "scope_type IN (" + ", ".join(f"'{s}'" for s in RATE_SCOPE_TYPES) + ")",
+            name="ck_rates_scope_type",
+        ),
+        CheckConstraint(f"scope_id ~ '{AUDIT_ENTITY_ID_RE}'", name="ck_rates_scope_id"),
+        CheckConstraint(
+            "rate_kind IN (" + ", ".join(f"'{s}'" for s in RATE_KINDS) + ")",
+            name="ck_rates_kind",
+        ),
+        CheckConstraint("amount_minor_per_hour >= 0", name="ck_rates_amount"),
+        CheckConstraint("currency ~ '^[A-Z]{3}$'", name="ck_rates_currency"),
+        CheckConstraint(f"created_by_sub ~ '{AUDIT_ENTITY_ID_RE}'",
+                        name="ck_rates_created_by"),
+    )
+
+    id: Mapped[int] = mapped_column(sa.BigInteger, primary_key=True)
+    public_id: Mapped[str] = mapped_column(
+        PGUUID(as_uuid=False), default=_uuid, unique=True, nullable=False
+    )
+    project_id: Mapped[int | None] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE")
+    )
+    client_id: Mapped[int | None] = mapped_column(
+        ForeignKey("clients.id", ondelete="RESTRICT")
+    )
+    scope_type: Mapped[str] = mapped_column(sa.Text, nullable=False)
+    scope_id: Mapped[str] = mapped_column(sa.Text, nullable=False)
+    rate_kind: Mapped[str] = mapped_column(sa.Text, nullable=False)
+    amount_minor_per_hour: Mapped[int] = mapped_column(sa.BigInteger, nullable=False)
+    currency: Mapped[str] = mapped_column(sa.Text, nullable=False)
+    effective_from: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True),
+                                                     nullable=False)
+    created_by_sub: Mapped[str] = mapped_column(sa.Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True),
+                                                 nullable=False)
+
+
+sa.event.listen(Rate.__table__, "after_create",
+                sa.DDL(RATES_APPEND_ONLY_FUNCTION_SQL).execute_if(dialect="postgresql"))
+sa.event.listen(Rate.__table__, "after_create",
+                sa.DDL(RATES_APPEND_ONLY_TRIGGER_SQL).execute_if(dialect="postgresql"))
+
+
 class Decision(Base):
     """ADR-style decision record (replaces DECISIONS.md)."""
 

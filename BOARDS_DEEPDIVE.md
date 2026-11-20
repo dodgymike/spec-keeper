@@ -366,6 +366,11 @@ Do **not** keep running timers on the task item itself: DynamoDB `update_task` p
 `rates(public_id, scope_type client|project|epic|task, scope_id, rate_kind, amount_minor_per_hour BIGINT, currency
 CHAR(3), effective_from timestamptz, created_by_sub, created_at)`. Rows are append-only: a change inserts a new row,
 which keeps the history and makes the change auditable.
+**As built in BILLING-2 (2026-11-20):** `scope_id` is the `public_id` of the client, project, epic or task. Each
+row has exactly one audit entry (entity id = the rate's `public_id`, action `create`). Ties on `effective_from` go to
+the newest `(created_at, public_id)`. The currency check is validation at write time only, so pricing re-checks it.
+See `app/storage/rates.py`, the "rates (BILLING-2)" block in `app/storage/base.py`, and the DECISIONS.md entry of
+2026-11-20.
 
 - **`rate_kind`:**
   - `tracked`: human timers.
@@ -541,7 +546,7 @@ Neither can back billing.
 | Task status clock | `tasks.status_entered_at`, `tasks.status_seconds` | same attributes on the task item |
 | Time entry | `time_entries` | `P#<slug>` / `TE#<entry_id>`; GSI2 `#TUSER#`, GSI1 `#TTASK#`, GSI4 `#FEED#TE` (TIME-2) |
 | Running timer | partial unique index | `PRINCIPAL#<sub>` / `TIMER` + `P#<slug>` / `TRUN#<task>` (TIME-2) |
-| Rate | `rates` (append-only) | `P#<slug>` / `RATE#<scope>#<scope_id>#<kind>#<effective_from>`; client-scope rates under `CLIENT#<id>` / `RATE#…` |
+| Rate | `rates` (append-only) | `P#<slug>` / `RATE#<scope>#<scope_id>#<kind>#<effective_from>#<created_at>#<rate_id>` (as built in BILLING-2: the last two segments keep a same-instant correction from overwriting the row it corrects); client-scope rates under `CLIENT#<id>` / `RATE#…` |
 | Audit | `audit_log` | `P#<slug>` / `AUDIT#<entity_type>#<entity_id>#<at>#<uid>` (or `CLIENT#<id>` for client-scope) (ACCESS-2: keyed by entity so an entity's history is one begins_with read) |
 | Agent run (telemetry) | `agent_runs` | `P#<slug>` / `RUN#<started_at>#<run_id>` + idempotent upsert by run_id |
 | Membership roles | extend the role enum: `staff`, `manager` | same attribute |

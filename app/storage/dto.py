@@ -363,6 +363,28 @@ class AuditEntryDTO:
 
 
 @dataclass(frozen=True)
+class RateDTO:
+    """One insert-only, effective-dated billing rate (BILLING-2; H6-H8).
+    ``scope_type`` is ``client``/``project``/``epic``/``task`` and ``scope_id``
+    that entity's ``public_id``. ``rate_kind`` is ``tracked``, ``agent`` or
+    ``status:<status>``. ``amount_minor_per_hour`` is an integer in the minor
+    units of ``currency`` (the scope's effective client's currency when the
+    rate was written). ``effective_from``/``created_at`` are aware UTC;
+    ``created_by_sub`` is the verified Cognito ``sub`` of the manager who set
+    it. Money (H1, ACCESS-11): serve only behind the billing guard, through
+    ``schemas.RateOut`` (money-marked). Built identically by both adapters."""
+    public_id: str
+    scope_type: str
+    scope_id: str
+    rate_kind: str
+    amount_minor_per_hour: int
+    currency: str
+    effective_from: datetime
+    created_by_sub: str
+    created_at: datetime
+
+
+@dataclass(frozen=True)
 class TimeEntryDTO:
     """One span of a person's time on a task (TIME-2). ``ended_at`` is ``None``
     while the timer runs. ``task_pubid`` is the stable task pointer and outlives
