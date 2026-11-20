@@ -126,6 +126,18 @@ same HA-7 guards) plus, for preview/redeem, the single-use-token semantics descr
   needs a justification. List a task's runs or every run in the project (with steps), paginated.
 - **Idempotency-Key** replay on `claim-next`/`reserve`; **lease reaper** (abandoned tasks become
   re-claimable); **pagination** on list endpoints.
+- **Timer reaper** (TIME-6) — `flask reap-timers [SLUG] [--lookback-hours 168] [--limit 500]` closes
+  running timers past `TIMER_MAX_HOURS` at `started_at` + cap with `source: "cap"`. It checks every
+  member's running timer at any age, plus any entry that reached the cap in the lookback window
+  (non-members: a timer older than the window is left alone, pass a larger `--lookback-hours`). It
+  closes at most `--limit` per run (it bounds closes, not reads), prints
+  `limit of N reached; more may remain, re-run` when it stops early, and exits non-zero if a
+  project could not be reaped. Its count can include a person's own stop at the cap that raced
+  it. It is idempotent and safe to run during live traffic: each close re-checks the cap on the locked (Postgres) or strongly read (DynamoDB) entry,
+  so a timer whose `started_at` was moved forward is left running. Each close logs one
+  `{"timer_event": "reaped"}` JSON line. It runs on demand only. Nothing schedules it in
+  production yet. Against the deployed table it needs prod credentials plus
+  `STORAGE_BACKEND=dynamodb` and `DYNAMODB_TABLE`, so it is an aws-infra / deploy-coordinator action.
 - **Invite-only human signup admin endpoints** (HA-2) — mint/list single-use invite codes
   (hash-only storage, admin-gated); see "Invite-only human signup" below.
 - **Admin user-lifecycle endpoints** (HA-5) — list/approve/reject/block/unblock/promote/demote/
@@ -195,7 +207,7 @@ Full endpoint recipes in **`AGENTS_API.md`**.
 
 | Piece | File |
 |---|---|
-| App factory + CLI (`flask init-db`) | `app/__init__.py` |
+| App factory + CLI (`flask init-db`, `flask reap-locks`, `flask reap-timers`) | `app/__init__.py` |
 | Env config | `app/config.py` |
 | SQLAlchemy models (the schema) | `app/models.py` |
 | Marshmallow schemas (validation **and** OpenAPI source of truth) | `app/schemas.py` |
@@ -332,7 +344,7 @@ optimistic-lock/412 contract — passes identically on both backends.
 | `LEASE_DEFAULT_TTL` | `1800` | Claimed-task lease seconds |
 | `LOCK_DEFAULT_TTL` | `900` | Default TTL (seconds) for an advisory resource lease (`POST /projects/{slug}/locks`) when the caller omits `ttl_seconds`. Deliberately shorter than `LEASE_DEFAULT_TTL`: a resource lease blocks every agent needing that resource, not just one task. |
 | `LOCK_MAX_TTL` | `3600` | Hard server-side cap on a resource lease's `ttl_seconds`. A request above it is clamped, never rejected — read the granted value back from the response. |
-| `TIMER_MAX_HOURS` | `12` | Forgotten-timer cap, in hours (H10). A running time entry older than this is closed at `started_at` + cap with `source: "cap"` by the next timer start, by stop, and (later) the reap-timers job; reads report it as capped. Read on every call; a non-positive or unparsable value falls back to `12`. |
+| `TIMER_MAX_HOURS` | `12` | Forgotten-timer cap, in hours (H10). A running time entry older than this is closed at `started_at` + cap with `source: "cap"` by the next timer start, by stop, and by `flask reap-timers`; reads report it as capped. Read on every call; a non-positive or unparsable value falls back to `12`. |
 | `LIST_MAX_BYTES` | `3000000` | Response-side byte budget for `GET .../tasks` and `GET .../events` list pages (the response-side twin of the request-body cap, `MAX_CONTENT_LENGTH_BYTES`). Trims a page and sets `X-Has-More`/`Link` instead of ever emitting a body that would exceed the deployed Lambda's 6 MB response cap. See `AGENTS_API.md` → "Filtering" → "Paging correctly" for the header contract. |
 | `API_KEYS` | _(empty)_ | Comma-separated bearer tokens (legacy static auth). Empty ⇒ auth off (local-only). Ignored if `COGNITO_ISSUER` is set. |
 | `BILLING_GRANTOR_SUBS` | _(empty)_ | Comma-separated verified Cognito `sub`s that may grant membership role `manager` or `billing: true` on `POST /projects/{slug}/members`, on top of the `spec-admins` gate. Empty means nobody can grant money access through the API (fail closed); a global admin alone is not enough (decision H1). List human owners only, never an agent. Keep the values in gitignored config. Billing, time and report routes are never visible to a bare `spec-admins` member or an admin agent (they get the missing-project 404). See `AGENTS_API.md` → "Project membership roles and the billing permission". |

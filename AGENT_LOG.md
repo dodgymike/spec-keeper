@@ -10691,3 +10691,41 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
 - creating `spec-clients` (pre-check `aece19bb`)
 
 **Branch.** `deploy/wave-19-d052191`, worktree `/mnt/sdb4/mike/mike/source/deploy-w19/wt`, base `main` @ `d052191`.
+
+## 2026-11-20 — TIME-6: `flask reap-timers` (feature-runner, wave 13 of the Boards programme)
+
+- Task: 8914f198-9b8b-48fe-90d1-16495bdd4cf0 (P3). spec-keeper claimed it by PATCH (todo -> in_progress, owner
+  feature-runner, If-Match v4 -> v5). Branch `agent/reap-timers-time6`, from main d052191, worktree
+  /mnt/sdb4/mike/mike/source/fr-time6/wt. Commits: 7a84835 (feature), 1ee8d89 (gate fixes), a765dd6 + 1b87c5d (tests),
+  then this log.
+- Change: `flask reap-timers [SLUG] [--lookback-hours 168] [--limit 500]` in app/__init__.py. It closes running entries
+  past TIMER_MAX_HOURS at started_at + cap with source=cap, through `stop_timer(..., cap_only=True)`. The new kwarg is
+  in base.py, postgres.py and dynamo.py. The storage diff is kept to that one kwarg because of the CLIENT-4 freeze.
+- Chain, first pass on 7a84835: reviewer APPROVE (P2s), security APPROVE (P2: str(exc) carries SQL bound parameters),
+  data-reviewer APPROVE (P2s), reliability-reviewer CHANGES-REQUESTED. F1: no session rollback in the except blocks,
+  so one Postgres error failed every later close and project. Reproduced in its own scratch copy.
+- Fixes in 1ee8d89: `_failed` helper (rollback, then a type-only echo), per-member and per-list isolation, "more may
+  remain" wording, the cap shown in the summary, the overcount documented.
+- Re-verify of 1ee8d89: reliability APPROVE (F1 closed on both backends; the tests fail on Postgres without the
+  rollback), security APPROVE, data-reviewer APPROVE (rollback is a no-op under dynamodb, probed), reviewer
+  CHANGES-REQUESTED (the limit test did not list the closed entry first). Fixed in a765dd6, which a mutation of the
+  counting rule now fails on both backends. 1b87c5d adds the per-member failure test reliability suggested. Final
+  re-verify of 1b87c5d: all four APPROVE. Optional nits not taken: assert the redaction on the member-read test too, and
+  a second aaa-first member found only by the member pass.
+- Tests: tests/test_reap_timers.py, 20 tests x 2 backends = 40 passed (TEST_BACKENDS=postgres,dynamodb, private
+  Postgres :55496 + DynamoDB Local :8096 -inMemory -sharedDb). Full suite on the final app code (1ee8d89; later commits
+  are tests and docs only): 3502 passed, 297 skipped, 0 failed, both backends, 25m23s.
+- Process slip: one narrow run (tests/test_reap_timers.py) overlapped my first full-suite run on the same DynamoDB
+  Local. That full run also had files edited under it, so I stopped it and re-ran it from scratch on 1ee8d89+.
+- Follow-ups filed: 36240253 (aws-infra: schedule it, alarm on timer_event=reaped, same env as the API Lambda, one
+  --lookback-hours 8784 sweep after deploy), 083c77c9 (exact enumeration + closed-by-this-call, after CLIENT-4),
+  6dc12d62 (reap-locks rollback + type-only echo).
+- Consumer surface:
+  - `README.md`, pre-existing "What's included" list: added the bullet "**Timer reaper** (TIME-6) — `flask reap-timers
+    [SLUG] [--lookback-hours 168] [--limit 500]` closes running timers past `TIMER_MAX_HOURS` ..." directly under the
+    lease-reaper bullet.
+  - Same file, pre-existing "Architecture" table row: now "App factory + CLI (`flask init-db`, `flask reap-locks`,
+    `flask reap-timers`)".
+  - Same file, "Configuration" `TIMER_MAX_HOURS` row: "(later) the reap-timers job" becomes "by `flask reap-timers`".
+  - `AGENTS_API.md`, pre-existing timers (H10) list, the "A task leaving `in_progress` ..." bullet: added "reads show
+    it capped at once, and the next start, a stop, or an operator's `flask reap-timers` run ... stores the close".

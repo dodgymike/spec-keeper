@@ -3022,15 +3022,20 @@ class PostgresBackend:
         db.session.commit()
         return IdempotentOutcome(result=dto)
 
-    def stop_timer(self, slug: str, entry_id: str, *, principal_sub: str) -> TimeEntryDTO:
+    def stop_timer(self, slug: str, entry_id: str, *, principal_sub: str,
+                   cap_only: bool = False) -> TimeEntryDTO:
         project = self._te_project(slug)
         sub = T.require_principal(principal_sub)
         row = self._te_row(project.id, entry_id, lock=True)
         if row is None or row.principal_sub != sub:
             db.session.rollback()
             raise NotFound("Time entry not found.")
-        if row.ended_at is None:
-            self._close_entry(row, T.now())
+        at = T.now()
+        # TIME-6: ``cap_only`` decides on the LOCKED row, so a PATCH of
+        # ``started_at`` the reaper's list did not see cannot be overridden.
+        if row.ended_at is None and (
+                not cap_only or T.is_past_cap(_utc(row.started_at), at)):
+            self._close_entry(row, at)
             db.session.flush()
         dto = _time_entry_dto(row, slug)
         db.session.commit()

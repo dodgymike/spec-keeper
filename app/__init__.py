@@ -1,7 +1,9 @@
 """Application factory for the Spec Server."""
 from __future__ import annotations
 
+import json
 import logging
+from datetime import timedelta
 
 import click
 from flask import Flask
@@ -20,6 +22,15 @@ from .storage.errors import (
     TimerRunning,
     VersionConflict,
 )
+
+_log = logging.getLogger(__name__)
+
+#: ``flask reap-timers`` (TIME-6): how far back past the cap it looks for
+#: entries by start time (a week, so a missed week of runs is still covered),
+#: the most it may look (366 days), and how many timers one run may close.
+REAP_TIMERS_LOOKBACK_HOURS = 168.0
+REAP_TIMERS_MAX_LOOKBACK_HOURS = 366 * 24.0
+REAP_TIMERS_LIMIT = 500
 
 
 def create_app(config_object: type = Config) -> Flask:
@@ -631,3 +642,152 @@ def _register_cli(app: Flask) -> None:
         if failed:
             raise click.ClickException(
                 f"{len(failed)} project(s) could not be swept: {', '.join(failed)}")
+
+    @app.cli.command("reap-timers")
+    @click.argument("slug", required=False)
+    @click.option("--lookback-hours", default=REAP_TIMERS_LOOKBACK_HOURS,
+                  show_default=True,
+                  type=click.FloatRange(min=0, min_open=True,
+                                        max=REAP_TIMERS_MAX_LOOKBACK_HOURS),
+                  help="Also check every entry that reached the cap in this many "
+                       "hours, whoever started it.")
+    @click.option("--limit", default=REAP_TIMERS_LIMIT, show_default=True,
+                  type=click.IntRange(min=1),
+                  help="Stop after closing this many timers; re-run for the rest.")
+    def reap_timers(slug: str | None, lookback_hours: float, limit: int) -> None:
+        """Close running timers past the cap (TIME-6). One project, or all.
+
+        A running time entry older than ``TIMER_MAX_HOURS`` (default 12) is
+        closed at ``started_at`` + cap with ``source=cap``, through the same
+        ``stop_timer`` path as a person's own stop, with ``cap_only`` so the
+        decision is made on the entry as locked or strongly read: a timer whose
+        ``started_at`` was moved forward since it was listed is left running.
+        Reads already show such an entry as capped; closing it also frees its
+        place in the per-task runner limit and the person's running slot.
+
+        What it checks, so the work per run is bounded:
+
+        * every project member's one running timer (any age), and
+        * every entry that STARTED between ``now - cap - lookback`` and
+          ``now - cap`` (``--lookback-hours``, default a week), which covers
+          non-members (an import, a member removed before cfd836f3).
+
+        It closes at most ``--limit`` timers per run and says when more may
+        remain. ``--limit`` bounds closes, not reads: an entry already closed at
+        the cap inside the window is re-read (and not counted) on every run.
+        Idempotent and safe beside live traffic: re-running closes nothing new,
+        and a racing stop, start or delete simply wins.
+
+            flask reap-timers              # every project
+            flask reap-timers spec-server  # one project
+
+        Against the DEPLOYED table this needs prod credentials plus
+        STORAGE_BACKEND=dynamodb and DYNAMODB_TABLE=<table>, which makes it
+        aws-infra / deploy-coordinator territory, not a routine agent action.
+        """
+        from .storage import timers as T
+
+        store = app.storage
+        at = T.now()
+        cap = T.timer_max()
+        if slug:
+            try:
+                store.get_project(slug)
+            except NotFound:
+                raise click.ClickException(f"No such project: {slug}") from None
+            slugs = [slug]
+        else:
+            slugs = [p.slug for p in store.list_projects()]
+
+        def _failed(one: str, what: str, exc: Exception) -> None:
+            # Postgres: a database error leaves the session's transaction
+            # aborted, and every later read or close would fail on it; roll it
+            # back so one bad step costs only itself (a no-op on DynamoDB).
+            db.session.rollback()
+            if one not in failed:
+                failed.append(one)
+            # The type only: a database error's text can carry bound
+            # parameters (a principal id, times).
+            click.echo(f"{one}: FAILED to {what} ({type(exc).__name__})", err=True)
+
+        # entry id -> (project slug, principal), in the order they are found.
+        candidates: dict[str, tuple[str, str]] = {}
+        seen_subs: set[str] = set()
+        failed: list[str] = []
+        lo = at - cap - timedelta(hours=lookback_hours)
+        hi = at - cap
+        for one in slugs:
+            if not T.slug_ok(one):
+                continue  # no timer can run on a legacy slug (7827c32d)
+            try:
+                members = store.list_members(one)
+            except Exception as exc:  # noqa: BLE001 — as reap-locks: report, carry on
+                _failed(one, "list members", exc)
+                members = []
+            for m in members:
+                sub = m.principal_sub
+                if sub in seen_subs:
+                    continue
+                seen_subs.add(sub)
+                try:
+                    dto = store.get_running_timer(sub)
+                except InvalidInput:
+                    continue  # not a uuid principal: it cannot run a timer
+                except Exception as exc:  # noqa: BLE001
+                    _failed(one, "read a member's timer", exc)
+                    continue
+                if dto is None or dto.source != "cap":
+                    continue
+                if slug and dto.project != slug:
+                    continue
+                candidates.setdefault(dto.public_id, (dto.project, sub))
+            try:
+                listed = store.list_time_entries(one, start=lo, end=hi)
+            except Exception as exc:  # noqa: BLE001
+                _failed(one, "list time entries", exc)
+                listed = []
+            for dto in listed:
+                # Reads cap on read, so a running entry past the cap reads
+                # source=cap. So does one already closed at the cap: the stop
+                # below is a no-op for it, and is not counted.
+                if dto.source == "cap":
+                    candidates.setdefault(dto.public_id, (one, dto.principal_sub))
+
+        closed: dict[str, int] = {}
+        total = 0
+        more = False
+        for entry_id, (one, sub) in candidates.items():
+            if total >= limit:
+                more = True
+                break
+            try:
+                before = store.get_time_entry(one, entry_id)
+                if before.source != "cap":
+                    continue
+                after = store.stop_timer(one, entry_id, principal_sub=sub,
+                                         cap_only=True)
+            except NotFound:
+                continue  # deleted since it was listed
+            except Exception as exc:  # noqa: BLE001
+                _failed(one, f"close entry {entry_id}", exc)
+                continue
+            # Counted when the stored entry changed and ended at the cap. A
+            # person's stop or start landing between the two calls also closes
+            # it at the cap, so the count can include such a concurrent close.
+            if after.version != before.version and after.source == "cap":
+                total += 1
+                closed[one] = closed.get(one, 0) + 1
+                _log.warning("%s", json.dumps({"timer_event": "reaped",
+                                               "project": one, "entry": entry_id,
+                                               "task": after.task_pubid}))
+        for one in slugs:
+            if one in closed:
+                click.echo(f"{one}: {closed[one]} timer(s) closed at the cap")
+        hours = cap.total_seconds() / 3600
+        click.echo(f"total: {total} timer(s) closed at the cap across "
+                   f"{len(slugs)} project(s) (cap {hours:g} h)")
+        if more:
+            click.echo(f"limit of {limit} reached; more may remain, re-run")
+        if failed:
+            raise click.ClickException(
+                f"{len(failed)} project(s) could not be reaped: {', '.join(failed)}")
