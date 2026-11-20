@@ -4003,7 +4003,7 @@ checked. CLIENT-3 hand-rolled that promise for `portal_settings`. Task 4410e910-
   behaviour is unchanged (`tests/test_clients_api.py::test_portal_settings_only_for_billing`).
 ## 2026-11-20 — ACCESS-5: client principals are confined by GROUP, see a project only through an attachment, and get no data route yet (task 486d0dc1-afc0-4557-942f-21dd2cc3f6bb)
 
-Decided by: feature-runner, gates reviewer, security, data-reviewer, reliability-reviewer (all APPROVE). Implements
+Decided by: feature-runner, gates reviewer, security, data-reviewer, reliability-reviewer (verdicts per commit in AGENT_LOG.md). Implements
 H2 (`BOARDS_DEEPDIVE.md` §6.2) within H1/H3.
 
 - **Confinement keys on the verified `AUTH_GROUP_CLIENT` group, not on `client_members`.** The group is what Cognito
@@ -4033,8 +4033,8 @@ H2 (`BOARDS_DEEPDIVE.md` §6.2) within H1/H3.
 - **`client_members`: one client per principal, never a silent move.** Postgres PK on `principal_sub`; DynamoDB a
   conditional put on `PRINCIPAL#<sub>/CLIENTOF` plus `CLIENT#<id>/CMEMBER#<sub>` in one transaction with a
   ConditionCheck on the client item (atomic against archive, as Postgres's FOR SHARE). Re-linking the same client is
-  idempotent; another client is 409-class `CLIENT_MEMBER_TAKEN`; under contention both may give the retryable
-  `CLIENT_MEMBER_BUSY`. Archiving keeps the link and drops visibility. No HTTP route manages links yet (ACCESS-8).
+  idempotent; another client is 409-class `CLIENT_MEMBER_TAKEN`; under contention add may give the retryable
+  `CLIENT_MEMBER_BUSY` on both backends and remove on DynamoDB only; any other DynamoDB cancellation is a 503. Archiving keeps the link and drops visibility. No HTTP route manages links yet (ACCESS-8).
 - **Boot refuses an `AUTH_GROUP_CLIENT` that names a permission group or `AUTH_GROUP_HUMAN`** (Cognito mode only):
   either would confine every staff caller or make every client read as staff.
 - **Operational note (reliability P2):** a user in `spec-clients` by mistake sees 404 everywhere, and Cognito group
