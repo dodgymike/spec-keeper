@@ -2363,8 +2363,10 @@ class DynamoBackend:
 
     @staticmethod
     def _te_past_cap(it, at) -> bool:
-        """TIME-6: has this running entry run past the cap? An unparseable
-        ``started_at`` is not past it: the reaper leaves such an entry alone."""
+        """TIME-6: has this running entry run past the cap? A missing or
+        unparseable ``started_at`` (only an import or a hand edit writes one)
+        counts as not past it, so ``cap_only`` never closes such an entry
+        (returning it then fails, as every read of it already does)."""
         try:
             return T.is_past_cap(_dt(it.get("started_at")), at)
         except (TypeError, ValueError, OverflowError):

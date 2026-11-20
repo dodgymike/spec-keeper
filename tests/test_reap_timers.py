@@ -7,7 +7,9 @@ from __future__ import annotations
 from datetime import timedelta
 
 import pytest
+import sqlalchemy as sa
 
+from app.extensions import db
 from app.storage import timers as T
 
 from .test_timers_storage import SLUG, _backdate, _call, _running, _start, _sub, _task
@@ -159,3 +161,60 @@ def test_reaping_frees_the_task_for_a_new_start(app, client):
     fresh = _start(app, task, sub)
     assert fresh.is_new and fresh.public_id != eid
     assert _entry(app, eid).source == "cap"
+
+
+def test_limit_skips_entries_already_closed_at_the_cap(app, client):
+    """An entry already closed at the cap, listed first, does not use the limit."""
+    _s1, old, _ = _forgotten(app, client, hours_ago=40)
+    assert "total: 1 timer(s)" in _reap(app).output
+    _s2, new, _ = _forgotten(app, client, hours_ago=20)
+    r = _reap(app, "--limit", "1")
+    assert "total: 1 timer(s)" in r.output, r.output
+    assert _entry(app, new).version == 2 and _entry(app, old).version == 2
+
+
+def test_limit_equal_to_the_work_does_not_claim_more(app, client):
+    for h in (20, 21):
+        _forgotten(app, client, hours_ago=h)
+    r = _reap(app, "--limit", "2")
+    assert "total: 2 timer(s)" in r.output
+    assert "limit of" not in r.output
+
+
+def _fail_once(app, monkeypatch, name, when):
+    """Make ``app.storage.<name>`` fail once (``when(args)``): on Postgres
+    with a real database error, which aborts the session's transaction."""
+    real = getattr(app.storage, name)
+    state = {"done": False}
+
+    def flaky(*args, **kw):
+        if not state["done"] and when(args):
+            state["done"] = True
+            if app._backend == "postgres":
+                db.session.execute(sa.text("SELECT 1/0"))
+            raise RuntimeError("injected")
+        return real(*args, **kw)
+    monkeypatch.setattr(app.storage, name, flaky)
+
+
+def test_a_failed_close_does_not_stop_the_next(app, client, monkeypatch):
+    a = _forgotten(app, client, hours_ago=20)[1]
+    b = _forgotten(app, client, hours_ago=21)[1]
+    _fail_once(app, monkeypatch, "stop_timer", lambda args: True)
+    r = _reap(app)
+    assert r.exit_code != 0
+    assert "could not be reaped: demo" in r.output
+    assert sum(_entry(app, e).version == 2 for e in (a, b)) == 1
+    monkeypatch.undo()
+    assert "total: 1 timer(s)" in _reap(app).output
+
+
+def test_a_failed_project_does_not_stop_the_next(app, client, monkeypatch):
+    client.post("/api/v1/projects", json={"slug": "aaa-first", "name": "A"})
+    eid = _forgotten(app, client, hours_ago=20)[1]
+    _fail_once(app, monkeypatch, "list_members", lambda args: args[0] == "aaa-first")
+    r = _reap(app)
+    assert r.exit_code != 0
+    assert "aaa-first: FAILED to list members (" in r.output
+    assert "injected" not in r.output and "1/0" not in r.output
+    assert _entry(app, eid).version == 2

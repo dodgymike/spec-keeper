@@ -130,8 +130,9 @@ same HA-7 guards) plus, for preview/redeem, the single-use-token semantics descr
   running timers past `TIMER_MAX_HOURS` at `started_at` + cap with `source: "cap"`. It checks every
   member's running timer at any age, plus any entry that reached the cap in the lookback window
   (non-members: a timer older than the window is left alone, pass a larger `--lookback-hours`). It
-  closes at most `--limit` per run, prints `limit of N reached; re-run` when more remain, and
-  exits non-zero if a project could not be reaped. It is idempotent and safe to run during live
+  closes at most `--limit` per run (it bounds closes, not reads), prints
+  `limit of N reached; more may remain, re-run` when it stops early, and exits non-zero if a
+  project could not be reaped. Its count can include a person's own stop at the cap that raced it. It is idempotent and safe to run during live
   traffic: each close re-checks the cap on the locked (Postgres) or strongly read (DynamoDB) entry,
   so a timer whose `started_at` was moved forward is left running. Each close logs one
   `{"timer_event": "reaped"}` JSON line. It runs on demand only. Nothing schedules it in
