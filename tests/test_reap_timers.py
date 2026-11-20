@@ -221,3 +221,15 @@ def test_a_failed_project_does_not_stop_the_next(app, client, monkeypatch):
     assert "aaa-first: FAILED to list members (" in r.output
     assert "injected" not in r.output and "1/0" not in r.output
     assert _entry(app, eid).version == 2
+
+
+def test_a_failed_member_read_does_not_stop_the_next(app, client, monkeypatch):
+    client.post("/api/v1/projects", json={"slug": "aaa-first", "name": "A"})
+    bad = _sub()
+    _member(app, bad, slug="aaa-first")
+    eid = _forgotten(app, client, hours_ago=20)[1]
+    _fail_once(app, monkeypatch, "get_running_timer", lambda args: args[0] == bad)
+    r = _reap(app)
+    assert r.exit_code != 0
+    assert "aaa-first: FAILED to read a member's timer (" in r.output
+    assert _entry(app, eid).version == 2
