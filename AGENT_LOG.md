@@ -10414,3 +10414,104 @@ two lines after the gates.
   (postgres + dynamodb, DynamoDB Local `-inMemory -sharedDb`): 3536 passed, 315 skipped, 0 failed. Follow-ups:
   9b93739f (fence DynamoDB delete's final META delete and change counter; overlaps two existing tasks) and
   3b794da6 (both-backend test: delete a project with overrides at all three levels).
+
+## 2026-11-20 — deploy-coordinator: production wave 17 (Boards wave 10) — `main` @ `88f812c` → API Lambda + SPA
+
+**Authorisation.** Explicit user instruction (a deploy at the end of each Boards wave), relayed by the
+orchestrator. Scope: the app Lambda only (`-target=aws_lambda_function.app`), then the SPA. The reaper stays
+excluded because it is still undecided.
+
+**What shipped (`1e38c91..88f812c650cbf564d5c4672ac39bce2aa7fb40d6`).**
+- BOARDUI-7 (`d5821fdd`): the Boards page (SPA), with routes `/boards` and `/boards/:slug`, drag-and-drop status
+  moves, and take-over and reopen dialogs.
+- `cfd836f3`: removing a member stops their running timer in the same transaction. Timer start and auto-start
+  check membership inside the write.
+- STATUSLOG-3/9: `GET .../tasks/{ident}/status-history`, and `status_entered_at`/`status_seconds` on `TaskOut` and
+  `TaskListOut`. New env var `AUTH_GROUP_CLIENT` (default `spec-clients`). That group does **not** exist in the pool,
+  and that is tolerated: `helpers.caller_is_client()` is a string-membership test on the verified token's
+  `cognito:groups`, with no Cognito lookup, so nobody is a client.
+- ACCESS-2: `audit_log`. The Postgres migration `l6auditlog` does not apply, because production is DynamoDB. No
+  table or GSI change was made, and no migration ran.
+- The wave-16 record (log only).
+
+**Pre-state.** api `FyfwBTwLaxJhavfGInukjNZoEQPStJjEWwEpNY+9Fwk=` (wave 16, 10:24:12Z on 11-19), presignup
+`1lmLEtD5+jVp5TywXDtl+Ei2aZdRqGgo6df+8OBjO0U=`. Both match wave 16. Reaper schedule `DISABLED`. Live SPA
+`index-DkMtFK0e.js` and `index-D046xVVS.css`.
+
+**Build.** `scripts/build_lambda.sh` gave `XMQZgrCtEnferQ1co79FVS7ESEFoAYTvvZHG6FUtiD0=` (32,417,220 bytes). A
+second build into a separate `BUILD_DIR` was byte-identical (`cmp`), and the duplicate was deleted.
+
+**Terraform.**
+- **Full plan** (`-var lambda_zip_path=<this worktree>/build/lambda.zip`): `0 to add, 2 to change, 0 to destroy`.
+  This is the app `source_code_hash` `FyfwBTwL…` → `XMQZgrCt…`, plus the cosmetic `filename` (deploy-w16 → deploy-w17),
+  plus the known reaper drift `DISABLED -> ENABLED`, which was **excluded**. Presignup (`archive_file` id `f3e84ec8…`,
+  unchanged), `invite_pepper` and `aws_cognito_user_group.humans` showed read/refresh lines only. Nothing else was
+  in the plan.
+- `terraform plan -target=aws_lambda_function.app -out=wave17.tfplan`: `0 to add, 1 to change, 0 to destroy`.
+- `terraform apply wave17.tfplan`: `Apply complete! Resources: 0 added, 1 changed, 0 destroyed` (34 s, `LastModified`
+  17:56:27Z).
+- **Hash reconciliation: none needed.** The api read back as `XMQZgrCt…` (`Active`/`Successful`), equal to the local
+  zip. Presignup is unchanged at `1lmLEtD5…`, and the reaper is still `DISABLED`. `spec-humans` is unchanged
+  (precedence 100, no role, 0 members).
+- **Post-apply plan:** `-detailed-exitcode` 2, `0 to add, 1 to change, 0 to destroy`. The one change is the reaper
+  drift. **A plain full apply would still re-enable the reaper**; keep using `-target`.
+
+**SPA (after the Lambda).** `.env.production` (gitignored) was copied from the main checkout, then `npm ci`, then
+vitest **500/500** (21 files), then `npm run build`.
+- Output: `index-DGI0w-c_.js` (337,738 bytes) and `index-B3PvtGZo.css`. The `index.html` diff against the live one
+  is the two asset references only.
+- Upload to `spec-server-dev-ui-6yj1xt`: the JS and CSS went first (`public,max-age=31536000,immutable`; S3 ETags equal
+  the local md5), then `index.html` (`public,max-age=0,must-revalidate`, `text/html;charset=utf-8`). There were no
+  deletes, so the previous `index-DkMtFK0e.js` still returns 200.
+- CloudFront `E6FJO53ANOBX0` invalidation `I5JRWXGHC993PGKM7TZEUZSDBW` (`/`, `/index.html`) is **Completed**. Both
+  `spec.elasticninja.com` and the raw distribution hostname serve `index-DGI0w-c_.js` on `/`, on `/boards` and on the
+  deep link `/boards/<slug>` (all 200). The served JS is byte-identical to the build and contains the `/boards/:slug`
+  route. CSP and HSTS headers are unchanged.
+- **Rollback, if needed:** put back an `index.html` referencing `index-DkMtFK0e.js` + `index-D046xVVS.css`.
+  The old SPA does not use the new API fields, so it is safe against either Lambda.
+
+**SEC-DEPLOY-SMOKE (`https://api.spec.elasticninja.com`), run after the apply:**
+- `/readyz` **200**
+- `/openapi.json` **200** (73 paths, was 72; the new one is `status-history`; both task schemas carry
+  `status_entered_at`/`status_seconds`)
+- `/api/v1/projects` with no token **401**
+- `/api/v1/projects` with an agent token **200**
+
+There was no 5xx.
+
+**Wave-specific checks.** Throwaway project `deploy-smoke-w17-8274`. `aws-infra` (admin, no billing because
+`spec-humans` is empty) created it and added `deploy-coordinator` as a `writer`.
+- Create task as `deploy-coordinator`: 201 (`status_seconds` `{}`). `claim-next` as `deploy-coordinator`: 200
+  (`in_progress`, v2).
+- `/status` → `done` with `agent: deploy-coordinator`, **sent by `aws-infra`**: 200 (v3,
+  `status_seconds {"todo":1,"in_progress":3}`).
+- `GET .../status-history` as `deploy-coordinator`: **200**, two closed intervals.
+  - Row 1 (`todo` → `in_progress`, `source: claim`) was the agent's OWN move. Its actor is **shown**: `actor_sub` is
+    its sub. `actor_label` is also the sub, not the slug `deploy-coordinator`, because under Cognito the label is the
+    verified username, and agent usernames are sub-shaped.
+  - Row 2 (`in_progress` → `done`, `source: set_status`) was moved by `aws-infra`, so `actor_sub` and `actor_label`
+    are **null**.
+  - The same read as `aws-infra` is the mirror image (row 1 null, row 2 its own). The redaction is per-caller, and
+    the global admin gets no billing bypass.
+- `GET /tasks` shows `status_entered_at` and `status_seconds` on the row.
+- Add `reviewer` as `writer` 201, then DELETE that member **204**. Members afterwards are `deploy-coordinator`
+  (writer) and the creator (admin). The task still reads 200, v3.
+- `/me/timer` as an agent: 403 `"Only a person tracks time; agents never do."` The `hidden: true` path on the `/me`
+  timer routes needs a human principal and was not exercised.
+- DELETE project **204**, then GET **404**.
+- CloudWatch on `spec-server-dev-api` since 17:55Z: **0** events matching each of `ERROR`, `Traceback`,
+  `Task timed out`, ` 500 `, ` 503 `, `status_clock` and `WARNING`. The `AWS/Lambda Errors` sum is **0**.
+
+**Data.** No production data was written outside the API. The direct AWS calls were read-only: Lambda/scheduler
+config, Cognito `get-group`/`list-groups`/`list-users-in-group`, and CloudWatch. No Cognito membership was changed.
+Cloudflare was not touched.
+
+**Lease.** `deploy:prod` **fence 39**. `GET /locks` was empty beforehand. Acquired at 17:52:15Z as
+`deploy-coordinator` with TTL 1800 granted, heartbeat every 540 s, released after this record.
+**Credential deviation (previously authorised, see 2026-08-15):** there is no `spec-server-infra` profile on this
+box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT_ID` in `.env` before any mutation.
+
+**Still open (unchanged):** `scripts/backfill_humans.py --apply` (timers, human approval and billing are unreachable
+until it runs), the reaper enable decision, and creating `spec-clients` (ACCESS-5).
+
+**Branch.** `deploy/wave-17-88f812c`, worktree `/mnt/sdb4/mike/mike/source/deploy-w17/wt`, base `main` @ `88f812c`.
