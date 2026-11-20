@@ -1424,7 +1424,13 @@ class DynamoBackend:
 
     def get_membership(self, project_slug: str, principal_sub: str) -> MemberDTO | None:
         self._project_item(project_slug)
-        it = self._get(K.pk(project_slug), K.member_sk(principal_sub))
+        # 7fed3218 (data-reviewer P1): strongly consistent, as Postgres reads
+        # committed data. The members route fills omitted fields from this
+        # read and decides 201/200/422/403 on it; a stale "absent" or stale
+        # billing would give a 422 or a 403 where Postgres gives 200 (the CAS
+        # protects the data, not the status code). It also makes every
+        # membership-based authorization read immediate.
+        it = self._get(K.pk(project_slug), K.member_sk(principal_sub), consistent=True)
         return self._member_dto(it) if it is not None else None
 
     def list_members(self, project_slug: str) -> list[MemberDTO]:

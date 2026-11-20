@@ -83,7 +83,7 @@ which takes priority over no auth.
 | `/admin/signups` and `/admin/signups/{email_hash}/*` (list/approve/reject) | admin (all methods) |
 | `GET`/`POST /admin/agent-enrollments`, `DELETE /admin/agent-enrollments/{token_hash}` | admin (all methods — mint/list/revoke of agent-enrollment tokens is admin-only) |
 | `POST /signup`, `GET /validate`, `GET /agent-enrollments`, `POST /agent-enrollments/preview`, `POST /agent-enrollments/redeem` | **none — always public**, in every auth mode (see above) |
-| `GET`/`POST /projects/{slug}/members`, `DELETE /projects/{slug}/members/{principal_sub}` | admin, **or** a `manager` member of `{slug}` whose groups grant write (staff members only). Writing role `manager` or `billing: true` also needs a billing grantor. See "Project membership roles and the billing permission" below |
+| `GET`/`POST /projects/{slug}/members`, `DELETE /projects/{slug}/members/{principal_sub}` | admin, **or** a `manager` member of `{slug}` whose groups grant write (staff members only). Granting role `manager` or `billing: true` (not already held) also needs a billing grantor; omitted fields keep their stored value. See "Project membership roles and the billing permission" below |
 | `/clients`, `/clients/{client_id}`, `/clients/{client_id}/archive` (all methods); `PUT`/`DELETE /projects/{slug}/clients/{client_id}`; `GET /projects/{slug}/clients` | The three global routes need **client manager** = admin (a token whose groups grant admin; any key in `API_KEYS` mode; open in local mode), otherwise `404 Client not found.`. `PUT`/`DELETE` need client manager **and** billing on `{slug}`; a `PATCH /clients/{client_id}` whose body contains `currency` needs client manager **and** billing on every project the client is attached to. `GET /projects/{slug}/clients` needs read (project isolation applies). See "Clients and project attachments" below |
 | `GET` / `PUT /me/project-folders` | read (both methods — every role manages its OWN layout, overriding the `write` a `PUT` would otherwise need; see "Per-user project folders" under "Optimistic locking") |
 
@@ -147,8 +147,10 @@ issued, because this server validates tokens offline against the Cognito JWKS. T
 billing at once, also remove the project membership (`DELETE /projects/{slug}/members/{sub}`),
 or re-post it with a role other than `manager` and `billing: false`. A `manager` holds billing
 whatever its `billing` flag says, so re-posting a manager with `billing: false` revokes
-nothing. The membership is read from storage on every request, on both backends. On DynamoDB
-the change can take about a second to apply, because that read is eventually consistent. **The gap that let an admin agent mark
+nothing. Since 7fed3218 an omitted `billing` is KEPT, so demoting with `role` alone leaves an
+explicit billing grant in place: always send `"billing": false` as well. The membership is read
+from storage on every request, on both backends, and the read is strongly consistent on both
+(DynamoDB since 7fed3218), so the change applies to the next request. **The gap that let an admin agent mark
 users human is closed (10a2e14f):** `approve` with `"human": true` now needs a caller who is
 both a `spec-admins` member and human, and who is not the target, so an admin agent cannot
 mark anyone human and nobody can mark themselves through the API. See "Admin: user lifecycle" for the
@@ -159,7 +161,7 @@ with role `admin` or `manager`, and global `spec-admins`, may; `staff` and `writ
 
 **Managing members:**
 - **Global admins** may add, update and remove any member, as before.
-- **Writing role `manager` or `billing: true`** also requires the caller's verified `sub` to be
+- **Granting role `manager` or `billing: true`** (to a member who does not already hold it) also requires the caller's verified `sub` to be
   listed in the server's `BILLING_GRANTOR_SUBS`. It is empty by default, so nobody can grant
   money access through the API. A global admin (including an admin agent) therefore cannot
   self-grant it. Revoking needs no grantor. Agent enrollment tokens can only grant
@@ -171,8 +173,15 @@ with role `admin` or `manager`, and global `spec-admins`, may; `staff` and `writ
 - **A manager's `GET` lists every member of the project**, including admins and agents, with
   their role and `billing` flag. That is membership metadata, never money.
 - **`principal_sub` is 1 to 128 characters** (a Cognito `sub` is 36); anything else is 422.
-- **`POST` replaces the membership whole.** An omitted `billing` is `false`, so re-posting a
-  member without it revokes their billing grant.
+- **`POST` on an existing member updates only the fields you send (7fed3218).** An omitted
+  `role`, `principal_name` or `billing` keeps its stored value, so re-posting a member without
+  `billing` no longer revokes their grant: send `"billing": false` to revoke it. Send
+  `"principal_name": null` to clear a name. Adding a NEW member still needs `role` (422 without
+  it); there an omitted `billing` is `false` and an omitted name is null. The billing-grantor rule
+  applies to what the write would GRANT: adding the `manager` role or `billing: true` that the
+  stored membership does not already hold. Keeping one it holds (renaming a manager, say) needs no
+  grantor. The kept values come from the same read the 409 check below compares against, so a
+  partial update can never write back a grant or revocation that changed after that read.
 - **409 when the member changed mid-request.** Every `POST`, and a manager's `DELETE`, writes only
   if the member's stored role, `billing` and name (or its absence) are still what the server read
   when it checked your permission. If another write landed in between, your write is refused with
@@ -180,7 +189,8 @@ with role `admin` or `manager`, and global `spec-admins`, may; `staff` and `writ
   flight. Re-read it and retry."}`. `GET` the members list and decide again: a retry may now be 403
   if the member became something you may not touch, or unnecessary if the member already holds
   what you asked for (on DynamoDB a write whose response was lost can, after an automatic retry,
-  report 409 although it landed). This stops a write based on a stale read from silently undoing
+  report 409 although it landed). If the member is now absent (removed concurrently), a retry
+  whose body carries `role` re-adds them; decide whether that is what you want. This stops a write based on a stale read from silently undoing
   a concurrent grant. A `DELETE` of a member the server read as absent is a 204 no-op for every
   caller. An admin's `DELETE` of a present member is unconditional and never 409. There is no
   `If-Match` or ETag on members, and no 412.
@@ -210,8 +220,12 @@ curl -s -X POST $B/projects/lookhere/members -H 'Content-Type: application/json'
 # -> 201 {..., "role":"staff", "billing":false}
 # An explicit billing grant without the manager role (grantor only):
 #   {"principal_sub":"<sub3>","role":"staff","billing":true}
-# A non-grantor admin trying role manager or billing:true -> 403
+# A non-grantor admin granting role manager or billing:true (not already held) -> 403
 #   "Granting the manager role or the billing permission requires a billing grantor ..."
+# Rename a member, keeping their role and billing (omitted fields are kept, 7fed3218):
+#   {"principal_sub":"<sub3>","principal_name":"Sam"}      -> 200 {..., "role":"staff", "billing":true}
+# Revoke billing explicitly (omitting it no longer revokes):
+#   {"principal_sub":"<sub3>","billing":false}             -> 200 {..., "billing":false}
 ```
 
 Server code that serves money calls `app.helpers.require_project_billing(slug, perm)` instead

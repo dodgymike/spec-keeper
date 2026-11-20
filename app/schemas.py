@@ -178,23 +178,29 @@ class MemberIn(Schema):
     )
     principal_name = fields.Str(
         allow_none=True,
-        metadata={"description": "Display label only (e.g. agent/user name); informational, not an identity."},
+        metadata={"description": (
+            "Display label only (e.g. agent/user name); informational, not an "
+            "identity. Omitted on an update -> the stored name is kept; send null "
+            "to clear it (7fed3218)."
+        )},
     )
     role = fields.Str(
-        required=True, validate=validate.OneOf(MEMBER_ROLE_VALUES),
+        validate=validate.OneOf(MEMBER_ROLE_VALUES),
         metadata={"description": (
-            "One of reader/writer/admin/staff/manager. manager carries the billing "
-            "permission; granting it requires a billing grantor (ACCESS-4)."
+            "One of reader/writer/admin/staff/manager. Required to ADD a member "
+            "(422 without it); omitted on an update, the stored role is kept "
+            "(7fed3218). manager carries the billing permission; granting it "
+            "requires a billing grantor (ACCESS-4)."
         )},
     )
     billing = fields.Bool(
-        load_default=False,
         metadata={"description": (
             "Explicit per-project grant of the billing permission (money, rates, "
-            "other people's time), independent of role. Omitted -> false: a POST "
-            "replaces the membership whole, so re-POSTing without it REVOKES an "
-            "existing grant. Setting it requires a billing grantor. A global "
-            "spec-admins group never implies billing (decision H1)."
+            "other people's time), independent of role. Omitted on an update -> "
+            "the stored value is KEPT (7fed3218): billing changes only when sent. "
+            "Omitted on a create -> false. Granting it requires a billing grantor; "
+            "sending false revokes it. A global spec-admins group never implies "
+            "billing (decision H1)."
         )},
     )
 

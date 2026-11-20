@@ -10289,3 +10289,22 @@ two lines after the gates.
 - Consumer surface: `AGENTS_API.md`, pre-existing section "Timers (H10, automatic)", replaced the cfd836f3 bullet with
   "Only a **member** of the project gets an automatic timer ... Since aa9c96e0 this holds for everyone ...", and the
   "Leaving a project" bullet now says a move no longer starts a non-member admin's timer.
+
+## 2026-11-20 — 7fed3218: POST /members updates only the fields sent (feature-runner, wave 12 lane)
+
+- Task: 7fed3218-78d3-4d94-bb24-16c540033e4d (human decision 2026-11-19). Branch `agent/members-partial-update-7fed3218`,
+  stacked on aa9c96e0.
+- Change: the members route merges omitted `role`/`principal_name`/`billing` from the membership it reads and writes with
+  2484f2cf's `expected=<that read>` (CAS -> 409), so a kept value never overwrites a concurrent change; storage
+  `add_member` unchanged. `MemberIn` defaults nothing; create without `role` is 422. Grantor needed only to GRANT
+  manager/billing not already held. Gate fixes: DynamoDB `get_membership` ConsistentRead; `backfill_memberships.py`
+  sends `billing: false` explicitly.
+- Chain: reviewer CHANGES-REQUESTED (P1 backfill relied on whole-replace) -> fixed -> re-verified APPROVE; data-reviewer
+  CHANGES-REQUESTED (P1 eventually consistent get_membership: 422/403 where Postgres 200) -> fixed -> re-verified APPROVE;
+  security APPROVE (P2 docs, tests folded in); reliability-reviewer APPROVE, re-verified the storage change APPROVE.
+- Tests: tests/test_membership_roles.py (partial update, create needs role, keep-vs-grant, revoke/remove races x
+  grantor/non-grantor admin, ConsistentRead pin), tests/test_backfill_memberships.py payload test; both backends green.
+- Consumer surface: `AGENTS_API.md`, pre-existing "Managing members" list: replaced the "POST replaces the membership
+  whole" bullet with "POST on an existing member updates only the fields you send (7fed3218) ..."; recipe block lines
+  "Rename a member, keeping their role and billing" / "Revoke billing explicitly"; emergency-revoke paragraph "always
+  send "billing": false"; access table line 85; `MemberIn` field descriptions (OpenAPI).

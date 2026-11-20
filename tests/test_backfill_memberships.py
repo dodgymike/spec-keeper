@@ -174,3 +174,22 @@ def test_action_describe_never_shows_secrets():
     a = bm.Action("POST", "spec-server", "SUB", "planner", "writer")
     d = a.describe()
     assert "principal_sub: SUB" in d and "role: writer" in d
+
+
+def test_execute_posts_billing_false_explicitly(monkeypatch):
+    """7fed3218: POST /members keeps an omitted field, so the backfill must
+    SEND ``billing: false`` to keep resetting it on agent memberships (H1)."""
+    import json
+    sent = []
+
+    def fake(method, url, *, data=None, headers=None, **kw):
+        sent.append((method, json.loads(data) if data else None))
+        return 200, b"{}"
+
+    monkeypatch.setattr(bm.agent_token, "authorized_request", fake)
+    a = bm.Action("POST", "proj", "sub-1", "agent-1", "writer")
+    ok, _ = bm.execute(a)
+    assert ok
+    assert sent == [("POST", {"principal_sub": "sub-1", "principal_name": "agent-1",
+                              "role": "writer", "billing": False})]
+    assert "billing: false" in a.describe()

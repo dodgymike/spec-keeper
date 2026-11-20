@@ -28,11 +28,18 @@ ACCESS-4 widens this in two narrow ways, and changes nothing else:
     ``staff`` without ``billing``. The same caller is still 403 on every other
     project. A non-admin who is not a manager gets the exact 403 body as before,
     whether or not ``<slug>`` exists.
-  * **Money-bearing grants.** Writing a membership with role ``manager`` or
-    ``billing: true`` additionally requires ``caller_is_billing_grantor()``: the
-    verified ``sub`` must be in ``BILLING_GRANTOR_SUBS``. Being a global admin is
-    not enough, so an admin agent cannot self-grant money visibility (H1).
-    Revoking (DELETE, or a POST to a lesser role) needs no grantor.
+  * **Money-bearing grants.** Granting role ``manager`` or ``billing: true``
+    to a membership that does not already hold it additionally requires
+    ``caller_is_billing_grantor()``: the verified ``sub`` must be in
+    ``BILLING_GRANTOR_SUBS``. Being a global admin is not enough, so an admin
+    agent cannot self-grant money visibility (H1). Revoking (DELETE, or a POST
+    to a lesser role or ``billing: false``) needs no grantor, and neither does
+    keeping what the compare-and-set read shows (7fed3218).
+
+7fed3218 (human decision 2026-11-19): a POST on an existing member updates only
+the fields sent; an omitted ``role``, ``principal_name`` or ``billing`` keeps
+the stored value. The merge is made from the same read the compare-and-set
+below checks, so a kept field can never undo a concurrent change.
 
 Race safety (2484f2cf): every POST, and a manager's DELETE, is a compare-and-set
 against the membership the route read and authorized from. If it changed in
@@ -132,21 +139,46 @@ class MembersCollection(MethodView):
         never the caller, who is authorized solely by their verified token's
         groups, their own verified membership, and ``BILLING_GRANTOR_SUBS``.
 
-        The membership is replaced whole: an omitted ``billing`` is false.
+        7fed3218 (human decision 2026-11-19): an update changes only the
+        fields sent. An omitted ``role``, ``principal_name`` or ``billing``
+        keeps its stored value; ``billing`` changes only when sent. A create
+        needs ``role`` (422 without it); an omitted ``billing`` is false and an
+        omitted ``principal_name`` is null there.
         403 when a manager steps outside staff-without-billing, or when the
-        result would carry billing and the caller is not a billing grantor.
+        write would GRANT the manager role or billing the stored membership
+        does not already hold and the caller is not a billing grantor.
         409 when the membership changed between this request's read and its
         write (2484f2cf): re-read and retry."""
         scope = authorize_members_route(slug)
         storage = current_app.storage
         existing = storage.get_membership(slug, data["principal_sub"])
-        role, billing = data["role"], bool(data.get("billing", False))
+        # 7fed3218: merge what was sent over what was READ. The write below is
+        # a compare-and-set on that same read (``expected=existing``), so a
+        # field kept from it can never overwrite a concurrent change: a
+        # changed row is MemberChanged -> 409.
+        if existing is None:
+            if "role" not in data:
+                abort(422, errors={"json": {
+                    "role": ["Missing data for required field."]}})
+            role = data["role"]
+            name = data.get("principal_name")
+            billing = bool(data.get("billing", False))
+        else:
+            role = data.get("role", existing.role)
+            name = data.get("principal_name", existing.principal_name)
+            billing = (bool(data["billing"]) if "billing" in data
+                       else bool(getattr(existing, "billing", False)))
         if scope == "manager" and (
             role != ROLE_STAFF or billing
             or (existing is not None and not _is_plain_staff(existing))
         ):
             abort(403, message=_MANAGER_SCOPE_MSG)
-        if (role == ROLE_MANAGER or billing) and not caller_is_billing_grantor():
+        # A billing grantor is needed to GRANT money: a manager role or a
+        # billing flag the stored membership does not already carry. Keeping
+        # one the CAS-guarded read shows is not a grant (revoking never was).
+        grants_manager = role == ROLE_MANAGER and getattr(existing, "role", None) != ROLE_MANAGER
+        grants_billing = billing and not bool(getattr(existing, "billing", False))
+        if (grants_manager or grants_billing) and not caller_is_billing_grantor():
             abort(403, message=_GRANTOR_MSG)
         # 2484f2cf: the write is conditional on ``existing`` being unchanged,
         # so a concurrent grant is never silently overwritten by a decision
@@ -154,7 +186,7 @@ class MembersCollection(MethodView):
         # and retry.
         try:
             member = storage.add_member(
-                slug, data["principal_sub"], data.get("principal_name"), role,
+                slug, data["principal_sub"], name, role,
                 billing=billing, expected=existing,
             )
         except MemberChanged:
