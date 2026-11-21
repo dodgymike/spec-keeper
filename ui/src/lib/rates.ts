@@ -95,6 +95,12 @@ export interface RateHistoryRow {
 
 export type RateStanding = "in_force" | "scheduled" | "replaced";
 
+export interface RateStandingInfo {
+  standing: RateStanding;
+  /** For `replaced`: when the next rate of the same scope and kind took over. */
+  endedAt?: string;
+}
+
 function ms(iso: string): number {
   const t = Date.parse(iso);
   return Number.isNaN(t) ? Number.NEGATIVE_INFINITY : t;
@@ -109,10 +115,12 @@ function compareHistory(a: RateHistoryRow, b: RateHistoryRow): number {
 /**
  * For each rate: `in_force` (the newest rate of its scope and kind that has
  * started by `now`), `scheduled` (starts after `now`) or `replaced` (an older
- * one). The same rule as the server: the newest `effective_from <= now`, ties
- * broken by the newest `created_at`, then `public_id`.
+ * one, with `endedAt`: the start of the rate that took over from it). The same
+ * rule as the server: the newest `effective_from <= now`, ties broken by the
+ * newest `created_at`, then `public_id`. A back-dated rate inserted before a
+ * later one therefore applies only until that later one starts.
  */
-export function rateStandings(rows: RateHistoryRow[], now: number): Map<string, RateStanding> {
+export function rateStandings(rows: RateHistoryRow[], now: number): Map<string, RateStandingInfo> {
   const groups = new Map<string, RateHistoryRow[]>();
   for (const row of rows) {
     const key = `${row.scope_type}\u0000${row.scope_id}\u0000${row.rate_kind ?? ""}`;
@@ -120,13 +128,14 @@ export function rateStandings(rows: RateHistoryRow[], now: number): Map<string, 
     if (list) list.push(row);
     else groups.set(key, [row]);
   }
-  const out = new Map<string, RateStanding>();
+  const out = new Map<string, RateStandingInfo>();
   for (const list of groups.values()) {
     const started = list.filter((r) => ms(r.effective_from) <= now).sort(compareHistory);
-    const current = started.length > 0 ? started[started.length - 1].public_id : null;
-    for (const row of list) {
-      out.set(row.public_id, ms(row.effective_from) > now ? "scheduled" : row.public_id === current ? "in_force" : "replaced");
-    }
+    started.forEach((row, i) => {
+      const next = started[i + 1];
+      out.set(row.public_id, next ? { standing: "replaced", endedAt: next.effective_from } : { standing: "in_force" });
+    });
+    for (const row of list) if (ms(row.effective_from) > now) out.set(row.public_id, { standing: "scheduled" });
   }
   return out;
 }

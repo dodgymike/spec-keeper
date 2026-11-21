@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
 import { RateRequestError, type Rate } from "../api/rates";
-import { AddRateForm, ClientDeniedNotice, RateHistoryTable, RatesDenied, rateKindLabel, saveFailureMessage, type ResolvedScope } from "./RatesPage";
+import { AddRateForm, ClientDeniedNotice, rateKeyFor, RateHistoryTable, RatesDenied, rateKindLabel, saveFailureMessage, type ResolvedScope } from "./RatesPage";
 
 const NOW = Date.parse("2026-11-21T12:00:00Z");
 const rate = (over: Partial<Rate> = {}): Rate => ({
@@ -14,17 +14,19 @@ const rate = (over: Partial<Rate> = {}): Rate => ({
 describe("RatesDenied", () => {
   it("says who can see rates, calmly, without confirming the project exists", () => {
     const html = renderToStaticMarkup(<RatesDenied slug="lookhere" />);
-    expect(html).toContain("Rates for lookhere aren’t shown to you");
-    expect(html).toContain("its managers, and members who have been given billing access");
-    expect(html).toContain("Administrators and agents don’t see rates");
-    expect(html).toContain("nobody sees rates here. That’s expected.");
+    expect(html).toContain("Rates for lookhere are visible to billing holders only");
+    expect(html).toContain("its managers, and members given billing access");
+    expect(html).toContain("Administrators and agents are not included.");
+    expect(html).toContain("ask a manager of this project");
+    // Nothing that turns false once billing is granted on the server.
+    expect(html).not.toMatch(/nobody|being set up|expected/i);
     expect(html).not.toMatch(/error|denied|forbidden|404|403|not found|spec-humans|exist/i);
     expect(html).not.toContain('role="alert"');
     expect(html).not.toMatch(/£|\d{2,}/);
   });
 
   it("the client notice explains the cross-project rule", () => {
-    expect(renderToStaticMarkup(<ClientDeniedNotice />)).toContain("every project the client is attached to");
+    expect(renderToStaticMarkup(<ClientDeniedNotice />)).toContain("applies on every project the client is on");
   });
 });
 
@@ -48,12 +50,13 @@ describe("RateHistoryTable", () => {
     expect(html).toContain("£95.50");
     expect(html).toContain("> GBP<");
     expect(html).toMatch(/rates__standing--in_force">In force</);
-    expect(html).toMatch(/rates__standing--scheduled">Starts later</);
-    expect(html).toMatch(/rates__standing--replaced">Replaced</);
+    expect(html).toMatch(/rates__standing--scheduled">Scheduled</);
+    expect(html).toMatch(/rates__standing--replaced">Ended<\/span> <time dateTime="2026-06-01T00:00:00Z">/);
     expect(html).toContain("Back-dated");
-    expect(html).toContain("By you");
-    expect(html).toContain("By another billing member");
+    expect(html).toContain(" (you)");
     expect(html).not.toContain("someone");
+    expect(html).toContain('role="columnheader">Time type<');
+    expect(html).toContain('role="cell" data-label="Per hour"');
     expect(html).toContain('<time dateTime="2026-06-01T00:00:00Z">');
     expect(html).toContain('data-label="Per hour"');
     expect(html).toContain("<caption");
@@ -65,7 +68,7 @@ describe("RateHistoryTable", () => {
   });
 
   it("says when the history was cut short", () => {
-    expect(renderToStaticMarkup(<RateHistoryTable rates={[rate()]} truncated now={NOW} me={null} />)).toContain("Only the first rates are shown");
+    expect(renderToStaticMarkup(<RateHistoryTable rates={[rate()]} truncated now={NOW} me={null} />)).toContain("Showing the first 1 rates. Older rates aren’t listed.");
   });
 
   it("names kinds plainly", () => {
@@ -79,27 +82,26 @@ describe("AddRateForm", () => {
   const scope: ResolvedScope = { scope: { type: "project", id: "p1" }, label: "the lookhere project", currency: "GBP", clientId: "c1" };
 
   it("labels every control and fixes the currency to the scope's client", () => {
-    const html = renderToStaticMarkup(<AddRateForm slug="lookhere" resolved={scope} onSaved={() => {}} />);
-    for (const label of ["Applies to", "Amount per hour, in GBP", "Starts"]) expect(html).toContain(label);
+    const html = renderToStaticMarkup(<AddRateForm slug="lookhere" resolved={scope} keys={new Map()} onSaved={() => {}} />);
+    for (const label of ["Time type", "Amount per hour, in GBP", "Starts"]) expect(html).toContain(label);
     expect(html).toContain('inputMode="decimal"');
     expect(html).toContain("Up to 2 decimal places.");
-    expect(html).toContain("Rates can’t be edited once added");
     expect(html).toContain('role="status"');
     expect(html).not.toContain("style=");
   });
 
   it("a currency without decimals asks for whole units", () => {
-    const html = renderToStaticMarkup(<AddRateForm slug="lookhere" resolved={{ ...scope, currency: "JPY" }} onSaved={() => {}} />);
+    const html = renderToStaticMarkup(<AddRateForm slug="lookhere" resolved={{ ...scope, currency: "JPY" }} keys={new Map()} onSaved={() => {}} />);
     expect(html).toContain("JPY has no decimal places.");
     expect(html).toContain('inputMode="numeric"');
   });
 
   it("a scope with no client explains instead of offering a form", () => {
-    const html = renderToStaticMarkup(<AddRateForm slug="lookhere" resolved={{ ...scope, currency: null, clientId: null }} onSaved={() => {}} />);
-    expect(html).toContain("The lookhere project has no client yet, so its rates have no currency.");
+    const html = renderToStaticMarkup(<AddRateForm slug="lookhere" resolved={{ ...scope, currency: null, clientId: null }} keys={new Map()} onSaved={() => {}} />);
+    expect(html).toContain("The lookhere project has no client, so it has no currency.");
     expect(html).not.toContain("<form");
-    const gone = renderToStaticMarkup(<AddRateForm slug="lookhere" resolved={{ ...scope, currency: null }} onSaved={() => {}} />);
-    expect(gone).toContain("isn’t attached to this project any more");
+    const gone = renderToStaticMarkup(<AddRateForm slug="lookhere" resolved={{ ...scope, currency: null }} keys={new Map()} onSaved={() => {}} />);
+    expect(gone).toContain("bills to a client no longer on this project");
     expect(gone).not.toContain("<form");
   });
 });
@@ -109,8 +111,8 @@ describe("saveFailureMessage", () => {
     new RateRequestError(0, "diagnostic only", undefined, kind, code);
 
   it("an unknown outcome says retrying is safe", () => {
-    expect(saveFailureMessage(err("network"))).toContain("won’t add the rate twice");
-    expect(saveFailureMessage(err("server"))).toContain("Check the history above");
+    expect(saveFailureMessage(err("network"))).toContain("won’t add it twice");
+    expect(saveFailureMessage(err("server"))).toContain("The history above has been reloaded");
   });
 
   it("never renders the server message", () => {
@@ -119,5 +121,20 @@ describe("saveFailureMessage", () => {
     }
     expect(saveFailureMessage(err("invalid", "currency_mismatch"))).toContain("currency changed");
     expect(saveFailureMessage(new Error("x"))).toBe("The rate wasn’t saved. Try again.");
+  });
+});
+
+describe("rateKeyFor", () => {
+  it("one key per rate until it is saved, across other rates and scopes", () => {
+    const keys = new Map<string, string>();
+    let n = 0;
+    const make = () => `k${++n}`;
+    const a = JSON.stringify([{ type: "project", id: "p1" }, { amount_minor_per_hour: 9500 }]);
+    const b = JSON.stringify([{ type: "epic", id: "e1" }, { amount_minor_per_hour: 9500 }]);
+    expect(rateKeyFor(keys, a, make)).toBe("k1"); // A's answer is lost
+    expect(rateKeyFor(keys, b, make)).toBe("k2"); // B is a different rate: a different key
+    expect(rateKeyFor(keys, a, make)).toBe("k1"); // retrying A replays it
+    keys.delete(a); // A saved
+    expect(rateKeyFor(keys, a, make)).toBe("k3"); // the same details again are a NEW rate
   });
 });

@@ -99,12 +99,12 @@ function RatesView({ slug }: { slug: string }) {
       <h1 className="rates__title" tabIndex={-1} ref={headingRef}>
         Rates
       </h1>
-      {state.status === "checking" && <p className="rates__muted">Checking your access&hellip;</p>}
+      {state.status === "checking" && <p className="rates__muted">Checking access&hellip;</p>}
       {state.status === "denied" && <RatesDenied slug={slug} />}
       {state.status === "error" && (
         <Card className="rates__notice">
           <h2 className="rates__notice-title">Rates couldn&rsquo;t be loaded</h2>
-          <p>The Spec Server didn&rsquo;t answer. Nothing has changed.</p>
+          <p>The server didn&rsquo;t respond. Nothing was changed.</p>
           <button type="button" className="rates__button" onClick={() => setAttempt((n) => n + 1)}>
             Try again
           </button>
@@ -123,18 +123,12 @@ function RatesView({ slug }: { slug: string }) {
 export function RatesDenied({ slug }: { slug: string }) {
   return (
     <Card className="rates__notice">
-      <h2 className="rates__notice-title">Rates for {slug} aren&rsquo;t shown to you</h2>
+      <h2 className="rates__notice-title">Rates for {slug} are visible to billing holders only</h2>
       <p>
-        Rates are visible only to the people who handle billing on a project: its managers, and members who have been
-        given billing access. Administrators and agents don&rsquo;t see rates unless they handle billing too.
+        Rates are shown only to people who handle billing on this project: its managers, and members given billing
+        access. Administrators and agents are not included.
       </p>
-      <p>
-        If you should see them, ask whoever manages billing for this project. Access changes apply the next time you
-        sign in.
-      </p>
-      <p className="rates__muted">
-        While billing access is still being set up on this server, nobody sees rates here. That&rsquo;s expected.
-      </p>
+      <p>To get access, ask a manager of this project. A change to your account takes effect at your next sign-in.</p>
     </Card>
   );
 }
@@ -158,13 +152,34 @@ function clientCurrency(clients: ProjectClient[], clientId: string | null | unde
   return { currency: clients.find((c) => c.public_id === clientId)?.currency ?? null, clientId };
 }
 
+/**
+ * The `Idempotency-Key` for one rate (scope + body, as JSON): the same rate
+ * always gets the same key until it is saved, however many other rates or
+ * scopes were tried in between, so a retry after a lost response replays it.
+ * A different rate never reuses a key (the server would replay the wrong one).
+ */
+export function rateKeyFor(keys: Map<string, string>, payload: string, make: () => string = newRateKey): string {
+  let key = keys.get(payload);
+  if (!key) {
+    key = make();
+    keys.set(payload, key);
+  }
+  return key;
+}
+
 function RatesWorkspace({ project, epics, clients }: { project: Project; epics: Epic[]; clients: ProjectClient[] }) {
-  const [choice, setChoice] = useState<ScopeChoice>("project");
+  const [choice, setChoiceState] = useState<ScopeChoice>("project");
+  // Outlives the per-scope form, so switching scope does not lose a pending rate's key.
+  const keysRef = useRef(new Map<string, string>());
   const [epicId, setEpicId] = useState(epics[0]?.public_id ?? "");
   const [clientId, setClientId] = useState(clients[0]?.public_id ?? "");
   const [task, setTask] = useState<ResolvedScope | null>(null);
   const [reload, setReload] = useState(0);
   const ids = useId();
+  const setChoice = (value: ScopeChoice) => {
+    setChoiceState(value);
+    if (value !== "task") setTask(null); // the finder's text is gone; don't show a task it no longer names
+  };
 
   const resolved: ResolvedScope | null = useMemo(() => {
     if (choice === "project") {
@@ -190,14 +205,13 @@ function RatesWorkspace({ project, epics, clients }: { project: Project; epics: 
   return (
     <>
       <p className="rates__intro">
-        Hourly rates price tracked time for billing on <strong>{project.name}</strong>. A rate is never edited or
-        deleted: to change one, add a new rate with the time it starts. The newest rate that has started is the one in
-        force, and the earlier ones stay as history. The most specific rate wins: a task&rsquo;s, then its
-        epic&rsquo;s, then the project&rsquo;s, then the client&rsquo;s.
+        Hourly billing rates for <strong>{project.name}</strong>. Rates can&rsquo;t be edited or deleted: to change a
+        rate, add a new one with a start time. The latest rate that has started is in force. Earlier rates stay as
+        history. A task&rsquo;s rate overrides its epic&rsquo;s, an epic&rsquo;s overrides the project&rsquo;s, and the
+        project&rsquo;s overrides the client&rsquo;s.
       </p>
       <p className="rates__audience">
-        Only people who handle billing on this project can see this page. Staff, clients, administrators and agents
-        can&rsquo;t.
+        Visible only to billing holders on this project. Not to staff, clients, administrators or agents.
       </p>
 
       <Card className="rates__panel">
@@ -242,7 +256,7 @@ function RatesWorkspace({ project, epics, clients }: { project: Project; epics: 
           {choice === "task" && <TaskFinder slug={project.slug} clients={clients} onFound={setTask} />}
           {choice === "client" &&
             (clients.length === 0 ? (
-              <p className="rates__muted">No client is attached to this project.</p>
+              <p className="rates__muted">This project has no client.</p>
             ) : (
               <div className="rates__field">
                 <label htmlFor={`${ids}-client`}>Client</label>
@@ -268,6 +282,7 @@ function RatesWorkspace({ project, epics, clients }: { project: Project; epics: 
             key={`${resolved.scope.type}:${resolved.scope.id}`}
             slug={project.slug}
             resolved={resolved}
+            keys={keysRef.current}
             onSaved={() => setReload((n) => n + 1)}
           />
         </>
@@ -306,7 +321,7 @@ function TaskFinder({
       setMessage(`Showing ${task.key ?? task.display_id}: ${task.title}`);
     } catch (err) {
       onFound(null);
-      setMessage(err instanceof ApiError && err.status === 404 ? `No task ${ident} on this project.` : "The task couldn’t be looked up. Try again.");
+      setMessage(err instanceof ApiError && err.status === 404 ? `No task ${ident} on this project.` : "Lookup failed. Try again.");
     } finally {
       setBusy(false);
     }
@@ -338,10 +353,13 @@ type HistoryState =
 
 function RateHistory({ slug, resolved }: { slug: string; resolved: ResolvedScope }) {
   const [state, setState] = useState<HistoryState>({ status: "loading" });
+  const [attempt, setAttempt] = useState(0);
+  const now = useMinuteClock();
   const { user } = useAuth();
 
   useEffect(() => {
     let cancelled = false;
+    setState({ status: "loading" });
     listRates(slug, resolved.scope)
       .then((res) => !cancelled && setState({ status: "ready", ...res, rates: res.rates }))
       .catch((err) => !cancelled && setState({ status: isRateError(err, "client_denied") ? "client_denied" : "error" }));
@@ -349,7 +367,7 @@ function RateHistory({ slug, resolved }: { slug: string; resolved: ResolvedScope
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [slug, resolved.scope.type, resolved.scope.id]);
+  }, [slug, resolved.scope.type, resolved.scope.id, attempt]);
 
   return (
     <section className="rates__history" aria-labelledby={`rates-history-${resolved.scope.id}`} aria-busy={state.status === "loading"}>
@@ -357,21 +375,38 @@ function RateHistory({ slug, resolved }: { slug: string; resolved: ResolvedScope
         Rates for {resolved.label}
       </h2>
       {state.status === "loading" && <p className="rates__muted">Loading rates&hellip;</p>}
-      {state.status === "error" && <p className="rates__muted">The rates couldn&rsquo;t be loaded. Reload the page to try again.</p>}
+      {state.status === "error" && (
+        <p className="rates__muted">
+          Rates couldn&rsquo;t be loaded.{" "}
+          <button type="button" className="rates__button" onClick={() => setAttempt((n) => n + 1)}>
+            Try again
+          </button>
+        </p>
+      )}
       {state.status === "client_denied" && <ClientDeniedNotice />}
       {state.status === "ready" && (
-        <RateHistoryTable rates={state.rates} truncated={state.truncated} now={Date.now()} me={user?.sub ?? null} />
+        <RateHistoryTable rates={state.rates} truncated={state.truncated} now={now} me={user?.sub ?? null} />
       )}
     </section>
   );
+}
+
+/** `Date.now()`, refreshed every minute, so "In force" and "Scheduled" move on while the page is open. */
+function useMinuteClock(): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 60_000);
+    return () => clearInterval(timer);
+  }, []);
+  return now;
 }
 
 /** A client also used on a project where you lack billing. Exported for render tests. */
 export function ClientDeniedNotice() {
   return (
     <p className="rates__notice-inline">
-      This client also works on another project where you don&rsquo;t handle billing, so its rates aren&rsquo;t shown to
-      you here. A client rate applies on every project the client is attached to.
+      This client is also on a project where you don&rsquo;t have billing access, so its rates are hidden. A client rate
+      applies on every project the client is on.
     </p>
   );
 }
@@ -397,7 +432,7 @@ export function rateKindLabel(kind: string | undefined): string {
   return kind ?? "—";
 }
 
-const STANDING_LABEL = { in_force: "In force", scheduled: "Starts later", replaced: "Replaced" } as const;
+const STANDING_LABEL = { in_force: "In force", scheduled: "Scheduled", replaced: "Ended" } as const;
 
 /** The history, newest first. Exported for render tests (pass a fixed `now`). */
 export function RateHistoryTable({
@@ -412,50 +447,61 @@ export function RateHistoryTable({
   me: string | null;
 }) {
   if (rates.length === 0) {
-    return <p className="rates__muted">No rates yet. Add the first one below.</p>;
+    return <p className="rates__muted">No rates yet.</p>;
   }
-  const standings = rateStandings(rates, now);
+  // The server's clock is at least the newest created_at it sent: a browser clock running slow must not
+  // show a rate that was just added "now" as Scheduled.
+  const serverNow = rates.reduce((max, r) => Math.max(max, Date.parse(r.created_at) || 0), 0);
+  const standings = rateStandings(rates, Math.max(now, serverNow));
   const ordered = [...rates].reverse();
   return (
     <>
-      <table className="rates__table">
-        <caption className="rates__sr-only">Rate history by kind, newest first</caption>
-        <thead>
-          <tr>
-            <th scope="col">Kind</th>
-            <th scope="col">Per hour</th>
-            <th scope="col">Starts</th>
-            <th scope="col">Standing</th>
-            <th scope="col">Set</th>
+      {/* Explicit roles: below 640px the table is restyled as blocks, which drops implicit table semantics in some browsers. */}
+      <table className="rates__table" role="table">
+        <caption className="rates__sr-only">Rate history by time type, newest first</caption>
+        <thead role="rowgroup">
+          <tr role="row">
+            <th scope="col" role="columnheader">Time type</th>
+            <th scope="col" role="columnheader">Per hour</th>
+            <th scope="col" role="columnheader">Starts</th>
+            <th scope="col" role="columnheader">Standing</th>
+            <th scope="col" role="columnheader">Added</th>
           </tr>
         </thead>
-        <tbody>
+        <tbody role="rowgroup">
           {ordered.map((rate) => {
-            const standing = standings.get(rate.public_id) ?? "replaced";
+            const info = standings.get(rate.public_id) ?? { standing: "replaced" as const };
+            const standing = info.standing;
             return (
-              <tr key={rate.public_id} className={`rates__row rates__row--${standing}`}>
-                <td data-label="Kind"><span className="rates__cell">{rateKindLabel(rate.rate_kind)}</span></td>
-                <td data-label="Per hour" className="rates__amount"><span className="rates__cell">
+              <tr key={rate.public_id} role="row" className={`rates__row rates__row--${standing}`}>
+                <td role="cell" data-label="Time type"><span className="rates__cell">{rateKindLabel(rate.rate_kind)}</span></td>
+                <td role="cell" data-label="Per hour" className="rates__amount"><span className="rates__cell">
                   {formatMinor(rate.amount_minor_per_hour, rate.currency)}
                   {rate.currency ? <span className="rates__currency"> {rate.currency}</span> : null}
                 </span></td>
-                <td data-label="Starts"><span className="rates__cell">
+                <td role="cell" data-label="Starts"><span className="rates__cell">
                   <time dateTime={rate.effective_from}>{formatInstant(rate.effective_from)}</time>
                   {isBackdated(rate) ? <> <span className="rates__tag">Back-dated</span></> : null}
                 </span></td>
-                <td data-label="Standing"><span className="rates__cell">
+                <td role="cell" data-label="Standing"><span className="rates__cell">
                   <span className={`rates__standing rates__standing--${standing}`}>{STANDING_LABEL[standing]}</span>
+                  {info.endedAt ? (
+                    <>
+                      {" "}
+                      <time dateTime={info.endedAt}>{formatInstant(info.endedAt)}</time>
+                    </>
+                  ) : null}
                 </span></td>
-                <td data-label="Set"><span className="rates__cell">
-                  {rate.created_by_sub && rate.created_by_sub === me ? "By you" : "By another billing member"},{" "}
+                <td role="cell" data-label="Added"><span className="rates__cell">
                   <time dateTime={rate.created_at}>{formatInstant(rate.created_at)}</time>
+                  {rate.created_by_sub && rate.created_by_sub === me ? " (you)" : ""}
                 </span></td>
               </tr>
             );
           })}
         </tbody>
       </table>
-      {truncated && <p className="rates__muted">Only the first rates are shown: this history is longer than one page.</p>}
+      {truncated && <p className="rates__muted">Showing the first {rates.length} rates. Older rates aren&rsquo;t listed.</p>}
     </>
   );
 }
@@ -467,15 +513,15 @@ function capitalise(text: string): string {
 // --- add a rate -----------------------------------------------------------------
 
 const KIND_OPTIONS: [string, string][] = [
-  ["tracked", "Tracked time (people’s timers)"],
+  ["tracked", "Tracked time (timers)"],
   ["agent", "Agent time"],
-  ...(Object.keys(STATUS_LABEL) as TaskStatus[]).map((s): [string, string] => [`status:${s}`, `Time a task spends in ${STATUS_LABEL[s]}`]),
+  ...(Object.keys(STATUS_LABEL) as TaskStatus[]).map((s): [string, string] => [`status:${s}`, `Time in ${STATUS_LABEL[s]}`]),
 ];
 
 /** Copy for a failed save. Exported for tests. */
 export function saveFailureMessage(err: unknown): string {
   if (isRateError(err, "network", "server")) {
-    return "The rate may not have been saved. Check the history above. Saving again with the same details is safe: it won’t add the rate twice.";
+    return "Not confirmed. The history above has been reloaded: if the rate isn’t there, select Add rate again. The same details won’t add it twice.";
   }
   if (isRateError(err, "denied")) return "You no longer handle billing on this project, so the rate wasn’t saved.";
   if (isRateError(err, "client_denied")) return "This client also works on a project where you don’t handle billing, so you can’t set its rates.";
@@ -492,14 +538,24 @@ export function saveFailureMessage(err: unknown): string {
   return "The rate wasn’t saved. Try again.";
 }
 
-const AMOUNT_HINT = {
-  empty: "Enter an amount.",
-  format: "Use digits and a full stop, e.g. 95.50.",
-  too_many_decimals: "That has more decimal places than the currency uses.",
-  too_large: "That amount is too large.",
-} as const;
+function amountProblem(reason: "empty" | "format" | "too_many_decimals" | "too_large", currency: string, digits: number): string {
+  if (reason === "empty") return "Enter an amount.";
+  if (reason === "format") return digits > 0 ? `Use a point for decimals, not a comma: 95.${"5".padEnd(digits, "0")}.` : "Use whole numbers only.";
+  if (reason === "too_many_decimals") return `${currency} allows ${digits} decimal place${digits === 1 ? "" : "s"}.`;
+  return "Amount too large.";
+}
 
-export function AddRateForm({ slug, resolved, onSaved }: { slug: string; resolved: ResolvedScope; onSaved: () => void }) {
+export function AddRateForm({
+  slug,
+  resolved,
+  keys,
+  onSaved,
+}: {
+  slug: string;
+  resolved: ResolvedScope;
+  keys: Map<string, string>;
+  onSaved: () => void;
+}) {
   const [kind, setKind] = useState("tracked");
   const [amount, setAmount] = useState("");
   const [when, setWhen] = useState<"now" | "at">("now");
@@ -507,8 +563,9 @@ export function AddRateForm({ slug, resolved, onSaved }: { slug: string; resolve
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const [failed, setFailed] = useState(false);
-  const keyRef = useRef<{ payload: string; key: string } | null>(null);
   const amountRef = useRef<HTMLInputElement>(null);
+  const atRef = useRef<HTMLInputElement>(null);
+  const [invalidField, setInvalidField] = useState<"amount" | "at" | null>(null);
   const id = useId();
 
   const { currency } = resolved;
@@ -518,8 +575,8 @@ export function AddRateForm({ slug, resolved, onSaved }: { slug: string; resolve
         <h2 className="rates__section-title">Add a rate</h2>
         <p className="rates__notice-inline">
           {resolved.clientId === null
-            ? `${capitalise(resolved.label)} has no client yet, so its rates have no currency. Set a client on the project first, then add a rate here.`
-            : `${capitalise(resolved.label)} bills to a client that isn’t attached to this project any more, so its currency can’t be shown here. Attach the client again, or set another one, then add a rate.`}
+            ? `${capitalise(resolved.label)} has no client, so it has no currency. Set a client on the project to add rates.`
+            : `${capitalise(resolved.label)} bills to a client no longer on this project. Re-attach that client or set a different one to add rates.`}
         </p>
       </Card>
     );
@@ -536,25 +593,29 @@ export function AddRateForm({ slug, resolved, onSaved }: { slug: string; resolve
     if (busy || !currency) return;
     if (!parsed.ok) {
       setFailed(true);
-      setMessage(AMOUNT_HINT[parsed.reason]);
+      setInvalidField("amount");
+      setMessage(amountProblem(parsed.reason, currency, digits));
       amountRef.current?.focus();
       return;
     }
     if (when === "at" && startIso === null) {
       setFailed(true);
-      setMessage("Choose a start date and time between the years 2000 and 2999.");
+      setInvalidField("at");
+      setMessage("Enter a start date and time (years 2000–2999).");
+      atRef.current?.focus();
       return;
     }
+    setInvalidField(null);
     const body = { rate_kind: kind, amount_minor_per_hour: parsed.minor, currency, ...(startIso ? { effective_from: startIso } : {}) };
     // Same rate, same key: a retry after a lost response replays rather than adding a second rate.
     const payload = JSON.stringify([resolved.scope, body]);
-    if (keyRef.current?.payload !== payload) keyRef.current = { payload, key: newRateKey() };
+    const key = rateKeyFor(keys, payload);
     setBusy(true);
     setFailed(false);
     setMessage("Saving…");
     try {
-      await createRate(slug, resolved.scope, body, keyRef.current.key);
-      keyRef.current = null;
+      await createRate(slug, resolved.scope, body, key);
+      keys.delete(payload);
       setAmount("");
       setWhen("now");
       setAt("");
@@ -563,6 +624,8 @@ export function AddRateForm({ slug, resolved, onSaved }: { slug: string; resolve
     } catch (err) {
       setFailed(true);
       setMessage(saveFailureMessage(err));
+      // The outcome is unknown: re-read the history so it shows a rate that did land. The key is kept for a retry.
+      if (isRateError(err, "network", "server")) onSaved();
     } finally {
       setBusy(false);
     }
@@ -573,7 +636,7 @@ export function AddRateForm({ slug, resolved, onSaved }: { slug: string; resolve
       <form className="rates__form" onSubmit={(e) => void save(e)} noValidate>
         <h2 className="rates__section-title">Add a rate for {resolved.label}</h2>
         <div className="rates__field">
-          <label htmlFor={`${id}-kind`}>Applies to</label>
+          <label htmlFor={`${id}-kind`}>Time type</label>
           <select id={`${id}-kind`} value={kind} onChange={(e) => setKind(e.target.value)}>
             {KIND_OPTIONS.map(([value, label]) => (
               <option key={value} value={value}>
@@ -588,7 +651,8 @@ export function AddRateForm({ slug, resolved, onSaved }: { slug: string; resolve
           value={amount}
           currency={currency}
           digits={digits}
-          invalid={failed && !parsed.ok}
+          invalid={invalidField === "amount"}
+          messageId={`${id}-msg`}
           onChange={setAmount}
         />
         <fieldset className="rates__fieldset">
@@ -606,28 +670,36 @@ export function AddRateForm({ slug, resolved, onSaved }: { slug: string; resolve
           {when === "at" && (
             <div className="rates__field">
               <label htmlFor={`${id}-at`}>Date and time ({zone})</label>
-              <input id={`${id}-at`} type="datetime-local" value={at} aria-describedby={`${id}-at-hint`} onChange={(e) => setAt(e.target.value)} />
+              <input
+                id={`${id}-at`}
+                ref={atRef}
+                type="datetime-local"
+                value={at}
+                aria-invalid={invalidField === "at" || undefined}
+                aria-describedby={invalidField === "at" ? `${id}-at-hint ${id}-msg` : `${id}-at-hint`}
+                onChange={(e) => setAt(e.target.value)}
+              />
               <p className="rates__hint" id={`${id}-at-hint`}>
                 {startIso
                   ? startInPast
-                    ? `Starts ${formatInstant(startIso)}, in the past: this corrects what is charged from then, and is recorded as a back-dated correction. Earlier rates stay in the history.`
-                    : `Starts ${formatInstant(startIso)}. Until then the current rate stays in force.`
-                  : `In your time zone, ${zone}.`}
+                    ? `Starts ${formatInstant(startIso)}, in the past. This rate applies from then until the next later rate of this type starts. It is recorded as back-dated, and earlier rates stay in the history.`
+                    : `Starts ${formatInstant(startIso)}. The current rate applies until then.`
+                  : ""}
               </p>
             </div>
           )}
         </fieldset>
-        <p className="rates__summary">
-          {parsed.ok
-            ? `Adds ${formatMinor(parsed.minor, currency)} per hour for ${rateKindLabel(kind).toLowerCase()} on ${resolved.label}, starting ${
-                when === "now" ? "now" : startIso ? formatInstant(startIso) : "at the time you choose"
-              }. Rates can’t be edited once added.`
-            : "Rates can’t be edited once added: to change one, add another."}
-        </p>
+        {parsed.ok && (
+          <p className="rates__summary">
+            {`Adds ${formatMinor(parsed.minor, currency)}/hour for ${rateKindLabel(kind).toLowerCase()} on ${resolved.label}, starting ${
+              when === "now" ? "now" : startIso ? formatInstant(startIso) : "at the time you choose"
+            }.`}
+          </p>
+        )}
         <button type="submit" className="rates__button rates__button--primary" aria-disabled={busy}>
           Add rate
         </button>
-        <p className={failed ? "rates__message rates__message--error" : "rates__message"} role="status" aria-live="polite">
+        <p id={`${id}-msg`} className={failed ? "rates__message rates__message--error" : "rates__message"} role="status" aria-live="polite">
           {message}
         </p>
       </form>
@@ -642,6 +714,7 @@ function AmountField({
   currency,
   digits,
   invalid,
+  messageId,
   onChange,
 }: {
   id: string;
@@ -650,6 +723,7 @@ function AmountField({
   currency: string;
   digits: number;
   invalid: boolean;
+  messageId: string;
   onChange: (value: string) => void;
 }) {
   return (
@@ -662,7 +736,7 @@ function AmountField({
         autoComplete="off"
         value={value}
         aria-invalid={invalid || undefined}
-        aria-describedby={`${id}-hint`}
+        aria-describedby={invalid ? `${id}-hint ${messageId}` : `${id}-hint`}
         placeholder={digits > 0 ? `e.g. 95.${"0".repeat(digits)}` : "e.g. 9500"}
         onChange={(e) => onChange(e.target.value)}
       />

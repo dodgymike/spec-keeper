@@ -76,23 +76,33 @@ describe("rateStandings", () => {
 
   it("the newest started rate is in force; later ones are scheduled; earlier ones replaced", () => {
     const s = rateStandings([r("a", "2026-01-01T00:00:00Z"), r("b", "2026-06-01T00:00:00Z"), r("c", "2026-12-01T00:00:00Z")], NOW);
-    expect(Object.fromEntries(s)).toEqual({ a: "replaced", b: "in_force", c: "scheduled" });
+    expect(Object.fromEntries(s)).toEqual({
+      a: { standing: "replaced", endedAt: "2026-06-01T00:00:00Z" },
+      b: { standing: "in_force" },
+      c: { standing: "scheduled" },
+    });
   });
 
   it("ties on effective_from go to the newest created_at, then public_id", () => {
     const s = rateStandings([r("a", "2026-06-01T00:00:00Z", "2026-06-02T00:00:00Z"), r("b", "2026-06-01T00:00:00Z", "2026-06-01T00:00:00Z")], NOW);
-    expect(s.get("a")).toBe("in_force");
+    expect(s.get("a")?.standing).toBe("in_force");
     const t = rateStandings([r("x", "2026-06-01T00:00:00Z"), r("y", "2026-06-01T00:00:00Z")], NOW);
-    expect(t.get("y")).toBe("in_force");
+    expect(t.get("y")?.standing).toBe("in_force");
   });
 
   it("each kind and scope has its own rate in force", () => {
     const s = rateStandings([r("a", "2026-01-01T00:00:00Z"), r("b", "2026-01-01T00:00:00Z", undefined, "agent"), r("c", "2026-01-01T00:00:00Z", undefined, "tracked", "q")], NOW);
-    expect([...s.values()]).toEqual(["in_force", "in_force", "in_force"]);
+    expect([...s.values()].map((v) => v.standing)).toEqual(["in_force", "in_force", "in_force"]);
   });
 
   it("a rate starting exactly now is in force", () => {
-    expect(rateStandings([r("a", "2026-11-21T12:00:00Z")], NOW).get("a")).toBe("in_force");
+    expect(rateStandings([r("a", "2026-11-21T12:00:00Z")], NOW).get("a")?.standing).toBe("in_force");
+  });
+
+  it("a back-dated rate added before a later one ends when the later one starts", () => {
+    const s = rateStandings([r("jun", "2026-06-01T00:00:00Z"), r("feb", "2026-02-01T00:00:00Z", "2026-11-20T00:00:00Z")], NOW);
+    expect(s.get("feb")).toEqual({ standing: "replaced", endedAt: "2026-06-01T00:00:00Z" });
+    expect(s.get("jun")?.standing).toBe("in_force");
   });
 
   it("flags a back-dated correction", () => {

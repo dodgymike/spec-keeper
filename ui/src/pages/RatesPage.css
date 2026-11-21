@@ -17,6 +17,11 @@
   margin-bottom: var(--space-3);
 }
 
+/* Focused programmatically after load (tabIndex -1) so screen readers announce it; not interactive, so no ring. */
+.rates__title:focus {
+  outline: none;
+}
+
 .rates__intro,
 .rates__audience {
   max-width: 65ch;
@@ -179,6 +184,7 @@
   font-size: var(--font-size-xs);
   font-weight: 600;
   border: 1px solid currentColor;
+  white-space: nowrap;
 }
 
 .rates__standing--in_force {
@@ -197,7 +203,6 @@
 
 .rates__tag {
   display: inline-block;
-  margin-left: var(--space-2);
   font-size: var(--font-size-xs);
   color: var(--color-text-muted);
 }
@@ -226,6 +231,17 @@
   font-weight: 600;
 }
 
+@media (hover: hover) {
+  .rates__button:hover:not([aria-disabled="true"]) {
+    border-color: var(--color-accent);
+  }
+
+  .rates__button--primary:hover:not([aria-disabled="true"]) {
+    background: var(--color-accent-strong);
+    border-color: var(--color-accent-strong);
+  }
+}
+
 .rates__button[aria-disabled="true"] {
   cursor: progress;
   opacity: 0.7;
@@ -252,6 +268,9 @@
   position: absolute;
   width: 1px;
   height: 1px;
+  padding: 0;
+  margin: -1px;
+  border: 0;
   overflow: hidden;
   clip: rect(0 0 0 0);
   white-space: nowrap;

@@ -361,17 +361,23 @@ rates and adds new ones, over the BILLING-3 routes (`AGENTS_API.md` → "Rates
   global admins, agents, staff, writers and clients. The page asks first and loads
   nothing else (no epics, clients or project details) until the answer is yes.
 - **Denied state.** A 404 shows a calm notice, not an error: "Rates for <slug>
-  aren't shown to you", who can see rates, who to ask, and that until billing access
-  is set up on the server nobody sees rates. That last case is production today,
-  until the `spec-humans` backfill runs. The notice does not say whether the
-  project exists, because the server does not either. A server that does not
-  answer shows "Rates couldn't be loaded" with a retry.
+  are visible to billing holders only", who they are, and "ask a manager of this
+  project; a change to your account takes effect at your next sign-in". Until the
+  `spec-humans` backfill runs in production, this is what everyone sees, but the
+  copy says nothing that turns false once it has run. The project page shows no
+  Rates link without billing, so this notice is reached only by a direct URL. It
+  does not say whether the project exists, because the server does not either. A
+  server that does not answer shows "Rates couldn't be loaded" with a retry.
 - **Scopes.** "Show rates for": this project, an epic (picked from the list), a
   task (found by key), or a client attached to the project. The history is
-  grouped by kind, newest first. Each rate is marked **In force** (the newest one
-  that has started; ties go to the newest `created_at`, then `public_id`, as on
-  the server), **Starts later**, or **Replaced**. **Back-dated** marks a rate set
-  more than a minute after it took effect. A client also attached to a project
+  grouped by time type, newest first. Each rate is marked **In force** (the newest
+  one that has started; ties go to the newest `created_at`, then `public_id`, as on
+  the server), **Scheduled**, or **Ended <time>** (when the next rate of that type
+  took over). So a back-dated rate added before a later one shows as Ended at the
+  later one's start, which is what it prices. **Back-dated** marks a rate set more
+  than a minute after it took effect. Standings are recomputed every minute. "Now"
+  is never earlier than the newest `created_at` the server sent, so a slow browser
+  clock does not show a just-added rate as Scheduled. A client also attached to a project
   where you do not hold billing answers `404 Client not found.`; the page then
   explains that a client rate applies on every project the client is attached to.
 - **Money.** Amounts are integer minor units on the wire and never pass through a
@@ -387,15 +393,21 @@ rates and adds new ones, over the BILLING-3 routes (`AGENTS_API.md` → "Rates
   server's default, never retroactive). "At a date and time" is a
   `datetime-local` value read in the browser's time zone (named in the label, e.g.
   `Europe/London`) and sent as a UTC instant. A future time says the current rate
-  stays in force until then. A past time says it is a back-dated correction. All
+  applies until then. A past time says the rate applies from then until the next
+  later rate of that type starts, and that it is recorded as back-dated. An
+  invalid amount or time is marked `aria-invalid` and gets focus. The field's
+  description then includes the error. All
   times are shown in the browser's time zone with its abbreviation.
-- **Insert-only.** There is no edit or delete. The form always says that rates
-  can't be edited once added, and summarises what it will save.
-- **Idempotency.** Every POST sends an `Idempotency-Key`. The same rate (same
-  scope and body) keeps its key until it is saved, so "Add rate" after a lost
-  response replays it instead of adding a second rate. The copy says that retrying
-  is safe. A POST response is used only for its `public_id`, because a replay
-  carries no money, and the history is read again after a save.
+- **Insert-only.** There is no edit or delete. The intro says so, and the form
+  summarises what it will save once an amount is typed.
+- **Idempotency.** Every POST sends an `Idempotency-Key`. The page keeps one key
+  per rate (scope and body) until that rate is saved, across other rates and scope
+  changes (`rateKeyFor`). So "Add rate" after a lost response replays the rate
+  instead of adding a second one, and a different rate never reuses a key. After a
+  network or 5xx failure the history is re-read, so a rate that did land shows up,
+  and the copy says that retrying is safe. A POST response is used only for its
+  `public_id`, because a replay carries no money. The history is read again after
+  a save.
 - **Money hygiene.** Rates live in component state only. They are never in web
   storage, the delta cache or the URL. Every rate request is `cache: "no-store"`,
   and the view is keyed by slug, so another project's rates never carry over.
