@@ -44,6 +44,7 @@ from operator import or_
 import boto3
 from boto3.dynamodb.conditions import Attr, ConditionExpressionBuilder, Key
 from boto3.dynamodb.types import Binary, TypeDeserializer, TypeSerializer
+from botocore.config import Config as _BotoConfig
 from botocore.exceptions import BotoCoreError, ClientError
 
 from ..models import (
@@ -182,6 +183,26 @@ _IDEM_MAX_PARTS = 10
 # 503 that asks for a retry: one pass plus a confirming read is normal; more
 # happen only if writes keep landing while the partition is being emptied.
 _DELETE_PROJECT_MAX_SWEEPS = 5
+# 8c8c563d: explicit botocore timeouts and retries for the adapter's client and
+# resource. The defaults (60 s connect and read, legacy retries) let one hung
+# call outlive the 15 s API Lambda, which for a client detach left the mark held
+# (fail closed) and otherwise burned the whole timeout. Standard retry mode
+# retries throttling and transient errors with backoff; 3 attempts in all. One
+# hung attempt now costs at most 7 s; three in a row plus backoff (about 24 s) can
+# still exceed the Lambda, but only when DynamoDB itself is unreachable.
+_BOTO_CONNECT_TIMEOUT_S = 2
+_BOTO_READ_TIMEOUT_S = 5
+_BOTO_MAX_ATTEMPTS = 3
+
+
+def _boto_config() -> _BotoConfig:
+    return _BotoConfig(connect_timeout=_BOTO_CONNECT_TIMEOUT_S,
+                       read_timeout=_BOTO_READ_TIMEOUT_S,
+                       # total_max_attempts counts the first try too
+                       # (botocore's max_attempts would count retries only).
+                       retries={"mode": "standard",
+                                "total_max_attempts": _BOTO_MAX_ATTEMPTS})
+
 # Keys sent per batch_writer flush, and the wall-clock budget after which the
 # delete stops between chunks and returns 503. The Lambda timeout is 15 s; a
 # kill there gives the caller a non-JSON 5xx, a 503 at least says "repeat".
@@ -466,7 +487,7 @@ class DynamoBackend:
         region = region or os.environ.get("AWS_REGION", "us-east-1")
         self.table_name = table
         session = boto3.session.Session()
-        common = {"region_name": region}
+        common = {"region_name": region, "config": _boto_config()}
         if endpoint_url:
             common["endpoint_url"] = endpoint_url
         self._resource = session.resource("dynamodb", **common)

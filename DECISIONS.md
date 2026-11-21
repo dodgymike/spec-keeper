@@ -4740,3 +4740,22 @@ safe: no new item can appear while the delete runs, except through an adapter by
   "pages_read", "elapsed_ms"}`, INFO for done/gone/not_found/refused_audit, WARNING for every 503. The alarm on Lambda duration near
   its timeout is aws-infra work, filed with the other alarms (5f9dea16).
 - **Postgres** is unchanged (one transaction, nothing to stream).
+
+## 2026-11-21 — 8c8c563d: explicit botocore timeouts and standard retries for the DynamoDB adapter
+
+- `DynamoBackend` builds its client and resource with `Config(connect_timeout=2, read_timeout=5, retries={"mode":
+  "standard", "total_max_attempts": 3})`, the values the task asked for (botocore's `max_attempts` counts retries
+  only: `max_attempts: 3` would send 4 times). Before, botocore's defaults (60 s connect and read,
+  legacy retries: 10 attempts for DynamoDB) let one hung call outlive the 15 s API Lambda; a client detach then left
+  its mark held (failing closed) and every request burned the whole timeout as a non-JSON 5xx.
+- **Constants, not environment variables.** Nothing needs to tune them per deployment; a knob would be new surface
+  (README env table) for no consumer. They live next to the other DynamoDB budgets in `app/storage/dynamo.py`.
+- **Throttling retries drop from 10 to 3 attempts.** Standard mode still retries throttling and transient errors with
+  backoff; callers that already loop (claims, transactions, the delete's own throttled re-sends) are unchanged. A
+  throttled call now fails sooner with the retry-safe 503.
+- **Bound, stated honestly:** one hung attempt costs at most 7 s; three consecutive hangs plus standard-mode backoff
+  (about 24 s) can still exceed the Lambda and the adapter's own budgets, but only when DynamoDB is unreachable,
+  which already fails the request. Measured (performance-reviewer, 30 days of production): the slowest successful call
+  was a 318 ms transaction, so 5 s leaves 15x room. Tightening to fit 15 s is filed. Only `DynamoBackend` is covered; the
+  other `boto3.resource("dynamodb")` users (rate limiters, invites admin, scripts) keep the defaults (filed).
+- Postgres has no equivalent client setting in scope (its statement timeouts are separate).
