@@ -879,6 +879,9 @@ def client_change_allowed(slug: str, data, keys: tuple = ("client_id",)) -> bool
     a task or epic (create or PATCH) needs billing whatever its value, and so
     does creating a task whose effective client (``epic ?? project``) is not the
     project's own; task create therefore passes ``("client_id", "epic_key")``.
+    90788b5e (human decision 2026-11-21) closes the rest: ``client_id: null``
+    over an EXISTING task or epic override needs billing too, whatever its
+    effect; ``null`` where there is no override is a no-op and needs write.
 
     Returns True without a membership read when the body carries none of
     ``keys``: such a write cannot change an effective client."""

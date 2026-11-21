@@ -4308,12 +4308,30 @@ flagged on CLIENT-4 v2 and that the CLIENT-4 entry above accepted under cb325a28
   or names the project's client) needs write.
 - **Interpretations made here, for the owner to confirm:** (a) the epic level is included ("ANY explicit
   override"); (b) an echo of the task's stored override is refused like any other explicit value; both fail closed.
-  (c) `client_id: null` stays effect-gated: clearing an override equal to the inherited client needs only write.
+  (c) **[OVERRULED 2026-11-21 by 90788b5e, below]** `client_id: null` stays effect-gated: clearing an override equal to the inherited client needs only write.
   That is the literal reading ("setting" an override), but the reason for (b) applies to it too (reviewer P2): a
   writer can remove a billing holder's deliberate pin, so a later project/epic client change then moves that work.
   No one gains a way to point work at a client of their choosing. (d) The project's own `client_id` is unchanged.
 - The 403 body now reads "Setting or changing which client this work is for needs billing on this project (role
   manager, or billing: true)." ("Changing" alone misdescribed a same-value pin.) Same status and shape.
+
+## 2026-11-21 — 90788b5e: clearing an explicit client override needs billing (overrules 6f8752fc (c))
+
+**Human decision (project owner, 2026-11-21, recorded as a note on task 6f8752fc):** without billing on the project,
+any task or epic `client_id` change is the 403, including `client_id: null` when that task or epic HAS an explicit
+override, whatever the effect on the effective client. The one exception: `null` on a task or epic with NO override
+is a no-op and needs only write. Closes the gap a reviewer noted in (c): a writer could remove a billing holder's
+deliberate pin, so a later project/epic client change would then move that work.
+
+- **Presence of the STORED override, not the effect.** Read from the row the write is pinned to: Postgres from the task
+  row locked `FOR UPDATE` / the epic row locked `FOR NO KEY UPDATE` (the epic PATCH no longer needs the
+  `_client_snapshot` read for this; the lock and its FK-insert property are unchanged); DynamoDB from the task item
+  the version-guarded Put pins, and the epic item from the snapshot the Update pins by `updated_at`. A concurrent
+  billing-holder write therefore serialises before or after the check, and a refused write writes nothing.
+- **Order unchanged:** 404 / 412 / 409 first, then a malformed id (422), then this 403. Same body and status.
+- **Unchanged:** the project's own `client_id` stays effect-gated ((d): it inherits from nothing, so it cannot pin);
+  creates (a `null` on create has no override to clear); an epic move with `null` on a task that has no override is
+  still checked on its effect; `DELETE` needs write.
 
 ## 2026-11-20 — CLIENT-5: `?client=` filters the task list on the effective client (task 1ca77984)
 

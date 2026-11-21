@@ -592,8 +592,7 @@ def test_effect_preserving_writes_need_only_write(capp, h):
         ("patch", t, {"epic_key": None}),                 # out of EA: still A
         ("patch", t, {"epic_key": "EA"}),                 # back into EA: still A
         ("patch", t, {"epic_key": "EQ"}),                 # EQ is A as well
-        ("patch", f"{g.base}/epics/EA", {"client_id": None}),
-        ("patch", f"{g.base}/epics/EQ", {"client_id": None}),  # unpin: still A
+        ("patch", f"{g.base}/epics/EA", {"client_id": None}),  # no override: no-op
         ("patch", g.base, {"client_id": g.a}),
         # 6f8752fc: a create that only inherits the project's client.
         ("post", f"{g.base}/tasks", {"title": "n"}),
@@ -612,6 +611,54 @@ def test_effect_preserving_writes_need_only_write(capp, h):
     assert r.status_code == 200 and r.get_json()["effective_client_id"] == g.b
     # Other fields never need billing.
     assert c.patch(t, json={"title": "x"}, headers=staff).status_code == 200
+
+
+def test_clearing_an_explicit_override_needs_billing(capp, h):
+    """90788b5e (human decision 2026-11-21, overrules 6f8752fc's (c)): without
+    billing, ``client_id: null`` over an EXISTING task or epic override is the
+    403 even when clearing it leaves the effective client as it was (a writer
+    must not remove a billing holder's deliberate pin). ``null`` where there is
+    no override is a no-op and needs only write. Nothing is written on a 403."""
+    c = capp.test_client()
+    g = _gated_world(c, h)
+    t = f"{g.base}/tasks/{g.tid}"
+    bill = h["staff_billing"]
+    # Pins equal to what each level would inherit: clearing changes no
+    # effective client, which (c) used to let through.
+    assert c.patch(t, json={"client_id": g.a}, headers=bill).status_code == 200
+    assert c.post(f"{g.base}/epics", json={"key": "EQ", "title": "Q", "client_id": g.a},
+                  headers=h["boss"]).status_code == 201
+    v = c.get(t, headers=h["staff"]).get_json()["version"]
+    clears = [
+        (t, {"client_id": None}),
+        (t, {"client_id": None, "epic_key": "EA"}),     # same epic, still a clear
+        (t, {"client_id": None, "title": "x"}),         # nothing else lands either
+        (f"{g.base}/epics/EQ", {"client_id": None}),    # epic pin equal to project's
+        (f"{g.base}/epics/EB", {"client_id": None}),    # and one that differs
+    ]
+    for who in NO_BILLING:
+        for url, body in clears:
+            r = c.patch(url, json=body, headers=h[who])
+            assert (r.status_code, r.get_json()) == (403, DENIED), (who, url, body)
+    task = c.get(t, headers=h["staff"]).get_json()
+    assert (task["version"], task["client_id"], task["title"]) == (v, g.a, "T")
+    for key, cid in (("EQ", g.a), ("EB", g.b)):
+        assert c.get(f"{g.base}/epics/{key}",
+                     headers=h["staff"]).get_json()["client_id"] == cid
+    # Order: the 412 still comes first.
+    r = c.patch(t, json={"client_id": None}, headers={**h["staff"], "If-Match": '"v0"'})
+    assert r.status_code == 412, r.get_json()
+    # A billing holder clears both.
+    for url in (t, f"{g.base}/epics/EQ"):
+        r = c.patch(url, json={"client_id": None}, headers=bill)
+        assert (r.status_code, r.get_json()["client_id"]) == (200, None), url
+    # With no override left, null is a no-op that needs only write, on both
+    # levels (the task's version still bumps, as any PATCH does).
+    r = c.patch(t, json={"client_id": None}, headers=h["staff"])
+    assert (r.status_code, r.get_json()["version"]) == (200, v + 2), r.get_json()
+    r = c.patch(f"{g.base}/epics/EQ", json={"client_id": None}, headers=h["staff"])
+    assert r.status_code == 200, r.get_json()
+    assert r.get_json()["effective_client_id"] == g.a
 
 
 def test_delete_and_recreate_under_another_clients_epic_needs_billing(capp, h):
@@ -770,16 +817,33 @@ def test_postgres_gated_row_lock_does_not_block_fk_inserts(app, client, w, level
 
     from app.storage.postgres import PostgresBackend
     _ok(client.patch(P, json={"client_id": w.a}))
-    real = PostgresBackend._client_snapshot
     locked, release = threading.Event(), threading.Event()
     out = {}
 
-    def paused(project_id, epic_ids):
+    def _pause():
         locked.set()
         release.wait(JOIN_TIMEOUT)
-        return real(project_id, epic_ids)
 
-    monkeypatch.setattr(PostgresBackend, "_client_snapshot", staticmethod(paused))
+    if level == "project":
+        real = PostgresBackend._client_snapshot
+
+        def paused(project_id, epic_ids):
+            _pause()
+            return real(project_id, epic_ids)
+
+        monkeypatch.setattr(PostgresBackend, "_client_snapshot", staticmethod(paused))
+    else:
+        # 90788b5e: the epic null-clear gate reads only the locked row (no
+        # snapshot), so pause on the next step taken while the lock is held:
+        # in the gated thread only (the writer's create_task calls it too).
+        real_pk = PostgresBackend._override_pk
+
+        def paused_pk(self, project_id, value):
+            if threading.current_thread().name == "gated":
+                _pause()
+            return real_pk(self, project_id, value)
+
+        monkeypatch.setattr(PostgresBackend, "_override_pk", paused_pk)
 
     def gated():
         with app.app_context():
@@ -802,7 +866,7 @@ def test_postgres_gated_row_lock_does_not_block_fk_inserts(app, client, w, level
             except Exception as exc:  # noqa: BLE001
                 out["writer"] = exc
 
-    t1 = threading.Thread(target=gated, daemon=True)
+    t1 = threading.Thread(target=gated, daemon=True, name="gated")
     t1.start()
     try:
         assert locked.wait(JOIN_TIMEOUT)
