@@ -557,3 +557,17 @@ class IdempotentOutcome:
     result: object | None = None
     replay_body: dict | None = None
     replay_status: int | None = None
+
+
+@dataclass(frozen=True)
+class ModelPriceDTO:
+    """One insert-only, effective-dated model price row (TELEM-3). Global (no
+    project). Amounts are integer minor units of ``currency``."""
+    public_id: str
+    price_class: str
+    currency: str
+    effective_from: datetime
+    per_mtok_minor: dict
+    per_request_minor: dict
+    created_by: str
+    created_at: datetime

@@ -4632,6 +4632,84 @@ Sharpens `BOARDS_DEEPDIVE.md` §8.2.
   `sprint_not_open`, `sprint_is_backlog`, `milestone_closed`, `milestone_has_open_sprints`); SPRINT-4 maps them to
   the `{"code": "<string>"}` envelope like `lock_held`.
 - **Cancel** moves no members yet (there are none until SPRINT-5); SPRINT-5/9 add the member move.
+## 2026-11-21 — f59957e9: DynamoDB delete_project marks META `deleting` first, and every transactional child write checks it (with 9b93739f, 6c656fed, 6454bb46)
+
+Context: the DynamoDB delete is many batches, so a write that passed its own checks before or during the delete could
+land after the final sweep (or an unconditional counter `ADD` recreate a swept counter) and be inherited by a project
+re-created on the slug; a half-deleted project also stayed writable. Postgres deletes in one transaction, so a racing
+write is either deleted with it or a 404 after it. Parity is the reference: the fix makes DynamoDB answer the same.
+
+- **Marker on META, then the sweeps.** `delete_project` reads META consistently, refuses (403, c3cd9384) before
+  marking anything when audit entries exist and erasure is not allowed, then sets `deleting = <token>` with
+  `if_not_exists` pinned to the `public_id` it read (a resumed or concurrent delete keeps the first token). Each sweep
+  re-asserts the marker; each chunk re-reads META first and stops if META is gone, belongs to another `public_id`
+  (the slug was re-created after a concurrent delete finished) or lost its marker (mark again, re-sweep). The final
+  META delete is conditional on `public_id` and the marker (9b93739f; with the marker set nothing can change META, so
+  this is stronger than pinning `updated_at`).
+- **The guard is central, in `_send_txn` (`_transact_raw`'s body), not per call site.** Every Put or Update of a
+  `P#<slug>` item other than META gets a ConditionCheck on META, `attribute_exists(PK) AND attribute_not_exists
+  (deleting)`, appended AFTER the caller's actions so every index a caller classifies is unchanged; an existing META
+  action in the transaction (override check, project PATCH) gets the clause ANDed in instead (one action per item);
+  a META create and Deletes get nothing. A failed guard is `NotFound` for the project, decided before the caller's own
+  classification, so a client-naming write during a part-way delete is 404 like Postgres, never CLIENT-4's 422
+  (9b93739f). `_put` sends `P#` child items through the same guarded transaction and keeps its `ClientError`
+  contract. Per-site edits were rejected: thirty-odd call sites, and the next new writer would forget.
+- **Counters are created only by a guarded Put** (`_counter_bump`, used by the change seq, reservations and the lock
+  fence): the increment requires `attribute_exists(PK)`; an absent counter is created at 1 (or `seed + 1`, RES-SEED)
+  by `Put attribute_not_exists(PK)` in a guarded transaction, and losing that race just increments. So no counter is
+  recreated after a delete (6c656fed, 9b93739f) and a re-created slug starts every counter at 1.
+- **Audit (c3cd9384) and 6454bb46.** Once marked, no audited write can land, so a running delete is no longer stopped
+  part-way by one. An entry committed between the pre-check and the marker is seen by the first sweep; the delete then
+  removes ITS OWN marker (only before anything is deleted) and refuses. The membership-rank re-check stays as defence
+  in depth (only an adapter bypass can trigger it; the marker then stays). 6454bb46's stranded rate/audit state is
+  made detectable (META carries `deleting`), cannot grow (writes 404) and is repaired by repeating the DELETE.
+- **What a half-deleted project does.** Reads are unchanged (GET 200, slug held, create 409). Writes that create or
+  rewrite items are 404. Not guarded, by choice: timer stop (`guard=False`; anchored on the entry's version, so it
+  cannot commit after the sweep removed the entry, and it lets a person free their one running slot, H9) and the plain
+  conditional UpdateItems that require their item to exist (lease renew, lock renew/release, member role with
+  `expected`, Jira write-back, `superseded_by` clear) — none can recreate a swept item.
+- **Gate fixes (round 1).** Every gate but performance found the same two bypasses: the keyless lock acquire was a plain
+  PutItem (a fresh acquire with an existing fence counter, or any re-acquire, landed on a marked project and survived
+  into a re-created slug with its holder, note and fence) — it now rides the keyed path's transaction without the
+  idempotency record; and the Jira write-back was an UpdateItem with no condition (it upserted a typeless `TASK#`
+  stub) — it now requires the item and is a no-op when it is gone. An import's new items go as guarded
+  TransactWriteItems chunks (99 Puts, ~3.5 MB) instead of BatchWriteItem, and the deleting check runs before its epic
+  updates. `_put` maps any non-condition cancellation to 503 (a raw `ClientError` was a 500), the counter increment
+  retries `TransactionConflictException` against its own guarded create, an event emitted after the caller's write
+  committed is dropped (logged) rather than turning that write into a 404, and guard resends and exhaustion log a
+  `guard_event` JSON line (performance P2-1; the CloudWatch alarm on `TransactionConflict` is aws-infra follow-up).
+  Round 2: a cancelled import chunk (its Puts are unconditional, so throttling or a conflict) is resent with backoff
+  (bounded), then a 503, never the generic 409; repeated keys in one import keep their last write (one action per item
+  per transaction). An import that a refused DELETE interrupts can leave whole chunks on a live project; a repeat
+  converges (documented). Postgres imports in one transaction.
+- **Contention (real AWS only).** META is now in every child transaction, and DynamoDB cancels a transaction whose
+  item is in another one in flight even when both only ConditionCheck it. A cancellation whose only failure is a
+  `TransactionConflict` on a guard is resent as is (nothing was applied), up to `_GUARD_CONFLICT_ATTEMPTS` (4) with
+  jittered backoff; then the caller's own handling applies. DynamoDB Local does not reproduce the conflict; it is
+  tested by injection. Cost: one ConditionCheck per child write; `_put`'s single PutItem becomes a two-item
+  transaction.
+- **Gate fixes (round 1, reliability).** A refused delete takes its marker back only while no delete has begun
+  deleting under it: each delete sets `deleting_begun` on META (conditional on the marker and `public_id`) before its
+  first chunk, and the take-back is conditional on its absence, so a refusal racing an allowed delete that joined the
+  same marker can never make a part-deleted project writable again (R3). A failed take-back is a 503, not the 403,
+  and any later refused delete (the pre-check included) takes back a marker with no `deleting_begun`, so a refusal
+  can never leave a project write-frozen (R1; on Postgres a refusal changes nothing). An event written after its
+  caller's write committed is best effort (dropped and logged as `guard_event: event_dropped` on a 404 or 503), so a
+  committed note never answers 5xx and is never posted twice by a retry (R2). Updates that require their item to exist
+  in the two actions a timer close builds (matched exactly by condition and key: `_TE_CLOSE_COND` on a `TE#`, `rv =
+  :rv` on a `TRUN#`; a prefix match was found by three gates to also exempt the audited time-entry PATCH) carry no guard, so a timer switch
+  or automatic start in project B is not a 404 naming a part-deleted project A (R4).
+- **Accepted residuals.** A chunk can still delete keys of a project re-created while that chunk is being sent (up to
+  20 BatchWriteItem round trips after its META re-read; needs a concurrent delete to finish and a create in that
+  gap; reliability R6). claim-next has no wall-clock deadline of its own under META contention (reliability R5; filed,
+  with a real-AWS contention probe before deploy). A DELETE retried after a lost
+  204 response while the slug was re-created deletes the new project on both backends (a client-side precondition, as
+  security suggested, would be new API surface; filed, and the consumer doc now warns about it). A guard cannot tell a
+  re-created project from the one the writer read except where the write already pins `public_id` (overrides, project
+  PATCH); pinning it on every write is filed. A non-billing delete that refuses on its first sweep can take back a
+  marker an allowed concurrent delete adopted; that delete re-marks before its next chunk (P3, accepted). Measured load
+  (performance-reviewer, 14 days of production metrics): zero TransactionConflicts today; modelled guard conflict rate
+  ~0.2% average, 3.5-11% at concurrent peaks; cost about $0.06 a month.
 ## 2026-11-21 — ACCESS-6: client confinement is a storage-layer `client_scope`, forced by the server, with no route opened yet (task 0e1dd850-f6d0-4b9c-aadf-65181ef85b9f)
 
 Decided by: feature-runner, gates in AGENT_LOG.md. Implements BOARDS_DEEPDIVE §6.2-6.3 under H2/H3.
@@ -4665,6 +4743,58 @@ Decided by: feature-runner, gates in AGENT_LOG.md. Implements BOARDS_DEEPDIVE §
   display ids are shown as they are, even when a key prefix names another client's epic; ACCESS-7 owns field
   redaction.
 
+## 2026-11-21 — b55d1498: DynamoDB delete_project streams each group page by page, bounds throttled re-sends, and logs one line per call
+
+Context: every sweep read the whole partition before deleting anything, so a large enough project could spend the
+Lambda's 15 s in the read alone and the DELETE could never finish; boto3's `batch_writer` re-sent UnprocessedItems
+with no backoff and no deadline (reliability note on the task). Stacked on f59957e9 (the marker is what makes this
+safe: no new item can appear while the delete runs, except through an adapter bypass).
+
+- **Per group, page by page.** The groups keep their order (`_delete_project_rank`; client attachments, the bulk,
+  time entries with their TRUN#/TGONE#, audit entries, memberships, META last). A prefix group is read with
+  `begins_with`; the bulk (rank 1) reads only the SK ranges between the other groups' prefixes and META
+  (`_rank1_ranges`; `<`, `between`, `>=`). Round 1 had it page the whole partition and filter, so a project with
+  many time or audit entries re-read all of them, with no budget, before its first delete on every call and could
+  never be deleted (security P1, reproduced by data-reviewer and reliability-reviewer). A test pins that the gaps are
+  ordered and disjoint and that the bulk never reads another group's keys. Each page (at most
+  `_DELETE_PROJECT_CHUNK` keys read, consistently) is deleted before the next is read, resuming after the last key
+  read. The confirming read is now `_has_children` (two keys at most). The time budget is checked before every page
+  read and every chunk, after the call's first chunk, so each call makes progress.
+- **Audit (c3cd9384).** There is no full snapshot to check any more; instead the pre-check, a first-sweep check after
+  the marker (refuse and take the marker back, f59957e9), the audit group itself (a non-allowed delete refuses on its
+  first page and never deletes an `AUDIT#` key), and the membership-rank re-check. Same guarantee: no audit entry is
+  deleted unless allowed.
+- **Sentinels (TIME-3).** Running entries are taken from each time-entry page, and their sentinels are dropped right
+  after the batch that really deleted them (keys left in UnprocessedItems keep theirs), so a throttled 503 part-way
+  through a page strands none (reliability); an entry not in a deleted page keeps its sentinel. `_project_running_entries` (a full
+  unbounded read of every `TE#`) is gone.
+- **Bounded deletes.** `_batch_delete` sends 25 keys per BatchWriteItem and re-sends UnprocessedItems with full-jitter
+  backoff (50 ms doubling, capped at 1 s), at most `_DELETE_UNPROCESSED_ATTEMPTS` (8) times and never past the budget;
+  then the delete stops with the retry-safe 503 (`throttled`). After each backoff the chunk re-reads META before
+  re-sending (security P2: a backoff widens the window since the chunk's META check).
+- **One JSON line per call:** `{"delete_project_event": <outcome>, "project", "sweeps", "deleted", "chunks",
+  "pages_read", "elapsed_ms"}`, INFO for done/gone/not_found/refused_audit, WARNING for every 503. The alarm on Lambda duration near
+  its timeout is aws-infra work, filed with the other alarms (5f9dea16).
+- **Postgres** is unchanged (one transaction, nothing to stream).
+
+## 2026-11-21 — 8c8c563d: explicit botocore timeouts and standard retries for the DynamoDB adapter
+
+- `DynamoBackend` builds its client and resource with `Config(connect_timeout=2, read_timeout=5, retries={"mode":
+  "standard", "total_max_attempts": 3})`, the values the task asked for (botocore's `max_attempts` counts retries
+  only: `max_attempts: 3` would send 4 times). Before, botocore's defaults (60 s connect and read,
+  legacy retries: 10 attempts for DynamoDB) let one hung call outlive the 15 s API Lambda; a client detach then left
+  its mark held (failing closed) and every request burned the whole timeout as a non-JSON 5xx.
+- **Constants, not environment variables.** Nothing needs to tune them per deployment; a knob would be new surface
+  (README env table) for no consumer. They live next to the other DynamoDB budgets in `app/storage/dynamo.py`.
+- **Throttling retries drop from 10 to 3 attempts.** Standard mode still retries throttling and transient errors with
+  backoff; callers that already loop (claims, transactions, the delete's own throttled re-sends) are unchanged. A
+  throttled call now fails sooner with the retry-safe 503.
+- **Bound, stated honestly:** one hung attempt costs at most 7 s; three consecutive hangs plus standard-mode backoff
+  (about 24 s) can still exceed the Lambda and the adapter's own budgets, but only when DynamoDB is unreachable,
+  which already fails the request. Measured (performance-reviewer, 30 days of production): the slowest successful call
+  was a 318 ms transaction, so 5 s leaves 15x room. Tightening to fit 15 s is filed. Only `DynamoBackend` is covered; the
+  other `boto3.resource("dynamodb")` users (rate limiters, invites admin, scripts) keep the defaults (filed).
+- Postgres has no equivalent client setting in scope (its statement timeouts are separate).
 ## 2026-11-21 — BOARDUI-9: project and epic client writes are guarded by a re-read, not If-Match (task c3e06650-1f04-4ebc-9013-6dcf8972fb6d)
 
 - **Context.** The brief said every client-override mutation sends `If-Match` and reloads on 412. Tasks have a
@@ -5147,3 +5277,36 @@ Decided by: feature-runner, gates in AGENT_LOG.md. Implements BOARDS_DEEPDIVE §
 - **Per-heartbeat items**, rejected for cost.
 - **Tokens or cost in notes or events.** L7: notes can be client-visible and `EventOut.payload` is not
   money-gated.
+
+## 2026-11-21 — TELEM-3: model prices are one global row per price class, written by the operator; the reaper's TTL is 12 h (task 22b3d6ce-45a8-43d3-9b7d-79c56208d559)
+
+- **One price row per PRICE CLASS** (`<model>|<speed>|<tier>|<context>`, the same key agent-run `usage` is posted
+  under). This replaces the deep-dive's modifier table (`speed: {fast: x}`, `long_context_multiplier`).
+  - Pricing is then an exact lookup with no multiplier arithmetic to round.
+  - A class nobody priced is unpriced, never 0.
+  - An operator seeds a row for each class a model is sold at.
+- **Insert-only and effective-dated, like rates.**
+  - The price of a class at T is the newest `effective_from <= T`, with ties broken by the newest `created_at`,
+    then `public_id`. A correction is a back-dated row.
+  - Amounts are integer minor units per million tokens (`input`, `output`, `cache_write_5m`, `cache_write_1h`,
+    `cache_read`) and per request (`web_search`, `web_fetch`). `thinking` (a subset of `output`) and `api_calls`
+    are not billed.
+- **Global, and written only by the operator.**
+  - Vendor list prices are the same for every project, so no project's billing holder may change everyone's
+    prices. `flask model-prices-add FILE --by NAME` validates every row before writing any.
+  - The one HTTP surface is the billing-gated `GET /projects/{slug}/model-prices`, with its amounts and currency as
+    `x-money` fields. With no write route there is no `Idempotency-Key` record, so no stored replay body can carry
+    an amount.
+  - A per-project or per-client negotiated price would be a later task.
+- **Priced at read time, in shared code** (`billing.price_agent_run`, per TELEM-1):
+  - each run is priced at its fixed `started_at`;
+  - exact integer sums, rounded half-even once per currency;
+  - each currency is its own line, never summed with another.
+- **Reaper.** `flask reap-agent-runs [SLUG] [--ttl-hours 12] [--limit 500]` closes an open run whose last post
+  (`last_received_at`) is more than 12 h old, as `aborted` with `source=reaped`.
+  - The freeze is soft, so a short TTL loses nothing: a later post reopens the run.
+  - Postgres runs one `UPDATE … WHERE id IN (SELECT … FOR UPDATE SKIP LOCKED)`.
+  - DynamoDB queries the sparse `RUNOPEN` index, reads the runs consistently, and closes each one in a transaction
+    conditioned on the seq it read. It also reconciles stale markers.
+  - A reaped run is always terminal: the Postgres CHECK `ck_agent_runs_reaped_closed`, and on DynamoDB the reaper's
+    own write. Tested on both backends.

@@ -25,6 +25,7 @@ from datetime import timedelta
 from datetime import timezone as _timezone
 
 import sqlalchemy as sa
+from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from flask import current_app, has_app_context
 from sqlalchemy.exc import IntegrityError, OperationalError
@@ -35,6 +36,8 @@ from ..extensions import db
 from ..idempotency import lookup_idempotent, store_idempotent
 from ..models import (
     Agent,
+    AgentRun,
+    ModelPrice,
     AuditLog,
     ChainRun,
     ChainStep,
@@ -89,7 +92,9 @@ from ..services import (
     stop_task_timers,
 )
 from ..specmd import render_spec
+from . import agent_runs as AR
 from . import audit as AU
+from . import model_prices as MP
 from . import clients as CL
 from . import locks as L
 from . import milestones as MS
@@ -112,6 +117,7 @@ from .base import (
 )
 from .changelog import epic_snapshot, project_snapshot, task_snapshot
 from .dto import (
+    ModelPriceDTO,
     AgentDTO,
     AuditEntryDTO,
     ChainRunDTO,
@@ -4046,6 +4052,194 @@ class PostgresBackend:
         ).scalars().all()
         render_tasks = [_RenderTask(t, epic_key_by_id.get(t.epic_id)) for t in tasks]
         return render_spec(project.name or project.slug, epics, render_tasks)
+
+    # ----- agent runs (TELEM-2) ------------------------------------------- #
+    def agent_run_scope(self, slug: str):
+        return self._project(slug).id
+
+    def upsert_agent_run(self, scope, record: dict, *, agent_sub: str, now):
+        """ONE ``INSERT ... ON CONFLICT DO UPDATE ... WHERE`` (agent-run v1).
+
+        The SET list names only ``AR.MUTABLE``, so the fixed fields can never
+        change; the WHERE is the four-way apply test (owner, higher seq, open or
+        reaped). ``task_missing``/``parent_missing`` are computed by NOT EXISTS
+        sub-selects inside the same statement, scoped to this project, and only
+        take effect on the INSERT branch. Zero rows -> one re-read and
+        ``AR.classify``. Every value is a bound parameter."""
+        pid = int(scope)
+        run_id = record["run_id"]
+        t = AgentRun.__table__
+        task = record.get("task_id")
+        parent = record.get("parent_run_id")
+        task_missing = (sa.literal(False) if task is None else ~sa.exists().where(
+            Task.project_id == pid, Task.public_id == task))
+        runs2 = AgentRun.__table__.alias("p")
+        parent_missing = (sa.literal(False) if parent is None else ~sa.exists().where(
+            runs2.c.project_id == pid, runs2.c.run_id == parent,
+            runs2.c.agent_sub == agent_sub))
+        def lit(col, v):
+            # A typed SQL NULL for None: a bare None JSONB literal would store
+            # the JSON value ``null``, which Postgres reads back differently.
+            typ = t.c[col].type
+            return sa.cast(sa.null(), typ) if v is None else sa.literal(v, typ)
+
+        values = {
+            "project_id": sa.literal(pid), "run_id": lit("run_id", run_id),
+            "agent_sub": lit("agent_sub", agent_sub),
+            "task_public_id": lit("task_public_id", task),
+            "task_missing": task_missing,
+            "parent_run_id": lit("parent_run_id", parent),
+            "parent_missing": parent_missing,
+            "chain_run_id": lit("chain_run_id", record.get("chain_run_id")),
+        }
+        for col in ("chain_step", "session_ref", "started_at", "prompt",
+                    "first_received_at", *AR.MUTABLE):
+            values[col] = lit(col, record.get(col))
+        cols = list(values)
+        ins = pg_insert(t).from_select(cols, sa.select(*[values[c] for c in cols]))
+        ex = ins.excluded
+        stmt = ins.on_conflict_do_update(
+            index_elements=[t.c.project_id, t.c.run_id],
+            set_={c: ex[c] for c in AR.MUTABLE},
+            where=sa.and_(
+                t.c.agent_sub == ex.agent_sub,
+                t.c.seq < ex.seq,
+                sa.or_(t.c.status.in_(AR.OPEN_STATUSES),
+                       t.c.source == AR.SOURCE_REAPED),
+            ),
+        ).returning(sa.literal_column("(xmax = 0)").label("inserted"),
+                    t.c.seq, t.c.status)
+        for _ in range(AR.WRITE_ATTEMPTS):
+            AR.check_deadline()
+            try:
+                row = db.session.execute(stmt).mappings().first()
+                if row is not None:
+                    db.session.commit()
+                    return AR.WriteResult(run_id=run_id, seq=int(row["seq"]),
+                                          status=row["status"], applied=True,
+                                          created=bool(row["inserted"]))
+                db.session.rollback()
+                AR.check_deadline()
+                cur = db.session.execute(
+                    sa.select(t.c.agent_sub, t.c.seq, t.c.status, t.c.source)
+                    .where(t.c.project_id == pid, t.c.run_id == run_id)
+                ).mappings().first()
+                db.session.rollback()
+            except OperationalError as exc:
+                db.session.rollback()
+                # The type only: the driver text carries the bound parameters
+                # (usage, producer_cost, agent_sub), and this message is logged.
+                raise BackendUnavailable(
+                    f"postgres: {type(getattr(exc, 'orig', exc)).__name__}") from None
+            except Exception:
+                db.session.rollback()
+                raise
+            if cur is None:
+                continue  # deleted between the write and the re-read: write again
+            res = AR.classify(run_id, dict(cur), agent_sub=agent_sub, seq=int(record["seq"]))
+            if res is not None:
+                return res
+        raise BackendUnavailable("agent run write kept racing; retry")
+
+    def get_agent_run(self, slug: str, run_id: str) -> dict | None:
+        pid = self._project(slug).id
+        r = db.session.execute(sa.select(AgentRun).where(
+            AgentRun.project_id == pid, AgentRun.run_id == run_id)).scalar_one_or_none()
+        if r is None:
+            return None
+        out = {"run_id": str(r.run_id), "task_id": r.task_public_id}
+        for f in AR.READ_FIELDS:
+            if f in ("run_id", "task_id"):
+                continue
+            out[f] = getattr(r, f)
+        for f in ("task_id", "parent_run_id", "chain_run_id"):
+            out[f] = None if out[f] is None else str(out[f])
+        db.session.rollback()
+        return AR.read_view(out)
+
+    # ----- agent-run reaper (TELEM-3) ------------------------------------ #
+    def reap_agent_runs(self, slug: str, *, cutoff, limit: int = 500) -> int:
+        """ONE UPDATE over at most ``limit`` stale OPEN runs, locked SKIP LOCKED
+        so a run a post holds right now is simply left for the next sweep. The
+        row lock makes it conditional: a racing post that commits first changes
+        last_received_at (and the WHERE no longer matches); one that commits
+        after sees ``source='reaped'`` and reopens the run."""
+        pid = self._project(slug).id
+        t = AgentRun.__table__
+        try:
+            # Literal status values so the planner can always prove the
+            # partial index predicate, even under a generic plan; candidates in
+            # (last_received_at, run_id) order, the SAME order DynamoDB takes.
+            is_open = t.c.status.in_(sa.bindparam("open_st", list(AR.OPEN_STATUSES),
+                                                  expanding=True, literal_execute=True))
+            stale = (sa.select(t.c.id)
+                     .where(t.c.project_id == pid, is_open,
+                            t.c.last_received_at < cutoff)
+                     .order_by(t.c.last_received_at, t.c.run_id)
+                     .limit(int(limit))
+                     .with_for_update(skip_locked=True))
+            res = db.session.execute(
+                t.update()
+                .where(t.c.id.in_(stale.scalar_subquery()),
+                       t.c.status.in_(AR.OPEN_STATUSES))
+                .values(status=AR.REAP_STATUS, source=AR.SOURCE_REAPED,
+                        ended_at=sa.func.greatest(
+                            t.c.started_at,
+                            sa.func.coalesce(t.c.last_activity_at, t.c.last_received_at))))
+            db.session.commit()
+            return int(res.rowcount or 0)
+        except OperationalError as exc:
+            db.session.rollback()
+            raise BackendUnavailable(
+                f"postgres: {type(getattr(exc, 'orig', exc)).__name__}") from None
+        except Exception:
+            db.session.rollback()
+            raise
+
+    # ----- model prices (TELEM-3) ---------------------------------------- #
+    @staticmethod
+    def _price_dto(r: ModelPrice) -> ModelPriceDTO:
+        return ModelPriceDTO(
+            public_id=str(r.public_id), price_class=r.price_class, currency=r.currency,
+            effective_from=_utc(r.effective_from), per_mtok_minor=dict(r.per_mtok_minor or {}),
+            per_request_minor=dict(r.per_request_minor or {}), created_by=r.created_by,
+            created_at=_utc(r.created_at))
+
+    def create_model_price(self, data: dict, *, created_by: str) -> ModelPriceDTO:
+        now = utcnow()
+        row = MP.validate_new(data, now=now)
+        by = MP.require_created_by(created_by)
+        obj = ModelPrice(**row, created_by=by, created_at=now)
+        try:
+            db.session.add(obj)
+            db.session.commit()
+        except OperationalError as exc:
+            db.session.rollback()
+            raise BackendUnavailable(
+                f"postgres: {type(getattr(exc, 'orig', exc)).__name__}") from None
+        except Exception:
+            db.session.rollback()
+            raise
+        return self._price_dto(obj)
+
+    def list_model_prices(self, *, price_class: str | None = None) -> list:
+        q = sa.select(ModelPrice)
+        if price_class is not None:
+            q = q.where(ModelPrice.price_class == price_class)
+        rows = [self._price_dto(r) for r in db.session.execute(q).scalars()]
+        db.session.rollback()
+        return sorted(rows, key=MP.sort_key)
+
+    def model_price_at(self, price_class: str, at):
+        r = db.session.execute(
+            sa.select(ModelPrice)
+            .where(ModelPrice.price_class == price_class, ModelPrice.effective_from <= at)
+            .order_by(ModelPrice.effective_from.desc(), ModelPrice.created_at.desc(),
+                      ModelPrice.public_id.desc())
+            .limit(1)).scalar_one_or_none()
+        out = self._price_dto(r) if r is not None else None
+        db.session.rollback()
+        return out
 
     def export_doc(self, slug: str) -> dict:
         """Full-fidelity JSON export (PORT-8): EVERY task (keyed AND keyless) with

@@ -317,10 +317,17 @@ class StorageBackend(Protocol):
     # entry is deleted. Postgres checks under the project row lock (``FOR
     # UPDATE``, which an audit insert's FK ``KEY SHARE`` conflicts with), in
     # the delete's own transaction, so nothing is deleted. DynamoDB checks
-    # every sweep's consistent snapshot before deleting any of it, so an audit
-    # item is never deleted unless allowed; an entry that lands during a
-    # multi-sweep delete stops it part-way with 403 (the project stays, with
-    # its audit entries). The default refuses: fail closed for every caller.
+    # before it marks the project (f59957e9) and on every sweep's consistent
+    # snapshot before deleting any of it, so an audit item is never deleted
+    # unless allowed; once marked, no audited write can land (404), so an
+    # entry can only stop a delete part-way if it bypassed the adapter. The
+    # default refuses: fail closed for every caller.
+    # f59957e9 (parity): a write racing the delete is NotFound (404) and
+    # leaves nothing behind on both backends. DynamoDB marks META ``deleting``
+    # first, and every transactional child write and counter create checks
+    # that marker; a part-deleted project still reads but takes no writes
+    # (except a timer stop and in-place updates of items that still exist)
+    # until a repeated delete finishes.
 
     # --- clients (CLIENT; declared in CLIENT-1, implemented in CLIENT-2) --
     # Clients span projects; a project uses one through an attachment. Every
@@ -1522,6 +1529,47 @@ class StorageBackend(Protocol):
     def record_jira_sync(self, slug: str, task_ident: str, *,
                          issue_key: str | None = None,
                          error: str | None = None) -> None: ...                # NotFound (project or task)
+
+    # --- agent runs (TELEM-2) -------------------------------------------
+    # Contract "agent-run v1" (DECISIONS.md, TELEM-1); shared rules in
+    # ``storage/agent_runs.py``. A run is ONE record per (project, run_id),
+    # replaced by every applied post (cumulative SET, never ADD). The write is a
+    # conditional upsert, never read-then-write: Postgres one ``INSERT ... ON
+    # CONFLICT DO UPDATE ... WHERE``, DynamoDB a create ``TransactWriteItems``
+    # (run + ``RUNIDX#`` pointer) then a replaceable-fields-only ``UpdateItem``.
+    # A post applies only when the caller owns the run, its seq is higher, and
+    # the run is open or reaped; otherwise ``agent_runs.classify`` decides
+    # (404 NotFound / 200 applied:false / 409 RunFrozen). ``task_missing`` and
+    # ``parent_missing`` are computed at create, inside the project only.
+    # ``agent_run_scope`` resolves the project ONCE per request (a batch shares
+    # it); its value is opaque and only valid for the same adapter.
+    def agent_run_scope(self, slug: str): ...                                   # NotFound (project)
+    def upsert_agent_run(self, scope, record: dict, *, agent_sub: str,
+                         now: datetime): ...                                    # -> agent_runs.WriteResult; NotFound, RunFrozen, BackendUnavailable
+    # The stored run as a plain dict (``agent_runs.READ_FIELDS``: JSON fields
+    # parsed, timestamps aware UTC), or None. For CCPLUGIN-12 reads and tests.
+    def get_agent_run(self, slug: str, run_id: str) -> dict | None: ...        # NotFound (project)
+
+    # --- agent-run reaper (TELEM-3) -------------------------------------
+    # Close the project's OPEN runs whose server-owned ``last_received_at`` is
+    # before ``cutoff``: status ``aborted``, ``source=reaped``, ``ended_at`` =
+    # ``agent_runs.reap_end``. Each close is conditional (still open, same seq)
+    # so a racing post wins; at most ``limit`` closes. DynamoDB also reconciles
+    # stale ``RUNOPEN`` markers (defense in depth). Returns the closes made.
+    # Candidates are taken in (last_received_at, run_id) order on both backends.
+    # ``limit`` bounds CLOSES only: DynamoDB still reads every open marker and
+    # its reconciliation writes are not counted. A throttled or otherwise
+    # failed write raises BackendUnavailable (never a silent skip).
+    def reap_agent_runs(self, slug: str, *, cutoff: datetime, limit: int = 500) -> int: ...  # NotFound
+
+    # --- model prices (TELEM-3) -----------------------------------------
+    # GLOBAL, insert-only, effective-dated (``storage/model_prices.py``).
+    # ``data`` is validated by ``model_prices.validate_new``; ``created_by`` names
+    # the operator (the CLI's --by). ``model_price_at`` is the row in force for
+    # one price class at ``at`` (``model_prices.newest``), by an indexed read.
+    def create_model_price(self, data: dict, *, created_by: str): ...           # -> ModelPriceDTO; InvalidInput
+    def list_model_prices(self, *, price_class: str | None = None) -> list: ...   # -> [ModelPriceDTO], sort_key order
+    def model_price_at(self, price_class: str, at: datetime): ...               # -> ModelPriceDTO | None
 
     # --- ports (SPEC.md round-trip) ------------------------------------
     def import_spec(self, slug: str, parsed) -> dict: ...

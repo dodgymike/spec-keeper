@@ -556,6 +556,37 @@ curl -s "$B/projects/lookhere/clients/<client uuid>/rates"
 # Without billing (a global admin, any agent, staff): 404 {"message":"Project 'lookhere' not found."}
 ```
 
+#### Model prices (billing only, read-only)
+
+The price table agent runs are costed from (TELEM-3). It is vendor list pricing, global to the server,
+not per project.
+
+- **Key.** A price is one row per price class `<model>|<normal|fast>|<tier>|<base|long>`, the same key
+  agent-run `usage` is posted under, so pricing is an exact lookup. Amounts are integer minor units of
+  one `currency` (an ISO 4217 code): `per_mtok_minor` per million tokens (`input`, `output`,
+  `cache_write_5m`, `cache_write_1h`, `cache_read`) and `per_request_minor` per request (`web_search`,
+  `web_fetch`).
+- **Insert-only, effective-dated.** There is no update or delete. A change is a new row with a later
+  `effective_from`; the price in force at T is the row with the latest `effective_from <= T` (ties:
+  newest `created_at`, then `public_id`). A correction is a back-dated row.
+- **Read.** `GET /projects/{slug}/model-prices`, query `price_class`, `limit` 1-1000 default 200,
+  `offset`. A bare array ordered by price class, then `effective_from`, `created_at`, `public_id`, with
+  `X-Has-More`, `X-Total-Count` and `Link`: follow `Link`.
+- **Who.** Billing on the URL's project, exactly as for rates. Everyone else (agents, staff, a bare
+  `spec-admins`, API_KEYS mode, clients) gets the same missing-project 404.
+- **Money fields.** The amounts and `currency` are `x-money` on `ModelPriceOut`.
+- **No write route.** Operators add rows with `flask model-prices-add FILE --by NAME` (a JSON list;
+  every row is validated before any is written, but rows are then written one at a time, not atomically:
+  after a failure, the rows echoed `added` were written, so re-run only the remainder).
+- **How a run is priced.** At read time, at the run's fixed `started_at`, so a back-dated correction
+  reaches existing runs; nothing is stored on the run. A class with no price (or a nonzero count its
+  row does not price) is unpriced, never 0. Each currency is its own total and currencies are never
+  mixed. Each currency is rounded half-even once, at the end.
+
+```bash
+curl -s "$B/projects/lookhere/model-prices?price_class=<model>%7Cnormal%7C<tier>%7Cbase"
+```
+
 ### Authenticating to the deployed server
 
 Locally the server runs with **auth off** — no `Authorization` header, no token, nothing to do.
@@ -615,6 +646,7 @@ the caller posts them.
 | Read the backlog | `GET /projects/{slug}/tasks?status=todo` |
 | **Pick exactly one task** | `POST /projects/{slug}/tasks/claim-next` |
 | Keep a long claim alive (heartbeat) | `POST /projects/{slug}/tasks/{id}/renew` |
+| Report your run's telemetry (duration, tokens, errors) | `POST /projects/{slug}/agent-runs` (or `/agent-runs/batch`) — see "Report agent-run telemetry" |
 | Restate / inspect a task | `GET /projects/{slug}/tasks/{id}` (returns `ETag`) |
 | Record a discovered follow-up | `POST /projects/{slug}/tasks` |
 | Reserve a migration/table/queue number | `POST /projects/{slug}/reservations` |
@@ -750,6 +782,75 @@ curl -s -H 'Content-Type: application/json' \
   lease to be **live** (an expired lease is never revived, above); `complete` does **not** consult
   lease liveness at all — an owner can complete its own task even after the lease has expired. See
   "Complete a task" below.
+
+### Report agent-run telemetry (agent-run v1)
+
+`POST /projects/{slug}/agent-runs` records one run's duration, token usage and errors; it is
+separate from the task lease above (it does not renew anything). Contract: `agent-run/1`. The read
+routes (list, detail, summary) come with CCPLUGIN-12/13; today these routes only write.
+
+**Who may call.** Agents only. A `spec-humans` caller gets **403**, a client token gets **404**, shared
+`API_KEYS` mode gets **403** (no per-principal identity to own a run), and auth-open local mode stores
+the owner `local`. The run's owner is the verified token's `sub`, never a body field; another
+principal's `run_id` is a 404. The gate and the size cap run before the body is parsed, so a caller
+who may not write learns nothing from a 422.
+
+```bash
+curl -s -X POST "$B/projects/$SLUG/agent-runs" -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' -d '{
+  "contract": "agent-run/1",
+  "run_id": "<uuid5 of session|context|task|n, canonical lowercase>",
+  "seq": 3,
+  "status": "running",
+  "started_at": "2026-11-21T10:00:00Z",
+  "task_id": "<full task public_id, or null>",
+  "usage": {"<model>|normal|<tier>|base": {"input": 1200, "output": 340, "cache_read": 5000}}
+}'
+# -> 201 {"run_id": "...", "seq": 3, "status": "running", "applied": true, "prompt_stored": false}
+```
+
+- **`run_id`** is a canonical lowercase UUID, deterministic per (session, context, task, ordinal `n`):
+  uuid5 of `<session_id>|<context_id>|<task_public_id>|<n>`. That is what makes a restarted sender
+  idempotent. `task_id` must be the FULL public id (an 8-character prefix is a 422) or null.
+- **`usage`** is keyed by price class `<model>|<normal|fast>|<tier>|<base|long>`.
+- **Cumulative SET, with `seq`.** Every post carries the run's totals so far plus a monotonic integer
+  `seq`; an applied post REPLACES the mutable fields, never adds, so a retry cannot double-count.
+  - Higher `seq`: **201** (run created) or **200**, `applied: true`.
+  - Equal or lower `seq`: **200**, `applied: false`, with the **stored** `seq` and `status`. A safe retry.
+  - `completed`, `released` and `aborted` are terminal and freeze the run. A terminal post must carry
+    `ended_at` (else 422). A HIGHER `seq` after a terminal post is **409** `code=run_frozen`: permanent,
+    drop it (a duplicate of the final post is the 200 above, not a 409).
+- **The reaper.** An open (`running`/`blocked`) run with no post for 12 h is closed as `aborted` with
+  `source=reaped` by the operator command `flask reap-agent-runs [SLUG] [--ttl-hours 12] [--limit 500]`.
+  It is a soft freeze: a later higher-`seq` post from the run's owner reopens it. It is not a 409.
+- **Fixed at the first write** (a later value is ignored, never an error): `task_id`, `parent_run_id`,
+  `chain_run_id`, `chain_step`, `session_ref`, `started_at`, and the prompt hash/length/redactions.
+  Timestamps and durations are clamped server-side (at most 120 s in the future; at most 72 h per run).
+- **An unknown task, or one in another project, is accepted**: the run is stored as non-billable and
+  the response never says so (the producer's spool still drains).
+- **Limits.** One post is at most **64 KiB** (else 413). Unknown keys are a **422** at every level, and so is
+  any timestamp outside the years 2000-2100.
+- **`POST /projects/{slug}/agent-runs/batch`** takes `{"runs": [ ... ]}`: 1 to 25 runs, at most
+  256 KiB (422 for an empty or over-long list, 413 for the body). The 200 response is
+  `{"results": [ ... ]}`, one outcome per run in order: `index`, `run_id`, `status_code` (what that run
+  would have got alone) and either the single-post body or `code`/`message`/`errors` (`not_found`,
+  `run_frozen`, `invalid`, `too_large`, `backend_unavailable`, `not_attempted`, `deadline`, or `internal`
+  for an unexpected error in that one run, which never stops the others).
+  - The batch **stops at the first storage fault**, or after **10 s**. The faulted run gets 503
+    `backend_unavailable`; every run after it gets 503 `not_attempted` (or `deadline`). All are
+    retryable. If the FIRST run faulted, the whole response is 503 with `Retry-After: 5`.
+- **`prompt.body_gz_b64`** is validated (base64url, at most 24,576 characters) then discarded
+  undecoded: `prompt_stored` is always `false` until CCPLUGIN-11. Send `sha256`/`length`/`redactions`.
+- **The response never carries tokens or money**: `{run_id, seq, status, applied, prompt_stored}`.
+  `Idempotency-Key` is ignored (the `seq` rule is the idempotency); no event is emitted.
+- **What a sender does with each answer (spool table):**
+
+  | Answer | Action |
+  |---|---|
+  | 200 or 201 (whatever `applied` says) | Success: drain it from the spool. |
+  | Network failure, 429, 5xx, or a per-run 503 | Retry with jittered backoff. |
+  | 404, 409, 413, 422, per-run 500 `internal` | Permanent: drop it and log locally. A 409 `run_frozen` means a producer bug. |
+  | 401 or 403 on the whole request | Stop sending and keep the spool: the token expired (re-mint it) or the agent lost `write` on the project. |
 
 ## Complete a task (definition-of-done)
 
@@ -1147,9 +1248,9 @@ Projects and epics carry no `version`/ETag and ignore `If-Match` (never 412). `P
 
 `POST /projects` requires `slug` to match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}` (1-64 chars, ASCII letter or digit first, then letters, digits, `.`, `_`, `-`; the same pattern `/me/project-folders` uses). Anything else (`#`, `/`, whitespace, non-ASCII, over 64 chars) is **422** with `{"code":422,"errors":{"json":{"slug":["Project slug must be 1-64 characters: ..."]}},"status":"Unprocessable Entity"}` and nothing is created, on both backends. (`#` is rejected because DynamoDB keys embed the slug.) The rule applies at creation only: there is no project rename, and an existing project whose slug predates the rule (or arrived via `scripts/copy_backend.py`) stays readable, patchable, deletable and mintable. `POST /projects/{slug}/import` loads into an existing project; the document's own `project.slug` does not create one.
 
-`DELETE /projects/{slug}` removes the project and everything it owns: members, client attachments, epics, tasks, agents, locks, reservations and counters, status intervals, idempotency records and the event/change log. A new project created later with the same slug starts empty and inherits none of it, on both backends. On Postgres the delete is one transaction. On DynamoDB it runs in batches, with a time budget, and removes the project itself last. So if a DELETE fails with any 5xx (503 included) or times out, the project usually still exists (`GET` returns 200, and re-creating the slug returns 409) with some of its contents gone. Repeat the DELETE until it returns 204 or 404. Both mean the project is gone; 404 means an earlier attempt finished it. Repeated attempts make progress. Do not reuse the slug before then. Two gaps remain. On DynamoDB, a write that races the DELETE (for example a member being added at the same moment) can, rarely, survive it and be inherited by a re-created slug. On both backends, an unredeemed agent-enrollment token minted for the old project still works against a new project with the same slug until it expires. Both are filed as follow-up tasks (`f59957e9` and `e11815c0`).
+`DELETE /projects/{slug}` removes the project and everything it owns: members, client attachments, epics, tasks, agents, locks, reservations and counters, status intervals, idempotency records and the event/change log. A new project created later with the same slug starts empty and inherits none of it, on both backends. On Postgres the delete is one transaction. On DynamoDB it runs in batches, with a time budget, and removes the project itself last. So if a DELETE fails with any 5xx (503 included) or times out, the project usually still exists (`GET` returns 200, and re-creating the slug returns 409) with some of its contents gone. Repeat the DELETE until it returns 204 or 404. Both mean the project is gone; 404 means an earlier attempt finished it. Repeated attempts make progress: on DynamoDB each call reads the project's contents a page at a time and deletes each page before reading the next (b55d1498), so every call deletes something however large the project is, and a call slowed by DynamoDB throttling stops at its time budget with the same 503 instead of running into the server's timeout. Each call writes one `{"delete_project_event": ...}` JSON log line saying how it stopped (`done`, `gone`, `not_found`, `refused_audit`, or for a 503 `budget`, `throttled`, `storage_error`, `sweeps_exhausted`) with the counts of sweeps, items deleted, chunks and pages read, so an operator can follow a long delete. Do not reuse the slug before then, and do not repeat a DELETE once you know the slug may have been re-created: a DELETE that starts after the old project is gone deletes the new one, on both backends. **A write that races the DELETE leaves nothing behind, on both backends** (f59957e9). Once the delete has committed, every write gets 404 on both backends; on Postgres a write that was blocked behind the delete's lock may instead fail with a retryable error. On DynamoDB the DELETE first marks the project as being deleted. From then on every write that creates or rewrites something in it returns 404 `Project '<slug>' not found.`, the same answer Postgres gives once its delete has committed. That covers every task, epic, note, event, decision, reservation, lock acquire (fresh or re-acquire), agent, membership, client override (never the `422 Client not found.`), rate, audit and import write. So a project that a failed DELETE left half-deleted still answers `GET` with 200 and still holds its slug, but nothing can be added to it until a repeated DELETE finishes. A few small in-place updates of something that already exists still succeed until the DELETE removes that item, and never recreate it once it is gone: a task-lease renewal, a lock renew or release, a membership role change sent with `expected`, the Jira sync write-back. Stopping a timer that runs in the project also still works, and so does switching away from it (starting a timer in another project, or a move there that starts one automatically), so the person can always start one elsewhere. A re-created slug never continues the old project's counters: reservations, lock fences and the change feed start again at 1. Two DELETEs of the same project can run at once; if one finishes and the slug is re-created while the other is still working, the other stops without touching the new project. On DynamoDB an import writes in chunks of up to 99 items, so one that the DELETE interrupts can have written some of its new tasks before it gets 404: if the DELETE finishes they go with the project; if the project still exists afterwards (the DELETE was refused), repeat the import. An import can also stop part-way with a 503 when the table is busy (throttling); what it wrote is kept, and repeating the same import finishes it (already-imported tasks read back as unchanged). On Postgres an import is one transaction. On both backends, an unredeemed agent-enrollment token minted for the old project is not revoked, but it is bound to that project and is refused against a new project with the same slug (`e11815c0`, see "Redeem failure modes").
 
-**A project with audit-log entries needs a human with billing to delete it (c3cd9384, decided 2026-11-20).** A project's audit log is its money history (decision H6: every rate change and time-entry edit is recorded), and deleting the project erases it on both backends. So when the project has at least one audit entry, `DELETE /projects/{slug}` additionally requires the caller to hold **billing on that project** as a **human**: a `spec-humans` token whose membership of the project has role `manager` or `billing: true` and whose role and groups grant write (the same test as every other money write, see "Project membership roles and the billing permission"). Everyone else who passes the admin gate, including admin agents (even with a billing membership: agents never hold billing) and global or project admins without billing, gets **403** `{"code":403,"status":"Forbidden","message":"This project has audit-log entries. Deleting it erases them, which needs a human caller (spec-humans) with billing on this project."}` and nothing is deleted. Do not retry a 403: the repeat-until-204-or-404 rule above is for 5xx only. A project without audit entries is deleted exactly as before. In `API_KEYS` mode nobody holds billing, so a project with audit entries cannot be deleted through the API; in the open local mode it can. On DynamoDB, an audit entry written while a multi-batch DELETE is already running stops that DELETE part-way with the same 403: the project, its memberships and all its audit entries remain (memberships are deleted last, after a re-check), some other contents such as tasks may be gone, and only a human with billing can finish it. If nobody holds billing on the project any more, a billing grantor (`BILLING_GRANTOR_SUBS`) must grant it first. On Postgres the delete is atomic; if it is blocked by concurrent writes (a deadlock or a lock wait over 5 s) it answers a retry-safe 503 with nothing deleted, so repeat it.
+**A project with audit-log entries needs a human with billing to delete it (c3cd9384, decided 2026-11-20).** A project's audit log is its money history (decision H6: every rate change and time-entry edit is recorded), and deleting the project erases it on both backends. So when the project has at least one audit entry, `DELETE /projects/{slug}` additionally requires the caller to hold **billing on that project** as a **human**: a `spec-humans` token whose membership of the project has role `manager` or `billing: true` and whose role and groups grant write (the same test as every other money write, see "Project membership roles and the billing permission"). Everyone else who passes the admin gate, including admin agents (even with a billing membership: agents never hold billing) and global or project admins without billing, gets **403** `{"code":403,"status":"Forbidden","message":"This project has audit-log entries. Deleting it erases them, which needs a human caller (spec-humans) with billing on this project."}` and nothing is deleted. Do not retry a 403: the repeat-until-204-or-404 rule above is for 5xx only. A project without audit entries is deleted exactly as before. In `API_KEYS` mode nobody holds billing, so a project with audit entries cannot be deleted through the API; in the open local mode it can. On DynamoDB, an audited write (a rate change, a time-entry edit) cannot land once a DELETE has started: it gets 404 like every other write (see above), so it cannot stop the DELETE part-way. If one committed just before the DELETE marked the project, the DELETE refuses with the same 403 before deleting anything, and the project takes writes again. Memberships are still deleted last, after a final audit re-check, so if an audit entry ever does turn up part-way, the DELETE stops with the 403 and the project, its memberships and all its audit entries remain. Some other contents such as tasks may be gone, the project takes no writes, and only a human with billing can finish the delete. If nobody holds billing on the project any more, a billing grantor (`BILLING_GRANTOR_SUBS`) must grant it first. On Postgres the delete is atomic; if it is blocked by concurrent writes (a deadlock or a lock wait over 5 s) it answers a retry-safe 503 with nothing deleted, so repeat it.
 
 ### Milestones — versioned, unlike epics (storage only; routes arrive with SPRINT-4)
 
@@ -1567,7 +1668,7 @@ backslash consumed on import — the accepted trade-off of reusing `\` as the es
 above.)
 
 **Import is robust for a full-sized backlog (PORT-6).** Writes are batched (Postgres bulk upsert;
-DynamoDB `BatchWriteItem`), so a real ~1,500-task `SPEC.md` imports in a couple of seconds on both
+DynamoDB transactions of up to 99 items each), so a real ~1,500-task `SPEC.md` imports in a couple of seconds on both
 backends — well under the 30s edge cap — instead of timing out into a bare 500. The response is
 structured so an agent can self-verify:
 
@@ -1622,7 +1723,7 @@ curl -s -X POST $B/projects/corsearch/import \
   updated in place.
 - Same structured `{total,created,updated,unchanged,failed}` result, same **207**-on-`failed`, same
   **413** body cap, same **batched** write path for created tasks (Postgres bulk upsert / DynamoDB
-  `BatchWriteItem`), identical on both backends; updated tasks on DynamoDB, see the next bullet.
+  transactions of up to 99 items), identical on both backends; updated tasks on DynamoDB, see the next bullet.
 - **DynamoDB writes updated tasks one at a time.** An import that *updates* existing tasks writes each
   one with a version condition, re-reading and retrying if the task changed concurrently; created tasks
   are still batched. Under sustained concurrent writes to the same task it can return a retry-safe

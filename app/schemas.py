@@ -2680,3 +2680,261 @@ class ReportOut(BillingGatedSchema):
     currency_totals = money_field(fields.List(fields.Nested(ReportAmountOut), dump_only=True))
     rounding = fields.Str(dump_only=True)
     truncated = fields.Bool(dump_only=True)
+
+
+# --------------------------------------------------------------------------- #
+# TELEM-2: agent-run telemetry ingestion (contract "agent-run v1", DECISIONS.md
+# TELEM-1). Every free string is a bounded pattern, so a run summary never
+# carries shell-shaped text (the WAF, 5582e608). Unknown keys are a 422 at every
+# level (marshmallow's default RAISE): a new field is a new contract version.
+# --------------------------------------------------------------------------- #
+from .storage import agent_runs as _AR  # noqa: E402
+
+_RUN_MAX_COUNT = 10 ** 12
+_RUN_UUID_MSG = "Must be a canonical lowercase UUID."
+
+
+def _canonical_uuid(v):
+    try:
+        ok = isinstance(v, str) and str(_uuid_mod.UUID(v)) == v
+    except (ValueError, AttributeError, TypeError):
+        ok = False
+    if not ok:
+        raise ValidationError(_RUN_UUID_MSG)
+
+
+def _count(**kw):
+    return fields.Int(strict=True, validate=validate.Range(min=0, max=_RUN_MAX_COUNT), **kw)
+
+
+_RUN_SLUG = validate.Regexp(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z",
+                            error="Must be 1-64 of letters, digits, '.', '_' or '-'.")
+_RUN_ID_TOKEN = validate.Regexp(r"\A[A-Za-z0-9_-]{1,64}\Z",
+                                error="Must be 1-64 of letters, digits, '_' or '-'.")
+#: ``<model>|<speed>|<tier>|<context>``: the price class TELEM-3 prices.
+_PRICE_CLASS = validate.Regexp(
+    r"\A[A-Za-z0-9._:@/-]{1,100}\|(normal|fast)\|[a-z0-9_-]{1,32}\|(base|long)\Z",
+    error="Must be '<model>|<normal|fast>|<tier>|<base|long>'.")
+_TOOL_NAME = validate.Regexp(r"\A[A-Za-z0-9_.:-]{1,64}\Z",
+                             error="Must be 1-64 of letters, digits, '_', '.', ':' or '-'.")
+_VERSION = validate.Regexp(r"\A[A-Za-z0-9.+_-]{1,32}\Z",
+                           error="Must be 1-32 of letters, digits, '.', '+', '_' or '-'.")
+_HEX64 = validate.Regexp(r"\A[0-9a-f]{64}\Z", error="Must be 64 lowercase hex digits.")
+_RUN_EVENTS = ("started", "blocked", "unblocked", "completed", "released", "aborted")
+
+
+def _run_ts(v):
+    """A run timestamp must fall in 2000-2100: a year-9999 value with an
+    offset passes AwareDateTime but overflows on conversion to UTC, which would
+    be a 500 that a spool retries forever (reliability-reviewer)."""
+    if not (2000 <= v.year <= 2100):
+        raise ValidationError("Must be a timestamp between the years 2000 and 2100.")
+
+
+def _ts(**kw):
+    return fields.AwareDateTime(validate=_run_ts, **kw)
+
+
+class AgentRunUsageIn(Schema):
+    input = _count()
+    output = _count()
+    thinking = _count(metadata={"description": "A subset of output, not an addition to it."})
+    cache_write_5m = _count()
+    cache_write_1h = _count()
+    cache_read = _count()
+    web_search_requests = _count()
+    web_fetch_requests = _count()
+    api_calls = _count()
+
+
+class AgentRunHumanIn(Schema):
+    prompt_ids = fields.List(fields.Str(validate=_RUN_ID_TOKEN), validate=validate.Length(max=200),
+                             metadata={"description": "Transcript promptId values of human "
+                                       "prompts (ids, never text), at most 200."})
+    correction_prompt_ids = fields.List(
+        fields.Str(validate=_RUN_ID_TOKEN), validate=validate.Length(max=200),
+        metadata={"description": "The prompt_ids marked by the explicit "
+                  "/spec-keeper:correction (H-P2 b); a subset of prompt_ids."})
+    prompt_count = _count()
+    interrupts = _count()
+    tool_denials = _count()
+
+    @validates_schema
+    def _subset(self, data, **kwargs):
+        extra = set(data.get("correction_prompt_ids") or ()) - set(data.get("prompt_ids") or ())
+        if extra:
+            raise ValidationError("correction_prompt_ids must be a subset of prompt_ids.",
+                                  "correction_prompt_ids")
+
+
+class AgentRunGateIn(Schema):
+    changes_requested = _count()
+    approved = _count()
+    blocked = _count()
+    source = fields.Str(validate=validate.OneOf(["explicit", "heuristic"]))
+
+
+class AgentRunErrorsIn(Schema):
+    tool_errors = fields.Dict(keys=fields.Str(validate=_TOOL_NAME), values=_count(),
+                              validate=validate.Length(max=64))
+    api_errors = _count()
+    refusals = _count()
+    test_failures = _count()
+    hook_errors = _count()
+    spool_dropped = _count()
+    gate_rounds = fields.Dict(keys=fields.Str(validate=_RUN_SLUG),
+                              values=fields.Nested(AgentRunGateIn),
+                              validate=validate.Length(max=16))
+
+
+class AgentRunPromptIn(Schema):
+    sha256 = fields.Str(validate=_HEX64)
+    length = _count()
+    redactions = _count()
+    body_gz_b64 = fields.Str(
+        validate=[validate.Length(max=24_576),
+                  validate.Regexp(r"\A[A-Za-z0-9_-]+={0,2}\Z", error="Must be base64url.")],
+        load_only=True,
+        metadata={"description": "Opt-in prompt text, gzip then base64url. TELEM-2 checks "
+                  "the alphabet and the 24,576-character cap, then DISCARDS it "
+                  "undecoded (prompt_stored: false); storing it is CCPLUGIN-11's."})
+
+
+class AgentRunProducerIn(Schema):
+    name = fields.Str(validate=_RUN_SLUG)
+    version = fields.Str(validate=_VERSION)
+    cc_version = fields.Str(validate=_VERSION)
+
+
+class AgentRunProducerCostIn(Schema):
+    usd_micros = fields.Int(strict=True, validate=validate.Range(min=0, max=10 ** 15))
+    source = fields.Str(validate=_RUN_SLUG)
+
+
+class AgentRunEventIn(Schema):
+    event = fields.Str(required=True, validate=validate.OneOf(_RUN_EVENTS))
+    at = _ts(required=True)
+    event_id = fields.Str(required=True, validate=_RUN_ID_TOKEN)
+
+
+class AgentRunIn(Schema):
+    """One agent-run v1 post: the run's CUMULATIVE totals so far plus a
+    monotonic ``seq``. The server keeps the highest ``seq``; an equal or lower
+    one is a 200 ``applied: false`` (a safe retry)."""
+    contract = fields.Str(required=True, validate=validate.OneOf([_AR.CONTRACT]))
+    run_id = fields.Str(required=True, validate=_canonical_uuid, metadata={
+        "description": "Canonical lowercase UUID, deterministic per (session, context, "
+                       "task binding, ordinal): uuid5 of '<session_id>|<context_id>|"
+                       "<task_public_id>|<n>'."})
+    seq = fields.Int(required=True, strict=True, validate=validate.Range(min=0, max=2 ** 53 - 1))
+    task_id = fields.Str(allow_none=True, validate=_canonical_uuid, metadata={
+        "description": "The FULL task public_id (an 8-character prefix is a 422) or null. "
+                       "Fixed at the first write."})
+    parent_run_id = fields.Str(allow_none=True, validate=_canonical_uuid)
+    chain_run_id = fields.Str(allow_none=True, validate=_canonical_uuid)
+    chain_step = fields.Str(allow_none=True, validate=_RUN_SLUG)
+    agent_label = fields.Str(allow_none=True, validate=_RUN_SLUG)
+    binding_source = fields.Str(allow_none=True, validate=validate.OneOf(["cli", "explicit"]))
+    producer = fields.Nested(AgentRunProducerIn, allow_none=True)
+    session_ref = fields.Str(allow_none=True, validate=_HEX64,
+                             metadata={"description": "sha256 of the session id (never the id)."})
+    status = fields.Str(required=True, validate=validate.OneOf(list(_AR.STATUSES)))
+    events = fields.List(fields.Nested(AgentRunEventIn), validate=validate.Length(max=64))
+    started_at = _ts(required=True)
+    ended_at = _ts(allow_none=True)
+    last_activity_at = _ts(allow_none=True)
+    wall_seconds = _count(allow_none=True)
+    active_seconds = _count(allow_none=True)
+    human_wait_seconds = _count(allow_none=True)
+    usage = fields.Dict(keys=fields.Str(validate=_PRICE_CLASS),
+                        values=fields.Nested(AgentRunUsageIn),
+                        validate=validate.Length(max=32), metadata={
+                            "description": "Token counts keyed by price class "
+                                           "'<model>|<speed>|<tier>|<context>'; 'long' "
+                                           "context = a request whose input, cache read and "
+                                           "cache write tokens sum above 200,000."})
+    human = fields.Nested(AgentRunHumanIn, allow_none=True)
+    errors = fields.Nested(AgentRunErrorsIn, allow_none=True)
+    prompt = fields.Nested(AgentRunPromptIn, allow_none=True)
+    producer_cost = fields.Nested(AgentRunProducerCostIn, allow_none=True, metadata={
+        "description": "Informational only (O-T3); never drives billing."})
+    shared_prompts = fields.Bool(allow_none=True)
+
+    @validates_schema
+    def _coherent(self, data, **kwargs):
+        status = data.get("status")
+        events = [e["event"] for e in data.get("events") or ()]
+        terminal_events = [e for e in events if e in _AR.TERMINAL_STATUSES]
+        if status in _AR.TERMINAL_STATUSES:
+            if data.get("ended_at") is None:
+                raise ValidationError("A terminal post must carry ended_at.", "ended_at")
+            if terminal_events and terminal_events[-1] != status:
+                raise ValidationError("The last terminal event must equal the status.", "events")
+        elif terminal_events:
+            raise ValidationError("An open post may not carry a terminal event.", "events")
+
+
+class AgentRunBatchIn(Schema):
+    runs = fields.List(fields.Dict(), required=True,
+                       validate=validate.Length(min=1, max=_AR.MAX_BATCH_RUNS), metadata={
+                           "description": "1-25 AgentRunIn bodies, each validated and written "
+                                          "independently, in order."})
+
+
+class AgentRunWriteOut(Schema):
+    """What a post returns: the STORED seq and status after it. Never tokens,
+    never money."""
+    run_id = fields.Str()
+    seq = fields.Int()
+    status = fields.Str()
+    applied = fields.Bool(metadata={"description": "False: an equal or lower seq changed nothing."})
+    prompt_stored = fields.Bool()
+
+
+class AgentRunBatchResultOut(Schema):
+    index = fields.Int()
+    run_id = fields.Str(allow_none=True)
+    status_code = fields.Int(metadata={"description": "The code this run would get posted alone."})
+    seq = fields.Int()
+    status = fields.Str()
+    applied = fields.Bool()
+    prompt_stored = fields.Bool()
+    code = fields.Str(metadata={"description": "On an error: not_found, run_frozen, invalid, "
+                                "too_large, backend_unavailable, not_attempted or deadline."})
+    message = fields.Str()
+    errors = fields.Dict()
+
+
+class AgentRunBatchOut(Schema):
+    results = fields.List(fields.Nested(AgentRunBatchResultOut))
+
+
+# --------------------------------------------------------------------------- #
+# TELEM-3: model prices (global, insert-only, effective-dated). Billing-gated
+# read only; written by the operator CLI. Amounts are money: absent, not null,
+# for a caller without billing on the URL's project.
+# --------------------------------------------------------------------------- #
+class ModelPriceQuery(Schema):
+    price_class = fields.Str(validate=_PRICE_CLASS, metadata={
+        "description": "Only this price class '<model>|<speed>|<tier>|<context>'."})
+    limit = fields.Int(load_default=200, validate=validate.Range(min=1, max=1000))
+    offset = fields.Int(load_default=0, validate=validate.Range(min=0))
+
+
+class ModelPriceOut(BillingGatedSchema):
+    """One insert-only, effective-dated model price. The price of a class at T is
+    the newest ``effective_from <= T`` (ties: newest ``created_at``, then
+    ``public_id``). A run is priced at its fixed ``started_at``; a class with no
+    price is unpriced, never 0."""
+    public_id = fields.Str(dump_only=True)
+    price_class = fields.Str(dump_only=True, metadata={
+        "description": "'<model>|<normal|fast>|<tier>|<base|long>', as in agent-run usage."})
+    currency = money_field(fields.Str(dump_only=True, metadata={"description": "ISO 4217."}))
+    effective_from = fields.DateTime(dump_only=True)
+    per_mtok_minor = money_field(fields.Dict(dump_only=True, metadata={
+        "description": "Integer minor units per million tokens, keyed input, output, "
+                       "cache_write_5m, cache_write_1h, cache_read."}))
+    per_request_minor = money_field(fields.Dict(dump_only=True, metadata={
+        "description": "Integer minor units per request, keyed web_search, web_fetch."}))
+    created_by = fields.Str(dump_only=True, metadata={"description": "The operator who added it."})
+    created_at = fields.DateTime(dump_only=True)
