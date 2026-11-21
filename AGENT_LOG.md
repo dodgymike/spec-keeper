@@ -12308,3 +12308,46 @@ recipes.
 - **Follow-ups:** notes on CCPLUGIN-9 (the hook contract: `deadline_at`, mark only after the spool, catch
   OSError/TimeoutError, spool must keep the newest state per run id), CCPLUGIN-28 (persist under the watchdog at gate
   load and an oversize-state policy, blocking Stop/SubagentStop wiring) and CCPLUGIN-31 (fsutil lock symlink).
+
+## 2026-11-21 — feature-runner: CCPLUGIN-6 plugin auth with origin pinning, a 0600 token cache and a best-effort credential guard (f443f91c)
+
+- **Agent:** feature-runner (CCPLUGIN lane, second runner). Branch `agent/ccplugin-6-auth-f443f91c`, stacked on
+  CCPLUGIN-27. Moved out of `blocked` by spec-keeper. Gated code commit **`b108783`**; the landed commit carries the identical patch (same stable patch-id) onto the
+  final CCPLUGIN-27 commit, plus this entry. Started from the tested draft
+  `handoff6`; origin pinning, the Cognito-target rule and the hardening below are new.
+- **What landed:** `speckeeper.auth` (credential resolution with `agent_token.py` parity on the env and secret paths,
+  unsigned `USER_PASSWORD_AUTH`, a 0600 cache in the password-database home's `~/.local/state/speckeeper/`, keyed by
+  origin, user and client); `speckeeper.paths` (stdlib-light secret paths); `speckeeper.guard` and its `PreToolUse`
+  registration (deny exits 2 with the reason on the original stderr).
+- **Origin pinning (the carried CCPLUGIN-5 security P1)**, plus what the gates found beyond it:
+  - a token goes only to the built-in deployed origin or one the user added to `~/.config/speckeeper/origins.json`
+    (path from the password database, never `$HOME`); plain http only for a user-added loopback host;
+  - before the password is sent, the Cognito region and app client must be pinned, or come from the default
+    credentials file at the password-database path, or from the same secret as the password. A repo can set the
+    session env, so env values, and a file named by `SPECKEEPER_CREDENTIALS_FILE` (a checkout under `umask 077` is
+    0600: permissions are not provenance), count only when pinned. Security reproduced that bypass on the first
+    commit; it is closed;
+  - the minted token's claims are checked, on every cache hit too, against the region, the pinned issuer or the
+    secret's `pool_id`, the client and `token_use`;
+  - documented as defence in depth, not a boundary: a repo that sets env also sets `PATH`.
+- **Human decision kept:** the guard runs only in opted-in projects (H-P9). Security argued it should run everywhere,
+  because the token cache is global and a hostile repo is the one that has not opted in. That would override H-P9,
+  so it is left for the human (see the report).
+- **Gates** (each re-verified every CHANGES-REQUESTED, including the final edit):
+  - **security** (the task's extra gate): CHANGES-REQUESTED on `e1fc0f0` (P1, reproduced end to end: a repo could
+    plant a 0600 credentials file through `SPECKEEPER_CREDENTIALS_FILE` or `HOME` and steer the password to its own
+    app client; P2s: cache location, cache-hit re-check, password in plain objects, guard scope, PATH and trust-root
+    documentation). **APPROVE on `16f3caf`**; its new P2s are follow-up `e63097ff`. Confirmed the `b108783` delta is
+    tests only.
+  - **reviewer:** APPROVE on `e1fc0f0` with P2s (all applied); **APPROVE on `16f3caf`**; confirmed `b108783`.
+  - **reliability-reviewer:** CHANGES-REQUESTED on `e1fc0f0` (F1: the guard imported auth and the network stack
+    before the opt-in check, +80 ms on every tool call in every project; F2-F9 lower). **APPROVE on `16f3caf`** (the
+    guard now loads 21-24 modules in about 25 ms, against 86 and 74-403 ms); confirmed `b108783`.
+  - **test-engineer:** CHANGES-REQUESTED on `e1fc0f0` (83 of 187 mutants survived) and on `16f3caf` (33 real
+    survivors in the new code); both diffs applied. **APPROVE on `b108783`** (388 passed).
+  - **documentation:** done inline by the runner, checked by the reviewer.
+- **Tests:** `tests/plugin` on the final commit: 1292 passed, 1 skipped (container; the skip is a read-only-directory case that cannot apply as root). The full two-backend suite runs on this commit after it is made; its result is in the task's completion note.
+- **Consumer surface:** `plugins/spec-keeper/README.md`, existing library list under "`lib/speckeeper/` — the
+  library": new subsection "`auth.py` and the credential guard (CCPLUGIN-6)", and the existing Status line.
+  `AGENTS_API.md`, existing section "Authenticating to the deployed server": the paragraph "**From the Claude Code
+  plugin**…" after the `authorized_request` paragraph. `README.md`, existing "What's included" plugin bullet.

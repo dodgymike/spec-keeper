@@ -5,8 +5,9 @@ duration, prompt hash, errors, human prompts). The design is `CC_PLUGIN_DEEPDIVE
 were confirmed on 2026-11-21. The runtime is Python standard library only (H-P7), and this repository is the
 marketplace (H-P8).
 
-**Status: skeleton.** The plugin installs and loads, and its only hook exports the session id (CCPLUGIN-5). Auth, the
-task verbs, the binder and the metrics hooks arrive in CCPLUGIN-6 onwards. In a project without
+**Status: skeleton plus auth.** The plugin installs and loads. Its hooks export the session id (CCPLUGIN-5) and guard
+the token cache, the credentials file and the approved-origins file (CCPLUGIN-6). The task verbs, the binder and the
+metrics hooks arrive in CCPLUGIN-7 onwards. In a project without
 `.claude/speckeeper.json` it does nothing at all.
 
 The observed hook and transcript behaviour these libraries rely on is recorded in `DECISIONS.md`, in the entry
@@ -271,6 +272,66 @@ prompt = prepare_prompt(text, deny, store_body=opted_in)
   - UTF-8 only.
 
   Error messages never include content. Redact first: `encode_blob` does not redact.
+
+### `auth.py` and the credential guard (CCPLUGIN-6)
+
+- **Credentials** resolve as in `scripts/agent_token.py`, and a parity test pins that:
+  1. the `agent-credentials` Secrets Manager secret (`AGENT_CREDENTIALS_SECRET_ARN`), used only when `boto3` is
+     importable; `AGENT_USERNAME` selects the user;
+  2. otherwise a credentials file outside the repo: `$SPECKEEPER_CREDENTIALS_FILE`, or
+     `~/.config/speckeeper/credentials.json`, holding `{"username", "password", "client_id", "region"}`. It is used
+     only if it is a regular file owned by you with no group or other permission bits. Only the default file (in your
+     home as the password database records it, not `$HOME`) is a **trusted** source for the region and client id:
+     a file named by the variable works, but counts as environment-supplied (a checkout under `umask 077` is 0600
+     too, so permissions are not provenance);
+  3. `AGENT_PASSWORD`, `COGNITO_CLIENT_ID` and `COGNITO_REGION` override single fields from either source.
+- **Approved API origins (origin pinning).** The repo's `.claude/speckeeper.json` chooses `api`, and a repo can also
+  set the session's environment (a tracked `.claude/settings.json`). Neither decides where a token or a password
+  goes:
+  - A token is handed out only for an approved origin: the built-in `https://api.spec.elasticninja.com`, or one you
+    add to `~/.config/speckeeper/origins.json` (owned by you, no group or other bits; its location comes from the
+    password database, so neither `$HOME` nor any other variable moves it):
+    `{"origins": {"https://spec.example.test": {}, "http://localhost:8080": {"region": "eu-west-1"}}}`.
+    Plain `http` is accepted only for `localhost`, `127.0.0.1` or `[::1]`, and only when you added it.
+  - A record may pin `region`, `client_id` and `issuer` (`https://cognito-idp.<region>.amazonaws.com/<pool id>`).
+    The built-in origin pins `region` `eu-west-1`; a record of yours can add pins to it but never move its region.
+  - **Before the password is sent**, the Cognito region and app client must be trusted for that origin: a pinned
+    value must match, and an unpinned one counts only if it came from the credentials file, or from the same secret
+    as the password. A region or client id from the environment, or from a credentials file the environment named,
+    is used only when your record pins the same value.
+    Anything else is an `AuthError` and nothing leaves the machine. This is a deliberate step beyond
+    `agent_token.py`, whose resolution order is otherwise unchanged.
+  - After minting, and again on every cache hit, the token's `iss` must be that region's Cognito issuer (exactly the
+    pinned `issuer`, or the secret's `pool_id` when the password came from that secret), its `client_id` claim the
+    client that minted it, and `token_use` `access`, or it is refused and not cached.
+  - **Not a boundary against a hostile repository that can run code.** A repo that can set the session environment
+    can also set `PATH`, and the shim takes `python3` from `PATH`. The pinning stops a repo's *configuration* from
+    redirecting a token or a password; it is defence in depth, not a sandbox. The approved-origins file is the trust
+    root, and the model runs as you: the guard below is the only thing between a prompt-injected model and an indirect
+    write to it.
+- **Minting.** `USER_PASSWORD_AUTH` is an unsigned HTTPS POST to Cognito with a 2 s socket timeout (per operation,
+  not a wall-clock bound) that never follows a redirect. It needs no AWS credentials and no boto3; the secret is read
+  with 2 s connect/read timeouts and one attempt. **Never mint inside a hook**: only the CLI calls `token()`.
+- **Token cache.** `TokenProvider(auth.token_dir(), api)` keeps the token in `~/.local/state/speckeeper/token.json`
+  (your home from the password database; never `$CLAUDE_PLUGIN_DATA`, `$XDG_STATE_HOME` or `$HOME`, which a repo
+  could point into its own tree), mode 0600, written atomically and keyed by (origin, user, client), so a token
+  minted for one origin is never reused for another. It lasts at most 40 minutes, never past the token's own expiry
+  minus 60 s, and never longer than it has existed (a clock set back does not extend it). A cache with a looser mode,
+  or for another key, is ignored; one that cannot be written does not stop the minted token being used. The CLI
+  re-mints once on a 401 (`invalidate()`, then `token()`).
+- **Secret safety.** The password and token never appear in a log, an exception (there is no chained cause),
+  `repr` or stdout. Tests check this.
+- **Guard (`guard.py`, the `PreToolUse` hook).** In an opted-in project (H-P9; a project without
+  `.claude/speckeeper.json` loads neither `auth` nor the network stack, so the hook stays cheap) it denies a model's Bash, Read, Edit,
+  MultiEdit, Write, NotebookEdit, Grep or Glob call that names the token cache, the credentials file or the
+  approved-origins file (editing that file is how a prompt-injected model would add an attacker's API). Both the
+  credentials file the environment names and the default one are guarded. It matches the direct, quoted, escaped,
+  `~` and `$HOME` forms. In a repo whose own files mention these names next to the plugin's name (this one does), a
+  tool call on such a file can be denied too; that fails safe.
+  - A deny exits 2 with the reason on stderr. This is the one exception to hook rule H-1.
+  - Everything else, including parse trouble and the hook deadline, allows the call silently.
+  - **It is best-effort, not a security boundary**, as agent-bus `store-guard.sh` is: an indirection such as a
+    variable, an encoded path or a script gets past it.
 
 ## Tests
 

@@ -1,5 +1,5 @@
 {
-  "description": "spec-keeper: export the session id to Bash at session start. Silent, and writes nothing, in projects without .claude/speckeeper.json.",
+  "description": "spec-keeper: export the session id to Bash at session start, and deny tool calls that name the plugin's token cache, credentials file or approved-origins file (best effort). Silent, and writes nothing, in projects without .claude/speckeeper.json.",
   "hooks": {
     "SessionStart": [
       {
@@ -7,7 +7,26 @@
           {
             "type": "command",
             "command": "${CLAUDE_PLUGIN_ROOT}/bin/speckeeper",
-            "args": ["hook", "SessionStart"],
+            "args": [
+              "hook",
+              "SessionStart"
+            ],
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Bash|Read|Edit|MultiEdit|Write|NotebookEdit|Grep|Glob",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${CLAUDE_PLUGIN_ROOT}/bin/speckeeper",
+            "args": [
+              "hook",
+              "PreToolUse"
+            ],
             "timeout": 5
           }
         ]

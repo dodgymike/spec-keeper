@@ -174,7 +174,7 @@ same HA-7 guards) plus, for preview/redeem, the single-use-token semantics descr
   `ui/README.md` → "Time tracking: the timer pill and My time".
 - **Claude Code plugin** (CCPLUGIN, in progress). This repo is the `spec-server` marketplace
   (`.claude-plugin/marketplace.json`) and `plugins/spec-keeper/` is the plugin. It is silent in any project without a
-  tracked `.claude/speckeeper.json` (`{"project", "api"}`). Today its one hook exports the session id; bump its version
+  tracked `.claude/speckeeper.json` (`{"project", "api"}`). Today its hooks export the session id and best-effort-guard its token cache, credentials file and approved-origins file (Cognito agent auth with origin pinning, CCPLUGIN-6); bump its version
   with `scripts/plugin_release.py`. Its library, `plugins/spec-keeper/lib/speckeeper/`, is Python stdlib only: `transcript.py` parses Claude Code session
   transcripts incrementally into per-model token usage (deduped by `message.id`), human-prompt counts, errors and
   active time. `redact.py` holds the shared, versioned redaction, hashing and gzip+base64url blob rules (fail closed

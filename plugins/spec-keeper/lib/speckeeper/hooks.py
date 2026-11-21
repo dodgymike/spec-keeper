@@ -175,16 +175,83 @@ def run(event: str, payload: dict, deadline: float = DEADLINE_SECONDS) -> None:
         signal.signal(signal.SIGALRM, old)
 
 
-def main(argv: list[str]) -> int:
-    start = time.monotonic()
+def _plugin_data_path() -> str:
+    """``fsutil.data_dir()``'s location without creating or chmod-ing it."""
+    base = os.environ.get("CLAUDE_PLUGIN_DATA")
+    if base and os.path.isabs(base):
+        return base
+    state = os.environ.get("XDG_STATE_HOME")
+    if not state or not os.path.isabs(state):
+        state = os.path.join(os.path.expanduser("~"), ".local", "state")
+    return os.path.join(state, "speckeeper")
+
+
+def guard_reason(payload: dict, deadline: float = DEADLINE_SECONDS) -> str | None:
+    """PreToolUse credential guard (CCPLUGIN-6): the reason to deny, or None to allow. Runs under the same watchdog
+    as ``run``; a deadline, an exception or a project that is not opted in all allow. Never raises."""
+    def _alarm(signum, frame):
+        raise _Deadline()
+
+    old = signal.signal(signal.SIGALRM, _alarm)
+    signal.setitimer(signal.ITIMER_REAL, max(0.01, deadline))
     try:
+        from speckeeper.config import load_config
+        if load_config(os.environ.get("CLAUDE_PROJECT_DIR"),
+                       payload.get("cwd") if isinstance(payload.get("cwd"), str) else None) is None:
+            return None  # not opted in: nothing else is imported, so the call costs no network-stack import
+        from speckeeper import guard, paths
+        found: list[str] = []
+        # Each source on its own: one that cannot be resolved drops only its own path, never the whole guard, and
+        # nothing here creates a file or directory (reliability gate, CCPLUGIN-6).
+        for source in (lambda: guard.guarded_paths(paths.token_dir_path(), "", ""),
+                       lambda: guard.guarded_paths(_plugin_data_path(), "", ""),
+                       lambda: guard.guarded_paths("", paths.default_credentials_file(), ""),
+                       lambda: guard.guarded_paths("", paths.trusted_credentials_file(), ""),
+                       lambda: guard.guarded_paths("", "", paths.default_approvals_file())):
+            try:
+                found += source()
+            except Exception:  # noqa: BLE001
+                continue
+        return guard.check(payload, found)
+    except BaseException:  # noqa: BLE001 - fail open, including the watchdog
+        return None
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
+
+
+def main(argv: list[str]) -> int:
+    """Always 0, with ONE exception: a PreToolUse guard deny exits 2 with its reason on the ORIGINAL stderr, as
+    agent-bus store-guard.sh does (Claude Code blocks the call and shows the reason to the model)."""
+    start = time.monotonic()
+    err_fd = None
+    try:
+        try:
+            # the ORIGINAL stderr, for the one guard deny, at fd >= 3 so _silence() can never overwrite it (fd 1 may be
+            # closed at start-up); if fd 2 itself is closed there is simply no reason to write
+            import fcntl
+            err_fd = fcntl.fcntl(2, fcntl.F_DUPFD_CLOEXEC, 3)
+        except OSError:
+            err_fd = None
         _silence()
         event = argv[0] if argv and _EVENT.fullmatch(argv[0]) else ""
         payload = read_payload(wait=min(STDIN_WAIT_SECONDS, PROCESS_BUDGET_SECONDS / 3))
         if event:
             left = PROCESS_BUDGET_SECONDS - (time.monotonic() - start)
-            if left > 0.05:
+            if left > 0.05 and event == "PreToolUse":
+                reason = guard_reason(payload, deadline=min(DEADLINE_SECONDS, left))
+                if reason:
+                    if err_fd is not None:
+                        os.write(err_fd, reason.encode("utf-8", "replace") + b"\n")
+                    return 2
+            elif left > 0.05:
                 run(event, payload, deadline=min(DEADLINE_SECONDS, left))
     except BaseException:  # noqa: BLE001 - H-1: exit 0 on every path, including KeyboardInterrupt
         pass
+    finally:
+        if err_fd is not None:
+            try:
+                os.close(err_fd)
+            except OSError:
+                pass
     return 0
