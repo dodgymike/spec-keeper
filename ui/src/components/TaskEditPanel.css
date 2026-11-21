@@ -173,3 +173,8 @@
   clip: rect(0 0 0 0);
   white-space: nowrap;
 }
+
+/* BOARDUI-14: the Move to epic dialog's "Now in:" line, spaced from the select's label. */
+.move-epic__now {
+  margin-bottom: var(--space-3);
+}

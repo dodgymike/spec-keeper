@@ -4683,3 +4683,15 @@ Decided by: feature-runner, gates in AGENT_LOG.md. Implements BOARDS_DEEPDIVE §
   rest, joined with one blank line, and the form previews the card's TL;DR (`extractTldr`). A new epic's key must match
   `^[A-Z][A-Z0-9_-]{0,31}$` in the UI (all 25 keys in `spec-server` do); the server validates only uniqueness, so
   that bound is UI-only (server follow-up filed).
+
+## 2026-11-21 — BOARDUI-14: a board reorder writes one task, never renumbers a column (task 97a72308-db61-4238-b0d4-7297d5e93fe3)
+
+- **Context.** Columns sort by `position`; most tasks share the default 1000. Exact placement between two equal
+  positions needs other tasks to move.
+- **Decision.** A reorder PATCHes only the moved task (`{position}` with `If-Match`), strictly between its new
+  neighbours; inside a run of equal positions it lands at the near edge of the run, and the announcement states the
+  real resulting place (`ui/src/lib/boardOrder.ts` `planReorder`). Renumbering was rejected: it would PATCH many
+  tasks, bump versions under agents holding them (their next write would 412), and fail with 409 on every held task.
+- **Also decided.** A drop of a task on an epic card never writes by itself; it opens the Move to epic confirmation
+  with that epic chosen, which states the effective-client consequence and the billing requirement (decision
+  cb325a28) before `PATCH {epic_key}`.

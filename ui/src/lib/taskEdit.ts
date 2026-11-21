@@ -218,7 +218,7 @@ export function editConsequences(
           (billing === true
             ? ""
             : billing === false
-              ? " You don't have billing access on this project, so this save will be refused. Pick another epic or ask a manager."
+              ? " You don't have billing access on this project, so the server will refuse this. Pick another epic or ask a manager."
               : " This needs billing access on this project (manager or billing member)."),
       );
     }

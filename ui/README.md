@@ -218,6 +218,17 @@ URL so it survives reload and can be shared:
   retry"; a permission 403 makes the page read-only). Focus starts in Key (new)
   or Title (edit), and returns to the epic's Edit button, else "New epic", after
   the dialog closes.
+- **Move to epic** (BOARDUI-14): with an epic selected, a writer can drag a
+  task card from the status board onto any epic card (or "No epic") in the
+  panel above; while a card is dragged every other epic card is outlined as a
+  target (the task's own epic is not one, so the pointer shows "no drop" there;
+  "No epic" is always shown to a writer, so starting a drag never moves the
+  cards).
+  A drop never writes on its own: it opens the same "Move to epic" dialog as
+  the Boards view, with that epic chosen, which says where the task's client
+  goes. Each card also has a "Move to epic…" button: the keyboard and touch
+  path. After a move the task leaves the epic's board, the move is announced,
+  and focus goes to the destination epic's Edit button (or "No epic").
 - **New task** (BOARDUI-11): a writer gets a "New task" button in the header,
   which opens the same form as on the Boards view (see "New task" under
   "Boards view"). The Epic starts as the selected epic. The new task joins the
@@ -416,7 +427,7 @@ task", with the project's current owners as suggestions; empty means no owner).
   - an epic that changes the task's client: "Its client changes from Acme to
     Bolt. Time already logged on this task moves too, in reports and billing."
     Without billing it adds "You don't have billing access on this project, so
-    this save will be refused" (the server's rule, decision cb325a28); while
+    the server will refuse this" (the server's rule, decision cb325a28); while
     billing is unknown, "This needs billing access". A task with its own client
     keeps it wherever it moves, and the Epic hint appears only when the epic
     changes;
@@ -454,6 +465,43 @@ task", with the project's current owners as suggestions; empty means no owner).
   and a backdrop click or another close request asks the same question. On
   Save, the modal shows the result, announces "Changes saved." (cleared once
   the record moves on) and puts focus back on Edit.
+
+Order and epic (BOARDUI-14). A writer's card menu ("Move to…") also offers
+"Up in this column" and "Down in this column" (when there is a card that way)
+and "Another epic…", each group set off by a full-width rule. The menu is the
+keyboard and touch path, and after Up or Down focus returns to the card's
+"Move to…" so the next step is one keystroke away. With a mouse, drag a card
+onto another card of its own column to place it before that card (the target
+shows a bar above it; the card just below the dragged one is not a target, since
+dropping there would not move it); "Down" is the way to make a card last. Order is the task's `position`
+(`src/lib/boardOrder.ts`):
+- A move writes **one** task: `PATCH .../tasks/{id}` `{position}` with
+  `If-Match`, placing it strictly between its new neighbours (a step past the
+  end at the top or bottom). It never renumbers the column: that would PATCH
+  many tasks, bump their versions under the agents holding them, and fail on
+  every held one.
+- Many tasks share the default position (1000), and nothing fits strictly
+  between two equal positions. Then the card goes to the near edge of that run
+  (moving up: before all of them; moving down: after all of them), and the
+  announcement says where it really landed: "T-7 moved up: now 1 of 4 in
+  Created." Order is by the visible cards (the board's filters apply). When no
+  position fits (its neighbours have used up the space between them) it says
+  "no room to move it there".
+- The card moves at once and goes back if the write fails: a 412 reloads the
+  board ("T-2 changed elsewhere. Its place was not changed. Reloading the
+  board."), a held task is refused for anyone but its holder or a project
+  manager ("T-2 is held by agent-7. Only they or a project manager can reorder
+  it…", 409), a permission 403 makes the board read-only.
+- "Another epic…" opens `MoveToEpicDialog`: the task, where it is now, a
+  "Move to" select (No epic and every other epic), and, when the move changes
+  which client the task bills to, "Its client changes from Acme to Bolt. Time
+  already logged on this task moves too, in reports and billing." plus the
+  billing warning (decision cb325a28; a task with its own client keeps it).
+  "Move to BRAND" sends `PATCH {epic_key}` with `If-Match`; nothing is written
+  before it. A 412 reloads the task in the dialog; the billing 403 keeps the
+  dialog open with focus on the select. The result is announced ("T-2 moved
+  to epic BRAND.", or "T-2 now has no epic."), with "The current filters hide
+  it." when they do. Cancel returns focus to the card's "Move to…".
 
 Clients on the board (BOARDUI-9). Setting, changing or clearing which client
 work is for needs billing on the project (a `manager`, or a member with

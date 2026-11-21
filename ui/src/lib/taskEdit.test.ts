@@ -112,7 +112,7 @@ describe("describeChanges and editConsequences", () => {
   it("states the client change and that it needs billing, unless the caller holds it", () => {
     const [without] = editConsequences(base, { epic_key: "BRAND" }, EPICS, { client_id: ACME }, names, false);
     expect(without).toBe(
-      "Its client changes from Acme to Bolt. Time already logged on this task moves too, in reports and billing. You don't have billing access on this project, so this save will be refused. Pick another epic or ask a manager.",
+      "Its client changes from Acme to Bolt. Time already logged on this task moves too, in reports and billing. You don't have billing access on this project, so the server will refuse this. Pick another epic or ask a manager.",
     );
     const [unknown] = editConsequences(base, { epic_key: "BRAND" }, EPICS, { client_id: ACME }, names, null);
     expect(unknown).toMatch(/This needs billing access on this project \(manager or billing member\)\.$/);

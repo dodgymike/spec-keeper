@@ -29,6 +29,10 @@
  * `NewTaskDialog` (`POST .../tasks`), preselecting the board's epic filter.
  * Edit (BOARDUI-12): the same writer gets "Edit" in the task modal
  * (`TaskEditPanel`, `PATCH .../tasks/{id}` with `If-Match`).
+ * Order and epic (BOARDUI-14): a card's "Move to…" menu also offers "Up/Down in
+ * this column" (`PATCH {position}`, `lib/boardOrder.ts`) and "Another epic…"
+ * (`MoveToEpicDialog`, `PATCH {epic_key}`); a card dragged onto another card of
+ * its own column is placed before it.
  *
  * `isWriterUser` only hides the controls; the server enforces every write.
  * Everything from the server renders as React text nodes: no inline styles,
@@ -51,6 +55,8 @@ import { useClientNames } from "../hooks/useClientNames";
 import { useRateAccess } from "../hooks/useRateAccess";
 import { ClientOverrideEditor } from "../components/ClientOverrideEditor";
 import { NewTaskDialog } from "../components/NewTaskDialog";
+import { MoveToEpicDialog } from "../components/MoveToEpicDialog";
+import { planReorder } from "../lib/boardOrder";
 import {
   anyClient,
   clientName,
@@ -74,10 +80,10 @@ import {
 } from "../lib/boardMoves";
 import { mergeLoadedTasks, optimisticTask, runMoveOps, settleFailedMove, type MoveWriters } from "../lib/boardRun";
 import { myTimerStore, timerControlFor } from "../lib/myTimer";
-import { BOARD_COLUMNS, NO_EPIC_PARAM, filterTasksForEpic, type BoardColumnId } from "../lib/epicBoard";
+import { BOARD_COLUMNS, NO_EPIC_PARAM, bucketTasksByStatus, filterTasksForEpic, type BoardColumnId } from "../lib/epicBoard";
 import { TASK_PARAM, parseTaskParam } from "../lib/taskDetail";
-import { knownOwners } from "../lib/taskEdit";
-import { RECONCILE_SKEW_MS, findCreatedTask, knownComponents, reconcileQuery, type TaskWriteRecovery } from "../lib/taskForm";
+import { heldBy, knownOwners } from "../lib/taskEdit";
+import { RECONCILE_SKEW_MS, findCreatedTask, knownComponents, reconcileQuery, taskWriteFailure, type TaskWriteRecovery } from "../lib/taskForm";
 import "./BoardsPage.css";
 
 /** Same fetch cap as the project page; the API paginates by default. */
@@ -291,6 +297,19 @@ export function BoardsPage() {
   const [dragging, setDragging] = useState<{ id: string; from: BoardColumnId } | null>(null);
   const [dropOver, setDropOver] = useState<BoardColumnId | null>(null);
   const [focusCard, setFocusCard] = useState<string | null>(null);
+  // BOARDUI-14: the card a same-column drag would be placed before, and the open Move to epic dialog.
+  const [dropBefore, setDropBefore] = useState<string | null>(null);
+  const [moveEpic, setMoveEpic] = useState<Task | null>(null);
+  // Focus a card's "Move to…" toggle once it has re-rendered (after a reorder, or a cancelled Move to epic).
+  const [focusToggle, setFocusToggle] = useState<string | null>(null);
+  useEffect(() => {
+    if (!focusToggle) return;
+    const el =
+      document.querySelector<HTMLElement>(`[data-move-toggle="${CSS.escape(focusToggle)}"]`) ??
+      document.querySelector<HTMLElement>(`[data-task-open="${CSS.escape(focusToggle)}"]`);
+    el?.focus();
+    setFocusToggle(null);
+  });
   const timerState = useMyTimer();
   // BOARDUI-11: the open "New task" form; `before`/`since` let a lost answer be checked (findCreatedTask).
   const [newTask, setNewTask] = useState<{ before: ReadonlySet<string>; since: number } | null>(null);
@@ -539,6 +558,58 @@ export function BoardsPage() {
     );
   };
 
+  // --- order within a column (BOARDUI-14) -----------------------------------
+  // The columns exactly as StatusBoard shows them (`bucketTasksByStatus` on the visible cards).
+  const columnOrder = useMemo(
+    () => new Map(bucketTasksByStatus(visibleTasks, showClosed).columns.map((c) => [c.id, c.tasks] as const)),
+    [visibleTasks, showClosed],
+  );
+  const reorderTask = useCallback(
+    async (publicId: string, column: BoardColumnId, to: number, direction?: "up" | "down") => {
+      if (busyRef.current.has(publicId)) return;
+      const order = columnOrder.get(column) ?? [];
+      const from = order.findIndex((t) => t.public_id === publicId);
+      const task = order[from];
+      const plan = from >= 0 ? planReorder(order, from, to) : null;
+      if (!task) return;
+      // Already there (e.g. dropped on the card just below it): nothing to move, nothing to say.
+      if (Math.max(0, Math.min(order.length - 1, to)) === from) return;
+      if (!plan) {
+        // No position fits strictly between the neighbours: say so rather than stay silent.
+        announce(`${task.display_id}: no room to move it there. Move a neighbouring card first.`);
+        return;
+      }
+      setBusyFor(publicId, true);
+      replaceTask({ ...task, position: plan.position });
+      try {
+        const updated = await patchTask(slug, task, { position: plan.position });
+        replaceTask(updated);
+        const where = `now ${plan.landedIndex + 1} of ${order.length} in ${columnLabel(column)}`;
+        announce(`${task.display_id} ${direction === "up" ? "moved up" : direction === "down" ? "moved down" : "moved"}: ${where}.`);
+      } catch (err) {
+        replaceTask(task);
+        const failure = taskWriteFailure(err, "saved");
+        // Worded for a reorder: the user opened nothing, so the edit-panel copy ("edit again") does not fit.
+        const holder = heldBy(task);
+        const text =
+          failure.kind === "stale"
+            ? `${task.display_id} changed elsewhere. Its place was not changed. Reloading the board.`
+            : failure.kind === "held"
+              ? `${task.display_id} is held by ${holder ?? "an agent"}. Only they or a project manager can reorder it. Its place was not changed.`
+              : `${task.display_id}: ${failure.message.replace("Nothing was saved.", "Its place was not changed.")}`;
+        announce(text, failure.recovery === "read_only" || failure.recovery === "sign_in");
+        if (failure.recovery === "read_only") setForcedReadOnly(true);
+        if (failure.kind === "stale" || failure.recovery === "reconcile") refresh();
+      } finally {
+        setBusyFor(publicId, false);
+        // Back on the card's Move to… toggle, so the next Up/Down is one keystroke away,
+        // unless the user has moved on to something else meanwhile.
+        if (focusIsOnCardOrNowhere(publicId)) setFocusToggle(publicId);
+      }
+    },
+    [columnOrder, slug, replaceTask, setBusyFor, announce, refresh],
+  );
+
   // --- drag and drop ---------------------------------------------------------
   const canDropOn = useCallback(
     (column: BoardColumnId) => {
@@ -553,7 +624,15 @@ export function BoardsPage() {
     (task: Task, column: BoardColumnId): StatusCardExtras => {
       const isBusy = busy.has(task.public_id);
       const targets = canWrite ? moveTargets(task.status) : [];
-      const movable = targets.length > 0 && !isBusy;
+      // BOARDUI-14: a card can also be reordered in its column (when it has neighbours) and moved to another epic.
+      const order = columnOrder.get(column) ?? [];
+      const index = order.findIndex((t) => t.public_id === task.public_id);
+      const reorderable = canWrite && !isBusy && index >= 0 && order.length > 1;
+      const movable = (targets.length > 0 || reorderable) && !isBusy;
+      // The card just below the dragged one is no target: dropping "before" it would leave the card where it is.
+      const dragFrom = dragging ? order.findIndex((t) => t.public_id === dragging.id) : -1;
+      const sameColumnDrag =
+        dragging !== null && dragging.from === column && dragging.id !== task.public_id && index !== dragFrom + 1;
       return {
         busy: isBusy,
         draggable: movable,
@@ -561,9 +640,39 @@ export function BoardsPage() {
           "board-card",
           movable ? "board-card--draggable" : "",
           dragging?.id === task.public_id ? "board-card--dragging" : "",
+          sameColumnDrag && dropBefore === task.public_id ? "board-card--drop-before" : "",
         ]
           .filter(Boolean)
           .join(" "),
+        onDragOver: sameColumnDrag
+          ? (event: DragEvent<HTMLLIElement>) => {
+              if (!isBoardDrag(event)) return;
+              event.preventDefault();
+              event.dataTransfer.dropEffect = "move";
+              if (dropBefore !== task.public_id) setDropBefore(task.public_id);
+            }
+          : undefined,
+        onDragLeave: sameColumnDrag
+          ? (event: DragEvent<HTMLLIElement>) => {
+              const related = event.relatedTarget;
+              if (related instanceof Node && event.currentTarget.contains(related)) return;
+              if (dropBefore === task.public_id) setDropBefore(null);
+            }
+          : undefined,
+        onDrop: sameColumnDrag
+          ? (event: DragEvent<HTMLLIElement>) => {
+              event.preventDefault();
+              event.stopPropagation();
+              const drag = dragging;
+              setDragging(null);
+              setDropOver(null);
+              setDropBefore(null);
+              if (!drag || !isBoardDrag(event)) return;
+              const from = order.findIndex((t) => t.public_id === drag.id);
+              // Placed before this card: in the column without the dragged card, that is this card's index.
+              if (from >= 0) void reorderTask(drag.id, column, from < index ? index - 1 : index);
+            }
+          : undefined,
         onDragStart: (event: DragEvent<HTMLLIElement>) => {
           if (!movable) {
             event.preventDefault();
@@ -577,6 +686,7 @@ export function BoardsPage() {
         onDragEnd: () => {
           setDragging(null);
           setDropOver(null);
+          setDropBefore(null);
         },
         actions: (labelId: string) => (
           <CardActions
@@ -590,12 +700,33 @@ export function BoardsPage() {
               requestMove(task.public_id, column, to);
             }}
             timer={renderTimer(task, "card", labelId)}
+            taskId={task.public_id}
+            reorder={
+              reorderable
+                ? {
+                    up: index > 0,
+                    down: index < order.length - 1,
+                    onMove: (direction) => {
+                      setOpenMenu(null);
+                      void reorderTask(task.public_id, column, direction === "up" ? index - 1 : index + 1, direction);
+                    },
+                  }
+                : undefined
+            }
+            onMoveEpic={
+              canWrite && !isBusy
+                ? () => {
+                    setOpenMenu(null);
+                    setMoveEpic(task);
+                  }
+                : undefined
+            }
           />
         ),
       };
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [busy, canWrite, dragging, openMenu, requestMove, timerState, slug, announce],
+    [busy, canWrite, dragging, dropBefore, columnOrder, openMenu, requestMove, timerState, slug, announce],
   );
 
   const columnExtras = useCallback(
@@ -857,7 +988,7 @@ export function BoardsPage() {
           )}
           <p className="boards-page__hint">
             {canWrite
-              ? "Use a card's Move to… button, or drag the card to another column."
+              ? "Move to… on a card changes its column, its place in the column, or its epic. Or drag it: onto a column, or onto a card in its column to place it above."
               : "You can view this board but not move tasks."}
           </p>
           <StatusBoard
@@ -889,6 +1020,36 @@ export function BoardsPage() {
             setFocusNewTask(true);
           }}
           onRecovery={onNewTaskRecovery}
+        />
+      )}
+
+      {moveEpic && state.status === "ready" && (
+        <MoveToEpicDialog
+          key={moveEpic.public_id}
+          task={moveEpic}
+          epics={epics}
+          project={project}
+          clientNames={clientNames}
+          billing={rateAccess === "billing" ? true : rateAccess === "denied" ? false : null}
+          move={(task, epicKey) => patchTask(slug, task, { epic_key: epicKey })}
+          reload={(task) => getTask(slug, task.public_id)}
+          onDone={(task) => {
+            setMoveEpic(null);
+            replaceTask(task);
+            // Its effective client may have left the `?client=` filter.
+            if (clientParam) refresh();
+            const hidden = filterBoardTasks([task], epicParam, query).length === 0;
+            announce(`${task.epic_key ? `${task.display_id} moved to epic ${task.epic_key}.` : `${task.display_id} now has no epic.`}${hidden ? " The current filters hide it." : ""}`);
+            if (hidden) setFocusNewTask(true);
+            else setFocusCard(task.public_id);
+          }}
+          onCancel={() => {
+            const id = moveEpic.public_id;
+            setMoveEpic(null);
+            setFocusToggle(id);
+          }}
+          onRecovery={onNewTaskRecovery}
+          takeOverHint="To take it over, first move its card to another column."
         />
       )}
 
@@ -1124,6 +1285,12 @@ interface CardActionsProps {
   onPick: (to: OpenBoardStatus) => void;
   /** Your timer control for this card (TIME-7), or null for nothing. */
   timer?: ReactNode;
+  /** BOARDUI-14: order within the column ("Up"/"Down" offered when there is a card that way). */
+  reorder?: { up: boolean; down: boolean; onMove: (direction: "up" | "down") => void };
+  /** BOARDUI-14: "Another epic…" opens the Move to epic dialog. */
+  onMoveEpic?: () => void;
+  /** The task's public id, on the toggle (`data-move-toggle`), so focus can return to it. */
+  taskId?: string;
 }
 
 /**
@@ -1131,11 +1298,13 @@ interface CardActionsProps {
  * disclosure is the keyboard and touch path for every move a drag can make.
  * Exported for render tests.
  */
-export function CardActions({ labelId, targets, busy, open, onToggle, onPick, timer }: CardActionsProps) {
+export function CardActions({ labelId, targets, busy, open, onToggle, onPick, timer, reorder, onMoveEpic, taskId }: CardActionsProps) {
   const buttonId = useId();
   const listId = useId();
   const toggleRef = useRef<HTMLButtonElement>(null);
-  if (targets.length === 0 && !timer) return null;
+  const extra = (reorder !== undefined && (reorder.up || reorder.down)) || onMoveEpic !== undefined;
+  if (targets.length === 0 && !extra && !timer) return null;
+  const menu = targets.length > 0 || extra;
 
   const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
     if (event.key === "Escape" && open) {
@@ -1148,7 +1317,7 @@ export function CardActions({ labelId, targets, busy, open, onToggle, onPick, ti
   return (
     <div className="board-card__actions" onKeyDown={onKeyDown}>
       {timer}
-      {targets.length > 0 && (
+      {menu && (
         <>
           <span className="board-card__grip" aria-hidden="true" />
           <button
@@ -1159,6 +1328,7 @@ export function CardActions({ labelId, targets, busy, open, onToggle, onPick, ti
             aria-expanded={open}
             aria-controls={listId}
             aria-labelledby={`${buttonId} ${labelId}`}
+            data-move-toggle={taskId}
             disabled={busy}
             onClick={() => onToggle(!open)}
           >
@@ -1173,6 +1343,33 @@ export function CardActions({ labelId, targets, busy, open, onToggle, onPick, ti
                   </button>
                 </li>
               ))}
+              {targets.length > 0 && (reorder?.up || reorder?.down) && (
+                <li className="board-card__targets-rule" aria-hidden="true" />
+              )}
+              {reorder?.up && (
+                <li>
+                  <button type="button" className="board-card__target" onClick={() => reorder.onMove("up")}>
+                    Up in this column
+                  </button>
+                </li>
+              )}
+              {reorder?.down && (
+                <li>
+                  <button type="button" className="board-card__target" onClick={() => reorder.onMove("down")}>
+                    Down in this column
+                  </button>
+                </li>
+              )}
+              {onMoveEpic && (targets.length > 0 || reorder?.up || reorder?.down) && (
+                <li className="board-card__targets-rule" aria-hidden="true" />
+              )}
+              {onMoveEpic && (
+                <li>
+                  <button type="button" className="board-card__target" onClick={onMoveEpic}>
+                    Another epic…
+                  </button>
+                </li>
+              )}
             </ul>
           )}
         </>

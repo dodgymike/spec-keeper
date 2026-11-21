@@ -344,3 +344,16 @@ describe("epic editing affordances (BOARDUI-13)", () => {
     expect(html).toContain('<button type="button" class="epic-card__edit" data-epic-edit="LOCK">Edit<span class="sr-only"> epic LOCK</span></button>');
   });
 });
+
+describe("epic cards as drop targets (BOARDUI-14)", () => {
+  it("marks every card a target while a task is dragged, and the one under the pointer", () => {
+    const drop = { from: "OTHER", over: "LOCK", onOver: vi.fn(), onLeave: vi.fn(), onDrop: vi.fn() };
+    expect(render({ drop })).toContain('class="card epic-card epic-card--drop-target epic-card--drop-over"');
+    expect(render()).not.toContain("drop-target");
+  });
+
+  it("is not a target for a task already in this epic (no outline, the browser shows no-drop)", () => {
+    const drop = { from: "LOCK", over: "LOCK", onOver: vi.fn(), onLeave: vi.fn(), onDrop: vi.fn() };
+    expect(render({ drop })).not.toContain("drop-target");
+  });
+});

@@ -11985,3 +11985,51 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
   35/35 on both bundles. The same blind-overwrite shape exists for a task description after a BOARDUI-12 412 (review
   shows character counts): filed as a follow-up rather than reopening the approved BOARDUI-12. Final re-verification
   by all three gates is recorded in the task's completion note.
+
+## 2026-11-21 — feature-runner: BOARDUI-14 Move a task to another epic, and reorder cards in a column (97a72308)
+
+- **Task:** BOARDUI-14 (`97a72308-db61-4238-b0d4-7297d5e93fe3`): move a task to another epic by dragging it onto an
+  epic card or with a "Move to epic…" action (`PATCH {epic_key}`), and reorder cards within a column (`PATCH
+  {position}`), each with keyboard and mobile alternatives. UI only; no server change. Branch
+  `agent/boardui-14-epic-move-reorder-97a72308`, worktree `/mnt/sdb4/claude-tmp/worktrees/fr-boardedit4_wt`, **stacked on
+  BOARDUI-13**. Not merged or deployed.
+- **Files:** new `ui/src/components/MoveToEpicDialog.tsx`/`.test.tsx`, `ui/src/lib/boardOrder.ts`/`.test.ts`; changed
+  `ui/src/components/StatusBoard.tsx` (card-level drop handlers, additive), `ui/src/components/Card.tsx` (optional drag
+  handlers, additive), `ui/src/pages/BoardsPage.tsx`/`.css`/`.test.tsx` (menu items, reorder, same-column drop, the
+  dialog), `ui/src/pages/ProjectDetailPage.tsx`/`.css`/`.test.tsx` (draggable status cards, epic cards and "No epic" as
+  drop targets, a "Move to epic…" button per card), `ui/README.md`, `DECISIONS.md`.
+- **Design points:** keyboard and touch use the card's existing "Move to…" menu, extended with "Up/Down in this column"
+  and "Another epic…" (Boards view), and a "Move to epic…" button on each card of the project page's epic board. A
+  reorder writes one task, never a column renumber, and lands at the near edge of a run of equal positions, announcing
+  the real resulting place (`DECISIONS.md` 2026-11-21 BOARDUI-14). A drop on an epic card never writes by itself: it
+  opens the confirmation, which states the client change and the billing requirement (decision cb325a28).
+- **Tests:** in `ui/`, vitest 46 files, **860 passed**; `npm run typecheck` clean; `npm run build` OK. Browser (harness
+  `/mnt/sdb4/claude-tmp/fr-boardedit-browser`, BE-4 dists `-be4`, sequential runs, per-run Chrome port): on the
+  reviewed commit `36cfa5f` be4 **37/37** production and **37/37** StrictMode, be3 35/35, be2 46/46 and be1 58/58 on
+  both bundles, auth 9/9. The final commit's numbers are in the task's completion note (flow-be4 grew to cover the
+  gate fixes: own epic not a target, "No epic" always shown, menu rules, focus to the card's toggle, project-page
+  dialog shots).
+- **Implementer, test-engineer and documentation roles:** done by feature-runner (UI-only). reviewer, security and
+  ui-reviewer ran concurrently. No storage change: no data-reviewer or reliability-reviewer.
+- **Gates (on `36cfa5f`):** reviewer APPROVE (fuzzed `planReorder` over 1,500 columns; P2s: announce when no position
+  fits → "no room to move it there"; the "No epic" drag-leave flicker; a stray BOARDUI-13 log line re-added by a stash
+  merge → removed; a `planReorder` comment; all fixed). security APPROVE (P2s: the flicker, fixed; an unbounded float
+  `position` is server-side → follow-up). ui-reviewer CHANGES-REQUESTED: P1 the 412 reorder copy said "edit again" →
+  worded by kind ("T-2 changed elsewhere. Its place was not changed. The board has been reloaded.", "T-2 is held by
+  agent-7. Only they or a project manager can reorder it…"); P1 a drop on the task's own epic was accepted but only
+  announced → the own epic (or "No epic" for a task without one) is no longer a target. P2s taken: full-width menu
+  rules, focus back on the card's "Move to…" after a reorder and after Cancel, "No epic" always shown to a writer,
+  focus to "No epic" when that is the destination, the select reset after a reload, spacing, project-page shots, the
+  copy table (incl. the shared billing line "so the server will refuse this"). Not taken: renaming "Move to…" to
+  "Move…" (BOARDUI-7's established control, named across its docs and tests); drag-to-last (Down covers it).
+- **Re-verification of `e806ae5`:** security APPROVE. reviewer and ui-reviewer both CHANGES-REQUESTED on the same
+  defect this round introduced: a drop on the card just below the dragged one is a no-op (`planReorder` returns null),
+  but the new "no room" branch announced "no room to move it there". Fixed: a silent return when the card would not
+  move, and that card is no longer offered as a drop target (no bar, no preventDefault); flow-be4 checks it. Also: the
+  `planReorder` comment now says `to` is the final index; the focus guard (`focusIsOnCardOrNowhere`) is back before
+  returning focus to the toggle; the 412 copy reads "Reloading the board." (it is announced before the reload ends).
+  flow-be4 47/47 on both bundles. Final re-verification by all three gates is recorded in the task's completion note.
+- **Consumer surface:** `ui/README.md`, section "### Boards view" (existing): added the paragraph "Order and epic
+  (BOARDUI-14). A writer's card menu ("Move to…") also offers…" with three bullets, before "Clients on the board".
+  Section "### Project detail view" (existing): added the bullet "**Move to epic** (BOARDUI-14): with an epic selected,
+  a writer can drag a task card…".
