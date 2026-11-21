@@ -187,9 +187,11 @@ def test_add_dedupes_validates_and_logs(app, caplog):
     assert lines == [{"advisory": "one", "field": "a", "phase": "advisory",
                       "project": "demo"},
                      {"advisory": "one", "field": "b", "phase": "advisory"}]
+    assert all("Evil" not in r.getMessage() or r.levelno >= logging.ERROR
+               for r in caplog.records)
 
 
-def test_info_line_names_the_routes_project(app, client, project, caplog):
+def test_info_line_names_the_routes_project(app, project, caplog):
     """The readiness signal (SPRINTS_DEEPDIVE §7.4) is per project: the INFO
     line carries the route's slug without the producer passing it."""
     with caplog.at_level(logging.INFO, logger="app.advisories"):
@@ -201,8 +203,6 @@ def test_info_line_names_the_routes_project(app, client, project, caplog):
                if r.name == "app.advisories"]
     assert line == {"advisory": "one", "field": None, "phase": "advisory",
                     "project": project}
-    assert all("Evil" not in r.getMessage() or r.levelno >= logging.ERROR
-               for r in caplog.records)
 
 
 def test_add_outside_a_request_only_logs(app):

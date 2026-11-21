@@ -1153,7 +1153,7 @@ for adv in json.loads(body).get("advisories", []):   # absent when there is noth
 - **Codes today:** `reopen_without_flag` on `POST .../tasks/{id}/status` (see "Status keywords"). New codes are added
   beside the endpoint that emits them; ignore a code you do not know, and any key inside an entry you do not know,
   rather than fail.
-- A re-sent write whose first attempt already landed (a timeout retry, or an `Idempotency-Key` replay) comes back
+- A re-sent write whose first attempt already landed (a timeout retry, or an `Idempotency-Key` replay) normally comes back
   **without** the advisory, because this request changed nothing; the server log still recorded the first one. So an
   advisory is a hint to fix your caller, never a record you can rely on receiving.
 

@@ -4613,5 +4613,12 @@ Sharpens `BOARDS_DEEPDIVE.md` §8.2.
 - **Decision 3: the generic INFO line is `{"advisory": <code>, "field", "phase", "project", ...}`**, not §7.1's
   `sprint_advisory`. SPRINT-12 must either emit its own `sprint_advisory` line with `log=False`, or SPRINT-21's metric
   filter keys on `$.advisory` — to be settled in SPRINT-12 (architecture-reviewer P2-4).
+- **Deferred (architecture-reviewer P2-2):** a guard test that every emitted advisory code's route documents
+  `advisories` on its response schema. With one emitting route it would check a list of one; it is owed by
+  **SPRINT-12**, when `EpicOut` becomes the second emitting route (noted on that task).
+- **Declined (architecture-reviewer P2-3):** re-raising an invalid code/phase/field under `current_app.testing`. The
+  tests exercise the drop-and-log path under `TestConfig`, and an invalid producer value already logs at ERROR with a
+  traceback (`advisory emission failed`), so a typo is visible. SPRINT-12 may assert "no ERROR from
+  `app.advisories`" in its producer test instead.
 - **Decision 4: the header is NOT added to the CORS expose list** (`app/config.py`, `infra/terraform/apigw.tf`
   untouched): the dashboard reads the body (L4).
