@@ -4609,3 +4609,26 @@ Sharpens `BOARDS_DEEPDIVE.md` §8.2.
   Put condition (`attribute_not_exists(PK) OR project_public_id <> :pid`) overwrites such a leftover rather than
   answering 409 for a key that reads as free. Postgres cannot have leftovers (CASCADE), so both observe the same.
 - **List order is by key**; no change-feed, export/import or copy_backend support until SPRINT-15.
+
+## 2026-11-21 — SPRINT-3: sprint storage shape (task 7a83b52d-b017-4e12-82f8-865e9e1046e8)
+
+- **Migration** from `POST /reservations` (namespace `migration`, value **12**) → `p12sprints`, down `o11milestones`
+  (stacked on SPRINT-2's branch, which it depends on).
+- **One active iteration (H-S4):** Postgres partial unique index `uq_sprints_one_active` on `project_id WHERE
+  kind='iteration' AND state IN ('active','closing')`; DynamoDB a `SPACTIVE` guard item Put with
+  `attribute_not_exists(PK) OR project_public_id <> :pid` in the same TransactWriteItems as `planned → active`.
+  SPRINT-9 must delete it in the `closing → closed` transaction.
+- **Backlog (H-S5):** `kind='backlog'`, `key='backlog'`, state `active`, no milestone/dates; one per project
+  (`uq_sprints_one_backlog`; DynamoDB the fixed SK). `ensure_backlog_sprint` creates it lazily and is race-safe.
+  State `active` was chosen because the backlog is always open to join; "the active sprint" therefore always means
+  `kind='iteration'`.
+- **Milestone close guard (pulled into this task):** the deep-dive lists `milestone_has_open_sprints` under SPRINT-4,
+  but it must be atomic with sprint creation, so it lives in storage. Postgres: sprint create/retarget takes
+  `FOR SHARE` on the milestone row, the close takes `FOR UPDATE` and checks for planned/active/closing sprints.
+  DynamoDB: sprint create/retarget `ADD sprint_epoch :1` on the milestone (conditioned `state = open`) in its
+  transaction, and the close conditions on the `sprint_epoch` it read — so the milestone's `version`/ETag does not
+  change when a sprint is created against it.
+- **409s carry a string `code`** via `sprints.SprintConflict` (`sprint_active_exists`, `sprint_not_planned`,
+  `sprint_not_open`, `sprint_is_backlog`, `milestone_closed`, `milestone_has_open_sprints`); SPRINT-4 maps them to
+  the `{"code": "<string>"}` envelope like `lock_held`.
+- **Cancel** moves no members yet (there are none until SPRINT-5); SPRINT-5/9 add the member move.

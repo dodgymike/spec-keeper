@@ -58,6 +58,7 @@ from . import clients as CL
 from . import keys as K
 from . import locks as L
 from . import milestones as MS
+from . import sprints as SP
 from . import rates as RT
 from . import reopen as RO
 from . import report as RP
@@ -101,6 +102,7 @@ from .dto import (
     ProjectFoldersDTO,
     ProjectNoteDTO,
     RateDTO,
+    SprintDTO,
     ReservationDTO,
     StatusIntervalDTO,
     TaskDTO,
@@ -6059,12 +6061,27 @@ class DynamoBackend:
             it = self._milestone_item(slug, pid, ident)
             read_version = int(_pyify(it["version"]))
             MS.check_version(read_version, expected_version)
+            closing = (clean.get("state") == MS.STATE_CLOSED
+                       and it.get("state") != MS.STATE_CLOSED)
+            if closing and self._milestone_has_open_sprints(slug, pid, it["key"]):
+                raise SP.milestone_has_open_sprints()
             now = _now()
             new = dict(it)
             sets, removes = ["#ver = :nv", "#upd = :upd"], []
             names = {"#ver": "version", "#upd": "updated_at", "#pid": "project_public_id"}
             vals = {":nv": read_version + 1, ":upd": now.isoformat(),
                     ":v": read_version, ":pid": pid}
+            cond = "#ver = :v AND #pid = :pid"
+            if closing:
+                # SPRINT-3: a sprint create/retarget bumps ``sprint_epoch`` on
+                # this item in its transaction, so a sprint that landed after
+                # the read above fails this condition and the close re-reads.
+                names["#ep"] = "sprint_epoch"
+                if "sprint_epoch" in it:
+                    cond += " AND #ep = :ep"
+                    vals[":ep"] = it["sprint_epoch"]
+                else:
+                    cond += " AND attribute_not_exists(#ep)"
             for i, (k, v) in enumerate(sorted(clean.items())):
                 names[f"#f{i}"] = k
                 if k == "due_date" and v is not None:
@@ -6084,7 +6101,7 @@ class DynamoBackend:
                 self.table.update_item(
                     Key={"PK": it["PK"], "SK": it["SK"]},
                     UpdateExpression=expr,
-                    ConditionExpression="#ver = :v AND #pid = :pid",
+                    ConditionExpression=cond,
                     ExpressionAttributeNames=names,
                     ExpressionAttributeValues=vals)
                 return self._milestone_dto(new)
@@ -6110,6 +6127,287 @@ class DynamoBackend:
         raise BackendUnavailable(
             f"Milestone update did not commit after {self._MILESTONE_ATTEMPTS} "
             "attempts (concurrent updates); retry.")
+
+    # ----- sprints (SPRINT-3) ------------------------------------------- #
+    # Contract: the "sprints (SPRINT-3)" block in base.py; shared rules:
+    # app/storage/sprints.py; keys: ``keys.sprint_sk``/``sprint_active_sk``.
+    # Item: PK=P#<slug>, SK=SPRINT#<key>, no GSI attribute, carrying
+    # ``project_public_id``. Every write is one TransactWriteItems or one
+    # conditional UpdateItem; a lost race re-reads (stale If-Match -> 412).
+    _SPRINT_ATTEMPTS = 5
+
+    @staticmethod
+    def _sprint_dto(it) -> SprintDTO:
+        def d(name):
+            v = it.get(name)
+            return date.fromisoformat(v) if v else None
+        return SprintDTO(
+            public_id=it["public_id"], key=it["key"], name=it["name"],
+            goal=it.get("goal"), start_date=d("start_date"), end_date=d("end_date"),
+            state=it["state"], kind=it["kind"], milestone_key=it.get("milestone_key"),
+            carry_over_to=it.get("carry_over_to"), closed_at=_dt(it.get("closed_at")),
+            version=int(_pyify(it["version"])), created_at=_dt(it["created_at"]),
+            updated_at=_dt(it["updated_at"]), created_by_sub=it.get("created_by_sub"),
+            created_by_label=it.get("created_by_label"))
+
+    @staticmethod
+    def _sprint_ok(it, pid) -> bool:
+        return (it is not None and it.get("type") == "sprint"
+                and it.get("project_public_id") == pid)
+
+    def _sprint_items(self, slug: str, pid: str) -> list:
+        rows = self._query(
+            KeyConditionExpression=Key("PK").eq(K.pk(slug))
+            & Key("SK").begins_with(K.sprint_prefix()),
+            ConsistentRead=True)
+        return [it for it in rows if self._sprint_ok(it, pid)]
+
+    def _sprint_item(self, slug: str, pid: str, ident):
+        if MS.key_ok(ident):
+            it = self._get(K.pk(slug), K.sprint_sk(ident), consistent=True)
+            if self._sprint_ok(it, pid):
+                return it
+        if MS.public_id_ok(ident):
+            for it in self._sprint_items(slug, pid):
+                if it.get("public_id") == ident:
+                    return it
+        raise SP.not_found()
+
+    def _milestone_has_open_sprints(self, slug: str, pid: str, mkey: str) -> bool:
+        return any(it.get("milestone_key") == mkey and it.get("kind") == SP.KIND_ITERATION
+                   and it.get("state") in SP.MILESTONE_BLOCKING_STATES
+                   for it in self._sprint_items(slug, pid))
+
+    def _open_milestone_action(self, slug: str, pid: str, mkey: str) -> dict:
+        """Read the milestone (404 / ``milestone_closed``) and return the txn
+        Update that pins it open and bumps ``sprint_epoch`` (the close guard)."""
+        m = self._get(K.pk(slug), K.milestone_sk(mkey), consistent=True)
+        if not self._milestone_ok(m, pid):
+            raise SP.milestone_not_found()
+        if m.get("state") != MS.STATE_OPEN:
+            raise SP.milestone_closed()
+        return {"Update": {
+            "TableName": self.table_name,
+            "Key": {"PK": _ser.serialize(K.pk(slug)),
+                    "SK": _ser.serialize(K.milestone_sk(mkey))},
+            "UpdateExpression": "ADD #ep :one",
+            "ConditionExpression": "#st = :open AND #pid = :pid",
+            "ExpressionAttributeNames": {"#ep": "sprint_epoch", "#st": "state",
+                                         "#pid": "project_public_id"},
+            "ExpressionAttributeValues": {":one": _ser.serialize(1),
+                                          ":open": _ser.serialize(MS.STATE_OPEN),
+                                          ":pid": _ser.serialize(pid)}}}
+
+    def _meta_check(self, slug: str, pid: str) -> dict:
+        return {"ConditionCheck": {
+            "TableName": self.table_name,
+            "Key": {"PK": _ser.serialize(K.pk(slug)), "SK": _ser.serialize(K.project_sk())},
+            "ConditionExpression": "attribute_exists(PK) AND public_id = :pid",
+            "ExpressionAttributeValues": {":pid": _ser.serialize(pid)}}}
+
+    @staticmethod
+    def _txn_codes(exc) -> list:
+        return [(r or {}).get("Code") for r in
+                (getattr(exc, "cancellation_reasons", None) or [])]
+
+    @staticmethod
+    def _transient(codes) -> bool:
+        return (not codes) or any(c == _TXN_CONFLICT or "Throttl" in (c or "")
+                                  or c == "ProvisionedThroughputExceeded" for c in codes)
+
+    def _new_sprint_item(self, slug, pid, now, **f) -> dict:
+        return _strip_none({
+            "PK": K.pk(slug), "SK": K.sprint_sk(f["key"]), "type": "sprint",
+            "public_id": _uuid(), "version": 1, "created_at": now.isoformat(),
+            "updated_at": now.isoformat(), "project_public_id": pid, **f})
+
+    def create_sprint(self, slug: str, data: dict, *, actor_sub: str | None = None,
+                      actor_label: str | None = None) -> SprintDTO:
+        clean = SP.validate_new(data)
+        for attempt in range(self._SPRINT_ATTEMPTS):
+            pid = self._milestone_meta_pid(slug)
+            m_action = self._open_milestone_action(slug, pid, clean["milestone"])
+            now = _now()
+            item = self._new_sprint_item(
+                slug, pid, now, key=clean["key"], name=clean["name"], goal=clean["goal"],
+                start_date=clean["start_date"].isoformat(),
+                end_date=clean["end_date"].isoformat(), state=SP.PLANNED,
+                kind=SP.KIND_ITERATION, milestone_key=clean["milestone"],
+                created_by_sub=MS.actor(actor_sub), created_by_label=MS.actor(actor_label))
+            put = {"Put": {"TableName": self.table_name, "Item": _serialize_for_txn(item),
+                           "ConditionExpression":
+                               "attribute_not_exists(PK) OR project_public_id <> :pid",
+                           "ExpressionAttributeValues": {":pid": _ser.serialize(pid)}}}
+            try:
+                self._transact_raw([self._meta_check(slug, pid), m_action, put])
+                return self._sprint_dto(item)
+            except Conflict as exc:
+                codes = self._txn_codes(exc)
+                if codes[:1] == [_CCF]:
+                    raise NotFound(f"Project '{slug}' not found.") from None
+                if len(codes) > 2 and codes[2] == _CCF:
+                    raise SP.duplicate(clean["key"]) from None
+                if len(codes) > 1 and codes[1] == _CCF:
+                    continue  # the milestone moved: re-read gives 404 / closed
+                if self._transient(codes) and attempt + 1 < self._SPRINT_ATTEMPTS:
+                    _txn_backoff(attempt)
+                    continue
+                raise BackendUnavailable("Sprint was not saved; retry.") from None
+        raise BackendUnavailable("Sprint was not saved; retry.")
+
+    def ensure_backlog_sprint(self, slug: str, *, actor_sub: str | None = None,
+                              actor_label: str | None = None) -> SprintDTO:
+        for attempt in range(self._SPRINT_ATTEMPTS):
+            pid = self._milestone_meta_pid(slug)
+            it = self._get(K.pk(slug), K.sprint_sk(SP.BACKLOG_KEY), consistent=True)
+            if self._sprint_ok(it, pid):
+                return self._sprint_dto(it)
+            item = self._new_sprint_item(
+                slug, pid, _now(), key=SP.BACKLOG_KEY, name=SP.BACKLOG_NAME,
+                state=SP.ACTIVE, kind=SP.KIND_BACKLOG,
+                created_by_sub=MS.actor(actor_sub), created_by_label=MS.actor(actor_label))
+            put = {"Put": {"TableName": self.table_name, "Item": _serialize_for_txn(item),
+                           "ConditionExpression":
+                               "attribute_not_exists(PK) OR project_public_id <> :pid",
+                           "ExpressionAttributeValues": {":pid": _ser.serialize(pid)}}}
+            try:
+                self._transact_raw([self._meta_check(slug, pid), put])
+                return self._sprint_dto(item)
+            except Conflict as exc:
+                codes = self._txn_codes(exc)
+                if codes[:1] == [_CCF]:
+                    raise NotFound(f"Project '{slug}' not found.") from None
+                if len(codes) > 1 and codes[1] == _CCF:
+                    continue  # a concurrent first call won: read it back
+                if self._transient(codes) and attempt + 1 < self._SPRINT_ATTEMPTS:
+                    _txn_backoff(attempt)
+                    continue
+                raise BackendUnavailable("Backlog sprint was not saved; retry.") from None
+        raise BackendUnavailable("Backlog sprint was not saved; retry.")
+
+    def get_sprint(self, slug: str, ident: str) -> SprintDTO:
+        pid = self._milestone_meta_pid(slug)
+        return self._sprint_dto(self._sprint_item(slug, pid, ident))
+
+    def list_sprints(self, slug: str, *, state: str | None = None,
+                     milestone: str | None = None) -> list[SprintDTO]:
+        SP.require_state_filter(state)
+        pid = self._milestone_meta_pid(slug)
+        return SP.sort_rows([
+            self._sprint_dto(it) for it in self._sprint_items(slug, pid)
+            if (state is None or it.get("state") == state)
+            and (milestone is None or it.get("milestone_key") == milestone)])
+
+    def _sprint_mutate(self, slug: str, ident: str, expected_version, plan) -> SprintDTO:
+        """Read, check If-Match, ``plan(dto, pid)`` -> ``(changes, extra_actions,
+        extra_cond, on_fail)``, then ONE transaction [sprint Update (index 0),
+        *extra]. ``on_fail(codes)`` may raise a domain error for a failed extra
+        action; otherwise a lost race re-reads."""
+        for attempt in range(self._SPRINT_ATTEMPTS):
+            pid = self._milestone_meta_pid(slug)
+            it = self._sprint_item(slug, pid, ident)
+            cur = self._sprint_dto(it)
+            SP.check_version(cur.version, expected_version)
+            changes, extra, extra_cond, on_fail = plan(cur, pid)
+            now = _now()
+            changes = {**changes, "version": cur.version + 1, "updated_at": now.isoformat()}
+            sets, removes = [], []
+            names = {"#ver": "version", "#pid": "project_public_id"}
+            vals = {":v": cur.version, ":pid": pid}
+            new = dict(it)
+            for i, (k, v) in enumerate(sorted(changes.items())):
+                names[f"#f{i}"] = k
+                if isinstance(v, date):
+                    v = v.isoformat()
+                if v is None:
+                    removes.append(f"#f{i}")
+                    new.pop(k, None)
+                else:
+                    sets.append(f"#f{i} = :f{i}")
+                    vals[f":f{i}"] = v
+                    new[k] = v
+            expr = "SET " + ", ".join(sets) + (" REMOVE " + ", ".join(removes) if removes else "")
+            cond = "#ver = :v AND #pid = :pid" + (f" AND ({extra_cond[0]})" if extra_cond else "")
+            if extra_cond:
+                names.update(extra_cond[1])
+                vals.update(extra_cond[2])
+            upd = {"Update": {
+                "TableName": self.table_name,
+                "Key": {"PK": _ser.serialize(it["PK"]), "SK": _ser.serialize(it["SK"])},
+                "UpdateExpression": expr, "ConditionExpression": cond,
+                "ExpressionAttributeNames": names,
+                "ExpressionAttributeValues": {k: _ser.serialize(_ddbify(v))
+                                              for k, v in vals.items()}}}
+            try:
+                self._transact_raw([upd, *extra])
+                return self._sprint_dto(new)
+            except Conflict as exc:
+                codes = self._txn_codes(exc)
+                if on_fail is not None:
+                    on_fail(codes)
+                if not (codes[:1] == [_CCF] or self._transient(codes)
+                        or (len(codes) > 1 and _CCF in codes[1:])):
+                    raise BackendUnavailable("Sprint update was rejected; retry.") from None
+                if attempt + 1 < self._SPRINT_ATTEMPTS:
+                    _txn_backoff(attempt)
+        pid = self._milestone_meta_pid(slug)
+        SP.check_version(self._sprint_dto(self._sprint_item(slug, pid, ident)).version,
+                         expected_version)
+        _log.warning("sprint update out of attempts: project=%s attempts=%d",
+                     slug, self._SPRINT_ATTEMPTS)
+        raise BackendUnavailable(
+            f"Sprint update did not commit after {self._SPRINT_ATTEMPTS} attempts "
+            "(concurrent updates); retry.")
+
+    def update_sprint(self, slug: str, ident: str, patch: dict,
+                      expected_version: str | None = None) -> SprintDTO:
+        clean = SP.validate_patch(patch)
+
+        def plan(cur, pid):
+            SP.check_patch_allowed(cur, clean)
+            changes, extra = {}, []
+            for k, v in clean.items():
+                if k == "milestone":
+                    extra.append(self._open_milestone_action(slug, pid, v))
+                    changes["milestone_key"] = v
+                else:
+                    changes[k] = v
+            return changes, extra, None, None
+        return self._sprint_mutate(slug, ident, expected_version, plan)
+
+    def start_sprint(self, slug: str, ident: str,
+                     expected_version: str | None = None) -> SprintDTO:
+        def plan(cur, pid):
+            if cur.kind == SP.KIND_BACKLOG:
+                raise SP.backlog_immutable()
+            if cur.state != SP.PLANNED:
+                raise SP.not_planned("started")
+            guard = {"Put": {
+                "TableName": self.table_name,
+                "Item": _serialize_for_txn({
+                    "PK": K.pk(slug), "SK": K.sprint_active_sk(), "type": "sprint_active",
+                    "sprint_key": cur.key, "project_public_id": pid}),
+                "ConditionExpression": "attribute_not_exists(PK) OR project_public_id <> :pid",
+                "ExpressionAttributeValues": {":pid": _ser.serialize(pid)}}}
+
+            def on_fail(codes):
+                if len(codes) > 1 and codes[1] == _CCF:
+                    g = self._get(K.pk(slug), K.sprint_active_sk(), consistent=True)
+                    raise SP.active_exists((g or {}).get("sprint_key"))
+            return ({"state": SP.ACTIVE}, [guard],
+                    ("#st = :planned", {"#st": "state"}, {":planned": SP.PLANNED}), on_fail)
+        return self._sprint_mutate(slug, ident, expected_version, plan)
+
+    def cancel_sprint(self, slug: str, ident: str,
+                      expected_version: str | None = None) -> SprintDTO:
+        def plan(cur, pid):
+            if cur.kind == SP.KIND_BACKLOG:
+                raise SP.backlog_immutable()
+            if cur.state != SP.PLANNED:
+                raise SP.not_planned("cancelled")
+            return ({"state": SP.CANCELLED}, [],
+                    ("#st = :planned", {"#st": "state"}, {":planned": SP.PLANNED}), None)
+        return self._sprint_mutate(slug, ident, expected_version, plan)
 
     # ----- rates (BILLING-2) -------------------------------------------- #
     # Contract: the "rates (BILLING-2)" block in base.py; shared rules:

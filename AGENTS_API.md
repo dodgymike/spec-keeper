@@ -1151,6 +1151,28 @@ expose:
 - No delete: close it (`state: closed`). A project delete removes its milestones.
 - Not yet in `GET .../changes`, export/import or `copy_backend` (SPRINT-15).
 
+### Sprints — versioned, one active per project (storage only; routes arrive with SPRINT-4)
+
+A **sprint** is a per-project iteration (`SPRINTS_DEEPDIVE.md` §4.2–§4.3, decisions H-S4/H-S5 accepted 2026-11-21).
+Stored on both backends since SPRINT-3; **no HTTP route yet** (SPRINT-4). What is fixed:
+
+- Fields: `public_id`, `key` (same shape as a milestone key, immutable), `name`, `goal` (or null), `start_date`,
+  `end_date`, `state`, `kind`, `milestone` (the target milestone's key), `carry_over_to`, `closed_at`, `version`,
+  `created_at`, `updated_at`, `created_by_sub`, `created_by_label`.
+- `kind: "iteration"` targets exactly one **open** milestone and needs both dates (`end_date >= start_date`).
+  `kind: "backlog"` is the project's single `key: "backlog"` sprint ("nobody has scheduled this"): created on first
+  use, no milestone, no dates, always `state: "active"`, never started, cancelled or closed. The key `backlog` (any
+  case) is reserved.
+- States: `planned → active` (start) and `planned → cancelled` (cancel); `active → closing → closed` arrives with
+  SPRINT-9. Nothing flips on dates. **At most one `active` or `closing` iteration per project**, also under a race:
+  the loser gets **409** `sprint_active_exists` naming the active sprint.
+- `name`/`goal` change any time; dates only while `planned` or `active` (else **409** `sprint_not_open`); the milestone
+  only while `planned` (**409** `sprint_not_planned`). A sprint cannot target a closed milestone (**409**
+  `milestone_closed`), and **a milestone cannot be closed while a planned, active or closing sprint targets it**
+  (**409** `milestone_has_open_sprints`); both checks are atomic with the write.
+- Like milestones: `version` + `If-Match` (412), resolution by `key` then `public_id`, no delete (cancel it), removed
+  with the project, not yet in the change feed or export (SPRINT-15).
+
 ### Per-user project folders (`/me/project-folders`) — `If-Match` is REQUIRED here
 
 Each caller has ONE private folder layout grouping the projects they can see (the dashboard's

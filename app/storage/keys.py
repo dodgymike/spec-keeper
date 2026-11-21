@@ -208,6 +208,30 @@ def milestone_prefix() -> str:
     return "MILESTONE#"
 
 
+# Sprints (SPRINT-3; SPRINTS_DEEPDIVE.md §4.2/§4.5). ``PK=P#<slug>,
+# SK=SPRINT#<key>`` (key validated by ``milestones.KEY_RE``, so no ``#``), no
+# GSI attribute, carrying ``project_public_id`` like milestones. The project's
+# single active-or-closing iteration is pinned by ONE guard item at the fixed
+# ``SK=SPACTIVE`` (``sprint_key`` = the holder), Put with
+# ``attribute_not_exists`` in the same TransactWriteItems as ``planned ->
+# active`` and deleted when the sprint closes (SPRINT-9). ``SPRINT#`` and
+# ``SPACTIVE`` share no prefix with each other (``SPR`` vs ``SPA``) or with any
+# other SK family under ``P#<slug>`` (``STINT#`` differs at the second char).
+def sprint_sk(key: str) -> str:
+    from .milestones import require_key
+    return f"SPRINT#{require_key(key)}"
+
+
+def sprint_prefix() -> str:
+    """begins_with prefix returning a project's sprint items."""
+    return "SPRINT#"
+
+
+def sprint_active_sk() -> str:
+    """The project's active-sprint guard item (H-S4)."""
+    return "SPACTIVE"
+
+
 # Status intervals (STATUSLOG-1; BOARDS_DEEPDIVE.md §4). One CLOSED interval per
 # status transition. The SK is deliberately OUTSIDE the ``TASK#`` prefix: the task
 # list reads the whole ``begins_with(SK, 'TASK#')`` range and filters afterwards,

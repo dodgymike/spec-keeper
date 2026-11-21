@@ -400,6 +400,32 @@ class MilestoneDTO:
 
 
 @dataclass(frozen=True)
+class SprintDTO:
+    """A per-project sprint (SPRINT-3; ``SPRINTS_DEEPDIVE.md`` §4.2). ``kind``
+    is ``iteration`` (``milestone_key`` and both dates set) or ``backlog``
+    (all three ``None``, state ``active``). ``state`` is ``planned``,
+    ``active``, ``closing``, ``closed`` or ``cancelled``; ``version`` is the
+    ETag. ``carry_over_to``/``closed_at`` are written by close (SPRINT-9).
+    Built identically by both adapters."""
+    public_id: str
+    key: str
+    name: str
+    goal: str | None
+    start_date: date | None
+    end_date: date | None
+    state: str
+    kind: str
+    milestone_key: str | None
+    carry_over_to: str | None
+    closed_at: datetime | None
+    version: int
+    created_at: datetime
+    updated_at: datetime
+    created_by_sub: str | None
+    created_by_label: str | None
+
+
+@dataclass(frozen=True)
 class RateDTO:
     """One insert-only, effective-dated billing rate (BILLING-2; H6-H8).
     ``scope_type`` is ``client``/``project``/``epic``/``task`` and ``scope_id``

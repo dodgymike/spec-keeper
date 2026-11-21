@@ -52,6 +52,7 @@ from ..models import (
     Lease,
     LeaseState,
     Milestone,
+    Sprint,
     Priority,
     Project,
     ProjectClient,
@@ -92,6 +93,7 @@ from . import audit as AU
 from . import clients as CL
 from . import locks as L
 from . import milestones as MS
+from . import sprints as SP
 from . import rates as RT
 from . import reopen as RO
 from . import report as RP
@@ -132,6 +134,7 @@ from .dto import (
     ProjectFoldersDTO,
     ProjectNoteDTO,
     RateDTO,
+    SprintDTO,
     ReservationDTO,
     StatusIntervalDTO,
     TaskDTO,
@@ -3393,6 +3396,18 @@ class PostgresBackend:
             project = self._project(T.require_slug(slug))
             row = self._milestone_row(project.id, ident, for_update=True)
             MS.check_version(row.version, expected_version)
+            # SPRINT-3: no close while a planned/active/closing sprint targets
+            # it. The FOR UPDATE above serialises with create/retarget, which
+            # take FOR SHARE on the milestone row.
+            if clean.get("state") == MS.STATE_CLOSED and row.state != MS.STATE_CLOSED:
+                blocking = db.session.execute(
+                    sa.select(Sprint.id).where(
+                        Sprint.milestone_id == row.id,
+                        Sprint.kind == SP.KIND_ITERATION,
+                        Sprint.state.in_(SP.MILESTONE_BLOCKING_STATES)).limit(1)
+                ).first()
+                if blocking is not None:
+                    raise SP.milestone_has_open_sprints()
             for k, v in clean.items():
                 setattr(row, k, v)
             row.version += 1
@@ -3404,6 +3419,209 @@ class PostgresBackend:
             db.session.rollback()
             raise
         return dto
+
+    # ----- sprints (SPRINT-3) ------------------------------------------- #
+    # Contract: the "sprints (SPRINT-3)" block in base.py; shared rules:
+    # app/storage/sprints.py.
+    @staticmethod
+    def _sprint_dto(row: Sprint, milestone_key: str | None) -> SprintDTO:
+        return SprintDTO(
+            public_id=str(row.public_id), key=row.key, name=row.name, goal=row.goal,
+            start_date=row.start_date, end_date=row.end_date, state=row.state,
+            kind=row.kind, milestone_key=milestone_key, carry_over_to=row.carry_over_to,
+            closed_at=_utc(row.closed_at) if row.closed_at else None,
+            version=row.version, created_at=_utc(row.created_at),
+            updated_at=_utc(row.updated_at), created_by_sub=row.created_by_sub,
+            created_by_label=row.created_by_label)
+
+    @staticmethod
+    def _milestone_key_of(milestone_id) -> str | None:
+        if milestone_id is None:
+            return None
+        return db.session.execute(
+            sa.select(Milestone.key).where(Milestone.id == milestone_id)).scalar_one()
+
+    @staticmethod
+    def _sprint_row(project_id: int, ident, *, for_update: bool = False) -> Sprint:
+        """By key first, then (canonical uuid only) by public_id; else 404."""
+        conds = [Sprint.key == ident] if MS.key_ok(ident) else []
+        if MS.public_id_ok(ident):
+            conds.append(Sprint.public_id == ident)
+        if not conds:
+            raise SP.not_found()
+        stmt = (sa.select(Sprint)
+                .where(Sprint.project_id == project_id, sa.or_(*conds))
+                .order_by(sa.case((Sprint.key == ident, 0), else_=1)).limit(1))
+        if for_update:
+            stmt = (stmt.with_for_update(of=Sprint)
+                    .execution_options(populate_existing=True))
+        row = db.session.execute(stmt).scalar_one_or_none()
+        if row is None:
+            raise SP.not_found()
+        return row
+
+    @staticmethod
+    def _open_milestone_for_share(project_id: int, key: str) -> Milestone:
+        """The milestone row under FOR SHARE (blocks a concurrent close), else
+        404 / ``milestone_closed``."""
+        m = db.session.execute(
+            sa.select(Milestone).where(Milestone.project_id == project_id,
+                                       Milestone.key == key)
+            .with_for_update(read=True, of=Milestone)
+            .execution_options(populate_existing=True)).scalar_one_or_none()
+        if m is None:
+            raise SP.milestone_not_found()
+        if m.state != MS.STATE_OPEN:
+            raise SP.milestone_closed()
+        return m
+
+    def create_sprint(self, slug: str, data: dict, *, actor_sub: str | None = None,
+                      actor_label: str | None = None) -> SprintDTO:
+        clean = SP.validate_new(data)
+        try:
+            project = self._project(T.require_slug(slug))
+            m = self._open_milestone_for_share(project.id, clean["milestone"])
+            now = utcnow()
+            row_id = db.session.execute(
+                pg_insert(Sprint)
+                .values(project_id=project.id, key=clean["key"], name=clean["name"],
+                        goal=clean["goal"], start_date=clean["start_date"],
+                        end_date=clean["end_date"], state=SP.PLANNED,
+                        kind=SP.KIND_ITERATION, milestone_id=m.id, version=1,
+                        created_at=now, updated_at=now,
+                        created_by_sub=MS.actor(actor_sub),
+                        created_by_label=MS.actor(actor_label))
+                .on_conflict_do_nothing(constraint="uq_sprints_project_key")
+                .returning(Sprint.id)).scalar_one_or_none()
+            if row_id is None:
+                raise SP.duplicate(clean["key"])
+            dto = self._sprint_dto(db.session.get(Sprint, row_id), m.key)
+            db.session.commit()
+        except IntegrityError as exc:
+            db.session.rollback()
+            diag = getattr(getattr(exc, "orig", None), "diag", None)
+            if (getattr(diag, "constraint_name", None) or "").endswith("project_id_fkey"):
+                raise NotFound(f"Project '{slug}' not found.") from exc
+            raise InvalidInput("Sprint is invalid.") from exc
+        except Exception:
+            db.session.rollback()
+            raise
+        return dto
+
+    def ensure_backlog_sprint(self, slug: str, *, actor_sub: str | None = None,
+                              actor_label: str | None = None) -> SprintDTO:
+        try:
+            project = self._project(T.require_slug(slug))
+            now = utcnow()
+            # Any unique conflict (the key, or the one-backlog index) means a
+            # backlog already exists: read it back.
+            db.session.execute(
+                pg_insert(Sprint)
+                .values(project_id=project.id, key=SP.BACKLOG_KEY, name=SP.BACKLOG_NAME,
+                        state=SP.ACTIVE, kind=SP.KIND_BACKLOG, version=1,
+                        created_at=now, updated_at=now,
+                        created_by_sub=MS.actor(actor_sub),
+                        created_by_label=MS.actor(actor_label))
+                .on_conflict_do_nothing())
+            row = db.session.execute(
+                sa.select(Sprint).where(Sprint.project_id == project.id,
+                                        Sprint.kind == SP.KIND_BACKLOG)).scalar_one()
+            dto = self._sprint_dto(row, None)
+            db.session.commit()
+        except IntegrityError as exc:  # the project was deleted concurrently
+            db.session.rollback()
+            raise NotFound(f"Project '{slug}' not found.") from exc
+        except Exception:
+            db.session.rollback()
+            raise
+        return dto
+
+    def get_sprint(self, slug: str, ident: str) -> SprintDTO:
+        project = self._project(T.require_slug(slug))
+        row = self._sprint_row(project.id, ident)
+        return self._sprint_dto(row, self._milestone_key_of(row.milestone_id))
+
+    def list_sprints(self, slug: str, *, state: str | None = None,
+                     milestone: str | None = None) -> list[SprintDTO]:
+        SP.require_state_filter(state)
+        project = self._project(T.require_slug(slug))
+        stmt = (sa.select(Sprint, Milestone.key)
+                .outerjoin(Milestone, Milestone.id == Sprint.milestone_id)
+                .where(Sprint.project_id == project.id))
+        if state is not None:
+            stmt = stmt.where(Sprint.state == state)
+        if milestone is not None:
+            stmt = stmt.where(Milestone.key == milestone)
+        return SP.sort_rows([self._sprint_dto(r, mk)
+                             for r, mk in db.session.execute(stmt).all()])
+
+    def _sprint_mutate(self, slug: str, ident: str, expected_version, apply) -> SprintDTO:
+        """Lock the sprint, check If-Match, ``apply(row, dto, project)``,
+        bump version, commit. ``apply`` returns the milestone key to report."""
+        try:
+            project = self._project(T.require_slug(slug))
+            row = self._sprint_row(project.id, ident, for_update=True)
+            SP.check_version(row.version, expected_version)
+            current = self._sprint_dto(row, self._milestone_key_of(row.milestone_id))
+            mkey = apply(row, current, project)
+            row.version += 1
+            row.updated_at = utcnow()
+            db.session.flush()
+            dto = self._sprint_dto(row, mkey)
+            db.session.commit()
+        except IntegrityError as exc:
+            db.session.rollback()
+            diag = getattr(getattr(exc, "orig", None), "diag", None)
+            if getattr(diag, "constraint_name", None) == "uq_sprints_one_active":
+                active = db.session.execute(
+                    sa.select(Sprint.key).join(Project, Project.id == Sprint.project_id)
+                    .where(Project.slug == slug, Sprint.kind == SP.KIND_ITERATION,
+                           Sprint.state.in_(SP.ACTIVE_SLOT_STATES))).scalar_one_or_none()
+                db.session.rollback()
+                raise SP.active_exists(active) from exc
+            raise InvalidInput("Sprint is invalid.") from exc
+        except Exception:
+            db.session.rollback()
+            raise
+        return dto
+
+    def update_sprint(self, slug: str, ident: str, patch: dict,
+                      expected_version: str | None = None) -> SprintDTO:
+        clean = SP.validate_patch(patch)
+
+        def apply(row, current, project):
+            SP.check_patch_allowed(current, clean)
+            mkey = current.milestone_key
+            for k, v in clean.items():
+                if k == "milestone":
+                    m = self._open_milestone_for_share(project.id, v)
+                    row.milestone_id, mkey = m.id, m.key
+                else:
+                    setattr(row, k, v)
+            return mkey
+        return self._sprint_mutate(slug, ident, expected_version, apply)
+
+    def start_sprint(self, slug: str, ident: str,
+                     expected_version: str | None = None) -> SprintDTO:
+        def apply(row, current, project):
+            if current.kind == SP.KIND_BACKLOG:
+                raise SP.backlog_immutable()
+            if current.state != SP.PLANNED:
+                raise SP.not_planned("started")
+            row.state = SP.ACTIVE
+            return current.milestone_key
+        return self._sprint_mutate(slug, ident, expected_version, apply)
+
+    def cancel_sprint(self, slug: str, ident: str,
+                      expected_version: str | None = None) -> SprintDTO:
+        def apply(row, current, project):
+            if current.kind == SP.KIND_BACKLOG:
+                raise SP.backlog_immutable()
+            if current.state != SP.PLANNED:
+                raise SP.not_planned("cancelled")
+            row.state = SP.CANCELLED
+            return current.milestone_key
+        return self._sprint_mutate(slug, ident, expected_version, apply)
 
     # ----- rates (BILLING-2) ---------------------------------------------
     # Contract: the "rates (BILLING-2)" block in base.py; shared rules:
