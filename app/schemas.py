@@ -2529,3 +2529,154 @@ class TimeEntryPatchIn(Schema):
     started_at = fields.AwareDateTime()
     ended_at = fields.AwareDateTime(allow_none=True)
     note = fields.Str(allow_none=True, validate=validate.Length(max=4000))
+
+
+# --------------------------------------------------------------------------- #
+# Reports (BILLING-5): ``GET /projects/{slug}/reports`` and ``GET /reports``.
+# The money is computed in app/billing.py; every amount field below is a
+# ``money_field`` on a ``BillingGatedSchema``, so the dump strips it for any
+# caller without billing on the report's project(s), whatever the view built.
+# --------------------------------------------------------------------------- #
+REPORT_INCLUDE_KINDS = ("tracked", "status")
+REPORT_FORMATS = ("json", "csv")
+#: Calendar dates a report range may name (``to`` is inclusive, so the range
+#: ends at ``to`` + 1 day, which must stay inside the report years 2000-2999).
+REPORT_MIN_DATE = "2000-01-01"
+REPORT_MAX_DATE = "2999-12-30"
+REPORT_MAX_DAYS = 366
+
+
+class ReportQuery(Schema):
+    """Query of both report routes. ``from``/``to`` are UTC calendar dates and
+    ``to`` is INCLUSIVE: the report covers ``[from 00:00Z, to + 1 day 00:00Z)``,
+    at most 366 days, and nothing after the server's now.
+
+    Errors (every one an ordinary flask-smorest 422 with ``errors.query``): a
+    missing or malformed date, ``to`` before ``from``, a span over 366 days, a
+    date outside 2000-01-01..2999-12-30, an unknown ``group_by`` or ``format``,
+    an ``include`` that is empty or names anything but ``tracked``/``status``
+    (``agent`` is refused: agent run time is not recorded yet, TELEM), and
+    ``group_by=principal`` with ``status`` (time-in-status has no person)."""
+    from_ = fields.Date(required=True, data_key="from", metadata={
+        "description": "First day (UTC), YYYY-MM-DD."})
+    to = fields.Date(required=True, metadata={
+        "description": "Last day (UTC), YYYY-MM-DD, inclusive. At most 366 days after `from`."})
+    group_by = fields.Str(load_default="client", validate=validate.OneOf(
+        ("client", "project", "epic", "task", "principal")), metadata={
+        "description": "One row per client (the effective client), project, epic, task "
+                       "or person. `principal` needs billing (403 otherwise) and "
+                       "reports tracked time only."})
+    include = fields.Str(load_default="tracked", validate=validate.Length(max=64), metadata={
+        "description": "Comma-separated kinds: `tracked` (people's timers and entries) "
+                       "and `status` (time-in-status). `status` needs billing (403 "
+                       "otherwise). Default `tracked`."})
+    format = fields.Str(load_default="json", validate=validate.OneOf(REPORT_FORMATS),
+                        metadata={"description": "`json` (default) or `csv`."})
+
+    @post_load
+    def _clean(self, data, **kwargs):
+        from datetime import date
+        lo, hi = date.fromisoformat(REPORT_MIN_DATE), date.fromisoformat(REPORT_MAX_DATE)
+        start, end = data["from_"], data["to"]
+        for key, v in (("from", start), ("to", end)):
+            if not lo <= v <= hi:
+                raise ValidationError(
+                    f"Must be from {REPORT_MIN_DATE} to {REPORT_MAX_DATE}.", key)
+        if end < start:
+            raise ValidationError("`to` must not be before `from`.", "to")
+        if (end - start).days + 1 > REPORT_MAX_DAYS:
+            raise ValidationError(f"A report may span at most {REPORT_MAX_DAYS} days.", "to")
+        kinds = [k.strip() for k in data["include"].split(",")]
+        if "agent" in kinds:
+            raise ValidationError("Agent run time is not recorded yet, so a report "
+                                  "cannot include `agent`.", "include")
+        if not kinds or any(k not in REPORT_INCLUDE_KINDS for k in kinds):
+            raise ValidationError("include must be a comma-separated subset of "
+                                  "tracked, status.", "include")
+        data["include"] = frozenset(kinds)
+        if data["group_by"] == "principal" and "status" in data["include"]:
+            raise ValidationError("group_by=principal reports tracked time only: "
+                                  "time-in-status belongs to the task, not a person.",
+                                  "group_by")
+        return data
+
+
+class ReportAmountOut(BillingGatedSchema):
+    """Money in ONE currency, rounded half-even once from its exact sum.
+    ``seconds`` is the closed, attributed time this amount prices (a rate of 0
+    included); ``no_rate_seconds`` the part of it that found no usable rate (0
+    money, flagged ``no_rate``)."""
+    currency = money_field(fields.Str(dump_only=True))
+    amount_minor = money_field(fields.Int(dump_only=True, metadata={
+        "description": "Integer minor units of `currency` (cents for EUR)."}))
+    seconds = money_field(fields.Int(dump_only=True))
+    no_rate_seconds = money_field(fields.Int(dump_only=True))
+
+
+class ReportRowOut(BillingGatedSchema):
+    """One row: the group's key fields (only those of the grouping are set),
+    a ``label`` (client name, project name, epic title or member name; null for
+    a task, an unattributed client or no epic), and its time. ``flags``:
+    ``provisional`` (holds still-running time, which is never priced) and
+    ``deleted`` (a task row whose task is gone). With billing only:
+    ``status_seconds``, ``amounts`` (one entry per currency) and
+    ``price_flags`` (``no_rate``, ``unattributed``)."""
+    project = fields.Str(dump_only=True)
+    client_id = fields.Str(dump_only=True, allow_none=True)
+    epic_key = fields.Str(dump_only=True, allow_none=True)
+    task_id = fields.Str(dump_only=True)
+    principal_sub = fields.Str(dump_only=True)
+    label = fields.Str(dump_only=True, allow_none=True)
+    tracked_seconds = fields.Int(dump_only=True, metadata={
+        "description": "Tracked seconds. Without billing, only your own."})
+    status_seconds = money_field(fields.Dict(
+        keys=fields.Str(), values=fields.Int(), dump_only=True,
+        metadata={"description": "Seconds per (non-terminal) status. Billing only."}))
+    amounts = money_field(fields.List(fields.Nested(ReportAmountOut), dump_only=True))
+    flags = fields.List(fields.Str(), dump_only=True)
+    price_flags = money_field(fields.List(fields.Str(), dump_only=True))
+
+
+class ReportTotalsOut(BillingGatedSchema):
+    """Exact sums of every row's seconds (never of rounded values)."""
+    tracked_seconds = fields.Int(dump_only=True)
+    status_seconds = money_field(fields.Dict(keys=fields.Str(), values=fields.Int(),
+                                             dump_only=True))
+
+
+class ReportRangeOut(Schema):
+    from_ = fields.Date(dump_only=True, data_key="from")
+    to = fields.Date(dump_only=True)
+    start = fields.AwareDateTime(dump_only=True)
+    end = fields.AwareDateTime(dump_only=True, metadata={
+        "description": "Exclusive end; never after `generated_at`."})
+
+
+class ReportOut(BillingGatedSchema):
+    """A report (BILLING-5). ``view`` is ``billing`` (everyone's time, money)
+    or ``own`` (your own tracked time, no money). ``projects`` lists the
+    projects it covers. ``currency_totals`` holds one entry per currency, each
+    rounded once from the exact sum of every priced slice, so the rows of a
+    currency may add up to a few minor units more or less than its total
+    (``rounding`` = ``half_even_per_row``). ``truncated`` is always false: a
+    report that would not fit is refused (422 ``report_too_large``), never cut.
+
+    Errors: 401 no verified person; 403 an agent (slug-less route), or a caller
+    without billing asking for ``status`` or ``group_by=principal``; 404 the
+    project is missing or you are not a human member of it (byte-identical to a
+    missing project, for global admins and agents too); 422 a bad query (see
+    ``ReportQuery``) or ``code: "report_too_large"`` (more than 20,000 source
+    items, more than 10,000 rows, more than 20 projects, an escaped body over
+    the response cap, or more than ~10 s of building); 429 the per-person report rate limit, with ``Retry-After``;
+    503 the backend is unavailable."""
+    range = fields.Nested(ReportRangeOut, dump_only=True)
+    generated_at = fields.AwareDateTime(dump_only=True)
+    view = fields.Str(dump_only=True)
+    group_by = fields.Str(dump_only=True)
+    include = fields.List(fields.Str(), dump_only=True)
+    projects = fields.List(fields.Str(), dump_only=True)
+    rows = fields.List(fields.Nested(ReportRowOut), dump_only=True)
+    totals = fields.Nested(ReportTotalsOut, dump_only=True)
+    currency_totals = money_field(fields.List(fields.Nested(ReportAmountOut), dump_only=True))
+    rounding = fields.Str(dump_only=True)
+    truncated = fields.Bool(dump_only=True)

@@ -841,7 +841,9 @@ def response_may_carry_money() -> bool:
     ``caller_has_project_billing`` on the URL's ``<slug>``, computed once per
     request and cached on the request. Fail-closed: False outside a request context
     (a CLI or script dump), inside ``money_withheld``, and on a route with no ``<slug>`` (no project, so
-    nobody can hold billing for it). The decision is about the URL's project:
+    nobody can hold billing for it) unless that route declared the projects its
+    response aggregates (``declare_money_projects``, BILLING-5: then billing on
+    EVERY declared project is required). The decision is about the URL's project:
     a route that dumps another project's rows must not rely on the marker.
 
     May raise ``BackendUnavailable`` (503), as ``caller_has_project_billing``
@@ -851,8 +853,26 @@ def response_may_carry_money() -> bool:
         return False
     if request.environ.get(_MONEY_WITHHELD_ENV):
         return False
-    slug = (request.view_args or {}).get("slug")
+    view_args = request.view_args or {}
+    if "slug" not in view_args:
+        # BILLING-5: a slug-less route may carry money only for the projects it
+        # declared (``declare_money_projects``), and only while the caller holds
+        # billing on EVERY one of them. Nothing declared: strip (fail closed).
+        declared = request.environ.get(_MONEY_PROJECTS_ENV)
+        return bool(declared) and all(project_money_visible(s) for s in declared)
+    slug = view_args.get("slug")
     if not isinstance(slug, str) or not slug:
+        return False
+    return project_money_visible(slug)
+
+
+def project_money_visible(slug: str) -> bool:
+    """``caller_has_project_billing(slug)`` (read), cached once per request.
+
+    The one cache behind ``response_may_carry_money``, so a view that decides
+    what to compute with it and the dump-time strip can never disagree. False
+    outside a request. May raise ``BackendUnavailable`` (503)."""
+    if not has_request_context():
         return False
     # Cached on the REQUEST (its WSGI environ), not on ``g``: ``g`` belongs to the
     # app context, which an outer ``app.app_context()`` shares across requests,
@@ -861,6 +881,26 @@ def response_may_carry_money() -> bool:
     if slug not in cache:
         cache[slug] = caller_has_project_billing(slug)
     return cache[slug]
+
+
+#: Request-environ key set by ``declare_money_projects`` (BILLING-5). Not
+#: reachable from a request header: WSGI puts headers under ``HTTP_*`` keys.
+_MONEY_PROJECTS_ENV = "spec.money_projects"
+
+
+def declare_money_projects(slugs) -> bool:
+    """Declare the projects a SLUG-LESS response aggregates money from (BILLING-5,
+    the cross-project report). Returns the verdict ``response_may_carry_money``
+    then gives: True iff ``slugs`` is non-empty and the caller holds billing on
+    EVERY one (each checked here, through the same per-request cache). Ignored
+    on a route with a ``<slug>`` (the URL's project decides there). It never
+    widens what a caller may see: a slug-less route that also dumps rows of a
+    project it did not declare must not rely on the marker for them."""
+    if not has_request_context():
+        return False
+    declared = tuple(dict.fromkeys(s for s in slugs if isinstance(s, str) and s))
+    request.environ[_MONEY_PROJECTS_ENV] = declared
+    return bool(declared) and all(project_money_visible(s) for s in declared)
 
 
 def client_change_allowed(slug: str, data, keys: tuple = ("client_id",)) -> bool:

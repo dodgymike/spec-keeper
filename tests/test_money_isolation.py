@@ -519,7 +519,11 @@ _NON_MONEY_BLUEPRINTS = frozenset({
 #: by ``_assert_every_own_time_route_denies`` below plus tests/test_timers_api.py
 #: (own rows only; others' only with billing). Adding a name here is a security
 #: decision: it needs the security gate.
-_OWN_TIME_BLUEPRINTS = frozenset({"timers"})
+#: BILLING-5 "reports": a report without billing is the caller's OWN tracked
+#: time only (no money, no status, no per-person grouping, see
+#: tests/test_reports_api.py); with billing it is everything. Same gate as
+#: "timers", so it is listed here rather than behind the billing-only guard.
+_OWN_TIME_BLUEPRINTS = frozenset({"timers", "reports"})
 #: BILLING-3: the rate routes (blueprint "rates", ``guard_money_blueprint``).
 _RATE_RULES = frozenset({
     "/api/v1/projects/<slug>/rates",
@@ -528,7 +532,11 @@ _RATE_RULES = frozenset({
 #: The only money-word routes allowed without ``<slug>``: they serve the
 #: verified caller's own data and nothing else (``GET /me/timer``: the caller's
 #: one running timer, H9). Exact: the structural walk fails on any drift.
-_SLUGLESS_OWN_TIME_RULES = frozenset({"/api/v1/me/timer", "/api/v1/me/timer/stop"})
+#: BILLING-5 ``GET /reports``: the caller's own tracked time across their
+#: memberships, or with money only for projects ``helpers.declare_money_projects``
+#: verified billing on (every one of them).
+_SLUGLESS_OWN_TIME_RULES = frozenset({"/api/v1/me/timer", "/api/v1/me/timer/stop",
+                                      "/api/v1/reports"})
 #: EVERY route the own-time blueprints may carry, exactly. A route added to a
 #: listed blueprint inherits "any human member, no billing", so it must be added
 #: here on purpose, and that edit needs the security gate (a billing route
@@ -540,6 +548,9 @@ _OWN_TIME_RULES = frozenset({
     "/api/v1/projects/<slug>/time-entries",
     "/api/v1/projects/<slug>/time-entries/<entry_id>",
     "/api/v1/projects/<slug>/time-entries/<entry_id>/stop",
+    # BILLING-5
+    "/api/v1/projects/<slug>/reports",
+    "/api/v1/reports",
 })
 
 
@@ -771,6 +782,12 @@ _FIELD_ALLOW_LIST = {
     "RateIn.rate_kind", "RateIn.amount_minor_per_hour",
     "ClientRateIn.rate_kind", "ClientRateIn.amount_minor_per_hour",
     "RateQuery.rate_kind", "ClientRateQuery.rate_kind",
+    # BILLING-5 reports: tracked seconds a caller WITHOUT billing receives only
+    # for their own time (the route forces the person filter to the verified
+    # sub, tests/test_reports_api.py), and everyone's only with billing on
+    # every project the report covers. Every other report time or money field
+    # is marked and stripped.
+    "ReportRowOut.tracked_seconds", "ReportTotalsOut.tracked_seconds",
 }
 
 

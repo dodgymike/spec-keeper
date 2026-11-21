@@ -4526,3 +4526,54 @@ entries and intervals reference, plus tasks with an open slice overlapping the r
   (`report.REPORTED_STATUSES`), matching the Postgres enum. Postgres step 2 uses a positive `IN` of the reported
   statuses, so `ix_tasks_claim` serves it as index ranges.
 - The 422 `ReportTooLarge` message no longer says every task is read.
+
+## 2026-11-21 — BILLING-5: the reports API prices closed, attributed slices in shared code; staff get their own tracked time (task 01cc80db-531e-4674-99c5-d713ffb3ef45)
+
+Routes `GET /projects/{slug}/reports` and `GET /reports` (`app/blueprints/reports.py`); money in `app/billing.py`, over
+`report_tuples` (BILLING-4) and `list_rates` (BILLING-2). Applies H6, H7, H8 and the 3a39d3a6 decision of 2026-11-21.
+Sharpens `BOARDS_DEEPDIVE.md` §8.2.
+
+- **Gate: the own-time guard, not the billing guard.** Staff must see their own seconds, which the billing-only
+  `guard_money_blueprint` would 404. So `reports` is an own-time blueprint (verified sub, `spec-humans`, a membership,
+  no admin bypass, the missing-project 404), and the view then decides per project: with billing
+  (`helpers.project_money_visible`, the same cached answer the dump-time strip uses) everyone's time, status and money;
+  without, `principal_sub` forced to the caller and `include={"tracked"}`, and asking for `status` or
+  `group_by=principal` is 403 (the membership is already proven, so the 403 hides nothing). Consequence: open local
+  mode answers 401 (no person), like every time route.
+- **Cross-project money needs a declaration.** The 4410e910 marker strips every slug-less dump. Rather than an
+  unmarked schema (a field-tripwire exception), `helpers.declare_money_projects(slugs)` lets a slug-less route name
+  the projects it aggregates; money then needs billing on EVERY one, and nothing declared still strips. `/reports`
+  covers the projects the caller holds billing on if there is one, else every membership in the own view. One mixed
+  view per request was rejected: rows grouped by client would mix priced and unpriced projects.
+- **Money rules.** Rate lookups are in memory: one `list_rates(project=)` plus one `list_rates(client_id=)` per
+  attached client in use, per project, instead of one `resolve_rate` per slice. `resolve_rate` returns the first hit
+  whatever its currency, and 3a39d3a6 decided a rate in another currency is skipped and the chain continues; with no
+  match the money is 0 and the row is flagged `no_rate`. A status kind with no rate at all is H7's default 0 and is
+  NOT flagged (status billing is off by default). Both kinds are split at every rate change inside a slice: the
+  deep-dive's "an entry is priced at its start" relied on a 12 h cap that is now 7 days (0a1b557d). Half-even once per
+  (row, currency); totals from the exact sums. Rows carry `amounts` (one entry per currency) rather than the sketch's
+  single `amount_minor` + `currency`, because a project or task grouping can span clients in different currencies.
+- **Not priced:** open slices (provisional, BILLING-4's contract); a slice whose effective client is not attached to
+  the project now, or that has no client (`unattributed`: never billed, shown under or re-cascaded to a client). This
+  is the interim reading of the pending human decision d851eae2. Terminal-status time is never reported, so never
+  priced: built to the pending decision 8fe06c93, which BILLING-4/061273c8 already implement.
+- **Limits, never a truncated report.** The shared `report.Budget` (20,000 source items, one per request; the
+  route also charges it every row of its own reads: clients, epics, rates, members), 10,000 rows, 20 projects
+  (counted on the membership list before any per-project read), a 5.8 MB ENVELOPE (`billing.envelope_bytes`: the
+  body measured as an ASCII-escaped JSON string, because Lambda embeds it as one and a quote-heavy label doubles;
+  reliability-reviewer and performance-reviewer showed a 4.5 MB raw-body cap reaching an 8.7 MB envelope, a Lambda
+  5xx) and a 10 s wall-clock deadline (checked between projects and before pricing and the dump, so the 15 s Lambda
+  timeout's code-less 5xx is not the failure mode) all give `422 code=report_too_large`; a dedicated handler keeps
+  the string `code`. A per-person `report#` rate limit (`REPORT_RATELIMIT_MAX`/`_WINDOW_S`, default 30/60 s,
+  window clamped to >= 1) on the SEC-DOS-2 store, fail-open, no admin exemption. Projects of a cross-project report
+  are read one after another, not in a thread pool: at ~0.29 vCPU the botocore client CPU, not network wait,
+  dominates (performance-reviewer), so a pool buys little. A project deleted mid-request is left out of
+  `projects`. Money is summed as integer `seconds x minor-per-hour` and divided by 3600 only in the one rounding
+  (31 % less pricing CPU, identical output).
+- **`include=agent` is 422.** H8 sets the agent rate to 0 and there is no agent time source yet (TELEM); a column
+  that is always 0 would read as "no agent work".
+- **CSV is rendered from the dumped JSON**, so it can hold no key the money strip removed; text cells starting with
+  `= + - @` or a control character get a leading apostrophe (CSV injection). No total line: totals are exact sums and
+  live in the JSON.
+- **Measured after launch, not here:** the `{"report_event":"served",...}` log line carries duration, rows, source
+  items and bytes; `ConsumedCapacity` needs storage changes and a metric filter (follow-up).
