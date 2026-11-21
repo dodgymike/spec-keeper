@@ -12273,3 +12273,150 @@ preflight required it; merge, not rebase). Code only: not merged, not deployed. 
 - **Skipped gate, justified:** performance-reviewer on a42fe447 — a comment and one doc sentence, no runtime change.
 - **Stacking.** Tasks 2-4 were moved (rebased) onto my own task-1 commits after its gate fixes and after the main
   merge; never rebased onto `main` (the merges carry main in). Merge order: 1 → 2 → 3 → 4.
+
+## 2026-11-21 — deploy-coordinator: production wave 24 — `main` @ `09d3ee4` → API Lambda, then SPA
+
+**Authorisation.** The user's standing instruction ("merge and deploy when ready"), relayed by the orchestrator.
+Scope: the app Lambda only (`-target=aws_lambda_function.app`), then the SPA. The reaper and
+`aws_cognito_user_group.clients` stay excluded. Pinned to `09d3ee4802c72652169fd460b00dd70908406e93` while the
+integrator kept merging.
+
+**What shipped (`6ff4a9f..09d3ee4`).**
+- TELEM-1/2/3: `POST /projects/{slug}/agent-runs` and `/agent-runs/batch` (agents only), the billing-only
+  `GET /projects/{slug}/model-prices`, and the CLIs `flask model-prices-add` and `flask reap-agent-runs`. New DynamoDB
+  item kinds `RUN#`, `RUNIDX#` and `PRICES`/`MPRICE#`. **New routes.**
+- ACCESS-6: client-scoped reads in storage. `CLIENT_ALLOWED_ENDPOINTS` is unchanged, so client principals still get
+  404 on every data route.
+- Delete hardening: the DynamoDB `delete_project` fence and guarded writes, streamed deletes, and botocore timeouts
+  and retries (2 s connect, 5 s read, 3 attempts in total). These are code constants (`app/storage/dynamo.py`
+  `_BOTO_*`), not env, and they satisfy TELEM-2's deploy prerequisite `380c033c` (via `8c8c563d`).
+- In the SPA: CLIENT-8 (effective client), BOARDUI-9 (client override editor and the `?client=` board filter), and
+  BOARDUI-11..14 (create and edit tasks and epics, move between epics, reorder).
+- The SPRINTS and CC_PLUGIN design docs.
+- OpenAPI went from **77 → 80 paths**.
+- The wave 23 record (`0ec4edf`, branch `deploy/wave-23-6ff4a9f`) is **not** in `09d3ee4`. It is still waiting for
+  the integrator.
+
+**Index, table and migration assessment: no production step.**
+- `git diff 6ff4a9f..09d3ee4 -- infra/` is empty.
+- TELEM uses only the existing GSIs. The `RUNIDX#` pointer carries GSI1 (`P#<slug>#RUNTASK#<task|none>`), GSI4
+  (`P#<slug>#FEED#RUN`) and the sparse GSI2 (`P#<slug>#RUNOPEN`). The `RUN#` item carries no GSI attribute.
+  `PRICES`/`MPRICE#` is a base-table partition. There is no new table.
+- The two new migrations, `o13agentruns` and `o15modelprices`, are Postgres alembic only. Production runs on
+  DynamoDB and needs no backfill: the item kinds are new.
+- `requirements*`, `scripts/build_lambda.sh` and `ui/package*.json` are unchanged.
+
+**Pre-state.**
+- api `tY6uAq0xcQh4/Jh49LvUVcGyaekcPmMlHn3SPlW+xfo=` (wave 22, 11:26:12Z)
+- presignup `1lmLEtD5+jVp5TywXDtl+Ei2aZdRqGgo6df+8OBjO0U=` (LastModified 2026-11-15)
+- reaper schedule `DISABLED`
+- the groups `spec-admins`, `spec-writers`, `spec-readers` and `spec-humans` (precedence 100, no role, **2
+  members**; wave 22 recorded 0). There is no `spec-clients`.
+- live SPA `index-4S7iJfNr.js` + `index-BXAriEJw.css`, `index.html` ETag `f9bc1624…`
+
+**Build.** `scripts/build_lambda.sh` gave `Je3jpZHZPtwJ1Op7fvn76rnJpTzZg5m9fmBq0SEIzKc=` (32,544,973 bytes). A second
+build into a separate `BUILD_DIR` was byte-identical (`cmp`), and the duplicate was deleted. The zip contains
+`app/blueprints/telemetry.py`, `app/blueprints/model_prices.py`, `app/storage/agent_runs.py` and
+`app/storage/model_prices.py`.
+
+**Terraform.**
+- **Full plan** (`-var lambda_zip_path=<this worktree>/build/lambda.zip`, `-detailed-exitcode` 2):
+  `1 to add, 2 to change, 0 to destroy`. That is exactly the allowed set:
+  - the app `source_code_hash` `tY6uAq0x…` → `Je3jpZHZ…`, plus the cosmetic `filename` (deploy-w22 → deploy-w24).
+    **No env change**, so no botocore config lives in env, as expected.
+  - the known reaper drift `DISABLED -> ENABLED`, **excluded**
+  - `aws_cognito_user_group.clients` `+ create`, **excluded, not applied**
+- Presignup (`archive_file` id `f3e84ec8…`, unchanged), `invite_pepper` and `aws_cognito_user_group.humans` showed
+  refresh/read lines only.
+- `terraform plan -target=aws_lambda_function.app -out=wave24.tfplan`: `0 to add, 1 to change, 0 to destroy`.
+- `terraform apply wave24.tfplan` at 23:24:33Z: `Apply complete! Resources: 0 added, 1 changed, 0 destroyed` (35 s,
+  `LastModified` 23:25:12Z).
+- **Hash reconciliation: none needed.** The api read back as `Je3jpZHZ…` (`Active`/`Successful`), equal to the local
+  zip.
+- **Unchanged after the apply:**
+  - presignup is still `1lmLEtD5…`
+  - the reaper is still `DISABLED`
+  - `spec-clients` still does not exist
+  - `spec-humans` is unchanged (precedence 100, no role, 2 members, same LastModifiedDate)
+- **Post-apply plan:** `-detailed-exitcode` 2, `1 to add, 1 to change, 0 to destroy`. Those are exactly the two
+  excluded items. The app Lambda is clean.
+
+**SEC-DEPLOY-SMOKE (`https://api.spec.elasticninja.com`), run after the apply:**
+- `/readyz` **200**
+- `/openapi.json` **200**, valid JSON, **80** paths. The new paths `/projects/{slug}/agent-runs`,
+  `/projects/{slug}/agent-runs/batch` and `/projects/{slug}/model-prices` are present.
+- `/api/v1/projects` with no token **401**
+- `/api/v1/projects` with an agent token **200**
+
+There was no 5xx.
+
+**Wave-specific checks** (as `aws-infra`: admin, an agent principal, no billing). Throwaway project
+`deploy-smoke-w24-1969`, created 201:
+1. Epic `SMK` **201**. Task **201**. `PATCH` `{"epic_key":"SMK","position":5}` **200**, and a re-`GET` shows both.
+   `DELETE` the task **204**, then `GET` **404**.
+2. `POST /projects/<p>/agent-runs` (minimal `agent-run/1`, `seq` 1, `running`, `task_id` null): **201**,
+   `applied:true`, `prompt_stored:false`.
+3. The same `seq` reposted: **200** `applied:false`, with the stored `seq` 1 and `running`.
+4. `GET /projects/<p>/model-prices` with no billing: **404**, the missing-project body, the same shape as a
+   nonexistent slug.
+5. `DELETE` the project **204**, then `GET` **404** (and `/tasks` **404**).
+- A **read-only** consistent `Query` found **0** items on `PK=P#deploy-smoke-w24-1969`. It also found 0 on GSI1
+  `P#…#RUNTASK#none`, 0 on GSI2 `P#…#RUNOPEN` and 0 on GSI4 `P#…#FEED#RUN`. The run and its pointer went with the
+  partition.
+- **CloudWatch** on `spec-server-dev-api` since 23:24Z:
+  - **0** events matching each of `ERROR`, `Traceback`, `Task timed out`, ` 500 `, ` 503 `, `WARNING` and
+    `RuntimeError`
+  - an `AWS/Lambda Errors` sum of **0**
+- A CORS preflight (`PATCH` `/projects/x/tasks/y` with `authorization,content-type,if-match`) from
+  `https://spec.elasticninja.com` returned 204 with that origin, `PATCH` and `if-match` allowed. The CSP
+  `connect-src` still lists the API origin.
+- Not exercised: the client-principal 404 under ACCESS-6. There is no `spec-clients` group and no client token in
+  production.
+
+**SPA (after the Lambda).**
+- **Install and test.** `.env.production` (gitignored) was copied from the main checkout, then `npm ci` (the
+  `@rolldown/binding-linux-x64-gnu` binding was present). vitest passed **860/860** (46 files), then `npm run build`.
+- **Output.**
+  - `index-_AmtX7QO.js`: 492,510 bytes, md5 `e5669672…`
+  - `index-B1mvjNfi.css`: 109,704 bytes, md5 `7c36b509…`
+  - `index.html`: md5 `98416fcb…`. Its diff against the live one is the two asset references only.
+  - The bundle contains the board-editing UI: "New task" (3), "New epic" (4), "Move to epic" (2).
+- **Upload** to `spec-server-dev-ui-6yj1xt`:
+  - The JS and CSS went first (`public,max-age=31536000,immutable`, `text/javascript`/`text/css`). Their S3 ETags
+    equal the local md5.
+  - Then `index.html` (`public,max-age=0,must-revalidate`, `text/html;charset=utf-8`; ETag = md5).
+  - There were no deletes, so the previous `index-4S7iJfNr.js` still returns 200.
+- **Invalidation.** CloudFront `E6FJO53ANOBX0` invalidation `I9OQEDQZ55NCBC6CAIVMHJ3XB0` (`/`, `/index.html`) is
+  **Completed**.
+- **Served.** Both `spec.elasticninja.com` and the raw distribution hostname serve `index-_AmtX7QO.js` on `/`,
+  `/boards`, `/projects/x`, `/projects/x/reports` and `/time` (all 200). The served JS is byte-identical to the build
+  on both hosts.
+- **Rollback, if needed:** put back an `index.html` referencing `index-4S7iJfNr.js` + `index-BXAriEJw.css` (both
+  still in the bucket), then invalidate `/` and `/index.html`. Lambda rollback: `update-function-code` with a wave-22
+  build (`tY6uAq0x…`, i.e. `main` @ `a3b0b89`/`6ff4a9f`).
+
+**Data.** No production data was written outside the API. The smoke project, epic, task and agent run were created
+and deleted through the API. The direct AWS calls were read-only (Lambda/scheduler config, Cognito
+`list-groups`/`list-users-in-group`, DynamoDB `Query` COUNT, CloudWatch), apart from the S3 uploads and the
+invalidation. Cloudflare was not touched.
+
+**Lease.** `deploy:prod` **fence 46**. `GET /locks` was empty beforehand. Acquired at 23:20:10Z, TTL 1800 granted;
+the holder is the token's `sub`. The heartbeat (renew every 540 s) ran under `setsid`. Its first renew was 200 at
+23:29:19Z. Released after this record.
+
+**Credential deviation (previously authorised, see 2026-08-15):** there is no `spec-server-infra` profile on this
+box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT_ID` in `.env` before any mutation.
+
+**Still open:**
+- The production model-price table is empty: `flask model-prices-add` has not been run against production. Until it
+  is, runs cannot be costed.
+- `flask reap-agent-runs` is not scheduled.
+- `REPORT_RATELIMIT_*` Terraform wiring.
+- The reaper enable decision.
+- `spec-clients` (`aece19bb`). Opening `CLIENT_ALLOWED_ENDPOINTS` for ACCESS-6 reads is a separate change.
+- Scheduling `flask reap-timers` (`36240253`).
+- The `deleted_tasks` / `TGONE#` backfill.
+- Integrating the wave 23 record branch.
+
+**Branch.** `deploy/wave-24-09d3ee4`, worktree `/mnt/sdb4/claude-tmp/worktrees/deploy-w24_wt`, base `main` @
+`09d3ee4`.
