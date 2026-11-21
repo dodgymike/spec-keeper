@@ -11195,3 +11195,21 @@ spec-keeper also posted the 6f8752fc and 3a39d3a6 decision notes as plain notes:
   bound method behind as an instance attribute, which shadows later class-level patches. The test now patches the
   class. Other tests patch other methods on the instance the same way; that is pre-existing and not changed here.
   The test-only fix was re-verified by all five gates (see the completion note).
+
+## 2026-11-21 — feature-runner (wave 14, storage lane C): stack rebased once onto `main` @ `5cd82b1`
+
+- **What.** The lane C stack (`882c4b7` → `9229e6a` → `427d699` on `98fbcb7`) was rebased ONCE onto `main` @ `5cd82b1`
+  (BILLING-2 with migration `n8rates`, and the clear-pin change 90788b5e). New shas: `d8afe25` (0a1b557d) → `a898431`
+  (faffc225 + 9be0e876) → `6e973d7` (061273c8). One commit per task.
+- **Conflicts.** None textual. BILLING-2's rates methods and the clear-pin edits in `update_task`/`update_epic` are
+  intact, and every resolution was mechanical, so the data and reliability hunk re-checks were not triggered.
+- **Migration.** `n9deletedtasks` was re-parented onto `n8rates` in the faffc225 commit: `down_revision`, the docstring
+  `Revises:` line and the rollback `alembic stamp n8rates` line. The DECISIONS "two alembic heads" bullet now records
+  this. The chain is `m7clientmembers` → `n8rates` → `n9deletedtasks`, a single head.
+- **Tests.** Full suite on `6e973d7`, both backends (`TEST_BACKENDS=postgres,dynamodb`, DynamoDB Local `-inMemory
+  -sharedDb` on 127.0.0.1, per-run database, `--rm`, temp under /mnt/sdb4): **3723 passed, 329 skipped, 0 failed**.
+  That includes `test_migrations_single_head.py` and the n9 downgrade-then-upgrade round trip
+  (`test_deleted_tasks.py::test_migration_upgrade_downgrade_and_matches_model`).
+- **Gate.** reviewer verified the rebase: APPROVE. Nothing on `main` is reverted (the removed-line sets are identical to
+  the pre-rebase stack's), the migration chain is linear, and each commit holds one task. Its range-diff showed only
+  the migration and DECISIONS delta in the faffc225 commit.
