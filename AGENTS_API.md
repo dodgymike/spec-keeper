@@ -281,7 +281,9 @@ route MUST be guarded, or `tests/test_money_isolation.py` fails:
   project and is returned before validation, so there is no 422 either. `API_KEYS` mode is denied
   (404). Open local mode (auth off) is allowed. The isolation flag being off does not relax this.
   A storage failure during the check is a 503 (DynamoDB) or 500 (Postgres), never an allow.
-- No money, time, report or portal route exists yet. (The `clients` blueprint is declared non-money, and its `portal_settings`, `show_hours` and `show_amounts` response fields carry the `money_field` marker, so they are absent from `GET /projects/{slug}/clients` for callers without billing.) The `SPEC.md` export (markdown and
+- The rate routes (`/projects/{slug}/rates` and `/projects/{slug}/clients/{client_id}/rates`,
+  BILLING-3, blueprint `rates`) are money routes behind `guard_money_blueprint`; see "Rates (billing
+  only)" below. No report or portal route exists yet. (The `clients` blueprint is declared non-money, and its `portal_settings`, `show_hours` and `show_amounts` response fields carry the `money_field` marker, so they are absent from `GET /projects/{slug}/clients` for callers without billing.) The `SPEC.md` export (markdown and
   `?format=json`), `/events`, `/changes`, `/changes/head` and `/notes` carry no membership or billing
   data, and a JSON import that carries rate or time-entry keys stores none of them. The `billing` flag in the members list is
   membership metadata, visible only to global admins and managers of that project, and is needed to
@@ -456,6 +458,79 @@ curl -s -X PATCH $B/projects/lookhere/tasks/LH-7 -H 'Content-Type: application/j
 curl -s -X PATCH $B/projects/lookhere/tasks/LH-7 -H 'Content-Type: application/json' -d '{"client_id":null}'
 # -> 200 {..., "client_id":null, "effective_client_id":"<uuid>"}   (inherited again)
 # Unknown / unattached / malformed: 422 {"message":"Client not found."}, nothing written
+```
+
+### Rates (billing only)
+
+Hourly rates for billing (BILLING-3; decisions H6-H8, `BOARDS_DEEPDIVE.md` §8.1). **Agents never
+reach these routes**: they need billing on the URL's project, which needs the `spec-humans` marker
+(7dd9ba19). This recipe is for the people and the dashboard that drive them.
+
+- **Routes.** `GET /projects/{slug}/rates` (the project's own project, epic and task rates; query
+  `scope_type` project|epic|task, `scope_id`, which needs `scope_type`, `rate_kind`, `limit` 1-1000
+  default 200, `offset`), `POST /projects/{slug}/rates` 201, `GET
+  /projects/{slug}/clients/{client_id}/rates` (`rate_kind`, `limit`, `offset`), and `POST
+  /projects/{slug}/clients/{client_id}/rates` 201. Lists are bare arrays with `X-Has-More`,
+  `X-Total-Count` and `Link`: follow `Link`. Rows are in one history order: scope type, scope id,
+  kind, then `effective_from`, `created_at`, `public_id`.
+- **Who.** Billing on the URL's project (a human whose membership is `manager` or `billing: true`;
+  `read` groups for a GET, `write` for a POST, else 403 from the group gate). Everyone else, a bare
+  `spec-admins` and every agent included, gets the missing-project 404, byte-identical. It comes
+  before the body is parsed and before any rate, scope or currency is read, so no 422 (not even the
+  currency one) ever answers a caller without billing. A client rate prices that client's work on
+  every project it is attached to, so the client routes also need the client attached to the
+  URL's project AND billing on EVERY project it is attached to. Otherwise they answer `404 Client not
+  found.`, the same body as an unknown or malformed id. A client attached to no project has no rate
+  route.
+- **Insert-only, effective-dated, audited (H6).** There is no PATCH or DELETE. To change a rate,
+  POST a new one. `effective_from` defaults to now (a rate is never retroactive). An explicit past
+  value is a back-dated correction, and the audit log records it as such. Every create writes
+  exactly one audit entry in the same transaction, with the verified caller's `sub` as the actor.
+  Open local mode has no identity, so a create there is a 422.
+- **Fields.** `rate_kind` is `tracked`, `agent` or `status:<task status>`. `amount_minor_per_hour`
+  is a JSON integer from 0 to 1000000000000, in minor units (pence for GBP). A float, a string or a
+  boolean is a 422. `currency` must equal the currency of the client the scope bills to (the task's
+  client, else its epic's, else the project's; for a client rate, the client's own). A mismatch is
+  `422 Rate currency must be the client's currency.`, and a scope with no client is `422 This scope
+  has no client, so a rate on it has no currency. ...`. The currency is checked only when the rate
+  is written. `effective_from` must be timezone-aware, in the years 2000-2999. An unknown key is a
+  422. Set a client rate on the client route: `scope_type: client` on `POST .../rates` is a 422.
+- **Errors.** 404 `Epic not found.` / `Task not found.` for an unknown or malformed scope id. 404
+  `Project '<slug>' not found.` for a `project` scope whose `scope_id` is not this project's
+  `public_id`. 503 when the rate was not saved (storage kept conflicting, or its audit entry was
+  refused). Nothing is written then, so retry, ideally with the same key.
+- **`Idempotency-Key` on both POSTs.** The key is at most 255 bytes (else 422) and is scoped to you
+  and the scope. The record is written in the rate's own transaction (under the URL's project), so a
+  retry after a lost response replays the original `201` instead of adding a second rate. Of two
+  concurrent same-key creates, one inserts and the other replays it. **A replay omits
+  `rate_kind`, `amount_minor_per_hour` and `currency`** (replay bodies never store money,
+  b25d80dc). Re-read the list for them. The same key with a different body still replays the first
+  body.
+- **Money fields.** `rate_kind`, `amount_minor_per_hour` and `currency` are `x-money` on `RateOut`.
+- **Not here.** Which rate prices a given slice of time (resolution, the most specific scope wins:
+  task, then epic, then project, then client) is BILLING-5's, together with decision 3a39d3a6: a
+  rate whose currency does not match the priced work's client is skipped.
+
+```bash
+# A manager of lookhere (billing) sets the project's tracked rate, 95.00 GBP/h:
+curl -s -X POST $B/projects/lookhere/rates -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: rate-2026-11-21-01' \
+  -d '{"scope_type":"project","scope_id":"<project public_id>","rate_kind":"tracked",
+       "amount_minor_per_hour":9500,"currency":"GBP"}'
+# -> 201 {"public_id":"<uuid>","scope_type":"project","scope_id":"<project public_id>",
+#         "rate_kind":"tracked","amount_minor_per_hour":9500,"currency":"GBP",
+#         "effective_from":"...","created_by_sub":"<your sub>","created_at":"..."}
+# The same request again (same key): 201 with the same public_id, no rate_kind/amount/currency.
+# A task rate from 1 December, and a client-wide fallback:
+curl -s -X POST $B/projects/lookhere/rates -H 'Content-Type: application/json' \
+  -d '{"scope_type":"task","scope_id":"<task public_id>","rate_kind":"tracked",
+       "amount_minor_per_hour":12000,"currency":"GBP","effective_from":"2026-12-01T00:00:00Z"}'
+curl -s -X POST $B/projects/lookhere/clients/<client uuid>/rates -H 'Content-Type: application/json' \
+  -d '{"rate_kind":"tracked","amount_minor_per_hour":8000,"currency":"GBP"}'
+# History:
+curl -s "$B/projects/lookhere/rates?scope_type=task&scope_id=<task public_id>"
+curl -s "$B/projects/lookhere/clients/<client uuid>/rates"
+# Without billing (a global admin, any agent, staff): 404 {"message":"Project 'lookhere' not found."}
 ```
 
 ### Authenticating to the deployed server
@@ -1606,7 +1681,8 @@ after a timeout replays the original response: the same task, the same number, o
 does not answer `200` as a re-acquire. A replayed body is the response AS ORIGINALLY SERIALIZED, so a field added
 to the task since then (e.g. `status_entered_at`/`status_seconds`) can be absent from it: read new
 fields with `.get`. A replay never carries a money-marked (`x-money`) field, even for the original
-caller, on all four guarded routes (claim-next, reservations, lock acquire, timer). The first
+caller, on all five guarded routes (claim-next, reservations, lock acquire, timer, rate create;
+see "Rates (billing only)", where the replay omits the amount, kind and currency). The first
 response keeps the normal per-caller strip. Read money fields with a GET on the resource. Send the retry *after* the first attempt has failed or timed
 out, not in parallel with it. On DynamoDB, a timeout that lands inside a reservation can leave a gap
 in that namespace's sequence. It never produces a duplicate number.

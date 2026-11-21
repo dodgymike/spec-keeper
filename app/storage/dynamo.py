@@ -5926,10 +5926,26 @@ class DynamoBackend:
         return meta, self._effective_for(slug, task)
 
     def create_rate(self, data: dict, *, actor_sub: str,
-                    slug: str | None = None) -> RateDTO:
+                    slug: str | None = None, idempotency_key=None,
+                    idempotency_slug: str | None = None,
+                    serialize=None) -> IdempotentOutcome:
         clean = RT.validate_new(data)
         AU.require_actor(actor_sub)
         scope_type, scope_id = clean["scope_type"], clean["scope_id"]
+        idem_slug = endpoint = None
+        if idempotency_key:
+            # BILLING-3: replay before any scope or currency read, as Postgres.
+            idem_slug = RT.idem_slug(scope_type, slug, idempotency_slug)
+            T.require_slug(idem_slug)
+            if self._get(K.pk(idem_slug), K.project_sk(), consistent=True) is None:
+                raise NotFound(RT.not_found_message(RT.SCOPE_PROJECT, idem_slug))
+            endpoint = RT.create_idem_endpoint(actor_sub, scope_type, scope_id)
+            stored = self._lookup_idem(idem_slug, endpoint, idempotency_key,
+                                       consistent=True)
+            if stored is not None:
+                return IdempotentOutcome(replay_body=stored["response_json"],
+                                         replay_status=int(stored["status_code"]))
+        keyed = idem_slug is not None and serialize is not None
         for attempt in range(self._RATE_TXN_ATTEMPTS):
             # Re-read and rebuild everything per attempt (ACCESS-2 rule 1).
             if scope_type == RT.SCOPE_CLIENT:
@@ -5997,14 +6013,45 @@ class DynamoBackend:
                 {"Put": {"TableName": self.table_name,
                          "Item": _serialize_for_txn(item),
                          "ConditionExpression": "attribute_not_exists(PK)"}},
-                self._audit_put(entry, **audit_scope),  # LAST (ACCESS-2)
             ]
+            idem_pid_check = False
+            if keyed and scope_type == RT.SCOPE_CLIENT:
+                # The record goes under the URL project's partition: pin that
+                # project's META (as Postgres's FK does), so a record is never
+                # written under a deleted or re-created slug.
+                meta = self._get(K.pk(idem_slug), K.project_sk(), consistent=True)
+                if meta is None:
+                    raise NotFound(RT.not_found_message(RT.SCOPE_PROJECT, idem_slug))
+                actions.append({"ConditionCheck": {
+                    "TableName": self.table_name,
+                    "Key": {"PK": _ser.serialize(K.pk(idem_slug)),
+                            "SK": _ser.serialize(K.project_sk())},
+                    "ConditionExpression": "attribute_exists(PK) AND public_id = :pid",
+                    "ExpressionAttributeValues": {
+                        ":pid": _ser.serialize(meta.get("public_id"))}}})
+                idem_pid_check = True
+            idem_index = len(actions)
+            if keyed:
+                # In the SAME transaction, BEFORE the audit Put (BILLING-2's
+                # obligation); the main record's index is fixed.
+                actions += self._idem_put_actions(idem_slug, endpoint,
+                                                  idempotency_key, serialize(dto), 201)
+            actions.append(self._audit_put(entry, **audit_scope))  # LAST (ACCESS-2)
             try:
                 self._transact_raw(actions)
-                return dto
+                return IdempotentOutcome(result=dto)
             except Conflict as exc:
+                if keyed:
+                    # A same-key create committed first: replay it, never 503.
+                    replay = self._idem_replay_after_cancel(
+                        idem_slug, endpoint, idempotency_key, exc, index=idem_index)
+                    if replay is not None:
+                        return replay
                 codes = [(r or {}).get("Code") for r in
                          (getattr(exc, "cancellation_reasons", None) or [])]
+                if idem_pid_check and len(codes) > 2 and codes[2] == "ConditionalCheckFailed":
+                    raise NotFound(RT.not_found_message(
+                        RT.SCOPE_PROJECT, idem_slug)) from None
                 if codes[:1] == ["ConditionalCheckFailed"]:
                     # The OWNER (project META / client META) went away between
                     # the read and the write: the same message Postgres gives

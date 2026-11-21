@@ -35,6 +35,7 @@ from .models import (Priority, RelationKind, TaskStatus, LeaseState,  # noqa: F4
 from .storage.base import RESERVE_SEED_MAX
 from .storage.changelog import CHANGELOG_NAMESPACE
 from .storage.locks import LOCK_FENCE_NAMESPACE
+from .storage.rates import MAX_AMOUNT_MINOR_PER_HOUR
 
 # RES-1 P1-B: reservations share the SAME ``counters``/audit keyspace as the
 # server's OWN internal counters (the resource-lease fence, the change-log
@@ -421,6 +422,69 @@ class RateOut(BillingGatedSchema):
     created_by_sub = fields.Str(dump_only=True, metadata={
         "description": "Verified user id (Cognito sub) of the manager who set it."})
     created_at = fields.DateTime(dump_only=True)
+
+
+_RATE_KIND_DOC = ("tracked (people's timers), agent (agent run time), or "
+                  "status:<task status> (time a task spends in that status).")
+_RATE_AMOUNT_DOC = ("Integer minor units of `currency` per hour (pence for GBP), "
+                    f"0 to {MAX_AMOUNT_MINOR_PER_HOUR}. A JSON integer: a float, a string or a "
+                    "boolean is a 422.")
+_RATE_CURRENCY_DOC = ("ISO 4217 code. Must equal the currency of the client this "
+                      "scope bills to (422 otherwise, and 422 when the scope has no "
+                      "client yet).")
+_RATE_EFFECTIVE_DOC = ("Optional timezone-aware time the rate takes effect from (years "
+                       "2000-2999). Default: now. A past value is a back-dated "
+                       "correction, recorded as such in the audit log; it never "
+                       "rewrites an older rate.")
+
+
+class _RateFieldsIn(Schema):
+    """Fields every new rate carries. ``unknown=RAISE`` (the default) stays: an
+    unknown key is a 422."""
+    rate_kind = fields.Str(required=True, validate=validate.Length(min=1, max=64),
+                           metadata={"description": _RATE_KIND_DOC})
+    amount_minor_per_hour = fields.Int(
+        required=True, strict=True, validate=validate.Range(min=0, max=MAX_AMOUNT_MINOR_PER_HOUR),
+        metadata={"description": _RATE_AMOUNT_DOC})
+    currency = fields.Str(required=True, validate=validate.Regexp(r"^[A-Z]{3}$"),
+                          metadata={"description": _RATE_CURRENCY_DOC})
+    effective_from = fields.AwareDateTime(metadata={"description": _RATE_EFFECTIVE_DOC})
+
+
+class RateIn(_RateFieldsIn):
+    """A new project, epic or task rate (BILLING-3). Insert-only: to change a
+    rate, POST a new one. Client rates use ``/projects/{slug}/clients/{id}/rates``."""
+    scope_type = fields.Str(required=True, validate=validate.OneOf(
+        ["project", "epic", "task"],
+        error="scope_type must be project, epic or task here; set a client rate "
+              "on /projects/{{slug}}/clients/{{client_id}}/rates."),
+        metadata={"description": "project, epic or task."})
+    scope_id = fields.Str(required=True, validate=validate.Length(min=1, max=64), metadata={
+        "description": "The public_id of this project (scope_type project), or of one of "
+                       "its epics or tasks. Unknown, malformed or another project's: 404."})
+
+
+class ClientRateIn(_RateFieldsIn):
+    """A new client rate (BILLING-3): the fallback for every project, epic and
+    task of every project the client is attached to."""
+
+
+class RateQuery(Schema):
+    scope_type = fields.Str(validate=validate.OneOf(["project", "epic", "task"]), metadata={
+        "description": "Only rates set on this kind of scope."})
+    scope_id = fields.Str(validate=validate.Length(min=1, max=64), metadata={
+        "description": "Only rates set on this scope (a public_id). Needs scope_type."})
+    rate_kind = fields.Str(validate=validate.Length(min=1, max=64), metadata={
+        "description": "Only rates of this kind."})
+    limit = fields.Int(load_default=200, validate=validate.Range(min=1, max=1000))
+    offset = fields.Int(load_default=0, validate=validate.Range(min=0))
+
+
+class ClientRateQuery(Schema):
+    rate_kind = fields.Str(validate=validate.Length(min=1, max=64), metadata={
+        "description": "Only rates of this kind."})
+    limit = fields.Int(load_default=200, validate=validate.Range(min=1, max=1000))
+    offset = fields.Int(load_default=0, validate=validate.Range(min=0))
 
 
 # --------------------------------------------------------------------------- #

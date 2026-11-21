@@ -258,7 +258,7 @@ def _create(app, scope_type, scope_id, *, slug="demo", kind="tracked", amount=10
         data["effective_from"] = eff
     with app.app_context():
         return app.storage.create_rate(data, actor_sub=actor,
-                                       slug=None if scope_type == "client" else slug)
+                                       slug=None if scope_type == "client" else slug).result
 
 
 def _audit(app, rate, *, client_id=None):

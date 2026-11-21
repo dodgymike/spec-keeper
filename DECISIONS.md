@@ -4400,3 +4400,31 @@ deliberate pin, so a later project/epic client change would then move that work.
   returns it), so a filtered list reads META once and `EPIC#` at most once. Postgres joins an aliased epic (not a
   correlated subquery per row: ~15x cheaper at 2k tasks, data-reviewer's EXPLAIN) and takes the project hop from the
   `project` row the request loaded, the same row `_task_client_ids` displays.
+
+## 2026-11-21 — BILLING-3: rate routes live under the project URL, client rates included; keyed creates record in the rate's own transaction (task 448906d0-3c27-46db-bc2f-c49fc43d51a2)
+
+Routes over BILLING-2's storage: `GET/POST /projects/{slug}/rates` and `GET/POST
+/projects/{slug}/clients/{client_id}/rates`, blueprint `rates`, behind `guard_money_blueprint`. Under H1, H6 and
+7dd9ba19, and the BILLING-2 entry of 2026-11-20.
+
+- **Client rates are reached through a project URL, not `/clients/{id}/rates`.** The money guard decides billing on the
+  URL's `<slug>`, and a slug-less money route fails closed for everyone. So a client rate needs the client attached
+  to the URL's project AND billing (same `perm`) on EVERY project it is attached to. This is checked in a second
+  `before_request` hook, still before the body is parsed. Every denial is `404 Client not found.` (the currency-change
+  precedent, a2/8f18886d). A client attached to no project has no rate route; it prices nothing anyway.
+- **No fence against a concurrent attach, unlike the currency change.** A rate written while another project is being
+  attached reaches the same end state as the rate landing just before the attach, and the attacher (a billing
+  holder on that project) accepted the client's rates. The currency change needs a fence because it changes what the
+  new project's existing rates mean; a new rate does not.
+- **Idempotency.** `create_rate` gained `idempotency_key`, `idempotency_slug` and `serialize`, and now returns
+  `IdempotentOutcome`, as `reserve_number` does. The record is written in the rate's own transaction: on Postgres
+  `store_idempotent` runs before `_audit_add`; on DynamoDB its Puts go before the audit Put, which stays last. The
+  record lives under ONE project, the URL's. For a client rate the DynamoDB write also pins that project's META
+  `public_id`, as Postgres's FK does, so it never lands under a deleted or re-created slug. The endpoint label is
+  `rates.create_idem_endpoint(sub, scope_type, scope_id)`, hashed: a key reused by another person or on another scope
+  takes a real write. The lookup runs after field validation and before any scope or currency read. A loser of the
+  same-key race replays the winner (never a 503). The replay body is stored through `withhold_money`, so it carries
+  no `rate_kind`, amount or currency. The body is not fingerprinted: a different body with a used key replays the
+  first, as on every other guarded route.
+- **Resolution is not exposed.** BILLING-3's acceptance is list and create, so decision 3a39d3a6 (skip a rate whose
+  currency does not match the priced work's client) is left to BILLING-5, which prices.
