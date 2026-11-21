@@ -27,6 +27,8 @@
  *
  * New task (BOARDUI-11): a writer gets a "New task" button that opens
  * `NewTaskDialog` (`POST .../tasks`), preselecting the board's epic filter.
+ * Edit (BOARDUI-12): the same writer gets "Edit" in the task modal
+ * (`TaskEditPanel`, `PATCH .../tasks/{id}` with `If-Match`).
  *
  * `isWriterUser` only hides the controls; the server enforces every write.
  * Everything from the server renders as React text nodes: no inline styles,
@@ -37,14 +39,14 @@ import type { DragEvent, KeyboardEvent, ReactNode } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import { ApiError, getProject, getTask, listEpics, listProjects, listTasks } from "../api/client";
 import { isClientId, setEpicClient, setProjectClient, setTaskClient } from "../api/clients";
-import { completeTask, createTask, releaseTask, setTaskStatus, type TaskCreateBody } from "../api/tasksWrite";
+import { completeTask, createTask, patchTask, releaseTask, setTaskStatus, type TaskCreateBody, type TaskPatchBody } from "../api/tasksWrite";
 import type { Epic, Project, Task } from "../api/types";
 import { useAuth } from "../auth/AuthContext";
 import { isWriterUser } from "../auth/session";
 import { Badge } from "../components/Badge";
 import { Card } from "../components/Card";
 import { StatusBoard, type StatusCardExtras, type StatusColumnExtras } from "../components/StatusBoard";
-import { TaskDetailModal } from "../components/TaskDetailModal";
+import { TaskDetailModal, type TaskEdit } from "../components/TaskDetailModal";
 import { useClientNames } from "../hooks/useClientNames";
 import { useRateAccess } from "../hooks/useRateAccess";
 import { ClientOverrideEditor } from "../components/ClientOverrideEditor";
@@ -74,6 +76,7 @@ import { mergeLoadedTasks, optimisticTask, runMoveOps, settleFailedMove, type Mo
 import { myTimerStore, timerControlFor } from "../lib/myTimer";
 import { BOARD_COLUMNS, NO_EPIC_PARAM, filterTasksForEpic, type BoardColumnId } from "../lib/epicBoard";
 import { TASK_PARAM, parseTaskParam } from "../lib/taskDetail";
+import { knownOwners } from "../lib/taskEdit";
 import { RECONCILE_SKEW_MS, findCreatedTask, knownComponents, reconcileQuery, type TaskWriteRecovery } from "../lib/taskForm";
 import "./BoardsPage.css";
 
@@ -737,6 +740,34 @@ export function BoardsPage() {
     },
     [refresh],
   );
+  // --- edit (BOARDUI-12) -----------------------------------------------------
+  const components = useMemo(() => knownComponents(tasks), [tasks]);
+  const owners = useMemo(() => knownOwners(tasks), [tasks]);
+  const taskEdit = useMemo<TaskEdit | undefined>(
+    () =>
+      canWrite
+        ? {
+            save: async (task: Task, patch: TaskPatchBody) => {
+              const updated = await patchTask(slug, task, patch);
+              replaceTask(updated);
+              // A new epic can move it out of the `?client=` filter.
+              if (clientParam && patch.epic_key !== undefined) refresh();
+              return updated;
+            },
+            onRecovery: onNewTaskRecovery,
+            billing: rateAccess === "billing" ? true : rateAccess === "denied" ? false : null,
+            components,
+            owners,
+            takeOverHint: "To take it over, use Move to… on its card.",
+            // A re-read or a recovered save: the card follows (and may have left the `?client=` filter).
+            onFresh: (task: Task) => {
+              replaceTask(task);
+              if (clientParam) refresh();
+            },
+          }
+        : undefined,
+    [canWrite, slug, replaceTask, clientParam, refresh, onNewTaskRecovery, rateAccess, components, owners],
+  );
   const boardEpicKey = epicParam !== null && epics.some((e) => e.key === epicParam) ? epicParam : "";
 
   return (
@@ -848,7 +879,7 @@ export function BoardsPage() {
           project={project}
           clientNames={clientNames}
           billing={rateAccess === "billing" ? true : rateAccess === "denied" ? false : null}
-          components={knownComponents(tasks)}
+          components={components}
           initialEpicKey={boardEpicKey}
           create={createOnBoard}
           reconcile={reconcileOnBoard}
@@ -882,6 +913,7 @@ export function BoardsPage() {
           clientNames={clientNames}
           clientEdit={taskClientEdit}
           clientEditLocked={clientsLocked}
+          edit={taskEdit}
           onClose={closeTask}
           actions={(() => {
             const task = tasks.find((t) => t.public_id === openTaskId);

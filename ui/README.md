@@ -186,6 +186,8 @@ URL so it survives reload and can be shared:
   client" on a task without one. Nobody can edit a client on this page: the
   editor and the client filter are on the Boards view (BOARDUI-9, see "Clients
   on the board" under "Boards view").
+- **Edit** (BOARDUI-12): a writer gets "Edit" in the task modal, as on the
+  Boards view (see "Edit a task" under "Boards view").
 - **New task** (BOARDUI-11): a writer gets a "New task" button in the header,
   which opens the same form as on the Boards view (see "New task" under
   "Boards view"). The Epic starts as the selected epic. The new task joins the
@@ -370,6 +372,58 @@ Created column), in the server's default `backlog` section, with no owner.
 - Sprints are not built yet. When the server takes a task's `sprint_key`
   (SPRINT-5), it joins `TaskDraft`, `validateTaskDraft` and `buildCreateBody` in
   `src/lib/taskForm.ts`, and a select after Epic in `TaskFormFields`.
+
+Edit a task (BOARDUI-12). The same writer gets "Edit" beside Close in the task
+modal, here and on the project page, once the full record has loaded (never from
+the list row, whose version can be older). Edit swaps the modal's fields for a
+form, `TaskEditPanel` (`src/components/TaskEditPanel.tsx`, logic in
+`src/lib/taskEdit.ts`): Title, Description, Epic, Priority, Component (the
+`TaskFormFields` of "New task") and Owner ("Agent or person who owns this
+task", with the project's current owners as suggestions; empty means no owner).
+- "Review changes" lists every changed field, old → new ("No priority", "No
+  component", "No owner", "No epic"; a description as "Edited, N characters"
+  or "Cleared"), and what it causes:
+  - an epic that changes the task's client: "Its client changes from Acme to
+    Bolt. Time already logged on this task moves too, in reports and billing."
+    Without billing it adds "You don't have billing access on this project, so
+    this save will be refused" (the server's rule, decision cb325a28); while
+    billing is unknown, "This needs billing access". A task with its own client
+    keeps it wherever it moves, and the Epic hint appears only when the epic
+    changes;
+  - an owner: "Assigns the task to bob. Until it is done, only bob or a project
+    manager can change it. This starts no lease and does not notify bob." (plus
+    "<old owner> is not told to stop."), and "No loaded task is owned by bob.
+    Check the spelling." for a name no loaded task has (the page may hold a
+    filtered or capped list); clearing it
+    "Unassigns the task. An agent working on it is not told to stop."
+  Nothing is written before "Save changes"; "No changes to review." when
+  nothing changed.
+- Save sends `PATCH .../tasks/{id}` with **only the changed fields** (compared
+  trimmed, so an untouched value stored with spaces is never rewritten) and
+  `If-Match` from the version Edit was pressed on. Cleared optional fields are
+  sent as `null`, never `""`. It never sends `agent`: the PATCH is
+  ownership-guarded, and claiming to be the holder would walk past the guard. A
+  task someone holds says so up front: "Held by agent-7. Only agent-7 or a
+  project manager can save changes. To take it over, use Move to… on its
+  card." (on the project page, "move it on the Boards view"); its 409
+  `lease_not_held` reads "An agent holds this task".
+- A 412 re-reads the task and keeps only your edits: every field you did not
+  touch takes the fresh value, so a concurrent change is never sent back as its
+  old value (`rebaseDraft`). You review and save again against the new version.
+  A lost answer re-reads too, and counts as saved when the record already holds
+  your changes; if it does not, the message says the changes "are not on the
+  task yet" (a late write would make the next Save a 412). If the re-read itself
+  fails, the message says so and asks you to reopen the task. A re-read or recovered save updates the board's card too.
+- Errors use the same copy as "New task" (`taskWriteFailure`): the edge
+  firewall's 403 keeps your edits and asks you to edit and retry; the billing
+  403 marks the Epic; a 404 says the task or the epic is gone; a permission 403
+  leaves only "Close editor" and makes the page read-only, and so does losing
+  write access elsewhere on the page while the editor is open.
+- Escape backs out one step (review → form → "Discard your changes to this
+  task?" → view) and never reaches the dialog. While editing, Close is hidden,
+  and a backdrop click or another close request asks the same question. On
+  Save, the modal shows the result, announces "Changes saved." (cleared once
+  the record moves on) and puts focus back on Edit.
 
 Clients on the board (BOARDUI-9). Setting, changing or clearing which client
 work is for needs billing on the project (a `manager`, or a member with

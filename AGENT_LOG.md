@@ -11897,3 +11897,49 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
 - **Follow-ups (spec-keeper):** server `Idempotency-Key` on task create; length cap on `q`; escape LIKE metacharacters
   in `q` on Postgres; a machine-readable `code` on the billing 403; `ClientOverrideEditor`'s same StrictMode `mounted`
   bug (BOARDUI-9); 401 re-sign-in keeping a draft; shared primary-button style and dialog tokens.
+
+## 2026-11-21 — feature-runner: BOARDUI-12 Edit mode in the task modal (806e1c92)
+
+- **Task:** BOARDUI-12 (`806e1c92-1813-416a-bb7e-999672bd425b`): a writer edits title, description, priority, owner,
+  component and epic in the task modal (Boards view and project page), PATCH with `If-Match`. UI only; no server
+  change. Branch `agent/boardui-12-task-edit-mode-806e1c92`, worktree `/mnt/sdb4/claude-tmp/worktrees/fr-boardedit2_wt`,
+  **stacked on BOARDUI-11 `0e50153`** (itself on BOARDUI-9 `b31710f`). Not merged or deployed.
+- **Files:** new `ui/src/components/TaskEditPanel.tsx`/`.css`, `ui/src/lib/taskEdit.ts`/`.test.ts`; changed
+  `TaskDetailModal.tsx`/`.css`/`.test.tsx` (Edit, edit mode), `TaskFormFields.tsx` (edit-mode Epic hint),
+  `ui/src/lib/taskForm.ts` (owner 422 mapping, edit 404 copy), `BoardsPage.tsx`, `ProjectDetailPage.tsx`, `ui/README.md`.
+- **Design points:** Edit → form → "Review changes" (old → new plus consequences) → "Save changes": PATCH of only the
+  changed fields (trimmed comparison) with `If-Match` from the version Edit was pressed on. Never sends `agent` (the
+  ownership guard decides; asserting the holder would bypass it). A 412 or lost answer re-reads and keeps only the
+  user's edits (`rebaseDraft`), so a concurrent change to an untouched field is never undone. An epic move that changes
+  the effective client says so (and that billing is needed) before Save. Setting an owner says it locks other writers
+  out until done; an unknown owner name gets a spelling check. Sprint hook named (`sprint_key`) in `taskEdit.ts`.
+- **Tests:** in `ui/`, vitest 42 files, **824 passed**; `npm run typecheck` clean; `npm run build` OK. Browser (harness
+  `/mnt/sdb4/claude-tmp/fr-boardedit-browser`, BE-2 dists `-be2`): `run.sh be2` **46/46** on the production bundle and
+  **46/46** on the StrictMode development bundle; on the same build `run.sh be1` 58/58 and `run.sh auth` **9/9**
+  (signed-in writer sees Edit, reader does not). The harness caught one real bug before review: after a 412 the
+  original draft sent a concurrently changed description back as its old value (fixed by `rebaseDraft`). Not driven in
+  the browser: losing write access elsewhere on the page while the editor is open (nothing else on the page can 403
+  while the modal is up in the mock); the code path is the `withdrawn` prop.
+- **Implementer, test-engineer and documentation roles:** done by feature-runner (UI-only). reviewer, security and
+  ui-reviewer ran concurrently. No storage change: no data-reviewer or reliability-reviewer.
+- **Gates (on `6e3f1dc`):** reviewer APPROVE (P2s: trimmed comparison in `buildPatch`; owner 422 not marked; board
+  card stale after a recovered save; take-over copy wrong on the project page; edit 404 copy; all fixed in the final
+  commit). security APPROVE (P2s: read-only state when the page withdraws `edit`; trimmed comparison; both fixed).
+  ui-reviewer CHANGES-REQUESTED: P1 the 412 copy claimed a reload that failed; P1 owner assignment locks out
+  non-managers without saying so; P1 free-text owner needs suggestions and a spelling check, hint for people too; P1
+  held note wrong on the project page; P1 same-length description edits read "N → N characters"; plus a copy table
+  (empty-value labels, billing-false wording, epic hint only when the epic changes, stale "Changes saved.", review
+  group described by its list). All applied in the final commit. Not taken: dropping `role="alert"` on the focused
+  message (kept consistent with BOARDUI-9/11, which the same gate approved) and disabling Review after a 409 (a
+  manager can still save).
+- **Re-verification of `427d459`:** security APPROVE and ui-reviewer APPROVE, each with P2s (the owner spelling check
+  could be false on a filtered or capped list → "No loaded task is owned by …"; the reconcile copy overclaimed "nothing
+  was saved" → "not on the task yet"; the `withdrawn` effect skipped a save in flight → it now re-runs on every phase
+  change). reviewer CHANGES-REQUESTED: P1 the BOARDUI-12 README rewrite had silently deleted BOARDUI-9's "Clients on the
+  board" section (a slice that ran to the next heading); restored verbatim from `6e3f1dc`, and the README diff against
+  `6e3f1dc` now touches only BOARDUI-12 text. All of these, plus an owner-422 unit test, are in the final commit. Final
+  re-verification by all three gates is recorded in the task's completion note.
+- **Consumer surface:** `ui/README.md`, section "### Boards view" (existing): added the paragraph "Edit a task
+  (BOARDUI-12). The same writer gets "Edit" beside Close in the task modal…" with its five bullets, after "New task
+  (BOARDUI-11)". Section "### Project detail view" (existing): added the bullet "**Edit** (BOARDUI-12): a writer gets
+  "Edit" in the task modal…".

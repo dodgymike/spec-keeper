@@ -29,6 +29,12 @@ export interface TaskFormFieldsProps {
   components: ReadonlyArray<string>;
   /** While a write runs: nothing can be changed, but focus stays where it is. */
   readOnly: boolean;
+  /**
+   * BOARDUI-12 edit mode: the task's current epic and its own client override.
+   * The billing hint then shows only when the epic CHANGES and that changes
+   * which client the task bills to (a task with its own client keeps it).
+   */
+  edit?: { epicKey: string; ownClient: string | null };
 }
 
 /** Focus one control by field name (the first invalid one after a failed submit). */
@@ -43,7 +49,7 @@ export interface TaskFormFieldsHandle {
  * `aria-invalid`. Sprints (SPRINT-5's `sprint_key`) will be a select after Epic.
  */
 export const TaskFormFields = forwardRef<TaskFormFieldsHandle, TaskFormFieldsProps>(function TaskFormFields(
-  { idPrefix, draft, onChange, errors, epics, project, clientNames, billing, components, readOnly },
+  { idPrefix, draft, onChange, errors, epics, project, clientNames, billing, components, readOnly, edit },
   ref,
 ) {
   const refs = useRef<Partial<Record<TaskField, HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement | null>>>({});
@@ -61,7 +67,8 @@ export const TaskFormFields = forwardRef<TaskFormFieldsHandle, TaskFormFieldsPro
     ) : null;
 
   const epic = draft.epicKey === "" ? null : epics.find((e) => e.key === draft.epicKey) ?? null;
-  const elsewhere = epicBillsElsewhere(epic, project);
+  const moved = edit !== undefined && draft.epicKey !== edit.epicKey;
+  const elsewhere = edit === undefined ? epicBillsElsewhere(epic, project) : moved && edit.ownClient === null ? epicBillsElsewhere(epic, project) : null;
   const sortedEpics = [...epics].sort((a, b) => a.key.localeCompare(b.key));
 
   return (
@@ -144,7 +151,11 @@ export const TaskFormFields = forwardRef<TaskFormFieldsHandle, TaskFormFieldsPro
           {elsewhere !== null && epic && (
             <p className="task-form__hint" id={hintId("epicKey")}>
               Tasks in {epic.key} bill to {clientName(elsewhere, clientNames)}, not to this project's client.
-              {billing === true ? "" : " Adding one needs billing access on this project (manager or billing member)."}
+              {billing === true
+                ? ""
+                : edit
+                  ? " Moving it there needs billing access on this project (manager or billing member)."
+                  : " Adding one needs billing access on this project (manager or billing member)."}
             </p>
           )}
           {error("epicKey")}

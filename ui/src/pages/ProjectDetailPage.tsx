@@ -6,10 +6,11 @@ import type { Epic, Project, Task } from "../api/types";
 import { Badge } from "../components/Badge";
 import { Card } from "../components/Card";
 import { StatusBoard, describeLease } from "../components/StatusBoard";
-import { TaskDetailModal } from "../components/TaskDetailModal";
+import { TaskDetailModal, type TaskEdit } from "../components/TaskDetailModal";
 import { NewTaskDialog } from "../components/NewTaskDialog";
-import { createTask, type TaskCreateBody } from "../api/tasksWrite";
+import { createTask, patchTask, type TaskCreateBody, type TaskPatchBody } from "../api/tasksWrite";
 import { isWriterUser } from "../auth/session";
+import { knownOwners } from "../lib/taskEdit";
 import { RECONCILE_SKEW_MS, findCreatedTask, knownComponents, reconcileQuery, type TaskWriteRecovery } from "../lib/taskForm";
 import { formatRelativeTime, useLiveRefresh } from "../hooks/useLiveRefresh";
 import { useRateAccess } from "../hooks/useRateAccess";
@@ -329,6 +330,38 @@ export function ProjectDetailPage() {
     },
     [refresh],
   );
+  // --- edit (BOARDUI-12) -----------------------------------------------------
+  const replaceHere = useCallback(
+    (task: Task) =>
+      setState((prev) =>
+        prev.status === "ready" && prev.project.slug === slug
+          ? { ...prev, tasks: prev.tasks.map((t) => (t.public_id === task.public_id ? task : t)) }
+          : prev,
+      ),
+    [slug],
+  );
+  const components = useMemo(() => knownComponents(readyTasks ?? []), [readyTasks]);
+  const owners = useMemo(() => knownOwners(readyTasks ?? []), [readyTasks]);
+  const taskEdit = useMemo<TaskEdit | undefined>(
+    () =>
+      canWrite
+        ? {
+            save: async (task: Task, patch: TaskPatchBody) => {
+              const updated = await patchTask(slug, task, patch);
+              replaceHere(updated);
+              return updated;
+            },
+            onRecovery: onNewTaskRecovery,
+            billing: rateAccess === "billing" ? true : rateAccess === "denied" ? false : null,
+            components,
+            owners,
+            // This page has no Move to…: taking over is a move on the Boards view.
+            takeOverHint: "To take it over, move it on the Boards view.",
+            onFresh: (task: Task) => replaceHere(task),
+          }
+        : undefined,
+    [canWrite, slug, onNewTaskRecovery, rateAccess, components, owners, replaceHere],
+  );
   const pageEpicKey =
     state.status === "ready" && selectedEpic !== null && state.epics.some((e) => e.key === selectedEpic) ? selectedEpic : "";
 
@@ -464,7 +497,7 @@ export function ProjectDetailPage() {
           project={state.project}
           clientNames={clientNames}
           billing={rateAccess === "billing" ? true : rateAccess === "denied" ? false : null}
-          components={knownComponents(state.tasks)}
+          components={components}
           initialEpicKey={pageEpicKey}
           create={createHere}
           reconcile={reconcileHere}
@@ -486,6 +519,7 @@ export function ProjectDetailPage() {
           epics={state.status === "ready" ? state.epics : []}
           project={state.status === "ready" ? state.project : null}
           clientNames={clientNames}
+          edit={taskEdit}
           onClose={closeTask}
         />
       )}

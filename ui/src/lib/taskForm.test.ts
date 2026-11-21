@@ -150,6 +150,12 @@ describe("taskWriteFailure", () => {
 });
 
 describe("fieldErrorsOf", () => {
+  it("marks the edit mode's Owner from a 422 (with our copy)", () => {
+    expect(fieldErrorsOf({ errors: { json: { owner: ["Shorter than minimum length 1."] } } })).toEqual({
+      owner: "The server refused this value. Change it and try again.",
+    });
+  });
+
   it("ignores bodies without the smorest error shape", () => {
     expect(fieldErrorsOf(undefined)).toEqual({});
     expect(fieldErrorsOf({ errors: "x" })).toEqual({});

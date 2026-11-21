@@ -170,14 +170,18 @@ export type TaskWriteRecovery =
   /** Sign in again. */
   | "sign_in";
 
+/** A 422's field errors: the form's fields, plus the edit mode's Owner (BOARDUI-12). */
+export type ServerFieldErrors = FieldErrors & { owner?: string };
+
 export interface TaskWriteFailure {
   kind: TaskWriteFailureKind;
   message: string;
   recovery: TaskWriteRecovery;
-  fields: FieldErrors;
+  fields: ServerFieldErrors;
 }
 
-const SERVER_FIELDS: ReadonlyMap<string, TaskField> = new Map([
+const SERVER_FIELDS: ReadonlyMap<string, TaskField | "owner"> = new Map<string, TaskField | "owner">([
+  ["owner", "owner"],
   ["title", "title"],
   ["description", "description"],
   ["epic_key", "epicKey"],
@@ -190,8 +194,8 @@ const SERVER_FIELDS: ReadonlyMap<string, TaskField> = new Map([
  * OUR message: the server's text is never shown. A field the form does not have
  * is ignored here (the summary message still says the server refused it).
  */
-export function fieldErrorsOf(body: unknown): FieldErrors {
-  const errors: FieldErrors = {};
+export function fieldErrorsOf(body: unknown): ServerFieldErrors {
+  const errors: ServerFieldErrors = {};
   if (typeof body !== "object" || body === null) return errors;
   const json = (body as { errors?: { json?: unknown } }).errors?.json;
   if (typeof json !== "object" || json === null) return errors;
@@ -208,7 +212,7 @@ export function fieldErrorsOf(body: unknown): FieldErrors {
  */
 export function taskWriteFailure(err: unknown, action: "created" | "saved"): TaskWriteFailure {
   const none = action === "created" ? "Nothing was created." : "Nothing was saved.";
-  const fail = (kind: TaskWriteFailureKind, message: string, recovery: TaskWriteRecovery, fields: FieldErrors = {}) => ({
+  const fail = (kind: TaskWriteFailureKind, message: string, recovery: TaskWriteRecovery, fields: ServerFieldErrors = {}) => ({
     kind,
     message,
     recovery,
@@ -244,7 +248,9 @@ export function taskWriteFailure(err: unknown, action: "created" | "saved"): Tas
   if (err instanceof TaskNotFoundError) {
     return fail(
       "gone",
-      `The project or the chosen epic no longer exists. The epic list has been reloaded: check the epic and try again. ${none}`,
+      action === "created"
+        ? `The project or the chosen epic no longer exists. The epic list has been reloaded: check the epic and try again. ${none}`
+        : `This task, or the epic you chose, no longer exists or you can't see it. The epic list has been reloaded. ${none}`,
       "reload_epics",
     );
   }
