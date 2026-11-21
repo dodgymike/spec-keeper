@@ -15,7 +15,15 @@
  * (`recoverFromMoveError`). The board never retries a 409 or 412.
  *
  * URL: `?epic=<key>|__none__`, `?q=<text>`, `?closed=1`, `?task=<public_id>`
- * (opens the task detail modal).
+ * (opens the task detail modal), `?client=<client public_id>` (BOARDUI-9:
+ * only tasks whose EFFECTIVE client is that client, filtered by the server,
+ * `GET .../tasks?client=`; any reader may use it).
+ *
+ * Client overrides (BOARDUI-9): a caller who holds billing on the project
+ * (`useRateAccess`, as BILLING-7) and may write gets a "Client settings"
+ * panel (the project's and each epic's override) and a Change client control
+ * in the task modal. Everyone else sees the clients read-only. The server
+ * enforces billing on every one of these writes.
  *
  * `isWriterUser` only hides the controls; the server enforces every write.
  * Everything from the server renders as React text nodes: no inline styles,
@@ -25,6 +33,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import type { DragEvent, KeyboardEvent, ReactNode } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import { ApiError, getProject, getTask, listEpics, listProjects, listTasks } from "../api/client";
+import { isClientId, setEpicClient, setProjectClient, setTaskClient } from "../api/clients";
 import { completeTask, releaseTask, setTaskStatus } from "../api/tasksWrite";
 import type { Epic, Project, Task } from "../api/types";
 import { useAuth } from "../auth/AuthContext";
@@ -34,7 +43,17 @@ import { Card } from "../components/Card";
 import { StatusBoard, type StatusCardExtras, type StatusColumnExtras } from "../components/StatusBoard";
 import { TaskDetailModal } from "../components/TaskDetailModal";
 import { useClientNames } from "../hooks/useClientNames";
-import { anyClient } from "../lib/clientCascade";
+import { useRateAccess } from "../hooks/useRateAccess";
+import { ClientOverrideEditor } from "../components/ClientOverrideEditor";
+import {
+  anyClient,
+  clientName,
+  describeClientSource,
+  epicClient,
+  projectClient,
+  type ClientNames,
+} from "../lib/clientCascade";
+import type { OverrideRecovery } from "../lib/clientOverride";
 import { TimerButton } from "../components/TimerButton";
 import { formatRelativeTime, useLiveRefresh } from "../hooks/useLiveRefresh";
 import { useMyTimer } from "../hooks/useMyTimer";
@@ -61,6 +80,23 @@ const AUTO_REFRESH_MS = 30_000;
 
 /** Longest search we keep; also caps a `?q=` prefilled from a crafted link. */
 const QUERY_MAX = 200;
+
+/** The board's client filter (BOARDUI-9): an effective-client `public_id`. */
+export const CLIENT_PARAM = "client";
+
+/**
+ * True when a load for (`slug`, `client`) may MERGE into `prev` (same project
+ * AND same `?client=`). Otherwise it is a new board: show loading, then replace
+ * the tasks wholesale, so a filtered list never merges into an unfiltered one
+ * or the other way round.
+ */
+export function sameBoard(
+  prev: { status: string; project?: { slug: string }; client?: string | null },
+  slug: string,
+  client: string | null,
+): boolean {
+  return prev.status === "ready" && prev.project?.slug === slug && prev.client === client;
+}
 
 /** The drag payload type: the task's public_id, never shown or pasted anywhere. */
 const DRAG_TYPE = "application/x-spec-task";
@@ -204,7 +240,15 @@ export function BoardsProjectList({ projects }: { projects: ReadonlyArray<Projec
 type BoardState =
   | { status: "loading" }
   | { status: "error"; notFound: boolean }
-  | { status: "ready"; project: Project; epics: Epic[]; tasks: Task[]; refreshFailed: boolean };
+  | {
+      status: "ready";
+      project: Project;
+      epics: Epic[];
+      tasks: Task[];
+      refreshFailed: boolean;
+      /** The `?client=` the tasks were loaded for (null: all tasks). */
+      client: string | null;
+    };
 
 interface PendingMove {
   /** The task as it was when the move was asked for: its `version` is what the writes send. */
@@ -251,6 +295,16 @@ export function BoardsPage() {
   const showClosed = searchParams.get("closed") === "1";
   const rawTaskParam = searchParams.get(TASK_PARAM);
   const openTaskId = parseTaskParam(rawTaskParam);
+  // `?client=`: only a canonical (lower-case uuid) id is sent; anything else is dropped from the URL.
+  const rawClientParam = searchParams.get(CLIENT_PARAM);
+  const clientParam = isClientId(rawClientParam) ? rawClientParam : null;
+  // BOARDUI-9: client overrides are offered only to a billing holder who may write.
+  // Readers who could never edit are not probed at all.
+  const rateAccess = useRateAccess(slug, canWrite);
+  // A 403 from any client write means no billing here after all: every editor stops offering Change.
+  const [clientsLocked, setClientsLocked] = useState(false);
+  useEffect(() => setClientsLocked(false), [slug]);
+  const canEditClients = canWrite && rateAccess === "billing";
 
   const updateParams = useCallback(
     (mutate: (params: URLSearchParams) => void) => {
@@ -269,21 +323,28 @@ export function BoardsPage() {
   useEffect(() => {
     if (rawTaskParam !== null && openTaskId === null) updateParams((p) => p.delete(TASK_PARAM));
   }, [rawTaskParam, openTaskId, updateParams]);
+  useEffect(() => {
+    if (rawClientParam !== null && clientParam === null) updateParams((p) => p.delete(CLIENT_PARAM));
+  }, [rawClientParam, clientParam, updateParams]);
 
   // Load and background-refresh. A card with a write in flight, or with a
   // newer local version, keeps its local copy (`mergeLoadedTasks`).
   useEffect(() => {
     let cancelled = false;
-    setState((prev) => (prev.status === "ready" && prev.project.slug === slug ? prev : { status: "loading" }));
-    Promise.all([getProject(slug), listEpics(slug), listTasks(slug, { limit: TASK_FETCH_LIMIT })]).then(
+    // A different project, or a different `?client=`, is a new board: never show the old tasks under the new filter.
+    const same = (prev: BoardState) => sameBoard(prev, slug, clientParam);
+    setState((prev) => (same(prev) ? prev : { status: "loading" }));
+    const taskQuery = clientParam ? { limit: TASK_FETCH_LIMIT, client: clientParam } : { limit: TASK_FETCH_LIMIT };
+    Promise.all([getProject(slug), listEpics(slug), listTasks(slug, taskQuery)]).then(
       ([project, epics, tasks]) => {
         if (cancelled) return;
         setState((prev) => ({
           status: "ready",
           project,
           epics,
-          tasks: prev.status === "ready" && prev.project.slug === slug ? mergeLoadedTasks(prev.tasks, tasks, busyRef.current) : tasks,
+          tasks: same(prev) && prev.status === "ready" ? mergeLoadedTasks(prev.tasks, tasks, busyRef.current) : tasks,
           refreshFailed: false,
+          client: clientParam,
         }));
         markUpdated();
         refreshMyTimer();
@@ -291,7 +352,7 @@ export function BoardsPage() {
       (error: unknown) => {
         if (cancelled) return;
         setState((prev) =>
-          prev.status === "ready" && prev.project.slug === slug
+          same(prev)
             ? { ...prev, refreshFailed: true }
             : { status: "error", notFound: error instanceof ApiError && error.status === 404 },
         );
@@ -301,7 +362,7 @@ export function BoardsPage() {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [slug, reload]);
+  }, [slug, reload, clientParam]);
 
   // Return focus to a card after it moved (it remounts in its new column) or
   // after a dialog closed.
@@ -559,11 +620,60 @@ export function BoardsPage() {
 
   const project = state.status === "ready" ? state.project : null;
   const epics = state.status === "ready" ? state.epics : [];
-  // CLIENT-8: the task modal's Client row. Names are fetched only when something here names a client.
+  // CLIENT-8: the task modal's Client row. Names are fetched only when something here names a client,
+  // a `?client=` filter is on, or the caller may set a client (BOARDUI-9: they need the list to pick from).
   const clientNames = useClientNames(
     slug,
-    state.status === "ready" && state.project.slug === slug && anyClient(state.project, state.epics, state.tasks),
+    state.status === "ready" &&
+      state.project.slug === slug &&
+      (canEditClients || clientParam !== null || anyClient(state.project, state.epics, state.tasks)),
     reload,
+  );
+
+  // BOARDUI-9: after a failed client write, re-read what may have changed.
+  const onClientRecovery = useCallback(
+    (recovery: OverrideRecovery) => {
+      if (recovery === "reload" || recovery === "reload_clients") refresh();
+      if (recovery === "no_billing") setClientsLocked(true);
+    },
+    [refresh],
+  );
+  const taskClientEdit = useMemo(
+    () =>
+      canEditClients
+        ? {
+            save: async (task: Task, next: string | null) => {
+              const updated = await setTaskClient(slug, task, next);
+              replaceTask(updated);
+              // Its effective client may have left the `?client=` filter.
+              if (clientParam) refresh();
+              return updated;
+            },
+            onRecovery: onClientRecovery,
+          }
+        : undefined,
+    [canEditClients, slug, replaceTask, clientParam, refresh, onClientRecovery],
+  );
+  const saveProjectClient = useCallback(
+    async (expected: string | null, next: string | null) => {
+      const updated = await setProjectClient(slug, expected, next);
+      setState((prev) => (prev.status === "ready" && prev.project.slug === slug ? { ...prev, project: { ...prev.project, ...updated } } : prev));
+      // Every inheriting epic and task changed client with it.
+      refresh();
+    },
+    [slug, refresh],
+  );
+  const saveEpicClient = useCallback(
+    async (key: string, expected: string | null, next: string | null) => {
+      const updated = await setEpicClient(slug, key, expected, next);
+      setState((prev) =>
+        prev.status === "ready" && prev.project.slug === slug
+          ? { ...prev, epics: prev.epics.map((e) => (e.key === key ? { ...e, ...updated } : e)) }
+          : prev,
+      );
+      refresh();
+    },
+    [slug, refresh],
   );
 
   return (
@@ -624,7 +734,28 @@ export function BoardsPage() {
             query={query}
             onEpicChange={(value) => updateParams((p) => (value ? p.set("epic", value) : p.delete("epic")))}
             onQueryChange={(value) => updateParams((p) => (value ? p.set("q", value) : p.delete("q")))}
+            clientNames={clientNames}
+            clientParam={clientParam}
+            onClientChange={(value) => updateParams((p) => (value ? p.set(CLIENT_PARAM, value) : p.delete(CLIENT_PARAM)))}
           />
+          {clientParam && (
+            <p className="boards-page__hint">
+              {clientNames.status === "ready" && !clientNames.byId.has(clientParam)
+                ? "Tasks for an unknown client (not attached to this project)."
+                : `Tasks for ${clientName(clientParam, clientNames)}, including those inheriting it from their epic or the project.`}
+            </p>
+          )}
+          {canEditClients && project && (
+            <BoardClientSettings
+              project={project}
+              epics={epics}
+              names={clientNames}
+              onSaveProject={saveProjectClient}
+              onSaveEpic={saveEpicClient}
+              onRecovery={onClientRecovery}
+              locked={clientsLocked}
+            />
+          )}
           <p className="boards-page__hint">
             {canWrite
               ? "Use a card's Move to… button, or drag the card to another column."
@@ -662,6 +793,8 @@ export function BoardsPage() {
           epics={epics}
           project={project}
           clientNames={clientNames}
+          clientEdit={taskClientEdit}
+          clientEditLocked={clientsLocked}
           onClose={closeTask}
           actions={(() => {
             const task = tasks.find((t) => t.public_id === openTaskId);
@@ -681,15 +814,61 @@ interface BoardFiltersProps {
   query: string;
   onEpicChange: (value: string) => void;
   onQueryChange: (value: string) => void;
+  /** BOARDUI-9: the project's attached clients, for the Client filter. */
+  clientNames?: ClientNames;
+  /** The validated `?client=`, or null. */
+  clientParam?: string | null;
+  onClientChange?: (value: string) => void;
 }
 
-/** Epic picker and search box; both live in the URL. Exported for render tests. */
-export function BoardFilters({ epics, epicParam, query, onEpicChange, onQueryChange }: BoardFiltersProps) {
+/**
+ * The Client filter's options: the attached clients by name (archived ones
+ * marked, since tasks may still name them), plus the current `?client=` when
+ * the list does not have it. Empty when there is nothing to offer.
+ */
+export function clientFilterOptions(names: ClientNames | undefined, clientParam: string | null): Array<{ id: string; label: string }> {
+  const options: Array<{ id: string; label: string }> = [];
+  if (names?.status === "ready") {
+    for (const id of names.byId.keys()) options.push({ id, label: clientName(id, names) });
+    options.sort((a, b) => a.label.localeCompare(b.label));
+  }
+  if (clientParam && !options.some((o) => o.id === clientParam)) {
+    options.unshift({ id: clientParam, label: names?.status === "ready" ? "Unknown client" : clientName(clientParam, names) });
+  }
+  return options;
+}
+
+/** Epic picker, client picker (when the project has clients) and search box; all live in the URL. Exported for render tests. */
+export function BoardFilters({
+  epics,
+  epicParam,
+  query,
+  onEpicChange,
+  onQueryChange,
+  clientNames,
+  clientParam = null,
+  onClientChange,
+}: BoardFiltersProps) {
   const epicId = useId();
   const queryId = useId();
+  const clientId = useId();
   const known = epicParam === null || epicParam === NO_EPIC_PARAM || epics.some((e) => e.key === epicParam);
+  const clientOptions = clientFilterOptions(clientNames, clientParam);
   return (
     <div className="boards-page__filters">
+      {onClientChange && clientOptions.length > 0 && (
+        <div className="boards-page__field">
+          <label htmlFor={clientId}>Client</label>
+          <select id={clientId} value={clientParam ?? ""} onChange={(event) => onClientChange(event.currentTarget.value)}>
+            <option value="">All clients</option>
+            {clientOptions.map((option) => (
+              <option key={option.id} value={option.id}>
+                {option.label}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
       <div className="boards-page__field">
         <label htmlFor={epicId}>Epic</label>
         <select id={epicId} value={epicParam ?? ""} onChange={(event) => onEpicChange(event.currentTarget.value)}>
@@ -715,6 +894,103 @@ export function BoardFilters({ epics, epicParam, query, onEpicChange, onQueryCha
         />
       </div>
     </div>
+  );
+}
+
+interface BoardClientSettingsProps {
+  project: Project;
+  epics: ReadonlyArray<Epic>;
+  names: ClientNames;
+  onSaveProject: (expected: string | null, next: string | null) => Promise<void>;
+  onSaveEpic: (key: string, expected: string | null, next: string | null) => Promise<void>;
+  onRecovery: (recovery: OverrideRecovery) => void;
+  /** A client write was refused for lack of billing: offer no further changes. */
+  locked?: boolean;
+}
+
+function overrideOf(row: { client_id?: string | null }): string | null {
+  return typeof row.client_id === "string" && row.client_id !== "" ? row.client_id : null;
+}
+
+/**
+ * BOARDUI-9: the project's and each epic's client override, for a billing
+ * holder only (the page decides; the server enforces). Collapsed by default so
+ * the board stays first. Exported for render tests.
+ */
+export function BoardClientSettings({
+  project,
+  epics,
+  names,
+  onSaveProject,
+  onSaveEpic,
+  onRecovery,
+  locked = false,
+}: BoardClientSettingsProps) {
+  const projectCurrent = overrideOf(project);
+  const ownClient = projectClient(project);
+  return (
+    <details className="boards-page__clients">
+      <summary className="boards-page__clients-summary">
+        Client settings · Project: {ownClient.id === null ? "No client" : clientName(ownClient.id, names)}
+      </summary>
+      <p className="boards-page__muted">
+        The client each epic&apos;s and task&apos;s time is billed to. A task without its own client inherits its
+        epic&apos;s; an epic without one inherits the project&apos;s.
+      </p>
+      {locked && (
+        <p className="boards-page__clients-locked">
+          You need billing access on this project (manager or billing member) to change clients.
+        </p>
+      )}
+      <ul className="boards-page__clients-list">
+        <li className="boards-page__clients-row">
+          <p className="boards-page__clients-name">
+            <span className="boards-page__clients-level">Project</span>{" "}
+            {ownClient.id === null ? "No client" : clientName(ownClient.id, names)}
+          </p>
+          <ClientOverrideEditor
+            subject={{ level: "project", name: project.slug }}
+            current={projectCurrent}
+            inheritedId={null}
+            names={names}
+            save={(next) => onSaveProject(projectCurrent, next)}
+            onRecovery={onRecovery}
+            locked={locked}
+          />
+        </li>
+        {epics.map((epic) => {
+          const current = overrideOf(epic);
+          const effective = epicClient(epic, project);
+          return (
+            <li className="boards-page__clients-row" key={epic.key}>
+              <p className="boards-page__clients-name">
+                <span className="boards-page__clients-level">
+                  {epic.key} – {epic.title}
+                </span>{" "}
+                {effective.id === null || effective.source === null ? (
+                  "No client"
+                ) : (
+                  <>
+                    {clientName(effective.id, names)}
+                    <span className="sr-only">, </span>
+                    <span className="boards-page__clients-source">{describeClientSource(effective.source, "epic")}</span>
+                  </>
+                )}
+              </p>
+              <ClientOverrideEditor
+                subject={{ level: "epic", name: epic.key }}
+                current={current}
+                inheritedId={ownClient.id}
+                names={names}
+                save={(next) => onSaveEpic(epic.key, current, next)}
+                onRecovery={onRecovery}
+                locked={locked}
+              />
+            </li>
+          );
+        })}
+      </ul>
+    </details>
   );
 }
 
