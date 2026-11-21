@@ -497,7 +497,8 @@ def test_no_existing_route_is_a_money_route_today(backend):
 #: This is the classification by DECLARATION; the URL word walk is the backstop
 #: for a money route added to an existing blueprint.
 #: "rates" (BILLING-3): every rate route, billing on the URL project only.
-_MONEY_BLUEPRINTS: frozenset[str] = frozenset({"rates"})
+#: "model_prices" (TELEM-3): the billing-only read of the global price table.
+_MONEY_BLUEPRINTS: frozenset[str] = frozenset({"rates", "model_prices"})
 _NON_MONEY_BLUEPRINTS = frozenset({
     # "clients" (CLIENT-3): names and currencies, no amounts. Its one money-adjacent
     # field, ProjectClientOut.portal_settings, is a schemas.money_field, stripped
@@ -533,6 +534,8 @@ _OWN_TIME_BLUEPRINTS = frozenset({"timers", "reports"})
 _RATE_RULES = frozenset({
     "/api/v1/projects/<slug>/rates",
     "/api/v1/projects/<slug>/clients/<client_id>/rates",
+    # TELEM-3: the billing-only model price table (same guard as rates).
+    "/api/v1/projects/<slug>/model-prices",
 })
 #: The only money-word routes allowed without ``<slug>``: they serve the
 #: verified caller's own data and nothing else (``GET /me/timer``: the caller's
@@ -801,6 +804,10 @@ _FIELD_ALLOW_LIST = {
     # money_field (DECISIONS.md, TELEM-1 "Visibility").
     "AgentRunIn.wall_seconds", "AgentRunIn.active_seconds",
     "AgentRunIn.human_wait_seconds", "AgentRunIn.producer_cost",
+    # TELEM-3: a price CLASS is the key '<model>|<speed>|<tier>|<context>', not
+    # an amount (the amounts and currency on ModelPriceOut are money_fields).
+    # ModelPriceQuery.price_class is the filter of the money-guarded route.
+    "ModelPriceOut.price_class", "ModelPriceQuery.price_class",
 }
 
 

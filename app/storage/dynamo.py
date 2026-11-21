@@ -56,6 +56,7 @@ from ..models import (
 )
 from . import agent_runs as AR
 from . import audit as AU
+from . import model_prices as MP
 from . import clients as CL
 from . import keys as K
 from . import locks as L
@@ -80,6 +81,7 @@ from .base import (
 from .changelog import (CHANGELOG_NAMESPACE, epic_snapshot, project_snapshot,
                         task_snapshot)
 from .dto import (
+    ModelPriceDTO,
     AgentDTO,
     AuditEntryDTO,
     ChainRunDTO,
@@ -7322,6 +7324,173 @@ class DynamoBackend:
                   "last_activity_at"):
             out[f] = _dt(out[f])
         return AR.read_view(out)
+
+    # ----- agent-run reaper (TELEM-3) ------------------------------------ #
+    def _batch_get_runs(self, slug: str, run_ids) -> dict:
+        """ConsistentRead BatchGetItem of the RUN# items, chunks of 100, with a
+        bounded retry of UnprocessedKeys. -> {run_id: item}."""
+        out = {}
+        ids = sorted(set(run_ids))
+        for i in range(0, len(ids), 100):
+            pending = [{"PK": K.pk(slug), "SK": K.run_sk(r)} for r in ids[i:i + 100]]
+            for attempt in range(5):
+                if attempt:
+                    time.sleep(random.uniform(0, min(1.0, 0.05 * 2 ** attempt)))
+                try:
+                    resp = self._resource.batch_get_item(RequestItems={
+                        self.table_name: {"Keys": pending, "ConsistentRead": True}})
+                except (ClientError, BotoCoreError) as exc:  # pragma: no cover
+                    raise BackendUnavailable(type(exc).__name__) from None
+                for it in resp.get("Responses", {}).get(self.table_name, []):
+                    out[it["run_id"]] = _pyify(it)
+                pending = (resp.get("UnprocessedKeys", {})
+                           .get(self.table_name, {}).get("Keys", []))
+                if not pending:
+                    break
+            else:
+                raise BackendUnavailable("reaper: run reads were throttled; retry.")
+        return out
+
+    def reap_agent_runs(self, slug: str, *, cutoff, limit: int = 500) -> int:
+        """Query the sparse RUNOPEN partition (pointers), read the runs
+        consistently, then for each pointer, in run-id order:
+
+        * run missing or of another project (stale): delete the pointer,
+          conditioned on the pointer's OWN project id;
+        * run terminal but still marked: ConditionCheck (still terminal, same
+          seq) + REMOVE the marker -- reconciliation, defense in depth;
+        * run open and its last_received_at before ``cutoff``: close it --
+          ``aborted``, ``source=reaped`` (a reaped run is always terminal),
+          conditioned on still open + the seq read + the project -- and REMOVE
+          the marker in the same transaction.
+
+        Every failed condition is a no-op (a racing post won). At most
+        ``limit`` closes; re-running finishes the job."""
+        meta = self._project_item(slug)
+        ppid = meta["public_id"]
+        ptrs = [_pyify(p) for p in self._query(
+            IndexName=K.GSI2,
+            KeyConditionExpression=Key("GSI2PK").eq(K.gsi2_open_runs_pk(slug)))]
+        runs = self._batch_get_runs(slug, [p["run_id"] for p in ptrs])
+        reaped = 0
+        pk = K.pk(slug)
+
+        def _order(p):
+            # Close candidates in (last_received_at, run_id) order -- the SAME
+            # order the Postgres reaper takes, so --limit picks the same runs.
+            run = runs.get(p["run_id"]) or {}
+            return (run.get("last_received_at") or "", p["run_id"])
+
+        for p in sorted(ptrs, key=_order):
+            rid, pptr = p["run_id"], p.get("project_public_id")
+            run = runs.get(rid)
+            ptr_key = {"PK": pk, "SK": K.run_index_sk(rid)}
+            try:
+                if run is None or run.get("project_public_id") != pptr or pptr != ppid:
+                    if pptr is None:
+                        cond = "attribute_not_exists(#ppid)"
+                        vals = None
+                    else:
+                        cond, vals = "#ppid = :pp", {":pp": pptr}
+                    kw = {"ExpressionAttributeValues": vals} if vals else {}
+                    self.table.delete_item(
+                        Key=ptr_key, ConditionExpression=cond,
+                        ExpressionAttributeNames={"#ppid": "project_public_id"}, **kw)
+                    continue
+                status, seq = run.get("status"), int(run["seq"])
+                remove_marker = self._pointer_gsi2(slug, ppid, rid, set_open=False)
+                if AR.is_terminal(status):
+                    self._transact_raw([
+                        {"ConditionCheck": {
+                            "TableName": self.table_name,
+                            "Key": {"PK": _ser.serialize(pk), "SK": _ser.serialize(K.run_sk(rid))},
+                            "ConditionExpression": "NOT (#status IN (:r, :b)) AND #seq = :seq",
+                            "ExpressionAttributeNames": {"#status": "status", "#seq": "seq"},
+                            "ExpressionAttributeValues": {
+                                ":r": _ser.serialize(AR.STATUS_RUNNING),
+                                ":b": _ser.serialize(AR.STATUS_BLOCKED),
+                                ":seq": _ser.serialize(seq)}}},
+                        remove_marker])
+                    continue
+                if reaped >= limit or _dt(run["last_received_at"]) >= cutoff:
+                    continue
+                ended = AR.reap_end(_dt(run["started_at"]), _dt(run.get("last_activity_at")),
+                                    _dt(run["last_received_at"]))
+                self._transact_raw([
+                    self._txn_update(
+                        {"PK": pk, "SK": K.run_sk(rid)},
+                        "SET #status = :aborted, #source = :reaped, #ended = :ended",
+                        "#status IN (:r, :b) AND #seq = :seq AND #ppid = :ppid",
+                        {"#status": "status", "#source": "source", "#ended": "ended_at",
+                         "#seq": "seq", "#ppid": "project_public_id"},
+                        {":aborted": AR.REAP_STATUS, ":reaped": AR.SOURCE_REAPED,
+                         ":ended": ended.isoformat(), ":r": AR.STATUS_RUNNING,
+                         ":b": AR.STATUS_BLOCKED, ":seq": seq, ":ppid": ppid}),
+                    remove_marker])
+                reaped += 1
+            except Conflict as exc:
+                # Only a failed CONDITION (or a transaction conflict: a post is
+                # writing that run right now) means "a racer won". A throttle or
+                # any other cancellation is a failed sweep, never a silent skip.
+                codes = [r.get("Code") for r in (getattr(exc, "cancellation_reasons", None) or [])]
+                if codes and all(c in (None, "None", _CCF, _TXN_CONFLICT) for c in codes):
+                    continue
+                raise BackendUnavailable(
+                    f"agent-run reaper transaction cancelled: {codes}") from None
+            except ClientError as exc:
+                if _is_conditional(exc):
+                    continue
+                raise BackendUnavailable(type(exc).__name__) from None
+            except BotoCoreError as exc:
+                raise BackendUnavailable(type(exc).__name__) from None
+        return reaped
+
+    # ----- model prices (TELEM-3) ---------------------------------------- #
+    @staticmethod
+    def _price_dto(it) -> ModelPriceDTO:
+        it = _pyify(it)
+        return ModelPriceDTO(
+            public_id=it["public_id"], price_class=it["price_class"], currency=it["currency"],
+            effective_from=_dt(it["effective_from"]),
+            per_mtok_minor=json.loads(it["per_mtok_minor"]),
+            per_request_minor=json.loads(it["per_request_minor"]),
+            created_by=it["created_by"], created_at=_dt(it["created_at"]))
+
+    def create_model_price(self, data: dict, *, created_by: str) -> ModelPriceDTO:
+        now = _now()
+        row = MP.validate_new(data, now=now)
+        by = MP.require_created_by(created_by)
+        item = {
+            "PK": K.PRICES_PK,
+            "SK": K.model_price_sk(row["price_class"], row["effective_from"], now,
+                                   row["public_id"]),
+            "type": "model_price", "public_id": row["public_id"],
+            "price_class": row["price_class"], "currency": row["currency"],
+            "effective_from": row["effective_from"].isoformat(),
+            "per_mtok_minor": AR.canonical_json(row["per_mtok_minor"]),
+            "per_request_minor": AR.canonical_json(row["per_request_minor"]),
+            "created_by": by, "created_at": now.isoformat(),
+        }
+        try:
+            self._put(item, condition="attribute_not_exists(PK)")
+        except ClientError as exc:
+            raise BackendUnavailable(type(exc).__name__) from None
+        return self._price_dto(item)
+
+    def list_model_prices(self, *, price_class: str | None = None) -> list:
+        rows = self._query(
+            KeyConditionExpression=Key("PK").eq(K.PRICES_PK)
+            & Key("SK").begins_with(K.model_price_prefix(price_class)),
+            ConsistentRead=True)
+        return sorted((self._price_dto(r) for r in rows), key=MP.sort_key)
+
+    def model_price_at(self, price_class: str, at):
+        rows = self._query_first(
+            1, KeyConditionExpression=Key("PK").eq(K.PRICES_PK)
+            & Key("SK").between(K.model_price_prefix(price_class),
+                                K.model_price_upto(price_class, at)),
+            ScanIndexForward=False, ConsistentRead=True)
+        return self._price_dto(rows[0]) if rows else None
 
     def export_doc(self, slug: str) -> dict:
         """Full-fidelity JSON export (PORT-8): EVERY task (keyed AND keyless) with

@@ -1542,3 +1542,32 @@ class AgentRun(Base):
     shared_prompts: Mapped[bool | None] = mapped_column(sa.Boolean)
     last_received_at: Mapped[datetime] = mapped_column(
         sa.DateTime(timezone=True), nullable=False)
+
+
+# --------------------------------------------------------------------------- #
+# TELEM-3: effective-dated model prices (H-P4 a; app/storage/model_prices.py)
+# --------------------------------------------------------------------------- #
+class ModelPrice(Base):
+    """One price row for one PRICE CLASS (``<model>|<speed>|<tier>|<context>``),
+    INSERT-ONLY and effective-dated, like ``Rate``. GLOBAL (no project): vendor
+    list prices, written only by the operator CLI. Amounts are integer minor
+    units of ``currency`` -- per million tokens (``per_mtok_minor``) and per
+    request (``per_request_minor``). The DynamoDB twin is ``PK=PRICES,
+    SK=MPRICE#<class>#<effective_from>#<created_at>#<public_id>``."""
+
+    __tablename__ = "model_prices"
+    __table_args__ = (
+        CheckConstraint("currency ~ '^[A-Z]{3}$'", name="ck_model_prices_currency"),
+        Index("ix_model_prices_class_from", "price_class", "effective_from",
+              "created_at", "public_id"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    public_id: Mapped[str] = mapped_column(PGUUID(as_uuid=False), unique=True, nullable=False)
+    price_class: Mapped[str] = mapped_column(sa.Text, nullable=False)
+    currency: Mapped[str] = mapped_column(sa.Text, nullable=False)
+    effective_from: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True), nullable=False)
+    per_mtok_minor: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    per_request_minor: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    created_by: Mapped[str] = mapped_column(sa.Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True), nullable=False)

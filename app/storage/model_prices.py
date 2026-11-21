@@ -1,0 +1,148 @@
+"""Model prices (TELEM-3): the rules both adapters share. Contract: DECISIONS.md
+(TELEM-1 "Pricing"; H-P4 a). The storage contract is the "model prices
+(TELEM-3)" block in ``app/storage/base.py``.
+
+* A price is ONE row per PRICE CLASS (``<model>|<speed>|<tier>|<context>``, the
+  same key ``usage`` is posted under), so pricing is an exact lookup: no
+  multiplier arithmetic, no modifier table. An operator seeds each class.
+* Rows are INSERT-ONLY and effective-dated, like rates: a change is a new row
+  with a later ``effective_from``; a correction is a back-dated row. The price
+  of a class at T is the row with the latest ``effective_from <= T`` (ties: the
+  latest ``created_at``, then the id) -- ``newest`` is the reference rule.
+* Prices are GLOBAL (vendor list prices), not per project. They are written
+  only by the operator CLI (``flask model-prices-add``); the one HTTP surface is
+  a billing-gated read.
+* Amounts are integer MINOR units of ``currency``: per million tokens for token
+  counts, per request for web search/fetch. Never floats.
+"""
+from __future__ import annotations
+
+import re
+import uuid
+from datetime import datetime, timezone
+
+from .errors import InvalidInput
+
+PRICE_CLASS_RE = re.compile(
+    r"\A[A-Za-z0-9._:@/-]{1,100}\|(normal|fast)\|[a-z0-9_-]{1,32}\|(base|long)\Z")
+#: Per-million-token prices, keyed by the usage count they price. ``thinking``
+#: is a subset of ``output`` and ``api_calls`` is not billed, so neither is here.
+TOKEN_KEYS = ("input", "output", "cache_write_5m", "cache_write_1h", "cache_read")
+#: Per-request prices: price key -> the usage count it multiplies.
+REQUEST_KEYS = {"web_search": "web_search_requests", "web_fetch": "web_fetch_requests"}
+MAX_PRICE_MINOR = 10 ** 9
+_YEAR_MIN, _YEAR_MAX = 2000, 2999
+_FIELDS = {"price_class", "currency", "effective_from", "per_mtok_minor",
+           "per_request_minor"}
+
+PRICE_UNKNOWN_FIELD = ("A model price accepts only price_class, currency, effective_from, "
+                       "per_mtok_minor and per_request_minor.")
+
+
+def _amounts(d, keys, what):
+    if d is None:
+        return {}
+    if not isinstance(d, dict) or set(d) - set(keys):
+        raise InvalidInput(f"{what} keys must be among: {', '.join(keys)}.")
+    out = {}
+    for k, v in d.items():
+        if isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= MAX_PRICE_MINOR:
+            raise InvalidInput(f"{what}.{k} must be an integer from 0 to {MAX_PRICE_MINOR}.")
+        out[k] = v
+    return out
+
+
+def validate_new(data: dict, *, now: datetime) -> dict:
+    """The one validator of a new price row (both adapters, the CLI and tests)."""
+    if not isinstance(data, dict) or set(data) - _FIELDS:
+        raise InvalidInput(PRICE_UNKNOWN_FIELD)
+    pc = data.get("price_class")
+    if not isinstance(pc, str) or not PRICE_CLASS_RE.match(pc):
+        raise InvalidInput("price_class must be '<model>|<normal|fast>|<tier>|<base|long>'.")
+    cur = data.get("currency")
+    if not isinstance(cur, str) or not re.fullmatch(r"[A-Z]{3}", cur):
+        raise InvalidInput("currency must be one ISO 4217 code (e.g. USD).")
+    eff = data.get("effective_from", now)
+    if isinstance(eff, str):
+        try:
+            eff = datetime.fromisoformat(eff.replace("Z", "+00:00"))
+        except ValueError:
+            raise InvalidInput("effective_from must be an ISO-8601 timestamp.") from None
+    if not isinstance(eff, datetime) or eff.tzinfo is None:
+        raise InvalidInput("effective_from must carry a timezone offset.")
+    if not _YEAR_MIN <= eff.year <= _YEAR_MAX:
+        raise InvalidInput("effective_from must fall in the years 2000-2999.")
+    per_mtok = _amounts(data.get("per_mtok_minor"), TOKEN_KEYS, "per_mtok_minor")
+    per_req = _amounts(data.get("per_request_minor"), tuple(REQUEST_KEYS), "per_request_minor")
+    if not per_mtok and not per_req:
+        raise InvalidInput("A model price needs at least one amount.")
+    return {"public_id": str(uuid.uuid4()), "price_class": pc, "currency": cur,
+            "effective_from": eff.astimezone(timezone.utc), "per_mtok_minor": per_mtok,
+            "per_request_minor": per_req}
+
+
+def sort_key(row) -> tuple:
+    """The one history order both adapters return: class, then effective_from,
+    created_at and public_id ascending."""
+    return (row.price_class, row.effective_from, row.created_at, row.public_id)
+
+
+def newest(rows, price_class: str, at: datetime):
+    """Reference rule: the row in force for ``price_class`` at ``at``."""
+    cands = [r for r in rows if r.price_class == price_class and r.effective_from <= at]
+    return max(cands, key=sort_key) if cands else None
+
+
+def _half_even(num: int, den: int) -> int:
+    """``num / den`` rounded half to even, in integers (den > 0, num >= 0)."""
+    q, r = divmod(num, den)
+    if 2 * r > den or (2 * r == den and q % 2 == 1):
+        q += 1
+    return q
+
+
+def price_usage(usage: dict, price_at) -> dict:
+    """Price one run's ``usage`` (price class -> counts). ``price_at(cls)`` returns
+    the row in force at the run's ``started_at`` (or None).
+
+    Returns ``{"costs": {currency: minor}, "unpriced": [classes]}``. Exact
+    integer sums per currency, rounded half-even ONCE per currency at the end;
+    a class with no price (or a nonzero count its row does not price) is
+    UNPRICED -- never priced at 0. ``costs`` is empty when nothing is priced."""
+    totals: dict[str, int] = {}  # currency -> sum in minor x 10^6
+    unpriced = []
+    for cls in sorted(usage or {}):
+        counts = usage[cls] or {}
+        row = price_at(cls)
+        if row is None:
+            unpriced.append(cls)
+            continue
+        acc, missing = 0, False
+        for k in TOKEN_KEYS:
+            n = int(counts.get(k) or 0)
+            if n:
+                if k not in row.per_mtok_minor:
+                    missing = True
+                    break
+                acc += n * int(row.per_mtok_minor[k])
+        if not missing:
+            for pk, ck in REQUEST_KEYS.items():
+                n = int(counts.get(ck) or 0)
+                if n:
+                    if pk not in row.per_request_minor:
+                        missing = True
+                        break
+                    acc += n * int(row.per_request_minor[pk]) * 10 ** 6
+        if missing:
+            unpriced.append(cls)
+            continue
+        totals[row.currency] = totals.get(row.currency, 0) + acc
+    return {"costs": {c: _half_even(v, 10 ** 6) for c, v in sorted(totals.items())},
+            "unpriced": unpriced}
+
+
+def require_created_by(v) -> str:
+    """The operator recorded on a price row: 1-200 printable characters."""
+    if not isinstance(v, str) or not 1 <= len(v) <= 200 or not v.isprintable():
+        raise InvalidInput("created_by must be 1-200 printable characters.")
+    return v

@@ -727,3 +727,25 @@ def run_gsi_sk(started_at: datetime, run_id: str) -> str:
 def gsi2_open_runs_pk(slug: str) -> str:
     """The sparse open-run partition the reaper (TELEM-3) queries."""
     return f"P#{slug}#RUNOPEN"
+
+
+# --------------------------------------------------------------------------- #
+# TELEM-3: model prices -- GLOBAL, one partition. A price class matches
+# ``[A-Za-z0-9._:@/|-]`` (no ``#``), so ``MPRICE#<class>#`` is an exact prefix.
+# --------------------------------------------------------------------------- #
+PRICES_PK = "PRICES"
+
+
+def model_price_prefix(price_class: str | None = None) -> str:
+    return "MPRICE#" if price_class is None else f"MPRICE#{price_class}#"
+
+
+def model_price_sk(price_class: str, effective_from: datetime, created_at: datetime,
+                   public_id: str) -> str:
+    return (f"{model_price_prefix(price_class)}{interval_ts(effective_from)}#"
+            f"{interval_ts(created_at)}#{_require_uuid(public_id)}")
+
+
+def model_price_upto(price_class: str, at: datetime) -> str:
+    """Inclusive upper bound of the rows effective at or before ``at``."""
+    return f"{model_price_prefix(price_class)}{interval_ts(at)}~"
