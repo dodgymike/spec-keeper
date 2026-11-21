@@ -45,7 +45,8 @@ BASE = "/api/v1/projects/demo/tasks"
 
 def _seed_task_with_note_and_commit(client, key="CB-1"):
     client.post(BASE, json={"title": "t", "key": key})
-    client.post(f"{BASE}/{key}/notes", json={"body": "a note", "visibility": "client"})
+    client.post(f"{BASE}/{key}/notes", json={"body": "a note", "visibility": "client",
+                                           "author": "reviewer"})
     client.post(f"{BASE}/{key}/commits", json={"sha": "deadbeef"})
 
 
@@ -60,8 +61,9 @@ class _FakeDestImpl:
         self.commit_calls.append((slug, ident, data))
         return None
 
-    def append_task_note(self, slug, ident, data):
-        self.note_calls.append((slug, ident, data))
+    def append_task_note(self, slug, ident, data, *, author_label=None):
+        # L8: the copier passes the source label as a keyword, not in ``data``.
+        self.note_calls.append((slug, ident, {**data, "author_label": author_label}))
         return None
 
 
@@ -109,6 +111,8 @@ def test_copy_commits_and_notes_consume_populated_dtos(app, client, project):
     assert fake_dest_impl.note_calls, "copy_task_notes copied zero notes"
     # ACCESS-7: the note's visibility is carried, never reset to the default.
     assert {d["visibility"] for _, _, d in fake_dest_impl.note_calls} == {"client"}
+    # L8: the label is carried as stored, never re-derived by the copier.
+    assert {d["author_label"] for _, _, d in fake_dest_impl.note_calls} == {"reviewer"}
     assert report.stats["commits"].copied >= 1
     assert report.stats["task_notes"].copied >= 1
 
@@ -251,3 +255,26 @@ def test_task_list_out_meta_inherits_task_out_meta():
         "Meta(TaskOut.Meta): ...) -- a bare `class Meta:` would shadow "
         "rather than inherit TaskOut's Meta options"
     )
+
+
+def test_storage_honours_the_copier_label_and_sub_keywords(app, client, project):
+    """L8 (ACCESS-7): the trusted copier's keyword-only ``author_label=`` /
+    ``agent_sub=`` are written verbatim by BOTH adapters (outside a request,
+    as the copier runs), so a copy keeps the source row's label and verified
+    sub instead of re-deriving them."""
+    import uuid
+    client.post(BASE, json={"title": "t", "key": "CB-9"})
+    sub = str(uuid.uuid4())
+    with app.app_context():
+        app.storage.append_task_note(project, "CB-9", {"body": "n", "author": sub},
+                                     author_label="reviewer")
+        app.storage.create_event(project, {"event_type": "ping", "agent": "planner",
+                                           "payload": {}}, agent_sub=sub)
+        (n,) = app.storage.list_task_notes(project, "CB-9")
+        assert (n.author, n.author_label) == (sub, "reviewer")
+        (e,) = app.storage.list_events(project, {"event_type": "ping", "offset": 0,
+                                                 "limit": 5})
+        assert (e.agent, e.agent_sub) == ("planner", sub)
+        # Without the keywords, outside a request: asserted values, no sub.
+        app.storage.append_task_note(project, "CB-9", {"body": "m", "author": "x"})
+        assert app.storage.list_task_notes(project, "CB-9")[-1].author_label == "x"

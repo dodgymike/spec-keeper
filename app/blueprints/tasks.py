@@ -24,6 +24,7 @@ from ..helpers import (
     list_page_response,
     client_change_allowed,
     reject_client_task_filters,
+    require_client_note_writer,
     require_client_task_ident,
     require_project_perm,
 )
@@ -577,8 +578,13 @@ class TaskNotes(MethodView):
     @blp.arguments(NoteIn)
     @blp.response(201, NoteOut)
     def post(self, data, slug, ident):
-        """Add a timestamped note (comment) to a task."""
+        """Add a timestamped note (comment) to a task.
+
+        Under Cognito the stored ``author`` is the verified caller and the body
+        ``author`` is kept as ``author_label`` (L8). ``visibility: client`` needs
+        a human caller (403 otherwise)."""
         require_project_perm(slug, "write")
+        require_client_note_writer(data)
         return current_app.storage.append_task_note(slug, ident, data)
 
 

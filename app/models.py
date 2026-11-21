@@ -461,6 +461,9 @@ class TaskNote(Base):
     # a client who can see the parent). Migration o10notevisibility.
     visibility: Mapped[str] = mapped_column(
         sa.Text, nullable=False, default="internal", server_default="internal")
+    # L8 (ACCESS-7): the ASSERTED author, unverified; ``author`` is the
+    # verified caller under Cognito (storage.authorship). Migration p14.
+    author_label: Mapped[str | None] = mapped_column(sa.Text)
 
     task: Mapped[Task] = relationship(back_populates="notes")
 
@@ -485,6 +488,9 @@ class EpicNote(Base):
     # a client who can see the parent). Migration o10notevisibility.
     visibility: Mapped[str] = mapped_column(
         sa.Text, nullable=False, default="internal", server_default="internal")
+    # L8 (ACCESS-7): the ASSERTED author, unverified; ``author`` is the
+    # verified caller under Cognito (storage.authorship). Migration p14.
+    author_label: Mapped[str | None] = mapped_column(sa.Text)
 
     epic: Mapped[Epic] = relationship(back_populates="notes")
 
@@ -715,6 +721,9 @@ class Event(Base):
         ForeignKey("tasks.id", ondelete="SET NULL")
     )
     agent: Mapped[str | None] = mapped_column(sa.Text)
+    # L8 (ACCESS-7): the VERIFIED caller's Cognito sub; ``agent`` stays the
+    # asserted value (storage.authorship). Migration p14.
+    agent_sub: Mapped[str | None] = mapped_column(sa.Text)
     event_type: Mapped[str] = mapped_column(sa.Text, nullable=False)
     message: Mapped[str | None] = mapped_column(sa.Text)
     payload: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)

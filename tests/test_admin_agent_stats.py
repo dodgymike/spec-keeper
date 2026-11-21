@@ -362,3 +362,25 @@ def test_stats_scales_linearly_no_offset_rereads(app, client, project, monkeypat
     # Every row read EXACTLY once (== n): no page re-read, so not O(n^2).
     assert counts["tasks_yielded"] == _SCALE_TASKS
     assert counts["notes_yielded"] == _SCALE_NOTES
+
+
+def test_stats_attribute_a_gate_note_to_its_label_not_its_poster(app, client, project,
+                                                                monkeypatch):
+    """L8 (ACCESS-7): a read-only gate's note is posted by its caller with the
+    gate's name as ``author_label``; under Cognito ``author`` is the poster.
+    Stats are per role, so the label wins when there is one."""
+    from app.storage.dto import ProjectNoteDTO
+
+    _wire(app, monkeypatch)
+    real_notes = app.storage.iter_project_notes
+
+    def notes(slug, scope):
+        yield ProjectNoteDTO("task", None, None, "spec-keeper", '{"tokens": 5}', None,
+                             author_label=AGENT)
+        yield from real_notes(slug, scope)
+
+    monkeypatch.setitem(vars(app.storage), "iter_project_notes", notes)
+    r = client.get("/api/v1/admin/agents/stats")
+    assert r.status_code == 200, r.get_json()
+    a = {x["slug"]: x for x in r.get_json()["agents"]}[AGENT]
+    assert a["tokens"] == 5

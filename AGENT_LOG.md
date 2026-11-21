@@ -11824,3 +11824,37 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
 - **Consumer surface:** `ui/README.md`, section "### Project detail view" (it already existed). Added a new bullet,
   "**Client** (CLIENT-8, read-only)", after the "Reports" bullet. The modal paragraph's field list now includes "the
   client (see "Client" above)".
+
+## 2026-11-21 — ACCESS-7 L8: verified note authorship and verified event sub (feature-runner, Boards wave 16, ACCESS lane)
+
+- **Task:** ACCESS-7 `79d91fd4-f6b6-4c63-a64c-e698784f8a6a`, second commit on `agent/access-7-client-redaction`, after
+  `4af2fef` (gated) and the merge of `main@56671cf` (`0fceb6e`, CLIENT-8 UI only). Human decision `b139a8f3` option
+  (a), relayed by the coordinator and recorded on that task by spec-keeper (now done). Migration number reserved:
+  namespace `migration`, value **14** (`p14authorlabel`).
+- **Change:** `app/storage/authorship.py`. Notes: under Cognito `author` = verified caller, `author_label` = the body
+  value. Events: `agent` unchanged (asserted), new `agent_sub` = verified sub at the one chokepoint per adapter,
+  shown by `GET .../events` only to billing holders or the caller themselves. Only humans may write `client` notes
+  (403). Note events carry `{"visibility": ...}` and, on DynamoDB, commit in the note's own transaction. Feed
+  `?author=` matches author or label; agent stats attribute by label; copier keeps label/sub via keyword-only
+  parameters; `author`/`agent` capped at 256. Dashboard: `ui/src/components/Actor.tsx` ("reviewer (via 3f2a1b2c…)",
+  bidi-isolated). `report-writer.md` attributes by label.
+- **Found while building:** the deployed pool's verified `username` is the `sub` (checked on a minted agent token,
+  booleans only), so the decided "verified username" is a uuid in production. Handled by label-first display;
+  readable-name resolution filed as `c48ce2e6-3b69-4d06-a697-558a82df0bd9` and reported to the coordinator.
+- **Gates, round 1 (six, concurrently, on the uncommitted first design):** reviewer PASS (P2: realistic username;
+  P2: a verified event `agent` visible to every reader is per-person time, against TIME-4), security PASS (P3s),
+  data-reviewer PASS (P2 test gaps), reliability-reviewer PASS (F1 note event outside the DynamoDB transaction, F2/F3
+  P3), architecture-reviewer CHANGES-REQUESTED (P1: username is the uuid, tests unrealistic; P2s; P3 dict-key copier
+  override), ui-reviewer PASS (P2 label spoofing and bidi, P2 timeline wrapping, P3 copy). Fix round: events moved
+  to `agent` + masked `agent_sub`; realistic tokens; F1/F2/F3; keyword-only copier; `Actor` component; tooltip copy;
+  docs. Round 2 on the commit: see the task's completion note.
+- **Tests:** narrow on both backends 97 passed, 5 skipped (backend-gated); UI 37 files / 724 tests, `tsc` clean.
+- **Follow-ups:** `c48ce2e6` (readable author names); PORTAL-3 constraints noted on `46be3e06`.
+- **Consumer surface.** `AGENTS_API.md` → existing "## Notes (comments on a task)": the paragraph "**Who wrote it
+  (L8).** Each note returns `author` and `author_label`. ..." (replacing the "`author` is unchanged" paragraph), the
+  added human-only sentence "Only a **human** caller may write a `client` note ...", the event-payload sentence after
+  "Adding a note also emits a `note` event ...", and the feed line now listing `author_label` with the `?author=`
+  rule. Existing events section (before "The `claimed` event written by `claim-next` ..."): the paragraph "**Who
+  acted (L8).** Every event returns `agent` and `agent_sub`. ...". `.claude/agents/report-writer.md` step 1: "Attribute
+  each note to its `author_label` when present ...". Schema descriptions on `NoteIn`/`NoteOut`/`ProjectNoteOut`/
+  `EventIn`/`EventOut`/`EventQuery`.

@@ -748,16 +748,28 @@ NOTE_VISIBILITY_VALUES = ["internal", "client"]
 class NoteIn(Schema):
     body = fields.Str(required=True, validate=validate.Length(max=MAX_TEXT_LEN),
                       metadata={"description": "The note text."})
-    author = fields.Str(allow_none=True, metadata={"description": "Agent slug who wrote it."})
+    author = fields.Str(allow_none=True, validate=validate.Length(max=256), metadata={
+        "description": "Who is writing it (an agent slug, or a gate's name when posting "
+                       "on its behalf). Stored as 'author_label', unverified. Under "
+                       "Cognito the stored 'author' is the verified caller instead (L8)."})
     visibility = fields.Str(
         load_default="internal", validate=validate.OneOf(NOTE_VISIBILITY_VALUES),
         metadata={"description": (
             "Who may read the note: 'internal' (default; staff and agents only) or "
-            "'client' (also shown to a client who can see the task or epic).")})
+            "'client' (also shown to a client who can see the task or epic). Only a "
+            "HUMAN caller may write 'client' (403 otherwise).")})
 
 
 class NoteOut(Schema):
-    author = fields.Str(allow_none=True)
+    author = fields.Str(allow_none=True, metadata={"description": (
+        "Who wrote it. Under Cognito: the VERIFIED caller's username, whatever "
+        "the body said (on the deployed pool the username is the caller's sub, "
+        "an opaque id). With auth off or static API keys: the 'author' the "
+        "request sent, unverified, as before.")})
+    author_label = fields.Str(allow_none=True, metadata={"description": (
+        "The 'author' the request SENT, unverified: a display label, never an "
+        "identity. A read-only gate's note posted by its caller keeps the gate's "
+        "name here while 'author' names the poster. Null when none was sent.")})
     body = fields.Str()
     created_at = fields.DateTime(dump_only=True)
     visibility = fields.Str(metadata={"description": "'internal' or 'client'."})
@@ -780,7 +792,15 @@ class ProjectNoteOut(Schema):
     scope = fields.Str()  # "task" | "epic"
     task = fields.Str(allow_none=True)
     epic = fields.Str(allow_none=True)
-    author = fields.Str(allow_none=True)
+    author = fields.Str(allow_none=True, metadata={"description": (
+        "Who wrote it. Under Cognito: the VERIFIED caller's username, whatever "
+        "the body said (on the deployed pool the username is the caller's sub, "
+        "an opaque id). With auth off or static API keys: the 'author' the "
+        "request sent, unverified, as before.")})
+    author_label = fields.Str(allow_none=True, metadata={"description": (
+        "The 'author' the request SENT, unverified: a display label, never an "
+        "identity. A read-only gate's note posted by its caller keeps the gate's "
+        "name here while 'author' names the poster. Null when none was sent.")})
     body = fields.Str()
     created_at = fields.DateTime(dump_only=True)
     visibility = fields.Str(metadata={"description": "'internal' or 'client'."})
@@ -792,7 +812,9 @@ class NoteQuery(Schema):
         validate=validate.OneOf(["task", "epic", "all"]),
         metadata={"description": "Which notes to include (default all)."},
     )
-    author = fields.Str(metadata={"description": "Filter to one author/agent."})
+    author = fields.Str(metadata={"description": (
+        "Filter to one author/agent: matches the verified 'author' OR the "
+        "'author_label' (so a gate's notes posted by its caller are found).")})
     task = fields.Str(metadata={"description": "Filter to one task (key or public_id)."})
     epic = fields.Str(metadata={"description": "Filter to one epic (key)."})
     since = fields.DateTime(metadata={"description": "Only notes at/after this time (ISO 8601)."})
@@ -1795,7 +1817,9 @@ class ExportDocOut(Schema):
 # --------------------------------------------------------------------------- #
 class EventIn(Schema):
     event_type = fields.Str(load_default="note")
-    agent = fields.Str(allow_none=True)
+    agent = fields.Str(allow_none=True, validate=validate.Length(max=256), metadata={
+        "description": "Who is acting (an agent slug). Stored as sent, unverified; the "
+                       "verified caller is recorded separately as 'agent_sub' (L8)."})
     task_key = fields.Str(allow_none=True)
     message = fields.Str(allow_none=True)
     payload = fields.Dict(load_default=dict)
@@ -1803,7 +1827,16 @@ class EventIn(Schema):
 
 class EventOut(Schema):
     event_type = fields.Str()
-    agent = fields.Str(allow_none=True)
+    agent = fields.Str(allow_none=True, metadata={"description": (
+        "Who acted, as the request SAID (body 'agent', a note's 'author', claim-next "
+        "'agent', ...): unverified, a display label, never an identity. Unchanged "
+        "by L8.")})
+    agent_sub = fields.Str(allow_none=True, metadata={"description": (
+        "The VERIFIED Cognito sub of the caller that caused the event (L8). Null "
+        "when there was no verified token (auth off, static API keys, CLI, or an "
+        "event from before L8), AND null unless you hold billing on the project "
+        "or it is your own sub: a claim or completion with its time is per-person "
+        "time (TIME-4/TIME-5), the rule status history follows.")})
     # Stable, cross-backend pointer to the related task (its ``public_id``), or
     # null for events with no task. Identical on both storage backends.
     task_pubid = fields.Str(allow_none=True,
@@ -1815,7 +1848,7 @@ class EventOut(Schema):
 
 class EventQuery(Schema):
     event_type = fields.Str()
-    agent = fields.Str()
+    agent = fields.Str(metadata={"description": "Filter on the asserted 'agent'."})
     task = fields.Str(metadata={"description": "Task key or public_id."})
     limit = fields.Int(load_default=200, validate=validate.Range(min=1, max=1000))
     offset = fields.Int(load_default=0, validate=validate.Range(min=0))

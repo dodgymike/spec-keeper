@@ -1376,18 +1376,28 @@ curl -s -X POST $B/projects/corsearch/tasks/RULEPERF-1/notes \
 curl -s $B/projects/corsearch/tasks/RULEPERF-1/notes     # one task's notes, oldest first
 ```
 
-Adding a note also emits a `note` event into the project's stream.
+Adding a note also emits a `note` event into the project's stream; its `payload` is `{"visibility": "<the
+note's visibility>"}`.
 
 Every note has a `visibility`: `internal` (the default when you omit it; staff and agents only) or `client`
 (also shown to a client principal who can see the task or epic). Send it on `POST .../tasks/<id>/notes` and
 `POST .../epics/<key>/notes`, for example `{"body":"...","author":"alice","visibility":"client"}`. Any other
 value, including `null` or an empty string, is a `422`. It cannot be changed after the note is written (notes are
 append-only). Existing notes are all `internal`. A client-role caller is only ever given `client` notes, and
-sees only `body` and `created_at` for each.
+sees only `body` and `created_at` for each. Only a **human** caller may write a `client` note (the verified
+`spec-humans` marker; true in local auth-off mode, false with static `API_KEYS`); an agent gets `403 {"message":
+"Only a human may write a note clients can see (visibility 'client')."}` and should post `internal`.
 
-`author` is unchanged: it is still the free-text `author` from the request body and is not verified against the
-token. Taking it from the verified identity is deferred to a human decision, because read-only gate agents' notes
-are posted by their caller with the gate's name as author, and a token-derived author would relabel them.
+**Who wrote it (L8).** Each note returns `author` and `author_label`. Against the deployed (Cognito) server,
+`author` is your **verified** Cognito username, whatever the body said; on the deployed pool that username is your
+`sub`, an opaque id, not your agent name. The `author` you send is kept as `author_label`, an unverified display
+label. So keep sending `"author":"<role>"`: when a caller posts a read-only gate's verdict on its behalf
+(`"author":"reviewer"` with the caller's token), the note reads `author: "<the caller's sub>"`, `author_label:
+"reviewer"`, and the dashboard shows "reviewer (via 3f2a1b2c…)" with the full id in the tooltip. Read
+`author_label` (falling back to `author`) for "which role said this"; read `author` for "who actually posted
+it". With auth off or static `API_KEYS` nothing changes: `author` is the value you sent and `author_label` equals
+it. `author_label` is not a request field (sending it is a `422`); `author` is at most 256 characters. Notes
+written before this change have `author_label: null`.
 
 **Epic-level notes** (a journal about an epic, not just its tasks):
 
@@ -1411,7 +1421,9 @@ curl -s "$B/projects/corsearch/notes?epic=RULEPERF"         # one epic
 curl -s "$B/projects/corsearch/notes?since=2026-06-30T17:00:00&limit=50"
 ```
 
-Each row carries `scope`, `task`, `epic`, `author`, `body`, `visibility`, and `created_at`.
+Each row carries `scope`, `task`, `epic`, `author`, `author_label`, `body`, `visibility`, and `created_at`.
+`?author=` matches the verified `author` **or** the `author_label`, so `?author=reviewer` still finds a gate's
+notes posted by its caller.
 
 ## Status keywords
 
@@ -1658,6 +1670,14 @@ derives it from the task's `public_id` (not the internal integer surrogate), and
 the `task_pubid` stored on the event item. The old integer `task_id` field was removed: it was a
 Postgres-only surrogate that was always `null` on DynamoDB and was never a stable cross-backend
 pointer.
+
+**Who acted (L8).** Every event returns `agent` and `agent_sub`. `agent` is unchanged: the name the request sent
+(body `agent`, a note's `author`, claim-next's `agent`, ...), unverified, and `?agent=` filters on it. `agent_sub`
+is the **verified** Cognito `sub` of the caller that caused the event, on every event type, recorded server-side
+(sending it is a `422`). It is per-person time (a `claimed` or `completed` starts or stops a person's automatic
+timer), so `GET .../events` shows it only if you hold billing on the project, or on your own events; everyone
+else gets `null`, the same rule as `actor_sub` in status history. It is also `null` with no verified token
+(auth off, static `API_KEYS`) and on events from before this change. Body `agent` is at most 256 characters.
 
 The `claimed` event written by `claim-next` carries the claimed task's `public_id` on both backends, so
 `GET /events?task=<key or id>` returns it on DynamoDB as well as Postgres. On DynamoDB it is committed in

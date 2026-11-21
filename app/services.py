@@ -43,6 +43,7 @@ from .models import (
 )
 from .specmd import ParsedSpec, validate_doc_task, validate_parsed_task
 from .storage.base import RESERVE_OCCUPIED_MAX_ATTEMPTS, reserve_occupied_message
+from .storage import authorship as AUTH
 from .storage.changelog import CHANGELOG_NAMESPACE
 from .storage import status_clock as SC
 from .storage import timers as T
@@ -52,11 +53,17 @@ from .storage.locks import LOCK_FENCE_NAMESPACE
 
 
 def log_event(project_id: int, event_type: str, agent=None, task_id=None,
-              message=None, payload=None) -> Event:
-    """Append an immutable event to the project's stream."""
+              message=None, payload=None, *, agent_sub=AUTH.DERIVE) -> Event:
+    """Append an immutable event to the project's stream.
+
+    L8 (ACCESS-7): ``agent`` is stored as asserted (unchanged); the verified
+    caller's sub is ``agent_sub`` on every event type, the one Postgres
+    chokepoint (``storage.authorship``). ``agent_sub=`` is for a trusted
+    out-of-request copier only."""
     event = Event(
         project_id=project_id, event_type=event_type, agent=agent,
-        task_id=task_id, message=message, payload=payload or {},
+        agent_sub=AUTH.event_agent_sub(agent_sub), task_id=task_id,
+        message=message, payload=payload or {},
     )
     db.session.add(event)
     return event

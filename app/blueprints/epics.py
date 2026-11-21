@@ -5,7 +5,10 @@ from flask import current_app, jsonify
 from flask.views import MethodView
 from flask_smorest import Blueprint
 
-from ..helpers import client_change_allowed, client_read_scope, require_project_perm
+from ..helpers import (
+    client_change_allowed, client_read_scope, require_client_note_writer,
+    require_project_perm,
+)
 from ..schemas import (
     ClientEpicOut, ClientNoteOut, EpicIn, EpicOut, EpicPatch, NoteIn, NoteOut,
 )
@@ -73,6 +76,9 @@ class EpicNotes(MethodView):
     @blp.arguments(NoteIn)
     @blp.response(201, NoteOut)
     def post(self, data, slug, key):
-        """Add a timestamped note to an epic (epic-level journal/reporting)."""
+        """Add a timestamped note to an epic (epic-level journal/reporting).
+        Authorship and ``visibility`` follow the task notes POST (L8; a
+        ``client`` note needs a human)."""
         require_project_perm(slug, "write")
+        require_client_note_writer(data)
         return current_app.storage.append_epic_note(slug, key, data)

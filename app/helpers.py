@@ -47,6 +47,7 @@ from flask_smorest import abort
 from .extensions import db
 from .models import Epic, Project, Task
 from .storage.errors import NotFound as _StorageNotFound
+from .storage.errors import NotPermitted as _StorageNotPermitted
 
 #: Blueprints whose *mutations* are administrative (project/agent management).
 _ADMIN_BLUEPRINTS = frozenset({"projects", "agents"})
@@ -702,6 +703,26 @@ def require_client_task_ident(scope: str | None, ident: str) -> None:
         canonical = False
     if not canonical:
         raise _StorageNotFound(f"Task '{ident}' not found.")
+
+
+#: ACCESS-7: the one refusal for a non-human writing a client-visible note.
+CLIENT_NOTE_NEEDS_HUMAN = ("Only a human may write a note clients can see "
+                           "(visibility 'client').")
+
+
+def require_client_note_writer(data) -> None:
+    """ACCESS-7 (BOARDS_DEEPDIVE §6.5: agents comment ``internal`` only): a
+    note with ``visibility: client`` needs ``caller_is_human()`` (the verified
+    ``spec-humans`` marker under Cognito; true in open local mode; false with
+    static ``API_KEYS``, which carry no identity). Anyone else gets 403 with
+    ``CLIENT_NOTE_NEEDS_HUMAN``. Internal notes are unaffected. Clients never
+    reach a note write at all (every write gate is their missing-project 404).
+
+    For the STUDIO note routes only. A portal comment route (PORTAL-3) must not
+    reuse it: it needs its own verified-client-principal gate that forces
+    ``visibility: client`` and never takes ``author``/label text from the body."""
+    if data.get("visibility") == "client" and not caller_is_human():
+        raise _StorageNotPermitted(CLIENT_NOTE_NEEDS_HUMAN)
 
 
 #: ACCESS-7 (security P2-2): task-list filters on a field a client is never

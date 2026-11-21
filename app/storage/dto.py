@@ -97,6 +97,9 @@ class NoteDTO:
     created_at: datetime
     #: ACCESS-7: ``internal`` (default) or ``client`` (``storage.clients``).
     visibility: str = "internal"
+    #: L8 (ACCESS-7): the ASSERTED author, unverified (``storage.authorship``);
+    #: ``author`` is the verified caller when a token was present.
+    author_label: str | None = None
 
 
 @dataclass(frozen=True)
@@ -109,6 +112,7 @@ class ProjectNoteDTO:
     body: str
     created_at: datetime
     visibility: str = "internal"  # ACCESS-7
+    author_label: str | None = None  # L8 (ACCESS-7), see NoteDTO
 
 
 @dataclass(frozen=True)
@@ -256,6 +260,10 @@ class EventDTO:
     message: str | None
     payload: dict
     created_at: datetime
+    #: L8 (ACCESS-7): the VERIFIED caller's Cognito sub (``storage.authorship``);
+    #: ``agent`` stays the asserted value. Per-person time: the events read
+    #: shows it only to billing holders or the caller themselves.
+    agent_sub: str | None = None
 
 
 @dataclass(frozen=True)

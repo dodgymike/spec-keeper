@@ -106,6 +106,7 @@ from .base import (
     shaped_prefix_candidates,
     task_held_by_other,
 )
+from . import authorship as AUTH
 from .changelog import epic_snapshot, project_snapshot, task_snapshot
 from .dto import (
     AgentDTO,
@@ -243,7 +244,8 @@ def _commit_dto(c: CommitRef) -> CommitRefDTO:
 
 def _note_dto(n) -> NoteDTO:
     return NoteDTO(author=n.author, body=n.body, created_at=n.created_at,
-                   visibility=CL.stored_note_visibility(n.visibility))
+                   visibility=CL.stored_note_visibility(n.visibility),
+                   author_label=n.author_label)
 
 
 def _clock_fields(t: Task) -> dict:
@@ -366,7 +368,8 @@ def _lock_dto(resource: str, src, *, now=None, is_new: bool = True) -> LockDTO:
 def _event_dto(e: Event) -> EventDTO:
     return EventDTO(event_type=e.event_type, agent=e.agent,
                     task_pubid=e.task.public_id if e.task else None,
-                    message=e.message, payload=e.payload, created_at=e.created_at)
+                    message=e.message, payload=e.payload, created_at=e.created_at,
+                    agent_sub=e.agent_sub)
 
 
 def _change_dto(c: Change) -> ChangeDTO:
@@ -1370,14 +1373,18 @@ class PostgresBackend:
         # ACCESS-7: a scoped (client) read gets client-visible notes only.
         return CL.scoped_notes([_note_dto(n) for n in epic.notes], client_scope)
 
-    def append_epic_note(self, slug: str, key: str, data: dict) -> NoteDTO:
+    def append_epic_note(self, slug: str, key: str, data: dict, *,
+                         author_label=AUTH.DERIVE) -> NoteDTO:
         project = self._project(slug)
         epic = self._epic(project.id, key)
-        note = EpicNote(epic_id=epic.id, body=data["body"], author=data.get("author"),
-                        visibility=CL.note_visibility_for_write(data.get("visibility")))
+        author, label = AUTH.note_author(data.get("author"), author_label)
+        visibility = CL.note_visibility_for_write(data.get("visibility"))
+        note = EpicNote(epic_id=epic.id, body=data["body"], author=author,
+                        author_label=label, visibility=visibility)
         db.session.add(note)
         log_event(project.id, "note", agent=data.get("author"),
-                  message=f"note on epic {epic.key}: {data['body'][:120]}")
+                  message=f"note on epic {epic.key}: {data['body'][:120]}",
+                  payload={"visibility": visibility})
         db.session.flush()
         dto = _note_dto(note)
         record_change(project.id, "epic", epic.public_id, "upsert",
@@ -2057,14 +2064,18 @@ class PostgresBackend:
         # ACCESS-7: a scoped (client) read gets client-visible notes only.
         return CL.scoped_notes([_note_dto(n) for n in task.notes], client_scope)
 
-    def append_task_note(self, slug: str, ident: str, data: dict) -> NoteDTO:
+    def append_task_note(self, slug: str, ident: str, data: dict, *,
+                         author_label=AUTH.DERIVE) -> NoteDTO:
         project = self._project(slug)
         task = self._task(project.id, ident)
-        note = TaskNote(task_id=task.id, body=data["body"], author=data.get("author"),
-                        visibility=CL.note_visibility_for_write(data.get("visibility")))
+        author, label = AUTH.note_author(data.get("author"), author_label)
+        visibility = CL.note_visibility_for_write(data.get("visibility"))
+        note = TaskNote(task_id=task.id, body=data["body"], author=author,
+                        author_label=label, visibility=visibility)
         db.session.add(note)
         log_event(project.id, "note", agent=data.get("author"), task_id=task.id,
-                  message=f"note on {task.display_id}: {data['body'][:120]}")
+                  message=f"note on {task.display_id}: {data['body'][:120]}",
+                  payload={"visibility": visibility})
         db.session.flush()
         dto = _note_dto(note)
         # A note is part of the task aggregate: record it as a task upsert so the
@@ -2731,7 +2742,7 @@ class PostgresBackend:
         return len(stale)
 
     # ----- events / notes-feed / decisions -----------------------------
-    def create_event(self, slug: str, data: dict) -> EventDTO:
+    def create_event(self, slug: str, data: dict, *, agent_sub=AUTH.DERIVE) -> EventDTO:
         project = self._project(slug)
         task_id = None
         if data.get("task_key"):
@@ -2739,7 +2750,7 @@ class PostgresBackend:
         event = log_event(
             project.id, data["event_type"], agent=data.get("agent"),
             task_id=task_id, message=data.get("message"),
-            payload=data.get("payload") or {},
+            payload=data.get("payload") or {}, agent_sub=agent_sub,
         )
         db.session.flush()
         dto = _event_dto(event)
@@ -2779,7 +2790,8 @@ class PostgresBackend:
                 .where(Task.project_id == project.id)
             )
             if "author" in flt:
-                q = q.where(TaskNote.author == flt["author"])
+                q = q.where(sa.or_(TaskNote.author == flt["author"],
+                                   TaskNote.author_label == flt["author"]))
             if "task" in flt:
                 t = self._task(project.id, flt["task"])
                 q = q.where(TaskNote.task_id == t.id)
@@ -2791,6 +2803,7 @@ class PostgresBackend:
                     scope="task", task=key or pub, epic=None,
                     author=n.author, body=n.body, created_at=n.created_at,
                     visibility=CL.stored_note_visibility(n.visibility),
+                    author_label=n.author_label,
                 ))
 
         if want_epic:
@@ -2800,7 +2813,8 @@ class PostgresBackend:
                 .where(Epic.project_id == project.id)
             )
             if "author" in flt:
-                q = q.where(EpicNote.author == flt["author"])
+                q = q.where(sa.or_(EpicNote.author == flt["author"],
+                                   EpicNote.author_label == flt["author"]))
             if "epic" in flt:
                 q = q.where(Epic.key == flt["epic"])
             if "since" in flt:
@@ -2811,6 +2825,7 @@ class PostgresBackend:
                     scope="epic", task=None, epic=key,
                     author=n.author, body=n.body, created_at=n.created_at,
                     visibility=CL.stored_note_visibility(n.visibility),
+                    author_label=n.author_label,
                 ))
 
         rows.sort(key=lambda r: r.created_at, reverse=True)
@@ -2841,6 +2856,7 @@ class PostgresBackend:
                         scope="task", task=key or pub, epic=None,
                         author=n.author, body=n.body, created_at=n.created_at,
                         visibility=CL.stored_note_visibility(n.visibility),
+                        author_label=n.author_label,
                     )
                 if len(batch) < _ITER_BATCH:
                     break
@@ -2863,6 +2879,7 @@ class PostgresBackend:
                         scope="epic", task=None, epic=key,
                         author=n.author, body=n.body, created_at=n.created_at,
                         visibility=CL.stored_note_visibility(n.visibility),
+                        author_label=n.author_label,
                     )
                 if len(batch) < _ITER_BATCH:
                     break

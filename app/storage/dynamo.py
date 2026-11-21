@@ -55,6 +55,7 @@ from ..models import (
     TERMINAL_STATUSES,
 )
 from . import audit as AU
+from . import authorship as AUTH
 from . import clients as CL
 from . import keys as K
 from . import locks as L
@@ -2043,17 +2044,25 @@ class DynamoBackend:
         # ACCESS-7: a scoped (client) read gets client-visible notes only.
         return CL.scoped_notes([self._note_dto(r) for r in rows], client_scope)
 
-    def append_epic_note(self, slug: str, key: str, data: dict) -> NoteDTO:
+    def append_epic_note(self, slug: str, key: str, data: dict, *,
+                         author_label=AUTH.DERIVE) -> NoteDTO:
         self._project_item(slug)
         epic = self._epic_item(slug, key)
         note_item = self._build_note_item(slug, kind="epic", ref_key=key,
-                                          epic_key=key, data=data)
+                                          epic_key=key, data=data,
+                                          author_label=author_label)
         seq = self._next_change_seq(slug)
         change = self._change_item(slug, seq, "epic", epic["public_id"], "upsert",
                                    None, epic_snapshot(self._epic_dto(epic)))
-        self._transact([(note_item, None, None, None), (change, None, None, None)])
-        self._emit_event(slug, "note", agent=data.get("author"),
-                         message=f"note on epic {key}: {data['body'][:120]}")
+        # ACCESS-7 (reliability F1): the note event commits in the SAME
+        # transaction as the note and its change entry, as on Postgres, so a
+        # (client-visible) note can never exist without its audit event.
+        event = self._event_item(
+            slug, "note", note_item["created_at"], _uuid(), agent=data.get("author"),
+            message=f"note on epic {key}: {data['body'][:120]}",
+            payload={"visibility": note_item[CL.NOTE_VISIBILITY_ATTR]})
+        self._transact([(note_item, None, None, None), (change, None, None, None),
+                        (event, None, None, None)])
         return self._note_dto(note_item)
 
     # ----- notes (shared) ---------------------------------------------- #
@@ -2061,10 +2070,11 @@ class DynamoBackend:
         return NoteDTO(author=it.get("author"), body=it["body"],
                        created_at=_dt(it["created_at"]),
                        visibility=CL.stored_note_visibility(
-                           it.get(CL.NOTE_VISIBILITY_ATTR)))
+                           it.get(CL.NOTE_VISIBILITY_ATTR)),
+                       author_label=it.get("author_label"))
 
     def _build_note_item(self, slug, *, kind, ref_key, data,
-                         task_display=None, epic_key=None):
+                         task_display=None, epic_key=None, author_label=AUTH.DERIVE):
         """Build (do not write) a note item; the caller writes it together with its
         parent-entity change entry in one TransactWriteItems (UI-DELTA atomicity)."""
         ts = _now().isoformat()
@@ -2077,9 +2087,11 @@ class DynamoBackend:
             sk = K.epic_note_sk(ref_key, ts, uid)
             feed = K.FEED_EPIC_NOTE
             ntype = "epic_note"
+        # L8 (ACCESS-7): verified author + asserted label (storage.authorship).
+        author, label = AUTH.note_author(data.get("author"), author_label)
         return {
             "PK": K.pk(slug), "SK": sk, "type": ntype,
-            "author": data.get("author"), "body": data["body"],
+            "author": author, "author_label": label, "body": data["body"],
             "created_at": ts,
             # ACCESS-7: always written; an ABSENT attribute (older notes) reads
             # as internal, so no backfill.
@@ -4890,21 +4902,27 @@ class DynamoBackend:
         # ACCESS-7: a scoped (client) read gets client-visible notes only.
         return CL.scoped_notes([self._note_dto(r) for r in rows], client_scope)
 
-    def append_task_note(self, slug: str, ident: str, data: dict) -> NoteDTO:
+    def append_task_note(self, slug: str, ident: str, data: dict, *,
+                         author_label=AUTH.DERIVE) -> NoteDTO:
         self._project_item(slug)
         base = self._get_task_base(slug, ident)
         display = base.get("key") or base["public_id"]
         note_item = self._build_note_item(slug, kind="task",
                                           ref_key=base["public_id"], data=data,
-                                          task_display=display)
+                                          task_display=display,
+                                          author_label=author_label)
         seq = self._next_change_seq(slug)
         change = self._change_item(slug, seq, "task", base["public_id"], "upsert",
                                    int(_pyify(base["version"])),
                                    task_snapshot(self._task_dto(base)))
-        self._transact([(note_item, None, None, None), (change, None, None, None)])
-        self._emit_event(slug, "note", agent=data.get("author"),
-                         task_pubid=base["public_id"], task_key=base.get("key"),
-                         message=f"note on {display}: {data['body'][:120]}")
+        # ACCESS-7 (reliability F1): note + change + event in ONE transaction.
+        event = self._event_item(
+            slug, "note", note_item["created_at"], _uuid(), agent=data.get("author"),
+            message=f"note on {display}: {data['body'][:120]}",
+            payload={"visibility": note_item[CL.NOTE_VISIBILITY_ATTR]},
+            task_pubid=base["public_id"], task_key=base.get("key"))
+        self._transact([(note_item, None, None, None), (change, None, None, None),
+                        (event, None, None, None)])
         return self._note_dto(note_item)
 
     def add_relation(self, slug: str, ident: str, target: str, kind: str) -> str:
@@ -6410,10 +6428,16 @@ class DynamoBackend:
 
     # ----- events / notes-feed / decisions ----------------------------- #
     def _event_item(self, slug, event_type, ts, uid, *, agent=None, message=None,
-                    payload=None, task_pubid=None, task_key=None):
+                    payload=None, task_pubid=None, task_key=None,
+                    agent_sub=AUTH.DERIVE):
+        # L8 (ACCESS-7): ``agent`` is stored as asserted (unchanged) and the
+        # verified caller's sub is ``agent_sub`` (storage.authorship): the one
+        # chokepoint for every DynamoDB event, as log_event is on Postgres.
         return {
             "PK": K.pk(slug), "SK": K.event_sk(ts, uid), "type": "event",
-            "event_type": event_type, "agent": agent, "message": message,
+            "event_type": event_type, "agent": agent,
+            "agent_sub": AUTH.event_agent_sub(agent_sub),
+            "message": message,
             "payload": payload or {}, "task_pubid": task_pubid,
             "task_key": task_key, "created_at": ts,
             "GSI4PK": K.gsi4_feed_pk(slug, K.FEED_EVENT), "GSI4SK": K.gsi4_sk(ts, uid),
@@ -6431,9 +6455,10 @@ class DynamoBackend:
         return EventDTO(event_type=it["event_type"], agent=it.get("agent"),
                         task_pubid=it.get("task_pubid"), message=it.get("message"),
                         payload=_pyify(it.get("payload", {})),
-                        created_at=_dt(it["created_at"]))
+                        created_at=_dt(it["created_at"]),
+                        agent_sub=it.get("agent_sub"))
 
-    def create_event(self, slug: str, data: dict) -> EventDTO:
+    def create_event(self, slug: str, data: dict, *, agent_sub=AUTH.DERIVE) -> EventDTO:
         self._project_item(slug)
         task_pubid = task_key = None
         if data.get("task_key"):
@@ -6444,7 +6469,8 @@ class DynamoBackend:
         item = self._event_item(slug, data["event_type"], ts, uid,
                                 agent=data.get("agent"), message=data.get("message"),
                                 payload=data.get("payload") or {},
-                                task_pubid=task_pubid, task_key=task_key)
+                                task_pubid=task_pubid, task_key=task_key,
+                                agent_sub=agent_sub)
         self._put(item)
         return self._event_dto(item)
 
@@ -6519,7 +6545,8 @@ class DynamoBackend:
             rows += _feed(K.FEED_EPIC_NOTE)
 
         def keep(r):
-            if "author" in flt and r.get("author") != flt["author"]:
+            if "author" in flt and not AUTH.matches(flt["author"], r.get("author"),
+                                                    r.get("author_label")):
                 return False
             if task_display is not None and r.get("task") != task_display:
                 return False
@@ -6536,7 +6563,8 @@ class DynamoBackend:
                                epic=r.get("epic"), author=r.get("author"),
                                body=r["body"], created_at=_dt(r["created_at"]),
                                visibility=CL.stored_note_visibility(
-                                   r.get(CL.NOTE_VISIBILITY_ATTR)))
+                                   r.get(CL.NOTE_VISIBILITY_ATTR)),
+                               author_label=r.get("author_label"))
                 for r in rows]
 
     def iter_project_notes(self, slug: str, scope: str):
@@ -6564,6 +6592,7 @@ class DynamoBackend:
                     created_at=_dt(r["created_at"]),
                     visibility=CL.stored_note_visibility(
                         r.get(CL.NOTE_VISIBILITY_ATTR)),
+                    author_label=r.get("author_label"),
                 )
 
     def list_decisions(self, slug: str) -> list[DecisionDTO]:

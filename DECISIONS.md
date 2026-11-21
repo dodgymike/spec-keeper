@@ -4691,3 +4691,50 @@ Migration `o10notevisibility` (reservation `migration` = 10).
   reject a mismatching body author) are filed as human-decision task
   b139a8f3-ac89-4491-861b-5f57fd2eacf1 (client-own-note attribution: 46be3e06-dd75-474e-9b92-dc72bab96002). Until then `author` and event `agent` stay
   the asserted body values exactly as before, on every auth mode.
+
+## 2026-11-21 — ACCESS-7 L8: verified note authorship, verified event sub (masked as per-person time); client notes are human-only; note events record visibility (task 79d91fd4-f6b6-4c63-a64c-e698784f8a6a)
+
+Decided by: human (b139a8f3, option (a), 2026-11-21, relayed by the coordinator) for notes; feature-runner for the
+rest, gates in AGENT_LOG.md. Supersedes the "L8 is NOT implemented" and the "any writer token may post a `client`
+note" points of the ACCESS-7 entry above. Migration `p14authorlabel` (reservation `migration` = 14).
+
+- **Notes, as decided (`app/storage/authorship.py`, one helper for both adapters).** Under Cognito a note's
+  `author` is the VERIFIED caller (the token's `username`, else its `sub`); the `author` the request sent is kept as
+  `author_label`, unverified. Without a verified token (auth off, static `API_KEYS`, CLI) `author` is the asserted
+  value and the label equals it: those modes behave as before.
+- **On the deployed pool the verified username IS the `sub` (an opaque uuid),** confirmed on a minted agent token
+  (booleans only; nothing printed). So `author` is a uuid in production, never an e-mail address, and the display
+  leads with the label. Readers of project notes see staff and agent subs, which are in every token anyway. A
+  readable name for a sub is not resolvable by ordinary readers (project members are admin-only): follow-up filed;
+  the human's choice assumed a readable username, which is reported to the coordinator.
+- **Events take the `actor_sub` / `actor_label` shape, not a verified `agent`.** `agent` stays the asserted value
+  exactly as before L8, and the verified caller's sub is the new `agent_sub`, at the one chokepoint per adapter
+  (`services.log_event`, DynamoDB `_event_item`), on every event type. The reason (reviewer P2): a `claimed` or
+  `completed` event starts or stops the actor's automatic timer (TIME-5), so a verified actor with its timestamp is
+  per-person time, and TIME-4 shows that only to billing holders or the person themselves. `GET .../events`
+  therefore returns `agent_sub` only when the caller holds billing on the project or it is the caller's own sub
+  (`log._redact_event_subs`, the `tasks._redact_actors` rule); `?agent=` filters the asserted value only, so a sub
+  cannot be probed through it. This also keeps a `claimed` event's `agent` equal to the task `owner`. A verified
+  `agent` that every reader could see would have widened exposure beyond status history's rule.
+- **Gate notes keep the gate's name.** The read-only gates post nothing themselves; their caller posts
+  `"author":"<gate>"`, which is now the label. `?author=` on the notes feed matches the verified `author` OR the
+  label (a filter is not authorization); agent stats attribute a note to `author_label or author`; the dashboard
+  renders `<label> (via <verified, shortened if a uuid>)` with the verified part bidi-isolated and styled apart
+  (`ui/src/components/Actor.tsx`), so a label that merely looks like "x (via y)" cannot hide the real poster;
+  `report-writer` is told to attribute by label. The agent definitions need no change. A label (and so a stat)
+  can be forged by any writer, exactly as `author` could before.
+- **Verified values are never request fields.** `NoteIn`/`EventIn` reject `author_label`/`agent_sub` (422);
+  `author` and `agent` are capped at 256 characters (they are stored twice on a note). The trusted offline copier
+  (`scripts/copy_backend.py`, no request) passes the source row's label / sub through the keyword-only
+  `author_label=` / `agent_sub=` of `append_*_note` / `create_event` (default `authorship.DERIVE`), so a copy does
+  not re-derive them.
+- **Only a human may write a `client` note** (BOARDS_DEEPDIVE §6.5: agents comment `internal`). `caller_is_human()`
+  (verified `spec-humans`; true in open local mode; false with `API_KEYS`); otherwise 403
+  `helpers.CLIENT_NOTE_NEEDS_HUMAN`, after the project write gate, before storage. For the studio routes only: the
+  PORTAL-3 comment route needs its own client-principal gate that forces `client` and takes no author text.
+- **The note event records the note's visibility** in its `payload` (`{"visibility": ...}`), and on DynamoDB it now
+  commits in the SAME `TransactWriteItems` as the note and its change entry (reliability F1), as Postgres always
+  did, so a client-visible note can never exist without its audit event.
+- **No backfill.** Older notes have `author_label` NULL / absent and older events `agent_sub` NULL / absent, read as
+  "no label" / "no verified actor". `p14authorlabel.upgrade()` skips existing columns, so a forgotten re-stamp
+  cannot crash-loop the entrypoint.
