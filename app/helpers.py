@@ -608,6 +608,28 @@ def caller_client_member():
     return current_app.storage.get_client_member(sub)
 
 
+#: ACCESS-6: per-request ``{slug: client public_id}`` the client gate verified.
+_CLIENT_SCOPE_ENV = "spec.client_scope"
+
+
+def _client_project_scope(slug: str) -> str | None:
+    """The client ``public_id`` through which the VERIFIED client caller sees
+    project ``slug``, or None when it may not see it (see
+    ``client_can_see_project``, which is this predicate as a bool)."""
+    link = caller_client_member()
+    if link is None:
+        return None
+    try:
+        client = current_app.storage.get_client(link.client_id)
+    except _StorageNotFound:
+        return None
+    if client.archived_at is not None:
+        return None
+    if not current_app.storage.client_attached(slug, link.client_id):
+        return None
+    return link.client_id
+
+
 def client_can_see_project(slug: str) -> bool:
     """True iff the VERIFIED client caller may see project ``slug`` (H2).
 
@@ -617,25 +639,48 @@ def client_can_see_project(slug: str) -> bool:
     verified sub, no link, an unknown or ARCHIVED client (CLIENT-3: a user of an
     archived client loses portal access), or no attachment -> False. May raise
     ``BackendUnavailable`` (503); never catch it to decide visibility."""
-    link = caller_client_member()
-    if link is None:
-        return False
-    try:
-        client = current_app.storage.get_client(link.client_id)
-    except _StorageNotFound:
-        return False
-    if client.archived_at is not None:
-        return False
-    return current_app.storage.client_attached(slug, link.client_id)
+    return _client_project_scope(slug) is not None
 
 
 def _require_client_project(slug: str, perm: str) -> None:
     """The project gate for a client caller (reached only on an allow-listed
     route). Clients read; they never write or administer through a project
     gate. Every denial is the missing-project 404, so a client cannot tell a
-    project it may not see from one that does not exist."""
-    if perm != _PERM_READ or not client_can_see_project(slug):
+    project it may not see from one that does not exist.
+
+    ACCESS-6: on success the client id the gate verified is kept on ``g`` for
+    THIS project, so ``client_read_scope`` confines the reads that follow to
+    exactly the client the gate checked (no second, racing link read). It is
+    kept per REQUEST (``request.environ``, keyed by slug), never on ``g``, which
+    an outer app context shares across requests (see ``project_money_visible``);
+    a failed gate clears that slug's entry."""
+    scopes = request.environ.setdefault(_CLIENT_SCOPE_ENV, {})
+    scopes.pop(slug, None)
+    scope = _client_project_scope(slug) if perm == _PERM_READ else None
+    if scope is None:
         raise _StorageNotFound(f"Project '{slug}' not found.")
+    scopes[slug] = scope
+
+
+def client_read_scope(slug: str) -> str | None:
+    """ACCESS-6: the client every read of project ``slug`` must be confined to,
+    or None for a caller who is not a client (staff, agents, static keys, open
+    local mode: unconfined, exactly as before).
+
+    Call it AFTER ``require_project_perm(slug, "read")`` and pass the result as
+    ``client_scope=`` to the storage read. A client caller gets the client id
+    that gate verified (link + live, unarchived client + current attachment);
+    the storage layer then returns only rows whose EFFECTIVE client equals it.
+    It is the server's own value, never a request parameter: ``?client=`` is a
+    reader-chosen filter (CLIENT-5) and is never confinement. Fails closed: a
+    client caller with no verified scope for THIS project (the gate did not run,
+    or ran for another slug) gets the missing-project 404."""
+    if not caller_is_client():
+        return None
+    held = (request.environ.get(_CLIENT_SCOPE_ENV) or {}).get(slug)
+    if not held:
+        raise _StorageNotFound(f"Project '{slug}' not found.")
+    return held
 
 
 def require_project_perm(slug: str, perm: str) -> None:

@@ -534,18 +534,38 @@ class StorageBackend(Protocol):
     :expected``) -- so of N racers on the same version exactly one wins and the
     rest raise ``VersionConflict`` (-> 412). Never a read-then-write."""
 
+    # --- client-scoped reads (ACCESS-6, BOARDS_DEEPDIVE §6.3) -------------
+    # ``client_scope`` (keyword-only, default None = unconfined, unchanged) on
+    # list_epics / get_epic / list_epic_notes / list_tasks / list_tasks_page /
+    # get_task / list_task_notes / list_relations / list_task_status_intervals
+    # is the client public_id a CLIENT caller is confined to
+    # (``helpers.client_read_scope``: the server's own value, never the
+    # reader's ``?client=`` filter, which is applied IN ADDITION to it). Both
+    # adapters decide it in the storage read, before pagination, with the rules
+    # in ``storage/clients.py`` (ACCESS-6 block): only tasks/epics whose
+    # EFFECTIVE client equals the scope; anything outside it raises the SAME
+    # NotFound a missing one does (no existence oracle; ``?epic=`` included); a
+    # visible task under an out-of-scope epic comes back with ``epic_key`` None
+    # (also on its status intervals); a relation is listed only when its other
+    # end is in scope. Postgres: one SQL predicate feeding COUNT and page;
+    # DynamoDB: the CLIENT-5 effective map over the whole filtered set.
+
     # --- epics ----------------------------------------------------------
-    def list_epics(self, slug: str) -> list[EpicDTO]: ...
+    def list_epics(self, slug: str, *,
+                   client_scope: str | None = None) -> list[EpicDTO]: ...
     def create_epic(self, slug: str, data: dict, *,
                     client_change_allowed: bool = True) -> EpicDTO: ...      # Conflict; NotPermitted
-    def get_epic(self, slug: str, key: str) -> EpicDTO: ...                   # NotFound
+    def get_epic(self, slug: str, key: str, *,
+                 client_scope: str | None = None) -> EpicDTO: ...            # NotFound
     def update_epic(self, slug: str, key: str, patch: dict, *,
                     client_change_allowed: bool = True) -> EpicDTO: ...      # NotFound; NotPermitted
-    def list_epic_notes(self, slug: str, key: str) -> list[NoteDTO]: ...
+    def list_epic_notes(self, slug: str, key: str, *,
+                        client_scope: str | None = None) -> list[NoteDTO]: ...
     def append_epic_note(self, slug: str, key: str, data: dict) -> NoteDTO: ...
 
     # --- tasks: CRUD ----------------------------------------------------
-    def list_tasks(self, slug: str, flt: dict) -> list[TaskDTO]: ...
+    def list_tasks(self, slug: str, flt: dict, *,
+                   client_scope: str | None = None) -> list[TaskDTO]: ...
     """Returns the LIST projection: scalar fields and ``tags`` are populated,
     but the per-task nested COLLECTIONS (``commits``/``notes``) are NOT —
     same reasoning as ``iter_tasks`` below (they are the expensive per-task
@@ -554,7 +574,8 @@ class StorageBackend(Protocol):
     ``get_task`` (the DETAIL projection) — see ``scripts/copy_backend.py
     Backend._all_tasks`` for why silently treating a list result as hydrated
     is a data-loss bug, not a style nit."""
-    def list_tasks_page(self, slug: str, flt: dict) -> ListPage: ...
+    def list_tasks_page(self, slug: str, flt: dict, *,
+                        client_scope: str | None = None) -> ListPage: ...
     """Same LIST projection as ``list_tasks`` above (``commits``/``notes`` NOT
     populated), with the same filtering/ordering/paging (``flt["limit"]``/
     ``flt["offset"]`` applied verbatim — pass ``limit + 1`` to over-fetch, as
@@ -579,7 +600,8 @@ class StorageBackend(Protocol):
     populated. Identical contract on both backends."""
     def create_task(self, slug: str, data: dict, *,
                     client_change_allowed: bool = True) -> TaskDTO: ...      # Conflict/NotFound; NotPermitted
-    def get_task(self, slug: str, ident: str) -> TaskDTO: ...                # NotFound
+    def get_task(self, slug: str, ident: str, *,
+                 client_scope: str | None = None) -> TaskDTO: ...            # NotFound
     # 1db68968 / 5d0a60ff: with ``require_owner`` the write is refused with
     # LeaseNotHeld (409 ``lease_not_held``) when ``task_held_by_other`` is true
     # of the task as read (under the row lock / version-conditioned read), after
@@ -724,7 +746,8 @@ class StorageBackend(Protocol):
     # yet; a finished->open move without it commits and is logged once, after
     # the commit, by ``reopen.warn_if_unflagged`` on both backends.
     def add_commit(self, slug: str, ident: str, data: dict) -> TaskDTO: ...
-    def list_task_notes(self, slug: str, ident: str) -> list[NoteDTO]: ...
+    def list_task_notes(self, slug: str, ident: str, *,
+                        client_scope: str | None = None) -> list[NoteDTO]: ...
     def append_task_note(self, slug: str, ident: str, data: dict) -> NoteDTO: ...
     def add_relation(self, slug: str, ident: str, target: str, kind: str) -> str: ...
     # Removes exactly the edge (ident, target, kind) -- the natural key on both
@@ -743,7 +766,8 @@ class StorageBackend(Protocol):
     # and fall back to trusting a body value.
     def delete_relation(self, slug: str, ident: str, target: str, kind: str, *,
                         actor: str | None = None) -> bool: ...
-    def list_relations(self, slug: str, ident: str) -> list[dict]: ...           # NotFound
+    def list_relations(self, slug: str, ident: str, *,
+                       client_scope: str | None = None) -> list[dict]: ...    # NotFound
     """Every edge touching task ``ident``, from that task's perspective. Each
     dict is ``{direction: "outgoing"|"incoming", kind, task, created_at}`` where
     ``task`` is the OTHER task's display id (its ``RelationOut`` representation)."""
@@ -897,8 +921,9 @@ class StorageBackend(Protocol):
     intervals are NOT returned; derive them from the task's
     ``status_entered_at``. Per-epic reports filter this by ``epic_key``."""
 
-    def list_task_status_intervals(self, slug: str,
-                                   task_pubid: str) -> list[StatusIntervalDTO]: ...  # NotFound (project)
+    def list_task_status_intervals(self, slug: str, task_pubid: str, *,
+                                   client_scope: str | None = None
+                                   ) -> list[StatusIntervalDTO]: ...  # NotFound (project)
     """A task's closed intervals ordered by ``(entered_at, task_version)`` (the
     GSI1SK order; Postgres must ORDER BY both explicitly), keyed on the stable
     ``public_id`` so history outlives a deleted task. Postgres: the
