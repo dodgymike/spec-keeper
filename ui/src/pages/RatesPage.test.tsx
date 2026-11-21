@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
 import { RateRequestError, type Rate } from "../api/rates";
-import { AddRateForm, ClientDeniedNotice, rateKeyFor, RateHistoryTable, RatesDenied, rateKindLabel, saveFailureMessage, type ResolvedScope } from "./RatesPage";
+import { AddRateForm, ClientDeniedNotice, rateKeyFor, settleRateKeys, type PendingRateKey, RateHistoryTable, RatesDenied, rateKindLabel, saveFailureMessage, type ResolvedScope } from "./RatesPage";
 
 const NOW = Date.parse("2026-11-21T12:00:00Z");
 const rate = (over: Partial<Rate> = {}): Rate => ({
@@ -68,7 +68,11 @@ describe("RateHistoryTable", () => {
   });
 
   it("says when the history was cut short", () => {
-    expect(renderToStaticMarkup(<RateHistoryTable rates={[rate()]} truncated now={NOW} me={null} />)).toContain("Showing the first 1 rates. Older rates aren’t listed.");
+    const html = renderToStaticMarkup(<RateHistoryTable rates={[rate()]} truncated now={NOW} me={null} />);
+    // The server lists oldest first: a cut-short history is missing the NEWEST rates, so no standing is claimed.
+    expect(html).toContain("Showing the oldest 1 rates. Newer rates aren’t listed, so standings can’t be shown.");
+    expect(html).not.toContain("rates__standing");
+    expect(html).not.toContain("In force");
   });
 
   it("names kinds plainly", () => {
@@ -125,16 +129,43 @@ describe("saveFailureMessage", () => {
 });
 
 describe("rateKeyFor", () => {
-  it("one key per rate until it is saved, across other rates and scopes", () => {
-    const keys = new Map<string, string>();
+  const fresh = () => {
     let n = 0;
-    const make = () => `k${++n}`;
-    const a = JSON.stringify([{ type: "project", id: "p1" }, { amount_minor_per_hour: 9500 }]);
-    const b = JSON.stringify([{ type: "epic", id: "e1" }, { amount_minor_per_hour: 9500 }]);
-    expect(rateKeyFor(keys, a, make)).toBe("k1"); // A's answer is lost
-    expect(rateKeyFor(keys, b, make)).toBe("k2"); // B is a different rate: a different key
-    expect(rateKeyFor(keys, a, make)).toBe("k1"); // retrying A replays it
-    keys.delete(a); // A saved
-    expect(rateKeyFor(keys, a, make)).toBe("k3"); // the same details again are a NEW rate
+    return { keys: new Map<string, PendingRateKey>(), make: () => `k${++n}` };
+  };
+  const P = (scope: string, kind: string, amount: number) => JSON.stringify([scope, { rate_kind: kind, amount_minor_per_hour: amount }]);
+  const G = (scope: string, kind: string) => JSON.stringify([scope, kind]);
+
+  it("one key per rate until it is saved, across other scopes", () => {
+    const { keys, make } = fresh();
+    const a = P("project", "tracked", 9500);
+    const b = P("epic", "tracked", 9500);
+    expect(rateKeyFor(keys, a, G("project", "tracked"), make)).toBe("k1"); // A's answer is lost
+    expect(rateKeyFor(keys, b, G("epic", "tracked"), make)).toBe("k2"); // B is a different rate: a different key
+    settleRateKeys(keys, G("epic", "tracked")); // B saved: A's pending key survives
+    expect(rateKeyFor(keys, a, G("project", "tracked"), make)).toBe("k1"); // retrying A replays it
+    settleRateKeys(keys, G("project", "tracked")); // A saved
+    expect(rateKeyFor(keys, a, G("project", "tracked"), make)).toBe("k3"); // the same details again are a NEW rate
+  });
+
+  it("a save in the same scope and time type retires an older unconfirmed key", () => {
+    const { keys, make } = fresh();
+    const g = G("project", "tracked");
+    const p95 = P("project", "tracked", 9500);
+    const p100 = P("project", "tracked", 10000);
+    expect(rateKeyFor(keys, p95, g, make)).toBe("k1"); // £95: network failure, but it landed
+    expect(rateKeyFor(keys, p100, g, make)).toBe("k2"); // £100 saved, now in force
+    settleRateKeys(keys, g);
+    // Switching back to £95 must be a NEW rate, not a replay of the old one that saves nothing.
+    expect(rateKeyFor(keys, p95, g, make)).toBe("k3");
+  });
+
+  it("another time type in the same scope keeps its pending key", () => {
+    const { keys, make } = fresh();
+    const agent = P("project", "agent", 2500);
+    expect(rateKeyFor(keys, agent, G("project", "agent"), make)).toBe("k1");
+    rateKeyFor(keys, P("project", "tracked", 9500), G("project", "tracked"), make);
+    settleRateKeys(keys, G("project", "tracked"));
+    expect(rateKeyFor(keys, agent, G("project", "agent"), make)).toBe("k1");
   });
 });

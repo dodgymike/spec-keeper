@@ -152,25 +152,42 @@ function clientCurrency(clients: ProjectClient[], clientId: string | null | unde
   return { currency: clients.find((c) => c.public_id === clientId)?.currency ?? null, clientId };
 }
 
+/** A pending rate's key, and the scope + time type it belongs to. */
+export interface PendingRateKey {
+  key: string;
+  group: string;
+}
+
 /**
- * The `Idempotency-Key` for one rate (scope + body, as JSON): the same rate
- * always gets the same key until it is saved, however many other rates or
- * scopes were tried in between, so a retry after a lost response replays it.
- * A different rate never reuses a key (the server would replay the wrong one).
+ * The `Idempotency-Key` for one rate (`payload`: scope + body, as JSON). The
+ * same rate gets the same key until a rate of its `group` (scope + time type)
+ * is saved, however many other scopes were tried in between, so a retry after a
+ * lost response replays it. A different rate never reuses a key: the server
+ * replays the first body for a key without comparing.
  */
-export function rateKeyFor(keys: Map<string, string>, payload: string, make: () => string = newRateKey): string {
-  let key = keys.get(payload);
-  if (!key) {
-    key = make();
-    keys.set(payload, key);
+export function rateKeyFor(keys: Map<string, PendingRateKey>, payload: string, group: string, make: () => string = newRateKey): string {
+  let entry = keys.get(payload);
+  if (!entry) {
+    entry = { key: make(), group };
+    keys.set(payload, entry);
   }
-  return key;
+  return entry.key;
+}
+
+/**
+ * After a save in `group`, forget EVERY pending key of that group, not only the
+ * one just saved. A key kept from an earlier unconfirmed attempt would otherwise
+ * replay that old rate later (after another rate replaced it) and save nothing,
+ * while the page said "Rate added".
+ */
+export function settleRateKeys(keys: Map<string, PendingRateKey>, group: string): void {
+  for (const [payload, entry] of keys) if (entry.group === group) keys.delete(payload);
 }
 
 function RatesWorkspace({ project, epics, clients }: { project: Project; epics: Epic[]; clients: ProjectClient[] }) {
   const [choice, setChoiceState] = useState<ScopeChoice>("project");
   // Outlives the per-scope form, so switching scope does not lose a pending rate's key.
-  const keysRef = useRef(new Map<string, string>());
+  const keysRef = useRef(new Map<string, PendingRateKey>());
   const [epicId, setEpicId] = useState(epics[0]?.public_id ?? "");
   const [clientId, setClientId] = useState(clients[0]?.public_id ?? "");
   const [task, setTask] = useState<ResolvedScope | null>(null);
@@ -452,7 +469,8 @@ export function RateHistoryTable({
   // The server's clock is at least the newest created_at it sent: a browser clock running slow must not
   // show a rate that was just added "now" as Scheduled.
   const serverNow = rates.reduce((max, r) => Math.max(max, Date.parse(r.created_at) || 0), 0);
-  const standings = rateStandings(rates, Math.max(now, serverNow));
+  // The server lists oldest first, so a truncated history is missing the NEWEST rates: no standing can be trusted.
+  const standings = truncated ? null : rateStandings(rates, Math.max(now, serverNow));
   const ordered = [...rates].reverse();
   return (
     <>
@@ -470,8 +488,8 @@ export function RateHistoryTable({
         </thead>
         <tbody role="rowgroup">
           {ordered.map((rate) => {
-            const info = standings.get(rate.public_id) ?? { standing: "replaced" as const };
-            const standing = info.standing;
+            const info = standings?.get(rate.public_id) ?? null;
+            const standing = info?.standing ?? "unknown";
             return (
               <tr key={rate.public_id} role="row" className={`rates__row rates__row--${standing}`}>
                 <td role="cell" data-label="Time type"><span className="rates__cell">{rateKindLabel(rate.rate_kind)}</span></td>
@@ -484,8 +502,12 @@ export function RateHistoryTable({
                   {isBackdated(rate) ? <> <span className="rates__tag">Back-dated</span></> : null}
                 </span></td>
                 <td role="cell" data-label="Standing"><span className="rates__cell">
-                  <span className={`rates__standing rates__standing--${standing}`}>{STANDING_LABEL[standing]}</span>
-                  {info.endedAt ? (
+                  {info ? (
+                    <span className={`rates__standing rates__standing--${standing}`}>{STANDING_LABEL[info.standing]}</span>
+                  ) : (
+                    "—"
+                  )}
+                  {info?.endedAt ? (
                     <>
                       {" "}
                       <time dateTime={info.endedAt}>{formatInstant(info.endedAt)}</time>
@@ -501,7 +523,11 @@ export function RateHistoryTable({
           })}
         </tbody>
       </table>
-      {truncated && <p className="rates__muted">Showing the first {rates.length} rates. Older rates aren&rsquo;t listed.</p>}
+      {truncated && (
+        <p className="rates__muted">
+          Showing the oldest {rates.length} rates. Newer rates aren&rsquo;t listed, so standings can&rsquo;t be shown.
+        </p>
+      )}
     </>
   );
 }
@@ -540,7 +566,7 @@ export function saveFailureMessage(err: unknown): string {
 
 function amountProblem(reason: "empty" | "format" | "too_many_decimals" | "too_large", currency: string, digits: number): string {
   if (reason === "empty") return "Enter an amount.";
-  if (reason === "format") return digits > 0 ? `Use a point for decimals, not a comma: 95.${"5".padEnd(digits, "0")}.` : "Use whole numbers only.";
+  if (reason === "format") return digits > 0 ? `Digits only, with a point for decimals: 95.${"5".padEnd(digits, "0")}.` : "Digits only, no decimals.";
   if (reason === "too_many_decimals") return `${currency} allows ${digits} decimal place${digits === 1 ? "" : "s"}.`;
   return "Amount too large.";
 }
@@ -553,7 +579,7 @@ export function AddRateForm({
 }: {
   slug: string;
   resolved: ResolvedScope;
-  keys: Map<string, string>;
+  keys: Map<string, PendingRateKey>;
   onSaved: () => void;
 }) {
   const [kind, setKind] = useState("tracked");
@@ -609,13 +635,14 @@ export function AddRateForm({
     const body = { rate_kind: kind, amount_minor_per_hour: parsed.minor, currency, ...(startIso ? { effective_from: startIso } : {}) };
     // Same rate, same key: a retry after a lost response replays rather than adding a second rate.
     const payload = JSON.stringify([resolved.scope, body]);
-    const key = rateKeyFor(keys, payload);
+    const group = JSON.stringify([resolved.scope, kind]);
+    const key = rateKeyFor(keys, payload, group);
     setBusy(true);
     setFailed(false);
     setMessage("Saving…");
     try {
       await createRate(slug, resolved.scope, body, key);
-      keys.delete(payload);
+      settleRateKeys(keys, group);
       setAmount("");
       setWhen("now");
       setAt("");
@@ -653,7 +680,11 @@ export function AddRateForm({
           digits={digits}
           invalid={invalidField === "amount"}
           messageId={`${id}-msg`}
-          onChange={setAmount}
+          onChange={(value) => {
+            setAmount(value);
+            if (invalidField === "amount") setInvalidField(null);
+            if (!busy) setMessage("");
+          }}
         />
         <fieldset className="rates__fieldset">
           <legend className="rates__legend">Starts</legend>
@@ -676,16 +707,20 @@ export function AddRateForm({
                 type="datetime-local"
                 value={at}
                 aria-invalid={invalidField === "at" || undefined}
-                aria-describedby={invalidField === "at" ? `${id}-at-hint ${id}-msg` : `${id}-at-hint`}
-                onChange={(e) => setAt(e.target.value)}
+                aria-describedby={[startIso ? `${id}-at-hint` : "", invalidField === "at" ? `${id}-msg` : ""].filter(Boolean).join(" ") || undefined}
+                onChange={(e) => {
+                  setAt(e.target.value);
+                  if (invalidField === "at") setInvalidField(null);
+                  if (!busy) setMessage("");
+                }}
               />
-              <p className="rates__hint" id={`${id}-at-hint`}>
-                {startIso
-                  ? startInPast
-                    ? `Starts ${formatInstant(startIso)}, in the past. This rate applies from then until the next later rate of this type starts. It is recorded as back-dated, and earlier rates stay in the history.`
-                    : `Starts ${formatInstant(startIso)}. The current rate applies until then.`
-                  : ""}
-              </p>
+              {startIso && (
+                <p className="rates__hint" id={`${id}-at-hint`}>
+                  {startInPast
+                    ? `Starts ${formatInstant(startIso)}, in the past. This rate applies from then until the next rate of this type starts. It is recorded as back-dated, and earlier rates stay in the history.`
+                    : `Starts ${formatInstant(startIso)}. The current rate applies until then.`}
+                </p>
+              )}
             </div>
           )}
         </fieldset>
