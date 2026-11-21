@@ -11841,3 +11841,65 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
   - The task itself: a note recording the contract, posted by spec-keeper.
   - The HTTP surface ships in TELEM-2, and its `AGENTS_API.md` recipe is recorded there.
 - **Verify.** Docs only, no test run. `scripts/worktree_preflight.sh` exits 0 and the redaction guard is CLEAN.
+
+## 2026-11-21 — feature-runner — TELEM-2: agent-run v1 ingestion endpoint and storage on both backends (98603ad7)
+
+- **Task.** TELEM-2 `98603ad7-ea73-4340-a357-e26f5b39bb06`: build the write half of the agent-run v1 contract
+  (DECISIONS.md, TELEM-1). Branch `agent/telem-2-agent-runs-98603ad7`, stacked on TELEM-1.
+- **Reserved.** Namespace `migration`, value **13**, from `POST /reservations`, so the alembic revision is
+  `o13agentruns` (`down_revision n9deletedtasks`). Values 10 to 12 belong to other lanes (`o10notevisibility` on
+  access-7 and `o11milestones` on sprint-2; 12 is unseen). The integrator chains the heads at merge.
+- **Surface.**
+  - Routes: `POST /api/v1/projects/{slug}/agent-runs` and `POST /api/v1/projects/{slug}/agent-runs/batch`. Agents
+    only, through `helpers.require_agent_writer`.
+  - The 409 `code=run_frozen` comes from the new `RunFrozen` error.
+  - Schemas: `AgentRunIn` and its nested schemas, `AgentRunBatchIn`/`Out`, `AgentRunWriteOut`.
+  - Postgres table `agent_runs`.
+  - DynamoDB items `RUN#<run_id>` and the `RUNIDX#<run_id>` pointer, which carries GSI1 `RUNTASK`, GSI4 `FEED#RUN`
+    and the sparse GSI2 `RUNOPEN`.
+  - Storage methods: `agent_run_scope`, `upsert_agent_run`, `get_agent_run`.
+- **Deliberately not in this task.**
+  - The read routes, which are CCPLUGIN-12/13.
+  - The prompt blob, the opt-in and the server redaction, which are CCPLUGIN-11 (see the TELEM-1 entry for why this
+    disagrees with the brief). `body_gz_b64` is validated and discarded.
+- **Deploy prerequisite.** `380c033c`, the bounded botocore retry config. performance-reviewer made it a hard
+  prerequisite.
+- **Tests.**
+  - The full suite ran on `aba09ca` (`f725437` plus `main@082c22f` merged in), one backend per container, with its
+    own Postgres database and its own DynamoDB Local (`-inMemory -sharedDb`, 127.0.0.1:8731). `/tmp` was an exec
+    tmpfs, `.git` was mounted read-only, and containers ran with `--rm`.
+    - `TEST_BACKENDS=postgres`: **2356 passed, 212 skipped, 0 failed**.
+    - `TEST_BACKENDS=dynamodb`: **2432 passed, 136 skipped, 0 failed**.
+  - New file `tests/test_agent_runs.py`: 106 passed and 1 skipped across both backends. Migration o13 was proved up,
+    down and up on a fresh Postgres, with fillfactor 80 and five indexes.
+  - **One miss to own.** The first gate round approved `edf3fa0` while the money-isolation tripwire in
+    `tests/test_money_isolation.py` was red for the new blueprint and its input fields. Only the full suite caught
+    it. `f725437` classifies `telemetry` as non-money and allow-lists the four `AgentRunIn` inputs; reviewer and
+    security re-verified that change.
+- **Gates.** reviewer, security, data-reviewer, reliability-reviewer and performance-reviewer ran concurrently;
+  test-engineer could not get a slot under the session-wide limit of 20 subagents.
+  - On `5e0eed7`:
+    - reviewer: CHANGES-REQUESTED. The batch deadline was checked only per run, a Postgres error logged bound
+      parameters, a BotoCoreError leaked, and the batch echoed a non-UUID run_id.
+    - security: APPROVED, with P2s.
+    - data-reviewer: APPROVED, after re-running the tree.
+    - reliability-reviewer: CHANGES-REQUESTED. A year-9999 timestamp gave a 500 that poisons a spool.
+    - performance-reviewer: CHANGES-REQUESTED. Deadline gaps, a redundant read, and non-HOT Postgres updates.
+  - On `edf3fa0`: all five APPROVED.
+  - On `f725437` (the money-isolation test change only): reviewer and security APPROVED.
+- **Recorded, not fixed.** These are follow-ups:
+  - `67d7380c`: the duplicate project META read;
+  - `ecb08e58`: an alarm on batch outcomes;
+  - `a5353777`: the chunked-body read cap;
+  - `2e502e0a`: alembic and read-view parity tests;
+  - `b50c826c`: Postgres driver faults, the no-ALL_OLD test, and DynamoDB error codes in logs.
+
+  Also filed during TELEM-1: `9e76b046`, `45429d8a`, `11847dc6`, `aa548e98`, and `380c033c` (a **deploy
+  prerequisite**).
+- **Consumer surface.**
+  - `AGENTS_API.md`, the pre-existing "## The workflow → API mapping" table: added the row "Report your run's
+    telemetry (duration, tokens, errors) | `POST /projects/{slug}/agent-runs` (or `/agent-runs/batch`)".
+  - `AGENTS_API.md`, under the pre-existing "## Keep a claimed task's lease alive (heartbeat)": added the subsection
+    "### Report agent-run telemetry (agent-run v1)".
+  - `README.md`, the pre-existing "## What's included": added the bullet "Agent-run telemetry (`POST
+    /projects/{slug}/agent-runs`, `/agent-runs/batch`)".
