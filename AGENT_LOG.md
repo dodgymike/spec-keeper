@@ -10835,3 +10835,191 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
   `create_rate` / `list_rates` / `resolve_rate` and their contract. `BOARDS_DEEPDIVE.md`, pre-existing "### 8.1
   Rates": added "**As built in BILLING-2 (2026-11-20):** `scope_id` is the `public_id` of ...", and the Rate row of
   the key-design table now names the as-built sort key.
+## 2026-11-20 — feature-runner: 6f8752fc explicit client override / placement needs billing (storage lane A, wave 14)
+
+- **Task** `6f8752fc-67e9-4745-8988-894944e6bbf6` (human decision 2026-11-20, note on the task). Branch
+  `agent/client-gate-placement-6f8752fc`, gated and suite-run on `main` @ 78694e4, committed on `main` @ 98fbcb7
+  (the uncommitted change re-applied unchanged; main had gained TIME-6, TIME-7 and BOARDUI-8). Builds on CLIENT-4 /
+  cb325a28 (`a30c273`).
+- **Change.** Without billing on the project: any non-null task or epic `client_id` (create or PATCH, any value,
+  echo included) is 403; a task create under an epic whose `epic ?? project` client is not the project's own is 403
+  (closes delete + re-create under another client's epic). `client_id: null`, `epic_key` moves and the project's own
+  `client_id` stay effect-gated (cb325a28); `DELETE /tasks/{id}` stays write. Both adapters; the placement check skips
+  its snapshot for an epic with no override (Postgres ORM row; DynamoDB a STRONG GetItem) and 404s an epic that vanished
+  before the snapshot. The 403 body reads "Setting or changing which client ...". Interpretations (a)-(d) recorded in
+  `DECISIONS.md` and noted on the task for the owner to confirm.
+- **Gates (all ran as spawned agents, concurrently).** Round 1: data-reviewer APPROVED, security APPROVED,
+  reliability-reviewer APPROVED (P3s), reviewer CHANGES-REQUESTED (P1: the `AGENTS_API.md` create-task recipe still
+  described the old rule; P2: list interpretation (c) for the owner). Round 2 (fix batch incl. other gates' P2/P3s):
+  reviewer, security, data-reviewer APPROVED; reliability-reviewer CHANGES-REQUESTED: its own P3-2 skip-snapshot
+  suggestion was unsafe on real AWS because the DynamoDB epic read was eventually consistent (a billing holder's
+  epic PATCH returns 200, a lagging read misses it, a non-billing create lands under the new client). Security and
+  data-reviewer had approved that argument in round 2. Round 3 (epic read `consistent=True`): reliability-reviewer,
+  reviewer, security, data-reviewer all APPROVED the final edit.
+- **Tests.** Full suite on the final tree, `TEST_BACKENDS=postgres,dynamodb`, DynamoDB Local `-inMemory -sharedDb` on
+  127.0.0.1, per-run `TEST_DATABASE_URL`, `.git` read-only: **3544 passed, 315 skipped, 0 failed** (main: 3536/315;
+  +8 = 4 new tests x 2 backends). DynamoDB Local is always strongly consistent, so no test can pin the strong read
+  (follow-up 1cb13217).
+- **Follow-ups filed:** 410c020c (`_epic_item` type check / '#' in epic keys), 5d9d4b3d (pin the epic client in the
+  create write), 1cb13217 (tests: ConsistentRead spy, zero-snapshot spy, conflict-503, PG race), 198ae1d7 (DynamoDB
+  update_epic 403 before snapshot), 56c53850 (ungated create under a just-deleted epic); note on 8a73fa64 (import gate
+  check-then-act).
+- **Consumer surface:** `AGENTS_API.md`, pre-existing section "Clients and project attachments", bullet "Which client
+  the work is for: the override cascade (CLIENT-4)" -> its "Who" sub-bullet now opens "Who (decisions cb325a28 and
+  6f8752fc, 2026-11-20)" and adds "Tightened by decision 6f8752fc (2026-11-20): setting ANY explicit `client_id` on a
+  task or an epic ... needs billing"; pre-existing "Create a task" recipe -> "Any non-null `client_id` needs billing on
+  the project, even one equal to what the task would inherit, and so does an `epic_key` whose epic resolves to a client
+  other than the project's own"; pre-existing "Projects and epics — no version" paragraph -> the epic rule. OpenAPI:
+  `_CLIENT_OVERRIDE_DESCRIPTION` and `TaskIn.epic_key` description in `app/schemas.py`.
+
+## 2026-11-20 — feature-runner: CLIENT-5 task list filter by effective client (1ca77984) (storage lane A, wave 14)
+
+- **Task** `1ca77984-f548-461e-a872-ca4ef23c64f7` (unblocked: CLIENT-4 is on `main` as a30c273). Branch
+  `agent/client-5-filter-1ca77984`, stacked on `agent/client-gate-placement-6f8752fc` (a2b2094) on `main` @ 98fbcb7.
+- **Change.** `GET /projects/{slug}/tasks?client=<public_id>` returns exactly the tasks whose EFFECTIVE client
+  (`task ?? epic ?? project`) is that client, filtered before `limit`/`offset` so `X-Total-Count`, `X-Has-More` and
+  `Link` describe the filtered set, on both backends. Postgres: `_task_query` (shared by the COUNT and the page) adds
+  an aliased outer join on the same-project epic plus the request's loaded `project.client_id`, compared with the
+  client's integer id by bound `public_id`. DynamoDB: `_filtered_sorted_tasks` builds `_effective_map` once over the
+  filtered set (META from `_project_item`) and returns it for the page, so a row displays the value it was selected
+  on. `TaskQuery.client` is a lower-case canonical uuid (`\A...\Z`), else 422; an id no task resolves to is `200 []`.
+  The STATUSLOG-3 rider on da0b7c48 (client scoping inside `get_task`) is ACCESS-6's confinement, not this
+  reader-chosen filter (all four gates agreed); recorded in `DECISIONS.md`.
+- **Gates (spawned concurrently).** Round 1: reviewer, security, data-reviewer, reliability-reviewer all APPROVED with
+  P2s. Folded in: DynamoDB effective map once per request (filter and display could disagree under a concurrent PATCH;
+  META read 3x), Postgres join instead of a correlated subquery per row (~15x cheaper at 2k tasks per data-reviewer's
+  EXPLAIN) with the project hop from the loaded row, the re-target paging caveat in `AGENTS_API.md`, archived/detached/
+  priority/tag tests and the newline/space/brace malformed ids. Round 2: all four re-verified and APPROVED; one
+  doc-only wording nit from reviewer and reliability-reviewer ("Postgres sees every PATCH committed before the
+  request") applied after.
+- **Tests.** Full suite on the final tree (before the doc-only nit), `TEST_BACKENDS=postgres,dynamodb`, DynamoDB
+  Local `-inMemory -sharedDb` on 127.0.0.1, per-run `TEST_DATABASE_URL`, `.git` read-only: **3608 passed, 315 skipped, 0 failed** (this run covers `main` @ 98fbcb7 + 6f8752fc + CLIENT-5).
+- **Consumer surface:** `AGENTS_API.md`, pre-existing section "Clients and project attachments", bullet "Which client
+  the work is for: the override cascade (CLIENT-4)" -> replaced its "Not yet: filtering the task list by client"
+  line with the sub-bullet "Filter the task list by client (CLIENT-5). `GET /projects/{slug}/tasks?client=<public_id>`
+  returns only tasks whose effective client is that client ..."; pre-existing section "Filtering ("my specs" and
+  more)" -> added `GET /projects/{slug}/tasks?client=<uuid>        # effective client (CLIENT-5; see "Clients")`.
+  OpenAPI: `TaskQuery.client` description in `app/schemas.py`.
+
+## 2026-11-20 — deploy-coordinator: production wave 20 (Boards wave 13) — `main` @ `98fbcb7` → API Lambda, then SPA
+
+**Authorisation.** Explicit user instruction (a deploy at the end of each Boards wave), relayed by the
+orchestrator. Scope: the app Lambda only (`-target=aws_lambda_function.app`), then the SPA. The reaper and
+`aws_cognito_user_group.clients` stay excluded.
+
+**What shipped (`d052191..98fbcb75e86df44473b632126aec08e88d4df293`).**
+- CLIENT-4 (`8d6a8b35`, `da0b7c48`, `cb325a28`):
+  - client override writes on project, epic and task
+  - a computed `effective_client_id` on `TaskOut`, `TaskListOut` and `EpicOut`
+  - a write that changes the effective client needs billing on the project, otherwise 403
+  - a bad client id returns 422
+  - **Consumer-visible.**
+- TIME-6 (`8914f198`): `flask reap-timers` and `stop_timer(cap_only=)`. Nothing schedules it yet; that is follow-up
+  `36240253`.
+- BOARDUI-8 (`ce3da687`): a nav test, a README bullet, and the focus ring.
+- TIME-7 (`e9ee7948`, `027b57a5`), in the SPA:
+  - a timer pill
+  - timer buttons on cards and in the task modal
+  - the "My time" page at `/time`
+  - `spec-humans` has 0 members, so every user gets 403 from `/me/timer`, and the UI hides the controls and explains
+    why.
+- The AGENT_LOG repair and the wave 17–19 records.
+- No route, table, GSI or migration change, and no migration ran. OpenAPI still has 73 paths.
+
+**Pre-state.**
+- api `AWfvUDf/4FjGevHy+gEFyRDo3DPkTimHKKZD0w32EXA=` (wave 19, 21:08:43Z)
+- presignup `1lmLEtD5+jVp5TywXDtl+Ei2aZdRqGgo6df+8OBjO0U=`
+- reaper schedule `DISABLED`
+- pool groups `spec-admins`, `spec-writers`, `spec-readers` and `spec-humans` (precedence 100, no role, 0 members);
+  no `spec-clients`
+- live SPA `index-DGI0w-c_.js` and `index-B3PvtGZo.css`
+
+**Build.** `scripts/build_lambda.sh` gave `coC4IKbEH7H2oeOKnV6fY+SgEOVkx/+BjI69vlNg7Rw=` (32,455,137 bytes). A second
+build into a separate `BUILD_DIR` was byte-identical (`cmp`), and the duplicate was deleted.
+
+**Terraform.**
+- **Full plan** (`-var lambda_zip_path=<this worktree>/build/lambda.zip`): `1 to add, 2 to change, 0 to destroy`.
+  That is exactly the allowed set:
+  - the app `source_code_hash` `AWfvUDf/…` → `coC4IKbE…`, plus the cosmetic `filename` (deploy-w19 → deploy-w20)
+  - the known reaper drift `DISABLED -> ENABLED`, **excluded**
+  - `aws_cognito_user_group.clients` `+ create`, **excluded, not applied**
+- Presignup (`archive_file` id `f3e84ec8…`, unchanged), `invite_pepper` and `aws_cognito_user_group.humans` showed
+  read/refresh lines only.
+- `terraform plan -target=aws_lambda_function.app -out=wave20.tfplan`: `0 to add, 1 to change, 0 to destroy`.
+- `terraform apply wave20.tfplan`: `Apply complete! Resources: 0 added, 1 changed, 0 destroyed` (35 s,
+  `LastModified` 22:35:00Z).
+- **Hash reconciliation: none needed.** The api read back as `coC4IKbE…` (`Active`/`Successful`), equal to the local
+  zip.
+- **Unchanged after the apply:**
+  - presignup is still `1lmLEtD5…`
+  - the reaper is still `DISABLED`
+  - `spec-clients` still does not exist
+  - `spec-humans` is unchanged (precedence 100, no role, 0 members, last modified 2026-11-17)
+- **Post-apply plan:** `-detailed-exitcode` 2, `1 to add, 1 to change, 0 to destroy`. Those are exactly the two
+  excluded items. The app Lambda is clean.
+
+**SPA (after the Lambda).**
+- **Install and test.** `.env.production` (gitignored) was copied from the main checkout, then `npm ci`.
+  - The first `npm ci`, run with a fresh custom npm cache, left out the optional `@rolldown/binding-linux-x64-gnu`,
+    so vitest could not start.
+  - A re-run with the default cache installed it. The lockfile is unchanged this wave.
+  - vitest passed **577/577** (28 files), then `npm run build`.
+- **Output.** `index-tCQIzvF3.js` (365,388 bytes, md5 `29f8e699…`) and `index-Ni28xe-S.css` (md5 `df82574e…`). The
+  `index.html` diff against the live one is the two asset references only. The bundle contains the `"/time"` route
+  and "My time".
+- **Upload** to `spec-server-dev-ui-6yj1xt`:
+  - The JS and CSS went first (`public,max-age=31536000,immutable`); their S3 ETags equal the local md5.
+  - Then `index.html` (`public,max-age=0,must-revalidate`, `text/html;charset=utf-8`).
+  - There were no deletes, so the previous `index-DGI0w-c_.js` still returns 200.
+- **Invalidation.** CloudFront `E6FJO53ANOBX0` invalidation `IGQVX2BPGYYH2LWERC5DNCVOG` (`/`, `/index.html`) is
+  **Completed**.
+- **Served.** Both `spec.elasticninja.com` and the raw distribution hostname serve `index-tCQIzvF3.js` on `/`,
+  `/time`, `/boards` and `/boards/<slug>` (all 200). The served JS is byte-identical to the build. CSP and HSTS
+  headers are unchanged.
+- **Rollback, if needed:** put back an `index.html` referencing `index-DGI0w-c_.js` + `index-B3PvtGZo.css`.
+
+**SEC-DEPLOY-SMOKE (`https://api.spec.elasticninja.com`), run after the apply:**
+- `/readyz` **200**
+- `/openapi.json` **200**, valid JSON, 73 paths
+- `/api/v1/projects` with no token **401**
+- `/api/v1/projects` with an agent token **200**
+
+There was no 5xx.
+
+**Wave-specific checks** (admin = `aws-infra`, no billing) on the throwaway project `deploy-smoke-w20-4396`, created
+201:
+1. PATCH the project with `client_id: null`: **200**, `client_id` null. The effective client is unchanged, so the
+   billing gate correctly let it through.
+2. Create a task: **201**, with `client_id` and `effective_client_id` both null.
+3. GET the task: **200**. `effective_client_id` is **present and null**.
+   - Extra (observational): PATCH with an unknown `client_id` gave **403** "Changing which client this work is for
+     needs billing on this project ...". For a non-billing caller the effect gate runs before the 422 id check. The
+     project read back with `client_id` null.
+4. DELETE project **204**, then GET **404**.
+- **CloudWatch** on `spec-server-dev-api` since 22:34Z:
+  - **0** events matching each of `ERROR`, `Traceback`, `Task timed out`, ` 500 `, ` 503 `, `WARNING` and
+    `RuntimeError`
+  - two cold starts
+  - an `AWS/Lambda Errors` sum of **0**
+
+**Data.** No production data was written outside the API. The direct AWS calls were read-only (Lambda/scheduler
+config, Cognito `list-groups`/`get-group`/`list-users-in-group`, CloudWatch), apart from the S3 uploads and the
+invalidation. Cloudflare was not touched.
+
+**Lease.** `deploy:prod` **fence 42**. `GET /locks` was empty beforehand (wave 19's fence 41 had been released).
+Acquired at 22:30:37Z as `deploy-coordinator` with TTL 1800 granted.
+- **Slip:** the background heartbeat died when its launching shell exited, so no automatic renew ran. The lease never
+  lapsed; it was still `active` with the same fence at 22:39:30Z.
+- It was renewed by hand at 22:39:38Z (200, expires 23:09:38Z) and released after this record.
+- Next wave: launch the heartbeat with `setsid` (or as a tracked background task) and confirm its first log line.
+
+**Credential deviation (previously authorised, see 2026-08-15):** there is no `spec-server-infra` profile on this
+box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT_ID` in `.env` before any mutation.
+
+**Still open (unchanged):**
+- `scripts/backfill_humans.py --apply` (timers stay hidden in the UI until `spec-humans` has members)
+- the reaper enable decision
+- creating `spec-clients` (pre-check `aece19bb`)
+- scheduling `flask reap-timers` (`36240253`)
+
+**Branch.** `deploy/wave-20-98fbcb7`, worktree `/mnt/sdb4/mike/mike/source/deploy-w20/wt`, base `main` @ `98fbcb7`.

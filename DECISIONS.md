@@ -4331,3 +4331,54 @@ Storage only (`rates`, revision `n8rates`, reservation `migration` = 8); the rou
   `currency` marked. BILLING-3 obligations: the route goes behind `require_project_billing`. A client-scope route needs
   billing on every project the client is attached to. Any `Idempotency-Key` replay body is dumped through
   `idempotency.withhold_money` (b25d80dc). A create is not idempotent at the storage layer.
+
+## 2026-11-20 — 6f8752fc: an explicit client override, or a create under another client's epic, needs billing
+
+**Human decision (project owner, 2026-11-20, recorded as a note on task 6f8752fc):** close the two gaps security
+flagged on CLIENT-4 v2 and that the CLIENT-4 entry above accepted under cb325a28's wording.
+
+- **Any explicit task or epic `client_id` needs billing** (create or PATCH), whatever its value: equal to the
+  inherited client, or an echo of the stored override. A same-value pin changes no effective client today but stops
+  that level following a later project/epic change, which is a decision about whose work it is. Implemented as a
+  presence check after the value is parsed (a malformed id is still the 422 first) and after the 404/412/409, before
+  the attachment is resolved, on both adapters.
+- **Creating a task whose effective client is not the project's own needs billing:** under an epic that names a
+  different client, including any client when the project has none. That closes delete + re-create under another
+  client's epic as a way round a refused move. Postgres reads project + epic in one statement (`_client_snapshot`),
+  DynamoDB in one `TransactGetItems`; the task row's FK / item does not pin the epic's client, so an epic client
+  change by a billing holder racing the create can land the task under the new client, which is that holder's own
+  effect (cb325a28's model), not a bypass.
+- **Unchanged:** `DELETE /tasks/{id}` needs only write (deleting moves no work to another client). `client_id: null`
+  on a task or epic stays effect-gated (clearing a pin that equals the inherited client changes nothing and gives a
+  non-billing caller no way to move work). The project's own `client_id` stays effect-gated (it inherits from
+  nothing, so it cannot "pin"). A plain create that inherits the project's client (no epic, or an epic that inherits
+  or names the project's client) needs write.
+- **Interpretations made here, for the owner to confirm:** (a) the epic level is included ("ANY explicit
+  override"); (b) an echo of the task's stored override is refused like any other explicit value; both fail closed.
+  (c) `client_id: null` stays effect-gated: clearing an override equal to the inherited client needs only write.
+  That is the literal reading ("setting" an override), but the reason for (b) applies to it too (reviewer P2): a
+  writer can remove a billing holder's deliberate pin, so a later project/epic client change then moves that work.
+  No one gains a way to point work at a client of their choosing. (d) The project's own `client_id` is unchanged.
+- The 403 body now reads "Setting or changing which client this work is for needs billing on this project (role
+  manager, or billing: true)." ("Changing" alone misdescribed a same-value pin.) Same status and shape.
+
+## 2026-11-20 — CLIENT-5: `?client=` filters the task list on the effective client (task 1ca77984)
+
+- **The filter is on the EFFECTIVE client** (`task ?? epic ?? project`), the value every row shows, never on the
+  task's own override: "the work for client B" includes tasks that inherit B. Postgres computes it in SQL
+  (`COALESCE(tasks.client_id, <epic of the task's OWN project>.client_id, projects.client_id)` compared with the
+  client's integer id) inside `_task_query`, so the one filter feeds both the COUNT and the page. DynamoDB applies it in
+  `_filtered_sorted_tasks` over the whole filtered row set with `_effective_map` (the META item the list already
+  read, plus at most one `EPIC#` Query), before `list_tasks_page` slices, so `X-Total-Count`/`X-Has-More`/`Link` describe the filtered set on both.
+- **Read permission only.** Every list row already carries `effective_client_id`, so the filter reveals nothing a
+  reader cannot already see. An id no task resolves to is `200 []` (no existence oracle for clients); a malformed id
+  is a schema 422 (`errors.query.client`, lower-case canonical uuid, the same form `parse_client_id` accepts).
+- **Not here:** a "no client" filter (BOARDUI-9 can ask for one), and client-confined reads for client principals
+  (ACCESS-6). The STATUSLOG-3 rider on da0b7c48 (scoping must live INSIDE `get_task` on both adapters, or
+  `status-history` becomes an existence oracle) applies to ACCESS-6's confinement, not to this reader-chosen filter;
+  this change keeps the effective-client rule in the storage layer, where ACCESS-6 can reuse it for `get_task`.
+- **One decision per row (gates: data-reviewer, reliability-reviewer).** The value a row is filtered on is the value
+  it displays. DynamoDB builds the effective map ONCE per request and reuses it for the page (`_filtered_sorted_tasks`
+  returns it), so a filtered list reads META once and `EPIC#` at most once. Postgres joins an aliased epic (not a
+  correlated subquery per row: ~15x cheaper at 2k tasks, data-reviewer's EXPLAIN) and takes the project hop from the
+  `project` row the request loaded, the same row `_task_client_ids` displays.

@@ -1278,10 +1278,9 @@ class PostgresBackend:
             raise Conflict(f"Epic '{data['key']}' already exists.")
         data = dict(data)
         new = CL.parse_override_client_id(data.pop("client_id", None))
-        # cb325a28: an epic created with its own client differing from the
-        # project's changes the client its tasks will be for.
-        if (new is not None and not client_change_allowed
-                and new != self._client_snapshot(project.id, ())[0]):
+        # 6f8752fc: ANY explicit epic override needs billing, even one equal to
+        # the project's client (it would stop following a later project change).
+        if new is not None and not client_change_allowed:
             self._refuse_change()
         client_pk = self._override_pk(project.id, new)
         epic = Epic(project_id=project.id, client_id=client_pk, **data)
@@ -1305,6 +1304,9 @@ class PostgresBackend:
         patch = dict(patch)
         if "client_id" in patch:  # CLIENT-4: resolved through the attachment
             new = CL.parse_override_client_id(patch["client_id"])
+            if new is not None and not client_change_allowed:
+                # 6f8752fc: setting ANY explicit override needs billing.
+                self._refuse_change()
             if not client_change_allowed:
                 # cb325a28: the epic's effective client (epic ?? project), with
                 # the epic row locked so a concurrent PATCH cannot slip in.
@@ -1376,6 +1378,25 @@ class PostgresBackend:
             query = query.where(
                 sa.or_(Task.title.ilike(like), Task.description.ilike(like))
             )
+        if "client" in flt:
+            # CLIENT-5: effective client = task ?? epic ?? project, in SQL so the
+            # filter runs before the COUNT and the page. The epic hop is an
+            # ALIASED outer join (never clashes with joinedload(Task.epic)) that
+            # counts only an epic of the task's OWN project, as
+            # ``_task_client_ids``; a join, not a correlated subquery per row
+            # (data-reviewer: ~15x cheaper at 2k tasks). The project hop is the
+            # ``project`` row this request already loaded, the same value
+            # ``_task_client_ids`` shows on each row, so a row never matches on
+            # a client it does not display. An id with no client row compares
+            # NULL: no rows, never an error.
+            ec = aliased(Epic)
+            want = (sa.select(Client.id).where(Client.public_id == flt["client"])
+                    .scalar_subquery())
+            query = (query.outerjoin(ec, sa.and_(ec.id == Task.epic_id,
+                                                 ec.project_id == Task.project_id))
+                     .where(sa.func.coalesce(Task.client_id, ec.client_id,
+                                             sa.literal(project.client_id, sa.Integer))
+                            == want))
         return query
 
     def list_tasks(self, slug: str, flt: dict) -> list[TaskDTO]:
@@ -1447,9 +1468,10 @@ class PostgresBackend:
         data = dict(data)
         tags = data.pop("tags", [])
         epic_key = data.pop("epic_key", None)
-        epic_id = None
+        epic_id = epic = None
         if epic_key:
-            epic_id = self._epic(project.id, epic_key).id
+            epic = self._epic(project.id, epic_key)
+            epic_id = epic.id
         if data.get("key"):
             dup = db.session.execute(
                 sa.select(Task).where(
@@ -1464,12 +1486,24 @@ class PostgresBackend:
             data["priority"] = Priority(data["priority"])
         # CLIENT-4: after the project, epic and key checks (their 404/409 win).
         new = CL.parse_override_client_id(data.pop("client_id", None))
-        if new is not None and not client_change_allowed:
-            # cb325a28: placing a task under an epic is not a change; an explicit
-            # client differing from what it would inherit is.
-            proj, epics = self._client_snapshot(project.id, (epic_id,))
-            if new != CL.effective_client_id(None, epics.get(epic_id), proj):
+        if not client_change_allowed:
+            # 6f8752fc (human decision 2026-11-20): ANY explicit override needs
+            # billing, even one equal to what the task would inherit; so does a
+            # placement whose effective client (epic ?? project) is not the
+            # project's own, which closes delete + re-create under another
+            # client's epic. A plain inherit-the-project create needs write.
+            if new is not None:
                 self._refuse_change()
+            # An epic with no override inherits the project's client by
+            # definition: no snapshot (reliability P3-2). Otherwise compare
+            # project + epic from ONE statement.
+            if epic is not None and epic.client_id is not None:
+                proj, epics = self._client_snapshot(project.id, (epic_id,))
+                if epic_id not in epics:  # deleted since the 404 check
+                    db.session.rollback()
+                    raise NotFound(f"Epic '{epic_key}' not found.")
+                if CL.effective_client_id(None, epics[epic_id], proj) != proj:
+                    self._refuse_change()
         data["client_id"] = self._override_pk(project.id, new)
         task = Task(project_id=project.id, epic_id=epic_id, **data)
         # STATUSLOG-2: a new task opens its status clock; creation closes no
@@ -1512,6 +1546,10 @@ class PostgresBackend:
         # below, so a client_id change does too.
         if "client_id" in data:
             data["client_id"] = CL.parse_override_client_id(data["client_id"])
+        if not client_change_allowed and data.get("client_id") is not None:
+            # 6f8752fc: setting ANY explicit override needs billing, even one
+            # equal to the inherited client or to the stored override.
+            self._refuse_change()
         if not client_change_allowed and ("client_id" in data or "epic_key" in patch):
             # cb325a28: effective (task ?? epic ?? project) before vs after, the
             # task row locked, the epic and project levels from ONE snapshot.

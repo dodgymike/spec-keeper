@@ -124,10 +124,12 @@ _CLIENT_OVERRIDE_DESCRIPTION = (
     "Client override: the public_id of a client ATTACHED to this project, or null "
     "to inherit. An unknown, unattached, being-detached or malformed id is 422 "
     "{\"message\": \"Client not found.\"} (identical body in every case). "
-    "A value that would CHANGE a task's effective client (task ?? epic ?? project) "
-    "needs billing on the project (role manager, or billing: true), else 403; a value "
-    "that leaves it unchanged needs only write (decision cb325a28). Checked after a "
-    "malformed id (422) and before the attachment. A task change bumps version.")
+    "Billing on the project (role manager, or billing: true) is needed, else 403: on a "
+    "task or epic for ANY non-null value, even one equal to the inherited client "
+    "(decision 6f8752fc); on the project, and for null on a task or epic, only when "
+    "it would CHANGE a task's effective client (task ?? epic ?? project; decision "
+    "cb325a28). Checked after a malformed id (422) and before the attachment. A task "
+    "change bumps version.")
 
 
 def _client_override_field():
@@ -861,7 +863,10 @@ class TaskIn(Schema):
     # or assigned via ``TaskPatch.owner``, both bounded by ``TASK_OWNER_VALIDATORS``
     # below. Do not add ``owner`` here without wiring it through those.
     key = fields.Str(allow_none=True, metadata={"description": "Human ID, e.g. 'P0-1'. Optional."})
-    epic_key = fields.Str(allow_none=True)
+    epic_key = fields.Str(allow_none=True, metadata={"description": (
+        "Create the task under this epic. An epic whose effective client (epic ?? "
+        "project) is not the project's own needs billing on the project, else 403 "
+        "(decision 6f8752fc).")})
     title = fields.Str(required=True, validate=validate.Length(max=MAX_TITLE_LEN))
     description = fields.Str(allow_none=True, validate=validate.Length(max=MAX_TEXT_LEN))
     status = fields.Str(load_default="todo", validate=validate.OneOf(STATUS_VALUES))
@@ -1051,6 +1056,16 @@ class TaskQuery(Schema):
     priority = fields.Str(validate=validate.OneOf(PRIORITY_VALUES))
     tag = fields.Str()
     q = fields.Str(metadata={"description": "Free-text match on title/description."})
+    client = fields.Str(
+        validate=validate.Regexp(
+            r"\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z",
+            error="Not a client id (a lower-case uuid)."),
+        metadata={"description": (
+            "CLIENT-5: only tasks whose EFFECTIVE client (task ?? epic ?? project) is this "
+            "client's public_id. Applied before limit/offset, so X-Total-Count, Link and "
+            "X-Has-More describe the filtered set. An id no task resolves to is an empty "
+            "list, never an error; a malformed one is 422.")},
+    )
     limit = fields.Int(load_default=200, validate=validate.Range(min=1, max=1000))
     offset = fields.Int(load_default=0, validate=validate.Range(min=0))
 

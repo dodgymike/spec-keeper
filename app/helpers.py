@@ -875,6 +875,11 @@ def client_change_allowed(slug: str, data, keys: tuple = ("client_id",)) -> bool
     its transaction (it sees the state being written) and refuses with
     ``NotPermitted(CL.CLIENT_CHANGE_NEEDS_BILLING)`` (403) when this is False.
 
+    6f8752fc (human decision 2026-11-20) tightens it: a non-null ``client_id`` on
+    a task or epic (create or PATCH) needs billing whatever its value, and so
+    does creating a task whose effective client (``epic ?? project``) is not the
+    project's own; task create therefore passes ``("client_id", "epic_key")``.
+
     Returns True without a membership read when the body carries none of
     ``keys``: such a write cannot change an effective client."""
     if not any(k in data for k in keys):

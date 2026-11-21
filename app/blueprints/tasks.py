@@ -126,8 +126,11 @@ class TasksCollection(MethodView):
     def post(self, data, slug):
         """Create a task."""
         require_project_perm(slug, "write")
+        # 6f8752fc: an explicit client_id, or an epic whose effective client is
+        # not the project's, needs billing; storage decides from one snapshot.
         task = current_app.storage.create_task(
-            slug, data, client_change_allowed=client_change_allowed(slug, data))
+            slug, data, client_change_allowed=client_change_allowed(
+                slug, data, ("client_id", "epic_key")))
         # Best-effort Jira auto-sync (never raises). No-op — and NO outbound Jira
         # call — when the project has no/disabled Jira config (a single cheap
         # get_jira_config singleton read). Re-read so the response reflects any
