@@ -187,6 +187,22 @@
   margin-top: var(--space-1);
 }
 
+.reports__output--stale {
+  opacity: 0.55;
+}
+
+/* position: relative keeps the sr-only (absolutely positioned) cell text inside
+   the scroll region, so it never widens the page. */
+.reports__table-wrap {
+  position: relative;
+  overflow-x: auto;
+}
+
+.reports__table-wrap:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
 .reports__table {
   width: 100%;
   border-collapse: collapse;
@@ -220,8 +236,11 @@
   font-weight: 600;
 }
 
-.reports__name {
-  overflow-wrap: anywhere;
+/* The table scrolls inside its region, so the name column keeps a readable width rather than
+   being squeezed letter by letter (break-word does not shrink min-content the way anywhere does). */
+.reports__table .reports__name {
+  min-width: 11rem;
+  overflow-wrap: break-word;
 }
 
 .reports__sub {
@@ -281,6 +300,24 @@
 }
 
 @media (max-width: 640px) {
+  .reports__table-wrap {
+    overflow: visible;
+  }
+
+  /* An empty amount or Notes cell is not printed on a card, but stays in the
+     accessibility tree (sr-only, not display:none) so later cells keep their
+     column. The Total card keeps every amount. */
+  .reports__table tbody .reports__cell--none,
+  .reports__table tfoot td.reports__cell--none:not(.reports__amount) {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+  }
+
   .reports__table thead {
     position: absolute;
     width: 1px;
@@ -313,6 +350,11 @@
     border: 0;
   }
 
+  .reports__table .reports__name {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
   .reports__table .reports__num {
     text-align: left;
     white-space: normal;
@@ -321,6 +363,8 @@
   .reports__table td::before,
   .reports__table th[scope="row"]::before {
     content: attr(data-label);
+    /* Visual only: the header already names the cell for a screen reader. */
+    content: attr(data-label) / "";
     flex: 0 0 7.5rem;
     font-weight: 600;
     color: var(--color-text-muted);
@@ -342,10 +386,6 @@
   .reports__table tfoot tr {
     border-top: 2px solid var(--color-border-strong);
     border-bottom: 0;
-  }
-
-  .reports__empty-cell {
-    display: none !important;
   }
 
   .reports__cell {

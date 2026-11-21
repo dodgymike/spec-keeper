@@ -40,8 +40,8 @@ describe("own view (no billing)", () => {
     expect(html).toContain("Your tracked time");
     expect(html).toMatch(/(1 Nov 2026|Nov 1, 2026) to (30 Nov 2026|Nov 30, 2026) \(UTC\)/);
     expect(html).toContain("1 h 02 min");
-    expect(html).toContain("Money and other people’s time are shown only to people who handle billing on a project.");
-    expect(html).toContain("Includes a running timer");
+    expect(html).toContain("Money and other people’s time need billing access on the project.");
+    expect(html).toContain("Running timer");
     expect(html).not.toMatch(/Amount|£|€|¥|GBP|EUR|priced|invoice|Rates/);
     expect(html).not.toContain("style=");
   });
@@ -70,6 +70,7 @@ describe("own view (no billing)", () => {
   it("across projects with no memberships", () => {
     const html = render(<ReportResult report={own({ rows: [], projects: [], totals: { tracked_seconds: 0 } })} scope={{ kind: "all" }} />);
     expect(html).toContain("You’re not a member of any project yet");
+    expect(html).not.toContain("across the 0 projects");
   });
 });
 
@@ -92,27 +93,31 @@ describe("billing view", () => {
   it("labels unattributed time and flags in words", () => {
     const html = render(<ReportResult report={billing()} scope={PROJECT} />);
     expect(html).toContain("No client");
-    expect(html).toContain("No client: not billed");
+    expect(html).toContain(">Not billed<"); // the row already says "No client"
     expect(html).toContain("No rate set: priced at 0");
-    expect(html).toContain("Includes running time, not priced until it stops");
+    expect(html).toContain("Running timer: not priced yet");
+    // An empty amount is a dash to the eye and "none" to a screen reader.
+    expect(html).toContain('<span aria-hidden="true">—</span><span class="reports__sr-only">none</span>');
+    expect(html).toContain("reports__cell--none");
     expect(html).toContain('href="/projects/lookhere/rates"');
   });
 
   it("adds a column per status when asked", () => {
     const r = billing({
       include: ["status", "tracked"],
-      rows: [{ client_id: "c1", label: "Acme", tracked_seconds: 0, flags: [], status_seconds: { blocked: 7200, todo: 60 }, amounts: [], price_flags: [] }],
-      totals: { tracked_seconds: 0, status_seconds: { blocked: 7200, todo: 60 } },
+      rows: [{ client_id: "c1", label: "Acme", tracked_seconds: 0, flags: [], status_seconds: { blocked: 7200, todo: 60, in_progress: 120 }, amounts: [], price_flags: [] }],
+      totals: { tracked_seconds: 0, status_seconds: { blocked: 7200, todo: 60, in_progress: 120 } },
       currency_totals: [],
     });
     const html = render(<ReportResult report={r} scope={PROJECT} />);
-    expect(html.indexOf(">In To do<")).toBeGreaterThan(0);
-    expect(html.indexOf(">In Blocked<")).toBeGreaterThan(html.indexOf(">In To do<"));
+    const order = [">Time: To do<", ">Time: In progress<", ">Time: Blocked<"].map((h) => html.indexOf(h));
+    expect(order.every((i, n) => i > 0 && (n === 0 || i > order[n - 1]))).toBe(true);
+    expect(html).not.toContain("In In progress");
   });
 
   it("is a table with headers, row headers and labels for the mobile cards", () => {
     const html = render(<ReportResult report={billing()} scope={PROJECT} />);
-    expect(html).toContain("<caption");
+    expect(html).toMatch(/<div class="reports__table-wrap" role="region" aria-labelledby="([^"]+)" tabindex="0"><table[^>]*><caption class="reports__sr-only" id="\1">/);
     expect(html).toContain('scope="row"');
     expect(html).toContain('data-label="Amount (GBP)"');
     expect(html).not.toContain("style=");
@@ -120,7 +125,7 @@ describe("billing view", () => {
 
   it("across projects says what is left out", () => {
     const html = render(<ReportResult report={billing({ projects: ["a", "b"] })} scope={{ kind: "all" }} />);
-    expect(html).toContain("only the projects where you handle billing");
+    expect(html).toContain("Covers only projects where you have billing.");
     expect(html).toContain('href="/projects/a/reports"');
   });
 });
@@ -130,9 +135,25 @@ describe("error copy", () => {
 
   it("denied is calm and does not confirm the project exists", () => {
     const html = render(<ReportErrorNotice error={err("denied")} scope={PROJECT} />);
-    expect(html).toContain("Reports for lookhere are for its members");
-    expect(html).not.toMatch(/404|not found|exist|error/i);
+    expect(html).toContain("No report for lookhere");
+    expect(html).toContain("The project doesn’t exist, or you’re not a member.");
+    expect(html).not.toMatch(/404|not found|error/i);
     expect(html).not.toContain("server text");
+  });
+
+  it("a person not yet switched on is told so, never 'not a member' (reviewer P1)", () => {
+    const own = reportErrorCopy(err("not_person"), { kind: "all" });
+    expect(own.title).toBe("Reports aren’t on for your account yet");
+    expect(own.body).toContain("sign out and sign back in");
+    expect(own.body).not.toMatch(/agent|member/i);
+    // The project route's 404 is the same for a non-person: the timer state decides.
+    expect(reportErrorCopy(err("denied"), PROJECT, "client", true).title).toBe("Reports aren’t on for your account yet");
+    expect(reportErrorCopy(err("denied"), PROJECT, "client", false).title).toBe("No report for lookhere");
+  });
+
+  it("signed out offers Sign in; sign-in turned off says so", () => {
+    expect(render(<ReportErrorNotice error={err("signed_out")} scope={PROJECT} onSignIn={() => {}} />)).toContain(">Sign in<");
+    expect(reportErrorCopy(err("no_person"), PROJECT).title).toBe("Sign in to see reports");
   });
 
   it("needs billing offers your own time instead", () => {
@@ -142,21 +163,22 @@ describe("error copy", () => {
   });
 
   it("too large is never 'truncated' and says how to narrow", () => {
-    const c = reportErrorCopy(err("too_large"), PROJECT);
-    expect(c.title).toBe("This report is too large to build");
-    expect(c.body).toContain("Nothing was cut off");
-    expect(c.body).toContain("group by client, project or epic");
+    const c = reportErrorCopy(err("too_large"), PROJECT, "task");
+    expect(c.title).toBe("Report too large");
+    expect(c.body).toBe("The server returns a whole report or none. Shorten the range, or group by client, project or epic.");
+    expect(reportErrorCopy(err("too_large"), PROJECT, "epic").body).toContain("group by client or project.");
     expect(reportErrorCopy(err("too_many_projects"), { kind: "all" }).body).toContain("at most 20");
   });
 
   it("rate limited says how long to wait", () => {
     expect(reportErrorCopy(err("rate_limited", 17), PROJECT).body).toBe("Wait 17 seconds, then run it again.");
+    expect(reportErrorCopy(err("rate_limited", 1), PROJECT).body).toBe("Wait 1 second, then run it again.");
     expect(reportErrorCopy(err("rate_limited", 60), PROJECT).body).toBe("Wait about a minute, then run it again.");
     expect(reportErrorCopy(err("rate_limited", 300), PROJECT).body).toBe("Wait about 5 minutes, then run it again.");
   });
 
   it("never renders the server message", () => {
-    for (const kind of ["denied", "needs_billing", "forbidden", "signed_out", "blocked", "too_large", "invalid", "rate_limited", "network", "server"] as const) {
+    for (const kind of ["denied", "needs_billing", "not_person", "forbidden", "signed_out", "no_person", "blocked", "too_large", "too_many_projects", "invalid", "rate_limited", "network", "server"] as const) {
       expect(render(<ReportErrorNotice error={err(kind)} scope={PROJECT} onRetry={() => {}} />)).not.toContain("server text");
     }
   });

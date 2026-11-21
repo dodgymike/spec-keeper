@@ -9,6 +9,10 @@ import {
   needsBilling,
   paramsFromSearch,
   parseUtcDate,
+  problemIsFrom,
+  coarserGroups,
+  statusHeader,
+  utcDayHint,
   presetRange,
   rangeProblem,
   searchFromParams,
@@ -47,8 +51,11 @@ describe("rangeProblem", () => {
     expect(rangeProblem("", "2026-11-01")).toBe("from_invalid");
     expect(rangeProblem("2026-11-01", "x")).toBe("to_invalid");
     expect(rangeProblem("2026-11-02", "2026-11-01")).toBe("reversed");
-    expect(rangeProblem("1999-12-31", "2000-01-02")).toBe("out_of_bounds");
-    expect(rangeProblem("2999-12-30", "2999-12-31")).toBe("out_of_bounds");
+    expect(rangeProblem("1999-12-31", "2000-01-02")).toBe("from_out_of_bounds");
+    expect(rangeProblem("2999-12-30", "2999-12-31")).toBe("to_out_of_bounds");
+    expect(problemIsFrom("from_out_of_bounds")).toBe(true);
+    expect(problemIsFrom("to_out_of_bounds")).toBe(false);
+    expect(problemIsFrom("reversed")).toBe(false);
     // 366 days inclusive is allowed, 367 is not (2028 is a leap year).
     expect(rangeProblem("2028-01-01", "2028-12-31")).toBeNull();
     expect(rangeProblem("2027-01-01", "2028-01-02")).toBe("too_long");
@@ -105,11 +112,31 @@ describe("statusColumns and flags", () => {
   });
 
   it("has plain copy for every server flag", () => {
-    expect(flagCopy("provisional")).toBe("Includes running time, not priced until it stops");
+    expect(flagCopy("provisional")).toBe("Running timer: not priced yet");
     expect(flagCopy("deleted")).toBe("Task deleted");
     expect(flagCopy("no_rate")).toBe("No rate set: priced at 0");
     expect(flagCopy("unattributed")).toBe("No client: not billed");
     expect(flagCopy("some_new_flag")).toBe("some new flag");
-    expect(flagCopy("provisional", false)).toBe("Includes a running timer");
+    expect(flagCopy("provisional", false)).toBe("Running timer");
+    expect(flagCopy("unattributed", true, "client")).toBe("Not billed");
+    expect(flagCopy("unattributed", true, "task")).toBe("No client: not billed");
+  });
+});
+
+describe("copy helpers", () => {
+  it("names status columns once (no 'In In progress')", () => {
+    expect(statusHeader("in_progress")).toBe("Time: In progress");
+    expect(statusHeader("todo")).toBe("Time: To do");
+  });
+
+  it("explains a UTC day in local time, and says less on UTC", () => {
+    expect(utcDayHint("4:00 PM", "America/Los_Angeles")).toBe("Days are UTC calendar days. A UTC day starts at 4:00 PM in America/Los_Angeles.");
+    expect(utcDayHint(null, "UTC")).toBe("Days are UTC calendar days.");
+  });
+
+  it("suggests only other coarse groupings", () => {
+    expect(coarserGroups("task")).toBe("client, project or epic");
+    expect(coarserGroups("client")).toBe("project or epic");
+    expect(coarserGroups("epic")).toBe("client or project");
   });
 });

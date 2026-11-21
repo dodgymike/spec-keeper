@@ -9,9 +9,15 @@
  * WHO SEES WHAT. With billing the report is `view: "billing"`: everyone's time,
  * time-in-status if asked, and money. Without it the report is `view: "own"`:
  * your own tracked seconds, and the money and status keys are ABSENT. Asking for
- * `status` or `group_by=principal` without billing is a JSON 403. Agents, global
- * admins without a membership and non-members get the missing-project 404 on the
- * project route.
+ * `status` or `group_by=principal` without billing is a JSON 403 whose message
+ * says "need billing" (`needs_billing`).
+ *
+ * WHO MAY ASK AT ALL. Only a verified PERSON (a token in `spec-humans`), as for
+ * timers (`api/timers.ts`). Anyone else gets a JSON 403 from `/reports`
+ * (`not_person`) and the missing-project 404 from the project route, the same
+ * 404 a non-member gets: so a project 404 must not be shown as "not a member"
+ * before the page knows the caller is a person (it reads `useMyTimer()`). No
+ * verified person at all (auth off locally) is 401 (`no_person`).
  *
  * MONEY HYGIENE. Every request is `cache: "no-store"` (the server also sends
  * `Cache-Control: private, no-store`), nothing here writes to storage, and
@@ -75,10 +81,14 @@ export type ReportErrorKind =
   | "denied"
   /** JSON 403 for a query that needs billing (`status` or `group_by=principal`). */
   | "needs_billing"
-  /** JSON 403 otherwise (an agent on /reports). */
+  /** JSON 403 from `/reports` that is not about billing: the account is not a `spec-humans` person (agents always). */
+  | "not_person"
+  /** JSON 403 from the project route that is not about billing: the global group gate. */
   | "forbidden"
-  /** 401: not signed in, or a session that could not be refreshed. */
+  /** 401 with sign-in configured: not signed in, or a session that could not be refreshed. */
   | "signed_out"
+  /** 401 with sign-in turned off (local dev): there is no person to report on. */
+  | "no_person"
   /** The edge WAF's non-JSON 403 page. */
   | "blocked"
   /** 422 `code: report_too_large`: refused, never truncated. */
@@ -134,7 +144,8 @@ export async function fetchReportCsv(scope: ReportScope, params: ReportParams): 
   const res = await send(reportUrl(scope, params, "csv"), params);
   const type = res.headers.get("Content-Type") ?? "";
   if (!/^text\/csv\b/i.test(type)) throw new ReportRequestError(res.status, "Not a CSV response.", "server");
-  const blob = new Blob([await res.text()], { type: "text/csv;charset=utf-8" });
+  // The server's bytes, unchanged (no decode/re-encode, so a BOM or any byte survives).
+  const blob = new Blob([await res.arrayBuffer()], { type: "text/csv;charset=utf-8" });
   return { blob, filename: csvFilename(scope, params) };
 }
 
@@ -262,6 +273,15 @@ export function retryAfterSeconds(header: string | null): number {
   return DEFAULT_RETRY_AFTER_S;
 }
 
+/** True for `/api/v1/reports` (the only report route whose non-billing 403 means "not a person"). */
+function slugless(url: string): boolean {
+  try {
+    return new URL(url).pathname.endsWith("/api/v1/reports");
+  } catch {
+    return false;
+  }
+}
+
 async function send(url: string, params: ReportParams, signal?: AbortSignal, retried = false): Promise<Response> {
   const headers: Record<string, string> = { Accept: "application/json, text/csv" };
   const token = await getToken();
@@ -289,9 +309,12 @@ async function send(url: string, params: ReportParams, signal?: AbortSignal, ret
   const obj = isObject(data) ? data : {};
   const message = typeof obj.message === "string" ? obj.message : `Request failed with status ${response.status}`;
   const status = response.status;
-  if (status === 401) throw new ReportRequestError(status, message, "signed_out");
+  if (status === 401) throw new ReportRequestError(status, message, isCognitoConfigured() ? "signed_out" : "no_person");
   if (status === 403) {
     if (!parsed) throw new ReportRequestError(status, message, "blocked");
+    // The server's fixed billing message ("...need billing on the project...") decides; the query is only a fallback.
+    if (/need billing/i.test(message)) throw new ReportRequestError(status, message, "needs_billing");
+    if (slugless(url)) throw new ReportRequestError(status, message, "not_person");
     const asksBilling = params.groupBy === "principal" || params.status;
     throw new ReportRequestError(status, message, asksBilling ? "needs_billing" : "forbidden");
   }

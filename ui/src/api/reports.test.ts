@@ -22,6 +22,7 @@ function stubFetch(...responses: Resp[]) {
       status,
       ok: status >= 200 && status < 300,
       text: () => Promise.resolve(body),
+      arrayBuffer: () => Promise.resolve(new TextEncoder().encode(body).buffer),
       headers: new Headers(headers),
     } as unknown as Response);
   }
@@ -29,6 +30,7 @@ function stubFetch(...responses: Resp[]) {
   return fn;
 }
 
+const NEEDS = "Time-in-status and per-person reports need billing on the project; without it a report shows only your own tracked time.";
 const P: ReportParams = { from: "2026-11-01", to: "2026-11-30", groupBy: "client", status: false };
 const RANGE = { from: "2026-11-01", to: "2026-11-30", start: "2026-11-01T00:00:00+00:00", end: "2026-11-21T12:00:00+00:00" };
 const BILLING = {
@@ -67,6 +69,7 @@ describe("fetchReport", () => {
 
   const cases: [string, Resp, ReportParams, string][] = [
     ["404 is denied", [404, JSON.stringify({ message: "Project 'x' not found." })], P, "denied"],
+    ["JSON 403 with the server's billing message is needs_billing", [403, JSON.stringify({ message: NEEDS })], P, "needs_billing"],
     ["JSON 403 for status is needs_billing", [403, JSON.stringify({ message: "x" })], { ...P, status: true }, "needs_billing"],
     ["JSON 403 for principal is needs_billing", [403, JSON.stringify({ message: "x" })], { ...P, groupBy: "principal" }, "needs_billing"],
     ["JSON 403 otherwise is forbidden", [403, JSON.stringify({ message: "x" })], P, "forbidden"],
@@ -83,6 +86,26 @@ describe("fetchReport", () => {
       await expect(fetchReport({ kind: "project", slug: "lookhere" }, params)).rejects.toMatchObject({ kind });
     });
   }
+
+  it("a non-billing JSON 403 on /reports means not a person, even for a status link", async () => {
+    stubFetch([403, JSON.stringify({ message: "Only a person tracks time; agents never do." })]);
+    await expect(fetchReport({ kind: "all" }, P)).rejects.toMatchObject({ kind: "not_person" });
+    stubFetch([403, JSON.stringify({ message: "Only a person tracks time; agents never do." })]);
+    await expect(fetchReport({ kind: "all" }, { ...P, status: true })).rejects.toMatchObject({ kind: "not_person" });
+    stubFetch([403, JSON.stringify({ message: NEEDS })]);
+    await expect(fetchReport({ kind: "all" }, { ...P, status: true })).rejects.toMatchObject({ kind: "needs_billing" });
+  });
+
+  it("401 with sign-in off is no_person", async () => {
+    const session = await import("../auth/session");
+    vi.mocked(session.isCognitoConfigured).mockReturnValue(false);
+    try {
+      stubFetch([401, JSON.stringify({ message: "x" })]);
+      await expect(fetchReport({ kind: "all" }, P)).rejects.toMatchObject({ kind: "no_person" });
+    } finally {
+      vi.mocked(session.isCognitoConfigured).mockReturnValue(true);
+    }
+  });
 
   it("429 reads Retry-After when the browser can, else waits the default", async () => {
     stubFetch([429, JSON.stringify({ message: "slow" }), { "Retry-After": "17" }]);

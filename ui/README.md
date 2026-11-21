@@ -153,8 +153,9 @@ URL so it survives reload and can be shared:
   (`GET .../rates?limit=1`, `src/hooks/useRateAccess.ts`); a 404, 401 or 403 shows
   no link, and so does a failed request. See "Rates" below.
 - **Reports** (BILLING-6): the header shows a "Reports" link to
-  `/projects/:slug/reports` for every member, with or without billing (without
-  it the report is your own tracked time). See "Reports" below.
+  `/projects/:slug/reports` for every signed-in person, with or without billing
+  (without it the report is your own tracked time), and none with sign-in off.
+  See "Reports" below.
 
 The epic cards sit in a bounded panel (about 60% of the viewport height, 45% on
 narrow or short screens) that scrolls on both axes inside itself, so the task
@@ -431,68 +432,91 @@ BILLING-5 routes (`AGENTS_API.md` → "Reports (BILLING-5, people only)"). Page 
 helpers in `src/lib/reports.ts`; money uses `formatMinor` from `src/lib/rates.ts`.
 
 - **Two views, both complete.** The server picks the view from your membership:
-  `own` without billing (your own tracked time, no money: what everyone sees in
-  production until the `spec-humans` backfill grants billing), `billing` for a
+  `own` without billing (your own tracked time, no money), `billing` for a
   manager or a member with billing (everyone's time, money per currency, totals,
-  and optionally time in each status). The page never probes for billing. The
+  and optionally time in each status). Billing comes from a `manager` role or
+  `billing: true` on the project membership, so until those are granted in
+  production everyone sees the own view. The page never probes for billing. The
   "Time in each status" box and "Group by: Person" appear only after a report
   came back as `billing`. A link that asks for either without billing gets the
-  server's 403. The page then offers "Show my tracked time", which drops them.
-  `/reports` covers the projects you hold billing on, if any, and says that your
-  own time on other projects is in each project's own report. Otherwise it
-  covers every project you are a member of, with your own time only. Either
-  way it lists the projects it covers, each linked to that project's report.
+  server's 403 ("need billing"). The page then offers "Show my tracked time",
+  which drops them. `/reports` covers the projects you hold billing on, if any,
+  and says your own time on other projects is in each project's report.
+  Otherwise it covers every project you are a member of, with your own time
+  only. Either way it lists the projects it covers, each linked to its report.
+- **Only people.** Like timers, reports need a `spec-humans` person. Anyone else
+  gets a JSON 403 from `/reports` and the missing-project 404 from a project's
+  route, which is the same 404 a non-member gets. So the page reads the shared
+  timer state (`useMyTimer()`, `not_person`) before calling a 404 "not a
+  member". A person not yet switched on sees "Reports aren't on for your account
+  yet", with "sign out and sign back in" once it is. With sign-in turned off
+  (local dev) there is no person: the nav entry and the project-page link are
+  hidden, and a direct visit says "Sign in to see reports".
 - **Controls.** From and To are UTC calendar days, and To is included. The hint
-  names your time zone ("Days run midnight to midnight UTC, not in your time
-  zone (Europe/London)"). The summary gives the covered instants in your time
-  zone and marks an end clamped to now. Presets: This month, Last month, Last 30
-  days, This year, all as UTC days. A missing date, an end before the start, a
-  range over 366 days or a date outside 2000-01-01..2999-12-30 is refused
-  before any request: the field is marked `aria-invalid` and gets focus. Group
-  by: client (default), project, epic, task, and person with billing. The dates and grouping live in
-  the URL (`?from&to&group_by&include`), so a report can be linked and
-  survives reload. Money never goes in the URL.
-- **Table.** One row per group with Tracked, an "In <status>" column per status
-  present (billing, when asked), an "Amount (<CUR>)" column per currency
+  says when a UTC day starts locally ("Days are UTC calendar days. A UTC day
+  starts at 4:00 PM in America/Los_Angeles."; just the first sentence on UTC).
+  The summary gives the covered instants in your time zone and marks an end
+  clamped to now. Presets (This month, Last month, Last 30 days, This year, all
+  UTC days) run the report at once. After a hand edit the page says "Settings
+  changed. Run the report to update the results and the CSV." and Download CSV
+  is unavailable until you run it, so the table and the CSV always match. A
+  missing date, an end before the start, a range over 366 days or a date outside
+  2000-01-01..2999-12-30 is refused before any request: the offending field is
+  marked `aria-invalid` and gets focus. Group by: client (default), project,
+  epic, task, and person with billing. "Time in each status" is
+  `aria-disabled` (still focusable, with its reason) while grouping by person.
+  The dates and grouping live in the URL (`?from&to&group_by&include`), so a
+  report can be linked and survives reload. Money never goes in the URL.
+- **Table.** One row per group with Tracked, a "Time: <status>" column per
+  status present (billing, when asked), an "Amount (<CUR>)" column per currency
   (billing), and Notes. A Total row comes from the server's `totals` and
   `currency_totals`. Task rows have no title from the server, so they show
   "Task <first 8 of the id>", linked to the task (`?task=`). A deleted task has
-  no link. Below 640px each row is a labelled card, so nothing scrolls sideways
-  at 375px.
+  no link. Above 640px a wide table scrolls inside a focusable region named by
+  its caption, never the page. Below 640px each row is a labelled card; empty
+  amount and Notes lines are left off a card (kept for screen readers, so cells
+  keep their columns), and the Total card keeps every currency. An empty cell
+  reads "none", not "dash". While the next report builds, the last one stays,
+  dimmed, under `aria-busy`; the live region sits outside it.
 - **Money.** Integer minor units formatted with `Intl` in each currency
-  (`£237.50`, `¥5,000`), never through a float. A row is rounded once and a
-  total once, so rows can differ from the total by a few minor units. The page
-  says so, and that total time includes running and unattributed time, which
-  is never priced. It also says that a report is not an invoice record and
-  that you should keep the CSV you invoice from.
-- **Flags.** `provisional`: "Includes running time, not priced until it stops"
-  ("Includes a running timer" in the own view, which never mentions pricing).
-  `deleted`: "Task deleted". `no_rate`: "No rate set: priced at 0", with a "Set
-  rates" link on a project report. `unattributed`: "No client: not billed".
-- **States.** Building: `aria-busy` and a polite "Report ready: N rows"
-  announcement. Empty: "You have no tracked time in this range" (own, with a
-  link to My time) or "No time recorded in this range". `/reports` with no
-  memberships: "You're not a member of any project yet". Denied (404):
-  "Reports for <slug> are for its members". This does not say whether the
-  project exists. Too large (422 `report_too_large`): "This report is too large
-  to build. Nothing was cut off", with how to narrow. More than 20 projects
-  sends you to a project's own report. Rate limited (429): how long to wait,
-  from `Retry-After` when the browser can read it. Deployed, it can't, because
-  the API's CORS does not expose that header, so the page says "about a minute".
-  Signed out, blocked by the edge, network and server failures have their own
-  copy, with Try again where retrying helps.
+  (`£237.50`, `¥5,000`), never through a float. Rows and totals are rounded
+  separately, so rows can differ from the total by a few minor units. The page
+  says so, and that total time includes running and unattributed time, which is
+  never priced. It also says that a report is not an invoice record and that
+  you should keep the CSV you invoice from.
+- **Flags.** `provisional`: "Running timer: not priced yet" ("Running timer" in
+  the own view, which never mentions pricing). `deleted`: "Task deleted".
+  `no_rate`: "No rate set: priced at 0", with a "Set rates" link on a project
+  report. `unattributed`: "No client: not billed" ("Not billed" on a client row,
+  which already says "No client").
+- **States.** Building: a polite "Report ready: N rows" announcement. Empty:
+  "You have no tracked time in this range" (own, with a link to My time) or "No
+  time recorded in this range", naming the UTC days. `/reports` with no
+  memberships: "You're not a member of any project yet". Denied (404): "No report
+  for <slug>. The project doesn't exist, or you're not a member", with no form
+  (no setting can help). Too large (422 `report_too_large`): "Report too large.
+  The server returns a whole report or none", suggesting the coarser groupings
+  you are not already using. More than 20 projects sends you to a project's
+  own report. Rate limited (429): how long to wait, from `Retry-After` when the
+  browser can read it. Deployed, it can't, because the API's CORS does not
+  expose that header, so the page says "about a minute". Signed out offers a
+  Sign in button. Blocked by the edge, network and server failures have their
+  own copy, with Try again where retrying helps.
 - **CSV.** "Download CSV" fetches the same report with `format=csv` and the
-  bearer token, and saves the server's bytes unchanged as
-  `report-<slug|all>-<from>-<to>.csv`. The server already prefixes a cell
-  starting with `=`, `+`, `-`, `@`, tab, CR or LF with an apostrophe, and the
-  CSV has no column the caller may not see. The blob URL is revoked a second
-  after the download starts. A response that is not `text/csv` is refused.
+  bearer token, and saves the server's bytes unchanged (read as an
+  `ArrayBuffer`, never decoded) as `report-<slug|all>-<from>-<to>.csv`. The
+  server already prefixes a cell starting with `=`, `+`, `-`, `@`, tab, CR or LF
+  with an apostrophe, and the CSV has no column the caller may not see; the page
+  does not escape again. The blob URL is revoked a second after the download
+  starts. A response that is not `text/csv` is refused.
 - **Money hygiene.** A report lives in component state only: never in web
   storage, the delta cache or the URL. Every request is `cache: "no-store"`.
   `parseReport` drops every money and status field unless `view` is
   `"billing"`, and the page renders money only for that view. A failure never
-  keeps the response body. The view is keyed by scope, so another project's
-  report never carries over. Server messages are not rendered.
+  keeps the response body and clears the previous report from the screen. The
+  view is keyed by scope, so another project's report never carries over. A
+  page restored from the back/forward cache drops its report and asks again.
+  Server messages are not rendered.
 - No inline styles.
 
 ### Coordination view (LOCK-9)

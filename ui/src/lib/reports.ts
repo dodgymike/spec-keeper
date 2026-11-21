@@ -79,7 +79,12 @@ export function presetRange(preset: RangePreset, now: number): { from: string; t
   }
 }
 
-export type RangeProblem = "from_invalid" | "to_invalid" | "out_of_bounds" | "reversed" | "too_long";
+export type RangeProblem = "from_invalid" | "to_invalid" | "from_out_of_bounds" | "to_out_of_bounds" | "reversed" | "too_long";
+
+/** True when the problem is with the From field (else it is with To). */
+export function problemIsFrom(problem: RangeProblem): boolean {
+  return problem === "from_invalid" || problem === "from_out_of_bounds";
+}
 
 /** Why the server would refuse this range, or null when it is fine. */
 export function rangeProblem(from: string, to: string): RangeProblem | null {
@@ -87,7 +92,8 @@ export function rangeProblem(from: string, to: string): RangeProblem | null {
   if (f === null) return "from_invalid";
   const t = parseUtcDate(to);
   if (t === null) return "to_invalid";
-  if (from < REPORT_MIN_DATE || from > REPORT_MAX_DATE || to < REPORT_MIN_DATE || to > REPORT_MAX_DATE) return "out_of_bounds";
+  if (from < REPORT_MIN_DATE || from > REPORT_MAX_DATE) return "from_out_of_bounds";
+  if (to < REPORT_MIN_DATE || to > REPORT_MAX_DATE) return "to_out_of_bounds";
   if (t < f) return "reversed";
   if (spanDays(f, t) > REPORT_MAX_DAYS) return "too_long";
   return null;
@@ -100,7 +106,8 @@ export function rangeProblemMessage(problem: RangeProblem): string {
       return "Enter a start date.";
     case "to_invalid":
       return "Enter an end date.";
-    case "out_of_bounds":
+    case "from_out_of_bounds":
+    case "to_out_of_bounds":
       return "Dates must be between 1 January 2000 and 30 December 2999.";
     case "reversed":
       return "The end date is before the start date.";
@@ -168,6 +175,34 @@ export function formatSeconds(seconds: unknown): string {
   return `${h} h ${String(m).padStart(2, "0")} min`;
 }
 
+/** A status column header, e.g. "Time: In progress". */
+export function statusHeader(status: string): string {
+  return `Time: ${STATUS_LABEL[status] ?? status.replace(/_/g, " ")}`;
+}
+
+/**
+ * The hint under the date fields: what a UTC day is where the reader is.
+ * `utcMidnightLocal` is the local wall time of a UTC midnight (e.g. "4:00 PM"),
+ * or null when the browser is on UTC (offset zero).
+ */
+export function utcDayHint(utcMidnightLocal: string | null, tz: string): string {
+  return utcMidnightLocal ? `Days are UTC calendar days. A UTC day starts at ${utcMidnightLocal} in ${tz}.` : "Days are UTC calendar days.";
+}
+
+/** The local wall time of today's UTC midnight, or null when the local offset is zero. */
+export function utcMidnightLocalTime(now: number, locale?: string): string | null {
+  const d = new Date(now);
+  const midnight = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+  if (new Date(midnight).getTimezoneOffset() === 0) return null;
+  return new Intl.DateTimeFormat(locale, { hour: "numeric", minute: "2-digit" }).format(midnight);
+}
+
+/** The groupings coarser than or beside `current` to suggest for a too-large report. */
+export function coarserGroups(current: GroupBy): string {
+  const names = (["client", "project", "epic"] as const).filter((g) => g !== current);
+  return names.length === 2 ? `${names[0]} or ${names[1]}` : `${names.slice(0, -1).join(", ")} or ${names[names.length - 1]}`;
+}
+
 /** Statuses a report can carry time for, in board order (terminal ones are never reported). */
 export const REPORT_STATUSES: readonly TaskStatus[] = ["todo", "in_progress", "blocked", "deferred"];
 
@@ -189,15 +224,20 @@ export function statusColumns(maps: ReadonlyArray<Record<string, number> | undef
 
 /** Copy for the row flags the server sends (`flags` and, with billing, `price_flags`). */
 export const FLAG_COPY: Record<string, string> = {
-  provisional: "Includes running time, not priced until it stops",
+  provisional: "Running timer: not priced yet",
   deleted: "Task deleted",
   no_rate: "No rate set: priced at 0",
   unattributed: "No client: not billed",
 };
 
-/** A flag's copy; an unknown flag is shown as its plain name. Without billing, nothing mentions pricing. */
-export function flagCopy(flag: string, billing = true): string {
-  if (!billing && flag === "provisional") return "Includes a running timer";
+/**
+ * A flag's copy; an unknown flag is shown as its plain name. Without billing,
+ * nothing mentions pricing. On a client row (`groupBy` client) the row already
+ * says "No client", so `unattributed` is just "Not billed".
+ */
+export function flagCopy(flag: string, billing = true, groupBy?: GroupBy): string {
+  if (!billing && flag === "provisional") return "Running timer";
+  if (flag === "unattributed" && groupBy === "client") return "Not billed";
   return FLAG_COPY[flag] ?? flag.replace(/_/g, " ");
 }
 
