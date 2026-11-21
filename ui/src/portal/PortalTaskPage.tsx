@@ -12,7 +12,6 @@ import {
   COMMENT_MAX,
   getPortalProject,
   getPortalTask,
-  isNotFound,
   isPublicId,
   listPortalEpics,
   listPortalRelations,
@@ -237,7 +236,9 @@ function RelationsSection({ slug, relations }: { slug: string; relations: Load<P
         {relations.data.map((r, i) => (
           <li key={i}>
             <span className="portal__link-kind">{relationLabel(r)}</span>
-            <Link to={`/portal/projects/${encodeURIComponent(slug)}/tasks/${r.task_id}`}>View</Link>
+            <Link to={`/portal/projects/${encodeURIComponent(slug)}/tasks/${r.task_id}`}>
+              View<span className="sr-only"> linked work {i + 1}</span>
+            </Link>
             <code className="portal__ref portal__quiet">{r.task_id}</code>
           </li>
         ))}
@@ -258,9 +259,15 @@ export function canSignOff(status: string | null): boolean {
   return status !== null && SIGN_OFF_STATUSES.includes(status);
 }
 
-/** A fixed message per failure; the server's error text never reaches the page. */
+/**
+ * A fixed message per failure; the server's error text never reaches the page.
+ * Only a real 404 reads as "gone" here. A 403 on a SEND is most likely the edge
+ * WAF refusing the message text (open item 5582e608), not lost access, and the
+ * page has already loaded, so there is no existence oracle to protect: it gets
+ * the generic "didn't go through". Page loads still use `isNotFound` (404 or 403).
+ */
 function sendError(err: unknown): string {
-  if (isNotFound(err)) return "We can't find this page any more. It may no longer be shared with you.";
+  if (err instanceof ApiError && err.status === 404) return "We can't find this page any more. It may no longer be shared with you.";
   if (err instanceof ApiError && err.status === 401) return "Your session has ended. Please sign in again.";
   return "That didn't go through. Please try again in a moment.";
 }
@@ -357,7 +364,10 @@ export function ApprovalSection({ slug, publicId }: { slug: string; publicId: st
     if (busy) return;
     // A change request with no note gives the team nothing to act on.
     if (decision === "request_changes" && comment.trim() === "") {
+      // Focus here, not only in the effect: a second empty attempt leaves `error`
+      // unchanged, so the effect would not run again.
       setError(NEED_NOTE);
+      noteRef.current?.focus();
       return;
     }
     setBusy(decision);
@@ -398,7 +408,10 @@ export function ApprovalSection({ slug, publicId }: { slug: string; publicId: st
             rows={3}
             maxLength={COMMENT_MAX}
             value={comment}
-            onChange={(e) => setComment(e.target.value)}
+            onChange={(e) => {
+              setComment(e.target.value);
+              if (error === NEED_NOTE && e.target.value.trim() !== "") setError("");
+            }}
           />
           <p className="portal__actions">
             <button

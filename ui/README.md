@@ -844,7 +844,11 @@ Rules the portal keeps:
 - **One "not found".** Every 404 and every 403, and every slug or id the
   client refuses to send (not a UUID, dot segments), renders the same page
   (a 403 is folded in so a "not yours" refusal can never look different from a
-  missing page; the cost is that an edge-WAF 403 also reads as not found): "We can't find that
+  missing page; the cost is that an edge-WAF 403 on a page load also reads as
+  not found). This applies to loading a page only. Once a page is open, a
+  message or sign-off that fails with 403 (most likely the edge WAF refusing
+  the text, open item `5582e608`) says "That didn't go through", and only a
+  404 says the page is gone: "We can't find that
   page. The link may be out of date, or the page may not be shared with you."
   It never echoes the id or slug, and server error text is never shown
   anywhere in the portal. Other failures say "We couldn't load ..." with

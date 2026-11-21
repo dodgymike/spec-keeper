@@ -71,7 +71,11 @@ export function ProjectView({ project, epics }: ProjectData) {
   const [attempt, setAttempt] = useState(0);
   // Bumped by every fresh load; a Show-more answer from an older load is dropped.
   const generation = useRef(0);
-  const firstNewRow = useRef<number | null>(null);
+  // After Show more: the index of the first added row to focus, or "button" when
+  // nothing new arrived (every row was already on screen).
+  const firstNewRow = useRef<number | "button" | null>(null);
+  const moreRef = useRef<HTMLButtonElement>(null);
+  const workHeadingRef = useRef<HTMLHeadingElement>(null);
   const listRef = useRef<HTMLUListElement>(null);
 
   useEffect(() => {
@@ -98,11 +102,12 @@ export function ProjectView({ project, epics }: ProjectData) {
         if (generation.current !== gen) return;
         setList((prev) => {
           if (prev.phase !== "ready") return prev;
-          firstNewRow.current = prev.rows.length;
+          // A row already on screen (the list shifted between pages) is not shown twice.
+          const added = page.tasks.filter((t) => !prev.rows.some((r) => r.public_id === t.public_id));
+          firstNewRow.current = added.length > 0 ? prev.rows.length : "button";
           return {
                 ...prev,
-                // A row already on screen (the list shifted between pages) is not shown twice.
-                rows: [...prev.rows, ...page.tasks.filter((t) => !prev.rows.some((r) => r.public_id === t.public_id))],
+                rows: [...prev.rows, ...added],
                 nextOffset: page.nextOffset,
                 total: page.total ?? prev.total,
                 more: "idle" as const,
@@ -118,9 +123,14 @@ export function ProjectView({ project, epics }: ProjectData) {
 
   useEffect(() => {
     if (list.phase !== "ready" || firstNewRow.current === null) return;
-    const index = firstNewRow.current;
+    const target = firstNewRow.current;
     firstNewRow.current = null;
-    listRef.current?.querySelectorAll<HTMLAnchorElement>(".portal__task-link")[index]?.focus();
+    if (target === "button") {
+      // Nothing new: stay on Show more if it is still there, else the list's heading.
+      (moreRef.current ?? workHeadingRef.current)?.focus();
+      return;
+    }
+    listRef.current?.querySelectorAll<HTMLAnchorElement>(".portal__task-link")[target]?.focus();
   }, [list]);
 
   const epicTitle = (key: string | null) => (key ? epics.find((e) => e.key === key)?.title ?? null : null);
@@ -132,7 +142,9 @@ export function ProjectView({ project, epics }: ProjectData) {
       <PageHeading id="portal-project-title">{project.name}</PageHeading>
       {project.description ? <p className="portal__lede">{project.description}</p> : null}
 
-      <h2 className="portal__section-title">Work on this project</h2>
+      <h2 className="portal__section-title" tabIndex={-1} ref={workHeadingRef}>
+        Work on this project
+      </h2>
       <Filters
         query={query}
         epics={epics}
@@ -177,6 +189,7 @@ export function ProjectView({ project, epics }: ProjectData) {
             <p className="portal__more">
               <button
                 type="button"
+                ref={moreRef}
                 className="portal__button portal__button--secondary"
                 aria-busy={list.more === "loading"}
                 disabled={list.more === "loading"}

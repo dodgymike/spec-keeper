@@ -160,7 +160,7 @@ describe("task page", () => {
     );
     expect(ready).toContain("Linked work");
     expect(ready).toContain(">Waiting on</span>");
-    expect(ready).toContain(`href="/portal/projects/acme/tasks/${OTHER}">View</a>`);
+    expect(ready).toContain(`href="/portal/projects/acme/tasks/${OTHER}">View<span class="sr-only"> linked work 1</span></a>`);
     expect(ready).toContain(`<code class="portal__ref portal__quiet">${OTHER}</code>`);
     expect(ready).toContain(">Not started</span>");
     const empty = r(<TaskView slug="acme" data={data} relations={{ phase: "ready", data: [] }} history={{ phase: "ready", data: [] }} />);
