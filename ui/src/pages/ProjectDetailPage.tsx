@@ -9,6 +9,15 @@ import { StatusBoard, describeLease } from "../components/StatusBoard";
 import { TaskDetailModal } from "../components/TaskDetailModal";
 import { formatRelativeTime, useLiveRefresh } from "../hooks/useLiveRefresh";
 import { useRateAccess } from "../hooks/useRateAccess";
+import { useClientNames } from "../hooks/useClientNames";
+import {
+  anyClient,
+  clientName,
+  describeClientSource,
+  epicClient,
+  projectClient,
+  type ClientNames,
+} from "../lib/clientCascade";
 import { useAuth } from "../auth/AuthContext";
 import {
   NO_EPIC_PARAM,
@@ -68,6 +77,10 @@ export function ProjectDetailPage() {
   const rateAccess = useRateAccess(slug);
   // BILLING-6: Reports for every signed-in person (never with sign-in off: there is no person to report on).
   const { status: authStatus } = useAuth();
+  // CLIENT-8: the attached clients' names, asked for only when something here names a client.
+  const clientsInUse =
+    state.status === "ready" && state.project.slug === slug && anyClient(state.project, state.epics, state.tasks);
+  const clientNames = useClientNames(slug, clientsInUse, reload);
   // Selection + closed toggle live in the URL (`?epic=LOCK&closed=1`) so they
   // survive the background refresh (which remounts the board) and can be linked.
   const [searchParams, setSearchParams] = useSearchParams();
@@ -275,6 +288,7 @@ export function ProjectDetailPage() {
                 {state.project.name}
               </h1>
               <p className="project-detail-page__slug">{state.project.slug}</p>
+              <ProjectClientLine project={state.project} names={clientNames} />
               {state.project.description && (
                 <p className="project-detail-page__description">{state.project.description}</p>
               )}
@@ -361,6 +375,8 @@ export function ProjectDetailPage() {
             onQueryChange={changeEpicQuery}
             showFinished={showFinishedEpics}
             onShowFinishedChange={setShowFinishedEpics}
+            project={state.project}
+            clientNames={clientNames}
           />
           {selectedEpic === null ? (
             <TaskList epics={state.epics} tasks={state.tasks} now={now} />
@@ -386,6 +402,8 @@ export function ProjectDetailPage() {
           publicId={openTaskId}
           summary={state.status === "ready" ? state.tasks.find((task) => task.public_id === openTaskId) : undefined}
           epics={state.status === "ready" ? state.epics : []}
+          project={state.status === "ready" ? state.project : null}
+          clientNames={clientNames}
           onClose={closeTask}
         />
       )}
@@ -408,6 +426,16 @@ interface EpicBoardProps {
   /** `?finishedEpics=1`: also show epics whose tasks are all done / superseded / cancelled. */
   showFinished: boolean;
   onShowFinishedChange: (on: boolean) => void;
+  /** CLIENT-8: for each epic's effective client. */
+  project?: Pick<Project, "client_id"> | null;
+  clientNames?: ClientNames;
+}
+
+/** CLIENT-8: the project's client under its slug; nothing when it has none. */
+export function ProjectClientLine({ project, names }: { project: Project; names: ClientNames }) {
+  const client = projectClient(project);
+  if (client.id === null) return null;
+  return <p className="project-detail-page__client">Client: {clientName(client.id, names)}</p>;
 }
 
 /**
@@ -429,6 +457,8 @@ export function EpicBoard({
   onQueryChange,
   showFinished,
   onShowFinishedChange,
+  project,
+  clientNames,
 }: EpicBoardProps) {
   const noEpicCount = useMemo(() => tasks.filter((task) => task.epic_key === null).length, [tasks]);
   const finishedKeys = useMemo(() => finishedEpicKeys(epics, tasks), [epics, tasks]);
@@ -567,6 +597,8 @@ export function EpicBoard({
                     onToggleEpic={onToggleEpic}
                     expandedEpics={expandedEpics}
                     onToggleExpanded={onToggleExpanded}
+                    project={project}
+                    clientNames={clientNames}
                   />
                 ))}
               </div>
@@ -628,6 +660,8 @@ function EpicColumn({
   onToggleEpic,
   expandedEpics,
   onToggleExpanded,
+  project,
+  clientNames,
 }: EpicColumnProps) {
   return (
     <div className="epic-board__column">
@@ -647,6 +681,8 @@ function EpicColumn({
               onToggle={onToggleEpic}
               expanded={expandedEpics.has(epic.key)}
               onToggleExpanded={onToggleExpanded}
+              project={project}
+              clientNames={clientNames}
             />
           ))
         )}
@@ -662,6 +698,9 @@ export interface EpicCardProps {
   onToggle: (epicKey: string) => void;
   expanded: boolean;
   onToggleExpanded: (epicKey: string, open: boolean) => void;
+  /** CLIENT-8: the project, for whether the epic's client is its own or inherited. */
+  project?: Pick<Project, "client_id"> | null;
+  clientNames?: ClientNames;
 }
 
 /**
@@ -670,7 +709,17 @@ export interface EpicCardProps {
  * opening the details never also selects the epic and each control has its
  * own accessible name and focus stop.
  */
-export function EpicCard({ epic, tasks, selected, onToggle, expanded, onToggleExpanded }: EpicCardProps) {
+export function EpicCard({
+  epic,
+  tasks,
+  selected,
+  onToggle,
+  expanded,
+  onToggleExpanded,
+  project,
+  clientNames,
+}: EpicCardProps) {
+  const client = epicClient(epic, project);
   const epicTasks = useMemo(() => tasks.filter((task) => task.epic_key === epic.key), [tasks, epic.key]);
   const done = epicTasks.filter((task) => task.status === "done").length;
   const description = epic.description?.trim() ?? "";
@@ -701,6 +750,13 @@ export function EpicCard({ epic, tasks, selected, onToggle, expanded, onToggleEx
           )}
         </span>
       </button>
+      {client.id !== null && client.source !== null && (
+        <p className="epic-card__client">
+          Client: {clientName(client.id, clientNames)}
+          <span className="sr-only">, </span>
+          <span className="epic-card__client-source">{describeClientSource(client.source, "epic")}</span>
+        </p>
+      )}
       {tldr && <p className="epic-card__tldr">{tldr}</p>}
       {hasMore && (
         <details

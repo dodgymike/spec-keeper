@@ -1,7 +1,8 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { MouseEvent, PointerEvent, ReactNode } from "react";
 import { getTask, listTaskRelations } from "../api/client";
-import type { Epic, Task, TaskRelation } from "../api/types";
+import type { Epic, Project, Task, TaskRelation } from "../api/types";
+import { clientName, describeClientSource, taskClient, type ClientNames } from "../lib/clientCascade";
 import {
   describeRelation,
   describeTaskLoadError,
@@ -20,6 +21,10 @@ export interface TaskDetailModalProps {
   /** The task's LIST row, if the board has it: shown at once while the full record loads. */
   summary?: Task;
   epics: readonly Epic[];
+  /** The task's project, for where an inherited client comes from (CLIENT-8). */
+  project?: Pick<Project, "client_id"> | null;
+  /** The project's client names (`useClientNames`). `idle` or absent: a task with no client shows no Client row. */
+  clientNames?: ClientNames;
   /** Called once the dialog has closed (Escape, Close, or a backdrop click). */
   onClose: () => void;
   /** Controls shown under the badges, e.g. the Boards page's timer (TIME-7). */
@@ -43,6 +48,8 @@ export function TaskDetailModal({
   publicId,
   summary,
   epics,
+  project,
+  clientNames,
   onClose,
   actions,
   initialDetail = { status: "loading" },
@@ -131,6 +138,8 @@ export function TaskDetailModal({
   }, [slug, publicId, summaryVersion, fullVersion]);
   const notes = useMemo(() => (full ? sortNotesChronologically(full.notes ?? []) : []), [full]);
   const epic = task?.epic_key ? epics.find((e) => e.key === task.epic_key) : undefined;
+  const client = task ? taskClient(task, epic, project) : null;
+  const showClient = client !== null && (client.id !== null || (clientNames !== undefined && clientNames.status !== "idle"));
 
   const requestClose = () => dialogRef.current?.close();
 
@@ -235,6 +244,21 @@ export function TaskDetailModal({
 
           {task && (
             <dl className="task-detail__fields">
+              {showClient && client && (
+                <Field label="Client">
+                  {client.id === null || client.source === null ? (
+                    "No client"
+                  ) : (
+                    <>
+                      {clientName(client.id, clientNames)}
+                      <span className="sr-only">, </span>
+                      <span className="task-detail__client-source">
+                        {describeClientSource(client.source, "task", task.epic_key)}
+                      </span>
+                    </>
+                  )}
+                </Field>
+              )}
               <Field label="Owner">{task.owner ?? "—"}</Field>
               <Field label="Lease expires">{formatTimestamp(task.lease_expires_at) ?? "—"}</Field>
               <Field label="Component">{task.component ?? "—"}</Field>

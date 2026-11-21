@@ -30,6 +30,13 @@
   margin-bottom: var(--space-2);
 }
 
+/* CLIENT-8: the project's client, under the slug. */
+.project-detail-page__client {
+  font-size: var(--font-size-sm);
+  margin-bottom: var(--space-2);
+  overflow-wrap: anywhere;
+}
+
 .project-detail-page__description {
   color: var(--color-text-muted);
   font-size: var(--font-size-sm);
@@ -321,7 +328,7 @@
   }
 
   /* Separate rule: a browser without :has() drops only this one. */
-  .epic-card:hover:not(:has(.epic-card__details:hover, .epic-card__tldr:hover)) {
+  .epic-card:hover:not(:has(.epic-card__details:hover, .epic-card__tldr:hover, .epic-card__client:hover)) {
     border-color: var(--color-accent);
   }
 
@@ -353,9 +360,11 @@
   border-radius: var(--radius-lg);
 }
 
-/* TL;DR and Details sit above the overlay: the TL;DR stays selectable for
-   copying, and opening Details never toggles selection. */
+/* TL;DR, the client line and Details sit above the overlay: the TL;DR and the
+   client name stay selectable for copying, and opening Details never toggles
+   selection. */
 .epic-card__tldr,
+.epic-card__client,
 .epic-card__details {
   position: relative;
   z-index: 1;
@@ -427,6 +436,18 @@
 .epic-card__rollup {
   display: block;
   font-size: var(--font-size-xs);
+  color: var(--color-text-muted);
+}
+
+/* CLIENT-8: the epic's effective client and where it comes from. */
+.epic-card__client {
+  margin-top: var(--space-2);
+  font-size: var(--font-size-xs);
+  overflow-wrap: anywhere;
+}
+
+.epic-card__client-source {
+  display: block;
   color: var(--color-text-muted);
 }
 
