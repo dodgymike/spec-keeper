@@ -1,0 +1,118 @@
+# spec-keeper Claude Code plugin (epic CCPLUGIN)
+
+A Claude Code plugin that drives Spec Server interactions and reports per-task agent metrics (tokens per model,
+duration, prompt hash, errors, human prompts). The design is `CC_PLUGIN_DEEPDIVE.md`. The decisions H-P1 … H-P11
+were confirmed on 2026-11-21. The runtime is Python standard library only (H-P7), and this repository is the
+marketplace (H-P8).
+
+**Status: libraries only.** The plugin skeleton, hooks, CLI and sender are later tasks (CCPLUGIN-5 onwards). Nothing
+here runs inside Claude Code yet.
+
+The observed hook and transcript behaviour these libraries rely on is recorded in `DECISIONS.md`, in the entry
+"2026-11-21 — CCPLUGIN-2". The synthetic fixtures that pin it are in `tests/plugin/fixtures/`.
+
+## `lib/speckeeper/` — the library
+
+Import it with `plugins/spec-keeper/lib` on `sys.path` (`import speckeeper.transcript`). It is stdlib only and makes
+no network calls. **It never prints or logs** transcript content, ids or values.
+
+### `transcript.py` — incremental transcript parser (CCPLUGIN-3)
+
+```python
+from speckeeper.transcript import Budget, TranscriptState, parse_timestamp, subagent_transcripts
+
+state = TranscriptState.from_json(saved) if saved else TranscriptState()
+done = state.consume_many([transcript_path, *subagent_transcripts(transcript_path)], Budget())
+#      ^ reads new COMPLETE lines from each saved offset, under ONE shared budget (16 MiB, 1.5 s)
+summary = state.summarize(since=parse_timestamp(bound_at))   # counts for one run's time window
+saved = state.to_json()                       # persist between hook calls
+```
+
+- **`consume_many(paths, Budget(max_bytes=16 MiB, seconds=1.5))`** and **`consume(path, budget=…)`** read
+  from each file's saved byte offset, sharing one `Budget` across every file in the hook call. The deadline is
+  checked between lines and between files. It returns `False` when the budget ran out, so call it again on the
+  next hook. `summarize()` reports `behind_bytes` and `complete`, so a partial catch-up is never mistaken for a
+  final count. It never consumes a trailing line that has no newline. A
+  file that shrank is re-read from 0, and the `message.id` dedupe makes that safe. A missing file is a no-op.
+  Bulky rows (`api-request`, `api-request-blob`, `queue-operation`, …) are skipped by a prefix check without
+  being decoded. Measured on real local transcripts (printing numbers only, with the host's load average near 60, so
+  times are pessimistic):
+  - **Largest single file (547 MB):** 33 calls, the worst 0.26 s. The state is 0.7 MB. A call with nothing new
+    to read (restore, consume, summarize, persist) takes 0.10 s.
+  - **Session with 3,505 subagent files (112k messages, 15.5 MB state):**
+    - The worst `consume_many` call is 0.73 s.
+    - **The worst WHOLE call is 3.6 s.** That is restore, consume, summarize and persist, as measured by the
+      performance gate at load average 69–157.
+    - A call with nothing new to read takes 1.8–2.3 s. Most of that is `from_json` (about 0.9 s), `summarize`
+      (0.5–0.7 s) and `to_json` (about 0.45 s), and it grows with the session, not with the new data.
+  - **The `Budget` deadline bounds PARSING only, not restore, summarize or persist.** Before any hook calls this
+    library, the hook-wiring task must add a no-op fast path: a stat-only sidecar of (size, mtime) per file, measured
+    at about 0.12 s for 3,505 files, which skips restore, summarize and persist when nothing grew. It must also
+    either start the deadline before restore or shard the state per transcript. These are filed as blockers on
+    CCPLUGIN-9.
+  - `_time` is linear; the old version was quadratic and took 61 s at 20k segments.
+- **`summarize(since=None, until=None)`** returns:
+  - `usage` per model, deduped by `message.id` with the last row winning, so a message split across rows
+    counts once (a naive sum over-counts by about 63–74 %). The fields are `input`, `output`, `thinking`
+    (a subset of `output`), `cache_write_5m`, `cache_write_1h`, `cache_read`, `web_search_requests`,
+    `web_fetch_requests`, `api_calls`, `tiers` and `speeds`.
+  - `human`:
+    - `prompt_count` and `prompt_ids` (at most 200). These count only rows with `origin.kind == "human"` that
+      are not meta. A headless `-p` prompt, task notifications, peer, coordinator and meta rows, and compact
+      summaries are excluded.
+    - `interrupts`.
+    - `tool_denials` and `tool_denials_by_kind`.
+  - `errors`:
+    - `tool_errors` by tool name. A denied call's `is_error` result is not counted.
+    - `api_errors` and `api_errors_by_code`. An API error's `usage` is never counted.
+    - `refusals`.
+  - `started_at` and `last_activity_at` (ISO, `Z`), plus `wall_seconds`, `active_seconds`, `human_wait_seconds`
+    and `idle_seconds`. The integer values satisfy active = wall − human wait − idle exactly. Idle is any gap over
+    5 min that does not precede a human prompt. Time covered by any file counts once.
+  - Human prompts are counted strictly after `since`, and usage from `since` inclusive, as in
+    CC_PLUGIN_DEEPDIVE §6.2 and §5.1.
+  - `cc_version`, `parser_version`, `unknown_usage_keys` (names only) and `counters` (rows, skipped rows,
+    bad lines, resets).
+- **One state can hold several files.** Feed it the main transcript and `subagent_transcripts(main_path)`
+  (`<session>/subagents/agent-*.jsonl`, newest first). A message id seen in two files, as after a fork, counts
+  once. `read_subagent_meta(path)` returns only `agentType`, `toolUseId`, `spawnDepth` and `finished`.
+- **A parse is never final.** Claude Code writes rows asynchronously and can start more turns after `Stop`.
+- The summary and the saved state hold counts, ids, model names and timestamps. They never hold text.
+  - Every label taken from a transcript has a strict ASCII shape for its field, or it is reported as `"other"`:
+    - a model is `[a-z0-9.-]`; a Bedrock ARN is cut to its last segment;
+    - a tool name is `[A-Za-z0-9_]`, and every MCP tool reports as `"mcp"` (server names can be private, and the
+      model chooses tool names);
+    - tier, speed, denial kind and error code are `[a-z0-9_-]`;
+    - any label holding a 12-digit run is `"other"`.
+  - Every summary map holds at most 32 keys; the rest fold into `"other"`.
+  - `prompt_ids` lists only uuid-shaped ids. An odd id is still counted. Versions must look like versions.
+  - Subagent meta values are shape-checked as well. A model-chosen `agentType` that does not look like an agent
+    type becomes `"other"`.
+- **Bounded per call.**
+  - Memory per call is bounded by `max_bytes`.
+  - A line over `MAX_LINE_BYTES` (32 MiB), or a bulky row longer than the budget, is skipped by a resumable scan
+    and counted in `oversize_lines`. It is never loaded.
+  - A row nested too deeply to decode counts as a bad line.
+  - Unreadable, non-regular and symlinked files are skipped, and the parser never raises on file errors.
+  - Tracked tool calls are capped at 10,000.
+  - The saved state also holds the transcript file paths, as offset keys. It is local only and never sent.
+- A saved state that is corrupt, or from another `PARSER_VERSION`, restores as a fresh state. The next `consume`
+  re-reads from 0, which is safe because of the dedupe.
+- **Cross-check against `cost-state` (informational only).** On one real session with 408 subagents, the parser's
+  output tokens matched that session's last `cost-state.modelUsage` to within 0.004 % for one model and exactly for
+  the other. On two other sessions they disagreed in both directions, and the cause is not known. `cost-state` is
+  undocumented and also counts internal models that never appear on an assistant row (CC_PLUGIN_DEEPDIVE L5).
+  Treat it as a reconciliation hint, never as ground truth.
+
+## Tests
+
+`tests/plugin/` needs no database and no network:
+
+```bash
+docker run --rm -e PYTHONDONTWRITEBYTECODE=1 -v "$PWD":/w -w /w \
+  -e TEST_DATABASE_URL=postgresql+psycopg://x:x@127.0.0.1:1/none \
+  --entrypoint python3 spec-keeper-test-git:latest -m pytest -q -p no:cacheprovider tests/plugin
+```
+
+The dummy `TEST_DATABASE_URL` is never connected to; `tests/conftest.py` builds an app only for tests that ask for
+one.
