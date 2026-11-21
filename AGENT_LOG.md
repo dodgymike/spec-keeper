@@ -11842,3 +11842,52 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
   - This task adds no route, field, flag or env var.
 - **Follow-ups filed:** listed in the task's completion note: a repo-wide privacy guard, a spike for the
   unexercised cases, and a torn-line digit cap.
+## 2026-11-21 — feature-runner: BOARDUI-9 client override editor and `?client=` board filter (c3e06650)
+
+- **Task:** BOARDUI-9 (`c3e06650-1f04-4ebc-9013-6dcf8972fb6d`): a billing holder sets, changes or clears `client_id`
+  on a project, epic or task, and the board filters by effective client. Branch
+  `agent/boardui-9-client-override-editor-c3e06650`, worktree `/mnt/sdb4/claude-tmp/worktrees/fr-boardui9_wt`.
+  Built stacked on CLIENT-8 `cdf9273`; when CLIENT-8 landed (`main` @ `56671cf`, whose tree equals `cdf9273`) the
+  branch was rebased onto `main`. The code diff is byte-identical before and after the rebase (compared ignoring
+  `index` lines), so the gate verdicts below carry over. Reviewed shas `b053484`, `8f5faff` (gate fixes), `ccbd2f3`
+  (final copy) are `6f8e59a`, `533b3e4`, `5cf5e16` after the rebase. UI only; no server change. Not merged or deployed.
+- **Unblocking:** spec-keeper checked BOARDUI-8, CLIENT-5 and ACCESS-4 are done, flipped blocked to todo (v4) and set
+  owner `feature-runner`, `in_progress` (v5). No targeted claim exists, so there is no lease.
+- **What it does:** `/boards/<slug>` gains a "Client" filter (`?client=`, server-side `GET .../tasks?client=`, any
+  reader; a non-uuid is dropped and never sent). A caller who may write is probed for billing with `useRateAccess`
+  (BILLING-7); with billing they get a collapsed "Client settings · Project: <client>" panel (project + every epic)
+  and "Change client" in the task modal. Change → select → Review → confirmation → Set/Change/Clear/Remove. Nothing is
+  written before that. 403 locks every editor, 412 reloads the task, 422 reloads the client list.
+- **Deviation from the brief, recorded in `DECISIONS.md`:** "every mutation sends If-Match" cannot hold for projects
+  and epics, which have no version or ETag on the server. Task writes send `If-Match`; project/epic writes re-read and
+  refuse when the override moved, then PATCH. Not a lock (DynamoDB re-read is eventually consistent). Follow-up filed
+  for a server-side precondition.
+- **Files:** new `ui/src/components/ClientOverrideEditor.tsx`/`.css`/`.test.tsx`, `ui/src/lib/clientOverride.ts`/
+  `.test.ts`, `ui/src/api/clients.write.test.ts`; changed `ui/src/api/clients.ts`, `tasksWrite.ts` (generic
+  `writeJson`, refuses a task route without If-Match; writes `no-store`), `client.ts` (`getEpic`), `types.ts`
+  (`TaskListParams.client`), `hooks/useRateAccess.ts` (`enabled`), `components/TaskDetailModal.tsx`/`.css`/`.test.tsx`,
+  `pages/BoardsPage.tsx`/`.css`/`.test.tsx`, `ui/README.md`, `DECISIONS.md`.
+- **Tests:** in `ui/`, `npx vitest run` 39 files, **771 passed**; `npx tsc --noEmit` clean; `npm run build` OK.
+  Browser: headless Chromium over CDP against a same-origin mock API serving the production CSP, **58/58 pass**, no
+  console errors or CSP violations (harness outside the repo: `/mnt/sdb4/claude-tmp/fr-boardui9-browser`). Covers
+  375/768/1280 light and dark with the editor open, the filter (server-side, malformed dropped, unknown hint), the
+  task set/clear with If-Match v1 then v2, 412/422/403 (focus to the message, page lock), Escape stepping back, epic
+  re-read then PATCH without If-Match, project stale refusal with no write, no global `/clients`, nothing in web
+  storage.
+- **Implementer, test-engineer and documentation roles:** done by feature-runner; UI-only, and every gate reviewed
+  the code, tests and README. reviewer, security and ui-reviewer ran concurrently. No storage change, so no
+  data-reviewer or reliability-reviewer.
+- **Gates:**
+  - **reviewer:** APPROVE on `b053484` (six P2s: DynamoDB caveat comment, epic-list lag, writeJson guard,
+    DECISIONS entry, `sameBoard` test, a redundant GET); APPROVE on `8f5faff`; **APPROVE on `ccbd2f3`**.
+  - **security:** APPROVE on `b053484` (P2s: skip the probe for readers, `no-store` on writes); APPROVE on `8f5faff`
+    (optional: anchor the task-route regex); **APPROVE on `ccbd2f3`**.
+  - **ui-reviewer:** CHANGES-REQUESTED on `b053484`: P1 the confirmation must say time already logged moves (verified:
+    reports read the current cascade, `app/storage/report.py:67`); P1 the project/no-change consequence was wrong; P1
+    live regions hidden with `display:none`; P1 focus lost after a 403; eight P2s and 15 copy rewrites. All fixed in
+    `8f5faff`, APPROVE there with three copy fixes; **APPROVE on `ccbd2f3`**. Not taken: one wording nit ("also loses
+    its client") and a duplicated lock line beside an editor's own alert (cosmetic).
+- **Consumer surface:** `ui/README.md`, section "### Boards view" (it already existed). Added a URL-params bullet
+  "`client=<client public_id>` (BOARDUI-9) shows only tasks whose **effective** client is that client…", and a
+  paragraph "Clients on the board (BOARDUI-9)…" before "Your timer on the board". The CLIENT-8 bullet under "### Project
+  detail view" now points there.
