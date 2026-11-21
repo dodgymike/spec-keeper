@@ -11925,3 +11925,34 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
   - `README.md`, the existing section "What's included": the plugin bullet now names `redact.py`.
   - `scripts/README-lambda.md`, the existing section "Pieces": the `build_lambda.sh` bullet now names the shipped
     file.
+
+## 2026-11-21 — CCPLUGIN-5: plugin skeleton, marketplace, config discovery, SessionStart export (task 63f661f7-9386-411f-ab7f-c99da58a1d48)
+
+- **Agent:** feature-runner (CCPLUGIN foundations lane). Branch `agent/ccplugin-5-skeleton-63f661f7`, stacked on
+  CCPLUGIN-4. Gated code commit **`cbcea0f`**: the reworked `4bfabe3`, cherry-picked onto the amended CCPLUGIN-4 with an identical patch-id.
+- **What landed:**
+  - `.claude-plugin/marketplace.json`.
+  - `plugins/spec-keeper/`: manifest, `sh` shim (`python3 -I -B`), `hooks.json`, protocol skill, and the
+    `config`/`hooks`/`fsutil`/`cli` modules.
+  - `scripts/plugin_release.py`.
+  - `tests/plugin/test_hooks_contract.py`: a test per hook rule, H-1 to H-6.
+- **Proven end to end** with a real `claude -p --plugin-dir` (2.1.329) run: Bash printed the session id from
+  `SPECKEEPER_SESSION_ID`.
+  - That run found two defects the unit tests had missed. **The env file does not exist at SessionStart, and
+    each hook gets its own one** (DECISIONS.md entry). The first commit therefore silently never exported.
+  - It also confirmed that `args` in `hooks.json` is honoured.
+- **Gates** on `f602bb6`:
+  - **reviewer:** APPROVE, with 7 P2s folded in (idempotency on the last session-id line, a bounded config walk,
+    test hygiene, README and skill wording, `O_NOFOLLOW`, closed handles).
+  - **security:** APPROVE.
+    - P1 for CCPLUGIN-6/7, recorded on CCPLUGIN-6 and in `config.py`: the repo chooses the API, so tokens must
+      be pinned to user-approved origins.
+    - P2s folded in: fd-based env-file write, capped config read, symlinked shim, data-dir mode.
+  - **reliability-reviewer:** APPROVE, with folded in: a short-write truncate-back, one process-wide deadline,
+    and `mkstemp` inside the `try`. F1/F7 (cross-plugin append races) are moot, because the env file is per hook.
+  - **test-engineer:** CHANGES-REQUESTED on `f602bb6`. 9 of 28 mutants survived: the outer main() net, `_silence`, the TTY guard, and the log carrying private data. Its diff was applied. The first instance on `4bfabe3` stalled on its own background job, so a fresh instance was spawned. **APPROVE on `cbcea0f`**: 7 of 10 targeted mutants killed; 2 survivors are equivalent or over-protective; 1, an A-B-A re-fire ordering case, is noted on CCPLUGIN-30.
+  - **Re-verification on `4bfabe3`:** reviewer APPROVE, security APPROVE (CCPLUGIN-6 must not ship without the origin allowlist), reliability-reviewer APPROVE. Their P3s are filed as CCPLUGIN-30 and 31.
+- **Tests:** `tests/plugin` (container) and the full two-backend suite: 4508 passed, 333 skipped, on `4bfabe3` plus the CCPLUGIN-4 fix.
+- **Consumer surface:**
+  - `plugins/spec-keeper/README.md`, section "The plugin skeleton (CCPLUGIN-5)".
+  - `README.md`, the existing section "What's included": the bullet "**Claude Code plugin**".
