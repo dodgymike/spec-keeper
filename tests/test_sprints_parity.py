@@ -326,6 +326,34 @@ def test_dynamo_close_loses_to_a_sprint_that_lands_after_its_read(app, project, 
     assert _call(app, "get_milestone", SLUG, "M1").state == "open"
 
 
+def test_dynamo_create_milestone_failure_outranks_a_duplicate_key(app, project):
+    """data-reviewer P2-1 (regression for P1-2): the milestone closes after the
+    create read it, AND the key is a duplicate. Postgres checks the milestone
+    first, so the answer must be milestone_closed on DynamoDB too."""
+    if app._backend != "dynamodb":
+        pytest.skip("DynamoDB condition path (Postgres serialises on row locks)")
+    _ms(app)
+    _ms(app, "M2")
+    _sp(app, "S1", milestone="M2")
+    b = _private_dynamo_backend(app)
+    real = b._open_milestone_action
+    fired = []
+
+    def close_after_read(slug, pid, mkey):
+        action = real(slug, pid, mkey)
+        if not fired:
+            fired.append(1)
+            with app.app_context():
+                app.storage.update_milestone(SLUG, "M1", {"state": "closed"})
+        return action
+    b._open_milestone_action = close_after_read
+    with app.app_context():
+        with pytest.raises(SP.SprintConflict) as ei:
+            b.create_sprint(SLUG, {"key": "S1", "name": "dup", "start_date": "2027-01-01",
+                                   "end_date": "2027-01-02", "milestone": "M1"})
+    assert _code(ei) == "milestone_closed" and fired
+
+
 @pytest.mark.parametrize("if_match,want", [("1", "VersionConflict"),
                                             (None, "sprint_not_planned")])
 def test_dynamo_start_that_read_before_a_racer_committed(app, project, if_match, want):

@@ -6351,9 +6351,12 @@ class DynamoBackend:
                     raise BackendUnavailable("Sprint update was rejected; retry.") from None
                 if attempt + 1 < self._SPRINT_ATTEMPTS:
                     _txn_backoff(attempt)
+        # Out of attempts: surface the domain answer Postgres would give (412,
+        # then the state rules in ``plan``) before falling back to 503.
         pid = self._milestone_meta_pid(slug)
-        SP.check_version(self._sprint_dto(self._sprint_item(slug, pid, ident)).version,
-                         expected_version)
+        last = self._sprint_dto(self._sprint_item(slug, pid, ident))
+        SP.check_version(last.version, expected_version)
+        plan(last, pid)
         _log.warning("sprint update out of attempts: project=%s attempts=%d",
                      slug, self._SPRINT_ATTEMPTS)
         raise BackendUnavailable(
