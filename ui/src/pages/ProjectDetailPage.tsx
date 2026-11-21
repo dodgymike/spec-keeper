@@ -8,6 +8,7 @@ import { Card } from "../components/Card";
 import { StatusBoard, describeLease } from "../components/StatusBoard";
 import { TaskDetailModal } from "../components/TaskDetailModal";
 import { formatRelativeTime, useLiveRefresh } from "../hooks/useLiveRefresh";
+import { useRateAccess } from "../hooks/useRateAccess";
 import {
   NO_EPIC_PARAM,
   finishedEpicKeys,
@@ -62,6 +63,8 @@ export function ProjectDetailPage() {
   const { slug = "" } = useParams<{ slug: string }>();
   const [state, setState] = useState<DetailState>({ status: "loading" });
   const { reload, refresh, lastUpdated, markUpdated, now } = useLiveRefresh(AUTO_REFRESH_MS);
+  // BILLING-7: the Rates link only for a caller who holds billing here.
+  const rateAccess = useRateAccess(slug);
   // Selection + closed toggle live in the URL (`?epic=LOCK&closed=1`) so they
   // survive the background refresh (which remounts the board) and can be linked.
   const [searchParams, setSearchParams] = useSearchParams();
@@ -303,6 +306,14 @@ export function ProjectDetailPage() {
           >
             Activity
           </Link>
+          {rateAccess === "billing" && (
+            <Link
+              to={`/projects/${encodeURIComponent(slug)}/rates`}
+              className="project-detail-page__activity-link"
+            >
+              Rates
+            </Link>
+          )}
           <button type="button" className="project-detail-page__refresh-button" onClick={refresh}>
             Refresh
           </button>

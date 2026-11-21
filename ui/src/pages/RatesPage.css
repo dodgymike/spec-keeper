@@ -1,0 +1,305 @@
+/* Rates (BILLING-7). No inline styles (CSP). The history table becomes a list
+   of labelled cards below 640px, so nothing scrolls sideways at 375px. */
+
+.rates {
+  min-width: 0;
+  max-width: 72rem;
+}
+
+.rates__back {
+  margin-bottom: var(--space-3);
+  font-size: var(--font-size-sm);
+}
+
+.rates__title {
+  font-size: var(--font-size-2xl);
+  font-weight: 700;
+  margin-bottom: var(--space-3);
+}
+
+.rates__intro,
+.rates__audience {
+  max-width: 65ch;
+  margin-bottom: var(--space-3);
+}
+
+.rates__audience,
+.rates__muted,
+.rates__hint {
+  font-size: var(--font-size-sm);
+  color: var(--color-text-muted);
+}
+
+.rates__notice {
+  max-width: 65ch;
+}
+
+.rates__notice > * + * {
+  margin-top: var(--space-2);
+}
+
+.rates__notice-title {
+  font-size: var(--font-size-lg);
+  font-weight: 600;
+}
+
+.rates__notice-inline {
+  max-width: 65ch;
+}
+
+.rates__panel {
+  margin-bottom: var(--space-4);
+}
+
+.rates__fieldset {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+}
+
+.rates__fieldset + .rates__fieldset,
+.rates__fieldset .rates__field,
+.rates__fieldset .rates__finder {
+  margin-top: var(--space-3);
+}
+
+.rates__legend {
+  font-weight: 600;
+  margin-bottom: var(--space-2);
+}
+
+.rates__choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-4);
+}
+
+.rates__choice {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 2.25rem;
+}
+
+.rates__finder {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: var(--space-3);
+}
+
+.rates__finder .rates__message {
+  flex-basis: 100%;
+}
+
+.rates__form > * + * {
+  margin-top: var(--space-3);
+}
+
+.rates__field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+  max-width: 28rem;
+  font-size: var(--font-size-sm);
+}
+
+.rates__field label {
+  font-weight: 600;
+}
+
+.rates__field select,
+.rates__field input {
+  min-height: 2.75rem;
+  max-width: 100%;
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-raised);
+  color: var(--color-text);
+  font: inherit;
+  font-size: var(--font-size-md);
+}
+
+.rates__field input[aria-invalid="true"] {
+  border-color: var(--color-status-blocked);
+}
+
+.rates__section-title {
+  font-size: var(--font-size-lg);
+  font-weight: 600;
+  margin-bottom: var(--space-2);
+}
+
+.rates__history {
+  margin-bottom: var(--space-4);
+  min-width: 0;
+}
+
+.rates__table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--font-size-sm);
+}
+
+.rates__table th,
+.rates__table td {
+  text-align: left;
+  padding: var(--space-2);
+  border-bottom: 1px solid var(--color-border);
+  vertical-align: top;
+}
+
+.rates__table th {
+  color: var(--color-text-muted);
+  font-weight: 600;
+}
+
+.rates__amount {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.rates__currency {
+  font-weight: 400;
+  color: var(--color-text-muted);
+}
+
+.rates__row--replaced {
+  color: var(--color-text-muted);
+}
+
+.rates__standing {
+  display: inline-block;
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-pill);
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  border: 1px solid currentColor;
+}
+
+.rates__standing--in_force {
+  color: var(--color-status-done);
+  background: var(--color-status-done-bg);
+}
+
+.rates__standing--scheduled {
+  color: var(--color-status-deferred);
+  background: var(--color-status-deferred-bg);
+}
+
+.rates__standing--replaced {
+  color: var(--color-text-muted);
+}
+
+.rates__tag {
+  display: inline-block;
+  margin-left: var(--space-2);
+  font-size: var(--font-size-xs);
+  color: var(--color-text-muted);
+}
+
+.rates__summary {
+  max-width: 65ch;
+  font-size: var(--font-size-sm);
+}
+
+.rates__button {
+  min-height: 2.75rem;
+  padding: var(--space-1) var(--space-4);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-raised);
+  color: var(--color-text);
+  font: inherit;
+  font-size: var(--font-size-sm);
+  cursor: pointer;
+}
+
+.rates__button--primary {
+  border-color: var(--color-accent);
+  background: var(--color-accent);
+  color: var(--color-text-inverse);
+  font-weight: 600;
+}
+
+.rates__button[aria-disabled="true"] {
+  cursor: progress;
+  opacity: 0.7;
+}
+
+.rates__button:focus-visible,
+.rates__field select:focus-visible,
+.rates__field input:focus-visible,
+.rates__choice input:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
+.rates__message {
+  min-height: 1.5em;
+  font-size: var(--font-size-sm);
+}
+
+.rates__message--error {
+  color: var(--color-status-blocked);
+}
+
+.rates__sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+@media (max-width: 640px) {
+  .rates__table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+  }
+
+  .rates__table,
+  .rates__table tbody,
+  .rates__table tr,
+  .rates__table td {
+    display: block;
+    width: 100%;
+  }
+
+  .rates__table tr {
+    padding: var(--space-2) 0;
+    border-bottom: 1px solid var(--color-border);
+  }
+
+  .rates__table td {
+    display: flex;
+    align-items: baseline;
+    column-gap: var(--space-1);
+    padding: var(--space-1) 0;
+    border-bottom: 0;
+  }
+
+  .rates__table td::before {
+    content: attr(data-label);
+    flex: 0 0 6.5rem;
+    font-weight: 600;
+    color: var(--color-text-muted);
+  }
+
+  .rates__cell {
+    flex: 1 1 0;
+    min-width: 0;
+  }
+
+  .rates__amount {
+    white-space: normal;
+  }
+}

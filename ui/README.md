@@ -148,6 +148,10 @@ URL so it survives reload and can be shared:
   status (including one this bundle does not know), is never hidden.
   "Finished" is derived from task status, so it is independent of the epic's
   Completed column (its stored section) and of the board's `closed=1` column.
+- **Rates** (BILLING-7): the header shows a "Rates" link to `/projects/:slug/rates`
+  only when the caller holds billing on the project. It asks once per project
+  (`GET .../rates?limit=1`, `src/hooks/useRateAccess.ts`); a 404, 401 or 403 shows
+  no link, and so does a failed request. See "Rates" below.
 
 The epic cards sit in a bounded panel (about 60% of the viewport height, 45% on
 narrow or short screens) that scrolls on both axes inside itself, so the task
@@ -343,6 +347,61 @@ back (a token refresh can fail for a moment), unless sign-in is turned off.
   here yet. It is still saved." The hook is `TimeSource` in `MyTimePage.tsx` and the comment in
   `src/api/timers.ts`: follow-up 2b70ccec adds `GET /me/time-entries`.
 - No inline styles; cards, not a table, so nothing scrolls sideways at 375px.
+
+### Rates (BILLING-7)
+
+`/projects/:slug/rates` (`src/pages/RatesPage.tsx`, calls in `src/api/rates.ts`,
+money and date helpers in `src/lib/rates.ts`) shows a project's hourly billing
+rates and adds new ones, over the BILLING-3 routes (`AGENTS_API.md` → "Rates
+(billing only)").
+
+- **Who can see rates.** Only a person who holds billing on the project: a
+  `manager` member, or a member with `billing: true`, whose account is in
+  `spec-humans`. Everyone else gets the server's missing-project 404, including
+  global admins, agents, staff, writers and clients. The page asks first and loads
+  nothing else (no epics, clients or project details) until the answer is yes.
+- **Denied state.** A 404 shows a calm notice, not an error: "Rates for <slug>
+  aren't shown to you", who can see rates, who to ask, and that until billing access
+  is set up on the server nobody sees rates. That last case is production today,
+  until the `spec-humans` backfill runs. The notice does not say whether the
+  project exists, because the server does not either. A server that does not
+  answer shows "Rates couldn't be loaded" with a retry.
+- **Scopes.** "Show rates for": this project, an epic (picked from the list), a
+  task (found by key), or a client attached to the project. The history is
+  grouped by kind, newest first. Each rate is marked **In force** (the newest one
+  that has started; ties go to the newest `created_at`, then `public_id`, as on
+  the server), **Starts later**, or **Replaced**. **Back-dated** marks a rate set
+  more than a minute after it took effect. A client also attached to a project
+  where you do not hold billing answers `404 Client not found.`; the page then
+  explains that a client rate applies on every project the client is attached to.
+- **Money.** Amounts are integer minor units on the wire and never pass through a
+  float. Display builds the decimal string from the integer's digits and formats
+  it with `Intl.NumberFormat` in the rate's own currency and the browser's locale
+  (`£95.50 GBP`). The minor digits come from `Intl` (GBP 2, JPY 0, BHD 3). Input
+  accepts digits with an optional full stop and up to that many decimals. Spaces
+  are ignored. A comma is refused, because in `95,50` it could be either a decimal
+  comma or a thousands separator. The currency is fixed to the scope's client
+  (task, else epic, else project). A scope with no client, or whose client is no
+  longer attached, shows why there is no form instead.
+- **Effective dates and time zones.** "Starts: Now" omits `effective_from` (the
+  server's default, never retroactive). "At a date and time" is a
+  `datetime-local` value read in the browser's time zone (named in the label, e.g.
+  `Europe/London`) and sent as a UTC instant. A future time says the current rate
+  stays in force until then. A past time says it is a back-dated correction. All
+  times are shown in the browser's time zone with its abbreviation.
+- **Insert-only.** There is no edit or delete. The form always says that rates
+  can't be edited once added, and summarises what it will save.
+- **Idempotency.** Every POST sends an `Idempotency-Key`. The same rate (same
+  scope and body) keeps its key until it is saved, so "Add rate" after a lost
+  response replays it instead of adding a second rate. The copy says that retrying
+  is safe. A POST response is used only for its `public_id`, because a replay
+  carries no money, and the history is read again after a save.
+- **Money hygiene.** Rates live in component state only. They are never in web
+  storage, the delta cache or the URL. Every rate request is `cache: "no-store"`,
+  and the view is keyed by slug, so another project's rates never carry over.
+  Server messages are not rendered; failures map to fixed copy.
+- No inline styles. Below 640px the history table becomes labelled cards, so
+  nothing scrolls sideways at 375px.
 
 ### Coordination view (LOCK-9)
 
