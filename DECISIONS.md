@@ -4599,9 +4599,12 @@ Sharpens `BOARDS_DEEPDIVE.md` §8.2.
 ## 2026-11-21 — SPRINT-2: milestone storage shape (task 2ab8d730-9ece-4ec5-96db-8601d02c212d)
 
 - **Migration number** from `POST /reservations` (namespace `migration`, value **11**) → revision `o11milestones`,
-  down `n9deletedtasks`. Value 10 is `o10notevisibility` on the unmerged `agent/access-7-client-redaction`, which also
-  revises `n9deletedtasks`: whichever lands second re-points its `down_revision` at the first (one linear head, not a
-  merge revision; data-reviewer). `tests/test_migrations_single_head.py` fails the merge until that is done.
+  down `o15modelprices` (re-chained 2026-11-21: first written against `n9deletedtasks`, then TELEM-2 `o13agentruns` and
+  TELEM-3 `o15modelprices` landed on `main` revising that same parent, so `o11` now revises `main`'s single head;
+  `p12sprints` still revises `o11`). Value 10 is `o10notevisibility` on the unmerged `agent/access-7-client-redaction`,
+  which still revises `n9deletedtasks`: whichever line lands second re-points its lowest revision at the other's head
+  (one linear head, not a merge revision; data-reviewer). `tests/test_migrations_single_head.py` fails the merge until
+  that is done.
 - **Resolution order:** `ident` is tried as a `key` first, then (only if it is a canonical lowercase uuid) as a
   `public_id`, identically on both backends. `KEY_RE` allows a key that looks like a uuid, so the order has to be
   fixed; lowercase-only stops Postgres's case-insensitive uuid cast from diverging from DynamoDB's string compare.
