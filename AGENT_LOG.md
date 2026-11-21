@@ -11476,3 +11476,126 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
   rules (no rebase) `main` was MERGED into the branch (`2176746`). Conflicts in `app/__init__.py`,
   `tests/test_money_isolation.py` and `AGENTS_API.md`, each resolved as a union of both sides. The merged tree was
   re-tested and the resolution re-verified by reviewer (see the completion note).
+
+## 2026-11-21 — deploy-coordinator: production wave 22 (Boards wave 15) — `main` @ `a3b0b89` → API Lambda, then SPA
+
+**Authorisation.** Explicit user instruction (a deploy at the end of each Boards wave), relayed by the
+orchestrator. Scope: the app Lambda only (`-target=aws_lambda_function.app`), then the SPA. The reaper and
+`aws_cognito_user_group.clients` stay excluded.
+
+**What shipped (`9e070b4..a3b0b89a9f7875a2067d6458a44a1c1d8fdbe6a0`).**
+- BILLING-3 (`448906d0`): `GET`/`POST /api/v1/projects/{slug}/rates` and `/api/v1/projects/{slug}/clients/{client_id}/rates`,
+  behind the billing guard. A caller without billing gets the missing-project 404. **New routes.**
+- BILLING-5 (`01cc80db`): `GET /api/v1/projects/{slug}/reports` and `GET /api/v1/reports`. Staff see their own tracked
+  seconds and billing holders see money. Success responses carry `Cache-Control: private, no-store`. **New routes.**
+  The new knobs `REPORT_RATELIMIT_MAX` (30) and `REPORT_RATELIMIT_WINDOW_S` (60) run on their code defaults. They are
+  **not** wired in Terraform (follow-up) and were not added.
+- BILLING-7 (`1760a780`), in the SPA: the `/projects/:slug/rates` page and a "Rates" link shown only to billing holders.
+- The wave 21 record.
+- OpenAPI went from **73 → 77 paths**.
+
+**Migration assessment: no production step.** `git diff 9e070b4..a3b0b89 -- infra/ migrations/` is empty. There is no
+new table, GSI or Postgres migration. The report rate limit reuses `API_RATELIMIT_TABLE` under a `report#` key
+namespace. `ui/package*.json` is unchanged.
+
+**Pre-state.**
+- api `criCCC00dLiy4Y8q5RypmE9yY8Bj5BbGcdq2Ata3gZE=` (wave 21, 09:14:13Z)
+- presignup `1lmLEtD5+jVp5TywXDtl+Ei2aZdRqGgo6df+8OBjO0U=`
+- reaper schedule `DISABLED`
+- pool groups `spec-admins`, `spec-writers`, `spec-readers` and `spec-humans` (precedence 100, no role, 0 members);
+  no `spec-clients`
+- live SPA `index-tCQIzvF3.js` and `index-Ni28xe-S.css`
+
+**Build.** `scripts/build_lambda.sh` gave `tY6uAq0xcQh4/Jh49LvUVcGyaekcPmMlHn3SPlW+xfo=` (32,499,323 bytes). A second
+build into a separate `BUILD_DIR` was byte-identical (`cmp`); the duplicate was deleted.
+
+**Terraform.**
+- **Full plan** (`-var lambda_zip_path=<this worktree>/build/lambda.zip`): `1 to add, 2 to change, 0 to destroy`.
+  That is exactly the allowed set:
+  - the app `source_code_hash` `criCCC00…` → `tY6uAq0x…`, plus the cosmetic `filename` (deploy-w21 → deploy-w22).
+    No env or other attribute changed.
+  - the known reaper drift `DISABLED -> ENABLED`, **excluded**
+  - `aws_cognito_user_group.clients` `+ create`, **excluded, not applied**
+- Presignup (`archive_file` id `f3e84ec8…`, unchanged), `invite_pepper` and `aws_cognito_user_group.humans` showed
+  read/refresh lines only.
+- `terraform plan -target=aws_lambda_function.app -out=wave22.tfplan`: `0 to add, 1 to change, 0 to destroy`.
+- `terraform apply wave22.tfplan`: `Apply complete! Resources: 0 added, 1 changed, 0 destroyed` (33 s,
+  `LastModified` 11:26:12Z).
+- **Hash reconciliation: none needed.** The api read back as `tY6uAq0x…` (`Active`/`Successful`), equal to the local
+  zip.
+- **Unchanged after the apply:**
+  - presignup is still `1lmLEtD5…` (LastModified 2026-11-15)
+  - the reaper is still `DISABLED`
+  - `spec-clients` still does not exist
+  - `spec-humans` is unchanged (precedence 100, no role, 0 members, same LastModifiedDate)
+- **Post-apply plan:** `-detailed-exitcode` 2, `1 to add, 1 to change, 0 to destroy`. Those are exactly the two
+  excluded items. The app Lambda is clean.
+
+**SEC-DEPLOY-SMOKE (`https://api.spec.elasticninja.com`), run after the apply:**
+- `/readyz` **200**
+- `/openapi.json` **200**, valid JSON, **77** paths. The four new paths are present: `/projects/{slug}/rates`,
+  `/projects/{slug}/clients/{client_id}/rates`, `/projects/{slug}/reports` and `/reports`.
+- `/api/v1/projects` with no token **401**
+- `/api/v1/projects` with an agent token **200**
+
+There was no 5xx.
+
+**Wave-specific checks** (admin = `aws-infra`, no billing). Throwaway project `deploy-smoke-w22-4135`, created 201:
+1. `GET /projects/<p>/rates`: **404** `{"code":404,"message":"Project '<p>' not found.","status":"Not Found"}`.
+   `GET /projects/<nonexistent>/rates` gives the same 404. Its bytes differ only in the echoed slug.
+   - To test true byte identity, a second throwaway project (`deploy-smoke-w22-4571`) was used. Its `/rates` and
+     `/reports` responses were captured while it existed, the project was deleted, and both were fetched again
+     under the same, now nonexistent, slug. Both pairs were **byte-identical** (status and body).
+   - Extra (observational): `GET /projects/<p>/clients/<random uuid>/rates` gave the same missing-project 404.
+2. `GET /projects/<p>/reports?from=2026-11-21&to=2026-11-21`: **404**, the missing-project body, identical in shape to
+   `/projects/<nonexistent>/reports` (and byte-identical in the same-slug check above). The 404 carries no
+   `Cache-Control`; `private, no-store` is set only on the report success paths.
+3. `GET /reports?from=2026-11-21&to=2026-11-21`: **403** `{"code":403,"message":"Only a person tracks time; agents
+   never do.","status":"Forbidden"}` (the own-time guard rejects agent principals).
+4. DELETE the project: **204**, then GET **404**. The same for `deploy-smoke-w22-4571`. No `deploy-smoke-w22-*`
+   project remains.
+- **CloudWatch** on `spec-server-dev-api` since 11:26Z:
+  - **0** events matching each of `ERROR`, `Traceback`, `Task timed out`, ` 500 `, ` 503 `, `WARNING` and
+    `RuntimeError`
+  - one cold start
+  - an `AWS/Lambda Errors` sum of **0**
+- A CORS preflight for `/projects/x/rates` from `https://spec.elasticninja.com` returned 204 with that origin allowed.
+
+**SPA (after the Lambda).**
+- **Install and test.** `.env.production` (gitignored) was copied from the main checkout, then `npm ci` (the
+  `@rolldown/binding-linux-x64-gnu` binding was present). vitest passed **620/620** (31 files), then `npm run build`.
+- **Output.** `index-B0c10mfx.js` (388,874 bytes, md5 `895584e3…`) and `index-BZO5hGdT.css` (md5 `89149f16…`). The
+  `index.html` diff against the live one is the two asset references only. The bundle contains the
+  `"/projects/:slug/rates"` route and "Rates".
+- **Upload** to `spec-server-dev-ui-6yj1xt`:
+  - The JS and CSS went first (`public,max-age=31536000,immutable`); their S3 ETags equal the local md5.
+  - Then `index.html` (`public,max-age=0,must-revalidate`, `text/html;charset=utf-8`; ETag = md5 `9a3b99b2…`).
+  - There were no deletes, so the previous `index-tCQIzvF3.js` still returns 200.
+- **Invalidation.** CloudFront `E6FJO53ANOBX0` invalidation `I4T23E52G14MQNXRCU2FYH9PZ2` (`/`, `/index.html`) is
+  **Completed**.
+- **Served.** Both `spec.elasticninja.com` and the raw distribution hostname serve `index-B0c10mfx.js` on `/`,
+  `/projects/x/rates`, `/time` and `/boards` (all 200). The served JS is byte-identical to the build. CSP and HSTS
+  headers are unchanged.
+- **Rollback, if needed:** put back an `index.html` referencing `index-tCQIzvF3.js` + `index-Ni28xe-S.css`.
+
+**Data.** No production data was written outside the API. The direct AWS calls were read-only (Lambda/scheduler
+config, Cognito `list-groups`/`get-group`/`list-users-in-group`, CloudWatch), apart from the S3 uploads and the
+invalidation. Cloudflare was not touched.
+
+**Lease.** `deploy:prod` **fence 44**. `GET /locks` was empty beforehand (wave 21's fence 43 had been released).
+Acquired at 11:21:56Z as `deploy-coordinator`, TTL 1800 granted. The heartbeat (renew every 540 s) ran under `setsid`
+in its own session, and the process was confirmed alive after its launching shell exited. Released after this record.
+
+**Credential deviation (previously authorised, see 2026-08-15):** there is no `spec-server-infra` profile on this
+box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT_ID` in `.env` before any mutation.
+
+**Still open:**
+- wiring `REPORT_RATELIMIT_MAX` / `REPORT_RATELIMIT_WINDOW_S` into Terraform (new this wave; code defaults apply now)
+- `scripts/backfill_humans.py --apply`. While `spec-humans` has 0 members, staff report views are unreachable in
+  production.
+- the reaper enable decision
+- creating `spec-clients` (`aece19bb`)
+- scheduling `flask reap-timers` (`36240253`)
+- the `deleted_tasks` / `TGONE#` backfill for pre-deploy deletes
+
+**Branch.** `deploy/wave-22-a3b0b89`, worktree `/mnt/sdb4/mike/mike/source/deploy-w22/wt`, base `main` @ `a3b0b89`.
