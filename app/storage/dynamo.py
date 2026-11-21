@@ -235,6 +235,20 @@ class _Remark(Exception):
     and re-read before it deletes anything more."""
 
 
+class _ProjectGone(Exception):
+    """Internal: META is gone or belongs to a re-created project, so the
+    project this delete was asked for no longer exists (b55d1498)."""
+
+
+class _DeleteStopped(BackendUnavailable):
+    """A delete_project that stopped part-way (a retry-safe 503). ``reason``
+    goes to the per-call log line only, never to the response."""
+
+    def __init__(self, message: str, reason: str):
+        super().__init__(message)
+        self.reason = reason
+
+
 def _delete_project_rank(sk: str) -> int:
     """Group order for delete_project. Lower goes first. META is never ranked:
     it is deleted on its own once everything else is gone, and that is the only
@@ -260,7 +274,7 @@ def _delete_project_rank(sk: str) -> int:
     # describe (tasks, time entries, and BILLING-2's rates in rank 1), so a
     # delete that stops part-way never leaves audited data without its history.
     if sk.startswith(K.audit_prefix()):
-        return 3
+        return _AUDIT_RANK
     # TIME-3: time entries and the per-task running index go only after every
     # TASK# chunk (a TRUN# must never go while its task exists, or rv restarts:
     # ABA). The sentinels their running entries name are deleted right AFTER
@@ -277,6 +291,50 @@ def _delete_project_rank(sk: str) -> int:
 
 _TIME_RANK = 2
 _MEMBER_RANK = 4
+_AUDIT_RANK = 3
+#: b55d1498: the rank order delete_project streams in. Every rank but 1 is a
+#: set of SK prefixes read with ``begins_with``; rank 1 is "everything else",
+#: read by paging the whole partition and keeping only its keys.
+_DELETE_RANKS = (0, 1, _TIME_RANK, _AUDIT_RANK, _MEMBER_RANK)
+# b55d1498: one BatchWriteItem carries at most 25 requests. UnprocessedItems
+# (throttling) are re-sent with jittered exponential backoff, at most this many
+# times and never past the delete's time budget (boto3's batch_writer re-sent
+# them with no backoff and no deadline).
+_DELETE_BATCH_MAX = 25
+_DELETE_UNPROCESSED_ATTEMPTS = 8
+
+
+def _after_prefix(p: str) -> str:
+    """The smallest string greater than every string starting with ``p``."""
+    return p[:-1] + chr(ord(p[-1]) + 1)
+
+
+def _rank1_ranges():
+    """b55d1498 (security P1): the SK ranges holding rank 1 ("everything
+    else"), as key conditions over the gaps between the other ranks' prefixes
+    and META. Reading rank 1 never pages through another group's keys, so a
+    project with millions of time or audit entries still deletes its bulk a
+    page at a time. ``between`` is inclusive, so a key equal to a gap's upper
+    bound is read and filtered out by its rank."""
+    spans = sorted([(p, _after_prefix(p)) for r in _DELETE_RANKS if r != 1
+                    for p in _delete_rank_prefixes(r)]
+                   + [(K.project_sk(), K.project_sk() + "\x00")])
+    conds = [Key("SK").lt(spans[0][0])]
+    for (_, end), (start, _) in zip(spans, spans[1:]):
+        conds.append(Key("SK").between(end, start))
+    conds.append(Key("SK").gte(spans[-1][1]))
+    return conds
+
+
+def _delete_rank_prefixes(rank: int) -> tuple[str, ...]:
+    """The SK prefixes of a ``_delete_project_rank`` rank (not rank 1)."""
+    return {
+        0: (K.project_client_prefix(),),
+        _TIME_RANK: (K.time_entry_prefix(), K.task_running_prefix(),
+                     K.task_gone_prefix()),
+        _AUDIT_RANK: (K.audit_prefix(),),
+        _MEMBER_RANK: (K.member_prefix(),),
+    }[rank]
 
 #: 03b83b3d: rounds of "close the overflow, re-read" the stopper allows before
 #: a 503. Each round closes every overflow entry it read, so one round settles
@@ -895,18 +953,58 @@ class DynamoBackend:
         sweep: the delete then removes the marker it set itself and refuses,
         still before deleting anything.
 
-        Groups (``_delete_project_rank``) are flushed one after another, in
-        chunks; past the time budget the delete stops between chunks with a
-        503. If the META delete is applied but its response is lost, the caller
-        sees a 503 and a repeat sees 404: the project is gone and nothing is
-        stranded.
+        b55d1498: groups (``_delete_project_rank``) go one after another, and
+        each is READ page by page and deleted as it is read (``_rank_pages``),
+        so no sweep has to read the whole partition before deleting: a call
+        always makes progress, however large the partition. Past the time
+        budget the delete stops between pages or chunks with a 503, after at
+        least one chunk; throttled deletes are re-sent with backoff, bounded
+        by attempts and by the budget. Every call logs one JSON line
+        (``delete_project_event``: how it stopped; sweeps, items deleted,
+        chunks, elapsed ms). If the META delete is applied but its response is
+        lost, the caller sees a 503 and a repeat sees 404: the project is gone
+        and nothing is stranded.
 
         An import writes its new items in guarded transactions too
         (``_import_put_new``), so it cannot strand anything either.
         """
+        stats = {"sweeps": 0, "deleted": 0, "chunks": 0, "pages_read": 0,
+                 "begun": False}
+        started = time.monotonic()
+        outcome = "error"
+        try:
+            outcome = self._delete_project(slug, allow_audit_erasure, stats, started)
+        except NotFound:
+            outcome = "not_found"
+            raise
+        except NotPermitted:
+            outcome = "refused_audit"
+            raise
+        except _DeleteStopped as exc:
+            outcome = exc.reason
+            raise
+        except BackendUnavailable:
+            outcome = "unavailable"
+            raise
+        finally:
+            level = (logging.INFO if outcome in ("done", "gone", "not_found",
+                                                 "refused_audit")
+                     else logging.WARNING)
+            # One JSON line per call (the ``*_event`` convention): alert on a
+            # ``delete_project_event`` other than done/gone/not_found/refused.
+            _log.log(level, "%s", json.dumps({
+                "delete_project_event": outcome, "project": slug,
+                "sweeps": stats["sweeps"], "deleted": stats["deleted"],
+                "chunks": stats["chunks"], "pages_read": stats["pages_read"],
+                "elapsed_ms": int((time.monotonic() - started) * 1000)}))
+
+    def _delete_project(self, slug: str, allow_audit_erasure: bool, stats: dict,
+                        started: float) -> str:
+        """``delete_project``'s body. Returns how it ended: ``"done"`` (this
+        call removed META) or ``"gone"`` (the project was already gone or the
+        slug re-created); raises otherwise."""
         pk = K.pk(slug)
-        meta_sk = K.project_sk()
-        meta = self._get(pk, meta_sk, consistent=True)
+        meta = self._get(pk, K.project_sk(), consistent=True)
         if meta is None:
             raise NotFound(f"Project '{slug}' not found.")
         pid = meta["public_id"]
@@ -919,93 +1017,159 @@ class DynamoBackend:
                 self._unmark_project_deleting(slug, partial)
             raise NotPermitted(AU.AUDITED_PROJECT_DELETE_MSG)
         token = _uuid()
-        begun = False
-        deadline = time.monotonic() + _DELETE_PROJECT_BUDGET_S
-        chunks_sent = 0
+        deadline = started + _DELETE_PROJECT_BUDGET_S
         for sweep in range(_DELETE_PROJECT_MAX_SWEEPS):
-            marker = self._mark_project_deleting(slug, pid, token, partial)
-            if marker is None:
-                return  # gone, or re-created under another public_id
-            rows = self._query(KeyConditionExpression=Key("PK").eq(pk),
-                               ProjectionExpression="PK, SK", ConsistentRead=True)
-            rest = [r["SK"] for r in rows if r["SK"] != meta_sk]
-            if not rest:
-                if self._delete_marked_meta(slug, pid, partial):
-                    return
-                continue  # the marker was removed meanwhile: set it again
-            # c3cd9384: never delete an audit entry unless allowed. Checked on
-            # EVERY sweep's snapshot before any of it is deleted (only keys in
-            # the snapshot are deleted). Only an entry that committed before
-            # the marker can be here; a first-sweep refusal takes back the
-            # marker this call set, since nothing has been deleted yet.
-            if not allow_audit_erasure and any(
-                    sk.startswith(K.audit_prefix()) for sk in rest):
-                if not begun:
-                    # Takes it back only while no delete has begun deleting
-                    # under it (a concurrent allowed delete may have joined).
+            stats["sweeps"] = sweep + 1
+            if self._mark_project_deleting(slug, pid, token, partial) is None:
+                return "gone"  # gone, or re-created under another public_id
+            # c3cd9384: an entry that committed between the check above and
+            # the marker. It is refused before anything is deleted, and the
+            # marker is taken back while no delete has begun under it.
+            if sweep == 0 and not allow_audit_erasure and self._has_audit_entries(pk):
+                if not stats["begun"]:
                     self._unmark_project_deleting(slug, partial)
                 raise NotPermitted(AU.AUDITED_PROJECT_DELETE_MSG)
+            if not self._has_children(pk):
+                if self._delete_marked_meta(slug, pid, partial):
+                    return "done"
+                continue  # the marker was removed meanwhile: set it again
             if sweep == _DELETE_PROJECT_MAX_SWEEPS - 1:
-                raise BackendUnavailable(partial)  # writes keep landing
-            # TIME-3: the running-timer sentinels live OUTSIDE this partition,
-            # so the sweep alone would strand them. Read the running entries
-            # now and delete the sentinels they name AFTER the TE# group goes
-            # (reliability P1-1): deleting them first let a person start a
-            # second timer while the entry was still running, through every
-            # 503 a budget-limited delete returns. A crash between the TE#
-            # chunk and the sentinel deletes leaves a STALE sentinel instead,
-            # which the next start repairs (its entry is gone).
-            te_snapshot = {sk for sk in rest if sk.startswith(K.time_entry_prefix())}
-            # Only entries in THIS sweep's snapshot: one started after the
-            # snapshot read is not deleted by this sweep, so its sentinel must
-            # survive it too (reliability re-verify); the next sweep takes both.
-            running = ([(sub, eid) for sub, eid in self._project_running_entries(pk)
-                        if T.require_entry_id(eid)
-                        and K.time_entry_sk(eid) in te_snapshot]
-                       if te_snapshot else [])
-            groups: dict[int, list[str]] = {}
-            for sk in rest:
-                groups.setdefault(_delete_project_rank(sk), []).append(sk)
+                raise _DeleteStopped(partial, "sweeps_exhausted")  # writes keep landing
             try:
-                for rank in sorted(groups):
-                    keys = groups[rank]
-                    # c3cd9384: an audit entry that landed after this sweep's
-                    # snapshot must not cost the project its members: re-check
-                    # (consistently) right before they go, and refuse with
-                    # the memberships intact.
+                for rank in _DELETE_RANKS:
+                    # c3cd9384: memberships go last and never while an audit
+                    # entry is left, so a refusal keeps them for the billing
+                    # member who has to finish the delete.
                     if (rank == _MEMBER_RANK and not allow_audit_erasure
                             and self._has_audit_entries(pk)):
                         raise NotPermitted(AU.AUDITED_PROJECT_DELETE_MSG)
-                    for i in range(0, len(keys), _DELETE_PROJECT_CHUNK):
-                        if chunks_sent and time.monotonic() > deadline:
-                            raise BackendUnavailable(partial)
-                        # f59957e9: before every chunk, make sure this is still
-                        # the project being deleted (a concurrent delete may have
-                        # finished and the slug been re-created: its counters
-                        # and members reuse keys of this snapshot) and still
-                        # marked. One consistent GetItem per chunk.
-                        state = (self._project_delete_state(slug, pid) if begun
-                                 else self._begin_deleting(slug, pid, partial))
-                        if state == "gone":
-                            return
-                        if state == "unmarked":
-                            raise _Remark
-                        begun = True
-                        # Leaving the context flushes the chunk (re-sending any
-                        # UnprocessedItems), so no item of a later group is
-                        # sent before every earlier one is gone.
-                        with self.table.batch_writer() as bw:
-                            for sk in keys[i:i + _DELETE_PROJECT_CHUNK]:
-                                bw.delete_item(Key={"PK": pk, "SK": sk})
-                        chunks_sent += 1
-                    if rank == _TIME_RANK and running:
-                        self._drop_sentinels(running)
-                        running = []
+                    for page in self._rank_pages(pk, rank, deadline, stats, partial):
+                        keys = [it["SK"] for it in page]
+                        # c3cd9384: never delete an audit entry unless allowed.
+                        if rank == _AUDIT_RANK and not allow_audit_erasure:
+                            raise NotPermitted(AU.AUDITED_PROJECT_DELETE_MSG)
+                        # TIME-3: a running entry's sentinel (outside this
+                        # partition) goes right AFTER the entry, never before
+                        # (reliability P1-1); a crash in between leaves a stale
+                        # sentinel, which the next start repairs. Dropped per
+                        # batch, for the keys that batch really deleted, so a
+                        # throttled 503 part-way through a page strands none
+                        # (reliability re-verify on b55d1498).
+                        running = ({K.time_entry_sk(eid): (sub, eid)
+                                    for sub, eid in _running_entries(page)}
+                                   if rank == _TIME_RANK else {})
+                        self._delete_chunk(slug, pid, pk, keys, deadline, stats, partial,
+                                           running)
             except _Remark:
                 continue
+            except _ProjectGone:
+                return "gone"
             except (ClientError, BotoCoreError) as exc:
-                raise BackendUnavailable(partial) from exc
-        raise BackendUnavailable(partial)
+                raise _DeleteStopped(partial, "storage_error") from exc
+        raise _DeleteStopped(partial, "sweeps_exhausted")
+
+    def _has_children(self, pk: str) -> bool:
+        """Anything but META left in the partition? One consistent read of at
+        most two keys (META is one of them at most)."""
+        rows = self._query_first(2, KeyConditionExpression=Key("PK").eq(pk),
+                                 ConsistentRead=True, ProjectionExpression="PK, SK")
+        return any(r["SK"] != K.project_sk() for r in rows)
+
+    def _rank_pages(self, pk: str, rank: int, deadline: float, stats: dict,
+                    partial: str):
+        """b55d1498: yield the partition's items of ``rank``, one page (at most
+        ``_DELETE_PROJECT_CHUNK`` keys read) at a time, consistently, so the
+        caller deletes each page before the next is read. Rank 1 pages the
+        gaps between the other groups' prefixes (``_rank1_ranges``); the
+        others read their prefixes. Paging resumes after the last key read, which the caller has
+        just deleted. A page read past the time budget stops the delete (503),
+        once at least one chunk has gone in this call."""
+        projection = {"ProjectionExpression": "PK, SK"}
+        if rank == _TIME_RANK:
+            projection = {"ProjectionExpression":
+                          "PK, SK, public_id, principal_sub, ended_at, #t",
+                          "ExpressionAttributeNames": {"#t": "type"}}
+        conditions = ([Key("PK").eq(pk) & c for c in _rank1_ranges()] if rank == 1
+                      else [Key("PK").eq(pk) & Key("SK").begins_with(p)
+                            for p in _delete_rank_prefixes(rank)])
+        for cond in conditions:
+            kwargs = {"KeyConditionExpression": cond, "ConsistentRead": True,
+                      "Limit": _DELETE_PROJECT_CHUNK, **projection}
+            while True:
+                if stats["chunks"] and time.monotonic() > deadline:
+                    raise _DeleteStopped(partial, "budget")
+                try:
+                    resp = self.table.query(**kwargs)
+                except (ClientError, BotoCoreError) as exc:
+                    raise _DeleteStopped(partial, "storage_error") from exc
+                stats["pages_read"] += 1
+                items = resp.get("Items", [])
+                if rank == 1:
+                    items = [it for it in items if it["SK"] != K.project_sk()
+                             and _delete_project_rank(it["SK"]) == 1]
+                if items:
+                    yield items
+                lek = resp.get("LastEvaluatedKey")
+                if not lek:
+                    break
+                kwargs["ExclusiveStartKey"] = lek
+
+    def _delete_chunk(self, slug: str, pid: str, pk: str, keys: list, deadline: float,
+                      stats: dict, partial: str, running: dict | None = None) -> None:
+        """Delete one page of keys. Before it: the time budget (after the first
+        chunk of the call), and f59957e9's META check: ``_begin_deleting``
+        before the call's first chunk, a consistent re-read before the others
+        (``_ProjectGone`` / ``_Remark``)."""
+        if stats["chunks"] and time.monotonic() > deadline:
+            raise _DeleteStopped(partial, "budget")
+        state = (self._project_delete_state(slug, pid) if stats["begun"]
+                 else self._begin_deleting(slug, pid, partial))
+        if state == "gone":
+            raise _ProjectGone
+        if state == "unmarked":
+            raise _Remark
+        stats["begun"] = True
+        for i in range(0, len(keys), _DELETE_BATCH_MAX):
+            self._batch_delete(slug, pid, pk, keys[i:i + _DELETE_BATCH_MAX],
+                               deadline, stats, partial, running or {})
+        stats["chunks"] += 1
+
+    def _batch_delete(self, slug: str, pid: str, pk: str, sks: list, deadline: float,
+                      stats: dict, partial: str, running: dict) -> None:
+        """b55d1498: one BatchWriteItem of at most 25 deletes, re-sending
+        UnprocessedItems with jittered exponential backoff, at most
+        ``_DELETE_UNPROCESSED_ATTEMPTS`` times and never past ``deadline``.
+        Every key is gone, or the delete stops with a retry-safe 503."""
+        client = self.table.meta.client  # plain python keys, like the resource
+        requests = [{"DeleteRequest": {"Key": {"PK": pk, "SK": sk}}} for sk in sks]
+        for attempt in range(_DELETE_UNPROCESSED_ATTEMPTS):
+            resp = client.batch_write_item(RequestItems={self.table_name: requests})
+            left = (resp.get("UnprocessedItems") or {}).get(self.table_name) or []
+            stats["deleted"] += len(requests) - len(left)
+            if running:
+                kept = {r["DeleteRequest"]["Key"]["SK"] for r in left}
+                gone = [running.pop(r["DeleteRequest"]["Key"]["SK"])
+                        for r in requests
+                        if r["DeleteRequest"]["Key"]["SK"] in running
+                        and r["DeleteRequest"]["Key"]["SK"] not in kept]
+                if gone:
+                    self._drop_sentinels(gone)
+            if not left:
+                return
+            requests = left
+            if (attempt + 1 >= _DELETE_UNPROCESSED_ATTEMPTS
+                    or time.monotonic() > deadline):
+                break
+            time.sleep(random.uniform(0, min(1.0, 0.05 * (2 ** attempt))))
+            # security P2: a backoff widens the window since the chunk's META
+            # check, so check again before re-sending (a concurrent delete may
+            # have finished and the slug been re-created meanwhile).
+            state = self._project_delete_state(slug, pid)
+            if state == "gone":
+                raise _ProjectGone
+            if state == "unmarked":
+                raise _Remark
+        raise _DeleteStopped(partial, "throttled")
 
     def _require_not_deleting(self, slug: str) -> None:
         """f59957e9: ``NotFound`` unless META exists and carries no deleting
@@ -3264,26 +3428,6 @@ class DynamoBackend:
                     "time-entry transaction rejected: "
                     f"{getattr(exc, 'cancellation_reasons', None)!r}") from exc
             return
-
-    def _project_running_entries(self, pk: str) -> list[tuple[str, str]]:
-        """delete_project: ``(sub, entry_id)`` of every running entry in the
-        partition (ConsistentRead), read before its TE# chunk goes."""
-        rows = self._query(
-            KeyConditionExpression=Key("PK").eq(pk)
-            & Key("SK").begins_with(K.time_entry_prefix()),
-            ConsistentRead=True,
-            ProjectionExpression="public_id, principal_sub, ended_at, #t",
-            ExpressionAttributeNames={"#t": "type"})
-        out = []
-        for r in rows:
-            if r.get("type") != "time_entry" or r.get("ended_at"):
-                continue
-            try:
-                K.require_principal_sub(r.get("principal_sub"))
-            except ValueError:
-                continue
-            out.append((r["principal_sub"], r.get("public_id")))
-        return out
 
     def _drop_sentinels(self, running: list[tuple[str, str]]) -> None:
         """Delete each sentinel only while it still names that entry: never a
@@ -7900,6 +8044,23 @@ def _cannot_create(op: str, body: dict) -> bool:
     sk = (body.get("Key") or {}).get("SK", {}).get("S", "")
     return ((cond == _TE_CLOSE_COND and sk.startswith(K.time_entry_prefix()))
             or (cond == "rv = :rv" and sk.startswith(K.task_running_prefix())))
+
+
+def _running_entries(items) -> list[tuple[str, str]]:
+    """delete_project (TIME-3): ``(sub, entry_id)`` of every RUNNING time entry
+    among ``items`` (a page read with ``public_id, principal_sub, ended_at,
+    type``). Other item types and malformed principals are skipped."""
+    out = []
+    for r in items:
+        if r.get("type") != "time_entry" or r.get("ended_at"):
+            continue
+        try:
+            K.require_principal_sub(r.get("principal_sub"))
+        except ValueError:
+            continue
+        if T.require_entry_id(r.get("public_id")):
+            out.append((r["principal_sub"], r["public_id"]))
+    return out
 
 
 def _txn_backoff(attempt: int) -> None:

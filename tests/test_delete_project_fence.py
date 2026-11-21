@@ -138,7 +138,7 @@ def _assert_recreated_is_new(app, client):
 def test_writes_racing_a_delete_are_404_and_leave_nothing(app, client, monkeypatch, when):
     """Every write that races the delete is a 404, and nothing it tried to
     write survives. On DynamoDB the writes run INSIDE the delete: right after
-    the first sweep's read (marker set, nothing deleted yet) or right before
+    the first sweep's marker (nothing deleted yet) or right before
     the META delete (everything else already gone: the window 9b93739f and
     6c656fed describe). On Postgres the delete is one transaction, so a racing
     write runs after it."""
@@ -150,15 +150,15 @@ def test_writes_racing_a_delete_are_404_and_leave_nothing(app, client, monkeypat
         st = app.storage
         state = {"fired": False}
         if when == "first_sweep":
-            real = st._query
+            real = st._has_children
 
-            def hook(**kw):
-                out = real(**kw)
-                if not state["fired"] and kw.get("ProjectionExpression") == "PK, SK":
+            def hook(pk):
+                out = real(pk)
+                if not state["fired"]:
                     state["fired"] = True
                     statuses.update(_late_writes(client, seeded))
                 return out
-            monkeypatch.setitem(vars(st), "_query", hook)
+            monkeypatch.setitem(vars(st), "_has_children", hook)
         else:
             real = st._delete_marked_meta
 
@@ -236,12 +236,11 @@ def test_dynamo_delete_never_sweeps_a_project_recreated_meanwhile(app, client, m
         pytest.skip("DynamoDB-only: Postgres deletes in one transaction.")
     _seed(app, client)
     st = app.storage
-    real = st._query
+    real = st._has_children
     state = {"fired": False}
 
-    def hook(**kw):
-        out = real(**kw)
-        if not state["fired"] and kw.get("ProjectionExpression") == "PK, SK":
+    def hook(pk):
+        if not state["fired"]:
             state["fired"] = True
             # Stand-in for a concurrent delete that finished first.
             for sk in _raw(app):
@@ -251,8 +250,8 @@ def test_dynamo_delete_never_sweeps_a_project_recreated_meanwhile(app, client, m
             assert client.post(f"{PROJ}/tasks", json={"title": "new"}).status_code == 201
             assert client.post(f"{PROJ}/reservations",
                                json={"namespace": "migration"}).status_code == 201
-        return out
-    monkeypatch.setitem(vars(st), "_query", hook)
+        return real(pk)
+    monkeypatch.setitem(vars(st), "_has_children", hook)
     with app.app_context():
         st.delete_project(SLUG)  # returns: the project it was asked for is gone
     monkeypatch.undo()

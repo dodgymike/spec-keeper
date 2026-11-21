@@ -4706,3 +4706,37 @@ Decided by: feature-runner, gates in AGENT_LOG.md. Implements BOARDS_DEEPDIVE §
   the last client change) are filed as a follow-up. Task keys and
   display ids are shown as they are, even when a key prefix names another client's epic; ACCESS-7 owns field
   redaction.
+
+## 2026-11-21 — b55d1498: DynamoDB delete_project streams each group page by page, bounds throttled re-sends, and logs one line per call
+
+Context: every sweep read the whole partition before deleting anything, so a large enough project could spend the
+Lambda's 15 s in the read alone and the DELETE could never finish; boto3's `batch_writer` re-sent UnprocessedItems
+with no backoff and no deadline (reliability note on the task). Stacked on f59957e9 (the marker is what makes this
+safe: no new item can appear while the delete runs, except through an adapter bypass).
+
+- **Per group, page by page.** The groups keep their order (`_delete_project_rank`; client attachments, the bulk,
+  time entries with their TRUN#/TGONE#, audit entries, memberships, META last). A prefix group is read with
+  `begins_with`; the bulk (rank 1) reads only the SK ranges between the other groups' prefixes and META
+  (`_rank1_ranges`; `<`, `between`, `>=`). Round 1 had it page the whole partition and filter, so a project with
+  many time or audit entries re-read all of them, with no budget, before its first delete on every call and could
+  never be deleted (security P1, reproduced by data-reviewer and reliability-reviewer). A test pins that the gaps are
+  ordered and disjoint and that the bulk never reads another group's keys. Each page (at most
+  `_DELETE_PROJECT_CHUNK` keys read, consistently) is deleted before the next is read, resuming after the last key
+  read. The confirming read is now `_has_children` (two keys at most). The time budget is checked before every page
+  read and every chunk, after the call's first chunk, so each call makes progress.
+- **Audit (c3cd9384).** There is no full snapshot to check any more; instead the pre-check, a first-sweep check after
+  the marker (refuse and take the marker back, f59957e9), the audit group itself (a non-allowed delete refuses on its
+  first page and never deletes an `AUDIT#` key), and the membership-rank re-check. Same guarantee: no audit entry is
+  deleted unless allowed.
+- **Sentinels (TIME-3).** Running entries are taken from each time-entry page, and their sentinels are dropped right
+  after the batch that really deleted them (keys left in UnprocessedItems keep theirs), so a throttled 503 part-way
+  through a page strands none (reliability); an entry not in a deleted page keeps its sentinel. `_project_running_entries` (a full
+  unbounded read of every `TE#`) is gone.
+- **Bounded deletes.** `_batch_delete` sends 25 keys per BatchWriteItem and re-sends UnprocessedItems with full-jitter
+  backoff (50 ms doubling, capped at 1 s), at most `_DELETE_UNPROCESSED_ATTEMPTS` (8) times and never past the budget;
+  then the delete stops with the retry-safe 503 (`throttled`). After each backoff the chunk re-reads META before
+  re-sending (security P2: a backoff widens the window since the chunk's META check).
+- **One JSON line per call:** `{"delete_project_event": <outcome>, "project", "sweeps", "deleted", "chunks",
+  "pages_read", "elapsed_ms"}`, INFO for done/gone/not_found/refused_audit, WARNING for every 503. The alarm on Lambda duration near
+  its timeout is aws-infra work, filed with the other alarms (5f9dea16).
+- **Postgres** is unchanged (one transaction, nothing to stream).

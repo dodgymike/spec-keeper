@@ -427,22 +427,22 @@ def test_dynamo_audited_write_mid_delete_is_refused_and_the_delete_finishes(
     assert client.post(f"/api/v1/projects/{project}/tasks",
                        json={"title": "T"}).status_code == 201
     st = app.storage
-    real = st._query
+    real = st._has_children
     state = {"n": 0, "refused": 0}
 
-    def query_then_audit(**kw):
-        out = real(**kw)
+    def query_then_audit(pk):
+        out = real(pk)
         state["n"] += 1
-        if state["n"] == 1:   # the first sweep's snapshot, after the marker
+        if state["n"] == 1:   # the first sweep, after the marker
             with pytest.raises(NotFound):
                 _audited_project_change(app, project, [_entry()])
             state["refused"] += 1
         return out
 
-    monkeypatch.setitem(vars(st), "_query", query_then_audit)
+    monkeypatch.setitem(vars(st), "_has_children", query_then_audit)
     with app.app_context():
         st.delete_project(project)
-    monkeypatch.delitem(vars(st), "_query")
+    monkeypatch.delitem(vars(st), "_has_children")
     assert state["refused"] == 1
     assert client.get(f"/api/v1/projects/{project}").status_code == 404
     resp = st.table.query(KeyConditionExpression=Key("PK").eq(K.pk(project)),
@@ -454,8 +454,8 @@ def test_dynamo_unguarded_entry_landing_mid_delete_stops_it_and_is_kept(
         app, client, project, monkeypatch):
     """c3cd9384, kept as defence in depth: an audit entry that reaches the
     partition anyway (written here straight to DynamoDB, past the META guard)
-    after a sweep's snapshot is not in it, so that sweep cannot delete it; the
-    re-check before the membership rank refuses. The project (META), the
+    after the delete's audit checks is never deleted: the audit group refuses
+    (b55d1498 reads it page by page), still before the membership rank. The project (META), the
     members and the entry survive; the project stays marked, so it takes no
     writes until a caller allowed to erase audit entries finishes the delete."""
     if not _dyn(app):
@@ -465,14 +465,13 @@ def test_dynamo_unguarded_entry_landing_mid_delete_stops_it_and_is_kept(
                        json={"title": "T"}).status_code == 201
     ent = _uid()
     st = app.storage
-    real = st._query
+    real = st._has_children
     state = {"n": 0}
 
-    def query_then_audit(**kw):
-        out = real(**kw)
+    def query_then_audit(pk):
+        out = real(pk)
         state["n"] += 1
-        if state["n"] == 1:   # the first sweep's snapshot has no audit entry
-            assert not any(r["SK"].startswith("AUDIT#") for r in out)
+        if state["n"] == 1:   # the first sweep, after its audit check
             pid = st._get(K.pk(project), K.project_sk(), consistent=True)["public_id"]
             st._client.transact_write_items(TransactItems=[st._audit_put(
                 _entry(entity_id=ent), slug=project, project_public_id=pid)])
@@ -481,14 +480,15 @@ def test_dynamo_unguarded_entry_landing_mid_delete_stops_it_and_is_kept(
     member = _uid()
     with app.app_context():
         st.add_member(project, member, None, "staff", billing=True)
-    monkeypatch.setitem(vars(st), "_query", query_then_audit)
+    monkeypatch.setitem(vars(st), "_has_children", query_then_audit)
     with app.app_context(), pytest.raises(NotPermitted):
         st.delete_project(project)
-    monkeypatch.delitem(vars(st), "_query")
+    monkeypatch.delitem(vars(st), "_has_children")
     with app.app_context():
         assert st.get_project(project).slug == project
-        # reliability P2-2: the re-check before the membership rank refuses
-        # with the members intact, so a billing member can still finish it.
+        # reliability P2-2: the audit group refuses before the membership
+        # rank (b55d1498), with the members intact, so a billing member can
+        # still finish it. The rank-4 re-check stays as defence in depth.
         assert st.get_membership(project, member) is not None
     assert len(_list(app, project=project, entity_type="rate", entity_id=ent)) == 1
     assert client.post(f"/api/v1/projects/{project}/tasks",
