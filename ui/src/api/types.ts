@@ -25,6 +25,8 @@ export interface Project {
   default_branch: string;
   created_at: string;
   updated_at: string;
+  /** CLIENT-4: the project's client (the top of the client cascade); null when none. */
+  client_id?: string | null;
 }
 
 export interface Epic {
@@ -34,6 +36,8 @@ export interface Epic {
   description: string | null;
   section: "backlog" | "to_do" | "in_progress" | "completed";
   position: number;
+  /** The client this epic's work bills to (its own override, else the project's). */
+  effective_client_id?: string | null;
 }
 
 export interface CommitRef {
@@ -58,6 +62,8 @@ export interface Task {
   description: string | null;
   status: TaskStatus;
   priority: Priority | null;
+  /** The client this task's work bills to (task, else epic, else project). */
+  effective_client_id?: string | null;
   component: string | null;
   proof_cmd: string | null;
   status_note: string | null;
