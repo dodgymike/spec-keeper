@@ -1,0 +1,9 @@
+{
+  "events": [
+    "stdin-SessionStart-resume.json",
+    "stdin-PreCompact-manual.json",
+    "stdin-SubagentStop-compaction.json",
+    "stdin-SessionStart-compact.json",
+    "stdin-SessionEnd.json"
+  ]
+}
