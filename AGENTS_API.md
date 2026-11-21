@@ -556,6 +556,37 @@ curl -s "$B/projects/lookhere/clients/<client uuid>/rates"
 # Without billing (a global admin, any agent, staff): 404 {"message":"Project 'lookhere' not found."}
 ```
 
+#### Model prices (billing only, read-only)
+
+The price table agent runs are costed from (TELEM-3). It is vendor list pricing, global to the server,
+not per project.
+
+- **Key.** A price is one row per price class `<model>|<normal|fast>|<tier>|<base|long>`, the same key
+  agent-run `usage` is posted under, so pricing is an exact lookup. Amounts are integer minor units of
+  one `currency` (an ISO 4217 code): `per_mtok_minor` per million tokens (`input`, `output`,
+  `cache_write_5m`, `cache_write_1h`, `cache_read`) and `per_request_minor` per request (`web_search`,
+  `web_fetch`).
+- **Insert-only, effective-dated.** There is no update or delete. A change is a new row with a later
+  `effective_from`; the price in force at T is the row with the latest `effective_from <= T` (ties:
+  newest `created_at`, then `public_id`). A correction is a back-dated row.
+- **Read.** `GET /projects/{slug}/model-prices`, query `price_class`, `limit` 1-1000 default 200,
+  `offset`. A bare array ordered by price class, then `effective_from`, `created_at`, `public_id`, with
+  `X-Has-More`, `X-Total-Count` and `Link`: follow `Link`.
+- **Who.** Billing on the URL's project, exactly as for rates. Everyone else (agents, staff, a bare
+  `spec-admins`, API_KEYS mode, clients) gets the same missing-project 404.
+- **Money fields.** The amounts and `currency` are `x-money` on `ModelPriceOut`.
+- **No write route.** Operators add rows with `flask model-prices-add FILE --by NAME` (a JSON list;
+  every row is validated before any is written, but rows are then written one at a time, not atomically:
+  after a failure, the rows echoed `added` were written, so re-run only the remainder).
+- **How a run is priced.** At read time, at the run's fixed `started_at`, so a back-dated correction
+  reaches existing runs; nothing is stored on the run. A class with no price (or a nonzero count its
+  row does not price) is unpriced, never 0. Each currency is its own total and currencies are never
+  mixed. Each currency is rounded half-even once, at the end.
+
+```bash
+curl -s "$B/projects/lookhere/model-prices?price_class=<model>%7Cnormal%7C<tier>%7Cbase"
+```
+
 ### Authenticating to the deployed server
 
 Locally the server runs with **auth off** — no `Authorization` header, no token, nothing to do.
@@ -624,6 +655,7 @@ the caller posts them.
 | Read the backlog | `GET /projects/{slug}/tasks?status=todo` |
 | **Pick exactly one task** | `POST /projects/{slug}/tasks/claim-next` |
 | Keep a long claim alive (heartbeat) | `POST /projects/{slug}/tasks/{id}/renew` |
+| Report your run's telemetry (duration, tokens, errors) | `POST /projects/{slug}/agent-runs` (or `/agent-runs/batch`) — see "Report agent-run telemetry" |
 | Restate / inspect a task | `GET /projects/{slug}/tasks/{id}` (returns `ETag`) |
 | Record a discovered follow-up | `POST /projects/{slug}/tasks` |
 | Reserve a migration/table/queue number | `POST /projects/{slug}/reservations` |
@@ -759,6 +791,75 @@ curl -s -H 'Content-Type: application/json' \
   lease to be **live** (an expired lease is never revived, above); `complete` does **not** consult
   lease liveness at all — an owner can complete its own task even after the lease has expired. See
   "Complete a task" below.
+
+### Report agent-run telemetry (agent-run v1)
+
+`POST /projects/{slug}/agent-runs` records one run's duration, token usage and errors; it is
+separate from the task lease above (it does not renew anything). Contract: `agent-run/1`. The read
+routes (list, detail, summary) come with CCPLUGIN-12/13; today these routes only write.
+
+**Who may call.** Agents only. A `spec-humans` caller gets **403**, a client token gets **404**, shared
+`API_KEYS` mode gets **403** (no per-principal identity to own a run), and auth-open local mode stores
+the owner `local`. The run's owner is the verified token's `sub`, never a body field; another
+principal's `run_id` is a 404. The gate and the size cap run before the body is parsed, so a caller
+who may not write learns nothing from a 422.
+
+```bash
+curl -s -X POST "$B/projects/$SLUG/agent-runs" -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' -d '{
+  "contract": "agent-run/1",
+  "run_id": "<uuid5 of session|context|task|n, canonical lowercase>",
+  "seq": 3,
+  "status": "running",
+  "started_at": "2026-11-21T10:00:00Z",
+  "task_id": "<full task public_id, or null>",
+  "usage": {"<model>|normal|<tier>|base": {"input": 1200, "output": 340, "cache_read": 5000}}
+}'
+# -> 201 {"run_id": "...", "seq": 3, "status": "running", "applied": true, "prompt_stored": false}
+```
+
+- **`run_id`** is a canonical lowercase UUID, deterministic per (session, context, task, ordinal `n`):
+  uuid5 of `<session_id>|<context_id>|<task_public_id>|<n>`. That is what makes a restarted sender
+  idempotent. `task_id` must be the FULL public id (an 8-character prefix is a 422) or null.
+- **`usage`** is keyed by price class `<model>|<normal|fast>|<tier>|<base|long>`.
+- **Cumulative SET, with `seq`.** Every post carries the run's totals so far plus a monotonic integer
+  `seq`; an applied post REPLACES the mutable fields, never adds, so a retry cannot double-count.
+  - Higher `seq`: **201** (run created) or **200**, `applied: true`.
+  - Equal or lower `seq`: **200**, `applied: false`, with the **stored** `seq` and `status`. A safe retry.
+  - `completed`, `released` and `aborted` are terminal and freeze the run. A terminal post must carry
+    `ended_at` (else 422). A HIGHER `seq` after a terminal post is **409** `code=run_frozen`: permanent,
+    drop it (a duplicate of the final post is the 200 above, not a 409).
+- **The reaper.** An open (`running`/`blocked`) run with no post for 12 h is closed as `aborted` with
+  `source=reaped` by the operator command `flask reap-agent-runs [SLUG] [--ttl-hours 12] [--limit 500]`.
+  It is a soft freeze: a later higher-`seq` post from the run's owner reopens it. It is not a 409.
+- **Fixed at the first write** (a later value is ignored, never an error): `task_id`, `parent_run_id`,
+  `chain_run_id`, `chain_step`, `session_ref`, `started_at`, and the prompt hash/length/redactions.
+  Timestamps and durations are clamped server-side (at most 120 s in the future; at most 72 h per run).
+- **An unknown task, or one in another project, is accepted**: the run is stored as non-billable and
+  the response never says so (the producer's spool still drains).
+- **Limits.** One post is at most **64 KiB** (else 413). Unknown keys are a **422** at every level, and so is
+  any timestamp outside the years 2000-2100.
+- **`POST /projects/{slug}/agent-runs/batch`** takes `{"runs": [ ... ]}`: 1 to 25 runs, at most
+  256 KiB (422 for an empty or over-long list, 413 for the body). The 200 response is
+  `{"results": [ ... ]}`, one outcome per run in order: `index`, `run_id`, `status_code` (what that run
+  would have got alone) and either the single-post body or `code`/`message`/`errors` (`not_found`,
+  `run_frozen`, `invalid`, `too_large`, `backend_unavailable`, `not_attempted`, `deadline`, or `internal`
+  for an unexpected error in that one run, which never stops the others).
+  - The batch **stops at the first storage fault**, or after **10 s**. The faulted run gets 503
+    `backend_unavailable`; every run after it gets 503 `not_attempted` (or `deadline`). All are
+    retryable. If the FIRST run faulted, the whole response is 503 with `Retry-After: 5`.
+- **`prompt.body_gz_b64`** is validated (base64url, at most 24,576 characters) then discarded
+  undecoded: `prompt_stored` is always `false` until CCPLUGIN-11. Send `sha256`/`length`/`redactions`.
+- **The response never carries tokens or money**: `{run_id, seq, status, applied, prompt_stored}`.
+  `Idempotency-Key` is ignored (the `seq` rule is the idempotency); no event is emitted.
+- **What a sender does with each answer (spool table):**
+
+  | Answer | Action |
+  |---|---|
+  | 200 or 201 (whatever `applied` says) | Success: drain it from the spool. |
+  | Network failure, 429, 5xx, or a per-run 503 | Retry with jittered backoff. |
+  | 404, 409, 413, 422, per-run 500 `internal` | Permanent: drop it and log locally. A 409 `run_frozen` means a producer bug. |
+  | 401 or 403 on the whole request | Stop sending and keep the spool: the token expired (re-mint it) or the agent lost `write` on the project. |
 
 ## Complete a task (definition-of-done)
 

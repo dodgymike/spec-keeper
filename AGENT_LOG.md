@@ -12351,3 +12351,119 @@ recipes.
   library": new subsection "`auth.py` and the credential guard (CCPLUGIN-6)", and the existing Status line.
   `AGENTS_API.md`, existing section "Authenticating to the deployed server": the paragraph "**From the Claude Code
   plugin**…" after the `authorized_request` paragraph. `README.md`, existing "What's included" plugin bullet.
+## 2026-11-21 — feature-runner — TELEM-2: agent-run v1 ingestion endpoint and storage on both backends (98603ad7)
+
+- **Task.** TELEM-2 `98603ad7-ea73-4340-a357-e26f5b39bb06`: build the write half of the agent-run v1 contract
+  (DECISIONS.md, TELEM-1). Branch `agent/telem-2-agent-runs-98603ad7`, stacked on TELEM-1.
+- **Reserved.** Namespace `migration`, value **13**, from `POST /reservations`, so the alembic revision is
+  `o13agentruns` (`down_revision n9deletedtasks`). Values 10 to 12 belong to other lanes (`o10notevisibility` on
+  access-7 and `o11milestones` on sprint-2; 12 is unseen). The integrator chains the heads at merge.
+- **Surface.**
+  - Routes: `POST /api/v1/projects/{slug}/agent-runs` and `POST /api/v1/projects/{slug}/agent-runs/batch`. Agents
+    only, through `helpers.require_agent_writer`.
+  - The 409 `code=run_frozen` comes from the new `RunFrozen` error.
+  - Schemas: `AgentRunIn` and its nested schemas, `AgentRunBatchIn`/`Out`, `AgentRunWriteOut`.
+  - Postgres table `agent_runs`.
+  - DynamoDB items `RUN#<run_id>` and the `RUNIDX#<run_id>` pointer, which carries GSI1 `RUNTASK`, GSI4 `FEED#RUN`
+    and the sparse GSI2 `RUNOPEN`.
+  - Storage methods: `agent_run_scope`, `upsert_agent_run`, `get_agent_run`.
+- **Deliberately not in this task.**
+  - The read routes, which are CCPLUGIN-12/13.
+  - The prompt blob, the opt-in and the server redaction, which are CCPLUGIN-11 (see the TELEM-1 entry for why this
+    disagrees with the brief). `body_gz_b64` is validated and discarded.
+- **Deploy prerequisite.** `380c033c`, the bounded botocore retry config. performance-reviewer made it a hard
+  prerequisite.
+- **Tests.**
+  - The full suite ran on `aba09ca` (`f725437` plus `main@082c22f` merged in), one backend per container, with its
+    own Postgres database and its own DynamoDB Local (`-inMemory -sharedDb`, 127.0.0.1:8731). `/tmp` was an exec
+    tmpfs, `.git` was mounted read-only, and containers ran with `--rm`.
+    - `TEST_BACKENDS=postgres`: **2356 passed, 212 skipped, 0 failed**.
+    - `TEST_BACKENDS=dynamodb`: **2432 passed, 136 skipped, 0 failed**.
+  - New file `tests/test_agent_runs.py`: 106 passed and 1 skipped across both backends. Migration o13 was proved up,
+    down and up on a fresh Postgres, with fillfactor 80 and five indexes.
+  - **One miss to own.** The first gate round approved `edf3fa0` while the money-isolation tripwire in
+    `tests/test_money_isolation.py` was red for the new blueprint and its input fields. Only the full suite caught
+    it. `f725437` classifies `telemetry` as non-money and allow-lists the four `AgentRunIn` inputs; reviewer and
+    security re-verified that change.
+- **Gates.** reviewer, security, data-reviewer, reliability-reviewer and performance-reviewer ran concurrently;
+  test-engineer could not get a slot under the session-wide limit of 20 subagents.
+  - On `5e0eed7`:
+    - reviewer: CHANGES-REQUESTED. The batch deadline was checked only per run, a Postgres error logged bound
+      parameters, a BotoCoreError leaked, and the batch echoed a non-UUID run_id.
+    - security: APPROVED, with P2s.
+    - data-reviewer: APPROVED, after re-running the tree.
+    - reliability-reviewer: CHANGES-REQUESTED. A year-9999 timestamp gave a 500 that poisons a spool.
+    - performance-reviewer: CHANGES-REQUESTED. Deadline gaps, a redundant read, and non-HOT Postgres updates.
+  - On `edf3fa0`: all five APPROVED.
+  - On `f725437` (the money-isolation test change only): reviewer and security APPROVED.
+- **Recorded, not fixed.** These are follow-ups:
+  - `67d7380c`: the duplicate project META read;
+  - `ecb08e58`: an alarm on batch outcomes;
+  - `a5353777`: the chunked-body read cap;
+  - `2e502e0a`: alembic and read-view parity tests;
+  - `b50c826c`: Postgres driver faults, the no-ALL_OLD test, and DynamoDB error codes in logs.
+
+  Also filed during TELEM-1: `9e76b046`, `45429d8a`, `11847dc6`, `aa548e98`, and `380c033c` (a **deploy
+  prerequisite**).
+- **Consumer surface.**
+  - `AGENTS_API.md`, the pre-existing "## The workflow → API mapping" table: added the row "Report your run's
+    telemetry (duration, tokens, errors) | `POST /projects/{slug}/agent-runs` (or `/agent-runs/batch`)".
+  - `AGENTS_API.md`, under the pre-existing "## Keep a claimed task's lease alive (heartbeat)": added the subsection
+    "### Report agent-run telemetry (agent-run v1)".
+  - `README.md`, the pre-existing "## What's included": added the bullet "Agent-run telemetry (`POST
+    /projects/{slug}/agent-runs`, `/agent-runs/batch`)".
+
+## 2026-11-21 — feature-runner — TELEM-3: model price table, run pricing and the agent-run reaper (22b3d6ce)
+
+- **Task.** TELEM-3 `22b3d6ce-45a8-43d3-9b7d-79c56208d559`: "Effective-dated model prices price tokens in minor
+  units; unfinished runs are closed after a TTL with source reaped." The brief adds H-P4 server pricing: cost is money
+  (`x-money`), kept out of idempotency bodies and gated on billing.
+  - Branch `agent/telem-3-model-prices-22b3d6ce`, stacked on TELEM-2 at `aba09ca`, which merged `main@082c22f`.
+    TELEM-2 must land first.
+- **Reserved.** Namespace `migration`, value **15**, from `POST /reservations`, giving revision `o15modelprices`
+  (`down_revision o13agentruns`). Value 14 belongs to another lane, which must re-chain when it lands.
+- **Surface.**
+  - Route: `GET /api/v1/projects/{slug}/model-prices`, billing only through `guard_money_blueprint`. Paged with
+    `price_class`/`limit`/`offset`. `currency`, `per_mtok_minor` and `per_request_minor` are `x-money` on
+    `ModelPriceOut`.
+  - No write route: CLI `flask model-prices-add FILE --by NAME`, plus `flask reap-agent-runs [SLUG] [--ttl-hours 12]
+    [--limit 500]`.
+  - Shared code: `app/storage/model_prices.py` and `billing.price_agent_run`.
+  - Storage methods `create_model_price`, `list_model_prices`, `model_price_at` and `reap_agent_runs` on both
+    backends: Postgres table `model_prices`; DynamoDB `PK=PRICES, SK=MPRICE#…`.
+  - Decision recorded: `DECISIONS.md`, "2026-11-21 — TELEM-3 …".
+- **Tests.**
+  - The full suite ran on `5f05673`, one backend per container, with its own Postgres database and its own DynamoDB
+    Local (`-inMemory -sharedDb`, 127.0.0.1:8731). `/tmp` was an exec tmpfs, `.git` was mounted read-only, and
+    containers ran with `--rm`.
+    - `TEST_BACKENDS=postgres`: **2377 passed, 214 skipped, 0 failed**.
+    - `TEST_BACKENDS=dynamodb`: **2455 passed, 136 skipped, 0 failed**.
+  - New file `tests/test_run_pricing.py`: 33 passed and 2 skipped across both backends. The skips are a
+    DynamoDB-only reconciliation test and a throttle test.
+- **Gates.** reviewer, security, data-reviewer, reliability-reviewer and performance-reviewer ran concurrently.
+  - On `dc329f4`:
+    - reviewer, security and performance-reviewer: APPROVED, with P2s.
+    - data-reviewer: CHANGES-REQUESTED. P1: the two backends picked different runs when `--limit` stopped a sweep.
+      Also a vacuous Postgres race test.
+    - reliability-reviewer: CHANGES-REQUESTED. A throttled DynamoDB close was swallowed as "a racer won", so the
+      CLI exited 0. Also the non-atomic `model-prices-add` was undocumented.
+  - On `5f05673`: all five APPROVED.
+    - Postgres candidates are now in `(last_received_at, run_id)` order on both backends.
+    - A throttled close is now a 503.
+    - The race test is now a real SKIP LOCKED test.
+    - Postgres status filters are now literals. performance-reviewer measured the partial index used under a forced
+      generic plan: 43.7 ms against 220 ms before.
+  - Nits left as recorded:
+    - the `reap_agent_runs` docstring still says "in run-id order";
+    - an empty cancellation-reason list fails closed, and that deserves a comment.
+- **Follow-ups.**
+  - `1fc6bd4e`: bound the reaper's DynamoDB reads by `--limit`, schedule the reaper, add a deadline.
+  - A PriceBook note on CCPLUGIN-13 (`a46566c4`): bulk pricing must load the price table once.
+  - `copy_backend` notes on `11847dc6`.
+- **Consumer surface.**
+  - `AGENTS_API.md`, under the pre-existing "### Rates (billing only)": added "#### Model prices (billing only,
+    read-only)".
+  - `AGENTS_API.md`, under the pre-existing "### Report agent-run telemetry (agent-run v1)": added the bullet "**The
+    reaper.** …".
+  - `README.md`, the pre-existing "## What's included": added the bullet "**Agent-run reaper and model prices**
+    (TELEM-3)". The CLI is also listed in the table row "App factory + CLI".

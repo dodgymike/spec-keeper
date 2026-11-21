@@ -296,3 +296,17 @@ class VersionConflict(StorageError):
 
 class BackendUnavailable(StorageError):
     """The backend is unreachable/throttled after retries (-> 503)."""
+
+
+class RunFrozen(Conflict):
+    """TELEM-2: a post with a HIGHER seq to an agent run its producer already
+    closed (completed/released/aborted) -> 409 ``code=run_frozen``. An equal or
+    lower seq is not this error: it is a 200 ``applied: false`` retry. A run the
+    reaper closed is a soft freeze and never raises it. Permanent for a spool:
+    drop the post, never retry it."""
+
+    code = "run_frozen"
+
+    def __init__(self, run_id: str):
+        super().__init__("This agent run is closed; a later post cannot change it.")
+        self.run_id = run_id

@@ -40,6 +40,9 @@ FEED_EPIC_NOTE = "EN"
 #: TIME-2: the project's time entries by start time (a date-range report read).
 #: Its own GSI4 partition, so no event or note feed read can return an entry.
 FEED_TIME_ENTRY = "TE"
+#: TELEM-2: the project's agent runs by start time. Carried by the ``RUNIDX#``
+#: pointer item only, never by the run item (DECISIONS.md, TELEM-1).
+FEED_RUN = "RUN"
 
 _ALL_PROJECTS = "PROJECTS"
 _ALL_CLIENTS = "CLIENTS"
@@ -678,3 +681,71 @@ def gsi7_changes_pk(slug: str) -> str:
 
 def gsi7_sk(seq: int) -> str:
     return f"{seq:020d}"
+
+
+# --------------------------------------------------------------------------- #
+# TELEM-2: agent runs (contract "agent-run v1", DECISIONS.md TELEM-1)
+#
+# * ``PK=P#<slug>, SK=RUN#<run_id>`` -- the run summary, replaced by every
+#   applied post. It carries NO GSI attribute: GSI1/GSI2/GSI4 are ALL-projection,
+#   so a run item on them would pay its full size again on every post.
+# * ``PK=P#<slug>, SK=RUNIDX#<run_id>`` -- a small pointer written with the run
+#   in the create transaction. Its GSI1 (by task) and GSI4 (by date) keys derive
+#   only from fixed fields, so they never change. Its sparse GSI2 ``RUNOPEN``
+#   attributes are its only mutable part: set while the run is open.
+#
+# ``RUN#`` / ``RUNIDX#`` share no prefix with ``RES#``, ``CRUN#`` or ``TRUN#``;
+# a ``begins_with("RUN#")`` read does not match ``RUNIDX#``.
+# --------------------------------------------------------------------------- #
+#: The GSI1 task segment of a run bound to no task (the "unattributed" row).
+RUN_NO_TASK = "none"
+
+
+def run_sk(run_id: str) -> str:
+    return f"RUN#{_require_uuid(run_id)}"
+
+
+def run_prefix() -> str:
+    return "RUN#"
+
+
+def run_index_sk(run_id: str) -> str:
+    return f"RUNIDX#{_require_uuid(run_id)}"
+
+
+def gsi1_run_task_pk(slug: str, task_pubid: str | None) -> str:
+    seg = RUN_NO_TASK if task_pubid is None else _require_uuid(task_pubid)
+    return f"P#{slug}#RUNTASK#{seg}"
+
+
+def run_gsi_sk(started_at: datetime, run_id: str) -> str:
+    """GSI1 and GSI4 sort key of a run pointer: fixed-width start time, then the
+    run id, so a ``BETWEEN`` on start time is one range read."""
+    return f"{interval_ts(started_at)}#{_require_uuid(run_id)}"
+
+
+def gsi2_open_runs_pk(slug: str) -> str:
+    """The sparse open-run partition the reaper (TELEM-3) queries."""
+    return f"P#{slug}#RUNOPEN"
+
+
+# --------------------------------------------------------------------------- #
+# TELEM-3: model prices -- GLOBAL, one partition. A price class matches
+# ``[A-Za-z0-9._:@/|-]`` (no ``#``), so ``MPRICE#<class>#`` is an exact prefix.
+# --------------------------------------------------------------------------- #
+PRICES_PK = "PRICES"
+
+
+def model_price_prefix(price_class: str | None = None) -> str:
+    return "MPRICE#" if price_class is None else f"MPRICE#{price_class}#"
+
+
+def model_price_sk(price_class: str, effective_from: datetime, created_at: datetime,
+                   public_id: str) -> str:
+    return (f"{model_price_prefix(price_class)}{interval_ts(effective_from)}#"
+            f"{interval_ts(created_at)}#{_require_uuid(public_id)}")
+
+
+def model_price_upto(price_class: str, at: datetime) -> str:
+    """Inclusive upper bound of the rows effective at or before ``at``."""
+    return f"{model_price_prefix(price_class)}{interval_ts(at)}~"

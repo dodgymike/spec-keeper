@@ -106,6 +106,9 @@ same HA-7 guards) plus, for preview/redeem, the single-use-token semantics descr
   a file), with renew/release/steal-on-expiry and admin-only force-break. Advisory: it coordinates
   agents that call the API, it does not physically prevent one that doesn't. See `AGENTS_API.md` →
   "Take a resource lease" and `AGENT_MUTEX_DEEPDIVE.md`.
+- **Agent-run telemetry** (`POST /projects/{slug}/agent-runs`, `/agent-runs/batch`) — agents-only,
+  cumulative-SET ingestion of a run's duration, token usage and errors (contract `agent-run/1`);
+  write-only for now. See `AGENTS_API.md` → "Report agent-run telemetry".
 - **Per-project agent registry** — each project has its own roster (two projects can both have a
   `spec-keeper`).
 - **Per-user project folders** (`GET`/`PUT /api/v1/me/project-folders`) — each signed-in user's
@@ -143,6 +146,12 @@ same HA-7 guards) plus, for preview/redeem, the single-use-token semantics descr
   `{"timer_event": "reaped"}` JSON line. It runs on demand only. Nothing schedules it in
   production yet. Against the deployed table it needs prod credentials plus
   `STORAGE_BACKEND=dynamodb` and `DYNAMODB_TABLE`, so it is an aws-infra / deploy-coordinator action.
+- **Agent-run reaper and model prices** (TELEM-3) — `flask reap-agent-runs [SLUG] [--ttl-hours 12] [--limit 500]`
+  closes open agent runs with no post for the TTL as `aborted` (`source=reaped`; a later higher-`seq` post
+  reopens one). `flask model-prices-add FILE --by NAME` inserts price rows from a JSON list (insert-only,
+  effective-dated; every row is validated first, then rows are written one at a time, so after a failure re-run
+  only the rows not echoed `added`). Read them at `GET /projects/{slug}/model-prices` (billing only). See `AGENTS_API.md` →
+  "Rates (billing only)".
 - **Invite-only human signup admin endpoints** (HA-2) — mint/list single-use invite codes
   (hash-only storage, admin-gated); see "Invite-only human signup" below.
 - **Admin user-lifecycle endpoints** (HA-5) — list/approve/reject/block/unblock/promote/demote/
@@ -229,7 +238,7 @@ Full endpoint recipes in **`AGENTS_API.md`**.
 
 | Piece | File |
 |---|---|
-| App factory + CLI (`flask init-db`, `flask reap-locks`, `flask reap-timers`) | `app/__init__.py` |
+| App factory + CLI (`flask init-db`, `flask reap-locks`, `flask reap-timers`, `flask reap-agent-runs`, `flask model-prices-add`) | `app/__init__.py` |
 | Env config | `app/config.py` |
 | SQLAlchemy models (the schema) | `app/models.py` |
 | Marshmallow schemas (validation **and** OpenAPI source of truth) | `app/schemas.py` |
