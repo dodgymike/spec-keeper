@@ -765,6 +765,34 @@ class NoteQuery(Schema):
     offset = fields.Int(load_default=0, validate=validate.Range(min=0))
 
 
+class AdvisoryOut(Schema):
+    """SPRINT-1: one advisory on a successful write response (see
+    ``app/advisories.py``). ``code`` is the stable contract; ``message`` is
+    prose and may change."""
+    code = fields.Str(required=True, metadata={
+        "description": "Stable machine-readable code, e.g. reopen_without_flag. Branch on this."})
+    field = fields.Str(allow_none=True, metadata={
+        "description": "The request field the advisory is about, or null."})
+    phase = fields.Str(metadata={
+        "description": "Rollout phase: 'advisory' = accepted and warned; a later phase "
+                       "will reject the same request."})
+    enforce_after = fields.Str(allow_none=True, metadata={
+        "description": "Informational ISO date after which enforcement is planned, or "
+                       "null. Nothing flips automatically on it."})
+    message = fields.Str(metadata={"description": "Human-readable prose; may change."})
+
+
+#: SPRINT-1: the ``advisories`` key documented on write-response schemas. It is
+#: filled by the app-level ``after_request`` hook (``app/advisories.py``), never
+#: by the DTO, so marshmallow never emits it itself.
+def _advisories_out():
+    return fields.List(fields.Nested(AdvisoryOut), dump_only=True, metadata={
+        "description": "Present ONLY on a successful write (POST/PUT/PATCH/DELETE) "
+                       "that has something to warn about; absent otherwise, and never "
+                       "on GET or list rows. Mirrored by the X-Spec-Advisory header "
+                       "(comma-separated codes)."})
+
+
 class TaskOut(Schema):
     public_id = fields.Str(dump_only=True)
     display_id = fields.Str(dump_only=True)
@@ -816,6 +844,7 @@ class TaskOut(Schema):
                            "for an older task that has not changed status since."})
     client_id = _client_override_out()
     effective_client_id = _effective_client_out("task ?? epic ?? project")
+    advisories = _advisories_out()
 
     class Meta:
         # Deliberately present (not just implicit) so TaskListOut.Meta below can
@@ -840,7 +869,7 @@ class TaskListOut(TaskOut):
         # Inherits (rather than shadows) whatever TaskOut.Meta carries — see the
         # comment on TaskOut.Meta above — while still adding the list-only
         # exclusion below.
-        exclude = ("commits", "notes")
+        exclude = ("commits", "notes", "advisories")
 
 
 # --------------------------------------------------------------------------- #

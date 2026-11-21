@@ -12,6 +12,10 @@ deliberately out of scope (decision note on BOARDUI-5).
 Both adapters call :func:`warn_if_unflagged` AFTER their write has committed,
 with the status they actually committed FROM (the locked row on Postgres, the
 winning attempt's read on DynamoDB), so a 412/409/503 logs nothing.
+
+SPRINT-1: the same call also attaches a ``reopen_without_flag`` advisory to the
+response (``app/advisories.py``), so the CALLER sees the warning in the body's
+``advisories`` array and the ``X-Spec-Advisory`` header, not only the operator.
 """
 from __future__ import annotations
 
@@ -100,6 +104,15 @@ def warn_if_unflagged(*, project: str, task_pubid: str, from_status, to_status,
         if sub is not None:
             record["caller_sub"] = sub
         _log.warning("%s", json.dumps(record))
+        # The WARNING above is this advisory's structured log line, so the
+        # generic INFO line is suppressed (log=False): one line per event.
+        from .. import advisories
+        advisories.add(
+            "reopen_without_flag", field="reopen",
+            message=("This moved a finished task back to an open status without "
+                     "\"reopen\": true. Send \"reopen\": true on such a move; it "
+                     "will become required."),
+            log=False)
     except Exception:  # noqa: BLE001 - telemetry may lose a line, never a write
         try:
             _log.exception("reopen telemetry failed")

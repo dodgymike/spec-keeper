@@ -517,7 +517,9 @@ class TaskStatusUpdate(MethodView):
         Reopen (BOARDUI-5 step 1): send ``reopen: true`` when moving a
         finished task (done, superseded, cancelled) back to an open status; it
         will become required. Not enforced yet: without it the move still
-        succeeds and the server logs a ``reopen_without_flag`` warning."""
+        succeeds, the server logs a ``reopen_without_flag`` warning, and the
+        response carries a ``reopen_without_flag`` entry in ``advisories``
+        plus an ``X-Spec-Advisory: reopen_without_flag`` header (SPRINT-1)."""
         require_project_perm(slug, "write")
         guard = _owner_guard(slug, data.get("agent"))
         task = current_app.storage.set_status(

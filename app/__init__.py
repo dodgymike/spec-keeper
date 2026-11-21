@@ -61,6 +61,9 @@ def create_app(config_object: type = Config) -> Flask:
     _register_client_confinement(app)
     _register_error_handlers(app)
     _register_cors(app)
+    # SPRINT-1: ``advisories`` on 2xx write responses + X-Spec-Advisory.
+    from . import advisories
+    advisories.register(app)
 
     # Plain Flask blueprint (health probes) — not part of the OpenAPI surface.
     from .blueprints.health import bp as health_bp
