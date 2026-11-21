@@ -10,9 +10,13 @@ import { describe, expect, it, vi } from "vitest";
 
 import type { Epic, Project, Task } from "../api/types";
 import { StatusBoard } from "../components/StatusBoard";
+import type { ClientNames } from "../lib/clientCascade";
 import {
+  BoardClientSettings,
   BoardFilters,
   BoardsProjectList,
+  clientFilterOptions,
+  sameBoard,
   CardActions,
   ConfirmMoveDialog,
   columnLabel,
@@ -244,6 +248,117 @@ describe("BoardFilters", () => {
     expect(html).toContain(">Unknown epic</option>");
     expect(html).not.toContain("<script>");
     expect(html).toContain('value="logo"');
+  });
+});
+
+describe("BoardFilters client filter (BOARDUI-9)", () => {
+  const ACME = "aaaaaaaa-0000-4000-8000-000000000001";
+  const BOLT = "bbbbbbbb-0000-4000-8000-000000000002";
+  const OTHER = "eeeeeeee-0000-4000-8000-000000000005";
+  const names: ClientNames = {
+    status: "ready",
+    byId: new Map([
+      [BOLT, { name: "Bolt <b>GmbH</b>", archived: true }],
+      [ACME, { name: "Acme Ltd", archived: false }],
+    ]),
+  };
+  const filters = (clientNames: ClientNames | undefined, clientParam: string | null) =>
+    renderToStaticMarkup(
+      <BoardFilters
+        epics={[]}
+        epicParam={null}
+        query=""
+        onEpicChange={vi.fn()}
+        onQueryChange={vi.fn()}
+        clientNames={clientNames}
+        clientParam={clientParam}
+        onClientChange={vi.fn()}
+      />,
+    );
+
+  it("offers a labelled Client select with every attached client, archived ones marked and escaped", () => {
+    const html = filters(names, null);
+    expect(html).toMatch(/<label for="([^"]+)">Client<\/label><select id="\1"/);
+    expect(html).toContain('<option value="" selected="">All clients</option>');
+    expect(html).toContain(`<option value="${ACME}">Acme Ltd</option>`);
+    expect(html).toContain("Bolt &lt;b&gt;GmbH&lt;/b&gt; (archived)");
+    expect(html).not.toContain("<b>");
+  });
+
+  it("shows no Client select when the project has no clients", () => {
+    expect(filters({ status: "ready", byId: new Map() }, null)).not.toContain(">Client<");
+    expect(filters({ status: "idle" }, null)).not.toContain(">Client<");
+  });
+
+  it("keeps an active ?client= the list does not have, as Unknown client, so it can be cleared", () => {
+    expect(clientFilterOptions(names, OTHER)[0]).toEqual({ id: OTHER, label: "Unknown client" });
+    const html = filters({ status: "ready", byId: new Map() }, OTHER);
+    expect(html).toContain(`<option value="${OTHER}" selected="">Unknown client</option>`);
+  });
+
+  it("selects the active client", () => {
+    expect(filters(names, ACME)).toContain(`<option value="${ACME}" selected="">Acme Ltd</option>`);
+  });
+});
+
+describe("BoardClientSettings (BOARDUI-9)", () => {
+  const ACME = "aaaaaaaa-0000-4000-8000-000000000001";
+  const BOLT = "bbbbbbbb-0000-4000-8000-000000000002";
+  const names: ClientNames = {
+    status: "ready",
+    byId: new Map([
+      [ACME, { name: "Acme Ltd", archived: false }],
+      [BOLT, { name: "Bolt GmbH", archived: false }],
+    ]),
+  };
+  const project: Project = {
+    public_id: "p", slug: "lookhere", name: "Lookhere", description: null, default_branch: "main",
+    created_at: "x", updated_at: "x", client_id: ACME,
+  };
+  const epics: Epic[] = [
+    { public_id: "e1", key: "BRAND", title: "Brand", description: null, section: "to_do", position: 0, client_id: BOLT, effective_client_id: BOLT },
+    { public_id: "e2", key: "WEB", title: "Web", description: null, section: "to_do", position: 1, client_id: null, effective_client_id: ACME },
+  ];
+  const html = renderToStaticMarkup(
+    <BoardClientSettings project={project} epics={epics} names={names} onSaveProject={vi.fn()} onSaveEpic={vi.fn()} onRecovery={vi.fn()} />,
+  );
+
+  it("is a collapsed disclosure", () => {
+    expect(html).toMatch(/^<details class="boards-page__clients"><summary[^>]*>Client settings · Project: Acme Ltd<\/summary>/);
+  });
+
+  it("shows the project's and each epic's client with where it comes from", () => {
+    expect(html).toContain('<span class="boards-page__clients-level">Project</span> Acme Ltd');
+    expect(html).toMatch(/BRAND – Brand<\/span> Bolt GmbH<span class="sr-only">, <\/span><span[^>]*>Set on this epic/);
+    expect(html).toMatch(/WEB – Web<\/span> Acme Ltd<span class="sr-only">, <\/span><span[^>]*>Inherited from the project/);
+  });
+
+  it("shows no Change buttons and one explanation once the page learned there is no billing", () => {
+    const locked = renderToStaticMarkup(
+      <BoardClientSettings project={project} epics={epics} names={names} onSaveProject={vi.fn()} onSaveEpic={vi.fn()} onRecovery={vi.fn()} locked />,
+    );
+    expect(locked).not.toContain("Change client");
+    expect(locked).toContain("You need billing access on this project (manager or billing member) to change clients.");
+  });
+
+  it("gives each level a Change client button named for what it changes", () => {
+    expect(html).toContain('Change client<span class="sr-only"> for this project</span>');
+    expect(html).toContain('Change client<span class="sr-only"> for epic BRAND</span>');
+    expect(html).toContain('Change client<span class="sr-only"> for epic WEB</span>');
+    expect(html).not.toContain("style=");
+  });
+});
+
+describe("sameBoard (BOARDUI-9)", () => {
+  const ready = (slug: string, client: string | null) => ({ status: "ready", project: { slug }, client });
+  it("merges only into the same project AND the same ?client=", () => {
+    expect(sameBoard(ready("a", null), "a", null)).toBe(true);
+    expect(sameBoard(ready("a", "c1"), "a", "c1")).toBe(true);
+    expect(sameBoard(ready("a", null), "a", "c1")).toBe(false);
+    expect(sameBoard(ready("a", "c1"), "a", null)).toBe(false);
+    expect(sameBoard(ready("a", "c1"), "a", "c2")).toBe(false);
+    expect(sameBoard(ready("a", null), "b", null)).toBe(false);
+    expect(sameBoard({ status: "loading" }, "a", null)).toBe(false);
   });
 });
 
