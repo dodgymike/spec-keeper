@@ -1,12 +1,20 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
-import { ApiError, getProject, listEpics, listTasks } from "../api/client";
+import { ApiError, getEpic, getProject, getTask, listEpics, listTasks } from "../api/client";
 import type { Epic, Project, Task } from "../api/types";
 import { Badge } from "../components/Badge";
 import { Card } from "../components/Card";
-import { StatusBoard, describeLease } from "../components/StatusBoard";
-import { TaskDetailModal } from "../components/TaskDetailModal";
+import { StatusBoard, describeLease, type StatusCardExtras } from "../components/StatusBoard";
+import { TaskDetailModal, type TaskEdit } from "../components/TaskDetailModal";
+import { NewTaskDialog } from "../components/NewTaskDialog";
+import { EpicFormDialog } from "../components/EpicFormDialog";
+import { MoveToEpicDialog } from "../components/MoveToEpicDialog";
+import { createEpic, updateEpic } from "../api/epicsWrite";
+import { createTask, patchTask, type TaskCreateBody, type TaskPatchBody } from "../api/tasksWrite";
+import { isWriterUser } from "../auth/session";
+import { knownOwners } from "../lib/taskEdit";
+import { RECONCILE_SKEW_MS, findCreatedTask, knownComponents, reconcileQuery, type TaskWriteRecovery } from "../lib/taskForm";
 import { formatRelativeTime, useLiveRefresh } from "../hooks/useLiveRefresh";
 import { useRateAccess } from "../hooks/useRateAccess";
 import { useClientNames } from "../hooks/useClientNames";
@@ -28,6 +36,7 @@ import {
   filterTasksForEpic,
   normalizeEpicQuery,
   selectVisibleEpics,
+  type BoardColumnId,
 } from "../lib/epicBoard";
 import { TASK_PARAM, parseTaskParam } from "../lib/taskDetail";
 import "./ProjectDetailPage.css";
@@ -43,6 +52,9 @@ type DetailState =
       /** Set when a BACKGROUND refresh failed; the last good data stays on screen. */
       refreshError?: string;
     };
+
+/** BOARDUI-14: the drag payload type for a task card dragged onto an epic card (the task's public_id). */
+export const TASK_DRAG_TYPE = "application/x-spec-task";
 
 /** Same fetch cap ProjectsPage uses for its rollups - the API paginates by default. */
 const TASK_FETCH_LIMIT = 1000;
@@ -76,7 +88,44 @@ export function ProjectDetailPage() {
   // BILLING-7: the Rates link only for a caller who holds billing here.
   const rateAccess = useRateAccess(slug);
   // BILLING-6: Reports for every signed-in person (never with sign-in off: there is no person to report on).
-  const { status: authStatus } = useAuth();
+  const { status: authStatus, user } = useAuth();
+  // BOARDUI-11: a writer may create tasks here. Cosmetic: the server enforces write on every call.
+  // A permission 403 makes the page read-only until you open another project.
+  const [forcedReadOnly, setForcedReadOnly] = useState(false);
+  useEffect(() => setForcedReadOnly(false), [slug]);
+  const canWrite = !forcedReadOnly && (authStatus === "disabled" || isWriterUser(user));
+  const [newTask, setNewTask] = useState<{ before: ReadonlySet<string>; since: number } | null>(null);
+  const newTaskButtonRef = useRef<HTMLButtonElement>(null);
+  const [focusNewTask, setFocusNewTask] = useState(false);
+  useEffect(() => {
+    if (!focusNewTask) return;
+    // After a 403 the button is gone (read-only): fall back to the heading, never <body>.
+    (newTaskButtonRef.current ?? document.querySelector<HTMLElement>(".project-detail-page__name"))?.focus();
+    setFocusNewTask(false);
+  }, [focusNewTask]);
+  // Another project: the open form does not carry over.
+  useEffect(() => setNewTask(null), [slug]);
+  // BOARDUI-13: the open epic form ({} = New epic), and where focus goes once it has unmounted.
+  const [epicForm, setEpicForm] = useState<{ epic?: Epic } | null>(null);
+  useEffect(() => setEpicForm(null), [slug]);
+  const [focusEpic, setFocusEpic] = useState<{ key: string | null } | null>(null);
+  // BOARDUI-14: a task being dragged toward an epic card, the card under it, and the Move to epic dialog.
+  const [dragTask, setDragTask] = useState<string | null>(null);
+  const [dropOverEpic, setDropOverEpic] = useState<string | null | undefined>(undefined);
+  const [moveEpic, setMoveEpic] = useState<{ task: Task; target?: string | null } | null>(null);
+  useEffect(() => setMoveEpic(null), [slug]);
+  useEffect(() => {
+    if (!focusEpic) return;
+    // The card's Edit button for that epic, else "New epic", else the heading: never <body>.
+    const target =
+      (focusEpic.key !== null
+        ? document.querySelector<HTMLElement>(`[data-epic-edit="${CSS.escape(focusEpic.key)}"]`)
+        : document.querySelector<HTMLElement>(".epic-board__no-epic")) ??
+      document.querySelector<HTMLElement>(".epic-board__new-epic") ??
+      document.querySelector<HTMLElement>(".project-detail-page__name");
+    target?.focus();
+    setFocusEpic(null);
+  }, [focusEpic, state]);
   // CLIENT-8: the attached clients' names, asked for only when something here names a client.
   const clientsInUse =
     state.status === "ready" && state.project.slug === slug && anyClient(state.project, state.epics, state.tasks);
@@ -274,6 +323,157 @@ export function ProjectDetailPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [slug, reload]);
 
+  // --- new task (BOARDUI-11) -------------------------------------------------
+  const readyTasks = state.status === "ready" ? state.tasks : null;
+  const openNewTask = () =>
+    setNewTask({ before: new Set((readyTasks ?? []).map((t) => t.public_id)), since: Date.now() - RECONCILE_SKEW_MS });
+  const createHere = useCallback((body: TaskCreateBody) => createTask(slug, body), [slug]);
+  const reconcileHere = useCallback(
+    async (body: TaskCreateBody) => {
+      if (!newTask) return undefined;
+      const rows = await listTasks(slug, reconcileQuery(body, TASK_FETCH_LIMIT));
+      return findCreatedTask(newTask.before, rows, body, newTask.since, rows.length >= TASK_FETCH_LIMIT);
+    },
+    [slug, newTask],
+  );
+  const onTaskCreated = useCallback(
+    (task: Task) => {
+      setNewTask(null);
+      // The page holds every task (no filter), so the new one always joins the list.
+      setState((prev) =>
+        prev.status === "ready" && prev.project.slug === slug && !prev.tasks.some((t) => t.public_id === task.public_id)
+          ? { ...prev, tasks: [...prev.tasks, task] }
+          : prev,
+      );
+      setAnnouncement(`${task.display_id} created${task.epic_key ? ` in epic ${task.epic_key}` : ", no epic"}: ${task.title}.`);
+      // Once the dialog has unmounted (inside an open modal the page is inert).
+      setFocusNewTask(true);
+    },
+    [slug],
+  );
+  const onNewTaskRecovery = useCallback(
+    (recovery: TaskWriteRecovery) => {
+      if (recovery === "read_only") setForcedReadOnly(true);
+      if (recovery === "reload_epics") refresh();
+    },
+    [refresh],
+  );
+  // --- edit (BOARDUI-12) -----------------------------------------------------
+  const replaceHere = useCallback(
+    (task: Task) =>
+      setState((prev) =>
+        prev.status === "ready" && prev.project.slug === slug
+          ? { ...prev, tasks: prev.tasks.map((t) => (t.public_id === task.public_id ? task : t)) }
+          : prev,
+      ),
+    [slug],
+  );
+  const components = useMemo(() => knownComponents(readyTasks ?? []), [readyTasks]);
+  const owners = useMemo(() => knownOwners(readyTasks ?? []), [readyTasks]);
+  const taskEdit = useMemo<TaskEdit | undefined>(
+    () =>
+      canWrite
+        ? {
+            save: async (task: Task, patch: TaskPatchBody) => {
+              const updated = await patchTask(slug, task, patch);
+              replaceHere(updated);
+              return updated;
+            },
+            onRecovery: onNewTaskRecovery,
+            billing: rateAccess === "billing" ? true : rateAccess === "denied" ? false : null,
+            components,
+            owners,
+            // This page has no Move to…: taking over is a move on the Boards view.
+            takeOverHint: "To take it over, move it on the Boards view.",
+            onFresh: (task: Task) => replaceHere(task),
+          }
+        : undefined,
+    [canWrite, slug, onNewTaskRecovery, rateAccess, components, owners, replaceHere],
+  );
+  // --- epics (BOARDUI-13) ----------------------------------------------------
+  const onEpicDone = useCallback(
+    (epic: Epic, created: boolean) => {
+      setEpicForm(null);
+      setState((prev) =>
+        prev.status === "ready" && prev.project.slug === slug
+          ? {
+              ...prev,
+              epics: prev.epics.some((e) => e.key === epic.key)
+                ? prev.epics.map((e) => (e.key === epic.key ? { ...e, ...epic } : e))
+                : [...prev.epics, epic],
+            }
+          : prev,
+      );
+      setAnnouncement(created ? `Epic ${epic.key} created in Backlog: ${epic.title}.` : `Epic ${epic.key} saved.`);
+      setFocusEpic({ key: epic.key });
+    },
+    [slug],
+  );
+  const onEpicRecovery = useCallback(
+    (recovery: TaskWriteRecovery | "reload_epic") => {
+      if (recovery === "read_only") setForcedReadOnly(true);
+      if (recovery === "reload_epics") refresh();
+    },
+    [refresh],
+  );
+  // --- move to epic (BOARDUI-14) --------------------------------------------
+  const epicDrop = useMemo<EpicDrop | undefined>(
+    () =>
+      dragTask !== null
+        ? {
+            from: readyTasks?.find((t) => t.public_id === dragTask)?.epic_key ?? null,
+            over: dropOverEpic,
+            onOver: (key) => setDropOverEpic(key),
+            onLeave: (key) => setDropOverEpic((cur) => (cur === key ? undefined : cur)),
+            onDrop: (key) => {
+              const task = readyTasks?.find((t) => t.public_id === dragTask);
+              setDragTask(null);
+              setDropOverEpic(undefined);
+              if (!task) return;
+              if ((task.epic_key ?? null) === key) {
+                setAnnouncement(key === null ? `${task.display_id} already has no epic.` : `${task.display_id} is already in epic ${key}.`);
+                return;
+              }
+              // A drop never writes on its own: it opens the confirmation with the epic chosen.
+              setMoveEpic({ task, target: key });
+            },
+          }
+        : undefined,
+    [dragTask, dropOverEpic, readyTasks],
+  );
+  const statusCardExtras = useCallback(
+    (task: Task): StatusCardExtras | undefined =>
+      canWrite
+        ? {
+            draggable: true,
+            className: dragTask === task.public_id ? "epic-status-card epic-status-card--dragging" : "epic-status-card",
+            onDragStart: (event) => {
+              event.dataTransfer.setData(TASK_DRAG_TYPE, task.public_id);
+              event.dataTransfer.effectAllowed = "move";
+              setDragTask(task.public_id);
+            },
+            onDragEnd: () => {
+              setDragTask(null);
+              setDropOverEpic(undefined);
+            },
+            actions: (labelId: string) => (
+              <button
+                type="button"
+                className="epic-status-card__move"
+                id={`move-epic-${task.public_id}`}
+                aria-labelledby={`move-epic-${task.public_id} ${labelId}`}
+                onClick={() => setMoveEpic({ task })}
+              >
+                Move to epic…
+              </button>
+            ),
+          }
+        : undefined,
+    [canWrite, dragTask],
+  );
+  const pageEpicKey =
+    state.status === "ready" && selectedEpic !== null && state.epics.some((e) => e.key === selectedEpic) ? selectedEpic : "";
+
   return (
     <section className="project-detail-page">
       <p className="project-detail-page__back">
@@ -340,6 +540,11 @@ export function ProjectDetailPage() {
               Rates
             </Link>
           )}
+          {canWrite && state.status === "ready" && (
+            <button ref={newTaskButtonRef} type="button" className="project-detail-page__new-task-button" onClick={openNewTask}>
+              New task
+            </button>
+          )}
           <button type="button" className="project-detail-page__refresh-button" onClick={refresh}>
             Refresh
           </button>
@@ -377,6 +582,9 @@ export function ProjectDetailPage() {
             onShowFinishedChange={setShowFinishedEpics}
             project={state.project}
             clientNames={clientNames}
+            onNewEpic={canWrite ? () => setEpicForm({}) : undefined}
+            onEditEpic={canWrite ? (epic) => setEpicForm({ epic }) : undefined}
+            drop={epicDrop}
           />
           {selectedEpic === null ? (
             <TaskList epics={state.epics} tasks={state.tasks} now={now} />
@@ -390,9 +598,77 @@ export function ProjectDetailPage() {
               onShowClosedChange={setShowClosed}
               onClear={clearEpic}
               onOpenTask={openTask}
+              cardExtras={canWrite ? statusCardExtras : undefined}
             />
           )}
         </div>
+      )}
+
+      {newTask && state.status === "ready" && (
+        <NewTaskDialog
+          epics={state.epics}
+          project={state.project}
+          clientNames={clientNames}
+          billing={rateAccess === "billing" ? true : rateAccess === "denied" ? false : null}
+          components={components}
+          initialEpicKey={pageEpicKey}
+          create={createHere}
+          reconcile={reconcileHere}
+          onCreated={onTaskCreated}
+          onCancel={() => {
+            setNewTask(null);
+            setFocusNewTask(true);
+          }}
+          onRecovery={onNewTaskRecovery}
+        />
+      )}
+
+      {epicForm && state.status === "ready" && (
+        <EpicFormDialog
+          key={epicForm.epic?.key ?? "__new__"}
+          epic={epicForm.epic}
+          existingKeys={state.epics.map((e) => e.key)}
+          create={(body) => createEpic(slug, body)}
+          update={(seen, patch) => updateEpic(slug, seen, patch)}
+          reload={(key) => getEpic(slug, key)}
+          projectHasClient={typeof state.project.client_id === "string" && state.project.client_id !== ""}
+          onDone={(epic) => onEpicDone(epic, epicForm.epic === undefined)}
+          onCancel={() => {
+            const key = epicForm.epic?.key ?? null;
+            setEpicForm(null);
+            setFocusEpic({ key });
+          }}
+          onRecovery={onEpicRecovery}
+        />
+      )}
+
+      {moveEpic && state.status === "ready" && (
+        <MoveToEpicDialog
+          key={moveEpic.task.public_id}
+          task={moveEpic.task}
+          initialTarget={moveEpic.target}
+          epics={state.epics}
+          project={state.project}
+          clientNames={clientNames}
+          billing={rateAccess === "billing" ? true : rateAccess === "denied" ? false : null}
+          move={(task, epicKey) => patchTask(slug, task, { epic_key: epicKey })}
+          reload={(task) => getTask(slug, task.public_id)}
+          onDone={(task) => {
+            setMoveEpic(null);
+            replaceHere(task);
+            setAnnouncement(task.epic_key ? `${task.display_id} moved to epic ${task.epic_key}.` : `${task.display_id} now has no epic.`);
+            // Its card has left this epic's board: focus the destination epic's Edit (else New epic / the heading).
+            setFocusEpic({ key: task.epic_key ?? null });
+          }}
+          onCancel={() => {
+            const id = moveEpic.task.public_id;
+            setMoveEpic(null);
+            // Back to the card's Move to epic… button when it is still on screen, else the card.
+            (document.getElementById(`move-epic-${id}`) ?? document.querySelector<HTMLElement>(`[data-task-open="${CSS.escape(id)}"]`))?.focus();
+          }}
+          onRecovery={onNewTaskRecovery}
+          takeOverHint="To take it over, first move its card to another column on the Boards view."
+        />
       )}
 
       {openTaskId && (
@@ -404,6 +680,7 @@ export function ProjectDetailPage() {
           epics={state.status === "ready" ? state.epics : []}
           project={state.status === "ready" ? state.project : null}
           clientNames={clientNames}
+          edit={taskEdit}
           onClose={closeTask}
         />
       )}
@@ -429,6 +706,11 @@ interface EpicBoardProps {
   /** CLIENT-8: for each epic's effective client. */
   project?: Pick<Project, "client_id"> | null;
   clientNames?: ClientNames;
+  /** BOARDUI-13: a writer's "New epic" (header) and "Edit epic" (each card). Absent for a reader. */
+  onNewEpic?: () => void;
+  onEditEpic?: (epic: Epic) => void;
+  /** BOARDUI-14: set while a task card is dragged; epic cards and "No epic" become drop targets. */
+  drop?: EpicDrop;
 }
 
 /** CLIENT-8: the project's client under its slug; nothing when it has none. */
@@ -459,6 +741,9 @@ export function EpicBoard({
   onShowFinishedChange,
   project,
   clientNames,
+  onNewEpic,
+  onEditEpic,
+  drop,
 }: EpicBoardProps) {
   const noEpicCount = useMemo(() => tasks.filter((task) => task.epic_key === null).length, [tasks]);
   const finishedKeys = useMemo(() => finishedEpicKeys(epics, tasks), [epics, tasks]);
@@ -506,12 +791,52 @@ export function EpicBoard({
         <h2 className="project-detail-page__section-title" id="epic-board-heading">
           Epics
         </h2>
-        {noEpicCount > 0 && (
+        {onNewEpic && (
+          <button type="button" className="epic-board__new-epic" onClick={onNewEpic}>
+            New epic
+          </button>
+        )}
+        {/* Rendered for a writer even at 0, so starting a drag never shifts the epic cards under the pointer. */}
+        {(noEpicCount > 0 || drop || onNewEpic) && (
           <button
             type="button"
-            className="epic-board__no-epic"
+            className={[
+              "epic-board__no-epic",
+              drop && drop.from !== null ? "epic-card--drop-target" : "",
+              drop && drop.from !== null && drop.over === null ? "epic-card--drop-over" : "",
+            ]
+              .filter(Boolean)
+              .join(" ")}
             aria-pressed={selectedEpic === NO_EPIC_PARAM}
             onClick={() => onToggleEpic(NO_EPIC_PARAM)}
+            onDragOver={
+              drop && drop.from !== null
+                ? (event) => {
+                    if (!event.dataTransfer.types.includes(TASK_DRAG_TYPE)) return;
+                    event.preventDefault();
+                    event.dataTransfer.dropEffect = "move";
+                    if (drop.over !== null) drop.onOver(null);
+                  }
+                : undefined
+            }
+            onDragLeave={
+              drop && drop.from !== null
+                ? (event) => {
+                    const related = event.relatedTarget;
+                    if (related instanceof Node && event.currentTarget.contains(related)) return;
+                    drop.onLeave(null);
+                  }
+                : undefined
+            }
+            onDrop={
+              drop && drop.from !== null
+                ? (event) => {
+                    if (!event.dataTransfer.types.includes(TASK_DRAG_TYPE)) return;
+                    event.preventDefault();
+                    drop.onDrop(null);
+                  }
+                : undefined
+            }
           >
             No epic <span className="epic-board__column-count">{noEpicCount}</span>
           </button>
@@ -599,6 +924,8 @@ export function EpicBoard({
                     onToggleExpanded={onToggleExpanded}
                     project={project}
                     clientNames={clientNames}
+                    onEditEpic={onEditEpic}
+                    drop={drop}
                   />
                 ))}
               </div>
@@ -645,7 +972,7 @@ function EpicEmptyState({
 }
 
 interface EpicColumnProps
-  extends Omit<EpicBoardProps, "epics" | "query" | "onQueryChange" | "showFinished" | "onShowFinishedChange"> {
+  extends Omit<EpicBoardProps, "epics" | "query" | "onQueryChange" | "showFinished" | "onShowFinishedChange" | "onNewEpic"> {
   label: string;
   epics: Epic[];
   emptyLabel: string;
@@ -662,6 +989,8 @@ function EpicColumn({
   onToggleExpanded,
   project,
   clientNames,
+  onEditEpic,
+  drop,
 }: EpicColumnProps) {
   return (
     <div className="epic-board__column">
@@ -683,6 +1012,8 @@ function EpicColumn({
               onToggleExpanded={onToggleExpanded}
               project={project}
               clientNames={clientNames}
+              onEdit={onEditEpic}
+              drop={drop}
             />
           ))
         )}
@@ -701,6 +1032,21 @@ export interface EpicCardProps {
   /** CLIENT-8: the project, for whether the epic's client is its own or inherited. */
   project?: Pick<Project, "client_id"> | null;
   clientNames?: ClientNames;
+  /** BOARDUI-13: a writer's "Edit epic"; absent for a reader. */
+  onEdit?: (epic: Epic) => void;
+  /** BOARDUI-14: while a task is dragged, this card is a drop target (a drop opens the Move to epic confirmation). */
+  drop?: EpicDrop;
+}
+
+/** A drag in progress over the epic panel (BOARDUI-14). */
+export interface EpicDrop {
+  /** The dragged task's own epic (null: none): not a target, so the browser shows "no drop" there. */
+  from: string | null;
+  /** The epic key (or null for "No epic") under the pointer. */
+  over: string | null | undefined;
+  onOver: (key: string | null) => void;
+  onLeave: (key: string | null) => void;
+  onDrop: (key: string | null) => void;
 }
 
 /**
@@ -718,8 +1064,12 @@ export function EpicCard({
   onToggleExpanded,
   project,
   clientNames,
+  onEdit,
+  drop,
 }: EpicCardProps) {
   const client = epicClient(epic, project);
+  // BOARDUI-14: a drop target only for a task from another epic.
+  const target = drop !== undefined && drop.from !== epic.key ? drop : undefined;
   const epicTasks = useMemo(() => tasks.filter((task) => task.epic_key === epic.key), [tasks, epic.key]);
   const done = epicTasks.filter((task) => task.status === "done").length;
   const description = epic.description?.trim() ?? "";
@@ -731,7 +1081,44 @@ export function EpicCard({
   );
 
   return (
-    <Card className={selected ? "epic-card epic-card--selected" : "epic-card"}>
+    <Card
+      className={[
+        "epic-card",
+        selected ? "epic-card--selected" : "",
+        target ? "epic-card--drop-target" : "",
+        target && drop?.over === epic.key ? "epic-card--drop-over" : "",
+      ]
+        .filter(Boolean)
+        .join(" ")}
+      onDragOver={
+        target
+          ? (event) => {
+              if (!event.dataTransfer.types.includes(TASK_DRAG_TYPE)) return;
+              event.preventDefault();
+              event.dataTransfer.dropEffect = "move";
+              if (target.over !== epic.key) target.onOver(epic.key);
+            }
+          : undefined
+      }
+      onDragLeave={
+        target
+          ? (event) => {
+              const related = event.relatedTarget;
+              if (related instanceof Node && event.currentTarget.contains(related)) return;
+              target.onLeave(epic.key);
+            }
+          : undefined
+      }
+      onDrop={
+        target
+          ? (event) => {
+              if (!event.dataTransfer.types.includes(TASK_DRAG_TYPE)) return;
+              event.preventDefault();
+              target.onDrop(epic.key);
+            }
+          : undefined
+      }
+    >
       <button
         type="button"
         className="epic-card__select"
@@ -770,6 +1157,11 @@ export function EpicCard({
           <p className="epic-card__description">{description}</p>
         </details>
       )}
+      {onEdit && (
+        <button type="button" className="epic-card__edit" data-epic-edit={epic.key} onClick={() => onEdit(epic)}>
+          Edit<span className="sr-only"> epic {epic.key}</span>
+        </button>
+      )}
     </Card>
   );
 }
@@ -783,6 +1175,8 @@ interface EpicStatusBoardProps {
   onShowClosedChange: (on: boolean) => void;
   onClear: () => void;
   onOpenTask: (publicId: string) => void;
+  /** BOARDUI-14: a writer's "Move to epic…" and drag handle on each card. */
+  cardExtras?: (task: Task, column: BoardColumnId) => StatusCardExtras | undefined;
 }
 
 /** The selected epic's tasks as a kanban board, Created → Done (+ Closed when toggled on). */
@@ -795,6 +1189,7 @@ function EpicStatusBoard({
   onShowClosedChange,
   onClear,
   onOpenTask,
+  cardExtras,
 }: EpicStatusBoardProps) {
   const epicTasks = useMemo(() => filterTasksForEpic(tasks, epicParam), [tasks, epicParam]);
   const epic = epics.find((e) => e.key === epicParam);
@@ -811,6 +1206,7 @@ function EpicStatusBoard({
       showClosed={showClosed}
       onShowClosedChange={onShowClosedChange}
       onOpenTask={onOpenTask}
+      cardExtras={cardExtras}
       controls={
         <button type="button" className="project-detail-page__refresh-button" onClick={onClear}>
           Show all tasks

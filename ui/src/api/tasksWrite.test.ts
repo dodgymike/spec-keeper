@@ -21,6 +21,7 @@ import {
   TaskNotFoundError,
   TaskVersionConflictError,
   completeTask,
+  createTask,
   ifMatchFor,
   patchTask,
   releaseTask,
@@ -273,5 +274,44 @@ describe("401 handling", () => {
     const err = await setTaskStatus("demo", REF, "blocked").catch((e: unknown) => e);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect((err as ApiError).status).toBe(401);
+  });
+});
+
+describe("createTask (BOARDUI-11)", () => {
+  it("POSTs the body to the project's task collection, with no If-Match and no-store", async () => {
+    const fetchMock = stubFetch([201, JSON.stringify({ ...TASK, version: 1 })]);
+    const task = await createTask("demo studio", { title: "Brief", epic_key: "WEB", priority: "P1" });
+    const c = call(fetchMock);
+    expect(c.path).toBe("/api/v1/projects/demo%20studio/tasks");
+    expect(c.init.method).toBe("POST");
+    expect(c.headers["If-Match"]).toBeUndefined();
+    expect(c.headers.Authorization).toBe("Bearer tok-1");
+    expect(c.init.cache).toBe("no-store");
+    expect(c.body).toEqual({ title: "Brief", epic_key: "WEB", priority: "P1" });
+    expect(task.version).toBe(1);
+  });
+
+  it("refuses an empty, dot-only or slashed slug before any request", async () => {
+    const fetchMock = stubFetch();
+    for (const slug of ["", "..", "a/b", "a\\b"]) {
+      const err = await createTask(slug, { title: "x" }).catch((e: unknown) => e);
+      expect((err as ApiError).status).toBe(0);
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("types a JSON 403 as a permission denial and the edge's HTML 403 as blockedByEdge", async () => {
+    stubFetch([403, JSON.stringify({ code: 403, message: "nope" })], [403, "<html>blocked</html>"]);
+    const denied = await createTask("demo", { title: "x" }).catch((e: unknown) => e);
+    const edge = await createTask("demo", { title: "x" }).catch((e: unknown) => e);
+    expect(denied).toBeInstanceOf(TaskForbiddenError);
+    expect((denied as TaskForbiddenError).blockedByEdge).toBe(false);
+    expect((edge as TaskForbiddenError).blockedByEdge).toBe(true);
+  });
+
+  it("is a TaskNetworkError when fetch fails (the task may exist)", async () => {
+    (globalThis as unknown as { fetch: unknown }).fetch = vi.fn(() => Promise.reject(new TypeError("offline")));
+    const err = await createTask("demo", { title: "x" }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(TaskNetworkError);
   });
 });

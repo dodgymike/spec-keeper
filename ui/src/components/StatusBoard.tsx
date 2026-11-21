@@ -67,6 +67,10 @@ export interface StatusCardExtras {
   className?: string;
   onDragStart?: (event: DragEvent<HTMLLIElement>) => void;
   onDragEnd?: (event: DragEvent<HTMLLIElement>) => void;
+  /** BOARDUI-14: the card as a drop target (reorder within its column: drop before this card). */
+  onDragOver?: (event: DragEvent<HTMLLIElement>) => void;
+  onDragLeave?: (event: DragEvent<HTMLLIElement>) => void;
+  onDrop?: (event: DragEvent<HTMLLIElement>) => void;
   /**
    * Rendered inside the card, AFTER (never inside) the button that opens it.
    * `labelId` is the id of the card's key text, for `aria-labelledby`.
@@ -155,6 +159,9 @@ export function StatusBoard({
                           aria-busy={extras?.busy ? true : undefined}
                           onDragStart={extras?.onDragStart}
                           onDragEnd={extras?.onDragEnd}
+                          onDragOver={extras?.onDragOver}
+                          onDragLeave={extras?.onDragLeave}
+                          onDrop={extras?.onDrop}
                         >
                           <StatusTaskCard
                             task={task}
