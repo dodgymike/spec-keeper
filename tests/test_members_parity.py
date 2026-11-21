@@ -296,6 +296,9 @@ def test_dynamo_member_write_errors_are_backend_unavailable(app, project, monkey
         seen = s.get_membership("demo", "sub-e")
         for meth in ("put_item", "update_item", "delete_item"):
             monkeypatch.setattr(s.table, meth, boom)
+        # f59957e9: a membership upsert is a guarded one-Put transaction now,
+        # so the same error is injected on the transaction path too.
+        monkeypatch.setitem(vars(s._client), "transact_write_items", boom)
         for call in (lambda: s.add_member("demo", "sub-n", None, "staff"),
                      lambda: s.add_member("demo", "sub-n", None, "staff", expected=None),
                      lambda: s.add_member("demo", "sub-e", "X", "staff", expected=seen),

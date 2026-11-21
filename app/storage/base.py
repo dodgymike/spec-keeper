@@ -315,10 +315,17 @@ class StorageBackend(Protocol):
     # entry is deleted. Postgres checks under the project row lock (``FOR
     # UPDATE``, which an audit insert's FK ``KEY SHARE`` conflicts with), in
     # the delete's own transaction, so nothing is deleted. DynamoDB checks
-    # every sweep's consistent snapshot before deleting any of it, so an audit
-    # item is never deleted unless allowed; an entry that lands during a
-    # multi-sweep delete stops it part-way with 403 (the project stays, with
-    # its audit entries). The default refuses: fail closed for every caller.
+    # before it marks the project (f59957e9) and on every sweep's consistent
+    # snapshot before deleting any of it, so an audit item is never deleted
+    # unless allowed; once marked, no audited write can land (404), so an
+    # entry can only stop a delete part-way if it bypassed the adapter. The
+    # default refuses: fail closed for every caller.
+    # f59957e9 (parity): a write racing the delete is NotFound (404) and
+    # leaves nothing behind on both backends. DynamoDB marks META ``deleting``
+    # first, and every transactional child write and counter create checks
+    # that marker; a part-deleted project still reads but takes no writes
+    # (except a timer stop and in-place updates of items that still exist)
+    # until a repeated delete finishes.
 
     # --- clients (CLIENT; declared in CLIENT-1, implemented in CLIENT-2) --
     # Clients span projects; a project uses one through an attachment. Every
