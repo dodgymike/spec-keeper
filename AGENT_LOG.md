@@ -11818,3 +11818,51 @@ the independent gates below are the check on it. Documentation: the documentatio
 check that PreSignUp's userName equals the Username, create spec-clients), e8539b51-f8cf-4514-8410-4f5c9aa0574e (P3
 alarms), dd4fd407-929a-4e2a-ab02-b7b325f13462 (P3 Cognito verify-before-update), 1401ba8d-462a-4fa4-8ac7-ca519c2dbb76
 (P3 client rows past the window).
+
+## 2026-11-21 — feature-runner: ACCESS-10 admin invite UI (04dafe32-8b32-4ab7-9b2f-e2044c24cb30)
+
+**Task.** A manager can invite staff or a client contact from the admin UI, with plain-language copy; CSP-clean.
+Branch `agent/access-10-invite-ui`, stacked on ACCESS-8 (`0929cae`, `agent/access-8-invite-roles`), worktree
+`/mnt/sdb4/claude-tmp/worktrees/access10_wt`. UI-only: nothing outside `ui/` differs from `0929cae`.
+
+**Chain.** spec-keeper flipped ACCESS-10 from `blocked` to `todo` once ACCESS-8 was done, and claimed it for
+feature-runner. Implementer and test-engineer: performed by feature-runner in-thread. The code was drafted in a scratch
+worktree while ACCESS-8's suite ran, then moved onto the stacked branch byte-identical (cmp-verified). The draft
+predated the claim; recorded here as a deviation. Documentation: feature-runner, in `ui/README.md`.
+
+**What changed.**
+- `ui/src/pages/AdminPage.tsx`: the Invites panel asks "What will they be able to do?" (Decide later / Staff /
+  Manager / Client contact), with projects or project-then-client pickers. Errors are shown after a submit attempt
+  (`aria-disabled`, `role="alert"`).
+- The invite list shows Access / Status / Deadline / Who can use it, including redeemed invites awaiting approval.
+- A non-admin writer gets an "Invite people" page (Staff and Client contact only, projects they manage).
+- The Users tab keeps one Approve (`human: true`). Only on ACCESS-8's exact client-contact 409 does the row offer
+  "Approve as client contact" (`{}`), with a confirm.
+- `ui/src/lib/inviteForm.ts` holds the pure form rules. `AppLayout.tsx` shows the "Invite" link to non-admin writers.
+  `types.ts` mirrors InviteIn/InviteOut. The `listMembers` docstring is fixed.
+
+**Gates.**
+- Round 1: ui-reviewer CHANGES-REQUESTED (stale base, two Approve buttons, disabled submit hid its reason, P2s and a
+  copy table). Reviewer CHANGES-REQUESTED (stale base, an untracked npm cache). Security APPROVE on security, with
+  the stale-base process P1.
+- Round 2: ui-reviewer APPROVE (4 P2s). Reviewer CHANGES-REQUESTED on hygiene only (uncommitted tree). Security
+  CHANGES-REQUESTED: the 409 match also caught ACCESS-8's voided-grant text, so the follow-up would have granted
+  spec-readers under the wrong label. Fixed: exact-sentence match, plus negative tests built from the real server texts.
+- Round 3: ui-reviewer APPROVE and security APPROVE. Their recommended last edit (try/finally fallback, email in labels,
+  one more negative test) was re-confirmed: ui-reviewer APPROVE, security APPROVE. The reviewer's remaining item was
+  the uncommitted tree, closed by this commit.
+- The ACCESS-8 server test now pins the refusal sentence verbatim, as security asked.
+
+**Tests.** In this worktree: `npm ci`, tsc exit 0, vitest **745/745** (38 files), `npm run build` OK. A headless
+Chromium run (Playwright 1.61) served the build with the production CSP header from `infra/terraform/cloudfront.tf`
+`ui_csp`, mocking the API and Cognito. It passed **18/18 checks with zero securitypolicyviolation events**, for an
+admin persona and a manager persona: mint bodies, invite list, keyboard radio and submit, the single-Approve flow,
+and a voided-grant 409 producing no client-contact follow-up. Python full suite: see the ACCESS-8 entry. This commit
+changes no Python file.
+
+**Consumer surface.** `ui/README.md`, under the existing "### Admin console (UI-9 / HA-5-UI)", the Invites bullet
+gains "**ACCESS-10:** the form first asks "What will they be able to do?"...", and a new bullet "**Managers who are not
+admins (ACCESS-10).**" sits in the same list.
+
+**Follow-ups filed.** 41b6361d-44aa-4461-a515-661182a5209b (P2: a caller's-own-memberships endpoint to replace the
+per-project probe), 5c4f7871-8f96-4768-ad6f-6346e176d88d (P3: UI polish from the gates).

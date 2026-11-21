@@ -352,7 +352,7 @@
   cursor: pointer;
 }
 
-.admin-invite-mint__submit:hover {
+.admin-invite-mint__submit:hover:not(:disabled):not([aria-disabled="true"]) {
   background: var(--color-accent-strong);
   border-color: var(--color-accent-strong);
 }
@@ -456,4 +456,109 @@
     animation: none;
     opacity: 0.8;
   }
+}
+
+/* --- Invite form (ACCESS-10) --- */
+
+.admin-invite-mint__form--stacked {
+  flex-direction: column;
+  flex-wrap: nowrap;
+  align-items: stretch;
+}
+
+.admin-invite-mint__row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: var(--space-3);
+}
+
+.admin-field__input--short {
+  max-width: 7rem;
+}
+
+.admin-invite-kind,
+.admin-invite-projects {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+}
+
+.admin-invite-kind__grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
+  gap: var(--space-2);
+}
+
+.admin-invite-kind legend,
+.admin-invite-projects legend {
+  margin-bottom: var(--space-2);
+}
+
+.admin-invite-kind__option {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-bg);
+  cursor: pointer;
+}
+
+.admin-invite-kind__option--on {
+  border-color: var(--color-accent);
+  background: var(--color-bg-raised);
+}
+
+.admin-invite-kind__option:has(input:focus-visible) {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 1px;
+}
+
+.admin-invite-kind__option input {
+  margin-top: 0.2rem;
+}
+
+.admin-invite-kind__text {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.admin-invite-kind__label {
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  color: var(--color-text);
+}
+
+.admin-invite-kind__hint {
+  font-size: var(--font-size-xs);
+  color: var(--color-text-muted);
+}
+
+.admin-invite-projects__list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-4);
+}
+
+.admin-invite-note {
+  font-size: var(--font-size-sm);
+  color: var(--color-text-muted);
+  margin: 0;
+}
+
+.admin-invite-note--error {
+  color: var(--color-status-blocked);
+}
+
+.admin-invite-mint__submit:disabled,
+.admin-invite-mint__submit[aria-disabled="true"] {
+  opacity: 0.6;
+  cursor: not-allowed;
 }

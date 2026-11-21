@@ -646,6 +646,37 @@ Four tabs:
   admin to copy. The list of active invites shows only the code hash,
   status, and expiry - the plaintext code is never listed or retrievable
   again.
+  **ACCESS-10:** the form first asks "What will they be able to do?", a radio
+  group of Decide later (plain invite), Staff, Manager and Client contact,
+  each with a one-line plain-language hint. Staff and Manager pick projects
+  (checkboxes, at most 20); Client contact picks a project, then one of the
+  non-archived clients attached to it (`GET /projects/{slug}/clients`), and
+  says the contact will see that client's work on every project it is on. Any
+  role needs their email. Submitting an incomplete form shows the reason as an
+  alert under the button (the button stays focusable, `aria-disabled`);
+  `src/lib/inviteForm.ts` mirrors the server rules, the server re-checks
+  everything, and its message is shown on a refusal. The list now also shows redeemed role invites waiting
+  for approval: an Access column (for example "Staff on alpha"; client rows show
+  the client id's first 8 characters, as there is no client-name lookup here),
+  a Status badge (Not used / Awaiting approval) and the deadline that matters
+  (Use by, or Approve by from `approve_by`). In the Users tab, Approve still
+  sends `human: true` and applies whatever access the user's invite gives. The
+  server refuses that (409, "...is a client contact; do not mark them human")
+  for a client contact; only on that exact refusal does the row replace Approve
+  with "Approve as client contact" (confirmed), which sends no `human`. Other
+  409s, a voided invite included, are shown as the server's message.
+- **Managers who are not admins (ACCESS-10).** A signed-in user in the write
+  group but not the admin group sees an "Invite" nav link to the same `/admin`
+  route, which then renders only "Invite people": Staff and Client contact. To
+  find the projects they manage, the page requests each visible project's
+  members list (`GET /projects/{slug}/members`, five at a time, once per visit,
+  not on every refresh); only managed projects answer, and only their slugs
+  are kept. Users, agents, enrollments and the invite list are not requested.
+  A writer who manages nothing is told so instead of seeing the form. Only
+  projects they manage are offered, so a client attached only to projects
+  where they hold billing without being a manager cannot be picked here. The
+  server is the boundary: it refuses (403, or 422 "Client not found.") any
+  invite the sender may not send.
 
 ### Public access request (HA-7)
 
