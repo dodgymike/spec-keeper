@@ -160,6 +160,17 @@ describe("rateKeyFor", () => {
     expect(rateKeyFor(keys, p95, g, make)).toBe("k3");
   });
 
+  it("a newer attempt in the same scope and time type retires the older key, even unconfirmed", () => {
+    const { keys, make } = fresh();
+    const g = G("project", "tracked");
+    expect(rateKeyFor(keys, P("project", "tracked", 9500), g, make)).toBe("k1"); // £95 lost, but landed
+    expect(rateKeyFor(keys, P("project", "tracked", 10000), g, make)).toBe("k2"); // £100 lost, but landed (in force)
+    // Back to £95: replaying k1 would save nothing and claim success. It must be a new rate.
+    expect(rateKeyFor(keys, P("project", "tracked", 9500), g, make)).toBe("k3");
+    // ...and retrying that latest attempt replays it.
+    expect(rateKeyFor(keys, P("project", "tracked", 9500), g, make)).toBe("k3");
+  });
+
   it("another time type in the same scope keeps its pending key", () => {
     const { keys, make } = fresh();
     const agent = P("project", "agent", 2500);

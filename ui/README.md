@@ -400,10 +400,13 @@ rates and adds new ones, over the BILLING-3 routes (`AGENTS_API.md` → "Rates
   times are shown in the browser's time zone with its abbreviation.
 - **Insert-only.** There is no edit or delete. The intro says so, and the form
   summarises what it will save once an amount is typed.
-- **Idempotency.** Every POST sends an `Idempotency-Key`. The page keeps one key
-  per rate (scope and body) until that rate is saved, across other rates and scope
-  changes (`rateKeyFor`). So "Add rate" after a lost response replays the rate
-  instead of adding a second one, and a different rate never reuses a key. After a
+- **Idempotency.** Every POST sends an `Idempotency-Key`. Only the latest attempt
+  per scope and time type holds a key, and it keeps that key across attempts in
+  other scopes or time types until it is saved (`rateKeyFor`, `settleRateKeys`).
+  So "Add rate" after a lost response replays the rate instead of adding a second
+  one. A different rate never reuses a key, and an older attempt is never
+  replayed after a newer one in the same group, which could save nothing while
+  saying "Rate added". The worst case is a duplicate row. After a
   network or 5xx failure the history is re-read, so a rate that did land shows up,
   and the copy says that retrying is safe. A POST response is used only for its
   `public_id`, because a replay carries no money. The history is read again after

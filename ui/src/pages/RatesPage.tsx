@@ -159,15 +159,20 @@ export interface PendingRateKey {
 }
 
 /**
- * The `Idempotency-Key` for one rate (`payload`: scope + body, as JSON). The
- * same rate gets the same key until a rate of its `group` (scope + time type)
- * is saved, however many other scopes were tried in between, so a retry after a
- * lost response replays it. A different rate never reuses a key: the server
- * replays the first body for a key without comparing.
+ * The `Idempotency-Key` for one rate (`payload`: scope + body, as JSON). Only
+ * the LATEST attempt in a `group` (scope + time type) holds a key: retrying it
+ * after a lost response replays it, whatever other scopes or time types were
+ * tried in between. Attempting a different rate in the same group retires the
+ * older key, because the server replays the first body for a key without
+ * comparing: replaying an older attempt after a newer one may have landed would
+ * save nothing while the page said "Rate added". The cost is at most a
+ * duplicate row (an older attempt that did land, retried after a newer one),
+ * never a false success.
  */
 export function rateKeyFor(keys: Map<string, PendingRateKey>, payload: string, group: string, make: () => string = newRateKey): string {
   let entry = keys.get(payload);
   if (!entry) {
+    settleRateKeys(keys, group);
     entry = { key: make(), group };
     keys.set(payload, entry);
   }
