@@ -4664,3 +4664,22 @@ Decided by: feature-runner, gates in AGENT_LOG.md. Implements BOARDS_DEEPDIVE §
   `app/storage/clients.py` so the two cannot drift. A machine-readable `code` on that 403 would be better (follow-up).
 - **Limits.** Server follow-ups filed by spec-keeper: an `Idempotency-Key` on task create, a length cap on `q`, and
   escaping LIKE metacharacters in `q` on Postgres (a parity gap with DynamoDB's literal substring match).
+
+## 2026-11-21 — BOARDUI-13: epic edits are guarded by a re-read, not If-Match; the residual race is accepted for now (task 808632cd-3f37-40ce-8c90-43920da07ad2)
+
+- **Context.** Epics have no `version` and ignore `If-Match` (`AGENTS_API.md` → "Projects and epics — no version,
+  `If-Match` ignored"); PATCH is field-level, last-writer-wins per field. The dashboard now edits an epic's title and
+  description (BOARDUI-13), the same read-then-write shape as BOARDUI-9's epic client writes.
+- **Decision.** "Save changes" re-reads the epic (`GET .../epics/{key}`) and writes nothing when a field it would
+  write (title, description) differs from what the form opened with (`EpicStaleError`, "Someone changed this epic's
+  … since you opened it"); it then PATCHes only the changed fields, without `If-Match`. On a refusal the form reloads
+  and keeps only the user's own edits. `ui/src/api/epicsWrite.ts`, `ui/src/lib/epicForm.ts`.
+- **Residual race, named.** Two writers who both pass the re-read in the gap before either PATCH lands: the later
+  PATCH overwrites the earlier one's value for the same field, silently. On DynamoDB the re-read is itself eventually
+  consistent, which widens the gap. Different fields do not collide (PATCH is field-level). Only a server-side
+  precondition closes it: task `3f354e2a` (originally for epic/project `client_id`; spec-keeper added a note on
+  2026-11-21 that it must cover every epic PATCH field, since BOARDUI-13 and BOARDUI-14 rely on the same pattern).
+- **Also decided.** The API has no TL;DR field: the form's TL;DR is the description's first paragraph and Details the
+  rest, joined with one blank line, and the form previews the card's TL;DR (`extractTldr`). A new epic's key must match
+  `^[A-Z][A-Z0-9_-]{0,31}$` in the UI (all 25 keys in `spec-server` do); the server validates only uniqueness, so
+  that bound is UI-only (server follow-up filed).

@@ -391,7 +391,8 @@
    selection. */
 .epic-card__tldr,
 .epic-card__client,
-.epic-card__details {
+.epic-card__details,
+.epic-card__edit {
   position: relative;
   z-index: 1;
 }
@@ -608,5 +609,51 @@
   .project-detail-page__skeleton .skeleton-line {
     animation: none;
     opacity: 0.8;
+  }
+}
+
+/* BOARDUI-13: "New epic" in the epic panel header and "Edit" on each card (a writer's only).
+   The card's Edit sits above the card's click overlay (above), so it never toggles selection. */
+.epic-board__new-epic,
+.epic-card__edit {
+  min-height: 2.25rem;
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-raised);
+  color: var(--color-text);
+  font: inherit;
+  font-size: var(--font-size-sm);
+  cursor: pointer;
+}
+
+.epic-board__new-epic {
+  /* Sits beside the "Epics" heading, not floated mid-header. */
+  margin-right: auto;
+}
+
+.epic-card__edit {
+  display: block;
+  margin-top: var(--space-2);
+  min-height: 2rem;
+  font-size: var(--font-size-xs);
+}
+
+@media (hover: hover) {
+  .epic-board__new-epic:hover,
+  .epic-card__edit:hover {
+    border-color: var(--color-accent);
+  }
+}
+
+.epic-board__new-epic:focus-visible,
+.epic-card__edit:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
+@media (pointer: coarse) {
+  .epic-card__edit {
+    min-height: 2.75rem;
   }
 }

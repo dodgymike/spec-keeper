@@ -336,3 +336,11 @@ describe("ProjectClientLine (CLIENT-8)", () => {
     expect(html).not.toContain(ACME);
   });
 });
+
+describe("epic editing affordances (BOARDUI-13)", () => {
+  it("offers Edit on a card only with onEdit (a writer), above the card's click target", () => {
+    expect(render()).not.toContain("epic-card__edit");
+    const html = render({ onEdit: vi.fn() });
+    expect(html).toContain('<button type="button" class="epic-card__edit" data-epic-edit="LOCK">Edit<span class="sr-only"> epic LOCK</span></button>');
+  });
+});

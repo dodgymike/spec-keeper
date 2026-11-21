@@ -1,13 +1,15 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
-import { ApiError, getProject, listEpics, listTasks } from "../api/client";
+import { ApiError, getEpic, getProject, listEpics, listTasks } from "../api/client";
 import type { Epic, Project, Task } from "../api/types";
 import { Badge } from "../components/Badge";
 import { Card } from "../components/Card";
 import { StatusBoard, describeLease } from "../components/StatusBoard";
 import { TaskDetailModal, type TaskEdit } from "../components/TaskDetailModal";
 import { NewTaskDialog } from "../components/NewTaskDialog";
+import { EpicFormDialog } from "../components/EpicFormDialog";
+import { createEpic, updateEpic } from "../api/epicsWrite";
 import { createTask, patchTask, type TaskCreateBody, type TaskPatchBody } from "../api/tasksWrite";
 import { isWriterUser } from "../auth/session";
 import { knownOwners } from "../lib/taskEdit";
@@ -98,6 +100,20 @@ export function ProjectDetailPage() {
   }, [focusNewTask]);
   // Another project: the open form does not carry over.
   useEffect(() => setNewTask(null), [slug]);
+  // BOARDUI-13: the open epic form ({} = New epic), and where focus goes once it has unmounted.
+  const [epicForm, setEpicForm] = useState<{ epic?: Epic } | null>(null);
+  useEffect(() => setEpicForm(null), [slug]);
+  const [focusEpic, setFocusEpic] = useState<{ key: string | null } | null>(null);
+  useEffect(() => {
+    if (!focusEpic) return;
+    // The card's Edit button for that epic, else "New epic", else the heading: never <body>.
+    const target =
+      (focusEpic.key !== null ? document.querySelector<HTMLElement>(`[data-epic-edit="${CSS.escape(focusEpic.key)}"]`) : null) ??
+      document.querySelector<HTMLElement>(".epic-board__new-epic") ??
+      document.querySelector<HTMLElement>(".project-detail-page__name");
+    target?.focus();
+    setFocusEpic(null);
+  }, [focusEpic, state]);
   // CLIENT-8: the attached clients' names, asked for only when something here names a client.
   const clientsInUse =
     state.status === "ready" && state.project.slug === slug && anyClient(state.project, state.epics, state.tasks);
@@ -362,6 +378,32 @@ export function ProjectDetailPage() {
         : undefined,
     [canWrite, slug, onNewTaskRecovery, rateAccess, components, owners, replaceHere],
   );
+  // --- epics (BOARDUI-13) ----------------------------------------------------
+  const onEpicDone = useCallback(
+    (epic: Epic, created: boolean) => {
+      setEpicForm(null);
+      setState((prev) =>
+        prev.status === "ready" && prev.project.slug === slug
+          ? {
+              ...prev,
+              epics: prev.epics.some((e) => e.key === epic.key)
+                ? prev.epics.map((e) => (e.key === epic.key ? { ...e, ...epic } : e))
+                : [...prev.epics, epic],
+            }
+          : prev,
+      );
+      setAnnouncement(created ? `Epic ${epic.key} created in Backlog: ${epic.title}.` : `Epic ${epic.key} saved.`);
+      setFocusEpic({ key: epic.key });
+    },
+    [slug],
+  );
+  const onEpicRecovery = useCallback(
+    (recovery: TaskWriteRecovery | "reload_epic") => {
+      if (recovery === "read_only") setForcedReadOnly(true);
+      if (recovery === "reload_epics") refresh();
+    },
+    [refresh],
+  );
   const pageEpicKey =
     state.status === "ready" && selectedEpic !== null && state.epics.some((e) => e.key === selectedEpic) ? selectedEpic : "";
 
@@ -473,6 +515,8 @@ export function ProjectDetailPage() {
             onShowFinishedChange={setShowFinishedEpics}
             project={state.project}
             clientNames={clientNames}
+            onNewEpic={canWrite ? () => setEpicForm({}) : undefined}
+            onEditEpic={canWrite ? (epic) => setEpicForm({ epic }) : undefined}
           />
           {selectedEpic === null ? (
             <TaskList epics={state.epics} tasks={state.tasks} now={now} />
@@ -507,6 +551,25 @@ export function ProjectDetailPage() {
             setFocusNewTask(true);
           }}
           onRecovery={onNewTaskRecovery}
+        />
+      )}
+
+      {epicForm && state.status === "ready" && (
+        <EpicFormDialog
+          key={epicForm.epic?.key ?? "__new__"}
+          epic={epicForm.epic}
+          existingKeys={state.epics.map((e) => e.key)}
+          create={(body) => createEpic(slug, body)}
+          update={(seen, patch) => updateEpic(slug, seen, patch)}
+          reload={(key) => getEpic(slug, key)}
+          projectHasClient={typeof state.project.client_id === "string" && state.project.client_id !== ""}
+          onDone={(epic) => onEpicDone(epic, epicForm.epic === undefined)}
+          onCancel={() => {
+            const key = epicForm.epic?.key ?? null;
+            setEpicForm(null);
+            setFocusEpic({ key });
+          }}
+          onRecovery={onEpicRecovery}
         />
       )}
 
@@ -545,6 +608,9 @@ interface EpicBoardProps {
   /** CLIENT-8: for each epic's effective client. */
   project?: Pick<Project, "client_id"> | null;
   clientNames?: ClientNames;
+  /** BOARDUI-13: a writer's "New epic" (header) and "Edit epic" (each card). Absent for a reader. */
+  onNewEpic?: () => void;
+  onEditEpic?: (epic: Epic) => void;
 }
 
 /** CLIENT-8: the project's client under its slug; nothing when it has none. */
@@ -575,6 +641,8 @@ export function EpicBoard({
   onShowFinishedChange,
   project,
   clientNames,
+  onNewEpic,
+  onEditEpic,
 }: EpicBoardProps) {
   const noEpicCount = useMemo(() => tasks.filter((task) => task.epic_key === null).length, [tasks]);
   const finishedKeys = useMemo(() => finishedEpicKeys(epics, tasks), [epics, tasks]);
@@ -622,6 +690,11 @@ export function EpicBoard({
         <h2 className="project-detail-page__section-title" id="epic-board-heading">
           Epics
         </h2>
+        {onNewEpic && (
+          <button type="button" className="epic-board__new-epic" onClick={onNewEpic}>
+            New epic
+          </button>
+        )}
         {noEpicCount > 0 && (
           <button
             type="button"
@@ -715,6 +788,7 @@ export function EpicBoard({
                     onToggleExpanded={onToggleExpanded}
                     project={project}
                     clientNames={clientNames}
+                    onEditEpic={onEditEpic}
                   />
                 ))}
               </div>
@@ -761,7 +835,7 @@ function EpicEmptyState({
 }
 
 interface EpicColumnProps
-  extends Omit<EpicBoardProps, "epics" | "query" | "onQueryChange" | "showFinished" | "onShowFinishedChange"> {
+  extends Omit<EpicBoardProps, "epics" | "query" | "onQueryChange" | "showFinished" | "onShowFinishedChange" | "onNewEpic"> {
   label: string;
   epics: Epic[];
   emptyLabel: string;
@@ -778,6 +852,7 @@ function EpicColumn({
   onToggleExpanded,
   project,
   clientNames,
+  onEditEpic,
 }: EpicColumnProps) {
   return (
     <div className="epic-board__column">
@@ -799,6 +874,7 @@ function EpicColumn({
               onToggleExpanded={onToggleExpanded}
               project={project}
               clientNames={clientNames}
+              onEdit={onEditEpic}
             />
           ))
         )}
@@ -817,6 +893,8 @@ export interface EpicCardProps {
   /** CLIENT-8: the project, for whether the epic's client is its own or inherited. */
   project?: Pick<Project, "client_id"> | null;
   clientNames?: ClientNames;
+  /** BOARDUI-13: a writer's "Edit epic"; absent for a reader. */
+  onEdit?: (epic: Epic) => void;
 }
 
 /**
@@ -834,6 +912,7 @@ export function EpicCard({
   onToggleExpanded,
   project,
   clientNames,
+  onEdit,
 }: EpicCardProps) {
   const client = epicClient(epic, project);
   const epicTasks = useMemo(() => tasks.filter((task) => task.epic_key === epic.key), [tasks, epic.key]);
@@ -885,6 +964,11 @@ export function EpicCard({
           </summary>
           <p className="epic-card__description">{description}</p>
         </details>
+      )}
+      {onEdit && (
+        <button type="button" className="epic-card__edit" data-epic-edit={epic.key} onClick={() => onEdit(epic)}>
+          Edit<span className="sr-only"> epic {epic.key}</span>
+        </button>
       )}
     </Card>
   );

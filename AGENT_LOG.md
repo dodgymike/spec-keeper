@@ -11943,3 +11943,45 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
   (BOARDUI-12). The same writer gets "Edit" beside Close in the task modal…" with its five bullets, after "New task
   (BOARDUI-11)". Section "### Project detail view" (existing): added the bullet "**Edit** (BOARDUI-12): a writer gets
   "Edit" in the task modal…".
+
+## 2026-11-21 — feature-runner: BOARDUI-13 New epic and epic editing (808632cd)
+
+- **Task:** BOARDUI-13 (`808632cd-3f37-40ce-8c90-43920da07ad2`): "New epic" and epic editing (title, TL;DR,
+  description) on the project page. UI only; no server change. Branch `agent/boardui-13-epic-editing-808632cd`, worktree
+  `/mnt/sdb4/claude-tmp/worktrees/fr-boardedit3_wt`, **stacked on BOARDUI-12**. Not merged or deployed.
+- **Files:** new `ui/src/components/EpicFormDialog.tsx`, `ui/src/lib/epicForm.ts`/`.test.ts`,
+  `ui/src/lib/epicWriteFailure.ts`, `ui/src/api/epicsWrite.ts`/`.test.ts`; changed `ui/src/pages/ProjectDetailPage.tsx`/
+  `.css`/`.test.tsx`, `ui/README.md`, `DECISIONS.md`.
+- **Design points:** epics have no version and ignore `If-Match`: Save re-reads the epic and writes nothing when a
+  field it would write moved (`EpicStaleError`), then PATCHes only the changed fields; the form reloads keeping only
+  the user's edits. The residual race is named in `DECISIONS.md` 2026-11-21 (BOARDUI-13) and `ui/README.md`; task
+  `3f354e2a` (server-side precondition) only covered epic/project `client_id`, so spec-keeper added a note that it must
+  cover every epic PATCH field. TL;DR = the description's first paragraph (no API field); the form previews the card.
+  New-epic key rule `^[A-Z][A-Z0-9_-]{0,31}$` (all 25 real keys match) is UI-only; server validation is a follow-up.
+- **Tests:** in `ui/`, vitest 44 files, **842 passed**; `npm run typecheck` clean; `npm run build` OK. Browser (harness
+  `/mnt/sdb4/claude-tmp/fr-boardedit-browser`, BE-3 dists `-be3`, runs sequential with a per-run Chrome port): `run.sh
+  be3` **30/30** on the production and **30/30** on the StrictMode development bundle; on the same build be1 58/58 and
+  be2 46/46 (both bundles) and auth 9/9. Covers 375/768/1280 light and dark with each dialog open, the New epic and Edit
+  buttons, key upper-casing and an existing key refused before sending, the exact POST body (joined description, no
+  If-Match), the card in Backlog with focus on its Edit, a server 409 marking the Key, edit field split, "Nothing has
+  changed yet.", the review naming the race, Save = GET then PATCH of only the title without If-Match, a stale epic
+  refused with no PATCH and edits kept, the edge 403 copy, and a permission 403 making the page read-only.
+- **Implementer, test-engineer and documentation roles:** done by feature-runner (UI-only). reviewer, security and
+  ui-reviewer ran concurrently. No storage change: no data-reviewer or reliability-reviewer.
+- **Consumer surface:** `ui/README.md`, section "### Project detail view" (existing): added the bullet "**New epic and
+  Edit epic** (BOARDUI-13): a writer gets "New epic" in the Epics header and "Edit" on each epic card…", which names
+  the residual race and points to `DECISIONS.md` 2026-11-21 (BOARDUI-13) and task `3f354e2a`.
+- **Gates (on `ac00508`):** security APPROVE (P2s: `getEpic` lacks the dot-segment guard, unreachable here; key and
+  length rules UI-only, follow-up d715bae6; the race remains, 3f354e2a). reviewer APPROVE (P2s: Details compared with
+  `trim()` hid indentation-only edits → `trimEnd`, leading indentation now kept; a failed re-read was worded "may have
+  been saved" → `EpicCheckError`, "nothing was saved"; a no-op replace; an "or saw" doc comment; all fixed).
+  ui-reviewer CHANGES-REQUESTED: P1 after a stale refusal the other writer's text was never shown, so Save overwrote
+  it blind → "Now saved: …" under each field both edited (`conflictingFields`), tied to the field; P1 the stale message
+  named "description", a field the form lacks → names title / TL;DR / details (`movedParts`); P1 the race line was
+  jargon and overclaimed → "Save checks the epic first… Two saves at the same moment can still overwrite each other.";
+  P2s taken: preview in TL;DR's `aria-describedby`, Escape from the discard prompt returns to Key on create, Key
+  caret kept while upper-casing, `aria-required` dropped, "New epic" pinned beside the heading, a 2.75rem Edit on
+  coarse pointers, a lost create recognised by key + title, the copy table. All in the final commit; browser flow now
+  35/35 on both bundles. The same blind-overwrite shape exists for a task description after a BOARDUI-12 412 (review
+  shows character counts): filed as a follow-up rather than reopening the approved BOARDUI-12. Final re-verification
+  by all three gates is recorded in the task's completion note.

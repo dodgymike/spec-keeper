@@ -188,6 +188,36 @@ URL so it survives reload and can be shared:
   on the board" under "Boards view").
 - **Edit** (BOARDUI-12): a writer gets "Edit" in the task modal, as on the
   Boards view (see "Edit a task" under "Boards view").
+- **New epic and Edit epic** (BOARDUI-13): a writer gets "New epic" in the
+  Epics header and "Edit" on each epic card (it sits above the card's click
+  target, so it never toggles the selection). Both open `EpicFormDialog`
+  (`src/components/EpicFormDialog.tsx`, logic in `src/lib/epicForm.ts`, writes
+  in `src/api/epicsWrite.ts`) with Key (new only: a capital letter, then capital
+  letters, digits, `-` or `_`, at most 32; it can't be changed later), Title,
+  TL;DR and Details. The API has no TL;DR field: TL;DR is the description's
+  first paragraph and Details the rest (leading indentation kept), saved with
+  one blank line between them, and "Card shows:" previews the card's TL;DR (its
+  first sentence; "(from Details)" when TL;DR is empty), tied to the TL;DR
+  field. "Create epic" sends `POST .../epics` (`key`, `title`, `description`; a
+  new epic starts in Backlog and uses the project's client). A key that exists
+  is refused before sending, and the server's 409 marks the Key. A create whose
+  answer was lost re-reads that key and counts as created when it exists with
+  the same title. Editing asks first: "Review changes" lists them, then "Save
+  changes" re-reads the epic and **writes nothing** if what you changed moved
+  since you opened it: "Not saved: someone changed this epic's details since you
+  opened it. Their version is shown under each field you edited…", with "Now
+  saved: …" under each such field, so you never overwrite text you have not
+  seen. Then it sends `PATCH .../epics/{key}` with only the changed fields. A
+  re-read that fails sends nothing ("Couldn't check the epic before saving…").
+  Epics have no version and ignore `If-Match`, so this narrows the lost-update
+  window to the gap between the re-read and the PATCH; it is not a lock (and the
+  DynamoDB re-read is eventually consistent): the review says "Two saves at the
+  same moment can still overwrite each other." See `DECISIONS.md` 2026-11-21
+  (BOARDUI-13) and task `3f354e2a` (the server-side precondition). Errors use
+  the task forms' copy (edge firewall: "Edit the title, TL;DR or details and
+  retry"; a permission 403 makes the page read-only). Focus starts in Key (new)
+  or Title (edit), and returns to the epic's Edit button, else "New epic", after
+  the dialog closes.
 - **New task** (BOARDUI-11): a writer gets a "New task" button in the header,
   which opens the same form as on the Boards view (see "New task" under
   "Boards view"). The Epic starts as the selected epic. The new task joins the

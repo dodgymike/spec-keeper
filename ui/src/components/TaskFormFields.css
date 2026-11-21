@@ -98,3 +98,12 @@
     grid-template-columns: 1fr;
   }
 }
+
+/* BOARDUI-13: after a stale refusal, the other writer's saved value under a field the user also edited. */
+.task-form__hint--theirs {
+  padding: var(--space-1) var(--space-2);
+  border-left: 3px solid var(--color-status-in_progress);
+  background: var(--color-bg-sunken);
+  color: var(--color-text);
+  white-space: pre-wrap;
+}
