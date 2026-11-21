@@ -11757,3 +11757,52 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
 - **Consumer surface:** `ui/README.md`, section "### Project detail view" (it already existed). Added a new bullet,
   "**Client** (CLIENT-8, read-only)", after the "Reports" bullet. The modal paragraph's field list now includes "the
   client (see "Client" above)".
+
+## 2026-11-21 — feature-runner — TELEM-1: agent-run v1 recorded as the decided telemetry contract (b8024dfd)
+
+- **Task.** TELEM-1 `b8024dfd-ad51-4a60-b027-89292399f4e1`: record the agreed ingestion contract and answer O-T1 to O-T5.
+  The human chose H-P5 (a) on 2026-11-21, so the contract is agent-run v1 (`CC_PLUGIN_DEEPDIVE.md` §5, branch
+  `docs/cc-plugin-deepdive` @ `d2300e7`). spec-keeper took the blocked task with a PATCH to `in_progress`, owner
+  `feature-runner`.
+- **Change.** Docs only: a new `DECISIONS.md` entry, "2026-11-21 — TELEM-1: the telemetry ingestion contract is
+  agent-run v1". The task asked for no code. The deep-dive is not on `main`, so this entry is the record a consumer
+  reads.
+- **Branch and commit.** Branch `agent/telem-1-contract-b8024dfd`, one commit. The commit was amended through four gate
+  rounds and is not pushed.
+- **I disagreed with the brief, and said so.** The orchestrator's brief put the opt-in prompt text inside TELEM-2: the
+  per-project setting, the server redaction, and the 90-day blob. architecture-reviewer recommended against that.
+  reviewer, security and data-reviewer each found the blob rules unsettled. The reasons:
+  - CCPLUGIN-4's shared redaction rules do not exist yet;
+  - two implementations of one security rule set is a defect;
+  - the security sign-off belongs where the decoding happens.
+
+  The contract therefore gives the blob to CCPLUGIN-11 (`d31c6020`), with security's decode rules and storage
+  conditions written down as its acceptance. TELEM-2 accepts `prompt.body_gz_b64` and discards it (`prompt_stored:
+  false`).
+- **Gates.** Six gates were spawned concurrently: reviewer, security, data-reviewer, reliability-reviewer,
+  performance-reviewer and architecture-reviewer (the last is listed on the task).
+  - Round 1 (509e34e): all six CHANGES-REQUESTED.
+  - Round 2 (8512178, 970198e, f624dee): fixes verified. New findings on the RUNIDX# pointer and the GSI2 open
+    marker, from data-reviewer and reliability-reviewer, were fixed with an update-first write.
+  - Final edits: d5556fa, then 6e6f55b after the reviewer found an inverted seq comparison in d5556fa.
+  - Every gate re-verified the final DECISIONS.md text at 6e6f55b. All six APPROVED.
+  - Non-blocking nits left as recorded, not edited:
+    - data-reviewer: a pointer-only cancellation of a reopen is "503" in one paragraph and "back to step 1" in
+      another. Both end in a retryable 503.
+    - reliability-reviewer: a run with a missing pointer, reachable only by manual repair, is not covered by
+      reconciliation.
+    - performance-reviewer: the reopen transaction (about 9 WCU) and the worst case under the loop bound (about
+      60 WCU) are not priced in the text.
+- **Session note.** The session-wide limit of 20 concurrent subagents, shared with other lanes, delayed several
+  re-verifies. No gate was skipped.
+- **Follow-ups filed (spec-keeper, epic TELEM):**
+  - `9e76b046`: DECISION, positive agent marker (blocked, for a human);
+  - `45429d8a`: DECISION, whether runs block a project delete (blocked, for a human);
+  - `11847dc6`: copy_backend must carry agent runs or count them as skipped;
+  - `aa548e98`: API Gateway route throttle on the agent-runs routes;
+  - `380c033c`: bounded botocore retry config on the DynamoDB client. This is a hard deploy prerequisite of TELEM-2.
+- **Consumer surface.**
+  - `DECISIONS.md`: new entry, "2026-11-21 — TELEM-1 …".
+  - The task itself: a note recording the contract, posted by spec-keeper.
+  - The HTTP surface ships in TELEM-2, and its `AGENTS_API.md` recipe is recorded there.
+- **Verify.** Docs only, no test run. `scripts/worktree_preflight.sh` exits 0 and the redaction guard is CLEAN.
