@@ -172,6 +172,20 @@ def test_concurrent_starts_have_exactly_one_winner(app, project):
     assert [s.key for s in _call(app, "list_sprints", SLUG, state="active")] == [wins[0].key]
 
 
+@pytest.mark.parametrize("if_match,loser", [(None, "sprint_not_planned"),
+                                             ("1", "VersionConflict")])
+def test_concurrent_starts_of_one_sprint_agree_across_backends(app, project, if_match, loser):
+    """data-reviewer P1-1: racers starting the SAME sprint. The loser must see
+    its sprint moved (412 / sprint_not_planned), never sprint_active_exists
+    naming its own sprint."""
+    _ms(app)
+    _sp(app)
+    out = _race(app, lambda i: app.storage.start_sprint(SLUG, "S1",
+                                                        expected_version=if_match))
+    assert [k for k, _ in out].count("ok") == 1, out
+    assert sorted(k for k, _ in out if k != "ok") == [loser] * (N - 1), out
+
+
 def test_cancel(app, project):
     _ms(app)
     _sp(app)
@@ -271,6 +285,73 @@ def test_close_racing_sprint_creates_never_strands_an_open_sprint(app, project):
     open_sprints = [s for s in _call(app, "list_sprints", SLUG, milestone="M1")
                     if s.state in SP.MILESTONE_BLOCKING_STATES]
     assert not (m.state == "closed" and open_sprints), (m, open_sprints)
+
+
+def _private_dynamo_backend(app):
+    """A NEW adapter on the same table, so a test can wrap one of its methods
+    without touching the shared ``app.storage`` object."""
+    return type(app.storage)(table=app.storage.table_name)
+
+
+@pytest.mark.parametrize("racer", ["create", "retarget"])
+def test_dynamo_close_loses_to_a_sprint_that_lands_after_its_read(app, project, racer):
+    """reviewer P2-1, deterministic: a sprint created (or retargeted onto M1)
+    between the close's sprint query and its write must make the close fail
+    its sprint_epoch condition and re-read into milestone_has_open_sprints."""
+    if app._backend != "dynamodb":
+        pytest.skip("DynamoDB condition path (Postgres serialises on row locks)")
+    _ms(app)
+    _ms(app, "M2")
+    if racer == "retarget":
+        _sp(app, "S0", milestone="M2")
+    closer = _private_dynamo_backend(app)
+    real = closer._milestone_has_open_sprints
+    fired = []
+
+    def interleave(slug, pid, mkey):
+        result = real(slug, pid, mkey)
+        if not fired:
+            fired.append(1)
+            with app.app_context():
+                if racer == "create":
+                    _sp(app, "LATE")
+                else:
+                    app.storage.update_sprint(SLUG, "S0", {"milestone": "M1"})
+        return result
+    closer._milestone_has_open_sprints = interleave
+    with app.app_context():
+        with pytest.raises(SP.SprintConflict) as ei:
+            closer.update_milestone(SLUG, "M1", {"state": "closed"})
+    assert _code(ei) == "milestone_has_open_sprints" and fired
+    assert _call(app, "get_milestone", SLUG, "M1").state == "open"
+
+
+@pytest.mark.parametrize("if_match,want", [("1", "VersionConflict"),
+                                            (None, "sprint_not_planned")])
+def test_dynamo_start_that_read_before_a_racer_committed(app, project, if_match, want):
+    """reliability P1, deterministic: B reads S1 at v1, A starts S1, then B's
+    transaction fails on BOTH items. B must re-read into 412 /
+    sprint_not_planned, as Postgres answers after its row lock."""
+    if app._backend != "dynamodb":
+        pytest.skip("DynamoDB condition path (Postgres serialises on row locks)")
+    _ms(app)
+    _sp(app)
+    b = _private_dynamo_backend(app)
+    real = b._sprint_item
+    fired = []
+
+    def stale_then_real(slug, pid, ident):
+        it = real(slug, pid, ident)
+        if not fired:
+            fired.append(1)
+            with app.app_context():
+                app.storage.start_sprint(SLUG, "S1")
+        return it
+    b._sprint_item = stale_then_real
+    with app.app_context():
+        with pytest.raises((SP.SprintConflict, VersionConflict)) as ei:
+            b.start_sprint(SLUG, "S1", expected_version=if_match)
+    assert (getattr(ei.value, "code", None) or type(ei.value).__name__) == want
 
 
 # --------------------------------------------------------------------------- #

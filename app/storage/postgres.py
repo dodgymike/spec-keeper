@@ -3512,6 +3512,13 @@ class PostgresBackend:
                               actor_label: str | None = None) -> SprintDTO:
         try:
             project = self._project(T.require_slug(slug))
+            existing = db.session.execute(
+                sa.select(Sprint).where(Sprint.project_id == project.id,
+                                        Sprint.kind == SP.KIND_BACKLOG)).scalar_one_or_none()
+            if existing is not None:   # the common case: no insert, no id burnt
+                dto = self._sprint_dto(existing, None)
+                db.session.commit()
+                return dto
             now = utcnow()
             # Any unique conflict (the key, or the one-backlog index) means a
             # backlog already exists: read it back.

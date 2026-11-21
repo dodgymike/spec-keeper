@@ -6245,10 +6245,11 @@ class DynamoBackend:
                 codes = self._txn_codes(exc)
                 if codes[:1] == [_CCF]:
                     raise NotFound(f"Project '{slug}' not found.") from None
-                if len(codes) > 2 and codes[2] == _CCF:
-                    raise SP.duplicate(clean["key"]) from None
+                # Milestone first, as Postgres checks it before the insert.
                 if len(codes) > 1 and codes[1] == _CCF:
                     continue  # the milestone moved: re-read gives 404 / closed
+                if len(codes) > 2 and codes[2] == _CCF:
+                    raise SP.duplicate(clean["key"]) from None
                 if self._transient(codes) and attempt + 1 < self._SPRINT_ATTEMPTS:
                     _txn_backoff(attempt)
                     continue
@@ -6391,7 +6392,10 @@ class DynamoBackend:
                 "ExpressionAttributeValues": {":pid": _ser.serialize(pid)}}}
 
             def on_fail(codes):
-                if len(codes) > 1 and codes[1] == _CCF:
+                # Only when the sprint's OWN condition held: if it failed too,
+                # this sprint moved (likely started by a racer), so re-read and
+                # answer 412 / sprint_not_planned exactly as Postgres does.
+                if len(codes) > 1 and codes[1] == _CCF and codes[0] != _CCF:
                     g = self._get(K.pk(slug), K.sprint_active_sk(), consistent=True)
                     raise SP.active_exists((g or {}).get("sprint_key"))
             return ({"state": SP.ACTIVE}, [guard],

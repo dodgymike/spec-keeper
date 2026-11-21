@@ -1166,6 +1166,8 @@ Stored on both backends since SPRINT-3; **no HTTP route yet** (SPRINT-4). What i
 - States: `planned → active` (start) and `planned → cancelled` (cancel); `active → closing → closed` arrives with
   SPRINT-9. Nothing flips on dates. **At most one `active` or `closing` iteration per project**, also under a race:
   the loser gets **409** `sprint_active_exists` naming the active sprint.
+  "The current sprint" is the `kind: "iteration"` one in `active`/`closing`; filtering on `state: "active"` alone also
+  returns the backlog.
 - `name`/`goal` change any time; dates only while `planned` or `active` (else **409** `sprint_not_open`); the milestone
   only while `planned` (**409** `sprint_not_planned`). A sprint cannot target a closed milestone (**409**
   `milestone_closed`), and **a milestone cannot be closed while a planned, active or closing sprint targets it**
