@@ -12164,3 +12164,35 @@ recipes.
   and `VITE_PORTAL_BRAND`. Under the existing "### Human sign-in (UI-7 / AUTH-5 / HA-4)", added the paragraph
   "**Clients sign in to the portal (PORTAL-4).**". Added a "### Client portal (PORTAL-4)" section before the existing
   "### Coordination view (LOCK-9)". Also `ui/.env.example` (the two knobs).
+
+## 2026-11-21 — feature-runner: PORTAL-5 client portal hours-and-costs shell (b7dd07f1), NOT completed
+
+- **Task:** PORTAL-5 (`b7dd07f1-879e-4e27-a42a-5908329f5359`), the portal UI billing view. Branch
+  `agent/portal-5-billing-view-b7dd07f1`, worktree `/mnt/sdb4/claude-tmp/worktrees/portal-ui-5`, stacked on PORTAL-4
+  (merged in at `de1521c`). Commits `7c620d1` (shell) and `0550301` (gate fixes). UI only. Not merged, not deployed.
+- **Status: left `blocked`, deliberately.** Its server dependency PORTAL-3 (portal billing summary,
+  `c63761a0-deb1-4d9c-9b44-bd4a9fb95881`) is blocked with no owner, so under the lane rule ("flip to todo only once its
+  server dependency is on its way") it was not flipped. The acceptance ("the client sees enabled hours and amounts")
+  cannot be met without PORTAL-3, so the task is not completed. spec-keeper updated its status_note and noted the
+  shell on the task.
+- **What it does:** `/portal/projects/:slug/billing` reads through one seam, `BillingSource` (`ui/src/portal/billing.ts`).
+  The default `unboundBillingSource` answers "not shared" with no request, so today nothing of hours or money renders,
+  and the project page has no billing link. `toBillingSummary` is an allow-list for an ASSUMED PORTAL-3 shape: not
+  shared unless `hours_enabled` is true; amounts only with `amounts_enabled` and a valid ISO currency; rates, people
+  and `epic_key` dropped; task ids normalised then checked as UUIDs; repeats deduped; amounts at most 12+3 digits. The
+  project loads first, so an unknown project is the usual not-found.
+- **Tests:** in `ui/`, `npx vitest run` passes 51 files and **928 tests**. `npx tsc --noEmit` is clean and
+  `npm run build` is OK. Browser: `PORTAL5=1` runs of the PORTAL-4 harness (`/mnt/sdb4/claude-tmp/portal-ui-browser`,
+  now per-run build dir and ports, with path-targeted fault injection) gave **89/89**. Only the not-shared state can
+  render in a browser today; the shared states are covered by SSR tests.
+- **Gates** (each re-verified `0550301`): **reviewer** APPROVE (`7c620d1`, `0550301`); **security** APPROVE (`7c620d1`,
+  `0550301`); **ui-reviewer** CHANGES-REQUESTED on `7c620d1` (three copy P1s: a promise to turn billing on, the lede
+  naming rates, an empty-table message contradicting a non-zero total), fixed in `0550301`, then **APPROVE**.
+  Implementer, test-engineer and documentation were done by feature-runner; no storage change, so no data-reviewer or
+  reliability-reviewer.
+- **Follow-ups:** ui-reviewer nits (accent focus ring on the table wrapper; drop the table's `aria-labelledby`; format
+  the "0.1" by locale); a `Set` for the task-id dedupe; and the PORTAL-3 contract asks in `ui/README.md` (round on the
+  server, totals equal the sum of rows, every task row has a public id, the same answer for "off" and "no permission",
+  a 404 resolves to not-shared).
+- **Consumer surface:** `ui/README.md`, in the existing "### Client portal (PORTAL-4)" section: added the route-table row
+  "`/portal/projects/:slug/billing`" and the paragraph "**Hours and costs (PORTAL-5).**" with the binding recipe.
