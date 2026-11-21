@@ -132,6 +132,9 @@ def test_hook_injects_into_a_json_object_on_a_write(app):
         {"code": "demo_code", "field": "f", "phase": "advisory",
          "enforce_after": None, "message": "m"}]}
     assert int(resp.headers["Content-Length"]) == len(resp.get_data())
+    # Byte-identical formatting to an ordinary response (compact, newline).
+    assert resp.get_data() == app.json.response(json.loads(resp.get_data())).get_data()
+    assert b'", "' not in resp.get_data() and resp.get_data().endswith(b"\n")
 
 
 @pytest.mark.parametrize("method", ["GET", "HEAD", "OPTIONS"])
@@ -172,6 +175,9 @@ def test_add_dedupes_validates_and_logs(app, caplog):
             A.add("one", message="m", field="b")
             A.add("Bad\r\nX-Evil: 1", message="m")          # dropped, never raises
             A.add("two", message="m", phase="enforced")      # unknown phase: dropped
+            A.add("three", message="m", field="a\r\nX: y")    # bad field: dropped
+            A.add("four\n", message="m")                       # `$` before \n: dropped
+            A.add("five", message="m", field="f\n")            # likewise
             got = A.current()
             resp = A.apply(jsonify({}))
     assert [(e["code"], e["field"]) for e in got] == [("one", "a"), ("one", "b")]
@@ -181,6 +187,20 @@ def test_add_dedupes_validates_and_logs(app, caplog):
     assert lines == [{"advisory": "one", "field": "a", "phase": "advisory",
                       "project": "demo"},
                      {"advisory": "one", "field": "b", "phase": "advisory"}]
+
+
+def test_info_line_names_the_routes_project(app, client, project, caplog):
+    """The readiness signal (SPRINTS_DEEPDIVE §7.4) is per project: the INFO
+    line carries the route's slug without the producer passing it."""
+    with caplog.at_level(logging.INFO, logger="app.advisories"):
+        with app.test_request_context(f"/api/v1/projects/{project}/tasks", method="POST"):
+            from flask import request
+            request.view_args = {"slug": project}
+            A.add("one", message="m")
+    (line,) = [json.loads(r.getMessage()) for r in caplog.records
+               if r.name == "app.advisories"]
+    assert line == {"advisory": "one", "field": None, "phase": "advisory",
+                    "project": project}
     assert all("Evil" not in r.getMessage() or r.levelno >= logging.ERROR
                for r in caplog.records)
 

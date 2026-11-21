@@ -1151,9 +1151,11 @@ for adv in json.loads(body).get("advisories", []):   # absent when there is noth
   `scripts/agent_token.authorized_request` returns `(status, body)` and drops headers, which is why the body is
   primary. The header is **not** in the CORS expose list; browser code reads the body.
 - **Codes today:** `reopen_without_flag` on `POST .../tasks/{id}/status` (see "Status keywords"). New codes are added
-  beside the endpoint that emits them; ignore a code you do not know rather than fail.
-- A retried write that did nothing new (an idempotency replay) may come back without the advisory its first attempt
-  carried; act on the first one you see.
+  beside the endpoint that emits them; ignore a code you do not know, and any key inside an entry you do not know,
+  rather than fail.
+- A re-sent write whose first attempt already landed (a timeout retry, or an `Idempotency-Key` replay) comes back
+  **without** the advisory, because this request changed nothing; the server log still recorded the first one. So an
+  advisory is a hint to fix your caller, never a record you can rely on receiving.
 
 ### Projects and epics — no version, `If-Match` ignored
 

@@ -5,7 +5,7 @@ on behaviour that is going to change (a flag that will become required, a field
 that will be enforced). It is the client-visible half of a staged rollout: the
 server warns first, then enforces, and agents learn before the 4xx arrives.
 
-Contract (``AGENTS_API.md`` → "Response conventions: advisories"):
+Contract (``AGENTS_API.md`` → "Advisories on successful writes"):
 
 * **Body (authoritative).** A successful (2xx) ``POST``/``PUT``/``PATCH``/
   ``DELETE`` whose JSON body is an object gains a top-level ``advisories``
@@ -25,6 +25,26 @@ Contract (``AGENTS_API.md`` → "Response conventions: advisories"):
 
 Codes emitted today: ``reopen_without_flag`` (BOARDUI-5 step 1, from
 ``app/storage/reopen.py``). ``sprint_missing`` arrives with SPRINT-12.
+
+Rules for producers (read before adding a code):
+
+* Call :func:`add` only once the write has COMMITTED, and on an
+  ``Idempotency-Key`` route only once you know this request won (a loser
+  returns the winner's replayed body, which must not gain the loser's
+  advisory). A replayed response never carries advisories.
+* Storage may call it only for a fact that exists only after the commit,
+  inside the adapter (``reopen`` needs the committed pre-image). A POLICY
+  advisory (e.g. ``sprint_missing``) is decided in the blueprint from the
+  returned DTO, never in both adapters (a parity risk).
+* ``code``, ``field``, ``message`` and ``enforce_after`` are SERVER text:
+  never build any of them from request data (they are reflected into the
+  body). ``field`` is checked against the code pattern. ``log_fields`` must
+  never carry a username, e-mail or token (log the opaque ``caller_sub``).
+* Every route that can emit a code must document ``advisories`` on its
+  response schema (``schemas._advisories_out``).
+* The INFO line is ``{"advisory": <code>, "field", "phase", "project", ...}``;
+  ``project`` is the route's ``slug`` when there is one. A producer that has
+  its own structured line passes ``log=False``.
 
 The collector is per REQUEST (``request.environ``), never ``flask.g``: a test
 that holds an app context across requests would otherwise leak one request's
@@ -62,6 +82,18 @@ def _bucket():
         return None
 
 
+def _route_slug() -> str | None:
+    """The current route's ``slug`` path argument, or ``None``."""
+    try:
+        from flask import has_request_context, request
+        if not has_request_context():
+            return None
+        slug = (request.view_args or {}).get("slug")
+        return str(slug)[:64] if slug else None
+    except Exception:  # noqa: BLE001 - telemetry only
+        return None
+
+
 def add(code: str, *, message: str, field: str | None = None,
         phase: str = "advisory", enforce_after: str | None = None,
         log: bool = True, **log_fields) -> None:
@@ -72,10 +104,12 @@ def add(code: str, *, message: str, field: str | None = None,
     (never into the response). Never raises: an advisory is telemetry about a
     write that has already committed, and must not turn it into a 500."""
     try:
-        if not _CODE_RE.match(code or ""):
+        if not _CODE_RE.fullmatch(code or ""):
             raise ValueError(f"invalid advisory code {code!r}")
         if phase not in PHASES:
             raise ValueError(f"invalid advisory phase {phase!r}")
+        if field is not None and not _CODE_RE.fullmatch(field):
+            raise ValueError(f"invalid advisory field {field!r}")
         entry = {"code": code, "field": field, "phase": phase,
                  "enforce_after": enforce_after, "message": str(message)}
         bucket = _bucket()
@@ -85,6 +119,9 @@ def add(code: str, *, message: str, field: str | None = None,
             bucket.append(entry)
         if log:
             record = {"advisory": code, "field": field, "phase": phase}
+            slug = _route_slug()
+            if slug is not None:
+                record["project"] = slug
             record.update({k: v for k, v in log_fields.items() if v is not None})
             _log.info("%s", json.dumps(record, default=str))
     except Exception:  # noqa: BLE001 - lose an advisory, never a write
@@ -120,7 +157,9 @@ def apply(response):
         if not isinstance(body, dict) or "advisories" in body:
             return response
         body["advisories"] = [dict(e) for e in items]
-        response.set_data(current_app.json.dumps(body) + "\n")
+        # The provider's own response() keeps the compact separators and the
+        # trailing newline of every other JSON response: only the key differs.
+        response.set_data(current_app.json.response(body).get_data())
     except Exception:  # noqa: BLE001 - the write already committed
         try:
             _log.exception("advisory injection failed")

@@ -4595,3 +4595,23 @@ Sharpens `BOARDS_DEEPDIVE.md` §8.2.
   judged both this and not reusing `useRateAccess` correct.
 - **Not a person.** Reports, like timers, need a `spec-humans` person; the page reads the shared timer state before
   calling a project 404 "not a member", so a person not yet switched on is told that, not that they are an agent.
+
+## 2026-11-21 — SPRINT-1: advisories are injected by one app-level hook; reopen keeps its WARNING as its only log line (task 0da523bd-9ca6-4f88-ab97-cdd3cf4b3195)
+
+- **Context.** SPRINTS_DEEPDIVE §7.1 wants a machine-readable advisory on successful writes, body-authoritative
+  because `scripts/agent_token.authorized_request` drops headers (L2), and BOARDUI-5's `reopen_without_flag` routed
+  through it (L3).
+- **Decision 1: one `after_request` hook** (`app/advisories.py:apply`) injects `advisories` into any 2xx
+  POST/PUT/PATCH/DELETE JSON-object body and sets `X-Spec-Advisory`; producers call `advisories.add()`. The collector
+  lives in `request.environ`, not `flask.g` (a held app context would leak `g` across requests). Rejected: a
+  marshmallow field filled per schema, which would make every schema re-implement "absent when empty, never on GET".
+  OpenAPI: `AdvisoryOut` plus a doc-only `TaskOut.advisories` (excluded from `TaskListOut`); every route that later
+  emits a code must add `_advisories_out()` to its response schema (SPRINT-12: `EpicOut`).
+- **Decision 2: `reopen_without_flag` passes `log=False`.** The task text asks for one INFO line per advisory; the
+  existing `{"status_event":"reopen_without_flag"}` WARNING already is that event's structured line, and a second
+  line would double-count it. architecture-reviewer and reviewer agreed.
+- **Decision 3: the generic INFO line is `{"advisory": <code>, "field", "phase", "project", ...}`**, not §7.1's
+  `sprint_advisory`. SPRINT-12 must either emit its own `sprint_advisory` line with `log=False`, or SPRINT-21's metric
+  filter keys on `$.advisory` — to be settled in SPRINT-12 (architecture-reviewer P2-4).
+- **Decision 4: the header is NOT added to the CORS expose list** (`app/config.py`, `infra/terraform/apigw.tf`
+  untouched): the dashboard reads the body (L4).
