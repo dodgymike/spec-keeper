@@ -19,6 +19,7 @@ from .storage.errors import (
     LockNotHeld,
     NotFound,
     NotPermitted,
+    ReportTooLarge,
     TimerRunning,
     VersionConflict,
 )
@@ -84,6 +85,7 @@ def create_app(config_object: type = Config) -> Flask:
     from .blueprints.signup import blp as signup_blp  # HA-7
     from .blueprints.tasks import blp as tasks_blp
     from .blueprints.timers import blp as timers_blp  # TIME-4
+    from .blueprints.reports import blp as reports_blp  # BILLING-5
 
     api.register_blueprint(projects_blp)
     api.register_blueprint(agents_blp)
@@ -103,6 +105,7 @@ def create_app(config_object: type = Config) -> Flask:
     api.register_blueprint(jira_config_blp)  # JIRA-5
     api.register_blueprint(jira_sync_retry_blp)  # JIRA-11
     api.register_blueprint(timers_blp)  # TIME-4 timers + time entries (own-time guard)
+    api.register_blueprint(reports_blp)  # BILLING-5 reports (own-time guard; money by billing)
 
     _register_cli(app)
     return app
@@ -519,6 +522,18 @@ def _register_error_handlers(app: Flask) -> None:
         return jsonify(body), 409
 
     app.register_error_handler(TimerRunning, _timer_running)
+
+    def _report_too_large(err):
+        """BILLING-4/5: ``422 code=report_too_large``. The generic ``InvalidInput``
+        handler puts the numeric status in ``code``, which would drop the
+        discriminator; this subclass handler (Flask picks the most specific on
+        the MRO) keeps it, as ``_lock_conflict`` does for ``lock_held``. A
+        report too large to read or return is refused, never truncated."""
+        return jsonify(code=err.code,
+                       status=HTTP_STATUS_CODES.get(422, "Unprocessable Entity"),
+                       message=str(err)), 422
+
+    app.register_error_handler(ReportTooLarge, _report_too_large)
 
     def _too_large(err):  # PORT-6: oversize import body -> a useful 413, not 500.
         limit = app.config.get("MAX_CONTENT_LENGTH")
