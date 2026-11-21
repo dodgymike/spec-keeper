@@ -274,7 +274,11 @@ backends — this is an internal refactor, not a contract change. Design:
 The DynamoDB adapter reads its own settings straight from `os.environ` (not `app/config.py`):
 `DYNAMODB_TABLE`, `DYNAMODB_ENDPOINT_URL` (point this at DynamoDB Local for dev/test),
 `AWS_REGION`, and standard AWS credential env vars. This keeps `STORAGE_BACKEND=dynamodb`
-a drop-in choice with zero effect on the default Postgres path.
+a drop-in choice with zero effect on the default Postgres path. Its boto3 client uses
+explicit limits rather than botocore's defaults (8c8c563d): a 2 s connect timeout, a 5 s read
+timeout and `standard` retry mode with 3 attempts in all, so one hung DynamoDB call fails with
+the retry-safe 503 in seconds instead of holding the 15 s API Lambda until it times out. They
+are constants in `app/storage/dynamo.py`, not environment variables.
 
 Key tables: `projects`, `agents` (project-scoped), `epics`, `tasks` (status enum, priority,
 component, `owner`, `version`, lease, `section`, `jira_issue_key`, `jira_sync_error`), `tags`,

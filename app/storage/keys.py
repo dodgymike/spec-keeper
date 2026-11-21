@@ -8,6 +8,33 @@ mirrors ``infra/terraform/dynamodb.tf``.
 Conventions
 -----------
 * Every item for a project lives under partition ``P#<slug>``.
+  ``delete_project`` removes that partition and nothing else, so ANY item stored
+  outside it that names a project (its slug or public_id) must either be removed
+  by ``delete_project`` too or be harmless to a later project on the same slug
+  (a42fe447). Today's such items, and how each is handled:
+
+  - the running-timer sentinel ``PRINCIPAL#<sub>/TIMER`` (names a time entry):
+    ``delete_project`` drops it right after the batch that deleted its entry
+    (TIME-3). One left by a crash in between is stale, and the person's next
+    start replaces it (``_sentinel_state``), so it never blocks a timer;
+  - the folder layout ``PRINCIPAL#<sub>/PROJECT_FOLDERS`` (stores SLUGS): kept;
+    readers filter it to the slugs the caller can see now
+    (``app/blueprints/me.py:_filtered``), so it never reveals a project and a
+    deleted one drops out. A slug re-created before the owner's next save,
+    and visible to them, does reappear in the old folder: a layout quirk, not
+    an access path (82d52534, open);
+  - a client's ``attached_slugs`` set on ``CLIENT#<id>/META``: never shrunk by
+    design (the currency fence, 8f18886d); readers confirm each slug by
+    consistent reads of META and ``PCLIENT#<id>`` with matching
+    ``project_public_id``, both in the project partition, which go with it;
+  - agent-enrollment tokens (their own table, not this one) are not revoked by
+    a delete, but each is bound to the project's ``public_id`` at mint (legacy
+    rows by ``created_at``, failing closed), and preview and redeem refuse once
+    the slug names another project, so a re-created slug cannot be joined
+    (e11815c0).
+
+  A new item kind outside ``P#<slug>`` that names a project needs an entry here
+  and either a step in ``delete_project`` or the reason it is harmless.
 * A task's children (notes/commits/relations) share the ``TASK#<pubid>`` SK
   prefix so one ``Query begins_with`` returns the task + its children.
 * ``<ts>`` is an ISO-8601 UTC timestamp (lexicographically sortable).

@@ -789,11 +789,12 @@ def test_start_racing_a_terminal_status_change(app, client, project):
         assert type(other) is Conflict or other.is_new, out
 
 
-def test_entry_started_after_the_sweep_snapshot_keeps_its_sentinel(app, client, project,
-                                                                  monkeypatch):
-    """Reliability re-verify: a start landing between delete_project's
-    snapshot read and its running-entries read is not deleted by that sweep,
-    so its sentinel must survive it too (H9)."""
+def test_timer_start_racing_delete_is_refused_and_holds_no_sentinel(app, client, project,
+                                                                    monkeypatch):
+    """Reliability re-verify, then f59957e9: a start racing delete_project's
+    sweep used to land after the snapshot, so the sweep had to keep its
+    sentinel. Now the delete marks META first, so that start is refused (404)
+    and holds no sentinel; the delete finishes in one call and leaves none."""
     if app._backend != "dynamodb":
         pytest.skip("Postgres deletes a project in one transaction")
     import app.storage.dynamo as dyn
@@ -801,22 +802,88 @@ def test_entry_started_after_the_sweep_snapshot_keeps_its_sentinel(app, client, 
     first = _start(app, task, sub)          # gives the sweep a TE# to read
     _call(app, "stop_timer", SLUG, first.public_id, principal_sub=sub)
     late = {}
-    real = dyn.DynamoBackend._project_running_entries
+    real = app.storage._has_children
 
-    def racing(self, pk):
+    def racing(pk):
         if not late:
-            late["e"] = _start(app, task, sub)   # lands after the snapshot
-        return real(self, pk)
+            with pytest.raises(NotFound):
+                _start(app, task, sub)       # the delete has marked META
+            late["refused"] = True
+        return real(pk)
 
-    monkeypatch.setattr(dyn.DynamoBackend, "_project_running_entries", racing)
-    # Sweep 0 runs to completion (including the sentinel drop); sweep 1 sees
-    # the late entry still there and stops with a 503 before touching it.
+    monkeypatch.setitem(vars(app.storage), "_has_children", racing)
+    monkeypatch.setattr(dyn, "_DELETE_PROJECT_MAX_SWEEPS", 2)
+    assert client.delete(f"/api/v1/projects/{SLUG}").status_code == 204
+    assert late == {"refused": True}
+    assert _raw_items(app, K.timer_pk(sub)) == []
+
+
+def test_entry_started_after_the_sweep_snapshot_keeps_its_sentinel(app, client, project,
+                                                                  monkeypatch):
+    """Reliability re-verify (H9), kept as defence in depth (reviewer P2-2): a
+    running entry and its sentinel that reach the partition after the page of
+    entries being deleted was read (written here straight to DynamoDB, past the
+    META guard) are not in that page, so its sentinel must not be dropped."""
+    if app._backend != "dynamodb":
+        pytest.skip("Postgres deletes a project in one transaction")
+    import app.storage.dynamo as dyn
+    task, sub = _task(client), _sub()
+    first = _start(app, task, sub)          # gives the sweep a TE# to read
+    _call(app, "stop_timer", SLUG, first.public_id, principal_sub=sub)
+    st = app.storage
+    late = {}
+    real_children = st._has_children
+    real = st._batch_delete
+    real_send = st._client.transact_write_items
+
+    def build(pk):
+        if not late:
+            # Build a real start's transaction while its task still exists.
+            def capture(**kw2):
+                late["items"] = kw2["TransactItems"]
+                raise _Captured
+            monkeypatch.setitem(vars(st._client), "transact_write_items", capture)
+            try:
+                with pytest.raises(_Captured):
+                    _start(app, task, sub)
+            finally:
+                monkeypatch.delitem(vars(st._client), "transact_write_items")
+        return real_children(pk)
+
+    def racing(slug, pid, pk, sks, *a, **kw):
+        if "items" in late and any(sk.startswith("TE#") for sk in sks):
+            # Send it with no guard after this TE# page was read, before it is
+            # deleted: the new entry is not in the page.
+            # Only the entry and its sentinel, unconditionally: the task the
+            # start checked is already gone by now.
+            items = []
+            for x in late.pop("items"):
+                (op, body), = x.items()
+                key = body.get("Item") or body.get("Key")
+                if op == "Put" and (key["SK"]["S"].startswith("TE#")
+                                    or key["PK"]["S"].startswith("PRINCIPAL#")):
+                    items.append({"Put": {"TableName": body["TableName"],
+                                          "Item": body["Item"]}})
+            assert len(items) == 2, late
+            real_send(TransactItems=items)
+            late["sent"] = True
+        return real(slug, pid, pk, sks, *a, **kw)
+
+    monkeypatch.setitem(vars(st), "_has_children", build)
+    monkeypatch.setitem(vars(st), "_batch_delete", racing)
     monkeypatch.setattr(dyn, "_DELETE_PROJECT_MAX_SWEEPS", 2)
     assert client.delete(f"/api/v1/projects/{SLUG}").status_code == 503
-    entry = _raw_items(app, K.pk(SLUG), K.time_entry_sk(late["e"].public_id))
-    assert entry and not entry[0].get("ended_at")
+    monkeypatch.delitem(vars(st), "_batch_delete")
+    monkeypatch.delitem(vars(st), "_has_children")
+    assert late.get("sent")
     sent = _raw_items(app, K.timer_pk(sub))
-    assert sent and sent[0]["entry_id"] == late["e"].public_id
+    assert sent, "the sentinel of an entry outside the snapshot was dropped"
+    entry = _raw_items(app, K.pk(SLUG), K.time_entry_sk(sent[0]["entry_id"]))
+    assert entry and not entry[0].get("ended_at")
     monkeypatch.setattr(dyn, "_DELETE_PROJECT_MAX_SWEEPS", 5)
     assert client.delete(f"/api/v1/projects/{SLUG}").status_code == 204
     assert _raw_items(app, K.timer_pk(sub)) == []
+
+
+class _Captured(Exception):
+    pass

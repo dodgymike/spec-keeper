@@ -687,7 +687,10 @@ def import_doc(project_id: int, doc: dict) -> dict:
         ekey = pe.get("key")
         if not ekey:
             continue
-        epic = existing_epics.get(ekey)
+        # f59957e9 (data-reviewer, parity): a key repeated in the document is
+        # an update of the epic this import just created (last write wins),
+        # as on DynamoDB, never a second row (an uncaught IntegrityError).
+        epic = epics_by_key.get(ekey)
         if epic is None:
             # Epics dedup on (project, key), NOT public_id, so a fresh public_id
             # is minted here — preserving the payload's would collide across

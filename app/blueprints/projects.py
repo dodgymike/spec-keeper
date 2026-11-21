@@ -122,14 +122,16 @@ class ProjectItem(MethodView):
     @blp.alt_response(503, description=(
         "Retry-safe: repeat the DELETE until 204 or 404. DynamoDB: the batched "
         "delete stopped part-way (time budget or a storage error); the project "
-        "still exists with some contents gone. Postgres: blocked by concurrent "
-        "writes (a deadlock or a lock wait over 5 s); nothing was deleted."))
+        "still exists with some contents gone, and every write that would add to "
+        "it is 404 (a timer stop and in-place updates of existing items still "
+        "work) until a repeated DELETE finishes it (f59957e9). Postgres: "
+        "blocked by concurrent writes (a deadlock or a lock wait over 5 s); "
+        "nothing was deleted."))
     @blp.alt_response(403, description=(
         "c3cd9384: the project has audit-log entries and the caller is not a "
         "human (spec-humans) with billing on it. Admin agents and admins without "
-        "billing are refused; nothing was deleted (on DynamoDB, an entry written "
-        "during the delete can stop it part-way: the project and every audit "
-        "entry remain)."))
+        "billing are refused; nothing was deleted (on DynamoDB an audited write "
+        "cannot land once the delete has started: it is 404)."))
     def delete(self, slug):
         """Delete a project and everything it owns.
 
