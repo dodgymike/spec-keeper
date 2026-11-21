@@ -4284,6 +4284,53 @@ reliability-reviewer.
   exception type. The run carries on, then exits non-zero. Its count can include a racing stop at the cap.
 - **Deferred:** an exact running-entry enumeration plus a closed-by-this-call result (083c77c9, after CLIENT-4);
   the same rollback and type-only echo for `reap-locks` (6dc12d62).
+## 2026-11-20 — BILLING-2: rates are insert-only rows, each with its own audit entry; the DynamoDB key ends in created_at and the rate id (task 17cad3b9-fb94-40c0-9bac-8e307222272d)
+
+Storage only (`rates`, revision `n8rates`, reservation `migration` = 8); the routes are BILLING-3. Sharpens
+`BOARDS_DEEPDIVE.md` §8.1 and §10 under decisions H6, H7 and H8. Shared rules: `app/storage/rates.py`. Contract: the
+"rates (BILLING-2)" block in `app/storage/base.py`.
+
+- **A rate is its own audited entity, and it is immutable.** `audit_log.entity_id` is the rate's `public_id`, and the
+  action is always `create` with an allow-listed `after` snapshot (`rates.snapshot`). A change is a new row, so each
+  row has exactly one entry and needs no `version`. A scope's history is its rate rows (`list_rates`), so no by-type
+  audit read was added (ACCESS-2 obligation 5; follow-up 1935b113 stays open for paging). The snapshot uses an explicit
+  allow-list, which is what a01a5866 asks of every entity. a01a5866 is still open for the general enforcement.
+- **Effective-dated, not retroactive.** `effective_from` defaults to the write's own time. An explicit earlier value
+  is a back-dated correction: it is allowed, and its audit entry records it. The rate in force at T is the newest
+  `effective_from <= T`. Ties go to the newest `(created_at, public_id)`, so a correction at the same instant wins and
+  the wrong row stays in the history.
+- **DynamoDB key: `RATE#<scope_type>#<scope_id>#<kind>#<effective_from>#<created_at>#<rate_id>`.** The design
+  sketch ended at `effective_from`, which would make a same-instant correction overwrite the row it corrects. "In
+  force at T" is one ConsistentRead reverse `SK BETWEEN` read per scope (`keys.rate_series_upto`), in the same order
+  as the Postgres `ORDER BY effective_from DESC, created_at DESC, public_id DESC LIMIT 1`. No GSI. Project, epic and
+  task rates live under `P#<slug>`. Client rates live under `CLIENT#<id>`. History is sorted in Python
+  (`rates.sort_rows`), so a Postgres collation cannot reorder it.
+- **Scope ids are `public_id`s for all four scopes**, epics included. They are uuids, so they are safe as key
+  segments, and a re-created epic with the same key does not inherit its predecessor's rates. A `ReportTupleDTO`
+  carries `epic_key`, so BILLING-5 maps it with one `list_epics`. `scope_id` is not an FK: a rate outlives a deleted
+  task or epic on both backends, which keeps a deleted task's time priceable.
+- **The currency check is validation at write time, not an invariant.** A rate's currency must equal its scope's
+  effective client's currency (CLIENT-4), otherwise 422. A scope with no effective client is 422. The read is not
+  pinned in the write: a later override or client currency change reaches the same mismatched state without any
+  race, so pinning would protect nothing. Pricing (BILLING-5) must re-check each rate's currency against the priced
+  work's client.
+- **Resolution is "most specific scope that has a rate".** A task rate of 0 still beats a project rate. `None` means
+  no rate anywhere in the chain: 0 for `status:<s>` and `agent` (H7, H8). The caller supplies the chain (task, epic,
+  effective client). A `client_id` not attached to the project is `InvalidInput` (`rates.RATE_CLIENT_NOT_ATTACHED`,
+  security gate P2), so one project's pricing never reads another client's rates; nothing checks that the task or
+  epic still exists. The first hit wins even if its currency is not the priced work's client's: whether to fall
+  through instead is an open H7 question for a human.
+- **Append-only, enforced where each backend can.** Neither adapter has an update or delete method. Postgres has a
+  `trg_rates_append_only` trigger, the same rule as `audit_log`'s: only the project cascade may delete a row. On
+  DynamoDB the backstop is `attribute_not_exists(PK)` plus code review. A project delete takes its rates on both
+  backends (`RATE#` is in the rank-1 sweep, before `AUDIT#`). Because rates are audited, that delete needs a human
+  with billing (c3cd9384). Client rates stay, since clients are never deleted.
+- **Not in export, import or `copy_backend`.** Money must not go there (4410e910). Moving rates between backends is a
+  follow-up.
+- **Money marker.** `schemas.RateOut` is a `BillingGatedSchema` with `rate_kind`, `amount_minor_per_hour` and
+  `currency` marked. BILLING-3 obligations: the route goes behind `require_project_billing`. A client-scope route needs
+  billing on every project the client is attached to. Any `Idempotency-Key` replay body is dumped through
+  `idempotency.withhold_money` (b25d80dc). A create is not idempotent at the storage layer.
 
 ## 2026-11-20 — 6f8752fc: an explicit client override, or a create under another client's epic, needs billing
 

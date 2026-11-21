@@ -425,6 +425,64 @@ def audit_prefix() -> str:
     return "AUDIT#"
 
 
+# Rates (BILLING-2; BOARDS_DEEPDIVE.md §8.1, §10). Insert-only, effective-dated.
+# A rate lives in the partition of its owner -- ``P#<slug>`` for a project,
+# epic or task rate, ``CLIENT#<id>`` for a client rate -- at
+#   ``SK=RATE#<scope_type>#<scope_id>#<rate_kind>#<effective_from>#<created_at>#<public_id>``.
+# "The rate in force for (scope, kind) at T" is ONE reverse range read:
+# ``SK BETWEEN rate_series_prefix(...) AND rate_series_upto(..., T)``,
+# ``ScanIndexForward=False``, first item -- the newest ``effective_from <= T``,
+# ties broken by the newest ``created_at`` then ``public_id``, exactly the
+# Postgres ``ORDER BY effective_from DESC, created_at DESC, public_id DESC``.
+# The design sketch's ``...#<effective_from>`` alone would make two rows with
+# the same ``effective_from`` (a same-instant correction) overwrite each
+# other. Every segment is fixed: ``scope_type`` is one of
+# ``models.RATE_SCOPE_TYPES``, ``rate_kind`` one of ``models.RATE_KINDS`` (no
+# ``#``), ids are canonical uuids and timestamps go through ``interval_ts``,
+# so no segment can forge a neighbouring key and string order is time order.
+# ``RATE#`` shares no prefix with any other SK family (``RES#`` differs at the
+# second letter). No GSI attribute: nothing reads rates across partitions.
+def _require_rate_series(scope_type: str, scope_id: str, rate_kind: str) -> str:
+    from ..models import RATE_KINDS, RATE_SCOPE_TYPES
+    if scope_type not in RATE_SCOPE_TYPES:
+        raise ValueError("unknown rate scope_type")
+    if rate_kind not in RATE_KINDS:
+        raise ValueError("unknown rate_kind")
+    return f"RATE#{scope_type}#{_require_uuid(scope_id)}#{rate_kind}#"
+
+
+def rate_series_prefix(scope_type: str, scope_id: str, rate_kind: str) -> str:
+    """begins_with prefix returning ONE (scope, kind) rate history."""
+    return _require_rate_series(scope_type, scope_id, rate_kind)
+
+
+def rate_series_upto(scope_type: str, scope_id: str, rate_kind: str,
+                     at: datetime) -> str:
+    """Inclusive upper bound selecting every rate of the series with
+    ``effective_from <= at`` (``~`` sorts after ``#`` and every digit/hex)."""
+    return f"{_require_rate_series(scope_type, scope_id, rate_kind)}{interval_ts(at)}#~"
+
+
+def rate_sk(scope_type: str, scope_id: str, rate_kind: str, effective_from: datetime,
+            created_at: datetime, rate_id: str) -> str:
+    return (f"{_require_rate_series(scope_type, scope_id, rate_kind)}"
+            f"{interval_ts(effective_from)}#{interval_ts(created_at)}"
+            f"#{_require_uuid(rate_id)}")
+
+
+def rate_scope_prefix(scope_type: str | None = None, scope_id: str | None = None) -> str:
+    """begins_with prefix: every rate in the partition, or of one scope type,
+    or of one scope."""
+    from ..models import RATE_SCOPE_TYPES
+    if scope_type is None:
+        return "RATE#"
+    if scope_type not in RATE_SCOPE_TYPES:
+        raise ValueError("unknown rate scope_type")
+    if scope_id is None:
+        return f"RATE#{scope_type}#"
+    return f"RATE#{scope_type}#{_require_uuid(scope_id)}#"
+
+
 def event_sk(ts: str, uid: str) -> str:
     return f"EVT#{ts}#{uid}"
 

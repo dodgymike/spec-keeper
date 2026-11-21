@@ -396,6 +396,34 @@ class ProjectClientOut(ClientOut, BillingGatedSchema):
 
 
 # --------------------------------------------------------------------------- #
+# Rates (BILLING-2; decisions H6-H8). The storage and its rules land here
+# (app/storage/rates.py); the routes, and so the input schema, are BILLING-3.
+# Every rate read is billing data: a route serves this only behind
+# ``require_project_billing``, and the money fields are marked so a dump for a
+# caller without billing drops them even if a guard is ever missed.
+# --------------------------------------------------------------------------- #
+class RateOut(BillingGatedSchema):
+    """One insert-only, effective-dated rate. A change is a new rate; nothing is
+    updated or deleted. In force at T: the newest ``effective_from <= T``, the
+    most specific scope (task, epic, project, client) winning."""
+    public_id = fields.Str(dump_only=True, metadata={"description": "Canonical lower-case uuid."})
+    scope_type = fields.Str(dump_only=True, metadata={
+        "description": "client, project, epic or task."})
+    scope_id = fields.Str(dump_only=True, metadata={
+        "description": "The public_id of the client, project, epic or task."})
+    rate_kind = money_field(fields.Str(dump_only=True, metadata={
+        "description": "tracked, agent, or status:<task status>."}))
+    amount_minor_per_hour = money_field(fields.Int(dump_only=True, metadata={
+        "description": "Integer minor units of currency per hour (never a float)."}))
+    currency = money_field(fields.Str(dump_only=True, metadata={
+        "description": "ISO 4217 code: the client's currency when the rate was set."}))
+    effective_from = fields.DateTime(dump_only=True)
+    created_by_sub = fields.Str(dump_only=True, metadata={
+        "description": "Verified user id (Cognito sub) of the manager who set it."})
+    created_at = fields.DateTime(dump_only=True)
+
+
+# --------------------------------------------------------------------------- #
 # Per-user project folders (/me/project-folders) — a PERSONAL layout keyed on the
 # server-verified caller, never project data. The caps bound the stored document
 # to ~217 KB worst case (100 x 64 astral-plane chars, each 12 bytes as an escaped

@@ -57,6 +57,7 @@ from . import audit as AU
 from . import clients as CL
 from . import keys as K
 from . import locks as L
+from . import rates as RT
 from . import reopen as RO
 from . import report as RP
 from . import status_clock as SC
@@ -97,6 +98,7 @@ from .dto import (
     ProjectDTO,
     ProjectFoldersDTO,
     ProjectNoteDTO,
+    RateDTO,
     ReservationDTO,
     StatusIntervalDTO,
     TaskDTO,
@@ -5863,6 +5865,248 @@ class DynamoBackend:
                 after=json.loads(it["after"]) if it.get("after") is not None else None,
                 at=_dt(it["at"])))
         return out
+
+    # ----- rates (BILLING-2) -------------------------------------------- #
+    # Contract: the "rates (BILLING-2)" block in base.py; shared rules:
+    # app/storage/rates.py; keys: ``keys.rate_sk``. Item: PK=P#<slug> (or
+    # CLIENT#<id>), SK=RATE#<scope_type>#<scope_id>#<kind>#<eff>#<created>#<id>,
+    # no GSI attribute. Insert-only: written with its audit Put in ONE
+    # TransactWriteItems [owner ConditionCheck, rate Put, audit Put (last)].
+    _RATE_TXN_ATTEMPTS = 3
+
+    @staticmethod
+    def _rate_dto(it) -> RateDTO:
+        return RateDTO(
+            public_id=it["public_id"], scope_type=it["scope_type"],
+            scope_id=it["scope_id"], rate_kind=it["rate_kind"],
+            amount_minor_per_hour=int(_pyify(it["amount_minor_per_hour"])),
+            currency=it["currency"], effective_from=_dt(it["effective_from"]),
+            created_by_sub=it["created_by_sub"], created_at=_dt(it["created_at"]))
+
+    @staticmethod
+    def _rate_item_ok(it, pid) -> bool:
+        """A rate item of the expected owner: a client rate (``pid`` None) or a
+        project rate whose ``project_public_id`` matches META (one stranded by
+        an interrupted ``delete_project`` is dropped, as audit readers do)."""
+        if it.get("type") != "rate":
+            return False
+        if pid is None:
+            return it.get("rate_owner") == RT.SCOPE_CLIENT
+        return it.get("rate_owner") == RT.SCOPE_PROJECT and it.get("project_public_id") == pid
+
+    def _rate_scope_client(self, slug: str, scope_type: str, scope_id: str):
+        """``(meta, effective client public id or None)`` for a project/epic/task
+        scope, from strongly consistent reads (CLIENT-4's rule)."""
+        T.require_slug(slug)
+        meta = self._get(K.pk(slug), K.project_sk(), consistent=True)
+        if meta is None:
+            raise NotFound(RT.not_found_message(RT.SCOPE_PROJECT, slug))
+        project_cid = meta.get(CL.CLIENT_ATTR)
+        if scope_type == RT.SCOPE_PROJECT:
+            if meta.get("public_id") != scope_id:
+                raise NotFound(RT.not_found_message(scope_type, slug))
+            return meta, project_cid
+        if scope_type == RT.SCOPE_EPIC:
+            epics = self._query(
+                KeyConditionExpression=Key("PK").eq(K.pk(slug))
+                & Key("SK").begins_with("EPIC#"),
+                FilterExpression=Attr("type").eq("epic") & Attr("public_id").eq(scope_id),
+                ConsistentRead=True)
+            if not epics:
+                raise NotFound(RT.EPIC_NOT_FOUND)
+            return meta, CL.effective_client_id(epics[0].get(CL.CLIENT_ATTR), None,
+                                                project_cid)
+        task = self._get(K.pk(slug), K.task_sk(scope_id), consistent=True)
+        if task is None or task.get("type") != "task":
+            raise NotFound(RT.TASK_NOT_FOUND)
+        return meta, self._effective_for(slug, task)
+
+    def create_rate(self, data: dict, *, actor_sub: str,
+                    slug: str | None = None) -> RateDTO:
+        clean = RT.validate_new(data)
+        AU.require_actor(actor_sub)
+        scope_type, scope_id = clean["scope_type"], clean["scope_id"]
+        for attempt in range(self._RATE_TXN_ATTEMPTS):
+            # Re-read and rebuild everything per attempt (ACCESS-2 rule 1).
+            if scope_type == RT.SCOPE_CLIENT:
+                if slug is not None:
+                    raise InvalidInput("A client rate belongs to no project; "
+                                       "send no project slug.")
+                owner_pk = K.client_pk(scope_id)
+                client = self._get(owner_pk, K.client_sk(), consistent=True)
+                if client is None:
+                    raise NotFound(CL.CLIENT_NOT_FOUND)
+                currency, pid = client.get("currency"), None
+                owner_check = {"ConditionCheck": {
+                    "TableName": self.table_name,
+                    "Key": {"PK": _ser.serialize(owner_pk),
+                            "SK": _ser.serialize(K.client_sk())},
+                    "ConditionExpression": "attribute_exists(PK)"}}
+                owner_attrs = {"rate_owner": RT.SCOPE_CLIENT}
+                audit_scope = {"client_id": scope_id}
+            else:
+                if slug is None:
+                    raise InvalidInput("A project, epic or task rate needs its "
+                                       "project slug.")
+                meta, cid = self._rate_scope_client(slug, scope_type, scope_id)
+                owner_pk, pid = K.pk(slug), meta["public_id"]
+                currency = None
+                if cid is not None:
+                    cl = self._get(K.client_pk(cid), K.client_sk(), consistent=True)
+                    currency = cl.get("currency") if cl is not None else None
+                # The audit Put cannot check its scope: pin META's public_id to
+                # the SAME pid given to _audit_put (ACCESS-2 rule 3).
+                owner_check = {"ConditionCheck": {
+                    "TableName": self.table_name,
+                    "Key": {"PK": _ser.serialize(owner_pk),
+                            "SK": _ser.serialize(K.project_sk())},
+                    "ConditionExpression": "attribute_exists(PK) AND public_id = :pid",
+                    "ExpressionAttributeValues": {":pid": _ser.serialize(pid)}}}
+                owner_attrs = {"rate_owner": RT.SCOPE_PROJECT, "project_public_id": pid}
+                audit_scope = {"slug": slug, "project_public_id": pid}
+            RT.check_currency(clean, currency)
+            now = AU.now()
+            rate_id = _uuid()
+            dto = RateDTO(public_id=rate_id, scope_type=scope_type, scope_id=scope_id,
+                          rate_kind=clean["rate_kind"],
+                          amount_minor_per_hour=clean["amount_minor_per_hour"],
+                          currency=clean["currency"],
+                          effective_from=clean["effective_from"] or now,
+                          created_by_sub=actor_sub, created_at=now)
+            item = {
+                "PK": owner_pk,
+                "SK": K.rate_sk(scope_type, scope_id, dto.rate_kind,
+                                dto.effective_from, now, rate_id),
+                "type": "rate", "public_id": rate_id, "scope_type": scope_type,
+                "scope_id": scope_id, "rate_kind": dto.rate_kind,
+                "amount_minor_per_hour": dto.amount_minor_per_hour,
+                "currency": dto.currency,
+                "effective_from": K.interval_ts(dto.effective_from),
+                "created_by_sub": actor_sub, "created_at": K.interval_ts(now),
+                **owner_attrs,
+            }
+            entry = AU.new_entry(actor_sub=actor_sub, entity_type="rate",
+                                 entity_id=rate_id, action="create",
+                                 after=RT.snapshot(dto), at=now)
+            actions = [
+                owner_check,
+                {"Put": {"TableName": self.table_name,
+                         "Item": _serialize_for_txn(item),
+                         "ConditionExpression": "attribute_not_exists(PK)"}},
+                self._audit_put(entry, **audit_scope),  # LAST (ACCESS-2)
+            ]
+            try:
+                self._transact_raw(actions)
+                return dto
+            except Conflict as exc:
+                codes = [(r or {}).get("Code") for r in
+                         (getattr(exc, "cancellation_reasons", None) or [])]
+                if codes[:1] == ["ConditionalCheckFailed"]:
+                    # The OWNER (project META / client META) went away between
+                    # the read and the write: the same message Postgres gives
+                    # for its FK failure on the same race.
+                    raise NotFound(RT.not_found_message(
+                        RT.SCOPE_CLIENT if slug is None else RT.SCOPE_PROJECT,
+                        slug)) from None
+                # The audit Put is always the LAST action (ACCESS-2 rule 3), so
+                # classify it by position, not by a fixed index.
+                audit_idx = len(actions) - 1
+                if len(codes) > audit_idx and codes[audit_idx] == "ConditionalCheckFailed":
+                    _log.error("rate audit Put refused (entry %s): never retried",
+                               entry.public_id)
+                    raise BackendUnavailable(
+                        "Rate was not saved (audit entry refused); retry.") from None
+                transient = any(c == _TXN_CONFLICT or "Throttl" in (c or "")
+                                or c == "ProvisionedThroughputExceeded" for c in codes)
+                if transient and attempt + 1 < self._RATE_TXN_ATTEMPTS:
+                    _txn_backoff(attempt)
+                    continue
+                raise BackendUnavailable("Rate was not saved; retry.") from None
+        raise BackendUnavailable("Rate was not saved; retry.")  # pragma: no cover
+
+    def _rate_owner(self, project, client_id):
+        """``(pk, pid)`` of a rate owner that exists, else ``NotFound``."""
+        kind, ident = AU.parse_scope(project, client_id)
+        if kind == AU.SCOPE_PROJECT:
+            T.require_slug(ident)
+            meta = self._get(K.pk(ident), K.project_sk(), consistent=True)
+            if meta is None:
+                raise NotFound(RT.not_found_message(RT.SCOPE_PROJECT, ident))
+            return K.pk(ident), meta.get("public_id")
+        cid = CL.parse_client_id(ident)
+        if self._get(K.client_pk(cid), K.client_sk(), consistent=True) is None:
+            raise NotFound(CL.CLIENT_NOT_FOUND)
+        return K.client_pk(cid), None
+
+    def list_rates(self, *, project=None, client_id=None, scope_type=None,
+                   scope_id=None, rate_kind=None) -> list[RateDTO]:
+        pk, pid = self._rate_owner(project, client_id)
+        if scope_type is not None:
+            RT.require_scope_type(scope_type)
+        if scope_id is not None:
+            if scope_type is None:
+                raise InvalidInput("scope_id needs scope_type.")
+            if not RT.scope_id_ok(scope_id):
+                return []
+        if rate_kind is not None:
+            RT.require_kind(rate_kind)
+        rows = self._query(
+            KeyConditionExpression=Key("PK").eq(pk) & Key("SK").begins_with(
+                K.rate_scope_prefix(scope_type, scope_id)),
+            ConsistentRead=True)
+        return RT.sort_rows([self._rate_dto(it) for it in rows
+                             if self._rate_item_ok(it, pid)
+                             and (rate_kind is None or it.get("rate_kind") == rate_kind)])
+
+    def _latest_rate(self, pk: str, pid, scope_type: str, scope_id: str,
+                     rate_kind: str, at) -> RateDTO | None:
+        """Newest item of one series with ``effective_from <= at``: a reverse
+        ``SK BETWEEN`` range read, paged until the first item that belongs to
+        the live owner (stranded items are skipped, never returned)."""
+        kwargs = {
+            "KeyConditionExpression": Key("PK").eq(pk) & Key("SK").between(
+                K.rate_series_prefix(scope_type, scope_id, rate_kind),
+                K.rate_series_upto(scope_type, scope_id, rate_kind, at)),
+            "ScanIndexForward": False, "ConsistentRead": True, "Limit": 10,
+        }
+        while True:
+            try:
+                resp = self.table.query(**kwargs)
+            except (ClientError, BotoCoreError) as exc:  # pragma: no cover - infra
+                raise BackendUnavailable(str(exc)) from exc
+            for it in resp.get("Items", []):
+                if self._rate_item_ok(it, pid):
+                    return self._rate_dto(it)
+            lek = resp.get("LastEvaluatedKey")
+            if not lek:
+                return None
+            kwargs["ExclusiveStartKey"] = lek
+
+    def resolve_rate(self, slug: str, *, rate_kind: str, at, task_id=None,
+                     epic_id=None, client_id=None) -> RateDTO | None:
+        RT.require_kind(rate_kind)
+        at = RT.require_at(at)
+        task_id = RT.require_optional_id(task_id, "task_id")
+        epic_id = RT.require_optional_id(epic_id, "epic_id")
+        client_id = RT.require_optional_id(client_id, "client_id")
+        T.require_slug(slug)
+        meta = self._get(K.pk(slug), K.project_sk(), consistent=True)
+        if meta is None:
+            raise NotFound(RT.not_found_message(RT.SCOPE_PROJECT, slug))
+        pid = meta["public_id"]
+        if client_id is not None and self._attachment(slug, client_id, pid) is None:
+            raise InvalidInput(RT.RATE_CLIENT_NOT_ATTACHED)
+        for scope_type, scope_id in RT.chain(task_id=task_id, epic_id=epic_id,
+                                            project_id=pid, client_id=client_id):
+            if scope_type == RT.SCOPE_CLIENT:
+                hit = self._latest_rate(K.client_pk(scope_id), None, scope_type,
+                                        scope_id, rate_kind, at)
+            else:
+                hit = self._latest_rate(K.pk(slug), pid, scope_type, scope_id,
+                                        rate_kind, at)
+            if hit is not None:
+                return hit
+        return None
 
     # ----- change-log (UI-DELTA) --------------------------------------- #
     def _next_change_seq(self, slug: str) -> int:

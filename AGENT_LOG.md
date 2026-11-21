@@ -10797,6 +10797,44 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
   added "Timer and time-entry calls (TIME-7) live in `src/api/timers.ts` ...". `README.md`, pre-existing "## What's
   included" Web dashboard bullet: added "**Time tracking** for people (`spec-humans`): a running-timer pill ...".
 
+## 2026-11-20 — BILLING-2 (17cad3b9): insert-only, effective-dated rates on both backends (feature-runner)
+
+- Scope: storage only. `rates` table (migration `n8rates`, reservation `migration` 8, down from `m7clientmembers`),
+  `RateDTO`, `schemas.RateOut` (billing-gated, unattached to any route), `create_rate` / `list_rates` /
+  `resolve_rate` on Postgres and DynamoDB, shared validation in `app/storage/rates.py`, one audit entry per create
+  in the same transaction (DynamoDB: the audit Put last). Routes are BILLING-3 (448906d0).
+- Handover: the first runner was stopped twice by the harness; this runner applied its prepared gate fixes, rebased
+  once onto main 98fbcb7, and re-ran every gate on the result.
+- Gates on the feature commit: data-reviewer APPROVE; security APPROVE (P2 resolve_rate read an unattached
+  client's rates; P3 the unknown-field 422 echoed caller keys); reliability-reviewer CHANGES-REQUESTED (P1 DynamoDB
+  said Task/Epic not found where Postgres says the project is not found when the project vanishes mid-write; P2 the
+  audit refusal index was hard-coded; P2 the contract did not place BILLING-3's idempotency record). All fixed in the
+  gate-fix commit. Round 2 on the fix: reliability-reviewer APPROVE (all three VERIFIED), security APPROVE (both notes
+  closed), fresh reviewer on the full branch APPROVE (P3: a stale DECISIONS.md clause about attachment, fixed in this
+  commit; P3: this log entry). The earlier reviewer on the feature commit (its verdict arrived late) APPROVED with
+  findings, all folded in: P2 a Postgres test where the flushed rate rolls back when the audit row breaks a CHECK at
+  commit; P3 the DynamoDB owner-race message (already in the gate-fix commit); P3 a DynamoDB test that reaches the
+  client ConditionCheck; P3 `RT.newest` kept as the oracle both adapters' `resolve_rate` is checked against;
+  P3 `rate_kind` stays money-marked (noted on BILLING-3). The fresh reviewer re-verified that test commit.
+  reliability-reviewer and security were not re-run on it: it is test-only plus a docstring. data-reviewer was not re-run: the fix adds no schema, key or migration change, and the
+  only new reads (the attachment check) were verified for parity by reliability-reviewer and the reviewer.
+- Tests: `tests/test_rates_parity.py` on both backends 90 passed, 10 skipped (single-backend tests). Full suite on
+  both backends (TEST_BACKENDS=postgres,dynamodb, DynamoDB Local -inMemory -sharedDb on 127.0.0.1), on the gate-fix
+  code: 3664 passed, 323 skipped, 0 failed in 21m23s. The 4 known cascade-detach params (503441df) passed in this
+  order, so the flake was NOT reproduced here; the earlier reviewer could not reproduce it either. The later commit
+  is test-only and was run as a file on both backends.
+- Follow-ups (filed by spec-keeper, all `relates` to 17cad3b9): 503441df cascade-detach test-order flake;
+  28988752 copy_backend does not copy rates; 3a39d3a6 H7 currency-aware resolution (HUMAN DECISION, tagged
+  human-decision); 5d02eb1e back-dating lower bound and invoice snapshots; 08d56c01 billing-gate the audit read
+  route; 6454bb46 DynamoDB delete_project can strand a rate or its audit entry; b00d7e12 alarm on "rate audit Put
+  refused". Notes added on BILLING-3 448906d0 (idempotency record in the same transaction before the audit Put,
+  withhold_money on replay, a conditional failure on it is a replay, billing checked before storage, billing on
+  every attached project for client routes) and BILLING-5 01cc80db (re-check each rate's currency).
+- Consumer surface: there is no HTTP surface yet (routes are BILLING-3). The storage contract consumers read is
+  `app/storage/base.py`, pre-existing `StorageBackend` protocol: added the block "# --- rates (BILLING-2) ---" with
+  `create_rate` / `list_rates` / `resolve_rate` and their contract. `BOARDS_DEEPDIVE.md`, pre-existing "### 8.1
+  Rates": added "**As built in BILLING-2 (2026-11-20):** `scope_id` is the `public_id` of ...", and the Rate row of
+  the key-design table now names the as-built sort key.
 ## 2026-11-20 — feature-runner: 6f8752fc explicit client override / placement needs billing (storage lane A, wave 14)
 
 - **Task** `6f8752fc-67e9-4745-8988-894944e6bbf6` (human decision 2026-11-20, note on the task). Branch
@@ -10985,3 +11023,21 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
 - scheduling `flask reap-timers` (`36240253`)
 
 **Branch.** `deploy/wave-20-98fbcb7`, worktree `/mnt/sdb4/mike/mike/source/deploy-w20/wt`, base `main` @ `98fbcb7`.
+
+## 2026-11-21 — BILLING-2 (17cad3b9): integrator refusal of 7098112, test pollution fixed (feature-runner)
+
+- Refusal: after the merge, tests/test_reservation_seed.py::test_dynamo_autoseed_reads_use_consistent_read[dynamodb]
+  failed. Cause: tests/test_rates_parity.py monkeypatched backend methods on the shared session-scoped INSTANCE;
+  pytest's undo left the original there, shadowing the seed test's class-level spy. The 3664 total in the entry
+  above predates 4397893, which added the offending `_get` patch.
+- First fix (a1bc98f, class-level patches) failed the other way in the full suite
+  (test_dynamo_transaction_conflict_is_retried_then_503[dynamodb]): about 20 tests in other files leave instance
+  leftovers for `_transact_raw` that shadow a class patch. Final fix (8c196f2): `_patch_backend` sets an entry in
+  `vars(app.storage)` with `monkeypatch.setitem`, which wins over both and is undone by deleting the key.
+- Base: the preflight refused a commit (main had moved to 69839b4) and the coordinator forbade a rebase, so main was
+  MERGED into the branch (58f463a) instead; no history rewritten, `git diff 69839b4 HEAD` shows only BILLING-2 files.
+- Tests on 8c196f2, both backends: full suite 3698 passed, 325 skipped, 0 failed. Ordered single sessions: rates
+  parity then reservation seed 199 passed (1 failed with the first fix stashed, reproducing the refusal); timers auto,
+  idempotency atomic, rates parity, reservation seed 330 passed.
+- Gates: test-only, so reviewer only (per the coordinator): APPROVE on a1bc98f and on 8c196f2 (two docstring nits on
+  `_patch_backend`, left as is). Consumer surface: none (tests only).
