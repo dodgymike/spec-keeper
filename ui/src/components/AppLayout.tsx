@@ -60,6 +60,18 @@ export function AppLayout({ children }: AppLayoutProps) {
               My time
             </NavLink>
           ) : null}
+          {/* BILLING-6: every signed-in person. Without billing a report is your own
+              tracked time; money appears only for billing holders (the server decides). */}
+          {status === "signed-in" ? (
+            <NavLink
+              to="/reports"
+              className={({ isActive }) =>
+                isActive ? "app-layout__link app-layout__link--active" : "app-layout__link"
+              }
+            >
+              Reports
+            </NavLink>
+          ) : null}
           {showAdmin ? (
             <NavLink
               to="/admin"

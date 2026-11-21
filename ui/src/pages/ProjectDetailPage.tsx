@@ -306,6 +306,13 @@ export function ProjectDetailPage() {
           >
             Activity
           </Link>
+          {/* BILLING-6: every member (own time without billing, money with it). */}
+          <Link
+            to={`/projects/${encodeURIComponent(slug)}/reports`}
+            className="project-detail-page__activity-link"
+          >
+            Reports
+          </Link>
           {rateAccess === "billing" && (
             <Link
               to={`/projects/${encodeURIComponent(slug)}/rates`}

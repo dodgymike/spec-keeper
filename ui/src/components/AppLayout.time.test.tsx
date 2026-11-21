@@ -44,3 +44,24 @@ describe("My time nav", () => {
     expect(render("/time", <App />)).toMatch(/<h1 class="my-time__title"[^>]*>My time<\/h1>/);
   });
 });
+
+describe("Reports nav (BILLING-6)", () => {
+  it("is in the nav for every signed-in person, billing or not, and active on /reports", () => {
+    expect(render("/")).toMatch(/<a[^>]*href="\/reports"[^>]*>Reports<\/a>/);
+    expect(render("/reports").match(/<a[^>]*href="\/reports"[^>]*>Reports<\/a>/)![0]).toContain("app-layout__link--active");
+  });
+
+  it("is not shown when nobody is signed in", () => {
+    auth.status = "disabled";
+    try {
+      expect(render("/")).not.toContain(">Reports<");
+    } finally {
+      auth.status = "signed-in";
+    }
+  });
+
+  it("/reports and /projects/:slug/reports render the reports page", () => {
+    expect(render("/reports", <App />)).toMatch(/<h1 class="reports__title">Reports<\/h1>/);
+    expect(render("/projects/lookhere/reports", <App />)).toMatch(/<h1 class="reports__title">Reports: lookhere<\/h1>/);
+  });
+});
