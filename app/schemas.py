@@ -2907,3 +2907,34 @@ class AgentRunBatchResultOut(Schema):
 
 class AgentRunBatchOut(Schema):
     results = fields.List(fields.Nested(AgentRunBatchResultOut))
+
+
+# --------------------------------------------------------------------------- #
+# TELEM-3: model prices (global, insert-only, effective-dated). Billing-gated
+# read only; written by the operator CLI. Amounts are money: absent, not null,
+# for a caller without billing on the URL's project.
+# --------------------------------------------------------------------------- #
+class ModelPriceQuery(Schema):
+    price_class = fields.Str(validate=_PRICE_CLASS, metadata={
+        "description": "Only this price class '<model>|<speed>|<tier>|<context>'."})
+    limit = fields.Int(load_default=200, validate=validate.Range(min=1, max=1000))
+    offset = fields.Int(load_default=0, validate=validate.Range(min=0))
+
+
+class ModelPriceOut(BillingGatedSchema):
+    """One insert-only, effective-dated model price. The price of a class at T is
+    the newest ``effective_from <= T`` (ties: newest ``created_at``, then
+    ``public_id``). A run is priced at its fixed ``started_at``; a class with no
+    price is unpriced, never 0."""
+    public_id = fields.Str(dump_only=True)
+    price_class = fields.Str(dump_only=True, metadata={
+        "description": "'<model>|<normal|fast>|<tier>|<base|long>', as in agent-run usage."})
+    currency = money_field(fields.Str(dump_only=True, metadata={"description": "ISO 4217."}))
+    effective_from = fields.DateTime(dump_only=True)
+    per_mtok_minor = money_field(fields.Dict(dump_only=True, metadata={
+        "description": "Integer minor units per million tokens, keyed input, output, "
+                       "cache_write_5m, cache_write_1h, cache_read."}))
+    per_request_minor = money_field(fields.Dict(dump_only=True, metadata={
+        "description": "Integer minor units per request, keyed web_search, web_fetch."}))
+    created_by = fields.Str(dump_only=True, metadata={"description": "The operator who added it."})
+    created_at = fields.DateTime(dump_only=True)

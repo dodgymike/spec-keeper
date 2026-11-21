@@ -556,6 +556,37 @@ curl -s "$B/projects/lookhere/clients/<client uuid>/rates"
 # Without billing (a global admin, any agent, staff): 404 {"message":"Project 'lookhere' not found."}
 ```
 
+#### Model prices (billing only, read-only)
+
+The price table agent runs are costed from (TELEM-3). It is vendor list pricing, global to the server,
+not per project.
+
+- **Key.** A price is one row per price class `<model>|<normal|fast>|<tier>|<base|long>`, the same key
+  agent-run `usage` is posted under, so pricing is an exact lookup. Amounts are integer minor units of
+  one `currency` (an ISO 4217 code): `per_mtok_minor` per million tokens (`input`, `output`,
+  `cache_write_5m`, `cache_write_1h`, `cache_read`) and `per_request_minor` per request (`web_search`,
+  `web_fetch`).
+- **Insert-only, effective-dated.** There is no update or delete. A change is a new row with a later
+  `effective_from`; the price in force at T is the row with the latest `effective_from <= T` (ties:
+  newest `created_at`, then `public_id`). A correction is a back-dated row.
+- **Read.** `GET /projects/{slug}/model-prices`, query `price_class`, `limit` 1-1000 default 200,
+  `offset`. A bare array ordered by price class, then `effective_from`, `created_at`, `public_id`, with
+  `X-Has-More`, `X-Total-Count` and `Link`: follow `Link`.
+- **Who.** Billing on the URL's project, exactly as for rates. Everyone else (agents, staff, a bare
+  `spec-admins`, API_KEYS mode, clients) gets the same missing-project 404.
+- **Money fields.** The amounts and `currency` are `x-money` on `ModelPriceOut`.
+- **No write route.** Operators add rows with `flask model-prices-add FILE --by NAME` (a JSON list;
+  every row is validated before any is written, but rows are then written one at a time, not atomically:
+  after a failure, the rows echoed `added` were written, so re-run only the remainder).
+- **How a run is priced.** At read time, at the run's fixed `started_at`, so a back-dated correction
+  reaches existing runs; nothing is stored on the run. A class with no price (or a nonzero count its
+  row does not price) is unpriced, never 0. Each currency is its own total and currencies are never
+  mixed. Each currency is rounded half-even once, at the end.
+
+```bash
+curl -s "$B/projects/lookhere/model-prices?price_class=<model>%7Cnormal%7C<tier>%7Cbase"
+```
+
 ### Authenticating to the deployed server
 
 Locally the server runs with **auth off** — no `Authorization` header, no token, nothing to do.
@@ -789,6 +820,9 @@ curl -s -X POST "$B/projects/$SLUG/agent-runs" -H "Authorization: Bearer $TOKEN"
   - `completed`, `released` and `aborted` are terminal and freeze the run. A terminal post must carry
     `ended_at` (else 422). A HIGHER `seq` after a terminal post is **409** `code=run_frozen`: permanent,
     drop it (a duplicate of the final post is the 200 above, not a 409).
+- **The reaper.** An open (`running`/`blocked`) run with no post for 12 h is closed as `aborted` with
+  `source=reaped` by the operator command `flask reap-agent-runs [SLUG] [--ttl-hours 12] [--limit 500]`.
+  It is a soft freeze: a later higher-`seq` post from the run's owner reopens it. It is not a 409.
 - **Fixed at the first write** (a later value is ignored, never an error): `task_id`, `parent_run_id`,
   `chain_run_id`, `chain_step`, `session_ref`, `started_at`, and the prompt hash/length/redactions.
   Timestamps and durations are clamped server-side (at most 120 s in the future; at most 72 h per run).

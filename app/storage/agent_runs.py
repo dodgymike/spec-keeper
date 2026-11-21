@@ -264,3 +264,21 @@ def check_deadline() -> None:
     at = getattr(g, "agent_run_deadline", None)
     if at is not None and time.monotonic() >= at:
         raise DeadlineExceeded("agent-run batch deadline reached")
+
+
+# --------------------------------------------------------------------------- #
+# TELEM-3: the reaper. A run is reaped when its server-owned last_received_at is
+# older than the TTL: closed as ``aborted`` with ``source=reaped`` (a SOFT
+# freeze: a later higher-seq post from its owner reopens it). A reaped run is
+# ALWAYS terminal (Postgres CHECK ``ck_agent_runs_reaped_closed``; DynamoDB by
+# the reaper's own write).
+# --------------------------------------------------------------------------- #
+REAP_TTL_HOURS = 12
+REAP_STATUS = "aborted"
+
+
+def reap_end(started_at, last_activity_at, last_received_at):
+    """The ``ended_at`` a reaped run gets: its last activity (or, failing that,
+    the last post's receive time), never before ``started_at``. Postgres
+    computes the same with GREATEST(started_at, COALESCE(...))."""
+    return max(_utc(started_at), _utc(last_activity_at or last_received_at))

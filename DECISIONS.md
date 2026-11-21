@@ -5042,3 +5042,36 @@ Decided by: feature-runner, gates in AGENT_LOG.md. Implements BOARDS_DEEPDIVE §
   the last client change) are filed as a follow-up. Task keys and
   display ids are shown as they are, even when a key prefix names another client's epic; ACCESS-7 owns field
   redaction.
+
+## 2026-11-21 — TELEM-3: model prices are one global row per price class, written by the operator; the reaper's TTL is 12 h (task 22b3d6ce-45a8-43d3-9b7d-79c56208d559)
+
+- **One price row per PRICE CLASS** (`<model>|<speed>|<tier>|<context>`, the same key agent-run `usage` is posted
+  under). This replaces the deep-dive's modifier table (`speed: {fast: x}`, `long_context_multiplier`).
+  - Pricing is then an exact lookup with no multiplier arithmetic to round.
+  - A class nobody priced is unpriced, never 0.
+  - An operator seeds a row for each class a model is sold at.
+- **Insert-only and effective-dated, like rates.**
+  - The price of a class at T is the newest `effective_from <= T`, with ties broken by the newest `created_at`,
+    then `public_id`. A correction is a back-dated row.
+  - Amounts are integer minor units per million tokens (`input`, `output`, `cache_write_5m`, `cache_write_1h`,
+    `cache_read`) and per request (`web_search`, `web_fetch`). `thinking` (a subset of `output`) and `api_calls`
+    are not billed.
+- **Global, and written only by the operator.**
+  - Vendor list prices are the same for every project, so no project's billing holder may change everyone's
+    prices. `flask model-prices-add FILE --by NAME` validates every row before writing any.
+  - The one HTTP surface is the billing-gated `GET /projects/{slug}/model-prices`, with its amounts and currency as
+    `x-money` fields. With no write route there is no `Idempotency-Key` record, so no stored replay body can carry
+    an amount.
+  - A per-project or per-client negotiated price would be a later task.
+- **Priced at read time, in shared code** (`billing.price_agent_run`, per TELEM-1):
+  - each run is priced at its fixed `started_at`;
+  - exact integer sums, rounded half-even once per currency;
+  - each currency is its own line, never summed with another.
+- **Reaper.** `flask reap-agent-runs [SLUG] [--ttl-hours 12] [--limit 500]` closes an open run whose last post
+  (`last_received_at`) is more than 12 h old, as `aborted` with `source=reaped`.
+  - The freeze is soft, so a short TTL loses nothing: a later post reopens the run.
+  - Postgres runs one `UPDATE … WHERE id IN (SELECT … FOR UPDATE SKIP LOCKED)`.
+  - DynamoDB queries the sparse `RUNOPEN` index, reads the runs consistently, and closes each one in a transaction
+    conditioned on the seq it read. It also reconciles stale markers.
+  - A reaped run is always terminal: the Postgres CHECK `ck_agent_runs_reaped_closed`, and on DynamoDB the reaper's
+    own write. Tested on both backends.

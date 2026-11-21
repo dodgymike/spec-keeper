@@ -1458,6 +1458,27 @@ class StorageBackend(Protocol):
     # parsed, timestamps aware UTC), or None. For CCPLUGIN-12 reads and tests.
     def get_agent_run(self, slug: str, run_id: str) -> dict | None: ...        # NotFound (project)
 
+    # --- agent-run reaper (TELEM-3) -------------------------------------
+    # Close the project's OPEN runs whose server-owned ``last_received_at`` is
+    # before ``cutoff``: status ``aborted``, ``source=reaped``, ``ended_at`` =
+    # ``agent_runs.reap_end``. Each close is conditional (still open, same seq)
+    # so a racing post wins; at most ``limit`` closes. DynamoDB also reconciles
+    # stale ``RUNOPEN`` markers (defense in depth). Returns the closes made.
+    # Candidates are taken in (last_received_at, run_id) order on both backends.
+    # ``limit`` bounds CLOSES only: DynamoDB still reads every open marker and
+    # its reconciliation writes are not counted. A throttled or otherwise
+    # failed write raises BackendUnavailable (never a silent skip).
+    def reap_agent_runs(self, slug: str, *, cutoff: datetime, limit: int = 500) -> int: ...  # NotFound
+
+    # --- model prices (TELEM-3) -----------------------------------------
+    # GLOBAL, insert-only, effective-dated (``storage/model_prices.py``).
+    # ``data`` is validated by ``model_prices.validate_new``; ``created_by`` names
+    # the operator (the CLI's --by). ``model_price_at`` is the row in force for
+    # one price class at ``at`` (``model_prices.newest``), by an indexed read.
+    def create_model_price(self, data: dict, *, created_by: str): ...           # -> ModelPriceDTO; InvalidInput
+    def list_model_prices(self, *, price_class: str | None = None) -> list: ...   # -> [ModelPriceDTO], sort_key order
+    def model_price_at(self, price_class: str, at: datetime): ...               # -> ModelPriceDTO | None
+
     # --- ports (SPEC.md round-trip) ------------------------------------
     def import_spec(self, slug: str, parsed) -> dict: ...
     def render_spec_text(self, slug: str) -> str: ...

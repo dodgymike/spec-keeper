@@ -37,6 +37,7 @@ from ..idempotency import lookup_idempotent, store_idempotent
 from ..models import (
     Agent,
     AgentRun,
+    ModelPrice,
     AuditLog,
     ChainRun,
     ChainStep,
@@ -91,6 +92,7 @@ from ..services import (
 from ..specmd import render_spec
 from . import agent_runs as AR
 from . import audit as AU
+from . import model_prices as MP
 from . import clients as CL
 from . import locks as L
 from . import rates as RT
@@ -111,6 +113,7 @@ from .base import (
 )
 from .changelog import epic_snapshot, project_snapshot, task_snapshot
 from .dto import (
+    ModelPriceDTO,
     AgentDTO,
     AuditEntryDTO,
     ChainRunDTO,
@@ -3819,6 +3822,90 @@ class PostgresBackend:
             out[f] = None if out[f] is None else str(out[f])
         db.session.rollback()
         return AR.read_view(out)
+
+    # ----- agent-run reaper (TELEM-3) ------------------------------------ #
+    def reap_agent_runs(self, slug: str, *, cutoff, limit: int = 500) -> int:
+        """ONE UPDATE over at most ``limit`` stale OPEN runs, locked SKIP LOCKED
+        so a run a post holds right now is simply left for the next sweep. The
+        row lock makes it conditional: a racing post that commits first changes
+        last_received_at (and the WHERE no longer matches); one that commits
+        after sees ``source='reaped'`` and reopens the run."""
+        pid = self._project(slug).id
+        t = AgentRun.__table__
+        try:
+            # Literal status values so the planner can always prove the
+            # partial index predicate, even under a generic plan; candidates in
+            # (last_received_at, run_id) order, the SAME order DynamoDB takes.
+            is_open = t.c.status.in_(sa.bindparam("open_st", list(AR.OPEN_STATUSES),
+                                                  expanding=True, literal_execute=True))
+            stale = (sa.select(t.c.id)
+                     .where(t.c.project_id == pid, is_open,
+                            t.c.last_received_at < cutoff)
+                     .order_by(t.c.last_received_at, t.c.run_id)
+                     .limit(int(limit))
+                     .with_for_update(skip_locked=True))
+            res = db.session.execute(
+                t.update()
+                .where(t.c.id.in_(stale.scalar_subquery()),
+                       t.c.status.in_(AR.OPEN_STATUSES))
+                .values(status=AR.REAP_STATUS, source=AR.SOURCE_REAPED,
+                        ended_at=sa.func.greatest(
+                            t.c.started_at,
+                            sa.func.coalesce(t.c.last_activity_at, t.c.last_received_at))))
+            db.session.commit()
+            return int(res.rowcount or 0)
+        except OperationalError as exc:
+            db.session.rollback()
+            raise BackendUnavailable(
+                f"postgres: {type(getattr(exc, 'orig', exc)).__name__}") from None
+        except Exception:
+            db.session.rollback()
+            raise
+
+    # ----- model prices (TELEM-3) ---------------------------------------- #
+    @staticmethod
+    def _price_dto(r: ModelPrice) -> ModelPriceDTO:
+        return ModelPriceDTO(
+            public_id=str(r.public_id), price_class=r.price_class, currency=r.currency,
+            effective_from=_utc(r.effective_from), per_mtok_minor=dict(r.per_mtok_minor or {}),
+            per_request_minor=dict(r.per_request_minor or {}), created_by=r.created_by,
+            created_at=_utc(r.created_at))
+
+    def create_model_price(self, data: dict, *, created_by: str) -> ModelPriceDTO:
+        now = utcnow()
+        row = MP.validate_new(data, now=now)
+        by = MP.require_created_by(created_by)
+        obj = ModelPrice(**row, created_by=by, created_at=now)
+        try:
+            db.session.add(obj)
+            db.session.commit()
+        except OperationalError as exc:
+            db.session.rollback()
+            raise BackendUnavailable(
+                f"postgres: {type(getattr(exc, 'orig', exc)).__name__}") from None
+        except Exception:
+            db.session.rollback()
+            raise
+        return self._price_dto(obj)
+
+    def list_model_prices(self, *, price_class: str | None = None) -> list:
+        q = sa.select(ModelPrice)
+        if price_class is not None:
+            q = q.where(ModelPrice.price_class == price_class)
+        rows = [self._price_dto(r) for r in db.session.execute(q).scalars()]
+        db.session.rollback()
+        return sorted(rows, key=MP.sort_key)
+
+    def model_price_at(self, price_class: str, at):
+        r = db.session.execute(
+            sa.select(ModelPrice)
+            .where(ModelPrice.price_class == price_class, ModelPrice.effective_from <= at)
+            .order_by(ModelPrice.effective_from.desc(), ModelPrice.created_at.desc(),
+                      ModelPrice.public_id.desc())
+            .limit(1)).scalar_one_or_none()
+        out = self._price_dto(r) if r is not None else None
+        db.session.rollback()
+        return out
 
     def export_doc(self, slug: str) -> dict:
         """Full-fidelity JSON export (PORT-8): EVERY task (keyed AND keyless) with
