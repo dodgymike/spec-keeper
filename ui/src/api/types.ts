@@ -163,6 +163,8 @@ export interface TaskListParams {
   priority?: Priority;
   tag?: string;
   q?: string;
+  /** CLIENT-5: only tasks whose EFFECTIVE client is this `public_id` (lower-case uuid). Read permission is enough. */
+  client?: string;
   limit?: number;
   offset?: number;
 }

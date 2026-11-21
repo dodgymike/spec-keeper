@@ -4738,3 +4738,22 @@ note" points of the ACCESS-7 entry above. Migration `p14authorlabel` (reservatio
 - **No backfill.** Older notes have `author_label` NULL / absent and older events `agent_sub` NULL / absent, read as
   "no label" / "no verified actor". `p14authorlabel.upgrade()` skips existing columns, so a forgotten re-stamp
   cannot crash-loop the entrypoint.
+## 2026-11-21 — BOARDUI-9: project and epic client writes are guarded by a re-read, not If-Match (task c3e06650-1f04-4ebc-9013-6dcf8972fb6d)
+
+- **Context.** The brief said every client-override mutation sends `If-Match` and reloads on 412. Tasks have a
+  version (the ETag), but projects and epics have none: `ProjectPatch`/`EpicPatch` carry no version and their
+  routes read no `If-Match` (`app/schemas.py`, `app/blueprints/projects.py`, `app/blueprints/epics.py`). Sending one
+  would be silently ignored, which would imply a guarantee that does not exist.
+- **Decision.** Task client writes send `If-Match` from the version shown (412 reloads). Project and epic client
+  writes first re-read the project or epic (`GET`) and write nothing, reporting "changed since you opened it", when
+  its override is no longer the one the user confirmed; then they `PATCH` without `If-Match`
+  (`ui/src/api/clients.ts`). The UI stays UI-only: no server change in this task.
+- **Limits, stated rather than hidden.** It narrows the lost-update window to the gap between the re-read and the
+  PATCH; it is not a lock. On DynamoDB the project/epic `GET` is eventually consistent (`consistent=False`), so a
+  change made a moment earlier can still be missed and overwritten; and the epic list can briefly show the previous
+  override after a save, which turns the next edit of that epic into a safe "changed since you opened it" reload.
+  Only a server-side precondition (a version on projects/epics, or an expected `client_id` checked inside the
+  conditional write) closes this; filed as a follow-up for spec-keeper.
+- **Also decided.** The confirmation says time already logged moves with the change, because reports resolve a
+  task's client from the CURRENT cascade at read time and snapshot nothing per time entry (`app/storage/report.py`).
+  Gates: reviewer and security APPROVE on `b053484`; ui-reviewer asked for the time-moves copy (P1).

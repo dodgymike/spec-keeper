@@ -242,3 +242,27 @@ describe("TaskDetailModal client (CLIENT-8)", () => {
     expect(html).not.toMatch(/style=/);
   });
 });
+
+describe("TaskDetailModal client editing (BOARDUI-9)", () => {
+  const ACME = "aaaaaaaa-0000-4000-8000-000000000001";
+  const names = { status: "ready" as const, byId: new Map([[ACME, { name: "Acme Ltd", archived: false }]]) };
+
+  it("offers Change client only when the page passes clientEdit (a billing holder)", () => {
+    const readOnly = render({ clientNames: names, project: { client_id: ACME } });
+    expect(readOnly).toContain("Acme Ltd");
+    expect(readOnly).not.toContain("Change client");
+    const editable = render({ clientNames: names, project: { client_id: ACME }, clientEdit: { save: vi.fn() } });
+    expect(editable).toContain('Change client<span class="sr-only"> for task UI-42</span>');
+  });
+
+  it("shows the Client row with No client and the editor for a billing holder even when nothing names a client", () => {
+    const html = render({ clientNames: { status: "idle" }, project: { client_id: null }, clientEdit: { save: vi.fn() } });
+    expect(html).toMatch(/<div class="task-detail__field task-detail__field--wide"><dt class="task-detail__label">Client<\/dt><dd class="task-detail__value">No client<div class="client-editor">/);
+  });
+
+  it("says why there is no Change button once the board has locked client editing", () => {
+    const html = render({ clientNames: names, project: { client_id: ACME }, clientEdit: { save: vi.fn() }, clientEditLocked: true });
+    expect(html).toContain("Billing access required to change clients.");
+    expect(html).not.toContain("Change client");
+  });
+});
