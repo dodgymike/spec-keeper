@@ -1,0 +1,406 @@
+/**
+ * PORTAL-4: `/portal/projects/:slug/tasks/:publicId`, one piece of work.
+ *
+ * The task is named only by its lowercase `public_id`; an uppercase id in the
+ * URL is redirected to the lowercase one, and anything that is not a UUID is
+ * "not found" without a request. Relations and status history load on their
+ * own: if either fails, that section says so and the rest of the page stays.
+ */
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import { Link, Navigate, useParams } from "react-router-dom";
+import {
+  COMMENT_MAX,
+  getPortalProject,
+  getPortalTask,
+  isNotFound,
+  isPublicId,
+  listPortalEpics,
+  listPortalRelations,
+  listPortalStatusHistory,
+  postPortalApproval,
+  postPortalComment,
+  type ApprovalDecision,
+  type PortalApproval,
+  type PortalEpic,
+  type PortalNote,
+  type PortalProject,
+  type PortalRelation,
+  type PortalStatusInterval,
+  type PortalTask,
+} from "./api";
+import { ApiError } from "../api/client";
+import {
+  Crumbs,
+  LoadError,
+  Loading,
+  NotFound,
+  PageHeading,
+  StatusPill,
+  useDocumentTitle,
+  useLoad,
+  type Load,
+} from "./common";
+import { formatDate, formatDateTime, relationLabel, statusLabel } from "./format";
+
+interface TaskData {
+  project: PortalProject | null;
+  epics: PortalEpic[];
+  task: PortalTask;
+}
+
+async function loadTask(slug: string, publicId: string): Promise<TaskData> {
+  const [task, project, epics] = await Promise.all([
+    getPortalTask(slug, publicId),
+    // The project name and workstream titles are labels only.
+    getPortalProject(slug).catch(() => null),
+    listPortalEpics(slug).catch(() => [] as PortalEpic[]),
+  ]);
+  return { task, project, epics };
+}
+
+export function PortalTaskPage() {
+  const { slug = "", publicId = "" } = useParams();
+  const lower = publicId.toLowerCase();
+  if (lower !== publicId && isPublicId(lower)) {
+    return <Navigate to={`/portal/projects/${encodeURIComponent(slug)}/tasks/${lower}`} replace />;
+  }
+  return <TaskLoader slug={slug} publicId={publicId} />;
+}
+
+function TaskLoader({ slug, publicId }: { slug: string; publicId: string }) {
+  const key = `${slug}/${publicId}`;
+  const { state, reload } = useLoad(() => loadTask(slug, publicId), key);
+  const relations = useLoad(() => listPortalRelations(slug, publicId), key);
+  const history = useLoad(() => listPortalStatusHistory(slug, publicId), key);
+  useDocumentTitle(state.phase === "ready" ? state.data.task.title : null);
+
+  if (state.phase === "not-found") return <NotFound />;
+  if (state.phase === "loading") return <Loading label="Loading…" />;
+  if (state.phase === "error") return <LoadError what="this page" onRetry={reload} />;
+  return <TaskView slug={slug} data={state.data} relations={relations.state} history={history.state} />;
+}
+
+export function TaskView({
+  slug,
+  data,
+  relations,
+  history,
+}: {
+  slug: string;
+  data: TaskData;
+  relations: Load<PortalRelation[]>;
+  history: Load<PortalStatusInterval[]>;
+}) {
+  const { task, project, epics } = data;
+  const [notes, setNotes] = useState<PortalNote[]>(task.notes);
+  const area = task.epic_key ? epics.find((e) => e.key === task.epic_key)?.title ?? null : null;
+  const projectHref = `/portal/projects/${encodeURIComponent(slug)}`;
+  const since = formatDate(task.status_entered_at);
+
+  return (
+    <article aria-labelledby="portal-task-title">
+      <Crumbs
+        items={[
+          { label: "Your projects", to: "/portal" },
+          { label: project?.name ?? "Project", to: projectHref },
+          { label: task.title },
+        ]}
+      />
+      <PageHeading id="portal-task-title">{task.title}</PageHeading>
+      <p className="portal__task-status">
+        <StatusPill status={task.status} />
+        {since ? <span className="portal__quiet">since {since}</span> : null}
+      </p>
+
+      <dl className="portal__facts">
+        {area ? (
+          <div>
+            <dt>Workstream</dt>
+            <dd>{area}</dd>
+          </div>
+        ) : null}
+        {formatDate(task.created_at) ? (
+          <div>
+            <dt>Added</dt>
+            <dd>{formatDate(task.created_at)}</dd>
+          </div>
+        ) : null}
+        {formatDate(task.updated_at) ? (
+          <div>
+            <dt>Last updated</dt>
+            <dd>{formatDate(task.updated_at)}</dd>
+          </div>
+        ) : null}
+        {formatDate(task.completed_at) ? (
+          <div>
+            <dt>Finished</dt>
+            <dd>{formatDate(task.completed_at)}</dd>
+          </div>
+        ) : null}
+        <div>
+          <dt>Reference</dt>
+          <dd>
+            <code className="portal__ref">{task.public_id}</code>
+          </dd>
+        </div>
+      </dl>
+
+      <section className="portal__section" aria-labelledby="portal-about">
+        <h2 id="portal-about" className="portal__section-title">
+          About this work
+        </h2>
+        {task.description ? (
+          <p className="portal__prose">{task.description}</p>
+        ) : (
+          <p className="portal__quiet">No description yet.</p>
+        )}
+      </section>
+
+      <HistorySection history={history} />
+      <RelationsSection slug={slug} relations={relations} />
+
+      <section className="portal__section" aria-labelledby="portal-conversation">
+        <h2 id="portal-conversation" className="portal__section-title">
+          Conversation
+        </h2>
+        {notes.length === 0 ? (
+          <p className="portal__quiet">No messages yet. Questions and feedback are welcome.</p>
+        ) : (
+          <ol className="portal__notes">
+            {notes.map((n, i) => (
+              <li key={i} className="portal__note" data-from={n.from_you === true ? "you" : n.from_you === false ? "team" : undefined}>
+                <p className="portal__note-meta">
+                  {n.from_you === true ? <strong>You</strong> : n.from_you === false ? <strong>The team</strong> : null}
+                  {formatDateTime(n.created_at) ? <span>{formatDateTime(n.created_at)}</span> : null}
+                </p>
+                <p className="portal__prose">{n.body}</p>
+              </li>
+            ))}
+          </ol>
+        )}
+        <CommentForm slug={slug} publicId={task.public_id} onSent={(note) => setNotes((prev) => [...prev, note])} />
+      </section>
+
+      <ApprovalSection slug={slug} publicId={task.public_id} />
+
+      <p>
+        <Link to={projectHref}>Back to {project?.name ?? "the project"}</Link>
+      </p>
+    </article>
+  );
+}
+
+function HistorySection({ history }: { history: Load<PortalStatusInterval[]> }) {
+  return (
+    <section className="portal__section" aria-labelledby="portal-history">
+      <h2 id="portal-history" className="portal__section-title">
+        Progress so far
+      </h2>
+      {history.phase === "loading" ? <Loading label="Loading progress…" /> : null}
+      {history.phase === "error" || history.phase === "not-found" ? (
+        <p className="portal__quiet">Progress history isn&apos;t available right now.</p>
+      ) : null}
+      {history.phase === "ready" && history.data.length === 0 ? (
+        <p className="portal__quiet">No earlier steps yet.</p>
+      ) : null}
+      {history.phase === "ready" && history.data.length > 0 ? (
+        <ol className="portal__timeline">
+          {history.data.map((h, i) => {
+            const from = formatDate(h.entered_at);
+            const to = formatDate(h.left_at);
+            return (
+              <li key={i}>
+                <span className="portal__timeline-status">{statusLabel(h.status)}</span>
+                {from || to ? (
+                  <span className="portal__quiet">
+                    {from && to ? (from === to ? from : `${from} to ${to}`) : from ? `from ${from}` : `until ${to}`}
+                  </span>
+                ) : null}
+              </li>
+            );
+          })}
+        </ol>
+      ) : null}
+    </section>
+  );
+}
+
+function RelationsSection({ slug, relations }: { slug: string; relations: Load<PortalRelation[]> }) {
+  // Nothing linked, or the links could not load: say nothing rather than add noise.
+  if (relations.phase !== "ready" || relations.data.length === 0) return null;
+  return (
+    <section className="portal__section" aria-labelledby="portal-links">
+      <h2 id="portal-links" className="portal__section-title">
+        Linked work
+      </h2>
+      <ul className="portal__links">
+        {relations.data.map((r, i) => (
+          <li key={i}>
+            <span className="portal__link-kind">{relationLabel(r)}</span>{" "}
+            <Link to={`/portal/projects/${encodeURIComponent(slug)}/tasks/${r.task_id}`}>
+              <code className="portal__ref">{r.task_id}</code>
+            </Link>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
+/** A fixed message per failure; the server's error text never reaches the page. */
+function sendError(err: unknown): string {
+  if (isNotFound(err)) return "We can't find this page any more. It may no longer be shared with you.";
+  if (err instanceof ApiError && err.status === 401) return "Your session has ended. Please sign in again.";
+  return "That didn't go through. Please try again in a moment.";
+}
+
+export function CommentForm({
+  slug,
+  publicId,
+  onSent,
+}: {
+  slug: string;
+  publicId: string;
+  onSent: (note: PortalNote) => void;
+}) {
+  const [body, setBody] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [status, setStatus] = useState("");
+  const errorRef = useRef<HTMLParagraphElement>(null);
+
+  useEffect(() => {
+    if (error) errorRef.current?.focus();
+  }, [error]);
+
+  async function submit(e: FormEvent) {
+    e.preventDefault();
+    const text = body.trim();
+    if (!text || busy) return;
+    setBusy(true);
+    setError("");
+    setStatus("");
+    try {
+      const note = await postPortalComment(slug, publicId, text);
+      onSent(note);
+      setBody("");
+      setStatus("Message sent.");
+    } catch (err) {
+      setError(sendError(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <form className="portal__form" onSubmit={(e) => void submit(e)}>
+      <label htmlFor="portal-comment">Write a message to the team</label>
+      <textarea
+        id="portal-comment"
+        rows={4}
+        maxLength={COMMENT_MAX}
+        value={body}
+        onChange={(e) => setBody(e.target.value)}
+        aria-describedby="portal-comment-help"
+      />
+      <p id="portal-comment-help" className="portal__quiet">
+        The team will see this on this piece of work.
+      </p>
+      <p className="portal__actions">
+        <button type="submit" className="portal__button" disabled={busy || body.trim() === ""} aria-busy={busy}>
+          {busy ? "Sending…" : "Send message"}
+        </button>
+      </p>
+      <p role="status" className="portal__quiet">
+        {status}
+      </p>
+      {error ? (
+        <p className="portal__error" role="alert" tabIndex={-1} ref={errorRef}>
+          {error}
+        </p>
+      ) : null}
+    </form>
+  );
+}
+
+export function ApprovalSection({ slug, publicId }: { slug: string; publicId: string }) {
+  const [comment, setComment] = useState("");
+  const [busy, setBusy] = useState<ApprovalDecision | null>(null);
+  const [error, setError] = useState("");
+  const [done, setDone] = useState<PortalApproval | null>(null);
+  const doneRef = useRef<HTMLParagraphElement>(null);
+  const errorRef = useRef<HTMLParagraphElement>(null);
+
+  useEffect(() => {
+    if (done) doneRef.current?.focus();
+  }, [done]);
+  useEffect(() => {
+    if (error) errorRef.current?.focus();
+  }, [error]);
+
+  async function decide(decision: ApprovalDecision) {
+    if (busy) return;
+    setBusy(decision);
+    setError("");
+    try {
+      setDone(await postPortalApproval(slug, publicId, decision, comment));
+    } catch (err) {
+      setError(sendError(err));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  return (
+    <section className="portal__section portal__approval" aria-labelledby="portal-approval">
+      <h2 id="portal-approval" className="portal__section-title">
+        Your sign-off
+      </h2>
+      {done ? (
+        <p className="portal__success" role="status" tabIndex={-1} ref={doneRef}>
+          {done.decision === "approve"
+            ? "Thank you. You've approved this work."
+            : "Thank you. We've passed your change request to the team."}
+          {formatDateTime(done.created_at) ? ` (${formatDateTime(done.created_at)})` : ""}
+        </p>
+      ) : (
+        <form className="portal__form" onSubmit={(e) => e.preventDefault()}>
+          <p>Happy with this? Approve it. Want something changed? Tell us what, and we&apos;ll take it from there.</p>
+          <label htmlFor="portal-approval-note">Note for the team (optional)</label>
+          <textarea
+            id="portal-approval-note"
+            rows={3}
+            maxLength={COMMENT_MAX}
+            value={comment}
+            onChange={(e) => setComment(e.target.value)}
+          />
+          <p className="portal__actions">
+            <button
+              type="button"
+              className="portal__button"
+              disabled={busy !== null}
+              aria-busy={busy === "approve"}
+              onClick={() => void decide("approve")}
+            >
+              {busy === "approve" ? "Sending…" : "Approve"}
+            </button>
+            <button
+              type="button"
+              className="portal__button portal__button--secondary"
+              disabled={busy !== null}
+              aria-busy={busy === "request_changes"}
+              onClick={() => void decide("request_changes")}
+            >
+              {busy === "request_changes" ? "Sending…" : "Request changes"}
+            </button>
+          </p>
+          {error ? (
+            <p className="portal__error" role="alert" tabIndex={-1} ref={errorRef}>
+              {error}
+            </p>
+          ) : null}
+        </form>
+      )}
+    </section>
+  );
+}

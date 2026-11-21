@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Route, Routes, useLocation } from "react-router-dom";
+import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { AppLayout } from "./components/AppLayout";
 import { ActivityPage } from "./pages/ActivityPage";
 import { AdminPage } from "./pages/AdminPage";
@@ -17,6 +17,8 @@ import { ProjectReportsPage, ReportsPage } from "./pages/ReportsPage";
 import { RequestAccessPage } from "./pages/RequestAccessPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { useAuth } from "./auth/AuthContext";
+import { chooseShell } from "./portal/access";
+import { PortalApp } from "./portal/PortalApp";
 import * as cognito from "./auth/cognito";
 import * as session from "./auth/session";
 import { friendlyError } from "./auth/errors";
@@ -102,10 +104,17 @@ function PasskeyOfferScreen() {
  * and the app behaves exactly as before (local-dev fallback). Right after an
  * OTP/recovery sign-in, `pendingPasskeyOffer` interposes `PasskeyOfferScreen`
  * before the routed app.
+ *
+ * PORTAL-4: the client portal (`/portal/*`) is a separate tree with its own
+ * layout (`portal/PortalApp.tsx`). `chooseShell` (`portal/access.ts`) sends a
+ * signed-in `spec-clients` user to `/portal` from any staff URL, so a client
+ * never mounts `AppLayout` or a staff page, and sends a staff session that
+ * lands on a portal URL back to `/`. Cosmetic: the server confines a client
+ * token to the portal endpoints whatever the UI does.
  */
 export default function App() {
   const location = useLocation();
-  const { status, pendingPasskeyOffer } = useAuth();
+  const { status, user, pendingPasskeyOffer } = useAuth();
 
   if (location.pathname.startsWith("/join")) {
     return <JoinPage />;
@@ -124,6 +133,11 @@ export default function App() {
   if (location.pathname.startsWith("/request")) {
     return <RequestAccessPage />;
   }
+
+  const shell = chooseShell(status, user, location.pathname);
+  if (shell === "to-portal") return <Navigate to="/portal" replace />;
+  if (shell === "to-staff") return <Navigate to="/" replace />;
+  if (shell === "portal") return <PortalApp passkeyOffer={<PasskeyOfferScreen />} />;
 
   return (
     <AppLayout>
