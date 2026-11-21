@@ -1938,12 +1938,12 @@ class DynamoBackend:
                 if gated and patch["client_id"] is not None:
                     # 6f8752fc: setting ANY explicit override needs billing.
                     raise CL.change_refused()
-                if gated:
-                    # cb325a28: epic ?? project before vs after.
-                    proj = meta.get(CL.CLIENT_ATTR)
-                    if (CL.effective_client_id(item.get(CL.CLIENT_ATTR), None, proj)
-                            != CL.effective_client_id(patch["client_id"], None, proj)):
-                        raise CL.change_refused()
+                if gated and item.get(CL.CLIENT_ATTR):
+                    # 90788b5e (2026-11-21): clearing an explicit override needs
+                    # billing whatever its effect; null on an epic with no
+                    # override is a no-op and passes. ``item`` is the snapshot
+                    # the Update below pins by updated_at.
+                    raise CL.change_refused()
             cid = patch.get("client_id")
             now = _now_iso()
             upd, names, vals = _patch_update_expr(patch, now)
@@ -3664,10 +3664,14 @@ class DynamoBackend:
                     self._epic_item(slug, ek)
                 base["epic_key"] = ek
             if (not client_change_allowed and "client_id" in data
-                    and CL.parse_override_client_id(data["client_id"]) is not None):
+                    and (CL.parse_override_client_id(data["client_id"]) is not None
+                         or read_own)):
                 # 6f8752fc: setting ANY explicit override needs billing, even
                 # one equal to the inherited client or to the stored override.
                 # Parsed first: a malformed id is the 422, as on Postgres.
+                # 90788b5e (2026-11-21): so does CLEARING one (null over a stored
+                # override); null with no override is a no-op and passes.
+                # ``read_own`` is from the item the version-guarded Put pins.
                 raise CL.change_refused()
             if not client_change_allowed and ("client_id" in data or "epic_key" in patch):
                 # cb325a28: task ?? epic ?? project before vs after. The task as

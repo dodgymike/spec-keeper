@@ -1308,10 +1308,12 @@ class PostgresBackend:
                 # 6f8752fc: setting ANY explicit override needs billing.
                 self._refuse_change()
             if not client_change_allowed:
-                # cb325a28: the epic's effective client (epic ?? project), with
-                # the epic row locked so a concurrent PATCH cannot slip in.
-                # FOR NO KEY UPDATE: see update_project (FK inserts into the
-                # epic, e.g. a task create under it, must not be blocked).
+                # Here ``new`` is None. 90788b5e (2026-11-21): clearing an explicit
+                # override needs billing whatever its effect; null on an epic
+                # with no override is a no-op and passes. Read from the epic row
+                # locked so a concurrent PATCH cannot slip in. FOR NO KEY
+                # UPDATE: see update_project (FK inserts into the epic, e.g. a
+                # task create under it, must not be blocked).
                 epic = db.session.execute(
                     sa.select(Epic).where(Epic.id == epic.id)
                     .with_for_update(key_share=True)
@@ -1319,9 +1321,7 @@ class PostgresBackend:
                 if epic is None:  # deleted meanwhile: 404, as DynamoDB
                     db.session.rollback()
                     raise NotFound(f"Epic '{key}' not found.")
-                proj, epics = self._client_snapshot(project.id, (epic.id,))
-                if (CL.effective_client_id(epics.get(epic.id), None, proj)
-                        != CL.effective_client_id(new, None, proj)):
+                if epic.client_id is not None:
                     self._refuse_change()
             patch["client_id"] = self._override_pk(project.id, new)
         for k, v in patch.items():
@@ -1546,9 +1546,13 @@ class PostgresBackend:
         # below, so a client_id change does too.
         if "client_id" in data:
             data["client_id"] = CL.parse_override_client_id(data["client_id"])
-        if not client_change_allowed and data.get("client_id") is not None:
+        if not client_change_allowed and "client_id" in data and (
+                data["client_id"] is not None or task.client_id is not None):
             # 6f8752fc: setting ANY explicit override needs billing, even one
             # equal to the inherited client or to the stored override.
+            # 90788b5e (2026-11-21): so does CLEARING one (null over a stored
+            # override); null with no override is a no-op and passes. The task
+            # row is locked above, so ``task.client_id`` is current.
             self._refuse_change()
         if not client_change_allowed and ("client_id" in data or "epic_key" in patch):
             # cb325a28: effective (task ?? epic ?? project) before vs after, the

@@ -11041,3 +11041,46 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
   idempotency atomic, rates parity, reservation seed 330 passed.
 - Gates: test-only, so reviewer only (per the coordinator): APPROVE on a1bc98f and on 8c196f2 (two docstring nits on
   `_patch_backend`, left as is). Consumer surface: none (tests only).
+
+## 2026-11-21 — feature-runner: 90788b5e clearing an explicit client override needs billing (follow-up to 6f8752fc)
+
+**Task.** `90788b5e-8330-4e68-a158-1cc03cdb6c50` (P1), filed by spec-keeper from the human decision of 2026-11-21.
+Restated: without billing, `client_id: null` over an EXISTING task or epic override is the same 403 as any other
+`client_id` change; `null` where there is no override stays a write-only no-op. Overrules 6f8752fc interpretation (c).
+
+**Change** (branch `agent/client-null-needs-billing`, base `main` @ `69839b4`, code commit `07f4697`):
+- `app/storage/postgres.py` — `update_task` refuses when the stored `task.client_id` (row `FOR UPDATE`) is set;
+  `update_epic` replaces the effect comparison with `epic.client_id is not None` on the row locked `FOR NO KEY UPDATE`
+  (it no longer needs `_client_snapshot`).
+- `app/storage/dynamo.py` — `update_task._attempt` refuses on `read_own` (the version-pinned read, re-checked per
+  retry); `update_epic` refuses on the snapshot item's override (Update pinned by `updated_at`).
+- Comment/docstring only: `app/helpers.py` (`client_change_allowed`), `app/storage/clients.py`.
+- `tests/test_client_cascade.py` — new `test_clearing_an_explicit_override_needs_billing` (fails on the old code on
+  both backends, checked); the EQ unpin moved out of the write-only list; the epic level of
+  `test_postgres_gated_row_lock_does_not_block_fk_inserts` now pauses on `PostgresBackend._override_pk` (patched on the
+  class, gated thread only), since the epic path no longer calls `_client_snapshot`.
+
+**Consumer surface.** `AGENTS_API.md` → "Clients and project attachments" (pre-existing), under the "**Who (decisions
+cb325a28 and 6f8752fc, 2026-11-20).**" bullet, directly after the 6f8752fc paragraph: added "**Tightened again by
+decision 90788b5e (2026-11-21):** CLEARING an explicit task or epic override (`client_id: null` when that task or epic
+has one) needs billing too ..." and reworded the write-only list to "`client_id: null` on a task or epic that has no
+override". Also the epic PATCH paragraph (projects/epics `PATCH` section): "`null` needs it when the epic has an
+override to clear". `DECISIONS.md`: (c) marked overruled in place, plus a new 2026-11-21 entry.
+
+**Tests.** Full suite on `07f4697`, `TEST_BACKENDS=postgres,dynamodb` (own Postgres DB on a private postgres:16
+container, own DynamoDB Local `-inMemory -sharedDb` on 127.0.0.1): **3610 passed, 315 skipped, 0 failed** (33m16s;
+3925 collected = 1602 postgres + 1602 dynamodb + 721 backend-agnostic).
+
+**Gates (spawned concurrently on `07f4697`; each ran the cascade file or a slice on both backends with its own
+DynamoDB Local):** reviewer APPROVE, security APPROVE, data-reviewer APPROVE, reliability-reviewer APPROVE. No
+CHANGES-REQUESTED. Their P2/P3 items were NOT applied here (minimal diff; Lane C and BILLING-2 touch the adapters) and
+are filed: `3eb1e88c` (tests + stale `app/storage/base.py` contract comment), `114bb004` (DDB timer log lines before the
+403); already existing: `198ae1d7`, `0b2109ec`, `ee5956b9`. Verdict notes posted on 90788b5e by each gate name.
+
+**Chain notes.** ui-reviewer skipped: no UI change. test-engineer and documentation roles were done in-line by this
+runner (tests and the two doc files above); the four independent gates reviewed both. The task could not be given a
+lease: there is no per-task claim route and `claim-next` (filters: epic, component, priority) would have handed out
+another agent's task, so 90788b5e was worked unleased and spec-keeper completes it directly.
+spec-keeper also posted the 6f8752fc and 3a39d3a6 decision notes as plain notes: the notes endpoint rejects `kind`.
+
+**Scope.** Code only. Not merged, not deployed.
