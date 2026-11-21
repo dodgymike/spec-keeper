@@ -4577,3 +4577,21 @@ Sharpens `BOARDS_DEEPDIVE.md` §8.2.
   live in the JSON.
 - **Measured after launch, not here:** the `{"report_event":"served",...}` log line carries duration, rows, source
   items and bytes; `ConsumedCapacity` needs storage changes and a metric filter (follow-up).
+
+## 2026-11-21 — BILLING-6: the Reports page is for every signed-in person, not billing holders only (task f4b2a957-03a1-400e-bf24-d343fc51809e)
+
+- **Context.** BILLING-6's acceptance (written 2026-11-15, the H1 era) said "nav entry only for billing callers",
+  and its H1 update said the nav entry and page render only for billing or manager callers. BILLING-5 then shipped
+  an own-time view: a caller without billing gets `view: "own"`, their own tracked seconds and no money (decision of
+  2026-11-21 above). In production nobody holds billing until manager or billing memberships are granted, so a
+  billing-only page would be invisible to everyone, and the orchestrator required the own view to be first-class.
+- **Decision.** "Reports" is in the header nav and on every project page for every signed-in person. Money, status
+  time, per-person grouping and the Rates link appear only when the report itself comes back as `view: "billing"`.
+  The page never probes for billing, so no second billing-probed entry exists beside BILLING-7's `useRateAccess`
+  (the backlog note's concern); the project page keeps its Rates link gated by that hook. H1 still holds in full:
+  money reaches only billing holders (the server strips it, `parseReport` drops it again, the page renders it only
+  for the billing view) and a global admin or agent never sees it.
+- **Recorded on the task** by spec-keeper (note of 2026-11-21) as superseding the H1-era acceptance line. reviewer
+  judged both this and not reusing `useRateAccess` correct.
+- **Not a person.** Reports, like timers, need a `spec-humans` person; the page reads the shared timer state before
+  calling a project 404 "not a member", so a person not yet switched on is told that, not that they are an agent.

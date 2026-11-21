@@ -9,6 +9,7 @@ import { StatusBoard, describeLease } from "../components/StatusBoard";
 import { TaskDetailModal } from "../components/TaskDetailModal";
 import { formatRelativeTime, useLiveRefresh } from "../hooks/useLiveRefresh";
 import { useRateAccess } from "../hooks/useRateAccess";
+import { useAuth } from "../auth/AuthContext";
 import {
   NO_EPIC_PARAM,
   finishedEpicKeys,
@@ -65,6 +66,8 @@ export function ProjectDetailPage() {
   const { reload, refresh, lastUpdated, markUpdated, now } = useLiveRefresh(AUTO_REFRESH_MS);
   // BILLING-7: the Rates link only for a caller who holds billing here.
   const rateAccess = useRateAccess(slug);
+  // BILLING-6: Reports for every signed-in person (never with sign-in off: there is no person to report on).
+  const { status: authStatus } = useAuth();
   // Selection + closed toggle live in the URL (`?epic=LOCK&closed=1`) so they
   // survive the background refresh (which remounts the board) and can be linked.
   const [searchParams, setSearchParams] = useSearchParams();
@@ -306,6 +309,15 @@ export function ProjectDetailPage() {
           >
             Activity
           </Link>
+          {/* BILLING-6: every signed-in member (own time without billing, money with it). */}
+          {authStatus === "signed-in" && (
+            <Link
+              to={`/projects/${encodeURIComponent(slug)}/reports`}
+              className="project-detail-page__activity-link"
+            >
+              Reports
+            </Link>
+          )}
           {rateAccess === "billing" && (
             <Link
               to={`/projects/${encodeURIComponent(slug)}/rates`}

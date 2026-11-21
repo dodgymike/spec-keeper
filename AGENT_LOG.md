@@ -11476,3 +11476,91 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
   rules (no rebase) `main` was MERGED into the branch (`2176746`). Conflicts in `app/__init__.py`,
   `tests/test_money_isolation.py` and `AGENTS_API.md`, each resolved as a union of both sides. The merged tree was
   re-tested and the resolution re-verified by reviewer (see the completion note).
+
+## 2026-11-21 — feature-runner — BILLING-6: reports page UI (f4b2a957)
+
+- **Task (one sentence):** give people a Reports page that sums tracked time and time in each status, with money
+  totals per client, project, epic and task for billing holders only, and a first-class own-time view for everyone
+  else.
+- **Branch:** `agent/billing-6-reports-ui-f4b2a957`, based on `main` @ `a3b0b89` (contains BILLING-5 `d9f082d`; the
+  branch was started on `f9a7795` while BILLING-5 was being merged and rebased once it landed, `ui/` unchanged by the
+  rebase). Commits: `1664f0f` (feature), `1482941` (gate round 1), `2e3c683` (gate round 2), plus this log commit.
+  `scripts/worktree_preflight.sh` exit 0 before each commit, except `1482941`, which was committed without it and
+  then rebased. The preflight was run on the rebased HEAD `1482941` afterwards (exit 0, redaction guard clean).
+- **Backlog:** BILLING-6 was `blocked` on BILLING-5 and BOARDUI-8, and both were done. spec-keeper unblocked it and
+  set owner `feature-runner-billing6`. spec-keeper also added a note that the H1-era acceptance line "nav entry only
+  for billing callers" is superseded (see DECISIONS.md 2026-11-21). spec-keeper completed the task, now `done` v7, with
+  commit `2e3c683`.
+- **Change (UI only, 12 files under `ui/`):**
+  - `ui/src/api/reports.ts` (new): `fetchReport` and `fetchReportCsv` over `GET /projects/{slug}/reports` and
+    `GET /reports`. Every request is `cache: "no-store"`. `parseReport` drops all money and status fields unless
+    `view === "billing"`. Errors map to kinds: `denied`, `needs_billing` (from the server's message), `not_person`,
+    `forbidden`, `signed_out`, `no_person`, `blocked`, `too_large`, `too_many_projects`, `invalid`, `rate_limited`
+    (Retry-After, otherwise 60 s), `network` and `server`. No error keeps the body. The CSV is saved from the
+    ArrayBuffer, so the bytes are exactly the server's.
+  - `ui/src/lib/reports.ts` (new): UTC-day helpers matching the server's `ReportQuery` (366 days inclusive,
+    2000..2999), presets, URL to query, durations, status columns, and copy for flags, hints and the too-large error.
+  - `ui/src/pages/ReportsPage.tsx`/`.css` (new): routes `/reports` and `/projects/:slug/reports`.
+    - A "Reports" nav entry for every signed-in person (`AppLayout.tsx`), and a project-page link shown only to a
+      signed-in person (`ProjectDetailPage.tsx`).
+    - Billing-only controls appear after a billing response. Money is formatted with `formatMinor` (Intl,
+      integer minor units).
+    - Wide tables scroll inside a focusable region. Below 640px the rows become labelled cards.
+    - The page has a state for each of: denied, not a person, needs billing, empty, no memberships, too large,
+      429, signed out, WAF and server errors.
+    - CSV download. bfcache refetch.
+  - No server, storage or OpenAPI change.
+- **Tests:**
+  - `npx vitest run` in `ui/`: 34 files, **683 passed**. `npx tsc --noEmit`: clean. `vite build`: OK.
+  - New test files: `ui/src/lib/reports.test.ts`, `ui/src/api/reports.test.ts` and
+    `ui/src/pages/ReportsPage.test.tsx`. Nav and project-link tests were added to
+    `ui/src/components/AppLayout.time.test.tsx`.
+  - Browser check: headless Chromium over CDP against a same-origin mock API that serves the production CSP, 42/42
+    pass, zero CSP violations, no console errors, no inline styles. The harness is outside the repo in
+    `/mnt/sdb4/mike/tmp/billing6`: `run.sh`, `mock.py`, `flow.mjs`, `shots/`.
+    - Layout: no sideways page scroll at 375, 768 and 1280 in light and dark.
+    - Own view: no money in the DOM, and the CSV has no amount column.
+    - Billing view: money in three currencies with exact totals, flag copy, time-in-status columns, money before
+      status, the scroll region at 768, and a flagged row under 80px.
+    - Byte-exact CSV with the server's `'=` escape kept.
+    - Error states: needs-billing leads to "Show my tracked time", denied hides the form, too large, 429, empty,
+      and not-a-person on `/reports`.
+    - Form behaviour: range errors send no request, presets run at once, and a hand edit marks the CSV unavailable.
+    - Nothing from a report is in web storage.
+  - Not done: a run against the real BILLING-5 server. The contract was checked line by line against
+    `app/blueprints/reports.py`, `app/billing.py`, `app/schemas.py` and `app/helpers.py` by reviewer and security.
+- **Gates** (reviewer, security and ui-reviewer were spawned concurrently in each round, and every CHANGES-REQUESTED
+  was re-verified by the same gate, including on the final edit `2e3c683`):
+  - **reviewer:**
+    - `ce9e8f5`: CHANGES-REQUESTED. P1: a signed-in human not in `spec-humans` was told they were an agent, or not
+      a member. Fixed in `1482941` with `not_person` and the timer state.
+    - `1482941`: APPROVE. reviewer accepted the declined P2 (no DOM test environment in `ui/`; filed
+      `18b48fe8`).
+    - `2e3c683`: APPROVE. Its P3s were not taken.
+  - **security:**
+    - APPROVE on `ce9e8f5`, `1482941` and `2e3c683`.
+    - P2s: byte-exact CSV (fixed), bfcache (fixed), and server escape gaps (filed `31bec1b1`). The UI must not
+      re-escape.
+  - **ui-reviewer:**
+    - `ce9e8f5`: CHANGES-REQUESTED with 3 P1s: "In In progress", presets left the CSV range mismatched, and the
+      desktop table had no scroll container. Also P2s and a copy table. All fixed in `1482941`.
+    - `1482941`: CHANGES-REQUESTED. Flag pills wrapped word by word at 768. Fixed in `2e3c683`.
+    - `2e3c683`: APPROVE. A P3 apostrophe nit was filed in `266927c3`.
+  - test-engineer and documentation were done in-line by this runner. The gates reviewed both.
+  - data-reviewer and reliability-reviewer were not required (no storage-layer change).
+- **Deviation from the brief, recorded:** the task text said "nav entry only for billing callers". The page is
+  offered to every signed-in person because BILLING-5 serves an own view. Money stays billing-only. See DECISIONS.md.
+  No `useRateAccess` probe was added: the Rates link on a report comes from the report's own `view`.
+- **Follow-ups filed:**
+  - `31bec1b1` (P2): CSV escape after whitespace or full-width signs, server.
+  - `be71ae03` (P2): expose Retry-After and Content-Disposition in API Gateway CORS, aws-infra.
+  - `18b48fe8` (P3): DOM test environment.
+  - `e533ef56` (P3): task rows have no title.
+  - `266927c3` (P3): copy nits.
+- **Consumer surface:** `ui/README.md`, two places.
+  - The existing "### Project detail view" bullet list gained a "**Reports** (BILLING-6)" bullet directly under the
+    existing "**Rates** (BILLING-7)" bullet: "the header shows a "Reports" link to `/projects/:slug/reports` for every
+    signed-in person ...".
+  - A new "### Reports (BILLING-6)" section sits right after the existing "### Rates (BILLING-7)" section. It covers
+    the two views, only people, controls and time zones, the table, money, flags, states, CSV and money hygiene.
+- **Scope.** Code only. Not merged, not deployed.

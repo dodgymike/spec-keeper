@@ -13,6 +13,7 @@ import { ProgressPage } from "./pages/ProgressPage";
 import { ProjectDetailPage } from "./pages/ProjectDetailPage";
 import { ProjectsPage } from "./pages/ProjectsPage";
 import { RatesPage } from "./pages/RatesPage";
+import { ProjectReportsPage, ReportsPage } from "./pages/ReportsPage";
 import { RequestAccessPage } from "./pages/RequestAccessPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { useAuth } from "./auth/AuthContext";
@@ -137,9 +138,11 @@ export default function App() {
           <Route path="/projects/:slug/activity" element={<ActivityPage />} />
           <Route path="/projects/:slug/progress" element={<ProgressPage />} />
           <Route path="/projects/:slug/rates" element={<RatesPage />} />
+          <Route path="/projects/:slug/reports" element={<ProjectReportsPage />} />
           <Route path="/boards" element={<BoardsIndexPage />} />
           <Route path="/boards/:slug" element={<BoardsPage />} />
           <Route path="/time" element={<MyTimePage />} />
+          <Route path="/reports" element={<ReportsPage />} />
           <Route path="/coordination" element={<CoordinationPage />} />
           <Route path="/admin" element={<AdminPage />} />
           <Route path="/settings" element={<SettingsPage />} />
