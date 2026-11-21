@@ -11902,3 +11902,13 @@ alarms), dd4fd407-929a-4e2a-ab02-b7b325f13462 (P3 Cognito verify-before-update),
   "`client=<client public_id>` (BOARDUI-9) shows only tasks whose **effective** client is that client…", and a
   paragraph "Clients on the board (BOARDUI-9)…" before "Your timer on the board". The CLIENT-8 bullet under "### Project
   detail view" now points there.
+
+## 2026-11-21 — feature-runner: ACCESS-8 addendum, main merged in after the commit (bc87961f)
+
+- `main` moved to `082c22f` (ACCESS-6, client-scoped reads, both adapters) after `0929cae`. Per the lane rule it was
+  MERGED in, not rebased: `f11d499`. One conflict, `AGENTS_API.md` (the `spec-clients` auth-table row): kept
+  ACCESS-6's sentence and ACCESS-8's, and dropped the stale "no API adds a user to spec-clients yet". The same merge
+  also corrected the `POST /admin/invites` permission-table row (a role invite needs write plus a human caller).
+- The reviewer checked the merge read-only: APPROVE. Nothing reverted (each side's diff is identical file by file),
+  ACCESS-6 code intact, and no ACCESS-6 interaction with the approve or mint paths needs a change.
+- Full suite on `f11d499`, both backends, own DB and ports: **4028 passed, 333 skipped, 0 failed** (1:34:35). main then moved to `e83930d` (BOARDUI-9: ui/, DECISIONS, AGENT_LOG only) and was merged in too; the Python tree is byte-identical to `f11d499` (`git diff f11d499 HEAD -- app infra tests` is empty), so that run stands.
