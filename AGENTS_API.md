@@ -638,7 +638,12 @@ the same order, plus a 0600 `~/.config/speckeeper/credentials.json`, and caches 
 It also refuses to send the password to a Cognito region or app client that came from the environment (or from a
 credentials file the environment named) unless that file pins the same value, because a repository can set both the
 API base and the session environment. See
-`plugins/spec-keeper/README.md` → "`auth.py` and the credential guard".
+`plugins/spec-keeper/README.md` → "`auth.py` and the credential guard". Its task verbs (`speckeeper claim-next`,
+`renew`, `complete`, `release`, `block`, `note`, `bind`, `reserve`, `lock acquire|renew|release`; CCPLUGIN-7)
+always send `agent`, send and print an `Idempotency-Key` on `claim-next` and `reserve` (exit 7 means "may have been
+applied": re-send only with that key, re-read before anything else), read free text
+from a file or stdin, never follow a redirect, and report a Cloudflare HTML 403 as a possible WAF block (exit 5), not
+as an auth failure: see `plugins/spec-keeper/README.md` → "The `speckeeper` CLI".
 
 **If the helper fails or is blocked, STOP and report.** Do not fall back to the by-hand
 `aws cognito-idp initiate-auth` flow above — that block documents what the helper does, it is not a

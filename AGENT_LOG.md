@@ -12467,3 +12467,42 @@ recipes.
     reaper.** …".
   - `README.md`, the pre-existing "## What's included": added the bullet "**Agent-run reaper and model prices**
     (TELEM-3)". The CLI is also listed in the table row "App factory + CLI".
+
+## 2026-11-21 — feature-runner: CCPLUGIN-7 the speckeeper CLI task and lease verbs (104c57ac)
+
+- **Agent:** feature-runner (CCPLUGIN lane, second runner). Branch `agent/ccplugin-7-cli-104c57ac`, stacked on
+  CCPLUGIN-6. Moved out of `blocked` by spec-keeper. Gated code commit **`a4ed4f6`** (reviewer, security and reliability approved it); the landed
+  commit carries that patch plus test-engineer's two added test files, onto the final CCPLUGIN-6 commit and one merge of
+  main. Started from the tested draft
+  `draft7`, which found that `release` and `status` also need `agent`.
+- **What landed:** `speckeeper` claim-next, renew, complete, release, block, note, bind, reserve,
+  `lock acquire|renew|release`, whoami, version (`cli.py`, `api.py`; `gate` is CCPLUGIN-17). It always sends `agent`;
+  free text comes from a regular UTF-8 file or stdin, never the plugin's secret files; one JSON line out, plus a
+  line-anchored `speckeeper-event: <nonce>` on stderr then stdout, and a 0600 intent for the binder. Exit codes 0-7,
+  including 5 for a Cloudflare HTML 403 (task 5582e608) and 7 "check before re-running".
+- **Retry safety (reliability gate):** an `Idempotency-Key` on claim-next and reserve, printed so a re-send can reuse
+  it; `release --if-match`; a re-run `complete` that already landed is success; a 20 s client timeout, longer than the
+  Lambda's 15 s; post-send failures are "maybe applied", never "could not reach".
+- **Auth:** a token only for an approved origin, cached in `auth.token_dir()`; every token-bearing URL is checked
+  against that origin, and redirects are never followed (urllib would re-send `Authorization`).
+- **Gates** (each re-verified every CHANGES-REQUESTED, including the final edit):
+  - **reviewer:** CHANGES-REQUESTED on `7c87416` (the deep-dive's lock verbs missing, a wrong test command), on
+    `08247ca` (a replay accepted any done task; exit 7 undocumented) and on `962030f` (an uncommitted file); **APPROVE on
+    `a4ed4f6`**.
+  - **security** (the task's extra gate): APPROVE on `7c87416` with P2s (anchor the nonce, cap echoed server text,
+    harden text-file reads); CHANGES-REQUESTED on `08247ca` (dot segments in a lock resource reached the URL, hard
+    links to secret files, replay ownership); **APPROVE on `962030f` and `a4ed4f6`**. Server-side follow-up `db596278`.
+  - **reliability-reviewer:** CHANGES-REQUESTED on `7c87416` (a server-applied claim lost on a local failure, the
+    client timeout under the Lambda's, a re-run complete reported as a conflict) and on `08247ca` (exit 7
+    undocumented, a write's 500, a 412 replay); **APPROVE on `962030f` and `a4ed4f6`**.
+  - **test-engineer:** three runs. `7c87416` gave the wire file `test_cli_wire.py`; `08247ca` gave `test_cli_gate.py`
+    (it also showed the old redirect test could not fail, a 307 on POST being one urllib never follows); `a4ed4f6`
+    approved on condition of 206 more wire tests. All three are applied, with the expectations the rework changed
+    updated; the final confirmation is in the task's completion note.
+  - **documentation:** done inline by the runner, checked by the reviewer.
+- **Tests:** whole `tests/plugin` on both backends on the final commit: 1931 passed, 1 skipped. The full two-backend
+  suite runs on this commit after it is made; its result is in the task's completion note.
+- **Consumer surface:** `plugins/spec-keeper/README.md`, existing library list: new subsection "The `speckeeper` CLI
+  (`cli.py`, `api.py`; CCPLUGIN-7)", and the existing "## Tests" section now says `test_cli.py` needs real Postgres
+  and DynamoDB Local. `AGENTS_API.md`, existing section "Authenticating to the deployed server": the sentence
+  "Its task verbs (`speckeeper claim-next`, …)" in the plugin paragraph. `README.md`, existing plugin bullet.

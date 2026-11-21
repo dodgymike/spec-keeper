@@ -5,9 +5,9 @@ duration, prompt hash, errors, human prompts). The design is `CC_PLUGIN_DEEPDIVE
 were confirmed on 2026-11-21. The runtime is Python standard library only (H-P7), and this repository is the
 marketplace (H-P8).
 
-**Status: skeleton plus auth.** The plugin installs and loads. Its hooks export the session id (CCPLUGIN-5) and guard
-the token cache, the credentials file and the approved-origins file (CCPLUGIN-6). The task verbs, the binder and the
-metrics hooks arrive in CCPLUGIN-7 onwards. In a project without
+**Status: skeleton, auth and CLI.** The plugin installs and loads. Its hooks export the session id (CCPLUGIN-5) and
+guard the token cache, the credentials file and the approved-origins file (CCPLUGIN-6), and `speckeeper` has the task
+verbs (CCPLUGIN-7). The binder and the metrics hooks arrive in CCPLUGIN-8 onwards. In a project without
 `.claude/speckeeper.json` it does nothing at all.
 
 The observed hook and transcript behaviour these libraries rely on is recorded in `DECISIONS.md`, in the entry
@@ -333,15 +333,73 @@ prompt = prepare_prompt(text, deny, store_body=opted_in)
   - **It is best-effort, not a security boundary**, as agent-bus `store-guard.sh` is: an indirection such as a
     variable, an encoded path or a script gets past it.
 
+### The `speckeeper` CLI (`cli.py`, `api.py`; CCPLUGIN-7)
+
+```
+speckeeper [--agent SLUG] claim-next [--epic E] [--priority-max P1] [--lease-ttl S]
+speckeeper [--agent SLUG] renew <task> [--lease-ttl S]
+speckeeper [--agent SLUG] complete <task> --commit SHA [--tests-file F] [--proof-file F] [--repo R] [--if-match '"vN"']
+speckeeper [--agent SLUG] release <task> [--to todo]
+speckeeper [--agent SLUG] block <task> --note-file F
+speckeeper [--agent SLUG] note <task> --body-file F        # F may be "-" for stdin
+speckeeper [--agent SLUG] bind <task>                      # bind THIS context to a task claimed elsewhere
+speckeeper [--agent SLUG] reserve <namespace>
+speckeeper [--agent SLUG] lock acquire <resource> [--ttl S] [--note-file F]
+speckeeper [--agent SLUG] lock renew <resource> --fence N [--ttl S]
+speckeeper [--agent SLUG] lock release <resource> --fence N
+speckeeper whoami | version
+```
+
+`reserve` also takes `--idempotency-key`, and `release` takes `--if-match '"vN"'` (re-send a release that got 503 with the SAME `If-Match`, AGENTS_API.md
+→ "Optimistic locking"). `claim-next` sends a fresh `Idempotency-Key` and prints it as `idempotency_key`, on
+success and on an error line: after a timeout or a 503, re-send with `--idempotency-key <it>` so a claim that did
+land is returned instead of a second task. The `lock` verbs wrap "Take a resource lease" in AGENTS_API.md: a live
+lease held by someone else, or a stale fence, is a 409 (exit 4), and `gate` arrives with CCPLUGIN-17.
+
+- **The agent slug is always sent** on every task mutation, `release` and `block` (a status change) included: an
+  owned task refuses a change that names no agent (409 `lease_not_held`), and on the deployed server the verified
+  identity is a namespaced alias, never the slug (AGENTS_API.md → "Complete a task"). It comes from `--agent`, else
+  `$SPECKEEPER_AGENT`, else `$AGENT_USERNAME`.
+- **Free text is read from a file or stdin, never from an argument.** It is capped at 16 KiB, the server's limit,
+  must be UTF-8 and a regular file (a FIFO never blocks), and the plugin's own token cache, credentials and
+  approved-origins files are refused, even through a symlink. JSON is built in-process, so no free text is ever
+  shell-quoted.
+- **Output.** Stdout gets one JSON object (a task is shown by id, key, title, status, owner, version, priority, lease
+  and epic only). A task verb also prints `speckeeper-event: <nonce>` on its own line, on stdout AND stderr, for the
+  binder; the intent it names (0600, under the plugin data dir) carries the event, the task, the agent slug and the
+  session id. If the mutation succeeded but the intent could not be written, the JSON says so (`intent_error`) and
+  no nonce is printed. Only a code-shaped server `code` and a numeric or HTTP-date `Retry-After` are passed on, and
+  a server or response failure, a bad task reference included, is one JSON `error` line rather than a traceback; a
+  usage error (no agent, an unreadable or refused text file, an unapproved origin) is one plain line on stderr, exit
+  2.
+- **Exit codes:** 0 OK; 1 any other error (including an auth error, whose message never carries a secret); 2 usage
+  (including an API origin that is not approved); 3 nothing to claim (204); 4 conflict, a 409 (`lease_not_held`,
+  `already_complete`) or a 412 (stale `If-Match`): re-read the task, never retry blindly; **5 a possible Cloudflare
+  WAF block** (task 5582e608): the edge returned an HTML 403, not the server's JSON (a JSON 403 is never one); it is
+  not an auth failure,
+  remove shell-shaped text from the body; 6 a 503: honour `retry_after`; **7 check before re-running**: the
+  request was sent but no complete answer came back, or the server answered a 5xx other than 503 to a write
+  (`code: "maybe_applied"`), or it was applied but its intent could not be written (`intent_error`). Re-send
+  `claim-next` or `reserve` only with the `--idempotency-key` they printed, and re-read the task before re-running
+  anything else. A re-run `complete` that already landed with the same `--commit` (409 `already_complete`, or 412
+  when it carried `--if-match`) is exit 0 with `replayed: true`.
+- **Auth and origin.** A token is used only for an approved API origin (CCPLUGIN-6), and every request URL that
+  carries it must have exactly that origin. An unapproved loopback `http` API is the auth-off local stack and is
+  used without a token; an unapproved `https` API is refused before anything is sent. **Redirects are never
+  followed**, because the standard library would re-send `Authorization` to the redirect target. A 401 re-mints once.
+
 ## Tests
 
-`tests/plugin/` needs no database and no network:
+`tests/plugin/` needs no network. Everything except `test_cli.py` also needs no database:
 
 ```bash
 docker run --rm -e PYTHONDONTWRITEBYTECODE=1 -v "$PWD":/w -w /w \
   -e TEST_DATABASE_URL=postgresql+psycopg://x:x@127.0.0.1:1/none \
-  --entrypoint python3 spec-keeper-test-git:latest -m pytest -q -p no:cacheprovider tests/plugin
+  --entrypoint python3 spec-keeper-test-git:latest -m pytest -q -p no:cacheprovider tests/plugin \
+  --ignore=tests/plugin/test_cli.py
 ```
 
 The dummy `TEST_DATABASE_URL` is never connected to; `tests/conftest.py` builds an app only for tests that ask for
-one.
+one. `test_cli.py` (CCPLUGIN-7) drives each CLI verb against the real app on BOTH backends, so it needs a real
+Postgres database of its own and DynamoDB Local, set up exactly as in `CLAUDE.md` → "Commands" (a per-run
+`TEST_DATABASE_URL`, `TEST_BACKENDS=postgres,dynamodb`, `DYNAMODB_ENDPOINT_URL`).
