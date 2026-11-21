@@ -280,6 +280,21 @@ def _count_rates_and_audit(app):
                 db.session.execute(sa.text("SELECT count(*) FROM audit_log")).scalar_one())
 
 
+def _patch_backend(mp, app, name, fn):
+    """Replace backend method ``name`` for one test, leaving NO residue.
+
+    The backend is session-scoped and shared by every test file. Plain
+    ``monkeypatch.setattr(app.storage, ...)`` undoes by re-setting the original
+    as an INSTANCE attribute, which then shadows later class-level patches (a
+    spy in test_reservation_seed failed that way); patching the CLASS instead
+    loses to such leftovers from other files. An entry in the instance
+    ``__dict__`` wins over both, and ``setitem`` undoes it by deleting the key.
+    ``fn`` is called unbound (no ``self``). Returns the current bound method."""
+    real = getattr(app.storage, name)
+    mp.setitem(vars(app.storage), name, fn)
+    return real
+
+
 def test_create_writes_the_rate_and_exactly_one_audit_entry(app, w):
     r = _create(app, "task", w.t1, amount=12_345, eff=T0)
     assert (r.scope_type, r.scope_id, r.rate_kind, r.amount_minor_per_hour,
@@ -360,15 +375,14 @@ def test_dynamo_client_gone_at_write_is_not_found_and_leaves_nothing(
     """The client ConditionCheck itself (reviewer P3): the pre-read is made to
     see a ghost client, so the transaction's index-0 check is what refuses it."""
     from boto3.dynamodb.conditions import Key
-    cls = type(app.storage)
-    ghost, real = _uid(), cls._get
+    ghost, real = _uid(), app.storage._get
 
-    def sees_ghost(self, pk, sk, **kw):
+    def sees_ghost(pk, sk, **kw):
         if (pk, sk) == (K.client_pk(ghost), K.client_sk()):
             return {"PK": pk, "SK": sk, "currency": "GBP"}
-        return real(self, pk, sk, **kw)
+        return real(pk, sk, **kw)
     with monkeypatch.context() as m:
-        m.setattr(cls, "_get", sees_ghost)
+        _patch_backend(m, app, "_get", sees_ghost)
         with pytest.raises(NotFound) as ei:
             _create(app, "client", ghost)
     assert str(ei.value) == CL.CLIENT_NOT_FOUND
@@ -438,8 +452,7 @@ def test_postgres_audit_row_failing_at_commit_rolls_back_the_flushed_rate(
     from sqlalchemy.exc import IntegrityError
 
     from app.extensions import db
-    cls = type(app.storage)
-    real = cls._audit_add  # a staticmethod: the plain function via the class
+    real = app.storage._audit_add  # a staticmethod: the plain function
     flushed = {}
 
     def bad_audit(entry, **kw):
@@ -447,7 +460,7 @@ def test_postgres_audit_row_failing_at_commit_rolls_back_the_flushed_rate(
         flushed["rates"] = db.session.execute(
             sa.text("SELECT count(*) FROM rates")).scalar_one()
         real(dataclasses.replace(entry, actor_sub="bad#sub"), **kw)
-    monkeypatch.setattr(cls, "_audit_add", staticmethod(bad_audit))
+    _patch_backend(monkeypatch, app, "_audit_add", bad_audit)
     with pytest.raises(IntegrityError):
         _create(app, "project", w.pid)
     assert flushed == {"rates": 1}
@@ -598,14 +611,13 @@ def dyn_only(app):
 
 
 def test_dynamo_audit_put_refused_is_a_logged_503(app, w, dyn_only, monkeypatch, caplog):
-    cls = type(app.storage)
-    real = cls._audit_put
+    real = app.storage._audit_put
 
-    def refused(self, entry, **kw):
-        put = real(self, entry, **kw)
+    def refused(entry, **kw):
+        put = real(entry, **kw)
         put["Put"]["ConditionExpression"] = "attribute_exists(PK)"  # always fails
         return put
-    monkeypatch.setattr(cls, "_audit_put", refused)
+    _patch_backend(monkeypatch, app, "_audit_put", refused)
     with caplog.at_level(logging.ERROR, logger="app.storage.dynamo"):
         with pytest.raises(BackendUnavailable):
             _create(app, "project", w.pid)
@@ -615,13 +627,12 @@ def test_dynamo_audit_put_refused_is_a_logged_503(app, w, dyn_only, monkeypatch,
 
 def test_dynamo_owner_gone_between_read_and_write_is_not_found(app, w, dyn_only,
                                                               monkeypatch):
-    cls = type(app.storage)
-    real = cls._rate_scope_client
+    real = app.storage._rate_scope_client
 
-    def stale(self, slug, scope_type, scope_id):
-        meta, cid = real(self, slug, scope_type, scope_id)
+    def stale(slug, scope_type, scope_id):
+        meta, cid = real(slug, scope_type, scope_id)
         return {**meta, "public_id": _uid()}, cid  # as if re-created meanwhile
-    monkeypatch.setattr(cls, "_rate_scope_client", stale)
+    _patch_backend(monkeypatch, app, "_rate_scope_client", stale)
     for scope_type, sid in (("task", w.t1), ("epic", w.e), ("project", w.pid)):
         with pytest.raises(NotFound) as ei:
             _create(app, scope_type, sid)
@@ -637,16 +648,15 @@ def test_postgres_project_deleted_between_read_and_write_is_not_found(app, w,
     deleted, by another connection, after the scope was read; the rate insert's
     FK fails and it is the same NotFound text, nothing written, session usable."""
     from app.extensions import db
-    cls = type(app.storage)
-    real = cls._rate_scope_client
+    real = app.storage._rate_scope_client
 
-    def deleted_meanwhile(self, slug, scope_type, scope_id):
-        out = real(self, slug, scope_type, scope_id)
+    def deleted_meanwhile(slug, scope_type, scope_id):
+        out = real(slug, scope_type, scope_id)
         with db.engine.connect() as other:
             other.execute(sa.text("DELETE FROM projects WHERE slug = :s"), {"s": slug})
             other.commit()
         return out
-    monkeypatch.setattr(cls, "_rate_scope_client", deleted_meanwhile)
+    _patch_backend(monkeypatch, app, "_rate_scope_client", deleted_meanwhile)
     with pytest.raises(NotFound) as ei:
         _create(app, "task", w.t1)
     assert str(ei.value) == "Project 'demo' not found."
@@ -657,20 +667,19 @@ def test_postgres_project_deleted_between_read_and_write_is_not_found(app, w,
 
 def test_dynamo_transaction_conflict_is_retried_then_503(app, w, dyn_only, monkeypatch):
     from app.storage.errors import Conflict
-    cls = type(app.storage)
     calls = []
 
-    def conflict(self, actions):
+    def conflict(actions):
         calls.append(len(actions))
         exc = Conflict("x")
         exc.cancellation_reasons = [{"Code": "TransactionConflict"}, {"Code": "None"},
                                     {"Code": "None"}]
         raise exc
-    monkeypatch.setattr(cls, "_transact_raw", conflict)
+    _patch_backend(monkeypatch, app, "_transact_raw", conflict)
     monkeypatch.setattr("app.storage.dynamo._txn_backoff", lambda attempt: None)
     with pytest.raises(BackendUnavailable):
         _create(app, "project", w.pid)
-    assert calls == [3] * cls._RATE_TXN_ATTEMPTS
+    assert calls == [3] * app.storage._RATE_TXN_ATTEMPTS
 
 
 def test_dynamo_reader_drops_a_stranded_rate(app, w, dyn_only):
