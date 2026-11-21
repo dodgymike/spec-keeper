@@ -6014,7 +6014,7 @@ class DynamoBackend:
                          "Item": _serialize_for_txn(item),
                          "ConditionExpression": "attribute_not_exists(PK)"}},
             ]
-            idem_pid_check = False
+            idem_pid_index = None
             if keyed and scope_type == RT.SCOPE_CLIENT:
                 # The record goes under the URL project's partition: pin that
                 # project's META (as Postgres's FK does), so a record is never
@@ -6022,6 +6022,7 @@ class DynamoBackend:
                 meta = self._get(K.pk(idem_slug), K.project_sk(), consistent=True)
                 if meta is None:
                     raise NotFound(RT.not_found_message(RT.SCOPE_PROJECT, idem_slug))
+                idem_pid_index = len(actions)
                 actions.append({"ConditionCheck": {
                     "TableName": self.table_name,
                     "Key": {"PK": _ser.serialize(K.pk(idem_slug)),
@@ -6029,7 +6030,6 @@ class DynamoBackend:
                     "ConditionExpression": "attribute_exists(PK) AND public_id = :pid",
                     "ExpressionAttributeValues": {
                         ":pid": _ser.serialize(meta.get("public_id"))}}})
-                idem_pid_check = True
             idem_index = len(actions)
             if keyed:
                 # In the SAME transaction, BEFORE the audit Put (BILLING-2's
@@ -6049,7 +6049,8 @@ class DynamoBackend:
                         return replay
                 codes = [(r or {}).get("Code") for r in
                          (getattr(exc, "cancellation_reasons", None) or [])]
-                if idem_pid_check and len(codes) > 2 and codes[2] == "ConditionalCheckFailed":
+                if (idem_pid_index is not None and len(codes) > idem_pid_index
+                        and codes[idem_pid_index] == "ConditionalCheckFailed"):
                     raise NotFound(RT.not_found_message(
                         RT.SCOPE_PROJECT, idem_slug)) from None
                 if codes[:1] == ["ConditionalCheckFailed"]:

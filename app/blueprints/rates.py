@@ -109,6 +109,13 @@ _POST_422 = (
     "rate on it has no currency. ...` (set a client on it or on the project first); "
     "`audit actor_sub must be the verified user id ...` (no verified identity, e.g. "
     "open local mode); `Idempotency-Key must be at most 255 bytes.`")
+_CLIENT_POST_422 = (
+    "422: a field fails validation (unknown key; `rate_kind` not tracked, agent or "
+    "status:<task status>; `amount_minor_per_hour` not an integer in range; `currency` "
+    "not three upper-case letters; `effective_from` naive or outside 2000-2999); "
+    "`Rate currency must be the client's currency.`; `audit actor_sub must be the "
+    "verified user id ...` (no verified identity); `Idempotency-Key must be at most "
+    "255 bytes.`")
 _POST_503 = ("503: the rate was not saved (storage kept conflicting, or its audit entry "
              "was refused); nothing was written. Safe to retry, ideally with the same "
              "Idempotency-Key.")
@@ -217,7 +224,7 @@ class ClientRates(MethodView):
     @blp.arguments(ClientRateIn)
     @blp.response(201, RateOut)
     @blp.alt_response(404, description=_NF_PROJECT + " " + _NF_CLIENT)
-    @blp.alt_response(422, description=_POST_422)
+    @blp.alt_response(422, description=_CLIENT_POST_422)
     @blp.alt_response(503, description=_POST_503)
     def post(self, data, slug, client_id):
         """Set a client rate: the fallback for all the client's work on every project

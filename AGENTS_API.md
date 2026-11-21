@@ -504,8 +504,10 @@ reach these routes**: they need billing on the URL's project, which needs the `s
   retry after a lost response replays the original `201` instead of adding a second rate. Of two
   concurrent same-key creates, one inserts and the other replays it. **A replay omits
   `rate_kind`, `amount_minor_per_hour` and `currency`** (replay bodies never store money,
-  b25d80dc). Re-read the list for them. The same key with a different body still replays the first
-  body.
+  b25d80dc). Re-read the list for them, and take only `public_id` from a POST response. The same key
+  with a different body still replays the first body. Retry a client rate through the SAME project
+  URL: the key is recorded under that project, so the same key on another attached project's URL
+  inserts a second rate.
 - **Money fields.** `rate_kind`, `amount_minor_per_hour` and `currency` are `x-money` on `RateOut`.
 - **Not here.** Which rate prices a given slice of time (resolution, the most specific scope wins:
   task, then epic, then project, then client) is BILLING-5's, together with decision 3a39d3a6: a

@@ -520,14 +520,14 @@ _NON_MONEY_BLUEPRINTS = frozenset({
 #: (own rows only; others' only with billing). Adding a name here is a security
 #: decision: it needs the security gate.
 _OWN_TIME_BLUEPRINTS = frozenset({"timers"})
-#: The only money-word routes allowed without ``<slug>``: they serve the
-#: verified caller's own data and nothing else (``GET /me/timer``: the caller's
-#: one running timer, H9). Exact: the structural walk fails on any drift.
 #: BILLING-3: the rate routes (blueprint "rates", ``guard_money_blueprint``).
 _RATE_RULES = frozenset({
     "/api/v1/projects/<slug>/rates",
     "/api/v1/projects/<slug>/clients/<client_id>/rates",
 })
+#: The only money-word routes allowed without ``<slug>``: they serve the
+#: verified caller's own data and nothing else (``GET /me/timer``: the caller's
+#: one running timer, H9). Exact: the structural walk fails on any drift.
 _SLUGLESS_OWN_TIME_RULES = frozenset({"/api/v1/me/timer", "/api/v1/me/timer/stop"})
 #: EVERY route the own-time blueprints may carry, exactly. A route added to a
 #: listed blueprint inherits "any human member, no billing", so it must be added
