@@ -11842,3 +11842,46 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
   "`client=<client public_id>` (BOARDUI-9) shows only tasks whose **effective** client is that client…", and a
   paragraph "Clients on the board (BOARDUI-9)…" before "Your timer on the board". The CLIENT-8 bullet under "### Project
   detail view" now points there.
+## 2026-11-21 — feature-runner (CLIENT reliability lane): f59957e9 (+9b93739f, 6c656fed, 6454bb46), b55d1498, 8c8c563d, a42fe447
+
+Four stacked branches, one task each, base `main` @ `6ff4a9f` (main @ `56671cf` merged into the first branch when the
+preflight required it; merge, not rebase). Code only: not merged, not deployed. Worktrees under
+`/mnt/sdb4/claude-tmp/worktrees/client-rel-wt{,2,3,4}`.
+
+- **f59957e9** — `agent/client-delete-fence-f59957e9`, commits `3caaf50` → merge `3f9f94b` (main @ `56671cf`) → `6d055ce` → `36c9382` → `7bd463c` (test-only fix found by the full suite; reviewer APPROVE) → merge `78175e7` (main @ `082c22f`, ACCESS-6; clean).
+  DynamoDB `delete_project` marks META `deleting` (pinned to `public_id`) before deleting anything; every
+  transactional child write (`_send_txn` → `_guard_actions`, `_put`, keyless and keyed lock acquire, import chunks of 99)
+  carries a META ConditionCheck, so a write racing the delete is 404 and leaves nothing (9b93739f, 6c656fed, 6454bb46
+  folded in). Counters are created only by a guarded Put. Jira write-back no longer upserts. `deleting_begun` lets a
+  refused delete take its marker back. Timer closes (exact shapes) are exempt. Gates over four rounds: reviewer,
+  security, data-reviewer, reliability-reviewer, performance-reviewer — all APPROVE on the final edit (data-reviewer and
+  reviewer on `36c9382`, the others on `6d055ce`; security read `36c9382` too).
+- **b55d1498** — `agent/client-delete-stream-b55d1498`, commit `b74b9ab` (gated as `d4b8a81`; moved onto `78175e7` unchanged). Page-by-page per-group
+  read-and-delete; the bulk group reads only the gaps between the other groups' prefixes (round-1 P1 from security,
+  data-reviewer, reliability, performance); bounded UnprocessedItems re-sends with backoff and a META re-read after each;
+  sentinels per batch; one `delete_project_event` JSON line per call. All five gates APPROVE (round 2) on `d4b8a81`, same content as `b74b9ab`.
+- **8c8c563d** — `agent/client-boto-timeouts-8c8c563d`, commit `5c352f8` (gated as `022c788`; same content). botocore `Config(connect 2 s,
+  read 5 s, standard retries, total_max_attempts 3)` on the adapter's client and resource. All five gates APPROVE (reviewer after its DECISIONS re-verify). Also covers TELEM's `380c033c` (marked superseded by 8c8c563d).
+- **a42fe447** — `agent/client-keys-note-a42fe447`, commit `10cb7f5` (gated as `a27dc34`; same content). keys.py header: items outside
+  `P#<slug>` that name a project and how each is handled; AGENTS_API enrollment sentence corrected (e11815c0).
+  reviewer, security, data-reviewer, reliability-reviewer APPROVE on `a27dc34`. performance-reviewer skipped:
+  comment and doc only, no runtime change.
+- **Tests** (own Postgres + DynamoDB Local `-inMemory -sharedDb` on 127.0.0.1, `/tmp` exec, `.git` read-only, per-run
+  `TEST_DATABASE_URL`, `--rm`, temp under /mnt/sdb4): full suite, both backends: task 1 final `78175e7` **3917 passed, 350 skipped, 0 failed**; stack tip `10cb7f5` (tasks 1-4) **3930 passed, 360 skipped, 0 failed**. Earlier runs found one failure, `test_members_parity::test_dynamo_member_write_errors_are_backend_unavailable[dynamodb]` (its mock no longer reached the guarded `_put`), fixed in `7bd463c`. Tasks 2 and 3 have no separate full run; their code is inside the tip run, plus focused runs (task 2: 203 passed / 53 skipped; task 3: config tests plus 156 passed). DynamoDB Local is strongly consistent and serial: the real-AWS TransactionConflict on a shared META ConditionCheck and throttling are tested by injection only.
+- **Consumer surface.** `AGENTS_API.md` → existing paragraph "`DELETE /projects/{slug}` removes the project and
+  everything it owns" (section on projects/epics PATCH and DELETE): added "**A write that races the DELETE leaves nothing
+  behind, on both backends** (f59957e9) ..." and "Repeated attempts make progress: on DynamoDB each call reads ... a page at
+  a time (b55d1498) ... one `{"delete_project_event": ...}` JSON log line"; the c3cd9384 paragraph: "an audited write ...
+  cannot land once a DELETE has started"; import lines "transactions of up to 99 items". `README.md` → existing
+  paragraph "The DynamoDB adapter reads its own settings straight from `os.environ`": added "Its boto3 client uses
+  explicit limits rather than botocore's defaults (8c8c563d) ...". Route docstring `app/blueprints/projects.py`
+  503/403 descriptions; `app/storage/base.py` contract comment.
+- **Follow-ups filed:** 6ed00d1c (pin public_id in the guard), 99bc3a7b (claim-next deadline + real-AWS contention
+  probe), 5f9dea16 (alarms), 3c406e37 (note event in the note transaction), 8ccc3609 (DELETE public_id precondition),
+  41763c46 (show a project is being deleted), e635e961 (explicit META-create flag), 80d126da (import wall-clock budget),
+  a7bfdfe3 (test_import_large margin), 241b9815 (P1 parity: existing epic re-import keeps title/position),
+  affaab31 (timeouts for the other DynamoDB clients), 1b06b6bd (worst-case call time), b5c33119 (delete_task batch 500),
+  2f97740f (client_cascade Postgres flake).
+- **Skipped gate, justified:** performance-reviewer on a42fe447 — a comment and one doc sentence, no runtime change.
+- **Stacking.** Tasks 2-4 were moved (rebased) onto my own task-1 commits after its gate fixes and after the main
+  merge; never rebased onto `main` (the merges carry main in). Merge order: 1 → 2 → 3 → 4.
