@@ -11891,3 +11891,37 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
   "`client=<client public_id>` (BOARDUI-9) shows only tasks whose **effective** client is that client…", and a
   paragraph "Clients on the board (BOARDUI-9)…" before "Your timer on the board". The CLIENT-8 bullet under "### Project
   detail view" now points there.
+
+## 2026-11-21 — CCPLUGIN-4: shared redaction, hashing and blob-encoding library (task 31eda3fc-caa6-429f-8fea-e68325942c89)
+
+- **Agent:** feature-runner (CCPLUGIN foundations lane). Branch `agent/ccplugin-4-redact-31eda3fc`, stacked on
+  CCPLUGIN-3 (`fa6fca2`). Gated code commit **`115c23b`**.
+- **What landed:**
+  - `plugins/spec-keeper/lib/speckeeper/redact.py`: one versioned rule set (`RULESET_VERSION`).
+  - `app/telemetry_redact.py`: the server loads that exact file by path, so there is no copy to drift.
+  - `scripts/build_lambda.sh`: ships that one file into the zip at the same path. A real build was verified: the
+    zip holds both files.
+  - Tests in `tests/plugin/test_redact.py`.
+  - A DECISIONS entry: in body mode the prompt hash covers the redacted text.
+- **Acceptance:** each rule has a positive and a negative test; the fail-closed path (missing file, key or
+  denylist leads to hash only) is tested; the server import is tested in-process and in a fresh interpreter.
+- **Gates:**
+  - **reviewer:** CHANGES-REQUESTED on `fbaa9a3`.
+    - P1: a secret containing a denylisted literal leaked the rest of the secret.
+    - P2: a literal could match inside a placeholder; `tokens: 5000` was over-redacted; surrogate handling
+      differed between the hash and the blob.
+    - CHANGES-REQUESTED on `ccf56eb`: my own P2 fix regressed. A letter lookbehind dropped camelCase and compound keys (accessToken, clientSecret, dbpassword), and the digit exemption let numeric passwords through. **APPROVE on `115c23b`.**
+  - **security** (also the task's extra gate): CHANGES-REQUESTED on `fbaa9a3`.
+    - P0: quadratic ReDoS in `aws-account-id` (8.8 s on 20 KB) and in `jwt`.
+    - P1: the original-text hash next to the redacted body was a brute-force oracle; dashed, spaced and JSON
+      account ids were missed.
+    - P2: various.
+    - **H-P6 encoding signed off.** CHANGES-REQUESTED on `ccf56eb`, for the same credential-assignment regression. **APPROVE on `115c23b`**: leaks closed, still linear, H-P6 still holds. Its P2 (compound keys such as `secret_token` keep digits) is filed as CCPLUGIN-32.
+  - **test-engineer:** CHANGES-REQUESTED on `fbaa9a3`. 41 of 105 mutants survived, and the linear test could not catch the historic regression. Its diff was applied: the linear test is now compared against benign text, plus cap, boundary and Lambda-layout tests. **APPROVE on `ccf56eb`**, with an optional diff that killed 54 of 58 survivors; applied. **APPROVE on `115c23b`**: 105 of 110 mutants killed; the survivors are equivalent or safe-direction.
+- **Tests:** `tests/plugin`: 648 passed (`spec-keeper-test-git`, no DB). A real `scripts/build_lambda.sh` build: the zip contains `app/telemetry_redact.py` and `plugins/spec-keeper/lib/speckeeper/redact.py`.
+- **Consumer surface:**
+  - `plugins/spec-keeper/README.md`, section "`redact.py` — redaction, hashing and blob encoding (CCPLUGIN-4)",
+    with its rules, limits, `hash_of` and the oracle risk.
+  - `README.md`, the existing section "What's included": the plugin bullet now names `redact.py`.
+  - `scripts/README-lambda.md`, the existing section "Pieces": the `build_lambda.sh` bullet now names the shipped
+    file.
