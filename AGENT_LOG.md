@@ -11564,6 +11564,41 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
   - A new "### Reports (BILLING-6)" section sits right after the existing "### Rates (BILLING-7)" section. It covers
     the two views, only people, controls and time zones, the table, money, flags, states, CSV and money hygiene.
 - **Scope.** Code only. Not merged, not deployed.
+## 2026-11-21 — ACCESS-6: client-scoped reads with existence-oracle tests (feature-runner, Boards wave 16, ACCESS lane)
+
+- **Task:** ACCESS-6 `0e1dd850-f6d0-4b9c-aadf-65181ef85b9f`. Was `blocked` on a stale waits-dep (ACCESS-5 and CLIENT-5
+  are on main); spec-keeper unblocked it and set owner `feature-runner` by PATCH. Branch
+  `agent/access-6-client-scoped-reads`. Built on `main@a3b0b89` as `dd6c6a9` (feature) and `76f10f2` (gate round 1);
+  `main` then moved (BILLING-6, UI-only plus logs), so the branch was rebased ONCE onto `main@6eba85e` and squashed
+  into ONE commit (with this log). Re-tested on the rebased tree, then the gates' round 2 ran on that commit.
+- **Change:** `helpers.client_read_scope(slug)` (the client id the project gate verified, per request in
+  `request.environ`, keyed by slug); keyword `client_scope=` on nine storage reads in both adapters and the Protocol;
+  task and epic GET routes pass it. Confined before pagination: task list (q, epic, client), detail, notes, status
+  history (checked by the task itself), relations (other end too), epic list, detail and notes. Out of scope is the
+  missing-id 404, byte-identical; out-of-scope epics read as ungrouped. No route was added to
+  `CLIENT_ALLOWED_ENDPOINTS` (H3 and the ACCESS-5 decision: routes open only with ACCESS-7 and PORTAL-2).
+- **Tests.** Full suite on `76f10f2` (pre-rebase), both backends (`TEST_BACKENDS=postgres,dynamodb`, DynamoDB Local `-inMemory
+  -sharedDb` on 127.0.0.1, `.git` read-only, per-run `TEST_DATABASE_URL`, `--rm`, temp under /mnt/sdb4):
+  **3896 passed, 333 skipped, 0 failed**. New `tests/test_client_scoping.py` (scoping, paging headers, ungrouped
+  epics, byte-identical 404 for key and uuid on detail/notes/relations/history and epics, override B moves the task,
+  the §6.3 deny list, the fail-closed helper, the storage contract on both adapters). Updated
+  `tests/test_status_history_api.py::test_client_role_never_receives_actor_fields` (its task now has the client's
+  effective client).
+- **Gates (all five spawned concurrently on `dd6c6a9`).** reviewer CHANGES-REQUESTED (P1: the stale status-history
+  client test), security APPROVE (P2s), data-reviewer APPROVE (P2s), reliability-reviewer APPROVE (P2/P3s),
+  architecture-reviewer CHANGES-REQUESTED (P1-1: status intervals redacted but did not confine). Fixed in `76f10f2`
+  with security P2-1 (scope decided before hydration) and reliability F3/F4 (scope in `request.environ`). Round 2
+  re-verification on the final commit: see the task's completion note.
+- **Human decision needed (filed, blocks PORTAL-2, not this task):** `2a1e9051` — whether a client may see a task's
+  status history from before it moved to their client (security P2-4).
+- **Follow-ups filed:** `257ba424` (make confinement impossible to forget before PORTAL-2), `a7c819de` (DynamoDB
+  consistent scoped reads), `94830b9d` (extra reads), `18286fdf` (Postgres cross-project epic_key); ACCESS-7 got a
+  note (note visibility in storage; key-numbering and position gaps on the redaction checklist).
+- **Consumer surface.** `AGENTS_API.md` → existing section "### Clients and project attachments", new bullet
+  "**What a client principal can read (ACCESS-6).**" under the existing "No client principals exist yet (ACCESS-5)"
+  bullet; and in the existing Authentication groups table, the `spec-clients` row gained "Within such a project it
+  reads only its own client's tasks and epics, and nothing else ...". `app/storage/base.py` gained the ACCESS-6
+  contract block above the epic reads.
 
 ## 2026-11-21 — deploy-coordinator: production wave 22 (Boards wave 15) — `main` @ `a3b0b89` → API Lambda, then SPA
 
