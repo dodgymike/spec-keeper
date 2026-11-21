@@ -21,7 +21,7 @@ import {
 } from "./api";
 import { Crumbs, LoadError, Loading, NotFound, PageHeading, StatusPill, useDocumentTitle, useLoad } from "./common";
 import { formatDate, statusLabel } from "./format";
-import { useBillingSource } from "./billing";
+import { billingLinkLabel, useBillingSource } from "./billing";
 
 interface ProjectData {
   project: PortalProject;
@@ -229,7 +229,7 @@ function useBillingShared(slug: string): string | null {
     let live = true;
     setLabel(null);
     source.summary(slug).then(
-      (s) => live && setLabel(s.shared ? (s.showAmounts ? "Hours and costs" : "Hours") : null),
+      (s) => live && setLabel(billingLinkLabel(s)),
       () => undefined,
     );
     return () => {

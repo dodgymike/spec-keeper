@@ -12,7 +12,7 @@ vi.mock("../auth/AuthContext", () => ({
   useAuth: () => ({ status: "signed-in", user: { groups: ["spec-clients"] }, pendingPasskeyOffer: false, signOut: vi.fn() }),
 }));
 
-import { NOT_SHARED, formatAmount, formatHours, toBillingSummary, unboundBillingSource } from "./billing";
+import { NOT_SHARED, billingLinkLabel, formatAmount, formatHours, toBillingSummary, unboundBillingSource } from "./billing";
 import { BillingView, billingTitle } from "./PortalBillingPage";
 
 const ID = "5749115e-8de1-464e-8a3a-01a062d546cf";
@@ -67,10 +67,10 @@ describe("toBillingSummary", () => {
       showAmounts: true,
       currency: "GBP",
       totals: { hours: 12.5, amount: "1250.00" },
-      epics: [{ epic_key: "WEB", title: "Website", hours: 10, amount: "1000.00" }],
+      epics: [{ title: "Website", hours: 10, amount: "1000.00" }],
       tasks: [{ public_id: ID, title: "Hero <b>image</b>", hours: 1, amount: "100.00" }],
     });
-    expect(JSON.stringify(s)).not.toMatch(/rate|Jane|people|principal/);
+    expect(JSON.stringify(s)).not.toMatch(/rate|Jane|people|principal|WEB/);
   });
 
   it("drops every amount when amounts are not shared, or the currency is not a valid code", () => {
@@ -93,7 +93,9 @@ describe("formatting", () => {
   it("hours and money", () => {
     expect(formatHours(1)).toBe("1 hour");
     expect(formatHours(12.46)).toMatch(/^12[.,]5 hours$/);
-    expect(formatHours(null)).toBe("Not recorded");
+    expect(formatHours(null)).toBe("Not available");
+    expect(formatHours(0.04)).toBe("Under 0.1 hours");
+    expect(formatHours(0)).toBe("0 hours");
     expect(formatAmount("1250.00", "GBP")).toMatch(/1,?250/);
     expect(formatAmount(null, "GBP")).toBe("Not available");
     expect(formatAmount("1", null)).toBe("Not available");
@@ -104,9 +106,11 @@ describe("billing page", () => {
   it("not shared: one friendly state, no figures", () => {
     const html = r(<BillingView project={project} summary={NOT_SHARED} />);
     expect(html).toContain(">Hours and costs</h1>");
-    expect(html).toContain("Hours and costs aren&#x27;t shared with you for this project");
+    expect(html).toContain("We haven&#x27;t shared hours or costs for this project.");
+    expect(html).toContain("If you&#x27;d like to see them, ask your project contact.");
+    expect(html).not.toMatch(/turn them on|studio/);
     expect(html).toContain('href="/portal/projects/acme"');
-    expect(html).not.toMatch(/<table|Total time|hour/);
+    expect(html).not.toMatch(/<table|Total time|\d hours?\b/);
   });
 
   it("hours only: time columns, never a cost column", () => {
@@ -125,13 +129,47 @@ describe("billing page", () => {
     expect(html).toContain('<th scope="col" class="portal__num">Cost</th>');
     expect(html).toContain(`href="/portal/projects/acme/tasks/${ID}"`);
     expect(html).toContain("Hero &lt;b&gt;image&lt;/b&gt;");
-    // No people, no rate figures, no task without a public id ("rate" itself appears in the explanation copy).
-    expect(html).not.toMatch(/Jane|LH-4|No id|£200|Rate</);
+    // No people, no rates, no task without a public id.
+    expect(html).not.toMatch(/Jane|rate|LH-4|No id|£200/i);
+    // Each table sits in its own named, keyboard-scrollable region; the section adds no second name.
+    expect(html).toContain('<div class="portal__table-wrap" role="region" aria-labelledby="portal-billing-tasks" tabindex="0">');
+    expect(html).not.toContain('<section class="portal__section" aria-labelledby');
   });
 
   it("empty breakdowns say so", () => {
     const html = r(<BillingView project={project} summary={toBillingSummary({ hours_enabled: true, totals: { hours: 0 } })} />);
     expect(html).toContain("No time recorded against a workstream yet.");
-    expect(html).toContain("No time recorded yet.");
+    expect(html).toContain("No time recorded against a piece of work yet.");
+  });
+});
+
+describe("toBillingSummary, more edges", () => {
+  it("keeps the first of a repeated task id, and tolerates float noise in numeric amounts", () => {
+    const s = toBillingSummary({
+      hours_enabled: true,
+      amounts_enabled: true,
+      currency: "EUR",
+      totals: { hours: 1, amount: 0.30000000000000004 },
+      tasks: [
+        { public_id: ID, title: "First", hours: 1 },
+        { public_id: ID, title: "Again", hours: 2 },
+      ],
+    });
+    if (!s.shared) throw new Error("expected shared");
+    expect(s.totals.amount).toBe("0.300");
+    expect(s.tasks.map((t) => t.title)).toEqual(["First"]);
+  });
+
+  it("refuses amounts with more precision than a number can hold", () => {
+    const s = toBillingSummary({ hours_enabled: true, amounts_enabled: true, currency: "GBP", totals: { amount: "1234567890123.45" } });
+    expect(s.shared && s.totals.amount).toBeNull();
+  });
+});
+
+describe("billingLinkLabel", () => {
+  it("is null unless shared, and names what is shared", () => {
+    expect(billingLinkLabel(NOT_SHARED)).toBeNull();
+    expect(billingLinkLabel(toBillingSummary(WIRE))).toBe("Hours and costs on this project");
+    expect(billingLinkLabel(toBillingSummary({ ...WIRE, amounts_enabled: false }))).toBe("Hours on this project");
   });
 });

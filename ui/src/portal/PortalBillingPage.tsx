@@ -28,7 +28,7 @@ export function PortalBillingPage() {
   useDocumentTitle(state.phase === "ready" ? `${billingTitle(state.data.summary)} · ${state.data.project.name}` : null);
 
   if (state.phase === "not-found") return <NotFound />;
-  if (state.phase === "loading") return <Loading label="Loading…" />;
+  if (state.phase === "loading") return <Loading label="Loading hours and costs…" />;
   if (state.phase === "error") return <LoadError what="this page" onRetry={reload} page />;
   return <BillingView project={state.data.project} summary={state.data.summary} />;
 }
@@ -47,28 +47,28 @@ export function BillingView({ project, summary }: BillingData) {
       <PageHeading id="portal-billing-title">{title}</PageHeading>
       {!summary.shared ? (
         <div className="portal__empty">
-          <p className="portal__state-title">Hours and costs aren&apos;t shared with you for this project</p>
-          <p>If you&apos;d like to see them, ask your contact at the studio and we can turn them on for you.</p>
+          <p className="portal__state-title">We haven&apos;t shared hours or costs for this project.</p>
+          <p>If you&apos;d like to see them, ask your project contact.</p>
           <p>
             <Link to={projectHref}>Back to {project.name}</Link>
           </p>
         </div>
       ) : (
-        <BillingTables summary={summary} />
+        <BillingTables summary={summary} slug={project.slug} />
       )}
     </section>
   );
 }
 
-function BillingTables({ summary }: { summary: Extract<BillingSummary, { shared: true }> }) {
+function BillingTables({ summary, slug }: { summary: Extract<BillingSummary, { shared: true }>; slug: string }) {
   const money = summary.showAmounts;
   const cur = summary.currency;
   return (
     <>
       <p className="portal__lede">
         {money
-          ? "The time we've recorded on your work, and what it comes to. Figures are totals; they don't show who did the work or at what rate."
-          : "The time we've recorded on your work. Figures are totals; they don't show who did the work."}
+          ? "The time we've recorded on your work so far, and what it comes to, as totals for each workstream and piece of work."
+          : "The time we've recorded on your work so far, as totals for each workstream and piece of work."}
       </p>
       <dl className="portal__facts portal__billing-totals">
         <div>
@@ -85,6 +85,7 @@ function BillingTables({ summary }: { summary: Extract<BillingSummary, { shared:
 
       <BillingTable
         id="portal-billing-epics"
+        slug={slug}
         caption="By workstream"
         firstHeader="Workstream"
         money={money}
@@ -94,11 +95,12 @@ function BillingTables({ summary }: { summary: Extract<BillingSummary, { shared:
       />
       <BillingTable
         id="portal-billing-tasks"
+        slug={slug}
         caption="By piece of work"
         firstHeader="Work"
         money={money}
         currency={cur}
-        empty="No time recorded yet."
+        empty="No time recorded against a piece of work yet."
         rows={summary.tasks.map((t) => ({ key: t.public_id, label: t.title, hours: t.hours, amount: t.amount, publicId: t.public_id }))}
       />
     </>
@@ -115,6 +117,7 @@ interface Row {
 
 function BillingTable({
   id,
+  slug,
   caption,
   firstHeader,
   money,
@@ -123,6 +126,7 @@ function BillingTable({
   empty,
 }: {
   id: string;
+  slug: string;
   caption: string;
   firstHeader: string;
   money: boolean;
@@ -130,15 +134,16 @@ function BillingTable({
   rows: Row[];
   empty: string;
 }) {
-  const { slug = "" } = useParams();
   return (
-    <section className="portal__section" aria-labelledby={id}>
+    <section className="portal__section">
       <h2 id={id} className="portal__section-title">
         {caption}
       </h2>
       {rows.length === 0 ? (
         <p className="portal__quiet">{empty}</p>
       ) : (
+        // Scrolls sideways inside itself if a row is ever wider than the screen; focusable so a keyboard can scroll it.
+        <div className="portal__table-wrap" role="region" aria-labelledby={id} tabIndex={0}>
         <table className="portal__table" aria-labelledby={id}>
           <thead>
             <tr>
@@ -169,6 +174,7 @@ function BillingTable({
             ))}
           </tbody>
         </table>
+        </div>
       )}
     </section>
   );

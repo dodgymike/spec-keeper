@@ -21,7 +21,8 @@
  *
  * `toBillingSummary` is an allow-list: rates, people, notes and anything else are
  * dropped, and amounts are dropped unless `amounts_enabled` is true AND the
- * currency is a valid code, so money can never render by accident.
+ * currency is a valid code, so money can never render by accident. Task ids are
+ * normalised to lowercase and must then be a UUID; a repeated id keeps its first row.
  */
 import { createContext, useContext } from "react";
 import { isPublicId } from "./api";
@@ -34,7 +35,6 @@ export interface BillingTotals {
 }
 
 export interface BillingEpicLine extends BillingTotals {
-  epic_key: string | null;
   title: string;
 }
 
@@ -81,7 +81,12 @@ export function useBillingSource(): BillingSource {
 // ---- normaliser (allow-list) --------------------------------------------------
 
 const CURRENCY_RE = /^[A-Z]{3}$/;
-const AMOUNT_RE = /^-?\d{1,15}(\.\d{1,6})?$/;
+/**
+ * At most 15 significant digits (12 whole + 3 decimal), so `Number(amount)`
+ * formats exactly what the server sent. Negative amounts are allowed (a credit);
+ * negative hours are not.
+ */
+const AMOUNT_RE = /^-?\d{1,12}(\.\d{1,3})?$/;
 
 function obj(v: unknown): Record<string, unknown> | null {
   return typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
@@ -92,7 +97,8 @@ function hoursOf(v: unknown): number | null {
 }
 
 function amountOf(v: unknown): string | null {
-  const s = typeof v === "number" && Number.isFinite(v) ? String(v) : typeof v === "string" ? v.trim() : null;
+  // A numeric amount is fixed to 3 places first, so float noise (0.30000000000000004) still validates.
+  const s = typeof v === "number" && Number.isFinite(v) ? v.toFixed(3) : typeof v === "string" ? v.trim() : null;
   return s !== null && AMOUNT_RE.test(s) ? s : null;
 }
 
@@ -112,7 +118,6 @@ export function toBillingSummary(raw: unknown): BillingSummary {
     currency: showAmounts ? currency : null,
     totals: totalsOf(obj(o.totals), showAmounts),
     epics: list(o.epics).map((e) => ({
-      epic_key: typeof e.epic_key === "string" ? e.epic_key : null,
       title: typeof e.title === "string" && e.title ? e.title : "Other work",
       ...totalsOf(e, showAmounts),
     })),
@@ -122,17 +127,25 @@ export function toBillingSummary(raw: unknown): BillingSummary {
         if (!isPublicId(id)) return null;
         return { public_id: id, title: typeof t.title === "string" && t.title ? t.title : "Untitled", ...totalsOf(t, showAmounts) };
       })
-      .filter((t): t is BillingTaskLine => t !== null),
+      .filter((t): t is BillingTaskLine => t !== null)
+      .filter((t, i, all) => all.findIndex((x) => x.public_id === t.public_id) === i),
   };
+}
+
+/** The project page's link text: null (no link) unless something is shared. */
+export function billingLinkLabel(summary: BillingSummary): string | null {
+  if (!summary.shared) return null;
+  return summary.showAmounts ? "Hours and costs on this project" : "Hours on this project";
 }
 
 // ---- formatting -----------------------------------------------------------------
 
 const HOURS_FMT = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
 
-/** "12.5 hours", "1 hour", or "Not recorded". */
+/** "12.5 hours", "1 hour", "Under 0.1 hours", or "Not available" (a missing figure is not "no time"). */
 export function formatHours(hours: number | null): string {
-  if (hours === null) return "Not recorded";
+  if (hours === null) return "Not available";
+  if (hours > 0 && hours < 0.05) return "Under 0.1 hours";
   const text = HOURS_FMT.format(hours);
   return `${text} ${text === "1" ? "hour" : "hours"}`;
 }

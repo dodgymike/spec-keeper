@@ -835,7 +835,7 @@ path:
 | `/portal` | `GET /projects` | Your projects. Empty: "No projects yet". |
 | `/portal/projects/:slug` | `GET /projects/{slug}`, `/epics`, `/tasks` | The project's work, with search (`?q=`), status (`?status=`) and workstream (`?epic=`) filters kept in the URL, "Showing N of M" from `X-Total-Count`, and "Show more" from the `Link: rel="next"` header. Only the header's `offset` is read; its URL is never followed. `X-Has-More: false` ends paging. Empty: "Nothing to show yet", or "Nothing matches these filters" with a clear. |
 | `/portal/projects/:slug/tasks/:public_id` | `GET /tasks/{id}`, `/relations`, `/status-history`; `POST /comments`, `POST /approval` | One piece of work: status, workstream, dates, its reference (the lowercase `public_id`), description, progress history, linked work ("View" links, with the other task's reference beside them), the conversation with a message box, and a sign-off ("Approve" / "Request changes"). Sign-off is offered only on work in progress, on hold or done (`SIGN_OFF_STATUSES`, the UI's assumption until PORTAL-2 says which statuses accept it). "Request changes" needs a note and sends nothing without one. The thank-you after a sign-off is not kept across a reload: the contract has no way to read past sign-offs. |
-| `/portal/projects/:slug/billing` | `GET /projects/{slug}`, then the billing source (see "Hours and costs" below) | PORTAL-5: hours, and money only if shared. Until PORTAL-3 exists it always shows "Hours and costs aren't shared with you for this project", and makes no billing request. |
+| `/portal/projects/:slug/billing` | `GET /projects/{slug}`, then the billing source (see "Hours and costs" below) | PORTAL-5: hours, and money only if shared. Until PORTAL-3 exists it always shows "We haven't shared hours or costs for this project.", and makes no billing request. |
 
 **Hours and costs (PORTAL-5).** A manager decides per client whether the client
 sees nothing (the default), hours, or hours and amounts (H3). The client sees
@@ -846,26 +846,42 @@ never who did the work. The data comes through ONE seam, `BillingSource` in
 - **Today it is unbound.** The default `unboundBillingSource` answers
   `{ shared: false }` without a request, because the server side (PORTAL-3) is
   not designed yet. So the page shows the not-shared state, and the project page
-  shows no "Hours and costs" link: nothing of hours or money renders.
+  shows no "Hours and costs on this project" link: nothing of hours or money
+  renders. The page stays reachable by URL and shows only the not-shared state.
 - **To bind it** when PORTAL-3 lands: write a `BillingSource` whose `summary(slug)`
   GETs the portal billing route through `src/portal/api.ts` (so it stays on
   `/api/v1/portal`), passes the body to `toBillingSummary`, and resolves
-  `{ shared: false }` on a 404 (PORTAL-3's disabled answer is oracle-safe). Then
-  wrap `PortalRoutes` in `<BillingSourceProvider value={...}>`. Nothing else changes.
+  `{ shared: false }` on a 404 (PORTAL-3's disabled answer is oracle-safe). A
+  404 must never escape as a rejection, or the page shows not-found instead of
+  not-shared. Then wrap `PortalRoutes` in `<BillingSourceProvider value={...}>`
+  with a STABLE value (a module-level object or a memoised one): a new object on
+  every render refetches the project page's summary each time. Nothing else
+  changes. When it is bound, fold the summary into the project page's load (or
+  reserve the line) so the link does not shift the page when it appears.
 - **Assumed wire shape** (check against PORTAL-3): `{ hours_enabled,
   amounts_enabled, currency, totals: {hours, amount}, epics: [{epic_key, title,
   hours, amount}], tasks: [{public_id, title, hours, amount}] }`, with `hours` a
-  decimal number and `amount` a decimal string in `currency` (ISO 4217).
+  decimal number and `amount` a decimal string in `currency` (ISO 4217). Amounts
+  may have at most 12 whole and 3 decimal digits; a negative amount (a credit)
+  is allowed. Contract asks for PORTAL-3: round on the server, make each total
+  the sum of its rows (or say it is not), and give every task row a public id,
+  since a row without one is dropped and the rows then sum to less than the
+  total. A client who is not opted in must get the same answer whether billing
+  is off or permission is missing.
 - **`toBillingSummary` is an allow-list.** Anything but `hours_enabled: true` is
   "not shared". Amounts are dropped unless `amounts_enabled` is true and the
   currency is a valid code, so money cannot appear by accident. Rates, people and
-  every other field are dropped, and a task row without a lowercase-UUID
-  `public_id` is dropped.
+  every other field (including `epic_key`) are dropped. A task id is normalised
+  to lowercase and must then be a UUID, or the row is dropped; a repeated id
+  keeps its first row.
 - **What renders:** the heading is "Hours" when only hours are shared and "Hours
   and costs" otherwise. The page shows the totals, then a table "By workstream"
   and a table "By piece of work" (titles link to the work). There is a cost
-  column only when amounts are shared. Each table says when it has no rows. An
-  unknown or unshared project is the usual not-found, never "not shared".
+  column only when amounts are shared. Each table says when it has no rows, and
+  sits in a keyboard-scrollable region so a wide row never widens the page. A
+  missing figure reads "Not available"; under 0.05 hours reads "Under 0.1
+  hours". An unknown or unshared project is the usual not-found, never "not
+  shared".
 
 Rules the portal keeps:
 
