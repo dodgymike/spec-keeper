@@ -11757,3 +11757,64 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
 - **Consumer surface:** `ui/README.md`, section "### Project detail view" (it already existed). Added a new bullet,
   "**Client** (CLIENT-8, read-only)", after the "Reports" bullet. The modal paragraph's field list now includes "the
   client (see "Client" above)".
+
+## 2026-11-21 — feature-runner: ACCESS-8 role invites (bc87961f-85ff-4e30-b5cd-9cbe5d667b48), with 877aa0fd and 2e09b554 folded in
+
+**Task.** Invites carry a role (`staff`, `manager` or `client`), projects and a client. Approval applies the group,
+the memberships and the `client_members` link keyed on `sub`. Branch `agent/access-8-invite-roles`, worktree
+`/mnt/sdb4/claude-tmp/worktrees/access8_wt`, base `main` @ `6ff4a9f`, fast-forwarded (no rebase) to `main` @ `56671cf` (CLIENT-8, UI-only) before the commit.
+
+**Chain.** spec-keeper flipped ACCESS-8 from `blocked` to `todo`, since ACCESS-3/4/5 were done, then claimed it and
+both follow-ups for feature-runner. Implementer and test-engineer: performed by feature-runner in-thread. The design
+context (four DECISIONS entries, the deep-dive, the gate history) could not be handed to a fresh agent without loss;
+the independent gates below are the check on it. Documentation: the documentation agent, two passes.
+
+**Gates.**
+- Round 1: reviewer, security, data-reviewer and reliability-reviewer all returned CHANGES-REQUESTED, on one root
+  cause. The grant was matched by the user's e-mail, not by the redeeming account, and it could vanish with the TTL
+  and fall back to a plain reader approval. Fixed in round 2 (DECISIONS 2026-11-21 ACCESS-8).
+- Round 2: data-reviewer and reliability-reviewer APPROVE. Reviewer and security CHANGES-REQUESTED on one new P1:
+  the redeemer was bound from the URL path, and the pool accepts the e-mail as a username alias. Fixed in round 3
+  with the canonical Username, plus a widened fail-closed guard, an empty-userName refusal, an approve-time isolation
+  re-check, a target-group check before any write (reliability's new P2), `approve_by` in the list, and doc fixes.
+- Round 3: reviewer, security, data-reviewer and reliability-reviewer all APPROVE, with non-blocking P2s. Those P2s
+  were then applied as a final delta: an isolation-off approve is a 503 that voids nothing; the human self-target 403
+  runs before the plan; the docstrings are corrected; and the round-3 claim that the guard covers a rotated
+  INVITE_PEPPER is corrected (it does not), with "approve awaiting role invites before rotating" in README,
+  AGENTS_API and DECISIONS.
+- Final delta: all four gates re-verified it and returned APPROVE. Two doc-only lines they suggested were then added:
+  the BILLING_GRANTOR_SUBS runbook line in README, and stamp-only recovery noted under the isolation 503. One
+  test-only assertion was added after the ACCESS-10 security gate asked for it: the exact client-contact refusal text
+  that the dashboard matches is now pinned in `test_approve_applies_client_grant_with_client_group_only`.
+
+**Tests.**
+- Full suite on the final tree, `TEST_BACKENDS=postgres,dynamodb`, own Postgres database and DynamoDB Local
+  (`-inMemory -sharedDb`, own port), `--rm` container, `.git` read-only: **3983 passed, 333 skipped, 0 failed**
+  (1:25:06 under load average ~60).
+- Targeted suites on the final code: 288 passed (`test_invites_roles`, `test_presignup`, `test_admin_users`,
+  `test_admin_invites`, `test_signup`, `test_human_marker`). The invite tests were re-run after the test-only pin:
+  119 passed (both backends).
+- PreSignUp `if_not_exists(purge_at, expires_at)` was verified on DynamoDB Local: a role row's TTL moved and a plain
+  row's did not.
+
+**Consumer surface (definition of done).**
+- `AGENTS_API.md`, under the existing "## Admin: invite-only human signup", added "**Role invites (ACCESS-8).** Three
+  more optional body fields."
+- `AGENTS_API.md`, under the existing "Approve a pending user" in "## Admin: user lifecycle (HA-5)", added
+  "**Role invites (ACCESS-8).**".
+- `AGENTS_API.md`, "### Admin: the signups bridge": the 503 sentence now says the 503 comes BEFORE any transition
+  (877aa0fd).
+- `README.md` env table: the `INVITE_TTL_DAYS`, `INVITE_PEPPER` and `AUTH_GROUP_CLIENT` rows. `.env.example`: the
+  same three knobs.
+
+**Infra the deploy needs** (code only here; nothing was applied):
+- Redeploy the PreSignUp Lambda BEFORE the API. The existing `depends_on` already orders it.
+- Create `spec-clients` (`terraform apply -target=aws_cognito_user_group.clients`, pre-check `aece19bb`). Until then
+  a client invite is a 503 at mint.
+- No IAM change and no migration.
+
+**Follow-ups filed.** 29bf712d-4f95-40f7-9fad-ee11bf87de78 (P2: project-instance guard and in-flight grants), c71a8747-2804-47bf-9b9b-471950e8e8df
+(P2: GSI on used_by plus per-sender mint cap), f607abf4-efdf-4efd-822c-6e84c436602d (P1 deploy: PreSignUp first, live
+check that PreSignUp's userName equals the Username, create spec-clients), e8539b51-f8cf-4514-8410-4f5c9aa0574e (P3
+alarms), dd4fd407-929a-4e2a-ab02-b7b325f13462 (P3 Cognito verify-before-update), 1401ba8d-462a-4fa4-8ac7-ca519c2dbb76
+(P3 client rows past the window).

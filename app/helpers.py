@@ -725,6 +725,17 @@ def member_has_billing(membership) -> bool:
     return membership.role == ROLE_MANAGER or bool(getattr(membership, "billing", False))
 
 
+def membership_grants(membership, perm: str) -> bool:
+    """True iff a stored membership's role grants ``perm`` on its project.
+
+    Pure function of the membership record (no token, no global group). ACCESS-8
+    uses it to re-check, at approval, that an invite's sender still holds the
+    standing that let them send it."""
+    if membership is None:
+        return False
+    return perm in _ROLE_PERMISSIONS.get(membership.role, frozenset())
+
+
 def _caller_membership(slug: str):
     """The VERIFIED caller's membership of ``slug``, or None.
 

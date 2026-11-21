@@ -586,8 +586,9 @@ def test_admin_approve_from_email_validated_provisions(signup_env, sent, monkeyp
 
 
 def test_admin_approve_without_invite_pepper_is_503_and_retryable(signup_env, sent, monkeypatch):
-    # ACCESS-3: no pepper => 503 BEFORE anything is minted or emailed; the row stays
-    # admin-approved so a re-approve (once the pepper is set) provisions it.
+    # ACCESS-3: no pepper => 503 BEFORE anything is minted or emailed. 877aa0fd:
+    # the pepper is checked before the transition too, so the row stays
+    # email-validated (nothing written) and a re-approve provisions it.
     eh, _ = _seed_signup_and_token(signup_env)
     signup_lib.transition_signup(
         signup_env, eh, from_state=signup_lib.STATE_REQUESTED,
@@ -600,6 +601,9 @@ def test_admin_approve_without_invite_pepper_is_503_and_retryable(signup_env, se
     assert r.status_code == 503, r.get_json()
     assert len(invites.items) == 0
     assert sent["ses"] == []
+    row = admin_bp._get_signup(signup_env, eh)
+    assert row["status"] == signup_lib.STATE_EMAIL_VALIDATED
+    assert not row.get("approved_by")
     c2 = _app(INVITES_TABLE="spec-server-invites").test_client()
     r2 = c2.post(f"/api/v1/admin/signups/{eh}/approve")
     assert r2.status_code == 200, r2.get_json()

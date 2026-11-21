@@ -35,6 +35,7 @@ from .models import (Priority, RelationKind, TaskStatus, LeaseState,  # noqa: F4
 from .storage.base import RESERVE_SEED_MAX
 from .storage.changelog import CHANGELOG_NAMESPACE
 from .storage.locks import LOCK_FENCE_NAMESPACE
+from .config import INVITE_TTL_MAX_DAYS
 from .storage.rates import MAX_AMOUNT_MINOR_PER_HOUR
 
 # RES-1 P1-B: reservations share the SAME ``counters``/audit keyspace as the
@@ -1885,6 +1886,16 @@ class ChainRunQuery(Schema):
 # returned ONCE by the mint endpoint and NEVER stored or listed; the table (and
 # every read schema below) only ever carries the SHA-256 `code_hash`.
 # --------------------------------------------------------------------------- #
+#: ACCESS-8: the roles an invite may carry. ``staff`` and ``manager`` become
+#: project memberships of that role; ``client`` becomes a ``client_members``
+#: link (ACCESS-5) and the client group. Applied at approval, keyed on ``sub``.
+INVITE_ROLE_STAFF, INVITE_ROLE_MANAGER, INVITE_ROLE_CLIENT = "staff", "manager", "client"
+INVITE_ROLES = (INVITE_ROLE_STAFF, INVITE_ROLE_MANAGER, INVITE_ROLE_CLIENT)
+#: Cap on the projects one staff/manager invite may name.
+INVITE_MAX_PROJECTS = 20
+_CANONICAL_UUID_RE = r"\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z"
+
+
 class InviteIn(Schema):
     email = fields.Email(
         allow_none=True,
@@ -1894,13 +1905,14 @@ class InviteIn(Schema):
             "address can redeem it. Omit for an open, admin-reviewed invite. The "
             "address itself is never stored — only email_binding, a keyed HMAC-SHA256 "
             "under a server-held pepper (INVITE_PEPPER), so a leaked table cannot be "
-            "dictionary-reversed without that key. 503 if the server has no pepper."
+            "dictionary-reversed without that key. 503 if the server has no pepper. "
+            "REQUIRED when role is set."
         )},
     )
     ttl_days = fields.Int(
         allow_none=True,
         load_default=None,
-        validate=validate.Range(min=1, max=90),
+        validate=validate.Range(min=1, max=INVITE_TTL_MAX_DAYS),
         metadata={"description": "Override the invite validity window in days (default INVITE_TTL_DAYS)."},
     )
     approved = fields.Bool(
@@ -1911,6 +1923,69 @@ class InviteIn(Schema):
             "the invitee lands pending until an admin grants a group."
         )},
     )
+    role = fields.Str(
+        allow_none=True,
+        load_default=None,
+        validate=validate.OneOf(INVITE_ROLES),
+        metadata={"description": (
+            "ACCESS-8: the access the invitee gets when an admin approves them. "
+            "'staff' or 'manager' = a membership of that role on every project in "
+            "project_slugs (and the write group); 'client' = a contact of client_id "
+            "(the client group, no permission group). Omit for a plain invite. "
+            "Needs email. Who may mint which role: see AGENTS_API.md."
+        )},
+    )
+    project_slugs = fields.List(
+        fields.Str(validate=PROJECT_SLUG_VALIDATOR),
+        allow_none=True,
+        load_default=None,
+        validate=validate.Length(min=1, max=INVITE_MAX_PROJECTS),
+        metadata={"description": (
+            f"Projects a staff or manager invite grants (1-{INVITE_MAX_PROJECTS}, "
+            "no duplicates). Required for those roles; not allowed otherwise."
+        )},
+    )
+    client_id = fields.Str(
+        allow_none=True,
+        load_default=None,
+        validate=validate.Regexp(_CANONICAL_UUID_RE, error="Client not found."),
+        metadata={"description": (
+            "The client a 'client' invite's contact belongs to (a lower-case uuid). "
+            "Required for role client; not allowed otherwise."
+        )},
+    )
+
+    @validates_schema
+    def _role_shape(self, data, **kwargs):
+        role = data.get("role")
+        slugs = data.get("project_slugs")
+        client_id = data.get("client_id")
+        if role is None:
+            if slugs is not None:
+                raise ValidationError("project_slugs needs role staff or manager.", "project_slugs")
+            if client_id is not None:
+                raise ValidationError("client_id needs role client.", "client_id")
+            return
+        if not data.get("email"):
+            raise ValidationError("An invite with a role must be pinned to an email.", "email")
+        if data.get("approved"):
+            raise ValidationError(
+                "approved does not apply to an invite with a role: the role decides "
+                "the access.", "approved")
+        if role == INVITE_ROLE_CLIENT:
+            if client_id is None:
+                raise ValidationError("A client invite needs client_id.", "client_id")
+            if slugs is not None:
+                raise ValidationError(
+                    "A client invite takes no project_slugs: a client contact sees "
+                    "the projects its client is attached to.", "project_slugs")
+            return
+        if client_id is not None:
+            raise ValidationError("client_id needs role client.", "client_id")
+        if not slugs:
+            raise ValidationError(f"A {role} invite needs project_slugs.", "project_slugs")
+        if len(set(slugs)) != len(slugs):
+            raise ValidationError("project_slugs has duplicates.", "project_slugs")
 
 
 class InviteMintOut(Schema):
@@ -1921,6 +1996,9 @@ class InviteMintOut(Schema):
     expires_at = fields.Int(dump_only=True, metadata={"description": "Epoch seconds when the invite expires (TTL)."})
     email_bound = fields.Bool(dump_only=True, metadata={"description": "Whether the invite is pinned to one address."})
     approved = fields.Bool(dump_only=True)
+    role = fields.Str(dump_only=True, allow_none=True, metadata={"description": "ACCESS-8: staff, manager, client, or null for a plain invite."})
+    project_slugs = fields.List(fields.Str(), dump_only=True, allow_none=True)
+    client_id = fields.Str(dump_only=True, allow_none=True)
 
 
 class InviteOut(Schema):
@@ -1931,6 +2009,16 @@ class InviteOut(Schema):
     expires_at = fields.Int(dump_only=True)
     email_bound = fields.Bool(dump_only=True)
     approved = fields.Bool(dump_only=True)
+    awaiting_approval = fields.Bool(dump_only=True, metadata={"description": (
+        "ACCESS-8: true for a redeemed role invite whose user has not been approved "
+        "yet (status 'used'); false for an active invite.")})
+    approve_by = fields.Int(dump_only=True, allow_none=True, metadata={"description": (
+        "ACCESS-8: for a role invite, epoch seconds by which its user must be approved "
+        "(a later approve voids it). Null for a plain invite. For a redeemed row, "
+        "expires_at is when the row is deleted, not this deadline.")})
+    role = fields.Str(dump_only=True, allow_none=True)
+    project_slugs = fields.List(fields.Str(), dump_only=True, allow_none=True)
+    client_id = fields.Str(dump_only=True, allow_none=True)
 
 
 # --------------------------------------------------------------------------- #
