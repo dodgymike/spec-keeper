@@ -258,7 +258,7 @@ def _create(app, scope_type, scope_id, *, slug="demo", kind="tracked", amount=10
         data["effective_from"] = eff
     with app.app_context():
         return app.storage.create_rate(data, actor_sub=actor,
-                                       slug=None if scope_type == "client" else slug)
+                                       slug=None if scope_type == "client" else slug).result
 
 
 def _audit(app, rate, *, client_id=None):
@@ -819,3 +819,127 @@ def test_migration_upgrade_downgrade_and_matches_models(app, monkeypatch):
         with admin.connect() as c:
             c.execute(sa.text(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)'))
         admin.dispose()
+
+
+# --------------------------------------------------------------------------- #
+# BILLING-3: the keyed create (Idempotency-Key in the rate's own transaction)
+# --------------------------------------------------------------------------- #
+def _keyed(app, scope_type, scope_id, *, key="k1", slug="demo", idem_slug="demo",
+           actor=ACTOR):
+    data = {"scope_type": scope_type, "scope_id": scope_id, "rate_kind": "tracked",
+            "amount_minor_per_hour": 10_000, "currency": "GBP"}
+    with app.app_context():
+        return app.storage.create_rate(
+            data, actor_sub=actor, slug=None if scope_type == "client" else slug,
+            idempotency_key=key, idempotency_slug=idem_slug,
+            serialize=lambda dto: {"public_id": dto.public_id})
+
+
+def test_keyed_create_slug_rules_are_invalid_input_before_anything(app, w):
+    cases = [("client", w.a, "demo", "demo"),      # a client rate names no project
+             ("client", w.a, None, None),           # keyed client rate: no record project
+             ("project", w.pid, "demo", "bare")]    # record project must be the rate's
+    for st, sid, slug, idem in cases:
+        data = {"scope_type": st, "scope_id": sid, "rate_kind": "tracked",
+                "amount_minor_per_hour": 1, "currency": "GBP"}
+        with app.app_context(), pytest.raises(InvalidInput):
+            app.storage.create_rate(data, actor_sub=ACTOR, slug=slug,
+                                    idempotency_key="k", idempotency_slug=idem,
+                                    serialize=lambda d: {})
+    with app.app_context(), pytest.raises(NotFound) as ei:
+        app.storage.create_rate({"scope_type": "client", "scope_id": w.a,
+                                 "rate_kind": "tracked", "amount_minor_per_hour": 1,
+                                 "currency": "GBP"}, actor_sub=ACTOR,
+                                idempotency_key="k", idempotency_slug="ghost",
+                                serialize=lambda d: {})
+    assert str(ei.value) == "Project 'ghost' not found."
+    assert _count_rates_and_audit(app) == (0, 0)
+
+
+@pytest.mark.parametrize("scope", ["project", "client"])
+def test_keyed_create_replays_and_writes_once(app, w, scope):
+    sid = w.pid if scope == "project" else w.a
+    first = _keyed(app, scope, sid)
+    assert first.result is not None and first.replay_body is None
+    again = _keyed(app, scope, sid)
+    assert again.result is None and again.replay_status == 201
+    assert again.replay_body == {"public_id": first.result.public_id}
+    assert RT.create_idem_endpoint(ACTOR, scope, sid).startswith("rate-create:")
+    assert len(RT.create_idem_endpoint(ACTOR, scope, sid)) == 76
+    assert _count_rates_and_audit(app) == (1, 1)
+
+
+def test_dynamo_keyed_client_rate_url_project_gone_at_write_is_not_found(
+        app, w, dyn_only, monkeypatch):
+    """The ConditionCheck pinning the URL project's META (data-reviewer P2-1):
+    the pre-read sees a stale public_id, so that check is what refuses it, and
+    it is classified by its captured index (P2-2), not a literal."""
+    real = app.storage._get
+    calls = {"n": 0}
+
+    def stale_meta(pk, sk, **kw):
+        it = real(pk, sk, **kw)
+        if (pk, sk) == (K.pk("demo"), K.project_sk()) and it is not None:
+            calls["n"] += 1
+            if calls["n"] > 1:  # the in-loop read: as if re-created meanwhile
+                return {**it, "public_id": _uid()}
+        return it
+    _patch_backend(monkeypatch, app, "_get", stale_meta)
+    with pytest.raises(NotFound) as ei:
+        _keyed(app, "client", w.a)
+    assert str(ei.value) == "Project 'demo' not found."
+    assert _count_rates_and_audit(app) == (0, 0)
+
+
+@pytest.mark.postgres_only
+def test_postgres_keyed_client_rate_url_project_deleted_mid_write_is_not_found(
+        app, w, monkeypatch):
+    """Postgres twin: the URL project is deleted after its id was read; the
+    idempotency record's FK fails and it is the same NotFound text."""
+    from app.extensions import db
+    import app.storage.postgres as pg_mod
+    real = pg_mod.store_idempotent
+
+    def deleted_first(pid, *a, **kw):
+        with db.engine.connect() as other:
+            other.execute(sa.text("DELETE FROM projects WHERE id = :i"), {"i": pid})
+            other.commit()
+        return real(pid, *a, **kw)
+    monkeypatch.setattr(pg_mod, "store_idempotent", deleted_first)
+    with pytest.raises(NotFound) as ei:
+        _keyed(app, "client", w.a)
+    assert str(ei.value) == "Project 'demo' not found."
+    assert _count_rates_and_audit(app) == (0, 0)
+
+
+@pytest.mark.parametrize("winner_commits", [False, True])
+def test_dynamo_keyed_transaction_conflict_at_the_record(app, w, dyn_only, monkeypatch,
+                                                         winner_commits):
+    """Reliability P3 follow-up: a TransactionConflict at the record's index
+    with no winner retries and inserts once; with a winner committed meanwhile
+    it replays the winner. Never a 503."""
+    from app.storage.errors import Conflict
+    real = app.storage._transact_raw
+    state = {"n": 0}
+
+    def conflict_once(actions):
+        state["n"] += 1
+        if state["n"] == 1:
+            if winner_commits:
+                # Another same-key create commits while ours is in flight.
+                monkeypatch.delitem(vars(app.storage), "_transact_raw")
+                state["winner"] = _keyed(app, "project", w.pid).result
+                monkeypatch.setitem(vars(app.storage), "_transact_raw", conflict_once)
+            exc = Conflict("x")
+            exc.cancellation_reasons = [{"Code": "None"}] * len(actions)
+            exc.cancellation_reasons[2] = {"Code": "TransactionConflict"}
+            raise exc
+        return real(actions)
+    _patch_backend(monkeypatch, app, "_transact_raw", conflict_once)
+    monkeypatch.setattr("app.storage.dynamo._txn_backoff", lambda attempt: None)
+    out = _keyed(app, "project", w.pid)
+    if winner_commits:
+        assert out.replay_body == {"public_id": state["winner"].public_id}
+    else:
+        assert out.result is not None and state["n"] == 2
+    assert _count_rates_and_audit(app) == (1, 1)

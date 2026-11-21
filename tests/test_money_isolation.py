@@ -127,8 +127,9 @@ def _money_blueprints():
         def get(self, slug):
             return jsonify([{"minutes": 30, "person": "x"}])
 
+    # Not ``rates``: the real BILLING-3 route owns that URL now.
     decorated_bp = Blueprint("t_rates", __name__,
-                             url_prefix="/api/v1/projects/<slug>/rates")
+                             url_prefix="/api/v1/projects/<slug>/rate-cards")
 
     @decorated_bp.route("")
     class Rates(MethodView):
@@ -482,8 +483,9 @@ def test_no_existing_route_is_a_money_route_today(backend):
     It also proves the word matcher has no false positive on today's routes."""
     app = _build(backend)
     try:
-        # TIME-4: the own-time routes (see _OWN_TIME_RULES); nothing else yet.
-        assert {r.rule for r in _money_rules(app, include_probes=False)} == _OWN_TIME_RULES
+        # TIME-4: the own-time routes (see _OWN_TIME_RULES); BILLING-3: rates.
+        assert {r.rule for r in _money_rules(app, include_probes=False)} == (
+            _OWN_TIME_RULES | _RATE_RULES)
     finally:
         app._teardown()
 
@@ -494,7 +496,8 @@ def test_no_existing_route_is_a_money_route_today(backend):
 #: checking it serves no amount, rate, per-person time, report or portal data.
 #: This is the classification by DECLARATION; the URL word walk is the backstop
 #: for a money route added to an existing blueprint.
-_MONEY_BLUEPRINTS: frozenset[str] = frozenset()
+#: "rates" (BILLING-3): every rate route, billing on the URL project only.
+_MONEY_BLUEPRINTS: frozenset[str] = frozenset({"rates"})
 _NON_MONEY_BLUEPRINTS = frozenset({
     # "clients" (CLIENT-3): names and currencies, no amounts. Its one money-adjacent
     # field, ProjectClientOut.portal_settings, is a schemas.money_field, stripped
@@ -517,6 +520,11 @@ _NON_MONEY_BLUEPRINTS = frozenset({
 #: (own rows only; others' only with billing). Adding a name here is a security
 #: decision: it needs the security gate.
 _OWN_TIME_BLUEPRINTS = frozenset({"timers"})
+#: BILLING-3: the rate routes (blueprint "rates", ``guard_money_blueprint``).
+_RATE_RULES = frozenset({
+    "/api/v1/projects/<slug>/rates",
+    "/api/v1/projects/<slug>/clients/<client_id>/rates",
+})
 #: The only money-word routes allowed without ``<slug>``: they serve the
 #: verified caller's own data and nothing else (``GET /me/timer``: the caller's
 #: one running timer, H9). Exact: the structural walk fails on any drift.
@@ -596,7 +604,7 @@ def test_explicit_perm_can_only_raise_the_requirement():
 # =========================================================================== #
 # Both guard forms, on both backends.
 # =========================================================================== #
-_ROUTES = ("timesheets", "rates")
+_ROUTES = ("timesheets", "rate-cards")
 
 
 def test_stand_in_money_routes_deny_every_non_billing_caller(app_on, h):
@@ -606,7 +614,7 @@ def test_stand_in_money_routes_deny_every_non_billing_caller(app_on, h):
     assert {r.rule for r in walked} == {
         f"/api/v1/projects/<slug>/{p}" for p in _ROUTES} | {
         "/_t/billing/<slug>", "/_t/billing-w/<slug>",
-        "/api/v1/projects/<slug>/portal/<int:cid>"}
+        "/api/v1/projects/<slug>/portal/<int:cid>"} | _RATE_RULES
     assert all(helpers.is_money_guarded(app_on, r) for r in walked
                if r.endpoint not in _TEST_PROBES)
 
@@ -756,6 +764,13 @@ _FIELD_ALLOW_LIST = {
     # ACTOR (status-history intervals); that is stripped by
     # app/blueprints/tasks.py:_redact_actors, tested in test_status_history_api.
     "TaskOut.status_seconds", "TaskListOut.status_seconds",
+    # BILLING-3: money INPUTS of the money-guarded "rates" blueprint (the body
+    # and query of /projects/<slug>/rates and .../clients/<id>/rates). The
+    # response, RateOut, marks the same fields instead.
+    "_RateFieldsIn.rate_kind", "_RateFieldsIn.amount_minor_per_hour",
+    "RateIn.rate_kind", "RateIn.amount_minor_per_hour",
+    "ClientRateIn.rate_kind", "ClientRateIn.amount_minor_per_hour",
+    "RateQuery.rate_kind", "ClientRateQuery.rate_kind",
 }
 
 

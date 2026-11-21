@@ -1045,16 +1045,25 @@ class StorageBackend(Protocol):
     # * Errors: ``NotFound`` (project, epic, task or client missing or a
     #   malformed scope id; fixed messages, never the id); ``InvalidInput``
     #   for every field rule above; ``BackendUnavailable`` (503) when DynamoDB
-    #   kept conflicting or the audit Put was refused (logged at ERROR). Not
-    #   idempotent: a re-sent create after a timeout inserts a second,
-    #   identical rate (harmless to resolution, but a second audit entry).
-    #   BILLING-3 must give the route an ``Idempotency-Key`` whose replay body
-    #   is dumped through ``idempotency.withhold_money`` (b25d80dc), and whose
-    #   record is written in the SAME transaction as the rate (a key stored
-    #   after the commit does not close the commit-then-timeout duplicate):
-    #   on DynamoDB its Put goes BEFORE the audit Put, which stays the last
-    #   action (``create_rate`` classifies the audit refusal by
-    #   ``len(actions) - 1``); on Postgres before ``_audit_add``.
+    #   kept conflicting or the audit Put was refused (logged at ERROR).
+    #   Without ``idempotency_key`` a re-sent create after a timeout inserts a
+    #   second, identical rate (harmless to resolution, but a second audit
+    #   entry). BILLING-3: with ``idempotency_key`` (and ``serialize``, which
+    #   the route wraps in ``idempotency.withhold_money``, b25d80dc) the record
+    #   is written in the SAME transaction as the rate, so a commit-then-timeout
+    #   retry replays: on DynamoDB its Puts go BEFORE the audit Put, which stays
+    #   the last action (the audit refusal is classified by
+    #   ``len(actions) - 1``); on Postgres ``store_idempotent`` runs before
+    #   ``_audit_add``. The record lives under ONE project: the rate's own
+    #   (``slug``) for a project/epic/task rate, ``idempotency_slug`` (the
+    #   route's URL project) for a client rate, whose META the DynamoDB write
+    #   then pins as Postgres's FK does. Its endpoint is
+    #   ``rates.create_idem_endpoint(actor_sub, scope_type, scope_id)``, so the
+    #   key is scoped to the creator and the scope. The lookup runs right after
+    #   field validation, BEFORE any scope or currency read, so a retry answers
+    #   as the commit did. Losing the same-key race (``uq_idempotency`` /
+    #   the record's ``attribute_not_exists``) rolls this write back and replays
+    #   the winner: a replay, never a 503.
     # * Resolution (H7): for each scope in task -> epic -> project -> client
     #   order, the rate in force at ``at`` is the newest ``effective_from <=
     #   at``, ties broken by the newest ``(created_at, public_id)``; the first
@@ -1082,12 +1091,19 @@ class StorageBackend(Protocol):
     #   only through ``schemas.RateOut`` (money-marked). Nothing here checks
     #   permissions.
     def create_rate(self, data: dict, *, actor_sub: str,
-                    slug: str | None = None) -> RateDTO: ...  # NotFound; InvalidInput; BackendUnavailable
+                    slug: str | None = None, idempotency_key: str | None = None,
+                    idempotency_slug: str | None = None,
+                    serialize=None) -> IdempotentOutcome: ...  # NotFound; InvalidInput; BackendUnavailable
     """Insert one rate (fields: ``scope_type``, ``scope_id``, ``rate_kind``,
     ``amount_minor_per_hour``, ``currency``, optional aware
     ``effective_from``) and its audit entry, atomically. ``slug`` is required
     for project/epic/task scopes and refused (``InvalidInput``) for a client
-    scope. Returns the stored rate."""
+    scope. ``idempotency_slug`` is required with a key on a client scope and
+    must be omitted or equal ``slug`` otherwise (``InvalidInput``,
+    ``rates.RATE_IDEM_NEEDS_PROJECT``); its project missing is ``NotFound``.
+    Returns ``IdempotentOutcome``: ``result`` is the stored rate, or
+    ``replay_body``/``replay_status`` the recorded response of an earlier
+    create with the same key."""
 
     def list_rates(self, *, project: str | None = None, client_id: str | None = None,
                    scope_type: str | None = None, scope_id: str | None = None,
