@@ -1,9 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 
 import { loadClientNames } from "../api/clients";
-import type { ClientNames } from "../lib/clientCascade";
+import { settleClientNames, visibleClientNames, type ClientNames } from "../lib/clientCascade";
 
-const IDLE: ClientNames = { status: "idle" };
 const LOADING: ClientNames = { status: "loading" };
 
 /**
@@ -22,17 +21,13 @@ export function useClientNames(slug: string, needed: boolean, reload: number): C
     let cancelled = false;
     if (last.current.slug !== slug) setState({ slug, names: LOADING });
     loadClientNames(slug).then(
-      (byId) => !cancelled && setState({ slug, names: { status: "ready", byId } }),
-      () => {
-        if (cancelled) return;
-        setState((prev) => (prev.slug === slug && prev.names.status === "ready" ? prev : { slug, names: { status: "error" } }));
-      },
+      (byId) => !cancelled && setState((prev) => settleClientNames(prev, slug, { ok: true, byId })),
+      () => !cancelled && setState((prev) => settleClientNames(prev, slug, { ok: false })),
     );
     return () => {
       cancelled = true;
     };
   }, [slug, needed, reload]);
 
-  if (!needed) return IDLE;
-  return state.slug === slug ? state.names : LOADING;
+  return visibleClientNames(state, slug, needed);
 }

@@ -161,18 +161,27 @@ URL so it survives reload and can be shared:
   shows it under the title with where it comes from: "Set on this epic" (the
   epic's own `client_id` override) or "Inherited from the project". The
   task-detail modal shows a Client row the same way: "Set on this task",
-  "Inherited from epic <KEY>" or "Inherited from the project" (plain
-  "Inherited" when the epic and project held on the page do not name it, e.g.
-  a DynamoDB epic list that lags a project change for a moment). The client
-  is the row's `effective_client_id`; a change-feed snapshot, which has only
-  the overrides, falls back to `task ?? epic ?? project` (`src/lib/clientCascade.ts`).
+  "Inherited from epic <KEY>" or "Inherited from the project". A task row or an
+  epic card says "Inherited (source not loaded)" when the epic and project held
+  on the page do not name its client, e.g. a DynamoDB list that lags an epic or
+  project change for a moment. A task's client is the row's
+  `effective_client_id` (the server computes it on every read). An epic that
+  inherits takes the project's client from the project row on the same page,
+  because an epic list's `effective_client_id` can lag a project PATCH on
+  DynamoDB and the card should not disagree with the header. A change-feed
+  snapshot, which has only the overrides, falls back to `task ?? epic ??
+  project` (`src/lib/clientCascade.ts`); no page renders from the delta cache yet.
   Names come only from `GET /projects/{slug}/clients` (read permission; only the
   clients attached to that project; never the admin-only global `GET /clients`),
   fetched only when something on the page names a client, refetched with the
   page and kept out of web storage (`src/api/clients.ts`,
   `src/hooks/useClientNames.ts`). An archived client is marked "(archived)"; an
-  id the list does not have shows "Unknown client" and a failed list "Client name
-  unavailable", never the raw id. A project where nothing names a client shows
+  id the list does not have shows "Client not attached to this project" and a
+  failed list "Client name unavailable", never the raw id. A task opened by
+  link that names a client when nothing else on the page does shows "Client
+  name not loaded" (the names were never requested). The client line on an
+  epic card sits above the card's click target, so its name can be selected and
+  copied without toggling the epic. A project where nothing names a client shows
   no client UI at all and sends no extra request; one that does shows "No
   client" on a task without one. Nobody can edit a client here: setting,
   changing or clearing an override needs billing (a 403 otherwise), and the

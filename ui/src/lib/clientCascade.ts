@@ -48,12 +48,22 @@ export function projectClient(project: Pick<Project, "client_id"> | null | undef
   return present(project?.client_id) ? { id: project.client_id, source: "self" } : NONE;
 }
 
-/** An epic's client: its own override, else the project's. */
+/**
+ * An epic's client: its own override, else the project's. Unlike a task, an
+ * epic with a KNOWN null override and a held project is computed from the
+ * project: on DynamoDB an epic list's `effective_client_id` can lag a project
+ * PATCH, and the project row on the same page is the fresher of the two, so the
+ * card never disagrees with the header.
+ */
 export function epicClient(
   epic: Pick<Epic, "client_id" | "effective_client_id">,
   project: Pick<Project, "client_id"> | null | undefined,
 ): EffectiveClient {
-  const id = epic.effective_client_id !== undefined ? epic.effective_client_id : cascade(epic.client_id, project?.client_id);
+  const inheritsFromHeldProject = epic.client_id === null && project != null && project.client_id !== undefined;
+  const id =
+    epic.effective_client_id !== undefined && !inheritsFromHeldProject
+      ? epic.effective_client_id
+      : cascade(epic.client_id, project?.client_id);
   if (!present(id)) return NONE;
   if (present(epic.client_id)) return { id, source: "self" };
   if (project?.client_id === id) return { id, source: "project" };
@@ -93,12 +103,15 @@ export type ClientNames =
   | { status: "ready"; byId: ReadonlyMap<string, ClientLabel> }
   | { status: "error" };
 
-/** The text shown for a client id. Never the raw id: a name the list does not have is "Unknown client". */
+/** The text shown for a client id. Never the raw id: a name the list does not have is "Client not attached to this project". */
 export function clientName(id: string, names: ClientNames | undefined): string {
   if (names?.status === "loading") return "Loading client…";
-  if (!names || names.status !== "ready") return "Client name unavailable";
+  // Idle: the page found nothing naming a client, so it never asked (e.g. a deep-linked task outside the list).
+  if (!names || names.status === "idle") return "Client name not loaded";
+  if (names.status === "error") return "Client name unavailable";
   const label = names.byId.get(id);
-  if (!label) return "Unknown client";
+  // The list is per project: a miss means "not attached here", not "does not exist".
+  if (!label) return "Client not attached to this project";
   return label.archived ? `${label.name} (archived)` : label.name;
 }
 
@@ -119,8 +132,24 @@ export function describeClientSource(
     case "project":
       return "Inherited from the project";
     default:
-      return "Inherited";
+      return "Inherited (source not loaded)";
   }
+}
+
+/** The names state after a fetch for `slug` settles: success replaces it; a failure keeps the last good names for the same slug. */
+export function settleClientNames(
+  prev: { slug: string; names: ClientNames },
+  slug: string,
+  outcome: { ok: true; byId: ReadonlyMap<string, ClientLabel> } | { ok: false },
+): { slug: string; names: ClientNames } {
+  if (outcome.ok) return { slug, names: { status: "ready", byId: outcome.byId } };
+  return prev.slug === slug && prev.names.status === "ready" ? prev : { slug, names: { status: "error" } };
+}
+
+/** What the hook returns: `idle` when not needed, `loading` until state for THIS slug exists. */
+export function visibleClientNames(state: { slug: string; names: ClientNames }, slug: string, needed: boolean): ClientNames {
+  if (!needed) return { status: "idle" };
+  return state.slug === slug ? state.names : { status: "loading" };
 }
 
 /** True when anything on the page names a client, so the names are worth fetching. */

@@ -328,7 +328,7 @@
   }
 
   /* Separate rule: a browser without :has() drops only this one. */
-  .epic-card:hover:not(:has(.epic-card__details:hover, .epic-card__tldr:hover)) {
+  .epic-card:hover:not(:has(.epic-card__details:hover, .epic-card__tldr:hover, .epic-card__client:hover)) {
     border-color: var(--color-accent);
   }
 
@@ -360,9 +360,11 @@
   border-radius: var(--radius-lg);
 }
 
-/* TL;DR and Details sit above the overlay: the TL;DR stays selectable for
-   copying, and opening Details never toggles selection. */
+/* TL;DR, the client line and Details sit above the overlay: the TL;DR and the
+   client name stay selectable for copying, and opening Details never toggles
+   selection. */
 .epic-card__tldr,
+.epic-card__client,
 .epic-card__details {
   position: relative;
   z-index: 1;

@@ -432,7 +432,7 @@ interface EpicBoardProps {
 }
 
 /** CLIENT-8: the project's client under its slug; nothing when it has none. */
-function ProjectClientLine({ project, names }: { project: Project; names: ClientNames }) {
+export function ProjectClientLine({ project, names }: { project: Project; names: ClientNames }) {
   const client = projectClient(project);
   if (client.id === null) return null;
   return <p className="project-detail-page__client">Client: {clientName(client.id, names)}</p>;

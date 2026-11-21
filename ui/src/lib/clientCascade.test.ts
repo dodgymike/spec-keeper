@@ -6,7 +6,17 @@
  */
 import { describe, expect, it } from "vitest";
 
-import { anyClient, clientName, describeClientSource, epicClient, projectClient, taskClient, type ClientNames } from "./clientCascade";
+import {
+  anyClient,
+  clientName,
+  describeClientSource,
+  epicClient,
+  projectClient,
+  settleClientNames,
+  taskClient,
+  visibleClientNames,
+  type ClientNames,
+} from "./clientCascade";
 
 const A = "aaaaaaaa-0000-4000-8000-000000000001";
 const B = "bbbbbbbb-0000-4000-8000-000000000002";
@@ -27,9 +37,15 @@ describe("epicClient", () => {
   it("is inherited from the project when the epic has none", () => {
     expect(epicClient({ client_id: null, effective_client_id: A }, { client_id: A })).toEqual({ id: A, source: "project" });
   });
-  it("trusts the server's effective value, and says only 'inherited' when the project we hold disagrees", () => {
-    // DynamoDB: an epic list can lag a project PATCH for a moment.
-    expect(epicClient({ client_id: null, effective_client_id: A }, { client_id: B })).toEqual({ id: A, source: "inherited" });
+  it("follows the held project over a lagging epic effective value, so the card matches the header", () => {
+    // DynamoDB: an epic list's effective_client_id can lag a project PATCH for a moment.
+    expect(epicClient({ client_id: null, effective_client_id: A }, { client_id: B })).toEqual({ id: B, source: "project" });
+    expect(epicClient({ client_id: null, effective_client_id: A }, { client_id: null })).toEqual({ id: null, source: null });
+  });
+  it("trusts the server's effective value when the epic override or the project is not held", () => {
+    expect(epicClient({ effective_client_id: A }, { client_id: B })).toEqual({ id: A, source: "inherited" });
+    expect(epicClient({ client_id: null, effective_client_id: A }, null)).toEqual({ id: A, source: "inherited" });
+    expect(epicClient({ client_id: null, effective_client_id: A }, {})).toEqual({ id: A, source: "inherited" });
   });
   it("computes from the overrides when the row has no effective value", () => {
     expect(epicClient({ client_id: null }, { client_id: A })).toEqual({ id: A, source: "project" });
@@ -84,12 +100,14 @@ describe("clientName", () => {
     for (const names of [ready, { status: "error" } as const, { status: "idle" } as const, undefined]) {
       expect(clientName(other, names)).not.toContain(other);
     }
-    expect(clientName(other, ready)).toBe("Unknown client");
+    expect(clientName(other, ready)).toBe("Client not attached to this project");
     expect(clientName(A, { status: "error" })).toBe("Client name unavailable");
     expect(clientName(A, { status: "loading" })).toBe("Loading client…");
+    expect(clientName(A, { status: "idle" })).toBe("Client name not loaded");
+    expect(clientName(A, undefined)).toBe("Client name not loaded");
   });
   it("does not resolve prototype keys", () => {
-    expect(clientName("constructor", ready)).toBe("Unknown client");
+    expect(clientName("constructor", ready)).toBe("Client not attached to this project");
   });
 });
 
@@ -100,7 +118,31 @@ describe("describeClientSource", () => {
     expect(describeClientSource("epic", "task", "BRAND")).toBe("Inherited from epic BRAND");
     expect(describeClientSource("epic", "task", null)).toBe("Inherited from the epic");
     expect(describeClientSource("project", "task")).toBe("Inherited from the project");
-    expect(describeClientSource("inherited", "task")).toBe("Inherited");
+    expect(describeClientSource("inherited", "task")).toBe("Inherited (source not loaded)");
+  });
+});
+
+describe("useClientNames state transitions", () => {
+  const byId = new Map([[A, { name: "Acme Ltd", archived: false }]]);
+  const ready = { slug: "one", names: { status: "ready", byId } as ClientNames };
+  it("a success replaces the state for that slug", () => {
+    const next = settleClientNames({ slug: "one", names: { status: "loading" } }, "one", { ok: true, byId });
+    expect(next).toEqual(ready);
+  });
+  it("a failed refetch keeps the last good names for the same slug", () => {
+    expect(settleClientNames(ready, "one", { ok: false })).toBe(ready);
+  });
+  it("a failure for another slug, or with nothing loaded, is an error", () => {
+    expect(settleClientNames(ready, "two", { ok: false })).toEqual({ slug: "two", names: { status: "error" } });
+    expect(settleClientNames({ slug: "one", names: { status: "loading" } }, "one", { ok: false })).toEqual({
+      slug: "one",
+      names: { status: "error" },
+    });
+  });
+  it("never shows the previous project's names, and is idle when not needed", () => {
+    expect(visibleClientNames(ready, "two", true)).toEqual({ status: "loading" });
+    expect(visibleClientNames(ready, "one", true)).toBe(ready.names);
+    expect(visibleClientNames(ready, "one", false)).toEqual({ status: "idle" });
   });
 });
 
