@@ -91,6 +91,32 @@
   margin-top: var(--space-2);
 }
 
+/* BOARDUI-11: the writer's "New task" button, the header's one primary action. */
+.project-detail-page__new-task-button {
+  min-height: 2.25rem;
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--color-accent);
+  border-radius: var(--radius-md);
+  background: var(--color-accent);
+  color: var(--color-text-inverse);
+  font: inherit;
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .project-detail-page__new-task-button:hover {
+    border-color: var(--color-accent-strong);
+    background: var(--color-accent-strong);
+  }
+}
+
+.project-detail-page__new-task-button:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
 .project-detail-page__error {
   color: var(--color-status-blocked);
   border-color: var(--color-status-blocked);
@@ -365,7 +391,8 @@
    selection. */
 .epic-card__tldr,
 .epic-card__client,
-.epic-card__details {
+.epic-card__details,
+.epic-card__edit {
   position: relative;
   z-index: 1;
 }
@@ -583,4 +610,95 @@
     animation: none;
     opacity: 0.8;
   }
+}
+
+/* BOARDUI-13: "New epic" in the epic panel header and "Edit" on each card (a writer's only).
+   The card's Edit sits above the card's click overlay (above), so it never toggles selection. */
+.epic-board__new-epic,
+.epic-card__edit {
+  min-height: 2.25rem;
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-raised);
+  color: var(--color-text);
+  font: inherit;
+  font-size: var(--font-size-sm);
+  cursor: pointer;
+}
+
+.epic-board__new-epic {
+  /* Sits beside the "Epics" heading, not floated mid-header. */
+  margin-right: auto;
+}
+
+.epic-card__edit {
+  display: block;
+  margin-top: var(--space-2);
+  min-height: 2rem;
+  font-size: var(--font-size-xs);
+}
+
+@media (hover: hover) {
+  .epic-board__new-epic:hover,
+  .epic-card__edit:hover {
+    border-color: var(--color-accent);
+  }
+}
+
+.epic-board__new-epic:focus-visible,
+.epic-card__edit:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
+@media (pointer: coarse) {
+  .epic-card__edit {
+    min-height: 2.75rem;
+  }
+}
+
+/* BOARDUI-14: while a task card is dragged, epic cards (and "No epic") are drop targets; a drop opens the
+   Move to epic confirmation. The card under the pointer is outlined. Motion only without reduced-motion. */
+.epic-card--drop-target {
+  outline: 2px dashed var(--color-border-strong);
+  outline-offset: 2px;
+}
+
+.epic-card--drop-over {
+  outline: 3px solid var(--color-accent);
+  background: var(--color-bg-sunken);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .epic-card--drop-target {
+    transition: outline-color 120ms ease-out;
+  }
+}
+
+.epic-status-card--dragging {
+  opacity: 0.5;
+}
+
+.epic-status-card__move {
+  min-height: 2.25rem;
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-raised);
+  color: var(--color-text);
+  font: inherit;
+  font-size: var(--font-size-xs);
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .epic-status-card__move:hover {
+    border-color: var(--color-accent);
+  }
+}
+
+.epic-status-card__move:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
 }

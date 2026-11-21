@@ -238,3 +238,43 @@ describe("TaskDetailModal client (CLIENT-8)", () => {
     expect(html).not.toMatch(/style=/);
   });
 });
+
+describe("TaskDetailModal client editing (BOARDUI-9)", () => {
+  const ACME = "aaaaaaaa-0000-4000-8000-000000000001";
+  const names = { status: "ready" as const, byId: new Map([[ACME, { name: "Acme Ltd", archived: false }]]) };
+
+  it("offers Change client only when the page passes clientEdit (a billing holder)", () => {
+    const readOnly = render({ clientNames: names, project: { client_id: ACME } });
+    expect(readOnly).toContain("Acme Ltd");
+    expect(readOnly).not.toContain("Change client");
+    const editable = render({ clientNames: names, project: { client_id: ACME }, clientEdit: { save: vi.fn() } });
+    expect(editable).toContain('Change client<span class="sr-only"> for task UI-42</span>');
+  });
+
+  it("shows the Client row with No client and the editor for a billing holder even when nothing names a client", () => {
+    const html = render({ clientNames: { status: "idle" }, project: { client_id: null }, clientEdit: { save: vi.fn() } });
+    expect(html).toMatch(/<div class="task-detail__field task-detail__field--wide"><dt class="task-detail__label">Client<\/dt><dd class="task-detail__value">No client<div class="client-editor">/);
+  });
+
+  it("says why there is no Change button once the board has locked client editing", () => {
+    const html = render({ clientNames: names, project: { client_id: ACME }, clientEdit: { save: vi.fn() }, clientEditLocked: true });
+    expect(html).toContain("Billing access required to change clients.");
+    expect(html).not.toContain("Change client");
+  });
+});
+
+describe("TaskDetailModal edit mode (BOARDUI-12)", () => {
+  const edit = { save: vi.fn(), billing: null, components: [], owners: [], takeOverHint: "To take it over, use Move to… on its card." };
+
+  it("offers Edit beside Close once the full record is loaded, and only to a writer", () => {
+    const loaded = render({ initialDetail: { status: "ready", value: full }, initialRelations: { status: "ready", value: [] }, edit });
+    expect(loaded).toContain('<button type="button" class="task-detail__close">Edit<span class="sr-only"> task</span></button>');
+    expect(loaded).toContain('<p class="task-detail__edit-status" role="status"></p>');
+    const reader = render({ initialDetail: { status: "ready", value: full }, initialRelations: { status: "ready", value: [] } });
+    expect(reader).not.toContain(">Edit<");
+  });
+
+  it("offers no Edit while only the list row is shown (its version may be older than the record)", () => {
+    expect(render({ edit })).not.toContain(">Edit<");
+  });
+});

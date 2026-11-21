@@ -181,6 +181,11 @@
   min-width: 0;
 }
 
+/* BOARDUI-9: the Client row spans the grid when it carries the editor. */
+.task-detail__field--wide {
+  grid-column: 1 / -1;
+}
+
 .task-detail__label {
   display: block;
   font-size: var(--font-size-xs);
@@ -325,4 +330,33 @@ html:has(dialog.task-detail[open]) {
 /* Optional controls under the badges (the Boards timer, TIME-7). */
 .task-detail__actions {
   margin-top: var(--space-2);
+}
+
+/* BOARDUI-12: Edit beside Close; Close is hidden (not removed) while editing, so the header keeps its size. */
+.task-detail__header-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  align-items: flex-start;
+  justify-content: flex-end;
+}
+
+.task-detail__close--hidden {
+  visibility: hidden;
+}
+
+.task-detail__edit-status:empty {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+.task-detail__edit-status {
+  flex: 1 0 100%;
+  text-align: right;
+  font-size: var(--font-size-sm);
+  color: var(--color-status-done);
 }

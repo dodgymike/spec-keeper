@@ -131,6 +131,12 @@ export interface TaskPatchBody {
   position?: number;
   owner?: string | null;
   epic_key?: string | null;
+  /**
+   * The task's client override (CLIENT-4): an attached client's `public_id`, or
+   * `null` to inherit. Setting, changing or clearing an override needs billing
+   * (403 otherwise); see `setTaskClient` in `clients.ts`.
+   */
+  client_id?: string | null;
 }
 
 /** Body of `POST .../complete` (`app/schemas.py` `CompleteIn`). Every field is optional. */
@@ -185,6 +191,35 @@ export function patchTask(slug: string, task: TaskRef, patch: TaskPatchBody): Pr
 }
 
 /**
+ * Body of `POST .../tasks` (`app/schemas.py` `TaskIn`) as the dashboard sends
+ * it (BOARDUI-11). Only `title` is required. The dashboard does not send `key`,
+ * `status`, `section`, `position`, `tags` or `client_id`.
+ */
+export interface TaskCreateBody {
+  title: string;
+  description?: string | null;
+  /** Create under this epic. An epic whose effective client is not the project's needs billing (403). */
+  epic_key?: string | null;
+  priority?: Priority | null;
+  component?: string | null;
+}
+
+/**
+ * `POST .../tasks`: create a task (BOARDUI-11). There is no version to send
+ * yet, so this is the one task write without `If-Match`; it goes straight to
+ * the transport (`writeJson` refuses every task route without one). Task
+ * create has NO idempotency key: after a {@link TaskNetworkError} or a 5xx the
+ * task may exist, and sending it again can make a second one. Re-read first
+ * (`findCreatedTask` in `lib/taskForm.ts`).
+ */
+export function createTask(slug: string, body: TaskCreateBody): Promise<Task> {
+  if (/^\.*$/.test(slug) || /[/\\]/.test(slug)) {
+    return Promise.reject(new ApiError(0, "Refusing to address a project with an empty, dot-only or slash-containing slug.", { slug }));
+  }
+  return send<Task>("POST", `/api/v1/projects/${encodeURIComponent(slug)}/tasks`, body, undefined, false);
+}
+
+/**
  * `/api/v1/projects/<slug>/tasks/<id>`, each part one encoded segment. A
  * dot-only part is refused: `new URL()` folds `.`/`..` away, which would walk a
  * write off the task route (the same guard as `taskItemPath` in `client.ts`).
@@ -205,7 +240,23 @@ async function writeTask(method: "POST" | "PATCH", slug: string, task: TaskRef, 
   // Build both before any network call, so a bad ref rejects without a request.
   const path = taskWritePath(slug, task.public_id, suffix);
   const ifMatch = ifMatchFor(task.version);
-  return send(method, path, body, ifMatch, false);
+  return send<Task>(method, path, body, ifMatch, false);
+}
+
+/**
+ * A JSON write to any API path, with the same transport and typed errors as
+ * the task helpers (BOARDUI-9: the project and epic client overrides). The
+ * status-named classes apply as for tasks (403 {@link TaskForbiddenError}, 404
+ * {@link TaskNotFoundError}, 0 {@link TaskNetworkError}, ...). `ifMatch` is
+ * sent only when given: projects and epics carry no version, so there is
+ * nothing to send for them. `path` must already be encoded segment by segment.
+ */
+export function writeJson<T>(method: "PATCH" | "POST", path: string, body: object, ifMatch?: string): Promise<T> {
+  // Task writes always carry If-Match (this module's invariant): never let this helper bypass it.
+  if (ifMatch === undefined && /\/projects\/[^/]+\/tasks(\/|$)/.test(path)) {
+    return Promise.reject(new ApiError(0, "Refusing a task write without If-Match; use the task helpers.", { path }));
+  }
+  return send<T>(method, path, body, ifMatch, false);
 }
 
 async function getToken(): Promise<string | undefined> {
@@ -215,26 +266,26 @@ async function getToken(): Promise<string | undefined> {
   return import.meta.env.VITE_DEV_TOKEN || undefined;
 }
 
-async function send(method: string, path: string, body: object, ifMatch: string, retried: boolean): Promise<Task> {
+async function send<T>(method: string, path: string, body: object, ifMatch: string | undefined, retried: boolean): Promise<T> {
   const headers: Record<string, string> = {
     Accept: "application/json",
     "Content-Type": "application/json",
-    "If-Match": ifMatch,
   };
+  if (ifMatch !== undefined) headers["If-Match"] = ifMatch;
   const token = await getToken();
   if (token) headers["Authorization"] = `Bearer ${token}`;
 
   const url = new URL(path.replace(/^\//, ""), API_BASE.replace(/\/?$/, "/")).toString();
   let response: Response;
   try {
-    response = await fetch(url, { method, headers, body: JSON.stringify(body) });
+    response = await fetch(url, { method, headers, body: JSON.stringify(body), cache: "no-store" });
   } catch (cause) {
     throw new TaskNetworkError(cause);
   }
 
   if (response.status === 401 && !retried && isCognitoConfigured()) {
     if (await recoverFromUnauthorized()) {
-      return send(method, path, body, ifMatch, true);
+      return send<T>(method, path, body, ifMatch, true);
     }
   }
 
@@ -252,7 +303,7 @@ async function send(method: string, path: string, body: object, ifMatch: string,
     if (!parsed) {
       throw new ApiError(response.status, `Non-JSON response from the Spec Server API (HTTP ${response.status}).`, undefined);
     }
-    return data as Task;
+    return data as T;
   }
   throw toTypedError(response.status, data, parsed);
 }

@@ -4664,3 +4664,486 @@ Decided by: feature-runner, gates in AGENT_LOG.md. Implements BOARDS_DEEPDIVE §
   the last client change) are filed as a follow-up. Task keys and
   display ids are shown as they are, even when a key prefix names another client's epic; ACCESS-7 owns field
   redaction.
+
+## 2026-11-21 — BOARDUI-9: project and epic client writes are guarded by a re-read, not If-Match (task c3e06650-1f04-4ebc-9013-6dcf8972fb6d)
+
+- **Context.** The brief said every client-override mutation sends `If-Match` and reloads on 412. Tasks have a
+  version (the ETag), but projects and epics have none: `ProjectPatch`/`EpicPatch` carry no version and their
+  routes read no `If-Match` (`app/schemas.py`, `app/blueprints/projects.py`, `app/blueprints/epics.py`). Sending one
+  would be silently ignored, which would imply a guarantee that does not exist.
+- **Decision.** Task client writes send `If-Match` from the version shown (412 reloads). Project and epic client
+  writes first re-read the project or epic (`GET`) and write nothing, reporting "changed since you opened it", when
+  its override is no longer the one the user confirmed; then they `PATCH` without `If-Match`
+  (`ui/src/api/clients.ts`). The UI stays UI-only: no server change in this task.
+- **Limits, stated rather than hidden.** It narrows the lost-update window to the gap between the re-read and the
+  PATCH; it is not a lock. On DynamoDB the project/epic `GET` is eventually consistent (`consistent=False`), so a
+  change made a moment earlier can still be missed and overwritten; and the epic list can briefly show the previous
+  override after a save, which turns the next edit of that epic into a safe "changed since you opened it" reload.
+  Only a server-side precondition (a version on projects/epics, or an expected `client_id` checked inside the
+  conditional write) closes this; filed as a follow-up for spec-keeper.
+- **Also decided.** The confirmation says time already logged moves with the change, because reports resolve a
+  task's client from the CURRENT cascade at read time and snapshot nothing per time entry (`app/storage/report.py`).
+  Gates: reviewer and security APPROVE on `b053484`; ui-reviewer asked for the time-moves copy (P1).
+
+## 2026-11-21 — BOARDUI-11: the dashboard never re-sends a task create whose answer was lost (task 59fdb1ec-7e6f-4f74-8c92-4a1b26ba6ba5)
+
+- **Context.** `POST /projects/{slug}/tasks` has no `Idempotency-Key` (only claim-next, reservations and the lock
+  acquire do), and a task has no version until it exists, so there is nothing to send as `If-Match`. After a network
+  failure, a 5xx or a 2xx whose body could not be read, the task may or may not exist.
+- **Decision.** The "New task" form never re-sends on its own. It re-lists the tasks narrowed to the epic and title
+  (`GET .../tasks?epic=&q=`) and counts exactly one new match (every sent field equal, created since the form opened,
+  not a task the page already held or created) as created. No match: "probably not created", and the button offers
+  "Create again" with a duplicate warning. Two matches, a full page, or a title containing a backslash (Postgres reads
+  it as a LIKE escape in `q`, so absence proves nothing): "can't tell", look first. `ui/src/lib/taskForm.ts`
+  (`findCreatedTask`).
+- **Also decided.** The billing refusal (an epic that bills to another client, decision 6f8752fc) is told apart from
+  other JSON 403s by the server's fixed message, compared and never rendered; a unit test reads
+  `app/storage/clients.py` so the two cannot drift. A machine-readable `code` on that 403 would be better (follow-up).
+- **Limits.** Server follow-ups filed by spec-keeper: an `Idempotency-Key` on task create, a length cap on `q`, and
+  escaping LIKE metacharacters in `q` on Postgres (a parity gap with DynamoDB's literal substring match).
+
+## 2026-11-21 — BOARDUI-13: epic edits are guarded by a re-read, not If-Match; the residual race is accepted for now (task 808632cd-3f37-40ce-8c90-43920da07ad2)
+
+- **Context.** Epics have no `version` and ignore `If-Match` (`AGENTS_API.md` → "Projects and epics — no version,
+  `If-Match` ignored"); PATCH is field-level, last-writer-wins per field. The dashboard now edits an epic's title and
+  description (BOARDUI-13), the same read-then-write shape as BOARDUI-9's epic client writes.
+- **Decision.** "Save changes" re-reads the epic (`GET .../epics/{key}`) and writes nothing when a field it would
+  write (title, description) differs from what the form opened with (`EpicStaleError`, "Someone changed this epic's
+  … since you opened it"); it then PATCHes only the changed fields, without `If-Match`. On a refusal the form reloads
+  and keeps only the user's own edits. `ui/src/api/epicsWrite.ts`, `ui/src/lib/epicForm.ts`.
+- **Residual race, named.** Two writers who both pass the re-read in the gap before either PATCH lands: the later
+  PATCH overwrites the earlier one's value for the same field, silently. On DynamoDB the re-read is itself eventually
+  consistent, which widens the gap. Different fields do not collide (PATCH is field-level). Only a server-side
+  precondition closes it: task `3f354e2a` (originally for epic/project `client_id`; spec-keeper added a note on
+  2026-11-21 that it must cover every epic PATCH field, since BOARDUI-13 and BOARDUI-14 rely on the same pattern).
+- **Also decided.** The API has no TL;DR field: the form's TL;DR is the description's first paragraph and Details the
+  rest, joined with one blank line, and the form previews the card's TL;DR (`extractTldr`). A new epic's key must match
+  `^[A-Z][A-Z0-9_-]{0,31}$` in the UI (all 25 keys in `spec-server` do); the server validates only uniqueness, so
+  that bound is UI-only (server follow-up filed).
+
+## 2026-11-21 — BOARDUI-14: a board reorder writes one task, never renumbers a column (task 97a72308-db61-4238-b0d4-7297d5e93fe3)
+
+- **Context.** Columns sort by `position`; most tasks share the default 1000. Exact placement between two equal
+  positions needs other tasks to move.
+- **Decision.** A reorder PATCHes only the moved task (`{position}` with `If-Match`), strictly between its new
+  neighbours; inside a run of equal positions it lands at the near edge of the run, and the announcement states the
+  real resulting place (`ui/src/lib/boardOrder.ts` `planReorder`). Renumbering was rejected: it would PATCH many
+  tasks, bump versions under agents holding them (their next write would 412), and fail with 409 on every held task.
+- **Also decided.** A drop of a task on an epic card never writes by itself; it opens the Move to epic confirmation
+  with that epic chosen, which states the effective-client consequence and the billing requirement (decision
+  cb325a28) before `PATCH {epic_key}`.
+
+## 2026-11-21 — TELEM-1: the telemetry ingestion contract is agent-run v1 (task b8024dfd-ad51-4a60-b027-89292399f4e1)
+
+### Status and scope
+
+- **Decided by the human on 2026-11-21** (H-P5 option a, relayed by the coordinator and recorded on CCPLUGIN-1
+  `818732a0`). There is ONE telemetry contract, "agent-run v1": `CC_PLUGIN_DEEPDIVE.md` §5 with the O-T answers of
+  §5.2. The same day the human chose H-P1 (b), H-P3 (a), H-P4 (a) and H-P6 (a), and they are folded in here.
+  - This entry is the record a consumer reads, because the deep-dive is not on `main`. Where they differ, this
+    entry wins. It corrects §5.1 in three places:
+    - DynamoDB uses `UpdateItem`, not `PutItem`, once the run exists;
+    - the open statuses are `running|blocked`, not `running` alone;
+    - uniqueness is per project, not a global `run_id`.
+  - It deviates from `BOARDS_DEEPDIVE.md` §9 in two places. Item 1 asked for a globally unique run id; here
+    uniqueness is per project. Item 10 asked for a positive agent marker; here the writer rule is negative (see
+    "Who writes").
+- **Who builds what:**
+  - **TELEM-2** builds the write endpoints and the storage on both backends.
+  - **TELEM-3** builds the price table, the shared pricing code and the reaper.
+  - **CCPLUGIN-11** builds the opt-in prompt text: the per-project setting, the server redaction pass on the shared
+    CCPLUGIN-4 rules, and the blob store.
+  - **CCPLUGIN-12** builds the read routes, including the O-T4 `ack`, and **CCPLUGIN-13** the summary.
+  - The orchestrator's brief put the prompt text in TELEM-2. architecture-reviewer recommended against that, and
+    reviewer, security and data-reviewer each found the blob rules unsettled. The reasons:
+    - the shared rule set it must re-run does not exist yet;
+    - two redaction implementations of one security rule set is a defect;
+    - the security sign-off belongs where the decoding happens.
+  - So TELEM-2 accepts `prompt.body_gz_b64` and discards it undecoded, as "capture off" does. No v1 producer can
+    tell the difference.
+
+### Run identity
+
+- **One run per (agent context, task binding).** A claim may have many runs, summed by task (O-T2).
+- **`run_id`** is a canonical lowercase UUID, unique within a project:
+  - Postgres: `UNIQUE(project_id, run_id)`, and every run-keyed table is keyed by `project_id` too.
+  - DynamoDB: `PK=P#<slug>, SK=RUN#<run_id>`.
+- **It MUST be deterministic for a given (session, context, task binding, ordinal n)**: uuid5 of
+  `<session_id>|<context_id>|<task_public_id>|<n>`, deep-dive §4.3. That determinism is what makes a restarted
+  sender idempotent. A random id per sender start would create a second run with the same totals, and the task
+  total would double-count.
+- **After a run is terminal**, further activity for that task in that context increments `n`, giving a new
+  `run_id`.
+- **`session_id` is never sent**; only its sha256 is, as `session_ref`. So run ids are unguessable to anyone who
+  cannot read that session's local transcripts.
+- **UUID form.** Every UUID-valued field (`run_id`, `task_id`, `parent_run_id`, `chain_run_id`) must be canonical
+  lowercase, or it is a 422. Postgres `uuid` would otherwise fold case that DynamoDB string keys do not, and the
+  two backends would diverge.
+- **Optional links from day one (O-T5):** `parent_run_id` links a subagent's run to its parent's, and
+  `chain_run_id`/`chain_step` link a run to a chain step.
+
+### Fields fixed at the first write
+
+- **The list:** `agent_sub`, `task_id`, `task_missing`, `parent_run_id`, `parent_missing`, `chain_run_id`,
+  `chain_step`, `session_ref`, `started_at`, `prompt` (hash, length, redactions), `project_public_id`,
+  `first_received_at`.
+- **The prompt summary is fixed** so that CCPLUGIN-11 can bind a stored blob to it (see "Prompt text").
+- **Later values are ignored, never an error.** A field absent or null at the first write stays null for the life
+  of the run.
+- **DynamoDB writes it in conditional steps, never a read-then-write:**
+  1. **The update, tried first.** It SETs only the replaceable fields. It never reads first: its shape follows
+     the POSTED status.
+     - **Open post:** a plain `UpdateItem` with `ReturnValuesOnConditionCheckFailure=ALL_OLD`. Its condition
+       also requires `#source <> :reaped`.
+     - **Terminal post:** always a `TransactWriteItems`. It updates the run under the apply condition, with
+       `ALL_OLD` on the run update, and updates the pointer to REMOVE its GSI2 attributes, conditioned on
+       `#ppid = :ppid`. A repeated REMOVE is harmless.
+     - The steady state is one round trip and about 3 WCU.
+  2. **The re-read, when the update's condition fails.** The `ALL_OLD` item, or one `ConsistentRead` read, picks
+     the next step:
+     - no run, or a stale one: the create;
+     - a reaped run of the caller with a lower `seq`, under an open post: the reopen. It is one
+       `TransactWriteItems` that updates the run and SETs the pointer's GSI2 attributes:
+       - the run update is conditioned on `#source = :reaped`, the same `seq` it read, the same owner and
+         `#ppid = :ppid`;
+       - the pointer SET is conditioned on `#ppid = :ppid`, so it can never upsert a fragment pointer;
+     - a state the classification answers (another owner, a stored `seq` equal to or higher than the posted
+       one, a producer-terminal run): the classification below;
+     - any other state (for example an open run of the caller whose stored `seq` is still lower, left by a
+       racing post): back to step 1.
+  3. **The create, only when the run is absent or stale.** The task and parent lookups run here. Then one
+     `TransactWriteItems` of two `Put`s, each conditioned on `attribute_not_exists(PK) OR #ppid <> :ppid`:
+     - `RUN#<run_id>`, with every fixed field and no GSI attribute;
+     - its `RUNIDX#<run_id>` pointer, with GSI2 set only if the first post is open.
+
+     A failed create (the run appeared meanwhile) is reported as a `ConditionalCheckFailed` cancellation reason on
+     the run item, and goes back to step 1.
+- **Bounds on the loop.** At most four attempts of step 1, at most one create, and a reopen at most once per
+  attempt, then 503. A failed create or a cancelled reopen goes back to step 1 within that bound.
+  - Postgres needs no loop beyond its own re-read. Its single statement's `DO UPDATE … WHERE` carries the same
+    four apply conditions.
+- **Classification comes only from a `ConditionalCheckFailed` on the run item.** Any other cancellation reason
+  is a per-run 503 `backend_unavailable`, retryable and logged, never a 404/409/`applied:false` that a spool
+  would drop. Those reasons are `TransactionConflict`, a throttle, `ValidationError`, or a failure on the pointer
+  alone. A `TransactionConflict` first gets the adapter's bounded retry, as elsewhere.
+- **Invariant:** under every interleaving, GSI2 is present exactly when the run is open. The reaper's
+  reconciliation, below, is defense in depth for manual repair or a future copy, not a sign that the invariant
+  is weaker. Postgres's partial index
+  is derived from the row, so it cannot diverge.
+- **Postgres** runs one `INSERT … ON CONFLICT (project_id, run_id) DO UPDATE` whose SET list names only the
+  replaceable fields.
+- **A stale item counts as absent.** An item whose `project_public_id` is not the project's (a run stranded by a
+  deleted project whose slug was reused) is treated as absent, following the `TE#`/`TRUN#` precedent.
+- **`task_missing`** comes from a lookup made at create time, inside the URL's project only, before the create
+  write:
+  - a task of another project, a deleted task, or an unknown id gives `task_missing=true`, never billable;
+  - it is not an error, so a producer's spool still drains, and the write response never reveals it;
+  - a spool that drains after its task was deleted therefore creates a non-billable run. That is accepted.
+- **`parent_missing`** is the same rule for `parent_run_id`. It must name an existing run in the same project with
+  the same `agent_sub`, or `parent_missing=true` and the run is never rolled up into that parent. Per L6, all the
+  runs of one session share one `sub`, so a real producer is unaffected.
+- **`chain_run_id`** is not checked, and no foreign key covers it or `parent_run_id`.
+- **`started_at`** is clamped at the first write to receive time − `RUN_MAX_HOURS` × 3600 … receive time + 120 s.
+  It is fixed so the date keys (GSI4, reports) and the duration clamps cannot move.
+
+### Replaceable fields (cumulative SET, never ADD, §9 item 4)
+
+- **The list:** `seq`, `status`, `agent_label`, `binding_source`, `producer`, `events`, `ended_at`,
+  `last_activity_at`, the three durations, `usage`, `human`, `errors`, `producer_cost`, `shared_prompts`, and
+  the server-owned `last_received_at` and `source`.
+- **`source`.** Every applied producer post sets `source` to `producer`, so a reaped run that its producer later
+  closes is hard-frozen.
+- **Each post carries the run's totals so far, plus a monotonic integer `seq`** (0 ≤ seq < 2^53, stored as a
+  number, never inside a JSON document). An applied post replaces every replaceable field, so a retried or
+  reordered post can never double-count.
+- **One conditional write applies a post only when all four hold:**
+  - the stored `agent_sub` equals the caller's;
+  - stored `seq` < posted `seq`;
+  - the run is open (`status IN ('running','blocked')`), or it was closed by the reaper (`source = 'reaped'`);
+  - the project matches.
+- **If the write does not apply**, one re-read picks the answer. On DynamoDB that read is the old item that
+  `ReturnValuesOnConditionCheckFailure=ALL_OLD` hands back, or a `ConsistentRead` `GetItem`. The answers, in this
+  order:
+  1. another principal's run: **404**, with a fixed body that echoes nothing, whatever its seq or status;
+  2. stored `seq` ≥ posted: **200 `applied: false`**;
+  3. a producer-terminal run: **409 `code=run_frozen`**.
+- **The response's `seq` and `status` are always the STORED values after the post.** A producer that sent a
+  terminal post and reads back an open `status` has a fault: it logs it and rebuilds the terminal post with a
+  higher `seq`.
+- **Producer invariants:**
+  - Every summary of a run is built under the per-transcript offset lock.
+  - The terminal `seq` = 2 × (the highest offset consumed for any summary of the run) + 1, so it exceeds every
+    `seq` already emitted for the run.
+  - Equal `(run_id, seq)` means an identical body.
+
+### Statuses and freezing (§9 item 6)
+
+- **Open statuses:** `running` and `blocked`. Blocked is an event, and the run continues (§6.1).
+- **Terminal statuses:** `completed`, `released` and `aborted`.
+- **A producer terminal post freezes the run hard:**
+  - a later post with a HIGHER `seq` gets 409 `run_frozen`;
+  - one with an equal or lower `seq` gets 200 `applied: false`, so a retry of a final post whose response was lost
+    succeeds.
+- **A terminal post must carry `ended_at`** (422 otherwise). Open-status posts may not carry a terminal event
+  (422). In a terminal post, the last terminal event, if any, must equal the status (422).
+- **The reaper's freeze is soft (TELEM-3).**
+  - It closes a run whose server-owned `last_received_at` is older than the reap TTL, as `aborted` with
+    `source=reaped`. It never uses the producer-asserted `last_activity_at`.
+  - Its own write is conditional: the seq it read is unchanged and the run is still open.
+  - A later higher-`seq` post from the owner replaces a reaped close and takes its status from the post. So a
+    laptop that slept past the TTL loses nothing.
+- **Events never change task status (§9 item 8).** `events` is the run's own timeline, at most 64 entries of
+  `started|blocked|unblocked|completed|released|aborted`. Each entry has an `at` and an `event_id` matching
+  `[A-Za-z0-9_-]{1,64}`. The task API stays the only source of task status.
+
+### Who writes (§9 item 10, a recorded deviation)
+
+- **One predicate, `caller_is_agent()`, checked in this order:**
+  1. Auth-open local mode (no `COGNITO_ISSUER`, no `API_KEYS`) is allowed, with owner `local`.
+  2. `require_project_perm(slug, "write")`. A missing or invalid credential gets its 401. A client token got the
+     confinement 404 before this, because no `agent-runs` route joins `CLIENT_ALLOWED_ENDPOINTS`.
+  3. Shared `API_KEYS` mode (`COGNITO_ISSUER` unset, `API_KEYS` set; the definition `caller_is_human` uses) gets
+     403 even with a valid key, because there is no per-principal identity to own a run.
+  4. A `spec-humans` caller gets 403.
+  5. A verified token that is neither human nor client is an agent, and `agent_sub` is its `sub`, never a body
+     field.
+- **The rule stays in that one predicate**, so a positive marker later is a one-line change.
+- **A global `spec-admins` agent may write to any project.** This is the same admin membership bypass as every
+  other write.
+- **Why a negative rule.** §9 asked for a positive marker (e.g. `spec-agents`). `spec-humans` is today the only
+  human-versus-agent signal (decision 53e2f746), and adding a group means enrolling every agent before any of them
+  can post.
+- **The residual risk.** A human not yet switched on (no `spec-humans`), a human using an agent credential, or a
+  misconfigured `AUTH_GROUP_HUMAN` all read as agents and can create runs, which are billing input. Each such run
+  is owned by that principal's own `sub`.
+- **This is recorded, not accepted by the human.** Follow-up `9e76b046` asks the human whether to add a positive
+  `AUTH_GROUP_AGENT` marker.
+
+### Payload
+
+- **Required:** `contract` (`agent-run/1`), `run_id`, `seq`, `status` and `started_at`. Everything else is
+  optional.
+- **Unknown keys are a 422.** A new field is a new contract version, and the producer drops unknown keys.
+- **Strings.** Every free string is a bounded pattern: an enum, number, uuid, hex, timestamp or slug. So the
+  summary never carries shell-shaped text, which the WAF (`5582e608`) blocks.
+- **Durations:** `wall_seconds`, `active_seconds`, `human_wait_seconds`. Active time is derivable from the
+  transcript (O-T1).
+- **`usage` is keyed by PRICE CLASS:** `<model>|<speed>|<tier>|<context>`, at most 32 classes.
+  - `<model>` matches `[A-Za-z0-9._:@/-]{1,100}`, `<speed>` is `normal|fast`, `<tier>` is a slug of at most 32
+    characters, and `<context>` is `base|long`. `long` means a request where the sum of its input, cache read
+    and cache write tokens exceeds 200,000.
+  - This lets TELEM-3 apply speed, tier and long-context prices exactly. Per-model totals are sums over classes.
+  - Each class carries integer `input`, `output`, `thinking` (a subset of `output`), `cache_write_5m`,
+    `cache_write_1h`, `cache_read`, `web_search_requests`, `web_fetch_requests` and `api_calls`.
+- **`human`:**
+  - at most 200 `prompt_ids`, which are ids, never text;
+  - `correction_prompt_ids`, a subset of `prompt_ids` marked by the explicit `/spec-keeper:correction` (H-P2 b),
+    so rollups can count distinct corrections;
+  - `prompt_count`, `interrupts` and `tool_denials`.
+  - Distinct counting is done in shared Python on both backends, from the stored ids. There is no
+    Postgres-only side table.
+- **`errors`:**
+  - `tool_errors`, by tool name: at most 64 keys matching `[A-Za-z0-9_.:-]{1,64}`;
+  - `api_errors`, `refusals`, `test_failures`, `hook_errors`, `spool_dropped`;
+  - `gate_rounds`, by gate slug, at most 16, each with `changes_requested`/`approved`/`blocked` and
+    `source: explicit|heuristic`.
+- **`prompt`:** `sha256` (64 hex), `length` (UTF-8 bytes of the text before redaction), `redactions`, and
+  the optional `body_gz_b64`. TELEM-2 accepts
+  `body_gz_b64` only when it matches `[A-Za-z0-9_-]+={0,2}` and is at most 24,576 characters, then discards it
+  (`prompt_stored: false`). 16 KiB of incompressible text encodes to about 21.4 KiB.
+  - Any other `body_gz_b64` makes the whole post a 422. If CCPLUGIN-11 later chooses "drop only the text",
+    that relaxes this rule.
+  - A producer omits `body_gz_b64` rather than send a post over the 64 KiB cap. A post at the caps (about 40 KB)
+    plus a full-size blob could exceed it and draw a permanent 413.
+- **Other fields:**
+  - `shared_prompts` (a boolean, §6.2);
+  - `producer_cost` {`usd_micros`, `source`}, informational only (O-T3);
+  - `agent_label`, an asserted slug at the same trust level as a task `owner` (L6);
+  - `binding_source` (`cli|explicit`);
+  - `producer` {`name`, `version`, `cc_version`}, each a bounded pattern;
+  - `session_ref` (64 hex);
+  - `parent_run_id`, `chain_run_id` and `chain_step`, as above;
+  - `ended_at` and `last_activity_at`.
+- **Counts are agent-asserted.** A negative count, or one above 10^12, is a 422. Token usage has the same trust
+  level as `agent_label`: billing readers must see `agent_sub` and `producer` beside it.
+
+### Server clamps (§9 item 5)
+
+- Every timestamp is at most receive time + 120 s.
+- An `ended_at` earlier than the posted `started_at` is raised to it. Readers re-apply `ended_at` ≥ the stored
+  `started_at` along with the duration re-clamp.
+- The duration bound is max(0, min(`RUN_MAX_HOURS` × 3600, (`ended_at` or receive time) − `started_at`)), where
+  `RUN_MAX_HOURS` = 72.
+  - `wall_seconds` is clamped to the bound.
+  - `active_seconds` and `human_wait_seconds` are clamped to `wall_seconds`, or to the bound when no
+    `wall_seconds` is sent.
+- **The clamps run in shared code on the POSTED values, before the write**, so both backends store the same
+  record.
+- Because `started_at` is fixed, a later post's own `started_at` is ignored. Readers therefore re-clamp the stored
+  durations against the stored `started_at`.
+
+### Limits and the batch route (§9 items 9 and 12)
+
+- **A single post is at most 64 KiB**, and a larger one gets 413.
+- **`POST …/agent-runs/batch` takes `{"runs":[…]}` with 1 to 25 runs and at most 256 KiB.** The envelope fails as
+  a whole: 401/403, 413 for the body, 422 for a bad envelope or more than 25 runs.
+- **Runs are processed in array order, each independently** (on Postgres, each in its own transaction).
+  - Duplicate `run_id`s are allowed, and each gets its own outcome.
+  - A run over 64 KiB is a per-run 413.
+- **The 200 response carries one outcome per run:** `index`, `run_id`, `status_code`, and either the single-post
+  body or `code`/`message`/`errors`. Nothing more than a single post would return.
+- **Storage faults and the deadline.** The batch stops at the first storage fault or throttle, or when 10 s have
+  passed since the request began. The Lambda timeout is 15 s, and a kill there loses every outcome.
+  - The run that faulted gets `status_code: 503, code: backend_unavailable`.
+  - Every run not reached gets `503, code: not_attempted` or `code: deadline`.
+  - All three are retryable.
+  - If the first run faulted or hit the deadline, the whole response is 503.
+- **Shared reads.** The permission gate and the project read happen once per request, never per run.
+- **Producer spool table:**
+  - **Success:** 200 or 201, whatever `applied` says. The spool drains it.
+  - **Retry with jittered backoff:** a network failure, 429, 5xx, or a per-run 503.
+  - **Permanent, drop and log locally:** 404, 409, 413, 422. A 409 `run_frozen` means a producer bug.
+- **Write rate.** There are no per-heartbeat items. The producer coalesces to at most one post per run per 60 s,
+  plus one per event; the 64-event cap bounds it.
+  - On the server, the SEC-DOS-2 per-principal throttle (120 requests per 10 s, `API_RATELIMIT_*`) bounds one
+    looping non-admin agent. Global admins are exempt.
+  - Follow-up `aa548e98` adds an API Gateway route throttle on the `agent-runs` routes (aws-infra).
+  - Non-blocking: a batch counts as one request against that limiter, so weighting it by run count is a
+    possible later refinement.
+- **Deploy prerequisite: `380c033c`.** It sets a bounded botocore retry and timeout config on the DynamoDB client.
+  The legacy retries let one throttled call block past both the 10 s deadline and the 15 s kill, so TELEM-2 must
+  not be deployed before it lands.
+  - The batch checks its deadline before every storage call, not only before each run.
+  - The budget is an inequality: the slowest single storage call, including botocore retries and the
+    adapter's own bounded retries, must be at most about 4 s. A call started just before the 10 s deadline then
+    ends before the 15 s kill, with a margin to serialise the response.
+- **Size.** A typical summary is 2–3 KB, so 3 WCU per post. At the caps (2 × 200 prompt ids, 64 events, 32
+  classes, 64 tool keys) it is about 40 KB:
+  inside the 400 KB item limit, and never inlined into task rows. CCPLUGIN-12 list rows omit `events` and
+  `prompt_ids`.
+
+### DynamoDB keys and indexes (written by TELEM-2, so the reads need no backfill)
+
+- **The run item `RUN#<run_id>` carries NO GSI attribute.** GSI1, GSI2 and GSI4 are `ALL`-projection indexes, so
+  a run item on them would pay its full size again in each of them on every post: 4× the WCU in total, rewritten
+  about once a minute.
+- **The index keys live on a small pointer item, `RUNIDX#<run_id>`.** It is created in the create
+  `TransactWriteItems` beside the run.
+  - Its fields (`run_id`, `task_id`, `started_at`, `agent_sub`, `project_public_id`) and its GSI1/GSI4 keys are
+    fixed and written once.
+  - Its GSI2 attributes are its only mutable part. They are SET at create only if the first post is open, then
+    removed or re-SET as below.
+  - Sort keys use the fixed-width `interval_ts()` form of `started_at`. The GSI4 kind is the named constant
+    `FEED_RUN`.
+  - **GSI1** `P#<slug>#RUNTASK#<task_id or none>` / `<started_at>#<run_id>`: runs by task, with a sentinel for
+    unattributed runs.
+  - **GSI4** `P#<slug>#FEED#RUN` / `<started_at>#<run_id>`: runs by date.
+  - **GSI2**, a sparse `P#<slug>#RUNOPEN` / `<run_id>`: set while the run is open. A terminal post removes it in
+    the same `TransactWriteItems` as the run update, and the reaper's close does the same. A post that moves a
+    `source=reaped` run back to an open status re-SETs it in the same `TransactWriteItems` as that run update.
+- **Readers** (CCPLUGIN-12/13, the TELEM-3 reaper) query a GSI for pointers, then `BatchGetItem` the runs.
+  - They retry `UnprocessedKeys`.
+  - They drop a pointer whose run is missing or whose `project_public_id` does not match.
+  - They take a run's status from the run item, never from GSI2 membership; GSI reads are eventually consistent.
+  - The O-T4 `ack` is a `GetItem` on `RUN#`, never a GSI query, so it reads its own write as Postgres does.
+- **The reaper reconciles stale markers.** It reads the runs with `ConsistentRead`.
+  - For a missing or stale run, it deletes the pointer under a condition on that same mismatched
+    `project_public_id`.
+  - For a terminal run still marked, it runs a `TransactWriteItems` of a `ConditionCheck` on the run (still
+    terminal, same `seq`) and a REMOVE of GSI2 conditioned on `#ppid = :ppid`.
+  - A failed condition on its own close is a no-op, never an error.
+- **Cost.** A transactional write costs twice the WCU of the items involved.
+  - A create is about 11 WCU: (run ~3 + pointer 1) × 2 = 8, plus the pointer's three GSI copies. A first post also
+    pays the failed update and the task and parent lookups, so about 12 WCU and 1–2 RCU.
+  - A terminal post is about 9 WCU: 8, plus one GSI2 delete.
+  - Open posts, the steady state, take the plain `UpdateItem`.
+- **Postgres twins:** `(project_id, task_public_id, started_at, run_id)` and `(project_id, started_at, run_id)`,
+  plus a partial index on the open runs.
+- **Key stability.** The GSI1/GSI4 keys derive only from fixed fields, so they never change after the first write.
+
+### Deletion and copying
+
+- **Task delete:** runs survive. They keep `task_id`, and reports fall back to the deleted-task record.
+- **Project delete:** runs and blobs are erased with the project, by cascade on Postgres and by the partition
+  sweep on DynamoDB, the same on both. Whether runs should block a project delete, as audit entries do, is
+  follow-up `45429d8a`, for a human.
+- **`export_doc` and `copy_backend`** do not carry runs in TELEM-2. Copying them is follow-up `11847dc6`,
+  related to `cd876328`.
+
+### Money, privacy and the write response
+
+- **The write response is `{run_id, seq, status, applied, prompt_stored}` only.** No tokens and no money: agents
+  never see money (ACCESS-11).
+- **TELEM-2 emits no event or change-feed entry for a run write.** It never logs a request body.
+- **It ignores an `Idempotency-Key` header and never stores one.** A seq-guarded SET is idempotent by construction,
+  so no money can reach a stored replay body.
+- **On every read schema (CCPLUGIN-12/13), token counts and `producer_cost` are money fields.**
+- **Visibility (H-P3 a, deep-dive §7.4):**
+  - Staff, meaning `caller_is_human()` with project read, see a run's existence, status, events, durations, model
+    ids, human-prompt counts and error counts.
+  - Billing holders also see token counts, cost (`x-money`), producer cost, the prompt hash and length, and prompt
+    text.
+  - Agents see their own run's `{seq, status}` only, through the `ack`.
+  - Clients see nothing, ever (404).
+
+### Pricing (H-P4 a, TELEM-3)
+
+- **Priced at read time, and no priced value is stored on the run.** This is the BILLING-5 pattern, so a
+  back-dated price correction reaches existing runs.
+- **The pricing instant is the run's fixed `started_at`.** Each price class is priced from the effective-dated
+  `model_prices` row in force then, in integer minor units, half-even, once, in shared code.
+- **An unknown model or class is unpriced (null), never 0.**
+- **The model-cost line carries its own currency** and is never added to a total in another currency.
+- **Cost is a money field on a billing-gated schema.** It never enters an event, a note or an idempotency replay
+  body. `producer_cost` is kept for reconciliation and never drives billing.
+
+### Prompt text (H-P1 b, H-P6 a), for CCPLUGIN-11 to build and security to sign off there
+
+- **The opt-in** is `prompt_capture: off|redacted`, default `off`. It is set only through a route gated by
+  `require_project_billing(slug, "write")`, audited, and read fresh on every post. Turning it off stops new
+  captures, and existing blobs keep their expiry.
+- **Decoding, in order:**
+  1. check the encoded length (≤ 24,576);
+  2. check the strict base64url alphabet and decode with `validate=True`;
+  3. inflate with a single `zlib.decompressobj(16 + MAX_WBITS)` using `max_length` = 24 KiB + 1, so the cap
+     applies while inflating, never after (never `gzip.decompress`);
+  4. require `eof`, an empty `unconsumed_tail` and `unused_data`, and decoded length ≤ 24 KiB. That rejects
+     over-cap output, multi-member streams and trailing bytes;
+  5. decode strict UTF-8, rejecting NUL and other C0 controls except tab, LF and CR;
+  6. run the server redaction on the shared CCPLUGIN-4 rules, which fails closed to no text when its denylist is
+     unavailable. Every rule uses bounded quantifiers. performance-reviewer measured a naive email pattern at 12 s
+     on 64 KiB. An adversarial corpus test budgets each rule at under 5 ms and the whole pass at under 25 ms;
+  7. require ≤ 16 KiB after redaction.
+  
+  The value is never echoed or logged.
+- **The blob record:**
+  - keyed `(project, run_id, kind)`, with a Postgres FK to `agent_runs(project_id, run_id)` ON DELETE CASCADE;
+  - on DynamoDB it carries `project_public_id` and is treated as absent on a mismatch, as the run is;
+  - bound to the run's fixed prompt summary. It is stored only when the run's stored `prompt.sha256` is
+    non-null and equals the sha256 of the decoded UTF-8 bytes BEFORE server redaction, and that byte length
+    equals `prompt.length`, which is in UTF-8 bytes. Otherwise no text is stored and `prompt_stored` is false;
+  - stores its redaction rule-set version;
+  - `expires_at` is anchored to the run's server-owned `first_received_at` + 90 days, and a late retry after that
+    stores nothing;
+  - every read checks `expires_at`; DynamoDB `ttl` is garbage collection only.
+- **When the blob is written.** It is written put-if-absent whenever the caller OWNS the run, whether the post
+  applied or not. It is never written on a 404 or a 409 `run_frozen`. `prompt_stored` means "a live blob exists
+  after this post". A failed blob write is a per-run 503, so a crash between the run write and the blob write
+  heals on the retry.
+- **The policy choice left to CCPLUGIN-11 and the human:** a bad body fails the whole post, or drops only the
+  text.
+- **The WAF.** The encoding makes one field opaque to it. That is acceptable only because the server treats the
+  text as inert data: never evaluated, never shelled, always a bound parameter, served only as JSON to a
+  billing-gated reader, and rendered as text.
+
+### Rejected alternatives
+
+- **Delta/increment semantics**, rejected by §9.
+- **A body `agent` field**, which would let one agent overwrite another's runs.
+- **A 409 on a duplicate of the final post**, which would jam a spool whose response was lost.
+- **A single DynamoDB `UpdateItem` with `if_not_exists`**, which lets a field null at the first write be set
+  later on DynamoDB only.
+- **Writing cost on the run**, rejected because back-dated price corrections could never reach it.
+- **Per-heartbeat items**, rejected for cost.
+- **Tokens or cost in notes or events.** L7: notes can be client-visible and `EventOut.payload` is not
+  money-gated.

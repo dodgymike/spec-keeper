@@ -15,7 +15,24 @@
  * (`recoverFromMoveError`). The board never retries a 409 or 412.
  *
  * URL: `?epic=<key>|__none__`, `?q=<text>`, `?closed=1`, `?task=<public_id>`
- * (opens the task detail modal).
+ * (opens the task detail modal), `?client=<client public_id>` (BOARDUI-9:
+ * only tasks whose EFFECTIVE client is that client, filtered by the server,
+ * `GET .../tasks?client=`; any reader may use it).
+ *
+ * Client overrides (BOARDUI-9): a caller who holds billing on the project
+ * (`useRateAccess`, as BILLING-7) and may write gets a "Client settings"
+ * panel (the project's and each epic's override) and a Change client control
+ * in the task modal. Everyone else sees the clients read-only. The server
+ * enforces billing on every one of these writes.
+ *
+ * New task (BOARDUI-11): a writer gets a "New task" button that opens
+ * `NewTaskDialog` (`POST .../tasks`), preselecting the board's epic filter.
+ * Edit (BOARDUI-12): the same writer gets "Edit" in the task modal
+ * (`TaskEditPanel`, `PATCH .../tasks/{id}` with `If-Match`).
+ * Order and epic (BOARDUI-14): a card's "Move to…" menu also offers "Up/Down in
+ * this column" (`PATCH {position}`, `lib/boardOrder.ts`) and "Another epic…"
+ * (`MoveToEpicDialog`, `PATCH {epic_key}`); a card dragged onto another card of
+ * its own column is placed before it.
  *
  * `isWriterUser` only hides the controls; the server enforces every write.
  * Everything from the server renders as React text nodes: no inline styles,
@@ -25,16 +42,30 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import type { DragEvent, KeyboardEvent, ReactNode } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import { ApiError, getProject, getTask, listEpics, listProjects, listTasks } from "../api/client";
-import { completeTask, releaseTask, setTaskStatus } from "../api/tasksWrite";
+import { isClientId, setEpicClient, setProjectClient, setTaskClient } from "../api/clients";
+import { completeTask, createTask, patchTask, releaseTask, setTaskStatus, type TaskCreateBody, type TaskPatchBody } from "../api/tasksWrite";
 import type { Epic, Project, Task } from "../api/types";
 import { useAuth } from "../auth/AuthContext";
 import { isWriterUser } from "../auth/session";
 import { Badge } from "../components/Badge";
 import { Card } from "../components/Card";
 import { StatusBoard, type StatusCardExtras, type StatusColumnExtras } from "../components/StatusBoard";
-import { TaskDetailModal } from "../components/TaskDetailModal";
+import { TaskDetailModal, type TaskEdit } from "../components/TaskDetailModal";
 import { useClientNames } from "../hooks/useClientNames";
-import { anyClient } from "../lib/clientCascade";
+import { useRateAccess } from "../hooks/useRateAccess";
+import { ClientOverrideEditor } from "../components/ClientOverrideEditor";
+import { NewTaskDialog } from "../components/NewTaskDialog";
+import { MoveToEpicDialog } from "../components/MoveToEpicDialog";
+import { planReorder } from "../lib/boardOrder";
+import {
+  anyClient,
+  clientName,
+  describeClientSource,
+  epicClient,
+  projectClient,
+  type ClientNames,
+} from "../lib/clientCascade";
+import type { OverrideRecovery } from "../lib/clientOverride";
 import { TimerButton } from "../components/TimerButton";
 import { formatRelativeTime, useLiveRefresh } from "../hooks/useLiveRefresh";
 import { useMyTimer } from "../hooks/useMyTimer";
@@ -49,8 +80,10 @@ import {
 } from "../lib/boardMoves";
 import { mergeLoadedTasks, optimisticTask, runMoveOps, settleFailedMove, type MoveWriters } from "../lib/boardRun";
 import { myTimerStore, timerControlFor } from "../lib/myTimer";
-import { BOARD_COLUMNS, NO_EPIC_PARAM, filterTasksForEpic, type BoardColumnId } from "../lib/epicBoard";
+import { BOARD_COLUMNS, NO_EPIC_PARAM, bucketTasksByStatus, filterTasksForEpic, type BoardColumnId } from "../lib/epicBoard";
 import { TASK_PARAM, parseTaskParam } from "../lib/taskDetail";
+import { heldBy, knownOwners } from "../lib/taskEdit";
+import { RECONCILE_SKEW_MS, findCreatedTask, knownComponents, reconcileQuery, taskWriteFailure, type TaskWriteRecovery } from "../lib/taskForm";
 import "./BoardsPage.css";
 
 /** Same fetch cap as the project page; the API paginates by default. */
@@ -61,6 +94,23 @@ const AUTO_REFRESH_MS = 30_000;
 
 /** Longest search we keep; also caps a `?q=` prefilled from a crafted link. */
 const QUERY_MAX = 200;
+
+/** The board's client filter (BOARDUI-9): an effective-client `public_id`. */
+export const CLIENT_PARAM = "client";
+
+/**
+ * True when a load for (`slug`, `client`) may MERGE into `prev` (same project
+ * AND same `?client=`). Otherwise it is a new board: show loading, then replace
+ * the tasks wholesale, so a filtered list never merges into an unfiltered one
+ * or the other way round.
+ */
+export function sameBoard(
+  prev: { status: string; project?: { slug: string }; client?: string | null },
+  slug: string,
+  client: string | null,
+): boolean {
+  return prev.status === "ready" && prev.project?.slug === slug && prev.client === client;
+}
 
 /** The drag payload type: the task's public_id, never shown or pasted anywhere. */
 const DRAG_TYPE = "application/x-spec-task";
@@ -204,7 +254,15 @@ export function BoardsProjectList({ projects }: { projects: ReadonlyArray<Projec
 type BoardState =
   | { status: "loading" }
   | { status: "error"; notFound: boolean }
-  | { status: "ready"; project: Project; epics: Epic[]; tasks: Task[]; refreshFailed: boolean };
+  | {
+      status: "ready";
+      project: Project;
+      epics: Epic[];
+      tasks: Task[];
+      refreshFailed: boolean;
+      /** The `?client=` the tasks were loaded for (null: all tasks). */
+      client: string | null;
+    };
 
 interface PendingMove {
   /** The task as it was when the move was asked for: its `version` is what the writes send. */
@@ -239,7 +297,30 @@ export function BoardsPage() {
   const [dragging, setDragging] = useState<{ id: string; from: BoardColumnId } | null>(null);
   const [dropOver, setDropOver] = useState<BoardColumnId | null>(null);
   const [focusCard, setFocusCard] = useState<string | null>(null);
+  // BOARDUI-14: the card a same-column drag would be placed before, and the open Move to epic dialog.
+  const [dropBefore, setDropBefore] = useState<string | null>(null);
+  const [moveEpic, setMoveEpic] = useState<Task | null>(null);
+  // Focus a card's "Move to…" toggle once it has re-rendered (after a reorder, or a cancelled Move to epic).
+  const [focusToggle, setFocusToggle] = useState<string | null>(null);
+  useEffect(() => {
+    if (!focusToggle) return;
+    const el =
+      document.querySelector<HTMLElement>(`[data-move-toggle="${CSS.escape(focusToggle)}"]`) ??
+      document.querySelector<HTMLElement>(`[data-task-open="${CSS.escape(focusToggle)}"]`);
+    el?.focus();
+    setFocusToggle(null);
+  });
   const timerState = useMyTimer();
+  // BOARDUI-11: the open "New task" form; `before`/`since` let a lost answer be checked (findCreatedTask).
+  const [newTask, setNewTask] = useState<{ before: ReadonlySet<string>; since: number } | null>(null);
+  const newTaskButtonRef = useRef<HTMLButtonElement>(null);
+  const [focusNewTask, setFocusNewTask] = useState(false);
+  useEffect(() => {
+    if (!focusNewTask) return;
+    // After a 403 the button is gone (read-only): fall back to the heading, never <body>.
+    (newTaskButtonRef.current ?? document.querySelector<HTMLElement>(".boards-page__title"))?.focus();
+    setFocusNewTask(false);
+  }, [focusNewTask]);
 
   const authDisabled = authStatus === "disabled";
   // A permission 403 makes this board read-only until you open another one.
@@ -251,6 +332,18 @@ export function BoardsPage() {
   const showClosed = searchParams.get("closed") === "1";
   const rawTaskParam = searchParams.get(TASK_PARAM);
   const openTaskId = parseTaskParam(rawTaskParam);
+  // `?client=`: only a canonical (lower-case uuid) id is sent; anything else is dropped from the URL.
+  const rawClientParam = searchParams.get(CLIENT_PARAM);
+  const clientParam = isClientId(rawClientParam) ? rawClientParam : null;
+  // Another project or another `?client=` is another board: the open form (and its `before`) does not carry over.
+  useEffect(() => setNewTask(null), [slug, clientParam]);
+  // BOARDUI-9: client overrides are offered only to a billing holder who may write.
+  // Readers who could never edit are not probed at all.
+  const rateAccess = useRateAccess(slug, canWrite);
+  // A 403 from any client write means no billing here after all: every editor stops offering Change.
+  const [clientsLocked, setClientsLocked] = useState(false);
+  useEffect(() => setClientsLocked(false), [slug]);
+  const canEditClients = canWrite && rateAccess === "billing";
 
   const updateParams = useCallback(
     (mutate: (params: URLSearchParams) => void) => {
@@ -269,21 +362,28 @@ export function BoardsPage() {
   useEffect(() => {
     if (rawTaskParam !== null && openTaskId === null) updateParams((p) => p.delete(TASK_PARAM));
   }, [rawTaskParam, openTaskId, updateParams]);
+  useEffect(() => {
+    if (rawClientParam !== null && clientParam === null) updateParams((p) => p.delete(CLIENT_PARAM));
+  }, [rawClientParam, clientParam, updateParams]);
 
   // Load and background-refresh. A card with a write in flight, or with a
   // newer local version, keeps its local copy (`mergeLoadedTasks`).
   useEffect(() => {
     let cancelled = false;
-    setState((prev) => (prev.status === "ready" && prev.project.slug === slug ? prev : { status: "loading" }));
-    Promise.all([getProject(slug), listEpics(slug), listTasks(slug, { limit: TASK_FETCH_LIMIT })]).then(
+    // A different project, or a different `?client=`, is a new board: never show the old tasks under the new filter.
+    const same = (prev: BoardState) => sameBoard(prev, slug, clientParam);
+    setState((prev) => (same(prev) ? prev : { status: "loading" }));
+    const taskQuery = clientParam ? { limit: TASK_FETCH_LIMIT, client: clientParam } : { limit: TASK_FETCH_LIMIT };
+    Promise.all([getProject(slug), listEpics(slug), listTasks(slug, taskQuery)]).then(
       ([project, epics, tasks]) => {
         if (cancelled) return;
         setState((prev) => ({
           status: "ready",
           project,
           epics,
-          tasks: prev.status === "ready" && prev.project.slug === slug ? mergeLoadedTasks(prev.tasks, tasks, busyRef.current) : tasks,
+          tasks: same(prev) && prev.status === "ready" ? mergeLoadedTasks(prev.tasks, tasks, busyRef.current) : tasks,
           refreshFailed: false,
+          client: clientParam,
         }));
         markUpdated();
         refreshMyTimer();
@@ -291,7 +391,7 @@ export function BoardsPage() {
       (error: unknown) => {
         if (cancelled) return;
         setState((prev) =>
-          prev.status === "ready" && prev.project.slug === slug
+          same(prev)
             ? { ...prev, refreshFailed: true }
             : { status: "error", notFound: error instanceof ApiError && error.status === 404 },
         );
@@ -301,7 +401,7 @@ export function BoardsPage() {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [slug, reload]);
+  }, [slug, reload, clientParam]);
 
   // Return focus to a card after it moved (it remounts in its new column) or
   // after a dialog closed.
@@ -458,6 +558,58 @@ export function BoardsPage() {
     );
   };
 
+  // --- order within a column (BOARDUI-14) -----------------------------------
+  // The columns exactly as StatusBoard shows them (`bucketTasksByStatus` on the visible cards).
+  const columnOrder = useMemo(
+    () => new Map(bucketTasksByStatus(visibleTasks, showClosed).columns.map((c) => [c.id, c.tasks] as const)),
+    [visibleTasks, showClosed],
+  );
+  const reorderTask = useCallback(
+    async (publicId: string, column: BoardColumnId, to: number, direction?: "up" | "down") => {
+      if (busyRef.current.has(publicId)) return;
+      const order = columnOrder.get(column) ?? [];
+      const from = order.findIndex((t) => t.public_id === publicId);
+      const task = order[from];
+      const plan = from >= 0 ? planReorder(order, from, to) : null;
+      if (!task) return;
+      // Already there (e.g. dropped on the card just below it): nothing to move, nothing to say.
+      if (Math.max(0, Math.min(order.length - 1, to)) === from) return;
+      if (!plan) {
+        // No position fits strictly between the neighbours: say so rather than stay silent.
+        announce(`${task.display_id}: no room to move it there. Move a neighbouring card first.`);
+        return;
+      }
+      setBusyFor(publicId, true);
+      replaceTask({ ...task, position: plan.position });
+      try {
+        const updated = await patchTask(slug, task, { position: plan.position });
+        replaceTask(updated);
+        const where = `now ${plan.landedIndex + 1} of ${order.length} in ${columnLabel(column)}`;
+        announce(`${task.display_id} ${direction === "up" ? "moved up" : direction === "down" ? "moved down" : "moved"}: ${where}.`);
+      } catch (err) {
+        replaceTask(task);
+        const failure = taskWriteFailure(err, "saved");
+        // Worded for a reorder: the user opened nothing, so the edit-panel copy ("edit again") does not fit.
+        const holder = heldBy(task);
+        const text =
+          failure.kind === "stale"
+            ? `${task.display_id} changed elsewhere. Its place was not changed. Reloading the board.`
+            : failure.kind === "held"
+              ? `${task.display_id} is held by ${holder ?? "an agent"}. Only they or a project manager can reorder it. Its place was not changed.`
+              : `${task.display_id}: ${failure.message.replace("Nothing was saved.", "Its place was not changed.")}`;
+        announce(text, failure.recovery === "read_only" || failure.recovery === "sign_in");
+        if (failure.recovery === "read_only") setForcedReadOnly(true);
+        if (failure.kind === "stale" || failure.recovery === "reconcile") refresh();
+      } finally {
+        setBusyFor(publicId, false);
+        // Back on the card's Move to… toggle, so the next Up/Down is one keystroke away,
+        // unless the user has moved on to something else meanwhile.
+        if (focusIsOnCardOrNowhere(publicId)) setFocusToggle(publicId);
+      }
+    },
+    [columnOrder, slug, replaceTask, setBusyFor, announce, refresh],
+  );
+
   // --- drag and drop ---------------------------------------------------------
   const canDropOn = useCallback(
     (column: BoardColumnId) => {
@@ -472,7 +624,15 @@ export function BoardsPage() {
     (task: Task, column: BoardColumnId): StatusCardExtras => {
       const isBusy = busy.has(task.public_id);
       const targets = canWrite ? moveTargets(task.status) : [];
-      const movable = targets.length > 0 && !isBusy;
+      // BOARDUI-14: a card can also be reordered in its column (when it has neighbours) and moved to another epic.
+      const order = columnOrder.get(column) ?? [];
+      const index = order.findIndex((t) => t.public_id === task.public_id);
+      const reorderable = canWrite && !isBusy && index >= 0 && order.length > 1;
+      const movable = (targets.length > 0 || reorderable) && !isBusy;
+      // The card just below the dragged one is no target: dropping "before" it would leave the card where it is.
+      const dragFrom = dragging ? order.findIndex((t) => t.public_id === dragging.id) : -1;
+      const sameColumnDrag =
+        dragging !== null && dragging.from === column && dragging.id !== task.public_id && index !== dragFrom + 1;
       return {
         busy: isBusy,
         draggable: movable,
@@ -480,9 +640,39 @@ export function BoardsPage() {
           "board-card",
           movable ? "board-card--draggable" : "",
           dragging?.id === task.public_id ? "board-card--dragging" : "",
+          sameColumnDrag && dropBefore === task.public_id ? "board-card--drop-before" : "",
         ]
           .filter(Boolean)
           .join(" "),
+        onDragOver: sameColumnDrag
+          ? (event: DragEvent<HTMLLIElement>) => {
+              if (!isBoardDrag(event)) return;
+              event.preventDefault();
+              event.dataTransfer.dropEffect = "move";
+              if (dropBefore !== task.public_id) setDropBefore(task.public_id);
+            }
+          : undefined,
+        onDragLeave: sameColumnDrag
+          ? (event: DragEvent<HTMLLIElement>) => {
+              const related = event.relatedTarget;
+              if (related instanceof Node && event.currentTarget.contains(related)) return;
+              if (dropBefore === task.public_id) setDropBefore(null);
+            }
+          : undefined,
+        onDrop: sameColumnDrag
+          ? (event: DragEvent<HTMLLIElement>) => {
+              event.preventDefault();
+              event.stopPropagation();
+              const drag = dragging;
+              setDragging(null);
+              setDropOver(null);
+              setDropBefore(null);
+              if (!drag || !isBoardDrag(event)) return;
+              const from = order.findIndex((t) => t.public_id === drag.id);
+              // Placed before this card: in the column without the dragged card, that is this card's index.
+              if (from >= 0) void reorderTask(drag.id, column, from < index ? index - 1 : index);
+            }
+          : undefined,
         onDragStart: (event: DragEvent<HTMLLIElement>) => {
           if (!movable) {
             event.preventDefault();
@@ -496,6 +686,7 @@ export function BoardsPage() {
         onDragEnd: () => {
           setDragging(null);
           setDropOver(null);
+          setDropBefore(null);
         },
         actions: (labelId: string) => (
           <CardActions
@@ -509,12 +700,33 @@ export function BoardsPage() {
               requestMove(task.public_id, column, to);
             }}
             timer={renderTimer(task, "card", labelId)}
+            taskId={task.public_id}
+            reorder={
+              reorderable
+                ? {
+                    up: index > 0,
+                    down: index < order.length - 1,
+                    onMove: (direction) => {
+                      setOpenMenu(null);
+                      void reorderTask(task.public_id, column, direction === "up" ? index - 1 : index + 1, direction);
+                    },
+                  }
+                : undefined
+            }
+            onMoveEpic={
+              canWrite && !isBusy
+                ? () => {
+                    setOpenMenu(null);
+                    setMoveEpic(task);
+                  }
+                : undefined
+            }
           />
         ),
       };
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [busy, canWrite, dragging, openMenu, requestMove, timerState, slug, announce],
+    [busy, canWrite, dragging, dropBefore, columnOrder, openMenu, requestMove, timerState, slug, announce],
   );
 
   const columnExtras = useCallback(
@@ -559,12 +771,135 @@ export function BoardsPage() {
 
   const project = state.status === "ready" ? state.project : null;
   const epics = state.status === "ready" ? state.epics : [];
-  // CLIENT-8: the task modal's Client row. Names are fetched only when something here names a client.
+  // CLIENT-8: the task modal's Client row. Names are fetched only when something here names a client,
+  // a `?client=` filter is on, or the caller may set a client (BOARDUI-9: they need the list to pick from).
   const clientNames = useClientNames(
     slug,
-    state.status === "ready" && state.project.slug === slug && anyClient(state.project, state.epics, state.tasks),
+    state.status === "ready" &&
+      state.project.slug === slug &&
+      (canEditClients || clientParam !== null || anyClient(state.project, state.epics, state.tasks)),
     reload,
   );
+
+  // BOARDUI-9: after a failed client write, re-read what may have changed.
+  const onClientRecovery = useCallback(
+    (recovery: OverrideRecovery) => {
+      if (recovery === "reload" || recovery === "reload_clients") refresh();
+      if (recovery === "no_billing") setClientsLocked(true);
+    },
+    [refresh],
+  );
+  const taskClientEdit = useMemo(
+    () =>
+      canEditClients
+        ? {
+            save: async (task: Task, next: string | null) => {
+              const updated = await setTaskClient(slug, task, next);
+              replaceTask(updated);
+              // Its effective client may have left the `?client=` filter.
+              if (clientParam) refresh();
+              return updated;
+            },
+            onRecovery: onClientRecovery,
+          }
+        : undefined,
+    [canEditClients, slug, replaceTask, clientParam, refresh, onClientRecovery],
+  );
+  const saveProjectClient = useCallback(
+    async (expected: string | null, next: string | null) => {
+      const updated = await setProjectClient(slug, expected, next);
+      setState((prev) => (prev.status === "ready" && prev.project.slug === slug ? { ...prev, project: { ...prev.project, ...updated } } : prev));
+      // Every inheriting epic and task changed client with it.
+      refresh();
+    },
+    [slug, refresh],
+  );
+  const saveEpicClient = useCallback(
+    async (key: string, expected: string | null, next: string | null) => {
+      const updated = await setEpicClient(slug, key, expected, next);
+      setState((prev) =>
+        prev.status === "ready" && prev.project.slug === slug
+          ? { ...prev, epics: prev.epics.map((e) => (e.key === key ? { ...e, ...updated } : e)) }
+          : prev,
+      );
+      refresh();
+    },
+    [slug, refresh],
+  );
+
+  // --- new task (BOARDUI-11) -------------------------------------------------
+  // Every task this page created, shown or not: a later reconcile must never mistake one for a new one.
+  const createdHere = useRef<Set<string>>(new Set());
+  const openNewTask = () =>
+    setNewTask({ before: new Set([...tasks.map((t) => t.public_id), ...createdHere.current]), since: Date.now() - RECONCILE_SKEW_MS });
+  const createOnBoard = useCallback((body: TaskCreateBody) => createTask(slug, body), [slug]);
+  const reconcileOnBoard = useCallback(
+    async (body: TaskCreateBody) => {
+      if (!newTask) return undefined;
+      // Unfiltered by `?client=`, narrowed to the epic and title so one page holds every candidate.
+      const rows = await listTasks(slug, reconcileQuery(body, TASK_FETCH_LIMIT));
+      return findCreatedTask(newTask.before, rows, body, newTask.since, rows.length >= TASK_FETCH_LIMIT);
+    },
+    [slug, newTask],
+  );
+  const onTaskCreated = useCallback(
+    (task: Task) => {
+      setNewTask(null);
+      createdHere.current.add(task.public_id);
+      // Under `?client=` the server decides membership: show the task only when it bills to that client.
+      const inFilter = clientParam === null || task.effective_client_id === clientParam;
+      if (inFilter) {
+        setState((prev) =>
+          prev.status === "ready" && prev.project.slug === slug && !prev.tasks.some((t) => t.public_id === task.public_id)
+            ? { ...prev, tasks: [...prev.tasks, task] }
+            : prev,
+        );
+      }
+      const shown = inFilter && filterBoardTasks([task], epicParam, query).length === 1;
+      announce(`${task.display_id} created in the Created column: ${task.title}.${shown ? "" : " Hidden by the board's filters."}`);
+      // Focus moves once the dialog has unmounted (inside an open modal the page is inert):
+      // to the new card when it is shown, else back to "New task".
+      if (shown) setFocusCard(task.public_id);
+      else setFocusNewTask(true);
+    },
+    [slug, clientParam, epicParam, query, announce],
+  );
+  const onNewTaskRecovery = useCallback(
+    (recovery: TaskWriteRecovery) => {
+      if (recovery === "read_only") setForcedReadOnly(true);
+      if (recovery === "reload_epics") refresh();
+    },
+    [refresh],
+  );
+  // --- edit (BOARDUI-12) -----------------------------------------------------
+  const components = useMemo(() => knownComponents(tasks), [tasks]);
+  const owners = useMemo(() => knownOwners(tasks), [tasks]);
+  const taskEdit = useMemo<TaskEdit | undefined>(
+    () =>
+      canWrite
+        ? {
+            save: async (task: Task, patch: TaskPatchBody) => {
+              const updated = await patchTask(slug, task, patch);
+              replaceTask(updated);
+              // A new epic can move it out of the `?client=` filter.
+              if (clientParam && patch.epic_key !== undefined) refresh();
+              return updated;
+            },
+            onRecovery: onNewTaskRecovery,
+            billing: rateAccess === "billing" ? true : rateAccess === "denied" ? false : null,
+            components,
+            owners,
+            takeOverHint: "To take it over, use Move to… on its card.",
+            // A re-read or a recovered save: the card follows (and may have left the `?client=` filter).
+            onFresh: (task: Task) => {
+              replaceTask(task);
+              if (clientParam) refresh();
+            },
+          }
+        : undefined,
+    [canWrite, slug, replaceTask, clientParam, refresh, onNewTaskRecovery, rateAccess, components, owners],
+  );
+  const boardEpicKey = epicParam !== null && epics.some((e) => e.key === epicParam) ? epicParam : "";
 
   return (
     <section className="boards-page">
@@ -577,6 +912,11 @@ export function BoardsPage() {
         </h1>
         <div className="boards-page__header-controls">
           {!canWrite && state.status === "ready" && <Badge label="Read-only" />}
+          {canWrite && state.status === "ready" && (
+            <button ref={newTaskButtonRef} type="button" className="boards-page__button boards-page__button--primary" onClick={openNewTask}>
+              New task
+            </button>
+          )}
           {lastUpdated !== null && (
             <span className="boards-page__muted">Updated {formatRelativeTime(now - lastUpdated)}</span>
           )}
@@ -624,10 +964,31 @@ export function BoardsPage() {
             query={query}
             onEpicChange={(value) => updateParams((p) => (value ? p.set("epic", value) : p.delete("epic")))}
             onQueryChange={(value) => updateParams((p) => (value ? p.set("q", value) : p.delete("q")))}
+            clientNames={clientNames}
+            clientParam={clientParam}
+            onClientChange={(value) => updateParams((p) => (value ? p.set(CLIENT_PARAM, value) : p.delete(CLIENT_PARAM)))}
           />
+          {clientParam && (
+            <p className="boards-page__hint">
+              {clientNames.status === "ready" && !clientNames.byId.has(clientParam)
+                ? "Tasks for an unknown client (not attached to this project)."
+                : `Tasks for ${clientName(clientParam, clientNames)}, including those inheriting it from their epic or the project.`}
+            </p>
+          )}
+          {canEditClients && project && (
+            <BoardClientSettings
+              project={project}
+              epics={epics}
+              names={clientNames}
+              onSaveProject={saveProjectClient}
+              onSaveEpic={saveEpicClient}
+              onRecovery={onClientRecovery}
+              locked={clientsLocked}
+            />
+          )}
           <p className="boards-page__hint">
             {canWrite
-              ? "Use a card's Move to… button, or drag the card to another column."
+              ? "Move to… on a card changes its column, its place in the column, or its epic. Or drag it: onto a column, or onto a card in its column to place it above."
               : "You can view this board but not move tasks."}
           </p>
           <StatusBoard
@@ -641,6 +1002,55 @@ export function BoardsPage() {
             columnExtras={columnExtras}
           />
         </>
+      )}
+
+      {newTask && state.status === "ready" && (
+        <NewTaskDialog
+          epics={epics}
+          project={project}
+          clientNames={clientNames}
+          billing={rateAccess === "billing" ? true : rateAccess === "denied" ? false : null}
+          components={components}
+          initialEpicKey={boardEpicKey}
+          create={createOnBoard}
+          reconcile={reconcileOnBoard}
+          onCreated={onTaskCreated}
+          onCancel={() => {
+            setNewTask(null);
+            setFocusNewTask(true);
+          }}
+          onRecovery={onNewTaskRecovery}
+        />
+      )}
+
+      {moveEpic && state.status === "ready" && (
+        <MoveToEpicDialog
+          key={moveEpic.public_id}
+          task={moveEpic}
+          epics={epics}
+          project={project}
+          clientNames={clientNames}
+          billing={rateAccess === "billing" ? true : rateAccess === "denied" ? false : null}
+          move={(task, epicKey) => patchTask(slug, task, { epic_key: epicKey })}
+          reload={(task) => getTask(slug, task.public_id)}
+          onDone={(task) => {
+            setMoveEpic(null);
+            replaceTask(task);
+            // Its effective client may have left the `?client=` filter.
+            if (clientParam) refresh();
+            const hidden = filterBoardTasks([task], epicParam, query).length === 0;
+            announce(`${task.epic_key ? `${task.display_id} moved to epic ${task.epic_key}.` : `${task.display_id} now has no epic.`}${hidden ? " The current filters hide it." : ""}`);
+            if (hidden) setFocusNewTask(true);
+            else setFocusCard(task.public_id);
+          }}
+          onCancel={() => {
+            const id = moveEpic.public_id;
+            setMoveEpic(null);
+            setFocusToggle(id);
+          }}
+          onRecovery={onNewTaskRecovery}
+          takeOverHint="To take it over, first move its card to another column."
+        />
       )}
 
       {pending && (
@@ -662,6 +1072,9 @@ export function BoardsPage() {
           epics={epics}
           project={project}
           clientNames={clientNames}
+          clientEdit={taskClientEdit}
+          clientEditLocked={clientsLocked}
+          edit={taskEdit}
           onClose={closeTask}
           actions={(() => {
             const task = tasks.find((t) => t.public_id === openTaskId);
@@ -681,15 +1094,61 @@ interface BoardFiltersProps {
   query: string;
   onEpicChange: (value: string) => void;
   onQueryChange: (value: string) => void;
+  /** BOARDUI-9: the project's attached clients, for the Client filter. */
+  clientNames?: ClientNames;
+  /** The validated `?client=`, or null. */
+  clientParam?: string | null;
+  onClientChange?: (value: string) => void;
 }
 
-/** Epic picker and search box; both live in the URL. Exported for render tests. */
-export function BoardFilters({ epics, epicParam, query, onEpicChange, onQueryChange }: BoardFiltersProps) {
+/**
+ * The Client filter's options: the attached clients by name (archived ones
+ * marked, since tasks may still name them), plus the current `?client=` when
+ * the list does not have it. Empty when there is nothing to offer.
+ */
+export function clientFilterOptions(names: ClientNames | undefined, clientParam: string | null): Array<{ id: string; label: string }> {
+  const options: Array<{ id: string; label: string }> = [];
+  if (names?.status === "ready") {
+    for (const id of names.byId.keys()) options.push({ id, label: clientName(id, names) });
+    options.sort((a, b) => a.label.localeCompare(b.label));
+  }
+  if (clientParam && !options.some((o) => o.id === clientParam)) {
+    options.unshift({ id: clientParam, label: names?.status === "ready" ? "Unknown client" : clientName(clientParam, names) });
+  }
+  return options;
+}
+
+/** Epic picker, client picker (when the project has clients) and search box; all live in the URL. Exported for render tests. */
+export function BoardFilters({
+  epics,
+  epicParam,
+  query,
+  onEpicChange,
+  onQueryChange,
+  clientNames,
+  clientParam = null,
+  onClientChange,
+}: BoardFiltersProps) {
   const epicId = useId();
   const queryId = useId();
+  const clientId = useId();
   const known = epicParam === null || epicParam === NO_EPIC_PARAM || epics.some((e) => e.key === epicParam);
+  const clientOptions = clientFilterOptions(clientNames, clientParam);
   return (
     <div className="boards-page__filters">
+      {onClientChange && clientOptions.length > 0 && (
+        <div className="boards-page__field">
+          <label htmlFor={clientId}>Client</label>
+          <select id={clientId} value={clientParam ?? ""} onChange={(event) => onClientChange(event.currentTarget.value)}>
+            <option value="">All clients</option>
+            {clientOptions.map((option) => (
+              <option key={option.id} value={option.id}>
+                {option.label}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
       <div className="boards-page__field">
         <label htmlFor={epicId}>Epic</label>
         <select id={epicId} value={epicParam ?? ""} onChange={(event) => onEpicChange(event.currentTarget.value)}>
@@ -718,6 +1177,103 @@ export function BoardFilters({ epics, epicParam, query, onEpicChange, onQueryCha
   );
 }
 
+interface BoardClientSettingsProps {
+  project: Project;
+  epics: ReadonlyArray<Epic>;
+  names: ClientNames;
+  onSaveProject: (expected: string | null, next: string | null) => Promise<void>;
+  onSaveEpic: (key: string, expected: string | null, next: string | null) => Promise<void>;
+  onRecovery: (recovery: OverrideRecovery) => void;
+  /** A client write was refused for lack of billing: offer no further changes. */
+  locked?: boolean;
+}
+
+function overrideOf(row: { client_id?: string | null }): string | null {
+  return typeof row.client_id === "string" && row.client_id !== "" ? row.client_id : null;
+}
+
+/**
+ * BOARDUI-9: the project's and each epic's client override, for a billing
+ * holder only (the page decides; the server enforces). Collapsed by default so
+ * the board stays first. Exported for render tests.
+ */
+export function BoardClientSettings({
+  project,
+  epics,
+  names,
+  onSaveProject,
+  onSaveEpic,
+  onRecovery,
+  locked = false,
+}: BoardClientSettingsProps) {
+  const projectCurrent = overrideOf(project);
+  const ownClient = projectClient(project);
+  return (
+    <details className="boards-page__clients">
+      <summary className="boards-page__clients-summary">
+        Client settings · Project: {ownClient.id === null ? "No client" : clientName(ownClient.id, names)}
+      </summary>
+      <p className="boards-page__muted">
+        The client each epic&apos;s and task&apos;s time is billed to. A task without its own client inherits its
+        epic&apos;s; an epic without one inherits the project&apos;s.
+      </p>
+      {locked && (
+        <p className="boards-page__clients-locked">
+          You need billing access on this project (manager or billing member) to change clients.
+        </p>
+      )}
+      <ul className="boards-page__clients-list">
+        <li className="boards-page__clients-row">
+          <p className="boards-page__clients-name">
+            <span className="boards-page__clients-level">Project</span>{" "}
+            {ownClient.id === null ? "No client" : clientName(ownClient.id, names)}
+          </p>
+          <ClientOverrideEditor
+            subject={{ level: "project", name: project.slug }}
+            current={projectCurrent}
+            inheritedId={null}
+            names={names}
+            save={(next) => onSaveProject(projectCurrent, next)}
+            onRecovery={onRecovery}
+            locked={locked}
+          />
+        </li>
+        {epics.map((epic) => {
+          const current = overrideOf(epic);
+          const effective = epicClient(epic, project);
+          return (
+            <li className="boards-page__clients-row" key={epic.key}>
+              <p className="boards-page__clients-name">
+                <span className="boards-page__clients-level">
+                  {epic.key} – {epic.title}
+                </span>{" "}
+                {effective.id === null || effective.source === null ? (
+                  "No client"
+                ) : (
+                  <>
+                    {clientName(effective.id, names)}
+                    <span className="sr-only">, </span>
+                    <span className="boards-page__clients-source">{describeClientSource(effective.source, "epic")}</span>
+                  </>
+                )}
+              </p>
+              <ClientOverrideEditor
+                subject={{ level: "epic", name: epic.key }}
+                current={current}
+                inheritedId={ownClient.id}
+                names={names}
+                save={(next) => onSaveEpic(epic.key, current, next)}
+                onRecovery={onRecovery}
+                locked={locked}
+              />
+            </li>
+          );
+        })}
+      </ul>
+    </details>
+  );
+}
+
 interface CardActionsProps {
   /** The card's key text id: the menu button is named "Move to… <key>". */
   labelId: string;
@@ -729,6 +1285,12 @@ interface CardActionsProps {
   onPick: (to: OpenBoardStatus) => void;
   /** Your timer control for this card (TIME-7), or null for nothing. */
   timer?: ReactNode;
+  /** BOARDUI-14: order within the column ("Up"/"Down" offered when there is a card that way). */
+  reorder?: { up: boolean; down: boolean; onMove: (direction: "up" | "down") => void };
+  /** BOARDUI-14: "Another epic…" opens the Move to epic dialog. */
+  onMoveEpic?: () => void;
+  /** The task's public id, on the toggle (`data-move-toggle`), so focus can return to it. */
+  taskId?: string;
 }
 
 /**
@@ -736,11 +1298,13 @@ interface CardActionsProps {
  * disclosure is the keyboard and touch path for every move a drag can make.
  * Exported for render tests.
  */
-export function CardActions({ labelId, targets, busy, open, onToggle, onPick, timer }: CardActionsProps) {
+export function CardActions({ labelId, targets, busy, open, onToggle, onPick, timer, reorder, onMoveEpic, taskId }: CardActionsProps) {
   const buttonId = useId();
   const listId = useId();
   const toggleRef = useRef<HTMLButtonElement>(null);
-  if (targets.length === 0 && !timer) return null;
+  const extra = (reorder !== undefined && (reorder.up || reorder.down)) || onMoveEpic !== undefined;
+  if (targets.length === 0 && !extra && !timer) return null;
+  const menu = targets.length > 0 || extra;
 
   const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
     if (event.key === "Escape" && open) {
@@ -753,7 +1317,7 @@ export function CardActions({ labelId, targets, busy, open, onToggle, onPick, ti
   return (
     <div className="board-card__actions" onKeyDown={onKeyDown}>
       {timer}
-      {targets.length > 0 && (
+      {menu && (
         <>
           <span className="board-card__grip" aria-hidden="true" />
           <button
@@ -764,6 +1328,7 @@ export function CardActions({ labelId, targets, busy, open, onToggle, onPick, ti
             aria-expanded={open}
             aria-controls={listId}
             aria-labelledby={`${buttonId} ${labelId}`}
+            data-move-toggle={taskId}
             disabled={busy}
             onClick={() => onToggle(!open)}
           >
@@ -778,6 +1343,33 @@ export function CardActions({ labelId, targets, busy, open, onToggle, onPick, ti
                   </button>
                 </li>
               ))}
+              {targets.length > 0 && (reorder?.up || reorder?.down) && (
+                <li className="board-card__targets-rule" aria-hidden="true" />
+              )}
+              {reorder?.up && (
+                <li>
+                  <button type="button" className="board-card__target" onClick={() => reorder.onMove("up")}>
+                    Up in this column
+                  </button>
+                </li>
+              )}
+              {reorder?.down && (
+                <li>
+                  <button type="button" className="board-card__target" onClick={() => reorder.onMove("down")}>
+                    Down in this column
+                  </button>
+                </li>
+              )}
+              {onMoveEpic && (targets.length > 0 || reorder?.up || reorder?.down) && (
+                <li className="board-card__targets-rule" aria-hidden="true" />
+              )}
+              {onMoveEpic && (
+                <li>
+                  <button type="button" className="board-card__target" onClick={onMoveEpic}>
+                    Another epic…
+                  </button>
+                </li>
+              )}
             </ul>
           )}
         </>

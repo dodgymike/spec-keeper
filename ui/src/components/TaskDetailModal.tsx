@@ -3,6 +3,11 @@ import type { MouseEvent, PointerEvent, ReactNode } from "react";
 import { getTask, listTaskRelations } from "../api/client";
 import type { Epic, Project, Task, TaskRelation } from "../api/types";
 import { clientName, describeClientSource, taskClient, type ClientNames } from "../lib/clientCascade";
+import type { OverrideRecovery } from "../lib/clientOverride";
+import { ClientOverrideEditor } from "./ClientOverrideEditor";
+import { TaskEditPanel } from "./TaskEditPanel";
+import type { TaskPatchBody } from "../api/tasksWrite";
+import type { TaskWriteRecovery } from "../lib/taskForm";
 import {
   describeRelation,
   describeTaskLoadError,
@@ -11,6 +16,29 @@ import {
 } from "../lib/taskDetail";
 import { Badge } from "./Badge";
 import "./TaskDetailModal.css";
+
+/** See `TaskDetailModalProps.clientEdit`. */
+export interface TaskClientEdit {
+  save: (task: Task, next: string | null) => Promise<Task>;
+  onRecovery?: (recovery: OverrideRecovery) => void;
+}
+
+/** See `TaskDetailModalProps.edit` (BOARDUI-12). */
+export interface TaskEdit {
+  /** `PATCH .../tasks/{id}` with `If-Match` from `task.version`; resolves to the updated task. */
+  save: (task: Task, patch: TaskPatchBody) => Promise<Task>;
+  onRecovery?: (recovery: TaskWriteRecovery) => void;
+  /** Whether the caller holds billing here (`useRateAccess`); null while unknown. */
+  billing: boolean | null;
+  /** Components already used in the project, offered as suggestions. */
+  components: ReadonlyArray<string>;
+  /** Owners already on the project's tasks (Owner suggestions and spelling check). */
+  owners: ReadonlyArray<string>;
+  /** How to take a held task over from this page. */
+  takeOverHint: string;
+  /** A re-read or recovered save produced this record: the page updates its copy (card, list). */
+  onFresh?: (task: Task) => void;
+}
 
 type Load<T> = { status: "loading" } | { status: "ready"; value: T } | { status: "error"; message: string };
 
@@ -27,6 +55,19 @@ export interface TaskDetailModalProps {
   clientNames?: ClientNames;
   /** Called once the dialog has closed (Escape, Close, or a backdrop click). */
   onClose: () => void;
+  /**
+   * BOARDUI-9: offer the client override editor in the Client row. Pass it only
+   * to a caller who holds billing; `save` writes the override (with `If-Match`
+   * from the task it is given) and resolves to the updated task.
+   */
+  clientEdit?: TaskClientEdit;
+  /** BOARDUI-9: the page learned the caller has no billing here; the editor offers no Change button. */
+  clientEditLocked?: boolean;
+  /**
+   * BOARDUI-12: offer "Edit" (title, description, epic, priority, component,
+   * owner). Pass it only to a caller who may write; the server enforces it.
+   */
+  edit?: TaskEdit;
   /** Controls shown under the badges, e.g. the Boards page's timer (TIME-7). */
   actions?: ReactNode;
   /** Initial fetch states; for render tests only (effects do not run under SSR). */
@@ -50,6 +91,9 @@ export function TaskDetailModal({
   epics,
   project,
   clientNames,
+  clientEdit,
+  clientEditLocked = false,
+  edit,
   onClose,
   actions,
   initialDetail = { status: "loading" },
@@ -66,6 +110,24 @@ export function TaskDetailModal({
   const copyTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const [loadedAt, setLoadedAt] = useState<string | null>(null);
   const bodyLabelId = useId();
+  // BOARDUI-12: the record Edit was pressed on (its version is the If-Match), or null when not editing.
+  const [editing, setEditing] = useState<Task | null>(null);
+  const [cancelRequest, setCancelRequest] = useState(0);
+  const [editStatus, setEditStatus] = useState("");
+  // "Changes saved." describes one save: clear it once the record moves on (a refresh or another write).
+  const savedVersion = useRef<number | null>(null);
+  const editButtonRef = useRef<HTMLButtonElement>(null);
+  const [focusEdit, setFocusEdit] = useState(false);
+  // The page withdraws `edit` when a 403 makes it read-only; an open editor keeps it so it can say why.
+  const lastEdit = useRef(edit);
+  if (edit) lastEdit.current = edit;
+  const activeEdit = editing ? edit ?? lastEdit.current : edit;
+  useEffect(() => {
+    if (!focusEdit) return;
+    // Back on the Edit button; if editing was withdrawn (read-only), on Close.
+    (editButtonRef.current ?? closeRef.current)?.focus();
+    setFocusEdit(false);
+  }, [focusEdit]);
   useEffect(() => () => clearTimeout(copyTimer.current), []);
 
   // Open once, on mount. Re-renders (e.g. the page's 30s refresh handing us a
@@ -136,12 +198,37 @@ export function TaskDetailModal({
       cancelled = true;
     };
   }, [slug, publicId, summaryVersion, fullVersion]);
+  useEffect(() => {
+    if (savedVersion.current !== null && fullVersion !== undefined && fullVersion !== savedVersion.current) {
+      savedVersion.current = null;
+      setEditStatus("");
+    }
+  }, [fullVersion]);
   const notes = useMemo(() => (full ? sortNotesChronologically(full.notes ?? []) : []), [full]);
   const epic = task?.epic_key ? epics.find((e) => e.key === task.epic_key) : undefined;
   const client = task ? taskClient(task, epic, project) : null;
-  const showClient = client !== null && (client.id !== null || (clientNames !== undefined && clientNames.status !== "idle"));
+  const showClient =
+    client !== null && (client.id !== null || clientEdit !== undefined || (clientNames !== undefined && clientNames.status !== "idle"));
+  // What a cleared task override would resolve to (its epic's, else the project's client).
+  const inheritedClient = task ? taskClient({ client_id: null, effective_client_id: undefined }, epic, project).id : null;
 
-  const requestClose = () => dialogRef.current?.close();
+  // After a failed client write: re-read the task QUIETLY (the current content,
+  // and the editor's message, stay on screen until the newer record arrives).
+  const reloadQuietly = () => {
+    getTask(slug, publicId).then(
+      (fresh) => {
+        setDetail({ status: "ready", value: fresh });
+        setLoadedAt(new Date().toISOString());
+      },
+      () => undefined,
+    );
+  };
+
+  // While editing, every way out goes through the edit panel's Cancel (it asks before dropping changes).
+  const requestClose = () => {
+    if (editing) setCancelRequest((n) => n + 1);
+    else dialogRef.current?.close();
+  };
 
   // `close` fires for Escape, the Close button and the backdrop alike. Ignore
   // one that arrives while the dialog is open again (StrictMode's dev-only
@@ -189,6 +276,13 @@ export function TaskDetailModal({
       className="task-detail"
       aria-labelledby={titleId}
       onClose={handleClose}
+      onCancel={(event) => {
+        // A close request (Escape outside the edit panel, Android back) while editing: ask the panel.
+        if (editing) {
+          event.preventDefault();
+          setCancelRequest((n) => n + 1);
+        }
+      }}
       onPointerDown={handlePointerDown}
       onClick={handleClick}
     >
@@ -212,9 +306,35 @@ export function TaskDetailModal({
             )}
             {actions ? <div className="task-detail__actions">{actions}</div> : null}
           </div>
-          <button ref={closeRef} type="button" className="task-detail__close" onClick={requestClose}>
-            Close
-          </button>
+          <div className="task-detail__header-buttons">
+            {edit && full && !editing && (
+              // Shares Close's look on purpose: the header's two buttons are a pair.
+              <button
+                ref={editButtonRef}
+                type="button"
+                className="task-detail__close"
+                onClick={() => {
+                  setEditStatus("");
+                  setEditing(full);
+                }}
+              >
+                Edit<span className="sr-only"> task</span>
+              </button>
+            )}
+            <button
+              ref={closeRef}
+              type="button"
+              className={editing ? "task-detail__close task-detail__close--hidden" : "task-detail__close"}
+              onClick={requestClose}
+              aria-hidden={editing ? true : undefined}
+              tabIndex={editing ? -1 : undefined}
+            >
+              Close
+            </button>
+            <p className="task-detail__edit-status" role="status">
+              {editStatus}
+            </p>
+          </div>
         </header>
 
         {/* Focusable so keyboard users can scroll long journals with the arrow / Page keys. */}
@@ -242,10 +362,48 @@ export function TaskDetailModal({
             </div>
           )}
 
-          {task && (
+          {editing && activeEdit && full && (
+            <TaskEditPanel
+              base={editing}
+              latest={full}
+              epics={epics}
+              project={project ?? null}
+              clientNames={clientNames ?? { status: "idle" }}
+              billing={activeEdit.billing}
+              components={activeEdit.components}
+              save={activeEdit.save}
+              reload={async () => {
+                const fresh = await getTask(slug, publicId);
+                setDetail((prev) => ({ status: "ready", value: prev.status === "ready" ? { ...prev.value, ...fresh } : fresh }));
+                setLoadedAt(new Date().toISOString());
+                activeEdit.onFresh?.(fresh);
+                return fresh;
+              }}
+              owners={activeEdit.owners}
+              takeOverHint={activeEdit.takeOverHint}
+              withdrawn={edit === undefined}
+              onSaved={(updated) => {
+                // A PATCH response may omit the journal; keep the loaded one.
+                setDetail((prev) => ({ status: "ready", value: prev.status === "ready" ? { ...prev.value, ...updated } : updated }));
+                setLoadedAt(new Date().toISOString());
+                setEditing(null);
+                savedVersion.current = updated.version;
+                setEditStatus("Changes saved.");
+                setFocusEdit(true);
+              }}
+              onExit={() => {
+                setEditing(null);
+                setFocusEdit(true);
+              }}
+              onRecovery={activeEdit.onRecovery}
+              cancelRequest={cancelRequest}
+            />
+          )}
+
+          {task && !editing && (
             <dl className="task-detail__fields">
               {showClient && client && (
-                <Field label="Client">
+                <Field label="Client" wide={clientEdit !== undefined}>
                   {client.id === null || client.source === null ? (
                     "No client"
                   ) : (
@@ -256,6 +414,31 @@ export function TaskDetailModal({
                         {describeClientSource(client.source, "task", task.epic_key)}
                       </span>
                     </>
+                  )}
+                  {clientEdit && clientEditLocked && (
+                    <span className="task-detail__client-source">Billing access required to change clients.</span>
+                  )}
+                  {clientEdit && (
+                    <ClientOverrideEditor
+                      subject={{ level: "task", name: task.key ?? task.display_id }}
+                      current={typeof task.client_id === "string" && task.client_id !== "" ? task.client_id : null}
+                      inheritedId={inheritedClient}
+                      names={clientNames ?? { status: "idle" }}
+                      save={async (next) => {
+                        const updated = await clientEdit.save(task, next);
+                        // A PATCH response may omit the journal; keep the loaded one.
+                        setDetail((prev) => ({
+                          status: "ready",
+                          value: prev.status === "ready" ? { ...prev.value, ...updated } : updated,
+                        }));
+                        setLoadedAt(new Date().toISOString());
+                      }}
+                      locked={clientEditLocked}
+                      onRecovery={(recovery) => {
+                        if (recovery === "reload") reloadQuietly();
+                        clientEdit.onRecovery?.(recovery);
+                      }}
+                    />
                   )}
                 </Field>
               )}
@@ -277,7 +460,7 @@ export function TaskDetailModal({
             </dl>
           )}
 
-          {task && (
+          {task && !editing && (
             <>
               <TextSection title="Description" text={task.description} />
               <TextSection title="Status note" text={task.status_note} />
@@ -365,9 +548,9 @@ export function TaskDetailModal({
   );
 }
 
-function Field({ label, children }: { label: string; children: ReactNode }) {
+function Field({ label, children, wide = false }: { label: string; children: ReactNode; wide?: boolean }) {
   return (
-    <div className="task-detail__field">
+    <div className={wide ? "task-detail__field task-detail__field--wide" : "task-detail__field"}>
       <dt className="task-detail__label">{label}</dt>
       <dd className="task-detail__value">{children}</dd>
     </div>

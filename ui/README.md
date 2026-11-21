@@ -183,9 +183,56 @@ URL so it survives reload and can be shared:
   epic card sits above the card's click target, so its name can be selected and
   copied without toggling the epic. A project where nothing names a client shows
   no client UI at all and sends no extra request; one that does shows "No
-  client" on a task without one. Nobody can edit a client here: setting,
-  changing or clearing an override needs billing (a 403 otherwise), and the
-  editor, with the board's client filter (`?client=`), is BOARDUI-9.
+  client" on a task without one. Nobody can edit a client on this page: the
+  editor and the client filter are on the Boards view (BOARDUI-9, see "Clients
+  on the board" under "Boards view").
+- **Edit** (BOARDUI-12): a writer gets "Edit" in the task modal, as on the
+  Boards view (see "Edit a task" under "Boards view").
+- **New epic and Edit epic** (BOARDUI-13): a writer gets "New epic" in the
+  Epics header and "Edit" on each epic card (it sits above the card's click
+  target, so it never toggles the selection). Both open `EpicFormDialog`
+  (`src/components/EpicFormDialog.tsx`, logic in `src/lib/epicForm.ts`, writes
+  in `src/api/epicsWrite.ts`) with Key (new only: a capital letter, then capital
+  letters, digits, `-` or `_`, at most 32; it can't be changed later), Title,
+  TL;DR and Details. The API has no TL;DR field: TL;DR is the description's
+  first paragraph and Details the rest (leading indentation kept), saved with
+  one blank line between them, and "Card shows:" previews the card's TL;DR (its
+  first sentence; "(from Details)" when TL;DR is empty), tied to the TL;DR
+  field. "Create epic" sends `POST .../epics` (`key`, `title`, `description`; a
+  new epic starts in Backlog and uses the project's client). A key that exists
+  is refused before sending, and the server's 409 marks the Key. A create whose
+  answer was lost re-reads that key and counts as created when it exists with
+  the same title. Editing asks first: "Review changes" lists them, then "Save
+  changes" re-reads the epic and **writes nothing** if what you changed moved
+  since you opened it: "Not saved: someone changed this epic's details since you
+  opened it. Their version is shown under each field you edited…", with "Now
+  saved: …" under each such field, so you never overwrite text you have not
+  seen. Then it sends `PATCH .../epics/{key}` with only the changed fields. A
+  re-read that fails sends nothing ("Couldn't check the epic before saving…").
+  Epics have no version and ignore `If-Match`, so this narrows the lost-update
+  window to the gap between the re-read and the PATCH; it is not a lock (and the
+  DynamoDB re-read is eventually consistent): the review says "Two saves at the
+  same moment can still overwrite each other." See `DECISIONS.md` 2026-11-21
+  (BOARDUI-13) and task `3f354e2a` (the server-side precondition). Errors use
+  the task forms' copy (edge firewall: "Edit the title, TL;DR or details and
+  retry"; a permission 403 makes the page read-only). Focus starts in Key (new)
+  or Title (edit), and returns to the epic's Edit button, else "New epic", after
+  the dialog closes.
+- **Move to epic** (BOARDUI-14): with an epic selected, a writer can drag a
+  task card from the status board onto any epic card (or "No epic") in the
+  panel above; while a card is dragged every other epic card is outlined as a
+  target (the task's own epic is not one, so the pointer shows "no drop" there;
+  "No epic" is always shown to a writer, so starting a drag never moves the
+  cards).
+  A drop never writes on its own: it opens the same "Move to epic" dialog as
+  the Boards view, with that epic chosen, which says where the task's client
+  goes. Each card also has a "Move to epic…" button: the keyboard and touch
+  path. After a move the task leaves the epic's board, the move is announced,
+  and focus goes to the destination epic's Edit button (or "No epic").
+- **New task** (BOARDUI-11): a writer gets a "New task" button in the header,
+  which opens the same form as on the Boards view (see "New task" under
+  "Boards view"). The Epic starts as the selected epic. The new task joins the
+  list at once and is announced. A reader gets no button.
 
 The epic cards sit in a bounded panel (about 60% of the viewport height, 45% on
 narrow or short screens) that scrolls on both axes inside itself, so the task
@@ -256,6 +303,15 @@ modal. URL params:
   shows as "Unknown epic".
 - `closed=1` shows the Closed column.
 - `task=<public_id>` opens the task-detail modal, as on the project page.
+- `client=<client public_id>` (BOARDUI-9) shows only tasks whose **effective**
+  client is that client, including tasks that inherit it from their epic or the
+  project. The server filters (`GET /projects/{slug}/tasks?client=`), so the
+  `epic` and `q` filters apply on top. Any reader may use it. The "Client"
+  select (with "All clients") appears when the project has attached clients or
+  a `client` is set, and a hint above the board says "Tasks for <client>,
+  including those inheriting it from their epic or the project." A value that
+  is not a lower-case uuid is dropped from the URL and never sent; one the list
+  does not have shows as "Unknown client".
 
 A writer (`spec-writers` or `spec-admins`, or anyone when auth is off) moves a
 card with its "Move to…" button or by dragging it to another column (native
@@ -297,6 +353,204 @@ and no "Move to…" buttons. This is cosmetic; the server enforces every write.
 The page has no inline styles, scrolls its columns inside the board rather than
 the page at 375px, and animates the drop highlight only without
 `prefers-reduced-motion`.
+
+New task (BOARDUI-11). A writer gets a "New task" button in the header, here and
+on the project page (a reader, and a page a 403 made read-only, gets none). It
+opens a modal form, `NewTaskDialog`, with Title (required), Description, Epic,
+Priority and Component (suggestions from the components already used in the
+project). The Epic starts as the page's `epic=` filter, when that is an epic.
+"Create task" sends `POST /projects/{slug}/tasks` with only the filled fields
+(`createTask` in `src/api/tasksWrite.ts`, body built by `buildCreateBody` in
+`src/lib/taskForm.ts`). It never sends `key`, `status`, `section` or
+`client_id`. A new task is keyless (shown by its `display_id`), `todo` (the
+Created column), in the server's default `backlog` section, with no owner.
+- Nothing is written until "Create task". The form checks the server's limits
+  first (a title that is not blank, at most 512 characters; a description of at
+  most 16,384; counted in code points, as the server counts), and a refused
+  submit sends nothing, says "Fix n fields: …" and moves focus to the first
+  one. Each error is tied to its field (`aria-invalid`, `aria-describedby`).
+- An epic that bills to a client other than the project's says so under the
+  Epic select ("Tasks in BRAND bill to Bolt, not to this project's client."),
+  and, unless you hold billing, that adding one needs billing access. The note
+  above the buttons repeats "It will bill to Bolt." so it is heard before
+  submitting. The
+  server refuses that create without billing (403, decision 6f8752fc). The form
+  then says so, marks the Epic and keeps everything typed.
+- The edge firewall's HTML 403 (`blockedByEdge`; it blocks request bodies that
+  look like shell commands or code) reads "The site's firewall blocked this
+  text … Edit the title or description and retry." The form keeps what you
+  typed. The billing refusal is told apart from other JSON 403s by the server's
+  fixed message (`BILLING_REFUSAL`, pinned to `CLIENT_CHANGE_NEEDS_BILLING` in
+  `app/storage/clients.py` by a unit test). Any other 403 is "You don't have
+  write access to this project": the form offers only Close, and the page turns
+  read-only.
+- A task create has no idempotency key, so a lost answer (network failure, a
+  5xx, or a 2xx whose body could not be read) is never re-sent automatically.
+  The page re-lists the tasks, narrowed to the epic and title
+  (`GET .../tasks?epic=&q=`, never the board's `client` filter), and looks for
+  one it did not hold when the form opened (nor any task it has created since),
+  with every field sent equal, created since the form opened
+  (`findCreatedTask`). Exactly one match counts as created. None: the form says
+  "probably not created", warns that a slow list could show it twice, and the
+  button reads "Create again". Two matches, a full page of 1,000 rows, or no
+  match for a title containing a backslash (Postgres reads `\` in `q` as a
+  LIKE escape, so the list can miss it): it says it can't tell, asks you to
+  look before creating again, and the button stays "Create task".
+- Messages go to the form's own live regions (`role="status"` and
+  `role="alert"`, always mounted), never with the server's text; "Creating
+  task…" is announced while it runs. Escape or Cancel on a form with typed text
+  asks "Discard this new task?", and a second Escape goes back to the form.
+  Escape is handled on `keydown` (and ignored while an IME composition is
+  open), so Chrome's close watcher cannot force-close the dialog. The dialog
+  cannot be closed while the create runs. After it closes, focus goes to the
+  new card when the board's filters show it, otherwise back to "New task" (set
+  once the dialog has unmounted: an open modal makes the page inert). The
+  result is announced as "<display id> created in the Created column: <title>."
+  (with "Hidden by the board's filters." when they hide it); on the project page
+  "<display id> created in epic <KEY>: <title>.". The Epic select spans the
+  form's width. Below 600px the form is full screen, with 16px inputs (so iOS
+  does not zoom), one field per line, and the buttons pinned at the bottom.
+- Sprints are not built yet. When the server takes a task's `sprint_key`
+  (SPRINT-5), it joins `TaskDraft`, `validateTaskDraft` and `buildCreateBody` in
+  `src/lib/taskForm.ts`, and a select after Epic in `TaskFormFields`.
+
+Edit a task (BOARDUI-12). The same writer gets "Edit" beside Close in the task
+modal, here and on the project page, once the full record has loaded (never from
+the list row, whose version can be older). Edit swaps the modal's fields for a
+form, `TaskEditPanel` (`src/components/TaskEditPanel.tsx`, logic in
+`src/lib/taskEdit.ts`): Title, Description, Epic, Priority, Component (the
+`TaskFormFields` of "New task") and Owner ("Agent or person who owns this
+task", with the project's current owners as suggestions; empty means no owner).
+- "Review changes" lists every changed field, old → new ("No priority", "No
+  component", "No owner", "No epic"; a description as "Edited, N characters"
+  or "Cleared"), and what it causes:
+  - an epic that changes the task's client: "Its client changes from Acme to
+    Bolt. Time already logged on this task moves too, in reports and billing."
+    Without billing it adds "You don't have billing access on this project, so
+    the server will refuse this" (the server's rule, decision cb325a28); while
+    billing is unknown, "This needs billing access". A task with its own client
+    keeps it wherever it moves, and the Epic hint appears only when the epic
+    changes;
+  - an owner: "Assigns the task to bob. Until it is done, only bob or a project
+    manager can change it. This starts no lease and does not notify bob." (plus
+    "<old owner> is not told to stop."), and "No loaded task is owned by bob.
+    Check the spelling." for a name no loaded task has (the page may hold a
+    filtered or capped list); clearing it
+    "Unassigns the task. An agent working on it is not told to stop."
+  Nothing is written before "Save changes"; "No changes to review." when
+  nothing changed.
+- Save sends `PATCH .../tasks/{id}` with **only the changed fields** (compared
+  trimmed, so an untouched value stored with spaces is never rewritten) and
+  `If-Match` from the version Edit was pressed on. Cleared optional fields are
+  sent as `null`, never `""`. It never sends `agent`: the PATCH is
+  ownership-guarded, and claiming to be the holder would walk past the guard. A
+  task someone holds says so up front: "Held by agent-7. Only agent-7 or a
+  project manager can save changes. To take it over, use Move to… on its
+  card." (on the project page, "move it on the Boards view"); its 409
+  `lease_not_held` reads "An agent holds this task".
+- A 412 re-reads the task and keeps only your edits: every field you did not
+  touch takes the fresh value, so a concurrent change is never sent back as its
+  old value (`rebaseDraft`). You review and save again against the new version.
+  A lost answer re-reads too, and counts as saved when the record already holds
+  your changes; if it does not, the message says the changes "are not on the
+  task yet" (a late write would make the next Save a 412). If the re-read itself
+  fails, the message says so and asks you to reopen the task. A re-read or recovered save updates the board's card too.
+- Errors use the same copy as "New task" (`taskWriteFailure`): the edge
+  firewall's 403 keeps your edits and asks you to edit and retry; the billing
+  403 marks the Epic; a 404 says the task or the epic is gone; a permission 403
+  leaves only "Close editor" and makes the page read-only, and so does losing
+  write access elsewhere on the page while the editor is open.
+- Escape backs out one step (review → form → "Discard your changes to this
+  task?" → view) and never reaches the dialog. While editing, Close is hidden,
+  and a backdrop click or another close request asks the same question. On
+  Save, the modal shows the result, announces "Changes saved." (cleared once
+  the record moves on) and puts focus back on Edit.
+
+Order and epic (BOARDUI-14). A writer's card menu ("Move to…") also offers
+"Up in this column" and "Down in this column" (when there is a card that way)
+and "Another epic…", each group set off by a full-width rule. The menu is the
+keyboard and touch path, and after Up or Down focus returns to the card's
+"Move to…" so the next step is one keystroke away. With a mouse, drag a card
+onto another card of its own column to place it before that card (the target
+shows a bar above it; the card just below the dragged one is not a target, since
+dropping there would not move it); "Down" is the way to make a card last. Order is the task's `position`
+(`src/lib/boardOrder.ts`):
+- A move writes **one** task: `PATCH .../tasks/{id}` `{position}` with
+  `If-Match`, placing it strictly between its new neighbours (a step past the
+  end at the top or bottom). It never renumbers the column: that would PATCH
+  many tasks, bump their versions under the agents holding them, and fail on
+  every held one.
+- Many tasks share the default position (1000), and nothing fits strictly
+  between two equal positions. Then the card goes to the near edge of that run
+  (moving up: before all of them; moving down: after all of them), and the
+  announcement says where it really landed: "T-7 moved up: now 1 of 4 in
+  Created." Order is by the visible cards (the board's filters apply). When no
+  position fits (its neighbours have used up the space between them) it says
+  "no room to move it there".
+- The card moves at once and goes back if the write fails: a 412 reloads the
+  board ("T-2 changed elsewhere. Its place was not changed. Reloading the
+  board."), a held task is refused for anyone but its holder or a project
+  manager ("T-2 is held by agent-7. Only they or a project manager can reorder
+  it…", 409), a permission 403 makes the board read-only.
+- "Another epic…" opens `MoveToEpicDialog`: the task, where it is now, a
+  "Move to" select (No epic and every other epic), and, when the move changes
+  which client the task bills to, "Its client changes from Acme to Bolt. Time
+  already logged on this task moves too, in reports and billing." plus the
+  billing warning (decision cb325a28; a task with its own client keeps it).
+  "Move to BRAND" sends `PATCH {epic_key}` with `If-Match`; nothing is written
+  before it. A 412 reloads the task in the dialog; the billing 403 keeps the
+  dialog open with focus on the select. The result is announced ("T-2 moved
+  to epic BRAND.", or "T-2 now has no epic."), with "The current filters hide
+  it." when they do. Cancel returns focus to the card's "Move to…".
+
+Clients on the board (BOARDUI-9). Setting, changing or clearing which client
+work is for needs billing on the project (a `manager`, or a member with
+`billing: true`, in `spec-humans`); see `AGENTS_API.md` → "Clients and project
+attachments". The board asks once per project with the BILLING-7 probe
+(`useRateAccess`), and only for a caller who may write (a reader is never
+probed). Only a caller who holds billing **and** may write sees the editing
+controls: a collapsed "Client settings · Project: <client>" panel above the
+board, with the project's and every epic's client and where it comes from, and
+a "Change client" button in the task modal's Client row (which then spans the
+modal's width). Everyone else sees clients
+read-only, as on the project page. Hiding the controls is cosmetic: the server
+refuses every one of these writes without billing.
+- Change client → a select with "Inherit: <client>" (on the project, "No
+  client") and the attached clients that are not archived. The current
+  override stays listed even if it is archived or detached. → "Review change"
+  (disabled until the choice differs) → a confirmation that names the old and
+  new client and says where the time goes: reports resolve a task's client
+  from the cascade when they are read (nothing is snapshotted per time entry),
+  so time already logged moves with the change. For a project or epic it says
+  which tasks follow; when the effective client does not change (pinning the
+  inherited client, or clearing an override equal to it) it says the client
+  stays the same. → "Set client", "Change client", "Clear client" or "Remove
+  client". Nothing is written before that. Focus moves to the select, then to
+  the confirmation, then back to "Change client". Escape backs out one step
+  (a second Escape closes the task modal).
+- A task write sends `If-Match` from the version shown. Projects and epics have
+  no version, so the board re-reads the project or epic first and writes nothing
+  when its client is no longer the one you confirmed. This narrows the window,
+  it is not a lock: on DynamoDB that re-read is eventually consistent, and the
+  board's epic list can briefly show an epic's previous client after a change
+  (the next change of that epic then reads "changed since you opened it" and
+  reloads, which is safe). See `DECISIONS.md` 2026-11-21 (BOARDUI-9).
+- Results go to the editor's own live regions, which stay mounted and are never
+  `display: none`: "Client set to <name>." / "Client cleared." politely,
+  failures as `role="alert"`, never the server's text
+  (`src/lib/clientOverride.ts`). A 412, or the re-read above, reads "This …
+  changed since you opened it" and reloads it. A 422 ("Client not found.")
+  reads "That client is no longer attached to this project" and reloads the
+  client list. A 403 says billing access is needed, moves focus to that
+  message, and removes the Change button from every editor on the board (the
+  panel says why once). A 409 says another owner claimed the task. A lost
+  answer or a 5xx reloads to show what was saved. A project or epic change reloads the
+  board, because every inheriting task changed client.
+- Code: `src/api/clients.ts` (`setTaskClient`, `setEpicClient`,
+  `setProjectClient`), `src/components/ClientOverrideEditor.tsx`,
+  `BoardClientSettings` in `src/pages/BoardsPage.tsx`. A billing holder's board
+  fetches the client names even when nothing names a client yet, because they
+  are needed to pick one.
 
 Your timer on the board (TIME-7, 027b57a5). For a writer whose account tracks
 time, the card your timer runs on shows "Timer running · 12 min" and a "Stop
