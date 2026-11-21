@@ -2489,6 +2489,18 @@ class RelationOut(Schema):
     created_at = fields.DateTime(dump_only=True)
 
 
+class ClientRelationOut(Schema):
+    """One edge as a CLIENT-role caller sees it (21c38083). An explicit
+    ALLOW-LIST, deliberately NOT derived from ``RelationOut``: the other task is
+    named by its public id (``task_id``), never its key or display id, which
+    can reveal hidden tasks and other clients' epics (ACCESS-7). Only edges
+    whose other end the client can see are listed (ACCESS-6, in storage)."""
+    direction = fields.Str(metadata={"description": "'outgoing' or 'incoming'."})
+    kind = fields.Str()
+    task_id = fields.Str(metadata={"description": "Public id of the OTHER task in this edge."})
+    created_at = fields.DateTime(dump_only=True)
+
+
 class JiraConfigIn(Schema):
     base_url = fields.Str(required=True, metadata={"description": "Jira instance base URL, e.g. https://myco.atlassian.net"})
     email = fields.Str(required=True, metadata={"description": "Jira user email for API auth."})

@@ -86,9 +86,7 @@ SCOPE_TESTED_ENDPOINTS = frozenset({
     ("tasks.TasksCollection", "GET"), ("tasks.TaskItem", "GET"),
     ("tasks.TaskNotes", "GET"), ("tasks.TaskStatusHistory", "GET"),
     ("epics.EpicsCollection", "GET"), ("epics.EpicItem", "GET"),
-    ("epics.EpicNotes", "GET"),
-    # NOT tasks.TaskRelations: its rows name the other task by key until
-    # 21c38083 gives relations a client serializer.
+    ("epics.EpicNotes", "GET"), ("tasks.TaskRelations", "GET"),
 })
 
 

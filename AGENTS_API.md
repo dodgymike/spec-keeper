@@ -455,7 +455,9 @@ again.
     `updated_at`, `completed_at`;
   - task detail: the same fields plus `notes`, where each note is only `body` and `created_at` (no author, no
     `visibility`);
-  - epics (list and detail): `public_id`, `key`, `title`, `description`.
+  - epics (list and detail): `public_id`, `key`, `title`, `description`;
+  - task relations: `direction`, `kind`, `task_id` (the OTHER task's `public_id`, never its key) and
+    `created_at` (21c38083). Staff rows keep `task` (the other end's display id).
 
   Never sent to a client: `owner`, lease, `commits`, `proof_cmd`, Jira fields, `status_note`, `component`, `tags`,
   `priority`, `section`, `version` (and no `ETag` header on the client task detail), `status_seconds`, client
@@ -475,9 +477,8 @@ again.
   at all: every write gate answers the missing-project 404 for a client.
 
   The redacted serializers have landed, but these routes are **still not on the client allow-list**: in production
-  a client still gets the unknown-URL 404 on all of them until the portal routes (PORTAL-2) ship. The relations
-  read has no client serializer yet (its `task` field is the other end's display id), so it must not be
-  allow-listed until a follow-up gives it one. Staff, agents and local auth-off mode are unaffected.
+  a client still gets the unknown-URL 404 on all of them until the portal routes (PORTAL-2) ship. Staff, agents and
+  local auth-off mode are unaffected.
 
   For whoever adds a client-reachable route (PORTAL-2 onwards): every client-scoped read goes through
   `app.scoped_reads.scoped_reads(slug)`, which runs the project read gate and binds the nine scoped storage reads

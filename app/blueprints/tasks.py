@@ -31,6 +31,7 @@ from ..jira_sync import sync_task_completed, sync_task_created
 from ..schemas import (
     ClaimNextIn,
     ClientNoteOut,
+    ClientRelationOut,
     ClientTaskListOut,
     ClientTaskOut,
     CommitIn,
@@ -104,6 +105,7 @@ _TASK_LIST_OUT_MANY = TaskListOut(many=True)
 _CLIENT_TASK_LIST_OUT_MANY = ClientTaskListOut(many=True)
 _CLIENT_TASK_OUT = ClientTaskOut()
 _CLIENT_NOTES_OUT = ClientNoteOut(many=True)
+_CLIENT_RELATIONS_OUT = ClientRelationOut(many=True)  # 21c38083
 
 
 @blp.route("")
@@ -654,8 +656,9 @@ class TaskRelations(MethodView):
     @blp.response(200, RelationOut(many=True))
     def get(self, slug, ident):
         """List every edge touching this task (outgoing + incoming)."""
-        # 21c38083: no client serializer yet; NOT in SCOPE_TESTED_ENDPOINTS.
-        return scoped_reads(slug).list_relations(ident)
+        reads = scoped_reads(slug)
+        # 21c38083: a client gets the other end by public id, never its key.
+        return reads.serialize(reads.list_relations(ident), _CLIENT_RELATIONS_OUT)
 
     @blp.arguments(RelationIn)
     @blp.response(201, MessageOut)

@@ -7,8 +7,8 @@
 * the response backstop: a client 2xx with no scoped read for every verified
   project is the uniform unknown-URL 404 (headers too, CORS on), keyed on the
   client token, not on a slug gate;
-* only scope-tested GET endpoints may be client allow-listed (relations stay
-  out until 21c38083);
+* only scope-tested GET endpoints may be client allow-listed (relations
+  joined with their client serializer, 21c38083);
 * every log line carries the endpoint only.
 """
 from __future__ import annotations
@@ -216,17 +216,11 @@ def test_only_scope_tested_get_endpoints_may_be_client_allow_listed(japp):
     # GET only: the backstop runs after the handler, so a client WRITE would
     # already be committed when it fired (no client write design exists yet).
     assert {m for _e, m in SR.SCOPE_TESTED_ENDPOINTS | SR.CLIENT_UNSCOPED_ENDPOINTS} == {"GET"}
-    # The registry is exactly the scoped routes the confinement tests pin,
-    # minus relations (21c38083: its rows name the other task by key).
-    assert SR.SCOPE_TESTED_ENDPOINTS == SCOPED - {("tasks.TaskRelations", "GET")}
+    # The registry is exactly the scoped routes the confinement tests pin
+    # (relations included since 21c38083 gave them a client serializer).
+    assert SR.SCOPE_TESTED_ENDPOINTS == SCOPED
     for endpoint, _m in SR.SCOPE_TESTED_ENDPOINTS:
         assert endpoint in rules, endpoint
-
-
-def test_relations_are_never_client_allow_listed_until_21c38083():
-    """Delete only in the commit that fixes 21c38083 (client relation serializer)."""
-    assert ("tasks.TaskRelations", "GET") not in helpers.CLIENT_ALLOWED_ENDPOINTS
-    assert ("tasks.TaskRelations", "GET") not in SR.SCOPE_TESTED_ENDPOINTS
 
 
 def test_the_facade_is_unconfined_for_staff(japp):

@@ -778,8 +778,11 @@ class StorageBackend(Protocol):
     def list_relations(self, slug: str, ident: str, *,
                        client_scope: str | None = None) -> list[dict]: ...    # NotFound
     """Every edge touching task ``ident``, from that task's perspective. Each
-    dict is ``{direction: "outgoing"|"incoming", kind, task, created_at}`` where
-    ``task`` is the OTHER task's display id (its ``RelationOut`` representation)."""
+    dict is ``{direction: "outgoing"|"incoming", kind, task, task_id,
+    created_at}`` where ``task`` is the OTHER task's display id (its
+    ``RelationOut`` representation) and ``task_id`` the OTHER task's
+    ``public_id`` as stored (what ``ClientRelationOut`` shows a client: a
+    client never sees keys; 21c38083). Both adapters MUST return ``task_id``."""
 
     # --- reservations / counters (atomic reservation) ------------------
     #

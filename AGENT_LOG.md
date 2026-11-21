@@ -11930,3 +11930,16 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
   client principal can read (ACCESS-6).**": added the paragraph "For whoever adds a client-reachable route (PORTAL-2
   onwards): every client-scoped read goes through `app.scoped_reads.scoped_reads(slug)` ...". `app/storage/base.py`
   ACCESS-6 contract block: the 257ba424 lines naming the facade and the guard.
+
+## 2026-11-21 — 21c38083: client relation serializer by public id (feature-runner, Boards wave 16, portal lane)
+
+- **Task:** `21c38083-7104-43e1-a135-2faa280017dc` (P1), branch `agent/21c38083-client-relations`, stacked on the
+  257ba424 tip `d5f6733` (worktree `/mnt/sdb4/claude-tmp/worktrees/portal-21c`). One commit.
+- **Change:** `task_id` on relation rows in both adapters; `ClientRelationOut` allow-list; the relations route
+  serializes it for clients; `tasks.TaskRelations` added to `scoped_reads.SCOPE_TESTED_ENDPOINTS`; the
+  "relations never client allow-listed until 21c38083" tripwire deleted; tests updated.
+- **Gates and tests:** see the task's completion note.
+- **Consumer surface.** `AGENTS_API.md` → existing "### Clients and project attachments", existing bullet "**What a
+  client principal can read (ACCESS-6).**", the client allow-list list gained "task relations: `direction`, `kind`,
+  `task_id` (the OTHER task's `public_id`, never its key) and `created_at` (21c38083) ...", and the relations caveat
+  was removed from the paragraph "The redacted serializers have landed ...". Schema docstring on `ClientRelationOut`.

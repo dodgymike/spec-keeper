@@ -41,6 +41,7 @@ CLIENT_TASK_FIELDS = {"public_id", "epic_key", "title", "description", "status",
                       "completed_at"}
 CLIENT_EPIC_FIELDS = {"public_id", "key", "title", "description"}
 CLIENT_NOTE_FIELDS = {"body", "created_at"}
+CLIENT_RELATION_FIELDS = {"direction", "kind", "task_id", "created_at"}  # 21c38083
 #: Never on any client schema (BOARDS_DEEPDIVE §6.3 + the ACCESS-6 checklist).
 NEVER = {"owner", "lease_expires_at", "commits", "proof_cmd", "jira_issue_key",
          "jira_sync_error", "author", "visibility", "key", "display_id", "position",
@@ -384,3 +385,22 @@ def test_unfiltered_note_reads_are_never_client_allow_listed(app):
     endpoints = {r.endpoint for r in app.url_map.iter_rules()}
     assert UNFILTERED_NOTE_READS <= endpoints, UNFILTERED_NOTE_READS - endpoints
     assert not {e for e, _m in helpers.CLIENT_ALLOWED_ENDPOINTS} & UNFILTERED_NOTE_READS
+
+
+def test_client_relations_are_the_allow_list(world, toks, allow):
+    """21c38083: a client's relation rows name the other task by public id;
+    no key or display id reaches the body. Staff are unchanged."""
+    assert set(schemas.ClientRelationOut().fields) == CLIENT_RELATION_FIELDS
+    assert schemas.RelationOut not in schemas.ClientRelationOut.__mro__
+    c, slug, _, _, ids = world
+    r = c.get(f"/api/v1/projects/{slug}/tasks/{ids['A-1']}/relations", headers=toks["a"])
+    assert r.status_code == 200
+    rows = r.get_json()
+    assert rows and all(set(row) == CLIENT_RELATION_FIELDS for row in rows)
+    assert [row["task_id"] for row in rows] == [ids["A-2"]]
+    raw = r.get_data(as_text=True)
+    assert "A-2" not in raw and "A-1" not in raw and "B-" not in raw
+    staff = c.get(f"/api/v1/projects/{slug}/tasks/A-1/relations", headers=toks["writer"])
+    assert {row["task"] for row in staff.get_json()} == {"A-2", "B-1", "B-3"}
+    assert all(set(row) == {"direction", "kind", "task", "created_at"}
+               for row in staff.get_json())

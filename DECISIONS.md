@@ -4809,3 +4809,17 @@ security P2-2) and the ACCESS-7 architecture gate (one shared client-read helper
   writes (comments, approvals) belong on the facade and resolve their target through the scoped `get_task`; the
   status-history clip (2a1e9051) is a storage change in both adapters; portal routes declare their `Client*Out`
   schemas in `@blp.response` so the OpenAPI document describes them.
+
+## 2026-11-21 — 21c38083: a client's relation rows name the other task by public id (task 21c38083-7104-43e1-a135-2faa280017dc)
+
+Decided by: feature-runner, gates in AGENT_LOG.md. Follows the ACCESS-7 rule that clients never see task keys.
+
+- **Both adapters add `task_id` (the other end's public id) to every relation row** (`list_relations`), beside the
+  existing `task` (display id). Both already held it (Postgres `dst_task`/`src_task`, DynamoDB `dst`/`src`), so no
+  extra read. Staff `RelationOut` is unchanged (`task` only; the new key is not declared, so not serialized).
+- **`ClientRelationOut`** (`app/schemas.py`): an allow-list, not derived from `RelationOut`: `direction`, `kind`,
+  `task_id`, `created_at`. `GET .../tasks/{id}/relations` uses it for a caller with a client scope (through the
+  `scoped_reads` facade's `serialize`). The edge-visibility rule is ACCESS-6's (only edges whose other end is in
+  scope, decided in storage).
+- **Relations join `SCOPE_TESTED_ENDPOINTS`**, and the 257ba424 tripwire that kept them off is deleted, as that
+  test said to. They are still not on `CLIENT_ALLOWED_ENDPOINTS` (PORTAL-2 opens routes).

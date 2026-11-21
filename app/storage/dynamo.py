@@ -5250,6 +5250,7 @@ class DynamoBackend:
                 "direction": "outgoing",
                 "kind": r["kind"],
                 "task": self._display_for(slug, r["dst"]),
+                "task_id": r["dst"],  # 21c38083: the client ident
                 "created_at": _dt(r.get("created_at")),
             })
         # Incoming edges: mirror RELIN items under this task; the OTHER end is src.
@@ -5264,6 +5265,7 @@ class DynamoBackend:
                 "direction": "incoming",
                 "kind": r["kind"],
                 "task": self._display_for(slug, r["src"]),
+                "task_id": r["src"],  # 21c38083
                 "created_at": _dt(r.get("created_at")),
             })
         out.sort(key=lambda e: (e["created_at"] is not None, e["created_at"]))

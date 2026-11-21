@@ -2254,6 +2254,7 @@ class PostgresBackend:
                 "direction": "outgoing",
                 "kind": rel.kind.value,
                 "task": rel.dst_task.display_id,
+                "task_id": rel.dst_task.public_id,  # 21c38083: the client ident
                 "created_at": rel.created_at,
             })
         # Incoming: this task is the destination; the OTHER task is the source.
@@ -2268,6 +2269,7 @@ class PostgresBackend:
                 "direction": "incoming",
                 "kind": rel.kind.value,
                 "task": rel.src_task.display_id,
+                "task_id": rel.src_task.public_id,  # 21c38083
                 "created_at": rel.created_at,
             })
         return out

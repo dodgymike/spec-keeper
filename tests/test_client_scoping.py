@@ -236,7 +236,9 @@ def test_relations_hide_an_edge_whose_other_end_is_out_of_scope(world, toks, all
     c, slug, _, _, ids = world
     rel = c.get(f"/api/v1/projects/{slug}/tasks/{ids['A-1']}/relations", headers=toks["a"])
     assert rel.status_code == 200
-    assert [(e["direction"], e["task"]) for e in rel.get_json()] == [("outgoing", "A-2")]
+    # 21c38083: a client is given the other end by public id, never its key.
+    assert [(e["direction"], e["task_id"]) for e in rel.get_json()] == [
+        ("outgoing", ids["A-2"])]
     staff = c.get(f"/api/v1/projects/{slug}/tasks/A-1/relations", headers=toks["writer"])
     assert len(staff.get_json()) == 3
 
