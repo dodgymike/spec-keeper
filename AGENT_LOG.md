@@ -11722,3 +11722,36 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
 - the `deleted_tasks` / `TGONE#` backfill for pre-deploy deletes
 
 **Branch.** `deploy/wave-22-a3b0b89`, worktree `/mnt/sdb4/mike/mike/source/deploy-w22/wt`, base `main` @ `a3b0b89`.
+
+## 2026-11-21 — ACCESS-7: client allow-list serializers and note visibility; L8 deferred to a human (feature-runner, Boards wave 16, ACCESS lane)
+
+- **Task:** ACCESS-7 `79d91fd4-f6b6-4c63-a64c-e698784f8a6a`, owner `feature-runner` (set by PATCH). Branch
+  `agent/access-7-client-redaction`, stacked on the ACCESS-6 tip `5e03e32` (not yet merged; merge ACCESS-6 first).
+  One commit. Migration number reserved: namespace `migration`, value **10** (`o10notevisibility`).
+- **Change:** allow-list schemas `ClientTaskOut`, `ClientTaskListOut`, `ClientEpicOut`, `ClientNoteOut`, used by the
+  task list/detail/notes and epic list/detail/notes reads when the caller has a `client_read_scope`; note `visibility`
+  (`internal` default | `client`) on `NoteIn`/`NoteOut`/`ProjectNoteOut`, Postgres column + CHECK on `task_notes` and
+  `epic_notes`, DynamoDB attribute (absent = internal, no backfill), filtered in storage on both adapters for scoped
+  reads (`clients.scoped_notes`); a client names a task by public id only (`helpers.require_client_task_ident`) and
+  cannot filter on `owner`/`priority`/`tag` (422); `copy_backend` carries `visibility`.
+- **Not done, needs a human:** L8 (note/event author from the verified token). Read-only gates' notes are posted by
+  their caller with the gate's name as author, so a token-derived author would relabel them. Filed
+  `b139a8f3-ac89-4491-861b-5f57fd2eacf1`; author and event agent are unchanged on every auth mode.
+- **Gates, round 1 (all five concurrently on the uncommitted tree):** reviewer PASS (P3s), security PASS (P2-1 key
+  ident oracle, P2-2 redacted-field filters; P3s), data-reviewer PASS (P3s), reliability-reviewer PASS (P2 latent
+  feeds, P3s), architecture-reviewer PASS (P1 relations display id, before PORTAL-2). Fixed in the same commit:
+  security P2-1/P2-2, the feed tripwire test, `pytest.raises(InvalidInput)`, `compare_server_default`, the
+  copy_backend visibility assertion, migration stamp/lock/downgrade docstring, `caller_is_client` docstring, status
+  history keyed on the scope. Not fixed, recorded in DECISIONS: DTO default kept, writer tokens may post client
+  notes (with L8), `task_version` on client intervals. Round 2 re-verification on the final commit: see the task's
+  completion note.
+- **Follow-ups filed:** `b139a8f3` (human: L8), `21c38083` (P1, client relation serializer by public id, before
+  PORTAL-2), `46be3e06` (portal comments: own-vs-studio attribution; PORTAL-3 must force `client`).
+- **Consumer surface.** `AGENTS_API.md` → existing section "## Notes (comments on a task)": added the paragraph
+  beginning "Every note has a `visibility`: `internal` (the default when you omit it ..." and the paragraph
+  "`author` is unchanged: it is still the free-text `author` from the request body ...", and the feed line now reads
+  "Each row carries `scope`, `task`, `epic`, `author`, `body`, `visibility`, and `created_at`." Existing section
+  "### Clients and project attachments", existing bullet "**What a client principal can read (ACCESS-6).**": added
+  "A client never gets the staff shape. It is serialized with explicit allow-lists (ACCESS-7): ..." with the field
+  lists, the never-sent list, "A client names a task **only** by its canonical lowercase `public_id` ...", the
+  client-notes-only rule, and the relations caveat.

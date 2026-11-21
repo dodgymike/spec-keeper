@@ -111,10 +111,16 @@ def _world(c, japp, toks):
         for src, dst, kind in (("A-1", "A-2", "blocks"), ("A-1", "B-1", "blocks"),
                                ("B-3", "A-1", "relates"), ("B-1", "B-2", "relates")):
             s.add_relation(slug, src, dst, kind)
+        # ACCESS-7: a client sees client-visible notes only; each entity also
+        # carries an internal note that must never reach a client.
         for key in ("A-1", "B-1"):
-            s.append_task_note(slug, key, {"body": f"note on {key}", "author": "x"})
+            s.append_task_note(slug, key, {"body": f"note on {key}", "author": "x",
+                                           "visibility": "client"})
+            s.append_task_note(slug, key, {"body": f"internal on {key}", "author": "x"})
         for key in ("EA", "EB"):
-            s.append_epic_note(slug, key, {"body": f"note on {key}", "author": "x"})
+            s.append_epic_note(slug, key, {"body": f"note on {key}", "author": "x",
+                                           "visibility": "client"})
+            s.append_epic_note(slug, key, {"body": f"internal on {key}", "author": "x"})
         for key in ("A-1", "A-3", "B-1"):
             s.set_status(slug, key, "blocked", None, False, None)
         s.add_client_member(a, SUB_A)
@@ -132,9 +138,19 @@ def world(japp, toks):
             japp.storage.remove_client_member(cid, sub)
 
 
+#: ACCESS-7: a client's task rows carry no ``key`` (ClientTaskOut), so the
+#: tests name a client row by its title (unique in ``_world``).
+_KEY_BY_TITLE = {"plain": "A-1", "a needle": "A-2", "under B's epic": "A-3",
+                 "b one": "B-1", "b needle": "B-2", "b three": "B-3"}
+
+
+def _key(t):
+    return t["key"] if "key" in t else _KEY_BY_TITLE[t["title"]]
+
+
 def _keys(resp):
     assert resp.status_code == 200, resp.get_data(as_text=True)
-    return sorted(t["key"] for t in resp.get_json())
+    return sorted(_key(t) for t in resp.get_json())
 
 
 def _unknown(c, headers):
@@ -192,13 +208,13 @@ def test_total_count_and_paging_describe_the_scoped_set(world, toks, allow):
 
 
 def test_a_task_under_an_out_of_scope_epic_appears_ungrouped(world, toks, allow):
-    c, slug, *_ = world
-    rows = {t["key"]: t for t in c.get(f"/api/v1/projects/{slug}/tasks",
+    c, slug, _, _, ids = world
+    rows = {_key(t): t for t in c.get(f"/api/v1/projects/{slug}/tasks",
                                        headers=toks["a"]).get_json()}
     assert rows["A-3"]["epic_key"] is None and rows["A-2"]["epic_key"] == "EA"
-    one = c.get(f"/api/v1/projects/{slug}/tasks/A-3", headers=toks["a"]).get_json()
+    one = c.get(f"/api/v1/projects/{slug}/tasks/{ids['A-3']}", headers=toks["a"]).get_json()
     assert one["epic_key"] is None
-    hist = c.get(f"/api/v1/projects/{slug}/tasks/A-3/status-history",
+    hist = c.get(f"/api/v1/projects/{slug}/tasks/{ids['A-3']}/status-history",
                  headers=toks["a"]).get_json()
     assert hist and all(iv["epic_key"] is None for iv in hist)
     # Staff still see the grouping.
@@ -217,8 +233,8 @@ def test_epics_are_confined_to_the_effective_client(world, toks, allow):
 
 
 def test_relations_hide_an_edge_whose_other_end_is_out_of_scope(world, toks, allow):
-    c, slug, *_ = world
-    rel = c.get(f"/api/v1/projects/{slug}/tasks/A-1/relations", headers=toks["a"])
+    c, slug, _, _, ids = world
+    rel = c.get(f"/api/v1/projects/{slug}/tasks/{ids['A-1']}/relations", headers=toks["a"])
     assert rel.status_code == 200
     assert [(e["direction"], e["task"]) for e in rel.get_json()] == [("outgoing", "A-2")]
     staff = c.get(f"/api/v1/projects/{slug}/tasks/A-1/relations", headers=toks["writer"])
@@ -226,10 +242,11 @@ def test_relations_hide_an_edge_whose_other_end_is_out_of_scope(world, toks, all
 
 
 def test_notes_and_history_of_an_in_scope_task(world, toks, allow):
-    c, slug, *_ = world
-    notes = c.get(f"/api/v1/projects/{slug}/tasks/A-1/notes", headers=toks["a"]).get_json()
+    c, slug, _, _, ids = world
+    a1 = ids["A-1"]
+    notes = c.get(f"/api/v1/projects/{slug}/tasks/{a1}/notes", headers=toks["a"]).get_json()
     assert [n["body"] for n in notes] == ["note on A-1"]
-    hist = c.get(f"/api/v1/projects/{slug}/tasks/A-1/status-history", headers=toks["a"])
+    hist = c.get(f"/api/v1/projects/{slug}/tasks/{a1}/status-history", headers=toks["a"])
     assert hist.status_code == 200 and len(hist.get_json()) == 1
 
 
@@ -251,9 +268,10 @@ def test_out_of_scope_task_is_byte_identical_to_a_random_id(world, toks, allow, 
         assert r_out.get_data() == r_ghost.get_data().replace(
             ghost.encode(), out_ident.encode())
         assert sorted(r_out.headers.items()) == sorted(r_ghost.headers.items())
-        # ...and the very same id IS there for its own client.
-        assert c.get(f"/api/v1/projects/{slug}/tasks/{out_ident}{suffix}",
-                     headers=toks["b"]).status_code == 200
+        # ...and the very same public id IS there for its own client (a key
+        # is never a client ident, ACCESS-7: 404 for its own client too).
+        own = c.get(f"/api/v1/projects/{slug}/tasks/{out_ident}{suffix}", headers=toks["b"])
+        assert own.status_code == (200 if out_ident == ids["B-1"] else 404)
 
 
 @pytest.mark.parametrize("suffix", ["", "/notes"])
@@ -281,8 +299,8 @@ def test_unlinked_client_sees_nothing(world, toks, allow, rsa_key):
 # the override moves the task between clients
 # --------------------------------------------------------------------------- #
 def test_task_overridden_to_b_vanishes_for_a_and_appears_for_b(world, toks, allow, japp):
-    c, slug, a, b, _ = world
-    url = f"/api/v1/projects/{slug}/tasks/A-1"
+    c, slug, a, b, ids = world
+    url = f"/api/v1/projects/{slug}/tasks/{ids['A-1']}"
     assert c.get(url, headers=toks["a"]).status_code == 200
     assert c.get(url, headers=toks["b"]).status_code == 404
     with japp.app_context():
@@ -293,7 +311,7 @@ def test_task_overridden_to_b_vanishes_for_a_and_appears_for_b(world, toks, allo
     assert "A-1" not in _keys(c.get(lst, headers=toks["a"]))
     assert "A-1" in _keys(c.get(lst, headers=toks["b"]))
     # The relation A-1 -> A-2 now crosses clients: neither side lists it.
-    rel = c.get(f"/api/v1/projects/{slug}/tasks/A-2/relations", headers=toks["a"])
+    rel = c.get(f"/api/v1/projects/{slug}/tasks/{ids['A-2']}/relations", headers=toks["a"])
     assert rel.get_json() == []
 
 

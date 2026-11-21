@@ -45,7 +45,7 @@ BASE = "/api/v1/projects/demo/tasks"
 
 def _seed_task_with_note_and_commit(client, key="CB-1"):
     client.post(BASE, json={"title": "t", "key": key})
-    client.post(f"{BASE}/{key}/notes", json={"body": "a note"})
+    client.post(f"{BASE}/{key}/notes", json={"body": "a note", "visibility": "client"})
     client.post(f"{BASE}/{key}/commits", json={"sha": "deadbeef"})
 
 
@@ -107,6 +107,8 @@ def test_copy_commits_and_notes_consume_populated_dtos(app, client, project):
 
     assert fake_dest_impl.commit_calls, "copy_commits copied zero commits"
     assert fake_dest_impl.note_calls, "copy_task_notes copied zero notes"
+    # ACCESS-7: the note's visibility is carried, never reset to the default.
+    assert {d["visibility"] for _, _, d in fake_dest_impl.note_calls} == {"client"}
     assert report.stats["commits"].copied >= 1
     assert report.stats["task_notes"].copied >= 1
 

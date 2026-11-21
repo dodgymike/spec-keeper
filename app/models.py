@@ -445,6 +445,10 @@ class TaskNote(Base):
     """A timestamped free-text note (comment) on a task. Append-only history."""
 
     __tablename__ = "task_notes"
+    __table_args__ = (
+        CheckConstraint("visibility IN ('internal', 'client')",
+                        name="ck_task_notes_visibility"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     task_id: Mapped[int] = mapped_column(
@@ -453,6 +457,10 @@ class TaskNote(Base):
     author: Mapped[str | None] = mapped_column(sa.Text)  # agent slug
     body: Mapped[str] = mapped_column(sa.Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(default=utcnow, nullable=False)
+    # ACCESS-7: 'internal' (staff and agents only) or 'client' (also shown to
+    # a client who can see the parent). Migration o10notevisibility.
+    visibility: Mapped[str] = mapped_column(
+        sa.Text, nullable=False, default="internal", server_default="internal")
 
     task: Mapped[Task] = relationship(back_populates="notes")
 
@@ -461,6 +469,10 @@ class EpicNote(Base):
     """A timestamped free-text note on an epic (epic-level journal/reporting)."""
 
     __tablename__ = "epic_notes"
+    __table_args__ = (
+        CheckConstraint("visibility IN ('internal', 'client')",
+                        name="ck_epic_notes_visibility"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     epic_id: Mapped[int] = mapped_column(
@@ -469,6 +481,10 @@ class EpicNote(Base):
     author: Mapped[str | None] = mapped_column(sa.Text)  # agent slug
     body: Mapped[str] = mapped_column(sa.Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(default=utcnow, nullable=False)
+    # ACCESS-7: 'internal' (staff and agents only) or 'client' (also shown to
+    # a client who can see the parent). Migration o10notevisibility.
+    visibility: Mapped[str] = mapped_column(
+        sa.Text, nullable=False, default="internal", server_default="internal")
 
     epic: Mapped[Epic] = relationship(back_populates="notes")
 

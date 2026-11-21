@@ -16,7 +16,6 @@ from flask_smorest import Blueprint, abort
 
 from ..helpers import (
     caller_has_project_billing,
-    caller_is_client,
     caller_may_override_task_owner,
     client_read_scope,
     current_identity,
@@ -24,12 +23,17 @@ from ..helpers import (
     expected_version_from_request,
     list_page_response,
     client_change_allowed,
+    reject_client_task_filters,
+    require_client_task_ident,
     require_project_perm,
 )
 from ..idempotency import idempotency_key_from_request, withhold_money
 from ..jira_sync import sync_task_completed, sync_task_created
 from ..schemas import (
     ClaimNextIn,
+    ClientNoteOut,
+    ClientTaskListOut,
+    ClientTaskOut,
     CommitIn,
     CompleteIn,
     MessageOut,
@@ -95,6 +99,12 @@ _LIST_TRUNCATION_HEADERS = {
 #: ``@blp.response`` schema on ``TasksCollection.get`` below or the OpenAPI
 #: doc (driven by the decorator) would lie about what's actually serialized.
 _TASK_LIST_OUT_MANY = TaskListOut(many=True)
+#: ACCESS-7: the client allow-lists. A client-role caller (one with a
+#: ``client_read_scope``) is serialized with these instead of the route's
+#: staff schema. The OpenAPI document describes the staff shape only.
+_CLIENT_TASK_LIST_OUT_MANY = ClientTaskListOut(many=True)
+_CLIENT_TASK_OUT = ClientTaskOut()
+_CLIENT_NOTES_OUT = ClientNoteOut(many=True)
 
 
 @blp.route("")
@@ -123,9 +133,11 @@ class TasksCollection(MethodView):
         # mutated in place (list_page_response below re-reads its own limit).
         over_fetch = dict(args)
         over_fetch["limit"] = args["limit"] + 1
-        page = current_app.storage.list_tasks_page(
-            slug, over_fetch, client_scope=client_read_scope(slug))
-        return list_page_response(_TASK_LIST_OUT_MANY, page.items, args, total=page.total)
+        scope = client_read_scope(slug)
+        reject_client_task_filters(scope, args)  # ACCESS-7: no redacted-field oracle
+        page = current_app.storage.list_tasks_page(slug, over_fetch, client_scope=scope)
+        schema = _TASK_LIST_OUT_MANY if scope is None else _CLIENT_TASK_LIST_OUT_MANY
+        return list_page_response(schema, page.items, args, total=page.total)
 
     @blp.arguments(TaskIn)
     @blp.response(201, TaskOut)
@@ -181,8 +193,13 @@ class TaskItem(MethodView):
     def get(self, slug, ident):
         """Get a task by key or public_id. Returns an ETag for optimistic locking."""
         require_project_perm(slug, "read")
-        task = current_app.storage.get_task(
-            slug, ident, client_scope=client_read_scope(slug))
+        scope = client_read_scope(slug)
+        require_client_task_ident(scope, ident)  # ACCESS-7: public_id only
+        task = current_app.storage.get_task(slug, ident, client_scope=scope)
+        if scope is not None:
+            # ACCESS-7: the client allow-list, and no ETag (clients do not
+            # write tasks, and ``version`` is not on the allow-list).
+            return jsonify(_CLIENT_TASK_OUT.dump(task))
         return task, 200, etag_headers(task)
 
     @blp.arguments(TaskPatch)
@@ -550,8 +567,12 @@ class TaskNotes(MethodView):
     def get(self, slug, ident):
         """List a task's notes, oldest first."""
         require_project_perm(slug, "read")
-        return current_app.storage.list_task_notes(
-            slug, ident, client_scope=client_read_scope(slug))
+        scope = client_read_scope(slug)
+        require_client_task_ident(scope, ident)  # ACCESS-7: public_id only
+        notes = current_app.storage.list_task_notes(slug, ident, client_scope=scope)
+        if scope is not None:
+            return jsonify(_CLIENT_NOTES_OUT.dump(notes))  # ACCESS-7 allow-list
+        return notes
 
     @blp.arguments(NoteIn)
     @blp.response(201, NoteOut)
@@ -617,6 +638,7 @@ class TaskStatusHistory(MethodView):
         # by the RESOLVED public id, never by ``ident``, so a key reused by a
         # new task cannot surface the old task's history.
         scope = client_read_scope(slug)  # ACCESS-6: confined inside get_task
+        require_client_task_ident(scope, ident)  # ACCESS-7: public_id only
         task = current_app.storage.get_task(slug, ident, client_scope=scope)
         start, end = flt.get("start"), flt.get("end")
         rows = [iv for iv in current_app.storage.list_task_status_intervals(
@@ -625,7 +647,7 @@ class TaskStatusHistory(MethodView):
                 and (end is None or iv.entered_at <= end)]
         offset, limit = flt["offset"], flt["limit"]
         page = rows[offset:offset + limit + 1]
-        if caller_is_client():
+        if scope is not None:  # == caller_is_client() here (ACCESS-7: one rule)
             schema = _INTERVALS_CLIENT_OUT
         else:
             schema = _INTERVALS_OUT
@@ -641,8 +663,9 @@ class TaskRelations(MethodView):
     def get(self, slug, ident):
         """List every edge touching this task (outgoing + incoming)."""
         require_project_perm(slug, "read")
-        return current_app.storage.list_relations(
-            slug, ident, client_scope=client_read_scope(slug))
+        scope = client_read_scope(slug)
+        require_client_task_ident(scope, ident)  # ACCESS-7: public_id only
+        return current_app.storage.list_relations(slug, ident, client_scope=scope)
 
     @blp.arguments(RelationIn)
     @blp.response(201, MessageOut)

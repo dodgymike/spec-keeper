@@ -4627,3 +4627,67 @@ Decided by: feature-runner, gates in AGENT_LOG.md. Implements BOARDS_DEEPDIVE §
   the last client change) are filed as a follow-up. Task keys and
   display ids are shown as they are, even when a key prefix names another client's epic; ACCESS-7 owns field
   redaction.
+
+## 2026-11-21 — ACCESS-7: client allow-list serializers and note visibility; the verified note author (L8) waits for a human (task 79d91fd4-f6b6-4c63-a64c-e698784f8a6a)
+
+Decided by: feature-runner, gates in AGENT_LOG.md. Implements BOARDS_DEEPDIVE §6.3 (redaction, note visibility) under H2/H3.
+Migration `o10notevisibility` (reservation `migration` = 10).
+
+- **Serializers are allow-lists, never derived from the staff schemas.** `ClientTaskOut`, `ClientTaskListOut` (the same
+  without `notes`), `ClientEpicOut`, `ClientNoteOut` (`app/schemas.py`), the `StatusIntervalClientOut` pattern. The
+  task, task-list, task-notes, epic, epic-list and epic-notes reads use them whenever the caller has a
+  `client_read_scope` (the server's own value, so one decision covers confinement and redaction); the OpenAPI document
+  keeps the staff shape, as for status history. No route joins `CLIENT_ALLOWED_ENDPOINTS` (PORTAL-2 does).
+- **What a client sees of a task:** `public_id`, `epic_key` (null unless the epic is visible, ACCESS-6), `title`,
+  `description`, `status`, `status_entered_at`, `created_at`, `updated_at`, `completed_at`, and on the detail `notes`
+  (`body`, `created_at` only). Of an epic: `public_id`, `key`, `title`, `description`. Everything else is off, by
+  allow-list: owner, lease, commits, `proof_cmd`, Jira, `status_note`, `component`, `tags`, `priority`, `section`,
+  `version` (and no ETag on the client detail: clients do not write tasks), `status_seconds` (H3: no time by default),
+  the client fields (always the caller's own), note authors (H8) and money. Adding one is a product decision, cheap
+  later; removing one after a client has seen it is not.
+- **Keys, display ids and positions are NOT shown to clients** (the ACCESS-6 security checklist). A task key's number
+  is project-wide, so its gaps count other clients' tasks, and its prefix can name another client's epic; `display_id`
+  is the key or the public id; `position` gaps hint at hidden rows. A client names a task by `public_id` and lists are
+  already in board order, so nothing is lost. A key is therefore NOT a client ident either (security P2-1): accepting
+  it would let a client probe `PREFIX-1..N`, see which of its own keys answer 200, and count the gaps. For a client
+  scope every per-task read (detail, notes, relations, status history) takes a canonical lowercase public id only;
+  anything else is the same missing-task 404 a missing key gets (`helpers.require_client_task_ident`, decided before
+  storage, so identical on both backends). A legacy DynamoDB task with a non-uuid public id is unreachable by a
+  client (fail closed). An epic's own `key` IS shown (it is the visible epic's name and its URL ident).
+- **No filter on a redacted field (security P2-2).** `?owner=`, `?priority=` and `?tag=` on the task list would let a
+  client recover what the serializer hides (guess an agent slug, watch the count). For a client scope they are the
+  unknown-parameter 422 (`{"errors": {"query": {"owner": ["Unknown field."]}}}`), whatever the value
+  (`helpers.CLIENT_DENIED_TASK_FILTERS`); `status`, `epic`, `q`, `client`, `limit` and `offset` stay. If the studio wants client-facing reference numbers, that is a new per-client numbering, not
+  the internal key.
+- **Relations are not covered yet.** `RelationOut.task` is the other end's display id (a key), so the relations read
+  must stay off the client allow-list until it has a client serializer naming the other end by public id (follow-up
+  21c38083-7104-43e1-a135-2faa280017dc; it needs the public id from both adapters).
+- **Note visibility is filtered IN STORAGE, both adapters** (`clients.scoped_notes`): `list_task_notes`,
+  `list_epic_notes` and `get_task`'s notes hydration return client notes only when `client_scope` is set. Postgres
+  `task_notes`/`epic_notes.visibility` NOT NULL, server default `internal`, CHECK (`internal`,`client`); DynamoDB the
+  note item's `visibility` attribute, always written, and ABSENT (every older note) reads as internal, no backfill.
+  On read only the exact value `client` is client-visible (anything else fails closed). Staff choose on
+  `POST .../notes` (`visibility`, default internal; any other value 422). Clients cannot write notes at all: every
+  write gate is the missing-project 404 for a client (ACCESS-5); PORTAL-3's comment route must force `client`.
+- **Unfiltered note reads stay closed to clients.** The project notes feed, `/events` (each `note` event's message
+  embeds the note body's first 120 characters, whatever its visibility) and `/changes` are not visibility-filtered;
+  `tests/test_client_redaction.py::test_unfiltered_note_reads_are_never_client_allow_listed` keeps them off
+  `CLIENT_ALLOWED_ENDPOINTS`. A portal feed needs its own scoped, filtered read, never the event stream. The client
+  routes must be opened only in code (the allow-list), never by configuration, so a rollback to a pre-ACCESS-7 image
+  can never put unfiltered note reads in front of a client.
+- **Accepted, recorded:** any writer token may post a `client` note, and neither the `note` event nor the change
+  records the visibility (security P3-2; decide with L8 before PORTAL-2 opens the routes). `updated_at` and
+  `status_entered_at` move on internal edits, and the client status history still carries `task_version` (a
+  mutation count, pre-existing `StatusIntervalClientOut`): low-grade, left as is. The DTO `visibility` default
+  `"internal"` stays (a constructor that forgets it hides a client note rather than leaking an internal one).
+- **Export/import do not carry notes at all** (`ExportTaskOut` has no notes), so they need no change. `copy_backend`
+  now passes `visibility` on both note copies (two lines), so a copied client note stays client.
+- **L8 (note and event author from the verified token) is NOT implemented: it needs a human decision.** The read-only
+  gate agents hold no write credentials by design and their verdict notes are posted by their caller with the gate's
+  name in `author` (`.claude/agents/*-reviewer.md`, `deep-diver.md`, `report-writer.md`, and the AGENT_LOG
+  convention). A token-derived author would relabel every such note as the poster (usually `spec-keeper` or
+  `feature-runner`), which breaks the journal attribution `report-writer` assembles from. The options (author =
+  verified username and the body value kept as an unverified label; or verified only for humans and clients; or
+  reject a mismatching body author) are filed as human-decision task
+  b139a8f3-ac89-4491-861b-5f57fd2eacf1 (client-own-note attribution: 46be3e06-dd75-474e-9b92-dc72bab96002). Until then `author` and event `agent` stay
+  the asserted body values exactly as before, on every auth mode.

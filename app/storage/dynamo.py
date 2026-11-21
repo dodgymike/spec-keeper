@@ -2040,7 +2040,8 @@ class DynamoBackend:
             KeyConditionExpression=Key("PK").eq(K.pk(slug))
             & Key("SK").begins_with(f"EPIC#{key}#NOTE#")
         )
-        return [self._note_dto(r) for r in rows]
+        # ACCESS-7: a scoped (client) read gets client-visible notes only.
+        return CL.scoped_notes([self._note_dto(r) for r in rows], client_scope)
 
     def append_epic_note(self, slug: str, key: str, data: dict) -> NoteDTO:
         self._project_item(slug)
@@ -2058,7 +2059,9 @@ class DynamoBackend:
     # ----- notes (shared) ---------------------------------------------- #
     def _note_dto(self, it) -> NoteDTO:
         return NoteDTO(author=it.get("author"), body=it["body"],
-                       created_at=_dt(it["created_at"]))
+                       created_at=_dt(it["created_at"]),
+                       visibility=CL.stored_note_visibility(
+                           it.get(CL.NOTE_VISIBILITY_ATTR)))
 
     def _build_note_item(self, slug, *, kind, ref_key, data,
                          task_display=None, epic_key=None):
@@ -2078,6 +2081,9 @@ class DynamoBackend:
             "PK": K.pk(slug), "SK": sk, "type": ntype,
             "author": data.get("author"), "body": data["body"],
             "created_at": ts,
+            # ACCESS-7: always written; an ABSENT attribute (older notes) reads
+            # as internal, so no backfill.
+            CL.NOTE_VISIBILITY_ATTR: CL.note_visibility_for_write(data.get("visibility")),
             "scope": "task" if kind == "task" else "epic",
             "task": task_display, "epic": epic_key,
             "GSI4PK": K.gsi4_feed_pk(slug, feed), "GSI4SK": K.gsi4_sk(ts, uid),
@@ -3739,7 +3745,9 @@ class DynamoBackend:
         # out-of-scope 404 does no more work than a missing one.
         if not CL.in_scope(self._effective_for(slug, base), client_scope):
             raise NotFound(f"Task '{ident}' not found.")
-        return self._scope_rows(slug, [self._dto_for(slug, base)], client_scope, meta)[0]
+        dto = self._scope_rows(slug, [self._dto_for(slug, base)], client_scope, meta)[0]
+        # ACCESS-7: the detail's notes hydration is confined like the notes read.
+        return dataclasses.replace(dto, notes=CL.scoped_notes(dto.notes, client_scope))
 
     def update_task(self, slug: str, ident: str, patch: dict,
                     expected_version: str | None, *, agent: str | None = None,
@@ -4879,7 +4887,8 @@ class DynamoBackend:
             KeyConditionExpression=Key("PK").eq(K.pk(slug))
             & Key("SK").begins_with(f"TASK#{base['public_id']}#NOTE#")
         )
-        return [self._note_dto(r) for r in rows]
+        # ACCESS-7: a scoped (client) read gets client-visible notes only.
+        return CL.scoped_notes([self._note_dto(r) for r in rows], client_scope)
 
     def append_task_note(self, slug: str, ident: str, data: dict) -> NoteDTO:
         self._project_item(slug)
@@ -6525,7 +6534,9 @@ class DynamoBackend:
         rows = rows[offset:offset + limit]
         return [ProjectNoteDTO(scope=r["scope"], task=r.get("task"),
                                epic=r.get("epic"), author=r.get("author"),
-                               body=r["body"], created_at=_dt(r["created_at"]))
+                               body=r["body"], created_at=_dt(r["created_at"]),
+                               visibility=CL.stored_note_visibility(
+                                   r.get(CL.NOTE_VISIBILITY_ATTR)))
                 for r in rows]
 
     def iter_project_notes(self, slug: str, scope: str):
@@ -6551,6 +6562,8 @@ class DynamoBackend:
                     scope=r["scope"], task=r.get("task"), epic=r.get("epic"),
                     author=r.get("author"), body=r["body"],
                     created_at=_dt(r["created_at"]),
+                    visibility=CL.stored_note_visibility(
+                        r.get(CL.NOTE_VISIBILITY_ATTR)),
                 )
 
     def list_decisions(self, slug: str) -> list[DecisionDTO]:

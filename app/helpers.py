@@ -35,6 +35,7 @@ import logging
 import re
 import threading
 import time
+import uuid
 from contextlib import contextmanager
 from typing import NoReturn
 from urllib.parse import quote, urlencode
@@ -484,8 +485,10 @@ def caller_is_client() -> bool:
 
     ACCESS-5 keeps the test on the group (not on ``client_members``): the group
     is what confines the token (``_confine_client``), so a client with no link
-    yet is still a client. Every client-facing redaction calls this one
-    predicate."""
+    yet is still a client. Every client-facing redaction rests on this one
+    predicate: directly (status history) or through ``client_read_scope``,
+    which is non-None only when this is true (ACCESS-7 keys the client
+    serializers on the scope)."""
     cfg = current_app.config
     if cfg.get("COGNITO_ISSUER"):
         claims = getattr(g, "cognito_claims", None)
@@ -681,6 +684,40 @@ def client_read_scope(slug: str) -> str | None:
     if not held:
         raise _StorageNotFound(f"Project '{slug}' not found.")
     return held
+
+
+def require_client_task_ident(scope: str | None, ident: str) -> None:
+    """ACCESS-7 (security P2-1): a client names a task by its ``public_id``
+    only. Task keys are never shown to a client (``ClientTaskOut``), and a key
+    accepted as an ident would let a client probe ``PREFIX-1..N`` and count the
+    gaps between its own keys (other clients' tasks). So for a client scope any
+    ident that is not a canonical lowercase uuid is the SAME missing-task
+    NotFound the storage read raises for that ident, on both backends. No-op
+    for every non-client caller (``scope`` None)."""
+    if scope is None:
+        return
+    try:
+        canonical = str(uuid.UUID(ident)) == ident
+    except (ValueError, AttributeError, TypeError):
+        canonical = False
+    if not canonical:
+        raise _StorageNotFound(f"Task '{ident}' not found.")
+
+
+#: ACCESS-7 (security P2-2): task-list filters on a field a client is never
+#: shown. A client sending one gets the same 422 marshmallow gives an unknown
+#: query parameter, so it can neither use it as an oracle nor learn it exists.
+CLIENT_DENIED_TASK_FILTERS = ("owner", "priority", "tag")
+
+
+def reject_client_task_filters(scope: str | None, args) -> None:
+    """422 ``Unknown field.`` for each ``CLIENT_DENIED_TASK_FILTERS`` key in
+    ``args`` when the caller has a client ``scope``; no-op otherwise."""
+    if scope is None:
+        return
+    bad = sorted(k for k in CLIENT_DENIED_TASK_FILTERS if k in args)
+    if bad:
+        abort(422, errors={"query": {k: ["Unknown field."] for k in bad}})
 
 
 def require_project_perm(slug: str, perm: str) -> None:

@@ -389,7 +389,7 @@ def test_client_role_never_receives_actor_fields(japp, jh, monkeypatch):
                         helpers.CLIENT_ALLOWED_ENDPOINTS
                         | {("tasks.TaskStatusHistory", "GET")})
     c = japp.test_client()
-    slug, _ = _jproject(c, jh)
+    slug, pubid = _jproject(c, jh)
     with japp.app_context():
         cid = japp.storage.create_client({"name": "Acme", "currency": "EUR"}).public_id
         japp.storage.attach_client(slug, cid)
@@ -397,7 +397,9 @@ def test_client_role_never_receives_actor_fields(japp, jh, monkeypatch):
         japp.storage.update_project(slug, {"client_id": cid})
         japp.storage.add_client_member(cid, CLIENTISH)
     internal = _jhist(c, slug, "J-1", jh["reader"])
-    redacted = _jhist(c, slug, "J-1", jh["client"])
+    # ACCESS-7: a client names a task by public id only (a key is a 404).
+    assert _jhist(c, slug, "J-1", jh["client"]).status_code == 404
+    redacted = _jhist(c, slug, pubid, jh["client"])
     assert redacted.status_code == 200, redacted.get_json()
     (iv,) = redacted.get_json()
     assert "actor_sub" not in iv and "actor_label" not in iv

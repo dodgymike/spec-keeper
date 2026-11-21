@@ -450,9 +450,34 @@ again.
   client B disappears for A, and appears for B, from the next read on. On DynamoDB the list reads the same
   eventually consistent effective-client map as `?client=`, so it can lag a client change for a moment.
 
-  These routes are **not yet on the client allow-list**: clients still get the unknown-URL 404 on all of them,
-  until the redacted client serializers (ACCESS-7) and the portal routes (PORTAL-2) ship. Staff, agents and local
-  auth-off mode are unaffected.
+  A client never gets the staff shape. It is serialized with explicit allow-lists (ACCESS-7):
+  - task list rows: `public_id`, `epic_key`, `title`, `description`, `status`, `status_entered_at`, `created_at`,
+    `updated_at`, `completed_at`;
+  - task detail: the same fields plus `notes`, where each note is only `body` and `created_at` (no author, no
+    `visibility`);
+  - epics (list and detail): `public_id`, `key`, `title`, `description`.
+
+  Never sent to a client: `owner`, lease, `commits`, `proof_cmd`, Jira fields, `status_note`, `component`, `tags`,
+  `priority`, `section`, `version` (and no `ETag` header on the client task detail), `status_seconds`, client
+  fields, the task key / `display_id` and `position`, and any time or money. Key numbers and prefixes, and position
+  gaps, could reveal hidden tasks or another client's epic, so a client names a task by `public_id` and lists are
+  already in board order. The OpenAPI document still describes only the staff shape for these routes.
+
+  A client names a task **only** by its canonical lowercase `public_id`: on task detail, notes, relations and
+  status history, a key (even one of its own tasks) answers exactly like a key that does not exist (`404
+  {"message": "Task '<ident>' not found."}`). On the task list, the `owner`, `priority` and `tag` filters are
+  refused for a client with the unknown-parameter `422` (`{"errors": {"query": {"owner": ["Unknown field."]}}, ...}`),
+  because each would reveal a field the client is never shown; `status`, `epic`, `q`, `client`, `limit` and
+  `offset` still work.
+
+  A client only ever sees notes written with `visibility: "client"`, on the task and epic notes reads and in the
+  task detail's `notes`. The filter is applied in the storage layer on both backends. A client cannot write notes
+  at all: every write gate answers the missing-project 404 for a client.
+
+  The redacted serializers have landed, but these routes are **still not on the client allow-list**: in production
+  a client still gets the unknown-URL 404 on all of them until the portal routes (PORTAL-2) ship. The relations
+  read has no client serializer yet (its `task` field is the other end's display id), so it must not be
+  allow-listed until a follow-up gives it one. Staff, agents and local auth-off mode are unaffected.
 
 ```bash
 # Client manager (global admin) creates a client:
@@ -1353,6 +1378,17 @@ curl -s $B/projects/corsearch/tasks/RULEPERF-1/notes     # one task's notes, old
 
 Adding a note also emits a `note` event into the project's stream.
 
+Every note has a `visibility`: `internal` (the default when you omit it; staff and agents only) or `client`
+(also shown to a client principal who can see the task or epic). Send it on `POST .../tasks/<id>/notes` and
+`POST .../epics/<key>/notes`, for example `{"body":"...","author":"alice","visibility":"client"}`. Any other
+value, including `null` or an empty string, is a `422`. It cannot be changed after the note is written (notes are
+append-only). Existing notes are all `internal`. A client-role caller is only ever given `client` notes, and
+sees only `body` and `created_at` for each.
+
+`author` is unchanged: it is still the free-text `author` from the request body and is not verified against the
+token. Taking it from the verified identity is deferred to a human decision, because read-only gate agents' notes
+are posted by their caller with the gate's name as author, and a token-derived author would relabel them.
+
 **Epic-level notes** (a journal about an epic, not just its tasks):
 
 ```bash
@@ -1375,7 +1411,7 @@ curl -s "$B/projects/corsearch/notes?epic=RULEPERF"         # one epic
 curl -s "$B/projects/corsearch/notes?since=2026-06-30T17:00:00&limit=50"
 ```
 
-Each row carries `scope`, `task`, `epic`, `author`, `body`, and `created_at`.
+Each row carries `scope`, `task`, `epic`, `author`, `body`, `visibility`, and `created_at`.
 
 ## Status keywords
 

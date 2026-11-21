@@ -462,6 +462,7 @@ class Copier:
             ekey, n = item
             self.dest.impl.append_epic_note(slug, ekey, {
                 "body": n.body, "author": n.author,
+                "visibility": n.visibility,  # ACCESS-7
             })
             return "copied"
 
@@ -520,6 +521,7 @@ class Copier:
                 return "skipped"
             self.dest.impl.append_task_note(slug, ident, {
                 "body": n.body, "author": n.author,
+                "visibility": n.visibility,  # ACCESS-7
             })
             return "copied"
 

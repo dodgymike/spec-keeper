@@ -708,6 +708,17 @@ class EpicOut(Schema):
     effective_client_id = _effective_client_out("epic ?? project")
 
 
+class ClientEpicOut(Schema):
+    """An epic as a CLIENT-role caller sees it (ACCESS-7). An explicit
+    ALLOW-LIST, deliberately NOT derived from ``EpicOut``. Never ``position``
+    (gaps hint at hidden epics; the list is already in board order), ``section``,
+    or the client fields (the effective client is always the caller's own)."""
+    public_id = fields.Str(dump_only=True)
+    key = fields.Str()
+    title = fields.Str()
+    description = fields.Str(allow_none=True)
+
+
 class EpicPatch(Schema):
     title = fields.Str()
     description = fields.Str(allow_none=True)
@@ -728,14 +739,37 @@ class CommitRefOut(Schema):
     created_at = fields.DateTime(dump_only=True)
 
 
+#: ACCESS-7: who may read a note. ``internal`` (the default) is staff and
+#: agents only; ``client`` is also shown to a client who can see the task or
+#: epic. Values mirror ``app.storage.clients.NOTE_VISIBILITIES``.
+NOTE_VISIBILITY_VALUES = ["internal", "client"]
+
+
 class NoteIn(Schema):
     body = fields.Str(required=True, validate=validate.Length(max=MAX_TEXT_LEN),
                       metadata={"description": "The note text."})
     author = fields.Str(allow_none=True, metadata={"description": "Agent slug who wrote it."})
+    visibility = fields.Str(
+        load_default="internal", validate=validate.OneOf(NOTE_VISIBILITY_VALUES),
+        metadata={"description": (
+            "Who may read the note: 'internal' (default; staff and agents only) or "
+            "'client' (also shown to a client who can see the task or epic).")})
 
 
 class NoteOut(Schema):
     author = fields.Str(allow_none=True)
+    body = fields.Str()
+    created_at = fields.DateTime(dump_only=True)
+    visibility = fields.Str(metadata={"description": "'internal' or 'client'."})
+
+
+class ClientNoteOut(Schema):
+    """A note as a CLIENT-role caller sees it (ACCESS-7). An explicit
+    ALLOW-LIST, deliberately NOT derived from ``NoteOut``: a field added to the
+    internal schema must never reach a client by inheritance. No ``author``
+    (staff and agent identities are never shown to clients, H8) and no
+    ``visibility`` (a client is only ever given client-visible notes: the
+    storage read filters them, this schema does not)."""
     body = fields.Str()
     created_at = fields.DateTime(dump_only=True)
 
@@ -749,6 +783,7 @@ class ProjectNoteOut(Schema):
     author = fields.Str(allow_none=True)
     body = fields.Str()
     created_at = fields.DateTime(dump_only=True)
+    visibility = fields.Str(metadata={"description": "'internal' or 'client'."})
 
 
 class NoteQuery(Schema):
@@ -841,6 +876,40 @@ class TaskListOut(TaskOut):
         # comment on TaskOut.Meta above — while still adding the list-only
         # exclusion below.
         exclude = ("commits", "notes")
+
+
+class ClientTaskOut(Schema):
+    """A task as a CLIENT-role caller sees it (ACCESS-7, BOARDS_DEEPDIVE §6.3).
+
+    An explicit ALLOW-LIST, deliberately NOT derived from ``TaskOut``: a field
+    added to the internal schema must never reach a client by inheritance.
+    Never: ``owner``, ``lease_expires_at``, ``commits``, ``proof_cmd``, the Jira
+    fields, ``status_note``, ``component``, ``tags``, ``priority``, ``section``,
+    ``version``, ``status_seconds``, the client fields, and no time or money.
+    Never the task's ``key`` or ``display_id`` either (project-wide key numbers
+    and prefixes can reveal hidden tasks and other clients' epics) nor
+    ``position`` (gaps hint at hidden tasks): a client names a task by
+    ``public_id``, and the list is already in board order. ``notes`` are the
+    client-visible notes only, filtered by the storage read."""
+    public_id = fields.Str(dump_only=True)
+    epic_key = fields.Str(allow_none=True, dump_only=True, metadata={
+        "description": "The task's epic, or null when it has none the client can see."})
+    title = fields.Str()
+    description = fields.Str(allow_none=True)
+    status = fields.Enum(TaskStatus, by_value=True)
+    status_entered_at = fields.AwareDateTime(allow_none=True, dump_only=True, metadata={
+        "description": "When the task entered its current status (server clock)."})
+    notes = fields.List(fields.Nested(ClientNoteOut), dump_only=True)
+    created_at = fields.DateTime(dump_only=True)
+    updated_at = fields.DateTime(dump_only=True)
+    completed_at = fields.DateTime(allow_none=True, dump_only=True)
+
+
+class ClientTaskListOut(ClientTaskOut):
+    """The client LIST projection: ``ClientTaskOut`` without ``notes`` (the
+    same rule as ``TaskListOut``). Derived from the CLIENT allow-list only."""
+    class Meta:
+        exclude = ("notes",)
 
 
 # --------------------------------------------------------------------------- #

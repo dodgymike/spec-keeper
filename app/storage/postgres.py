@@ -242,7 +242,8 @@ def _commit_dto(c: CommitRef) -> CommitRefDTO:
 
 
 def _note_dto(n) -> NoteDTO:
-    return NoteDTO(author=n.author, body=n.body, created_at=n.created_at)
+    return NoteDTO(author=n.author, body=n.body, created_at=n.created_at,
+                   visibility=CL.stored_note_visibility(n.visibility))
 
 
 def _clock_fields(t: Task) -> dict:
@@ -1366,12 +1367,14 @@ class PostgresBackend:
                         client_scope: str | None = None) -> list[NoteDTO]:
         project = self._project(slug)
         epic = self._scoped_epic(project, key, client_scope)
-        return [_note_dto(n) for n in epic.notes]
+        # ACCESS-7: a scoped (client) read gets client-visible notes only.
+        return CL.scoped_notes([_note_dto(n) for n in epic.notes], client_scope)
 
     def append_epic_note(self, slug: str, key: str, data: dict) -> NoteDTO:
         project = self._project(slug)
         epic = self._epic(project.id, key)
-        note = EpicNote(epic_id=epic.id, body=data["body"], author=data.get("author"))
+        note = EpicNote(epic_id=epic.id, body=data["body"], author=data.get("author"),
+                        visibility=CL.note_visibility_for_write(data.get("visibility")))
         db.session.add(note)
         log_event(project.id, "note", agent=data.get("author"),
                   message=f"note on epic {epic.key}: {data['body'][:120]}")
@@ -1584,7 +1587,9 @@ class PostgresBackend:
         if client_scope is None:
             return _task_dto(task)
         self._check_task_scope(task, ident, client_scope)
-        return self._scope_rows(project, [_task_dto(task)], client_scope)[0]
+        dto = self._scope_rows(project, [_task_dto(task)], client_scope)[0]
+        # ACCESS-7: the detail's notes hydration is confined like the notes read.
+        return dataclasses.replace(dto, notes=CL.scoped_notes(dto.notes, client_scope))
 
     @staticmethod
     def _check_task_scope(task: Task, ident: str, client_scope: str | None) -> None:
@@ -2049,12 +2054,14 @@ class PostgresBackend:
         task = self._task(project.id, ident)
         if client_scope is not None:
             self._check_task_scope(task, ident, client_scope)
-        return [_note_dto(n) for n in task.notes]
+        # ACCESS-7: a scoped (client) read gets client-visible notes only.
+        return CL.scoped_notes([_note_dto(n) for n in task.notes], client_scope)
 
     def append_task_note(self, slug: str, ident: str, data: dict) -> NoteDTO:
         project = self._project(slug)
         task = self._task(project.id, ident)
-        note = TaskNote(task_id=task.id, body=data["body"], author=data.get("author"))
+        note = TaskNote(task_id=task.id, body=data["body"], author=data.get("author"),
+                        visibility=CL.note_visibility_for_write(data.get("visibility")))
         db.session.add(note)
         log_event(project.id, "note", agent=data.get("author"), task_id=task.id,
                   message=f"note on {task.display_id}: {data['body'][:120]}")
@@ -2783,6 +2790,7 @@ class PostgresBackend:
                 rows.append(ProjectNoteDTO(
                     scope="task", task=key or pub, epic=None,
                     author=n.author, body=n.body, created_at=n.created_at,
+                    visibility=CL.stored_note_visibility(n.visibility),
                 ))
 
         if want_epic:
@@ -2802,6 +2810,7 @@ class PostgresBackend:
                 rows.append(ProjectNoteDTO(
                     scope="epic", task=None, epic=key,
                     author=n.author, body=n.body, created_at=n.created_at,
+                    visibility=CL.stored_note_visibility(n.visibility),
                 ))
 
         rows.sort(key=lambda r: r.created_at, reverse=True)
@@ -2831,6 +2840,7 @@ class PostgresBackend:
                     yield ProjectNoteDTO(
                         scope="task", task=key or pub, epic=None,
                         author=n.author, body=n.body, created_at=n.created_at,
+                        visibility=CL.stored_note_visibility(n.visibility),
                     )
                 if len(batch) < _ITER_BATCH:
                     break
@@ -2852,6 +2862,7 @@ class PostgresBackend:
                     yield ProjectNoteDTO(
                         scope="epic", task=None, epic=key,
                         author=n.author, body=n.body, created_at=n.created_at,
+                        visibility=CL.stored_note_visibility(n.visibility),
                     )
                 if len(batch) < _ITER_BATCH:
                     break

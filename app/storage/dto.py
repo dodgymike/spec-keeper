@@ -95,6 +95,8 @@ class NoteDTO:
     author: str | None
     body: str
     created_at: datetime
+    #: ACCESS-7: ``internal`` (default) or ``client`` (``storage.clients``).
+    visibility: str = "internal"
 
 
 @dataclass(frozen=True)
@@ -106,6 +108,7 @@ class ProjectNoteDTO:
     author: str | None
     body: str
     created_at: datetime
+    visibility: str = "internal"  # ACCESS-7
 
 
 @dataclass(frozen=True)

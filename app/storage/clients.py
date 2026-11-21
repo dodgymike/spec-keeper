@@ -203,3 +203,44 @@ def scoped_epic_key(epic_key: str | None, visible_epics, scope: str | None):
     if scope is None or epic_key is None or epic_key in visible_epics:
         return epic_key
     return None
+
+
+# --------------------------------------------------------------------------- #
+# ACCESS-7: note visibility (BOARDS_DEEPDIVE §6.3, §10 "Note visibility").
+# --------------------------------------------------------------------------- #
+# Every task and epic note is ``internal`` (staff and agents only, the default)
+# or ``client`` (also shown to a client who can see the task or epic). Postgres
+# stores a NOT NULL column with server default 'internal' and a CHECK; DynamoDB
+# stores the ``visibility`` attribute, and an ABSENT attribute (every note
+# written before ACCESS-7, so no backfill) reads as internal. A scoped read
+# (``client_scope`` set) returns client notes only, filtered in the adapter.
+NOTE_INTERNAL = "internal"
+NOTE_CLIENT = "client"
+NOTE_VISIBILITIES = (NOTE_INTERNAL, NOTE_CLIENT)
+#: The DynamoDB attribute a note's visibility is stored under.
+NOTE_VISIBILITY_ATTR = "visibility"
+
+
+def note_visibility_for_write(v) -> str:
+    """The visibility a note write stores: omitted/None is internal; anything
+    other than the two values is ``InvalidInput`` (the schema rejects it first)."""
+    if v is None:
+        return NOTE_INTERNAL
+    if v not in NOTE_VISIBILITIES:
+        raise InvalidInput("visibility must be 'internal' or 'client'.")
+    return v
+
+
+def stored_note_visibility(v) -> str:
+    """The visibility a STORED note reads as. Only the exact value ``client`` is
+    client-visible; absent (a pre-ACCESS-7 DynamoDB note) or anything else is
+    internal, so an unexpected value fails closed."""
+    return NOTE_CLIENT if v == NOTE_CLIENT else NOTE_INTERNAL
+
+
+def scoped_notes(notes, scope: str | None) -> list:
+    """The notes a reader with ``scope`` is shown: all of them when unconfined
+    (``scope`` None), else only the client-visible ones, order kept."""
+    if scope is None:
+        return list(notes)
+    return [n for n in notes if n.visibility == NOTE_CLIENT]
