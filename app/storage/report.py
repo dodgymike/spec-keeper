@@ -14,41 +14,73 @@ this ORDER:
 1. **Epics** and the project, for the client overrides and the set of epic
    keys that exist (a task's stored ``epic_key`` naming no epic is treated as
    no epic on both backends: DynamoDB's import can store one, Postgres cannot).
-2. **Task items** for the open interval and for attribution (Postgres one
-   select of a few columns; DynamoDB one GSI1 status-partition Query per
-   status, which reads task items only, never notes or commits). Every task of
-   the project, whatever the range.
+2. **Open-slice task items** (task 061273c8): every task in a NON-terminal
+   status, which is what the open interval and the torn-read rule need
+   (Postgres one select of a few columns, ``status IN`` the reported,
+   non-terminal statuses; DynamoDB one GSI1 status-partition Query per non-terminal
+   status, which reads task items only, never notes or commits). Skipped when
+   ``include`` has no ``status``. Finished tasks are NOT read here: time in a
+   terminal status (``done``, ``superseded``, ``cancelled``) is not reported
+   at all (``TERMINAL_STATUSES``), so a finished task matters only for
+   attributing time the entries and intervals name, and step 5 reads exactly
+   those by key. A project's task read is now bounded by its OPEN work, not
+   its history. On DynamoDB a task that has just moved into a terminal status
+   can still be returned from its old partition by the lagging GSI1; the
+   interval its move closed then trips the torn-read rule, so step 5 re-reads
+   it by key (``by_key_reads``) and the current row wins.
 3. **Time entries** that STARTED in ``[start - entry_lookback(), end)``
    (Postgres ``ix_time_entries_project_started``; DynamoDB GSI4 ``#FEED#TE``,
    or GSI2 ``#TUSER#`` for one person). An entry that started earlier than the
-   lookback and ran into the range is NOT seen: a running timer is capped at
-   ``TIMER_MAX_HOURS`` so it always falls inside the lookback, but a finished
-   span longer than the lookback (entered by hand, or stretched by a PATCH of
-   ``started_at``) is undercounted. KNOWN LIMIT: nothing caps a finished
-   entry's length yet; that write-side cap is a follow-up that must land
-   before BILLING-5 bills.
+   lookback and ran into the range is NOT seen, so no entry may be longer
+   than the lookback: a running timer is capped at ``TIMER_MAX_HOURS``, and a
+   finished span is capped at ``timers.MAX_ENTRY_SPAN`` (= the
+   ``MIN_ENTRY_LOOKBACK`` floor) by ``check_manual_times`` and ``plan_update``
+   on both backends (task 0a1b557d), and ``timers.timer_max`` is clamped to
+   that cap, so the lookback is always exactly 7 days. Remaining limit: a row
+   stored longer before that cap (by hand, or stopped under a
+   ``TIMER_MAX_HOURS`` above 168) or written outside the storage API is still
+   undercounted.
 4. **Closed status intervals** with ``left_at >= start AND entered_at < end``
    (Postgres ``ix_status_intervals_project_left``; DynamoDB one ``SK
    BETWEEN`` on ``STINT#`` to the end of the collection with ``ConsistentRead``
    and a ``FilterExpression`` on ``entered_at``). There is no maximum interval
    length, so ``left_at`` has no upper bound; the filter keeps an old, narrow
    report from parsing and counting every interval closed since.
-5. Tasks the entries/intervals name that the task read did not return are
-   re-read by key (DynamoDB ``BatchGetItem`` with ``ConsistentRead``; Postgres
-   one ``public_id IN`` select), so a task mid-move on GSI1, or created after
-   the task read, is never mistaken for a deleted one. Known narrow gap: such
-   a task is read AFTER the intervals, so a transition landing between the two
-   reads can leave one closed slice in neither place for that run (a re-run
-   recovers it).
+5. **By key** (DynamoDB ``BatchGetItem`` with ``ConsistentRead``; Postgres
+   one ``public_id IN`` select), the key set ``by_key_reads`` computes for
+   both backends: every task an entry or a reported interval names that step
+   2 did not return (finished tasks, a task mid-move on GSI1, one created
+   after the task read, every task of a tracked-only report), so a live task
+   is never mistaken for a deleted one; and every step-2 task that has moved
+   since step 2 (a reported interval the torn-read rule would drop), so its
+   closed interval is kept and its open slice starts where it really does.
+   Known narrow gaps: these reads come AFTER the intervals, so a transition
+   landing between steps 4 and 5 can leave one closed slice in neither place
+   for that run; and a finished task reopened after step 2 (on DynamoDB, or
+   whose reopen GSI1 has not indexed yet) with nothing in range naming it
+   shows no open slice for that run. A re-run recovers both.
+6. Tasks still missing are deleted: their **deleted-task records** are read
+   by key (task faffc225; Postgres ``deleted_tasks``, one ``IN`` select;
+   DynamoDB ``TGONE#<pubid>`` by ``BatchGetItem`` with ``ConsistentRead``).
+   ``delete_task`` writes one in its transaction, carrying the task's epic and
+   raw client override at the delete, so a deleted task's time keeps the
+   cascade ``task ?? epic ?? project`` (the epic's CURRENT override, as for a
+   live task) instead of falling back to the project's client. A task deleted
+   before that record existed has none and still falls back. On DynamoDB steps
+   5 and 6 are two reads, not one snapshot: a delete committing between them
+   can leave its task in neither for that run, which then falls back the same
+   way (a re-run recovers it). Postgres has no such window.
 
 Never a Scan. Every row a bounded read returns counts toward the ``Budget``
 (default ``MAX_SOURCE_ITEMS``): epics, tasks, entries and overlapping
-intervals, plus tasks found by the step-5 re-read. Past it the read stops and
-``ReportTooLarge`` (422) is raised, never a partial result. Both backends count
-the same rows, except that DynamoDB also counts a stranded or wrong-type item
-it then discards (after an interrupted ``delete_project``) and a task GSI1
-returns from two status partitions mid-move: it can 422 a hair earlier, never
-return a different total.
+intervals, plus tasks found by the step-5 re-read and records found by step 6.
+Past it the read stops and ``ReportTooLarge`` (422) is raised, never a partial
+result. Both backends count the same rows, except that DynamoDB also counts a
+stranded or wrong-type item it then discards (after an interrupted
+``delete_project``), and GSI1 lag can make its step 2 return a moving task
+from two status partitions, or from one Postgres no longer reads (or not
+yet from its new one): it can 422 one row earlier or later, never return a
+different total.
 
 Consistency. The reads have no shared snapshot (Postgres READ COMMITTED
 statements; DynamoDB GSI reads are eventually consistent). The task read is
@@ -71,6 +103,8 @@ import threading
 from datetime import datetime, timedelta, timezone
 from typing import Iterable, NamedTuple
 
+from ..models import TERMINAL_STATUSES as _TERMINAL
+from ..models import TaskStatus as _TaskStatus
 from . import timers as T
 from .dto import ReportTupleDTO
 from .errors import InvalidInput, ReportTooLarge
@@ -78,6 +112,17 @@ from .errors import InvalidInput, ReportTooLarge
 KIND_TRACKED = "tracked"
 KIND_STATUS = "status"
 KINDS = frozenset({KIND_TRACKED, KIND_STATUS})
+
+#: Statuses whose time a report does NOT carry (task 061273c8): the terminal
+#: ones. Time a task spends ``done``/``superseded``/``cancelled`` is
+#: not work, and leaving it out of BOTH the open slice and the closed
+#: intervals keeps a past range stable: otherwise reopening a task months
+#: later would add its whole ``done`` interval to every re-run of that range.
+TERMINAL_STATUSES = frozenset(s.value for s in _TERMINAL)
+#: The statuses a status tuple can carry: every ``TaskStatus`` but the
+#: terminal ones. An interval stored with any other value (only a DynamoDB
+#: import could write one; Postgres has an enum) is not reported either.
+REPORTED_STATUSES = frozenset(s.value for s in _TaskStatus) - TERMINAL_STATUSES
 
 #: Longest report range (BOARDS_DEEPDIVE.md §8.2: span <= 366 days).
 MAX_SPAN = timedelta(days=366)
@@ -96,8 +141,10 @@ MIN_YEAR, MAX_YEAR = 2000, 2999
 #: ``Budget`` to every project's call, so the bound is per request.
 MAX_SOURCE_ITEMS = 20_000
 
-#: Floor of the entry lookback; see ``entry_lookback``.
-MIN_ENTRY_LOOKBACK = timedelta(days=7)
+#: Floor of the entry lookback; see ``entry_lookback``. It IS the longest
+#: finished span a write may store (``timers.MAX_ENTRY_SPAN``), so the two
+#: cannot drift apart.
+MIN_ENTRY_LOOKBACK = T.MAX_ENTRY_SPAN
 
 _SECOND = timedelta(seconds=1)
 
@@ -137,9 +184,46 @@ class TaskSrc(NamedTuple):
     version: int
 
 
+class GoneSrc(NamedTuple):
+    """A deleted task's record as read (step 6): its ``epic_key`` and RAW
+    client override at the delete. Used only when no live task has the id."""
+    task_pubid: str
+    epic_key: str | None
+    client_id: str | None
+
+
+def by_key_reads(tasks: Iterable[TaskSrc], entries: Iterable[EntrySrc],
+                 intervals: Iterable[IntervalSrc]) -> list[str]:
+    """Step 5's key set, sorted: every task an entry or a REPORTED interval
+    names that step 2 did not return, plus every step-2 task the torn-read rule
+    would fire on (a reported interval with ``task_version >=`` the task's
+    read version that entered at or after its ``open_since``): that task has
+    moved since step 2, and on DynamoDB step 2 may even have read a stale GSI1
+    copy of it. Re-reading it consistently lets ``build``'s higher-version
+    rule pick the current row, so its closed interval is kept and its open
+    slice starts where it really does. Shared, so both backends read (and
+    count toward the budget) exactly the same keys."""
+    by_task: dict[str, TaskSrc] = {}
+    for t in tasks:  # a GSI read mid-move can name a task twice: newest wins
+        cur = by_task.get(t.task_pubid)
+        if cur is None or t.version > cur.version:
+            by_task[t.task_pubid] = t
+    reported = [iv for iv in intervals if iv.status in REPORTED_STATUSES]
+    keys = {x.task_pubid for x in (*entries, *reported)
+            if x.task_pubid not in by_task}
+    for iv in reported:
+        t = by_task.get(iv.task_pubid)
+        if (t is not None and t.open_since is not None
+                and iv.task_version >= t.version
+                and iv.entered_at >= t.open_since):
+            keys.add(iv.task_pubid)
+    return sorted(keys)
+
+
 def entry_lookback() -> timedelta:
     """How far before ``start`` entries are read: the running-timer cap
-    (``TIMER_MAX_HOURS``), but never less than ``MIN_ENTRY_LOOKBACK``."""
+    (``TIMER_MAX_HOURS``), but never less than ``MIN_ENTRY_LOOKBACK``. Since
+    ``timer_max`` is clamped to ``MAX_ENTRY_SPAN`` this is that floor."""
     return max(T.timer_max(), MIN_ENTRY_LOOKBACK)
 
 
@@ -204,9 +288,10 @@ class Budget:
             raise ReportTooLarge(
                 f"This report would read more than {self.cap} epics, tasks, "
                 "time entries and status intervals. Narrow the date range or "
-                "report on fewer projects; every report reads all of a "
-                "project's tasks, so a project with that many tasks cannot be "
-                "reported on in one call.")
+                "report on fewer projects; a time-in-status report reads "
+                "every open (not finished) task of a project, so a project "
+                "with that many open tasks can only be reported on for "
+                "tracked time.")
 
 
 def _clip(a: datetime, b: datetime, start: datetime,
@@ -224,16 +309,20 @@ def build(slug: str, *, project_client_id: str | None,
           epic_clients: dict, epic_keys: set, tasks: Iterable[TaskSrc],
           entries: Iterable[EntrySrc], intervals: Iterable[IntervalSrc],
           start: datetime, end: datetime, now: datetime,
-          include: frozenset) -> list[ReportTupleDTO]:
+          include: frozenset,
+          gone: Iterable[GoneSrc] = ()) -> list[ReportTupleDTO]:
     """The tuples for one project, sorted by ``(kind, start, end, task_pubid,
     principal_sub, status)``. ``start``/``end``/``now`` are aware UTC. Nothing
     ends after ``now``. ``tasks`` may name a task twice (a GSI read mid-move):
-    the higher version wins."""
+    the higher version wins. ``gone`` (step 6) attributes a task that has no
+    live row: its epic and client override at the delete; a live task with
+    the same id always wins."""
     by_task: dict[str, TaskSrc] = {}
     for t in tasks:
         cur = by_task.get(t.task_pubid)
         if cur is None or t.version > cur.version:
             by_task[t.task_pubid] = t
+    by_gone = {g.task_pubid: g for g in gone}
     end = min(end, now)
     out: list[ReportTupleDTO] = []
 
@@ -245,13 +334,17 @@ def build(slug: str, *, project_client_id: str | None,
         if c is None:
             return
         t = by_task.get(task_pubid)
-        epic_key = known(t.epic_key if t is not None else snapshot_epic)
+        g = by_gone.get(task_pubid) if t is None else None
+        # Attribution: the live task; else what it was at the delete; else
+        # (deleted before records existed) the interval's own epic snapshot.
+        src = t if t is not None else g
+        epic_key = known(src.epic_key if src is not None else snapshot_epic)
         out.append(ReportTupleDTO(
             project=slug, kind=kind, task_pubid=task_pubid, epic_key=epic_key,
             principal_sub=principal, status=status,
             start=c[0], end=c[1], seconds=c[2], open=is_open,
             task_exists=t is not None,
-            task_client_id=t.client_id if t is not None else None,
+            task_client_id=src.client_id if src is not None else None,
             epic_client_id=epic_clients.get(epic_key) if epic_key else None,
             project_client_id=project_client_id))
 
@@ -270,6 +363,8 @@ def build(slug: str, *, project_client_id: str | None,
                      e.started_at, stop, not is_cap)
     if KIND_STATUS in include:
         for iv in intervals:
+            if iv.status not in REPORTED_STATUSES:
+                continue  # time spent finished (or unknown) is not reported
             t = by_task.get(iv.task_pubid)
             if (t is not None and t.open_since is not None
                     and iv.task_version >= t.version
@@ -278,7 +373,7 @@ def build(slug: str, *, project_client_id: str | None,
             emit(KIND_STATUS, iv.task_pubid, iv.epic_key, None, iv.status,
                  iv.entered_at, iv.left_at, False)
         for t in by_task.values():
-            if t.open_since is not None:
+            if t.open_since is not None and t.status in REPORTED_STATUSES:
                 emit(KIND_STATUS, t.task_pubid, t.epic_key, None, t.status,
                      t.open_since, now, True)
     out.sort(key=lambda r: (r.kind, r.start, r.end, r.task_pubid,

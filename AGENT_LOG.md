@@ -11084,3 +11084,132 @@ another agent's task, so 90788b5e was worked unleased and spec-keeper completes 
 spec-keeper also posted the 6f8752fc and 3a39d3a6 decision notes as plain notes: the notes endpoint rejects `kind`.
 
 **Scope.** Code only. Not merged, not deployed.
+## 2026-11-20 — feature-runner (wave 14, storage lane C): 0a1b557d cap a finished time entry at the report lookback
+
+- **Task.** `0a1b557d-d805-4a5a-b467-afd02bc54131` (P1, blocks BILLING-5). Branch `agent/time-entry-lookback-cap-0a1b557d`,
+  worktree `/mnt/sdb4/mike/mike/source/fr-laneC/wt`, based on `main` @ `98fbcb7`.
+- **Change.** `app/storage/timers.py`: `MAX_ENTRY_SPAN` (7 days), `check_span`, called by `check_manual_times` and
+  `plan_update` (only when a time changes); `timer_max()` clamped to it. `app/storage/report.py`:
+  `MIN_ENTRY_LOOKBACK = T.MAX_ENTRY_SPAN`, and the KNOWN LIMIT note is replaced by the remaining limit. `base.py`: a
+  SPAN CAP contract bullet. No schema change, no migration, nothing reserved.
+- **Tests.** New: `test_finished_span_is_capped_at_the_report_lookback`,
+  `test_timer_cap_never_exceeds_the_finished_span_cap` (`tests/test_timers_storage.py`),
+  `test_longest_writable_entry_is_always_inside_the_lookback` (`tests/test_report_aggregation.py`), and a >7-day case in
+  `test_manual_entry_rules` (`tests/test_timers_api.py`). `test_entry_lookback_edge` now writes its over-long rows raw,
+  because the API refuses them. Both backends (`TEST_BACKENDS=postgres,dynamodb`, DynamoDB Local `-inMemory -sharedDb`
+  on 127.0.0.1, per-run database): full suite on the gate-approved diff **3540 passed, 315 skipped**; after the
+  follow-up edits and moving onto `main` @ `98fbcb7` (TIME-6 reap-timers landed, which also goes through `timer_max()`), the time/report/timer/reap files plus the single-head test **387 passed, 28 skipped**.
+- **Gates.** reviewer, security, data-reviewer, reliability-reviewer and performance-reviewer all APPROVED the first
+  diff. Their convergent P2/P3 notes were then folded in: the message is derived from the constant, the span is checked
+  only when a time changes, `timer_max` is clamped, and the report.py limit wording now matches base.py. All five then
+  re-verified the final diff: APPROVE ×5. reviewer's condition was that this entry state only facts; it now does.
+- **Live audit NOT done.** The task asks for a live read of existing rows. `GET /time-entries` serves verified humans
+  only (`guard_own_time_blueprint`), and direct AWS (DynamoDB) reads were refused for this agent by the permission
+  layer. An operator should run a read-only per-project `begins_with(TE#)` query on the production table for
+  `ended_at - started_at > 7 days` before BILLING-5 bills.
+- **Consumer surface.**
+  - `AGENTS_API.md` → "Timers and time entries (TIME-4, people only)": the `POST /projects/{slug}/time-entries` bullet
+    gains "A span over 7 days is 422; enter a longer one as several entries.", and the `GET`/`PATCH`/`DELETE` bullet
+    gains the PATCH 422 rule.
+  - `README.md` → the env-var table row `TIMER_MAX_HOURS` gains the clamp to 168.
+  - `.env.example` → the `TIMER_MAX_HOURS` line.
+  - `app/schemas.py` → the `TimeEntryCreateIn` / `TimeEntryPatchIn` docstrings, which feed OpenAPI.
+- **Follow-ups filed.** `76edf4d2` (P2), the operator audit of over-long rows. `3cad9de7` (P3), warn once per
+  configured `TIMER_MAX_HOURS` and guard overflow; four gates noted the per-call warning, and it fires only on a
+  misconfiguration production does not have. `32530642` (P3), the base.py COPY AND IMPORT bullet. `127153f2` (P3), a
+  lower `MAX_ENTRY_SPAN` to shrink the lookback, which is a product decision.
+## 2026-11-20 — feature-runner (wave 14, storage lane C): faffc225 deleted tasks keep their client (+ 9be0e876)
+
+- **Tasks.** `faffc225-1914-4076-8749-902573a4f599` (P1, blocks BILLING-5), folding in
+  `9be0e876-4f46-4414-8c6a-8d404b49e603` (`ReportTupleDTO.effective_client_id` uses the shared `clients` rule). Branch
+  `agent/deleted-task-client-faffc225`, stacked on `agent/time-entry-lookback-cap-0a1b557d`.
+- **Design.** A deleted-task record written in `delete_task`'s own transaction, not either option the task suggested.
+  The DECISIONS.md entry explains why (attribution is current state; write-time snapshots would contradict it; refusing
+  the delete fails for status time and for every timed task).
+- **Change.** `app/models.py` `DeletedTask`; migration `n9deletedtasks` (revises `m7clientmembers`); Postgres and
+  DynamoDB `delete_task` write the record; `report_tuples` step 6 reads it; `report.build(gone=...)`;
+  `keys.task_gone_sk`/`task_gone_prefix`; the DynamoDB `delete_project` rank puts `TGONE#` with the time items; and the
+  DynamoDB by-key report reads share `_rpt_batch_get`.
+- **Reserved.** namespace `migration`, value **9** (from `POST /reservations`, not read-max-plus-one).
+- **Consumer surface.**
+  - `AGENTS_API.md` → the existing paragraph "Deleting a task removes every relation edge touching it" gains the
+    sentences on a deleted task's time staying attributed to its client.
+  - `README.md` → "Key tables:" gains `deleted_tasks` (with its DynamoDB item).
+  - The `ReportTupleDTO` docstring and the base.py `delete_task` / report contract state the detached-client rule.
+- **Tests.** Both backends (`TEST_BACKENDS=postgres,dynamodb`, DynamoDB Local `-inMemory -sharedDb` on 127.0.0.1,
+  per-run database), on top of 0a1b557d at `882c4b7`: report/deleted-tasks/delete-project-resume/time-entries-schema/
+  single-head/client-cascade/clients-parity/timers-storage/audit-log/import-public-id/status-intervals-schema
+  **542 passed, 99 skipped**. Every new test ran on both backends, except three deliberate single-backend cases: the
+  alembic round trip (Postgres), and the legacy non-uuid delete and the stranded record (DynamoDB).
+- **Gates.** First round: reviewer, security and performance-reviewer APPROVE; data-reviewer and reliability-reviewer
+  CHANGES-REQUESTED. Both raised the same P1, which I had also found: DynamoDB `delete_task` 500'd on a legacy non-uuid
+  task id, because `task_gone_sk` requires a uuid. It is now guarded by `SC.is_trackable` and tested. data-reviewer's
+  second P1 is the double alembic head with lane B's `n8rates` (BILLING-2), which also revises `m7clientmembers`. It is
+  not on `main` yet, so it is an integration step; see "Merge note" below. The P2/P3s were folded in or filed. All five
+  then re-verified the final diff: APPROVE ×5.
+- **Merge note for the integrator.** Whichever of `n8rates` and `n9deletedtasks` lands second must be re-parented onto
+  the other: `down_revision`, the docstring's `Revises:` line and the rollback `alembic stamp` lines. Then re-run
+  `tests/test_migrations_single_head.py`.
+- **Follow-ups filed.** `d851eae2` (P2, gates BILLING-5: a record can name a client detached since; it also covers
+  `totals(by=client)`), `75df6bc4` (P2, backfill records from the change log), `e6d1f270` (P2, DynamoDB import keeps an
+  `epic_key` naming no epic), `7b3e3024` (P3, `deleted_tasks.client_id` index), `96fae5f1` (P3, a `gone_missing` log
+  line).
+
+## 2026-11-20 — feature-runner (wave 14, storage lane C): 061273c8 reports read only the tasks they need (BILLING-5 design)
+
+- **Task.** `061273c8-9b2b-4d77-a12c-d456dfeffa12` (P1, blocks BILLING-5). Branch `agent/report-referenced-tasks-061273c8`,
+  stacked on `agent/deleted-task-client-faffc225`.
+- **Decision.** Time in a terminal status is not reported, neither the open slice nor closed intervals. Step 2 reads
+  only non-terminal tasks, and only for a status report; every other task goes through the by-key step 5. See the
+  DECISIONS.md entry.
+- **Change.** `app/storage/report.py`: `TERMINAL_STATUSES`, the build filters, the step 2/5 text and the 422 text.
+  `postgres.py`/`dynamo.py` step 2. Contract text in `base.py` and `dto.py`. No schema change, no migration, nothing
+  reserved.
+- **Consumer surface.** No HTTP route serves report tuples yet (`AGENTS_API.md` still says "No money, time, report or
+  portal route exists yet"). Their consumer is BILLING-5, through the existing `ReportTupleDTO` docstring (it gains
+  "`status` is never a terminal one") and the base.py "report tuples (BILLING-4)" contract block (it gains the
+  task-read rule). The documentation gate found no other consumer text describing reports.
+- **Tests.** Both backends (`TEST_BACKENDS=postgres,dynamodb`, DynamoDB Local `-inMemory -sharedDb` on 127.0.0.1,
+  per-run database), on `9229e6a`: report-aggregation/deleted-tasks/client-cascade/clients-parity/
+  status-intervals-schema/timers-storage/single-head **424 passed, 77 skipped, 0 failed**. The new DynamoDB stale-GSI1
+  test ran on DynamoDB.
+- **Pre-existing failure found, not caused here.** `tests/test_client_cascade.py::test_postgres_detach_committed_after_resolution_is_the_same_422`
+  fails ×4 when `tests/test_clients_parity.py` runs before it. Reproduced identically on pristine `main` @ `98fbcb7`.
+  Each file passes alone and in the default order. Filed as `a34d905c`.
+- **Gates.** First round: reviewer, security, reliability-reviewer and performance-reviewer APPROVE; data-reviewer
+  CHANGES-REQUESTED. Its P1 was a parity break this task introduced. On DynamoDB, a stale GSI1 copy of a task that has
+  just moved into a terminal status (a partition no longer read) made the torn-read rule drop the closed interval
+  invoicing prices, while Postgres kept it. Fixed with the shared `report.by_key_reads`: step 5 re-reads by key every
+  step-2 task that moved since step 2, on both backends. Also folded in: positive `IN` on Postgres (performance);
+  terminal intervals no longer feed the by-key set (reviewer, performance); `REPORTED_STATUSES` (data); the GSI1-lag
+  test now runs step 2 (data); corrected gap and budget wording (reliability, data). All five then re-verified the
+  final diff: APPROVE ×5. performance-reviewer's and reviewer's last condition, the report.py step-2 docstring saying
+  `IN`, not `NOT IN`, was applied after their verdicts. It is docstring-only.
+- **Follow-ups filed.** `8fe06c93` (P2, HUMAN DECISION: terminal statuses can never be priced under H7, per security),
+  `9ab25b49` (P2, a task deleted after step 2 keeps its stale row; per data and reliability, and it predates this
+  task), `f0c2c3d7` (P2, overall deadline on the by-key reads), `250161ee` (P3, measure then maybe parallelise the
+  BatchGets), `b2bf1030` (P3, eventual-first by-key reads), `a34d905c` (P2, the order-dependent cascade test).
+- **Full-suite catch after commit (fixed in this commit).** The full stack run on both backends gave 3598 passed and
+  1 failed: `test_reservation_seed.py::test_dynamo_autoseed_reads_use_consistent_read[dynamodb]`. The cause was the
+  new stale-GSI1 test. It monkeypatched `_query` on the session-scoped storage INSTANCE, and undoing that leaves the
+  bound method behind as an instance attribute, which shadows later class-level patches. The test now patches the
+  class. Other tests patch other methods on the instance the same way; that is pre-existing and not changed here.
+  The test-only fix was re-verified by all five gates (see the completion note).
+
+## 2026-11-21 — feature-runner (wave 14, storage lane C): stack rebased once onto `main` @ `5cd82b1`
+
+- **What.** The lane C stack (`882c4b7` → `9229e6a` → `427d699` on `98fbcb7`) was rebased ONCE onto `main` @ `5cd82b1`
+  (BILLING-2 with migration `n8rates`, and the clear-pin change 90788b5e). New shas: `d8afe25` (0a1b557d) → `a898431`
+  (faffc225 + 9be0e876) → `6e973d7` (061273c8). One commit per task.
+- **Conflicts.** None textual. BILLING-2's rates methods and the clear-pin edits in `update_task`/`update_epic` are
+  intact, and every resolution was mechanical, so the data and reliability hunk re-checks were not triggered.
+- **Migration.** `n9deletedtasks` was re-parented onto `n8rates` in the faffc225 commit: `down_revision`, the docstring
+  `Revises:` line and the rollback `alembic stamp n8rates` line. The DECISIONS "two alembic heads" bullet now records
+  this. The chain is `m7clientmembers` → `n8rates` → `n9deletedtasks`, a single head.
+- **Tests.** Full suite on `6e973d7`, both backends (`TEST_BACKENDS=postgres,dynamodb`, DynamoDB Local `-inMemory
+  -sharedDb` on 127.0.0.1, per-run database, `--rm`, temp under /mnt/sdb4): **3723 passed, 329 skipped, 0 failed**.
+  That includes `test_migrations_single_head.py` and the n9 downgrade-then-upgrade round trip
+  (`test_deleted_tasks.py::test_migration_upgrade_downgrade_and_matches_model`).
+- **Gate.** reviewer verified the rebase: APPROVE. Nothing on `main` is reverted (the removed-line sets are identical to
+  the pre-rebase stack's), the migration chain is linear, and each commit holds one task. Its range-diff showed only
+  the migration and DECISIONS delta in the faffc225 commit.

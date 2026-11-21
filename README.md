@@ -258,7 +258,9 @@ Key tables: `projects`, `agents` (project-scoped), `epics`, `tasks` (status enum
 component, `owner`, `version`, lease, `section`, `jira_issue_key`, `jira_sync_error`), `tags`,
 `task_relations`, `commit_refs`, `counters` + `reservations` (atomic numbering), `leases` (one
 active per task), `events`, `decisions`, `chain_runs` + `chain_steps`, `idempotency_keys`,
-`jira_project_config` (per-project Jira credentials + transition cache).
+`jira_project_config` (per-project Jira credentials + transition cache), `deleted_tasks` (one
+record per deleted task — its epic key and raw client override at delete time — so billing keeps
+attributing its time to the right client; DynamoDB item `SK=TGONE#<pubid>`).
 
 ## Running the tests
 
@@ -353,7 +355,7 @@ optimistic-lock/412 contract — passes identically on both backends.
 | `LEASE_DEFAULT_TTL` | `1800` | Claimed-task lease seconds |
 | `LOCK_DEFAULT_TTL` | `900` | Default TTL (seconds) for an advisory resource lease (`POST /projects/{slug}/locks`) when the caller omits `ttl_seconds`. Deliberately shorter than `LEASE_DEFAULT_TTL`: a resource lease blocks every agent needing that resource, not just one task. |
 | `LOCK_MAX_TTL` | `3600` | Hard server-side cap on a resource lease's `ttl_seconds`. A request above it is clamped, never rejected — read the granted value back from the response. |
-| `TIMER_MAX_HOURS` | `12` | Forgotten-timer cap, in hours (H10). A running time entry older than this is closed at `started_at` + cap with `source: "cap"` by the next timer start, by stop, and by `flask reap-timers`; reads report it as capped. Read on every call; a non-positive or unparsable value falls back to `12`. |
+| `TIMER_MAX_HOURS` | `12` | Forgotten-timer cap, in hours (H10). A running time entry older than this is closed at `started_at` + cap with `source: "cap"` by the next timer start, by stop, and by `flask reap-timers`; reads report it as capped. Read on every call; a non-positive or unparsable value falls back to `12`, and a value above `168` is clamped to `168` (with a `timer_max_clamped` warning), so no entry outlasts the 7-day finished-span cap the reports' lookback relies on. |
 | `LIST_MAX_BYTES` | `3000000` | Response-side byte budget for `GET .../tasks` and `GET .../events` list pages (the response-side twin of the request-body cap, `MAX_CONTENT_LENGTH_BYTES`). Trims a page and sets `X-Has-More`/`Link` instead of ever emitting a body that would exceed the deployed Lambda's 6 MB response cap. See `AGENTS_API.md` → "Filtering" → "Paging correctly" for the header contract. |
 | `API_KEYS` | _(empty)_ | Comma-separated bearer tokens (legacy static auth). Empty ⇒ auth off (local-only). Ignored if `COGNITO_ISSUER` is set. |
 | `BILLING_GRANTOR_SUBS` | _(empty)_ | Comma-separated verified Cognito `sub`s that may grant membership role `manager` or `billing: true` on `POST /projects/{slug}/members`, on top of the `spec-admins` gate. Empty means nobody can grant money access through the API (fail closed); a global admin alone is not enough (decision H1). List human owners only, never an agent. Keep the values in gitignored config. Billing, time and report routes are never visible to a bare `spec-admins` member or an admin agent (they get the missing-project 404). See `AGENTS_API.md` → "Project membership roles and the billing permission". |

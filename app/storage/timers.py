@@ -27,7 +27,8 @@ What lives here, and why it is shared:
   one for; both adapters run the result inside the status transaction.
 * **Edits** (Q2 and the contract's EDITS rule): ``plan_update`` validates a
   PATCH against the entry as read, and ``check_manual_times`` validates a
-  hand-entered span.
+  hand-entered span. Both refuse a finished span longer than
+  ``MAX_ENTRY_SPAN`` (the report lookback floor, task 0a1b557d).
 """
 from __future__ import annotations
 
@@ -53,6 +54,19 @@ DEFAULT_TIMER_MAX_HOURS = 12
 
 #: How far into the future a hand-entered time may be (server clock skew).
 FUTURE_TOLERANCE = timedelta(seconds=60)
+
+#: Longest FINISHED span a create or an edit may write (task 0a1b557d). It is
+#: the floor of the report entry lookback (``report.MIN_ENTRY_LOOKBACK`` is
+#: this value): reports read entries by START time from ``start - lookback``,
+#: so a longer finished entry that started before the lookback would be
+#: silently undercounted. Not configurable on purpose: the lookback can only
+#: be widened, never narrowed below it. A running entry is bounded by the
+#: timer cap instead, and ``timer_max`` is clamped to this value, so every
+#: stored span fits the lookback. Existing longer rows are not touched, and an
+#: edit that leaves their times unchanged (a note) still passes.
+MAX_ENTRY_SPAN = timedelta(days=7)
+_SPAN_TEXT = (f"{MAX_ENTRY_SPAN.days} days" if MAX_ENTRY_SPAN % timedelta(days=1) == timedelta(0)
+              else f"{MAX_ENTRY_SPAN / timedelta(hours=1):g} hours")
 
 #: Fields a PATCH may set. ``task_pubid`` and ``principal_sub`` are refused
 #: with ``Conflict`` (immutable); anything else is a 422.
@@ -88,7 +102,16 @@ def timer_max() -> timedelta:
         hours = DEFAULT_TIMER_MAX_HOURS
     if not hours > 0:
         hours = DEFAULT_TIMER_MAX_HOURS
-    return timedelta(hours=hours)
+    cap = timedelta(hours=hours)
+    if cap > MAX_ENTRY_SPAN:
+        # Never above the finished-span cap (task 0a1b557d): a stop or the cap
+        # would otherwise store an entry longer than the report lookback,
+        # undercounted once the setting is lowered again.
+        _log.warning("%s", json.dumps({"timer_event": "timer_max_clamped",
+                                       "configured_hours": hours,
+                                       "max_hours": MAX_ENTRY_SPAN / timedelta(hours=1)}))
+        cap = MAX_ENTRY_SPAN
+    return cap
 
 
 def now() -> datetime:
@@ -201,9 +224,17 @@ def _as_time(v, field: str) -> datetime:
     return aware(v)
 
 
+def check_span(started: datetime, ended: datetime) -> None:
+    """A finished span may be at most ``MAX_ENTRY_SPAN`` (422 otherwise)."""
+    if ended - started > MAX_ENTRY_SPAN:
+        raise InvalidInput(f"A time entry may span at most {_SPAN_TEXT}; enter "
+                           "a longer span as several entries.")
+
+
 def check_manual_times(started_at, ended_at, at: datetime) -> tuple[datetime, datetime]:
     """A hand-entered FINISHED span: both times aware, ``ended_at >= started_at``,
-    neither beyond ``now + FUTURE_TOLERANCE`` (422 otherwise)."""
+    neither beyond ``now + FUTURE_TOLERANCE``, at most ``MAX_ENTRY_SPAN`` long
+    (422 otherwise)."""
     if ended_at is None:
         raise InvalidInput("A time entry entered by hand must have ended_at; "
                            "only a timer start creates a running entry.")
@@ -213,6 +244,7 @@ def check_manual_times(started_at, ended_at, at: datetime) -> tuple[datetime, da
         raise InvalidInput("ended_at must not be before started_at.")
     if e > at + FUTURE_TOLERANCE:
         raise InvalidInput("ended_at must not be in the future.")
+    check_span(s, e)
     return s, e
 
 
@@ -263,6 +295,8 @@ def plan_update(entry, patch: dict, at: datetime) -> dict:
             out["ended_at"] = ended
         if ended < started:
             raise InvalidInput("ended_at must not be before started_at.")
+        if started != entry.started_at or ended != entry.ended_at:
+            check_span(started, ended)  # only when a time actually changes
     if "note" in patch:
         out["note"] = clean_note(patch["note"])
     if "principal_label" in patch:
