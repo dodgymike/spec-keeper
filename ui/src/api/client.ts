@@ -229,6 +229,11 @@ export function listEpics(slug: string): Promise<Epic[]> {
   return request<Epic[]>(`/api/v1/projects/${encodeURIComponent(slug)}/epics`);
 }
 
+/** `GET /projects/{slug}/epics/{key}`: one epic (BOARDUI-9 re-reads it before changing its client). */
+export function getEpic(slug: string, key: string): Promise<Epic> {
+  return request<Epic>(`/api/v1/projects/${encodeURIComponent(slug)}/epics/${encodeURIComponent(key)}`);
+}
+
 export function listTasks(slug: string, params?: TaskListParams): Promise<Task[]> {
   return request<Task[]>(`/api/v1/projects/${encodeURIComponent(slug)}/tasks`, {
     params,
