@@ -267,11 +267,29 @@
 
 .reports__flag {
   display: inline-block;
+  /* One pill per line, never one word per line: inside the scroll region the
+     table lays out at min-content, which would otherwise wrap each word. */
+  white-space: nowrap;
   padding: 0 var(--space-2);
   border: 1px solid currentColor;
   border-radius: var(--radius-pill);
   font-size: var(--font-size-xs);
   color: var(--color-text-muted);
+}
+
+@media (min-width: 641px) {
+  .reports__flags {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+}
+
+.reports__check:has(input[aria-disabled="true"]) {
+  color: var(--color-text-muted);
+}
+
+.reports__check input[aria-disabled="true"] {
+  cursor: not-allowed;
 }
 
 .reports__flag--no_rate,

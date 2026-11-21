@@ -136,7 +136,7 @@ describe("copy helpers", () => {
 
   it("suggests only other coarse groupings", () => {
     expect(coarserGroups("task")).toBe("client, project or epic");
-    expect(coarserGroups("client")).toBe("project or epic");
+    expect(coarserGroups("client")).toBeNull();
     expect(coarserGroups("epic")).toBe("client or project");
   });
 });

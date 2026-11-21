@@ -77,7 +77,7 @@ describe("own view (no billing)", () => {
 describe("billing view", () => {
   it("shows money per currency with Intl, exact from minor units, and totals", () => {
     const html = render(<ReportResult report={billing()} scope={PROJECT} />);
-    expect(html).toContain("Everyone&#x27;s time and money");
+    expect(html).toContain("Everyone’s time and money");
     expect(html).toContain(">Amount (GBP)<");
     expect(html).toContain(">Amount (JPY)<");
     expect(html).toContain("£237.50");
@@ -111,8 +111,27 @@ describe("billing view", () => {
     });
     const html = render(<ReportResult report={r} scope={PROJECT} />);
     const order = [">Time: To do<", ">Time: In progress<", ">Time: Blocked<"].map((h) => html.indexOf(h));
+
     expect(order.every((i, n) => i > 0 && (n === 0 || i > order[n - 1]))).toBe(true);
     expect(html).not.toContain("In In progress");
+  });
+
+  it("puts money before time in each status, so a wide table scrolls time out of view, not money", () => {
+    const r = billing({
+      include: ["status", "tracked"],
+      rows: [{ client_id: "c1", label: "Acme", tracked_seconds: 60, flags: [], status_seconds: { todo: 60 }, amounts: [{ currency: "GBP", amount_minor: 100, seconds: 60, no_rate_seconds: 0 }], price_flags: [] }],
+      totals: { tracked_seconds: 60, status_seconds: { todo: 60 } },
+    });
+    const html = render(<ReportResult report={r} scope={PROJECT} />);
+    expect(html.indexOf(">Amount (GBP)<")).toBeGreaterThan(0);
+    expect(html.indexOf(">Amount (GBP)<")).toBeLessThan(html.indexOf(">Time: To do<"));
+  });
+
+  it("on UTC, the summary does not repeat the range in 'your time zone'", () => {
+    const html = render(<ReportResult report={billing()} scope={PROJECT} />);
+    // The test runs on UTC: one short "Ends ... (now)" instead of the local-time sentence.
+    expect(html).not.toContain("In your time zone");
+    expect(html).toMatch(/Ends <time dateTime="2026-11-21T12:00:00\+00:00">/);
   });
 
   it("is a table with headers, row headers and labels for the mobile cards", () => {
@@ -167,6 +186,7 @@ describe("error copy", () => {
     expect(c.title).toBe("Report too large");
     expect(c.body).toBe("The server returns a whole report or none. Shorten the range, or group by client, project or epic.");
     expect(reportErrorCopy(err("too_large"), PROJECT, "epic").body).toContain("group by client or project.");
+    expect(reportErrorCopy(err("too_large"), PROJECT, "client").body).toBe("The server returns a whole report or none. Shorten the range.");
     expect(reportErrorCopy(err("too_many_projects"), { kind: "all" }).body).toContain("at most 20");
   });
 

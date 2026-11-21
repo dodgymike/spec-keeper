@@ -456,7 +456,7 @@ helpers in `src/lib/reports.ts`; money uses `formatMinor` from `src/lib/rates.ts
   says when a UTC day starts locally ("Days are UTC calendar days. A UTC day
   starts at 4:00 PM in America/Los_Angeles."; just the first sentence on UTC).
   The summary gives the covered instants in your time zone and marks an end
-  clamped to now. Presets (This month, Last month, Last 30 days, This year, all
+  clamped to now (on UTC it says only "Ends <time> (now)", not the range again). Presets (This month, Last month, Last 30 days, This year, all
   UTC days) run the report at once. After a hand edit the page says "Settings
   changed. Run the report to update the results and the CSV." and Download CSV
   is unavailable until you run it, so the table and the CSV always match. A
@@ -464,12 +464,15 @@ helpers in `src/lib/reports.ts`; money uses `formatMinor` from `src/lib/rates.ts
   2000-01-01..2999-12-30 is refused before any request: the offending field is
   marked `aria-invalid` and gets focus. Group by: client (default), project,
   epic, task, and person with billing. "Time in each status" is
-  `aria-disabled` (still focusable, with its reason) while grouping by person.
+  `aria-disabled` (still focusable, with its reason, and muted) while grouping
+  by person.
   The dates and grouping live in the URL (`?from&to&group_by&include`), so a
   report can be linked and survives reload. Money never goes in the URL.
-- **Table.** One row per group with Tracked, a "Time: <status>" column per
-  status present (billing, when asked), an "Amount (<CUR>)" column per currency
-  (billing), and Notes. A Total row comes from the server's `totals` and
+- **Table.** One row per group with Tracked, an "Amount (<CUR>)" column per
+  currency (billing), a "Time: <status>" column per status present (billing,
+  when asked), and Notes. Money comes before time in each status, so on a wide
+  table it is the status columns that scroll out of view. Flag pills never wrap
+  mid-phrase and stack one per line. A Total row comes from the server's `totals` and
   `currency_totals`. Task rows have no title from the server, so they show
   "Task <first 8 of the id>", linked to the task (`?task=`). A deleted task has
   no link. Above 640px a wide table scrolls inside a focusable region named by
@@ -496,7 +499,7 @@ helpers in `src/lib/reports.ts`; money uses `formatMinor` from `src/lib/rates.ts
   for <slug>. The project doesn't exist, or you're not a member", with no form
   (no setting can help). Too large (422 `report_too_large`): "Report too large.
   The server returns a whole report or none", suggesting the coarser groupings
-  you are not already using. More than 20 projects sends you to a project's
+  you are not already using (just "Shorten the range" when grouped by client). More than 20 projects sends you to a project's
   own report. Rate limited (429): how long to wait, from `Retry-After` when the
   browser can read it. Deployed, it can't, because the API's CORS does not
   expose that header, so the page says "about a minute". Signed out offers a

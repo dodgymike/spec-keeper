@@ -197,8 +197,12 @@ export function utcMidnightLocalTime(now: number, locale?: string): string | nul
   return new Intl.DateTimeFormat(locale, { hour: "numeric", minute: "2-digit" }).format(midnight);
 }
 
-/** The groupings coarser than or beside `current` to suggest for a too-large report. */
-export function coarserGroups(current: GroupBy): string {
+/**
+ * The coarser groupings to suggest for a too-large report, or null when none is
+ * coarser (client is already the coarsest; project and epic are not coarser than it).
+ */
+export function coarserGroups(current: GroupBy): string | null {
+  if (current === "client") return null;
   const names = (["client", "project", "epic"] as const).filter((g) => g !== current);
   return names.length === 2 ? `${names[0]} or ${names[1]}` : `${names.slice(0, -1).join(", ")} or ${names[names.length - 1]}`;
 }

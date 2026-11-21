@@ -140,12 +140,17 @@ function ReportsView({ scope }: { scope: ReportScope }) {
         if (controller.signal.aborted) return;
         // A failure drops the previous report too: nothing from before stays on screen.
         setState({ status: "error", error, params });
-        setAnnouncement(reportErrorCopy(error, scope, applied.groupBy, notPerson).title);
       });
     return () => controller.abort();
     // `scope` is fixed for this keyed view; the copy inputs only shape the announcement.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [appliedKey, run, now]);
+
+  // The failure announcement follows the notice, including a not-a-person answer that arrives after the fetch failed.
+  const errorTitle = state.status === "error" && state.error !== null ? reportErrorCopy(state.error, scope, state.params.groupBy, notPerson).title : null;
+  useEffect(() => {
+    if (errorTitle) setAnnouncement(errorTitle);
+  }, [errorTitle]);
 
   function apply(next: ReportParams) {
     setSearchParams(searchFromParams({ ...next, status: next.status && next.groupBy !== "principal" }));
@@ -297,7 +302,7 @@ function ReportsView({ scope }: { scope: ReportScope }) {
             <button type="submit" className="reports__button reports__button--primary">
               Run report
             </button>
-            {shown && <CsvButton scope={scope} params={applied} unavailable={loading || dirty} />}
+            {shown && <CsvButton scope={scope} params={applied} unavailable={loading || dirty} loading={loading} />}
           </div>
           <p className="reports__muted" role="status">
             {dirty ? "Settings changed. Run the report to update the results and the CSV." : ""}
@@ -330,7 +335,7 @@ function ReportsView({ scope }: { scope: ReportScope }) {
 
 // --- the CSV download ------------------------------------------------------------
 
-function CsvButton({ scope, params, unavailable }: { scope: ReportScope; params: ReportParams; unavailable: boolean }) {
+function CsvButton({ scope, params, unavailable, loading }: { scope: ReportScope; params: ReportParams; unavailable: boolean; loading: boolean }) {
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
 
@@ -364,7 +369,7 @@ function CsvButton({ scope, params, unavailable }: { scope: ReportScope; params:
         type="button"
         className="reports__button"
         aria-disabled={busy || unavailable || undefined}
-        title={unavailable && !busy ? "Run the report first" : undefined}
+        title={busy ? undefined : loading ? "Report is building" : unavailable ? "Run the report first" : undefined}
         onClick={() => void download()}
       >
         {busy ? "Preparing CSV…" : "Download CSV"}
@@ -426,7 +431,10 @@ export function reportErrorCopy(error: unknown, scope: ReportScope, groupBy: Gro
   if (isReportError(error, "too_large")) {
     return {
       title: "Report too large",
-      body: `The server returns a whole report or none. Shorten the range, or group by ${coarserGroups(groupBy)}.`,
+      body: (() => {
+        const coarser = coarserGroups(groupBy);
+        return `The server returns a whole report or none. Shorten the range${coarser ? `, or group by ${coarser}` : ""}.`;
+      })(),
     };
   }
   if (isReportError(error, "invalid")) return { title: "The server refused these settings", body: "Check the dates and try again." };
@@ -527,8 +535,14 @@ function ReportSummary({ report, scope }: { report: Report; scope: ReportScope }
   return (
     <div className="reports__summary">
       <p>
-        <strong>{billing ? "Everyone's time and money" : "Your tracked time"}</strong>, {days}.
-        {report.range.start && report.range.end && (
+        <strong>{billing ? "Everyone’s time and money" : "Your tracked time"}</strong>, {days}.
+        {report.range.start && report.range.end && utcMidnightLocalTime(Date.parse(report.range.start)) === null && endsEarly && (
+          <>
+            {" "}
+            Ends <time dateTime={report.range.end}>{formatInstant(report.range.end)}</time> (now).
+          </>
+        )}
+        {report.range.start && report.range.end && utcMidnightLocalTime(Date.parse(report.range.start)) !== null && (
           <>
             {" "}
             In your time zone that&rsquo;s <time dateTime={report.range.start}>{formatInstant(report.range.start)}</time> to{" "}
@@ -615,13 +629,13 @@ export function ReportTable({ report, scope }: { report: Report; scope: ReportSc
           <tr role="row">
             <th scope="col" role="columnheader">{nameHeader}</th>
             <th scope="col" role="columnheader" className="reports__num">Tracked</th>
+            {currencies.map((c) => (
+              <th key={c} scope="col" role="columnheader" className="reports__num">{`Amount (${c})`}</th>
+            ))}
             {statuses.map((s) => (
               <th key={s} scope="col" role="columnheader" className="reports__num">
                 {statusHeader(s)}
               </th>
-            ))}
-            {currencies.map((c) => (
-              <th key={c} scope="col" role="columnheader" className="reports__num">{`Amount (${c})`}</th>
             ))}
             {showFlags && <th scope="col" role="columnheader">Notes</th>}
           </tr>
@@ -635,11 +649,6 @@ export function ReportTable({ report, scope }: { report: Report; scope: ReportSc
               <td role="cell" data-label="Tracked" className="reports__num">
                 <span className="reports__cell">{formatSeconds(row.tracked_seconds)}</span>
               </td>
-              {statuses.map((s) => (
-                <td key={s} role="cell" data-label={statusHeader(s)} className="reports__num">
-                  <span className="reports__cell">{formatSeconds(row.status_seconds?.[s] ?? 0)}</span>
-                </td>
-              ))}
               {currencies.map((c) => {
                 const a = amountIn(row.amounts, c);
                 return (
@@ -648,6 +657,11 @@ export function ReportTable({ report, scope }: { report: Report; scope: ReportSc
                   </td>
                 );
               })}
+              {statuses.map((s) => (
+                <td key={s} role="cell" data-label={statusHeader(s)} className="reports__num">
+                  <span className="reports__cell">{formatSeconds(row.status_seconds?.[s] ?? 0)}</span>
+                </td>
+              ))}
               {showFlags && (() => {
                 const flags = [...row.flags, ...(billing ? row.price_flags ?? [] : [])];
                 return (
@@ -669,11 +683,6 @@ export function ReportTable({ report, scope }: { report: Report; scope: ReportSc
             <td role="cell" data-label="Tracked" className="reports__num">
               <span className="reports__cell">{formatSeconds(report.totals.tracked_seconds)}</span>
             </td>
-            {statuses.map((s) => (
-              <td key={s} role="cell" data-label={statusHeader(s)} className="reports__num">
-                <span className="reports__cell">{formatSeconds(report.totals.status_seconds?.[s] ?? 0)}</span>
-              </td>
-            ))}
             {currencies.map((c) => {
               const a = amountIn(report.currency_totals, c);
               return (
@@ -682,6 +691,11 @@ export function ReportTable({ report, scope }: { report: Report; scope: ReportSc
                 </td>
               );
             })}
+            {statuses.map((s) => (
+              <td key={s} role="cell" data-label={statusHeader(s)} className="reports__num">
+                <span className="reports__cell">{formatSeconds(report.totals.status_seconds?.[s] ?? 0)}</span>
+              </td>
+            ))}
             {showFlags && <td role="cell" data-label="" className="reports__cell--none" />}
           </tr>
         </tfoot>
