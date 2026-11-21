@@ -11842,3 +11842,34 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
   "`client=<client public_id>` (BOARDUI-9) shows only tasks whose **effective** client is that client…", and a
   paragraph "Clients on the board (BOARDUI-9)…" before "Your timer on the board". The CLIENT-8 bullet under "### Project
   detail view" now points there.
+
+## 2026-11-21 — deep-diver: CC_PLUGIN_DEEPDIVE (Claude Code plugin + per-task agent metrics), epic CCPLUGIN filed
+
+**What.** A design-only deep-dive, `CC_PLUGIN_DEEPDIVE.md`, for a Claude Code plugin that does three things:
+- it wraps the Spec Server API;
+- it binds a session or subagent to a task through its own CLI and a PostToolUse binder;
+- it posts one cumulative, idempotent agent-run summary per agent context and task.
+
+The summary reuses and extends the TELEM contract (BOARDS_DEEPDIVE.md section 9) as agent-run v1. It does not
+create a second contract. Nothing is implemented.
+
+**Evidence gathered.**
+- **Manual `kind=model` notes.** A sample of 996 notes held 165 `kind=model` notes, and only 8 of those carried
+  numbers.
+- **Transcript usage.** The usage is repeated per content block: 355 assistant rows carry 218 unique message ids.
+- **Human prompts.** They can be told apart by `origin.kind`.
+- **Subagent usage.** It exists only in the subagent transcripts, under `<session>/subagents/`.
+- **The agent-bus plugin.** It was read without changes. Its packaging and hook lessons are reused; it contains no
+  telemetry.
+
+**Backlog.** spec-keeper filed epic CCPLUGIN `b78a842a` with 22 tasks and 35 relations, and added notes to TELEM-1,
+TELEM-2 and TELEM-3. The public_ids are in the deep-dive, section 10.
+- CCPLUGIN-2, 3 and 4 are `todo`.
+- The other tasks are `blocked`: either on human decisions H-P1 to H-P11 (CCPLUGIN-1) or on dependencies.
+
+**Chain.** This is a docs-only design artefact with no code change, so implementer, test-engineer, reviewer and
+security were not run. The design is reviewed through CCPLUGIN-1 and CCPLUGIN-20. Branch `docs/cc-plugin-deepdive`
+is not merged.
+
+**Consumer surface.** None yet. This change is design only, and CCPLUGIN-22 owns the AGENTS_API.md and README
+recipes.
