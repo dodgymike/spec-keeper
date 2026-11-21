@@ -1060,16 +1060,21 @@ class StorageBackend(Protocol):
     #   at``, ties broken by the newest ``(created_at, public_id)``; the first
     #   scope that has one wins, even with amount 0. ``None`` means no rate
     #   anywhere in the chain: 0 for ``status:<s>`` and ``agent`` (off by
-    #   default, H7/H8); what an unpriced ``tracked`` slice means is
-    #   BILLING-5's call. The caller passes the chain it wants priced (from a
+    #   default, H7/H8); an unpriced ``tracked`` slice is 0 and flagged
+    #   ``no_rate`` (BILLING-5, ``app/billing.py``). The caller passes the chain it wants priced (from a
     #   ``ReportTupleDTO``: task, epic, effective client). A ``client_id``
     #   that is not attached to the project is ``InvalidInput``
     #   (``rates.RATE_CLIENT_NOT_ATTACHED``), so this project's billing never
     #   reads another client's rates; nothing checks that the epic/task still
     #   exists (a deleted task's rate still prices its time). The first hit
     #   wins even when its currency is not the priced work's client's (a task
-    #   whose client differs from the project's): pricing must re-check the
-    #   currency, and whether to fall through is an open H7 question.
+    #   whose client differs from the project's). Decided 2026-11-21
+    #   (3a39d3a6): pricing SKIPS a rate in another currency and goes on up
+    #   the chain. So pricing does not call this method: the reports route
+    #   (BILLING-5) reads ``list_rates`` once per project and resolves in
+    #   memory with ``billing.resolve``, which applies the skip. A tuple whose
+    #   ``epic_key`` is ``None`` (no epic, or a key naming no epic) gets no
+    #   epic rate.
     # * Rates of a deleted project go with it on both backends (Postgres
     #   CASCADE; DynamoDB ``RATE#`` in the partition sweep, before ``AUDIT#``).
     #   Their audit entries make the project's delete need a human with

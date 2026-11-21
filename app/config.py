@@ -305,7 +305,9 @@ class Config:
     # one report can read up to 20,000 items. Applies to every caller, global
     # admins included. Off whenever API_RATELIMIT_TABLE is unset.
     REPORT_RATELIMIT_MAX = int(os.environ.get("REPORT_RATELIMIT_MAX", "30"))
-    REPORT_RATELIMIT_WINDOW_S = int(os.environ.get("REPORT_RATELIMIT_WINDOW_S", "60"))
+    # Clamped to >= 1: a 0 window would divide by zero inside the fail-open
+    # limiter and silently disable it (security gate P2-3).
+    REPORT_RATELIMIT_WINDOW_S = max(1, int(os.environ.get("REPORT_RATELIMIT_WINDOW_S", "60")))
 
     # --- Origin lock (SEC-EDGE-1) --------------------------------------------
     # The raw API Gateway execute-api hostname bypasses Cloudflare's WAF/rate

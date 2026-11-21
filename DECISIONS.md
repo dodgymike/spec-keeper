@@ -4529,12 +4529,19 @@ Sharpens `BOARDS_DEEPDIVE.md` §8.2.
   the project now, or that has no client (`unattributed`: never billed, shown under or re-cascaded to a client). This
   is the interim reading of the pending human decision d851eae2. Terminal-status time is never reported, so never
   priced: built to the pending decision 8fe06c93, which BILLING-4/061273c8 already implement.
-- **Limits, never a truncated report.** The shared `report.Budget` (20,000 source items, one per request), 10,000
-  rows, 50 projects and a 4.5 MB body (`billing.MAX_RESPONSE_BYTES`, under the 6 MB Lambda cap with room for the
-  escaped API Gateway envelope) all give `422 code=report_too_large`; a dedicated handler keeps the string `code`.
-  A per-person `report#` rate limit (`REPORT_RATELIMIT_MAX`/`_WINDOW_S`, default 30/60 s) on the SEC-DOS-2 store,
-  fail-open, no admin exemption. Projects of a cross-project report are read one after another, not in a thread
-  pool: simpler, and the shared budget bounds the work either way.
+- **Limits, never a truncated report.** The shared `report.Budget` (20,000 source items, one per request; the
+  route also charges it every row of its own reads: clients, epics, rates, members), 10,000 rows, 20 projects
+  (counted on the membership list before any per-project read), a 5.8 MB ENVELOPE (`billing.envelope_bytes`: the
+  body measured as an ASCII-escaped JSON string, because Lambda embeds it as one and a quote-heavy label doubles;
+  reliability-reviewer and performance-reviewer showed a 4.5 MB raw-body cap reaching an 8.7 MB envelope, a Lambda
+  5xx) and a 10 s wall-clock deadline (checked between projects and before pricing and the dump, so the 15 s Lambda
+  timeout's code-less 5xx is not the failure mode) all give `422 code=report_too_large`; a dedicated handler keeps
+  the string `code`. A per-person `report#` rate limit (`REPORT_RATELIMIT_MAX`/`_WINDOW_S`, default 30/60 s,
+  window clamped to >= 1) on the SEC-DOS-2 store, fail-open, no admin exemption. Projects of a cross-project report
+  are read one after another, not in a thread pool: at ~0.29 vCPU the botocore client CPU, not network wait,
+  dominates (performance-reviewer), so a pool buys little. A project deleted mid-request is left out of
+  `projects`. Money is summed as integer `seconds x minor-per-hour` and divided by 3600 only in the one rounding
+  (31 % less pricing CPU, identical output).
 - **`include=agent` is 422.** H8 sets the agent rate to 0 and there is no agent time source yet (TELEM); a column
   that is always 0 would read as "no agent work".
 - **CSV is rendered from the dumped JSON**, so it can hold no key the money strip removed; text cells starting with

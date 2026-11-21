@@ -11,8 +11,8 @@ Flask, no storage calls, no permission checks: the route
 Rules (human decisions H6, H7, H8 and 3a39d3a6; DECISIONS.md, BILLING-5 entry):
 
 * **Integer minor units, one currency per client (H6).** Money is exact while it
-  is summed: ``seconds * amount_minor_per_hour / 3600`` as a ``Fraction``, never
-  a float. Each output row is rounded half-even ONCE per currency
+  is summed: integer ``seconds * amount_minor_per_hour``, divided by 3600 only
+  in the one rounding (a ``Fraction``), never a float. Each output row is rounded half-even ONCE per currency
   (``round_half_even``); every total is rounded once from the EXACT sum of the
   slices, never by adding rounded rows, so the rows of a currency may add up to
   a total that differs from its ``currency_totals`` entry by a few minor units.
@@ -73,13 +73,20 @@ GROUP_BY = (GROUP_CLIENT, GROUP_PROJECT, GROUP_EPIC, GROUP_TASK, GROUP_PRINCIPAL
 #: Most rows one report may return (BOARDS_DEEPDIVE.md §8.2). Past it the
 #: report is refused (422 ``report_too_large``), never truncated.
 MAX_REPORT_ROWS = 10_000
-#: Most projects one cross-project report may cover (each costs a fixed handful
-#: of reads before its time is read at all).
-MAX_REPORT_PROJECTS = 50
-#: Largest response body, in bytes: under the 6 MB Lambda response cap with
-#: room for the API Gateway envelope (the body is a JSON string inside it, so
-#: quotes and backslashes grow when escaped). Past it: 422, never a cut body.
-MAX_RESPONSE_BYTES = 4_500_000
+#: Most projects one cross-project report may cover. Each costs ~20 sequential
+#: storage round trips before its time is parsed (performance-reviewer: 50 could
+#: pass the 15 s Lambda timeout); checked on the membership list, before any
+#: per-project read.
+MAX_REPORT_PROJECTS = 20
+#: Largest ENVELOPE size, in bytes (``envelope_bytes``): the body is embedded in
+#: the Lambda response as a JSON string, so every quote, backslash and control
+#: character grows when escaped (up to 2x for a quote-heavy label). 6 MiB is
+#: the hard cap; this leaves room for headers. Past it: 422, never a cut body.
+MAX_RESPONSE_BYTES = 5_800_000
+#: Wall-clock budget of one report, in seconds, checked between projects and
+#: before pricing and the dump: past it, 422 ``report_too_large`` with a log
+#: line, rather than the 15 s Lambda timeout's code-less 5xx.
+REPORT_DEADLINE_S = 10.0
 
 #: Row flags anyone who may see the row sees.
 FLAG_PROVISIONAL = "provisional"   # has open (still running) time; it is not priced
@@ -182,7 +189,9 @@ def _kind(t: ReportTupleDTO) -> str:
 
 
 def price(ctx: ProjectContext, t: ReportTupleDTO, client_id: str):
-    """Price one CLOSED, attributed slice: ``(amount: Fraction, no_rate_seconds)``.
+    """Price one CLOSED, attributed slice: ``(amount, no_rate_seconds)``, where
+    ``amount`` is the EXACT money times 3600 (an int: seconds x minor units per
+    hour), so sums stay integer and ``_amounts`` divides once when rounding.
     The slice is split at the rate changes on its chain inside it."""
     currency = ctx.clients[client_id].currency
     chain = R.chain(task_id=t.task_pubid, epic_id=ctx.epic_ids.get(t.epic_key),
@@ -190,7 +199,7 @@ def price(ctx: ProjectContext, t: ReportTupleDTO, client_id: str):
     kind = _kind(t)
     cuts = [t.start, *ctx.rates.changes(chain, kind, t.start, t.end)]
     offsets = [min(max((c - t.start) // _SECOND, 0), t.seconds) for c in cuts] + [t.seconds]
-    amount, no_rate = Fraction(0), 0
+    amount, no_rate = 0, 0  # exact: seconds x minor-per-hour, /3600 at rounding
     for i, at in enumerate(cuts):
         secs = offsets[i + 1] - offsets[i]
         if secs <= 0:
@@ -200,7 +209,7 @@ def price(ctx: ProjectContext, t: ReportTupleDTO, client_id: str):
             if kind == R.KIND_TRACKED or skipped:
                 no_rate += secs
             continue
-        amount += Fraction(secs * rate.amount_minor_per_hour, 3600)
+        amount += secs * int(rate.amount_minor_per_hour)
     return amount, no_rate
 
 
@@ -223,7 +232,7 @@ class _Row:
         self.fields, self.label = fields_, label
         self.tracked = 0
         self.status: dict[str, int] = {}
-        self.money: dict[str, list] = {}   # currency -> [Fraction, seconds, no_rate_seconds]
+        self.money: dict[str, list] = {}   # currency -> [amount x 3600, seconds, no_rate_seconds]
         self.flags: set[str] = set()
         self.price_flags: set[str] = set()
 
@@ -286,8 +295,8 @@ def aggregate(projects, *, group_by: str, priced: bool) -> dict:
                 continue
             amount, no_rate = price(ctx, t, client_id)
             cur = ctx.clients[client_id].currency
-            for acc in (row.money.setdefault(cur, [Fraction(0), 0, 0]),
-                        tot_money.setdefault(cur, [Fraction(0), 0, 0])):
+            for acc in (row.money.setdefault(cur, [0, 0, 0]),
+                        tot_money.setdefault(cur, [0, 0, 0])):
                 acc[0] += amount
                 acc[1] += t.seconds
                 acc[2] += no_rate
@@ -314,9 +323,17 @@ def aggregate(projects, *, group_by: str, priced: bool) -> dict:
 
 def _amounts(money: dict) -> list[dict]:
     """One entry per currency, each rounded ONCE from its exact sum."""
-    return [{"currency": cur, "amount_minor": round_half_even(m[0]),
+    return [{"currency": cur, "amount_minor": round_half_even(Fraction(m[0], 3600)),
              "seconds": m[1], "no_rate_seconds": m[2]}
             for cur, m in sorted(money.items())]
+
+
+def envelope_bytes(body: bytes) -> int:
+    """The size ``body`` takes inside the Lambda response envelope, where it is a
+    JSON string: measured as an ASCII-escaped JSON string (the worst case, so it
+    does not depend on how the runtime escapes non-ASCII)."""
+    import json
+    return len(json.dumps(body.decode("utf-8")))
 
 
 # --------------------------------------------------------------------------- #

@@ -638,3 +638,128 @@ def test_declared_money_projects_need_billing_on_every_one(rapp, monkeypatch):
         assert helpers.declare_money_projects(["a"]) is True
         assert helpers.response_may_carry_money() is False  # the URL's project decides
     assert helpers.declare_money_projects(["a"]) is False  # no request: fail closed
+
+
+# --------------------------------------------------------------------------- #
+# Gate fixes (reliability F1/F2/F3, performance P1-1/P1-2, data P2-4, security P2)
+# --------------------------------------------------------------------------- #
+def test_the_size_cap_measures_the_escaped_envelope(rapp, c, h, monkeypatch):
+    """A quote-heavy label doubles inside the Lambda envelope: the cap counts
+    the ESCAPED size, so such a report is a 422, never a Lambda 5xx."""
+    slug = _project(c, h)
+    _client(rapp, slug, project=True)
+    title = '"' * 3000
+    assert c.post(f"/api/v1/projects/{slug}/epics", json={"key": "Q", "title": title},
+                  headers=h["manager"]).status_code == 201
+    _entry(rapp, slug, _task(c, h, slug, epic_key="Q"), STAFF, at(1, 9), 30)
+    url = f"/api/v1/projects/{slug}/reports?{QS}&group_by=epic"
+    raw = len(_get(c, h, "manager", url).get_data())
+    assert B.envelope_bytes(b'"' * 10) == 22  # quotes count double, plus the wrapping pair
+    monkeypatch.setattr(B, "MAX_RESPONSE_BYTES", raw + 100)  # the raw body would fit
+    r = _get(c, h, "manager", url)
+    assert r.status_code == 422 and r.get_json()["code"] == "report_too_large"
+    r = _get(c, h, "manager", url + "&format=csv")
+    assert r.status_code == 422 and r.get_json()["code"] == "report_too_large"
+
+
+def test_responses_are_not_cacheable(rapp, c, h):
+    slug = _project(c, h)
+    for fmt in ("json", "csv"):
+        r = _get(c, h, "manager", f"/api/v1/projects/{slug}/reports?{QS}&format={fmt}")
+        assert r.headers["Cache-Control"] == "private, no-store", fmt
+
+
+def test_past_the_deadline_is_422_report_too_large(rapp, c, h, monkeypatch):
+    slug = _project(c, h)
+    monkeypatch.setattr(B, "REPORT_DEADLINE_S", -1.0)
+    for url in (f"/api/v1/projects/{slug}/reports?{QS}", f"/api/v1/reports?{QS}"):
+        r = _get(c, h, "staff", url)
+        assert r.status_code == 422 and r.get_json()["code"] == "report_too_large", url
+
+
+def test_too_many_memberships_is_422_before_any_project_read(rapp, c, h, monkeypatch):
+    _project(c, h)
+    _project(c, h)
+    monkeypatch.setattr(B, "MAX_REPORT_PROJECTS", 1)
+    calls = []
+    real = rapp.storage.get_membership
+    monkeypatch.setitem(vars(rapp.storage), "get_membership",
+                        lambda *a, **kw: calls.append(a) or real(*a, **kw))
+    r = _get(c, h, "staff", f"/api/v1/reports?{QS}")
+    assert r.status_code == 422 and r.get_json()["code"] == "report_too_large"
+    # Only the own-time guard's reads ran (none: /reports has no slug).
+    assert calls == []
+
+
+def test_a_project_deleted_mid_report_is_left_out(rapp, c, h, monkeypatch):
+    p1, p2 = _project(c, h), _project(c, h)
+    for slug in (p1, p2):
+        _entry(rapp, slug, _task(c, h, slug), STAFF, at(1, 9), 60)
+    real = rapp.storage.report_tuples
+
+    def gone(slug, **kw):
+        from app.storage.errors import NotFound
+        if slug == p2:
+            raise NotFound(f"Project '{slug}' not found.")
+        return real(slug, **kw)
+    monkeypatch.setitem(vars(rapp.storage), "report_tuples", gone)
+    body = _get(c, h, "staff", f"/api/v1/reports?{QS}&group_by=project").get_json()
+    assert body["projects"] == [p1]
+    assert [r_["project"] for r_ in body["rows"]] == [p1]
+    # The single-project route still answers the missing-project 404.
+    assert _get(c, h, "staff", f"/api/v1/projects/{p2}/reports?{QS}").status_code == 404
+
+
+def test_client_scope_rate_and_a_deleted_tasks_task_rate_on_the_wire(rapp, c, h):
+    slug = _project(c, h)
+    cid = _client(rapp, slug, project=True)
+    _rate_on(rapp, slug, "client", cid, 3600)              # client scope, the fallback
+    t_client = _task(c, h, slug)
+    t_gone = _task(c, h, slug)
+    _rate_on(rapp, slug, "task", t_gone, 7200)             # the task's own rate
+    _entry(rapp, slug, t_client, STAFF, at(1, 9), 60)      # 3600 at the client rate
+    _entry(rapp, slug, t_gone, STAFF, at(1, 11), 60)       # 7200 at the task rate
+    _st(rapp, "delete_task", slug, t_gone)                 # the task rate still prices it
+    body = _get(c, h, "manager", f"/api/v1/projects/{slug}/reports?{QS}&group_by=task").get_json()
+    by_task = {r_["task_id"]: r_ for r_ in body["rows"]}
+    assert by_task[t_client]["amounts"][0]["amount_minor"] == 3600
+    assert by_task[t_gone]["amounts"][0]["amount_minor"] == 7200
+    assert by_task[t_gone]["flags"] == ["deleted"]
+    assert body["currency_totals"][0]["amount_minor"] == 10800
+
+
+def test_context_reads_count_toward_the_budget(rapp, c, h, monkeypatch):
+    slug = _project(c, h)
+    _client(rapp, slug, project=True)
+    pid = _pub(rapp, slug)
+    for i in range(3):
+        _rate_on(rapp, slug, "project", pid, 100 + i)
+    _entry(rapp, slug, _task(c, h, slug), STAFF, at(1, 9), 30)
+    # Tuples alone: 1 task + 1 entry + 0 epics = 2 items; clients and rates add 4.
+    monkeypatch.setattr(RP, "MAX_SOURCE_ITEMS", 4)
+    r = _get(c, h, "manager", f"/api/v1/projects/{slug}/reports?{QS}")
+    assert r.status_code == 422 and r.get_json()["code"] == "report_too_large"
+    monkeypatch.setattr(RP, "MAX_SOURCE_ITEMS", 50)
+    assert _get(c, h, "manager", f"/api/v1/projects/{slug}/reports?{QS}").status_code == 200
+
+
+def test_rate_index_matches_the_reference_rule():
+    """``RateIndex.newest`` is a third implementation of "the rate in force":
+    check it against ``rates.newest`` over generated series with ties."""
+    import random
+    from app.storage import rates as Rmod
+    rnd = random.Random(5)
+    for _ in range(200):
+        rows = []
+        for n in range(rnd.randint(0, 6)):
+            eff = at(rnd.randint(0, 4))
+            rows.append(RateDTO(public_id=f"{rnd.randint(0, 9):08d}-0000-4000-8000-{n:012d}",
+                                scope_type="project", scope_id=PROJ_ID, rate_kind="tracked",
+                                amount_minor_per_hour=n, currency="EUR", effective_from=eff,
+                                created_by_sub=MANAGER, created_at=eff + timedelta(
+                                    seconds=rnd.randint(0, 2))))
+        idx = B.RateIndex(rows)
+        for d in range(-1, 6):
+            want = Rmod.newest(rows, at(d))
+            got = idx.newest("project", PROJ_ID, "tracked", at(d))
+            assert got == want

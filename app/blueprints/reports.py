@@ -39,8 +39,9 @@ field is marked and stripped at dump time (4410e910). The CSV is rendered from
 the dumped JSON, so it can never hold a field the dump stripped.
 
 Limits: one ``report.Budget`` (20,000 source items) per request, shared by
-every project of a cross-project report; at most 10,000 rows, 50 projects and
-``billing.MAX_RESPONSE_BYTES`` of body. Past any of them: 422 ``code:
+every project of a cross-project report; at most 10,000 rows, 20 projects,
+``billing.MAX_RESPONSE_BYTES`` of escaped envelope and
+``billing.REPORT_DEADLINE_S`` of wall clock. Past any of them: 422 ``code:
 "report_too_large"``, never a partial or truncated report. Each caller may run
 ``REPORT_RATELIMIT_MAX`` reports per ``REPORT_RATELIMIT_WINDOW_S`` (429 with
 ``Retry-After``; off unless ``API_RATELIMIT_TABLE`` is set, and fails open).
@@ -117,37 +118,56 @@ def _range(args):
     return start, end
 
 
-def _context(slug: str, tuples, *, priced: bool, group_by: str) -> B.ProjectContext:
+def _context(slug: str, tuples, *, priced: bool, group_by: str, budget,
+             client_rates: dict) -> B.ProjectContext:
     """The reads pricing and labels need, after the tuples: the project, its
     clients attached NOW, its epics (rates are keyed by epic public id), its
-    rates and its attached clients' rates (priced only), and member names
-    (``group_by=principal`` only, which needs billing)."""
+    rates and its attached clients' rates (priced only; a client's rates are
+    read once per request, ``client_rates``), and member names
+    (``group_by=principal`` only, which needs billing). Every row these return
+    counts toward the request's ``budget`` too, so no read is unbounded."""
     st = current_app.storage
     proj = st.get_project(slug)
     ctx = B.ProjectContext(slug=slug, name=proj.name, public_id=proj.public_id)
     if not tuples:
         return ctx
     if priced or group_by == B.GROUP_CLIENT:
-        ctx.clients = {c.public_id: c for c in st.list_project_clients(slug)}
+        clients = st.list_project_clients(slug)
+        budget.take(len(clients), project=slug)
+        ctx.clients = {c.public_id: c for c in clients}
     if priced or group_by == B.GROUP_EPIC:
         epics = st.list_epics(slug)
+        budget.take(len(epics), project=slug)
         ctx.epic_ids = {e.key: e.public_id for e in epics}
         ctx.epic_titles = {e.key: e.title for e in epics}
     if priced:
         rows = list(st.list_rates(project=slug))
+        budget.take(len(rows), project=slug)
         used = {ctx.client_of(t) for t in tuples if not t.open} - {None}
         for cid in sorted(used):
-            rows.extend(st.list_rates(client_id=cid))
+            if cid not in client_rates:
+                client_rates[cid] = list(st.list_rates(client_id=cid))
+                budget.take(len(client_rates[cid]), project=slug)
+            rows.extend(client_rates[cid])
         ctx.rates = B.RateIndex(rows)
     if group_by == B.GROUP_PRINCIPAL:
-        ctx.member_names = {m.principal_sub: m.principal_name for m in st.list_members(slug)}
+        members = st.list_members(slug)
+        budget.take(len(members), project=slug)
+        ctx.member_names = {m.principal_sub: m.principal_name for m in members}
     return ctx
 
 
-def _run(args, slugs, *, billing: bool, sub: str, cross: bool):
+def _check_deadline(t0: float, slugs) -> None:
+    if time.monotonic() - t0 > B.REPORT_DEADLINE_S:
+        _too_large("This report took too long to build. Narrow the date range, "
+                   "group by a coarser field, or report on fewer projects.", slugs)
+
+
+def _run(args, slugs, *, billing: bool, sub: str, cross: bool, t0: float):
     """Build, dump and serialise one report over ``slugs``. ``billing`` means
-    the caller holds billing on EVERY one of them (the route checked)."""
-    t0 = time.monotonic()
+    the caller holds billing on EVERY one of them (the route checked). On the
+    cross-project route a project deleted mid-request is left out (and out of
+    ``projects``), as the membership pre-filter would have done."""
     group_by, include, fmt = args["group_by"], args["include"], args["format"]
     if not billing and (group_by == B.GROUP_PRINCIPAL or RP.KIND_STATUS in include):
         abort(403, message=_NEEDS_BILLING)
@@ -157,15 +177,26 @@ def _run(args, slugs, *, billing: bool, sub: str, cross: bool):
     start, end = _range(args)
     now = datetime.now(timezone.utc)
     budget = RP.Budget()
-    projects = []
+    projects, covered, client_rates = [], [], {}
     st = current_app.storage
     for slug in slugs:
-        tuples = st.report_tuples(
-            slug, start=start, end=end, include=include if billing else {RP.KIND_TRACKED},
-            principal_sub=None if billing else sub, now=now, budget=budget)
-        if not billing:  # belt and braces: a non-billing report is only YOUR time
-            tuples = [t for t in tuples if t.kind == RP.KIND_TRACKED and t.principal_sub == sub]
-        projects.append((_context(slug, tuples, priced=billing, group_by=group_by), tuples))
+        _check_deadline(t0, slugs)
+        try:
+            tuples = st.report_tuples(
+                slug, start=start, end=end, include=include if billing else {RP.KIND_TRACKED},
+                principal_sub=None if billing else sub, now=now, budget=budget)
+            if not billing:  # belt and braces: a non-billing report is only YOUR time
+                tuples = [t for t in tuples
+                          if t.kind == RP.KIND_TRACKED and t.principal_sub == sub]
+            ctx = _context(slug, tuples, priced=billing, group_by=group_by, budget=budget,
+                           client_rates=client_rates)
+        except NotFound:
+            if not cross:
+                raise
+            continue  # deleted since the membership read: not covered
+        projects.append((ctx, tuples))
+        covered.append(slug)
+    _check_deadline(t0, slugs)
     body = B.aggregate(projects, group_by=group_by, priced=billing)
     if len(body["rows"]) > B.MAX_REPORT_ROWS:
         _too_large(f"This report would have more than {B.MAX_REPORT_ROWS} rows. Group by "
@@ -175,26 +206,33 @@ def _run(args, slugs, *, billing: bool, sub: str, cross: bool):
         range={"from_": args["from_"], "to": args["to"], "start": start,
                "end": max(start, min(end, now))},
         generated_at=now, view="billing" if billing else "own", group_by=group_by,
-        include=sorted(include if billing else {RP.KIND_TRACKED}), projects=list(slugs),
+        include=sorted(include if billing else {RP.KIND_TRACKED}), projects=covered,
         rounding=B.ROUNDING, truncated=False)
+    _check_deadline(t0, slugs)
     dumped = ReportOut().dump(body)
     if fmt == "csv":
         data = B.to_csv(dumped, group_by).encode("utf-8")
         name = f"report-{slugs[0] if (len(slugs) == 1 and not cross) else 'all'}"
         resp_kw = {"mimetype": "text/csv", "headers": {
             "Content-Disposition":
-                f'attachment; filename="{name}-{args["from_"]}-{args["to"]}.csv"'}}
+                f'attachment; filename="{name}-{args["from_"]}-{args["to"]}.csv"',
+            "Cache-Control": "private, no-store"}}
     else:
         data = json.dumps(dumped, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-        resp_kw = {"mimetype": "application/json"}
-    if len(data) > B.MAX_RESPONSE_BYTES:
+        resp_kw = {"mimetype": "application/json",
+                   "headers": {"Cache-Control": "private, no-store"}}
+    envelope = B.envelope_bytes(data)
+    if envelope > B.MAX_RESPONSE_BYTES:
         _too_large("This report is too large to return. Group by a coarser field or "
                    "narrow the date range.", slugs)
     _log.info("%s", json.dumps({
-        "report_event": "served", "projects": len(slugs), "cross": cross,
+        "report_event": "served", "projects": len(covered), "cross": cross,
         "view": "billing" if billing else "own", "group_by": group_by,
+        "include": sorted(include if billing else {RP.KIND_TRACKED}),
+        "days": (args["to"] - args["from_"]).days + 1,
         "format": fmt, "rows": len(body["rows"]), "source_items": budget.used,
-        "bytes": len(data), "duration_ms": round((time.monotonic() - t0) * 1000)}))
+        "bytes": len(data), "envelope_bytes": envelope,
+        "duration_ms": round((time.monotonic() - t0) * 1000)}))
     return Response(data, status=200, **resp_kw)
 
 
@@ -212,9 +250,11 @@ class ProjectReport(MethodView):
     def get(self, args, slug):
         """A report on one project (JSON or CSV). With billing: everyone's time
         and money; without: your own tracked time only."""
+        t0 = time.monotonic()
         sub = own_time_sub()
         _throttle(sub)
-        return _run(args, [slug], billing=project_money_visible(slug), sub=sub, cross=False)
+        return _run(args, [slug], billing=project_money_visible(slug), sub=sub, cross=False,
+                    t0=t0)
 
 
 @blp.route("/reports")
@@ -226,21 +266,27 @@ class CrossProjectReport(MethodView):
         """A report across your projects: those you hold billing on (with money),
         or, holding billing on none, every project you are a member of (your own
         tracked time only)."""
+        t0 = time.monotonic()
         sub = own_time_sub()
         _throttle(sub)
         st = current_app.storage
+        memberships = sorted({m.project_slug for m in st.list_projects_for_principal(sub)})
+        if len(memberships) > B.MAX_REPORT_PROJECTS:  # before any per-project read
+            _too_large(f"This report would cover more than {B.MAX_REPORT_PROJECTS} projects. "
+                       "Report on one project at a time.", memberships)
         slugs = []
-        for m in st.list_projects_for_principal(sub):
-            try:  # the list may lag a removal (a GSI on DynamoDB): re-read by key
-                if st.get_membership(m.project_slug, sub) is None:
+        for slug in memberships:
+            # The list may lag a removal (a GSI on DynamoDB): re-read by key. It
+            # may also lag an ADD by about a second there; a re-run shows it.
+            try:
+                if st.get_membership(slug, sub) is None:
                     continue
             except NotFound:
                 continue  # project deleted since
-            slugs.append(m.project_slug)
-        slugs = sorted(set(slugs))
+            slugs.append(slug)
         billed = [s for s in slugs if project_money_visible(s)]
         if billed:
             if not declare_money_projects(billed):  # pragma: no cover - same cache
                 abort(503, message="Backend temporarily unavailable.")
-            return _run(args, billed, billing=True, sub=sub, cross=True)
-        return _run(args, slugs, billing=False, sub=sub, cross=True)
+            return _run(args, billed, billing=True, sub=sub, cross=True, t0=t0)
+        return _run(args, slugs, billing=False, sub=sub, cross=True, t0=t0)

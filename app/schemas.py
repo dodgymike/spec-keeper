@@ -2602,8 +2602,8 @@ class ReportOut(BillingGatedSchema):
     project is missing or you are not a human member of it (byte-identical to a
     missing project, for global admins and agents too); 422 a bad query (see
     ``ReportQuery``) or ``code: "report_too_large"`` (more than 20,000 source
-    items, more than 10,000 rows, more than 50 projects, or a body over the
-    response cap); 429 the per-person report rate limit, with ``Retry-After``;
+    items, more than 10,000 rows, more than 20 projects, an escaped body over
+    the response cap, or more than ~10 s of building); 429 the per-person report rate limit, with ``Retry-After``;
     503 the backend is unavailable."""
     range = fields.Nested(ReportRangeOut, dump_only=True)
     generated_at = fields.AwareDateTime(dump_only=True)
