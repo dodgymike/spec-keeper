@@ -4595,3 +4595,77 @@ Sharpens `BOARDS_DEEPDIVE.md` §8.2.
   judged both this and not reusing `useRateAccess` correct.
 - **Not a person.** Reports, like timers, need a `spec-humans` person; the page reads the shared timer state before
   calling a project 404 "not a member", so a person not yet switched on is told that, not that they are an agent.
+
+## 2026-11-21 — f59957e9: DynamoDB delete_project marks META `deleting` first, and every transactional child write checks it (with 9b93739f, 6c656fed, 6454bb46)
+
+Context: the DynamoDB delete is many batches, so a write that passed its own checks before or during the delete could
+land after the final sweep (or an unconditional counter `ADD` recreate a swept counter) and be inherited by a project
+re-created on the slug; a half-deleted project also stayed writable. Postgres deletes in one transaction, so a racing
+write is either deleted with it or a 404 after it. Parity is the reference: the fix makes DynamoDB answer the same.
+
+- **Marker on META, then the sweeps.** `delete_project` reads META consistently, refuses (403, c3cd9384) before
+  marking anything when audit entries exist and erasure is not allowed, then sets `deleting = <token>` with
+  `if_not_exists` pinned to the `public_id` it read (a resumed or concurrent delete keeps the first token). Each sweep
+  re-asserts the marker; each chunk re-reads META first and stops if META is gone, belongs to another `public_id`
+  (the slug was re-created after a concurrent delete finished) or lost its marker (mark again, re-sweep). The final
+  META delete is conditional on `public_id` and the marker (9b93739f; with the marker set nothing can change META, so
+  this is stronger than pinning `updated_at`).
+- **The guard is central, in `_send_txn` (`_transact_raw`'s body), not per call site.** Every Put or Update of a
+  `P#<slug>` item other than META gets a ConditionCheck on META, `attribute_exists(PK) AND attribute_not_exists
+  (deleting)`, appended AFTER the caller's actions so every index a caller classifies is unchanged; an existing META
+  action in the transaction (override check, project PATCH) gets the clause ANDed in instead (one action per item);
+  a META create and Deletes get nothing. A failed guard is `NotFound` for the project, decided before the caller's own
+  classification, so a client-naming write during a part-way delete is 404 like Postgres, never CLIENT-4's 422
+  (9b93739f). `_put` sends `P#` child items through the same guarded transaction and keeps its `ClientError`
+  contract. Per-site edits were rejected: thirty-odd call sites, and the next new writer would forget.
+- **Counters are created only by a guarded Put** (`_counter_bump`, used by the change seq, reservations and the lock
+  fence): the increment requires `attribute_exists(PK)`; an absent counter is created at 1 (or `seed + 1`, RES-SEED)
+  by `Put attribute_not_exists(PK)` in a guarded transaction, and losing that race just increments. So no counter is
+  recreated after a delete (6c656fed, 9b93739f) and a re-created slug starts every counter at 1.
+- **Audit (c3cd9384) and 6454bb46.** Once marked, no audited write can land, so a running delete is no longer stopped
+  part-way by one. An entry committed between the pre-check and the marker is seen by the first sweep; the delete then
+  removes ITS OWN marker (only before anything is deleted) and refuses. The membership-rank re-check stays as defence
+  in depth (only an adapter bypass can trigger it; the marker then stays). 6454bb46's stranded rate/audit state is
+  made detectable (META carries `deleting`), cannot grow (writes 404) and is repaired by repeating the DELETE.
+- **What a half-deleted project does.** Reads are unchanged (GET 200, slug held, create 409). Writes that create or
+  rewrite items are 404. Not guarded, by choice: timer stop (`guard=False`; anchored on the entry's version, so it
+  cannot commit after the sweep removed the entry, and it lets a person free their one running slot, H9) and the plain
+  conditional UpdateItems that require their item to exist (lease renew, lock renew/release, member role with
+  `expected`, Jira write-back, `superseded_by` clear) — none can recreate a swept item.
+- **Gate fixes (round 1).** Every gate but performance found the same two bypasses: the keyless lock acquire was a plain
+  PutItem (a fresh acquire with an existing fence counter, or any re-acquire, landed on a marked project and survived
+  into a re-created slug with its holder, note and fence) — it now rides the keyed path's transaction without the
+  idempotency record; and the Jira write-back was an UpdateItem with no condition (it upserted a typeless `TASK#`
+  stub) — it now requires the item and is a no-op when it is gone. An import's new items go as guarded
+  TransactWriteItems chunks (99 Puts, ~3.5 MB) instead of BatchWriteItem, and the deleting check runs before its epic
+  updates. `_put` maps any non-condition cancellation to 503 (a raw `ClientError` was a 500), the counter increment
+  retries `TransactionConflictException` against its own guarded create, an event emitted after the caller's write
+  committed is dropped (logged) rather than turning that write into a 404, and guard resends and exhaustion log a
+  `guard_event` JSON line (performance P2-1; the CloudWatch alarm on `TransactionConflict` is aws-infra follow-up).
+- **Contention (real AWS only).** META is now in every child transaction, and DynamoDB cancels a transaction whose
+  item is in another one in flight even when both only ConditionCheck it. A cancellation whose only failure is a
+  `TransactionConflict` on a guard is resent as is (nothing was applied), up to `_GUARD_CONFLICT_ATTEMPTS` (4) with
+  jittered backoff; then the caller's own handling applies. DynamoDB Local does not reproduce the conflict; it is
+  tested by injection. Cost: one ConditionCheck per child write; `_put`'s single PutItem becomes a two-item
+  transaction.
+- **Gate fixes (round 1, reliability).** A refused delete takes its marker back only while no delete has begun
+  deleting under it: each delete sets `deleting_begun` on META (conditional on the marker and `public_id`) before its
+  first chunk, and the take-back is conditional on its absence, so a refusal racing an allowed delete that joined the
+  same marker can never make a part-deleted project writable again (R3). A failed take-back is a 503, not the 403,
+  and any later refused delete (the pre-check included) takes back a marker with no `deleting_begun`, so a refusal
+  can never leave a project write-frozen (R1; on Postgres a refusal changes nothing). An event written after its
+  caller's write committed is best effort (dropped and logged as `guard_event: event_dropped` on a 404 or 503), so a
+  committed note never answers 5xx and is never posted twice by a retry (R2). Updates that require their item to exist
+  in the two shapes a timer close uses (`attribute_exists(PK) AND ...`, `rv = :rv`) carry no guard, so a timer switch
+  or automatic start in project B is not a 404 naming a part-deleted project A (R4).
+- **Accepted residuals.** A chunk can still delete keys of a project re-created while that chunk is being sent (up to
+  20 BatchWriteItem round trips after its META re-read; needs a concurrent delete to finish and a create in that
+  gap; reliability R6). claim-next has no wall-clock deadline of its own under META contention (reliability R5; filed,
+  with a real-AWS contention probe before deploy). A DELETE retried after a lost
+  204 response while the slug was re-created deletes the new project on both backends (a client-side precondition, as
+  security suggested, would be new API surface; filed, and the consumer doc now warns about it). A guard cannot tell a
+  re-created project from the one the writer read except where the write already pins `public_id` (overrides, project
+  PATCH); pinning it on every write is filed. A non-billing delete that refuses on its first sweep can take back a
+  marker an allowed concurrent delete adopted; that delete re-marks before its next chunk (P3, accepted). Measured load
+  (performance-reviewer, 14 days of production metrics): zero TransactionConflicts today; modelled guard conflict rate
+  ~0.2% average, 3.5-11% at concurrent peaks; cost about $0.06 a month.
