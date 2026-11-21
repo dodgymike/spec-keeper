@@ -4674,3 +4674,35 @@ Sharpens `BOARDS_DEEPDIVE.md` §8.2.
     - Count denials apart from tool errors.
     - Treat `origin.kind=human` as the only human marker.
     - Advance a saved offset only past a line that ends in `\n`, and never treat a parse made at `Stop` as final.
+## 2026-11-21 — ACCESS-6: client confinement is a storage-layer `client_scope`, forced by the server, with no route opened yet (task 0e1dd850-f6d0-4b9c-aadf-65181ef85b9f)
+
+Decided by: feature-runner, gates in AGENT_LOG.md. Implements BOARDS_DEEPDIVE §6.2-6.3 under H2/H3.
+
+- **The scope is the gate's own value.** `require_project_perm` for a client token keeps the client id it verified
+  (link + live unarchived client + current attachment) for that project, per request in `request.environ`
+  keyed by slug (never `g`, which an outer app context shares across requests; a failed gate clears its entry;
+  reliability F3/F4); `helpers.client_read_scope(slug)` returns it, or None for every non-client caller. A client with no verified scope for THAT slug is the
+  missing-project 404 (fail closed). The reader's `?client=` (CLIENT-5) is never confinement: it is applied in
+  addition, so naming another client gives `200 []`.
+- **One keyword, inside both adapters, before pagination.** `client_scope=` on `list_tasks`/`list_tasks_page`/
+  `get_task`/`list_task_notes`/`list_relations`/`list_task_status_intervals`/`list_epics`/`get_epic`/
+  `list_epic_notes`, default None = unchanged. Postgres reuses CLIENT-5's COALESCE predicate (factored into
+  `_effective_client_is`, its own aliased epic join per use) so COUNT and page agree; DynamoDB reuses the CLIENT-5
+  effective map over the whole filtered set. `get_task` does the check itself (the STATUSLOG-3 rider), and
+  `list_task_status_intervals` checks the task again by public id (architecture P1-1), so history held only by a
+  pubid is confined too; a deleted task's kept history is never shown to a client.
+- **No existence oracle.** Out of scope raises the exact NotFound a missing task/epic raises for the caller's own
+  ident, including `?epic=<out-of-scope key>`; pinned by byte-identical body and header tests on both backends.
+- **Out-of-scope epics are invisible, not just unlisted.** A visible task under one has `epic_key` null (the
+  deep-dive's "appear ungrouped"), on its status intervals too; a relation is listed only when its other end is in
+  scope (a dangling end on DynamoDB is hidden).
+- **No route is opened.** `CLIENT_ALLOWED_ENDPOINTS` is unchanged: the serializers still carry owner, lease,
+  commits, `proof_cmd`, Jira and internal notes (ACCESS-7), so these reads join the allow-list only with ACCESS-7 and
+  PORTAL-2, as the ACCESS-5 decision requires. The tests allow-list them for the test only.
+- **Not here, and needs a HUMAN decision before PORTAL-2 (security P2-4):** a task's status history from before it
+  moved to the caller's client is shown as recorded (times and statuses, no actor, epic nulled if out of scope).
+  Security reads that as conflicting with H3 ("never another client's work"). Intervals record no client, so it
+  cannot be clipped today; the options (record the effective client on each interval, or hide intervals before
+  the last client change) are filed as a follow-up. Task keys and
+  display ids are shown as they are, even when a key prefix names another client's epic; ACCESS-7 owns field
+  redaction.
