@@ -181,6 +181,11 @@
   min-width: 0;
 }
 
+/* BOARDUI-9: the Client row spans the grid when it carries the editor. */
+.task-detail__field--wide {
+  grid-column: 1 / -1;
+}
+
 .task-detail__label {
   display: block;
   font-size: var(--font-size-xs);
