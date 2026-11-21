@@ -157,6 +157,10 @@ class _RefBudgetExceeded(Exception):
 _LOCK_TXN_ATTEMPTS = 5
 #: The ``CancellationReasons`` code a failed ``ConditionExpression`` reports.
 _CCF = "ConditionalCheckFailed"
+#: The raw client override a ``TGONE#`` record carries (faffc225). Deliberately
+#: NOT ``CL.CLIENT_ATTR``: the record is history, not an override, so nothing
+#: that looks for overrides naming a client (detach, CLIENT-2) may see it.
+GONE_CLIENT_ATTR = "gone_client_id"
 #: The per-item code for "another transaction was in flight on this item".
 _TXN_CONFLICT = "TransactionConflict"
 # BOARDS-PRE-2 (data-reviewer P1): the idempotency record now rides the guarded
@@ -217,6 +221,10 @@ def _delete_project_rank(sk: str) -> int:
     # this group, never before (an orphaned running entry never repairs
     # itself; a stale sentinel does).
     if sk.startswith(K.time_entry_prefix()) or sk.startswith(K.task_running_prefix()):
+        return _TIME_RANK
+    # faffc225: deleted-task records go WITH the time entries they attribute,
+    # so a project left half-deleted never has entries without their records.
+    if sk.startswith(K.task_gone_prefix()):
         return _TIME_RANK
     return 1
 
@@ -2390,8 +2398,16 @@ class DynamoBackend:
         task mid-move). Absent keys are deleted tasks. Unprocessed keys are
         retried a bounded number of times, then the report fails closed (503)
         rather than misattribute a live task as deleted."""
-        found = []
         keys = [{"PK": K.pk(slug), "SK": K.task_sk(p)} for p in sorted(pubids)]
+        rows = self._rpt_batch_get(slug, keys, budget, self._RPT_TASK_PROJ,
+                                   self._RPT_TASK_NAMES)
+        return [self._rpt_task_src(r) for r in rows if r.get("type") == "task"]
+
+    def _rpt_batch_get(self, slug: str, keys, budget, proj: str, names: dict) -> list:
+        """ConsistentRead BatchGetItem of ``keys`` in chunks of 100; every row
+        returned counts toward ``budget``. Unprocessed keys are retried a
+        bounded number of times, then the report fails closed (503)."""
+        found = []
         for i in range(0, len(keys), 100):
             pending = keys[i:i + 100]
             for attempt in range(self._RPT_BATCH_ATTEMPTS):
@@ -2401,20 +2417,34 @@ class DynamoBackend:
                     resp = self._resource.batch_get_item(RequestItems={
                         self.table_name: {
                             "Keys": pending, "ConsistentRead": True,
-                            "ProjectionExpression": self._RPT_TASK_PROJ,
-                            "ExpressionAttributeNames": self._RPT_TASK_NAMES}})
+                            "ProjectionExpression": proj,
+                            "ExpressionAttributeNames": names}})
                 except (ClientError, BotoCoreError) as exc:  # pragma: no cover
                     raise BackendUnavailable(str(exc)) from exc
                 rows = resp.get("Responses", {}).get(self.table_name, [])
                 budget.take(len(rows), project=slug)
-                found.extend(r for r in rows if r.get("type") == "task")
+                found.extend(rows)
                 pending = (resp.get("UnprocessedKeys", {})
                            .get(self.table_name, {}).get("Keys", []))
                 if not pending:
                     break
             else:
-                raise BackendUnavailable("report: task reads were throttled; retry.")
-        return [self._rpt_task_src(r) for r in found]
+                raise BackendUnavailable("report: by-key reads were throttled; retry.")
+        return found
+
+    def _rpt_gone_by_key(self, slug: str, pid, pubids, budget) -> list:
+        """The ``TGONE#`` records of deleted tasks (faffc225), consistent, by
+        key. A record stranded from another incarnation of the slug is
+        dropped, as every other report read drops it."""
+        keys = [{"PK": K.pk(slug), "SK": K.task_gone_sk(p)} for p in sorted(pubids)]
+        rows = self._rpt_batch_get(
+            slug, keys, budget, "#t, project_public_id, task_pubid, epic_key, #c",
+            {"#t": "type", "#c": GONE_CLIENT_ATTR})
+        return [RP.GoneSrc(task_pubid=r["task_pubid"], epic_key=r.get("epic_key"),
+                           client_id=(str(r[GONE_CLIENT_ATTR])
+                                      if r.get(GONE_CLIENT_ATTR) else None))
+                for r in rows
+                if r.get("type") == "task_gone" and r.get("project_public_id") == pid]
 
     def report_tuples(self, slug: str, *, start, end, include=None,
                       principal_sub=None, now=None, budget=None) -> list:
@@ -2447,10 +2477,14 @@ class DynamoBackend:
             epic_keys.add(r["key"])
             if r.get(CL.CLIENT_ATTR):
                 epic_clients[r["key"]] = str(r[CL.CLIENT_ATTR])
-        # 2. Tasks through their GSI1 status partitions: task items only,
-        # never the notes/commits/relations that share the TASK# prefix.
+        # 2. Open-slice tasks through their NON-terminal GSI1 status
+        # partitions (status reports only): task items only, never the
+        # notes/commits/relations that share the TASK# prefix. Every other
+        # task is read by key in step 5.
         tasks = []
         for st in TaskStatus:
+            if RP.KIND_STATUS not in inc or st.value in RP.TERMINAL_STATUSES:
+                continue
             for r in bounded(
                     IndexName=K.GSI1,
                     KeyConditionExpression=Key("GSI1PK").eq(K.gsi1_status_pk(slug, st.value)),
@@ -2499,16 +2533,25 @@ class DynamoBackend:
                          for r in rows
                          if r.get("type") == "status_interval"
                          and r.get("project_public_id") == pid]
-        # 5. Tasks the reads name that GSI1 did not return: re-read by key.
+        # 5. By key, the SHARED key set (RP.by_key_reads): tasks the reads
+        # name that GSI1 did not return (finished, mid-move, created since, or
+        # a tracked-only report) and step-2 tasks that moved since step 2,
+        # whose GSI1 copy may be stale (data-reviewer P1, 061273c8).
         have = {t.task_pubid for t in tasks}
-        missing = {x.task_pubid for x in (*entries, *intervals)
-                   if x.task_pubid not in have and SC.is_trackable(x.task_pubid)}
+        missing = {p for p in RP.by_key_reads(tasks, entries, intervals)
+                   if SC.is_trackable(p)}
+        gone = []
         if missing:
             tasks.extend(self._rpt_tasks_by_key(slug, missing, budget))
+            # 6. Still missing: deleted. What each was attributed to (faffc225).
+            have = {t.task_pubid for t in tasks}
+            dead = missing - have
+            if dead:
+                gone = self._rpt_gone_by_key(slug, pid, dead, budget)
         return RP.build(slug, project_client_id=(str(meta[CL.CLIENT_ATTR])
                                                  if meta.get(CL.CLIENT_ATTR) else None),
                         epic_clients=epic_clients, epic_keys=epic_keys, tasks=tasks,
-                        entries=entries, intervals=intervals,
+                        entries=entries, intervals=intervals, gone=gone,
                         start=start, end=end, now=at, include=inc)
 
     # ----- time entries and running timers (TIME-3) --------------------- #
@@ -3770,6 +3813,22 @@ class DynamoBackend:
             # a start that lands first cancels this and the loop re-reads.
             timers = self._timer_stop_actions(slug, meta, pubid, T.now(),
                                               delete_index=True)
+            # faffc225: what the task was attributed to, in the SAME
+            # transaction, from the version-pinned read (models.DeletedTask).
+            # A legacy non-uuid public id (pre-STATUSLOG-5 data) can carry no
+            # time entry or interval (both key on a uuid), so it needs none --
+            # and task_gone_sk would refuse it.
+            gone = []
+            if SC.is_trackable(pubid):
+                rec = {"PK": K.pk(slug), "SK": K.task_gone_sk(pubid),
+                       "type": "task_gone", "project_public_id": meta.get("public_id"),
+                       "task_pubid": pubid, "deleted_at": _now_iso()}
+                if base.get("epic_key"):
+                    rec["epic_key"] = base["epic_key"]
+                if base.get(CL.CLIENT_ATTR):
+                    rec[GONE_CLIENT_ATTR] = str(base[CL.CLIENT_ATTR])
+                gone = [{"Put": {"TableName": self.table_name,
+                                 "Item": _serialize_for_txn(rec)}}]
             try:
                 self._transact_raw([
                     {"Delete": {
@@ -3783,6 +3842,7 @@ class DynamoBackend:
                     }},
                     {"Put": {"TableName": self.table_name,
                              "Item": _serialize_for_txn(change)}},
+                    *gone,
                     *interval,
                     *timers,
                 ])

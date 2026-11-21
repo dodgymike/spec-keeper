@@ -44,6 +44,7 @@ from ..models import (
     CommitRef,
     Counter,
     Decision,
+    DeletedTask,
     Epic,
     EpicNote,
     Event,
@@ -394,6 +395,12 @@ def _chain_run_dto(r: ChainRun) -> ChainRunDTO:
 # --------------------------------------------------------------------------- #
 # Adapter
 # --------------------------------------------------------------------------- #
+#: Report step 2 (061273c8): the statuses whose tasks can carry a reported
+#: open slice. A positive IN so ``ix_tasks_claim (project_id, status, ...)``
+#: serves it as index ranges (a NOT IN would filter every heap row).
+_REPORTED_TASK_STATUSES = tuple(s for s in TaskStatus if s not in TERMINAL_STATUSES)
+
+
 class PostgresBackend:
     """The reference ``StorageBackend`` over Flask-SQLAlchemy's ``db.session``."""
 
@@ -1604,6 +1611,23 @@ class PostgresBackend:
         # the interval carries the version the task died at.
         apply_status_change(task, None, source="delete", now=utcnow(),
                             project_slug=slug)
+        # faffc225: record what the task was attributed to, so the time entries
+        # and intervals that outlive it keep task ?? epic ?? project. Read under
+        # the row lock; the epic hop is pinned to the task's own project, as
+        # the report's live read pins it. One row per pubid (upsert).
+        # The epic key is a scalar subquery inside the upsert: no extra round
+        # trip (apply_status_change above already looked it up once).
+        gone_epic = (None if task.epic_id is None else
+                     sa.select(Epic.key).where(Epic.id == task.epic_id,
+                                               Epic.project_id == task.project_id)
+                     .scalar_subquery())
+        gone = {"epic_key": gone_epic, "client_id": task.client_id,
+                "deleted_at": utcnow()}
+        db.session.execute(
+            pg_insert(DeletedTask)
+            .values(project_id=project.id, task_public_id=pubid, **gone)
+            .on_conflict_do_update(constraint="uq_deleted_tasks_project_task",
+                                   set_=gone))
         db.session.delete(task)
         # Flush BEFORE record_change (data-reviewer, STATUSLOG-7): the ORM
         # cascades and the FK actions (e.g. SET NULL on a superseded
@@ -2786,9 +2810,10 @@ class PostgresBackend:
             epic_keys.add(key)
             if cid is not None:
                 epic_clients[key] = str(cid)
-        # 2. Tasks: the snapshot. The epic hop is pinned to the task's own
-        # project (models.ProjectClient).
-        tasks = [RP.TaskSrc(
+        # 2. Open-slice tasks (non-terminal; status reports only): the
+        # snapshot. The epic hop is pinned to the task's own project
+        # (models.ProjectClient). Every other task is read by key in step 5.
+        tasks = [] if RP.KIND_STATUS not in inc else [RP.TaskSrc(
             task_pubid=str(r[0]), epic_key=r[1],
             client_id=str(r[2]) if r[2] is not None else None,
             status=TaskStatus(r[3]).value,
@@ -2801,7 +2826,8 @@ class PostgresBackend:
             .outerjoin(Epic, sa.and_(Epic.id == Task.epic_id,
                                      Epic.project_id == Task.project_id))
             .outerjoin(Client, Client.id == Task.client_id)
-            .where(Task.project_id == project.id).order_by(Task.id))]
+            .where(Task.project_id == project.id,
+                   Task.status.in_(_REPORTED_TASK_STATUSES)).order_by(Task.id))]
         # 3. Entries by start time.
         entries: list = []
         if RP.KIND_TRACKED in inc:
@@ -2831,11 +2857,11 @@ class PostgresBackend:
                                     StatusInterval.left_at >= start,
                                     StatusInterval.entered_at < end)
                              .order_by(StatusInterval.left_at, StatusInterval.id))]
-        # 5. Tasks the reads name that the task read did not see (created
-        # since): re-read by key, as DynamoDB does for GSI1 misses (parity).
+        # 5. By key, the SHARED key set (RP.by_key_reads): tasks the reads
+        # name that step 2 did not see (finished, created since, or a
+        # tracked-only report) and step-2 tasks that moved since step 2.
         have = {t.task_pubid for t in tasks}
-        missing = sorted({x.task_pubid for x in (*entries, *intervals)
-                          if x.task_pubid not in have})
+        missing = RP.by_key_reads(tasks, entries, intervals)
         for i in range(0, len(missing), 100):
             tasks.extend(RP.TaskSrc(
                 task_pubid=str(r[0]), epic_key=r[1],
@@ -2853,10 +2879,25 @@ class PostgresBackend:
                 .where(Task.project_id == project.id,
                        Task.public_id.in_(missing[i:i + 100]))
                 .order_by(Task.id)))
+        # 6. Still missing: deleted. What each was attributed to (faffc225).
+        have = {t.task_pubid for t in tasks}
+        dead = [p for p in missing if p not in have]  # a moved task is in have
+        gone: dict = {}
+        for i in range(0, len(dead), 100):
+            for r in bounded(
+                    sa.select(DeletedTask.task_public_id, DeletedTask.epic_key,
+                              Client.public_id)
+                    .outerjoin(Client, Client.id == DeletedTask.client_id)
+                    .where(DeletedTask.project_id == project.id,
+                           DeletedTask.task_public_id.in_(dead[i:i + 100]))
+                    .order_by(DeletedTask.id)):
+                gone[str(r[0])] = RP.GoneSrc(
+                    task_pubid=str(r[0]), epic_key=r[1],
+                    client_id=str(r[2]) if r[2] is not None else None)
         return RP.build(slug,
                         project_client_id=str(project_client) if project_client else None,
                         epic_clients=epic_clients, epic_keys=epic_keys, tasks=tasks,
-                        entries=entries, intervals=intervals,
+                        entries=entries, intervals=intervals, gone=gone.values(),
                         start=start, end=end, now=at, include=inc)
 
     # ----- status intervals (STATUSLOG-2; contract on StorageBackend) ----

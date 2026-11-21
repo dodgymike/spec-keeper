@@ -99,6 +99,19 @@ def task_sk(pubid: str) -> str:
     return f"TASK#{pubid}"
 
 
+def task_gone_sk(pubid: str) -> str:
+    """What a DELETED task was attributed to (task faffc225):
+    ``PK=P#<slug>, SK=TGONE#<pubid>``. Deliberately NOT under ``TASK#<pubid>``,
+    so the delete's own child sweep (``task_prefix``) never removes it and no
+    ``TASK#`` reader (the detach reference check included) ever sees it."""
+    return f"TGONE#{_require_uuid(pubid)}"
+
+
+def task_gone_prefix() -> str:
+    """begins_with prefix returning a project's deleted-task records."""
+    return "TGONE#"
+
+
 def task_prefix(pubid: str) -> str:
     """begins_with prefix that returns the task item + all its children."""
     return f"TASK#{pubid}"

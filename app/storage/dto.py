@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 
 from ..models import Priority, TaskStatus
+from .clients import effective_client_id as _effective_client_id
 
 
 @dataclass(frozen=True)
@@ -286,7 +287,10 @@ class ReportTupleDTO:
     ``kind`` is ``"tracked"`` (a person's time entry; ``principal_sub`` set,
     ``status`` ``None``) or ``"status"`` (a task's time in ``status``;
     ``principal_sub`` always ``None``: time-in-status is the task's, not a
-    person's). ``start``/``end`` are aware UTC, already clipped to the report
+    person's). ``status`` is never a terminal one (``done``, ``superseded``,
+    ``cancelled``): time spent finished is not reported, open or closed
+    (``report.TERMINAL_STATUSES``, task 061273c8).
+    ``start``/``end`` are aware UTC, already clipped to the report
     range ``[start, end)``; ``seconds`` is that span in whole seconds (floored
     once per slice, never 0). One tuple per source item (time entry, closed
     interval, or the task's open interval), so later code can price each slice
@@ -305,11 +309,21 @@ class ReportTupleDTO:
     client). Resolve them against the project's live attachments before
     scoping anything by client. ``epic_key`` is ``None`` when it names no
     existing epic. ``task_exists`` is False when the task has been deleted:
+    then ``task_client_id`` and ``epic_key`` are the task's override and epic
+    AT THE DELETE (its deleted-task record, task faffc225; the epic's client
+    is still the epic's current override), so the cascade is the same one a
+    report run just before the delete would have used. The override may
+    name a client DETACHED since (it is history, not an override, and does
+    not block a detach), which a live task's override never can. Then
+    ``effective_client_id`` is that detached client: a consumer MUST NOT
+    bill it or show it on that client's portal for this project, and MUST
+    NOT re-cascade such a slice to the epic or project client either (that
+    would misbill the other way). Treat it as unattributed until a human
+    decides (``d851eae2``, gating BILLING-5). Only a task deleted
+    before those records existed has none (until ``75df6bc4`` backfills):
     then ``task_client_id`` is ``None`` and ``epic_key`` is the interval's
-    snapshot (status) or ``None`` (tracked), so ``effective_client_id`` may
-    fall back to the project's client although the task had its own.
-    BILLING-5 must not price such a slice against a client until that
-    attribution is fixed (follow-up).
+    snapshot (status) or ``None`` (tracked), and the time falls back to the
+    epic or project client.
 
     Money-adjacent (H1, ACCESS-11, H3): a tracked tuple is a person's time.
     Serve tuples only behind ``require_project_billing``, or for staff with
@@ -337,7 +351,9 @@ class ReportTupleDTO:
 
     @property
     def effective_client_id(self) -> str | None:
-        return self.task_client_id or self.epic_client_id or self.project_client_id
+        """CLIENT-4's cascade, through its ONE implementation (9be0e876)."""
+        return _effective_client_id(self.task_client_id, self.epic_client_id,
+                                   self.project_client_id)
 
 
 @dataclass(frozen=True)

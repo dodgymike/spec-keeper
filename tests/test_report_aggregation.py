@@ -14,7 +14,8 @@ import pytest
 import sqlalchemy as sa
 
 from app.extensions import db
-from app.models import Client, Epic, Project, StatusInterval, Task, TaskStatus
+from app.models import (Client, Epic, Project, StatusInterval, Task, TaskStatus,
+                        TimeEntry)
 from app.storage import keys as K
 from app.storage import report as RP
 from app.storage.dto import StatusIntervalDTO
@@ -322,14 +323,79 @@ def test_dynamo_never_scans_and_drops_stranded_items(app, world, monkeypatch):
                                                        ("tracked", 3600)]
 
 
-def test_deleted_task_tracked_time_falls_back_and_is_flagged(app, world, client):
-    a = world["a"]
+def test_deleted_task_keeps_its_epic_and_client(app, world, client):
+    """faffc225: a deleted task's time keeps task ?? epic ?? project from its
+    deleted-task record, for tracked AND status time, and the record neither
+    blocks a detach of the task's client nor changes once it is detached."""
+    a, b = world["a"], world["b"]
     _entry(app, a, S1, d(2, 9), d(2, 10))
-    assert client.delete(f"/api/v1/projects/{SLUG}/tasks/{a}").status_code in (200, 204)
+    _entry(app, b, S2, d(2, 11), d(2, 12))
+    _interval(app, b, "todo", d(3, 0), d(3, 2), version=1)
+    for t in (a, b):
+        assert client.delete(f"/api/v1/projects/{SLUG}/tasks/{t}").status_code in (200, 204)
+    rows = {(r.kind, r.task_pubid): r for r in _report(app)}
+    ra, rb = rows[("tracked", a)], rows[("tracked", b)]
+    assert (ra.task_exists, ra.epic_key, ra.task_client_id, ra.epic_client_id,
+            ra.effective_client_id, ra.seconds) == (False, "E1", None, world["c2"],
+                                                    world["c2"], 3600)
+    assert (rb.task_exists, rb.epic_key, rb.task_client_id,
+            rb.effective_client_id, rb.seconds) == (False, None, world["c3"],
+                                                    world["c3"], 3600)
+    sb = rows[("status", b)]
+    assert (sb.task_exists, sb.task_client_id, sb.effective_client_id,
+            sb.seconds) == (False, world["c3"], world["c3"], 7200)
+    # History, not an override: c3 can be detached, and the raw id stays.
+    _call(app, "detach_client", SLUG, world["c3"])
+    rb2 = next(r for r in _report(app, include={"tracked"}) if r.task_pubid == b)
+    assert rb2.task_client_id == world["c3"]
+
+
+def test_deleted_task_record_follows_the_last_delete(app, world, client):
+    """A re-import under the old id is live again (the live task wins); a
+    second delete overwrites the record with the task's state at THAT delete."""
+    b = world["b"]
+    _entry(app, b, S1, d(2, 9), d(2, 10))
+    assert client.delete(f"/api/v1/projects/{SLUG}/tasks/{b}").status_code in (200, 204)
     (r,) = _report(app, include={"tracked"})
-    assert (r.task_exists, r.epic_key, r.task_client_id, r.epic_client_id,
-            r.effective_client_id, r.seconds) == (False, None, None, None,
-                                                   world["c1"], 3600)
+    assert (r.task_exists, r.task_client_id) == (False, world["c3"])
+    doc = {"format": "spec-server-full/v1",
+           "project": {"slug": SLUG, "name": SLUG}, "epics": [],
+           "tasks": [{"public_id": b, "key": None, "title": "back", "status": "todo",
+                      "section": "backlog", "position": 1.0, "tags": [],
+                      "epic_key": "E1"}]}
+    r = client.post(f"/api/v1/projects/{SLUG}/import", json=doc)
+    assert r.status_code in (200, 201, 207) and r.get_json()["created"] == 1, r.get_json()
+    (r,) = _report(app, include={"tracked"})
+    assert (r.task_exists, r.task_client_id, r.epic_key) == (True, None, "E1")
+    assert client.delete(f"/api/v1/projects/{SLUG}/tasks/{b}").status_code in (200, 204)
+    (r,) = _report(app, include={"tracked"})
+    assert (r.task_exists, r.task_client_id, r.epic_key, r.effective_client_id) == (
+        False, None, "E1", world["c2"])
+
+
+def test_task_deleted_without_a_record_falls_back(app, world):
+    """A task deleted before deleted-task records existed (here: an entry
+    naming a task id that never had one) falls back to the project client."""
+    with app.app_context():
+        if app._backend == "postgres":
+            pid = db.session.execute(sa.select(Project.id).where(
+                Project.slug == SLUG)).scalar_one()
+            db.session.add(TimeEntry(
+                project_id=pid, task_id=None, task_public_id=DELETED,
+                principal_sub=S1, started_at=d(2, 9), ended_at=d(2, 10),
+                source="edit", version=1, created_at=d(2, 10), updated_at=d(2, 10)))
+            db.session.commit()
+        else:
+            meta = app._dynamo_table.get_item(
+                Key={"PK": K.pk(SLUG), "SK": "META"})["Item"]
+            item = app.storage._te_new_item(
+                SLUG, meta["public_id"], DELETED, S1, label=None, started_at=d(2, 9),
+                ended_at=d(2, 10), source="edit", note=None, at=d(2, 10))
+            app._dynamo_table.put_item(Item={k: v for k, v in item.items()
+                                             if v is not None})
+    (r,) = _report(app, include={"tracked"})
+    assert (r.task_exists, r.epic_key, r.task_client_id, r.effective_client_id) == (
+        False, None, None, world["c1"])
 
 
 def test_seconds_floor_once_per_slice_and_zero_slices_dropped(app, world):
@@ -341,14 +407,47 @@ def test_seconds_floor_once_per_slice_and_zero_slices_dropped(app, world):
         (S1, 1, timedelta(milliseconds=1500))]
 
 
+def _restart(app, entry_id, started_at):
+    """Move a stored entry's start back raw, past the write-side span cap (a
+    row written before task 0a1b557d, or outside the storage API)."""
+    if app._backend == "postgres":
+        with app.app_context():
+            db.session.execute(sa.update(TimeEntry).where(
+                TimeEntry.public_id == entry_id).values(started_at=started_at))
+            db.session.commit()
+        return
+    sk = K.time_entry_gsi_sk(started_at, entry_id)
+    app._dynamo_table.update_item(
+        Key={"PK": K.pk(SLUG), "SK": K.time_entry_sk(entry_id)},
+        UpdateExpression="SET started_at = :s, GSI1SK = :g, GSI2SK = :g, GSI4SK = :g",
+        ExpressionAttributeValues={":s": K.interval_ts(started_at), ":g": sk})
+
+
 def test_entry_lookback_edge(app, world):
     a = world["a"]
     edge = START - RP.entry_lookback()
-    _entry(app, a, S1, edge, START + timedelta(hours=1))
-    _entry(app, a, S2, edge - timedelta(microseconds=1), START + timedelta(hours=2))
+    e1 = _entry(app, a, S1, START - timedelta(hours=1), START + timedelta(hours=1))
+    e2 = _entry(app, a, S2, START - timedelta(hours=1), START + timedelta(hours=2))
+    _restart(app, e1.public_id, edge)
+    _restart(app, e2.public_id, edge - timedelta(microseconds=1))
     rows = _report(app, include={"tracked"})
-    # The second entry started one microsecond before the lookback: not read
-    # (the documented limit; a write-side span cap is the follow-up).
+    # Both rows are longer than the write-side cap (task 0a1b557d), so neither
+    # can be written through the API any more. The second started one
+    # microsecond before the lookback: not read (the documented limit).
+    assert [(r.principal_sub, r.seconds) for r in rows] == [(S1, 3600)]
+
+
+def test_longest_writable_entry_is_always_inside_the_lookback(app, world):
+    """Task 0a1b557d: the longest finished span a write may store, ending in
+    the range, started inside the lookback, so it is counted in full."""
+    from app.storage import timers as T
+    a = world["a"]
+    _entry(app, a, S1, START + timedelta(hours=1) - T.MAX_ENTRY_SPAN,
+           START + timedelta(hours=1))
+    with pytest.raises(InvalidInput):
+        _entry(app, a, S2, START + timedelta(hours=1) - T.MAX_ENTRY_SPAN
+               - timedelta(microseconds=1), START + timedelta(hours=1))
+    rows = _report(app, include={"tracked"})
     assert [(r.principal_sub, r.seconds) for r in rows] == [(S1, 3600)]
 
 
@@ -418,7 +517,8 @@ def test_dynamo_task_missing_from_gsi1_is_reread_by_key(app, world):
     # Simulate GSI1 lag: the task is in no status partition.
     app._dynamo_table.update_item(Key={"PK": K.pk(SLUG), "SK": K.task_sk(b)},
                                   UpdateExpression="REMOVE GSI1PK, GSI1SK")
-    (r,) = _report(app, include={"tracked"})
+    # A status report, so step 2 really runs and misses it (061273c8).
+    (r,) = [x for x in _report(app, include=RP.KINDS) if x.kind == "tracked"]
     assert (r.task_exists, r.task_client_id) == (True, world["c3"])
 
 
@@ -449,3 +549,109 @@ def test_build_keeps_intervals_when_the_task_has_no_open_slice():
                     tasks=[t], entries=[], intervals=[iv], start=START, end=END,
                     now=NOW, include=RP.KINDS)
     assert [(r.start, r.end) for r in rows] == [(d(2, 0), d(3, 0))]
+
+
+# --------------------------------------------------------------------------- #
+# 061273c8: only the tasks a report needs are read
+# --------------------------------------------------------------------------- #
+def _finish(client, task):
+    r = client.post(f"/api/v1/projects/{SLUG}/tasks/{task}/status",
+                    json={"status": "done"})
+    assert r.status_code == 200, r.get_json()
+
+
+def test_finished_tasks_are_read_only_when_named(app, world, client):
+    """A finished task with nothing in range costs no read; one that an
+    in-range entry names is read by key and attributed as before."""
+    a, b = world["a"], world["b"]
+    extra = [_task(client) for _ in range(3)]
+    for t in extra:
+        _finish(client, t)
+    _entry(app, b, S1, d(2, 9), d(2, 10))
+    _finish(client, b)
+    budget = RP.Budget()
+    rows = _report(app, budget=budget)
+    # 1 epic + 1 open task (a) + 1 entry + b read by key; never the 3 extras.
+    assert budget.used == 4
+    (r,) = [x for x in rows if x.kind == "tracked"]
+    assert (r.task_pubid, r.task_exists, r.task_client_id) == (b, True, world["c3"])
+
+
+def test_tracked_only_report_reads_no_open_task_partition(app, world):
+    a = world["a"]
+    _entry(app, a, S1, d(2, 9), d(2, 10))
+    budget = RP.Budget()
+    (r,) = _report(app, include={"tracked"}, budget=budget)
+    assert budget.used == 3          # 1 epic + 1 entry + a by key
+    assert (r.task_exists, r.epic_key, r.epic_client_id) == (True, "E1", world["c2"])
+
+
+def test_time_in_a_terminal_status_is_not_reported(app, world, client):
+    """Neither a finished task's open slice nor a closed terminal interval
+    (one closed by a later reopen) is reported; its earlier work is."""
+    a = world["a"]
+    _interval(app, a, "in_progress", d(2, 0), d(2, 4), version=1)
+    _interval(app, a, "done", d(2, 4), d(3, 0), version=2)
+    _finish(client, a)
+    _set_clock(app, a, d(4, 0))
+    rows = [(r.status, r.start, r.end, r.open) for r in _report(app, include={"status"})
+            if r.task_pubid == a]
+    assert rows == [("in_progress", d(2, 0), d(2, 4), False)]
+    assert RP.TERMINAL_STATUSES == {"done", "superseded", "cancelled"}
+
+
+def test_by_key_reads_rereads_a_task_that_moved_since_step_2():
+    """The shared step-5 key set: named tasks step 2 missed, plus a step-2
+    task the torn-read rule would fire on. With the current row the closed
+    interval is kept; with only the stale row it was lost (data-reviewer P1)."""
+    t0, t1 = d(2, 0), d(2, 4)
+    stale = RP.TaskSrc("t", None, None, "in_progress", t0, 50)
+    fresh = RP.TaskSrc("t", None, None, "done", t1, 51)
+    iv = RP.IntervalSrc("t", None, "in_progress", t0, t1, 50)
+    done_iv = RP.IntervalSrc("u", None, "done", t0, t1, 1)
+    e = RP.EntrySrc("e", "v", S1, t0, t1)
+    assert RP.by_key_reads([stale], [e], [iv, done_iv]) == ["t", "v"]
+    assert RP.by_key_reads([fresh], [], [iv]) == []
+    kw = dict(project_client_id=None, epic_clients={}, epic_keys=set(), entries=[],
+              intervals=[iv], start=START, end=END, now=NOW, include={"status"})
+    rows = RP.build("p", tasks=[stale, fresh], **kw)
+    assert [(r.status, r.start, r.end, r.open) for r in rows] == [
+        ("in_progress", t0, t1, False)]
+    rows = RP.build("p", tasks=[stale], **kw)   # without the re-read
+    assert [(r.status, r.start, r.end, r.open) for r in rows] == [
+        ("in_progress", t0, NOW, True)]
+
+
+def test_dynamo_stale_gsi1_copy_after_a_move_to_done_keeps_the_closed_slice(
+        app, world, client, monkeypatch):
+    """GSI1 still shows a task that just moved into ``done`` in its old
+    partition. The interval its move closed is reported, not an open slice
+    to now: the same answer Postgres gives (data-reviewer P1, 061273c8)."""
+    if app._backend != "dynamodb":
+        pytest.skip("DynamoDB GSI1 lag")
+    a = world["a"]
+    _finish(client, a)
+    _set_clock(app, a, d(2, 4))
+    _set_version(app, a, HISTORY + 1)
+    _interval(app, a, "in_progress", d(2, 0), d(2, 4), version=HISTORY)
+    stale = {"type": "task", "public_id": a, "status": "in_progress",
+             "epic_key": "E1", "status_entered_at": K.interval_ts(d(2, 0)),
+             "status_entered_status": "in_progress", "version": HISTORY}
+    # Patch the CLASS, never the session-scoped instance: undoing an instance
+    # patch leaves the bound method behind as an instance attribute, which
+    # then shadows every later class-level patch (test_reservation_seed).
+    cls = type(app.storage)
+    real = cls._query
+    ip = K.gsi1_status_pk(SLUG, "in_progress")
+
+    def lagging(self, **kw):
+        rows = real(self, **kw)
+        cond = kw.get("KeyConditionExpression")
+        if kw.get("IndexName") == K.GSI1 and ip in repr(getattr(cond, "_values", "")):
+            rows = [*rows, dict(stale)]
+        return rows
+
+    monkeypatch.setattr(cls, "_query", lagging)
+    rows = [(r.status, r.start, r.end, r.open, r.epic_key)
+            for r in _report(app, include={"status"}) if r.task_pubid == a]
+    assert rows == [("in_progress", d(2, 0), d(2, 4), False, "E1")]

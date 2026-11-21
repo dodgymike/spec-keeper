@@ -4428,3 +4428,101 @@ Routes over BILLING-2's storage: `GET/POST /projects/{slug}/rates` and `GET/POST
   first, as on every other guarded route.
 - **Resolution is not exposed.** BILLING-3's acceptance is list and create, so decision 3a39d3a6 (skip a rate whose
   currency does not match the priced work's client) is left to BILLING-5, which prices.
+## 2026-11-20 — 0a1b557d: a finished time entry may span at most 7 days, and the timer cap is clamped to it
+
+**Context.** `report_tuples` (BILLING-4) reads time entries by START time from `start - max(TIMER_MAX_HOURS, 7 days)`.
+A finished entry longer than that lookback which started before it was silently undercounted, and nothing bounded a
+hand-entered span or a PATCH of `started_at`.
+
+**Decision.**
+- `timers.MAX_ENTRY_SPAN = 7 days`, and `report.MIN_ENTRY_LOOKBACK` IS that constant, so they cannot drift apart. The
+  shared `check_manual_times` (create) and `plan_update` (PATCH of a finished entry) refuse a longer span with 422 on
+  both backends. `plan_update` checks only when a time actually changes, so editing the note of an older, longer row
+  (or re-sending its stored times in a whole-form PATCH) still works. Delete remains the way to fix such a row.
+- `timers.timer_max()` is clamped to `MAX_ENTRY_SPAN` (a `timer_max_clamped` warning logs the configured value).
+  Without the clamp, a stop under `TIMER_MAX_HOURS > 168` stored a span longer than 7 days, which was undercounted once
+  the setting was lowered again, and could not be corrected because the edit cap refused it (reliability-reviewer F1).
+  So the lookback is always exactly 7 days. `TIMER_MAX_HOURS` is unset in `infra/`, so production (12 h) is unchanged.
+- No CHECK constraint and no migration: a `NOT VALID` CHECK is still enforced on every UPDATE of an old row, so a
+  note-only PATCH would fail on Postgres only, which breaks parity (data-reviewer).
+- **Not done:** the live audit of existing over-long rows. The time-entry routes serve humans only and direct AWS reads
+  were refused for this agent, so it needs an operator (see the AGENT_LOG entry). Any row found stays undercounted
+  until it is split.
+## 2026-11-20 — faffc225 (+ 9be0e876): a deleted task's time keeps its client, via a record written at the delete
+
+**Context.** Time entries and status intervals outlive their task. `report_tuples` (BILLING-4) attributed a deleted
+task's time with no task override and, for tracked time, no epic, so its effective client fell back to the project's
+client although the task (or its epic) had its own. The task offered two fixes: snapshot the task/epic client on every
+entry and interval at write time, or refuse to delete a task with un-invoiced entries.
+
+**Decision: neither. A third option: one deleted-task record per task, written in `delete_task`'s own transaction.**
+- It carries the task's `epic_key` and RAW client override AT THE DELETE (Postgres `deleted_tasks`, alembic
+  `n9deletedtasks`, migration number 9 reserved from the server; DynamoDB `PK=P#<slug>, SK=TGONE#<pubid>`). The report
+  reads it (new step 6, by key, counted in the budget) only for a task with no live row. The cascade then runs as it
+  would have one instant before the delete: task override, else the epic's CURRENT override, else the project's.
+- **Why not write-time snapshots.** `ReportTupleDTO` attribution is deliberately CURRENT state, not as of the work: a
+  reassignment moves past time to the new client on a re-run. Snapshots on entries and intervals would make a deleted
+  task as-of-each-write while live tasks stay current, and a snapshot taken before a later override change would be
+  wrong at the delete. They would also need a column on two tables and a change in every entry/interval writer (start,
+  auto-start, manual create, every status transition). The record is ONE write in ONE place, and it captures exactly
+  the state the live rule last used.
+- **Why not refuse the delete.** Nothing is invoiced yet (`invoiced_at` is never set), so this would refuse deleting
+  any timed task. It does not help status time either, since every task that ever changed status has intervals. On
+  DynamoDB, "no entries exist" can only be read from an eventually consistent GSI, so the check would race a create.
+- **History, not an override.** Postgres references `clients` (never hard-deleted), NOT `project_clients`, and
+  DynamoDB stores `gone_client_id`, NOT `client_id`. So a record never blocks `detach_client`, is never cleared by it,
+  and no CLIENT-2 override check applies to it. It may therefore name a client detached since; consumers resolve the
+  raw ids against live attachments, as `ReportTupleDTO` already requires.
+- **Identity.** One record per `(project, task_public_id)`, upserted on Postgres and an unconditional Put on DynamoDB.
+  A task re-imported under its old id is live again, and the live row always wins. Deleting it again overwrites the
+  record. The DynamoDB key sits outside `TASK#<pubid>`, so the delete's own child sweep cannot remove it. Removed with
+  the project (CASCADE / partition sweep). Not exported, imported or copied, and neither are the entries and intervals
+  it attributes.
+- **By key, not id.** The record stores the epic KEY, as status-interval snapshots do. Epics can be neither deleted
+  nor re-keyed, so the key cannot come to name another epic. The DynamoDB import, unlike Postgres, can store an
+  `epic_key` naming no epic. The record copies it as the live task does: `known()` ignores it until an epic with
+  that key is created. This divergence is inherited from the import (follow-up), not introduced here.
+- **Backfill is possible, not done here.** Tasks deleted before this change have no record and still fall back
+  (epic snapshot for status intervals, else the project's client). Every task write's change-log upsert snapshot
+  carries `epic_key` and the raw `client_id` (`changelog.task_snapshot`), so a one-off backfill can rebuild a
+  record from the last upsert before each delete tombstone (follow-up, data-reviewer P2-1).
+- **Two alembic heads, resolved at the rebase (data-reviewer P1-2).** Lane B's `n8rates` (BILLING-2) also revised
+  `m7clientmembers` and landed first, so `n9deletedtasks` now revises `n8rates`: `down_revision`, the docstring's
+  `Revises:` line and the rollback `alembic stamp n8rates` line. `tests/test_migrations_single_head.py` guards it.
+- **9be0e876 folded in.** `ReportTupleDTO.effective_client_id` now calls `clients.effective_client_id`, the one
+  implementation of the cascade.
+
+## 2026-11-20 — 061273c8 (BILLING-5 design): reports read open tasks plus the tasks they name; terminal-status time is not reported
+
+**Context.** Every `report_tuples` call read ALL of a project's tasks, so the task read was the latency floor and a
+project with about 20k tasks (`MAX_SOURCE_ITEMS`) could never be reported on, whatever the range. The task asked
+whether terminal-status open intervals belong in reports, and set the target: read only the tasks that in-range
+entries and intervals reference, plus tasks with an open slice overlapping the range.
+
+**Decision.**
+- **Time in a terminal status (`done`, `superseded`, `cancelled`) is not reported: neither the open slice nor a closed
+  interval** (`report.TERMINAL_STATUSES`). Time spent finished is not work, and no rate card should price it. Dropping
+  only the OPEN slice would make a past range unstable: reopening a task months later closes its `done` interval, and
+  every re-run of the old range would then gain that whole interval. Dropping both keeps a range's answer fixed by
+  what happened in it.
+- **Step 2 reads only NON-terminal tasks, and only for a status report.** Those are exactly the tasks that can have a
+  reported open slice. They are read BEFORE the intervals, so the torn-read rule keeps its snapshot. Every other task a
+  tuple needs (finished, created since, or any task of a tracked-only report) is read by key in step 5, which already
+  existed for GSI1 misses. On a typical board most tasks are finished, so the task read now scales with open work, not
+  history.
+- **No `status_entered_at < end` filter** in step 2, although it would match the target's "overlapping the range" more
+  tightly. On DynamoDB it would be a string-compare FilterExpression on a stored clock whose format an import or older
+  writer may not match. A miss there silently drops an open slice, while an extra open task only costs a read. Both
+  backends count the same rows either way.
+- **Moved tasks are re-read (data-reviewer P1).** A step-2 task that has moved since step 2 is re-read by key in step 5
+  (`report.by_key_reads`, shared by both backends), so the current row wins. The case is a reported interval that the
+  torn-read rule would otherwise drop. Without it, a DynamoDB GSI1 copy that is stale after a move into a terminal
+  status (that partition is no longer read) dropped the closed interval invoicing prices, while Postgres kept it: a
+  parity break. Postgres takes the same re-read, so the two backends read the same keys.
+- **Known gaps (documented in report.py step 5).** A transition landing between steps 4 and 5 can leave one closed
+  slice in neither place. A finished task reopened after step 2 (or one whose reopen GSI1 has not indexed yet), with
+  nothing in range naming it, shows no open slice for that run. A re-run recovers both. Open slices are provisional.
+- An interval with a status that is not a `TaskStatus` (only a DynamoDB import could store one) is not reported either
+  (`report.REPORTED_STATUSES`), matching the Postgres enum. Postgres step 2 uses a positive `IN` of the reported
+  statuses, so `ix_tasks_claim` serves it as index ranges.
+- The 422 `ReportTooLarge` message no longer says every task is read.
