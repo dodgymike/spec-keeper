@@ -12,6 +12,7 @@ import { useAuth } from "../auth/AuthContext";
 import { LoginPage } from "../pages/LoginPage";
 import { portalBrand } from "./access";
 import { NotFound } from "./common";
+import { PortalBillingPage } from "./PortalBillingPage";
 import { PortalProjectPage } from "./PortalProjectPage";
 import { PortalProjectsPage } from "./PortalProjectsPage";
 import { PortalTaskPage } from "./PortalTaskPage";
@@ -51,6 +52,7 @@ export function PortalRoutes() {
       <Route path="/portal" element={<PortalProjectsPage />} />
       <Route path="/portal/projects/:slug" element={<PortalProjectPage />} />
       <Route path="/portal/projects/:slug/tasks/:publicId" element={<PortalTaskPage />} />
+      <Route path="/portal/projects/:slug/billing" element={<PortalBillingPage />} />
       <Route path="*" element={<NotFound />} />
     </Routes>
   );
