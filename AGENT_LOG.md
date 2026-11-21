@@ -11288,3 +11288,39 @@ files:
 - `DECISIONS.md`: 2026-11-21 BILLING-3 entry.
 
 **Scope.** Code only. Not merged, not deployed.
+## 2026-11-21 — feature-runner (wave 15): BILLING-5 reports API (task 01cc80db-531e-4674-99c5-d713ffb3ef45)
+
+- **What.** `GET /api/v1/projects/{slug}/reports` and `GET /api/v1/reports` (`app/blueprints/reports.py`), money in
+  shared code (`app/billing.py`) over `report_tuples` and `list_rates`, schemas `ReportQuery`/`ReportOut`/
+  `ReportRowOut`/`ReportAmountOut`/`ReportTotalsOut`, helper `helpers.declare_money_projects` (+ `project_money_visible`),
+  `422 code=report_too_large` handler, `REPORT_RATELIMIT_MAX`/`_WINDOW_S`. Base `main` @ `9e070b4`, no rebase.
+  Commits `7921b5b` (feature) and `a9b78d4` (gate fixes). Design in DECISIONS.md (2026-11-21, BILLING-5).
+- **Human decisions applied.** H6, H7, H8, 3a39d3a6 (other-currency rate skipped, else 0 and `no_rate`), billing
+  gating (spec-humans + manager/billing membership; others get their own tracked hours only, status and per-person
+  grouping 403), H3 (clients get the unknown-URL 404). Built to the PENDING decisions 8fe06c93 (terminal statuses never
+  priced) and d851eae2 (time under a detached client is unattributed); neither is decided here.
+- **Tests.** Full suite on `a9b78d4`, both backends (`TEST_BACKENDS=postgres,dynamodb`, DynamoDB Local `-inMemory
+  -sharedDb` on 127.0.0.1, `/tmp` exec, `.git` read-only, per-run `TEST_DATABASE_URL`, `--rm`, temp under /mnt/sdb4):
+  **3813 passed, 329 skipped, 0 failed**. New: `tests/test_reports_api.py` (90 incl. both backends);
+  `tests/test_money_isolation.py` classifies `reports` as an own-time blueprint and walks both routes.
+- **Gates (all spawned, concurrent).** Round 1 on `7921b5b`: reviewer APPROVE, security APPROVE, data-reviewer
+  APPROVE, reliability-reviewer CHANGES-REQUESTED (F1: size cap measured before envelope escaping, a quote-heavy epic
+  title gave a Lambda 5xx), performance-reviewer CHANGES-REQUESTED (P1 same size cap; P1 50 projects could pass 15 s).
+  Fixed in `a9b78d4` (escaped-envelope cap 5.8 MB, 10 s deadline, 20 projects checked on memberships before reads,
+  context reads budgeted, integer money accumulation, Cache-Control no-store, window clamp, deleted-mid-report skip,
+  base.py rates contract text). Round 2 on `a9b78d4`: **all five re-verified and APPROVE** (reviewer, security,
+  data-reviewer, reliability-reviewer, performance-reviewer). ui-reviewer not needed: no UI change.
+- **Consumer surface.** `AGENTS_API.md` → existing section "## Status keywords", new block "**Reports (BILLING-5,
+  people only).**" directly under the existing "**Timers and time entries (TIME-4, people only).**" block; existing
+  section "### Project membership roles and the billing permission", added "(A caller without it still gets their own
+  tracked time from the report routes; ...". `README.md` → "## What's included", added "- **Reports** (BILLING-5) —
+  `GET /api/v1/projects/{slug}/reports` ..."; env table rows `REPORT_RATELIMIT_MAX`, `REPORT_RATELIMIT_WINDOW_S`.
+  Every error code is in the `ReportQuery`/`ReportOut` docstrings.
+- **Follow-ups filed** (see the completion note): cap semantics (membership pre-cap vs reported projects), deadline
+  from the Lambda timeout, cross-route NotFound re-check, error-outcome log line, report alarms (aws-infra), terraform
+  wiring of REPORT_RATELIMIT_*, consistent epic/META reads or `epic_pubid` on the tuple, duplicate reads, strip-key
+  caching, HTTP tests for deleted-epic and same-instant rates, API_RATELIMIT_WINDOW_S clamp.
+- **Base moved during the run.** `main` advanced to `04aa70b` (BILLING-3 rate routes) after the gates. Per the wave
+  rules (no rebase) `main` was MERGED into the branch (`2176746`). Conflicts in `app/__init__.py`,
+  `tests/test_money_isolation.py` and `AGENTS_API.md`, each resolved as a union of both sides. The merged tree was
+  re-tested and the resolution re-verified by reviewer (see the completion note).
