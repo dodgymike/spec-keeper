@@ -3307,7 +3307,7 @@ class PostgresBackend:
         return MilestoneDTO(
             public_id=str(row.public_id), key=row.key, title=row.title,
             description=row.description, due_date=row.due_date, state=row.state,
-            version=row.version, created_at=row.created_at, updated_at=row.updated_at,
+            version=row.version, created_at=_utc(row.created_at), updated_at=_utc(row.updated_at),
             created_by_sub=row.created_by_sub, created_by_label=row.created_by_label)
 
     @staticmethod
@@ -3339,7 +3339,7 @@ class PostgresBackend:
     def create_milestone(self, slug: str, data: dict, *, actor_sub: str | None = None,
                          actor_label: str | None = None) -> MilestoneDTO:
         clean = MS.validate_new(data)
-        project = self._project(slug)
+        project = self._project(T.require_slug(slug))
         now = utcnow()
         try:
             # ON CONFLICT DO NOTHING on the unique key: zero rows back means the
@@ -3374,12 +3374,12 @@ class PostgresBackend:
         return dto
 
     def get_milestone(self, slug: str, ident: str) -> MilestoneDTO:
-        project = self._project(slug)
+        project = self._project(T.require_slug(slug))
         return self._milestone_dto(self._milestone_row(project.id, ident))
 
     def list_milestones(self, slug: str, *, state: str | None = None) -> list[MilestoneDTO]:
         MS.require_state_filter(state)
-        project = self._project(slug)
+        project = self._project(T.require_slug(slug))
         stmt = sa.select(Milestone).where(Milestone.project_id == project.id)
         if state is not None:
             stmt = stmt.where(Milestone.state == state)
@@ -3390,7 +3390,7 @@ class PostgresBackend:
                          expected_version: str | None = None) -> MilestoneDTO:
         clean = MS.validate_patch(patch)
         try:
-            project = self._project(slug)
+            project = self._project(T.require_slug(slug))
             row = self._milestone_row(project.id, ident, for_update=True)
             MS.check_version(row.version, expected_version)
             for k, v in clean.items():

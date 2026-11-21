@@ -136,6 +136,16 @@ def test_unknown_field_echo_is_bounded(app, project):
     assert len(str(ei.value)) < 450 and str(ei.value).endswith(", ....")
 
 
+@pytest.mark.parametrize("slug", ["bad slug", "a#b", "-x", "X" * 200])
+def test_a_malformed_slug_is_invalid_input_on_both_backends(app, project, slug):
+    for name, args in [("create_milestone", (slug, {"key": "M", "title": "t"})),
+                       ("get_milestone", (slug, "M1")),
+                       ("list_milestones", (slug,)),
+                       ("update_milestone", (slug, "M1", {"title": "x"}))]:
+        with pytest.raises(InvalidInput):
+            _call(app, name, *args)
+
+
 def test_a_key_that_looks_like_a_uuid_resolves_as_a_key_first(app, project):
     a = _mk(app, "A")
     b = _mk(app, a.public_id)          # a legal key equal to A's public_id
@@ -219,7 +229,7 @@ def test_update_of_unknown_milestone_or_project_is_404(app, project):
 # --------------------------------------------------------------------------- #
 # races (threads released by one barrier)
 # --------------------------------------------------------------------------- #
-N = 6
+N = 5   # within _MILESTONE_ATTEMPTS, so an unconditional race cannot 503
 
 
 def _race(app, fire):
@@ -367,3 +377,68 @@ def test_milestone_sk_shares_no_prefix_with_other_families():
         assert not ms.startswith(fam + "#") and not fam.startswith("MILESTONE"), fam
     with pytest.raises(InvalidInput):
         K.milestone_sk("a#b")
+
+
+# --------------------------------------------------------------------------- #
+# Alembic: upgrade -> downgrade -> upgrade on a FRESH database
+# --------------------------------------------------------------------------- #
+@pytest.mark.postgres_only
+def test_migration_upgrade_downgrade_and_matches_models(app, monkeypatch):
+    import os
+    import uuid
+
+    import sqlalchemy as sa
+    from alembic import command
+    from alembic.autogenerate import compare_metadata
+    from alembic.config import Config
+    from alembic.migration import MigrationContext
+    from alembic.script import ScriptDirectory
+
+    from app.extensions import db
+
+    base = sa.engine.make_url(os.environ.get("TEST_DATABASE_URL")
+                              or app.config["SQLALCHEMY_DATABASE_URI"])
+    name = f"{base.database}_mig_{uuid.uuid4().hex[:8]}"
+    admin = sa.create_engine(base.set(database="postgres"), isolation_level="AUTOCOMMIT")
+    try:
+        with admin.connect() as c:
+            c.execute(sa.text(f'CREATE DATABASE "{name}"'))
+    except Exception as exc:  # noqa: BLE001
+        pytest.skip(f"cannot create a scratch database: {exc}")
+    url = base.set(database=name)
+    try:
+        from app.config import Config as AppConfig
+        monkeypatch.setattr(AppConfig, "SQLALCHEMY_DATABASE_URI",
+                            url.render_as_string(hide_password=False))
+        monkeypatch.setenv("STORAGE_BACKEND", "postgres")
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        cfg = Config()
+        cfg.set_main_option("script_location", os.path.join(root, "migrations"))
+        script = ScriptDirectory.from_config(cfg)
+        below = script.get_revision("o11milestones").down_revision
+
+        command.upgrade(cfg, "head")
+        eng = sa.create_engine(url)
+        assert "milestones" in sa.inspect(eng).get_table_names()
+        with eng.connect() as conn:
+            diffs = compare_metadata(
+                MigrationContext.configure(conn, opts={"compare_server_default": True}),
+                db.metadata)
+        assert [d for d in diffs if "milestone" in repr(d)] == []
+        q = sa.text("SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+                    "WHERE conrelid = 'milestones'::regclass")
+        with eng.connect() as conn:
+            migrated = sorted(r[0] for r in conn.execute(q).all())
+        with app.app_context():
+            fixture = sorted(r[0] for r in db.session.execute(q).all())
+        assert migrated == fixture and len(migrated) >= 6
+
+        command.downgrade(cfg, below)
+        assert "milestones" not in sa.inspect(eng).get_table_names()
+        command.upgrade(cfg, "head")
+        assert "milestones" in sa.inspect(eng).get_table_names()
+        eng.dispose()
+    finally:
+        with admin.connect() as c:
+            c.execute(sa.text(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)'))
+        admin.dispose()
