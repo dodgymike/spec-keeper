@@ -261,8 +261,10 @@ modal. URL params:
   project. The server filters (`GET /projects/{slug}/tasks?client=`), so the
   `epic` and `q` filters apply on top. Any reader may use it. The "Client"
   select (with "All clients") appears when the project has attached clients or
-  a `client` is set. A value that is not a lower-case uuid is dropped from the
-  URL and never sent; one the list does not have shows as "Unknown client".
+  a `client` is set, and a hint above the board says "Tasks for <client>,
+  including those inheriting it from their epic or the project." A value that
+  is not a lower-case uuid is dropped from the URL and never sent; one the list
+  does not have shows as "Unknown client".
 
 A writer (`spec-writers` or `spec-admins`, or anyone when auth is off) moves a
 card with its "Move to…" button or by dragging it to another column (native
@@ -309,31 +311,44 @@ Clients on the board (BOARDUI-9). Setting, changing or clearing which client
 work is for needs billing on the project (a `manager`, or a member with
 `billing: true`, in `spec-humans`); see `AGENTS_API.md` → "Clients and project
 attachments". The board asks once per project with the BILLING-7 probe
-(`useRateAccess`). Only a caller who holds billing **and** may write sees the
-editing controls: a collapsed "Client settings" panel above the board, with the
-project's and every epic's client and where it comes from, and a "Change
-client" button in the task modal's Client row. Everyone else sees clients
+(`useRateAccess`), and only for a caller who may write (a reader is never
+probed). Only a caller who holds billing **and** may write sees the editing
+controls: a collapsed "Client settings · Project: <client>" panel above the
+board, with the project's and every epic's client and where it comes from, and
+a "Change client" button in the task modal's Client row (which then spans the
+modal's width). Everyone else sees clients
 read-only, as on the project page. Hiding the controls is cosmetic: the server
 refuses every one of these writes without billing.
-- Change client → a select with "Inherit (<client>)" (on the project, "No
+- Change client → a select with "Inherit: <client>" (on the project, "No
   client") and the attached clients that are not archived. The current
   override stays listed even if it is archived or detached. → "Review change"
   (disabled until the choice differs) → a confirmation that names the old and
-  new client, and for a project or epic says every task that does not set its
-  own client changes with it → "Confirm change", "Clear client" or "Remove
+  new client and says where the time goes: reports resolve a task's client
+  from the cascade when they are read (nothing is snapshotted per time entry),
+  so time already logged moves with the change. For a project or epic it says
+  which tasks follow; when the effective client does not change (pinning the
+  inherited client, or clearing an override equal to it) it says the client
+  stays the same. → "Set client", "Change client", "Clear client" or "Remove
   client". Nothing is written before that. Focus moves to the select, then to
-  the confirmation, then back to "Change client".
+  the confirmation, then back to "Change client". Escape backs out one step
+  (a second Escape closes the task modal).
 - A task write sends `If-Match` from the version shown. Projects and epics have
   no version, so the board re-reads the project or epic first and writes nothing
-  when its client is no longer the one you confirmed.
-- Results go to the editor's own live regions: "Client updated." politely,
+  when its client is no longer the one you confirmed. This narrows the window,
+  it is not a lock: on DynamoDB that re-read is eventually consistent, and the
+  board's epic list can briefly show an epic's previous client after a change
+  (the next change of that epic then reads "changed since you opened it" and
+  reloads, which is safe). See `DECISIONS.md` 2026-11-21 (BOARDUI-9).
+- Results go to the editor's own live regions, which stay mounted and are never
+  `display: none`: "Client set to <name>." / "Client cleared." politely,
   failures as `role="alert"`, never the server's text
-  (`src/lib/clientOverride.ts`). A 412, or the re-read above, reads "Someone
-  changed this … since you opened it" and reloads it. A 422 ("Client not
-  found.") reads "That client is not attached to this project any more" and
-  reloads the client list. A 403 explains that billing is needed and removes
-  that editor's button. A 409 says another owner holds the task. A lost answer
-  or a 5xx reloads to show what was saved. A project or epic change reloads the
+  (`src/lib/clientOverride.ts`). A 412, or the re-read above, reads "This …
+  changed since you opened it" and reloads it. A 422 ("Client not found.")
+  reads "That client is no longer attached to this project" and reloads the
+  client list. A 403 says billing access is needed, moves focus to that
+  message, and removes the Change button from every editor on the board (the
+  panel says why once). A 409 says another owner claimed the task. A lost
+  answer or a 5xx reloads to show what was saved. A project or epic change reloads the
   board, because every inheriting task changed client.
 - Code: `src/api/clients.ts` (`setTaskClient`, `setEpicClient`,
   `setProjectClient`), `src/components/ClientOverrideEditor.tsx`,

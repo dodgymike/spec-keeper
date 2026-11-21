@@ -167,6 +167,21 @@ describe("setProjectClient", () => {
   });
 });
 
+describe("writeJson", () => {
+  it("refuses a task path without If-Match, before any request", async () => {
+    const fn = stubFetch();
+    const { writeJson } = await import("./tasksWrite");
+    await expect(writeJson("PATCH", `/api/v1/projects/lookhere/tasks/${TASK}`, { client_id: null })).rejects.toMatchObject({ status: 0 });
+    expect(fn).not.toHaveBeenCalled();
+  });
+
+  it("sends writes with cache: no-store", async () => {
+    const fn = stubFetch(json(200, { public_id: TASK, version: 4 }));
+    await setTaskClient("lookhere", { public_id: TASK, version: 3 }, ACME);
+    expect(call(fn, 0).init.cache).toBe("no-store");
+  });
+});
+
 describe("listTasks ?client=", () => {
   it("sends the client filter as a query parameter", async () => {
     const fn = stubFetch(json(200, []));

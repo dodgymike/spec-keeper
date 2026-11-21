@@ -20,9 +20,22 @@ describe("ClientOverrideEditor", () => {
     expect(html).not.toContain("<select");
   });
 
-  it("keeps empty live regions mounted for results and errors", () => {
-    expect(html).toContain('<p class="client-editor__status" role="status"></p>');
-    expect(html).toContain('<p class="client-editor__error" role="alert"></p>');
+  it("keeps empty live regions mounted (never display:none) for results and errors", () => {
+    expect(html).toContain('<div class="client-editor__live"><p class="client-editor__status" role="status"></p><p class="client-editor__error" role="alert"></p></div>');
     expect(html).not.toContain("style=");
+  });
+
+  it("offers no Change button when the page has locked editing", () => {
+    const locked = renderToStaticMarkup(
+      <ClientOverrideEditor
+        subject={{ level: "task", name: "T-1" }}
+        current={null}
+        inheritedId={null}
+        names={{ status: "ready", byId: new Map() }}
+        save={vi.fn()}
+        locked
+      />,
+    );
+    expect(locked).not.toContain("<button");
   });
 });

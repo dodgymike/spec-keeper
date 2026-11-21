@@ -394,10 +394,17 @@
 }
 
 .boards-page__clients-level {
+  display: block;
   font-weight: 600;
 }
 
 .boards-page__clients-source {
   display: block;
   color: var(--color-text-muted);
+}
+
+.boards-page__clients-locked {
+  margin-top: var(--space-2);
+  font-size: var(--font-size-sm);
+  color: var(--color-status-blocked);
 }

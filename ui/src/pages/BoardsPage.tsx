@@ -84,6 +84,20 @@ const QUERY_MAX = 200;
 /** The board's client filter (BOARDUI-9): an effective-client `public_id`. */
 export const CLIENT_PARAM = "client";
 
+/**
+ * True when a load for (`slug`, `client`) may MERGE into `prev` (same project
+ * AND same `?client=`). Otherwise it is a new board: show loading, then replace
+ * the tasks wholesale, so a filtered list never merges into an unfiltered one
+ * or the other way round.
+ */
+export function sameBoard(
+  prev: { status: string; project?: { slug: string }; client?: string | null },
+  slug: string,
+  client: string | null,
+): boolean {
+  return prev.status === "ready" && prev.project?.slug === slug && prev.client === client;
+}
+
 /** The drag payload type: the task's public_id, never shown or pasted anywhere. */
 const DRAG_TYPE = "application/x-spec-task";
 
@@ -285,7 +299,11 @@ export function BoardsPage() {
   const rawClientParam = searchParams.get(CLIENT_PARAM);
   const clientParam = isClientId(rawClientParam) ? rawClientParam : null;
   // BOARDUI-9: client overrides are offered only to a billing holder who may write.
-  const rateAccess = useRateAccess(slug);
+  // Readers who could never edit are not probed at all.
+  const rateAccess = useRateAccess(slug, canWrite);
+  // A 403 from any client write means no billing here after all: every editor stops offering Change.
+  const [clientsLocked, setClientsLocked] = useState(false);
+  useEffect(() => setClientsLocked(false), [slug]);
   const canEditClients = canWrite && rateAccess === "billing";
 
   const updateParams = useCallback(
@@ -314,7 +332,7 @@ export function BoardsPage() {
   useEffect(() => {
     let cancelled = false;
     // A different project, or a different `?client=`, is a new board: never show the old tasks under the new filter.
-    const same = (prev: BoardState) => prev.status === "ready" && prev.project.slug === slug && prev.client === clientParam;
+    const same = (prev: BoardState) => sameBoard(prev, slug, clientParam);
     setState((prev) => (same(prev) ? prev : { status: "loading" }));
     const taskQuery = clientParam ? { limit: TASK_FETCH_LIMIT, client: clientParam } : { limit: TASK_FETCH_LIMIT };
     Promise.all([getProject(slug), listEpics(slug), listTasks(slug, taskQuery)]).then(
@@ -324,7 +342,7 @@ export function BoardsPage() {
           status: "ready",
           project,
           epics,
-          tasks: prev.status === "ready" && same(prev) ? mergeLoadedTasks(prev.tasks, tasks, busyRef.current) : tasks,
+          tasks: same(prev) && prev.status === "ready" ? mergeLoadedTasks(prev.tasks, tasks, busyRef.current) : tasks,
           refreshFailed: false,
           client: clientParam,
         }));
@@ -616,6 +634,7 @@ export function BoardsPage() {
   const onClientRecovery = useCallback(
     (recovery: OverrideRecovery) => {
       if (recovery === "reload" || recovery === "reload_clients") refresh();
+      if (recovery === "no_billing") setClientsLocked(true);
     },
     [refresh],
   );
@@ -721,7 +740,9 @@ export function BoardsPage() {
           />
           {clientParam && (
             <p className="boards-page__hint">
-              Showing only tasks for {clientName(clientParam, clientNames)}, including tasks that inherit it from their epic or the project.
+              {clientNames.status === "ready" && !clientNames.byId.has(clientParam)
+                ? "Tasks for an unknown client (not attached to this project)."
+                : `Tasks for ${clientName(clientParam, clientNames)}, including those inheriting it from their epic or the project.`}
             </p>
           )}
           {canEditClients && project && (
@@ -732,6 +753,7 @@ export function BoardsPage() {
               onSaveProject={saveProjectClient}
               onSaveEpic={saveEpicClient}
               onRecovery={onClientRecovery}
+              locked={clientsLocked}
             />
           )}
           <p className="boards-page__hint">
@@ -772,6 +794,7 @@ export function BoardsPage() {
           project={project}
           clientNames={clientNames}
           clientEdit={taskClientEdit}
+          clientEditLocked={clientsLocked}
           onClose={closeTask}
           actions={(() => {
             const task = tasks.find((t) => t.public_id === openTaskId);
@@ -881,6 +904,8 @@ interface BoardClientSettingsProps {
   onSaveProject: (expected: string | null, next: string | null) => Promise<void>;
   onSaveEpic: (key: string, expected: string | null, next: string | null) => Promise<void>;
   onRecovery: (recovery: OverrideRecovery) => void;
+  /** A client write was refused for lack of billing: offer no further changes. */
+  locked?: boolean;
 }
 
 function overrideOf(row: { client_id?: string | null }): string | null {
@@ -892,16 +917,31 @@ function overrideOf(row: { client_id?: string | null }): string | null {
  * holder only (the page decides; the server enforces). Collapsed by default so
  * the board stays first. Exported for render tests.
  */
-export function BoardClientSettings({ project, epics, names, onSaveProject, onSaveEpic, onRecovery }: BoardClientSettingsProps) {
+export function BoardClientSettings({
+  project,
+  epics,
+  names,
+  onSaveProject,
+  onSaveEpic,
+  onRecovery,
+  locked = false,
+}: BoardClientSettingsProps) {
   const projectCurrent = overrideOf(project);
   const ownClient = projectClient(project);
   return (
     <details className="boards-page__clients">
-      <summary className="boards-page__clients-summary">Client settings</summary>
+      <summary className="boards-page__clients-summary">
+        Client settings · Project: {ownClient.id === null ? "No client" : clientName(ownClient.id, names)}
+      </summary>
       <p className="boards-page__muted">
-        Which client work is for. A task inherits its epic&apos;s client, and an epic inherits the project&apos;s, unless
-        it sets its own. Only people with billing on this project can change these.
+        The client each epic&apos;s and task&apos;s time is billed to. A task without its own client inherits its
+        epic&apos;s; an epic without one inherits the project&apos;s.
       </p>
+      {locked && (
+        <p className="boards-page__clients-locked">
+          You need billing access on this project (manager or billing member) to change clients.
+        </p>
+      )}
       <ul className="boards-page__clients-list">
         <li className="boards-page__clients-row">
           <p className="boards-page__clients-name">
@@ -915,6 +955,7 @@ export function BoardClientSettings({ project, epics, names, onSaveProject, onSa
             names={names}
             save={(next) => onSaveProject(projectCurrent, next)}
             onRecovery={onRecovery}
+            locked={locked}
           />
         </li>
         {epics.map((epic) => {
@@ -943,6 +984,7 @@ export function BoardClientSettings({ project, epics, names, onSaveProject, onSa
                 names={names}
                 save={(next) => onSaveEpic(epic.key, current, next)}
                 onRecovery={onRecovery}
+                locked={locked}
               />
             </li>
           );

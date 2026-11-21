@@ -223,6 +223,10 @@ async function writeTask(method: "POST" | "PATCH", slug: string, task: TaskRef, 
  * nothing to send for them. `path` must already be encoded segment by segment.
  */
 export function writeJson<T>(method: "PATCH" | "POST", path: string, body: object, ifMatch?: string): Promise<T> {
+  // Task writes always carry If-Match (this module's invariant): never let this helper bypass it.
+  if (ifMatch === undefined && /\/tasks(\/|$)/.test(path)) {
+    return Promise.reject(new ApiError(0, "Refusing a task write without If-Match; use the task helpers.", { path }));
+  }
   return send<T>(method, path, body, ifMatch, false);
 }
 
@@ -245,7 +249,7 @@ async function send<T>(method: string, path: string, body: object, ifMatch: stri
   const url = new URL(path.replace(/^\//, ""), API_BASE.replace(/\/?$/, "/")).toString();
   let response: Response;
   try {
-    response = await fetch(url, { method, headers, body: JSON.stringify(body) });
+    response = await fetch(url, { method, headers, body: JSON.stringify(body), cache: "no-store" });
   } catch (cause) {
     throw new TaskNetworkError(cause);
   }

@@ -41,6 +41,8 @@ export interface TaskDetailModalProps {
    * from the task it is given) and resolves to the updated task.
    */
   clientEdit?: TaskClientEdit;
+  /** BOARDUI-9: the page learned the caller has no billing here; the editor offers no Change button. */
+  clientEditLocked?: boolean;
   /** Controls shown under the badges, e.g. the Boards page's timer (TIME-7). */
   actions?: ReactNode;
   /** Initial fetch states; for render tests only (effects do not run under SSR). */
@@ -65,6 +67,7 @@ export function TaskDetailModal({
   project,
   clientNames,
   clientEdit,
+  clientEditLocked = false,
   onClose,
   actions,
   initialDetail = { status: "loading" },
@@ -275,7 +278,7 @@ export function TaskDetailModal({
           {task && (
             <dl className="task-detail__fields">
               {showClient && client && (
-                <Field label="Client">
+                <Field label="Client" wide={clientEdit !== undefined}>
                   {client.id === null || client.source === null ? (
                     "No client"
                   ) : (
@@ -302,6 +305,7 @@ export function TaskDetailModal({
                         }));
                         setLoadedAt(new Date().toISOString());
                       }}
+                      locked={clientEditLocked}
                       onRecovery={(recovery) => {
                         if (recovery === "reload") reloadQuietly();
                         clientEdit.onRecovery?.(recovery);
@@ -416,9 +420,9 @@ export function TaskDetailModal({
   );
 }
 
-function Field({ label, children }: { label: string; children: ReactNode }) {
+function Field({ label, children, wide = false }: { label: string; children: ReactNode; wide?: boolean }) {
   return (
-    <div className="task-detail__field">
+    <div className={wide ? "task-detail__field task-detail__field--wide" : "task-detail__field"}>
       <dt className="task-detail__label">{label}</dt>
       <dd className="task-detail__value">{children}</dd>
     </div>

@@ -21,8 +21,8 @@ export interface OverrideChoice {
 /** The label of "what null means" at this level, naming the inherited client when there is one. */
 export function inheritLabel(level: OverrideLevel, inheritedId: string | null, names: ClientNames): string {
   if (level === "project") return "No client";
-  if (inheritedId === null) return "Inherit (no client)";
-  return `Inherit (${clientName(inheritedId, names)})`;
+  if (inheritedId === null) return "Inherit: no client";
+  return `Inherit: ${clientName(inheritedId, names)}`;
 }
 
 /**
@@ -54,14 +54,19 @@ export interface OverrideSubject {
   name: string;
 }
 
-function subjectText(subject: OverrideSubject): string {
-  return subject.level === "project" ? "this project" : `${subject.level} ${subject.name}`;
+function effectiveName(id: string | null, names: ClientNames): string {
+  return id === null ? "no client" : clientName(id, names);
 }
 
 /**
- * The confirmation question for changing `from` to `to` (both overrides). Says
- * what the work will bill to afterwards, and for a project or epic that the
- * change reaches every task that inherits from it.
+ * The confirmation for changing the override `from` to `to`. `inheritedId` is
+ * what `null` resolves to at this level (null for a project).
+ *
+ * Reports resolve a task's client from the CURRENT cascade when they are read
+ * (nothing is snapshotted per time entry: `app/storage/report.py`), so the
+ * consequence says that time already logged moves with the change. When the
+ * effective client does not change (pinning the inherited client, or clearing
+ * an override equal to it), it says so instead of claiming a move.
  */
 export function confirmOverrideCopy(
   subject: OverrideSubject,
@@ -70,27 +75,41 @@ export function confirmOverrideCopy(
   inheritedId: string | null,
   names: ClientNames,
 ): { question: string; consequence: string } {
-  const what = subjectText(subject);
   const toName = to === null ? null : clientName(to, names);
-  let question: string;
+  const after = effectiveName(subject.level === "project" ? to : to ?? inheritedId, names);
   if (subject.level === "project") {
-    question =
+    const question =
       to === null
         ? "Remove this project's client?"
         : from === null
           ? `Set this project's client to ${toName}?`
           : `Change this project's client from ${clientName(from, names)} to ${toName}?`;
-  } else if (to === null) {
-    question = `Clear the client set on ${what}? It will inherit ${inheritedId === null ? "no client" : clientName(inheritedId, names)}.`;
-  } else if (from === null) {
-    question = `Set ${what} to ${toName}? It inherits ${inheritedId === null ? "no client" : clientName(inheritedId, names)} now.`;
-  } else {
-    question = `Change the client set on ${what} from ${clientName(from, names)} to ${toName}?`;
+    return {
+      question,
+      consequence: `Every task that has no client of its own and is in an epic with no client of its own moves to ${after}, including time already logged on it.`,
+    };
   }
-  const consequence =
-    subject.level === "task"
-      ? "This changes which client this task's work, and its time, is for."
-      : `Every task in ${what} that does not set its own client changes with it.`;
+  const what = `${subject.level} ${subject.name}`;
+  const inherited = effectiveName(inheritedId, names);
+  const question =
+    to === null
+      ? `Clear ${what}'s own client? It will inherit ${inherited}.`
+      : from === null
+        ? `Set ${what}'s client to ${toName}? It currently inherits ${inherited}.`
+        : `Change ${what}'s client from ${clientName(from, names)} to ${toName}?`;
+  const before = from ?? inheritedId;
+  const parent = subject.level === "task" ? "epic or project" : "project";
+  let consequence: string;
+  if (before === (to ?? inheritedId)) {
+    consequence =
+      to === null
+        ? `Its client stays ${after}, and from now on follows the ${parent}.`
+        : `Its client stays ${after}, but no longer follows the ${parent}.`;
+  } else if (subject.level === "task") {
+    consequence = `Time already logged on this task moves to ${after} too, in reports and billing.`;
+  } else {
+    consequence = `Every task in epic ${subject.name} without its own client moves to ${after}, including time already logged on it.`;
+  }
   return { question, consequence };
 }
 
@@ -107,28 +126,32 @@ export type OverrideRecovery =
   /** Nothing to re-read: edit and try again. */
   | "none";
 
+function cap(text: string): string {
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
 export function clientWriteFailure(kind: ClientWriteErrorKind, level: OverrideLevel): { message: string; recovery: OverrideRecovery } {
   const it = level === "project" ? "this project" : `this ${level}`;
   switch (kind) {
     case "no_billing":
       return {
-        message: "Changing which client work is for needs billing on this project (a manager, or billing access). Nothing was changed.",
+        message: "You need billing access on this project (manager or billing member) to change clients. Nothing was changed.",
         recovery: "no_billing",
       };
     case "stale":
       return {
-        message: `Someone changed ${it} since you opened it. It has been reloaded: check its client and try again.`,
+        message: `${cap(it)} changed since you opened it. Reloaded: check its client and try again. Nothing was changed.`,
         recovery: "reload",
       };
     case "not_attached":
       return {
-        message: "That client is not attached to this project any more. The client list has been reloaded. Nothing was changed.",
+        message: "That client is no longer attached to this project. Client list reloaded. Nothing was changed.",
         recovery: "reload_clients",
       };
     case "held":
-      return { message: "Another owner holds this task, so you can't change it. Nothing was changed.", recovery: "none" };
+      return { message: "Task is claimed by another owner. Nothing was changed.", recovery: "none" };
     case "gone":
-      return { message: `${it[0].toUpperCase()}${it.slice(1)} no longer exists, or you can no longer see it.`, recovery: "reload" };
+      return { message: `${cap(it)} no longer exists, or you can no longer see it.`, recovery: "reload" };
     case "signed_out":
       return { message: "Your session has ended. Sign in again, then retry.", recovery: "sign_in" };
     case "blocked":
@@ -137,7 +160,7 @@ export function clientWriteFailure(kind: ClientWriteErrorKind, level: OverrideLe
       return { message: "That client can't be used here. Nothing was changed.", recovery: "none" };
     default:
       return {
-        message: "Couldn't confirm the change. It has been reloaded to show what was saved; try again if needed.",
+        message: "No response from the server; the change may or may not have saved. Reloaded to show the saved client.",
         recovery: "reload",
       };
   }

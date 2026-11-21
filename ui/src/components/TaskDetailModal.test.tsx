@@ -253,7 +253,7 @@ describe("TaskDetailModal client editing (BOARDUI-9)", () => {
 
   it("shows the Client row with No client and the editor for a billing holder even when nothing names a client", () => {
     const html = render({ clientNames: { status: "idle" }, project: { client_id: null }, clientEdit: { save: vi.fn() } });
-    expect(html).toMatch(/>Client<\/dt><dd class="task-detail__value">No client<div class="client-editor">/);
+    expect(html).toMatch(/<div class="task-detail__field task-detail__field--wide"><dt class="task-detail__label">Client<\/dt><dd class="task-detail__value">No client<div class="client-editor">/);
   });
 });
 

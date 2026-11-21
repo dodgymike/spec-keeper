@@ -23,7 +23,10 @@
  *   as `If-Match`. Instead each write first RE-READS the project or epic and
  *   refuses (`kind: "stale"`, no write) when its override is no longer the one
  *   the caller saw and confirmed. That narrows the lost-update window to the
- *   moment between the read and the PATCH; it is not a lock.
+ *   moment between the read and the PATCH; it is not a lock. On DynamoDB the
+ *   re-read is itself eventually consistent, so a change made a moment earlier
+ *   can still be missed and overwritten. Only a server-side precondition (a
+ *   version, or an expected client checked in the write) would close that.
  *
  * Every failure is a {@link ClientWriteError} with a `kind`; `message` is
  * diagnostic. Map `kind` to copy (`clientWriteFailure` in

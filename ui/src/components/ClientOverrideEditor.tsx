@@ -1,7 +1,8 @@
 import { useEffect, useId, useRef, useState } from "react";
+import type { KeyboardEvent } from "react";
 
 import { toClientWriteError } from "../api/clients";
-import type { ClientNames } from "../lib/clientCascade";
+import { clientName, type ClientNames } from "../lib/clientCascade";
 import {
   clientWriteFailure,
   confirmOverrideCopy,
@@ -25,6 +26,11 @@ export interface ClientOverrideEditorProps {
   save: (next: string | null) => Promise<void>;
   /** Called after a failed write with what the page should do (reload the row, the clients, or stop offering editing). */
   onRecovery?: (recovery: OverrideRecovery) => void;
+  /**
+   * The page learned (from another editor's 403) that the caller has no billing
+   * here: offer no Change button. An editor that got the 403 itself keeps its message.
+   */
+  locked?: boolean;
 }
 
 type Phase = { kind: "idle" } | { kind: "editing" } | { kind: "confirming"; to: string | null } | { kind: "saving"; to: string | null };
@@ -38,7 +44,7 @@ type Phase = { kind: "idle" } | { kind: "editing" } | { kind: "confirming"; to: 
  * errors are announced in the editor's own live regions; a 403 locks the editor
  * (the caller has no billing here).
  */
-export function ClientOverrideEditor({ subject, current, inheritedId, names, save, onRecovery }: ClientOverrideEditorProps) {
+export function ClientOverrideEditor({ subject, current, inheritedId, names, save, onRecovery, locked: lockedByPage = false }: ClientOverrideEditorProps) {
   const [phase, setPhase] = useState<Phase>({ kind: "idle" });
   const [choice, setChoice] = useState<string>(current ?? INHERIT);
   const [result, setResult] = useState<{ text: string; error: boolean }>({ text: "", error: false });
@@ -48,6 +54,7 @@ export function ClientOverrideEditor({ subject, current, inheritedId, names, sav
   const changeRef = useRef<HTMLButtonElement>(null);
   const selectRef = useRef<HTMLSelectElement>(null);
   const promptRef = useRef<HTMLDivElement>(null);
+  const lockedRef = useRef<HTMLParagraphElement>(null);
   const mounted = useRef(true);
   useEffect(
     () => () => {
@@ -56,9 +63,10 @@ export function ClientOverrideEditor({ subject, current, inheritedId, names, sav
     [],
   );
   // Focus follows the step: the select when editing, the question when confirming.
-  const [focusTarget, setFocusTarget] = useState<"change" | "select" | "prompt" | null>(null);
+  const [focusTarget, setFocusTarget] = useState<"change" | "select" | "prompt" | "locked" | null>(null);
   useEffect(() => {
     if (focusTarget === "select") selectRef.current?.focus();
+    else if (focusTarget === "locked") lockedRef.current?.focus();
     else if (focusTarget === "prompt") promptRef.current?.focus();
     else if (focusTarget === "change") changeRef.current?.focus();
     if (focusTarget) setFocusTarget(null);
@@ -84,7 +92,10 @@ export function ClientOverrideEditor({ subject, current, inheritedId, names, sav
     try {
       await save(to);
       if (!mounted.current) return;
-      setResult({ text: "Client updated.", error: false });
+      setResult({
+        text: to === null ? (subject.level === "project" ? "Client removed." : "Client cleared.") : `Client set to ${clientName(to, names)}.`,
+        error: false,
+      });
       setPhase({ kind: "idle" });
       setFocusTarget("change");
     } catch (err) {
@@ -92,24 +103,39 @@ export function ClientOverrideEditor({ subject, current, inheritedId, names, sav
       const failure = clientWriteFailure(toClientWriteError(err).kind, subject.level);
       setResult({ text: failure.message, error: true });
       setPhase({ kind: "idle" });
-      if (failure.recovery === "no_billing") setLocked(true);
-      else setFocusTarget("change");
+      if (failure.recovery === "no_billing") {
+        setLocked(true);
+        // The focused Confirm button unmounts: move focus to the message, never to <body>.
+        setFocusTarget("locked");
+      } else setFocusTarget("change");
       onRecovery?.(failure.recovery);
     }
   };
 
+  // Always mounted and never display:none, so screen readers announce what is set into them.
   const status = (
-    <>
+    <div className="client-editor__live">
       <p className="client-editor__status" role="status">
         {result.error ? "" : result.text}
       </p>
-      <p className="client-editor__error" role="alert">
+      <p ref={lockedRef} tabIndex={locked ? -1 : undefined} className="client-editor__error" role="alert">
         {result.error ? result.text : ""}
       </p>
-    </>
+    </div>
   );
 
-  if (locked) return <div className="client-editor">{status}</div>;
+  // Escape backs out one step (a second Escape reaches the task dialog and closes it).
+  const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.key !== "Escape" || phase.kind === "idle" || phase.kind === "saving") return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (phase.kind === "confirming") {
+      setPhase({ kind: "editing" });
+      setFocusTarget("select");
+    } else cancel();
+  };
+
+  if (locked || lockedByPage) return <div className="client-editor">{status}</div>;
 
   if (phase.kind === "idle") {
     return (
@@ -124,7 +150,7 @@ export function ClientOverrideEditor({ subject, current, inheritedId, names, sav
 
   if (phase.kind === "editing") {
     return (
-      <div className="client-editor">
+      <div className="client-editor" onKeyDown={onKeyDown}>
         <form
           className="client-editor__form"
           onSubmit={(event) => {
@@ -154,7 +180,7 @@ export function ClientOverrideEditor({ subject, current, inheritedId, names, sav
           </select>
           {names.status !== "ready" && (
             <p className="client-editor__hint">
-              {names.status === "error" ? "The client list couldn't be loaded, so the client can't be changed now." : "Loading clients…"}
+              {names.status === "error" ? "Client list failed to load. Refresh to retry." : "Loading clients…"}
             </p>
           )}
           <div className="client-editor__buttons">
@@ -175,7 +201,7 @@ export function ClientOverrideEditor({ subject, current, inheritedId, names, sav
   const copy = confirmOverrideCopy(subject, current, to, inheritedId, names);
   const saving = phase.kind === "saving";
   return (
-    <div className="client-editor">
+    <div className="client-editor" onKeyDown={onKeyDown}>
       <div
         ref={promptRef}
         className="client-editor__confirm"
@@ -195,7 +221,15 @@ export function ClientOverrideEditor({ subject, current, inheritedId, names, sav
             disabled={saving}
             onClick={() => void confirm(to)}
           >
-            {saving ? "Saving…" : to === null ? (subject.level === "project" ? "Remove client" : "Clear client") : "Confirm change"}
+            {saving
+              ? "Saving…"
+              : to === null
+                ? subject.level === "project"
+                  ? "Remove client"
+                  : "Clear client"
+                : current === null
+                  ? "Set client"
+                  : "Change client"}
           </button>
           <button
             type="button"

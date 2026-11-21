@@ -16,6 +16,7 @@ import {
   BoardFilters,
   BoardsProjectList,
   clientFilterOptions,
+  sameBoard,
   CardActions,
   ConfirmMoveDialog,
   columnLabel,
@@ -323,7 +324,7 @@ describe("BoardClientSettings (BOARDUI-9)", () => {
   );
 
   it("is a collapsed disclosure", () => {
-    expect(html).toMatch(/^<details class="boards-page__clients"><summary[^>]*>Client settings<\/summary>/);
+    expect(html).toMatch(/^<details class="boards-page__clients"><summary[^>]*>Client settings · Project: Acme Ltd<\/summary>/);
   });
 
   it("shows the project's and each epic's client with where it comes from", () => {
@@ -332,11 +333,32 @@ describe("BoardClientSettings (BOARDUI-9)", () => {
     expect(html).toMatch(/WEB – Web<\/span> Acme Ltd<span class="sr-only">, <\/span><span[^>]*>Inherited from the project/);
   });
 
+  it("shows no Change buttons and one explanation once the page learned there is no billing", () => {
+    const locked = renderToStaticMarkup(
+      <BoardClientSettings project={project} epics={epics} names={names} onSaveProject={vi.fn()} onSaveEpic={vi.fn()} onRecovery={vi.fn()} locked />,
+    );
+    expect(locked).not.toContain("Change client");
+    expect(locked).toContain("You need billing access on this project (manager or billing member) to change clients.");
+  });
+
   it("gives each level a Change client button named for what it changes", () => {
     expect(html).toContain('Change client<span class="sr-only"> for this project</span>');
     expect(html).toContain('Change client<span class="sr-only"> for epic BRAND</span>');
     expect(html).toContain('Change client<span class="sr-only"> for epic WEB</span>');
     expect(html).not.toContain("style=");
+  });
+});
+
+describe("sameBoard (BOARDUI-9)", () => {
+  const ready = (slug: string, client: string | null) => ({ status: "ready", project: { slug }, client });
+  it("merges only into the same project AND the same ?client=", () => {
+    expect(sameBoard(ready("a", null), "a", null)).toBe(true);
+    expect(sameBoard(ready("a", "c1"), "a", "c1")).toBe(true);
+    expect(sameBoard(ready("a", null), "a", "c1")).toBe(false);
+    expect(sameBoard(ready("a", "c1"), "a", null)).toBe(false);
+    expect(sameBoard(ready("a", "c1"), "a", "c2")).toBe(false);
+    expect(sameBoard(ready("a", null), "b", null)).toBe(false);
+    expect(sameBoard({ status: "loading" }, "a", null)).toBe(false);
   });
 });
 
