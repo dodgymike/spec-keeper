@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import enum
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 import sqlalchemy as sa
 from sqlalchemy import (
@@ -881,6 +881,53 @@ class DeletedTask(Base):
     deleted_at: Mapped[datetime] = mapped_column(
         sa.DateTime(timezone=True), nullable=False
     )
+
+
+MILESTONE_STATES = ("open", "closed")
+#: The milestone/sprint key shape (``app/storage/milestones.py:KEY_RE``).
+MILESTONE_KEY_RE = "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+
+
+class Milestone(Base):
+    """A per-project milestone (SPRINT-2; ``SPRINTS_DEEPDIVE.md`` §4.1): the
+    target a sprint (SPRINT-3) aims at, e.g. "Client X brand refresh v1".
+
+    ``key`` is unique per project and immutable; ``version`` is the ETag (every
+    update bumps it, ``If-Match`` mismatch is 412). No delete: a milestone is
+    closed instead; the project's delete takes it (CASCADE). Shared rules live
+    in ``app/storage/milestones.py``; the CHECKs below are backstops only (the
+    storage layer validates on BOTH backends, and DynamoDB has no CHECK).
+    DynamoDB twin: ``PK=P#<slug>, SK=MILESTONE#<key>`` (``keys.milestone_sk``)."""
+
+    __tablename__ = "milestones"
+    __table_args__ = (
+        UniqueConstraint("project_id", "key", name="uq_milestones_project_key"),
+        CheckConstraint(f"key ~ '{MILESTONE_KEY_RE}'", name="ck_milestones_key"),
+        CheckConstraint("state IN ('open', 'closed')", name="ck_milestones_state"),
+        CheckConstraint("version >= 1", name="ck_milestones_version"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    public_id: Mapped[str] = mapped_column(
+        PGUUID(as_uuid=False), default=_uuid, unique=True, nullable=False
+    )
+    project_id: Mapped[int] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
+    )
+    key: Mapped[str] = mapped_column(sa.Text, nullable=False)
+    title: Mapped[str] = mapped_column(sa.Text, nullable=False)
+    description: Mapped[str | None] = mapped_column(sa.Text)
+    due_date: Mapped[date | None] = mapped_column(sa.Date)
+    state: Mapped[str] = mapped_column(sa.Text, nullable=False, default="open")
+    version: Mapped[int] = mapped_column(sa.Integer, nullable=False, default=1)
+    created_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False
+    )
+    created_by_sub: Mapped[str | None] = mapped_column(sa.Text)
+    created_by_label: Mapped[str | None] = mapped_column(sa.Text)
 
 
 class Client(Base):

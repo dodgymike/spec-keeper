@@ -189,6 +189,25 @@ def lock_prefix() -> str:
     return "LOCK#"
 
 
+# Milestones (SPRINT-2; SPRINTS_DEEPDIVE.md §4.1/§4.5). One item per milestone
+# under the project partition: ``PK=P#<slug>, SK=MILESTONE#<key>``, no GSI
+# attribute. The key is validated by ``milestones.KEY_RE`` (no ``#``, L5) before
+# it is ever interpolated here, so it can never forge a second SK segment. A
+# project's milestones are one ``begins_with(SK, 'MILESTONE#')`` read. Items
+# carry ``project_public_id``; readers drop one that does not match META (a
+# leftover of an interrupted ``delete_project``), as the rate and audit readers
+# do. ``MILESTONE#`` shares no prefix with any other SK family under ``P#<slug>``
+# (``MEMBER#`` differs at the second character).
+def milestone_sk(key: str) -> str:
+    from .milestones import require_key
+    return f"MILESTONE#{require_key(key)}"
+
+
+def milestone_prefix() -> str:
+    """begins_with prefix returning a project's milestone items."""
+    return "MILESTONE#"
+
+
 # Status intervals (STATUSLOG-1; BOARDS_DEEPDIVE.md §4). One CLOSED interval per
 # status transition. The SK is deliberately OUTSIDE the ``TASK#`` prefix: the task
 # list reads the whole ``begins_with(SK, 'TASK#')`` range and filters afterwards,

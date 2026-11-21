@@ -36,6 +36,7 @@ from .dto import (
     JiraConfigDTO,
     LockDTO,
     MemberDTO,
+    MilestoneDTO,
     NoteDTO,
     ProjectDTO,
     ProjectFoldersDTO,
@@ -1015,6 +1016,46 @@ class StorageBackend(Protocol):
     ConsistentRead ``begins_with(keys.audit_entity_prefix(...))`` on the
     scope's partition, dropping project items whose ``project_public_id`` does
     not match META (stranded by an interrupted ``delete_project``)."""
+
+    # --- milestones (SPRINT-2) ---------------------------------------------
+    # The target a sprint aims at (``SPRINTS_DEEPDIVE.md`` §4.1). Shared rules
+    # (validation, fixed messages, list order): ``app/storage/milestones.py``.
+    # * ``ident`` is the milestone ``key`` or its ``public_id``. Unknown, or a
+    #   milestone of another project: ``NotFound`` (fixed message).
+    # * ``key`` matches ``milestones.KEY_RE``, is unique per project
+    #   (``Conflict`` on a duplicate, also under a race: exactly one of N
+    #   concurrent creates of one key wins) and is immutable.
+    # * ``version`` starts at 1; every ``update_milestone`` bumps it, even an
+    #   empty patch. ``expected_version`` (a parsed ``If-Match``) that does not
+    #   match is ``VersionConflict`` (412), checked atomically with the write:
+    #   of N concurrent updates sending the same version exactly one wins.
+    #   Without it the update is unconditional and never 412s (Postgres row
+    #   lock; DynamoDB re-reads and retries, ``BackendUnavailable`` (503) after
+    #   its retries, nothing written).
+    # * Actors (``actor_sub``/``actor_label``) come from the verified caller,
+    #   never the body; ``None`` in open local mode. Stored at create only.
+    # * No delete: close it. A project delete takes its milestones on both
+    #   backends (Postgres CASCADE; DynamoDB ``MILESTONE#`` in the partition
+    #   sweep). Not yet in the change feed, export/import or copy_backend
+    #   (SPRINT-15).
+    def create_milestone(self, slug: str, data: dict, *, actor_sub: str | None = None,
+                         actor_label: str | None = None) -> MilestoneDTO: ...  # NotFound (project); Conflict; InvalidInput
+    """Create a milestone from ``key``, ``title`` and optional ``description``,
+    ``due_date`` (``date`` or ``YYYY-MM-DD``) and ``state`` (default ``open``)."""
+
+    def get_milestone(self, slug: str, ident: str) -> MilestoneDTO: ...  # NotFound
+    """One milestone by key or public_id. Consistent read."""
+
+    def list_milestones(self, slug: str, *, state: str | None = None) -> list[MilestoneDTO]: ...  # NotFound (project); InvalidInput
+    """Every milestone of the project, optionally one ``state``, in
+    ``milestones.sort_rows`` order (by key). Unbounded (a project has tens);
+    an HTTP route must page it. Consistent read."""
+
+    def update_milestone(self, slug: str, ident: str, patch: dict,
+                         expected_version: str | None = None) -> MilestoneDTO: ...  # NotFound; InvalidInput; VersionConflict; BackendUnavailable
+    """Change any of ``title``, ``description``, ``due_date``, ``state``
+    (``key`` refused), bump ``version`` and ``updated_at``; returns the stored
+    milestone."""
 
     # --- rates (BILLING-2) -------------------------------------------------
     # Insert-only, effective-dated billing rates (decisions H6, H7, H8;

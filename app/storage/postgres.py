@@ -51,6 +51,7 @@ from ..models import (
     JiraProjectConfig,
     Lease,
     LeaseState,
+    Milestone,
     Priority,
     Project,
     ProjectClient,
@@ -90,6 +91,7 @@ from ..specmd import render_spec
 from . import audit as AU
 from . import clients as CL
 from . import locks as L
+from . import milestones as MS
 from . import rates as RT
 from . import reopen as RO
 from . import report as RP
@@ -124,6 +126,7 @@ from .dto import (
     JiraConfigDTO,
     LockDTO,
     MemberDTO,
+    MilestoneDTO,
     NoteDTO,
     ProjectDTO,
     ProjectFoldersDTO,
@@ -3295,6 +3298,103 @@ class PostgresBackend:
             entity_type=r.entity_type, entity_id=r.entity_id, action=r.action,
             actor_sub=r.actor_sub, before=r.before, after=r.after, at=_utc(r.at))
             for r in rows]
+
+    # ----- milestones (SPRINT-2) ---------------------------------------- #
+    # Contract: the "milestones (SPRINT-2)" block in base.py; shared rules:
+    # app/storage/milestones.py.
+    @staticmethod
+    def _milestone_dto(row: Milestone) -> MilestoneDTO:
+        return MilestoneDTO(
+            public_id=str(row.public_id), key=row.key, title=row.title,
+            description=row.description, due_date=row.due_date, state=row.state,
+            version=row.version, created_at=row.created_at, updated_at=row.updated_at,
+            created_by_sub=row.created_by_sub, created_by_label=row.created_by_label)
+
+    @staticmethod
+    def _milestone_row(project_id: int, ident: str, *, for_update: bool = False) -> Milestone:
+        """By key first, then (canonical uuid only) by public_id; else 404."""
+        if not isinstance(ident, str):
+            raise MS.not_found()
+        conds = [Milestone.key == ident] if MS.key_ok(ident) else []
+        if MS.public_id_ok(ident):
+            conds.append(Milestone.public_id == ident)
+        if not conds:
+            raise MS.not_found()
+        stmt = (sa.select(Milestone)
+                .where(Milestone.project_id == project_id, sa.or_(*conds))
+                # A key match outranks a public_id match (a key may look like
+                # a uuid): order the key row first.
+                .order_by(sa.case((Milestone.key == ident, 0), else_=1)))
+        if for_update:
+            stmt = stmt.with_for_update(of=Milestone)
+        row = db.session.execute(stmt.limit(1)).scalar_one_or_none()
+        if row is None:
+            raise MS.not_found()
+        return row
+
+    def create_milestone(self, slug: str, data: dict, *, actor_sub: str | None = None,
+                         actor_label: str | None = None) -> MilestoneDTO:
+        clean = MS.validate_new(data)
+        project = self._project(slug)
+        now = utcnow()
+        try:
+            # ON CONFLICT DO NOTHING on the unique key: zero rows back means the
+            # key exists (also when a concurrent create won the race).
+            row_id = db.session.execute(
+                pg_insert(Milestone)
+                .values(project_id=project.id, key=clean["key"], title=clean["title"],
+                        description=clean["description"], due_date=clean["due_date"],
+                        state=clean["state"], version=1, created_at=now,
+                        updated_at=now, created_by_sub=MS.actor(actor_sub),
+                        created_by_label=MS.actor(actor_label))
+                .on_conflict_do_nothing(constraint="uq_milestones_project_key")
+                .returning(Milestone.id)
+            ).scalar_one_or_none()
+            if row_id is None:
+                db.session.rollback()
+                raise MS.duplicate(clean["key"])
+            row = db.session.get(Milestone, row_id)
+            dto = self._milestone_dto(row)
+            db.session.commit()
+        except IntegrityError as exc:  # the project was deleted concurrently
+            db.session.rollback()
+            raise NotFound(f"Project '{slug}' not found.") from exc
+        except Exception:
+            db.session.rollback()
+            raise
+        return dto
+
+    def get_milestone(self, slug: str, ident: str) -> MilestoneDTO:
+        project = self._project(slug)
+        return self._milestone_dto(self._milestone_row(project.id, ident))
+
+    def list_milestones(self, slug: str, *, state: str | None = None) -> list[MilestoneDTO]:
+        MS.require_state_filter(state)
+        project = self._project(slug)
+        stmt = sa.select(Milestone).where(Milestone.project_id == project.id)
+        if state is not None:
+            stmt = stmt.where(Milestone.state == state)
+        return MS.sort_rows([self._milestone_dto(r)
+                             for r in db.session.execute(stmt).scalars()])
+
+    def update_milestone(self, slug: str, ident: str, patch: dict,
+                         expected_version: str | None = None) -> MilestoneDTO:
+        clean = MS.validate_patch(patch)
+        try:
+            project = self._project(slug)
+            row = self._milestone_row(project.id, ident, for_update=True)
+            MS.check_version(row.version, expected_version)
+            for k, v in clean.items():
+                setattr(row, k, v)
+            row.version += 1
+            row.updated_at = utcnow()
+            db.session.flush()
+            dto = self._milestone_dto(row)
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+            raise
+        return dto
 
     # ----- rates (BILLING-2) ---------------------------------------------
     # Contract: the "rates (BILLING-2)" block in base.py; shared rules:

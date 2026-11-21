@@ -1130,6 +1130,25 @@ Projects and epics carry no `version`/ETag and ignore `If-Match` (never 412). `P
 
 **A project with audit-log entries needs a human with billing to delete it (c3cd9384, decided 2026-11-20).** A project's audit log is its money history (decision H6: every rate change and time-entry edit is recorded), and deleting the project erases it on both backends. So when the project has at least one audit entry, `DELETE /projects/{slug}` additionally requires the caller to hold **billing on that project** as a **human**: a `spec-humans` token whose membership of the project has role `manager` or `billing: true` and whose role and groups grant write (the same test as every other money write, see "Project membership roles and the billing permission"). Everyone else who passes the admin gate, including admin agents (even with a billing membership: agents never hold billing) and global or project admins without billing, gets **403** `{"code":403,"status":"Forbidden","message":"This project has audit-log entries. Deleting it erases them, which needs a human caller (spec-humans) with billing on this project."}` and nothing is deleted. Do not retry a 403: the repeat-until-204-or-404 rule above is for 5xx only. A project without audit entries is deleted exactly as before. In `API_KEYS` mode nobody holds billing, so a project with audit entries cannot be deleted through the API; in the open local mode it can. On DynamoDB, an audit entry written while a multi-batch DELETE is already running stops that DELETE part-way with the same 403: the project, its memberships and all its audit entries remain (memberships are deleted last, after a re-check), some other contents such as tasks may be gone, and only a human with billing can finish it. If nobody holds billing on the project any more, a billing grantor (`BILLING_GRANTOR_SUBS`) must grant it first. On Postgres the delete is atomic; if it is blocked by concurrent writes (a deadlock or a lock wait over 5 s) it answers a retry-safe 503 with nothing deleted, so repeat it.
 
+### Milestones — versioned, unlike epics (storage only; routes arrive with SPRINT-4)
+
+A **milestone** is a per-project target that sprints aim at ("Client X brand refresh v1"; `SPRINTS_DEEPDIVE.md`
+§4.1). It is stored on both backends since SPRINT-2, but has **no HTTP route yet**: `/projects/{slug}/milestones`
+lands with SPRINT-4, so nothing below is callable over the API today. What is already fixed, and what the routes will
+expose:
+
+- Fields: `public_id`, `key`, `title`, `description` (or null), `due_date` (`YYYY-MM-DD` or null; informational, nothing
+  flips on it), `state` (`open` | `closed`, default `open`), `version`, `created_at`, `updated_at`, `created_by_sub`,
+  `created_by_label` (the verified caller, never taken from the body).
+- `key` matches `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` (no `#`, no spaces), is unique per project (a duplicate is
+  **409**, and of several concurrent creates of one key exactly one wins), and is **immutable**. A milestone resolves by
+  `key` or `public_id`; a key is tried first, because a key may itself look like a uuid.
+- **Unlike epics, milestones carry `version` and honour `If-Match`:** every update bumps `version` (even an empty one),
+  and a stale `If-Match` is **412** with nothing written; of several concurrent updates sending the same `If-Match`
+  exactly one wins. Without `If-Match` an update never 412s (on DynamoDB it can 503 after its retries; nothing written).
+- No delete: close it (`state: closed`). A project delete removes its milestones.
+- Not yet in `GET .../changes`, export/import or `copy_backend` (SPRINT-15).
+
 ### Per-user project folders (`/me/project-folders`) — `If-Match` is REQUIRED here
 
 Each caller has ONE private folder layout grouping the projects they can see (the dashboard's
