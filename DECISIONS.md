@@ -4757,3 +4757,55 @@ note" points of the ACCESS-7 entry above. Migration `p14authorlabel` (reservatio
 - **Also decided.** The confirmation says time already logged moves with the change, because reports resolve a
   task's client from the CURRENT cascade at read time and snapshot nothing per time entry (`app/storage/report.py`).
   Gates: reviewer and security APPROVE on `b053484`; ui-reviewer asked for the time-moves copy (P1).
+
+## 2026-11-21 — 257ba424: client confinement through one facade, a per-read guard, a response backstop and a registry (task 257ba424-6a30-4a9e-86fe-23c828329c32)
+
+Decided by: feature-runner, gates in AGENT_LOG.md. From the ACCESS-6 gates (architecture P1-2, reliability F1,
+security P2-2) and the ACCESS-7 architecture gate (one shared client-read helper).
+
+- **A facade, not a required storage keyword.** The task offered making `client_scope` a required keyword on the
+  nine scoped reads (both adapters and the Protocol, every internal caller passing `None`) or a facade with a
+  required scope. The keyword would touch about 85 call sites (tests, CLI, services) that are never
+  client-reachable. `app/scoped_reads.py`: `scoped_reads(slug)` runs `require_project_perm(slug, "read")`, takes
+  `client_read_scope(slug)` and returns a `_ScopedReads` whose methods always pass that scope (the nine reads and
+  `get_project`), apply the ACCESS-7 client rules and choose the client serializer (`serialize(..., staff=...)`).
+  Every scoped read route uses it; a static test forbids `client_read_scope(` / `client_scope=` in those blueprints.
+- **Deny-by-default storage guard (architecture P1-A; security P2-1, P2-2).** A per-request "some scoped read
+  happened" mark cannot catch a composite route (one facade read, then a raw one), which is the shape a board or task
+  detail takes. So `install_scope_guard` wraps every public storage method ON THE STORAGE INSTANCE (instance
+  attributes: `type(storage)`, private helpers and test monkeypatching are untouched). Inside a request whose
+  VERIFIED token carries the client group: the nine scoped reads must carry exactly the scope the gate verified for
+  that project (`None` or another client's id is `client_event=client_unscoped_read`); every other method is refused
+  (`client_storage_denied`) except `CLIENT_SAFE_STORAGE`, each only with the caller's OWN arguments (security round 2
+  P2-B): `get_client_member(own sub)`, `get_client` / `client_attached` for the client that link returned,
+  `get_project` for a project the gate verified, and `ping` (`/readyz` is client allow-listed; refusing it made a
+  client's `/readyz` a false 503). Refusals raise `ClientScopeRefused` (a `NotFound`, own type so a swallowing
+  `except NotFound` can be found) with the ROUTE's slug in the body, or the unknown-URL 404 on a slugless route. The
+  method run is looked up on the class at call time, so class-level test patches apply and stay guarded. A test
+  pins that the public methods taking `client_scope` are exactly the nine, identically on both adapters. Out-of-request
+  callers and every non-client request are unaffected. This makes the storage default `None` fail closed for clients,
+  and a new client-reachable read must be added to the facade (and, if it is not one of the nine, given a
+  `client_scope` in both adapters first).
+- **Response backstop, keyed on the client token (architecture P1-B), registered LAST (reliability F1, reviewer
+  P2).** A client 2xx from any endpoint outside `CLIENT_UNSCOPED_ENDPOINTS` (health, `/openapi.json`) whose facade
+  reads did not cover every project the gate verified (per-slug set) becomes the unknown-URL 404 and logs
+  `client_event=client_scope_unused`. It needs no slug gate, so a slugless route is covered; the token is read from
+  the route's verification or, for a route that never authenticates, the confinement hook's verified result. It is
+  the last-registered `after_request`, so it runs first and its 404 gets the CORS headers like every other 404
+  (pinned with CORS on and an `Origin` header). The discarded response is closed. Safe methods only: it runs after
+  the handler, so a client write would already be committed (none exists).
+- **Registry.** Every `CLIENT_ALLOWED_ENDPOINTS` entry, whatever its URL, must be in `SCOPE_TESTED_ENDPOINTS` or
+  `CLIENT_UNSCOPED_ENDPOINTS`, and all are GET. `SCOPE_TESTED_ENDPOINTS` excludes `tasks.TaskRelations` (21c38083:
+  relation rows name the other task by key); a separate test keeps relations off the allow-list until then.
+- **Logs.** The two guard lines are single JSON objects (`client_event` first, the `log_lock_event` convention, so a
+  value cannot forge a field), at ERROR, endpoint and method (and read) only. A client refused by the project gate
+  logs `client_scope_denied endpoint=... method=...` at INFO. Never the sub, the client or the project. A CloudWatch
+  metric filter and alarm on `client_event` is infra work, filed before PORTAL-2 deploys.
+- **The denied-filter 422 is a denial, not an unknown parameter** (ACCESS-7 security round 2 P3). Unknown query
+  parameters are ignored and a value failing validation gets the schema's own message, so the 422 does reveal that
+  `owner`/`priority`/`tag` are known fields; they are in the public OpenAPI document already. The ACCESS-7 entry's
+  "indistinguishable" is superseded.
+- **For PORTAL-2, not here (architecture P2s):** a slugless client projects list needs its own facade entry; client
+  writes (comments, approvals) belong on the facade and resolve their target through the scoped `get_task`; the
+  status-history clip (2a1e9051) is a storage change in both adapters; portal routes declare their `Client*Out`
+  schemas in `@blp.response` so the OpenAPI document describes them.

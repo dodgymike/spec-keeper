@@ -11907,3 +11907,26 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
   "`client=<client public_id>` (BOARDUI-9) shows only tasks whose **effective** client is that client…", and a
   paragraph "Clients on the board (BOARDUI-9)…" before "Your timer on the board". The CLIENT-8 bullet under "### Project
   detail view" now points there.
+
+## 2026-11-21 — 257ba424: client confinement impossible to forget (feature-runner, Boards wave 16, portal lane)
+
+- **Task:** `257ba424-6a30-4a9e-86fe-23c828329c32`, branch `agent/257ba424-client-confinement`, stacked on the
+  ACCESS-7 tip `6600b07` (worktree `/mnt/sdb4/claude-tmp/worktrees/portal-257`). One commit.
+- **Change:** `app/scoped_reads.py`: the `scoped_reads(slug)` facade (gate + scope + ACCESS-7 client rules + client
+  serializer) used by every scoped read route; a deny-by-default storage guard for verified client requests (the nine
+  reads need exactly the verified scope; only the gate's lookups and `get_project` are otherwise allowed); a response
+  backstop keyed on the client token, registered last (after CORS); `SCOPE_TESTED_ENDPOINTS` /
+  `CLIENT_UNSCOPED_ENDPOINTS` registry (GET only; relations excluded until 21c38083); JSON `client_event` ERROR lines
+  and an INFO `client_scope_denied` line, endpoint only. The ACCESS-5 billing probe in
+  `tests/test_membership_roles.py` now answers through the facade (it was a client 2xx with no scoped read).
+- **Gates, round 1 (five, concurrently, on the first design):** reviewer CHANGES-REQUESTED (P2 backstop before CORS),
+  security PASS (P2-1 storage calls outside the nine unguarded, leaked `list_events` in a probe; P2-2 any non-None
+  scope accepted; P3s), data-reviewer PASS (P2 per-slug mark, static guard, `get_project`), reliability-reviewer
+  CHANGES-REQUESTED minor (F1 CORS ordering, F2 GET-only, F3 per-slug, F4 close), architecture-reviewer PASS with P1
+  preconditions (per-read guard, token-keyed backstop) and P2s for PORTAL-2. All P1/P2 for this task fixed in the same
+  commit; PORTAL-2 P2s recorded in DECISIONS. Round 2 on the commit: see the task's completion note.
+- **Follow-ups:** `ae2e0b02` (INFRA metric filter + alarm on `client_event`).
+- **Consumer surface.** `AGENTS_API.md` → existing "### Clients and project attachments", existing bullet "**What a
+  client principal can read (ACCESS-6).**": added the paragraph "For whoever adds a client-reachable route (PORTAL-2
+  onwards): every client-scoped read goes through `app.scoped_reads.scoped_reads(slug)` ...". `app/storage/base.py`
+  ACCESS-6 contract block: the 257ba424 lines naming the facade and the guard.

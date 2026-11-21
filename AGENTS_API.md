@@ -479,6 +479,20 @@ again.
   read has no client serializer yet (its `task` field is the other end's display id), so it must not be
   allow-listed until a follow-up gives it one. Staff, agents and local auth-off mode are unaffected.
 
+  For whoever adds a client-reachable route (PORTAL-2 onwards): every client-scoped read goes through
+  `app.scoped_reads.scoped_reads(slug)`, which runs the project read gate and binds the nine scoped storage reads
+  (and `get_project`) to the scope it verified, plus the public-id-only and denied-filter rules and the client
+  serializer choice. Two server-side backstops fail closed if a route gets this wrong. Inside a request with a
+  verified client token the storage layer is deny-by-default: any of the nine reads made without exactly the scope
+  the gate verified is refused with the missing-project 404 (`{"client_event":"client_unscoped_read",...}` at
+  ERROR), and so is every other storage call (`client_storage_denied`) except the gate's own lookups, the project
+  the gate verified and the readiness ping, each only with the caller's own arguments. A client 2xx from an endpoint other than health
+  and `/openapi.json` that made no scoped read for every project its gate verified is replaced by the unknown-URL
+  404 (same body and headers) and logged as `{"client_event":"client_scope_unused",...}`. Only GET endpoints in
+  `scoped_reads.SCOPE_TESTED_ENDPOINTS` may join the client allow-list (a test enforces it). A client the project
+  gate refuses is logged as `client_scope_denied endpoint=...` at INFO. No log line carries the sub, client or
+  project.
+
 ```bash
 # Client manager (global admin) creates a client:
 curl -s -X POST $B/clients -H 'Content-Type: application/json' \

@@ -662,8 +662,17 @@ def _require_client_project(slug: str, perm: str) -> None:
     scopes.pop(slug, None)
     scope = _client_project_scope(slug) if perm == _PERM_READ else None
     if scope is None:
+        # 257ba424: endpoint only -- never the sub, the client or the slug.
+        logging.getLogger(__name__).info(
+            "client_scope_denied endpoint=%s method=%s", request.endpoint, request.method)
         raise _StorageNotFound(f"Project '{slug}' not found.")
     scopes[slug] = scope
+
+
+def verified_client_scopes() -> dict:
+    """257ba424: ``{slug: client public id}`` the client project gate verified in
+    THIS request (empty for every non-client caller)."""
+    return dict(request.environ.get(_CLIENT_SCOPE_ENV) or {})
 
 
 def client_read_scope(slug: str) -> str | None:
@@ -671,8 +680,9 @@ def client_read_scope(slug: str) -> str | None:
     or None for a caller who is not a client (staff, agents, static keys, open
     local mode: unconfined, exactly as before).
 
-    Call it AFTER ``require_project_perm(slug, "read")`` and pass the result as
-    ``client_scope=`` to the storage read. A client caller gets the client id
+    Routes do not call this themselves: they use
+    ``app.scoped_reads.scoped_reads(slug)``, which runs the gate, calls this and
+    passes the result as ``client_scope=`` to every read (257ba424). A client caller gets the client id
     that gate verified (link + live, unarchived client + current attachment);
     the storage layer then returns only rows whose EFFECTIVE client equals it.
     It is the server's own value, never a request parameter: ``?client=`` is a
@@ -726,8 +736,11 @@ def require_client_note_writer(data) -> None:
 
 
 #: ACCESS-7 (security P2-2): task-list filters on a field a client is never
-#: shown. A client sending one gets the same 422 marshmallow gives an unknown
-#: query parameter, so it can neither use it as an oracle nor learn it exists.
+#: shown. A client sending one gets a 422 shaped like marshmallow's unknown-field
+#: error, whatever the value, so it cannot use the filter as an oracle. It is a
+#: DENIAL, not indistinguishable from an unknown parameter (those are ignored,
+#: and a value failing validation gets the schema's own message): it reveals
+#: only field names the public OpenAPI document already lists (257ba424 note).
 CLIENT_DENIED_TASK_FILTERS = ("owner", "priority", "tag")
 
 

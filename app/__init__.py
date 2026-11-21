@@ -61,6 +61,10 @@ def create_app(config_object: type = Config) -> Flask:
     _register_client_confinement(app)
     _register_error_handlers(app)
     _register_cors(app)
+    # 257ba424: registered LAST so it runs FIRST among after_request hooks,
+    # so its 404 still gets the CORS headers like every other 404.
+    from .scoped_reads import client_scope_backstop
+    app.after_request(client_scope_backstop)
 
     # Plain Flask blueprint (health probes) — not part of the OpenAPI surface.
     from .blueprints.health import bp as health_bp
@@ -391,8 +395,11 @@ def _register_client_confinement(app: Flask) -> None:
     gets one uniform 404. ``helpers._verify_cognito_caller`` re-applies the same
     check on every authenticated route (the authoritative backstop)."""
     from .helpers import client_confinement_hook
+    from .scoped_reads import install_scope_guard
 
     app.before_request(client_confinement_hook)
+    # 257ba424: an unscoped scoped read inside a client request fails closed.
+    install_scope_guard(app.storage)
 
 
 #: Floor for the ``Retry-After`` on a lease 409 (LOCK-4). The honest answer is

@@ -17,17 +17,15 @@ from flask_smorest import Blueprint, abort
 from ..helpers import (
     caller_has_project_billing,
     caller_may_override_task_owner,
-    client_read_scope,
     current_identity,
     etag_headers,
     expected_version_from_request,
     list_page_response,
     client_change_allowed,
-    reject_client_task_filters,
     require_client_note_writer,
-    require_client_task_ident,
     require_project_perm,
 )
+from ..scoped_reads import scoped_reads
 from ..idempotency import idempotency_key_from_request, withhold_money
 from ..jira_sync import sync_task_completed, sync_task_created
 from ..schemas import (
@@ -128,16 +126,14 @@ class TasksCollection(MethodView):
         A client-role caller (ACCESS-6) sees only tasks whose effective client
         is its own, filtered before pagination; ``client`` narrows within that
         and never widens it."""
-        require_project_perm(slug, "read")
+        reads = scoped_reads(slug)  # 257ba424: the gate + the scope, together
         # Over-fetch by one so has_more is derived from whether the extra row
         # came back, never a second count/scan. A NEW dict — args is not
         # mutated in place (list_page_response below re-reads its own limit).
         over_fetch = dict(args)
         over_fetch["limit"] = args["limit"] + 1
-        scope = client_read_scope(slug)
-        reject_client_task_filters(scope, args)  # ACCESS-7: no redacted-field oracle
-        page = current_app.storage.list_tasks_page(slug, over_fetch, client_scope=scope)
-        schema = _TASK_LIST_OUT_MANY if scope is None else _CLIENT_TASK_LIST_OUT_MANY
+        page = reads.list_tasks_page(over_fetch)
+        schema = _CLIENT_TASK_LIST_OUT_MANY if reads.is_client else _TASK_LIST_OUT_MANY
         return list_page_response(schema, page.items, args, total=page.total)
 
     @blp.arguments(TaskIn)
@@ -193,14 +189,12 @@ class TaskItem(MethodView):
     @blp.response(200, TaskOut)
     def get(self, slug, ident):
         """Get a task by key or public_id. Returns an ETag for optimistic locking."""
-        require_project_perm(slug, "read")
-        scope = client_read_scope(slug)
-        require_client_task_ident(scope, ident)  # ACCESS-7: public_id only
-        task = current_app.storage.get_task(slug, ident, client_scope=scope)
-        if scope is not None:
-            # ACCESS-7: the client allow-list, and no ETag (clients do not
-            # write tasks, and ``version`` is not on the allow-list).
-            return jsonify(_CLIENT_TASK_OUT.dump(task))
+        reads = scoped_reads(slug)
+        task = reads.get_task(ident)
+        # ACCESS-7: a client gets the allow-list and no ETag (clients do not
+        # write tasks, and ``version`` is not on the allow-list).
+        if reads.is_client:
+            return reads.serialize(task, _CLIENT_TASK_OUT)
         return task, 200, etag_headers(task)
 
     @blp.arguments(TaskPatch)
@@ -567,13 +561,8 @@ class TaskNotes(MethodView):
     @blp.response(200, NoteOut(many=True))
     def get(self, slug, ident):
         """List a task's notes, oldest first."""
-        require_project_perm(slug, "read")
-        scope = client_read_scope(slug)
-        require_client_task_ident(scope, ident)  # ACCESS-7: public_id only
-        notes = current_app.storage.list_task_notes(slug, ident, client_scope=scope)
-        if scope is not None:
-            return jsonify(_CLIENT_NOTES_OUT.dump(notes))  # ACCESS-7 allow-list
-        return notes
+        reads = scoped_reads(slug)
+        return reads.serialize(reads.list_task_notes(ident), _CLIENT_NOTES_OUT)
 
     @blp.arguments(NoteIn)
     @blp.response(201, NoteOut)
@@ -636,24 +625,21 @@ class TaskStatusHistory(MethodView):
         made a moment ago can be missing for a short while (Postgres is
         immediate). History recorded before status history began (STATUSLOG-2),
         and status changes made by an import, are not in it."""
-        require_project_perm(slug, "read")
+        reads = scoped_reads(slug)  # 257ba424
         # The existence check IS the task read (the same call as task detail),
         # so a task the caller cannot see -- including a deleted one whose
         # intervals survive, keyed on its public id -- is the same 404 as a
         # task that never existed: no existence oracle. History is always read
         # by the RESOLVED public id, never by ``ident``, so a key reused by a
         # new task cannot surface the old task's history.
-        scope = client_read_scope(slug)  # ACCESS-6: confined inside get_task
-        require_client_task_ident(scope, ident)  # ACCESS-7: public_id only
-        task = current_app.storage.get_task(slug, ident, client_scope=scope)
+        task = reads.get_task(ident)  # ACCESS-6: confined inside get_task
         start, end = flt.get("start"), flt.get("end")
-        rows = [iv for iv in current_app.storage.list_task_status_intervals(
-                    slug, task.public_id, client_scope=scope)
+        rows = [iv for iv in reads.list_task_status_intervals(task.public_id)
                 if (start is None or iv.left_at >= start)
                 and (end is None or iv.entered_at <= end)]
         offset, limit = flt["offset"], flt["limit"]
         page = rows[offset:offset + limit + 1]
-        if scope is not None:  # == caller_is_client() here (ACCESS-7: one rule)
+        if reads.is_client:  # == caller_is_client() here (ACCESS-7: one rule)
             schema = _INTERVALS_CLIENT_OUT
         else:
             schema = _INTERVALS_OUT
@@ -668,10 +654,8 @@ class TaskRelations(MethodView):
     @blp.response(200, RelationOut(many=True))
     def get(self, slug, ident):
         """List every edge touching this task (outgoing + incoming)."""
-        require_project_perm(slug, "read")
-        scope = client_read_scope(slug)
-        require_client_task_ident(scope, ident)  # ACCESS-7: public_id only
-        return current_app.storage.list_relations(slug, ident, client_scope=scope)
+        # 21c38083: no client serializer yet; NOT in SCOPE_TESTED_ENDPOINTS.
+        return scoped_reads(slug).list_relations(ident)
 
     @blp.arguments(RelationIn)
     @blp.response(201, MessageOut)

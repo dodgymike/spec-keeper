@@ -1,14 +1,15 @@
 """Epic CRUD, scoped to a project."""
 from __future__ import annotations
 
-from flask import current_app, jsonify
+from flask import current_app
 from flask.views import MethodView
 from flask_smorest import Blueprint
 
 from ..helpers import (
-    client_change_allowed, client_read_scope, require_client_note_writer,
+    client_change_allowed, require_client_note_writer,
     require_project_perm,
 )
+from ..scoped_reads import scoped_reads
 from ..schemas import (
     ClientEpicOut, ClientNoteOut, EpicIn, EpicOut, EpicPatch, NoteIn, NoteOut,
 )
@@ -30,10 +31,8 @@ class EpicsCollection(MethodView):
     @blp.response(200, EpicOut(many=True))
     def get(self, slug):
         """List a project's epics."""
-        require_project_perm(slug, "read")
-        scope = client_read_scope(slug)
-        epics = current_app.storage.list_epics(slug, client_scope=scope)
-        return epics if scope is None else jsonify(_CLIENT_EPICS_OUT.dump(epics))
+        reads = scoped_reads(slug)  # 257ba424
+        return reads.serialize(reads.list_epics(), _CLIENT_EPICS_OUT)
 
     @blp.arguments(EpicIn)
     @blp.response(201, EpicOut)
@@ -49,10 +48,8 @@ class EpicItem(MethodView):
     @blp.response(200, EpicOut)
     def get(self, slug, key):
         """Get an epic."""
-        require_project_perm(slug, "read")
-        scope = client_read_scope(slug)
-        epic = current_app.storage.get_epic(slug, key, client_scope=scope)
-        return epic if scope is None else jsonify(_CLIENT_EPIC_OUT.dump(epic))
+        reads = scoped_reads(slug)
+        return reads.serialize(reads.get_epic(key), _CLIENT_EPIC_OUT)
 
     @blp.arguments(EpicPatch)
     @blp.response(200, EpicOut)
@@ -68,10 +65,8 @@ class EpicNotes(MethodView):
     @blp.response(200, NoteOut(many=True))
     def get(self, slug, key):
         """List an epic's notes, oldest first."""
-        require_project_perm(slug, "read")
-        scope = client_read_scope(slug)
-        notes = current_app.storage.list_epic_notes(slug, key, client_scope=scope)
-        return notes if scope is None else jsonify(_CLIENT_NOTES_OUT.dump(notes))
+        reads = scoped_reads(slug)
+        return reads.serialize(reads.list_epic_notes(key), _CLIENT_NOTES_OUT)
 
     @blp.arguments(NoteIn)
     @blp.response(201, NoteOut)

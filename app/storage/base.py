@@ -535,6 +535,11 @@ class StorageBackend(Protocol):
     rest raise ``VersionConflict`` (-> 412). Never a read-then-write."""
 
     # --- client-scoped reads (ACCESS-6, BOARDS_DEEPDIVE §6.3) -------------
+    # 257ba424: ROUTES never call these nine directly for a client-reachable
+    # read; they use ``app.scoped_reads.scoped_reads(slug)``. ``None`` is for
+    # internal, never-client-reachable callers; inside a request carrying a
+    # verified client token, an unscoped call is refused by the instance guard
+    # ``scoped_reads.install_scope_guard`` (missing-project NotFound).
     # ``client_scope`` (keyword-only, default None = unconfined, unchanged) on
     # list_epics / get_epic / list_epic_notes / list_tasks / list_tasks_page /
     # get_task / list_task_notes / list_relations / list_task_status_intervals
