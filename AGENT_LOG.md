@@ -11023,3 +11023,21 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
 - scheduling `flask reap-timers` (`36240253`)
 
 **Branch.** `deploy/wave-20-98fbcb7`, worktree `/mnt/sdb4/mike/mike/source/deploy-w20/wt`, base `main` @ `98fbcb7`.
+
+## 2026-11-21 — BILLING-2 (17cad3b9): integrator refusal of 7098112, test pollution fixed (feature-runner)
+
+- Refusal: after the merge, tests/test_reservation_seed.py::test_dynamo_autoseed_reads_use_consistent_read[dynamodb]
+  failed. Cause: tests/test_rates_parity.py monkeypatched backend methods on the shared session-scoped INSTANCE;
+  pytest's undo left the original there, shadowing the seed test's class-level spy. The 3664 total in the entry
+  above predates 4397893, which added the offending `_get` patch.
+- First fix (a1bc98f, class-level patches) failed the other way in the full suite
+  (test_dynamo_transaction_conflict_is_retried_then_503[dynamodb]): about 20 tests in other files leave instance
+  leftovers for `_transact_raw` that shadow a class patch. Final fix (8c196f2): `_patch_backend` sets an entry in
+  `vars(app.storage)` with `monkeypatch.setitem`, which wins over both and is undone by deleting the key.
+- Base: the preflight refused a commit (main had moved to 69839b4) and the coordinator forbade a rebase, so main was
+  MERGED into the branch (58f463a) instead; no history rewritten, `git diff 69839b4 HEAD` shows only BILLING-2 files.
+- Tests on 8c196f2, both backends: full suite 3698 passed, 325 skipped, 0 failed. Ordered single sessions: rates
+  parity then reservation seed 199 passed (1 failed with the first fix stashed, reproducing the refusal); timers auto,
+  idempotency atomic, rates parity, reservation seed 330 passed.
+- Gates: test-only, so reviewer only (per the coordinator): APPROVE on a1bc98f and on 8c196f2 (two docstring nits on
+  `_patch_backend`, left as is). Consumer surface: none (tests only).
