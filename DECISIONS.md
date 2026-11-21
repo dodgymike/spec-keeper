@@ -4647,3 +4647,51 @@ Decided by: feature-runner, gates in AGENT_LOG.md. Implements BOARDS_DEEPDIVE §
 - **Also decided.** The confirmation says time already logged moves with the change, because reports resolve a
   task's client from the CURRENT cascade at read time and snapshot nothing per time entry (`app/storage/report.py`).
   Gates: reviewer and security APPROVE on `b053484`; ui-reviewer asked for the time-moves copy (P1).
+
+## 2026-11-21 — BOARDUI-11: the dashboard never re-sends a task create whose answer was lost (task 59fdb1ec-7e6f-4f74-8c92-4a1b26ba6ba5)
+
+- **Context.** `POST /projects/{slug}/tasks` has no `Idempotency-Key` (only claim-next, reservations and the lock
+  acquire do), and a task has no version until it exists, so there is nothing to send as `If-Match`. After a network
+  failure, a 5xx or a 2xx whose body could not be read, the task may or may not exist.
+- **Decision.** The "New task" form never re-sends on its own. It re-lists the tasks narrowed to the epic and title
+  (`GET .../tasks?epic=&q=`) and counts exactly one new match (every sent field equal, created since the form opened,
+  not a task the page already held or created) as created. No match: "probably not created", and the button offers
+  "Create again" with a duplicate warning. Two matches, a full page, or a title containing a backslash (Postgres reads
+  it as a LIKE escape in `q`, so absence proves nothing): "can't tell", look first. `ui/src/lib/taskForm.ts`
+  (`findCreatedTask`).
+- **Also decided.** The billing refusal (an epic that bills to another client, decision 6f8752fc) is told apart from
+  other JSON 403s by the server's fixed message, compared and never rendered; a unit test reads
+  `app/storage/clients.py` so the two cannot drift. A machine-readable `code` on that 403 would be better (follow-up).
+- **Limits.** Server follow-ups filed by spec-keeper: an `Idempotency-Key` on task create, a length cap on `q`, and
+  escaping LIKE metacharacters in `q` on Postgres (a parity gap with DynamoDB's literal substring match).
+
+## 2026-11-21 — BOARDUI-13: epic edits are guarded by a re-read, not If-Match; the residual race is accepted for now (task 808632cd-3f37-40ce-8c90-43920da07ad2)
+
+- **Context.** Epics have no `version` and ignore `If-Match` (`AGENTS_API.md` → "Projects and epics — no version,
+  `If-Match` ignored"); PATCH is field-level, last-writer-wins per field. The dashboard now edits an epic's title and
+  description (BOARDUI-13), the same read-then-write shape as BOARDUI-9's epic client writes.
+- **Decision.** "Save changes" re-reads the epic (`GET .../epics/{key}`) and writes nothing when a field it would
+  write (title, description) differs from what the form opened with (`EpicStaleError`, "Someone changed this epic's
+  … since you opened it"); it then PATCHes only the changed fields, without `If-Match`. On a refusal the form reloads
+  and keeps only the user's own edits. `ui/src/api/epicsWrite.ts`, `ui/src/lib/epicForm.ts`.
+- **Residual race, named.** Two writers who both pass the re-read in the gap before either PATCH lands: the later
+  PATCH overwrites the earlier one's value for the same field, silently. On DynamoDB the re-read is itself eventually
+  consistent, which widens the gap. Different fields do not collide (PATCH is field-level). Only a server-side
+  precondition closes it: task `3f354e2a` (originally for epic/project `client_id`; spec-keeper added a note on
+  2026-11-21 that it must cover every epic PATCH field, since BOARDUI-13 and BOARDUI-14 rely on the same pattern).
+- **Also decided.** The API has no TL;DR field: the form's TL;DR is the description's first paragraph and Details the
+  rest, joined with one blank line, and the form previews the card's TL;DR (`extractTldr`). A new epic's key must match
+  `^[A-Z][A-Z0-9_-]{0,31}$` in the UI (all 25 keys in `spec-server` do); the server validates only uniqueness, so
+  that bound is UI-only (server follow-up filed).
+
+## 2026-11-21 — BOARDUI-14: a board reorder writes one task, never renumbers a column (task 97a72308-db61-4238-b0d4-7297d5e93fe3)
+
+- **Context.** Columns sort by `position`; most tasks share the default 1000. Exact placement between two equal
+  positions needs other tasks to move.
+- **Decision.** A reorder PATCHes only the moved task (`{position}` with `If-Match`), strictly between its new
+  neighbours; inside a run of equal positions it lands at the near edge of the run, and the announcement states the
+  real resulting place (`ui/src/lib/boardOrder.ts` `planReorder`). Renumbering was rejected: it would PATCH many
+  tasks, bump versions under agents holding them (their next write would 412), and fail with 409 on every held task.
+- **Also decided.** A drop of a task on an epic card never writes by itself; it opens the Move to epic confirmation
+  with that epic chosen, which states the effective-client consequence and the billing requirement (decision
+  cb325a28) before `PATCH {epic_key}`.
