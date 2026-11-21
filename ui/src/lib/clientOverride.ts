@@ -54,6 +54,11 @@ export interface OverrideSubject {
   name: string;
 }
 
+/** "moves to X", or "loses its client" when the destination is no client. */
+function movesTo(afterId: string | null, afterName: string): string {
+  return afterId === null ? "loses its client" : `moves to ${afterName}`;
+}
+
 function effectiveName(id: string | null, names: ClientNames): string {
   return id === null ? "no client" : clientName(id, names);
 }
@@ -86,7 +91,7 @@ export function confirmOverrideCopy(
           : `Change this project's client from ${clientName(from, names)} to ${toName}?`;
     return {
       question,
-      consequence: `Every task that has no client of its own and is in an epic with no client of its own moves to ${after}, including time already logged on it.`,
+      consequence: `Every task that has no client of its own and is in an epic with no client of its own ${movesTo(to, after)}, including time already logged on it.`,
     };
   }
   const what = `${subject.level} ${subject.name}`;
@@ -106,9 +111,9 @@ export function confirmOverrideCopy(
         ? `Its client stays ${after}, and from now on follows the ${parent}.`
         : `Its client stays ${after}, but no longer follows the ${parent}.`;
   } else if (subject.level === "task") {
-    consequence = `Time already logged on this task moves to ${after} too, in reports and billing.`;
+    consequence = `Time already logged on this task ${movesTo(to ?? inheritedId, after)} too, in reports and billing.`;
   } else {
-    consequence = `Every task in epic ${subject.name} without its own client moves to ${after}, including time already logged on it.`;
+    consequence = `Every task in epic ${subject.name} without its own client ${movesTo(to ?? inheritedId, after)}, including time already logged on it.`;
   }
   return { question, consequence };
 }
@@ -160,7 +165,7 @@ export function clientWriteFailure(kind: ClientWriteErrorKind, level: OverrideLe
       return { message: "That client can't be used here. Nothing was changed.", recovery: "none" };
     default:
       return {
-        message: "No response from the server; the change may or may not have saved. Reloaded to show the saved client.",
+        message: "The server did not confirm the change. Reloaded to show the saved client.",
         recovery: "reload",
       };
   }

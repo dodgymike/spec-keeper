@@ -290,6 +290,9 @@ export function TaskDetailModal({
                       </span>
                     </>
                   )}
+                  {clientEdit && clientEditLocked && (
+                    <span className="task-detail__client-source">Billing access required to change clients.</span>
+                  )}
                   {clientEdit && (
                     <ClientOverrideEditor
                       subject={{ level: "task", name: task.key ?? task.display_id }}

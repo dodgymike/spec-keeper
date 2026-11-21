@@ -62,7 +62,7 @@ describe("confirmOverrideCopy", () => {
 
   it("names the inherited client as the destination of a clear, or no client", () => {
     expect(confirmOverrideCopy(task, ZED, null, null, names).consequence).toBe(
-      "Time already logged on this task moves to no client too, in reports and billing.",
+      "Time already logged on this task loses its client too, in reports and billing.",
     );
   });
 
@@ -75,7 +75,7 @@ describe("confirmOverrideCopy", () => {
     const p = confirmOverrideCopy(project, ACME, null, null, names);
     expect(p.question).toBe("Remove this project's client?");
     expect(p.consequence).toBe(
-      "Every task that has no client of its own and is in an epic with no client of its own moves to no client, including time already logged on it.",
+      "Every task that has no client of its own and is in an epic with no client of its own loses its client, including time already logged on it.",
     );
     expect(confirmOverrideCopy(project, null, ZED, null, names).question).toBe("Set this project's client to Zed Co?");
     expect(confirmOverrideCopy(project, ACME, ZED, null, names).question).toBe("Change this project's client from Acme Ltd to Zed Co?");
@@ -90,7 +90,10 @@ describe("clientWriteFailure", () => {
       recovery: "reload",
     });
     expect(clientWriteFailure("not_attached", "task").recovery).toBe("reload_clients");
-    expect(clientWriteFailure("unknown", "project").recovery).toBe("reload");
+    expect(clientWriteFailure("unknown", "project")).toEqual({
+      message: "The server did not confirm the change. Reloaded to show the saved client.",
+      recovery: "reload",
+    });
     expect(clientWriteFailure("gone", "project").message).toMatch(/^This project no longer exists/);
     expect(clientWriteFailure("signed_out", "task").recovery).toBe("sign_in");
     for (const k of ["held", "blocked", "invalid"] as const) expect(clientWriteFailure(k, "task").recovery).toBe("none");

@@ -175,6 +175,13 @@ describe("writeJson", () => {
     expect(fn).not.toHaveBeenCalled();
   });
 
+  it("does not mistake an epic keyed 'tasks' for a task route", async () => {
+    const fn = stubFetch(json(200, { key: "tasks", client_id: null }));
+    const { writeJson } = await import("./tasksWrite");
+    await writeJson("PATCH", "/api/v1/projects/x/epics/tasks", { client_id: null });
+    expect(fn).toHaveBeenCalledTimes(1);
+  });
+
   it("sends writes with cache: no-store", async () => {
     const fn = stubFetch(json(200, { public_id: TASK, version: 4 }));
     await setTaskClient("lookhere", { public_id: TASK, version: 3 }, ACME);

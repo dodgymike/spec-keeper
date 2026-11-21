@@ -224,7 +224,7 @@ async function writeTask(method: "POST" | "PATCH", slug: string, task: TaskRef, 
  */
 export function writeJson<T>(method: "PATCH" | "POST", path: string, body: object, ifMatch?: string): Promise<T> {
   // Task writes always carry If-Match (this module's invariant): never let this helper bypass it.
-  if (ifMatch === undefined && /\/tasks(\/|$)/.test(path)) {
+  if (ifMatch === undefined && /\/projects\/[^/]+\/tasks(\/|$)/.test(path)) {
     return Promise.reject(new ApiError(0, "Refusing a task write without If-Match; use the task helpers.", { path }));
   }
   return send<T>(method, path, body, ifMatch, false);

@@ -255,5 +255,10 @@ describe("TaskDetailModal client editing (BOARDUI-9)", () => {
     const html = render({ clientNames: { status: "idle" }, project: { client_id: null }, clientEdit: { save: vi.fn() } });
     expect(html).toMatch(/<div class="task-detail__field task-detail__field--wide"><dt class="task-detail__label">Client<\/dt><dd class="task-detail__value">No client<div class="client-editor">/);
   });
-});
 
+  it("says why there is no Change button once the board has locked client editing", () => {
+    const html = render({ clientNames: names, project: { client_id: ACME }, clientEdit: { save: vi.fn() }, clientEditLocked: true });
+    expect(html).toContain("Billing access required to change clients.");
+    expect(html).not.toContain("Change client");
+  });
+});
