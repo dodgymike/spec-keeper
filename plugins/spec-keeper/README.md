@@ -5,9 +5,10 @@ duration, prompt hash, errors, human prompts). The design is `CC_PLUGIN_DEEPDIVE
 were confirmed on 2026-11-21. The runtime is Python standard library only (H-P7), and this repository is the
 marketplace (H-P8).
 
-**Status: skeleton, auth and CLI.** The plugin installs and loads. Its hooks export the session id (CCPLUGIN-5) and
-guard the token cache, the credentials file and the approved-origins file (CCPLUGIN-6), and `speckeeper` has the task
-verbs (CCPLUGIN-7). The binder and the metrics hooks arrive in CCPLUGIN-8 onwards. In a project without
+**Status: skeleton, auth, CLI and binder.** The plugin installs and loads. Its hooks export the session id
+(CCPLUGIN-5), guard the token cache, the credentials file and the approved-origins file (CCPLUGIN-6), and bind a
+session or subagent to the task a `speckeeper` verb named (CCPLUGIN-8); `speckeeper` has the task verbs (CCPLUGIN-7).
+The metrics hooks arrive in CCPLUGIN-9 onwards. In a project without
 `.claude/speckeeper.json` it does nothing at all.
 
 The observed hook and transcript behaviour these libraries rely on is recorded in `DECISIONS.md`, in the entry
@@ -387,6 +388,46 @@ lease held by someone else, or a stale fence, is a 409 (exit 4), and `gate` arri
   carries it must have exactly that origin. An unapproved loopback `http` API is the auth-off local stack and is
   used without a token; an unapproved `https` API is refused before anything is sent. **Redirects are never
   followed**, because the standard library would re-send `Authorization` to the redirect target. A 401 re-mints once.
+
+### The binder (`binding.py`, the `PostToolUse`/`SubagentStart`/`Stop` hooks; CCPLUGIN-8)
+
+- **The CLI is the actor and the hook is the binder.** A task verb writes an intent to
+  `$CLAUDE_PLUGIN_DATA/pending/<nonce>.json` (the event, the task, the agent slug the API call named, and the session
+  from `SPECKEEPER_SESSION_ID`) and prints `speckeeper-event: <nonce>` on stdout and stderr. The nonce is
+  `secrets.token_hex(16)`.
+- **Claiming.** The `PostToolUse`/`PostToolUseFailure` hook (matcher `Bash`) reads the nonce from the tool response's
+  stdout, stderr or error, and claims the intent **exactly once** (an atomic rename: of racing hooks one wins). An
+  intent from another session is never bound, and a malformed one is consumed and ignored.
+- **Bound to the agent the API call named, not to whoever ran it** (agent-bus review). In the orchestrator pattern a
+  spec-keeper subagent claims a task for `feature-runner` before the worker exists, so:
+  - a context binds its own run only if it is the named agent: a subagent whose `agent_type` is that agent, or the
+    main context when `$SPECKEEPER_AGENT` (else `$AGENT_USERNAME`, the CLI's own fallback) names it (a headless
+    `claude -p` run); `--agent` must therefore equal the
+    subagent type for a subagent claiming for itself;
+  - any other claiming context never binds itself: the binding **waits** for that agent. A context of that type
+    adopts it at its **first sighting** (its `SubagentStart`, or its first hook if that was missed), and only when
+    exactly **one** binding for that agent type is waiting and was made before it was first seen. Hooks of parallel
+    spawns fire concurrently and unordered, so with several waiting claims nobody adopts: each worker runs
+    `speckeeper bind <task>` as its first step (or the `/spec-keeper:bind` skill), which binds it and takes over any
+    waiting or wrongly adopted binding of that task. `SPECKEEPER_TASK=<public_id>` in a headless run's environment
+    binds the main context once, at the first `SessionStart`. Explicit bindings are `source: "explicit"`;
+  - **which run usage goes to** (`Bindings.run_for(context)`, for the metrics hooks): the context's own binding; with
+    none, a **child** run of its parent's single binding (`parent_run_id` set); bound, or with a parent bound, to
+    more than one task, an **unattributed** run (`task: None`), never a guess.
+- **Events.** `completed` and `released` close **every** open or waiting binding of the task in the session, and
+  never open one. `blocked`, `unblocked` and `note` keep the binding. At `SessionEnd` a binding no worker adopted
+  is closed as `source: "unadopted"`.
+- **Orphans.** An intent nobody claimed (output discarded, a background Bash, a script that captured the output) is
+  swept into a session-level binding with `source: "orphaned"`, counted in reports: after 10 minutes at `Stop`
+  (subagents may still be running a long script) and after 60 s at `SessionEnd`. Only this session's intents are
+  swept; one written outside a Claude Code session (no `SPECKEEPER_SESSION_ID`) never is. Another session that sees
+  a nonce (for example in a shared log) never consumes the intent.
+- **Bindings are attribution hints, never authorization.** The model runs as you and can write the plugin's data
+  directory, so nothing here is ever sent to the server as an ownership or lease claim. Timing and the adoption
+  order use the claim time, never a time written into the intent.
+- **Storage and run ids.** Bindings live in `$CLAUDE_PLUGIN_DATA/bindings/<session>.json` (0600), read-modified-written
+  under `flock`. `run_id = uuid5(NS, "<session>|<context>|<task>|<nth binding>")` is deterministic, so a re-fired hook
+  reproduces it. The binder never touches the network and never writes to stdout.
 
 ## Tests
 

@@ -145,12 +145,94 @@ def on_session_start(payload: dict, cfg) -> None:
         os.close(fd)
 
 
-HANDLERS = {"SessionStart": on_session_start}
+def _session_of(payload: dict) -> str | None:
+    sid = payload.get("session_id")
+    return sid if isinstance(sid, str) and _SESSION.fullmatch(sid) else None
+
+
+def _context_agent(binding, payload: dict, ctx: str) -> str | None:
+    """The claiming context's agent: a subagent's ``agent_type``; for main (which carries none) the slug the CLI would
+    send, ``$SPECKEEPER_AGENT`` else ``$AGENT_USERNAME``."""
+    if ctx != binding.MAIN:
+        return binding.agent_type_of(payload)
+    a = os.environ.get("SPECKEEPER_AGENT") or os.environ.get("AGENT_USERNAME")
+    return a if binding.is_agent(a) else None
+
+
+def on_post_tool_use(payload: dict, cfg) -> None:
+    """Binder (CCPLUGIN-8): a subagent context seen for the first time adopts a binding waiting for its type, then
+    each CLI intent named by a nonce in this call's output is claimed and bound (see ``binding``)."""
+    from speckeeper import binding
+    from speckeeper.fsutil import data_dir
+    sid = _session_of(payload)
+    if sid is None:
+        return
+    d = data_dir()
+    store = binding.Bindings(d, sid)
+    ctx = binding.context_of(payload)
+    ctype = _context_agent(binding, payload, ctx)
+    if ctx != binding.MAIN:
+        store.adopt(ctx, ctype)  # only acts at this context's first sighting (normally SubagentStart got it)
+    for n in binding.find_nonces(payload):
+        rec = binding.claim_intent(d, n, sid)  # another session's intent is left pending, never consumed here
+        if rec is None or rec.get("session") not in (None, sid):
+            continue
+        # claim time, not the intent's own "at": a forged or stale value must not reorder the adoption queue
+        store.apply(ctx, rec, context_agent=ctype)
+        binding.done_intent(rec.get("_claimed"))  # only now: a hook killed before this leaves it to recover
+
+
+def on_subagent_start(payload: dict, cfg) -> None:
+    """A new subagent is seen: it may adopt the single binding waiting for its type (CCPLUGIN-8)."""
+    from speckeeper import binding
+    from speckeeper.fsutil import data_dir
+    sid = _session_of(payload)
+    if sid is not None:
+        binding.Bindings(data_dir(), sid).adopt(binding.context_of(payload), binding.agent_type_of(payload))
+
+
+def on_stop(payload: dict, cfg) -> None:
+    """Stop: sweep this session's intents unclaimed for ``STOP_ORPHAN_AFTER_SECONDS`` (subagents may still be
+    running). SessionEnd: the short sweep, and close bindings no worker adopted (CCPLUGIN-8)."""
+    from speckeeper import binding
+    from speckeeper.fsutil import data_dir
+    sid = _session_of(payload)
+    if sid is None:
+        return
+    store = binding.Bindings(data_dir(), sid)
+    end = payload.get("hook_event_name") == "SessionEnd"
+    binding.recover_claimed(data_dir(), store)
+    binding.sweep_orphans(data_dir(), store,
+                          older_than=binding.ORPHAN_AFTER_SECONDS if end else binding.STOP_ORPHAN_AFTER_SECONDS)
+    if end:
+        store.close_unadopted()
+
+
+def on_session_start_all(payload: dict, cfg) -> None:
+    """SessionStart: export the session id, then honour ``SPECKEEPER_TASK`` (a headless run's explicit binding), once:
+    a re-fired SessionStart (resume, compact) never reopens it."""
+    on_session_start(payload, cfg)
+    task = os.environ.get("SPECKEEPER_TASK")
+    sid = _session_of(payload)
+    if task and sid:
+        from speckeeper import binding
+        from speckeeper.fsutil import data_dir
+        if binding.is_id(task):
+            store = binding.Bindings(data_dir(), sid)
+            # the durable per-context counter survives trimming, unlike the binding list
+            if not store.counts().get(f"{binding.MAIN}|{task}") and not any(
+                    b["context"] == binding.MAIN and b["task"] == task for b in store.all()):
+                store.apply(binding.MAIN, {"event": "bound", "task": task}, source="explicit")
+
+
+HANDLERS = {"SessionStart": on_session_start_all, "PostToolUse": on_post_tool_use,
+            "PostToolUseFailure": on_post_tool_use, "SubagentStart": on_subagent_start, "Stop": on_stop,
+            "SessionEnd": on_stop}
 
 
 def run(event: str, payload: dict, deadline: float = DEADLINE_SECONDS) -> None:
-    """``deadline`` bounds this dispatch; ``main`` passes what is left of the process budget."""
-    """Dispatch one hook event under the watchdog. Never raises."""
+    """Dispatch one hook event under the watchdog. Never raises. ``deadline`` bounds this dispatch; ``main`` passes
+    what is left of the process budget."""
     from speckeeper.config import load_config
 
     def _alarm(signum, frame):

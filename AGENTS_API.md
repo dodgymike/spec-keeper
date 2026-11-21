@@ -643,7 +643,11 @@ API base and the session environment. See
 always send `agent`, send and print an `Idempotency-Key` on `claim-next` and `reserve` (exit 7 means "may have been
 applied": re-send only with that key, re-read before anything else), read free text
 from a file or stdin, never follow a redirect, and report a Cloudflare HTML 403 as a possible WAF block (exit 5), not
-as an auth failure: see `plugins/spec-keeper/README.md` → "The `speckeeper` CLI".
+as an auth failure: see `plugins/spec-keeper/README.md` → "The `speckeeper` CLI". Its hooks bind the session or
+subagent to the task by the `agent` the API call names (CCPLUGIN-8), so a spec-keeper subagent claiming on a worker's
+behalf binds the worker, not itself (adopted at the worker's first appearance when it is the only waiting claim of
+its type); a worker that should own a task claimed elsewhere runs `speckeeper bind <task>` first, which is always
+right (`plugins/spec-keeper/README.md` → "The binder").
 
 **If the helper fails or is blocked, STOP and report.** Do not fall back to the by-hand
 `aws cognito-idp initiate-auth` flow above — that block documents what the helper does, it is not a

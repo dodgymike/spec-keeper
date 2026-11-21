@@ -12549,3 +12549,44 @@ preflight required it; merge, not rebase). Code only: not merged, not deployed. 
 - **Skipped gate, justified:** performance-reviewer on a42fe447 — a comment and one doc sentence, no runtime change.
 - **Stacking.** Tasks 2-4 were moved (rebased) onto my own task-1 commits after its gate fixes and after the main
   merge; never rebased onto `main` (the merges carry main in). Merge order: 1 → 2 → 3 → 4.
+
+## 2026-11-21 — feature-runner: CCPLUGIN-8 the binder (0cdf378f)
+
+- **Agent:** feature-runner (CCPLUGIN lane, second runner). Branch `agent/ccplugin-8-binder-0cdf378f`, stacked on
+  CCPLUGIN-7. Moved out of `blocked` by spec-keeper. Gated code commit **`5b031e7`** (reviewer, security and reliability approved it); the landed
+  commit carries that patch plus test-engineer's added tests, onto the final CCPLUGIN-7 commit and one merge of main. Started from the draft `draft8`,
+  with agent-bus's review (the notes on CCPLUGIN-8) applied.
+- **What landed:** `binding.py` (claim once by atomic rename, a per-session store under `flock`, deterministic
+  `uuid5` run ids, the orphan sweep) and the `PostToolUse`/`PostToolUseFailure`/`SubagentStart`/`Stop`/`SessionEnd`
+  hooks, a `bind` skill, and `SPECKEEPER_TASK` for headless runs.
+- **agent-bus review, item by item:**
+  - bind to the worker by the `agent` named in the API call: a context binds itself only if it is that agent (a
+    subagent by `agent_type`, main by `$SPECKEEPER_AGENT` else `$AGENT_USERNAME`); otherwise the binding waits, and a
+    context of that type adopts it at its FIRST sighting, only when exactly one such binding is waiting (parallel
+    spawns fire hooks unordered, so with several each worker runs `speckeeper bind`, which takes any waiting or
+    adopted binding of that task over);
+  - `completed` or `released` closes every open or waiting binding of the task, and never opens one;
+  - the nonce is on stderr as well as stdout (CCPLUGIN-7), on a line of its own;
+  - orphaned intents are swept (10 min at Stop, 60 s at SessionEnd) into `source: "orphaned"` session bindings, and
+    unadopted waiting bindings are closed at SessionEnd;
+  - `secrets.token_hex(16)`, claimed exactly once, and the context check: a claiming context binds itself only when
+    it is the named agent; another session's intent is never consumed.
+- **Also from the task text:** `Bindings.run_for(context)` gives own, child (`parent_run_id`) or unattributed runs.
+- **Gates** (each re-verified every CHANGES-REQUESTED, including the final edit):
+  - **reviewer:** CHANGES-REQUESTED on `bda0407` (four P1s: adoption could cross bindings for parallel spawns,
+    adoption on every hook, main bound itself for others' claims, the child/unattributed rule missing); **APPROVE on
+    `0268c27` and `5b031e7`**.
+  - **reliability-reviewer** (the task's extra gate): CHANGES-REQUESTED on `bda0407` (F1-F9: crossed and lost
+    bindings, run-id reuse, silent wipes, a lost intent after a deadline) and on `0268c27` (a live claim recoverable
+    because rename keeps the write time); **APPROVE on `5b031e7`**.
+  - **security:** APPROVE on `bda0407` (P2s applied), `0268c27` and **`5b031e7`**.
+  - **test-engineer:** CHANGES-REQUESTED on `bda0407` (81 of 168 mutants survived) and on `eb047ea` (about 100 of 279
+    in the rework); both sets applied (218 tests, 9 equivalent survivors). Its run on `bda0407` killed two other
+    containers whose command line matched its pattern; reported to the operator.
+  - **documentation:** done inline by the runner, checked by the reviewer.
+- **Tests:** whole `tests/plugin` on both backends on the final commit: 2149 passed, 1 skipped. The full two-backend suite
+  runs on this commit after it is made; its result is in the task's completion note.
+- **Consumer surface:** `plugins/spec-keeper/README.md`, existing library list: new subsection "The binder
+  (`binding.py`, …; CCPLUGIN-8)", and the Status line. `AGENTS_API.md`, the plugin paragraph in "Authenticating to the
+  deployed server": "Its hooks bind the session or subagent to the task by the `agent` the API call names…".
+  `README.md`, the existing plugin bullet.
