@@ -11792,3 +11792,27 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
 - **Consumer surface:** `ui/README.md`, section "### Project detail view" (it already existed). Added a new bullet,
   "**Client** (CLIENT-8, read-only)", after the "Reports" bullet. The modal paragraph's field list now includes "the
   client (see "Client" above)".
+
+## 2026-11-21 — feature-runner: SPRINT-3 sprint entity storage (task 7a83b52d-b017-4e12-82f8-865e9e1046e8)
+
+- **Branch** `agent/sprint-3-sprints-7a83b52d`, worktree `/mnt/sdb4/claude-tmp/worktrees/sprint-3`, STACKED on
+  SPRINT-2 (land SPRINT-2 first). Commits d734809 (feature), 62902bb + 35c58ff (gate fixes), b1cf9d4 (merge of the
+  SPRINT-2 branch incl. main@082c22f). Code only.
+- **Reserved.** namespace `migration`, value **12** → revision `p12sprints`, down `o11milestones`.
+- **Surface.** `sprints` table + `models.Sprint` (partial unique indexes `uq_sprints_one_active`,
+  `uq_sprints_one_backlog`); DynamoDB `SPRINT#<key>` + `SPACTIVE` guard; `SprintDTO`; contract "sprints (SPRINT-3)";
+  `create_sprint`, `ensure_backlog_sprint`, `get_sprint`, `list_sprints`, `update_sprint`, `start_sprint`,
+  `cancel_sprint`; `sprints.SprintConflict` codes; milestone close refused with `milestone_has_open_sprints`
+  (atomic: FOR SHARE/FOR UPDATE; DynamoDB `sprint_epoch`). Human decisions H-S1..H-S11 = A (SPRINT-0, 2026-11-21).
+- **Gates (all spawned, all re-verified the final edit):** reviewer CHANGES-REQUESTED (P1 DynamoDB start race) →
+  APPROVE on 62902bb (process hold for two uncommitted hunks) → APPROVE on 35c58ff; security APPROVE on d734809 and
+  on d734809..35c58ff; data-reviewer CHANGES-REQUESTED (P1-1, P1-2 parity) → APPROVE on 62902bb → APPROVE on 35c58ff;
+  reliability-reviewer CHANGES-REQUESTED (same P1, weak race test) → APPROVE on 62902bb (mutation-tested), final
+  hunks re-verified by data-reviewer on its behalf.
+- **Tests.** `tests/test_sprints_parity.py` passes on both backends (races: start, same-sprint start, backlog,
+  close-vs-create; deterministic DynamoDB interleaves on a PRIVATE adapter instance; migration up/down/up). Full
+  suite on the final commit: recorded in the task's completion note.
+- **Consumer surface.** `AGENTS_API.md`: new subsection "Sprints — versioned, one active per project (storage only;
+  routes arrive with SPRINT-4)" directly after the SPRINT-2 "Milestones" subsection, beside the pre-existing
+  "Projects and epics" subsection; its first bullet lists the fields.
+- **Notes posted** on SPRINT-4, SPRINT-5, SPRINT-9, SPRINT-15 (gate carry-overs).
