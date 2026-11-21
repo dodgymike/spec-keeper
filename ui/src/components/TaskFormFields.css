@@ -1,0 +1,100 @@
+/* BOARDUI-11 task fields (create; reused by the edit mode). No inline styles (CSP); fits 375px. */
+.task-form__fields {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.task-form__row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr));
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.task-form__field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+/* The epic select spans the row, so an epic's title is not clipped. */
+.task-form__field--wide {
+  grid-column: 1 / -1;
+}
+
+.task-form__label {
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+}
+
+.task-form__required {
+  font-weight: 400;
+  color: var(--color-text-muted);
+}
+
+.task-form__input,
+.task-form__select,
+.task-form__textarea {
+  width: 100%;
+  min-width: 0;
+  min-height: 2.5rem;
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-raised);
+  color: var(--color-text);
+  font: inherit;
+  /* 16px on phones: smaller text makes iOS zoom the page on focus. */
+  font-size: max(16px, var(--font-size-sm));
+}
+
+.task-form__textarea {
+  resize: vertical;
+  min-height: 6rem;
+  line-height: var(--line-height-normal, 1.5);
+}
+
+.task-form__input[readonly],
+.task-form__textarea[readonly],
+.task-form__select[aria-disabled="true"] {
+  background: var(--color-bg-sunken);
+}
+
+.task-form__input[aria-invalid="true"],
+.task-form__select[aria-invalid="true"],
+.task-form__textarea[aria-invalid="true"] {
+  border-color: var(--color-status-blocked);
+  border-width: 2px;
+}
+
+.task-form__input:focus-visible,
+.task-form__select:focus-visible,
+.task-form__textarea:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
+.task-form__hint,
+.task-form__error {
+  font-size: var(--font-size-sm);
+  overflow-wrap: anywhere;
+}
+
+.task-form__hint {
+  color: var(--color-text-muted);
+}
+
+.task-form__error {
+  color: var(--color-status-blocked);
+  font-weight: 600;
+}
+
+/* Phones: one field per line, so an epic's long title is not clipped to half the width. */
+@media (max-width: 480px) {
+  .task-form__row {
+    grid-template-columns: 1fr;
+  }
+}

@@ -25,6 +25,9 @@
  * in the task modal. Everyone else sees the clients read-only. The server
  * enforces billing on every one of these writes.
  *
+ * New task (BOARDUI-11): a writer gets a "New task" button that opens
+ * `NewTaskDialog` (`POST .../tasks`), preselecting the board's epic filter.
+ *
  * `isWriterUser` only hides the controls; the server enforces every write.
  * Everything from the server renders as React text nodes: no inline styles,
  * no `dangerouslySetInnerHTML` (CSP).
@@ -34,7 +37,7 @@ import type { DragEvent, KeyboardEvent, ReactNode } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import { ApiError, getProject, getTask, listEpics, listProjects, listTasks } from "../api/client";
 import { isClientId, setEpicClient, setProjectClient, setTaskClient } from "../api/clients";
-import { completeTask, releaseTask, setTaskStatus } from "../api/tasksWrite";
+import { completeTask, createTask, releaseTask, setTaskStatus, type TaskCreateBody } from "../api/tasksWrite";
 import type { Epic, Project, Task } from "../api/types";
 import { useAuth } from "../auth/AuthContext";
 import { isWriterUser } from "../auth/session";
@@ -45,6 +48,7 @@ import { TaskDetailModal } from "../components/TaskDetailModal";
 import { useClientNames } from "../hooks/useClientNames";
 import { useRateAccess } from "../hooks/useRateAccess";
 import { ClientOverrideEditor } from "../components/ClientOverrideEditor";
+import { NewTaskDialog } from "../components/NewTaskDialog";
 import {
   anyClient,
   clientName,
@@ -70,6 +74,7 @@ import { mergeLoadedTasks, optimisticTask, runMoveOps, settleFailedMove, type Mo
 import { myTimerStore, timerControlFor } from "../lib/myTimer";
 import { BOARD_COLUMNS, NO_EPIC_PARAM, filterTasksForEpic, type BoardColumnId } from "../lib/epicBoard";
 import { TASK_PARAM, parseTaskParam } from "../lib/taskDetail";
+import { RECONCILE_SKEW_MS, findCreatedTask, knownComponents, reconcileQuery, type TaskWriteRecovery } from "../lib/taskForm";
 import "./BoardsPage.css";
 
 /** Same fetch cap as the project page; the API paginates by default. */
@@ -284,6 +289,16 @@ export function BoardsPage() {
   const [dropOver, setDropOver] = useState<BoardColumnId | null>(null);
   const [focusCard, setFocusCard] = useState<string | null>(null);
   const timerState = useMyTimer();
+  // BOARDUI-11: the open "New task" form; `before`/`since` let a lost answer be checked (findCreatedTask).
+  const [newTask, setNewTask] = useState<{ before: ReadonlySet<string>; since: number } | null>(null);
+  const newTaskButtonRef = useRef<HTMLButtonElement>(null);
+  const [focusNewTask, setFocusNewTask] = useState(false);
+  useEffect(() => {
+    if (!focusNewTask) return;
+    // After a 403 the button is gone (read-only): fall back to the heading, never <body>.
+    (newTaskButtonRef.current ?? document.querySelector<HTMLElement>(".boards-page__title"))?.focus();
+    setFocusNewTask(false);
+  }, [focusNewTask]);
 
   const authDisabled = authStatus === "disabled";
   // A permission 403 makes this board read-only until you open another one.
@@ -298,6 +313,8 @@ export function BoardsPage() {
   // `?client=`: only a canonical (lower-case uuid) id is sent; anything else is dropped from the URL.
   const rawClientParam = searchParams.get(CLIENT_PARAM);
   const clientParam = isClientId(rawClientParam) ? rawClientParam : null;
+  // Another project or another `?client=` is another board: the open form (and its `before`) does not carry over.
+  useEffect(() => setNewTask(null), [slug, clientParam]);
   // BOARDUI-9: client overrides are offered only to a billing holder who may write.
   // Readers who could never edit are not probed at all.
   const rateAccess = useRateAccess(slug, canWrite);
@@ -676,6 +693,52 @@ export function BoardsPage() {
     [slug, refresh],
   );
 
+  // --- new task (BOARDUI-11) -------------------------------------------------
+  // Every task this page created, shown or not: a later reconcile must never mistake one for a new one.
+  const createdHere = useRef<Set<string>>(new Set());
+  const openNewTask = () =>
+    setNewTask({ before: new Set([...tasks.map((t) => t.public_id), ...createdHere.current]), since: Date.now() - RECONCILE_SKEW_MS });
+  const createOnBoard = useCallback((body: TaskCreateBody) => createTask(slug, body), [slug]);
+  const reconcileOnBoard = useCallback(
+    async (body: TaskCreateBody) => {
+      if (!newTask) return undefined;
+      // Unfiltered by `?client=`, narrowed to the epic and title so one page holds every candidate.
+      const rows = await listTasks(slug, reconcileQuery(body, TASK_FETCH_LIMIT));
+      return findCreatedTask(newTask.before, rows, body, newTask.since, rows.length >= TASK_FETCH_LIMIT);
+    },
+    [slug, newTask],
+  );
+  const onTaskCreated = useCallback(
+    (task: Task) => {
+      setNewTask(null);
+      createdHere.current.add(task.public_id);
+      // Under `?client=` the server decides membership: show the task only when it bills to that client.
+      const inFilter = clientParam === null || task.effective_client_id === clientParam;
+      if (inFilter) {
+        setState((prev) =>
+          prev.status === "ready" && prev.project.slug === slug && !prev.tasks.some((t) => t.public_id === task.public_id)
+            ? { ...prev, tasks: [...prev.tasks, task] }
+            : prev,
+        );
+      }
+      const shown = inFilter && filterBoardTasks([task], epicParam, query).length === 1;
+      announce(`${task.display_id} created in the Created column: ${task.title}.${shown ? "" : " Hidden by the board's filters."}`);
+      // Focus moves once the dialog has unmounted (inside an open modal the page is inert):
+      // to the new card when it is shown, else back to "New task".
+      if (shown) setFocusCard(task.public_id);
+      else setFocusNewTask(true);
+    },
+    [slug, clientParam, epicParam, query, announce],
+  );
+  const onNewTaskRecovery = useCallback(
+    (recovery: TaskWriteRecovery) => {
+      if (recovery === "read_only") setForcedReadOnly(true);
+      if (recovery === "reload_epics") refresh();
+    },
+    [refresh],
+  );
+  const boardEpicKey = epicParam !== null && epics.some((e) => e.key === epicParam) ? epicParam : "";
+
   return (
     <section className="boards-page">
       <p className="boards-page__back">
@@ -687,6 +750,11 @@ export function BoardsPage() {
         </h1>
         <div className="boards-page__header-controls">
           {!canWrite && state.status === "ready" && <Badge label="Read-only" />}
+          {canWrite && state.status === "ready" && (
+            <button ref={newTaskButtonRef} type="button" className="boards-page__button boards-page__button--primary" onClick={openNewTask}>
+              New task
+            </button>
+          )}
           {lastUpdated !== null && (
             <span className="boards-page__muted">Updated {formatRelativeTime(now - lastUpdated)}</span>
           )}
@@ -772,6 +840,25 @@ export function BoardsPage() {
             columnExtras={columnExtras}
           />
         </>
+      )}
+
+      {newTask && state.status === "ready" && (
+        <NewTaskDialog
+          epics={epics}
+          project={project}
+          clientNames={clientNames}
+          billing={rateAccess === "billing" ? true : rateAccess === "denied" ? false : null}
+          components={knownComponents(tasks)}
+          initialEpicKey={boardEpicKey}
+          create={createOnBoard}
+          reconcile={reconcileOnBoard}
+          onCreated={onTaskCreated}
+          onCancel={() => {
+            setNewTask(null);
+            setFocusNewTask(true);
+          }}
+          onRecovery={onNewTaskRecovery}
+        />
       )}
 
       {pending && (

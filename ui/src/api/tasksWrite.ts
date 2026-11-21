@@ -191,6 +191,35 @@ export function patchTask(slug: string, task: TaskRef, patch: TaskPatchBody): Pr
 }
 
 /**
+ * Body of `POST .../tasks` (`app/schemas.py` `TaskIn`) as the dashboard sends
+ * it (BOARDUI-11). Only `title` is required. The dashboard does not send `key`,
+ * `status`, `section`, `position`, `tags` or `client_id`.
+ */
+export interface TaskCreateBody {
+  title: string;
+  description?: string | null;
+  /** Create under this epic. An epic whose effective client is not the project's needs billing (403). */
+  epic_key?: string | null;
+  priority?: Priority | null;
+  component?: string | null;
+}
+
+/**
+ * `POST .../tasks`: create a task (BOARDUI-11). There is no version to send
+ * yet, so this is the one task write without `If-Match`; it goes straight to
+ * the transport (`writeJson` refuses every task route without one). Task
+ * create has NO idempotency key: after a {@link TaskNetworkError} or a 5xx the
+ * task may exist, and sending it again can make a second one. Re-read first
+ * (`findCreatedTask` in `lib/taskForm.ts`).
+ */
+export function createTask(slug: string, body: TaskCreateBody): Promise<Task> {
+  if (/^\.*$/.test(slug) || /[/\\]/.test(slug)) {
+    return Promise.reject(new ApiError(0, "Refusing to address a project with an empty, dot-only or slash-containing slug.", { slug }));
+  }
+  return send<Task>("POST", `/api/v1/projects/${encodeURIComponent(slug)}/tasks`, body, undefined, false);
+}
+
+/**
  * `/api/v1/projects/<slug>/tasks/<id>`, each part one encoded segment. A
  * dot-only part is refused: `new URL()` folds `.`/`..` away, which would walk a
  * write off the task route (the same guard as `taskItemPath` in `client.ts`).

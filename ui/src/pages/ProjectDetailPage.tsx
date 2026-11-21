@@ -7,6 +7,10 @@ import { Badge } from "../components/Badge";
 import { Card } from "../components/Card";
 import { StatusBoard, describeLease } from "../components/StatusBoard";
 import { TaskDetailModal } from "../components/TaskDetailModal";
+import { NewTaskDialog } from "../components/NewTaskDialog";
+import { createTask, type TaskCreateBody } from "../api/tasksWrite";
+import { isWriterUser } from "../auth/session";
+import { RECONCILE_SKEW_MS, findCreatedTask, knownComponents, reconcileQuery, type TaskWriteRecovery } from "../lib/taskForm";
 import { formatRelativeTime, useLiveRefresh } from "../hooks/useLiveRefresh";
 import { useRateAccess } from "../hooks/useRateAccess";
 import { useClientNames } from "../hooks/useClientNames";
@@ -76,7 +80,23 @@ export function ProjectDetailPage() {
   // BILLING-7: the Rates link only for a caller who holds billing here.
   const rateAccess = useRateAccess(slug);
   // BILLING-6: Reports for every signed-in person (never with sign-in off: there is no person to report on).
-  const { status: authStatus } = useAuth();
+  const { status: authStatus, user } = useAuth();
+  // BOARDUI-11: a writer may create tasks here. Cosmetic: the server enforces write on every call.
+  // A permission 403 makes the page read-only until you open another project.
+  const [forcedReadOnly, setForcedReadOnly] = useState(false);
+  useEffect(() => setForcedReadOnly(false), [slug]);
+  const canWrite = !forcedReadOnly && (authStatus === "disabled" || isWriterUser(user));
+  const [newTask, setNewTask] = useState<{ before: ReadonlySet<string>; since: number } | null>(null);
+  const newTaskButtonRef = useRef<HTMLButtonElement>(null);
+  const [focusNewTask, setFocusNewTask] = useState(false);
+  useEffect(() => {
+    if (!focusNewTask) return;
+    // After a 403 the button is gone (read-only): fall back to the heading, never <body>.
+    (newTaskButtonRef.current ?? document.querySelector<HTMLElement>(".project-detail-page__name"))?.focus();
+    setFocusNewTask(false);
+  }, [focusNewTask]);
+  // Another project: the open form does not carry over.
+  useEffect(() => setNewTask(null), [slug]);
   // CLIENT-8: the attached clients' names, asked for only when something here names a client.
   const clientsInUse =
     state.status === "ready" && state.project.slug === slug && anyClient(state.project, state.epics, state.tasks);
@@ -274,6 +294,44 @@ export function ProjectDetailPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [slug, reload]);
 
+  // --- new task (BOARDUI-11) -------------------------------------------------
+  const readyTasks = state.status === "ready" ? state.tasks : null;
+  const openNewTask = () =>
+    setNewTask({ before: new Set((readyTasks ?? []).map((t) => t.public_id)), since: Date.now() - RECONCILE_SKEW_MS });
+  const createHere = useCallback((body: TaskCreateBody) => createTask(slug, body), [slug]);
+  const reconcileHere = useCallback(
+    async (body: TaskCreateBody) => {
+      if (!newTask) return undefined;
+      const rows = await listTasks(slug, reconcileQuery(body, TASK_FETCH_LIMIT));
+      return findCreatedTask(newTask.before, rows, body, newTask.since, rows.length >= TASK_FETCH_LIMIT);
+    },
+    [slug, newTask],
+  );
+  const onTaskCreated = useCallback(
+    (task: Task) => {
+      setNewTask(null);
+      // The page holds every task (no filter), so the new one always joins the list.
+      setState((prev) =>
+        prev.status === "ready" && prev.project.slug === slug && !prev.tasks.some((t) => t.public_id === task.public_id)
+          ? { ...prev, tasks: [...prev.tasks, task] }
+          : prev,
+      );
+      setAnnouncement(`${task.display_id} created${task.epic_key ? ` in epic ${task.epic_key}` : ", no epic"}: ${task.title}.`);
+      // Once the dialog has unmounted (inside an open modal the page is inert).
+      setFocusNewTask(true);
+    },
+    [slug],
+  );
+  const onNewTaskRecovery = useCallback(
+    (recovery: TaskWriteRecovery) => {
+      if (recovery === "read_only") setForcedReadOnly(true);
+      if (recovery === "reload_epics") refresh();
+    },
+    [refresh],
+  );
+  const pageEpicKey =
+    state.status === "ready" && selectedEpic !== null && state.epics.some((e) => e.key === selectedEpic) ? selectedEpic : "";
+
   return (
     <section className="project-detail-page">
       <p className="project-detail-page__back">
@@ -340,6 +398,11 @@ export function ProjectDetailPage() {
               Rates
             </Link>
           )}
+          {canWrite && state.status === "ready" && (
+            <button ref={newTaskButtonRef} type="button" className="project-detail-page__new-task-button" onClick={openNewTask}>
+              New task
+            </button>
+          )}
           <button type="button" className="project-detail-page__refresh-button" onClick={refresh}>
             Refresh
           </button>
@@ -393,6 +456,25 @@ export function ProjectDetailPage() {
             />
           )}
         </div>
+      )}
+
+      {newTask && state.status === "ready" && (
+        <NewTaskDialog
+          epics={state.epics}
+          project={state.project}
+          clientNames={clientNames}
+          billing={rateAccess === "billing" ? true : rateAccess === "denied" ? false : null}
+          components={knownComponents(state.tasks)}
+          initialEpicKey={pageEpicKey}
+          create={createHere}
+          reconcile={reconcileHere}
+          onCreated={onTaskCreated}
+          onCancel={() => {
+            setNewTask(null);
+            setFocusNewTask(true);
+          }}
+          onRecovery={onNewTaskRecovery}
+        />
       )}
 
       {openTaskId && (

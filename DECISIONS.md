@@ -4647,3 +4647,20 @@ Decided by: feature-runner, gates in AGENT_LOG.md. Implements BOARDS_DEEPDIVE §
   the last client change) are filed as a follow-up. Task keys and
   display ids are shown as they are, even when a key prefix names another client's epic; ACCESS-7 owns field
   redaction.
+
+## 2026-11-21 — BOARDUI-11: the dashboard never re-sends a task create whose answer was lost (task 59fdb1ec-7e6f-4f74-8c92-4a1b26ba6ba5)
+
+- **Context.** `POST /projects/{slug}/tasks` has no `Idempotency-Key` (only claim-next, reservations and the lock
+  acquire do), and a task has no version until it exists, so there is nothing to send as `If-Match`. After a network
+  failure, a 5xx or a 2xx whose body could not be read, the task may or may not exist.
+- **Decision.** The "New task" form never re-sends on its own. It re-lists the tasks narrowed to the epic and title
+  (`GET .../tasks?epic=&q=`) and counts exactly one new match (every sent field equal, created since the form opened,
+  not a task the page already held or created) as created. No match: "probably not created", and the button offers
+  "Create again" with a duplicate warning. Two matches, a full page, or a title containing a backslash (Postgres reads
+  it as a LIKE escape in `q`, so absence proves nothing): "can't tell", look first. `ui/src/lib/taskForm.ts`
+  (`findCreatedTask`).
+- **Also decided.** The billing refusal (an epic that bills to another client, decision 6f8752fc) is told apart from
+  other JSON 403s by the server's fixed message, compared and never rendered; a unit test reads
+  `app/storage/clients.py` so the two cannot drift. A machine-readable `code` on that 403 would be better (follow-up).
+- **Limits.** Server follow-ups filed by spec-keeper: an `Idempotency-Key` on task create, a length cap on `q`, and
+  escaping LIKE metacharacters in `q` on Postgres (a parity gap with DynamoDB's literal substring match).

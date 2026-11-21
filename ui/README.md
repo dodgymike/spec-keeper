@@ -186,6 +186,10 @@ URL so it survives reload and can be shared:
   client" on a task without one. Nobody can edit a client on this page: the
   editor and the client filter are on the Boards view (BOARDUI-9, see "Clients
   on the board" under "Boards view").
+- **New task** (BOARDUI-11): a writer gets a "New task" button in the header,
+  which opens the same form as on the Boards view (see "New task" under
+  "Boards view"). The Epic starts as the selected epic. The new task joins the
+  list at once and is announced. A reader gets no button.
 
 The epic cards sit in a bounded panel (about 60% of the viewport height, 45% on
 narrow or short screens) that scrolls on both axes inside itself, so the task
@@ -306,6 +310,66 @@ and no "Move to…" buttons. This is cosmetic; the server enforces every write.
 The page has no inline styles, scrolls its columns inside the board rather than
 the page at 375px, and animates the drop highlight only without
 `prefers-reduced-motion`.
+
+New task (BOARDUI-11). A writer gets a "New task" button in the header, here and
+on the project page (a reader, and a page a 403 made read-only, gets none). It
+opens a modal form, `NewTaskDialog`, with Title (required), Description, Epic,
+Priority and Component (suggestions from the components already used in the
+project). The Epic starts as the page's `epic=` filter, when that is an epic.
+"Create task" sends `POST /projects/{slug}/tasks` with only the filled fields
+(`createTask` in `src/api/tasksWrite.ts`, body built by `buildCreateBody` in
+`src/lib/taskForm.ts`). It never sends `key`, `status`, `section` or
+`client_id`. A new task is keyless (shown by its `display_id`), `todo` (the
+Created column), in the server's default `backlog` section, with no owner.
+- Nothing is written until "Create task". The form checks the server's limits
+  first (a title that is not blank, at most 512 characters; a description of at
+  most 16,384; counted in code points, as the server counts), and a refused
+  submit sends nothing, says "Fix n fields: …" and moves focus to the first
+  one. Each error is tied to its field (`aria-invalid`, `aria-describedby`).
+- An epic that bills to a client other than the project's says so under the
+  Epic select ("Tasks in BRAND bill to Bolt, not to this project's client."),
+  and, unless you hold billing, that adding one needs billing access. The note
+  above the buttons repeats "It will bill to Bolt." so it is heard before
+  submitting. The
+  server refuses that create without billing (403, decision 6f8752fc). The form
+  then says so, marks the Epic and keeps everything typed.
+- The edge firewall's HTML 403 (`blockedByEdge`; it blocks request bodies that
+  look like shell commands or code) reads "The site's firewall blocked this
+  text … Edit the title or description and retry." The form keeps what you
+  typed. The billing refusal is told apart from other JSON 403s by the server's
+  fixed message (`BILLING_REFUSAL`, pinned to `CLIENT_CHANGE_NEEDS_BILLING` in
+  `app/storage/clients.py` by a unit test). Any other 403 is "You don't have
+  write access to this project": the form offers only Close, and the page turns
+  read-only.
+- A task create has no idempotency key, so a lost answer (network failure, a
+  5xx, or a 2xx whose body could not be read) is never re-sent automatically.
+  The page re-lists the tasks, narrowed to the epic and title
+  (`GET .../tasks?epic=&q=`, never the board's `client` filter), and looks for
+  one it did not hold when the form opened (nor any task it has created since),
+  with every field sent equal, created since the form opened
+  (`findCreatedTask`). Exactly one match counts as created. None: the form says
+  "probably not created", warns that a slow list could show it twice, and the
+  button reads "Create again". Two matches, a full page of 1,000 rows, or no
+  match for a title containing a backslash (Postgres reads `\` in `q` as a
+  LIKE escape, so the list can miss it): it says it can't tell, asks you to
+  look before creating again, and the button stays "Create task".
+- Messages go to the form's own live regions (`role="status"` and
+  `role="alert"`, always mounted), never with the server's text; "Creating
+  task…" is announced while it runs. Escape or Cancel on a form with typed text
+  asks "Discard this new task?", and a second Escape goes back to the form.
+  Escape is handled on `keydown` (and ignored while an IME composition is
+  open), so Chrome's close watcher cannot force-close the dialog. The dialog
+  cannot be closed while the create runs. After it closes, focus goes to the
+  new card when the board's filters show it, otherwise back to "New task" (set
+  once the dialog has unmounted: an open modal makes the page inert). The
+  result is announced as "<display id> created in the Created column: <title>."
+  (with "Hidden by the board's filters." when they hide it); on the project page
+  "<display id> created in epic <KEY>: <title>.". The Epic select spans the
+  form's width. Below 600px the form is full screen, with 16px inputs (so iOS
+  does not zoom), one field per line, and the buttons pinned at the bottom.
+- Sprints are not built yet. When the server takes a task's `sprint_key`
+  (SPRINT-5), it joins `TaskDraft`, `validateTaskDraft` and `buildCreateBody` in
+  `src/lib/taskForm.ts`, and a select after Epic in `TaskFormFields`.
 
 Clients on the board (BOARDUI-9). Setting, changing or clearing which client
 work is for needs billing on the project (a `manager`, or a member with

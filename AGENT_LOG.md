@@ -11842,3 +11842,58 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
   "`client=<client public_id>` (BOARDUI-9) shows only tasks whose **effective** client is that client…", and a
   paragraph "Clients on the board (BOARDUI-9)…" before "Your timer on the board". The CLIENT-8 bullet under "### Project
   detail view" now points there.
+
+## 2026-11-21 — feature-runner: BOARDUI-11 New task form on the board and the project page (59fdb1ec)
+
+- **Task:** BOARDUI-11 (`59fdb1ec-7e6f-4f74-8c92-4a1b26ba6ba5`), first of the board editing lane (BOARDUI-11..14,
+  filed by spec-keeper in the BOARDUI epic with `blocks` relations 11→12→13→14). A writer creates a task from
+  `/boards/<slug>` and `/projects/<slug>`: title (required), description, epic, priority, component, `POST
+  .../tasks`. Readers see no button. UI only; no server change. Branch `agent/boardui-11-new-task-form-59fdb1ec`,
+  worktree `/mnt/sdb4/claude-tmp/worktrees/fr-boardedit_wt`. **Stacked on BOARDUI-9 `b31710f`**, which had not landed
+  on `main` when this was built (`main` @ `56671cf` is its ancestor); merge BOARDUI-9 first. Not merged or deployed.
+- **Files:** new `ui/src/components/NewTaskDialog.tsx`/`.css`/`.test.tsx`, `TaskFormFields.tsx`/`.css` (BOARDUI-12
+  reuses it), `ui/src/lib/taskForm.ts`/`.test.ts`; changed `ui/src/api/tasksWrite.ts` (`createTask`, `TaskCreateBody`)
+  and its test, `ui/src/pages/BoardsPage.tsx`, `ProjectDetailPage.tsx`/`.css`, `ui/README.md`, `DECISIONS.md`.
+- **Design points:** `createTask` is the one task write without `If-Match` (nothing to match; it calls the module's
+  transport directly, `writeJson` still refuses task routes without one). Task create has no idempotency key, so a
+  lost answer is reconciled by a narrowed re-list, never re-sent (`DECISIONS.md` 2026-11-21 BOARDUI-11). An epic that
+  bills to another client is flagged under Epic and in the footer note before submit; its 403 is told apart from a
+  permission 403 by the server's fixed message (pinned by a test reading `app/storage/clients.py`). The edge WAF's
+  HTML 403 (`blockedByEdge`) reads "edit the title or description and retry", keeping the draft. Sprint hook named
+  (`sprint_key`, SPRINT-5) in `taskForm.ts`/`TaskFormFields`, not built.
+- **Tests:** in `ui/`, `npx vitest run` 41 files, **805 passed**; `npm run typecheck` clean; `npm run build` OK.
+  Browser: headless Chromium over CDP against a same-origin mock API serving the production edge CSP (harness outside
+  the repo: `/mnt/sdb4/claude-tmp/fr-boardedit-browser`, `build.sh` typechecks then builds; `run.sh be1|auth`):
+  **58/58** on the production bundle, **58/58** on a development (StrictMode) bundle, **8/8** signed-in reader/writer
+  gating (fake `spec-readers`/`spec-writers` tokens fulfilled over CDP). Covers 375/768/1280 light and dark with the
+  dialog open, focus (Title first, first invalid field, message, new card or "New task" after close), empty submit
+  sends nothing, exact POST body without If-Match, billing hint and 403, edge 403, 422, permission 403 → read-only,
+  Escape/discard, lost answer after commit (found, one POST) and before (not found, "Create again"), project page,
+  no web storage, no CSP reports.
+- **Implementer, test-engineer and documentation roles:** done by feature-runner (UI-only; every gate reviewed code,
+  tests and README). reviewer, security and ui-reviewer ran concurrently. No storage change: no data-reviewer or
+  reliability-reviewer.
+- **Gates:**
+  - **security:** APPROVE on `e715a05` (P2s: reconcile could false-match → fixed; server idempotency key →
+    follow-up); APPROVE on `934a65a` (P2: no length cap on `q` → follow-up).
+  - **reviewer:** CHANGES-REQUESTED on `e715a05`: P1 StrictMode `mounted` ref left the dialog stuck on "Creating…" in
+    dev; P1 focus went to `<body>` after a create (the button was focused while the modal made the page inert); P2s
+    (billing-message drift test, non-JSON 2xx, reconcile ignoring a full page, `before` missing tasks this page
+    created, form not reset on board change). All fixed in `934a65a`. CHANGES-REQUESTED on `934a65a`: P1 the drift
+    test imported `node:fs`, which the UI has no types for, so `tsc`/`npm run build`/CI failed (the feature-runner had
+    reported "tsc clean" without re-running it; the harness build skipped tsc, and now runs it); P2 a backslash in
+    `q` is a LIKE escape on Postgres. Both fixed in the final commit (`?raw` import; backslash → "can't tell").
+  - **ui-reviewer:** CHANGES-REQUESTED on `e715a05`: P1 a non-JSON 2xx read "Nothing was created"; the harness dist
+    predated the commit; copy table ("Created in Created" → "<display_id> created in the Created column: <title>.",
+    the unknown-outcome strings, billing, edge); P2s (double "required", no announcement while saving, IME Escape,
+    epic select clipped, footer billing note). All applied in `934a65a`; APPROVE on `934a65a` with P2s (tighter
+    "can't tell" copy; no "Create again" when it can't tell), both applied in the final commit. Not taken (filed as
+    follow-ups): one shared primary-button style, backdrop/shadow tokens, 401 re-sign-in that keeps the draft.
+  - Final re-verification of the last commit by all three gates is recorded in the task's completion note.
+- **Consumer surface:** `ui/README.md`, section "### Boards view" (existing): added the paragraph "New task
+  (BOARDUI-11). A writer gets a "New task" button in the header…" with its five bullets, after the read-only
+  paragraph. Section "### Project detail view" (existing): added the bullet "**New task** (BOARDUI-11): a writer gets
+  a "New task" button in the header…".
+- **Follow-ups (spec-keeper):** server `Idempotency-Key` on task create; length cap on `q`; escape LIKE metacharacters
+  in `q` on Postgres; a machine-readable `code` on the billing 403; `ClientOverrideEditor`'s same StrictMode `mounted`
+  bug (BOARDUI-9); 401 re-sign-in keeping a draft; shared primary-button style and dialog tokens.
