@@ -33,6 +33,8 @@ import { Badge } from "../components/Badge";
 import { Card } from "../components/Card";
 import { StatusBoard, type StatusCardExtras, type StatusColumnExtras } from "../components/StatusBoard";
 import { TaskDetailModal } from "../components/TaskDetailModal";
+import { useClientNames } from "../hooks/useClientNames";
+import { anyClient } from "../lib/clientCascade";
 import { TimerButton } from "../components/TimerButton";
 import { formatRelativeTime, useLiveRefresh } from "../hooks/useLiveRefresh";
 import { useMyTimer } from "../hooks/useMyTimer";
@@ -557,6 +559,12 @@ export function BoardsPage() {
 
   const project = state.status === "ready" ? state.project : null;
   const epics = state.status === "ready" ? state.epics : [];
+  // CLIENT-8: the task modal's Client row. Names are fetched only when something here names a client.
+  const clientNames = useClientNames(
+    slug,
+    state.status === "ready" && state.project.slug === slug && anyClient(state.project, state.epics, state.tasks),
+    reload,
+  );
 
   return (
     <section className="boards-page">
@@ -652,6 +660,8 @@ export function BoardsPage() {
           publicId={openTaskId}
           summary={tasks.find((t) => t.public_id === openTaskId)}
           epics={epics}
+          project={project}
+          clientNames={clientNames}
           onClose={closeTask}
           actions={(() => {
             const task = tasks.find((t) => t.public_id === openTaskId);

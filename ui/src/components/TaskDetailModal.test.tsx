@@ -175,3 +175,66 @@ describe("StatusTaskCard", () => {
     expect(html).not.toContain("<script");
   });
 });
+
+describe("TaskDetailModal client (CLIENT-8)", () => {
+  const ACME = "aaaaaaaa-0000-4000-8000-000000000001";
+  const BOLT = "bbbbbbbb-0000-4000-8000-000000000002";
+  const names = {
+    status: "ready" as const,
+    byId: new Map([
+      [ACME, { name: "Acme <b>Ltd</b>", archived: false }],
+      [BOLT, { name: "Bolt GmbH", archived: true }],
+    ]),
+  };
+  const clientRow = (html: string) => html.match(/<dt class="task-detail__label">Client<\/dt><dd[^>]*>(.*?)<\/dd>/)?.[1];
+
+  it("shows no Client row for a project that uses no clients", () => {
+    const html = render({ summary: { ...row, client_id: null, effective_client_id: null }, clientNames: { status: "idle" } });
+    expect(html).not.toContain(">Client<");
+    expect(render()).not.toContain(">Client<");
+  });
+
+  it("says 'No client' when the project uses clients but this task has none", () => {
+    const html = render({ summary: { ...row, client_id: null, effective_client_id: null }, clientNames: names });
+    expect(clientRow(html)).toBe("No client");
+  });
+
+  it("says a task override is set on this task, escaping the name", () => {
+    const html = render({
+      summary: { ...row, client_id: BOLT, effective_client_id: BOLT },
+      project: { client_id: ACME },
+      clientNames: names,
+    });
+    expect(clientRow(html)).toContain("Bolt GmbH (archived)");
+    expect(clientRow(html)).toContain('<span class="task-detail__client-source">Set on this task</span>');
+    expect(clientRow(html)).toContain('<span class="sr-only">, </span>');
+  });
+
+  it("names the epic an inherited client comes from", () => {
+    const html = render({
+      summary: { ...row, client_id: null, effective_client_id: ACME },
+      epics: [{ ...epics[0], client_id: ACME, effective_client_id: ACME }],
+      project: { client_id: null },
+      clientNames: names,
+    });
+    expect(clientRow(html)).toContain("Acme &lt;b&gt;Ltd&lt;/b&gt;");
+    expect(clientRow(html)).toContain("Inherited from epic UI");
+    expect(html).not.toContain("<b>Ltd</b>");
+  });
+
+  it("says inherited from the project, and never prints the raw id", () => {
+    const html = render({
+      summary: { ...row, client_id: null, effective_client_id: ACME },
+      project: { client_id: ACME },
+      clientNames: { status: "error" },
+    });
+    expect(clientRow(html)).toContain("Client name unavailable");
+    expect(clientRow(html)).toContain("Inherited from the project");
+    expect(html).not.toContain(ACME);
+  });
+
+  it("puts no style attribute on the Client row (CSP style-src 'self')", () => {
+    const html = render({ summary: { ...row, client_id: ACME, effective_client_id: ACME }, clientNames: names });
+    expect(html).not.toMatch(/style=/);
+  });
+});

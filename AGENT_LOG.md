@@ -11755,3 +11755,72 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
   "A client never gets the staff shape. It is serialized with explicit allow-lists (ACCESS-7): ..." with the field
   lists, the never-sent list, "A client names a task **only** by its canonical lowercase `public_id` ...", the
   client-notes-only rule, and the relations caveat.
+## 2026-11-21 — feature-runner: CLIENT-8 effective client in the dashboard (f699cc07)
+
+- **Task:** CLIENT-8 (`f699cc07-cbf5-405a-a2cf-4d4b2fd4fbb5`): show, read-only, which client a project, epic and
+  task's work is for, and whether it is set at that level or inherited. Branch
+  `agent/client-8-effective-client-ui-f699cc07`, worktree `/mnt/sdb4/claude-tmp/worktrees/fr-client8_wt`, base `main`
+  @ `6ff4a9f`. Code commits `fe885a0` and `1e79258` (gate fixes). Not merged or deployed.
+- **Unblocking:** spec-keeper flipped it blocked to todo (v2) and set owner `feature-runner`, then `in_progress` (v5;
+  there is no targeted claim, so it has no lease). CLIENT-4, CLIENT-5 and BOARDS-PRE-5 are done. STATUSLOG-4 is not done,
+  but its edge to CLIENT-8 is only the BOARDS_DEEPDIVE same-file rule (both edit `TaskDetailModal.tsx`), and nobody is
+  working on STATUSLOG-4, so the order flips: STATUSLOG-4 rebases onto this. STATUSLOG-3 is done, so STATUSLOG-4 can be
+  unblocked too.
+- **Scope decision:** no override editor and no `?client=` board filter. Both belong to BOARDUI-9 (`c3e06650`, whose
+  dependencies are now all done), and CLIENT-8's own text says "Editing clients arrives with BOARDUI and roles". The
+  reviewer agreed. No server change.
+- **Files:**
+  - New: `ui/src/lib/clientCascade.ts` (cascade, source, copy, names state transitions), `ui/src/api/clients.ts`
+    (names from `GET /projects/{slug}/clients` only) and `ui/src/hooks/useClientNames.ts` (fetches only when something
+    on the page names a client).
+  - Changed: `TaskDetailModal.tsx`/`.css` (Client row), `ProjectDetailPage.tsx`/`.css` (header line, epic-card line),
+    `BoardsPage.tsx` (passes the project and names to the modal), `types.ts` (`client_id` on Epic and Task).
+  - Not changed: `ui/src/api/client.ts`, `ProjectsPage.tsx` and `deltaCache.ts`.
+- **"Computed from the cached overrides":** the REST pages show the server's `effective_client_id` for tasks. Epics
+  that inherit follow the project row on the page. Where the client comes from ("Set on this task", "Inherited from
+  epic X", "Inherited from the project") is always derived from the overrides. A change-feed snapshot falls back to
+  `task ?? epic ?? project`. That fallback has unit tests, but no page renders from the delta cache yet.
+- **Tests:** in `ui/`, `npx vitest run` passes 36 files and **720 tests**. `npx tsc --noEmit` is clean, and `npm run
+  build` is OK. New test files: `ui/src/lib/clientCascade.test.ts` and `ui/src/api/clients.test.ts`. Tests were added
+  to `TaskDetailModal.test.tsx` and `ProjectDetailPage.test.tsx`.
+- **Browser check:** headless Chromium over CDP, against a same-origin mock API that serves the production CSP header,
+  **28/28 pass**. There were no console errors and no CSP violations. The harness is outside the repo in
+  `/mnt/sdb4/claude-tmp/fr-client8-browser` (`run.sh`, `mock.py`, `flow.mjs`, `shots/`). The checks:
+  - At 375, 768 and 1280 px, in light and dark, there is no sideways scroll and no inline style.
+  - The header, the epic card and the modal labels are right for set-here, from-epic and from-project, on both the
+    project page and Boards.
+  - An HTML-shaped name renders as text, and an archived client is marked.
+  - A project where nothing names a client sends no `/clients` request and shows no client UI.
+  - A denied names list shows "Client name unavailable", and the raw id is never printed.
+  - Nothing calls the global `/clients`, and no names reach web storage.
+  - The epic client line sits above the card's click overlay.
+- **Implementer, test-engineer and documentation roles:** feature-runner did these itself. It is a small UI-only
+  change, and all three gates reviewed the code, the tests and the README. reviewer and security ran. ui-reviewer ran
+  because this is a UI change. There was no storage change, so neither data-reviewer nor reliability-reviewer was
+  needed.
+- **Gates** (spawned concurrently, and each re-verified the final code commit `1e79258`):
+  - **reviewer:** CHANGES-REQUESTED on `fe885a0`, only because the tree was dirty: the feature-runner was applying
+    ui-reviewer's P2s while the review ran. Its P2s, all fixed in `1e79258`:
+    - an epic could show a stale name during DynamoDB lag;
+    - a deep-linked task showed "unavailable" when no names had been asked for (now "Client name not loaded");
+    - `useClientNames` was untested (its pure transitions are now tested);
+    - `ProjectClientLine` had no test;
+    - the README had gaps.
+    **APPROVE on `1e79258`**, with vitest 720/720 and the harness 28/28 rerun.
+  - **security:** APPROVE on `fe885a0` and **APPROVE on `1e79258`**. P2 server follow-ups, not UI:
+    - `GET /projects/{slug}/clients` gives every project reader the names of all attached clients. That is fine for
+      staff under H1, but it must stay off `CLIENT_ALLOWED_ENDPOINTS`, or be filtered to the caller's own client,
+      before ACCESS-6/7 let client principals read projects.
+    - Once client sessions exist, add a harness check that a client session never sees "Client not attached to this
+      project".
+  - **ui-reviewer:** APPROVE on `fe885a0` with three P2s, all fixed in `1e79258`:
+    - the client line was under the card's click overlay;
+    - "Inherited" became "Inherited (source not loaded)";
+    - "Unknown client" became "Client not attached to this project".
+    **APPROVE on `1e79258`.** Optional suggestions, not taken (each would need another full round of re-verification):
+    - rename "Client name unavailable" to "Client name failed to load";
+    - pass the opened task into `anyClient`;
+    - two README wording trims.
+- **Consumer surface:** `ui/README.md`, section "### Project detail view" (it already existed). Added a new bullet,
+  "**Client** (CLIENT-8, read-only)", after the "Reports" bullet. The modal paragraph's field list now includes "the
+  client (see "Client" above)".
