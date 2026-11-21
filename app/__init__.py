@@ -85,6 +85,7 @@ def create_app(config_object: type = Config) -> Flask:
     from .blueprints.signup import blp as signup_blp  # HA-7
     from .blueprints.tasks import blp as tasks_blp
     from .blueprints.timers import blp as timers_blp  # TIME-4
+    from .blueprints.rates import blp as rates_blp  # BILLING-3
     from .blueprints.reports import blp as reports_blp  # BILLING-5
 
     api.register_blueprint(projects_blp)
@@ -105,6 +106,7 @@ def create_app(config_object: type = Config) -> Flask:
     api.register_blueprint(jira_config_blp)  # JIRA-5
     api.register_blueprint(jira_sync_retry_blp)  # JIRA-11
     api.register_blueprint(timers_blp)  # TIME-4 timers + time entries (own-time guard)
+    api.register_blueprint(rates_blp)  # BILLING-3 rates (money guard, billing only)
     api.register_blueprint(reports_blp)  # BILLING-5 reports (own-time guard; money by billing)
 
     _register_cli(app)

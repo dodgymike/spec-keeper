@@ -27,6 +27,7 @@ scope is therefore its rate rows, read with ``list_rates``.
 """
 from __future__ import annotations
 
+import hashlib
 import uuid
 from datetime import datetime, timezone
 
@@ -67,8 +68,45 @@ RATE_UNKNOWN_FIELD = ("A rate accepts only scope_type, scope_id, rate_kind, "
 #: ``resolve_rate`` names a client the project is not attached to (security
 #: P2-1): never read another client's rates through this project.
 RATE_CLIENT_NOT_ATTACHED = "client_id is not a client attached to this project."
+#: BILLING-3: a keyed create names the project whose partition holds the record.
+RATE_IDEM_NEEDS_PROJECT = ("An idempotent rate create needs the project its "
+                           "Idempotency-Key is recorded under.")
+#: The idempotency endpoint prefix of a rate create (``create_idem_endpoint``).
+CREATE_ENDPOINT = "rate-create"
 EPIC_NOT_FOUND = "Epic not found."
 TASK_NOT_FOUND = "Task not found."
+
+
+def create_idem_endpoint(sub: str, scope_type: str, scope_id: str) -> str:
+    """The idempotency endpoint of a rate create (BILLING-3), scoped by the
+    creator AND the scope (the ``timers.start_idem_endpoint`` pattern): a key
+    reused by another person, or for another scope, misses the stored record
+    and takes a real write. Hashed, so it is a fixed 76 characters on both
+    backends whatever the ids."""
+    digest = hashlib.sha256(
+        f"{sub}\x00{scope_type}\x00{scope_id}".encode("utf-8")).hexdigest()
+    return f"{CREATE_ENDPOINT}:{digest}"
+
+
+def idem_slug(scope_type: str, slug, idempotency_slug) -> str:
+    """The project slug a keyed create records its ``Idempotency-Key`` under:
+    the rate's own project for a project/epic/task rate (``idempotency_slug``
+    must be omitted or equal it), and ``idempotency_slug`` for a client rate,
+    which has no project of its own (the route's URL project; BILLING-3). The
+    scope-versus-slug argument rules are checked here too, so they hold before
+    any replay."""
+    if scope_type == SCOPE_CLIENT:
+        if slug is not None:
+            raise InvalidInput("A client rate belongs to no project; "
+                               "send no project slug.")
+        if idempotency_slug is None:
+            raise InvalidInput(RATE_IDEM_NEEDS_PROJECT)
+        return idempotency_slug
+    if slug is None:
+        raise InvalidInput("A project, epic or task rate needs its project slug.")
+    if idempotency_slug not in (None, slug):
+        raise InvalidInput(RATE_IDEM_NEEDS_PROJECT)
+    return slug
 
 
 def _canonical_uuid(v) -> bool:

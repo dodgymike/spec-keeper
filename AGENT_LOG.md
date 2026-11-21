@@ -11213,3 +11213,78 @@ spec-keeper also posted the 6f8752fc and 3a39d3a6 decision notes as plain notes:
 - **Gate.** reviewer verified the rebase: APPROVE. Nothing on `main` is reverted (the removed-line sets are identical to
   the pre-rebase stack's), the migration chain is linear, and each commit holds one task. Its range-diff showed only
   the migration and DECISIONS delta in the faffc225 commit.
+
+## 2026-11-21 — feature-runner: BILLING-3 rate routes behind the billing guard (448906d0, Boards wave 15)
+
+**Task.** `448906d0-3c27-46db-bc2f-c49fc43d51a2`. Restated: serve list and create of BILLING-2's rates over HTTP,
+billing-only, oracle-safe, with bounded integer amounts, a currency-mismatch 422 and an idempotent create. Claimed by
+PATCH (status in_progress, owner feature-runner, If-Match v4), since the task was `blocked` and `claim-next` cannot
+target it.
+
+**Change** (branch `agent/billing-3-rates-routes-448906d0`, worktree `/mnt/sdb4/mike/mike/source/fr-billing3/wt`, base
+`main` @ `5cd82b1`, never rebased; commits `58a6446` (code) and `a401c0b` (gate follow-ups)). Lane C landed meanwhile
+(`main` @ `9e070b4`), so the preflight refused the log commit. Following the BILLING-2 precedent, `main` was MERGED into
+the branch (`33ca30b`, clean, no conflicts; history not rewritten), and `git diff 9e070b4 HEAD` shows only BILLING-3
+files:
+- Routes: `GET/POST /api/v1/projects/{slug}/rates` and `GET/POST /api/v1/projects/{slug}/clients/{client_id}/rates`.
+  They live in `app/blueprints/rates.py` (new) and are registered in `app/__init__.py`. The blueprint is wrapped in
+  `guard_money_blueprint`, so its first hook checks billing on the URL project. A second hook, `_client_scope_gate`,
+  handles the client routes: the client must be attached to the URL project, and the caller needs billing on EVERY
+  project the client is attached to, else `404 Client not found.`. Both hooks run before the body is parsed.
+- Schemas in `app/schemas.py`: `RateIn`, `ClientRateIn`, `RateQuery`, `ClientRateQuery`.
+  - Amounts are strict ints in the range 0 to `MAX_AMOUNT_MINOR_PER_HOUR`.
+  - `effective_from` must be timezone-aware.
+  - `RateOut` is unchanged, and `rate_kind` stays money-marked.
+- Storage (both adapters, in the same task):
+  - `create_rate(..., idempotency_key, idempotency_slug, serialize) -> IdempotentOutcome`.
+  - The idempotency record goes in the rate's own transaction, before the audit entry (Postgres `store_idempotent`
+    before `_audit_add`; DynamoDB Puts before the audit Put, which stays last).
+  - A same-key loser replays the winner instead of returning 503.
+  - For a client rate, DynamoDB pins the URL project's META by a captured index.
+  - New helpers in `app/storage/rates.py`: `create_idem_endpoint` and `idem_slug`. The contract is updated in
+    `app/storage/base.py`.
+- Not exposed: rate resolution, so decision 3a39d3a6 is left to BILLING-5.
+
+**Tests.**
+- New:
+  - `tests/test_rates_api.py` (HTTP).
+  - Keyed-create cases appended to `tests/test_rates_parity.py`.
+- Updated `tests/test_money_isolation.py`:
+  - `rates` is classified as money.
+  - The stand-in route moved to `/rate-cards`.
+  - The money INPUT fields are allow-listed.
+- Mutation-checked: removing the loser replay fails the race test on both backends.
+- Full suite on the merge `33ca30b` (lane C included), both backends: **3761 passed, 333 skipped, 0 failed** (28m19s).
+- Full suite on `a401c0b`, run with `TEST_BACKENDS=postgres,dynamodb`. Own Postgres 16 and DynamoDB Local
+  `-inMemory -sharedDb`, sharing one network namespace on 127.0.0.1. Result: **3738 passed, 329 skipped, 0 failed**
+  (27m26s).
+
+**Gates** (all four spawned concurrently on `58a6446`, each on its own stack):
+- **reviewer: APPROVE.** It checked all six BILLING-2 obligations one by one. Three P3s; two were fixed in `a401c0b`
+  (the client-POST 422 doc, and a misplaced test comment).
+- **security: APPROVE**, no P0-P2. It specifically checked money exposure, probe ordering and idempotency replay.
+  P3s: a one-bit attachment oracle, accepted as matching the currency-change precedent; whole-history paging; the
+  `rate_kind` OpenAPI pattern; extra denial callers in tests.
+- **data-reviewer: APPROVE**, with two P2s:
+  - P2-1: storage-level parity tests.
+  - P2-2: the hard-coded `codes[2]`.
+  - Both were fixed in `a401c0b`, and data-reviewer RE-VERIFIED them (with mutation checks).
+- **reliability-reviewer: APPROVE**, no P0-P2. Its throwaway probes covered DynamoDB TransactionConflict fault
+  injection and a real 6-thread same-key race on both backends; all passed. The deterministic TransactionConflict
+  test it asked for was added in `a401c0b`.
+- reviewer re-verified `a401c0b`: VERIFIED.
+- ui-reviewer: skipped, because nothing in the UI changed.
+- test-engineer and documentation were done in-line by this runner; the gates reviewed both.
+
+**Consumer surface.**
+- `AGENTS_API.md`, new subsection "### Rates (billing only)", placed directly after the existing "### Clients and
+  project attachments" and inside its "Authentication" chapter.
+- Under the existing money-guard bullet list, the stale "No money, time, report or portal route exists yet." became
+  "The rate routes (`/projects/{slug}/rates` and `/projects/{slug}/clients/{client_id}/rates`, BILLING-3, blueprint
+  `rates`) are money routes ...".
+- Under the existing "Make claim/reserve safe to retry (idempotency)" section, "all four guarded routes" became "all
+  five guarded routes (... rate create ...)".
+- The OpenAPI `alt_response` descriptions name every error code: 404 project, 404 client, 404 epic/task, 422, 503.
+- `DECISIONS.md`: 2026-11-21 BILLING-3 entry.
+
+**Scope.** Code only. Not merged, not deployed.

@@ -3335,11 +3335,26 @@ class PostgresBackend:
         return project, CL.effective_client_id(*_task_client_ids(task))
 
     def create_rate(self, data: dict, *, actor_sub: str,
-                    slug: str | None = None) -> RateDTO:
+                    slug: str | None = None, idempotency_key=None,
+                    idempotency_slug: str | None = None,
+                    serialize=None) -> IdempotentOutcome:
         try:
             clean = RT.validate_new(data)
             AU.require_actor(actor_sub)
             scope_type, scope_id = clean["scope_type"], clean["scope_id"]
+            idem_pid = endpoint = None
+            if idempotency_key:
+                # BILLING-3: the record lives under ONE project (the URL's);
+                # replay before any scope or currency read, so a retry after
+                # a commit answers as the commit did.
+                idem_slug = RT.idem_slug(scope_type, slug, idempotency_slug)
+                T.require_slug(idem_slug)
+                idem_pid = self._project(idem_slug).id
+                endpoint = RT.create_idem_endpoint(actor_sub, scope_type, scope_id)
+                existing = lookup_idempotent(idem_pid, endpoint, idempotency_key)
+                if existing is not None:
+                    db.session.rollback()
+                    return _replay(existing)
             if scope_type == RT.SCOPE_CLIENT:
                 if slug is not None:
                     raise InvalidInput("A client rate belongs to no project; "
@@ -3368,18 +3383,27 @@ class PostgresBackend:
                        created_by_sub=actor_sub, created_at=now, **owner)
             db.session.add(row)
             dto = self._rate_dto(row)
+            if idem_pid is not None and serialize is not None:
+                # In THIS transaction, before the audit entry (BILLING-2's
+                # obligation). Losing the uq_idempotency race rolls the whole
+                # write back and replays the winner: a replay, never a 503.
+                stored, won = store_idempotent(idem_pid, endpoint, idempotency_key,
+                                               serialize(dto), 201)
+                if not won:
+                    return _replay(stored)
             entry = AU.new_entry(actor_sub=actor_sub, entity_type="rate",
                                  entity_id=dto.public_id, action="create",
                                  after=RT.snapshot(dto), at=now)
             self._audit_add(entry, **owner)  # LAST, then commit (ACCESS-2)
             db.session.commit()
-            return dto
+            return IdempotentOutcome(result=dto)
         except IntegrityError as exc:
             db.session.rollback()
             # The project was deleted after it was read: its FK is gone.
             diag = getattr(getattr(exc, "orig", None), "diag", None)
             if (getattr(diag, "constraint_name", None) or "").endswith("project_id_fkey"):
-                raise NotFound(RT.not_found_message(RT.SCOPE_PROJECT, slug)) from None
+                raise NotFound(RT.not_found_message(
+                    RT.SCOPE_PROJECT, slug or idempotency_slug)) from None
             raise
         except Exception:
             db.session.rollback()
