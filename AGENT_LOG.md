@@ -11960,3 +11960,13 @@ per-project probe), 5c4f7871-8f96-4768-ad6f-6346e176d88d (P3: UI polish from the
 - The reviewer checked the merge read-only: APPROVE. Nothing reverted (each side's diff is identical file by file),
   ACCESS-6 code intact, and no ACCESS-6 interaction with the approve or mint paths needs a change.
 - Full suite on `f11d499`, both backends, own DB and ports: **4028 passed, 333 skipped, 0 failed** (1:34:35). main then moved to `e83930d` (BOARDUI-9: ui/, DECISIONS, AGENT_LOG only) and was merged in too; the Python tree is byte-identical to `f11d499` (`git diff f11d499 HEAD -- app infra tests` is empty), so that run stands.
+
+## 2026-11-21 — feature-runner: ACCESS-10 addendum, stale-base commit and the merges (04dafe32)
+
+- **Process error, stated plainly.** `b1eace2` was committed with the pre-flight piped into `tail`, so the commit ran
+  on `tail`'s exit status while the pre-flight itself reported STALE BASE (main had gained ACCESS-6). Nothing was
+  reverted: the branch then merged the updated ACCESS-8 branch (`e6f420c`), which contains `main@082c22f`. The
+  pre-flight now exits 0, checked by its own exit code. Run the pre-flight bare, never through a pipe.
+- `git diff f11d499 HEAD` touches only `ui/` and `AGENT_LOG.md`. On the first merged tree: tsc 0, vitest 745/745, build OK.
+  The reviewer re-checked the merges: APPROVE.
+- The Python full suite for this tree is ACCESS-8's run on `f11d499` (this branch adds no Python): **4028 passed, 333 skipped, 0 failed**. main later moved to `e83930d` (BOARDUI-9, UI-only) and reached this branch through the ACCESS-8 branch; on that merged tree: tsc 0, vitest 796/796, build OK, headless under the production CSP 18/18 with zero violations.
