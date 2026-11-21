@@ -512,3 +512,22 @@ def test_dynamo_time_entry_edit_on_a_part_deleted_project_is_404(app, client):
         with pytest.raises(NotFound):
             st.update_time_entry(SLUG, e.public_id, {"note": "edited"},
                                  expected_version=e.version)
+
+
+def test_json_import_repeating_a_new_epic_key_is_last_write_wins(app, client):
+    """data-reviewer (parity): a JSON import that lists the same new epic key
+    twice creates one epic with the last title and reports the same counts on
+    both backends (Postgres used to raise an IntegrityError)."""
+    assert client.post("/api/v1/projects",
+                       json={"slug": SLUG, "name": "Old"}).status_code == 201
+    doc = {"format": "spec-server-full/v1", "project": {"slug": SLUG, "name": SLUG},
+           "epics": [{"key": "E1", "title": "first"}, {"key": "E1", "title": "second"}],
+           "tasks": [{"public_id": "3b1f8c0e-6d2a-4f57-9a10-0c7e5d4b2a61", "key": None,
+                      "title": "t", "status": "todo", "section": "backlog",
+                      "position": 1.0, "tags": [], "epic_key": "E1"}]}
+    r = client.post(f"{PROJ}/import", json=doc)
+    assert r.status_code == 200, r.get_json()
+    body = r.get_json()
+    assert (body["epics_created"], body["epics_updated"]) == (1, 1), body
+    epics = client.get(f"{PROJ}/epics").get_json()
+    assert [(e["key"], e["title"]) for e in epics] == [("E1", "second")]

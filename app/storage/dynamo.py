@@ -7445,7 +7445,7 @@ class DynamoBackend:
 
         Parity with the Postgres adapter: same dedup key (public_id), same counts,
         same skip-on-unchanged (no write, no version bump), same tag/epic handling,
-        same batched write path (``batch_writer``). Runtime state (owner/lease/
+        new items in guarded 99-item transactions (``_import_put_new``). Runtime state (owner/lease/
         version) is NOT taken from the payload — a fresh import starts each task
         unowned at version 1."""
         from ..specmd import canonical_public_id, validate_doc_task
@@ -7466,11 +7466,26 @@ class DynamoBackend:
             ) if it.get("key")
         }
         epic_writes = []
+        created_here: dict = {}
         for pe in doc.get("epics", []) or []:
             ekey = pe.get("key")
             if not ekey:
                 continue
             existing = existing_epics.get(ekey)
+            again = created_here.get(ekey)
+            if again is not None:
+                # f59957e9 (data-reviewer, parity): a key repeated in the
+                # document updates the epic this import is creating (last
+                # write wins, counted as an update), as Postgres does.
+                again.update({
+                    "title": pe.get("title") or again["title"],
+                    "description": pe.get("description"),
+                    "section": pe.get("section") or "backlog",
+                    **({"position": pe["position"]}
+                       if pe.get("position") is not None else {}),
+                })
+                updated_epics += 1
+                continue
             # Epics dedup on key (not public_id), so a fresh public_id is minted
             # for parity with the Postgres adapter (see the note there).
             item = existing or {
@@ -7490,6 +7505,7 @@ class DynamoBackend:
                 updated_epics += 1
             else:
                 created_epics += 1
+                created_here[ekey] = item
 
         # --- tasks: bulk-load existing partition, dedup by public_id -------
         # STATUSLOG-5: keyed by the CANONICAL id, since the incoming ids are
