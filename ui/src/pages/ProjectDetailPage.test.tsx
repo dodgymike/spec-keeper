@@ -9,7 +9,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 
 import type { Epic, Task } from "../api/types";
-import { EpicBoard, EpicCard } from "./ProjectDetailPage";
+import { EpicBoard, EpicCard, ProjectClientLine } from "./ProjectDetailPage";
 
 const epic: Epic = {
   public_id: "e1",
@@ -261,5 +261,78 @@ describe("EpicBoard finished-epics toggle", () => {
   it("leaves the No epic bucket alone", () => {
     const html = renderBoard({ tasks: [...tasks, boardTask(null, "done", "t9")] });
     expect(html).toContain('No epic <span class="epic-board__column-count">1</span>');
+  });
+});
+
+describe("EpicCard client (CLIENT-8)", () => {
+  const ACME = "aaaaaaaa-0000-4000-8000-000000000001";
+  const BOLT = "bbbbbbbb-0000-4000-8000-000000000002";
+  const names = {
+    status: "ready" as const,
+    byId: new Map([
+      [ACME, { name: "Acme Ltd", archived: false }],
+      [BOLT, { name: "Bolt GmbH", archived: false }],
+    ]),
+  };
+
+  it("shows nothing when the epic has no client", () => {
+    expect(render({ epic: { ...epic, client_id: null, effective_client_id: null }, clientNames: names })).not.toContain(
+      "epic-card__client",
+    );
+    expect(render()).not.toContain("epic-card__client");
+  });
+
+  it("says an epic override is set on this epic", () => {
+    const html = render({
+      epic: { ...epic, client_id: BOLT, effective_client_id: BOLT },
+      project: { client_id: ACME },
+      clientNames: names,
+    });
+    expect(html).toContain(
+      '<p class="epic-card__client">Client: Bolt GmbH<span class="sr-only">, </span><span class="epic-card__client-source">Set on this epic</span></p>',
+    );
+  });
+
+  it("says an inherited client comes from the project, outside the select button", () => {
+    const html = render({
+      epic: { ...epic, client_id: null, effective_client_id: ACME },
+      project: { client_id: ACME },
+      clientNames: names,
+    });
+    expect(html).toContain("Client: Acme Ltd");
+    expect(html).toContain("Inherited from the project");
+    // Not inside the toggle, so the button's accessible name is unchanged.
+    expect(html.indexOf("epic-card__client")).toBeGreaterThan(html.indexOf("</button>"));
+  });
+});
+
+describe("ProjectClientLine (CLIENT-8)", () => {
+  const ACME = "aaaaaaaa-0000-4000-8000-000000000001";
+  const project = {
+    public_id: "p",
+    slug: "lookhere",
+    name: "Lookhere",
+    description: null,
+    default_branch: "main",
+    created_at: "x",
+    updated_at: "x",
+  };
+  const names = { status: "ready" as const, byId: new Map([[ACME, { name: "Acme <i>Ltd</i>", archived: false }]]) };
+
+  it("renders nothing for a project with no client", () => {
+    expect(renderToStaticMarkup(<ProjectClientLine project={{ ...project, client_id: null }} names={names} />)).toBe("");
+    expect(renderToStaticMarkup(<ProjectClientLine project={project} names={names} />)).toBe("");
+  });
+
+  it("shows the project's client as escaped text", () => {
+    expect(renderToStaticMarkup(<ProjectClientLine project={{ ...project, client_id: ACME }} names={names} />)).toBe(
+      '<p class="project-detail-page__client">Client: Acme &lt;i&gt;Ltd&lt;/i&gt;</p>',
+    );
+  });
+
+  it("never prints the id when names are unavailable", () => {
+    const html = renderToStaticMarkup(<ProjectClientLine project={{ ...project, client_id: ACME }} names={{ status: "error" }} />);
+    expect(html).toContain("Client name unavailable");
+    expect(html).not.toContain(ACME);
   });
 });
