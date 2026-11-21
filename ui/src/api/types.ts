@@ -36,6 +36,8 @@ export interface Epic {
   description: string | null;
   section: "backlog" | "to_do" | "in_progress" | "completed";
   position: number;
+  /** CLIENT-4: this epic's own client override; null = inherit the project's. */
+  client_id?: string | null;
   /** The client this epic's work bills to (its own override, else the project's). */
   effective_client_id?: string | null;
 }
@@ -62,7 +64,12 @@ export interface Task {
   description: string | null;
   status: TaskStatus;
   priority: Priority | null;
-  /** The client this task's work bills to (task, else epic, else project). */
+  /** CLIENT-4: this task's own client override; null = inherit. Absent on old payloads. */
+  client_id?: string | null;
+  /**
+   * The client this task's work bills to (task, else epic, else project). On REST
+   * responses only: change-feed snapshots carry `client_id` alone.
+   */
   effective_client_id?: string | null;
   component: string | null;
   proof_cmd: string | null;

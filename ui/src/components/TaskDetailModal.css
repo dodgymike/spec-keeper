@@ -243,6 +243,13 @@
   color: var(--color-text-muted);
 }
 
+/* CLIENT-8: where the effective client comes from, under its name. */
+.task-detail__client-source {
+  display: block;
+  font-size: var(--font-size-xs);
+  color: var(--color-text-muted);
+}
+
 .task-detail__relations li,
 .task-detail__note-meta,
 .task-detail__commit {
