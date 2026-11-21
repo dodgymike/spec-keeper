@@ -11816,3 +11816,27 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
   routes arrive with SPRINT-4)" directly after the SPRINT-2 "Milestones" subsection, beside the pre-existing
   "Projects and epics" subsection; its first bullet lists the fields.
 - **Notes posted** on SPRINT-4, SPRINT-5, SPRINT-9, SPRINT-15 (gate carry-overs).
+## 2026-11-21 — feature-runner: SPRINT-2 milestone entity storage on both backends (task 2ab8d730-9ece-4ec5-96db-8601d02c212d)
+
+- **Branch** `agent/sprint-2-milestones-2ab8d730`, worktree `/mnt/sdb4/claude-tmp/worktrees/sprint-2`. Commits 0cfb244
+  (feature), 375a22f + 68a87d1 (gate fixes), merges of `main` (1e817ff, b610f35; merged, never rebased). Code only.
+- **Reserved.** namespace `migration`, value **11** (`POST /reservations` by spec-keeper) → revision `o11milestones`,
+  down `n9deletedtasks`. Value 10 is `o10notevisibility` on the unmerged access-7 branch, also on `n9deletedtasks`:
+  whichever lands second re-points its `down_revision` (task a6696fd8; the single-head test enforces it).
+- **Surface.** `milestones` table + `models.Milestone`; DynamoDB `PK=P#<slug>, SK=MILESTONE#<key>` (no GSI, no
+  Terraform); `MilestoneDTO`; contract block "milestones (SPRINT-2)" in `app/storage/base.py`; `create_milestone`,
+  `get_milestone`, `list_milestones`, `update_milestone` (If-Match → 412, version bump) on both adapters; shared
+  rules `app/storage/milestones.py`. No delete, no route (SPRINT-4).
+- **Gates (all spawned, all re-verified the final edit):** reviewer CHANGES-REQUESTED (P1 slug parity) → APPROVE on
+  68a87d1; security CHANGES-REQUESTED (P1 trailing-newline regex) → APPROVE on 375a22f, final edit re-verified;
+  data-reviewer CHANGES-REQUESTED (same P1) → APPROVE on 375a22f and on 68a87d1; reliability-reviewer
+  CHANGES-REQUESTED (F1 Postgres FOR UPDATE without populate_existing: a lost update, reproduced; F2) → APPROVE on
+  375a22f, final edit re-verified (by data-reviewer on its behalf).
+- **Tests.** `tests/test_milestones_parity.py` 114 passed, 3 skipped on both backends (incl. create/If-Match races, a
+  stale-identity-map 412 test shown red without the fix, Alembic up/down/up vs models). Full suite on the final
+  commit: recorded in the task's completion note.
+- **Consumer surface.** `AGENTS_API.md`, next to the pre-existing "Projects and epics — no version, `If-Match` ignored"
+  subsection: new subsection "Milestones — versioned, unlike epics (storage only; routes arrive with SPRINT-4)", whose
+  first bullet lists the fields. (A storage task: no route, so the section says plainly nothing is callable yet.)
+- **Notes posted** on SPRINT-4 (actors from identity, auth, unknown=RAISE, bounded If-Match, paging) and SPRINT-15
+  (export/copy omit milestones until then).
