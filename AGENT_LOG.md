@@ -12226,3 +12226,42 @@ recipes.
   - The task itself: a note recording the contract, posted by spec-keeper.
   - The HTTP surface ships in TELEM-2, and its `AGENTS_API.md` recipe is recorded there.
 - **Verify.** Docs only, no test run. `scripts/worktree_preflight.sh` exits 0 and the redaction guard is CLEAN.
+
+## 2026-11-21 — feature-runner: CCPLUGIN-26 a non-finite or huge number can never crash or poison the transcript parser (d658fae6)
+
+- **Agent:** feature-runner (CCPLUGIN lane, second runner). Branch `agent/ccplugin-26-nonfinite-d658fae6`, stacked on
+  `agent/ccplugin-5-skeleton-63f661f7` (`9f770d6`) with ONE merge of `main` (`5c29bcc`, main@`2ab52bc`; never a rebase).
+  Gated code commit **`046eb4f`**; the final commit adds only this entry (`git diff 046eb4f <final> --stat` is
+  `AGENT_LOG.md` alone).
+- **What landed:** the line decoder refuses `NaN`/`Infinity`/`-Infinity` and overflow literals such as `1e999`
+  (bad line, offset moves on); `_int` returns 0 for a non-finite float and clamps usage counts to
+  `MAX_TOKEN_COUNT` (2^53 - 1); a saved state whose usage counts, counters, version counts or byte-offset maps are
+  not ints in `0..MAX_TOKEN_COUNT` restores fresh. `from_json` keeps `parse_constant` but has no `parse_float` hook:
+  it doubled the decode of a 15 MB state, and validation already rejects inf (shown equivalent by mutation).
+  Narrowed from the gate-round draft `fix3h.py`: its fd-leak and skipped-row hunks are filed as `59fcdd5d`.
+- **Also in this commit, on the coordinator's instruction (the human's licence decision):** `plugins/spec-keeper/LICENSE`
+  (MIT, "Copyright (c) 2026 Mike Davis", no e-mail) and `"license": "MIT"` in `plugin.json`. `claude plugin validate
+  plugins/spec-keeper` passes and no longer reports LICENSE_MISSING.
+- **Gates** (each re-verified every CHANGES-REQUESTED, including the final edit):
+  - **security:** CHANGES-REQUESTED on `5d0304e` (P1: finite 4,300-digit usage values persisted and made the summary
+    unserialisable; 1e300 became a 301-digit int). APPROVE on `1007522` with a P2 (counters/versions unbounded).
+    CHANGES-REQUESTED on `5c3a21a` (P2: the offset-family maps, `behind` being summed, still unbounded).
+    **APPROVE on `046eb4f`** (all 34 saved-state probe positions bounded).
+  - **reviewer:** APPROVE on `5d0304e`, `1007522`, `5c3a21a` and **`046eb4f`**. Noted for the integrator: the licence
+    rides in this commit by instruction, and the branch carries the unmerged CCPLUGIN-2..5 stack.
+  - **test-engineer:** APPROVE on `5d0304e` (8 mutants, 2 equivalent). CHANGES-REQUESTED on `1007522` (cap value,
+    bool and negative survivors); its test diff applied verbatim. APPROVE on `5c3a21a` and **`046eb4f`** (every
+    killable mutant killed; each offset map independently pinned).
+  - **reliability-reviewer:** APPROVE on `5d0304e`, `1007522`, `5c3a21a` and **`046eb4f`** (budget sweep, 40-subagent
+    shared budget, save/restore every call, overflow sweep of 133 and 7,438 saved-state positions: 0 non-fresh;
+    a scan of 7,899 real transcripts found 0 newly rejected lines). Its P2 (any exception from a row handler can
+    stall an offset) is `5ae5a526`; its P3s are `3b6959ef`.
+  - **documentation:** done inline by the runner (README bullets under the existing robustness list), checked by the
+    reviewer gate on every round.
+- **Tests:** `tests/plugin` 785 passed (container). Full two-backend suite on `046eb4f` (own Postgres database + own DynamoDB Local): **4681 passed, 333 skipped, 0 failed** in 2 h 50 min under heavy machine load (the harness exit code was 124 from its own 7000 s timeout wrapper; the pytest summary line is the result). `tests/plugin` on the final commit: 785 passed (container).
+- **Consumer surface:** `plugins/spec-keeper/README.md`, existing section "`transcript.py` — incremental transcript
+  parser (CCPLUGIN-3)", list "Bounded per call": added "A line holding a non-finite number (`NaN`, `Infinity`,
+  `-Infinity`, or an overflow literal such as `1e999`) also counts as a bad line…" and "Each usage count is clamped
+  to `MAX_TOKEN_COUNT` (2^53 - 1)…". Existing section "The plugin skeleton (CCPLUGIN-5)": added the bullet
+  "**Licence.** MIT…" and dropped LICENSE_MISSING from the validator list.
+- **Follow-ups filed (keys not assigned by the server; public ids):** `5ae5a526` (P2), `59fcdd5d` (P3), `3b6959ef` (P3).

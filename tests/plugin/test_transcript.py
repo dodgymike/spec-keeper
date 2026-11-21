@@ -695,6 +695,128 @@ def test_meta_tool_use_id_with_an_account_shaped_run_is_dropped(tmp_path):
     assert T.read_subagent_meta(str(t)) == {"agentType": "general-purpose"}
 
 
+# ------------------------------------------------------------- non-finite numbers (CCPLUGIN-26)
+@pytest.mark.parametrize("literal", ["1e999", "-1e999", "NaN", "Infinity", "-Infinity"])
+def test_a_non_finite_number_in_a_transcript_line_is_a_bad_line_not_a_crash(tmp_path, literal):
+    f = tmp_path / "t.jsonl"
+    good = json.dumps(_asst("m2", "2026-11-21T10:00:01.000Z"))
+    bad = good.replace('"m2"', '"m1"').replace('"input_tokens": 1', '"input_tokens": ' + literal)
+    assert literal in bad
+    f.write_text(bad + "\n" + good + "\n")
+    st = T.TranscriptState()
+    st.consume_all(str(f))
+    assert st.counters["bad_lines"] == 1 and set(st.messages) == {"m2"}
+    s = st.summarize()
+    assert s["usage"]["claude-opus-5-5"]["api_calls"] == 1
+    json.dumps(s, allow_nan=False)
+    # the offset moved past the bad line: a second call reads nothing new and does not raise
+    st.consume_all(str(f))
+    assert st.counters["bad_lines"] == 1
+
+
+def test_a_non_finite_number_anywhere_in_a_row_makes_it_a_bad_line(tmp_path):
+    f = tmp_path / "t.jsonl"
+    row = _asst("m1", "2026-11-21T10:00:00.000Z")
+    line = json.dumps(row).replace('"stop_reason": "end_turn"', '"stop_reason": "end_turn", "x": 1e999')
+    f.write_text(line + "\n")
+    st = T.TranscriptState()
+    st.consume_all(str(f))
+    assert st.counters["bad_lines"] == 1 and st.messages == {}
+
+
+def test_a_large_finite_float_is_still_parsed_and_clamped(tmp_path):
+    f = tmp_path / "t.jsonl"
+    line = json.dumps(_asst("m1", "2026-11-21T10:00:00.000Z")).replace('"input_tokens": 1', '"input_tokens": 1e300')
+    f.write_text(line + "\n")
+    st = T.TranscriptState()
+    st.consume_all(str(f))
+    assert st.counters["bad_lines"] == 0 and "m1" in st.messages
+    assert st.summarize()["usage"]["claude-opus-5-5"]["input"] == T.MAX_TOKEN_COUNT
+
+
+@pytest.mark.parametrize("digits,rows", [(4300, 2), (4299, 20)])
+def test_huge_integer_counts_are_clamped_so_the_summary_still_serialises(tmp_path, digits, rows):
+    # Each literal parses (Python's int limit is 4300 digits), but their sum would not convert back to text.
+    f = tmp_path / "t.jsonl"
+    lines = [json.dumps(_asst("m%d" % i, "2026-11-21T10:00:%02d.000Z" % i)).replace(
+        '"input_tokens": 1', '"input_tokens": ' + "9" * digits) for i in range(rows)]
+    f.write_text("\n".join(lines) + "\n")
+    st = T.TranscriptState()
+    st.consume_all(str(f))
+    assert st.counters["bad_lines"] == 0 and len(st.messages) == rows
+    s = st.summarize()
+    assert s["usage"]["claude-opus-5-5"]["input"] == rows * T.MAX_TOKEN_COUNT
+    json.dumps(s, allow_nan=False)
+    assert len(T.TranscriptState.from_json(st.to_json()).messages) == rows
+
+
+@pytest.mark.parametrize("field", ["offsets", "skipping", "behind", "deferred"])
+def test_a_saved_state_with_an_oversized_offset_map_value_restores_fresh(field):
+    # behind_bytes is a SUM over this map: two 4,300-digit values would make the summary unserialisable.
+    st = T.TranscriptState()
+    good = json.loads(st.to_json())
+    good[field] = {"/a": 5}
+    assert getattr(T.TranscriptState.from_json(json.dumps(good)), field) == {"/a": 5}
+    good[field] = {"/a": int("9" * 4300), "/b": int("9" * 4300)}
+    assert getattr(T.TranscriptState.from_json(json.dumps(good)), field) == {}
+    good[field] = {"/a": T.MAX_TOKEN_COUNT + 1}
+    assert getattr(T.TranscriptState.from_json(json.dumps(good)), field) == {}
+
+
+@pytest.mark.parametrize("field", ["counters", "versions"])
+def test_a_saved_state_with_an_oversized_counter_or_version_count_restores_fresh(field):
+    st = T.TranscriptState()
+    st.versions = {"2.1.329": 1}
+    good = json.loads(st.to_json())
+    assert T.TranscriptState.from_json(json.dumps(good)).versions == {"2.1.329": 1}
+    key = "rows" if field == "counters" else "2.1.329"
+    good[field][key] = int("9" * 4299)  # one more row would make it unserialisable
+    assert T.TranscriptState.from_json(json.dumps(good)).versions == {}
+
+
+@pytest.mark.parametrize("bad", ["%d" % (2 ** 53), "9" * 4299, "1.5", "-1"])
+def test_a_saved_state_with_an_out_of_range_count_restores_fresh(bad):
+    blob = '{"v": %d, "messages": {"m": [1.0, "claude-opus-5-5", [%s, 0, 0, 0, 0, 0, 0, 0], "s", "s", false]}}' % (
+        T.PARSER_VERSION, bad)
+    assert T.TranscriptState.from_json(blob).messages == {}
+    good = blob.replace(bad, "%d" % T.MAX_TOKEN_COUNT, 1)
+    assert set(T.TranscriptState.from_json(good).messages) == {"m"}
+
+
+@pytest.mark.parametrize("v", [float("nan"), float("inf"), float("-inf")])
+def test_int_of_a_non_finite_float_is_zero(v):
+    assert T._int(v) == 0
+
+
+def test_the_token_cap_is_exactly_the_javascript_safe_integer():
+    assert T.MAX_TOKEN_COUNT == 9007199254740991
+    assert T._int(9007199254740991) == 9007199254740991
+    assert T._int(9007199254740992) == 9007199254740991
+    assert T._int(-5) == 0 and T._int(-1e300) == 0 and T._int(True) == 0
+
+
+@pytest.mark.parametrize("count,ts", [("true", "1.0"), ("0", "true")])
+def test_a_saved_state_with_a_bool_where_a_number_belongs_restores_fresh(count, ts):
+    blob = '{"v": %d, "messages": {"m": [%s, "claude-opus-5-5", [%s, 0, 0, 0, 0, 0, 0, 0], "s", "s", false]}}' % (
+        T.PARSER_VERSION, ts, count)
+    assert T.TranscriptState.from_json(blob).messages == {}
+
+
+@pytest.mark.parametrize("literal", ["1e999", "-1e999"])  # NaN/Infinity: test_non_finite_numbers_in_saved_state_restore_fresh
+def test_a_non_finite_literal_in_saved_state_restores_fresh(literal):
+    blob = '{"v": %d, "messages": {"m": [1.0, "claude-opus-5-5", [%s, 0, 0, 0, 0, 0, 0, 0], "s", "s", false]}}' % (
+        T.PARSER_VERSION, literal)
+    st = T.TranscriptState.from_json(blob)
+    assert st.messages == {}
+    json.dumps(st.summarize(), allow_nan=False)
+
+
+def test_a_state_object_holding_a_non_finite_float_fails_validation():
+    st = T.TranscriptState()
+    st.messages = {"m": [1.0, "claude-opus-5-5", [float("inf"), 0, 0, 0, 0, 0, 0, 0], "s", "s", False]}
+    assert not T._valid_state(st)
+
+
 # ----------------------------------------------------------------------------------- helpers
 def _asst(mid, ts, out=1, model="claude-opus-5-5", tool=None):
     content = [{"type": "text", "text": "<synthetic>"}]

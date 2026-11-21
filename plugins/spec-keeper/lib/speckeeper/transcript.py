@@ -80,11 +80,33 @@ _INTERRUPT_PREFIX = "[Request interrupted by user"
 _MAX_PROMPT_IDS = 200  # contract cap on human.prompt_ids per run (CC_PLUGIN_DEEPDIVE.md §5.1)
 
 
+#: Upper bound of one usage count (CCPLUGIN-26). A hostile line can carry a finite 4,000-digit integer; summed, a
+#: few of them exceed Python's int-to-str digit limit and the summary can no longer be serialised. At 2**53 - 1 each
+#: per-message count is exact in JavaScript, and session sums stay far inside a DynamoDB Number's 38 digits.
+MAX_TOKEN_COUNT = 2 ** 53 - 1
+
+
 def _int(v) -> int:
-    """Non-negative int from a JSON value; anything else (None, str, bool, negative) is 0."""
+    """Int in ``0..MAX_TOKEN_COUNT`` from a JSON value; anything else (None, str, bool, negative) is 0, and a
+    larger value is clamped to the cap."""
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         return 0
-    return max(0, int(v))
+    if isinstance(v, float) and not math.isfinite(v):
+        return 0  # int(nan) / int(inf) raise; unreachable from _line, kept for other callers
+    return min(MAX_TOKEN_COUNT, max(0, int(v)))
+
+
+def _reject_constant(const):
+    """``json.loads`` hook for ``NaN``/``Infinity``/``-Infinity``: never a number we keep."""
+    raise ValueError("non-finite number")
+
+
+def _finite_float(text: str) -> float:
+    """``json.loads`` float hook: an overflow literal such as ``1e999`` decodes to inf, so it is refused too."""
+    f = float(text)
+    if not math.isfinite(f):
+        raise ValueError("non-finite number")
+    return f
 
 
 def parse_timestamp(v) -> float | None:
@@ -383,7 +405,7 @@ class TranscriptState:
             self.counters["skipped_rows"] += 1
             return
         try:
-            row = json.loads(line)
+            row = json.loads(line, parse_constant=_reject_constant, parse_float=_finite_float)
         except (ValueError, RecursionError):
             self.counters["bad_lines"] += 1
             return
@@ -643,11 +665,10 @@ class TranscriptState:
         """Restore a saved state. A state from another parser version, or a corrupt one, gives a
         fresh state: the next consume re-reads from 0, and message.id dedupe makes that safe."""
         st = cls()
-        def _reject(const):
-            raise ValueError("non-finite number in saved state")
-
         try:
-            d = json.loads(data, parse_constant=_reject)
+            # No parse_float hook here: it doubles the decode of a large state (CCPLUGIN-27 measurement), and an
+            # overflow literal decodes to inf, which _valid_state rejects (_ts_num / _count) anyway.
+            d = json.loads(data, parse_constant=_reject_constant)
         except (TypeError, ValueError, RecursionError):
             return st
         if not isinstance(d, dict) or d.get("v") != PARSER_VERSION:
@@ -677,7 +698,12 @@ def _cap(d: dict) -> dict:
 
 
 def _num(x) -> bool:
-    return isinstance(x, (int, float)) and not isinstance(x, bool)
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and (not isinstance(x, float) or math.isfinite(x))
+
+
+def _count(x) -> bool:
+    """A usage count as ``_int`` writes it: an int in ``0..MAX_TOKEN_COUNT``."""
+    return isinstance(x, int) and not isinstance(x, bool) and 0 <= x <= MAX_TOKEN_COUNT
 
 
 _MAX_TS = 253402300799.0  # 9999-12-31T23:59:59Z: anything past it cannot be rendered by _iso
@@ -694,16 +720,16 @@ def _ts_ok(x) -> bool:
 def _valid_state(st: "TranscriptState") -> bool:
     """Every entry has exactly the shape the parser writes, so a restored state can never raise later."""
     try:
-        if not all(isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool) and v >= 0
+        if not all(isinstance(k, str) and _count(v)
                    for coll in (st.offsets, st.skipping, st.behind, st.deferred) for k, v in coll.items()):
             return False
         if set(st.counters) != {"bad_lines", "rows", "skipped_rows", "resets", "oversize_lines"} or not all(
-                isinstance(v, int) and not isinstance(v, bool) for v in st.counters.values()):
+                _count(v) for v in st.counters.values()):
             return False
         for v in st.messages.values():
             if not (isinstance(v, list) and len(v) == 6 and _ts_ok(v[0]) and isinstance(v[1], str)
                     and isinstance(v[2], list) and len(v[2]) == len(USAGE_FIELDS)
-                    and all(_num(x) for x in v[2]) and isinstance(v[3], str) and isinstance(v[4], str)
+                    and all(_count(x) for x in v[2]) and isinstance(v[3], str) and isinstance(v[4], str)
                     and isinstance(v[5], bool)):
                 return False
         for coll in (st.api_errors, st.denials, st.tool_errors):
@@ -719,7 +745,7 @@ def _valid_state(st: "TranscriptState") -> bool:
             if not (isinstance(tl, list) and all(isinstance(e, list) and len(e) == 3 and _ts_num(e[0])
                                                  and isinstance(e[1], bool) and _ts_num(e[2]) for e in tl)):
                 return False
-        if not (all(isinstance(k, str) and isinstance(v, int) for k, v in st.versions.items())
+        if not (all(isinstance(k, str) and _count(v) for k, v in st.versions.items())
                 and all(isinstance(k, str) for k in st.unknown_usage_keys)):
             return False
         return True

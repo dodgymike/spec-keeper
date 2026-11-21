@@ -55,9 +55,9 @@ plugins/spec-keeper/
 - **Releases.** `scripts/plugin_release.py patch|minor|major` bumps the plugin version in `plugin.json`, in the
   marketplace entry and in `speckeeper.__version__` together. `--check` verifies that the three agree.
   `claude plugin update` keys on that version, so bump it on every release.
+- **Licence.** MIT (`LICENSE`, and `"license": "MIT"` in `plugin.json`), chosen by the human owner.
 - **Validation.** `claude plugin validate plugins/spec-keeper` and `claude plugin validate .` both pass.
   - The validator also reports:
-    - LICENSE_MISSING, which only the public plugin directory requires; choosing a licence is a human decision;
     - no icon;
     - undeclared `network.hosts`, since the plugin makes no network calls yet;
     - no install line, which comes with CCPLUGIN-22.
@@ -146,11 +146,17 @@ saved = state.to_json()                       # persist between hook calls
   - A line over `MAX_LINE_BYTES` (32 MiB), or a bulky row longer than the budget, is skipped by a resumable scan
     and counted in `oversize_lines`. It is never loaded.
   - A row nested too deeply to decode counts as a bad line.
+  - A line holding a non-finite number (`NaN`, `Infinity`, `-Infinity`, or an overflow literal such as `1e999`)
+    also counts as a bad line, and the next line is still parsed (CCPLUGIN-26). Claude Code never writes one, but
+    a gateway or a hand-edited file can.
+  - Each usage count is clamped to `MAX_TOKEN_COUNT` (2^53 - 1), so a huge integer cannot make the summary
+    unserialisable; a saved state holding a usage count, counter, version count or byte offset outside
+    `0..MAX_TOKEN_COUNT` restores fresh (CCPLUGIN-26).
   - Unreadable, non-regular and symlinked files are skipped, and the parser never raises on file errors.
   - Tracked tool calls are capped at 10,000.
   - The saved state also holds the transcript file paths, as offset keys. It is local only and never sent.
-- A saved state that is corrupt, or from another `PARSER_VERSION`, restores as a fresh state. The next `consume`
-  re-reads from 0, which is safe because of the dedupe.
+- A saved state that is corrupt (including one holding a non-finite number), or from another `PARSER_VERSION`,
+  restores as a fresh state. The next `consume` re-reads from 0, which is safe because of the dedupe.
 - **Cross-check against `cost-state` (informational only).** On one real session with 408 subagents, the parser's
   output tokens matched that session's last `cost-state.modelUsage` to within 0.004 % for one model and exactly for
   the other. On two other sessions they disagreed in both directions, and the cause is not known. `cost-state` is
