@@ -170,6 +170,13 @@ describe("portal calls", () => {
     expect(fn).not.toHaveBeenCalled();
   });
 
+  it("maps a 403 to not found too, so a refusal never differs from a missing page", async () => {
+    stubFetch(403, { code: 403, message: "Not a member of this project." });
+    expect(isNotFound(await getPortalProject("acme").catch((e: unknown) => e))).toBe(true);
+    stubFetch(500, { code: 500 });
+    expect(isNotFound(await getPortalProject("acme").catch((e: unknown) => e))).toBe(false);
+  });
+
   it("maps a server 404 to not found, and an unusable 200 body too", async () => {
     stubFetch(404, { code: 404, status: "Not Found" });
     expect(isNotFound(await getPortalProject("acme").catch((e: unknown) => e))).toBe(true);
@@ -235,6 +242,7 @@ describe("nextOffsetFromLink", () => {
     expect(nextOffsetFromLink('</a?offset=10>; rel="prev"')).toBeNull();
     expect(nextOffsetFromLink('</a?offset=-1>; rel="next"')).toBeNull();
     expect(nextOffsetFromLink('</a?offset=x>; rel="next"')).toBeNull();
+    expect(nextOffsetFromLink('</a?offset=1e21>; rel="next"')).toBeNull();
     expect(nextOffsetFromLink(null)).toBeNull();
     expect(nextOffsetFromLink("garbage")).toBeNull();
   });

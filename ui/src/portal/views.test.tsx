@@ -13,11 +13,11 @@ vi.mock("../auth/AuthContext", () => ({
 }));
 
 import { toTask } from "./api";
-import { NotFound } from "./common";
+import { LoadError, NotFound } from "./common";
 import { statusLabel, relationLabel } from "./format";
 import { Filters, ProjectView, TaskList } from "./PortalProjectPage";
 import { ProjectsView } from "./PortalProjectsPage";
-import { ApprovalSection, CommentForm, TaskView } from "./PortalTaskPage";
+import { ApprovalSection, CommentForm, TaskView, canSignOff } from "./PortalTaskPage";
 
 const ID = "5749115e-8de1-464e-8a3a-01a062d546cf";
 const OTHER = "0b1c2d3e-0000-4000-8000-000000000002";
@@ -33,7 +33,7 @@ describe("projects page", () => {
     expect(err).toContain(">Try again</button>");
     const empty = r(<ProjectsView state={{ phase: "ready", data: [] }} onRetry={vi.fn()} />);
     expect(empty).toContain("No projects yet");
-    expect(empty).toContain("When the studio shares a project with you");
+    expect(empty).toContain("When we share a project with you, it will appear here.");
     const list = r(
       <ProjectsView
         state={{ phase: "ready", data: [{ slug: "acme-site", name: "<b>Acme</b> site", description: "New site" }] }}
@@ -160,10 +160,11 @@ describe("task page", () => {
     );
     expect(ready).toContain("Linked work");
     expect(ready).toContain(">Waiting on</span>");
-    expect(ready).toContain(`href="/portal/projects/acme/tasks/${OTHER}"`);
+    expect(ready).toContain(`href="/portal/projects/acme/tasks/${OTHER}">View</a>`);
+    expect(ready).toContain(`<code class="portal__ref portal__quiet">${OTHER}</code>`);
     expect(ready).toContain(">Not started</span>");
     const empty = r(<TaskView slug="acme" data={data} relations={{ phase: "ready", data: [] }} history={{ phase: "ready", data: [] }} />);
-    expect(empty).toContain("No earlier steps yet.");
+    expect(empty).toContain("No earlier changes yet.");
   });
 
   it("an empty conversation invites a message; the send button starts disabled", () => {
@@ -181,5 +182,34 @@ describe("words", () => {
     expect(relationLabel({ direction: "outgoing", kind: "blocks" })).toBe("Needed before");
     expect(relationLabel({ direction: "incoming", kind: "supersedes" })).toBe("Replaced by");
     expect(relationLabel({ direction: "incoming", kind: "mystery" })).toBe("Related");
+  });
+});
+
+describe("sign-off", () => {
+  it("is offered only on work in progress, on hold or done", () => {
+    expect(["in_progress", "blocked", "done"].every(canSignOff)).toBe(true);
+    expect(["todo", "deferred", "superseded", "cancelled", "mystery"].some(canSignOff)).toBe(false);
+    expect(canSignOff(null)).toBe(false);
+  });
+
+  it("is absent from the task page for work not started, and present for done work", () => {
+    const base = toTask({ public_id: ID, title: "T", status: "todo" })!;
+    const at = (status: string) =>
+      r(<TaskView slug="acme" data={{ task: { ...base, status }, project: null, epics: [] }} relations={{ phase: "loading" }} history={{ phase: "loading" }} />);
+    expect(at("todo")).not.toContain("Your sign-off");
+    expect(at("cancelled")).not.toContain("Your sign-off");
+    expect(at("done")).toContain("Your sign-off");
+    expect(at("done")).toContain("Note for the team (optional when approving)");
+  });
+});
+
+describe("page-level load error", () => {
+  it("is the page's heading when the whole page failed, an alert otherwise", () => {
+    const page = r(<LoadError what="this work" onRetry={vi.fn()} page />);
+    expect(page).toMatch(/<h1 class="portal__title" tabindex="-1">We couldn&#x27;t load this work\.<\/h1>/);
+    expect(page).not.toContain('role="alert"');
+    const inline = r(<LoadError what="the work on this project" onRetry={vi.fn()} />);
+    expect(inline).toContain('role="alert"');
+    expect(inline).not.toContain("<h1");
   });
 });

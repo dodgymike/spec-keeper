@@ -178,7 +178,8 @@
   box-shadow: var(--shadow-card);
 }
 
-.portal__card:hover {
+.portal__card:hover,
+.portal__card:focus-within {
   border-color: var(--color-accent);
 }
 
@@ -459,6 +460,10 @@
 
 .portal__approval .portal__section-title {
   margin-top: 0;
+}
+
+.portal__back {
+  margin-top: var(--space-5);
 }
 
 .portal__error {

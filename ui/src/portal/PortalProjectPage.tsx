@@ -4,7 +4,7 @@
  * bookmarked or shared; values the server would reject are dropped
  * (`cleanTaskQuery`). More rows come from the `Link: rel="next"` header only.
  */
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent, type RefObject } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import {
   PORTAL_STATUSES,
@@ -46,7 +46,7 @@ export function PortalProjectPage() {
 
   if (state.phase === "not-found") return <NotFound />;
   if (state.phase === "loading") return <Loading label="Loading the project…" />;
-  if (state.phase === "error") return <LoadError what="this project" onRetry={reload} />;
+  if (state.phase === "error") return <LoadError what="this project" onRetry={reload} page />;
   return <ProjectView project={state.data.project} epics={state.data.epics} />;
 }
 
@@ -69,11 +69,14 @@ export function ProjectView({ project, epics }: ProjectData) {
   const queryKey = JSON.stringify(query);
   const [list, setList] = useState<ListState>({ phase: "loading" });
   const [attempt, setAttempt] = useState(0);
-  const liveKey = useRef("");
+  // Bumped by every fresh load; a Show-more answer from an older load is dropped.
+  const generation = useRef(0);
+  const firstNewRow = useRef<number | null>(null);
+  const listRef = useRef<HTMLUListElement>(null);
 
   useEffect(() => {
     let live = true;
-    liveKey.current = queryKey;
+    generation.current += 1;
     setList({ phase: "loading" });
     listPortalTasks(project.slug, JSON.parse(queryKey) as PortalTaskQuery).then(
       (page) => live && setList({ phase: "ready", ...page, rows: page.tasks, more: "idle" }),
@@ -87,30 +90,38 @@ export function ProjectView({ project, epics }: ProjectData) {
   const showMore = useCallback(() => {
     if (list.phase !== "ready" || list.nextOffset === null || list.more === "loading") return;
     const key = queryKey;
+    const gen = generation.current;
     const offset = list.nextOffset;
     setList({ ...list, more: "loading" });
     listPortalTasks(project.slug, { ...(JSON.parse(key) as PortalTaskQuery), offset }).then(
       (page) => {
-        if (liveKey.current !== key) return;
-        setList((prev) =>
-          prev.phase === "ready"
-            ? {
+        if (generation.current !== gen) return;
+        setList((prev) => {
+          if (prev.phase !== "ready") return prev;
+          firstNewRow.current = prev.rows.length;
+          return {
                 ...prev,
                 // A row already on screen (the list shifted between pages) is not shown twice.
                 rows: [...prev.rows, ...page.tasks.filter((t) => !prev.rows.some((r) => r.public_id === t.public_id))],
                 nextOffset: page.nextOffset,
                 total: page.total ?? prev.total,
-                more: "idle",
-              }
-            : prev,
-        );
+                more: "idle" as const,
+              };
+        });
       },
       () => {
-        if (liveKey.current !== key) return;
+        if (generation.current !== gen) return;
         setList((prev) => (prev.phase === "ready" ? { ...prev, more: "error" } : prev));
       },
     );
   }, [list, project.slug, queryKey]);
+
+  useEffect(() => {
+    if (list.phase !== "ready" || firstNewRow.current === null) return;
+    const index = firstNewRow.current;
+    firstNewRow.current = null;
+    listRef.current?.querySelectorAll<HTMLAnchorElement>(".portal__task-link")[index]?.focus();
+  }, [list]);
 
   const epicTitle = (key: string | null) => (key ? epics.find((e) => e.key === key)?.title ?? null : null);
   const filtered = Boolean(query.status || query.epic || query.q);
@@ -123,7 +134,6 @@ export function ProjectView({ project, epics }: ProjectData) {
 
       <h2 className="portal__section-title">Work on this project</h2>
       <Filters
-        key={queryKey}
         query={query}
         epics={epics}
         onChange={(next) => {
@@ -156,12 +166,12 @@ export function ProjectView({ project, epics }: ProjectData) {
               ) : (
                 <>
                   <p className="portal__state-title">Nothing to show yet</p>
-                  <p>When the studio shares work on this project with you, it will appear here.</p>
+                  <p>When we share work on this project with you, it will appear here.</p>
                 </>
               )}
             </div>
           ) : (
-            <TaskList slug={project.slug} rows={list.rows} epicTitle={epicTitle} />
+            <TaskList slug={project.slug} rows={list.rows} epicTitle={epicTitle} listRef={listRef} />
           )}
           {list.nextOffset !== null ? (
             <p className="portal__more">
@@ -191,13 +201,15 @@ export function TaskList({
   slug,
   rows,
   epicTitle,
+  listRef,
 }: {
   slug: string;
   rows: PortalTaskRow[];
   epicTitle: (key: string | null) => string | null;
+  listRef?: RefObject<HTMLUListElement>;
 }) {
   return (
-    <ul className="portal__tasks">
+    <ul className="portal__tasks" ref={listRef}>
       {rows.map((t) => {
         const area = epicTitle(t.epic_key);
         const updated = formatDate(t.completed_at ?? t.updated_at);
@@ -228,6 +240,10 @@ export function Filters({
   onChange: (next: PortalTaskQuery) => void;
 }) {
   const [q, setQ] = useState(query.q ?? "");
+  const searchRef = useRef<HTMLInputElement>(null);
+  // The form stays mounted across filter changes (so focus stays on the control
+  // just used); the search box follows the URL when it changes underneath it.
+  useEffect(() => setQ(query.q ?? ""), [query.q]);
   const submit = (e: FormEvent) => {
     e.preventDefault();
     onChange({ ...query, q });
@@ -239,6 +255,7 @@ export function Filters({
         <span className="portal__search">
           <input
             id="portal-q"
+            ref={searchRef}
             type="search"
             value={q}
             maxLength={QUERY_MAX}
@@ -282,7 +299,14 @@ export function Filters({
         </div>
       ) : null}
       {query.status || query.epic || query.q ? (
-        <button type="button" className="portal__link-button" onClick={() => onChange({})}>
+        <button
+          type="button"
+          className="portal__link-button"
+          onClick={() => {
+            onChange({});
+            searchRef.current?.focus();
+          }}
+        >
           Clear filters
         </button>
       ) : null}

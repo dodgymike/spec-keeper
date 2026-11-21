@@ -20,17 +20,19 @@ export type Load<T> =
 
 /** Run `fn` on mount and whenever `key` changes; `reload()` runs it again. */
 export function useLoad<T>(fn: () => Promise<T>, key: string): { state: Load<T>; reload: () => void } {
-  const [state, setState] = useState<Load<T>>({ phase: "loading" });
+  // The state remembers which key it belongs to, so on the render where the key
+  // changes the previous key's data is never shown under the new URL.
+  const [held, setHeld] = useState<{ key: string; state: Load<T> }>({ key, state: { phase: "loading" } });
   const [attempt, setAttempt] = useState(0);
   const fnRef = useRef(fn);
   fnRef.current = fn;
 
   useEffect(() => {
     let live = true;
-    setState({ phase: "loading" });
+    setHeld({ key, state: { phase: "loading" } });
     fnRef.current().then(
-      (data) => live && setState({ phase: "ready", data }),
-      (err) => live && setState({ phase: isNotFound(err) ? "not-found" : "error" }),
+      (data) => live && setHeld({ key, state: { phase: "ready", data } }),
+      (err) => live && setHeld({ key, state: { phase: isNotFound(err) ? "not-found" : "error" } }),
     );
     return () => {
       live = false;
@@ -38,7 +40,7 @@ export function useLoad<T>(fn: () => Promise<T>, key: string): { state: Load<T>;
   }, [key, attempt]);
 
   const reload = useCallback(() => setAttempt((n) => n + 1), []);
-  return { state, reload };
+  return { state: held.key === key ? held.state : { phase: "loading" }, reload };
 }
 
 /** Sets the tab title to "<page> · <brand>". */
@@ -85,11 +87,16 @@ export function NotFound() {
   );
 }
 
-/** Anything other than a 404: a fixed message (the server's text is never shown) and a retry. */
-export function LoadError({ what, onRetry }: { what: string; onRetry: () => void }) {
+/**
+ * Anything other than a 404: a fixed message (the server's text is never shown)
+ * and a retry. `page` makes the message the page's focused `<h1>` (when the
+ * whole page failed); otherwise it is an alert inside a page that has one.
+ */
+export function LoadError({ what, onRetry, page = false }: { what: string; onRetry: () => void; page?: boolean }) {
+  const title = <>We couldn&apos;t load {what}.</>;
   return (
-    <section className="portal__state" role="alert">
-      <p className="portal__state-title">We couldn&apos;t load {what}.</p>
+    <section className="portal__state" role={page ? undefined : "alert"}>
+      {page ? <PageHeading>{title}</PageHeading> : <p className="portal__state-title">{title}</p>}
       <p>This is usually temporary. Please try again in a moment.</p>
       <p>
         <button type="button" className="portal__button portal__button--secondary" onClick={onRetry}>

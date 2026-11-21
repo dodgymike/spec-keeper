@@ -60,13 +60,13 @@ function parse(iso: string | null | undefined): Date | null {
   return Number.isNaN(d.getTime()) ? null : d;
 }
 
-/** "21 Nov 2026", or null for a missing/invalid value. */
+/** A short date in the reader's locale (e.g. "21 Nov 2026" or "Nov 21, 2026"), or null for a missing/invalid value. */
 export function formatDate(iso: string | null | undefined): string | null {
   const d = parse(iso);
   return d ? DATE_FMT.format(d) : null;
 }
 
-/** "21 Nov 2026, 17:52", or null. */
+/** A short date and time in the reader's locale, or null. */
 export function formatDateTime(iso: string | null | undefined): string | null {
   const d = parse(iso);
   return d ? DATE_TIME_FMT.format(d) : null;

@@ -75,8 +75,8 @@ function TaskLoader({ slug, publicId }: { slug: string; publicId: string }) {
   useDocumentTitle(state.phase === "ready" ? state.data.task.title : null);
 
   if (state.phase === "not-found") return <NotFound />;
-  if (state.phase === "loading") return <Loading label="Loading…" />;
-  if (state.phase === "error") return <LoadError what="this page" onRetry={reload} />;
+  if (state.phase === "loading") return <Loading label="Loading this work…" />;
+  if (state.phase === "error") return <LoadError what="this work" onRetry={reload} page />;
   return <TaskView slug={slug} data={state.data} relations={relations.state} history={history.state} />;
 }
 
@@ -181,9 +181,9 @@ export function TaskView({
         <CommentForm slug={slug} publicId={task.public_id} onSent={(note) => setNotes((prev) => [...prev, note])} />
       </section>
 
-      <ApprovalSection slug={slug} publicId={task.public_id} />
+      {canSignOff(task.status) ? <ApprovalSection slug={slug} publicId={task.public_id} /> : null}
 
-      <p>
+      <p className="portal__back">
         <Link to={projectHref}>Back to {project?.name ?? "the project"}</Link>
       </p>
     </article>
@@ -201,7 +201,7 @@ function HistorySection({ history }: { history: Load<PortalStatusInterval[]> }) 
         <p className="portal__quiet">Progress history isn&apos;t available right now.</p>
       ) : null}
       {history.phase === "ready" && history.data.length === 0 ? (
-        <p className="portal__quiet">No earlier steps yet.</p>
+        <p className="portal__quiet">No earlier changes yet.</p>
       ) : null}
       {history.phase === "ready" && history.data.length > 0 ? (
         <ol className="portal__timeline">
@@ -236,15 +236,26 @@ function RelationsSection({ slug, relations }: { slug: string; relations: Load<P
       <ul className="portal__links">
         {relations.data.map((r, i) => (
           <li key={i}>
-            <span className="portal__link-kind">{relationLabel(r)}</span>{" "}
-            <Link to={`/portal/projects/${encodeURIComponent(slug)}/tasks/${r.task_id}`}>
-              <code className="portal__ref">{r.task_id}</code>
-            </Link>
+            <span className="portal__link-kind">{relationLabel(r)}</span>
+            <Link to={`/portal/projects/${encodeURIComponent(slug)}/tasks/${r.task_id}`}>View</Link>
+            <code className="portal__ref portal__quiet">{r.task_id}</code>
           </li>
         ))}
       </ul>
     </section>
   );
+}
+
+/**
+ * Sign-off is offered only on work there is something to sign off: in progress,
+ * on hold (often waiting on the client) or done. Not offered on work not yet
+ * started, postponed, replaced, cancelled, or in a status the portal does not
+ * know. ASSUMPTION: the server decides for real (PORTAL-2); this is the UI's guess.
+ */
+export const SIGN_OFF_STATUSES: readonly string[] = ["in_progress", "blocked", "done"];
+
+export function canSignOff(status: string | null): boolean {
+  return status !== null && SIGN_OFF_STATUSES.includes(status);
 }
 
 /** A fixed message per failure; the server's error text never reaches the page. */
@@ -304,7 +315,7 @@ export function CommentForm({
         aria-describedby="portal-comment-help"
       />
       <p id="portal-comment-help" className="portal__quiet">
-        The team will see this on this piece of work.
+        Your message goes to the team working on this.
       </p>
       <p className="portal__actions">
         <button type="submit" className="portal__button" disabled={busy || body.trim() === ""} aria-busy={busy}>
@@ -323,6 +334,8 @@ export function CommentForm({
   );
 }
 
+const NEED_NOTE = "Tell us what you'd like changed, then choose Request changes.";
+
 export function ApprovalSection({ slug, publicId }: { slug: string; publicId: string }) {
   const [comment, setComment] = useState("");
   const [busy, setBusy] = useState<ApprovalDecision | null>(null);
@@ -330,16 +343,23 @@ export function ApprovalSection({ slug, publicId }: { slug: string; publicId: st
   const [done, setDone] = useState<PortalApproval | null>(null);
   const doneRef = useRef<HTMLParagraphElement>(null);
   const errorRef = useRef<HTMLParagraphElement>(null);
+  const noteRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
     if (done) doneRef.current?.focus();
   }, [done]);
   useEffect(() => {
-    if (error) errorRef.current?.focus();
+    if (error === NEED_NOTE) noteRef.current?.focus();
+    else if (error) errorRef.current?.focus();
   }, [error]);
 
   async function decide(decision: ApprovalDecision) {
     if (busy) return;
+    // A change request with no note gives the team nothing to act on.
+    if (decision === "request_changes" && comment.trim() === "") {
+      setError(NEED_NOTE);
+      return;
+    }
     setBusy(decision);
     setError("");
     try {
@@ -360,15 +380,21 @@ export function ApprovalSection({ slug, publicId }: { slug: string; publicId: st
         <p className="portal__success" role="status" tabIndex={-1} ref={doneRef}>
           {done.decision === "approve"
             ? "Thank you. You've approved this work."
-            : "Thank you. We've passed your change request to the team."}
+            : "Thank you. We've received your change request and will be in touch."}
           {formatDateTime(done.created_at) ? ` (${formatDateTime(done.created_at)})` : ""}
         </p>
       ) : (
         <form className="portal__form" onSubmit={(e) => e.preventDefault()}>
-          <p>Happy with this? Approve it. Want something changed? Tell us what, and we&apos;ll take it from there.</p>
-          <label htmlFor="portal-approval-note">Note for the team (optional)</label>
+          <p>
+            Happy with this? Approve it. If you&apos;d like changes, tell us what in the note below and choose Request
+            changes.
+          </p>
+          <label htmlFor="portal-approval-note">Note for the team (optional when approving)</label>
           <textarea
             id="portal-approval-note"
+            ref={noteRef}
+            aria-invalid={error === NEED_NOTE ? true : undefined}
+            aria-describedby={error ? "portal-approval-error" : undefined}
             rows={3}
             maxLength={COMMENT_MAX}
             value={comment}
@@ -395,7 +421,7 @@ export function ApprovalSection({ slug, publicId }: { slug: string; publicId: st
             </button>
           </p>
           {error ? (
-            <p className="portal__error" role="alert" tabIndex={-1} ref={errorRef}>
+            <p id="portal-approval-error" className="portal__error" role="alert" tabIndex={-1} ref={errorRef}>
               {error}
             </p>
           ) : null}

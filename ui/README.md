@@ -834,15 +834,17 @@ path:
 | --- | --- | --- |
 | `/portal` | `GET /projects` | Your projects. Empty: "No projects yet". |
 | `/portal/projects/:slug` | `GET /projects/{slug}`, `/epics`, `/tasks` | The project's work, with search (`?q=`), status (`?status=`) and workstream (`?epic=`) filters kept in the URL, "Showing N of M" from `X-Total-Count`, and "Show more" from the `Link: rel="next"` header. Only the header's `offset` is read; its URL is never followed. `X-Has-More: false` ends paging. Empty: "Nothing to show yet", or "Nothing matches these filters" with a clear. |
-| `/portal/projects/:slug/tasks/:public_id` | `GET /tasks/{id}`, `/relations`, `/status-history`; `POST /comments`, `POST /approval` | One piece of work: status, workstream, dates, its reference (the lowercase `public_id`), description, progress history, linked work, the conversation with a message box, and a sign-off ("Approve" / "Request changes", optional note). |
+| `/portal/projects/:slug/tasks/:public_id` | `GET /tasks/{id}`, `/relations`, `/status-history`; `POST /comments`, `POST /approval` | One piece of work: status, workstream, dates, its reference (the lowercase `public_id`), description, progress history, linked work ("View" links, with the other task's reference beside them), the conversation with a message box, and a sign-off ("Approve" / "Request changes"). Sign-off is offered only on work in progress, on hold or done (`SIGN_OFF_STATUSES`, the UI's assumption until PORTAL-2 says which statuses accept it). "Request changes" needs a note and sends nothing without one. The thank-you after a sign-off is not kept across a reload: the contract has no way to read past sign-offs. |
 
 Rules the portal keeps:
 
 - **Tasks are named only by their lowercase `public_id`.** Links, the
   reference line and linked work all use it. An uppercase id in the URL
   redirects to the lowercase one. Keys and display ids are never shown.
-- **One "not found".** Every 404, and every slug or id the client refuses to
-  send (not a UUID, dot segments), renders the same page: "We can't find that
+- **One "not found".** Every 404 and every 403, and every slug or id the
+  client refuses to send (not a UUID, dot segments), renders the same page
+  (a 403 is folded in so a "not yours" refusal can never look different from a
+  missing page; the cost is that an edge-WAF 403 also reads as not found): "We can't find that
   page. The link may be out of date, or the page may not be shared with you."
   It never echoes the id or slug, and server error text is never shown
   anywhere in the portal. Other failures say "We couldn't load ..." with
@@ -861,9 +863,12 @@ Rules the portal keeps:
 - **Relations and history are optional.** If either fails to load, that section
   says so (history) or is left out (linked work), and the page stays usable.
 
-Accessibility: each page's `<h1>` takes focus on navigation and sets the tab
+Accessibility: each page's `<h1>` takes focus on navigation (a page that failed
+to load makes its error message the `<h1>`) and sets the tab
 title to "<page> · <brand>". There is a skip link and labelled breadcrumbs.
-Every control is labelled and at least 44px tall. Send results and failures
+Every control is labelled and at least 44px tall. Changing a filter keeps
+focus on that control; "Clear filters" moves it to the search box; "Show more"
+moves it to the first new row. Send results and failures
 are announced, and focus moves to them. The layout works at 375px, in light
 and dark. CSP: no inline styles (status colours come from `[data-status]`),
 and everything is rendered as text.

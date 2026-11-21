@@ -19,7 +19,7 @@ export function ProjectsView({ state, onRetry }: { state: Load<PortalProject[]>;
       {state.phase === "ready" && state.data.length === 0 ? (
         <div className="portal__empty">
           <p className="portal__state-title">No projects yet</p>
-          <p>When the studio shares a project with you, you&apos;ll find it here.</p>
+          <p>When we share a project with you, it will appear here.</p>
         </div>
       ) : null}
       {state.phase === "ready" && state.data.length > 0 ? (

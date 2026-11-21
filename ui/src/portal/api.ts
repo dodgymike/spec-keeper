@@ -234,7 +234,7 @@ export function nextOffsetFromLink(link: string | null | undefined): number | nu
     try {
       const value = new URL(match[1], "https://portal.invalid/").searchParams.get("offset");
       const n = value === null ? NaN : Number(value);
-      return Number.isInteger(n) && n >= 0 ? n : null;
+      return Number.isSafeInteger(n) && n >= 0 ? n : null;
     } catch {
       return null;
     }
@@ -245,7 +245,7 @@ export function nextOffsetFromLink(link: string | null | undefined): number | nu
 function totalFrom(headers: Headers | undefined): number | null {
   const raw = headers?.get?.("X-Total-Count");
   const n = raw == null ? NaN : Number(raw);
-  return Number.isInteger(n) && n >= 0 ? n : null;
+  return Number.isSafeInteger(n) && n >= 0 ? n : null;
 }
 
 // ---- calls -------------------------------------------------------------------
@@ -334,7 +334,13 @@ export async function postPortalApproval(
   return toApproval(data) ?? { decision, created_at: null };
 }
 
-/** True when an error should read as "not found": a 404, or an id we refused to send. */
+/**
+ * True when an error should read as "not found": a 404, an id we refused to
+ * send, or a 403. A 403 is folded in so that a "this exists but is not yours"
+ * refusal can never look different from a missing page (no existence oracle),
+ * even if the server ever answered one with 403. The cost: an edge-WAF 403 also
+ * reads as "not found" in the portal.
+ */
 export function isNotFound(err: unknown): boolean {
-  return err instanceof ApiError && err.status === 404;
+  return err instanceof ApiError && (err.status === 404 || err.status === 403);
 }
