@@ -5,7 +5,7 @@ from flask import current_app
 from flask.views import MethodView
 from flask_smorest import Blueprint
 
-from ..helpers import client_change_allowed, require_project_perm
+from ..helpers import client_change_allowed, client_read_scope, require_project_perm
 from ..schemas import EpicIn, EpicOut, EpicPatch, NoteIn, NoteOut
 
 blp = Blueprint(
@@ -20,7 +20,7 @@ class EpicsCollection(MethodView):
     def get(self, slug):
         """List a project's epics."""
         require_project_perm(slug, "read")
-        return current_app.storage.list_epics(slug)
+        return current_app.storage.list_epics(slug, client_scope=client_read_scope(slug))
 
     @blp.arguments(EpicIn)
     @blp.response(201, EpicOut)
@@ -37,7 +37,7 @@ class EpicItem(MethodView):
     def get(self, slug, key):
         """Get an epic."""
         require_project_perm(slug, "read")
-        return current_app.storage.get_epic(slug, key)
+        return current_app.storage.get_epic(slug, key, client_scope=client_read_scope(slug))
 
     @blp.arguments(EpicPatch)
     @blp.response(200, EpicOut)
@@ -54,7 +54,8 @@ class EpicNotes(MethodView):
     def get(self, slug, key):
         """List an epic's notes, oldest first."""
         require_project_perm(slug, "read")
-        return current_app.storage.list_epic_notes(slug, key)
+        return current_app.storage.list_epic_notes(
+            slug, key, client_scope=client_read_scope(slug))
 
     @blp.arguments(NoteIn)
     @blp.response(201, NoteOut)

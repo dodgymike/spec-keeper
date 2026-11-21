@@ -383,7 +383,8 @@ def test_client_token_is_confined_off_the_history_route(japp, jh):
 
 def test_client_role_never_receives_actor_fields(japp, jh, monkeypatch):
     """The redaction itself, for when a portal route allow-lists the history
-    (ACCESS-5 confines clients; their read then needs an attached client)."""
+    (ACCESS-5 confines clients; their read then needs an attached client, and
+    ACCESS-6 a task whose effective client is theirs)."""
     monkeypatch.setattr(helpers, "CLIENT_ALLOWED_ENDPOINTS",
                         helpers.CLIENT_ALLOWED_ENDPOINTS
                         | {("tasks.TaskStatusHistory", "GET")})
@@ -392,6 +393,8 @@ def test_client_role_never_receives_actor_fields(japp, jh, monkeypatch):
     with japp.app_context():
         cid = japp.storage.create_client({"name": "Acme", "currency": "EUR"}).public_id
         japp.storage.attach_client(slug, cid)
+        # ACCESS-6: a client reads only its own effective client's tasks.
+        japp.storage.update_project(slug, {"client_id": cid})
         japp.storage.add_client_member(cid, CLIENTISH)
     internal = _jhist(c, slug, "J-1", jh["reader"])
     redacted = _jhist(c, slug, "J-1", jh["client"])
