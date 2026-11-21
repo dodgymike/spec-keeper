@@ -263,3 +263,45 @@ describe("EpicBoard finished-epics toggle", () => {
     expect(html).toContain('No epic <span class="epic-board__column-count">1</span>');
   });
 });
+
+describe("EpicCard client (CLIENT-8)", () => {
+  const ACME = "aaaaaaaa-0000-4000-8000-000000000001";
+  const BOLT = "bbbbbbbb-0000-4000-8000-000000000002";
+  const names = {
+    status: "ready" as const,
+    byId: new Map([
+      [ACME, { name: "Acme Ltd", archived: false }],
+      [BOLT, { name: "Bolt GmbH", archived: false }],
+    ]),
+  };
+
+  it("shows nothing when the epic has no client", () => {
+    expect(render({ epic: { ...epic, client_id: null, effective_client_id: null }, clientNames: names })).not.toContain(
+      "epic-card__client",
+    );
+    expect(render()).not.toContain("epic-card__client");
+  });
+
+  it("says an epic override is set on this epic", () => {
+    const html = render({
+      epic: { ...epic, client_id: BOLT, effective_client_id: BOLT },
+      project: { client_id: ACME },
+      clientNames: names,
+    });
+    expect(html).toContain(
+      '<p class="epic-card__client">Client: Bolt GmbH<span class="sr-only">, </span><span class="epic-card__client-source">Set on this epic</span></p>',
+    );
+  });
+
+  it("says an inherited client comes from the project, outside the select button", () => {
+    const html = render({
+      epic: { ...epic, client_id: null, effective_client_id: ACME },
+      project: { client_id: ACME },
+      clientNames: names,
+    });
+    expect(html).toContain("Client: Acme Ltd");
+    expect(html).toContain("Inherited from the project");
+    // Not inside the toggle, so the button's accessible name is unchanged.
+    expect(html.indexOf("epic-card__client")).toBeGreaterThan(html.indexOf("</button>"));
+  });
+});
