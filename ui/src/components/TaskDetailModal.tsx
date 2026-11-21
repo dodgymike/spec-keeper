@@ -3,6 +3,8 @@ import type { MouseEvent, PointerEvent, ReactNode } from "react";
 import { getTask, listTaskRelations } from "../api/client";
 import type { Epic, Project, Task, TaskRelation } from "../api/types";
 import { clientName, describeClientSource, taskClient, type ClientNames } from "../lib/clientCascade";
+import type { OverrideRecovery } from "../lib/clientOverride";
+import { ClientOverrideEditor } from "./ClientOverrideEditor";
 import {
   describeRelation,
   describeTaskLoadError,
@@ -11,6 +13,12 @@ import {
 } from "../lib/taskDetail";
 import { Badge } from "./Badge";
 import "./TaskDetailModal.css";
+
+/** See `TaskDetailModalProps.clientEdit`. */
+export interface TaskClientEdit {
+  save: (task: Task, next: string | null) => Promise<Task>;
+  onRecovery?: (recovery: OverrideRecovery) => void;
+}
 
 type Load<T> = { status: "loading" } | { status: "ready"; value: T } | { status: "error"; message: string };
 
@@ -27,6 +35,14 @@ export interface TaskDetailModalProps {
   clientNames?: ClientNames;
   /** Called once the dialog has closed (Escape, Close, or a backdrop click). */
   onClose: () => void;
+  /**
+   * BOARDUI-9: offer the client override editor in the Client row. Pass it only
+   * to a caller who holds billing; `save` writes the override (with `If-Match`
+   * from the task it is given) and resolves to the updated task.
+   */
+  clientEdit?: TaskClientEdit;
+  /** BOARDUI-9: the page learned the caller has no billing here; the editor offers no Change button. */
+  clientEditLocked?: boolean;
   /** Controls shown under the badges, e.g. the Boards page's timer (TIME-7). */
   actions?: ReactNode;
   /** Initial fetch states; for render tests only (effects do not run under SSR). */
@@ -50,6 +66,8 @@ export function TaskDetailModal({
   epics,
   project,
   clientNames,
+  clientEdit,
+  clientEditLocked = false,
   onClose,
   actions,
   initialDetail = { status: "loading" },
@@ -139,7 +157,22 @@ export function TaskDetailModal({
   const notes = useMemo(() => (full ? sortNotesChronologically(full.notes ?? []) : []), [full]);
   const epic = task?.epic_key ? epics.find((e) => e.key === task.epic_key) : undefined;
   const client = task ? taskClient(task, epic, project) : null;
-  const showClient = client !== null && (client.id !== null || (clientNames !== undefined && clientNames.status !== "idle"));
+  const showClient =
+    client !== null && (client.id !== null || clientEdit !== undefined || (clientNames !== undefined && clientNames.status !== "idle"));
+  // What a cleared task override would resolve to (its epic's, else the project's client).
+  const inheritedClient = task ? taskClient({ client_id: null, effective_client_id: undefined }, epic, project).id : null;
+
+  // After a failed client write: re-read the task QUIETLY (the current content,
+  // and the editor's message, stay on screen until the newer record arrives).
+  const reloadQuietly = () => {
+    getTask(slug, publicId).then(
+      (fresh) => {
+        setDetail({ status: "ready", value: fresh });
+        setLoadedAt(new Date().toISOString());
+      },
+      () => undefined,
+    );
+  };
 
   const requestClose = () => dialogRef.current?.close();
 
@@ -245,7 +278,7 @@ export function TaskDetailModal({
           {task && (
             <dl className="task-detail__fields">
               {showClient && client && (
-                <Field label="Client">
+                <Field label="Client" wide={clientEdit !== undefined}>
                   {client.id === null || client.source === null ? (
                     "No client"
                   ) : (
@@ -256,6 +289,31 @@ export function TaskDetailModal({
                         {describeClientSource(client.source, "task", task.epic_key)}
                       </span>
                     </>
+                  )}
+                  {clientEdit && clientEditLocked && (
+                    <span className="task-detail__client-source">Billing access required to change clients.</span>
+                  )}
+                  {clientEdit && (
+                    <ClientOverrideEditor
+                      subject={{ level: "task", name: task.key ?? task.display_id }}
+                      current={typeof task.client_id === "string" && task.client_id !== "" ? task.client_id : null}
+                      inheritedId={inheritedClient}
+                      names={clientNames ?? { status: "idle" }}
+                      save={async (next) => {
+                        const updated = await clientEdit.save(task, next);
+                        // A PATCH response may omit the journal; keep the loaded one.
+                        setDetail((prev) => ({
+                          status: "ready",
+                          value: prev.status === "ready" ? { ...prev.value, ...updated } : updated,
+                        }));
+                        setLoadedAt(new Date().toISOString());
+                      }}
+                      locked={clientEditLocked}
+                      onRecovery={(recovery) => {
+                        if (recovery === "reload") reloadQuietly();
+                        clientEdit.onRecovery?.(recovery);
+                      }}
+                    />
                   )}
                 </Field>
               )}
@@ -365,9 +423,9 @@ export function TaskDetailModal({
   );
 }
 
-function Field({ label, children }: { label: string; children: ReactNode }) {
+function Field({ label, children, wide = false }: { label: string; children: ReactNode; wide?: boolean }) {
   return (
-    <div className="task-detail__field">
+    <div className={wide ? "task-detail__field task-detail__field--wide" : "task-detail__field"}>
       <dt className="task-detail__label">{label}</dt>
       <dd className="task-detail__value">{children}</dd>
     </div>
