@@ -1260,3 +1260,875 @@ def test_unknown_usage_keys_are_capped_at_fifty(tmp_path):
     r["message"]["usage"].update({f"future_key_{i}": 1 for i in range(80)})
     _, s = _parse(_write(tmp_path, [r]))
     assert len(s["unknown_usage_keys"]) == 50
+
+
+# ------------------------------------------------------------- stat-only fast path (CCPLUGIN-27)
+def _upd(state, main, **kw):
+    """update_state as a hook uses it: act on the result, then mark it reported (arms the fast path)."""
+    st = T.update_state(state, main, **kw)
+    if st is not None:
+        T.mark_reported(state, st)
+    return st
+
+
+def _session(tmp_path, n_sub=3):
+    main = tmp_path / "sess.jsonl"
+    main.write_text(json.dumps(_asst("m0", "2026-11-21T10:00:00.000Z")) + "\n")
+    sub = tmp_path / "sess" / "subagents"
+    sub.mkdir(parents=True)
+    for i in range(n_sub):
+        (sub / ("agent-a%d.jsonl" % i)).write_text(json.dumps(_asst("s%d" % i, "2026-11-21T10:00:0%d.000Z" % i)) + "\n")
+    return str(main), str(sub), str(tmp_path / "data" / "state.json")
+
+
+@pytest.fixture
+def data_dir(tmp_path, monkeypatch):
+    d = tmp_path / "data"
+    d.mkdir(mode=0o700)
+    monkeypatch.setenv("CLAUDE_PLUGIN_DATA", str(d))
+    return d
+
+
+def _spy_restore(monkeypatch):
+    calls = []
+    real = T.TranscriptState.from_json.__func__
+    monkeypatch.setattr(T.TranscriptState, "from_json", classmethod(lambda cls, d: calls.append(1) or real(cls, d)))
+    return calls
+
+
+def test_update_state_fast_path_skips_restore_parse_and_write(tmp_path, data_dir, monkeypatch):
+    main, sub, state = _session(tmp_path)
+    st = _upd(state, main)
+    assert st is not None and set(st.messages) == {"m0", "s0", "s1", "s2"}
+    assert os.path.exists(state + T.STAT_SUFFIX) and T.unchanged(state, main)
+    before = (os.stat(state).st_mtime_ns, os.stat(state + T.STAT_SUFFIX).st_mtime_ns)
+    calls = _spy_restore(monkeypatch)
+    monkeypatch.setattr(T.TranscriptState, "consume_many", lambda *a, **k: pytest.fail("parsed on the fast path"))
+    monkeypatch.setattr(T.TranscriptState, "summarize", lambda *a, **k: pytest.fail("summarised on the fast path"))
+    for _ in range(3):
+        assert _upd(state, main) is None
+    assert calls == [] and (os.stat(state).st_mtime_ns, os.stat(state + T.STAT_SUFFIX).st_mtime_ns) == before
+
+
+@pytest.mark.parametrize("change", ["grow_main", "grow_sub", "new_sub", "removed_sub", "touch", "replace_state",
+                                    "corrupt_sidecar", "no_sidecar", "no_state"])
+def test_any_change_takes_the_full_path(tmp_path, data_dir, change):
+    main, sub, state = _session(tmp_path)
+    _upd(state, main)
+    assert _upd(state, main) is None
+    if change == "grow_main":
+        with open(main, "a") as fh:
+            fh.write(json.dumps(_asst("m9", "2026-11-21T10:01:00.000Z")) + "\n")
+    elif change == "grow_sub":
+        with open(os.path.join(sub, "agent-a1.jsonl"), "a") as fh:
+            fh.write(json.dumps(_asst("s9", "2026-11-21T10:01:00.000Z")) + "\n")
+    elif change == "new_sub":
+        with open(os.path.join(sub, "agent-new.jsonl"), "w") as fh:
+            fh.write(json.dumps(_asst("s9", "2026-11-21T10:01:00.000Z")) + "\n")
+    elif change == "removed_sub":
+        os.unlink(os.path.join(sub, "agent-a2.jsonl"))
+    elif change == "touch":
+        st = os.stat(main)
+        os.utime(main, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+    elif change == "replace_state":
+        load_speckeeper("fsutil").atomic_write(state, T.TranscriptState().to_json().encode())
+    elif change == "corrupt_sidecar":
+        with open(state + T.STAT_SUFFIX, "w") as fh:
+            fh.write('{"v": 1, "files": NaN')
+    elif change == "no_sidecar":
+        os.unlink(state + T.STAT_SUFFIX)
+    elif change == "no_state":
+        os.unlink(state)
+    assert not T.unchanged(state, main)
+    st = _upd(state, main)
+    assert st is not None
+    if change in ("grow_main", "grow_sub", "new_sub"):
+        assert "m9" in st.messages or "s9" in st.messages
+    assert T.unchanged(state, main) and _upd(state, main) is None
+
+
+def test_no_sidecar_while_the_parse_is_behind(tmp_path, data_dir):
+    main, sub, state = _session(tmp_path)
+    st = _upd(state, main, budget=T.Budget(max_bytes=10, seconds=60))
+    assert st is not None and not os.path.exists(state + T.STAT_SUFFIX)  # not caught up: never a fast path
+    while not os.path.exists(state + T.STAT_SUFFIX):
+        st = _upd(state, main, budget=T.Budget(max_bytes=200, seconds=60))
+    assert set(st.messages) == {"m0", "s0", "s1", "s2"} and _upd(state, main) is None
+
+
+def test_an_unterminated_trailing_line_does_not_defeat_the_fast_path(tmp_path, data_dir):
+    main, sub, state = _session(tmp_path)
+    with open(main, "a") as fh:
+        fh.write('{"type": "assistant", "partial')  # still being written
+    _upd(state, main)  # consume() reports "not done" on the call that first stops at the partial line,
+    _upd(state, main)  # and done on the next, which writes the sidecar
+    assert _upd(state, main) is None
+    with open(main, "a") as fh:
+        fh.write('": 1}\n')
+    assert _upd(state, main) is not None
+
+
+def test_force_skips_the_fast_path(tmp_path, data_dir):
+    main, sub, state = _session(tmp_path)
+    _upd(state, main)
+    st = _upd(state, main, force=True)
+    assert st is not None and set(st.messages) == {"m0", "s0", "s1", "s2"}
+
+
+def test_the_sidecar_is_removed_before_the_state_is_replaced(tmp_path, data_dir, monkeypatch):
+    # A crash (or the watchdog) between the two writes must leave NO sidecar, never a stale one over a new state.
+    main, sub, state = _session(tmp_path)
+    _upd(state, main)
+    with open(main, "a") as fh:
+        fh.write(json.dumps(_asst("m9", "2026-11-21T10:01:00.000Z")) + "\n")
+    fs = load_speckeeper("fsutil")
+    real, seen = fs.atomic_write, []
+
+    def boom(path, data, mode=0o600):
+        seen.append((path, os.path.exists(state + T.STAT_SUFFIX)))
+        if path == state:
+            raise KeyboardInterrupt  # stands in for the hook watchdog
+        return real(path, data, mode)
+
+    monkeypatch.setattr(fs, "atomic_write", boom)
+    with pytest.raises(KeyboardInterrupt):
+        _upd(state, main)
+    assert seen == [(state, False)] and not T.unchanged(state, main)
+    monkeypatch.setattr(fs, "atomic_write", real)
+    assert "m9" in _upd(state, main).messages
+
+
+def test_the_deadline_starts_before_the_restore(tmp_path, data_dir, monkeypatch):
+    main, sub, state = _session(tmp_path)
+    _upd(state, main)
+    with open(main, "a") as fh:
+        fh.write(json.dumps(_asst("m9", "2026-11-21T10:01:00.000Z")) + "\n")
+    now = [1000.0]
+    monkeypatch.setattr(T, "_monotonic", lambda: now[0], raising=False)
+    real = T.TranscriptState.from_json.__func__
+
+    def slow_restore(cls, d):
+        now[0] += 1.0  # the restore eats 1.0 s of the 1.5 s deadline
+        return real(cls, d)
+
+    monkeypatch.setattr(T.TranscriptState, "from_json", classmethod(slow_restore))
+    budgets = []
+    real_many = T.TranscriptState.consume_many
+    monkeypatch.setattr(T.TranscriptState, "consume_many", lambda self, p, b=None: budgets.append(b) or real_many(self, p, b))
+    _upd(state, main)
+    assert len(budgets) == 1 and budgets[0].deadline - 1001.0 == pytest.approx(T.UPDATE_DEADLINE_SECONDS - 1.0, abs=0.05)
+
+
+def test_a_restore_slower_than_the_deadline_still_leaves_the_parse_its_floor(tmp_path, data_dir, monkeypatch):
+    main, sub, state = _session(tmp_path)
+    _upd(state, main)
+    with open(main, "a") as fh:
+        fh.write(json.dumps(_asst("m9", "2026-11-21T10:01:00.000Z")) + "\n")
+    now = [1000.0]
+    monkeypatch.setattr(T, "_monotonic", lambda: now[0], raising=False)
+    real = T.TranscriptState.from_json.__func__
+    monkeypatch.setattr(T.TranscriptState, "from_json",
+                        classmethod(lambda cls, d: (now.__setitem__(0, now[0] + 5.0), real(cls, d))[1]))
+    budgets = []
+    real_many = T.TranscriptState.consume_many
+    monkeypatch.setattr(T.TranscriptState, "consume_many", lambda self, p, b=None: budgets.append(b) or real_many(self, p, b))
+    st = _upd(state, main)
+    assert budgets[0].deadline - 1005.0 == pytest.approx(T.MIN_PARSE_SECONDS, abs=1e-6)
+    assert "m9" in st.messages  # progress despite the slow restore
+
+
+def test_transcript_files_lists_main_first_and_skips_symlinks(tmp_path):
+    main, sub, _ = _session(tmp_path, n_sub=2)
+    os.symlink(os.path.join(sub, "agent-a0.jsonl"), os.path.join(sub, "agent-link.jsonl"))
+    os.mkfifo(os.path.join(sub, "agent-fifo.jsonl"))
+    paths, stats = T.transcript_files(main)
+    assert paths[0] == main and set(paths[1:]) == {os.path.join(sub, "agent-a0.jsonl"), os.path.join(sub, "agent-a1.jsonl")}
+    assert set(stats) == set(paths) and all(len(v) == 4 for v in stats.values())
+    assert T.transcript_files(str(tmp_path / "missing.jsonl")) == ([str(tmp_path / "missing.jsonl")], {})
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda d: d.update(v=True), lambda d: d.update(v=1.0), lambda d: d.update(parser=float(d["parser"])),
+    lambda d: d["state"].__setitem__(0, float(d["state"][0])),
+    lambda d: [v.__setitem__(0, float(v[0])) for v in d["files"].values()],
+    lambda d: d.update(files=list(d["files"].items())), lambda d: d.update(state=None),
+])
+def test_a_sidecar_with_equal_but_mistyped_values_never_matches(tmp_path, data_dir, mutate):
+    main, sub, state = _session(tmp_path)
+    _upd(state, main)
+    assert T.unchanged(state, main)
+    side = json.loads(open(state + T.STAT_SUFFIX).read())
+    mutate(side)
+    with open(state + T.STAT_SUFFIX, "w") as fh:
+        fh.write(json.dumps(side))
+    assert not T.unchanged(state, main)
+
+
+def test_a_symlinked_subagents_directory_is_not_followed(tmp_path):
+    main, sub, _ = _session(tmp_path, n_sub=1)
+    elsewhere = tmp_path / "elsewhere"
+    os.rename(sub, elsewhere)
+    os.symlink(elsewhere, sub)
+    paths, stats = T.transcript_files(main)
+    assert paths == [main] and set(stats) == {main}
+
+# ---------------------------------------------------- reliability gate (CCPLUGIN-27): no false fast path
+def test_a_transient_read_error_never_arms_the_fast_path(tmp_path, data_dir, monkeypatch):
+    main, sub, state = _session(tmp_path)
+    target = os.path.join(sub, "agent-a1.jsonl")
+    real_open, failed = os.open, []
+
+    def flaky(path, *a, **k):
+        if path == target and not failed:
+            failed.append(1)
+            raise OSError(5, "EIO")
+        return real_open(path, *a, **k)
+
+    monkeypatch.setattr(T.os, "open", flaky)
+    st = _upd(state, main)
+    assert failed and "s1" not in st.messages and st.io_errors == 1
+    assert not os.path.exists(state + T.STAT_SUFFIX) and not T.unchanged(state, main)
+    st = _upd(state, main)  # the file is readable again: recovered, then the fast path is armed
+    assert "s1" in st.messages and st.io_errors == 0 and T.update_state(state, main) is None
+
+
+def test_a_metadata_only_change_takes_the_full_path(tmp_path, data_dir):
+    main, sub, state = _session(tmp_path)
+    _upd(state, main)
+    os.chmod(os.path.join(sub, "agent-a0.jsonl"), 0o640)  # changes ctime only
+    assert not T.unchanged(state, main)
+
+
+def test_the_fast_path_is_armed_only_once_the_result_was_reported(tmp_path, data_dir):
+    # A hook killed between update_state and its spool must get the state again on the next call.
+    main, sub, state = _session(tmp_path)
+    st = T.update_state(state, main)
+    assert st is not None and not os.path.exists(state + T.STAT_SUFFIX)
+    again = T.update_state(state, main)  # nothing new, but nothing was reported either
+    assert again is not None and set(again.messages) == set(st.messages)
+    assert T.mark_reported(state, again) and T.update_state(state, main) is None
+    assert not T.mark_reported(state, again)  # already committed: a second call writes nothing
+
+
+def test_mark_reported_refuses_after_another_call_replaced_the_state(tmp_path, data_dir):
+    main, sub, state = _session(tmp_path)
+    first = T.update_state(state, main)
+    with open(main, "a") as fh:
+        fh.write(json.dumps(_asst("m9", "2026-11-21T10:01:00.000Z")) + "\n")
+    second = T.update_state(state, main)
+    assert not T.mark_reported(state, first)  # stale: its sidecar would claim m9 was reported
+    assert not os.path.exists(state + T.STAT_SUFFIX)
+    assert T.mark_reported(state, second) and T.update_state(state, main) is None
+
+
+def test_mark_reported_after_an_incomplete_parse_writes_nothing(tmp_path, data_dir):
+    main, sub, state = _session(tmp_path)
+    st = T.update_state(state, main, budget=T.Budget(max_bytes=10, seconds=60))
+    assert not T.mark_reported(state, st) and not os.path.exists(state + T.STAT_SUFFIX)
+
+
+@pytest.mark.parametrize("how", ["eio", "fifo", "oversize"])
+def test_an_unreadable_saved_state_raises_and_is_never_overwritten(tmp_path, data_dir, monkeypatch, how):
+    main, sub, state = _session(tmp_path)
+    _upd(state, main)
+    with open(main, "a") as fh:
+        fh.write(json.dumps(_asst("m9", "2026-11-21T10:01:00.000Z")) + "\n")
+    if how == "fifo":
+        os.unlink(state)
+        os.mkfifo(state)
+    before = os.stat(state)
+    saved = open(state, "rb").read() if how != "fifo" else None
+    if how == "eio":
+        real_read = os.read
+        monkeypatch.setattr(T.os, "read", lambda fd, n: (_ for _ in ()).throw(OSError(5, "EIO")))
+    elif how == "oversize":
+        monkeypatch.setattr(T, "MAX_STATE_BYTES", 10)
+    with pytest.raises(OSError):
+        T.update_state(state, main)
+    if how == "eio":
+        monkeypatch.setattr(T.os, "read", real_read)
+    after = os.stat(state)
+    assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+    if saved is not None:
+        assert open(state, "rb").read() == saved
+
+
+def test_no_saved_state_yet_starts_fresh(tmp_path, data_dir):
+    main, sub, state = _session(tmp_path)
+    assert set(T.update_state(state, main).messages) == {"m0", "s0", "s1", "s2"}
+
+
+# ------------------------------------------------------------- performance gate (CCPLUGIN-27)
+def test_a_hook_deadline_leaves_the_tail_reserve(tmp_path, data_dir, monkeypatch):
+    main, sub, state = _session(tmp_path)
+    now = [1000.0]
+    monkeypatch.setattr(T, "_monotonic", lambda: now[0])
+    budgets = []
+    real_many = T.TranscriptState.consume_many
+    monkeypatch.setattr(T.TranscriptState, "consume_many", lambda self, p, b=None: budgets.append(b) or real_many(self, p, b))
+    T.update_state(state, main, deadline_at=1002.0)
+    assert budgets[0].deadline == pytest.approx(1000.0 + min(T.DEFAULT_DEADLINE_SECONDS, 2.0 - T.TAIL_RESERVE_SECONDS))
+
+
+def test_too_little_hook_time_raises_and_writes_nothing(tmp_path, data_dir, monkeypatch):
+    main, sub, state = _session(tmp_path)
+    _upd(state, main)
+    with open(main, "a") as fh:
+        fh.write(json.dumps(_asst("m9", "2026-11-21T10:01:00.000Z")) + "\n")
+    before, side = open(state, "rb").read(), open(state + T.STAT_SUFFIX, "rb").read()
+    now = [1000.0]
+    monkeypatch.setattr(T, "_monotonic", lambda: now[0])
+    with pytest.raises(TimeoutError):
+        T.update_state(state, main, deadline_at=1000.0 + T.TAIL_RESERVE_SECONDS + T.MIN_PARSE_SECONDS / 2)
+    assert open(state, "rb").read() == before and open(state + T.STAT_SUFFIX, "rb").read() == side
+
+
+def _reference_usage(messages, since=None, until=None):
+    usage = {}
+    for t, model, f, tier, speed, _ in messages.values():
+        if (since is not None or until is not None) and (t is None or (since is not None and t < since)
+                                                         or (until is not None and t > until)):
+            continue
+        m = usage.setdefault(model, dict.fromkeys(T.USAGE_FIELDS, 0) | {"api_calls": 0, "tiers": {}, "speeds": {}})
+        for k, n in zip(T.USAGE_FIELDS, f):
+            m[k] += n
+        m["api_calls"] += 1
+        m["tiers"][tier] = m["tiers"].get(tier, 0) + 1
+        m["speeds"][speed] = m["speeds"].get(speed, 0) + 1
+    return usage
+
+
+@pytest.mark.parametrize("models,window", [(3, None), (3, (100.0, 400.0)), (40, None), (40, (50.0, None))])
+def test_summarize_usage_matches_the_reference_form(models, window):
+    import random
+    rnd = random.Random(models)
+    st = T.TranscriptState()
+    for i in range(2000):
+        st.messages["m%d" % i] = [rnd.choice([None, float(rnd.randint(0, 500))]), "model-%d" % rnd.randrange(models),
+                                  [rnd.randint(0, 9) for _ in T.USAGE_FIELDS], rnd.choice(["standard", "priority"]),
+                                  rnd.choice(["s", "f"]), rnd.random() < 0.01]
+    since, until = window or (None, None)
+    got = st.summarize(since=since, until=until)["usage"]
+    ref = _reference_usage(st.messages, since, until)
+    if models <= T.MAX_KEYS_PER_MAP:
+        assert got == ref and list(got) == list(ref) and all(list(got[m]) == list(ref[m]) for m in got)
+    else:
+        assert sum(u["api_calls"] for u in got.values()) == sum(u["api_calls"] for u in ref.values())
+        assert len(got) == T.MAX_KEYS_PER_MAP
+
+
+@pytest.mark.parametrize("ts,ok", [(None, True), (1, True), (1.5, True), (0, True), (T.MAX_TOKEN_COUNT, False),
+                                   (True, False), (-1, False), ("1", False), (253402300799.0, True),
+                                   (253402300800.0, False)])
+def test_message_timestamps_accepted_by_validation(ts, ok):
+    st = T.TranscriptState()
+    st.messages = {"m": [ts, "claude-opus-5-5", [0] * len(T.USAGE_FIELDS), "s", "s", False]}
+    assert T._valid_state(st) is ok
+
+
+# ---- CCPLUGIN-27 gate additions (test-engineer, adapted to mark_reported): pin each comparison / ordering / cap of the fast path -------------------------
+def _caught_up(tmp_path):
+    main, sub, state = _session(tmp_path)
+    _upd(state, main)  # update, then mark reported: the fast path is armed
+    assert T.unchanged(state, main)
+    return main, sub, state
+
+
+def _edit_sidecar(state, fn):
+    p = state + T.STAT_SUFFIX
+    with open(p) as fh:
+        side = json.load(fh)
+    fn(side)
+    with open(p, "w") as fh:
+        json.dump(side, fh)
+
+
+@pytest.mark.parametrize("name,fn", [
+    ("version", lambda s: s.update(v=s["v"] + 1)),
+    ("parser", lambda s: s.update(parser=s["parser"] - 1)),
+    ("state_null", lambda s: s.update(state=None)),
+    ("state_missing", lambda s: s.pop("state")),
+    ("state_size", lambda s: s["state"].__setitem__(0, s["state"][0] + 1)),
+    ("state_mtime", lambda s: s["state"].__setitem__(1, s["state"][1] + 1)),
+    ("state_inode", lambda s: s["state"].__setitem__(2, s["state"][2] + 1)),
+    ("state_ctime", lambda s: s["state"].__setitem__(3, s["state"][3] + 1)),
+    ("files_missing", lambda s: s.pop("files")),
+    ("files_extra", lambda s: s["files"].update({"/nope": [1, 2, 3, 4]})),
+])
+def test_each_sidecar_field_is_compared(tmp_path, data_dir, name, fn):
+    main, sub, state = _caught_up(tmp_path)
+    _edit_sidecar(state, fn)
+    assert not T.unchanged(state, main)
+    assert _upd(state, main) is not None  # full path, and marking it reported heals the sidecar
+    assert T.unchanged(state, main)
+
+
+@pytest.mark.parametrize("payload", [b"[]", b"[1, 2]", b"null", b"\xff\xfe\x00", b"[" * 100000, b"{}"])
+def test_a_garbage_sidecar_is_just_not_unchanged(tmp_path, data_dir, payload):
+    main, sub, state = _caught_up(tmp_path)
+    with open(state + T.STAT_SUFFIX, "wb") as fh:
+        fh.write(payload)
+    assert T.unchanged(state, main) is False
+
+
+def _same_size_other_inode(path):
+    st = os.stat(path)
+    with open(path, "rb") as fh:
+        data = fh.read()
+    tmp = path + ".new"
+    with open(tmp, "wb") as fh:
+        fh.write(data)
+    os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))
+    os.replace(tmp, path)
+    assert os.stat(path).st_ino != st.st_ino and os.stat(path).st_mtime_ns == st.st_mtime_ns
+
+
+@pytest.mark.parametrize("which", ["main", "sub"])
+@pytest.mark.parametrize("what", ["inode", "size", "mtime"])
+def test_each_stat_field_of_a_transcript_is_compared(tmp_path, data_dir, which, what):
+    main, sub, state = _caught_up(tmp_path)
+    p = main if which == "main" else os.path.join(sub, "agent-a1.jsonl")
+    st = os.stat(p)
+    if what == "inode":
+        _same_size_other_inode(p)
+    elif what == "size":
+        with open(p, "ab") as fh:
+            fh.write(b" ")
+        os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))  # size is the only field that differs
+    else:
+        os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns + 1))  # one nanosecond, not a whole second
+    assert not T.unchanged(state, main)
+
+
+@pytest.mark.parametrize("what", ["inode", "size", "mtime"])
+def test_each_stat_field_of_the_state_file_is_compared(tmp_path, data_dir, what):
+    main, sub, state = _caught_up(tmp_path)
+    st = os.stat(state)
+    if what == "inode":
+        _same_size_other_inode(state)
+    elif what == "size":
+        with open(state, "ab") as fh:
+            fh.write(b" ")
+        os.utime(state, ns=(st.st_atime_ns, st.st_mtime_ns))
+    else:
+        os.utime(state, ns=(st.st_atime_ns, st.st_mtime_ns + 1))
+    assert not T.unchanged(state, main)
+
+
+def test_file_id_is_none_for_a_symlink_and_a_directory(tmp_path):
+    f = tmp_path / "f"
+    f.write_text("x")
+    os.symlink(str(f), str(tmp_path / "l"))
+    assert T._file_id(str(f)) is not None and T._file_id(str(tmp_path / "l")) is None
+    assert T._file_id(str(tmp_path)) is None and T._file_id(str(tmp_path / "gone")) is None
+
+
+def test_transcript_files_ignores_non_regular_main_and_odd_names(tmp_path):
+    real = tmp_path / "real.jsonl"
+    real.write_text("{}\n")
+    os.symlink(str(real), str(tmp_path / "sess.jsonl"))
+    sub = tmp_path / "sess" / "subagents"
+    sub.mkdir(parents=True)
+    for name in ("notes.jsonl", "agent-x.txt", "agent-ok.jsonl"):
+        (sub / name).write_text("{}\n")
+    paths, stats = T.transcript_files(str(tmp_path / "sess.jsonl"))
+    assert str(tmp_path / "sess.jsonl") not in stats  # a symlinked main is not a regular file
+    assert set(stats) == {str(sub / "agent-ok.jsonl")} and paths[1:] == [str(sub / "agent-ok.jsonl")]
+    os.unlink(str(tmp_path / "sess.jsonl"))
+    os.mkfifo(str(tmp_path / "sess.jsonl"))
+    assert str(tmp_path / "sess.jsonl") not in T.transcript_files(str(tmp_path / "sess.jsonl"))[1]
+
+
+def test_transcript_files_orders_subagents_newest_first(tmp_path):
+    main, sub, _ = _session(tmp_path, n_sub=3)
+    for i, t in enumerate((300, 100, 200)):
+        os.utime(os.path.join(sub, "agent-a%d.jsonl" % i), (t, t))
+    paths, _ = T.transcript_files(main)
+    assert [os.path.basename(p) for p in paths[1:]] == ["agent-a0.jsonl", "agent-a2.jsonl", "agent-a1.jsonl"]
+
+
+def test_the_fast_path_takes_no_lock_and_the_slow_path_takes_one(tmp_path, data_dir, monkeypatch):
+    main, sub, state = _caught_up(tmp_path)
+    fs = load_speckeeper("fsutil")
+    real, taken = fs.locked, []
+
+    def spy(path):
+        taken.append(path)
+        return real(path)
+
+    monkeypatch.setattr(fs, "locked", spy)
+    assert T.update_state(state, main) is None and taken == []
+    assert T.update_state(state, main, force=True) is not None and taken == [state]
+
+
+def test_the_check_under_the_lock_catches_a_hook_that_caught_up_meanwhile(tmp_path, data_dir, monkeypatch):
+    main, sub, state = _session(tmp_path)  # nothing persisted: the outer check says "changed"
+    answers = iter([False, True])  # outer: changed; inner (after the lock wait): another hook caught up
+    monkeypatch.setattr(T, "unchanged", lambda *a, **k: next(answers))
+    monkeypatch.setattr(T.TranscriptState, "consume_many", lambda *a, **k: pytest.fail("parsed after catching up"))
+    assert T.update_state(state, main) is None
+    assert not os.path.exists(state)
+
+
+def test_force_skips_both_checks(tmp_path, data_dir, monkeypatch):
+    main, sub, state = _caught_up(tmp_path)
+    monkeypatch.setattr(T, "unchanged", lambda *a, **k: pytest.fail("force consulted the fast path"))
+    assert T.update_state(state, main, force=True) is not None
+
+
+def test_a_file_growing_during_the_parse_defeats_the_next_fast_path(tmp_path, data_dir, monkeypatch):
+    main, sub, state = _session(tmp_path)
+    real_many = T.TranscriptState.consume_many
+
+    def grow_then_parse(self, paths, budget=None):
+        with open(main, "a") as fh:  # appended AFTER the stats were taken, before/while the parse runs
+            fh.write(json.dumps(_asst("m9", "2026-11-21T10:01:00.000Z")) + "\n")
+        return real_many(self, paths, budget)
+
+    monkeypatch.setattr(T.TranscriptState, "consume_many", grow_then_parse)
+    _upd(state, main)  # reported: the sidecar IS written, from the stats taken BEFORE the parse
+    monkeypatch.undo()
+    assert os.path.exists(state + T.STAT_SUFFIX) and not T.unchanged(state, main)
+    assert "m9" in T.update_state(state, main).messages
+
+
+def test_a_lock_wait_counts_against_the_deadline(tmp_path, data_dir, monkeypatch):
+    main, sub, state = _caught_up(tmp_path)
+    with open(main, "a") as fh:
+        fh.write(json.dumps(_asst("m9", "2026-11-21T10:01:00.000Z")) + "\n")
+    now = [1000.0]
+    monkeypatch.setattr(T, "_monotonic", lambda: now[0], raising=False)
+    fs = load_speckeeper("fsutil")
+    real = fs.locked
+
+    import contextlib
+
+    @contextlib.contextmanager
+    def slow_lock(path):
+        now[0] += 1.0  # another hook held the lock for 1.0 s
+        with real(path):
+            yield
+
+    monkeypatch.setattr(fs, "locked", slow_lock)
+    budgets = []
+    real_many = T.TranscriptState.consume_many
+    monkeypatch.setattr(T.TranscriptState, "consume_many", lambda self, p, b=None: budgets.append(b) or real_many(self, p, b))
+    T.update_state(state, main)
+    assert budgets[0].deadline - 1001.0 == pytest.approx(T.UPDATE_DEADLINE_SECONDS - 1.0, abs=0.05)
+
+
+def test_a_long_deadline_is_capped_at_the_parse_default(tmp_path, data_dir, monkeypatch):
+    main, sub, state = _session(tmp_path)
+    now = [1000.0]
+    monkeypatch.setattr(T, "_monotonic", lambda: now[0], raising=False)
+    budgets = []
+    real_many = T.TranscriptState.consume_many
+    monkeypatch.setattr(T.TranscriptState, "consume_many", lambda self, p, b=None: budgets.append(b) or real_many(self, p, b))
+    T.update_state(state, main, seconds=60.0)
+    assert budgets[0].deadline - 1000.0 == pytest.approx(T.DEFAULT_DEADLINE_SECONDS, abs=1e-6)
+
+
+def test_read_capped_limits_and_file_kinds(tmp_path, monkeypatch):
+    f = tmp_path / "f"
+    f.write_bytes(b"x" * 10)
+    assert T._read_capped(str(f), 10) == b"x" * 10  # exactly the cap is fine
+    assert T._read_capped(str(f), 9) is None
+    assert T._read_capped(str(tmp_path / "gone"), 10) is None
+    os.symlink(str(f), str(tmp_path / "l"))
+    assert T._read_capped(str(tmp_path / "l"), 100) is None  # O_NOFOLLOW
+    assert T._read_capped(str(tmp_path), 100) is None  # a directory
+    big = tmp_path / "big"
+    big.write_bytes(b"y" * (3 << 20))  # several 1 MiB reads, all of them kept
+    assert T._read_capped(str(big), 4 << 20) == b"y" * (3 << 20)
+    real_fstat = os.fstat  # a file that grew after fstat: the running total, not st_size, must enforce the cap
+
+    class _S:
+        def __init__(self, st):
+            self.st_mode, self.st_size = st.st_mode, 0
+
+    monkeypatch.setattr(T.os, "fstat", lambda fd: _S(real_fstat(fd)))
+    assert T._read_capped(str(big), (3 << 20) - 1) is None
+    assert T._read_capped(str(big), 3 << 20) == b"y" * (3 << 20)
+
+
+def test_read_capped_does_not_block_on_a_fifo(tmp_path):
+    fifo = tmp_path / "fifo"
+    os.mkfifo(str(fifo))
+    assert T._read_capped(str(fifo), 100) is None  # O_NONBLOCK: no writer must not hang the hook
+
+
+def test_the_state_and_sidecar_caps_are_applied(tmp_path, data_dir, monkeypatch):
+    main, sub, state = _caught_up(tmp_path)
+    monkeypatch.setattr(T, "MAX_STAT_BYTES", 5)
+    assert not T.unchanged(state, main)  # an oversized sidecar is not trusted
+    monkeypatch.setattr(T, "MAX_STAT_BYTES", 1 << 20)
+    monkeypatch.setattr(T, "MAX_STATE_BYTES", 5)
+    before = open(state, "rb").read()
+    with pytest.raises(OSError):  # an oversized state is refused, never silently replaced (reliability gate)
+        T.update_state(state, main, force=True)
+    assert open(state, "rb").read() == before
+
+
+def test_a_null_state_id_never_matches_a_missing_state_file(tmp_path, data_dir):
+    main, sub, state = _caught_up(tmp_path)
+    _edit_sidecar(state, lambda s: s.update(state=None))
+    os.unlink(state)  # _file_id(missing) is None too, but None is "no id was recorded", never a match
+    assert T.unchanged(state, main) is False
+
+
+# ---- CCPLUGIN-27 re-verification additions (test-engineer, final gate) ---------------------------------------
+def test_stat_records_carry_every_field_not_only_ctime(tmp_path):
+    """ctime changes on every write, so it masks a dropped size/mtime/inode in the behavioural tests: pin the shape."""
+    main, sub, _ = _session(tmp_path, n_sub=1)
+    subf = os.path.join(sub, "agent-a0.jsonl")
+    _, stats = T.transcript_files(main)
+    for p in (main, subf):
+        st = os.lstat(p)
+        assert stats[p] == [st.st_size, st.st_mtime_ns, st.st_ino, st.st_ctime_ns] == T._file_id(p)
+
+
+def test_a_symlinked_subagent_transcript_is_not_listed(tmp_path):
+    real = tmp_path / "real.jsonl"
+    real.write_text("{}\n")
+    sub = tmp_path / "sess" / "subagents"
+    sub.mkdir(parents=True)
+    os.symlink(str(real), str(sub / "agent-link.jsonl"))
+    (sub / "agent-ok.jsonl").write_text("{}\n")
+    paths, stats = T.transcript_files(str(tmp_path / "sess.jsonl"))
+    assert set(stats) == {str(sub / "agent-ok.jsonl")} and paths[1:] == [str(sub / "agent-ok.jsonl")]
+
+
+def test_a_subagent_file_without_the_agent_prefix_is_not_listed(tmp_path):
+    sub = tmp_path / "sess" / "subagents"
+    sub.mkdir(parents=True)
+    for n in ("notes.jsonl", "xagent-1.jsonl", "agent-ok.jsonl"):
+        (sub / n).write_text("{}\n")
+    paths, stats = T.transcript_files(str(tmp_path / "sess.jsonl"))
+    assert set(stats) == {str(sub / "agent-ok.jsonl")}
+
+
+# -- mark_reported
+def test_mark_reported_takes_the_state_lock(tmp_path, data_dir, monkeypatch):
+    main, sub, state = _session(tmp_path)
+    st = T.update_state(state, main)
+    fs = load_speckeeper("fsutil")
+    real, taken = fs.locked, []
+    import contextlib
+
+    @contextlib.contextmanager
+    def spy(path):
+        taken.append(path)
+        with real(path):
+            yield
+
+    monkeypatch.setattr(fs, "locked", spy)
+    assert T.mark_reported(state, st) and taken == [state]
+
+
+def test_mark_reported_on_a_result_with_nothing_pending_is_false(tmp_path, data_dir):
+    main, sub, state = _session(tmp_path)
+    assert T.mark_reported(state, T.TranscriptState()) is False
+    assert not os.path.exists(state + T.STAT_SUFFIX)
+
+
+def test_mark_reported_with_the_state_file_gone_writes_nothing(tmp_path, data_dir):
+    main, sub, state = _session(tmp_path)
+    st = T.update_state(state, main)
+    os.unlink(state)
+    assert T.mark_reported(state, st) is False and not os.path.exists(state + T.STAT_SUFFIX)
+
+
+# -- io_errors from the OUTER read path (not only a failing open)
+def test_a_read_error_after_a_successful_open_never_arms_the_fast_path(tmp_path, data_dir, monkeypatch):
+    main, sub, state = _session(tmp_path)
+    target = os.path.join(sub, "agent-a1.jsonl")
+    real_fdopen, failed = os.fdopen, []
+
+    class _Boom:
+        def __init__(self, fh):
+            self._fh = fh
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            self._fh.close()
+
+        def __getattr__(self, name):
+            raise OSError(5, "EIO")
+
+    def flaky(fd, *a, **k):
+        fh = real_fdopen(fd, *a, **k)
+        if os.path.realpath("/proc/self/fd/%d" % fd) == target and not failed:
+            failed.append(1)
+            return _Boom(fh)
+        return fh
+
+    monkeypatch.setattr(T.os, "fdopen", flaky)
+    st = _upd(state, main)
+    assert failed and st.io_errors >= 1 and "s1" not in st.messages
+    assert not os.path.exists(state + T.STAT_SUFFIX)
+
+
+# -- _read_state
+def test_a_state_that_is_a_symlink_raises_and_is_untouched(tmp_path, data_dir):
+    main, sub, state = _session(tmp_path)
+    _upd(state, main)
+    real = state + ".real"
+    os.rename(state, real)
+    os.symlink(real, state)  # O_NOFOLLOW: not a state we may read OR replace
+    before = open(real, "rb").read()
+    with pytest.raises(OSError):
+        T.update_state(state, main, force=True)
+    assert os.path.islink(state) and open(real, "rb").read() == before
+
+
+def test_a_state_path_that_is_a_directory_raises(tmp_path, data_dir):
+    main, sub, state = _session(tmp_path)
+    os.makedirs(state)
+    with pytest.raises(OSError):
+        T.update_state(state, main)
+    assert os.path.isdir(state)
+
+
+def test_read_state_missing_is_empty_and_other_failures_raise(tmp_path, monkeypatch):
+    assert T._read_state(str(tmp_path / "gone")) == b""
+    real_open = os.open
+
+    def eacces(path, *a, **k):
+        raise PermissionError(13, "EACCES")
+
+    monkeypatch.setattr(T.os, "open", eacces)
+    with pytest.raises(OSError):
+        T._read_state(str(tmp_path / "gone"))
+
+
+def test_read_state_cap_boundary_and_kinds(tmp_path, monkeypatch):
+    f = tmp_path / "s"
+    f.write_bytes(b"x" * 10)
+    monkeypatch.setattr(T, "MAX_STATE_BYTES", 10)
+    assert T._read_state(str(f)) == b"x" * 10  # exactly the cap is fine
+    monkeypatch.setattr(T, "MAX_STATE_BYTES", 9)
+    with pytest.raises(OSError):
+        T._read_state(str(f))
+    monkeypatch.setattr(T, "MAX_STATE_BYTES", 1 << 20)
+    big = tmp_path / "big"
+    big.write_bytes(b"y" * (3 << 20))
+    monkeypatch.setattr(T, "MAX_STATE_BYTES", 4 << 20)
+    assert T._read_state(str(big)) == b"y" * (3 << 20)  # several 1 MiB reads, all kept
+    real_fstat = os.fstat
+
+    class _S:
+        def __init__(self, st):
+            self.st_mode, self.st_size = st.st_mode, 0
+
+    monkeypatch.setattr(T.os, "fstat", lambda fd: _S(real_fstat(fd)))  # grew after fstat: the running total enforces
+    monkeypatch.setattr(T, "MAX_STATE_BYTES", (3 << 20) - 1)
+    with pytest.raises(OSError):
+        T._read_state(str(big))
+    monkeypatch.setattr(T, "MAX_STATE_BYTES", 3 << 20)
+    assert T._read_state(str(big)) == b"y" * (3 << 20)
+
+
+def test_read_state_does_not_block_on_a_fifo(tmp_path):
+    fifo = tmp_path / "fifo"
+    os.mkfifo(str(fifo))
+    with pytest.raises(OSError):
+        T._read_state(str(fifo))
+
+
+def test_a_sidecar_over_the_cap_is_not_trusted_at_the_default_cap(tmp_path, data_dir):
+    main, sub, state = _caught_up(tmp_path)
+    side = open(state + T.STAT_SUFFIX, "rb").read()
+    with open(state + T.STAT_SUFFIX, "wb") as fh:  # still valid JSON, padded past the real cap
+        fh.write(side + b" " * ((16 << 20) + 1 - len(side)))  # the documented 16 MiB cap, not the constant under test
+    assert T.unchanged(state, main) is False
+
+
+# -- deadline_at thresholds (a fake clock, exact binary fractions)
+def _dl_setup(tmp_path, monkeypatch, clock):
+    main, sub, state = _session(tmp_path)
+    monkeypatch.setattr(T, "TAIL_RESERVE_SECONDS", 1.0)
+    monkeypatch.setattr(T, "MIN_PARSE_SECONDS", 0.25)
+    monkeypatch.setattr(T, "_monotonic", clock)
+    return main, state
+
+
+def test_deadline_at_exactly_the_minimum_parse_time_still_parses(tmp_path, data_dir, monkeypatch):
+    main, state = _dl_setup(tmp_path, monkeypatch, lambda: 100.0)
+    assert T.update_state(state, main, deadline_at=100.0 + 1.0 + 0.25) is not None  # left == MIN: not "too little"
+    main2, state2 = str(tmp_path / "sess.jsonl"), str(tmp_path / "data" / "s2.json")
+    with pytest.raises(TimeoutError):
+        T.update_state(state2, main2, deadline_at=100.0 + 1.0 + 0.125)  # left < MIN
+
+
+def test_deadline_at_just_above_the_minimum_parse_time_parses(tmp_path, data_dir, monkeypatch):
+    main, state = _dl_setup(tmp_path, monkeypatch, lambda: 100.0)
+    st = T.update_state(state, main, deadline_at=100.0 + 1.0 + 0.3125)  # between MIN and 2*MIN
+    assert st is not None and "m0" in st.messages
+
+
+def test_deadline_at_is_measured_from_after_the_restore_not_from_entry(tmp_path, data_dir, monkeypatch):
+    ticks = iter([0.0])
+    last = [0.0]
+
+    def clock():  # entry reads 0.0; every later read says 10.0 (the restore/lock wait took 10 s)
+        try:
+            last[0] = next(ticks)
+        except StopIteration:
+            last[0] = 10.0
+        return last[0]
+
+    main, state = _dl_setup(tmp_path, monkeypatch, clock)
+    with pytest.raises(TimeoutError):
+        T.update_state(state, main, deadline_at=5.0)  # 5.0 - 0.0 - 1.0 would be plenty; 5.0 - 10.0 - 1.0 is not
+    assert not os.path.exists(state)
+
+
+def test_the_tail_reserve_fits_inside_the_hook_watchdog():
+    hooks = load_speckeeper("hooks")
+    assert T.TAIL_RESERVE_SECONDS + T.MIN_PARSE_SECONDS < hooks.DEADLINE_SECONDS
+    assert T.TAIL_RESERVE_SECONDS >= 1.0  # persist (to_json + fsync'd write) + summarize were measured at ~1 s
+
+
+# -- _valid_state: exact types and shapes that would otherwise reach summarize
+def _one_message(**over):
+    st = T.TranscriptState()
+    m = {"t": 1.0, "model": "claude-opus-5-5", "f": [0] * len(T.USAGE_FIELDS), "tier": "s", "speed": "s",
+         "refusal": False}
+    m.update(over)
+    st.messages = {"m": [m["t"], m["model"], m["f"], m["tier"], m["speed"], m["refusal"]]}
+    return st
+
+
+@pytest.mark.parametrize("over", [{"model": 5}, {"model": None}, {"tier": 1}, {"speed": None}, {"refusal": 1},
+                                  {"refusal": None}, {"f": [0] * (len(T.USAGE_FIELDS) - 1)},
+                                  {"f": [0] * (len(T.USAGE_FIELDS) + 1)}, {"f": [0.0] * len(T.USAGE_FIELDS)},
+                                  {"f": [True] + [0] * (len(T.USAGE_FIELDS) - 1)},
+                                  {"f": [-1] + [0] * (len(T.USAGE_FIELDS) - 1)},
+                                  {"f": [T.MAX_TOKEN_COUNT + 1] + [0] * (len(T.USAGE_FIELDS) - 1)}])
+def test_a_malformed_message_row_is_rejected(over):
+    assert T._valid_state(_one_message()) is True
+    assert T._valid_state(_one_message(**over)) is False
+
+
+def test_message_row_length_and_type_are_checked():
+    ok = _one_message().messages["m"]
+    for bad in (ok[:5], ok + [None], tuple(ok), {"a": 1}, "abcdef", None):
+        st = T.TranscriptState()
+        st.messages = {"m": bad}
+        assert T._valid_state(st) is False
+    st = _one_message()
+    st.messages["m"][2][0] = T.MAX_TOKEN_COUNT  # exactly the cap is fine
+    assert T._valid_state(st) is True
+
+
+def test_summarize_window_bounds_are_inclusive_and_rows_without_ts_need_no_window():
+    st = T.TranscriptState()
+    z = [0] * len(T.USAGE_FIELDS)
+    st.messages = {"a": [10.0, "m", z, "s", "s", False], "b": [20.0, "m", z, "s", "s", False],
+                   "c": [30.0, "m", z, "s", "s", True], "n": [None, "m", z, "s", "s", False]}
+    assert st.summarize()["usage"]["m"]["api_calls"] == 4
+    assert st.summarize(since=10.0, until=20.0)["usage"]["m"]["api_calls"] == 2  # both bounds inclusive, None out
+    assert st.summarize(since=11.0)["usage"]["m"]["api_calls"] == 2
+    assert st.summarize(until=19.0)["usage"]["m"]["api_calls"] == 1

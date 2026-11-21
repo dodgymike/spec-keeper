@@ -44,11 +44,13 @@ The invariants it implements:
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import os
 import re
 import stat
+import time
 from datetime import datetime, timezone
 
 PARSER_VERSION = 2  # 2: usage stored positionally in USAGE_FIELDS order; behind_bytes; shared Budget
@@ -254,6 +256,8 @@ class TranscriptState:
         self.skipping: dict[str, int] = {}  # path -> scan position inside an oversize line
         self.behind: dict[str, int] = {}    # path -> bytes not yet consumed at the last consume() of that file
         self.deferred: dict[str, int] = {}  # path -> 1: its next line did not fit a SHARED budget's remainder
+        self.io_errors = 0  # NOT persisted: files this object failed to read (consume still says "done" for them)
+        self._stat_pending = None  # NOT persisted: the sidecar update_state may commit via mark_reported
 
     # ------------------------------------------------------------------ reading
     def consume(self, path: str, max_bytes: int = DEFAULT_MAX_BYTES, budget: "Budget | None" = None) -> bool:
@@ -306,6 +310,7 @@ class TranscriptState:
             try:
                 fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
             except OSError:
+                self.io_errors += 1  # transient or not, this file was NOT read: never a fast path over it
                 return True
             if not stat.S_ISREG(os.fstat(fd).st_mode):  # swapped for a FIFO/device after the stat: never block
                 os.close(fd)
@@ -362,6 +367,7 @@ class TranscriptState:
                     budget.spend(len(line))
                 return self.offsets[path] >= size
         except OSError:
+            self.io_errors += 1
             return True
 
     def _skip_scan(self, path, fh, off, scan, size, max_bytes, budget=None) -> bool:
@@ -545,18 +551,30 @@ class TranscriptState:
                 return False
             return (since is None or t >= since) and (until is None or t <= until)
 
-        usage: dict[str, dict] = {}
+        # Accumulate positionally and build each model's dict once (performance gate, CCPLUGIN-27: building two
+        # dicts per message cost about 0.27 s on a 112k-message state). Key order matches the old per-message form.
+        acc: dict[str, list] = {}
         refusals = 0
-        for _mid, (t, model, f, tier, speed, refusal) in self.messages.items():
-            if not inwin(t):
+        nf = len(USAGE_FIELDS)
+        windowed = since is not None or until is not None
+        for t, model, f, tier, speed, refusal in self.messages.values():
+            if windowed and not inwin(t):
                 continue
-            m = usage.setdefault(model, dict.fromkeys(USAGE_FIELDS, 0) | {"api_calls": 0, "tiers": {}, "speeds": {}})
-            for k, n in zip(USAGE_FIELDS, f):
-                m[k] += n
-            m["api_calls"] += 1
-            m["tiers"][tier] = m["tiers"].get(tier, 0) + 1
-            m["speeds"][speed] = m["speeds"].get(speed, 0) + 1
-            refusals += bool(refusal)
+            a = acc.get(model)
+            if a is None:
+                a = acc[model] = [[0] * nf, 0, {}, {}]
+            sums = a[0]
+            for i in range(nf):
+                sums[i] += f[i]
+            a[1] += 1
+            tiers, speeds = a[2], a[3]
+            tiers[tier] = tiers.get(tier, 0) + 1
+            speeds[speed] = speeds.get(speed, 0) + 1
+            if refusal:
+                refusals += 1
+        usage: dict[str, dict] = {model: dict(zip(USAGE_FIELDS, a[0])) | {"api_calls": a[1], "tiers": a[2],
+                                                                         "speeds": a[3]}
+                                  for model, a in acc.items()}
         api_errors: dict[str, int] = {}
         for t, code in self.api_errors.values():
             if inwin(t):
@@ -658,7 +676,7 @@ class TranscriptState:
     # ----------------------------------------------------------- persistence
     def to_json(self) -> str:
         return json.dumps({"v": PARSER_VERSION, **{k: getattr(self, k) for k in _STATE_KEYS}},
-                          separators=(",", ":"))
+                          separators=(",", ":"), check_circular=False)
 
     @classmethod
     def from_json(cls, data: str) -> "TranscriptState":
@@ -726,12 +744,23 @@ def _valid_state(st: "TranscriptState") -> bool:
         if set(st.counters) != {"bad_lines", "rows", "skipped_rows", "resets", "oversize_lines"} or not all(
                 _count(v) for v in st.counters.values()):
             return False
+        # The hot loop (112k entries on a big session): exact-type checks, no generator (performance gate,
+        # CCPLUGIN-27: 0.49 s -> about 0.15 s). JSON gives exact types, so ``type(x) is`` accepts the same values as
+        # the isinstance form; a chained comparison is False for NaN and for inf beyond the bound.
+        nf, cap, ts_max = len(USAGE_FIELDS), MAX_TOKEN_COUNT, _MAX_TS
         for v in st.messages.values():
-            if not (isinstance(v, list) and len(v) == 6 and _ts_ok(v[0]) and isinstance(v[1], str)
-                    and isinstance(v[2], list) and len(v[2]) == len(USAGE_FIELDS)
-                    and all(_count(x) for x in v[2]) and isinstance(v[3], str) and isinstance(v[4], str)
-                    and isinstance(v[5], bool)):
+            if type(v) is not list or len(v) != 6:
                 return False
+            t, model, f, tier, speed, refusal = v
+            if t is not None and not ((type(t) is float or type(t) is int) and 0.0 <= t <= ts_max):
+                return False
+            if type(model) is not str or type(tier) is not str or type(speed) is not str or type(refusal) is not bool:
+                return False
+            if type(f) is not list or len(f) != nf:
+                return False
+            for x in f:
+                if type(x) is not int or not 0 <= x <= cap:
+                    return False
         for coll in (st.api_errors, st.denials, st.tool_errors):
             for v in coll.values():
                 if not (isinstance(v, list) and len(v) == 2 and _ts_ok(v[0]) and isinstance(v[1], str)):
@@ -865,3 +894,224 @@ def read_subagent_meta(transcript_path: str) -> dict:
     if isinstance(d.get("finished"), bool):
         out["finished"] = d["finished"]
     return out
+
+
+# ------------------------------------------------------------------ persisted state + stat-only fast path
+#: Deadline of ``update_state`` (CCPLUGIN-27) for restore + parse when no ``deadline_at`` is given, started before
+#: the restore. The parse gets what is left, at most ``DEFAULT_DEADLINE_SECONDS`` and at least ``MIN_PARSE_SECONDS``
+#: (else a restore slower than the deadline would starve every call). With ``deadline_at`` there is no such floor
+#: guarantee: too little time left after the restore raises TimeoutError instead (see ``update_state``). Persist and summarize come after it, all
+#: inside the hook watchdog (``hooks.DEADLINE_SECONDS``, 3 s).
+UPDATE_DEADLINE_SECONDS = 1.5
+MIN_PARSE_SECONDS = 0.2
+#: With an absolute ``deadline_at`` (the hook's own watchdog time), what ``update_state`` leaves after the parse for
+#: persisting the state and for the caller's ``summarize`` and spool. Measured on a 14.8 MB state after the
+#: CCPLUGIN-27 speed-ups: to_json about 0.35 s, the fsync'd write 0.05-0.6 s, summarize about 0.2 s.
+TAIL_RESERVE_SECONDS = 1.2
+_monotonic = time.monotonic  # the clock of update_state's deadline (a test seam)
+STAT_SUFFIX = ".stat"
+#: A state this big already takes several seconds to restore (14.8 MB took 0.6-1.6 s), so a larger one could never
+#: finish inside the hook watchdog: ``update_state`` raises OSError and the state is never overwritten (security and
+#: reliability gates, CCPLUGIN-27). Recovery is by hand: delete the state file, and the next call re-reads from 0.
+MAX_STATE_BYTES = 64 * 1024 * 1024
+MAX_STAT_BYTES = 16 * 1024 * 1024
+_STAT_VERSION = 2  # 2: [size, mtime_ns, inode, ctime_ns]
+
+
+def transcript_files(main_transcript_path: str) -> tuple[list[str], dict]:
+    """``(paths, stats)`` for a session: the main transcript first, then its subagent transcripts newest first,
+    and ``{path: [size, mtime_ns, inode, ctime_ns]}`` for each regular, non-symlinked one (ctime catches a chmod). One ``lstat`` per file, no read.
+    Never raises."""
+    stats = {}
+    try:
+        st = os.lstat(main_transcript_path)
+        if stat.S_ISREG(st.st_mode):
+            stats[main_transcript_path] = [st.st_size, st.st_mtime_ns, st.st_ino, st.st_ctime_ns]
+    except OSError:
+        pass
+    base = main_transcript_path[:-6] if main_transcript_path.endswith(".jsonl") else main_transcript_path
+    found = []
+    try:
+        d = os.path.join(base, "subagents")
+        if not stat.S_ISDIR(os.lstat(d).st_mode):
+            raise NotADirectoryError(d)  # a symlinked subagents directory is never followed
+        with os.scandir(d) as it:
+            for e in it:
+                if not (e.name.startswith("agent-") and e.name.endswith(".jsonl")):
+                    continue
+                try:
+                    s = e.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISREG(s.st_mode):
+                    found.append((s.st_mtime_ns, e.path))
+                    stats[e.path] = [s.st_size, s.st_mtime_ns, s.st_ino, s.st_ctime_ns]
+    except OSError:
+        pass
+    found.sort(key=lambda t: t[0], reverse=True)
+    return [main_transcript_path] + [p for _, p in found], stats
+
+
+def _file_id(path: str):
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    return [st.st_size, st.st_mtime_ns, st.st_ino, st.st_ctime_ns] if stat.S_ISREG(st.st_mode) else None
+
+
+def _read_capped(path: str, cap: int) -> bytes | None:
+    """A regular, non-symlinked file's bytes, or None if missing, odd or over ``cap``."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > cap:
+            return None
+        chunks, total = [], 0
+        while True:
+            b = os.read(fd, 1 << 20)
+            if not b:
+                break
+            total += len(b)
+            if total > cap:
+                return None
+            chunks.append(b)
+        return b"".join(chunks)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _read_state(path: str) -> bytes:
+    """The saved state's bytes, or ``b""`` when there is none yet. ANY other failure (an I/O error, a non-regular
+    file, a state over ``MAX_STATE_BYTES``) raises ``OSError``: the caller must then not write, because a fresh
+    state would overwrite the real one (reliability gate, CCPLUGIN-27)."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except FileNotFoundError:
+        return b""
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError("the saved transcript state is not a regular file")
+        if st.st_size > MAX_STATE_BYTES:
+            raise OSError("the saved transcript state is over MAX_STATE_BYTES")
+        chunks, total = [], 0
+        while True:
+            b = os.read(fd, 1 << 20)
+            if not b:
+                return b"".join(chunks)
+            total += len(b)
+            if total > MAX_STATE_BYTES:
+                raise OSError("the saved transcript state is over MAX_STATE_BYTES")
+            chunks.append(b)
+    finally:
+        os.close(fd)
+
+
+def unchanged(state_path: str, main_transcript_path: str, stats: dict | None = None) -> bool:
+    """True when no transcript of the session changed since ``update_state`` last left the state caught up:
+    the ``<state_path>.stat`` sidecar matches every file's size, mtime, inode and ctime, the set of files is the same,
+    and the state file itself is the one that sidecar was written for. Stat-only; reads no transcript.
+    Any doubt (missing, corrupt or old sidecar) is False, which only costs a full call. ``stats`` is a
+    ``transcript_files(...)[1]`` the caller already took."""
+    raw = _read_capped(state_path + STAT_SUFFIX, MAX_STAT_BYTES)
+    if raw is None:
+        return False
+    try:
+        side = json.loads(raw, parse_constant=_reject_constant, parse_float=_finite_float)
+    except (ValueError, RecursionError, UnicodeDecodeError):
+        return False
+    if not (isinstance(side, dict) and type(side.get("v")) is int and side["v"] == _STAT_VERSION
+            and type(side.get("parser")) is int and side["parser"] == PARSER_VERSION and _ids(side.get("state"))
+            and isinstance(side.get("files"), dict) and all(isinstance(k, str) and _ids(v)
+                                                            for k, v in side["files"].items())):
+        return False  # exact types only: 1.0 == 1 and True == 1 must not make a corrupt sidecar match
+    if side["state"] != _file_id(state_path):
+        return False
+    if stats is None:
+        _, stats = transcript_files(main_transcript_path)
+    return side["files"] == stats
+
+
+def _ids(v) -> bool:
+    return isinstance(v, list) and len(v) == 4 and all(type(x) is int for x in v)
+
+
+def update_state(state_path: str, main_transcript_path: str, budget: "Budget | None" = None,
+                 seconds: float = UPDATE_DEADLINE_SECONDS, force: bool = False,
+                 deadline_at: float | None = None) -> "TranscriptState | None":
+    """Bring the persisted parser state of one session up to date with its transcripts, for a hook.
+
+    Returns ``None`` when nothing changed since a result was last marked reported (the stat-only fast path: no
+    restore, no parse, no write; the caller skips ``summarize`` and the spool too). Otherwise returns the updated
+    state, already persisted; once the caller has summarised and spooled it, it calls ``mark_reported`` to arm the
+    fast path. Raises ``OSError`` if the saved state exists but cannot be read; nothing is written then.
+
+    * Without ``deadline_at``, the deadline starts at entry, BEFORE the restore, so restore + parse fit ``seconds``;
+      the parse gets what is left, at most ``DEFAULT_DEADLINE_SECONDS`` and at least ``MIN_PARSE_SECONDS``.
+      ``summarize`` and the caller's own work are outside it.
+    * The state and its sidecar are written under ``fsutil.locked(state_path)`` (concurrent Stop/SubagentStop
+      hooks of one session), each by ``fsutil.atomic_write``. The sidecar is removed BEFORE the state is
+      replaced, and rewritten only by ``mark_reported``, and only when the parse reached the end of every file
+      with no read error, so a crash or the watchdog at any point leaves either no sidecar (next call does the
+      full work) or a matching pair.
+    * The stats are taken before the parse, so a file that grows during it no longer matches next time.
+    * ``force=True`` skips the fast path (e.g. a terminal event that must summarise anyway).
+    * ``deadline_at`` (a ``time.monotonic()`` value: when the hook's watchdog fires) makes the budget relative to
+      the hook rather than to this call: the parse ends ``TAIL_RESERVE_SECONDS`` before it. If after the restore
+      less than ``TAIL_RESERVE_SECONDS + MIN_PARSE_SECONDS`` is left, it raises ``TimeoutError`` and writes
+      nothing, rather than be killed mid-persist. A restore that ALWAYS overruns therefore raises on every call
+      and the state stops advancing; the way out is sharding the state (CCPLUGIN-28), or a call without
+      ``deadline_at``."""
+    from speckeeper.fsutil import atomic_write, locked
+
+    start = _monotonic()
+    paths, stats = transcript_files(main_transcript_path)  # once, before the parse: growth during it never matches
+    if not force and unchanged(state_path, main_transcript_path, stats):
+        return None
+    with locked(state_path):
+        if not force and unchanged(state_path, main_transcript_path, stats):
+            return None  # another hook caught up (and reported) while this one waited for the lock
+        raw = _read_state(state_path)  # raises (and nothing is written) on anything but "no state yet"
+        st = TranscriptState.from_json(raw.decode("utf-8", "replace")) if raw else TranscriptState()
+        if budget is None:
+            if deadline_at is not None:
+                left = deadline_at - _monotonic() - TAIL_RESERVE_SECONDS
+                if left < MIN_PARSE_SECONDS:
+                    raise TimeoutError("not enough hook time left to parse and persist the transcript state")
+            else:
+                left = seconds - (_monotonic() - start)
+            budget = Budget(seconds=min(DEFAULT_DEADLINE_SECONDS, max(MIN_PARSE_SECONDS, left)), clock=_monotonic)
+        done = st.consume_many(paths, budget)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(state_path + STAT_SUFFIX)
+        atomic_write(state_path, st.to_json().encode("utf-8"))
+        if done and not st.io_errors:
+            st._stat_pending = {"v": _STAT_VERSION, "parser": PARSER_VERSION, "state": _file_id(state_path),
+                                "files": stats}
+    return st
+
+
+def mark_reported(state_path: str, st: "TranscriptState") -> bool:
+    """Call after the caller has ACTED on an ``update_state`` result (summarised and spooled it): writes the sidecar,
+    so the next call with nothing new is a fast path. Until then a call does the full work again and returns the
+    state, so a hook killed between ``update_state`` and its spool loses nothing (reliability gate, CCPLUGIN-27).
+
+    Writes nothing, and returns False, when ``update_state`` did not reach every file's end, a file could not be
+    read, or another call has replaced the state file since."""
+    from speckeeper.fsutil import atomic_write, locked
+
+    side = getattr(st, "_stat_pending", None)
+    if side is None:
+        return False
+    with locked(state_path):
+        if _file_id(state_path) != side["state"]:
+            return False
+        atomic_write(state_path + STAT_SUFFIX, json.dumps(side, separators=(",", ":")).encode("utf-8"))
+    st._stat_pending = None
+    return True

@@ -79,7 +79,45 @@ done = state.consume_many([transcript_path, *subagent_transcripts(transcript_pat
 #      ^ reads new COMPLETE lines from each saved offset, under ONE shared budget (16 MiB, 1.5 s)
 summary = state.summarize(since=parse_timestamp(bound_at))   # counts for one run's time window
 saved = state.to_json()                       # persist between hook calls
+
+# In a hook, use the persisted-state entry point instead (CCPLUGIN-27):
+from speckeeper.transcript import mark_reported, update_state
+state = update_state(state_path, transcript_path, deadline_at=watchdog_at)  # None: nothing new, skip it all
+if state is not None:
+    spool(state.summarize(since=parse_timestamp(bound_at)))
+    mark_reported(state_path, state)          # only now does a call with nothing new become the fast path
 ```
+
+- **`update_state(state_path, main_transcript_path, budget=None, seconds=1.5, force=False, deadline_at=None)`**
+  is what a hook calls (CCPLUGIN-27). It returns `None` on the **stat-only fast path**: the `<state_path>.stat`
+  sidecar holds `[size, mtime_ns, inode, ctime_ns]` for the main transcript and every `subagents/agent-*.jsonl`,
+  plus the state file's own, and when every one matches nothing is restored, parsed, summarised or written.
+  Otherwise it restores the state, parses, writes the state, and returns it.
+  - **`mark_reported(state_path, state)` arms the fast path.** Call it after summarising and spooling the result.
+    Until then, the next call does the full work again and returns the state, so a hook killed between the parse
+    and its spool loses nothing. It writes nothing (and returns `False`) when the parse did not reach every file's
+    end, when a file could not be read (`state.io_errors`, not persisted: a transient error never turns into a
+    permanent skip), or when another call has replaced the state since.
+  - **The deadline starts before the restore.** Without `deadline_at`, restore plus parse fit `seconds`
+    (`UPDATE_DEADLINE_SECONDS`, 1.5 s). With `deadline_at` (a `time.monotonic()` value: when the hook watchdog
+    fires), the parse ends `TAIL_RESERVE_SECONDS` (1.2 s) before it, leaving time to persist and summarise; if
+    less than that plus `MIN_PARSE_SECONDS` is left after the restore, it raises `TimeoutError` and writes nothing.
+    Without `deadline_at` the parse gets at least `MIN_PARSE_SECONDS` (0.2 s), so a slow restore never starves
+    every call. With `deadline_at`, a restore that always overruns raises `TimeoutError` on every call and the state
+    stops advancing (nothing is corrupted); the way out is sharding the state (CCPLUGIN-28) or a call without it.
+  - **Crash-safe.** The work runs under `fsutil.locked(state_path)`, and both files are written with
+    `fsutil.atomic_write`. The sidecar is removed before the state is replaced and rewritten only by
+    `mark_reported`, so a crash or the hook watchdog at any point leaves either no sidecar (the next call does
+    the full work) or a matching pair.
+  - **A saved state that cannot be read is never overwritten.** A missing state starts fresh; any other failure (an
+    I/O error, a non-regular file, a state over `MAX_STATE_BYTES`, 64 MiB) raises `OSError` and writes nothing.
+    Recovery is by hand: delete the state file (and its `.stat`), and the next call re-reads from offset 0.
+  - The stats are taken once, before the parse, so a file that grows during it does not match on the next call. A
+    file that is added, removed, touched, chmod-ed or replaced also fails to match, and so does a missing, corrupt,
+    mistyped or old-version sidecar. Any doubt costs one full call, never a missed line.
+  - `force=True` skips the fast path, for a terminal event that must summarise anyway. `unchanged(state_path,
+    main_transcript_path)` is the check on its own, and `transcript_files(main_transcript_path)` returns the paths
+    (main first) and their stats. A symlinked `subagents` directory is not followed.
 
 - **`consume_many(paths, Budget(max_bytes=16 MiB, seconds=1.5))`** and **`consume(path, budget=…)`** read
   from each file's saved byte offset, sharing one `Budget` across every file in the hook call. The deadline is
@@ -98,11 +136,14 @@ saved = state.to_json()                       # persist between hook calls
       performance gate at load average 69–157.
     - A call with nothing new to read takes 1.8–2.3 s. Most of that is `from_json` (about 0.9 s), `summarize`
       (0.5–0.7 s) and `to_json` (about 0.45 s), and it grows with the session, not with the new data.
-  - **The `Budget` deadline bounds PARSING only, not restore, summarize or persist.** Before any hook calls this
-    library, the hook-wiring task must add a no-op fast path: a stat-only sidecar of (size, mtime) per file, measured
-    at about 0.12 s for 3,505 files, which skips restore, summarize and persist when nothing grew. It must also
-    either start the deadline before restore or shard the state per transcript. These are filed as blockers on
-    CCPLUGIN-9.
+  - **With `update_state` (CCPLUGIN-27)**, on a snapshot of the same session (3,505 files, 112k messages, 14.8 MB
+    state) at load average about 12 on 8 cores:
+    - a call with nothing new to read takes **0.04 s** median (worst of 10: 0.05 s), against 1.8–2.4 s for the
+      same no-op through restore, consume, summarize and persist before CCPLUGIN-27;
+    - a call after one appended line, including restore, parse, persist, `summarize` and `mark_reported`, takes
+      1.4 s median and **1.65 s** worst. Restore is 0.6 s (the `_valid_state` loop went from 0.55 s to about
+      0.15 s), `to_json` 0.3–0.36 s, the fsync'd write 0.05–0.1 s and `summarize` 0.23–0.36 s (it was 0.5–0.9 s).
+      It still grows with the session; sharding the state per transcript is CCPLUGIN-28.
   - `_time` is linear; the old version was quadratic and took 61 s at 20k segments.
 - **`summarize(since=None, until=None)`** returns:
   - `usage` per model, deduped by `message.id` with the last row winning, so a message split across rows

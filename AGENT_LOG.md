@@ -12265,3 +12265,46 @@ recipes.
   to `MAX_TOKEN_COUNT` (2^53 - 1)…". Existing section "The plugin skeleton (CCPLUGIN-5)": added the bullet
   "**Licence.** MIT…" and dropped LICENSE_MISSING from the validator list.
 - **Follow-ups filed (keys not assigned by the server; public ids):** `5ae5a526` (P2), `59fcdd5d` (P3), `3b6959ef` (P3).
+
+## 2026-11-21 — feature-runner: CCPLUGIN-27 stat-only no-op fast path and a hook-relative deadline for the transcript state (ce6f9919)
+
+- **Agent:** feature-runner (CCPLUGIN lane, second runner). Branch `agent/ccplugin-27-fastpath-ce6f9919`, stacked on
+  CCPLUGIN-26. Gated code commit **`3524b85`** (on `d609c67` = CCPLUGIN-26's `046eb4f` + main@`e880c82`); the
+  landed commit carries the identical patch (same stable patch-id) onto the final CCPLUGIN-26 commit `3defdc2`, plus
+  this entry.
+- **What landed:** `transcript.update_state(state_path, main_transcript_path, deadline_at=None)` and
+  `mark_reported(state_path, state)`, the hook entry points. A `<state>.stat` sidecar of `[size, mtime_ns, inode,
+  ctime_ns]` per transcript plus the state file's own makes a no-op call return `None` without restore, parse,
+  summarize or write. The sidecar is armed only by `mark_reported` after the caller spools, only when the parse
+  reached every file's end with no read error, and only if no other call replaced the state. A state that exists
+  but cannot be read raises and is never overwritten. The deadline starts before the restore, or ends
+  `TAIL_RESERVE_SECONDS` before the hook watchdog. Slow-path speed-ups: `_valid_state` 0.55 s to about 0.15 s,
+  `summarize` 0.5-0.9 s to 0.23-0.36 s (golden-tested against the old form).
+- **Measured** on a local snapshot of a real session (3,505 subagent transcripts, 112k messages, 14.8 MB state;
+  private, never copied into the repo): no-op **0.04 s** median against 1.8-2.4 s before (acceptance < 0.5 s);
+  worst whole call after one appended line, including restore, persist and summarize, **1.65 s** at load 12
+  (2.21 s at load 68-73, performance gate) against the 3 s acceptance.
+- **Gates** (each re-verified every CHANGES-REQUESTED, including the final edit):
+  - **reviewer:** APPROVE on `ce05424`; CHANGES-REQUESTED on `b35a1e7` (docs overstated the parse floor under
+    `deadline_at`; stale comments); **APPROVE on `2644cdf`**.
+  - **security:** APPROVE on `ce05424` (P2s: state cap, symlinked subagents dir, sidecar types — fixed; the
+    pre-existing `fsutil.locked` symlink and `subagent_transcripts` items noted on CCPLUGIN-31); APPROVE on `b35a1e7`
+    (accepted fail-closed `_read_state`); **APPROVE on `2644cdf`** (confirmed docs/tests-only delta by AST).
+  - **reliability-reviewer:** CHANGES-REQUESTED on `ce05424` (P1: an OSError counted as "done" cemented a skip; P1:
+    the sidecar was armed before the caller spooled; P2: livelock in persist; P2: a failed state read overwrote the
+    state). APPROVE on `b35a1e7` (4-worker stress and 615 random SIGKILLs: zero loss, zero bad sidecars) with
+    conditions filed as follow-ups; **APPROVE on `2644cdf`**.
+  - **performance-reviewer:** CHANGES-REQUESTED on `ce05424` (thin margin; `_valid_state` and `summarize` cost; a
+    hook-relative deadline). APPROVE on `b35a1e7` (speed-ups measured, output byte-identical); **APPROVE on
+    `2644cdf`**.
+  - **test-engineer:** CHANGES-REQUESTED on `ce05424` (33 of 53 mutants survived); its 37 cases were adapted to
+    `mark_reported` and applied. CHANGES-REQUESTED on `2644cdf` (one vacuous test; ctime masked the other stat fields); its diff applied verbatim. **APPROVE on `3524b85`** (291 tests; every observable mutant killed). Reviewer, security, reliability and performance each confirmed the `2644cdf..3524b85` delta is tests only.
+  - **documentation:** done inline by the runner in the existing `transcript.py` section; checked by the reviewer.
+- **Tests:** `tests/plugin` on the final commit: 904 passed (container). The full two-backend suite runs on this commit after it is made; its result is in the task's completion note.
+- **Consumer surface:** `plugins/spec-keeper/README.md`, existing section "`transcript.py` — incremental transcript
+  parser (CCPLUGIN-3)": the code block gained the hook usage (`update_state` / `mark_reported`), a new bullet
+  "**`update_state(...)`** is what a hook calls (CCPLUGIN-27)…" with its sub-bullets, and the measurement bullet
+  "The `Budget` deadline bounds PARSING only…" was replaced by "**With `update_state` (CCPLUGIN-27)**…".
+- **Follow-ups:** notes on CCPLUGIN-9 (the hook contract: `deadline_at`, mark only after the spool, catch
+  OSError/TimeoutError, spool must keep the newest state per run id), CCPLUGIN-28 (persist under the watchdog at gate
+  load and an oversize-state policy, blocking Stop/SubagentStop wiring) and CCPLUGIN-31 (fsutil lock symlink).
