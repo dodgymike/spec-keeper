@@ -53,6 +53,7 @@ from ..models import (
     TaskStatus,
     TERMINAL_STATUSES,
 )
+from . import agent_runs as AR
 from . import audit as AU
 from . import clients as CL
 from . import keys as K
@@ -163,6 +164,9 @@ _CCF = "ConditionalCheckFailed"
 GONE_CLIENT_ATTR = "gone_client_id"
 #: The per-item code for "another transaction was in flight on this item".
 _TXN_CONFLICT = "TransactionConflict"
+#: TELEM-2: a failed condition whose ALL_OLD item was not returned (DynamoDB
+#: Local versions without it, or an absent item): the caller re-reads.
+_MISSING_OLD = object()
 # BOARDS-PRE-2 (data-reviewer P1): the idempotency record now rides the guarded
 # write's transaction, so it must never be the reason that write fails. A
 # claim-next body is the full TaskOut (every note and commit) and could exceed
@@ -6974,6 +6978,259 @@ class DynamoBackend:
             epic_key=t.get("epic_key"), tag_keys=list(t.get("tags", [])),
         ) for t in tasks]
         return render_spec(project.get("name") or slug, epic_views, task_views)
+
+    # ----- agent runs (TELEM-2) ------------------------------------------- #
+    # Contract "agent-run v1" (DECISIONS.md, TELEM-1). Update-first, never a
+    # read-then-write: the shape of the first write follows the POSTED status.
+    #   * open post    -> plain UpdateItem (steady state: 1 round trip, ~3 WCU)
+    #   * terminal post-> TransactWriteItems: run Update + pointer REMOVE GSI2
+    #   * a reaped run reopened by an open post -> TransactWriteItems: run Update
+    #     (pinned to the seq it read) + pointer SET GSI2
+    #   * absent or stale run -> create TransactWriteItems (run Put + pointer Put)
+    # Only a ConditionalCheckFailed on the RUN item classifies (404/200/409);
+    # every other cancellation reason is a retryable 503. Invariant: the
+    # pointer's GSI2 marker is present exactly when the run is open.
+    def agent_run_scope(self, slug: str):
+        meta = self._project_item(slug)
+        return (slug, meta["public_id"])
+
+    @staticmethod
+    def _run_value(field, v):
+        if v is None:
+            return None
+        if field in AR.JSON_FIELDS:
+            return AR.canonical_json(v)
+        if isinstance(v, datetime):
+            return v.astimezone(timezone.utc).isoformat()
+        return v
+
+    def _run_update_parts(self, record, *, slug, ppid, agent_sub, now_seq, mode,
+                          old_seq=None):
+        """(UpdateExpression, ConditionExpression, names, values) for the run's
+        replaceable-fields update. ``mode``: ``open`` / ``terminal`` /
+        ``reopen``. Every value is bound; field names are aliased."""
+        names, values, sets, removes = {}, {}, [], []
+        for i, f in enumerate(AR.MUTABLE):
+            names[f"#m{i}"] = f
+            v = self._run_value(f, record.get(f))
+            if v is None:
+                removes.append(f"#m{i}")
+            else:
+                values[f":m{i}"] = v
+                sets.append(f"#m{i} = :m{i}")
+        expr = "SET " + ", ".join(sets) + (" REMOVE " + ", ".join(removes) if removes else "")
+        names.update({"#ppid": "project_public_id", "#sub": "agent_sub",
+                      "#seq": "seq", "#status": "status", "#source": "source"})
+        values.update({":ppid": ppid, ":sub": agent_sub, ":newseq": now_seq,
+                       ":running": AR.STATUS_RUNNING, ":blocked": AR.STATUS_BLOCKED,
+                       ":reaped": AR.SOURCE_REAPED})
+        cond = "attribute_exists(PK) AND #ppid = :ppid AND #sub = :sub AND #seq < :newseq"
+        if mode == "open":
+            cond += " AND #status IN (:running, :blocked) AND #source <> :reaped"
+        elif mode == "terminal":
+            cond += " AND (#status IN (:running, :blocked) OR #source = :reaped)"
+        else:  # reopen
+            # A reaped run is terminal; stating it keeps every alias used.
+            cond += (" AND #source = :reaped AND #seq = :oldseq"
+                     " AND NOT (#status IN (:running, :blocked))")
+            values[":oldseq"] = old_seq
+        return expr, cond, names, values
+
+    def _txn_update(self, key, expr, cond, names, values):
+        return {"Update": {
+            "TableName": self.table_name,
+            "Key": {k: _ser.serialize(v) for k, v in key.items()},
+            "UpdateExpression": expr, "ConditionExpression": cond,
+            "ExpressionAttributeNames": names,
+            "ExpressionAttributeValues": {k: _ser.serialize(_ddbify(v))
+                                          for k, v in values.items()},
+            "ReturnValuesOnConditionCheckFailure": "ALL_OLD",
+        }}
+
+    def _pointer_gsi2(self, slug, ppid, run_id, *, set_open: bool):
+        key = {"PK": K.pk(slug), "SK": K.run_index_sk(run_id)}
+        if set_open:
+            return self._txn_update(
+                key, "SET GSI2PK = :g2pk, GSI2SK = :g2sk", "#ppid = :ppid",
+                {"#ppid": "project_public_id"},
+                {":g2pk": K.gsi2_open_runs_pk(slug), ":g2sk": run_id, ":ppid": ppid})
+        return self._txn_update(key, "REMOVE GSI2PK, GSI2SK", "#ppid = :ppid",
+                                {"#ppid": "project_public_id"}, {":ppid": ppid})
+
+    def _run_txn(self, actions):
+        """Run a run-write transaction, checking the batch deadline before each
+        attempt (``AR.check_deadline``). Returns ``(True, None)`` when applied,
+        ``(False, old_item_or_None)`` when the RUN item's condition failed.
+        Any other cancellation (TransactionConflict after the bounded retry, a
+        throttle, a failure on the pointer alone) or a network-level boto error
+        is BackendUnavailable (retryable), never a classification."""
+        for attempt in range(_LOCK_TXN_ATTEMPTS):
+            AR.check_deadline()
+            try:
+                self._transact_raw(actions)
+                return True, None
+            except BotoCoreError as exc:
+                raise BackendUnavailable(type(exc).__name__) from None
+            except Conflict as exc:
+                reasons = getattr(exc, "cancellation_reasons", None) or []
+                codes = [r.get("Code") for r in reasons]
+                if codes and codes[0] == _CCF:
+                    item = reasons[0].get("Item")
+                    return False, ({k: _deser.deserialize(v) for k, v in item.items()}
+                                   if item else _MISSING_OLD)
+                if _TXN_CONFLICT in codes and attempt + 1 < _LOCK_TXN_ATTEMPTS:
+                    _txn_backoff(attempt)
+                    continue
+                raise BackendUnavailable(
+                    f"agent run transaction cancelled: {codes}") from None
+        raise BackendUnavailable("agent run transaction kept conflicting")
+
+    def _run_plain_update(self, slug, run_id, expr, cond, names, values):
+        """The open-post UpdateItem. A TransactionConflict is retried a bounded
+        number of times, checking the batch deadline before EVERY attempt."""
+        for attempt in range(_LOCK_TXN_ATTEMPTS):
+            AR.check_deadline()
+            try:
+                self.table.update_item(
+                    Key={"PK": K.pk(slug), "SK": K.run_sk(run_id)},
+                    UpdateExpression=expr, ConditionExpression=cond,
+                    ExpressionAttributeNames=names,
+                    ExpressionAttributeValues=_ddbify(values),
+                    ReturnValuesOnConditionCheckFailure="ALL_OLD",
+                )
+                return True, None
+            except ClientError as exc:
+                if _is_conditional(exc):
+                    item = exc.response.get("Item")
+                    return False, ({k: _deser.deserialize(v) for k, v in item.items()}
+                                   if item else _MISSING_OLD)
+                code = exc.response.get("Error", {}).get("Code", "")
+                if code == "TransactionConflictException" and attempt + 1 < _LOCK_TXN_ATTEMPTS:
+                    _txn_backoff(attempt)
+                    continue
+                raise BackendUnavailable(type(exc).__name__) from None
+            except BotoCoreError as exc:  # pragma: no cover - infra
+                raise BackendUnavailable(type(exc).__name__) from None
+        raise BackendUnavailable("agent run update kept conflicting")
+
+    def _run_create(self, slug, ppid, record, *, agent_sub):
+        """The create transaction (run Put + pointer Put). The task and parent
+        lookups happen here only, inside this project. Returns True when
+        created, False when the run appeared meanwhile."""
+        run_id = record["run_id"]
+        task, parent = record.get("task_id"), record.get("parent_run_id")
+        AR.check_deadline()
+        task_missing = (task is not None
+                        and self._get(K.pk(slug), K.task_sk(task), consistent=True) is None)
+        parent_missing = False
+        if parent is not None:
+            AR.check_deadline()
+            pit = self._get(K.pk(slug), K.run_sk(parent), consistent=True)
+            parent_missing = not (pit is not None and pit.get("project_public_id") == ppid
+                                  and pit.get("agent_sub") == agent_sub)
+        item = {"PK": K.pk(slug), "SK": K.run_sk(run_id), "type": "agent_run",
+                "run_id": run_id, "agent_sub": agent_sub, "project_public_id": ppid,
+                "task_missing": task_missing, "parent_missing": parent_missing}
+        for f in AR.IMMUTABLE + AR.MUTABLE:
+            if f in ("agent_sub", "task_missing", "parent_missing"):
+                continue
+            item[f] = self._run_value(f, record.get(f))
+        started = record["started_at"]
+        ptr = {"PK": K.pk(slug), "SK": K.run_index_sk(run_id), "type": "agent_run_index",
+               "run_id": run_id, "task_id": task, "started_at": item["started_at"],
+               "agent_sub": agent_sub, "project_public_id": ppid,
+               "GSI1PK": K.gsi1_run_task_pk(slug, task),
+               "GSI1SK": K.run_gsi_sk(started, run_id),
+               "GSI4PK": K.gsi4_feed_pk(slug, K.FEED_RUN),
+               "GSI4SK": K.run_gsi_sk(started, run_id)}
+        if not AR.is_terminal(record["status"]):
+            ptr["GSI2PK"] = K.gsi2_open_runs_pk(slug)
+            ptr["GSI2SK"] = run_id
+        # Only the RUN item is conditioned: it alone guarantees one run per id.
+        # A pointer left by a part-finished project delete is simply replaced;
+        # conditioning it too would turn that leftover into a 503 forever
+        # (reliability-reviewer).
+        actions = [
+            {"Put": {"TableName": self.table_name, "Item": _serialize_for_txn(item),
+                     "ConditionExpression": "attribute_not_exists(PK) OR #ppid <> :ppid",
+                     "ExpressionAttributeNames": {"#ppid": "project_public_id"},
+                     "ExpressionAttributeValues": {":ppid": _ser.serialize(ppid)}}},
+            {"Put": {"TableName": self.table_name, "Item": _serialize_for_txn(ptr)}},
+        ]
+        ok, _old = self._run_txn(actions)
+        return ok
+
+    def upsert_agent_run(self, scope, record: dict, *, agent_sub: str, now):
+        slug, ppid = scope
+        run_id, seq, status = record["run_id"], int(record["seq"]), record["status"]
+        terminal = AR.is_terminal(status)
+        applied = AR.WriteResult(run_id=run_id, seq=seq, status=status,
+                                 applied=True, created=False)
+        created_tried = False
+        for _ in range(AR.WRITE_ATTEMPTS):
+            mode = "terminal" if terminal else "open"
+            expr, cond, names, values = self._run_update_parts(
+                record, slug=slug, ppid=ppid, agent_sub=agent_sub, now_seq=seq, mode=mode)
+            if terminal:
+                ok, old = self._run_txn([
+                    self._txn_update({"PK": K.pk(slug), "SK": K.run_sk(run_id)},
+                                     expr, cond, names, values),
+                    self._pointer_gsi2(slug, ppid, run_id, set_open=False)])
+            else:
+                ok, old = self._run_plain_update(slug, run_id, expr, cond, names, values)
+            if ok:
+                return applied
+            if old is _MISSING_OLD and not created_tried:
+                # No item came back: on real DynamoDB that means the run is
+                # absent, so try the create straight away (it is itself
+                # guarded). Only a failed create pays the read below -- which
+                # also covers a DynamoDB Local build without ALL_OLD.
+                created_tried = True
+                if self._run_create(slug, ppid, record, agent_sub=agent_sub):
+                    return AR.WriteResult(run_id=run_id, seq=seq, status=status,
+                                          applied=True, created=True)
+            if old is _MISSING_OLD:
+                AR.check_deadline()
+                old = self._get(K.pk(slug), K.run_sk(run_id), consistent=True)
+            old = _pyify(old) if old is not None else None
+            if old is None or old.get("project_public_id") != ppid:
+                if created_tried:
+                    raise BackendUnavailable("agent run create kept racing; retry")
+                created_tried = True
+                if self._run_create(slug, ppid, record, agent_sub=agent_sub):
+                    return AR.WriteResult(run_id=run_id, seq=seq, status=status,
+                                          applied=True, created=True)
+                continue
+            res = AR.classify(run_id, old, agent_sub=agent_sub, seq=seq)
+            if res is not None:
+                return res
+            if (not terminal and old.get("source") == AR.SOURCE_REAPED
+                    and AR.is_terminal(old.get("status", ""))):
+                expr, cond, names, values = self._run_update_parts(
+                    record, slug=slug, ppid=ppid, agent_sub=agent_sub, now_seq=seq,
+                    mode="reopen", old_seq=int(old["seq"]))
+                ok, _old = self._run_txn([
+                    self._txn_update({"PK": K.pk(slug), "SK": K.run_sk(run_id)},
+                                     expr, cond, names, values),
+                    self._pointer_gsi2(slug, ppid, run_id, set_open=True)])
+                if ok:
+                    return applied
+        raise BackendUnavailable("agent run write kept racing; retry")
+
+    def get_agent_run(self, slug: str, run_id: str) -> dict | None:
+        meta = self._project_item(slug)
+        it = self._get(K.pk(slug), K.run_sk(run_id), consistent=True)
+        if it is None or it.get("project_public_id") != meta["public_id"]:
+            return None
+        it = _pyify(it)
+        out = {f: it.get(f) for f in AR.READ_FIELDS}
+        for f in AR.JSON_FIELDS:
+            if out.get(f) is not None:
+                out[f] = json.loads(out[f])
+        for f in ("started_at", "first_received_at", "last_received_at", "ended_at",
+                  "last_activity_at"):
+            out[f] = _dt(out[f])
+        return AR.read_view(out)
 
     def export_doc(self, slug: str) -> dict:
         """Full-fidelity JSON export (PORT-8): EVERY task (keyed AND keyless) with

@@ -106,6 +106,9 @@ same HA-7 guards) plus, for preview/redeem, the single-use-token semantics descr
   a file), with renew/release/steal-on-expiry and admin-only force-break. Advisory: it coordinates
   agents that call the API, it does not physically prevent one that doesn't. See `AGENTS_API.md` →
   "Take a resource lease" and `AGENT_MUTEX_DEEPDIVE.md`.
+- **Agent-run telemetry** (`POST /projects/{slug}/agent-runs`, `/agent-runs/batch`) — agents-only,
+  cumulative-SET ingestion of a run's duration, token usage and errors (contract `agent-run/1`);
+  write-only for now. See `AGENTS_API.md` → "Report agent-run telemetry".
 - **Per-project agent registry** — each project has its own roster (two projects can both have a
   `spec-keeper`).
 - **Per-user project folders** (`GET`/`PUT /api/v1/me/project-folders`) — each signed-in user's

@@ -507,6 +507,11 @@ _NON_MONEY_BLUEPRINTS = frozenset({
     "admin", "agents", "api-docs", "chains", "clients", "enroll", "epics", "health",
     "jira_config", "jira_sync_retry", "locks", "log", "me", "members", "ports",
     "projects", "reservations", "signup", "tasks",
+    # "telemetry" (TELEM-2): agent-run INGESTION, agents only. Its one response,
+    # AgentRunWriteOut, is {run_id, seq, status, applied, prompt_stored}: no
+    # amount, token count or duration is ever dumped. The read routes that will
+    # serve tokens and cost (CCPLUGIN-12/13) must mark them money_field.
+    "telemetry",
 })
 
 
@@ -788,6 +793,14 @@ _FIELD_ALLOW_LIST = {
     # every project the report covers. Every other report time or money field
     # is marked and stripped.
     "ReportRowOut.tracked_seconds", "ReportTotalsOut.tracked_seconds",
+    # TELEM-2: INPUTS of the agents-only ingestion route (telemetry blueprint).
+    # The durations are an AGENT run's, not a person's time; producer_cost is
+    # the producer's own informational estimate (O-T3), never billing. None is
+    # ever dumped: the route's only response is AgentRunWriteOut, which has
+    # none of them. Any read schema that returns them must mark them
+    # money_field (DECISIONS.md, TELEM-1 "Visibility").
+    "AgentRunIn.wall_seconds", "AgentRunIn.active_seconds",
+    "AgentRunIn.human_wait_seconds", "AgentRunIn.producer_cost",
 }
 
 

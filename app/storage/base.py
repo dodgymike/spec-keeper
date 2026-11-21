@@ -1413,6 +1413,26 @@ class StorageBackend(Protocol):
                          issue_key: str | None = None,
                          error: str | None = None) -> None: ...                # NotFound (project or task)
 
+    # --- agent runs (TELEM-2) -------------------------------------------
+    # Contract "agent-run v1" (DECISIONS.md, TELEM-1); shared rules in
+    # ``storage/agent_runs.py``. A run is ONE record per (project, run_id),
+    # replaced by every applied post (cumulative SET, never ADD). The write is a
+    # conditional upsert, never read-then-write: Postgres one ``INSERT ... ON
+    # CONFLICT DO UPDATE ... WHERE``, DynamoDB a create ``TransactWriteItems``
+    # (run + ``RUNIDX#`` pointer) then a replaceable-fields-only ``UpdateItem``.
+    # A post applies only when the caller owns the run, its seq is higher, and
+    # the run is open or reaped; otherwise ``agent_runs.classify`` decides
+    # (404 NotFound / 200 applied:false / 409 RunFrozen). ``task_missing`` and
+    # ``parent_missing`` are computed at create, inside the project only.
+    # ``agent_run_scope`` resolves the project ONCE per request (a batch shares
+    # it); its value is opaque and only valid for the same adapter.
+    def agent_run_scope(self, slug: str): ...                                   # NotFound (project)
+    def upsert_agent_run(self, scope, record: dict, *, agent_sub: str,
+                         now: datetime): ...                                    # -> agent_runs.WriteResult; NotFound, RunFrozen, BackendUnavailable
+    # The stored run as a plain dict (``agent_runs.READ_FIELDS``: JSON fields
+    # parsed, timestamps aware UTC), or None. For CCPLUGIN-12 reads and tests.
+    def get_agent_run(self, slug: str, run_id: str) -> dict | None: ...        # NotFound (project)
+
     # --- ports (SPEC.md round-trip) ------------------------------------
     def import_spec(self, slug: str, parsed) -> dict: ...
     def render_spec_text(self, slug: str) -> str: ...
