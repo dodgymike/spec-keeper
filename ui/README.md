@@ -183,9 +183,9 @@ URL so it survives reload and can be shared:
   epic card sits above the card's click target, so its name can be selected and
   copied without toggling the epic. A project where nothing names a client shows
   no client UI at all and sends no extra request; one that does shows "No
-  client" on a task without one. Nobody can edit a client here: setting,
-  changing or clearing an override needs billing (a 403 otherwise), and the
-  editor, with the board's client filter (`?client=`), is BOARDUI-9.
+  client" on a task without one. Nobody can edit a client on this page: the
+  editor and the client filter are on the Boards view (BOARDUI-9, see "Clients
+  on the board" under "Boards view").
 
 The epic cards sit in a bounded panel (about 60% of the viewport height, 45% on
 narrow or short screens) that scrolls on both axes inside itself, so the task
@@ -256,6 +256,13 @@ modal. URL params:
   shows as "Unknown epic".
 - `closed=1` shows the Closed column.
 - `task=<public_id>` opens the task-detail modal, as on the project page.
+- `client=<client public_id>` (BOARDUI-9) shows only tasks whose **effective**
+  client is that client, including tasks that inherit it from their epic or the
+  project. The server filters (`GET /projects/{slug}/tasks?client=`), so the
+  `epic` and `q` filters apply on top. Any reader may use it. The "Client"
+  select (with "All clients") appears when the project has attached clients or
+  a `client` is set. A value that is not a lower-case uuid is dropped from the
+  URL and never sent; one the list does not have shows as "Unknown client".
 
 A writer (`spec-writers` or `spec-admins`, or anyone when auth is off) moves a
 card with its "Move to…" button or by dragging it to another column (native
@@ -297,6 +304,42 @@ and no "Move to…" buttons. This is cosmetic; the server enforces every write.
 The page has no inline styles, scrolls its columns inside the board rather than
 the page at 375px, and animates the drop highlight only without
 `prefers-reduced-motion`.
+
+Clients on the board (BOARDUI-9). Setting, changing or clearing which client
+work is for needs billing on the project (a `manager`, or a member with
+`billing: true`, in `spec-humans`); see `AGENTS_API.md` → "Clients and project
+attachments". The board asks once per project with the BILLING-7 probe
+(`useRateAccess`). Only a caller who holds billing **and** may write sees the
+editing controls: a collapsed "Client settings" panel above the board, with the
+project's and every epic's client and where it comes from, and a "Change
+client" button in the task modal's Client row. Everyone else sees clients
+read-only, as on the project page. Hiding the controls is cosmetic: the server
+refuses every one of these writes without billing.
+- Change client → a select with "Inherit (<client>)" (on the project, "No
+  client") and the attached clients that are not archived. The current
+  override stays listed even if it is archived or detached. → "Review change"
+  (disabled until the choice differs) → a confirmation that names the old and
+  new client, and for a project or epic says every task that does not set its
+  own client changes with it → "Confirm change", "Clear client" or "Remove
+  client". Nothing is written before that. Focus moves to the select, then to
+  the confirmation, then back to "Change client".
+- A task write sends `If-Match` from the version shown. Projects and epics have
+  no version, so the board re-reads the project or epic first and writes nothing
+  when its client is no longer the one you confirmed.
+- Results go to the editor's own live regions: "Client updated." politely,
+  failures as `role="alert"`, never the server's text
+  (`src/lib/clientOverride.ts`). A 412, or the re-read above, reads "Someone
+  changed this … since you opened it" and reloads it. A 422 ("Client not
+  found.") reads "That client is not attached to this project any more" and
+  reloads the client list. A 403 explains that billing is needed and removes
+  that editor's button. A 409 says another owner holds the task. A lost answer
+  or a 5xx reloads to show what was saved. A project or epic change reloads the
+  board, because every inheriting task changed client.
+- Code: `src/api/clients.ts` (`setTaskClient`, `setEpicClient`,
+  `setProjectClient`), `src/components/ClientOverrideEditor.tsx`,
+  `BoardClientSettings` in `src/pages/BoardsPage.tsx`. A billing holder's board
+  fetches the client names even when nothing names a client yet, because they
+  are needed to pick one.
 
 Your timer on the board (TIME-7, 027b57a5). For a writer whose account tracks
 time, the card your timer runs on shows "Timer running · 12 min" and a "Stop
