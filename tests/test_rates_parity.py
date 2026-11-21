@@ -360,18 +360,18 @@ def test_dynamo_client_gone_at_write_is_not_found_and_leaves_nothing(
     """The client ConditionCheck itself (reviewer P3): the pre-read is made to
     see a ghost client, so the transaction's index-0 check is what refuses it."""
     from boto3.dynamodb.conditions import Key
-    st = app.storage
-    ghost, real = _uid(), st._get
+    cls = type(app.storage)
+    ghost, real = _uid(), cls._get
 
-    def sees_ghost(pk, sk, **kw):
+    def sees_ghost(self, pk, sk, **kw):
         if (pk, sk) == (K.client_pk(ghost), K.client_sk()):
             return {"PK": pk, "SK": sk, "currency": "GBP"}
-        return real(pk, sk, **kw)
-    monkeypatch.setattr(st, "_get", sees_ghost)
-    with pytest.raises(NotFound) as ei:
-        _create(app, "client", ghost)
+        return real(self, pk, sk, **kw)
+    with monkeypatch.context() as m:
+        m.setattr(cls, "_get", sees_ghost)
+        with pytest.raises(NotFound) as ei:
+            _create(app, "client", ghost)
     assert str(ei.value) == CL.CLIENT_NOT_FOUND
-    monkeypatch.setattr(st, "_get", real)
     assert _count_rates_and_audit(app) == (0, 0)
     with app.app_context():
         got = app._dynamo_table.query(
@@ -438,8 +438,8 @@ def test_postgres_audit_row_failing_at_commit_rolls_back_the_flushed_rate(
     from sqlalchemy.exc import IntegrityError
 
     from app.extensions import db
-    st = app.storage
-    real = st._audit_add
+    cls = type(app.storage)
+    real = cls._audit_add  # a staticmethod: the plain function via the class
     flushed = {}
 
     def bad_audit(entry, **kw):
@@ -447,7 +447,7 @@ def test_postgres_audit_row_failing_at_commit_rolls_back_the_flushed_rate(
         flushed["rates"] = db.session.execute(
             sa.text("SELECT count(*) FROM rates")).scalar_one()
         real(dataclasses.replace(entry, actor_sub="bad#sub"), **kw)
-    monkeypatch.setattr(st, "_audit_add", bad_audit)
+    monkeypatch.setattr(cls, "_audit_add", staticmethod(bad_audit))
     with pytest.raises(IntegrityError):
         _create(app, "project", w.pid)
     assert flushed == {"rates": 1}
@@ -598,14 +598,14 @@ def dyn_only(app):
 
 
 def test_dynamo_audit_put_refused_is_a_logged_503(app, w, dyn_only, monkeypatch, caplog):
-    st = app.storage
-    real = st._audit_put
+    cls = type(app.storage)
+    real = cls._audit_put
 
-    def refused(entry, **kw):
-        put = real(entry, **kw)
+    def refused(self, entry, **kw):
+        put = real(self, entry, **kw)
         put["Put"]["ConditionExpression"] = "attribute_exists(PK)"  # always fails
         return put
-    monkeypatch.setattr(st, "_audit_put", refused)
+    monkeypatch.setattr(cls, "_audit_put", refused)
     with caplog.at_level(logging.ERROR, logger="app.storage.dynamo"):
         with pytest.raises(BackendUnavailable):
             _create(app, "project", w.pid)
@@ -615,13 +615,13 @@ def test_dynamo_audit_put_refused_is_a_logged_503(app, w, dyn_only, monkeypatch,
 
 def test_dynamo_owner_gone_between_read_and_write_is_not_found(app, w, dyn_only,
                                                               monkeypatch):
-    st = app.storage
-    real = st._rate_scope_client
+    cls = type(app.storage)
+    real = cls._rate_scope_client
 
-    def stale(slug, scope_type, scope_id):
-        meta, cid = real(slug, scope_type, scope_id)
+    def stale(self, slug, scope_type, scope_id):
+        meta, cid = real(self, slug, scope_type, scope_id)
         return {**meta, "public_id": _uid()}, cid  # as if re-created meanwhile
-    monkeypatch.setattr(st, "_rate_scope_client", stale)
+    monkeypatch.setattr(cls, "_rate_scope_client", stale)
     for scope_type, sid in (("task", w.t1), ("epic", w.e), ("project", w.pid)):
         with pytest.raises(NotFound) as ei:
             _create(app, scope_type, sid)
@@ -637,16 +637,16 @@ def test_postgres_project_deleted_between_read_and_write_is_not_found(app, w,
     deleted, by another connection, after the scope was read; the rate insert's
     FK fails and it is the same NotFound text, nothing written, session usable."""
     from app.extensions import db
-    st = app.storage
-    real = st._rate_scope_client
+    cls = type(app.storage)
+    real = cls._rate_scope_client
 
-    def deleted_meanwhile(slug, scope_type, scope_id):
-        out = real(slug, scope_type, scope_id)
+    def deleted_meanwhile(self, slug, scope_type, scope_id):
+        out = real(self, slug, scope_type, scope_id)
         with db.engine.connect() as other:
             other.execute(sa.text("DELETE FROM projects WHERE slug = :s"), {"s": slug})
             other.commit()
         return out
-    monkeypatch.setattr(st, "_rate_scope_client", deleted_meanwhile)
+    monkeypatch.setattr(cls, "_rate_scope_client", deleted_meanwhile)
     with pytest.raises(NotFound) as ei:
         _create(app, "task", w.t1)
     assert str(ei.value) == "Project 'demo' not found."
@@ -657,20 +657,20 @@ def test_postgres_project_deleted_between_read_and_write_is_not_found(app, w,
 
 def test_dynamo_transaction_conflict_is_retried_then_503(app, w, dyn_only, monkeypatch):
     from app.storage.errors import Conflict
-    st = app.storage
+    cls = type(app.storage)
     calls = []
 
-    def conflict(actions):
+    def conflict(self, actions):
         calls.append(len(actions))
         exc = Conflict("x")
         exc.cancellation_reasons = [{"Code": "TransactionConflict"}, {"Code": "None"},
                                     {"Code": "None"}]
         raise exc
-    monkeypatch.setattr(st, "_transact_raw", conflict)
+    monkeypatch.setattr(cls, "_transact_raw", conflict)
     monkeypatch.setattr("app.storage.dynamo._txn_backoff", lambda attempt: None)
     with pytest.raises(BackendUnavailable):
         _create(app, "project", w.pid)
-    assert calls == [3] * st._RATE_TXN_ATTEMPTS
+    assert calls == [3] * cls._RATE_TXN_ATTEMPTS
 
 
 def test_dynamo_reader_drops_a_stranded_rate(app, w, dyn_only):
