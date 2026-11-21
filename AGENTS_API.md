@@ -47,7 +47,7 @@ Auth is evaluated per request with a precedence ladder (`app/helpers.require_api
    | Marker group | Meaning |
    |---|---|
    | `spec-humans` (`AUTH_GROUP_HUMAN`) | The caller is a **human** (staff, manager or client). Grants **no** permission on its own; read only by `app.helpers.caller_is_human()` for human-only behaviour (required for every timer and time-entry route, TIME-4), and **required by every billing check** (7dd9ba19; see "Project membership roles and the billing permission"). |
-   | `spec-clients` (`AUTH_GROUP_CLIENT`) | The caller is a **client** principal (lookhere portal; ACCESS-5). Grants **no** permission and **confines** the token: it reaches only the client allow-list (`app.helpers.CLIENT_ALLOWED_ENDPOINTS`; today just `GET /healthz`, `/readyz` and `/openapi.json`, until the portal routes ship). Every other route, for every method, answers exactly like an unknown URL (`404 {"code": 404, "status": "Not Found"}`), before the body is parsed, **even if the token also carries a permission group or the user holds a project membership**. A client never holds billing, even with `spec-humans`. Where a portal route is allow-listed, a client reads a project only while the client it is linked to (`client_members`, one client per user) is attached to that project and not archived; anything else is the missing-project 404. The server refuses to boot if `AUTH_GROUP_CLIENT` names a permission group or `AUTH_GROUP_HUMAN`. A user joins `spec-clients` and is linked to a client only by redeeming a `client` invite and being approved (ACCESS-8; see "Admin: invite-only human signup" and "Approve a pending user"); `approve`'s `group` still accepts only `spec-readers`/`spec-writers`. |
+   | `spec-clients` (`AUTH_GROUP_CLIENT`) | The caller is a **client** principal (lookhere portal; ACCESS-5). Grants **no** permission and **confines** the token: it reaches only the client allow-list (`app.helpers.CLIENT_ALLOWED_ENDPOINTS`; today just `GET /healthz`, `/readyz` and `/openapi.json`, until the portal routes ship). Every other route, for every method, answers exactly like an unknown URL (`404 {"code": 404, "status": "Not Found"}`), before the body is parsed, **even if the token also carries a permission group or the user holds a project membership**. A client never holds billing, even with `spec-humans`. Where a portal route is allow-listed, a client reads a project only while the client it is linked to (`client_members`, one client per user) is attached to that project and not archived; anything else is the missing-project 404. Within such a project it reads only its own client's tasks and epics, and nothing else; see "Clients and project attachments" → "What a client principal can read" (ACCESS-6). The server refuses to boot if `AUTH_GROUP_CLIENT` names a permission group or `AUTH_GROUP_HUMAN`. A user joins `spec-clients` and is linked to a client only by redeeming a `client` invite and being approved (ACCESS-8; see "Admin: invite-only human signup" and "Approve a pending user"); `approve`'s `group` still accepts only `spec-readers`/`spec-writers`. |
 
    `spec-humans` is the **only** human-vs-agent signal. Never decide "human" from the
    `@agents.spec-server.internal` e-mail suffix: e-mail is user-writable, and the suffix does
@@ -78,7 +78,7 @@ which takes priority over no auth.
 | `GET` / `HEAD` (any resource) | read |
 | Mutating calls on `projects` / `agents` | admin |
 | All other mutating calls (tasks, epics, reservations, ports, log, chains) | write |
-| `GET` / `POST /admin/invites` | admin (both methods — invite listing/minting is admin-only, overriding the default `read` a `GET` would otherwise get) |
+| `GET` / `POST /admin/invites` | admin (both methods — invite listing/minting is admin-only, overriding the default `read` a `GET` would otherwise get). ACCESS-8: a `POST` that carries a `role` needs write plus a human caller instead, with per-role rules (a project manager may send staff and client invites); see "Admin: invite-only human signup" |
 | `/admin/users` and `/admin/users/{username}/*` (list/approve/reject/block/unblock/promote/demote/delete) | admin (all methods, overriding the default `read` a `GET` would otherwise get) |
 | `/admin/signups` and `/admin/signups/{email_hash}/*` (list/approve/reject) | admin (all methods) |
 | `GET`/`POST /admin/agent-enrollments`, `DELETE /admin/agent-enrollments/{token_hash}` | admin (all methods — mint/list/revoke of agent-enrollment tokens is admin-only) |
@@ -432,6 +432,27 @@ again.
     CLIENT-7).
 - No client principals exist yet (ACCESS-5). `GET /projects/{slug}/clients` lists every client on
   the project and must never be opened to them.
+- **What a client principal can read (ACCESS-6).** A client-role caller (`spec-clients`) is confined to the work of
+  its OWN client. The server decides this from the client the caller is linked to (`client_members`). The `?client=`
+  filter cannot widen it: that filter only narrows, and naming another client returns `200 []`. The confinement is
+  applied in the storage layer before pagination, on both backends, so `X-Total-Count`, `X-Has-More` and `Link`
+  describe only the caller's rows. It covers:
+  - the task list (including `q`, `epic` and `client`), task detail, task notes, status history and relations;
+  - the epic list, epic detail and epic notes.
+
+  Only tasks and epics whose **effective** client is the caller's own are returned. Anything else answers exactly
+  like an id that does not exist (`404 {"message": "Task '<ident>' not found."}`, or `Epic '<key>'`), so a client
+  cannot tell another client's work from a typo. This includes `?epic=<another client's epic>`, and status history,
+  which is confined by the task itself (a deleted task's kept history is never shown to a client).
+
+  A visible task under another client's epic comes back with `epic_key: null` ("ungrouped"), on its status
+  intervals too. A relation is listed only when the task at its other end is also visible. So a task overridden to
+  client B disappears for A, and appears for B, from the next read on. On DynamoDB the list reads the same
+  eventually consistent effective-client map as `?client=`, so it can lag a client change for a moment.
+
+  These routes are **not yet on the client allow-list**: clients still get the unknown-URL 404 on all of them,
+  until the redacted client serializers (ACCESS-7) and the portal routes (PORTAL-2) ship. Staff, agents and local
+  auth-off mode are unaffected.
 
 ```bash
 # Client manager (global admin) creates a client:

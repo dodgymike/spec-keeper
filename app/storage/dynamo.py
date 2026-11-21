@@ -28,6 +28,7 @@ rule, applied to Dynamo).
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import os
@@ -1829,15 +1830,36 @@ class DynamoBackend:
                 own, None, meta.get(CL.CLIENT_ATTR) if meta else None),
         )
 
-    def list_epics(self, slug: str) -> list[EpicDTO]:
+    def list_epics(self, slug: str, *, client_scope: str | None = None) -> list[EpicDTO]:
         meta = self._project_item(slug)
+        return self._epics_in_scope(slug, meta, client_scope)
+
+    def _epics_in_scope(self, slug: str, meta, client_scope: str | None) -> list[EpicDTO]:
         rows = self._query(
             KeyConditionExpression=Key("PK").eq(K.pk(slug))
             & Key("SK").begins_with("EPIC#"),
             FilterExpression=Attr("type").eq("epic"),
         )
         rows.sort(key=lambda r: (_pyify(r.get("position", 1000.0)), r["key"]))
-        return [self._epic_dto(r, meta) for r in rows]
+        dtos = [self._epic_dto(r, meta) for r in rows]
+        # ACCESS-6: over the whole (unpaged) list, as Postgres does.
+        return [d for d in dtos if CL.in_scope(d.effective_client_id, client_scope)]
+
+    def _scoped_epic_item(self, slug: str, key: str, meta, client_scope: str | None):
+        """ACCESS-6: ``_epic_item``, but an epic outside ``client_scope`` is the
+        SAME missing-epic NotFound (no existence oracle)."""
+        item = self._epic_item(slug, key)
+        if client_scope is not None and not CL.in_scope(
+                self._epic_dto(item, meta).effective_client_id, client_scope):
+            raise NotFound(f"Epic '{key}' not found.")
+        return item
+
+    def _visible_epic_keys(self, slug: str, meta, client_scope: str | None) -> frozenset:
+        """ACCESS-6: keys of the project's epics whose effective client is
+        ``client_scope`` (empty when unscoped; callers skip it then)."""
+        if client_scope is None:
+            return frozenset()
+        return frozenset(d.key for d in self._epics_in_scope(slug, meta, client_scope))
 
     def create_epic(self, slug: str, data: dict, *,
                     client_change_allowed: bool = True) -> EpicDTO:
@@ -1897,9 +1919,9 @@ class DynamoBackend:
                     f"Epic '{data['key']}' create did not commit; retry.") from exc
         raise AssertionError("unreachable")  # pragma: no cover
 
-    def get_epic(self, slug: str, key: str) -> EpicDTO:
+    def get_epic(self, slug: str, key: str, *, client_scope: str | None = None) -> EpicDTO:
         meta = self._project_item(slug)
-        return self._epic_dto(self._epic_item(slug, key), meta)
+        return self._epic_dto(self._scoped_epic_item(slug, key, meta, client_scope), meta)
 
     def update_epic(self, slug: str, key: str, patch: dict, *,
                     client_change_allowed: bool = True) -> EpicDTO:
@@ -2010,9 +2032,10 @@ class DynamoBackend:
             f"Epic '{key}' update did not commit after {_EPIC_PATCH_ATTEMPTS} "
             "attempts (concurrent updates); retry.")
 
-    def list_epic_notes(self, slug: str, key: str) -> list[NoteDTO]:
-        self._project_item(slug)
-        self._epic_item(slug, key)
+    def list_epic_notes(self, slug: str, key: str, *,
+                        client_scope: str | None = None) -> list[NoteDTO]:
+        meta = self._project_item(slug)
+        self._scoped_epic_item(slug, key, meta, client_scope)
         rows = self._query(
             KeyConditionExpression=Key("PK").eq(K.pk(slug))
             & Key("SK").begins_with(f"EPIC#{key}#NOTE#")
@@ -2360,8 +2383,9 @@ class DynamoBackend:
                 and r.get("project_public_id") == meta.get("public_id")
                 and r["entered_at"] <= end_ts]
 
-    def list_task_status_intervals(self, slug: str,
-                                   task_pubid: str) -> list[StatusIntervalDTO]:
+    def list_task_status_intervals(self, slug: str, task_pubid: str, *,
+                                   client_scope: str | None = None
+                                   ) -> list[StatusIntervalDTO]:
         meta = self._project_item(slug)
         if not SC.is_trackable(task_pubid):
             return []
@@ -2370,9 +2394,22 @@ class DynamoBackend:
             KeyConditionExpression=Key("GSI1PK").eq(
                 K.gsi1_status_task_pk(slug, task_pubid)),
         )
-        return [self._interval_dto(r) for r in rows
+        dtos = [self._interval_dto(r) for r in rows
                 if r.get("type") == "status_interval"
                 and r.get("project_public_id") == meta.get("public_id")]
+        if client_scope is None:
+            return dtos
+        # ACCESS-6 (architecture P1-1): confine by the task itself, so a caller
+        # holding only a pubid never gets another client's timeline. A task
+        # that is gone (deleted, history kept) is never shown to a client.
+        base = self._get_task_base(slug, task_pubid)
+        if not CL.in_scope(self._effective_for(slug, base), client_scope):
+            raise NotFound(f"Task '{task_pubid}' not found.")
+        # ACCESS-6: the epic a task left a status under is shown to a scoped
+        # reader only if that epic is in its scope now (the task-row rule).
+        visible = self._visible_epic_keys(slug, meta, client_scope)
+        return [d if CL.scoped_epic_key(d.epic_key, visible, client_scope) == d.epic_key
+                else dataclasses.replace(d, epic_key=None) for d in dtos]
 
     # ----- report tuples (BILLING-4; contract on StorageBackend, rules: report)
     #: Attributes a report reads off a task item (aliased: ``type``, ``status``
@@ -3429,7 +3466,8 @@ class DynamoBackend:
         raise BackendUnavailable("delete_time_entry did not settle; retry.")
 
     # ----- tasks: CRUD ------------------------------------------------- #
-    def _filtered_sorted_tasks(self, slug: str, flt: dict) -> tuple[list[dict], dict | None]:
+    def _filtered_sorted_tasks(self, slug: str, flt: dict, client_scope: str | None = None
+                               ) -> tuple[list[dict], dict | None]:
         """The WHOLE filtered+sorted (but un-paged) row set for ``list_tasks``.
 
         Factored out so ``list_tasks_page`` can reuse it: the total is simply
@@ -3440,11 +3478,16 @@ class DynamoBackend:
         Returns ``(rows, eff)``: ``eff`` is the CLIENT-5 effective-client map the
         ``client`` filter decided on (None without that filter), for the caller
         to reuse on the page, so a row is shown with the very map that selected
-        it and META/``EPIC#`` are read once per request."""
+        it and META/``EPIC#`` are read once per request.
+
+        ``client_scope`` (ACCESS-6) is the server-forced client confinement,
+        separate from the reader's ``flt["client"]`` and applied in addition to
+        it, over the same whole set before the caller slices it."""
         meta = self._project_item(slug)
         epic_key = None
         if "epic" in flt:
-            self._epic_item(slug, flt["epic"])  # 404 if absent
+            # 404 if absent, or (ACCESS-6) outside the client scope.
+            self._scoped_epic_item(slug, flt["epic"], meta, client_scope)
             epic_key = flt["epic"]
 
         if "owner" in flt:
@@ -3492,30 +3535,50 @@ class DynamoBackend:
 
         rows = [r for r in rows if keep(r)]
         eff = None
-        if "client" in flt:
+        if "client" in flt or client_scope is not None:
             # CLIENT-5: effective client over the WHOLE filtered set, before the
             # caller slices it, so the total and has-more describe the filtered
             # set (Postgres: COALESCE in the SQL). The META read above plus at
             # most one EPIC# Query, eventually consistent like the list Query.
             eff = self._effective_map(slug, rows, meta=meta)
-            rows = [r for r in rows if eff[r["public_id"]] == flt["client"]]
+            if "client" in flt:
+                rows = [r for r in rows if eff[r["public_id"]] == flt["client"]]
+            if client_scope is not None:
+                # ACCESS-6: the same map, forced by the server for a client.
+                rows = [r for r in rows
+                        if CL.in_scope(eff[r["public_id"]], client_scope)]
         rows.sort(key=lambda r: (_pyify(r.get("position", 1000.0)),
                                  r.get("created_at", ""), r["public_id"]))
         return rows, eff
 
-    def list_tasks(self, slug: str, flt: dict) -> list[TaskDTO]:
+    def list_tasks(self, slug: str, flt: dict, *,
+                   client_scope: str | None = None) -> list[TaskDTO]:
         """LIST projection: ``_task_dto`` builds straight off the already-fetched
         base item (scalar fields + ``tags``, no ``commits``/``notes``) — NOT
         ``_dto_for``, which fires one extra ``Query`` per row to hydrate those
         two collections. Matches the Postgres adapter's ``_task_core_dto`` use."""
-        rows, eff = self._filtered_sorted_tasks(slug, flt)
+        rows, eff = self._filtered_sorted_tasks(slug, flt, client_scope)
         offset, limit = flt["offset"], flt["limit"]
         rows = rows[offset:offset + limit]
         if eff is None:
             eff = self._effective_map(slug, rows)
-        return [self._task_dto(r, effective=eff[r["public_id"]]) for r in rows]
+        return self._scope_rows(slug, [self._task_dto(r, effective=eff[r["public_id"]])
+                                       for r in rows], client_scope)
 
-    def list_tasks_page(self, slug: str, flt: dict) -> ListPage:
+    def _scope_rows(self, slug: str, dtos: list, client_scope: str | None,
+                    meta=None) -> list:
+        """ACCESS-6: a scoped reader sees a task under an epic outside its scope
+        ungrouped (``epic_key`` None). Rows are already in scope."""
+        if client_scope is None:
+            return dtos
+        if meta is None:
+            meta = self._project_item(slug)
+        visible = self._visible_epic_keys(slug, meta, client_scope)
+        return [d if CL.scoped_epic_key(d.epic_key, visible, client_scope) == d.epic_key
+                else dataclasses.replace(d, epic_key=None) for d in dtos]
+
+    def list_tasks_page(self, slug: str, flt: dict, *,
+                        client_scope: str | None = None) -> ListPage:
         """Same filtering/ordering/paging as ``list_tasks``, plus a count
         (ignoring limit/offset) for the ``X-Total-Count`` truncation header —
         advisory only, see ``ListPage``. The count is FREE here:
@@ -3524,14 +3587,15 @@ class DynamoBackend:
         slice — no second partition read. Rows use ``_task_dto`` (LIST
         projection, no notes/commits, no per-row hydration query) — see
         ``list_tasks``."""
-        rows, eff = self._filtered_sorted_tasks(slug, flt)
+        rows, eff = self._filtered_sorted_tasks(slug, flt, client_scope)
         total = len(rows)
         offset, limit = flt["offset"], flt["limit"]
         page = rows[offset:offset + limit]
         if eff is None:  # CLIENT-5: a client filter already built it
             eff = self._effective_map(slug, page)
-        return ListPage(items=[self._task_dto(r, effective=eff[r["public_id"]])
-                               for r in page], total=total)
+        return ListPage(items=self._scope_rows(
+            slug, [self._task_dto(r, effective=eff[r["public_id"]]) for r in page],
+            client_scope), total=total)
 
     def iter_tasks(self, slug: str):
         """Single O(n) pass over every task item in the project partition
@@ -3666,10 +3730,16 @@ class DynamoBackend:
                 _txn_backoff(attempt)
         return self._task_dto(item, effective=self._effective_for(slug, item))
 
-    def get_task(self, slug: str, ident: str) -> TaskDTO:
-        self._project_item(slug)
+    def get_task(self, slug: str, ident: str, *, client_scope: str | None = None) -> TaskDTO:
+        meta = self._project_item(slug)
         base = self._get_task_base(slug, ident)
-        return self._dto_for(slug, base)
+        if client_scope is None:
+            return self._dto_for(slug, base)
+        # ACCESS-6: decide scope BEFORE hydrating notes/commits, so an
+        # out-of-scope 404 does no more work than a missing one.
+        if not CL.in_scope(self._effective_for(slug, base), client_scope):
+            raise NotFound(f"Task '{ident}' not found.")
+        return self._scope_rows(slug, [self._dto_for(slug, base)], client_scope, meta)[0]
 
     def update_task(self, slug: str, ident: str, patch: dict,
                     expected_version: str | None, *, agent: str | None = None,
@@ -4798,9 +4868,13 @@ class DynamoBackend:
                 pass
         return self._dto_for(slug, base, consistent=True)
 
-    def list_task_notes(self, slug: str, ident: str) -> list[NoteDTO]:
+    def list_task_notes(self, slug: str, ident: str, *,
+                        client_scope: str | None = None) -> list[NoteDTO]:
         self._project_item(slug)
         base = self._get_task_base(slug, ident)
+        if client_scope is not None and not CL.in_scope(
+                self._effective_for(slug, base), client_scope):
+            raise NotFound(f"Task '{ident}' not found.")
         rows = self._query(
             KeyConditionExpression=Key("PK").eq(K.pk(slug))
             & Key("SK").begins_with(f"TASK#{base['public_id']}#NOTE#")
@@ -5119,10 +5193,23 @@ class DynamoBackend:
 
         return removed
 
-    def list_relations(self, slug: str, ident: str) -> list[dict]:
+    def list_relations(self, slug: str, ident: str, *,
+                       client_scope: str | None = None) -> list[dict]:
         self._project_item(slug)
         task = self._get_task_base(slug, ident, consistent=True)
+        if client_scope is not None and not CL.in_scope(
+                self._effective_for(slug, task), client_scope):
+            raise NotFound(f"Task '{ident}' not found.")
         pubid = task["public_id"]
+
+        def hidden(other_pubid: str) -> bool:
+            # ACCESS-6: an edge is listed only when its OTHER end is in scope.
+            # A dangling end (no task item) cannot be shown to be in scope.
+            if client_scope is None:
+                return False
+            other = self._get(K.pk(slug), K.task_sk(other_pubid))
+            return (other is None or other.get("type") != "task"
+                    or not CL.in_scope(self._effective_for(slug, other), client_scope))
         out: list[dict] = []
         # Outgoing edges: forward REL items under this task; the OTHER end is dst.
         outgoing = self._query(
@@ -5130,6 +5217,8 @@ class DynamoBackend:
             & Key("SK").begins_with(K.relation_out_prefix(pubid)),
         )
         for r in outgoing:
+            if hidden(r["dst"]):
+                continue
             out.append({
                 "direction": "outgoing",
                 "kind": r["kind"],
@@ -5142,6 +5231,8 @@ class DynamoBackend:
             & Key("SK").begins_with(K.relation_in_prefix(pubid)),
         )
         for r in incoming:
+            if hidden(r["src"]):
+                continue
             out.append({
                 "direction": "incoming",
                 "kind": r["kind"],
