@@ -175,7 +175,9 @@ same HA-7 guards) plus, for preview/redeem, the single-use-token semantics descr
 - **Claude Code plugin libraries** (CCPLUGIN, in progress; nothing runs in Claude Code yet) —
   `plugins/spec-keeper/lib/speckeeper/`, Python stdlib only: `transcript.py` parses Claude Code session
   transcripts incrementally into per-model token usage (deduped by `message.id`), human-prompt counts, errors and
-  active time. See `plugins/spec-keeper/README.md`.
+  active time. `redact.py` holds the shared, versioned redaction, hashing and gzip+base64url blob rules (fail closed
+  without the `.env` denylist). The server imports that same file as `app/telemetry_redact.py`, and
+  `scripts/build_lambda.sh` ships it. See `plugins/spec-keeper/README.md`.
 - **Alembic migrations**, **OpenAPI 3** + Swagger UI, **Docker** compose, and a **scheduled daily
   backup** (`scripts/backup.sh` via a launchd LaunchAgent).
 

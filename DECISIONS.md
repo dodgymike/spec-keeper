@@ -4706,3 +4706,21 @@ Decided by: feature-runner, gates in AGENT_LOG.md. Implements BOARDS_DEEPDIVE §
   the last client change) are filed as a follow-up. Task keys and
   display ids are shown as they are, even when a key prefix names another client's epic; ACCESS-7 owns field
   redaction.
+
+## 2026-11-21 — CCPLUGIN-4: what the prompt hash covers when a redacted body is stored (task 31eda3fc-caa6-429f-8fea-e68325942c89)
+
+- **Context.** H-P1 (b): runs send a prompt hash and length by default, and a project may opt in to a redacted
+  body. The CCPLUGIN-4 security gate showed that storing the ORIGINAL text's SHA-256 next to its REDACTED body is an
+  oracle. Substituting guesses into each `[REDACTED:…]` placeholder and comparing hashes recovered `hunter2` from
+  `password=hunter2` with a 3-word list, and a 12-digit account id is about 10^12 guesses.
+- **Decision.** `prepare_prompt` reports `hash_of`.
+  - Hash-only mode (the default) keeps `"original"`: the SHA-256 of the original text, so identical prompts still
+    line up across runs. It is NOT a body plus hash, so there is no oracle beyond guessing the whole prompt.
+  - Body mode reports `"redacted"`: the SHA-256 of the redacted text actually stored.
+  - The cost: a run with a body and a run without do not share a hash for the same prompt. Rollups align prompts by
+    `(hash_of, sha256)`.
+- **Accepted risk, recorded.** Any unsalted hash lets its holder confirm or brute-force a short or common prompt.
+  Only high-entropy prompts are safe. An HMAC with a per-project key was considered. It would close this, but it
+  would lose cross-project alignment and needs a key store, so it is deferred unless a human asks for it.
+- **Encoding (H-P6).** The security gate signed off `encode_blob`/`decode_blob` (gzip + base64url, a 16 KiB stored
+  cap, a 64 KiB decompression cap, strict alphabet, no trailing data).

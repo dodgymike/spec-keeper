@@ -104,6 +104,74 @@ saved = state.to_json()                       # persist between hook calls
   undocumented and also counts internal models that never appear on an assistant row (CC_PLUGIN_DEEPDIVE L5).
   Treat it as a reconciliation hint, never as ground truth.
 
+### `redact.py` — redaction, hashing and blob encoding (CCPLUGIN-4)
+
+The plugin and the server share one versioned rule set (`RULESET_VERSION`). The server loads this exact file
+through `app/telemetry_redact.py`, and `scripts/build_lambda.sh` ships the file into the Lambda zip at the same
+relative path. The module never logs or prints, and a test checks that structurally. Results carry rule names and
+counts only.
+
+```python
+from speckeeper.redact import Denylist, load_denylist, resolve_env_file, prepare_prompt, decode_blob
+
+deny = load_denylist(resolve_env_file(project_dir))   # plugin side: the gitignored .env
+deny = Denylist.from_mapping(os.environ)              # server side: the process environment
+prompt = prepare_prompt(text, deny, store_body=opted_in)
+# -> {"sha256", "length"}                                   by default (H-P1 a)
+# -> {..., "redactions", "body_gz_b64", "truncated", "ruleset"}   when the project opted in (H-P1 b)
+# -> {..., "redaction_unavailable": true}                   opted in but no denylist: FAIL CLOSED, no body
+```
+
+- **Literal denylist.** It generalises `scripts/redaction_guard.sh`.
+  - `AWS_ACCOUNT_ID`.
+  - `POOL_ID` and/or `COGNITO_USER_POOL_ID`, plus the bare suffix after `_`.
+  - `COGNITO_UI_CLIENT_ID`, plus `COGNITO_CLIENT_ID` and `ENROLL_COGNITO_CLIENT_ID` when set.
+  - Every non-empty `SPECKEEPER_REDACT_*` value.
+  - The required keys are the guard's three. A missing file or key, a value that is not a bare identifier, or a
+    value under 6 characters raises `RedactionUnavailable`: fail closed.
+  - `resolve_env_file` returns `$SPECKEEPER_ENV_FILE`, else `<project>/.env`.
+- **Patterns:**
+  - `pem` (an unterminated block is redacted to the end);
+  - `jwt`;
+  - `bearer` and `basic` (HTTP authorization values);
+  - `credential-flag` (`--password X`, `-token=X`);
+  - `url-userinfo`;
+  - `credential-assignment` (`…password|secret|token|api_key|access_key… = value`);
+  - `aws-access-key-id`;
+  - `aws-account-id` (12 digits after `arn:…:` or `account`, plain, dashed `1111-2222-3333`, spaced, or quoted JSON);
+  - `email`.
+
+  Each match becomes `[REDACTED:<rule>]` and is counted.
+  - Literals are matched case-insensitively, in one longest-first pass, so a literal can never match inside a
+    placeholder.
+  - A secret that contains a literal is redacted WHOLE.
+  - A placeholder is never redacted twice.
+  - Every rule is linear-time. A test pins this on adversarial single long runs.
+  - **Known limits:** base64- or unicode-escaped secrets, zero-width or fullwidth characters inside a literal, a
+    raw unlabelled AWS secret key, and non-ASCII e-mail domains.
+  - `SPECKEEPER_REDACT_*` values must be bare identifiers.
+  - A cloned repo's own dummy `.env` would make body mode look available, so set `SPECKEEPER_ENV_FILE` explicitly
+    in projects that store prompt text.
+- **Hash and length.** `prepare_prompt` reports `hash_of`.
+  - By default it is `"original"`: the SHA-256 and character length of the original text, with no body (H-P1 a).
+  - With a stored body it is `"redacted"`: the hash of the REDACTED text that is stored. The original's hash next
+    to its redacted body would let anyone holding both brute-force a low-entropy redacted value back. See
+    DECISIONS.md, "CCPLUGIN-4".
+  - Any unsalted hash still lets someone holding it confirm or brute-force a short or common prompt ("yes",
+    "commit", a pasted password on its own). Only high-entropy prompts are safe.
+- **Blob.** `encode_blob` caps the text at 16 KiB of UTF-8 on a code-point boundary, gzips it (mtime 0, so the
+  output is deterministic) and base64url-encodes it without padding. The alphabet is only `A–Z a–z 0–9 - _`
+  (CC_PLUGIN_DEEPDIVE §6.4, H-P6).
+- **Decoding.** `decode_blob` applies, in order:
+  - a cap on the encoded size;
+  - a strict alphabet check;
+  - gzip only;
+  - a hard 64 KiB cap on decompressed output (zip-bomb defence);
+  - rejection of truncated streams and trailing data;
+  - UTF-8 only.
+
+  Error messages never include content. Redact first: `encode_blob` does not redact.
+
 ## Tests
 
 `tests/plugin/` needs no database and no network:
