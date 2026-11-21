@@ -11288,3 +11288,58 @@ files:
 - `DECISIONS.md`: 2026-11-21 BILLING-3 entry.
 
 **Scope.** Code only. Not merged, not deployed.
+
+## 2026-11-21 — feature-runner — BILLING-7: rates management UI (1760a780)
+
+- **Task (one sentence):** give people who hold billing on a project a page to see each scope's rate history and add
+  insert-only, effective-dated rates in the client's currency, while everyone else sees a calm "not shown to you"
+  notice and nothing else is fetched.
+- **Branch:** `agent/billing-7-rates-ui-1760a780`, based on `main` @ `04aa70b` (contains BILLING-3 `96a7630`; the
+  branch was started on `9e070b4` and rebased once BILLING-3 landed; `ui/` byte-identical through the rebase).
+  Commits: `d938039` (feature), `0f56ea6` (gate round 1), `2056397` (gate round 2), `af36f37` (gate round 3), plus this
+  log commit.
+- **Backlog:** BILLING-7 was `blocked` on BILLING-3 and BILLING-6. Unblocked by orchestrator instruction (BILLING-3
+  done); spec-keeper recorded on the task why BILLING-6 (the reports page) is not a hard dependency: this page ships
+  its own route and a probe-gated link. BILLING-6 should reuse `useRateAccess` rather than add a second billing entry.
+- **Change (UI only, 12 files under `ui/`):**
+  - `ui/src/api/rates.ts` (new): `probeRateAccess`, `listRates` (follows `Link` on the same origin and path only),
+    `createRate` (Idempotency-Key required, resolves to `public_id` only), `listProjectClients`; every request
+    `cache: "no-store"`; failures are `RateRequestError` kinds (a 404 is "no billing", never "missing project").
+  - `ui/src/lib/rates.ts` (new): float-free minor-unit formatting and parsing (`Intl` minor digits), `rateStandings`
+    (the server's in-force rule, with `endedAt`), `datetime-local` to UTC.
+  - `ui/src/pages/RatesPage.tsx`/`.css` (new), route `/projects/:slug/rates` in `App.tsx`, `useRateAccess` hook, a
+    "Rates" link in `ProjectDetailPage.tsx` only for `billing`, optional `client_id`/`effective_client_id` in `types.ts`.
+  - No server, storage or OpenAPI change.
+- **Tests:**
+  - `npx vitest run`: 31 files, **620 passed**. `npx tsc --noEmit`: clean. `vite build`: OK.
+  - New: `ui/src/lib/rates.test.ts`, `ui/src/api/rates.test.ts`, `ui/src/pages/RatesPage.test.tsx`.
+  - Browser check: headless Chromium over CDP against a same-origin mock API that serves the production CSP as a
+    header (outside the repo, `/mnt/sdb4/mike/tmp/billing7`: `run.sh`, `mock.py`, `flow.mjs`), **31/31 pass**, no
+    console errors, zero CSP violations, no inline styles, no sideways scroll at 375/768/1280 light+dark. Checks
+    include: denied caller sees the notice, no money in the DOM, and only the probe is requested; Rates link only
+    with billing; POST sends integer minor units + key; a lost-but-saved POST retried with the same key yields one
+    rate; an older unconfirmed key is not replayed after a newer save; future/past start hints and the UTC instant
+    sent; no rate data in web storage.
+  - Not done: a run against the real BILLING-3 server (the contract was checked line by line against
+    `app/blueprints/rates.py`, `app/storage/rates.py` and the 422/404 strings by reviewer).
+- **Gates** (reviewer, security, ui-reviewer spawned concurrently; every CHANGES-REQUESTED re-verified by the same
+  gate, the final one on `af36f37`):
+  - **security:** APPROVE `ae0e357`, `33983ed`, `2056397`, `af36f37`. P2 follow-ups (server): rate routes send no
+    `Cache-Control: no-store`; `created_by_sub` is in the JSON to billing holders (the DOM shows only "(you)").
+  - **ui-reviewer:** CHANGES-REQUESTED `ae0e357` (5 P1: denied copy that turns false after the backfill, default
+    focus box, ambiguous-save copy pointing at a stale history, back-dated/"Replaced" semantics, intro) — fixed in
+    `0f56ea6`; CHANGES-REQUESTED `33983ed` (truncation copy inverted: the server lists oldest first) — fixed in
+    `2056397`; APPROVE `2056397` and `af36f37`. Optional nits not taken: sr-only text for the truncated "—", README
+    wording ("group").
+  - **reviewer:** APPROVE `ae0e357` (6 P2); CHANGES-REQUESTED `33983ed` (a stale Idempotency-Key replayed after a
+    different save in the same scope: "Rate added" while nothing was saved) — fixed in `2056397`; CHANGES-REQUESTED
+    `2056397` (same failure via two lost-but-landed attempts) — fixed in `af36f37` (only the latest attempt per
+    scope + time type holds a key); APPROVE `af36f37`. Note kept: timestamps compare at ms precision (server: µs).
+  - test-engineer and documentation were done in-line by this runner; the gates reviewed both.
+  - data-reviewer / reliability-reviewer: not required (no storage-layer change).
+- **Consumer surface:** `ui/README.md`, the existing "### Project detail view" bullet list gained "**Rates**
+  (BILLING-7): the header shows a "Rates" link ... only when the caller holds billing on the project"; and a new
+  "### Rates (BILLING-7)" section placed after the existing "### Time tracking: the timer pill and My time (TIME-7)",
+  beside the other page sections (who can see rates, denied state, scopes, money, effective dates and time zones,
+  insert-only, idempotency, money hygiene).
+- **Scope.** Code only. Not merged, not deployed.
