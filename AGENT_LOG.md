@@ -11288,3 +11288,100 @@ files:
 - `DECISIONS.md`: 2026-11-21 BILLING-3 entry.
 
 **Scope.** Code only. Not merged, not deployed.
+
+## 2026-11-21 — deploy-coordinator: production wave 21 (Boards wave 14) — `main` @ `9e070b4` → API Lambda only
+
+**Authorisation.** Explicit user instruction (a deploy at the end of each Boards wave), relayed by the
+orchestrator. Scope: the app Lambda only (`-target=aws_lambda_function.app`). The reaper and
+`aws_cognito_user_group.clients` stay excluded. **SPA skipped:** `git diff 98fbcb7..9e070b4 -- ui/` is empty.
+
+**What shipped (`98fbcb7..9e070b4567c6f54f99cfea8bb680debb91c5d184`).**
+- `6f8752fc`: without billing, any non-null task or epic `client_id`, or a task create under an epic whose
+  client differs from the project's, returns 403. The 403 message text changed. **Consumer-visible.**
+- CLIENT-5 (`1ca77984`): `GET /projects/{slug}/tasks?client=<id>` filters by effective client. An unknown client
+  returns 200 `[]`; a malformed one returns 422. **Consumer-visible.**
+- BILLING-2 (`17cad3b9`): rates storage only, no routes. Postgres `n8rates`; DynamoDB `RATE#` items.
+- `90788b5e`: without billing, clearing an existing override to null returns 403.
+- `0a1b557d`: creating or patching a finished time entry longer than 7 days returns 422.
+- `faffc225` + `9be0e876`: a task delete writes a `deleted_tasks` / `TGONE#` record, so the task's time keeps its
+  client. Postgres `n9deletedtasks`.
+- `061273c8`: reports read only the tasks they need. No reports route yet (BILLING-5).
+- The wave 20 record.
+- No infra, Lambda env, route-count or UI change. OpenAPI still has 73 paths.
+
+**Migration assessment: no production step.** Both migrations are Postgres-only DDL (`rates` +
+append-only trigger; `deleted_tasks`). Their DynamoDB twins are lazily-written items under the existing
+`P#<slug>` / `CLIENT#<id>` partitions (`RATE#…`, `TGONE#<pubid>`). They carry no GSI attribute, and there is no
+new table or GSI. Production has no alembic. Tasks deleted before this deploy have no `TGONE#` record and keep
+the old fallback (the project's client) until the backfill follow-up that `n9deletedtasks` names.
+
+**Pre-state.**
+- api `coC4IKbEH7H2oeOKnV6fY+SgEOVkx/+BjI69vlNg7Rw=` (wave 20, 22:35:00Z)
+- presignup `1lmLEtD5+jVp5TywXDtl+Ei2aZdRqGgo6df+8OBjO0U=`
+- reaper schedule `DISABLED`
+- pool groups `spec-admins`, `spec-writers`, `spec-readers` and `spec-humans` (precedence 100, 0 members); no
+  `spec-clients`
+
+**Build.** `scripts/build_lambda.sh` gave `criCCC00dLiy4Y8q5RypmE9yY8Bj5BbGcdq2Ata3gZE=` (32,476,647 bytes). A second
+build into a separate `BUILD_DIR` was byte-identical (`cmp`); the duplicate was deleted.
+
+**Terraform.**
+- **Full plan** (`-var lambda_zip_path=<this worktree>/build/lambda.zip`): `1 to add, 2 to change, 0 to destroy`.
+  That is exactly the allowed set:
+  - the app `source_code_hash` `coC4IKbE…` → `criCCC00…`, plus the cosmetic `filename` (deploy-w20 → deploy-w21)
+  - the known reaper drift `DISABLED -> ENABLED`, **excluded**
+  - `aws_cognito_user_group.clients` `+ create`, **excluded, not applied**
+- Presignup (`archive_file` id `f3e84ec8…`, unchanged), `invite_pepper` and `aws_cognito_user_group.humans` showed
+  read/refresh lines only.
+- `terraform plan -target=aws_lambda_function.app -out=wave21.tfplan`: `0 to add, 1 to change, 0 to destroy`.
+- `terraform apply wave21.tfplan`: `Apply complete! Resources: 0 added, 1 changed, 0 destroyed` (34 s,
+  `LastModified` 09:14:13Z).
+- **Hash reconciliation: none needed.** The api read back as `criCCC00…` (`Active`/`Successful`), equal to the local
+  zip.
+- **Unchanged after the apply:** presignup is still `1lmLEtD5…`, the reaper is still `DISABLED`, `spec-clients`
+  still does not exist, and `spec-humans` is unchanged (precedence 100, 0 members).
+- **Post-apply plan:** `-detailed-exitcode` 2, `1 to add, 1 to change, 0 to destroy`. Those are exactly the two
+  excluded items. The app Lambda is clean.
+
+**SEC-DEPLOY-SMOKE (`https://api.spec.elasticninja.com`), run after the apply:**
+- `/readyz` **200**
+- `/openapi.json` **200**, valid JSON, 73 paths
+- `/api/v1/projects` with no token **401**
+- `/api/v1/projects` with an agent token **200**
+
+There was no 5xx.
+
+**Wave-specific checks** (admin = `aws-infra`, no billing) on the throwaway project `deploy-smoke-w21-5334`, created
+201:
+1. Create a task: **201**, with `client_id` and `effective_client_id` both null.
+2. `GET /tasks?client=<random uuid>`: **200** `[]`, `X-Total-Count: 0`, `X-Has-More: false`.
+3. `GET /tasks?client=not-a-uuid`: **422** "Not a client id (a lower-case uuid)."
+4. PATCH the task with `client_id: null` (no override): **200**, version 2, effective client still null.
+5. DELETE the task: **204**, then GET **404**.
+6. DELETE the project: **204**, then GET **404**. A read-only consistent `Query` on `PK=P#deploy-smoke-w21-5334`
+   returned 0 items, so the task's `TGONE#` record went with the project.
+- **CloudWatch** on `spec-server-dev-api`, last 10 min:
+  - **0** events matching each of `ERROR`, `Traceback`, `Task timed out`, ` 500 `, ` 503 `, `WARNING` and
+    `RuntimeError`
+  - two cold starts
+  - an `AWS/Lambda Errors` sum of **0**
+
+**Data.** No production data was written outside the API. The direct AWS calls were read-only (Lambda/scheduler
+config, Cognito `list-groups`/`list-users-in-group`, one DynamoDB `Query`, CloudWatch). There was no S3 or
+CloudFront action, and Cloudflare was not touched.
+
+**Lease.** `deploy:prod` **fence 43**. `GET /locks` was empty beforehand (wave 20's fence 42 had been released).
+Acquired at 09:09:59Z as `deploy-coordinator`, TTL 1800 granted. The heartbeat ran under `setsid` in its own
+session, and the process was confirmed alive after its launching shell exited. Released after this record.
+
+**Credential deviation (previously authorised, see 2026-08-15):** there is no `spec-server-infra` profile on this
+box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT_ID` in `.env` before any mutation.
+
+**Still open (unchanged):**
+- `scripts/backfill_humans.py --apply`
+- the reaper enable decision
+- creating `spec-clients` (`aece19bb`)
+- scheduling `flask reap-timers` (`36240253`)
+- the `deleted_tasks` / `TGONE#` backfill for pre-deploy deletes (named in `n9deletedtasks`)
+
+**Branch.** `deploy/wave-21-9e070b4`, worktree `/mnt/sdb4/mike/mike/source/deploy-w21/wt`, base `main` @ `9e070b4`.
