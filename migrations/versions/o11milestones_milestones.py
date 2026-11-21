@@ -6,9 +6,14 @@ Create Date: 2026-11-21
 
 Migration number reserved via the Spec Server (``POST /reservations``, namespace
 ``migration``, value 11) for task 2ab8d730-9ece-4ec5-96db-8601d02c212d. The
-number came from the server, not from reading the max and adding one. (Value 10
-went to another reservation; no migration on any branch uses it at the time of
-writing.)
+number came from the server, not from reading the max and adding one.
+
+TWO HEADS PENDING: value 10 is ``o10notevisibility`` on the unmerged branch
+``agent/access-7-client-redaction``, which ALSO revises ``n9deletedtasks``.
+Whichever of the two lands on ``main`` second must change its
+``down_revision`` to the first one's revision (keeping one linear head;
+``tests/test_migrations_single_head.py`` fails on the merge otherwise). That
+re-parents a reserved number; it does not change it.
 
 SCHEMA ONLY. Lands ``milestones``: one row per per-project milestone
 (``models.Milestone``, ``SPRINTS_DEEPDIVE.md`` §4.1). UNIQUE(project_id, key);

@@ -23,6 +23,8 @@ from datetime import date, datetime
 from .errors import Conflict, InvalidInput, NotFound, VersionConflict
 
 #: The key shape. Shared with sprints (SPRINT-3).
+#: Always applied with ``fullmatch``: ``$`` alone also matches before a final
+#: newline, which Postgres's CHECK would refuse (a parity break).
 KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 KEY_MESSAGE = ("key must be 1-64 characters: letters, digits, '.', '_' or '-', "
                "starting with a letter or digit.")
@@ -51,7 +53,7 @@ def duplicate(key: str) -> Conflict:
 def version_conflict(current: int, expected: str) -> VersionConflict:
     return VersionConflict(
         f"Version conflict: milestone is at v{current}, you sent If-Match "
-        f"{expected!r}. Re-read and retry.")
+        f"{str(expected)[:32]!r}. Re-read and retry.")
 
 
 def check_version(current: int, expected: str | None) -> None:
@@ -66,11 +68,11 @@ def public_id_ok(ident) -> bool:
     """A canonical lowercase uuid. Both adapters resolve ``ident`` as a KEY
     first and, only if no key matches and it has this shape, as a
     ``public_id``: a key may itself look like a uuid (``KEY_RE`` allows it)."""
-    return isinstance(ident, str) and _UUID_RE.match(ident) is not None
+    return isinstance(ident, str) and _UUID_RE.fullmatch(ident) is not None
 
 
 def key_ok(key) -> bool:
-    return isinstance(key, str) and KEY_RE.match(key) is not None
+    return isinstance(key, str) and KEY_RE.fullmatch(key) is not None
 
 
 def require_key(key) -> str:
@@ -122,6 +124,13 @@ _CHECKS = {"title": _title, "description": _description,
            "due_date": _due_date, "state": _state}
 
 
+def _unknown(fields) -> InvalidInput:
+    """Bounded echo: at most 5 names, 64 characters each."""
+    names = sorted(str(f)[:64] for f in fields)[:5]
+    more = "" if len(fields) <= 5 else ", ..."
+    return InvalidInput(f"Unknown milestone field(s): {', '.join(names)}{more}.")
+
+
 def validate_new(data: dict) -> dict:
     """The clean create fields: ``key`` and ``title`` required, ``state``
     defaults to ``open``. Unknown fields are ``InvalidInput``."""
@@ -129,7 +138,7 @@ def validate_new(data: dict) -> dict:
         raise InvalidInput("A milestone must be an object.")
     unknown = set(data) - set(_CREATE_FIELDS)
     if unknown:
-        raise InvalidInput(f"Unknown milestone field(s): {', '.join(sorted(unknown))}.")
+        raise _unknown(unknown)
     clean = {"key": require_key(data.get("key")), "title": _title(data.get("title"))}
     clean["description"] = _description(data.get("description"))
     clean["due_date"] = _due_date(data.get("due_date"))
@@ -147,7 +156,7 @@ def validate_patch(patch: dict) -> dict:
         raise InvalidInput("A milestone key cannot be changed.")
     unknown = set(patch) - set(PATCHABLE)
     if unknown:
-        raise InvalidInput(f"Unknown milestone field(s): {', '.join(sorted(unknown))}.")
+        raise _unknown(unknown)
     return {k: _CHECKS[k](v) for k, v in patch.items()}
 
 

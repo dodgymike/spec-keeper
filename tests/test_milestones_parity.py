@@ -80,7 +80,7 @@ def test_keys_are_case_sensitive(app, project):
 
 
 @pytest.mark.parametrize("key", ["", "a#b", ".lead", "-lead", "x" * 65, "sp ace",
-                                 "slash/x", None, 7, "ünï"])
+                                 "slash/x", None, 7, "ünï", "M1\n", "M1\r", "M1 "])
 def test_bad_key_is_invalid_input(app, project, key):
     with pytest.raises(InvalidInput):
         with app.app_context():
@@ -110,10 +110,30 @@ def test_unknown_project_and_unknown_milestone(app, project):
         _call(app, "list_milestones", "nope")
     with pytest.raises(NotFound):
         _call(app, "get_milestone", "nope", "M1")
-    for ident in ["M1", "00000000-0000-4000-8000-000000000000", "a#b", "", "M" * 300]:
+    for ident in ["M1", "00000000-0000-4000-8000-000000000000", "a#b", "", "M" * 300,
+                  "M1\n", "00000000-0000-4000-8000-000000000000\n",
+                  "00000000-0000-4000-8000-00000000000A", None]:
         with pytest.raises(NotFound) as ei:
             _call(app, "get_milestone", SLUG, ident)
         assert str(ei.value) == "Milestone not found."
+
+
+def test_a_trailing_newline_never_resolves(app, project):
+    m = _mk(app, "M1")
+    for ident in ["M1\n", m.public_id + "\n", m.public_id.upper()]:
+        with pytest.raises(NotFound):
+            _call(app, "get_milestone", SLUG, ident)
+        with pytest.raises(NotFound):
+            _call(app, "update_milestone", SLUG, ident, {"title": "x"})
+    assert _call(app, "get_milestone", SLUG, "M1") == m
+
+
+def test_unknown_field_echo_is_bounded(app, project):
+    with pytest.raises(InvalidInput) as ei:
+        with app.app_context():
+            _s(app).create_milestone(SLUG, {"key": "M", "title": "t",
+                                            **{f"x{i}" + "y" * 500: 1 for i in range(9)}})
+    assert len(str(ei.value)) < 450 and str(ei.value).endswith(", ....")
 
 
 def test_a_key_that_looks_like_a_uuid_resolves_as_a_key_first(app, project):
@@ -258,6 +278,30 @@ def test_concurrent_unconditional_updates_all_land(app, project):
     assert _call(app, "get_milestone", SLUG, "M1").version == N + 1
 
 
+@pytest.mark.postgres_only
+def test_a_stale_identity_map_copy_cannot_pass_a_stale_if_match(app, project):
+    """reliability F1: a Milestone already loaded in the session must not
+    satisfy If-Match "1" after another session committed v2."""
+    import sqlalchemy as sa
+    from app.extensions import db
+    from app.models import Milestone
+    _mk(app, "M1")
+    with app.app_context():
+        held = db.session.execute(sa.select(Milestone).where(Milestone.key == "M1")).scalar_one()
+        assert held.version == 1
+        t = threading.Thread(target=lambda: _call(app, "update_milestone", SLUG, "M1",
+                                                  {"title": "other"}))
+        t.start()
+        t.join(timeout=30)
+        # No commit here: a commit would expire `held`. READ COMMITTED lets the
+        # locked re-read see v2; only populate_existing makes the ORM use it.
+        with pytest.raises(VersionConflict):
+            _s(app).update_milestone(SLUG, "M1", {"title": "lost"}, expected_version="1")
+        assert held is not None
+    got = _call(app, "get_milestone", SLUG, "M1")
+    assert (got.title, got.version) == ("other", 2)
+
+
 # --------------------------------------------------------------------------- #
 # project delete
 # --------------------------------------------------------------------------- #
@@ -313,7 +357,13 @@ def test_milestone_sk_shares_no_prefix_with_other_families():
               K.event_sk("t", "u"), K.decision_sk("t", "u"), K.chain_run_sk(pub),
               K.idempotency_sk("e", "k"), K.change_sk(1)]
     ms = K.milestone_sk("M1")
-    for fam in {sk.split("#")[0] for sk in others}:
+    # Also every SK family literal in keys.py, so a family added later is
+    # checked without editing this list (data-reviewer P2-5).
+    import inspect
+    import re as _re
+    literal = set(_re.findall(r'"([A-Z][A-Z_]*)#', inspect.getsource(K)))
+    assert "MILESTONE" in literal and "MEMBER" in literal
+    for fam in ({sk.split("#")[0] for sk in others} | literal) - {"MILESTONE"}:
         assert not ms.startswith(fam + "#") and not fam.startswith("MILESTONE"), fam
     with pytest.raises(InvalidInput):
         K.milestone_sk("a#b")

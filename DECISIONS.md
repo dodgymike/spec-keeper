@@ -4595,3 +4595,17 @@ Sharpens `BOARDS_DEEPDIVE.md` §8.2.
   judged both this and not reusing `useRateAccess` correct.
 - **Not a person.** Reports, like timers, need a `spec-humans` person; the page reads the shared timer state before
   calling a project 404 "not a member", so a person not yet switched on is told that, not that they are an agent.
+
+## 2026-11-21 — SPRINT-2: milestone storage shape (task 2ab8d730-9ece-4ec5-96db-8601d02c212d)
+
+- **Migration number** from `POST /reservations` (namespace `migration`, value **11**) → revision `o11milestones`,
+  down `n9deletedtasks`. Value 10 is `o10notevisibility` on the unmerged `agent/access-7-client-redaction`, which also
+  revises `n9deletedtasks`: whichever lands second re-points its `down_revision` at the first (one linear head, not a
+  merge revision; data-reviewer). `tests/test_migrations_single_head.py` fails the merge until that is done.
+- **Resolution order:** `ident` is tried as a `key` first, then (only if it is a canonical lowercase uuid) as a
+  `public_id`, identically on both backends. `KEY_RE` allows a key that looks like a uuid, so the order has to be
+  fixed; lowercase-only stops Postgres's case-insensitive uuid cast from diverging from DynamoDB's string compare.
+- **DynamoDB leftovers:** items carry `project_public_id`; readers drop one that does not match META, and create's
+  Put condition (`attribute_not_exists(PK) OR project_public_id <> :pid`) overwrites such a leftover rather than
+  answering 409 for a key that reads as free. Postgres cannot have leftovers (CASCADE), so both observe the same.
+- **List order is by key**; no change-feed, export/import or copy_backend support until SPRINT-15.

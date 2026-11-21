@@ -918,8 +918,10 @@ class Milestone(Base):
     title: Mapped[str] = mapped_column(sa.Text, nullable=False)
     description: Mapped[str | None] = mapped_column(sa.Text)
     due_date: Mapped[date | None] = mapped_column(sa.Date)
-    state: Mapped[str] = mapped_column(sa.Text, nullable=False, default="open")
-    version: Mapped[int] = mapped_column(sa.Integer, nullable=False, default=1)
+    state: Mapped[str] = mapped_column(sa.Text, nullable=False, default="open",
+                                       server_default="open")
+    version: Mapped[int] = mapped_column(sa.Integer, nullable=False, default=1,
+                                         server_default="1")
     created_at: Mapped[datetime] = mapped_column(
         sa.DateTime(timezone=True), nullable=False
     )

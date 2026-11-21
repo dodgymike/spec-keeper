@@ -1146,6 +1146,8 @@ expose:
 - **Unlike epics, milestones carry `version` and honour `If-Match`:** every update bumps `version` (even an empty one),
   and a stale `If-Match` is **412** with nothing written; of several concurrent updates sending the same `If-Match`
   exactly one wins. Without `If-Match` an update never 412s (on DynamoDB it can 503 after its retries; nothing written).
+- A **412 or 409 right after a timeout or 5xx may be your own write** that landed: re-read (and compare
+  `created_by_sub`) before retrying.
 - No delete: close it (`state: closed`). A project delete removes its milestones.
 - Not yet in `GET .../changes`, export/import or `copy_backend` (SPRINT-15).
 

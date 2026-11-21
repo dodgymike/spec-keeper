@@ -3326,7 +3326,11 @@ class PostgresBackend:
                 # a uuid): order the key row first.
                 .order_by(sa.case((Milestone.key == ident, 0), else_=1)))
         if for_update:
-            stmt = stmt.with_for_update(of=Milestone)
+            # populate_existing: a copy already in the identity map must be
+            # overwritten by the locked re-read, or the If-Match check and the
+            # version bump would use stale values (reliability F1).
+            stmt = (stmt.with_for_update(of=Milestone)
+                    .execution_options(populate_existing=True))
         row = db.session.execute(stmt.limit(1)).scalar_one_or_none()
         if row is None:
             raise MS.not_found()
@@ -3356,9 +3360,14 @@ class PostgresBackend:
             row = db.session.get(Milestone, row_id)
             dto = self._milestone_dto(row)
             db.session.commit()
-        except IntegrityError as exc:  # the project was deleted concurrently
+        except IntegrityError as exc:
             db.session.rollback()
-            raise NotFound(f"Project '{slug}' not found.") from exc
+            diag = getattr(getattr(exc, "orig", None), "diag", None)
+            if (getattr(diag, "constraint_name", None) or "").endswith("project_id_fkey"):
+                # The project was deleted concurrently.
+                raise NotFound(f"Project '{slug}' not found.") from exc
+            # A CHECK backstop fired: validation should have caught it first.
+            raise InvalidInput("Milestone is invalid.") from exc
         except Exception:
             db.session.rollback()
             raise
