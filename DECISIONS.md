@@ -4724,3 +4724,21 @@ Decided by: feature-runner, gates in AGENT_LOG.md. Implements BOARDS_DEEPDIVE §
   would lose cross-project alignment and needs a key store, so it is deferred unless a human asks for it.
 - **Encoding (H-P6).** The security gate signed off `encode_blob`/`decode_blob` (gzip + base64url, a 16 KiB stored
   cap, a 64 KiB decompression cap, strict alphabet, no trailing data).
+
+## 2026-11-21 — CCPLUGIN-5: how the SessionStart env file actually behaves (task 63f661f7-9386-411f-ab7f-c99da58a1d48)
+
+- **Observed on Claude Code 2.1.329** with real `claude -p --plugin-dir` runs on the plugin. This adds to the
+  CCPLUGIN-2 table above; the CCPLUGIN-2 spike recorded only that `CLAUDE_ENV_FILE` is set.
+  - **Each SessionStart hook gets its OWN env file**, `.../sessionstart-hook-<n>.sh`.
+  - **The file does not exist when the hook runs.** Its directory exists, and the hook must create the file.
+  - The exec form `command` plus `args` in `hooks.json` IS honoured: a debug hook received both arguments.
+- **Consequence.**
+  - The first skeleton (`f602bb6`) required an existing regular file, as agent-bus `env.sh`'s `[ -f ]` does, so
+    its export silently never happened. That was proven end to end: Bash saw an empty `SPECKEEPER_SESSION_ID`.
+  - The hook now creates the file (`O_CREAT|O_EXCL|O_NOFOLLOW`, 0600) or appends only to a regular, single-link
+    file it owns. A real run then printed the session id from Bash.
+  - Because the file is per hook, no other plugin's hook appends to it. The cross-plugin append races raised by
+    the reliability gate cannot occur.
+- **Unit tests missed this** because they pre-created the env file. The fixture now leaves it absent, as Claude
+  Code does.
+

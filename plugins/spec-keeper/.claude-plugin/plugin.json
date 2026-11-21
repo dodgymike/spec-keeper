@@ -1,0 +1,13 @@
+{
+  "name": "spec-keeper",
+  "version": "0.1.0",
+  "description": "Drive Spec Server task interactions from Claude Code and report per-task agent metrics. Silent in projects without .claude/speckeeper.json.",
+  "keywords": [
+    "spec-server",
+    "tasks",
+    "telemetry"
+  ],
+  "author": {
+    "name": "spec-server"
+  }
+}

@@ -5,11 +5,64 @@ duration, prompt hash, errors, human prompts). The design is `CC_PLUGIN_DEEPDIVE
 were confirmed on 2026-11-21. The runtime is Python standard library only (H-P7), and this repository is the
 marketplace (H-P8).
 
-**Status: libraries only.** The plugin skeleton, hooks, CLI and sender are later tasks (CCPLUGIN-5 onwards). Nothing
-here runs inside Claude Code yet.
+**Status: skeleton.** The plugin installs and loads, and its only hook exports the session id (CCPLUGIN-5). Auth, the
+task verbs, the binder and the metrics hooks arrive in CCPLUGIN-6 onwards. In a project without
+`.claude/speckeeper.json` it does nothing at all.
 
 The observed hook and transcript behaviour these libraries rely on is recorded in `DECISIONS.md`, in the entry
 "2026-11-21 — CCPLUGIN-2". The synthetic fixtures that pin it are in `tests/plugin/fixtures/`.
+
+## The plugin skeleton (CCPLUGIN-5)
+
+```
+.claude-plugin/marketplace.json            # this repo is the marketplace "spec-server" (H-P8)
+plugins/spec-keeper/
+  .claude-plugin/plugin.json               # name "spec-keeper", semver; bump with scripts/plugin_release.py
+  bin/speckeeper                           # sh shim: python3 -I lib/speckeeper/__main__.py "$@"
+  hooks/hooks.json                         # SessionStart -> speckeeper hook SessionStart (timeout 5)
+  skills/spec-keeper/SKILL.md              # the claim / renew / complete / reserve protocol
+  lib/speckeeper/                          # the stdlib package
+```
+
+- **Opt-in per project.** A project opts in with a tracked `.claude/speckeeper.json`:
+  `{"project": "<slug>", "api": "https://…"}`. Plain `http` is accepted for loopback hosts only, and the file
+  holds no ids and no secrets. The file is looked up in `$CLAUDE_PROJECT_DIR`, then in the hook's `cwd` and its
+  parents, stopping at the project dir, a git root or `$HOME`. It and its `.claude` directory must be owned by you
+  and not group- or world-writable. An invalid file stops the search. Without a valid file every hook is a silent no-op, which matters
+  because a user-scope install runs in every project.
+- **Hooks** are thin: each one runs `speckeeper hook <Event>`, and the logic is in `lib/speckeeper/hooks.py`.
+  The hard rules from CC_PLUGIN_DEEPDIVE §4.5 are enforced and tested in `tests/plugin/test_hooks_contract.py`:
+  - **H-1:** exit 0 on every path, including no `python3`, bad stdin, an exception or the deadline. The planned
+    exception is the CCPLUGIN-6 credential guard, whose deny exits 2.
+  - **H-2:** stdout and stderr are pointed at `/dev/null` first.
+  - **H-3:** a TTY stdin is never read; stdin is capped at 1 MiB and waited on for at most 1 s.
+  - **H-4:** one process-wide 3.5 s budget, armed first in `main`, covers the stdin read, dispatch and logging
+    inside the 5 s hook timeout.
+  - **H-5:** `fsutil.atomic_write` writes 0600 files by temp file and rename, and `fsutil.locked` takes a `flock`.
+  - **H-6:** nothing is sent yet. The local log (`$CLAUDE_PLUGIN_DATA/log`) records only the time, the event name
+    and a short code.
+- **SessionStart** writes `export SPECKEEPER_SESSION_ID='<id>'` to `$CLAUDE_ENV_FILE`.
+  - On Claude Code 2.1.329 each SessionStart hook gets its OWN env file (`…/sessionstart-hook-<n>.sh`), and the
+    file does not exist when the hook runs. The hook creates it (`O_EXCL|O_NOFOLLOW`, 0600), or appends only to a
+    regular, single-link file it owns.
+  - It skips the write when the last `SPECKEEPER_SESSION_ID` line already names this session.
+  - A short write is truncated back, so the sourced file never holds a torn line.
+  - A fork appends its new id, and the last export wins.
+  - It does nothing if the env file is a symlink, a hard link or not a regular file, or if the session id is
+    not id-shaped.
+- **Data directory.** The plugin keeps its data in `$CLAUDE_PLUGIN_DATA` (Claude Code sets it for every hook),
+  falling back to `$XDG_STATE_HOME/speckeeper` or `~/.local/state/speckeeper` (0700).
+- **Releases.** `scripts/plugin_release.py patch|minor|major` bumps the plugin version in `plugin.json`, in the
+  marketplace entry and in `speckeeper.__version__` together. `--check` verifies that the three agree.
+  `claude plugin update` keys on that version, so bump it on every release.
+- **Validation.** `claude plugin validate plugins/spec-keeper` and `claude plugin validate .` both pass.
+  - The validator also reports:
+    - LICENSE_MISSING, which only the public plugin directory requires; choosing a licence is a human decision;
+    - no icon;
+    - undeclared `network.hosts`, since the plugin makes no network calls yet;
+    - no install line, which comes with CCPLUGIN-22.
+  - `hooks.json` uses the exec form (`command` plus `args`). A real `claude -p --plugin-dir` run on 2.1.329
+    confirmed that Claude Code passes `args`, and that `SPECKEEPER_SESSION_ID` then reaches Bash.
 
 ## `lib/speckeeper/` — the library
 

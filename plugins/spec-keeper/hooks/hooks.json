@@ -1,0 +1,17 @@
+{
+  "description": "spec-keeper: export the session id to Bash at session start. Silent, and writes nothing, in projects without .claude/speckeeper.json.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${CLAUDE_PLUGIN_ROOT}/bin/speckeeper",
+            "args": ["hook", "SessionStart"],
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
