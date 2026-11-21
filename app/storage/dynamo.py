@@ -222,6 +222,11 @@ _COUNTER_CREATE_ATTEMPTS = 4
 # left for the META guard (100-action cap) and the bytes stay under the 4 MB cap.
 _IMPORT_TXN_ITEMS = 99
 _IMPORT_TXN_BYTES = 3_500_000
+_IMPORT_CHUNK_ATTEMPTS = 4
+#: The close of a running time entry (``_te_close_action``). ``_cannot_create``
+#: matches it exactly to exempt the close from the META guard.
+_TE_CLOSE_COND = ("attribute_exists(PK) AND attribute_not_exists(ended_at)"
+                  " AND #v = :rv_v")
 
 
 class _Remark(Exception):
@@ -2998,8 +3003,7 @@ class DynamoBackend:
             # caller re-reads and retries) instead of committing an end
             # computed from the stale start (an uncapped or negative span).
             # Postgres has the same guarantee from the entry's row lock.
-            "ConditionExpression": "attribute_exists(PK) AND attribute_not_exists(ended_at)"
-                                   " AND #v = :rv_v",
+            "ConditionExpression": _TE_CLOSE_COND,
             "ExpressionAttributeNames": names,
             "ExpressionAttributeValues": self._av(vals),
         }}
@@ -7076,10 +7080,10 @@ class DynamoBackend:
     def import_spec(self, slug: str, parsed) -> dict:
         """Idempotently upsert a parsed SPEC.md tree. Batched for full-sized
         backlogs (PORT-6): existing epics/tasks are loaded with two partition
-        queries (not a per-task GSI query + GetItem), and writes go through
-        ``BatchWriteItem`` (25/request, UnprocessedItems auto-retried by
-        ``batch_writer``) so a ~1,500-task import is a few dozen batched requests
-        instead of ~4,500 round-trips. Per-task validation errors are collected in
+        queries (not a per-task GSI query + GetItem), and new items go as guarded
+        TransactWriteItems chunks of 99 (``_import_put_new``, f59957e9) so a
+        ~1,500-task import is a couple of dozen requests instead of ~4,500
+        round-trips. Per-task validation errors are collected in
         ``failed`` (that row is skipped), never 500ing the whole request. Parity
         with the Postgres adapter: same counts, same idempotency, same skip-on-
         unchanged (no write, no version bump), and existing owner/lease/status/
@@ -7246,9 +7250,13 @@ class DynamoBackend:
         """f59957e9 (data-reviewer F3): write an import's new epics and tasks as
         TransactWriteItems chunks (at most 99 Puts, about 3.5 MB), not
         BatchWriteItem, so each chunk carries the META guard and an import
-        racing a project delete gets 404 instead of leaving tasks behind. The
-        same request count as batches of 25 covering 99 items; a chunk is all or
-        nothing, so a 404 part-way leaves whole chunks, as a batch would."""
+        racing a project delete gets 404 instead of leaving tasks behind. Fewer
+        requests than batches of 25, at twice the write units; a chunk is all or
+        nothing, so a 404 or 503 part-way leaves whole chunks, which a repeated
+        import reads back as unchanged."""
+        # One action per item per transaction: a key repeated in the input
+        # (e.g. an epic listed twice) keeps its last write, as a batch did.
+        items = list({(it["PK"], it["SK"]): it for it in items}.values())
         chunk: list = []
         size = 0
         for item in items:
@@ -7257,12 +7265,29 @@ class DynamoBackend:
             n = len(json.dumps(put["Put"]["Item"], default=str))
             if chunk and (len(chunk) >= _IMPORT_TXN_ITEMS
                           or size + n > _IMPORT_TXN_BYTES):
-                self._send_txn(chunk)
+                self._send_import_chunk(chunk)
                 chunk, size = [], 0
             chunk.append(put)
             size += n
         if chunk:
-            self._send_txn(chunk)
+            self._send_import_chunk(chunk)
+
+    def _send_import_chunk(self, chunk: list) -> None:
+        """One import chunk. Its Puts are unconditional, so a cancellation is
+        never a lost condition: throttling or a conflict on an item in another
+        transaction. Resent with backoff (bounded), then the retry-safe 503,
+        never the generic 409 (reliability re-verify; a re-import converges:
+        what committed reads back unchanged). A failed META guard is the 404."""
+        for attempt in range(_IMPORT_CHUNK_ATTEMPTS):
+            try:
+                self._send_txn(chunk)
+                return
+            except Conflict as exc:
+                if attempt + 1 >= _IMPORT_CHUNK_ATTEMPTS:
+                    raise BackendUnavailable(
+                        "Import was interrupted by backend contention; repeat it "
+                        "(what was written is kept).") from exc
+                _txn_backoff(attempt + 2)
 
     def _import_put_updates(self, updates) -> int:
         """Write import UPDATES of existing tasks, each a Put conditioned on the
@@ -7706,8 +7731,8 @@ class DynamoBackend:
             # f59957e9 (data-reviewer F2, reviewer P1-2): an UpdateItem with no
             # condition upserts, so a write-back racing a task or project
             # delete left a typeless TASK# stub that outlived the delete. The
-            # task must still exist; gone is a no-op, as Postgres's UPDATE of
-            # zero rows.
+            # task must still exist; gone is a no-op (a background hook: nothing
+            # to report).
             ConditionExpression="attribute_exists(PK)",
             ExpressionAttributeNames=names,
         )
@@ -7756,14 +7781,18 @@ def _member_txn_retryable(reasons) -> bool:
 def _cannot_create(op: str, body: dict) -> bool:
     """f59957e9 (reliability R4): an Update whose condition requires its item
     to exist cannot recreate anything a delete swept, so it needs no META guard.
-    Only the two shapes a timer close uses are recognised, by an exact prefix:
-    a time entry's ``attribute_exists(PK) AND ...`` and TRUN#'s ``rv = :rv``.
+    Only the two actions a timer close builds are recognised, by their exact
+    condition and key: a time entry's ``_TE_CLOSE_COND`` and TRUN#'s ``rv = :rv``.
     Without this, a timer switch or an automatic start in project B that closes
     the person's entry in part-deleted project A was a 404 naming A."""
     if op != "Update":
         return False
+    # Exact matches, never a prefix (reviewer/security re-verify: a prefix also
+    # exempted the audited time-entry PATCH, which must stay a 404).
     cond = body.get("ConditionExpression") or ""
-    return cond.startswith("attribute_exists(PK) AND ") or cond == "rv = :rv"
+    sk = (body.get("Key") or {}).get("SK", {}).get("S", "")
+    return ((cond == _TE_CLOSE_COND and sk.startswith(K.time_entry_prefix()))
+            or (cond == "rv = :rv" and sk.startswith(K.task_running_prefix())))
 
 
 def _txn_backoff(attempt: int) -> None:

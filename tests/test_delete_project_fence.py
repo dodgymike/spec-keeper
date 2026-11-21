@@ -429,12 +429,12 @@ def test_dynamo_timer_close_in_a_part_deleted_project_is_not_guarded(app):
     automatic start in another project is not a 404 naming the deleting one."""
     if not _dyn(app):
         pytest.skip("DynamoDB-only.")
+    import app.storage.dynamo as dyn
     st = app.storage
     close = {"Update": {"TableName": st.table_name,
                         "Key": {"PK": {"S": K.pk("a")}, "SK": {"S": "TE#x"}},
                         "UpdateExpression": "SET ended_at = :e",
-                        "ConditionExpression":
-                            "attribute_exists(PK) AND attribute_not_exists(ended_at)"}}
+                        "ConditionExpression": dyn._TE_CLOSE_COND}}
     trun = {"Update": {"TableName": st.table_name,
                        "Key": {"PK": {"S": K.pk("a")}, "SK": {"S": "TRUN#x"}},
                        "UpdateExpression": "ADD rv :one",
@@ -443,6 +443,72 @@ def test_dynamo_timer_close_in_a_part_deleted_project_is_not_guarded(app):
                         "Item": {"PK": {"S": K.pk("b")}, "SK": {"S": "TE#y"}}}}
     out, guards = st._guard_actions([close, trun, create_b])
     assert [pk for _, pk, _ in guards] == [K.pk("b")]
+    # The audited time-entry PATCH starts with the same clause: still guarded.
+    edit = {"Update": dict(close["Update"], ConditionExpression=(
+        "attribute_exists(PK) AND #v = :ev AND attribute_not_exists(invoiced_at)"))}
+    _, guards = st._guard_actions([edit])
+    assert [pk for _, pk, _ in guards] == [K.pk("a")]
     fresh = dict(trun["Update"], ConditionExpression="attribute_not_exists(rv)")
     _, guards = st._guard_actions([{"Update": fresh}])
     assert [pk for _, pk, _ in guards] == [K.pk("a")]
+
+
+def test_dynamo_throttled_import_chunk_is_a_503_and_a_repeat_finishes(app, client,
+                                                                     monkeypatch):
+    """reliability re-verify: an import chunk cancelled by throttling is resent
+    and, if it stays throttled, the import answers 503 (never 409) with the
+    chunks already written kept; repeating the import finishes it."""
+    if not _dyn(app):
+        pytest.skip("DynamoDB-only.")
+    import uuid as _u
+    import app.storage.dynamo as dyn
+    monkeypatch.setattr(dyn, "_txn_backoff", lambda attempt: None)
+    assert client.post("/api/v1/projects",
+                       json={"slug": SLUG, "name": "Old"}).status_code == 201
+    doc = {"format": "spec-server-full/v1", "project": {"slug": SLUG, "name": SLUG},
+           "epics": [], "tasks": [{"public_id": str(_u.uuid4()), "key": None,
+                                   "title": f"t{i}", "status": "todo",
+                                   "section": "backlog", "position": float(i),
+                                   "tags": []} for i in range(150)]}
+    st = app.storage
+    real = st._client.transact_write_items
+    calls = {"n": 0}
+
+    def throttle_second_chunk(**kw):
+        if len(kw["TransactItems"]) > 40:
+            calls["n"] += 1
+            if calls["n"] >= 2:
+                raise ClientError({"Error": {"Code": "TransactionCanceledException",
+                                             "Message": "throttled"},
+                                   "CancellationReasons": [{"Code": "ThrottlingError"}]
+                                   * len(kw["TransactItems"])}, "TransactWriteItems")
+        return real(**kw)
+    monkeypatch.setitem(vars(st._client), "transact_write_items", throttle_second_chunk)
+    r = client.post(f"{PROJ}/import", json=doc)
+    monkeypatch.delitem(vars(st._client), "transact_write_items")
+    assert r.status_code == 503, r.get_json()
+    assert calls["n"] == 1 + dyn._IMPORT_CHUNK_ATTEMPTS
+    r = client.post(f"{PROJ}/import", json=doc)
+    assert r.status_code in (200, 201), r.get_json()
+    assert len(client.get(f"{PROJ}/tasks", query_string={"limit": 1000}).get_json()) == 150
+
+
+def test_dynamo_time_entry_edit_on_a_part_deleted_project_is_404(app, client):
+    """reviewer and security re-verify: a time-entry edit is an audited money
+    write and must not land once the delete has marked the project."""
+    if not _dyn(app):
+        pytest.skip("DynamoDB-only.")
+    import uuid as _u
+    assert client.post("/api/v1/projects",
+                       json={"slug": SLUG, "name": "Old"}).status_code == 201
+    task = client.post(f"{PROJ}/tasks", json={"title": "t"}).get_json()["public_id"]
+    st = app.storage
+    sub = str(_u.uuid4())
+    with app.app_context():
+        e = st.start_timer(SLUG, task, principal_sub=sub, actor_kind="human").result
+        e = st.stop_timer(SLUG, e.public_id, principal_sub=sub)
+        pid = st._get(K.pk(SLUG), K.project_sk(), consistent=True)["public_id"]
+        st._mark_project_deleting(SLUG, pid, "tok", "p")
+        with pytest.raises(NotFound):
+            st.update_time_entry(SLUG, e.public_id, {"note": "edited"},
+                                 expected_version=e.version)

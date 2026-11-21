@@ -4642,6 +4642,10 @@ write is either deleted with it or a 404 after it. Parity is the reference: the 
   retries `TransactionConflictException` against its own guarded create, an event emitted after the caller's write
   committed is dropped (logged) rather than turning that write into a 404, and guard resends and exhaustion log a
   `guard_event` JSON line (performance P2-1; the CloudWatch alarm on `TransactionConflict` is aws-infra follow-up).
+  Round 2: a cancelled import chunk (its Puts are unconditional, so throttling or a conflict) is resent with backoff
+  (bounded), then a 503, never the generic 409; repeated keys in one import keep their last write (one action per item
+  per transaction). An import that a refused DELETE interrupts can leave whole chunks on a live project; a repeat
+  converges (documented). Postgres imports in one transaction.
 - **Contention (real AWS only).** META is now in every child transaction, and DynamoDB cancels a transaction whose
   item is in another one in flight even when both only ConditionCheck it. A cancellation whose only failure is a
   `TransactionConflict` on a guard is resent as is (nothing was applied), up to `_GUARD_CONFLICT_ATTEMPTS` (4) with
@@ -4656,7 +4660,8 @@ write is either deleted with it or a 404 after it. Parity is the reference: the 
   can never leave a project write-frozen (R1; on Postgres a refusal changes nothing). An event written after its
   caller's write committed is best effort (dropped and logged as `guard_event: event_dropped` on a 404 or 503), so a
   committed note never answers 5xx and is never posted twice by a retry (R2). Updates that require their item to exist
-  in the two shapes a timer close uses (`attribute_exists(PK) AND ...`, `rv = :rv`) carry no guard, so a timer switch
+  in the two actions a timer close builds (matched exactly by condition and key: `_TE_CLOSE_COND` on a `TE#`, `rv =
+  :rv` on a `TRUN#`; a prefix match was found by three gates to also exempt the audited time-entry PATCH) carry no guard, so a timer switch
   or automatic start in project B is not a 404 naming a part-deleted project A (R4).
 - **Accepted residuals.** A chunk can still delete keys of a project re-created while that chunk is being sent (up to
   20 BatchWriteItem round trips after its META re-read; needs a concurrent delete to finish and a create in that
