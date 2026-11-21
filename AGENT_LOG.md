@@ -11757,3 +11757,53 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
 - **Consumer surface:** `ui/README.md`, section "### Project detail view" (it already existed). Added a new bullet,
   "**Client** (CLIENT-8, read-only)", after the "Reports" bullet. The modal paragraph's field list now includes "the
   client (see "Client" above)".
+
+## 2026-11-21 — CCPLUGIN-2: Claude Code hook payload and transcript spike (task 8b2c43f0-8037-47ee-bc53-f799761c6049)
+
+- **Agent:** feature-runner (CCPLUGIN foundations lane). Branch `agent/ccplugin-2-spike-8b2c43f0`. Gated code commit
+  **`d6a0973`**, on `main@56671cf`.
+- **Task:** confirm the hook payloads and the transcript format on the current Claude Code (2.1.329). Commit only
+  synthetic fixtures.
+- **What landed:**
+  - `DECISIONS.md`: a dated entry with a 15-row table of observations, a "Not exercised" list, and the design
+    consequences for CCPLUGIN-3, 8, 9 and 10.
+  - `tests/plugin/fixtures/`: 25 hook stdin payloads, 6 hook sequences (one marked synthetic) and a synthetic
+    session (main, subagent plus meta, fork replay, torn last line), all with their own README.
+  - `tests/plugin/test_fixtures.py`: pins the fixtures to the observed key sets. Its privacy scan is default-deny.
+- **The three unknowns:**
+  - **`agent_id` in subagent hooks: yes.** Subagent hooks carry `agent_id` and `agent_type`; main-context hooks
+    carry neither.
+  - **`SubagentStop` transcript path: yes.** It carries `agent_transcript_path` =
+    `<session>/subagents/agent-<agent_id>.jsonl`. The exception is the compaction `SubagentStop`, which has an empty
+    `agent_type` and a path that does not exist.
+  - **`SessionEnd`:** it fires with `reason: "other"` under `-p`, on a normal exit, on resume, fork and compact, on
+    an argument error, and on SIGTERM and SIGHUP sent after `Stop`. It does **not** fire on SIGKILL. `prompt_id` is
+    optional.
+- **Method:**
+  - eleven headless runs of a stub `--plugin-dir` logger;
+  - a read-only scan of real transcripts that printed counts and key names only.
+  - Nothing real is committed. The spike harness and its evidence live outside the repo.
+- **Implementer role:** feature-runner implemented this itself. test-engineer ran as a gate.
+- **Gates** (spawned concurrently; every CHANGES-REQUESTED was re-verified by the same gate, ending on `d6a0973`):
+  - **reviewer:** CHANGES-REQUESTED on `2923025`. The biggest finding: stderr is merged into `tool_response.stdout`.
+    My logger had checked the whole object, so the row was wrong. The other findings were a task-notification
+    `prompt_id` subtlety, an optional `SessionEnd.prompt_id`, and n=1 markers. CHANGES-REQUESTED again on `8314f88`:
+    the flush-race row, the signal timing, and `Stop` not being terminal. **APPROVE on `07b6dcf` and on `d6a0973`.**
+  - **security:** CHANGES-REQUESTED on `2923025`, because the leak test could not catch a real transcript. It is now
+    default-deny, with exact allowlists for placeholders, keys, paths, ids, hook names and notification tags.
+    **APPROVE on `8314f88`, `07b6dcf` and `d6a0973`**, with P2s filed as follow-ups. No fixture leaks private data;
+    every value was audited, printing counts only, and `redaction_guard` was CLEAN.
+  - **reliability-reviewer** (the task's extra gate): CHANGES-REQUESTED on `2923025` with findings F1–F10. A second
+    spike resolved them: `PostToolUseFailure`, hook concurrency, a timed-out hook being killed, `setsid` survival,
+    SIGTERM/SIGHUP behaviour, and fork rows keeping their timestamps. It requested changes again (R1–R3) on
+    `8314f88`. **APPROVE on `07b6dcf` and on `d6a0973`.**
+  - **test-engineer:** APPROVE on `2923025` with an edit (id-hygiene tests, folded in). CHANGES-REQUESTED on
+    `07b6dcf`, because several allowlist patterns admitted free text. **APPROVE on `d6a0973`.**
+- **Tests:** `tests/plugin`: **187 passed** in `spec-keeper-test-git:latest`. It needs no database. The suite is
+  test- and doc-only; the full suite runs once on the lane's final commit.
+- **Consumer surface:**
+  - `tests/plugin/fixtures/README.md` is new and is the fixtures' consumer surface.
+  - The DECISIONS entry is the spike's acceptance artefact.
+  - This task adds no route, field, flag or env var.
+- **Follow-ups filed:** listed in the task's completion note: a repo-wide privacy guard, a spike for the
+  unexercised cases, and a torn-line digit cap.
