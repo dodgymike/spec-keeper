@@ -1270,14 +1270,33 @@ class PostgresBackend:
                                  updated_at=row.updated_at)
 
     # ----- epics -------------------------------------------------------
-    def list_epics(self, slug: str) -> list[EpicDTO]:
+    def list_epics(self, slug: str, *, client_scope: str | None = None) -> list[EpicDTO]:
         project = self._project(slug)
         rows = db.session.execute(
             sa.select(Epic).where(Epic.project_id == project.id)
             .order_by(Epic.position, Epic.key)
         ).scalars().all()
         cmap = _client_pubids([project.client_id, *(e.client_id for e in rows)])
-        return [_epic_dto(e, cmap) for e in rows]
+        dtos = [_epic_dto(e, cmap) for e in rows]
+        # ACCESS-6: in Python over the whole (unpaged) list, as DynamoDB does.
+        return [d for d in dtos if CL.in_scope(d.effective_client_id, client_scope)]
+
+    def _scoped_epic(self, project: Project, key: str, client_scope: str | None) -> Epic:
+        """ACCESS-6: ``_epic``, but an epic outside ``client_scope`` is the SAME
+        missing-epic NotFound (no existence oracle)."""
+        epic = self._epic(project.id, key)
+        if client_scope is not None and not CL.in_scope(
+                _epic_dto(epic).effective_client_id, client_scope):
+            raise NotFound(f"Epic '{key}' not found.")
+        return epic
+
+    def _visible_epic_keys(self, project: Project, client_scope: str | None) -> frozenset:
+        """ACCESS-6: keys of the project's epics whose effective client is
+        ``client_scope`` (empty when unscoped; callers skip it then)."""
+        if client_scope is None:
+            return frozenset()
+        return frozenset(d.key for d in self.list_epics(project.slug,
+                                                        client_scope=client_scope))
 
     def create_epic(self, slug: str, data: dict, *,
                     client_change_allowed: bool = True) -> EpicDTO:
@@ -1306,9 +1325,9 @@ class PostgresBackend:
             db.session.commit()
         return dto
 
-    def get_epic(self, slug: str, key: str) -> EpicDTO:
+    def get_epic(self, slug: str, key: str, *, client_scope: str | None = None) -> EpicDTO:
         project = self._project(slug)
-        return _epic_dto(self._epic(project.id, key))
+        return _epic_dto(self._scoped_epic(project, key, client_scope))
 
     def update_epic(self, slug: str, key: str, patch: dict, *,
                     client_change_allowed: bool = True) -> EpicDTO:
@@ -1349,9 +1368,10 @@ class PostgresBackend:
             db.session.commit()
         return dto
 
-    def list_epic_notes(self, slug: str, key: str) -> list[NoteDTO]:
+    def list_epic_notes(self, slug: str, key: str, *,
+                        client_scope: str | None = None) -> list[NoteDTO]:
         project = self._project(slug)
-        epic = self._epic(project.id, key)
+        epic = self._scoped_epic(project, key, client_scope)
         return [_note_dto(n) for n in epic.notes]
 
     def append_epic_note(self, slug: str, key: str, data: dict) -> NoteDTO:
@@ -1369,11 +1389,37 @@ class PostgresBackend:
         return dto
 
     # ----- tasks: CRUD -------------------------------------------------
-    def _task_query(self, project: Project, flt: dict):
+    @staticmethod
+    def _effective_client_is(query, project: Project, client_pubid: str):
+        """CLIENT-5 / ACCESS-6: ``query`` narrowed to tasks whose EFFECTIVE client
+        (task ?? epic of the task's OWN project ?? project) is ``client_pubid``,
+        in SQL, so the one predicate feeds both the COUNT and the page. Each call
+        joins its OWN aliased epic, so the reader's ``?client=`` filter and the
+        server's client scope can both apply without clashing."""
+        # The epic hop is an ALIASED outer join (never clashes with
+        # joinedload(Task.epic)) that counts only an epic of the task's OWN
+        # project, as ``_task_client_ids``; a join, not a correlated subquery
+        # per row (data-reviewer: ~15x cheaper at 2k tasks). The project hop is
+        # the ``project`` row this request already loaded, the same value
+        # ``_task_client_ids`` shows on each row, so a row never matches on a
+        # client it does not display. An id with no client row compares NULL:
+        # no rows, never an error.
+        ec = aliased(Epic)
+        want = (sa.select(Client.id).where(Client.public_id == client_pubid)
+                .scalar_subquery())
+        return (query.outerjoin(ec, sa.and_(ec.id == Task.epic_id,
+                                            ec.project_id == Task.project_id))
+                .where(sa.func.coalesce(Task.client_id, ec.client_id,
+                                        sa.literal(project.client_id, sa.Integer))
+                       == want))
+
+    def _task_query(self, project: Project, flt: dict, client_scope: str | None = None):
         """The filtered (but UNordered, UNpaged) task select shared by
         ``list_tasks`` and ``list_tasks_page`` — factored so the latter can
         run it twice (once as a COUNT, once ordered/paged) without the two
-        filter sets ever drifting apart."""
+        filter sets ever drifting apart. ``client_scope`` (ACCESS-6) is the
+        server-forced client confinement, separate from the reader's
+        ``flt["client"]`` and applied in addition to it."""
         query = sa.select(Task).where(Task.project_id == project.id)
         if "status" in flt:
             query = query.where(Task.status == TaskStatus(flt["status"]))
@@ -1382,7 +1428,7 @@ class PostgresBackend:
         if "priority" in flt:
             query = query.where(Task.priority == Priority(flt["priority"]))
         if "epic" in flt:
-            epic = self._epic(project.id, flt["epic"])
+            epic = self._scoped_epic(project, flt["epic"], client_scope)
             query = query.where(Task.epic_id == epic.id)
         if "tag" in flt:
             query = query.where(Task.tags.any(Tag.key == flt["tag"]))
@@ -1393,38 +1439,39 @@ class PostgresBackend:
             )
         if "client" in flt:
             # CLIENT-5: effective client = task ?? epic ?? project, in SQL so the
-            # filter runs before the COUNT and the page. The epic hop is an
-            # ALIASED outer join (never clashes with joinedload(Task.epic)) that
-            # counts only an epic of the task's OWN project, as
-            # ``_task_client_ids``; a join, not a correlated subquery per row
-            # (data-reviewer: ~15x cheaper at 2k tasks). The project hop is the
-            # ``project`` row this request already loaded, the same value
-            # ``_task_client_ids`` shows on each row, so a row never matches on
-            # a client it does not display. An id with no client row compares
-            # NULL: no rows, never an error.
-            ec = aliased(Epic)
-            want = (sa.select(Client.id).where(Client.public_id == flt["client"])
-                    .scalar_subquery())
-            query = (query.outerjoin(ec, sa.and_(ec.id == Task.epic_id,
-                                                 ec.project_id == Task.project_id))
-                     .where(sa.func.coalesce(Task.client_id, ec.client_id,
-                                             sa.literal(project.client_id, sa.Integer))
-                            == want))
+            # filter runs before the COUNT and the page.
+            query = self._effective_client_is(query, project, flt["client"])
+        if client_scope is not None:
+            # ACCESS-6: the same predicate, forced by the server for a client
+            # caller, before the COUNT and the page.
+            query = self._effective_client_is(query, project, client_scope)
         return query
 
-    def list_tasks(self, slug: str, flt: dict) -> list[TaskDTO]:
+    def _scope_rows(self, project: Project, dtos: list, client_scope: str | None) -> list:
+        """ACCESS-6: a scoped reader sees a task under an epic outside its scope
+        ungrouped (``epic_key`` None). Rows are already in scope (SQL)."""
+        if client_scope is None:
+            return dtos
+        visible = self._visible_epic_keys(project, client_scope)
+        return [d if CL.scoped_epic_key(d.epic_key, visible, client_scope) == d.epic_key
+                else dataclasses.replace(d, epic_key=None) for d in dtos]
+
+    def list_tasks(self, slug: str, flt: dict, *,
+                   client_scope: str | None = None) -> list[TaskDTO]:
         project = self._project(slug)
         query = (
-            self._task_query(project, flt)
+            self._task_query(project, flt, client_scope)
             .options(selectinload(Task.tags), joinedload(Task.epic))
             .order_by(Task.position, Task.id)
             .offset(flt["offset"]).limit(flt["limit"])
         )
         rows = db.session.execute(query).scalars().all()
         cmap = _client_pubids(i for t in rows for i in _task_client_ids(t))
-        return [_task_core_dto(t, cmap) for t in rows]
+        return self._scope_rows(project, [_task_core_dto(t, cmap) for t in rows],
+                                client_scope)
 
-    def list_tasks_page(self, slug: str, flt: dict) -> ListPage:
+    def list_tasks_page(self, slug: str, flt: dict, *,
+                        client_scope: str | None = None) -> ListPage:
         """Same filtering/ordering/paging as ``list_tasks``, plus a count
         (ignoring limit/offset) for the ``X-Total-Count`` truncation header —
         one extra COUNT query over the same filtered select, never a
@@ -1438,7 +1485,7 @@ class PostgresBackend:
         subquery below stays a plain count and does NOT get the eager-load
         options, which only apply to the row-fetching query."""
         project = self._project(slug)
-        base = self._task_query(project, flt)
+        base = self._task_query(project, flt, client_scope)
         total = db.session.scalar(
             sa.select(sa.func.count()).select_from(base.subquery())
         )
@@ -1449,7 +1496,8 @@ class PostgresBackend:
         )
         rows = db.session.execute(query).scalars().all()
         cmap = _client_pubids(i for t in rows for i in _task_client_ids(t))
-        return ListPage(items=[_task_core_dto(t, cmap) for t in rows], total=total)
+        return ListPage(items=self._scope_rows(
+            project, [_task_core_dto(t, cmap) for t in rows], client_scope), total=total)
 
     def iter_tasks(self, slug: str):
         """Single O(n) keyset pass over every task (``id > last``). Eager-loads
@@ -1536,9 +1584,22 @@ class PostgresBackend:
             db.session.commit()
         return dto
 
-    def get_task(self, slug: str, ident: str) -> TaskDTO:
+    def get_task(self, slug: str, ident: str, *, client_scope: str | None = None) -> TaskDTO:
         project = self._project(slug)
-        return _task_dto(self._task(project.id, ident))
+        task = self._task(project.id, ident)
+        if client_scope is None:
+            return _task_dto(task)
+        self._check_task_scope(task, ident, client_scope)
+        return self._scope_rows(project, [_task_dto(task)], client_scope)[0]
+
+    @staticmethod
+    def _check_task_scope(task: Task, ident: str, client_scope: str | None) -> None:
+        """ACCESS-6: a task outside ``client_scope`` is the SAME missing-task
+        NotFound ``_task`` raises for ``ident`` (no existence oracle). Decided
+        from the client ids alone, BEFORE notes/commits are loaded, so an
+        out-of-scope 404 does no more work than a missing one (security P2-1)."""
+        if not CL.in_scope(_task_clients(task)[1], client_scope):
+            raise NotFound(f"Task '{ident}' not found.")
 
     def update_task(self, slug: str, ident: str, patch: dict,
                     expected_version: str | None, *, agent: str | None = None,
@@ -1988,9 +2049,12 @@ class PostgresBackend:
         db.session.commit()
         return dto
 
-    def list_task_notes(self, slug: str, ident: str) -> list[NoteDTO]:
+    def list_task_notes(self, slug: str, ident: str, *,
+                        client_scope: str | None = None) -> list[NoteDTO]:
         project = self._project(slug)
         task = self._task(project.id, ident)
+        if client_scope is not None:
+            self._check_task_scope(task, ident, client_scope)
         return [_note_dto(n) for n in task.notes]
 
     def append_task_note(self, slug: str, ident: str, data: dict) -> NoteDTO:
@@ -2154,9 +2218,17 @@ class PostgresBackend:
         db.session.commit()
         return removed
 
-    def list_relations(self, slug: str, ident: str) -> list[dict]:
+    def list_relations(self, slug: str, ident: str, *,
+                       client_scope: str | None = None) -> list[dict]:
         project = self._project(slug)
         task = self._task(project.id, ident)
+        if client_scope is not None:
+            self._check_task_scope(task, ident, client_scope)
+
+        def hidden(other: Task) -> bool:
+            # ACCESS-6: an edge is listed only when its OTHER end is in scope.
+            return client_scope is not None and not CL.in_scope(
+                _task_clients(other)[1], client_scope)
         out: list[dict] = []
         # Outgoing: this task is the source; the OTHER task is the destination.
         outgoing = db.session.execute(
@@ -2164,6 +2236,8 @@ class PostgresBackend:
             .order_by(TaskRelation.created_at)
         ).scalars().all()
         for rel in outgoing:
+            if hidden(rel.dst_task):
+                continue
             out.append({
                 "direction": "outgoing",
                 "kind": rel.kind.value,
@@ -2176,6 +2250,8 @@ class PostgresBackend:
             .order_by(TaskRelation.created_at)
         ).scalars().all()
         for rel in incoming:
+            if hidden(rel.src_task):
+                continue
             out.append({
                 "direction": "incoming",
                 "kind": rel.kind.value,
@@ -2919,8 +2995,9 @@ class PostgresBackend:
         ).scalars().all()
         return [_status_interval_dto(r) for r in rows]
 
-    def list_task_status_intervals(self, slug: str,
-                                   task_pubid: str) -> list[StatusIntervalDTO]:
+    def list_task_status_intervals(self, slug: str, task_pubid: str, *,
+                                   client_scope: str | None = None
+                                   ) -> list[StatusIntervalDTO]:
         project = self._project(slug)
         # The DynamoDB key layer accepts only a canonical uuid; anything else
         # has no history there, so it has none here either (and a non-uuid
@@ -2933,7 +3010,19 @@ class PostgresBackend:
                 StatusInterval.task_public_id == task_pubid,
             ).order_by(StatusInterval.entered_at, StatusInterval.task_version)
         ).scalars().all()
-        return [_status_interval_dto(r) for r in rows]
+        dtos = [_status_interval_dto(r) for r in rows]
+        if client_scope is None:
+            return dtos
+        # ACCESS-6 (architecture P1-1): confine by the task itself, so a caller
+        # holding only a pubid never gets another client's timeline. A task
+        # that is gone (deleted, history kept) is never shown to a client.
+        self._check_task_scope(self._task(project.id, task_pubid),
+                               task_pubid, client_scope)
+        # ACCESS-6: the epic a task left a status under is shown to a scoped
+        # reader only if that epic is in its scope now (the task-row rule).
+        visible = self._visible_epic_keys(project, client_scope)
+        return [d if CL.scoped_epic_key(d.epic_key, visible, client_scope) == d.epic_key
+                else dataclasses.replace(d, epic_key=None) for d in dtos]
 
     def list_decisions(self, slug: str) -> list[DecisionDTO]:
         project = self._project(slug)

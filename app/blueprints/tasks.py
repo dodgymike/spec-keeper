@@ -18,6 +18,7 @@ from ..helpers import (
     caller_has_project_billing,
     caller_is_client,
     caller_may_override_task_owner,
+    client_read_scope,
     current_identity,
     etag_headers,
     expected_version_from_request,
@@ -111,14 +112,19 @@ class TasksCollection(MethodView):
 
         List rows OMIT ``notes`` and ``commits`` (see ``TaskListOut``); fetch
         ``GET /api/v1/projects/{slug}/tasks/{ident}`` for a task's full notes
-        and commits."""
+        and commits.
+
+        A client-role caller (ACCESS-6) sees only tasks whose effective client
+        is its own, filtered before pagination; ``client`` narrows within that
+        and never widens it."""
         require_project_perm(slug, "read")
         # Over-fetch by one so has_more is derived from whether the extra row
         # came back, never a second count/scan. A NEW dict — args is not
         # mutated in place (list_page_response below re-reads its own limit).
         over_fetch = dict(args)
         over_fetch["limit"] = args["limit"] + 1
-        page = current_app.storage.list_tasks_page(slug, over_fetch)
+        page = current_app.storage.list_tasks_page(
+            slug, over_fetch, client_scope=client_read_scope(slug))
         return list_page_response(_TASK_LIST_OUT_MANY, page.items, args, total=page.total)
 
     @blp.arguments(TaskIn)
@@ -175,7 +181,8 @@ class TaskItem(MethodView):
     def get(self, slug, ident):
         """Get a task by key or public_id. Returns an ETag for optimistic locking."""
         require_project_perm(slug, "read")
-        task = current_app.storage.get_task(slug, ident)
+        task = current_app.storage.get_task(
+            slug, ident, client_scope=client_read_scope(slug))
         return task, 200, etag_headers(task)
 
     @blp.arguments(TaskPatch)
@@ -543,7 +550,8 @@ class TaskNotes(MethodView):
     def get(self, slug, ident):
         """List a task's notes, oldest first."""
         require_project_perm(slug, "read")
-        return current_app.storage.list_task_notes(slug, ident)
+        return current_app.storage.list_task_notes(
+            slug, ident, client_scope=client_read_scope(slug))
 
     @blp.arguments(NoteIn)
     @blp.response(201, NoteOut)
@@ -608,10 +616,11 @@ class TaskStatusHistory(MethodView):
         # task that never existed: no existence oracle. History is always read
         # by the RESOLVED public id, never by ``ident``, so a key reused by a
         # new task cannot surface the old task's history.
-        task = current_app.storage.get_task(slug, ident)
+        scope = client_read_scope(slug)  # ACCESS-6: confined inside get_task
+        task = current_app.storage.get_task(slug, ident, client_scope=scope)
         start, end = flt.get("start"), flt.get("end")
         rows = [iv for iv in current_app.storage.list_task_status_intervals(
-                    slug, task.public_id)
+                    slug, task.public_id, client_scope=scope)
                 if (start is None or iv.left_at >= start)
                 and (end is None or iv.entered_at <= end)]
         offset, limit = flt["offset"], flt["limit"]
@@ -632,7 +641,8 @@ class TaskRelations(MethodView):
     def get(self, slug, ident):
         """List every edge touching this task (outgoing + incoming)."""
         require_project_perm(slug, "read")
-        return current_app.storage.list_relations(slug, ident)
+        return current_app.storage.list_relations(
+            slug, ident, client_scope=client_read_scope(slug))
 
     @blp.arguments(RelationIn)
     @blp.response(201, MessageOut)
