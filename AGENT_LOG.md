@@ -11687,3 +11687,66 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
 - the `deleted_tasks` / `TGONE#` backfill for pre-deploy deletes
 
 **Branch.** `deploy/wave-22-a3b0b89`, worktree `/mnt/sdb4/mike/mike/source/deploy-w22/wt`, base `main` @ `a3b0b89`.
+
+## 2026-11-21 — deploy-coordinator: production wave 23 (Boards wave 16) — `main` @ `6ff4a9f` → SPA only
+
+**Authorisation.** Explicit user instruction (a deploy at the end of each Boards wave), relayed by the
+orchestrator. Scope: the SPA only. No `terraform apply` was run.
+
+**What shipped (`a3b0b89..6ff4a9f3457e3df0ffbdc949549ca2dbeb05f155`).**
+- BILLING-6 (`f4b2a957`), in the SPA: the reports page at `/reports` and `/projects/:slug/reports`, a "Reports" nav
+  entry for every signed-in user, and a "Reports" link on the project page.
+- The wave 22 record.
+
+**Scope check.** `git diff a3b0b89..6ff4a9f -- app/ infra/ migrations/ requirements*` is **empty**. The diff touches
+only `ui/`, `AGENT_LOG.md` and `DECISIONS.md`. There is no Lambda, Terraform, table, GSI or migration action.
+
+**Pre-state.** api `tY6uAq0xcQh4/Jh49LvUVcGyaekcPmMlHn3SPlW+xfo=` (wave 22, 11:26:12Z); live SPA `index-B0c10mfx.js` +
+`index-BZO5hGdT.css`, live `index.html` ETag `9a3b99b2…`.
+
+**Terraform (read-only).** `scripts/build_lambda.sh` built a zip locally (not uploaded) whose SHA-256 is
+`tY6uAq0x…`, equal to the deployed `CodeSha256`. `terraform plan -detailed-exitcode` (full, against that zip) returned
+2 with `1 to add, 2 to change, 0 to destroy`:
+- the app Lambda shows **only** the cosmetic `filename` path (deploy-w22 → deploy-w23); `source_code_hash` is
+  unchanged, so there is **no drift on the app Lambda**;
+- the known reaper drift `DISABLED -> ENABLED` and `aws_cognito_user_group.clients` `+ create`, both excluded as before.
+No apply was run, so the plan is unchanged after the deploy.
+
+**SPA.**
+- `.env.production` (gitignored) copied from the main checkout, `npm ci`, vitest **683/683** (34 files), `npm run build`.
+- Output: `index-4S7iJfNr.js` (416,143 bytes, md5 `40a309f7…`) and `index-BXAriEJw.css` (95,054 bytes, md5
+  `a4bb47de…`). The `index.html` diff against the live one is the two asset references only (md5 `f9bc1624…`).
+- Upload to `spec-server-dev-ui-6yj1xt`: JS and CSS first (`public,max-age=31536000,immutable`; S3 ETags equal the
+  local md5), then `index.html` (`public,max-age=0,must-revalidate`, `text/html;charset=utf-8`). No deletes; the
+  previous `index-B0c10mfx.js` still returns 200.
+- CloudFront `E6FJO53ANOBX0` invalidation `IC8ESULOZ8OYWO0SRVBFIYQLH1` (`/`, `/index.html`): **Completed**.
+- Served: `spec.elasticninja.com` and the raw distribution hostname both serve `index-4S7iJfNr.js` on `/`, `/reports`,
+  `/projects/x/reports`, `/projects/x/rates`, `/time` and `/boards` (all 200). The served JS is byte-identical to the
+  build on both hosts and contains `"/reports"` and `"/projects/:slug/reports"`. CSP and HSTS are unchanged from
+  before the deploy and identical on both hosts.
+- **Rollback, if needed:** put back an `index.html` referencing `index-B0c10mfx.js` + `index-BZO5hGdT.css` (both still
+  in the bucket), then invalidate `/` and `/index.html`.
+
+**SEC-DEPLOY-SMOKE (`https://api.spec.elasticninja.com`):** `/readyz` **200**; `/openapi.json` **200**, valid JSON, 77
+paths; `/api/v1/projects` with no token **401**; with an agent token **200**. No 5xx.
+
+**CloudWatch** on `spec-server-dev-api` since 12:18Z: **0** events matching each of `ERROR`, `Traceback`,
+`Task timed out`, ` 500 `, ` 503 `, `WARNING`, `RuntimeError`; `AWS/Lambda Errors` sum **0**. The api is still
+`tY6uAq0x…` (LastModified 11:26:12Z).
+
+**Data.** No production data was written. The direct AWS calls were read-only apart from the S3 uploads and the
+invalidation. Cloudflare was not touched.
+
+**Lease.** `deploy:prod` **fence 45**. Wave 22's fence 44 was already `released` beforehand. Acquired at 12:18:19Z as
+`deploy-coordinator`, TTL 1800 granted. The heartbeat (renew every 540 s) ran under `setsid`. Released after this
+record.
+
+**Credential deviation (previously authorised, see 2026-08-15):** there is no `spec-server-infra` profile on this box,
+so the ambient default credentials were used, checked against `$AWS_ACCOUNT_ID` in `.env` before any mutation.
+
+**Still open (unchanged from wave 22):** `REPORT_RATELIMIT_*` Terraform wiring; `scripts/backfill_humans.py --apply`
+(while `spec-humans` has 0 members, staff report views, which this page now surfaces, are unreachable in production);
+the reaper enable decision; `spec-clients` (`aece19bb`); scheduling `flask reap-timers` (`36240253`); the
+`deleted_tasks` / `TGONE#` backfill.
+
+**Branch.** `deploy/wave-23-6ff4a9f`, worktree `/mnt/sdb4/mike/mike/source/deploy-w23/wt`, base `main` @ `6ff4a9f`.
