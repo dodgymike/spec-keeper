@@ -11841,3 +11841,58 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
   - The task itself: a note recording the contract, posted by spec-keeper.
   - The HTTP surface ships in TELEM-2, and its `AGENTS_API.md` recipe is recorded there.
 - **Verify.** Docs only, no test run. `scripts/worktree_preflight.sh` exits 0 and the redaction guard is CLEAN.
+
+## 2026-11-21 — feature-runner — TELEM-3: model price table, run pricing and the agent-run reaper (22b3d6ce)
+
+- **Task.** TELEM-3 `22b3d6ce-45a8-43d3-9b7d-79c56208d559`: "Effective-dated model prices price tokens in minor
+  units; unfinished runs are closed after a TTL with source reaped." The brief adds H-P4 server pricing: cost is money
+  (`x-money`), kept out of idempotency bodies and gated on billing.
+  - Branch `agent/telem-3-model-prices-22b3d6ce`, stacked on TELEM-2 at `aba09ca`, which merged `main@082c22f`.
+    TELEM-2 must land first.
+- **Reserved.** Namespace `migration`, value **15**, from `POST /reservations`, giving revision `o15modelprices`
+  (`down_revision o13agentruns`). Value 14 belongs to another lane, which must re-chain when it lands.
+- **Surface.**
+  - Route: `GET /api/v1/projects/{slug}/model-prices`, billing only through `guard_money_blueprint`. Paged with
+    `price_class`/`limit`/`offset`. `currency`, `per_mtok_minor` and `per_request_minor` are `x-money` on
+    `ModelPriceOut`.
+  - No write route: CLI `flask model-prices-add FILE --by NAME`, plus `flask reap-agent-runs [SLUG] [--ttl-hours 12]
+    [--limit 500]`.
+  - Shared code: `app/storage/model_prices.py` and `billing.price_agent_run`.
+  - Storage methods `create_model_price`, `list_model_prices`, `model_price_at` and `reap_agent_runs` on both
+    backends: Postgres table `model_prices`; DynamoDB `PK=PRICES, SK=MPRICE#…`.
+  - Decision recorded: `DECISIONS.md`, "2026-11-21 — TELEM-3 …".
+- **Tests.**
+  - The full suite ran on `5f05673`, one backend per container, with its own Postgres database and its own DynamoDB
+    Local (`-inMemory -sharedDb`, 127.0.0.1:8731). `/tmp` was an exec tmpfs, `.git` was mounted read-only, and
+    containers ran with `--rm`.
+    - `TEST_BACKENDS=postgres`: **2377 passed, 214 skipped, 0 failed**.
+    - `TEST_BACKENDS=dynamodb`: **2455 passed, 136 skipped, 0 failed**.
+  - New file `tests/test_run_pricing.py`: 33 passed and 2 skipped across both backends. The skips are a
+    DynamoDB-only reconciliation test and a throttle test.
+- **Gates.** reviewer, security, data-reviewer, reliability-reviewer and performance-reviewer ran concurrently.
+  - On `dc329f4`:
+    - reviewer, security and performance-reviewer: APPROVED, with P2s.
+    - data-reviewer: CHANGES-REQUESTED. P1: the two backends picked different runs when `--limit` stopped a sweep.
+      Also a vacuous Postgres race test.
+    - reliability-reviewer: CHANGES-REQUESTED. A throttled DynamoDB close was swallowed as "a racer won", so the
+      CLI exited 0. Also the non-atomic `model-prices-add` was undocumented.
+  - On `5f05673`: all five APPROVED.
+    - Postgres candidates are now in `(last_received_at, run_id)` order on both backends.
+    - A throttled close is now a 503.
+    - The race test is now a real SKIP LOCKED test.
+    - Postgres status filters are now literals. performance-reviewer measured the partial index used under a forced
+      generic plan: 43.7 ms against 220 ms before.
+  - Nits left as recorded:
+    - the `reap_agent_runs` docstring still says "in run-id order";
+    - an empty cancellation-reason list fails closed, and that deserves a comment.
+- **Follow-ups.**
+  - `1fc6bd4e`: bound the reaper's DynamoDB reads by `--limit`, schedule the reaper, add a deadline.
+  - A PriceBook note on CCPLUGIN-13 (`a46566c4`): bulk pricing must load the price table once.
+  - `copy_backend` notes on `11847dc6`.
+- **Consumer surface.**
+  - `AGENTS_API.md`, under the pre-existing "### Rates (billing only)": added "#### Model prices (billing only,
+    read-only)".
+  - `AGENTS_API.md`, under the pre-existing "### Report agent-run telemetry (agent-run v1)": added the bullet "**The
+    reaper.** …".
+  - `README.md`, the pre-existing "## What's included": added the bullet "**Agent-run reaper and model prices**
+    (TELEM-3)". The CLI is also listed in the table row "App factory + CLI".
