@@ -832,6 +832,38 @@ def caller_has_project_billing(slug: str, perm: str = _PERM_READ) -> bool:
     return member_has_billing(membership)
 
 
+def require_agent_writer(slug: str) -> str:
+    """TELEM-2: the ONE writer gate of agent-run telemetry (``caller_is_agent``;
+    DECISIONS.md, TELEM-1 "Who writes"). Returns the run owner: the VERIFIED
+    token's ``sub``, never a body field. In this order:
+
+    1. auth-open local mode (no Cognito, no API_KEYS): allowed, owner ``local``;
+    2. ``require_project_perm(slug, "write")`` (its 401/403/404; a client token
+       already got the confinement 404, no ``agent-runs`` route being allowed);
+    3. shared ``API_KEYS`` mode (issuer unset, keys set): 403 even with a valid
+       key -- no per-principal identity to own a run;
+    4. a ``spec-humans`` caller: 403;
+    5. anything else verified is an agent (neither human nor client).
+
+    The rule is NEGATIVE (a recorded deviation from BOARDS_DEEPDIVE §9 item 10;
+    positive marker: follow-up 9e76b046). Keep it in this one function."""
+    from .storage.agent_runs import LOCAL_OWNER
+    cfg = current_app.config
+    if _auth_is_open(cfg):
+        return LOCAL_OWNER
+    require_project_perm(slug, _PERM_WRITE)
+    if not cfg.get("COGNITO_ISSUER"):
+        abort(403, message="Agent-run telemetry needs a per-principal Cognito identity.")
+    if caller_is_human():
+        abort(403, message="Only agents write agent-run telemetry.")
+    if caller_is_client():  # unreachable: confinement 404s first. Fail closed.
+        _client_not_found()
+    sub = (current_identity() or {}).get("sub")
+    if not sub:
+        abort(401, message="Missing verified identity.")
+    return str(sub)
+
+
 def require_project_billing(slug: str, perm: str = _PERM_READ) -> None:
     """Route gate for every money, rate and time-entry route (ACCESS-4/ACCESS-11).
 
