@@ -176,3 +176,30 @@ def effective_client_id(task_override: str | None, epic_override: str | None,
     would otherwise rewrite every task). Callers pass the epic override only for an
     epic in the task's OWN project."""
     return task_override or epic_override or project_override or None
+
+
+# --------------------------------------------------------------------------- #
+# ACCESS-6: client-scoped reads (BOARDS_DEEPDIVE §6.2-6.3, H2/H3).
+# --------------------------------------------------------------------------- #
+# A read with ``client_scope=<client public_id>`` (the server's own value,
+# ``helpers.client_read_scope``; never ``?client=``) returns only what that
+# client may see, decided inside each adapter before pagination:
+#   * a task or epic is visible iff its EFFECTIVE client equals the scope;
+#   * anything out of scope answers exactly like a missing one (same NotFound
+#     message, built from the caller's own ident), so it is no existence oracle;
+#   * a visible task under an epic the client cannot see appears ungrouped
+#     (``epic_key`` None), and filtering by such an epic is the missing-epic 404;
+#   * a relation is listed only when its OTHER end is visible too.
+# ``client_scope=None`` (every non-client caller) changes nothing.
+def in_scope(effective: str | None, scope: str | None) -> bool:
+    """True when ``scope`` is None (unconfined) or the effective client equals
+    it. An entity with NO effective client is never in a client's scope."""
+    return scope is None or (effective is not None and effective == scope)
+
+
+def scoped_epic_key(epic_key: str | None, visible_epics, scope: str | None):
+    """The ``epic_key`` a scoped reader is shown: None for an epic outside the
+    scope (the task appears ungrouped), else unchanged."""
+    if scope is None or epic_key is None or epic_key in visible_epics:
+        return epic_key
+    return None
