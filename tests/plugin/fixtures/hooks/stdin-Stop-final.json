@@ -1,0 +1,15 @@
+{
+  "background_tasks": [],
+  "cwd": "/fixture/project",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "Stop",
+  "last_assistant_message": "<synthetic>",
+  "permission_mode": "default",
+  "prompt_id": "00000000-0000-4000-8000-0000000000b2",
+  "session_crons": [],
+  "session_id": "00000000-0000-4000-8000-00000000a001",
+  "stop_hook_active": false,
+  "transcript_path": "/fixture/.claude/projects/-fixture-project/00000000-0000-4000-8000-00000000a001.jsonl"
+}

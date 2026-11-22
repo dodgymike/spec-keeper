@@ -181,6 +181,14 @@ same HA-7 guards) plus, for preview/redeem, the single-use-token semantics descr
   task modal, and **My time** (`/time`) to review, edit and delete your entries (everyone's, with
   billing). Accounts that don't track time (agents, or people not yet marked) see none of it. See
   `ui/README.md` → "Time tracking: the timer pill and My time".
+- **Claude Code plugin** (CCPLUGIN, in progress). This repo is the `spec-server` marketplace
+  (`.claude-plugin/marketplace.json`) and `plugins/spec-keeper/` is the plugin. It is silent in any project without a
+  tracked `.claude/speckeeper.json` (`{"project", "api"}`). Today its hooks export the session id and best-effort-guard its token cache, credentials file and approved-origins file (Cognito agent auth with origin pinning, CCPLUGIN-6), its `speckeeper` CLI wraps the task verbs (CCPLUGIN-7), and its binder ties each session or subagent to the task the API call named (CCPLUGIN-8); bump its version
+  with `scripts/plugin_release.py`. Its library, `plugins/spec-keeper/lib/speckeeper/`, is Python stdlib only: `transcript.py` parses Claude Code session
+  transcripts incrementally into per-model token usage (deduped by `message.id`), human-prompt counts, errors and
+  active time. `redact.py` holds the shared, versioned redaction, hashing and gzip+base64url blob rules (fail closed
+  without the `.env` denylist). The server imports that same file as `app/telemetry_redact.py`, and
+  `scripts/build_lambda.sh` ships it. See `plugins/spec-keeper/README.md`.
 - **Alembic migrations**, **OpenAPI 3** + Swagger UI, **Docker** compose, and a **scheduled daily
   backup** (`scripts/backup.sh` via a launchd LaunchAgent).
 
@@ -304,6 +312,9 @@ that `TEST_DATABASE_URL` is not optional: unset, `tests/conftest.py` defaults to
 already creates a unique `spec-test-<uuid>` table per session — but it runs `-sharedDb`, so take
 your own port as well if several agents run at once. See CLAUDE.md → "Commands" for the canonical
 convention.
+
+The Claude Code plugin library tests (`tests/plugin/`) need no database or network. See
+`plugins/spec-keeper/README.md` → "Tests" for the one-line container command.
 
 On boot the container runs `alembic upgrade head` (adopting a legacy `create_all` database by
 stamping it first); the test suite builds its schema directly from the models.
