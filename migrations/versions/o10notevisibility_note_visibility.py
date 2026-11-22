@@ -1,12 +1,17 @@
 """Add visibility to task_notes and epic_notes (ACCESS-7, task 79d91fd4)
 
 Revision ID: o10notevisibility
-Revises: n9deletedtasks
+Revises: p12sprints
 Create Date: 2026-11-21
 
 Migration number reserved via the Spec Server (``POST /reservations``, namespace
 ``migration``, value 10) for task 79d91fd4-f6b6-4c63-a64c-e698784f8a6a. The
 number came from the server, not from reading the max and adding one.
+
+Re-chained (portal API lane, 2026-11-22) from ``n9deletedtasks`` onto
+``p12sprints``, the single head after TELEM (o13, o15) and the SPRINT stack
+(o11, p12) landed after n9, so the chain stays linear: n9 -> o13 -> o15 -> o11
+-> p12 -> o10 -> p14 -> q16 -> r17. Schema unchanged; only the parent moved.
 
 SCHEMA ONLY. Each note gains ``visibility``: ``internal`` (staff and agents
 only) or ``client`` (also shown to a client who can see the task or epic). NOT
@@ -25,9 +30,9 @@ Additive: ROLLBACK IS THE PREVIOUS IMAGE WITH THE COLUMNS LEFT IN PLACE. Old
 code never names them, and the server default fills them for notes the old code
 writes (internal). The previous image's entrypoint runs ``alembic upgrade
 head`` and cannot find ``o10notevisibility``, so before rolling the Postgres
-server back run ``alembic stamp n9deletedtasks`` FROM THE NEW IMAGE, before the
+server back run ``alembic stamp p12sprints`` FROM THE NEW IMAGE, before the
 swap (the old image cannot resolve ``o10notevisibility``; from it use ``alembic
-stamp --purge n9deletedtasks``). The columns stay. Before rolling forward again
+stamp --purge p12sprints``). The columns stay. Before rolling forward again
 run ``alembic stamp o10notevisibility`` (``add_column`` is not idempotent).
 
 ``downgrade()`` drops the columns, which LOSES which notes were client-visible:
@@ -38,7 +43,7 @@ from alembic import op
 import sqlalchemy as sa
 
 revision = "o10notevisibility"
-down_revision = "n9deletedtasks"
+down_revision = "p12sprints"
 branch_labels = None
 depends_on = None
 
