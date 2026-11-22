@@ -11793,53 +11793,6 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
   "**Client** (CLIENT-8, read-only)", after the "Reports" bullet. The modal paragraph's field list now includes "the
   client (see "Client" above)".
 
-## 2026-11-21 — feature-runner: SPRINT-3 sprint entity storage (task 7a83b52d-b017-4e12-82f8-865e9e1046e8)
-
-- **Branch** `agent/sprint-3-sprints-7a83b52d`, worktree `/mnt/sdb4/claude-tmp/worktrees/sprint-3`, STACKED on
-  SPRINT-2 (land SPRINT-2 first). Commits d734809 (feature), 62902bb + 35c58ff (gate fixes), b1cf9d4 (merge of the
-  SPRINT-2 branch incl. main@082c22f). Code only.
-- **Reserved.** namespace `migration`, value **12** → revision `p12sprints`, down `o11milestones`.
-- **Surface.** `sprints` table + `models.Sprint` (partial unique indexes `uq_sprints_one_active`,
-  `uq_sprints_one_backlog`); DynamoDB `SPRINT#<key>` + `SPACTIVE` guard; `SprintDTO`; contract "sprints (SPRINT-3)";
-  `create_sprint`, `ensure_backlog_sprint`, `get_sprint`, `list_sprints`, `update_sprint`, `start_sprint`,
-  `cancel_sprint`; `sprints.SprintConflict` codes; milestone close refused with `milestone_has_open_sprints`
-  (atomic: FOR SHARE/FOR UPDATE; DynamoDB `sprint_epoch`). Human decisions H-S1..H-S11 = A (SPRINT-0, 2026-11-21).
-- **Gates (all spawned, all re-verified the final edit):** reviewer CHANGES-REQUESTED (P1 DynamoDB start race) →
-  APPROVE on 62902bb (process hold for two uncommitted hunks) → APPROVE on 35c58ff; security APPROVE on d734809 and
-  on d734809..35c58ff; data-reviewer CHANGES-REQUESTED (P1-1, P1-2 parity) → APPROVE on 62902bb → APPROVE on 35c58ff;
-  reliability-reviewer CHANGES-REQUESTED (same P1, weak race test) → APPROVE on 62902bb (mutation-tested), final
-  hunks re-verified by data-reviewer on its behalf.
-- **Tests.** `tests/test_sprints_parity.py` passes on both backends (races: start, same-sprint start, backlog,
-  close-vs-create; deterministic DynamoDB interleaves on a PRIVATE adapter instance; migration up/down/up). Full
-  suite on the final commit: recorded in the task's completion note.
-- **Consumer surface.** `AGENTS_API.md`: new subsection "Sprints — versioned, one active per project (storage only;
-  routes arrive with SPRINT-4)" directly after the SPRINT-2 "Milestones" subsection, beside the pre-existing
-  "Projects and epics" subsection; its first bullet lists the fields.
-- **Notes posted** on SPRINT-4, SPRINT-5, SPRINT-9, SPRINT-15 (gate carry-overs).
-## 2026-11-21 — feature-runner: SPRINT-2 milestone entity storage on both backends (task 2ab8d730-9ece-4ec5-96db-8601d02c212d)
-
-- **Branch** `agent/sprint-2-milestones-2ab8d730`, worktree `/mnt/sdb4/claude-tmp/worktrees/sprint-2`. Commits 0cfb244
-  (feature), 375a22f + 68a87d1 (gate fixes), merges of `main` (1e817ff, b610f35; merged, never rebased). Code only.
-- **Reserved.** namespace `migration`, value **11** (`POST /reservations` by spec-keeper) → revision `o11milestones`,
-  down `n9deletedtasks`. Value 10 is `o10notevisibility` on the unmerged access-7 branch, also on `n9deletedtasks`:
-  whichever lands second re-points its `down_revision` (task a6696fd8; the single-head test enforces it).
-- **Surface.** `milestones` table + `models.Milestone`; DynamoDB `PK=P#<slug>, SK=MILESTONE#<key>` (no GSI, no
-  Terraform); `MilestoneDTO`; contract block "milestones (SPRINT-2)" in `app/storage/base.py`; `create_milestone`,
-  `get_milestone`, `list_milestones`, `update_milestone` (If-Match → 412, version bump) on both adapters; shared
-  rules `app/storage/milestones.py`. No delete, no route (SPRINT-4).
-- **Gates (all spawned, all re-verified the final edit):** reviewer CHANGES-REQUESTED (P1 slug parity) → APPROVE on
-  68a87d1; security CHANGES-REQUESTED (P1 trailing-newline regex) → APPROVE on 375a22f, final edit re-verified;
-  data-reviewer CHANGES-REQUESTED (same P1) → APPROVE on 375a22f and on 68a87d1; reliability-reviewer
-  CHANGES-REQUESTED (F1 Postgres FOR UPDATE without populate_existing: a lost update, reproduced; F2) → APPROVE on
-  375a22f, final edit re-verified (by data-reviewer on its behalf).
-- **Tests.** `tests/test_milestones_parity.py` 114 passed, 3 skipped on both backends (incl. create/If-Match races, a
-  stale-identity-map 412 test shown red without the fix, Alembic up/down/up vs models). Full suite on the final
-  commit: recorded in the task's completion note.
-- **Consumer surface.** `AGENTS_API.md`, next to the pre-existing "Projects and epics — no version, `If-Match` ignored"
-  subsection: new subsection "Milestones — versioned, unlike epics (storage only; routes arrive with SPRINT-4)", whose
-  first bullet lists the fields. (A storage task: no route, so the section says plainly nothing is callable yet.)
-- **Notes posted** on SPRINT-4 (actors from identity, auth, unknown=RAISE, bounded If-Match, paging) and SPRINT-15
-  (export/copy omit milestones until then).
 ## 2026-11-21 — feature-runner: ACCESS-8 role invites (bc87961f-85ff-4e30-b5cd-9cbe5d667b48), with 877aa0fd and 2e09b554 folded in
 
 **Task.** Invites carry a role (`staff`, `manager` or `client`), projects and a client. Approval applies the group,
@@ -11948,6 +11901,53 @@ admins (ACCESS-10).**" sits in the same list.
 
 **Follow-ups filed.** 41b6361d-44aa-4461-a515-661182a5209b (P2: a caller's-own-memberships endpoint to replace the
 per-project probe), 5c4f7871-8f96-4768-ad6f-6346e176d88d (P3: UI polish from the gates).
+## 2026-11-21 — feature-runner: SPRINT-3 sprint entity storage (task 7a83b52d-b017-4e12-82f8-865e9e1046e8)
+
+- **Branch** `agent/sprint-3-sprints-7a83b52d`, worktree `/mnt/sdb4/claude-tmp/worktrees/sprint-3`, STACKED on
+  SPRINT-2 (land SPRINT-2 first). Commits d734809 (feature), 62902bb + 35c58ff (gate fixes), b1cf9d4 (merge of the
+  SPRINT-2 branch incl. main@082c22f). Code only.
+- **Reserved.** namespace `migration`, value **12** → revision `p12sprints`, down `o11milestones`.
+- **Surface.** `sprints` table + `models.Sprint` (partial unique indexes `uq_sprints_one_active`,
+  `uq_sprints_one_backlog`); DynamoDB `SPRINT#<key>` + `SPACTIVE` guard; `SprintDTO`; contract "sprints (SPRINT-3)";
+  `create_sprint`, `ensure_backlog_sprint`, `get_sprint`, `list_sprints`, `update_sprint`, `start_sprint`,
+  `cancel_sprint`; `sprints.SprintConflict` codes; milestone close refused with `milestone_has_open_sprints`
+  (atomic: FOR SHARE/FOR UPDATE; DynamoDB `sprint_epoch`). Human decisions H-S1..H-S11 = A (SPRINT-0, 2026-11-21).
+- **Gates (all spawned, all re-verified the final edit):** reviewer CHANGES-REQUESTED (P1 DynamoDB start race) →
+  APPROVE on 62902bb (process hold for two uncommitted hunks) → APPROVE on 35c58ff; security APPROVE on d734809 and
+  on d734809..35c58ff; data-reviewer CHANGES-REQUESTED (P1-1, P1-2 parity) → APPROVE on 62902bb → APPROVE on 35c58ff;
+  reliability-reviewer CHANGES-REQUESTED (same P1, weak race test) → APPROVE on 62902bb (mutation-tested), final
+  hunks re-verified by data-reviewer on its behalf.
+- **Tests.** `tests/test_sprints_parity.py` passes on both backends (races: start, same-sprint start, backlog,
+  close-vs-create; deterministic DynamoDB interleaves on a PRIVATE adapter instance; migration up/down/up). Full
+  suite on the final commit: recorded in the task's completion note.
+- **Consumer surface.** `AGENTS_API.md`: new subsection "Sprints — versioned, one active per project (storage only;
+  routes arrive with SPRINT-4)" directly after the SPRINT-2 "Milestones" subsection, beside the pre-existing
+  "Projects and epics" subsection; its first bullet lists the fields.
+- **Notes posted** on SPRINT-4, SPRINT-5, SPRINT-9, SPRINT-15 (gate carry-overs).
+## 2026-11-21 — feature-runner: SPRINT-2 milestone entity storage on both backends (task 2ab8d730-9ece-4ec5-96db-8601d02c212d)
+
+- **Branch** `agent/sprint-2-milestones-2ab8d730`, worktree `/mnt/sdb4/claude-tmp/worktrees/sprint-2`. Commits 0cfb244
+  (feature), 375a22f + 68a87d1 (gate fixes), merges of `main` (1e817ff, b610f35; merged, never rebased). Code only.
+- **Reserved.** namespace `migration`, value **11** (`POST /reservations` by spec-keeper) → revision `o11milestones`,
+  down `n9deletedtasks`. Value 10 is `o10notevisibility` on the unmerged access-7 branch, also on `n9deletedtasks`:
+  whichever lands second re-points its `down_revision` (task a6696fd8; the single-head test enforces it).
+- **Surface.** `milestones` table + `models.Milestone`; DynamoDB `PK=P#<slug>, SK=MILESTONE#<key>` (no GSI, no
+  Terraform); `MilestoneDTO`; contract block "milestones (SPRINT-2)" in `app/storage/base.py`; `create_milestone`,
+  `get_milestone`, `list_milestones`, `update_milestone` (If-Match → 412, version bump) on both adapters; shared
+  rules `app/storage/milestones.py`. No delete, no route (SPRINT-4).
+- **Gates (all spawned, all re-verified the final edit):** reviewer CHANGES-REQUESTED (P1 slug parity) → APPROVE on
+  68a87d1; security CHANGES-REQUESTED (P1 trailing-newline regex) → APPROVE on 375a22f, final edit re-verified;
+  data-reviewer CHANGES-REQUESTED (same P1) → APPROVE on 375a22f and on 68a87d1; reliability-reviewer
+  CHANGES-REQUESTED (F1 Postgres FOR UPDATE without populate_existing: a lost update, reproduced; F2) → APPROVE on
+  375a22f, final edit re-verified (by data-reviewer on its behalf).
+- **Tests.** `tests/test_milestones_parity.py` 114 passed, 3 skipped on both backends (incl. create/If-Match races, a
+  stale-identity-map 412 test shown red without the fix, Alembic up/down/up vs models). Full suite on the final
+  commit: recorded in the task's completion note.
+- **Consumer surface.** `AGENTS_API.md`, next to the pre-existing "Projects and epics — no version, `If-Match` ignored"
+  subsection: new subsection "Milestones — versioned, unlike epics (storage only; routes arrive with SPRINT-4)", whose
+  first bullet lists the fields. (A storage task: no route, so the section says plainly nothing is callable yet.)
+- **Notes posted** on SPRINT-4 (actors from identity, auth, unknown=RAISE, bounded If-Match, paging) and SPRINT-15
+  (export/copy omit milestones until then).
 ## 2026-11-21 — feature-runner: BOARDUI-9 client override editor and `?client=` board filter (c3e06650)
 
 - **Task:** BOARDUI-9 (`c3e06650-1f04-4ebc-9013-6dcf8972fb6d`): a billing holder sets, changes or clears `client_id`
@@ -12429,27 +12429,6 @@ preflight required it; merge, not rebase). Code only: not merged, not deployed. 
 - **Stacking.** Tasks 2-4 were moved (rebased) onto my own task-1 commits after its gate fixes and after the main
   merge; never rebased onto `main` (the merges carry main in). Merge order: 1 → 2 → 3 → 4.
 
-## 2026-11-22 — feature-runner (SPRINT lane): re-chain SPRINT-2/3 migrations onto main's head `o15modelprices`
-
-- **What.** Merged `main` (09d3ee4: TELEM-2 `o13agentruns`, TELEM-3 `o15modelprices`) into
-  `agent/sprint-3-sprints-7a83b52d` (`787ef2e`), then `4dd4952` set `o11milestones.down_revision = "o15modelprices"`
-  (Revises line, rollback stamp `o15modelprices`, re-chain paragraph, DECISIONS SPRINT-2 entry). `p12sprints` still
-  revises `o11`. Chain: n9deletedtasks → o13agentruns → o15modelprices → o11milestones → p12sprints (single head).
-  This supersedes "down `n9deletedtasks`" in the SPRINT-2 entry above.
-- **LANDING ORDER (data-reviewer P1).** The standalone `agent/sprint-2-milestones-2ab8d730` (@17efb2f) still has
-  `o11 → n9deletedtasks` and must NOT be merged on its own any more: it would give `main` two heads. SPRINT-2 lands
-  only through the SPRINT-3 branch. This replaces the earlier "land SPRINT-2 first" instruction.
-- **Tests** (own `spr3-pg` :55613 + `spr3-ddb` :8413 `-inMemory -sharedDb`, per-run DB): single-head + both migration
-  round-trips 3 passed, 2 skipped; full suite on both backends at `4dd4952` **4255 passed, 373 skipped, 0 failed** (53m).
-- **Gates.** reviewer APPROVED. data-reviewer APPROVED (live upgrade from o15 → head, downgrade to n9, re-upgrade and
-  stamp round-trip all exit 0; no alembic_version row at o11/p12 on any running database). P2 follow-ups: a test
-  covering the o15 → head path; o10notevisibility's rollback stamp must change when it is re-pointed; p12 lacks a
-  roll-forward stamp line.
-- **Skipped gates, justified:** security and reliability-reviewer — the change is alembic revision metadata, a
-  docstring and DECISIONS text, with no runtime code, no auth surface and no write path. data-reviewer exercised the
-  only failure mode (upgrade/downgrade order) live.
-- **Consumer surface:** none. A migration parent is not a route, field, parameter, env var or flag. The operator-facing
-  rollback stamp is in the migration docstring itself.
 ## 2026-11-21 — feature-runner: ACCESS-8 addendum, main merged in after the commit (bc87961f)
 
 - `main` moved to `082c22f` (ACCESS-6, client-scoped reads, both adapters) after `0929cae`. Per the lane rule it was
@@ -12555,3 +12534,25 @@ preflight required it; merge, not rebase). Code only: not merged, not deployed. 
 - **main merged again** (`40cce80`, main@109f344: SPRINT-1 advisories), merged, never rebased; clean, no overlap with
   the sprint/milestone code (an app-level after_request hook). The full suite is re-run on the merged tree; the
   result is in the task's completion note.
+
+## 2026-11-22 — feature-runner (SPRINT lane): re-chain SPRINT-2/3 migrations onto main's head `o15modelprices`
+
+- **What.** Merged `main` (09d3ee4: TELEM-2 `o13agentruns`, TELEM-3 `o15modelprices`) into
+  `agent/sprint-3-sprints-7a83b52d` (`787ef2e`), then `4dd4952` set `o11milestones.down_revision = "o15modelprices"`
+  (Revises line, rollback stamp `o15modelprices`, re-chain paragraph, DECISIONS SPRINT-2 entry). `p12sprints` still
+  revises `o11`. Chain: n9deletedtasks → o13agentruns → o15modelprices → o11milestones → p12sprints (single head).
+  This supersedes "down `n9deletedtasks`" in the SPRINT-2 entry above.
+- **LANDING ORDER (data-reviewer P1).** The standalone `agent/sprint-2-milestones-2ab8d730` (@17efb2f) still has
+  `o11 → n9deletedtasks` and must NOT be merged on its own any more: it would give `main` two heads. SPRINT-2 lands
+  only through the SPRINT-3 branch. This replaces the earlier "land SPRINT-2 first" instruction.
+- **Tests** (own `spr3-pg` :55613 + `spr3-ddb` :8413 `-inMemory -sharedDb`, per-run DB): single-head + both migration
+  round-trips 3 passed, 2 skipped; full suite on both backends at `4dd4952` **4255 passed, 373 skipped, 0 failed** (53m).
+- **Gates.** reviewer APPROVED. data-reviewer APPROVED (live upgrade from o15 → head, downgrade to n9, re-upgrade and
+  stamp round-trip all exit 0; no alembic_version row at o11/p12 on any running database). P2 follow-ups: a test
+  covering the o15 → head path; o10notevisibility's rollback stamp must change when it is re-pointed; p12 lacks a
+  roll-forward stamp line.
+- **Skipped gates, justified:** security and reliability-reviewer — the change is alembic revision metadata, a
+  docstring and DECISIONS text, with no runtime code, no auth surface and no write path. data-reviewer exercised the
+  only failure mode (upgrade/downgrade order) live.
+- **Consumer surface:** none. A migration parent is not a route, field, parameter, env var or flag. The operator-facing
+  rollback stamp is in the migration docstring itself.
