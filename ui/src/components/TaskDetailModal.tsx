@@ -14,6 +14,7 @@ import {
   formatTimestamp,
   sortNotesChronologically,
 } from "../lib/taskDetail";
+import { Actor } from "./Actor";
 import { Badge } from "./Badge";
 import "./TaskDetailModal.css";
 
@@ -487,7 +488,7 @@ export function TaskDetailModal({
                   {notes.map((note, index) => (
                     <li className="task-detail__note" key={`${note.created_at}-${index}`}>
                       <p className="task-detail__note-meta">
-                        <span className="task-detail__note-author">{note.author ?? "—"}</span>
+                        <Actor className="task-detail__note-author" verified={note.author} label={note.author_label} />
                         {" · "}
                         <time dateTime={note.created_at}>{formatTimestamp(note.created_at) ?? note.created_at}</time>
                       </p>

@@ -44,7 +44,8 @@ const full: Task = {
   ...row,
   jira_issue_key: "SPEC-7",
   notes: [
-    { author: "reviewer", body: `second ${XSS}`, created_at: "2026-11-14T09:30:00+00:00" },
+    // L8: a gate's note posted by its caller (verified author + the gate's label).
+    { author: "spec-keeper", author_label: "reviewer", body: `second ${XSS}`, created_at: "2026-11-14T09:30:00+00:00" },
     { author: null, body: "first", created_at: "2026-11-14T08:30:00+00:00" },
   ],
   commits: [{ sha: "abc1234def", repo: null, test_summary: "42 passed", created_at: "2026-11-14T09:40:00+00:00" }],
@@ -122,7 +123,10 @@ describe("TaskDetailModal", () => {
     });
     expect(html.indexOf(">first<")).toBeGreaterThan(0);
     expect(html.indexOf(">first<")).toBeLessThan(html.indexOf("second "));
-    expect(html).toContain('task-detail__note-author">—<');
+    expect(html).toContain('task-detail__note-author"><bdi>—</bdi></span>');
+    expect(html).toContain("<bdi>reviewer</bdi>");
+    expect(html).toContain("(via <bdi>spec-keeper</bdi>)");
+    expect(html).toContain('title="Verified poster: spec-keeper. Label &quot;reviewer&quot; is unverified."');
     expect(html).toContain("Notes<span class=\"task-detail__count\"> (2)</span>");
     expect(html).toContain("Relations<span class=\"task-detail__count\"> (1)</span>");
     expect(html).toContain("abc1234def");

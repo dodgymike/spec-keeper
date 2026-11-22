@@ -95,6 +95,26 @@ class NoteDTO:
     author: str | None
     body: str
     created_at: datetime
+    #: ACCESS-7: ``internal`` (default) or ``client`` (``storage.clients``).
+    visibility: str = "internal"
+    #: L8 (ACCESS-7): the ASSERTED author, unverified (``storage.authorship``);
+    #: ``author`` is the verified caller when a token was present.
+    author_label: str | None = None
+    #: PORTAL-2: the client a note was made AS (a portal comment), else ``None``
+    #: (staff notes). Never on a schema.
+    client_id: str | None = None
+
+
+@dataclass(frozen=True)
+class ClientApprovalDTO:
+    """PORTAL-2: one client sign-off on a task (``record_client_approval``)."""
+    public_id: str
+    task_pubid: str
+    client_id: str
+    decision: str  # "approve" | "request_changes"
+    comment: str | None
+    agent_sub: str | None
+    created_at: datetime
 
 
 @dataclass(frozen=True)
@@ -106,6 +126,8 @@ class ProjectNoteDTO:
     author: str | None
     body: str
     created_at: datetime
+    visibility: str = "internal"  # ACCESS-7
+    author_label: str | None = None  # L8 (ACCESS-7), see NoteDTO
 
 
 @dataclass(frozen=True)
@@ -258,6 +280,10 @@ class EventDTO:
     message: str | None
     payload: dict
     created_at: datetime
+    #: L8 (ACCESS-7): the VERIFIED caller's Cognito sub (``storage.authorship``);
+    #: ``agent`` stays the asserted value. Per-person time: the events read
+    #: shows it only to billing holders or the caller themselves.
+    agent_sub: str | None = None
 
 
 @dataclass(frozen=True)
@@ -359,6 +385,33 @@ class ReportTupleDTO:
         """CLIENT-4's cascade, through its ONE implementation (9be0e876)."""
         return _effective_client_id(self.task_client_id, self.epic_client_id,
                                    self.project_client_id)
+
+
+@dataclass(frozen=True)
+class ClientBillingInputsDTO:
+    """PORTAL-3: everything one client's billing summary needs for one project,
+    built by ``app/storage/client_billing.py`` (one implementation for both
+    adapters). H3: only the client's OWN effective work, only AFTER the
+    hand-over, only closed tracked time, never a person.
+
+    ``client``: the client (its currency). ``tasks``: ``{task public_id: (title,
+    epic_key or None)}`` for every existing task whose effective client is the
+    client (``epic_key`` None when its epic is not visible to the client);
+    ``sinces``: ``{task public_id: hand-over time or None}`` for the same keys.
+    ``epics``: ``{epic_key: (epic public_id, title)}`` for the epics visible to
+    the client. ``epic_ids``: ``{epic_key: epic public_id}`` for every epic key on
+    ``tuples`` (visible or not; PRICING only, the key of an invisible epic must
+    never reach a response). ``tuples``: closed tracked slices of those tasks,
+    clipped at each task's ``since``, with ``principal_sub`` removed.
+    ``rates``: the project's rates plus the client's own (``RateDTO``; pricing
+    input only, never serialised to a client)."""
+    client: ClientDTO
+    tasks: dict
+    sinces: dict
+    epics: dict
+    epic_ids: dict
+    tuples: list
+    rates: list
 
 
 @dataclass(frozen=True)

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { Link, useParams } from "react-router-dom";
 import { ApiError, getChainRun, listChainRuns, listEvents, listProjectNotes } from "../api/client";
 import type { ChainRun, ProjectEvent, ProjectNote } from "../api/types";
+import { Actor } from "../components/Actor";
 import { Badge } from "../components/Badge";
 import { Card } from "../components/Card";
 import { formatRelativeTime, useLiveRefresh } from "../hooks/useLiveRefresh";
@@ -245,7 +246,7 @@ function TimelineRow({ entry, now }: TimelineRowProps) {
         <time className="timeline__time" dateTime={note.created_at} title={note.created_at}>
           {age}
         </time>
-        <span className="timeline__actor">{note.author ?? "—"}</span>
+        <Actor className="timeline__actor" verified={note.author} label={note.author_label} />
         <span className="timeline__what">
           <Badge label={note.scope === "task" ? "task note" : "epic note"} />
           {kind && <Badge label={kind} />}

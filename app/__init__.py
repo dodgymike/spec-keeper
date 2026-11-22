@@ -65,6 +65,10 @@ def create_app(config_object: type = Config) -> Flask:
     # SPRINT-1: ``advisories`` on 2xx write responses + X-Spec-Advisory.
     from . import advisories
     advisories.register(app)
+    # 257ba424: registered LAST so it runs FIRST among after_request hooks,
+    # so its 404 still gets the CORS headers like every other 404.
+    from .scoped_reads import client_scope_backstop
+    app.after_request(client_scope_backstop)
 
     # Plain Flask blueprint (health probes) — not part of the OpenAPI surface.
     from .blueprints.health import bp as health_bp
@@ -95,6 +99,7 @@ def create_app(config_object: type = Config) -> Flask:
     from .blueprints.model_prices import blp as model_prices_blp  # TELEM-3
     from .blueprints.milestones import blp as milestones_blp  # SPRINT-4
     from .blueprints.sprints import blp as sprints_blp  # SPRINT-4
+    from .blueprints.portal import blp as portal_blp  # PORTAL-2 client portal
 
     api.register_blueprint(projects_blp)
     api.register_blueprint(agents_blp)
@@ -120,6 +125,7 @@ def create_app(config_object: type = Config) -> Flask:
     api.register_blueprint(model_prices_blp)  # TELEM-3 model prices (money guard, billing only)
     api.register_blueprint(milestones_blp)  # SPRINT-4 milestones (write role, If-Match)
     api.register_blueprint(sprints_blp)  # SPRINT-4 sprints (write role, If-Match)
+    api.register_blueprint(portal_blp)  # PORTAL-2 (client-portal guard: client tokens only)
 
     _register_cli(app)
     return app
@@ -403,8 +409,11 @@ def _register_client_confinement(app: Flask) -> None:
     gets one uniform 404. ``helpers._verify_cognito_caller`` re-applies the same
     check on every authenticated route (the authoritative backstop)."""
     from .helpers import client_confinement_hook
+    from .scoped_reads import install_scope_guard
 
     app.before_request(client_confinement_hook)
+    # 257ba424: an unscoped scoped read inside a client request fails closed.
+    install_scope_guard(app.storage)
 
 
 #: Floor for the ``Retry-After`` on a lease 409 (LOCK-4). The honest answer is

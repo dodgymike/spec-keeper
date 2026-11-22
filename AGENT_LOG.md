@@ -11723,6 +11723,38 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
 
 **Branch.** `deploy/wave-22-a3b0b89`, worktree `/mnt/sdb4/mike/mike/source/deploy-w22/wt`, base `main` @ `a3b0b89`.
 
+## 2026-11-21 — ACCESS-7: client allow-list serializers and note visibility; L8 deferred to a human (feature-runner, Boards wave 16, ACCESS lane)
+
+- **Task:** ACCESS-7 `79d91fd4-f6b6-4c63-a64c-e698784f8a6a`, owner `feature-runner` (set by PATCH). Branch
+  `agent/access-7-client-redaction`, stacked on the ACCESS-6 tip `5e03e32` (not yet merged; merge ACCESS-6 first).
+  One commit. Migration number reserved: namespace `migration`, value **10** (`o10notevisibility`).
+- **Change:** allow-list schemas `ClientTaskOut`, `ClientTaskListOut`, `ClientEpicOut`, `ClientNoteOut`, used by the
+  task list/detail/notes and epic list/detail/notes reads when the caller has a `client_read_scope`; note `visibility`
+  (`internal` default | `client`) on `NoteIn`/`NoteOut`/`ProjectNoteOut`, Postgres column + CHECK on `task_notes` and
+  `epic_notes`, DynamoDB attribute (absent = internal, no backfill), filtered in storage on both adapters for scoped
+  reads (`clients.scoped_notes`); a client names a task by public id only (`helpers.require_client_task_ident`) and
+  cannot filter on `owner`/`priority`/`tag` (422); `copy_backend` carries `visibility`.
+- **Not done, needs a human:** L8 (note/event author from the verified token). Read-only gates' notes are posted by
+  their caller with the gate's name as author, so a token-derived author would relabel them. Filed
+  `b139a8f3-ac89-4491-861b-5f57fd2eacf1`; author and event agent are unchanged on every auth mode.
+- **Gates, round 1 (all five concurrently on the uncommitted tree):** reviewer PASS (P3s), security PASS (P2-1 key
+  ident oracle, P2-2 redacted-field filters; P3s), data-reviewer PASS (P3s), reliability-reviewer PASS (P2 latent
+  feeds, P3s), architecture-reviewer PASS (P1 relations display id, before PORTAL-2). Fixed in the same commit:
+  security P2-1/P2-2, the feed tripwire test, `pytest.raises(InvalidInput)`, `compare_server_default`, the
+  copy_backend visibility assertion, migration stamp/lock/downgrade docstring, `caller_is_client` docstring, status
+  history keyed on the scope. Not fixed, recorded in DECISIONS: DTO default kept, writer tokens may post client
+  notes (with L8), `task_version` on client intervals. Round 2 re-verification on the final commit: see the task's
+  completion note.
+- **Follow-ups filed:** `b139a8f3` (human: L8), `21c38083` (P1, client relation serializer by public id, before
+  PORTAL-2), `46be3e06` (portal comments: own-vs-studio attribution; PORTAL-3 must force `client`).
+- **Consumer surface.** `AGENTS_API.md` → existing section "## Notes (comments on a task)": added the paragraph
+  beginning "Every note has a `visibility`: `internal` (the default when you omit it ..." and the paragraph
+  "`author` is unchanged: it is still the free-text `author` from the request body ...", and the feed line now reads
+  "Each row carries `scope`, `task`, `epic`, `author`, `body`, `visibility`, and `created_at`." Existing section
+  "### Clients and project attachments", existing bullet "**What a client principal can read (ACCESS-6).**": added
+  "A client never gets the staff shape. It is serialized with explicit allow-lists (ACCESS-7): ..." with the field
+  lists, the never-sent list, "A client names a task **only** by its canonical lowercase `public_id` ...", the
+  client-notes-only rule, and the relations caveat.
 ## 2026-11-21 — feature-runner: CLIENT-8 effective client in the dashboard (f699cc07)
 
 - **Task:** CLIENT-8 (`f699cc07-cbf5-405a-a2cf-4d4b2fd4fbb5`): show, read-only, which client a project, epic and
@@ -11793,6 +11825,39 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
   "**Client** (CLIENT-8, read-only)", after the "Reports" bullet. The modal paragraph's field list now includes "the
   client (see "Client" above)".
 
+## 2026-11-21 — ACCESS-7 L8: verified note authorship and verified event sub (feature-runner, Boards wave 16, ACCESS lane)
+
+- **Task:** ACCESS-7 `79d91fd4-f6b6-4c63-a64c-e698784f8a6a`, second commit on `agent/access-7-client-redaction`, after
+  `4af2fef` (gated) and the merge of `main@56671cf` (`0fceb6e`, CLIENT-8 UI only). Human decision `b139a8f3` option
+  (a), relayed by the coordinator and recorded on that task by spec-keeper (now done). Migration number reserved:
+  namespace `migration`, value **14** (`p14authorlabel`).
+- **Change:** `app/storage/authorship.py`. Notes: under Cognito `author` = verified caller, `author_label` = the body
+  value. Events: `agent` unchanged (asserted), new `agent_sub` = verified sub at the one chokepoint per adapter,
+  shown by `GET .../events` only to billing holders or the caller themselves. Only humans may write `client` notes
+  (403). Note events carry `{"visibility": ...}` and, on DynamoDB, commit in the note's own transaction. Feed
+  `?author=` matches author or label; agent stats attribute by label; copier keeps label/sub via keyword-only
+  parameters; `author`/`agent` capped at 256. Dashboard: `ui/src/components/Actor.tsx` ("reviewer (via 3f2a1b2c…)",
+  bidi-isolated). `report-writer.md` attributes by label.
+- **Found while building:** the deployed pool's verified `username` is the `sub` (checked on a minted agent token,
+  booleans only), so the decided "verified username" is a uuid in production. Handled by label-first display;
+  readable-name resolution filed as `c48ce2e6-3b69-4d06-a697-558a82df0bd9` and reported to the coordinator.
+- **Gates, round 1 (six, concurrently, on the uncommitted first design):** reviewer PASS (P2: realistic username;
+  P2: a verified event `agent` visible to every reader is per-person time, against TIME-4), security PASS (P3s),
+  data-reviewer PASS (P2 test gaps), reliability-reviewer PASS (F1 note event outside the DynamoDB transaction, F2/F3
+  P3), architecture-reviewer CHANGES-REQUESTED (P1: username is the uuid, tests unrealistic; P2s; P3 dict-key copier
+  override), ui-reviewer PASS (P2 label spoofing and bidi, P2 timeline wrapping, P3 copy). Fix round: events moved
+  to `agent` + masked `agent_sub`; realistic tokens; F1/F2/F3; keyword-only copier; `Actor` component; tooltip copy;
+  docs. Round 2 on the commit: see the task's completion note.
+- **Tests:** narrow on both backends 97 passed, 5 skipped (backend-gated); UI 37 files / 724 tests, `tsc` clean.
+- **Follow-ups:** `c48ce2e6` (readable author names); PORTAL-3 constraints noted on `46be3e06`.
+- **Consumer surface.** `AGENTS_API.md` → existing "## Notes (comments on a task)": the paragraph "**Who wrote it
+  (L8).** Each note returns `author` and `author_label`. ..." (replacing the "`author` is unchanged" paragraph), the
+  added human-only sentence "Only a **human** caller may write a `client` note ...", the event-payload sentence after
+  "Adding a note also emits a `note` event ...", and the feed line now listing `author_label` with the `?author=`
+  rule. Existing events section (before "The `claimed` event written by `claim-next` ..."): the paragraph "**Who
+  acted (L8).** Every event returns `agent` and `agent_sub`. ...". `.claude/agents/report-writer.md` step 1: "Attribute
+  each note to its `author_label` when present ...". Schema descriptions on `NoteIn`/`NoteOut`/`ProjectNoteOut`/
+  `EventIn`/`EventOut`/`EventQuery`.
 ## 2026-11-21 — feature-runner: ACCESS-8 role invites (bc87961f-85ff-4e30-b5cd-9cbe5d667b48), with 877aa0fd and 2e09b554 folded in
 
 **Task.** Invites carry a role (`staff`, `manager` or `client`), projects and a client. Approval applies the group,
@@ -11998,6 +12063,41 @@ per-project probe), 5c4f7871-8f96-4768-ad6f-6346e176d88d (P3: UI polish from the
   paragraph "Clients on the board (BOARDUI-9)…" before "Your timer on the board". The CLIENT-8 bullet under "### Project
   detail view" now points there.
 
+## 2026-11-21 — 257ba424: client confinement impossible to forget (feature-runner, Boards wave 16, portal lane)
+
+- **Task:** `257ba424-6a30-4a9e-86fe-23c828329c32`, branch `agent/257ba424-client-confinement`, stacked on the
+  ACCESS-7 tip `6600b07` (worktree `/mnt/sdb4/claude-tmp/worktrees/portal-257`). One commit.
+- **Change:** `app/scoped_reads.py`: the `scoped_reads(slug)` facade (gate + scope + ACCESS-7 client rules + client
+  serializer) used by every scoped read route; a deny-by-default storage guard for verified client requests (the nine
+  reads need exactly the verified scope; only the gate's lookups and `get_project` are otherwise allowed); a response
+  backstop keyed on the client token, registered last (after CORS); `SCOPE_TESTED_ENDPOINTS` /
+  `CLIENT_UNSCOPED_ENDPOINTS` registry (GET only; relations excluded until 21c38083); JSON `client_event` ERROR lines
+  and an INFO `client_scope_denied` line, endpoint only. The ACCESS-5 billing probe in
+  `tests/test_membership_roles.py` now answers through the facade (it was a client 2xx with no scoped read).
+- **Gates, round 1 (five, concurrently, on the first design):** reviewer CHANGES-REQUESTED (P2 backstop before CORS),
+  security PASS (P2-1 storage calls outside the nine unguarded, leaked `list_events` in a probe; P2-2 any non-None
+  scope accepted; P3s), data-reviewer PASS (P2 per-slug mark, static guard, `get_project`), reliability-reviewer
+  CHANGES-REQUESTED minor (F1 CORS ordering, F2 GET-only, F3 per-slug, F4 close), architecture-reviewer PASS with P1
+  preconditions (per-read guard, token-keyed backstop) and P2s for PORTAL-2. All P1/P2 for this task fixed in the same
+  commit; PORTAL-2 P2s recorded in DECISIONS. Round 2 on the commit: see the task's completion note.
+- **Follow-ups:** `ae2e0b02` (INFRA metric filter + alarm on `client_event`).
+- **Consumer surface.** `AGENTS_API.md` → existing "### Clients and project attachments", existing bullet "**What a
+  client principal can read (ACCESS-6).**": added the paragraph "For whoever adds a client-reachable route (PORTAL-2
+  onwards): every client-scoped read goes through `app.scoped_reads.scoped_reads(slug)` ...". `app/storage/base.py`
+  ACCESS-6 contract block: the 257ba424 lines naming the facade and the guard.
+
+## 2026-11-21 — 21c38083: client relation serializer by public id (feature-runner, Boards wave 16, portal lane)
+
+- **Task:** `21c38083-7104-43e1-a135-2faa280017dc` (P1), branch `agent/21c38083-client-relations`, stacked on the
+  257ba424 tip `d5f6733` (worktree `/mnt/sdb4/claude-tmp/worktrees/portal-21c`). One commit.
+- **Change:** `task_id` on relation rows in both adapters; `ClientRelationOut` allow-list; the relations route
+  serializes it for clients; `tasks.TaskRelations` added to `scoped_reads.SCOPE_TESTED_ENDPOINTS`; the
+  "relations never client allow-listed until 21c38083" tripwire deleted; tests updated.
+- **Gates and tests:** see the task's completion note.
+- **Consumer surface.** `AGENTS_API.md` → existing "### Clients and project attachments", existing bullet "**What a
+  client principal can read (ACCESS-6).**", the client allow-list list gained "task relations: `direction`, `kind`,
+  `task_id` (the OTHER task's `public_id`, never its key) and `created_at` (21c38083) ...", and the relations caveat
+  was removed from the paragraph "The redacted serializers have landed ...". Schema docstring on `ClientRelationOut`.
 ## 2026-11-21 — deep-diver: CC_PLUGIN_DEEPDIVE (Claude Code plugin + per-task agent metrics), epic CCPLUGIN filed
 
 **What.** A design-only deep-dive, `CC_PLUGIN_DEEPDIVE.md`, for a Claude Code plugin that does three things:
@@ -12565,3 +12665,77 @@ preflight required it; merge, not rebase). Code only: not merged, not deployed. 
   only failure mode (upgrade/downgrade order) live.
 - **Consumer surface:** none. A migration parent is not a route, field, parameter, env var or flag. The operator-facing
   rollback stamp is in the migration docstring itself.
+
+## 2026-11-22 — PORTAL-2: the client portal API (feature-runner, portal API lane)
+
+- **Task:** `068ce08e-79e4-479c-9c81-deec8cd26763`, built on branch `agent/portal-2-wip` (from `c5e595c`, the
+  ACCESS-7 / 257ba424 / 21c38083 stack), to be committed as ONE commit on `agent/portal-2-api` after the Step 0
+  migration re-chain (main merged in, `o10notevisibility` onto main's single head). Migrations reserved via the
+  server: 16 (`q16clientsince`), 17 (`r17clientapprovals`).
+- **Change:** `app/blueprints/portal.py` (projects, project, board, epics, task, relations with title, status
+  history, comments, approvals GET/POST); facade and guard in `app/scoped_reads.py`; portal guard and allow-list
+  in `app/helpers.py`; schemas; both adapters (markers, clip/clamps, client-scoped writes, approvals entity, LIKE
+  escape, lock timeout, ClientRequestToken, pins); `scripts/backfill_client_markers.py`; tests
+  (`tests/test_portal.py`, `test_client_history_clip.py`, `test_client_portal_storage.py`,
+  `test_backfill_client_markers.py`; registry edits in `test_client_confinement_backstop.py`,
+  `test_money_isolation.py`; `test_status_history_api.py` updated for the clip).
+- **Gates (reviewer, security, data-reviewer, reliability-reviewer, architecture-reviewer, concurrently each
+  round):** round 1 reviewer PASS, the other four CHANGES-REQUESTED (security P1 cross-client notes after a
+  hand-over; data P1 unclipped status_entered_at; architecture P1s forgeable approvals, event-feed scan, notes
+  following the task; reliability F1/F2). Round 2: security, data, architecture PASS; reliability R2-1 (runbook)
+  fixed. Round 3: all PASS except reliability R3-1 (backfill stamp clobbered by full-item Puts), fixed and
+  re-verified PASS; the supersedes-flip pin re-verified separately. Every CHANGES-REQUESTED was re-verified by its
+  gate.
+- **Justification for the one out-of-portal code change:** the Postgres `q` LIKE escape (security round-1 P3,
+  backend parity).
+- **Follow-ups filed:** 433ffb8a (P1), a069d0f2, 1c643728, dc2fdb4a, f53349f7, plus the round-3 P3 batch;
+  `ae2e0b02` (client_event alarm, aws-infra) noted to include `client_history_unknown`.
+- **Consumer surface.** `AGENTS_API.md` → existing "### Clients and project attachments", existing bullet "**What a
+  client principal can read (ACCESS-6).**": added the paragraph beginning "**The client portal (PORTAL-2).**
+  `/api/v1/portal` is the client surface." with the route table. The groups table row for `spec-clients` (now
+  lists the portal routes); the existing "Money isolation is structural" list gained "The client portal is the
+  third audited category"; the existing "## Log your work and record decisions" section gained "**Reserved
+  types.**". `scripts/README-backfill-client-markers.md` (new runbook); q16/r17 docstrings (rollback re-stamp).
+
+## 2026-11-22 — PORTAL-3: the client portal billing summary + H3 opt-in + from_you (feature-runner, portal API lane)
+
+- **Task:** `c63761a0-deb1-4d9c-9b44-bd4a9fb95881`, with `46be3e06-dd75-474e-9b92-dc72bab96002` (from_you on
+  client notes) folded in. Branch `agent/portal-3-billing`, stacked on the PORTAL-2 commit `da72d3a`. Migration
+  number 18 reserved via the server (`s18clientaudit`).
+- **Change:** `GET /api/v1/portal/projects/{slug}/billing` (`app/blueprints/portal.py`), `billing.client_summary`
+  and `currency_exponent` (`app/billing.py`), the client-scoped storage read `client_billing_inputs` (one shared
+  implementation, `app/storage/client_billing.py`, both adapters), the audited setter
+  `PUT /api/v1/projects/{slug}/clients/{client_id}/portal-settings` (`app/blueprints/clients.py`, storage
+  `set_client_portal_settings` on both adapters), `from_you` on `ClientNoteOut`; tests
+  (`tests/test_portal_billing.py`, `tests/test_client_billing_storage.py`; registry/tripwire edits).
+- **Gates:** round 1 security PASS, reviewer/reliability/architecture CHANGES-REQUESTED (date-edge 500, unbounded
+  `from`, unpriced time, guard-bypass pin, docs drift), data-reviewer pending at the time of the fix batch; fixes
+  re-gated on the commit (see the task's completion note).
+- **Consumer surface.** `AGENTS_API.md` → existing "### Clients and project attachments": the new bullet
+  "**Opting a client in (PORTAL-3, H3).**" after the existing `portal_settings` bullet; the existing "The client
+  portal (PORTAL-2)" route table gained the row "`GET /portal/projects/{slug}/billing` | PORTAL-3 (H3)." and the
+  task row's `notes` now name `from_you`.
+
+## 2026-11-22 — Portal API lane resumed after a reboot: PORTAL-2 and PORTAL-3 re-gated and completed (feature-runner)
+
+- **State found.** `agent/portal-2-api` @ `32513bd` (PORTAL-2 `da72d3a` + merge of main@aa41d3a); `agent/portal-3-billing` @
+  `2ae5c78`, with an uncommitted data-reviewer round-2 P1-A fix in its worktree. The old `portal-2-wip` worktree was
+  compared file by file (3-way against its base `c5e595c`) with `da72d3a`: every change in it is in `da72d3a` (its one
+  differing doc row is an older wording of the `spec-clients` row), so nothing is missing and it was left untouched.
+- **PORTAL-2 gates.** All five (reviewer, security, data, reliability, architecture) approved `da72d3a` in round 3 per its
+  log entry, and the portal code files in the reviewed WIP tree are byte-identical to `da72d3a`. The only later change is
+  the `32513bd` merge resolution in `app/__init__.py` (advisories hook registered before the client-scope backstop); it
+  was verified sound by the PORTAL-3 reviewer, security and architecture gates below, which reviewed it explicitly.
+- **PORTAL-3.** Committed the P1-A fix as `3ea67e7` (Postgres charges the project's task count against the report budget,
+  as DynamoDB does). Re-ran all five gates concurrently on `3ea67e7` (round 1 verdicts were lost): reviewer APPROVE,
+  security APPROVE, data-reviewer APPROVE (P1-A re-verified and pinned), reliability-reviewer APPROVE (F1/F2 re-verified),
+  architecture-reviewer APPROVE (P1-3 re-verified). No P0/P1 open. No code changed after the gates.
+- **Alembic:** single head `s18clientaudit` (p12sprints → o10notevisibility → p14authorlabel → q16clientsince →
+  r17clientapprovals → s18clientaudit); migration numbers 16, 17, 18 confirmed on the server's reservation log.
+- **Tests:** full suite, both backends (Postgres 16 + DynamoDB Local -inMemory -sharedDb, own database and ports) on
+  `3ea67e7`: 4737 passed, 386 skipped, 0 failed in 48m44s. `main` had not moved (still `aa41d3a`), so no merge.
+- **Follow-ups filed (PORTAL epic):** P2 18b3aaaf (attach of an opted-in client exposes billing with no audit there;
+  needs a human H3 decision), f85121a6 (integer hours_hundredths before PORTAL-5), ca28e316, 359914e7, ebb4da15, 9ce338a2;
+  P3 bb6c423b, b3cc1335, fed5701c, a43621d2, e260cfdc, 83723a89, 29f4ab6c, 663c9a33.
+- **Consumer surface.** No new surface in this entry: the PORTAL-2 and PORTAL-3 entries above record the AGENTS_API.md
+  sections and lines; the one docs drift found (comment POST now also returns `from_you`) is follow-up 83723a89.
