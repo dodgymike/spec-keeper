@@ -6,13 +6,13 @@ from flask.views import MethodView
 from flask_smorest import Blueprint
 
 from ..helpers import (
-    client_change_allowed, list_page_response, require_client_note_writer,
-    require_project_perm,
+    client_change_allowed, list_page_response, reject_client_task_filters,
+    require_client_note_writer, require_project_perm,
 )
 from ..scoped_reads import scoped_reads
 from ..schemas import (
-    ClientEpicOut, ClientNoteOut, EpicIn, EpicOut, EpicPatch, EpicSprintIn, NoteIn, NoteOut,
-    SprintHistoryOut, SprintHistoryQuery,
+    ClientEpicOut, ClientNoteOut, EpicIn, EpicListQuery, EpicOut, EpicPatch, EpicSprintIn,
+    NoteIn, NoteOut, SprintHistoryOut, SprintHistoryQuery,
 )
 from .tasks import _LIST_TRUNCATION_HEADERS, sprint_history_page
 
@@ -30,11 +30,21 @@ _CLIENT_NOTES_OUT = ClientNoteOut(many=True)
 
 @blp.route("")
 class EpicsCollection(MethodView):
+    @blp.arguments(EpicListQuery, location="query")
     @blp.response(200, EpicOut(many=True))
-    def get(self, slug):
-        """List a project's epics."""
+    @blp.alt_response(404, description="SPRINT-8: no such sprint (the `sprint` filter).")
+    def get(self, flt, slug):
+        """List a project's epics. ``sprint`` (SPRINT-8) keeps only the epics
+        in that sprint now (an epic may be in several)."""
         reads = scoped_reads(slug)  # 257ba424
-        return reads.serialize(reads.list_epics(), _CLIENT_EPICS_OUT)
+        if "sprint" in flt:
+            # The sprints of an epic are not in the client view (ACCESS-7).
+            reject_client_task_filters(reads.scope, flt)
+        epics = reads.list_epics()
+        if "sprint" in flt:
+            key = current_app.storage.get_sprint(slug, flt["sprint"]).key
+            epics = [e for e in epics if key in e.sprints]
+        return reads.serialize(epics, _CLIENT_EPICS_OUT)
 
     @blp.arguments(EpicIn)
     @blp.response(201, EpicOut)

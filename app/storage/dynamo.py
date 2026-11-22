@@ -4391,8 +4391,26 @@ class DynamoBackend:
             # 404 if absent, or (ACCESS-6) outside the client scope.
             self._scoped_epic_item(slug, flt["epic"], meta, client_scope)
             epic_key = flt["epic"]
+        # SPRINT-8: ``none`` filters the usual read; ``active``/a key read the
+        # sprint's base-table pointers (ConsistentRead, L8) and batch-get only
+        # those task items, never the whole TASK# collection.
+        sprint_mode, sprint_key = None, None
+        if "sprint" in flt:
+            sprint_mode = SM.parse_filter(flt["sprint"])
+            if sprint_mode != SM.FILTER_NONE:
+                pid = meta["public_id"]
+                if sprint_mode == SM.FILTER_ACTIVE:
+                    act = [it for it in self._sprint_items(slug, pid)
+                           if it.get("kind") == SP.KIND_ITERATION
+                           and it.get("state") in SP.ACTIVE_SLOT_STATES]
+                    sprint_key = act[0]["key"] if act else None
+                else:
+                    sprint_key = self._sprint_item(slug, pid, sprint_mode)["key"]
 
-        if "owner" in flt:
+        if sprint_mode not in (None, SM.FILTER_NONE):
+            rows = (self._sprint_task_items(slug, meta["public_id"], sprint_key, budget)
+                    if sprint_key else [])
+        elif "owner" in flt:
             rows = self._query(
                 IndexName=K.GSI2,
                 KeyConditionExpression=Key("GSI2PK").eq(
@@ -4429,6 +4447,10 @@ class DynamoBackend:
                 return False
             if epic_key is not None and r.get("epic_key") != epic_key:
                 return False
+            if sprint_mode == SM.FILTER_NONE and r.get("sprint_key"):
+                return False
+            if sprint_key is not None and r.get("sprint_key") != sprint_key:
+                return False  # a stale pointer (drift, L7) is never a member
             if "tag" in flt and flt["tag"] not in (r.get("tags") or []):
                 return False
             if "q" in flt:
@@ -4457,6 +4479,44 @@ class DynamoBackend:
         rows.sort(key=lambda r: (_pyify(r.get("position", 1000.0)),
                                  r.get("created_at", ""), r["public_id"]))
         return rows, eff
+
+    _SPRINT_BATCH_ATTEMPTS = 6
+
+    def _sprint_task_items(self, slug: str, pid: str, sprint_key: str, budget=None) -> list:
+        """The task items of one sprint (SPRINT-8): its ``SPITEM#<S>#T#``
+        pointers (base table, ConsistentRead), then ConsistentRead BatchGetItem
+        of those task items, 100 keys per call; unprocessed keys are retried
+        (bounded, jittered), then a retry-safe 503. Pointers of another
+        incarnation of the slug are dropped."""
+        ptrs = self._query(
+            KeyConditionExpression=Key("PK").eq(K.pk(slug))
+            & Key("SK").begins_with(K.sprint_item_prefix(sprint_key, SM.ENTITY_TASK)),
+            ConsistentRead=True, ProjectionExpression="entity_pubid, project_public_id",
+            budget=budget, budget_project=slug)
+        keys = [{"PK": K.pk(slug), "SK": K.task_sk(p["entity_pubid"])}
+                for p in ptrs if p.get("project_public_id") == pid and p.get("entity_pubid")]
+        found = []
+        for i in range(0, len(keys), 100):
+            pending = keys[i:i + 100]
+            for attempt in range(self._SPRINT_BATCH_ATTEMPTS):
+                if attempt:
+                    time.sleep(random.uniform(0, min(1.0, 0.05 * 2 ** attempt)))
+                try:
+                    resp = self._resource.batch_get_item(RequestItems={
+                        self.table_name: {"Keys": pending, "ConsistentRead": True}})
+                except (ClientError, BotoCoreError) as exc:
+                    raise BackendUnavailable(str(exc)) from exc
+                rows = resp.get("Responses", {}).get(self.table_name, [])
+                if budget is not None:
+                    budget.take(len(rows), project=slug)
+                found.extend(rows)
+                pending = (resp.get("UnprocessedKeys", {})
+                           .get(self.table_name, {}).get("Keys", []))
+                if not pending:
+                    break
+            else:
+                raise BackendUnavailable("Sprint task reads were throttled; retry.")
+        return found
 
     def list_tasks(self, slug: str, flt: dict, *,
                    client_scope: str | None = None) -> list[TaskDTO]:

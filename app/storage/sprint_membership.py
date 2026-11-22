@@ -102,6 +102,21 @@ def move_time(now: datetime, old_joined_at) -> datetime:
     return old_joined_at if old_joined_at is not None and old_joined_at > now else now
 
 
+#: SPRINT-8 ``?sprint=`` keywords on the task list. Reserved as sprint keys
+#: (``sprints.validate_new``) so a key never shadows a keyword.
+FILTER_NONE, FILTER_ACTIVE = "none", "active"
+FILTER_KEYWORDS = (FILTER_NONE, FILTER_ACTIVE)
+
+
+def parse_filter(value) -> str:
+    """A ``?sprint=`` value: ``none`` (no sprint), ``active`` (the project's
+    active-or-closing iteration; nothing when there is none), or a sprint key /
+    public_id (``backlog`` included). Keywords win over keys."""
+    if value in FILTER_KEYWORDS:
+        return value
+    return require_ref(value)
+
+
 def left_reason_for(to_key) -> str:
     return MOVED if to_key is not None else REMOVED
 

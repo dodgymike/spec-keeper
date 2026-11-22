@@ -1600,6 +1600,27 @@ curl -s "$API/sprints/S12/history?kind=task&start=2027-01-01T00:00:00Z" -H "$AUT
   `start`/`end` (with a zone) bound `left_at`. Current members are not here (see the task list's sprint filter). On
   DynamoDB this reads a secondary index, so a move made a moment ago can be missing briefly; Postgres is immediate.
 
+**List a sprint's current members (SPRINT-8).**
+
+```bash
+curl -s "$API/tasks?sprint=S12&status=todo" -H "$AUTH"      # task-list rows in S12, ANDed with other filters
+curl -s "$API/tasks?sprint=active" -H "$AUTH"               # the active iteration's tasks ([] if none active)
+curl -s "$API/tasks?sprint=none" -H "$AUTH"                 # tasks in no sprint at all
+curl -s "$API/epics?sprint=S12" -H "$AUTH"                  # epics in S12 now
+curl -s "$API/sprints/S12/items?kind=task&status=todo" -H "$AUTH"   # same task rows as ?sprint=S12
+curl -s "$API/sprints/S12/items?kind=epic" -H "$AUTH"       # S12's epics
+```
+
+- `?sprint=` on `GET /tasks` takes a sprint key (or public_id; `backlog` included), `none` (no sprint) or `active` (the
+  project's active-or-closing iteration; an empty page when there is none). It is applied before `limit`/`offset`, so
+  `X-Total-Count`, `Link` and `X-Has-More` describe the filtered set. An unknown sprint is **404**, a malformed value
+  **422**. `none` and `active` are keywords, so they (and `backlog`) cannot be used as a sprint key (**422** on create).
+- `GET /sprints/{key}/items` returns the sprint's CURRENT members, paged like the task list: `kind=task` (default,
+  takes `status`) gives task-list rows (no `notes`/`commits`), in task-list order; `kind=epic` gives epic rows.
+  `status` with `kind=epic` is **422**; an unknown sprint is **404**.
+- Strongly consistent on both backends: on DynamoDB a sprint filter reads the sprint's pointer items with a consistent
+  read and fetches only those tasks, never the whole task list. `?sprint=` is not available to client (portal) callers.
+
 ### Per-user project folders (`/me/project-folders`) — `If-Match` is REQUIRED here
 
 Each caller has ONE private folder layout grouping the projects they can see (the dashboard's
@@ -1657,6 +1678,7 @@ GET /projects/{slug}/tasks?epic=RULEPERF&priority=P0
 GET /projects/{slug}/tasks?tag=needs-approval
 GET /projects/{slug}/tasks?q=preview            # free-text on title/description
 GET /projects/{slug}/tasks?client=<uuid>        # effective client (CLIENT-5; see "Clients")
+GET /projects/{slug}/tasks?sprint=S12           # in sprint S12 now; also backlog | none | active (SPRINT-8)
 ```
 
 `limit` (default 200, max 1000) and `offset` (default 0) paginate every filtered result.

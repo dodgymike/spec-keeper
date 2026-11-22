@@ -845,6 +845,32 @@ class SprintPastMembersQuery(SprintHistoryQuery):
             raise ValidationError("end must not be before start.", "end")
 
 
+def _sprint_filter(value):
+    if value not in ("none", "active"):
+        _sprint_ref(value)
+
+
+class EpicListQuery(Schema):
+    sprint = fields.Str(validate=lambda v: _sprint_ref(v), metadata={"description": (
+        "SPRINT-8: only epics in this sprint now (a key, public_id or `backlog`); an "
+        "unknown sprint is 404.")})
+
+
+class SprintItemsQuery(Schema):
+    kind = fields.Str(load_default="task", validate=validate.OneOf(("task", "epic")), metadata={
+        "description": "`task` (default): the sprint's current tasks as task-list rows; "
+                       "`epic`: its current epics as epic rows."})
+    status = fields.Str(validate=validate.OneOf(STATUS_VALUES), metadata={
+        "description": "Tasks only: one status."})
+    limit = fields.Int(load_default=200, validate=validate.Range(min=1, max=1000))
+    offset = fields.Int(load_default=0, validate=validate.Range(min=0))
+
+    @validates_schema
+    def _status_is_for_tasks(self, data, **kwargs):
+        if data.get("status") and data.get("kind") == "epic":
+            raise ValidationError("status applies to kind=task only.", "status")
+
+
 def _no_control_chars(value):
     """Names and titles: the folder-name character rule (no control, surrogate,
     private-use, line/paragraph-separator or format characters such as bidi
@@ -1529,6 +1555,11 @@ class TaskQuery(Schema):
     priority = fields.Str(validate=validate.OneOf(PRIORITY_VALUES))
     tag = fields.Str()
     q = fields.Str(metadata={"description": "Free-text match on title/description."})
+    sprint = fields.Str(validate=lambda v: _sprint_filter(v), metadata={"description": (
+        "SPRINT-8: a sprint key (or public_id; `backlog` included) for the tasks in it now; "
+        "`none` for tasks in no sprint; `active` for the tasks of the project's active "
+        "iteration (an empty page when none is active). An unknown sprint is 404. ANDed "
+        "with every other filter, before limit/offset.")})
     client = fields.Str(
         validate=validate.Regexp(
             r"\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z",

@@ -759,7 +759,7 @@ def require_client_note_writer(data) -> None:
 #: DENIAL, not indistinguishable from an unknown parameter (those are ignored,
 #: and a value failing validation gets the schema's own message): it reveals
 #: only field names the public OpenAPI document already lists (257ba424 note).
-CLIENT_DENIED_TASK_FILTERS = ("owner", "priority", "tag")
+CLIENT_DENIED_TASK_FILTERS = ("owner", "priority", "tag", "sprint")  # SPRINT-8: redacted
 
 
 def reject_client_task_filters(scope: str | None, args) -> None:

@@ -32,8 +32,8 @@ from ..helpers import (
     verified_actor,
 )
 from ..schemas import (
-    SprintActionIn, SprintHistoryOut, SprintIn, SprintOut, SprintPastMembersQuery, SprintPatch,
-    SprintQuery,
+    EpicOut, SprintActionIn, SprintHistoryOut, SprintIn, SprintItemsQuery, SprintOut,
+    SprintPastMembersQuery, SprintPatch, SprintQuery, TaskListOut,
 )
 from ..storage import sprints as SP
 from .milestones import ETAG_HEADER, LIST_HEADERS
@@ -178,3 +178,32 @@ class SprintHistory(MethodView):
             slug, key, entity_type=flt.get("kind"), start=flt.get("start"),
             end=flt.get("end"), limit=flt["limit"] + 1, offset=flt["offset"])
         return sprint_history_page(slug, page.items, flt, total=page.total, sliced=True)
+
+
+@blp.route("/<key>/items")
+class SprintItems(MethodView):
+    @blp.arguments(SprintItemsQuery, location="query")
+    @blp.response(200, TaskListOut(many=True), headers=LIST_HEADERS, description=(
+        "kind=task (default): task-list rows (TaskListOut), the same rows and order as "
+        "GET .../tasks?sprint=<key>. kind=epic: epic rows (EpicOut), in epic-list order."))
+    @blp.alt_response(404, description="No such sprint.")
+    def get(self, flt, slug, key):
+        """The CURRENT members of a sprint (SPRINT-8), paged with ``Link`` /
+        ``X-Has-More`` / ``X-Total-Count``. ``kind=task`` (default) returns the
+        task-list projection (no notes/commits) and takes ``status``;
+        ``kind=epic`` returns epic rows. Strongly consistent on both backends
+        (DynamoDB reads the sprint's base-table pointers, then batch-gets the
+        task items). Past members: ``GET .../sprints/{key}/history``."""
+        require_project_perm(slug, "read")
+        sprint_key = current_app.storage.get_sprint(slug, key).key
+        if flt["kind"] == "epic":
+            epics = [e for e in current_app.storage.list_epics(slug)
+                     if sprint_key in e.sprints]
+            offset, limit = flt["offset"], flt["limit"]
+            return list_page_response(EpicOut(many=True), epics[offset:offset + limit + 1],
+                                      flt, total=len(epics))
+        q = {"sprint": sprint_key, "offset": flt["offset"], "limit": flt["limit"] + 1}
+        if flt.get("status"):
+            q["status"] = flt["status"]
+        page = current_app.storage.list_tasks_page(slug, q)
+        return list_page_response(TaskListOut(many=True), page.items, flt, total=page.total)

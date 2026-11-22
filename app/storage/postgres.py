@@ -1679,6 +1679,21 @@ class PostgresBackend:
             query = query.where(Task.epic_id == epic.id)
         if "tag" in flt:
             query = query.where(Task.tags.any(Tag.key == flt["tag"]))
+        if "sprint" in flt:
+            # SPRINT-8: a key (404 if unknown), ``none`` or ``active``.
+            mode = SM.parse_filter(flt["sprint"])
+            if mode == SM.FILTER_NONE:
+                query = query.where(Task.sprint_id.is_(None))
+            elif mode == SM.FILTER_ACTIVE:
+                active = db.session.execute(
+                    sa.select(Sprint.id).where(
+                        Sprint.project_id == project.id,
+                        Sprint.kind == SP.KIND_ITERATION,
+                        Sprint.state.in_(SP.ACTIVE_SLOT_STATES))).scalar_one_or_none()
+                query = query.where(Task.sprint_id == active if active is not None
+                                    else sa.false())
+            else:
+                query = query.where(Task.sprint_id == self._sprint_row(project.id, mode).id)
         if "q" in flt:
             # LIKE wildcards in the needle are literal (DynamoDB's ``contains``).
             like = f"%{self._escape_like(flt['q'])}%"
