@@ -12569,3 +12569,34 @@ preflight required it; merge, not rebase). Code only: not merged, not deployed. 
   only failure mode (upgrade/downgrade order) live.
 - **Consumer surface:** none. A migration parent is not a route, field, parameter, env var or flag. The operator-facing
   rollback stamp is in the migration docstring itself.
+
+## 2026-11-22 — PORTAL-2: the client portal API (feature-runner, portal API lane)
+
+- **Task:** `068ce08e-79e4-479c-9c81-deec8cd26763`, built on branch `agent/portal-2-wip` (from `c5e595c`, the
+  ACCESS-7 / 257ba424 / 21c38083 stack), to be committed as ONE commit on `agent/portal-2-api` after the Step 0
+  migration re-chain (main merged in, `o10notevisibility` onto main's single head). Migrations reserved via the
+  server: 16 (`q16clientsince`), 17 (`r17clientapprovals`).
+- **Change:** `app/blueprints/portal.py` (projects, project, board, epics, task, relations with title, status
+  history, comments, approvals GET/POST); facade and guard in `app/scoped_reads.py`; portal guard and allow-list
+  in `app/helpers.py`; schemas; both adapters (markers, clip/clamps, client-scoped writes, approvals entity, LIKE
+  escape, lock timeout, ClientRequestToken, pins); `scripts/backfill_client_markers.py`; tests
+  (`tests/test_portal.py`, `test_client_history_clip.py`, `test_client_portal_storage.py`,
+  `test_backfill_client_markers.py`; registry edits in `test_client_confinement_backstop.py`,
+  `test_money_isolation.py`; `test_status_history_api.py` updated for the clip).
+- **Gates (reviewer, security, data-reviewer, reliability-reviewer, architecture-reviewer, concurrently each
+  round):** round 1 reviewer PASS, the other four CHANGES-REQUESTED (security P1 cross-client notes after a
+  hand-over; data P1 unclipped status_entered_at; architecture P1s forgeable approvals, event-feed scan, notes
+  following the task; reliability F1/F2). Round 2: security, data, architecture PASS; reliability R2-1 (runbook)
+  fixed. Round 3: all PASS except reliability R3-1 (backfill stamp clobbered by full-item Puts), fixed and
+  re-verified PASS; the supersedes-flip pin re-verified separately. Every CHANGES-REQUESTED was re-verified by its
+  gate.
+- **Justification for the one out-of-portal code change:** the Postgres `q` LIKE escape (security round-1 P3,
+  backend parity).
+- **Follow-ups filed:** 433ffb8a (P1), a069d0f2, 1c643728, dc2fdb4a, f53349f7, plus the round-3 P3 batch;
+  `ae2e0b02` (client_event alarm, aws-infra) noted to include `client_history_unknown`.
+- **Consumer surface.** `AGENTS_API.md` → existing "### Clients and project attachments", existing bullet "**What a
+  client principal can read (ACCESS-6).**": added the paragraph beginning "**The client portal (PORTAL-2).**
+  `/api/v1/portal` is the client surface." with the route table. The groups table row for `spec-clients` (now
+  lists the portal routes); the existing "Money isolation is structural" list gained "The client portal is the
+  third audited category"; the existing "## Log your work and record decisions" section gained "**Reserved
+  types.**". `scripts/README-backfill-client-markers.md` (new runbook); q16/r17 docstrings (rollback re-stamp).

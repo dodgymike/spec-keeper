@@ -100,6 +100,21 @@ class NoteDTO:
     #: L8 (ACCESS-7): the ASSERTED author, unverified (``storage.authorship``);
     #: ``author`` is the verified caller when a token was present.
     author_label: str | None = None
+    #: PORTAL-2: the client a note was made AS (a portal comment), else ``None``
+    #: (staff notes). Never on a schema.
+    client_id: str | None = None
+
+
+@dataclass(frozen=True)
+class ClientApprovalDTO:
+    """PORTAL-2: one client sign-off on a task (``record_client_approval``)."""
+    public_id: str
+    task_pubid: str
+    client_id: str
+    decision: str  # "approve" | "request_changes"
+    comment: str | None
+    agent_sub: str | None
+    created_at: datetime
 
 
 @dataclass(frozen=True)

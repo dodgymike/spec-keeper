@@ -563,6 +563,68 @@ class StorageBackend(Protocol):
     # (also on its status intervals); a relation is listed only when its other
     # end is in scope. Postgres: one SQL predicate feeding COUNT and page;
     # DynamoDB: the CLIENT-5 effective map over the whole filtered set.
+    # PORTAL-2 (human decision 2a1e9051): a client's ``list_task_status_intervals``
+    # shows history only from the moment the task became theirs. Each of
+    # project/epic/task stores a nullable ``client_changed_at`` marker, set at
+    # create and moved (server clock, in the SAME write/transaction) by every write
+    # that changes its stored ``client_id`` (a task's also by an ``epic_key``
+    # change; imports included, via ORM events on Postgres and the import Put on
+    # DynamoDB; same-value writes do not move it). ``clients.client_since`` takes
+    # the max over the task's current effective path and ``clip_intervals`` keeps
+    # only intervals with ``left_at > since``, raising ``entered_at`` to ``since``.
+    # A missing marker on the path (rows from before q16clientsince) is UNKNOWN
+    # and fails closed: a client sees no intervals. Copies (``copy_backend`` goes
+    # through ``create_*``) get FRESH markers: history starts at the copy.
+    # ``client_scope=None`` (staff) is unchanged. Markers are internal: on no DTO
+    # and no schema.
+    # PORTAL-2 round 2, the same ``since`` also governs everything else a client
+    # reads about a task (all on BOTH backends, ``clients.clip_notes`` /
+    # ``clamp_task_times`` / ``clamp_relation_time``): in ``get_task`` and
+    # ``list_task_notes`` (and ``list_epic_notes`` from the epic's own since) a
+    # note is kept only if client-visible AND ``created_at > since`` AND its
+    # ``client_id`` is NULL or the scope; in ``get_task`` / ``list_tasks`` /
+    # ``list_tasks_page`` ``status_entered_at`` / ``completed_at`` (hidden when
+    # ``since`` is unknown) and ``updated_at`` are raised to ``since``; in
+    # ``list_relations`` ``created_at`` is raised to ``since`` (None when unknown).
+    # A scoped read that finds ``since`` unknown logs ONE WARNING line
+    # ``{"client_event":"client_history_unknown","read":"<method>"}`` per call.
+    # DynamoDB reads the scope and ``since`` from ONE strongly consistent read set.
+    # Client-only writes (``client_scope`` REQUIRED, keyword-only; the guard in
+    # ``scoped_reads`` admits them only with the verified scope):
+    #   record_client_approval(slug, ident, {"decision": "approve" |
+    #       "request_changes", "comment": str | None}, *, client_scope)
+    #       -> ClientApprovalDTO. InvalidInput on a bad decision; NotPermitted
+    #       with no scope. The task's EFFECTIVE client is re-checked INSIDE the
+    #       write (Postgres: task/epic/project rows locked FOR SHARE in the
+    #       transaction; DynamoDB: one TransactWriteItems whose ConditionChecks
+    #       pin the task's version and the epic/META client_id that decided it,
+    #       re-reading and retrying a lost check); out of scope, missing and
+    #       raced away are the SAME ``NotFound("Task '<ident>' not found.")``.
+    #       Stores a ``client_approvals`` row / ``APPROVAL#`` item (agent_sub =
+    #       the VERIFIED sub, never a parameter) and, in the same transaction,
+    #       one ``client_approval`` Event (message ``client <decision>``,
+    #       payload {decision, comment, client_id}). Approvals SURVIVE a task
+    #       delete on both backends; a project delete removes them.
+    #       Postgres lock order for both client writes is BOTTOM-UP (task,
+    #       epic, project; ``delete_project`` deletes the children before it
+    #       locks the project row, c3cd9384), each FOR SHARE, with
+    #       ``SET LOCAL lock_timeout = '5s'``; a deadlock / serialization failure
+    #       / lock timeout is ``BackendUnavailable`` (503, retry-safe). The task
+    #       row is held FOR SHARE for the transaction, so a concurrent
+    #       ``claim-next`` (FOR UPDATE SKIP LOCKED) may SKIP that task for those
+    #       milliseconds (DynamoDB never skips). DynamoDB answers
+    #       ``BackendUnavailable`` when its retries run out, logging one WARNING
+    #       ``{"client_event":"client_write_exhausted","write":"<method>"}``;
+    #       the approval transaction carries a ClientRequestToken so a lost
+    #       response resent by the SDK cannot commit a second approval.
+    #   list_client_approvals(slug, ident, *, client_scope, limit, offset)
+    #       -> list[ClientApprovalDTO]: only the (task, client_scope) approvals,
+    #       newest first (created_at desc, public_id desc), offset/limit applied
+    #       AFTER the client filter; never read from the event feed.
+    #   append_client_note(slug, ident, body, *, client_scope) -> NoteDTO: a
+    #       ``visibility="client"`` task note, ``author`` = the verified caller,
+    #       ``author_label`` None, ``client_id`` = the scope; same event and
+    #       change record as ``append_task_note``, same in-write scope re-check.
 
     # --- epics ----------------------------------------------------------
     def list_epics(self, slug: str, *,
@@ -767,6 +829,15 @@ class StorageBackend(Protocol):
                         client_scope: str | None = None) -> list[NoteDTO]: ...
     def append_task_note(self, slug: str, ident: str, data: dict, *,
                          author_label=...) -> NoteDTO: ...  # L8: see append_epic_note
+    # PORTAL-2 client-only writes/reads (contract: the PORTAL-2 block above).
+    def append_client_note(self, slug: str, ident: str, body: str, *,
+                           client_scope: str | None = None) -> NoteDTO: ...
+    def record_client_approval(self, slug: str, ident: str, data: dict, *,
+                               client_scope: str | None = None
+                               ) -> ClientApprovalDTO: ...
+    def list_client_approvals(self, slug: str, ident: str, *,
+                              client_scope: str | None = None, limit: int = 50,
+                              offset: int = 0) -> list[ClientApprovalDTO]: ...
     def add_relation(self, slug: str, ident: str, target: str, kind: str) -> str: ...
     # Removes exactly the edge (ident, target, kind) -- the natural key on both
     # backends. Raises NotFound if either ``ident`` or ``target`` does not

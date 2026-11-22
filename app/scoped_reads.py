@@ -36,8 +36,27 @@ that without touching the ~85 internal, never-client-reachable callers:
    confinement is pinned by tests; a test refuses any other endpoint on
    ``helpers.CLIENT_ALLOWED_ENDPOINTS`` (whatever its URL) and any non-GET.
 
-Clients still reach none of these routes (only health and the OpenAPI document
-are allow-listed); PORTAL-2 opens them.
+PORTAL-2 opens the client portal (``app/blueprints/portal.py``) on top of this:
+
+* ``client_projects()``: the ONE slugless client read (the portal projects
+  list). It reads the caller's own link, lists that client's attachments
+  (``list_client_projects``, own link only) and runs the client project gate
+  for each, so every project returned was verified and read through the
+  facade; it records a per-endpoint marker so an EMPTY list is a 200, for
+  ``CLIENT_PROJECT_LIST_ENDPOINTS`` only.
+* Two client WRITES (``CLIENT_WRITE_ENDPOINTS``), each a CLIENT-SCOPED storage
+  method (``append_client_note``, ``record_client_approval``:
+  ``CLIENT_SCOPED_WRITES``; the sign-off read ``list_client_approvals`` is in
+  ``SCOPED_READS``). The guard admits a write only with exactly the verified
+  scope AND only on an endpoint in ``CLIENT_WRITE_ENDPOINTS``, and each re-checks
+  the task's effective client INSIDE its own write (one transaction), so a
+  hand-over racing the request writes nothing. A client request that calls
+  any other write (``append_task_note``, ``create_event``) is refused before
+  anything commits. The author and ``agent_sub`` are always the verified
+  caller (L8, H11); the comment and approval are stamped with the client they
+  were made as.
+
+The staff routes in ``tasks``/``epics`` stay off ``CLIENT_ALLOWED_ENDPOINTS``.
 """
 from __future__ import annotations
 
@@ -56,17 +75,37 @@ log = logging.getLogger(__name__)
 #: ``request.environ`` key: the set of slugs a facade read was made for.
 _SCOPE_USED_ENV = "spec.client_scope_used"
 
-#: The nine scoped storage reads (ACCESS-6) the guard and the facade cover.
-SCOPED_READS = ("list_tasks", "list_tasks_page", "get_task", "list_task_notes",
+#: The client-scoped storage READS the guard and the facade cover: ACCESS-6's
+#: scoped reads plus PORTAL-2's sign-off read, each taking ``client_scope=``
+#: keyword-only. The writes are ``CLIENT_SCOPED_WRITES``; both are ``SCOPED_CALLS``.
+SCOPED_READS = ("list_client_approvals",
+                "list_tasks", "list_tasks_page", "get_task", "list_task_notes",
                 "list_relations", "list_task_status_intervals", "list_epics",
                 "get_epic", "list_epic_notes")
+
+#: PORTAL-2: the two client-scoped WRITES. Admitted like the scoped reads
+#: (exactly the verified scope) AND only on an endpoint in
+#: ``CLIENT_WRITE_ENDPOINTS`` (architecture round 2 N1): a read route that
+#: calls one is refused (``client_storage_denied``) before anything commits.
+CLIENT_SCOPED_WRITES = ("append_client_note", "record_client_approval")
+
+#: Every storage method that takes ``client_scope=`` (the registry test pins it).
+SCOPED_CALLS = SCOPED_READS + CLIENT_SCOPED_WRITES
 
 #: Storage methods a client request may call without a scope, each only with
 #: the caller's OWN arguments (``_safe_call_allowed``): the client project
 #: gate's lookups (``helpers._client_project_scope``), the project itself, and
 #: the readiness ping (``/readyz`` is client allow-listed).
 CLIENT_SAFE_STORAGE = frozenset({"get_client_member", "get_client", "client_attached",
-                                 "get_project", "ping"})
+                                 "get_project", "ping", "list_client_projects"})
+
+#: The event type a client approval is ALSO recorded as on the staff event
+#: feed (H11: no new task status). Reserved: ``POST /events`` refuses
+#: ``client_*`` types (``schemas.RESERVED_EVENT_PREFIX``).
+CLIENT_APPROVAL_EVENT = "client_approval"
+
+#: ``request.environ`` key: the slugless project-list marker.
+_PROJECT_LIST_ENV = "spec.client_project_list"
 
 #: ``request.environ`` key: the client id of the caller's own link, recorded
 #: when the gate's ``get_client_member(own sub)`` returns.
@@ -87,7 +126,24 @@ SCOPE_TESTED_ENDPOINTS = frozenset({
     ("tasks.TaskNotes", "GET"), ("tasks.TaskStatusHistory", "GET"),
     ("epics.EpicsCollection", "GET"), ("epics.EpicItem", "GET"),
     ("epics.EpicNotes", "GET"), ("tasks.TaskRelations", "GET"),
+    # PORTAL-2 (tests/test_portal.py)
+    ("portal.PortalProjects", "GET"), ("portal.PortalProject", "GET"),
+    ("portal.PortalTasks", "GET"), ("portal.PortalEpics", "GET"),
+    ("portal.PortalTask", "GET"), ("portal.PortalTaskRelations", "GET"),
+    ("portal.PortalTaskStatusHistory", "GET"), ("portal.PortalTaskApprovals", "GET"),
 })
+
+#: PORTAL-2: the client WRITE endpoints. Each writes only through a
+#: client-scoped storage write (``CLIENT_SCOPED_WRITES``, re-checked in the write), so
+#: any other storage write is refused before it commits; the backstop alone
+#: could not stop a write (it runs after the handler).
+CLIENT_WRITE_ENDPOINTS = frozenset({
+    ("portal.PortalTaskComments", "POST"), ("portal.PortalTaskApprovals", "POST"),
+})
+
+#: PORTAL-2: the slugless endpoint whose EMPTY answer is still a 200, when
+#: ``client_projects()`` ran for it (architecture gate, 257ba424 round 3).
+CLIENT_PROJECT_LIST_ENDPOINTS = frozenset({("portal.PortalProjects", "GET")})
 
 
 def _client_event(event: str, **fields) -> None:
@@ -152,6 +208,8 @@ def _safe_call_allowed(name: str, args, kwargs) -> bool:
         return bool(own) and _arg(args, kwargs, 1, "client_id") == own
     if name == "get_project":
         return _arg(args, kwargs, 0, "slug") in helpers.verified_client_scopes()
+    if name == "list_client_projects":
+        return bool(own) and _arg(args, kwargs, 0, "client_id") == own
     return False
 
 
@@ -167,14 +225,18 @@ def install_scope_guard(storage) -> None:
     run is looked up on the class at CALL time, so a class-level test patch
     applies (and stays guarded); an instance-level patch replaces the wrapper
     for that method on that instance (test-only, and reverted by monkeypatch).
-    The nine reads take ``client_scope`` keyword-only and the slug first."""
+    Every method in ``SCOPED_CALLS`` takes ``client_scope`` keyword-only and
+    the slug first."""
     cls = type(storage)
     for name in _public_methods(storage):
 
         @functools.wraps(getattr(cls, name))
         def guarded(*args, _name=name, **kwargs):
             if _verified_client_request():
-                if _name in SCOPED_READS:
+                if _name in CLIENT_SCOPED_WRITES and (
+                        request.endpoint, request.method) not in CLIENT_WRITE_ENDPOINTS:
+                    _refuse("client_storage_denied", _name)
+                if _name in SCOPED_CALLS:
                     want = helpers.verified_client_scopes().get(_arg(args, kwargs, 0, "slug"))
                     if not want or kwargs.get("client_scope") != want:
                         _refuse("client_unscoped_read", _name)
@@ -257,6 +319,33 @@ class _ScopedReads:
     def list_epic_notes(self, key: str):
         return self._store().list_epic_notes(self.slug, key, client_scope=self.scope)
 
+    # --- client writes (PORTAL-2) ---------------------------------------- #
+    def _require_client(self):
+        if not self.is_client:  # the portal guard admits client tokens only
+            raise NotFound(f"Project '{self.slug}' not found.")
+
+    def client_comment(self, ident: str, body: str):
+        """A client's comment on a task it can see: ``visibility: client``,
+        the verified caller as author, stamped with the client; the scope is
+        re-checked inside the write."""
+        self._require_client()
+        return self._store().append_client_note(self.slug, self._ident(ident), body,
+                                                client_scope=self.scope)
+
+    def client_approval(self, ident: str, decision: str, comment: str | None):
+        """A client's approve / request-changes (H11: no task field changes)."""
+        self._require_client()
+        return self._store().record_client_approval(
+            self.slug, self._ident(ident), {"decision": decision, "comment": comment},
+            client_scope=self.scope)
+
+    def client_approvals(self, ident: str, *, limit: int, offset: int):
+        """The task's sign-offs made AS the caller's client, newest first."""
+        self._require_client()
+        return self._store().list_client_approvals(self.slug, self._ident(ident),
+                                                   client_scope=self.scope,
+                                                   limit=limit, offset=offset)
+
     # --- output --------------------------------------------------------- #
     def serialize(self, obj, client_schema, *, staff=None):
         """The client allow-list (``client_schema.dump`` as a Response, which
@@ -276,6 +365,48 @@ def scoped_reads(slug: str) -> _ScopedReads:
     return _ScopedReads(slug, helpers.client_read_scope(slug))
 
 
+def _client_reads(slug: str) -> _ScopedReads:
+    """The client project gate for ``slug`` WITHOUT re-verifying the token
+    (the portal guard verified it this request; re-verifying would count one
+    throttle hit per project). Client callers only."""
+    helpers._require_client_project(slug, "read")
+    return _ScopedReads(slug, helpers.client_read_scope(slug))
+
+
+def portal_reads(slug: str) -> _ScopedReads:
+    """PORTAL-2: ``scoped_reads(slug)`` for a portal route, whose blueprint
+    guard has already verified a CLIENT token this request (so no second
+    verification or throttle hit). Anything else is the unknown-URL 404."""
+    if not _verified_client_request():
+        from werkzeug.exceptions import NotFound as HTTPNotFound
+        raise HTTPNotFound()
+    return _client_reads(slug)
+
+
+def client_projects() -> list:
+    """PORTAL-2: the projects the VERIFIED client caller may see now, each
+    re-checked through the client project gate (client not archived, project
+    attached) and read through the facade. ``[]`` when unlinked. Only a
+    project the gate refuses is skipped (its ``NotFound``); a guard refusal or
+    a backend failure propagates, never a silently shorter list."""
+    if not _verified_client_request():
+        from werkzeug.exceptions import NotFound as HTTPNotFound
+        raise HTTPNotFound()
+    request.environ[_PROJECT_LIST_ENV] = (request.endpoint, request.method)
+    link = helpers.caller_client_member()  # records the own link for the guard
+    if link is None:
+        return []
+    out = []
+    for slug, _pid in current_app.storage.list_client_projects(link.client_id):
+        try:
+            out.append(_client_reads(slug).get_project())
+        except ClientScopeRefused:
+            raise
+        except NotFound:
+            continue
+    return out
+
+
 def client_scope_backstop(response):
     """App ``after_request`` (registered LAST, so it runs first): see layer 3."""
     if not (200 <= response.status_code < 300) or not _verified_client_request():
@@ -285,7 +416,10 @@ def client_scope_backstop(response):
         return response
     verified = {s for s, v in helpers.verified_client_scopes().items() if v}
     used = request.environ.get(_SCOPE_USED_ENV) or set()
-    if used and verified <= used:
+    key = (request.endpoint, request.method if request.method != "HEAD" else "GET")
+    listed = (key in CLIENT_PROJECT_LIST_ENDPOINTS
+              and request.environ.get(_PROJECT_LIST_ENV) == (request.endpoint, request.method))
+    if (used or listed) and verified <= used:
         return response
     _client_event("client_scope_unused", endpoint=request.endpoint, method=request.method)
     response.close()

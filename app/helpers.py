@@ -510,11 +510,28 @@ def caller_is_client() -> bool:
 #: client allow-list (ACCESS-7) and its reads are client-scoped (ACCESS-6).
 #: Deliberately NOT here: ``clients.ProjectClients`` (``GET
 #: /projects/{slug}/clients`` lists every client on a project: CLIENT-3).
+#: PORTAL-2: the client portal (``app/blueprints/portal.py``, ``/api/v1/portal``)
+#: is the ONLY project data a client reaches. Each entry is pinned by
+#: ``scoped_reads.SCOPE_TESTED_ENDPOINTS`` (reads) or
+#: ``scoped_reads.CLIENT_WRITE_ENDPOINTS`` (the two writes).
+PORTAL_CLIENT_ENDPOINTS = frozenset({
+    ("portal.PortalProjects", "GET"),
+    ("portal.PortalProject", "GET"),
+    ("portal.PortalTasks", "GET"),
+    ("portal.PortalEpics", "GET"),
+    ("portal.PortalTask", "GET"),
+    ("portal.PortalTaskRelations", "GET"),
+    ("portal.PortalTaskStatusHistory", "GET"),
+    ("portal.PortalTaskComments", "POST"),
+    ("portal.PortalTaskApprovals", "POST"),
+    ("portal.PortalTaskApprovals", "GET"),
+})
+
 CLIENT_ALLOWED_ENDPOINTS = frozenset({
     ("health.healthz", "GET"),
     ("health.readyz", "GET"),
     ("api-docs.openapi_json", "GET"),
-})
+}) | PORTAL_CLIENT_ENDPOINTS
 
 
 def _client_not_found() -> NoReturn:
@@ -1202,6 +1219,60 @@ def guard_money_blueprint(blp, perm: str | None = None):
     setattr(blp, _MONEY_GUARD_ATTR, True)
     setattr(blp, _MONEY_GUARD_HOOK_ATTR, _guard)
     return blp
+
+
+#: PORTAL-2: the CLIENT-PORTAL guard, the second audited alternative to the
+#: money guard. ``portal`` is a money word (``MONEY_PATH_SEGMENTS``), so every
+#: ``/api/v1/portal`` route is a money rule; it cannot sit behind
+#: ``guard_money_blueprint`` because a client never holds billing. Instead its
+#: blueprint is registered through ``guard_client_portal_blueprint``, whose
+#: hook (the blueprint's FIRST ``before_request``) admits a VERIFIED
+#: client-group token only: no Cognito (open mode, static ``API_KEYS``: no
+#: client principals exist) and every non-client token (global admins, admin
+#: agents, billing holders, managers) get the unknown-URL 404, byte-identical,
+#: before any body is parsed. ``tests/test_money_isolation.py`` accepts this
+#: guard only on the blueprints it lists by name and walks every rule.
+_PORTAL_GUARD_ATTR = "__client_portal_guarded__"
+_PORTAL_GUARD_HOOK_ATTR = "__client_portal_guard_hook__"
+
+
+def guard_client_portal_blueprint(blp):
+    """Admit a verified client token only on every route of ``blp``. Returns ``blp``.
+
+    Call before registration and before any other hook. A missing or invalid
+    token is the usual 401 (``_verify_cognito_caller``), which says nothing a
+    public OpenAPI document does not; a verified NON-client token is
+    ``_client_not_found`` (the unknown-URL 404). Only Flask's automatic
+    ``OPTIONS`` passes through. Money in a portal response is still each
+    route's own decision (H3: only a manager's per-client opt-in)."""
+    def _guard():
+        rule = request.url_rule
+        if (request.method == "OPTIONS" and rule is not None
+                and getattr(rule, "provide_automatic_options", False)):
+            return None
+        cfg = current_app.config
+        issuer = cfg.get("COGNITO_ISSUER")
+        if not issuer:
+            _client_not_found()
+        _verify_cognito_caller(cfg, issuer)
+        if not _token_is_client(g.cognito_claims, cfg):
+            _client_not_found()
+        return None
+    blp.before_request(_guard)
+    setattr(blp, _PORTAL_GUARD_ATTR, True)
+    setattr(blp, _PORTAL_GUARD_HOOK_ATTR, _guard)
+    return blp
+
+
+def is_client_portal_guarded(app, rule) -> bool:
+    """True iff ``rule``'s blueprint was registered through
+    ``guard_client_portal_blueprint`` and that guard is its FIRST hook."""
+    bp_name = rule.endpoint.rpartition(".")[0]
+    bp = app.blueprints.get(bp_name) if bp_name else None
+    if bp is None or not getattr(bp, _PORTAL_GUARD_ATTR, False):
+        return False
+    hooks = app.before_request_funcs.get(bp_name) or []
+    return bool(hooks) and hooks[0] is getattr(bp, _PORTAL_GUARD_HOOK_ATTR, None)
 
 
 _CAMEL_RE = re.compile(r"([a-z0-9])([A-Z])")

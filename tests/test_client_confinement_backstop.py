@@ -212,15 +212,25 @@ def test_scoped_routes_use_the_facade():
 def test_only_scope_tested_get_endpoints_may_be_client_allow_listed(japp):
     rules = {r.endpoint: r.rule for r in japp.url_map.iter_rules()}
     for entry in helpers.CLIENT_ALLOWED_ENDPOINTS:   # whatever the URL shape
-        assert entry in SR.SCOPE_TESTED_ENDPOINTS | SR.CLIENT_UNSCOPED_ENDPOINTS, entry
-    # GET only: the backstop runs after the handler, so a client WRITE would
-    # already be committed when it fired (no client write design exists yet).
+        assert entry in (SR.SCOPE_TESTED_ENDPOINTS | SR.CLIENT_UNSCOPED_ENDPOINTS
+                         | SR.CLIENT_WRITE_ENDPOINTS), entry
+    # Reads are GET only. The backstop runs after the handler, so a client
+    # WRITE would already be committed when it fired: the only writes are
+    # PORTAL-2's two, each made through a facade-sanctioned storage write that
+    # the guard refuses otherwise (tests/test_portal.py pins both).
     assert {m for _e, m in SR.SCOPE_TESTED_ENDPOINTS | SR.CLIENT_UNSCOPED_ENDPOINTS} == {"GET"}
+    assert SR.CLIENT_WRITE_ENDPOINTS == {("portal.PortalTaskComments", "POST"),
+                                         ("portal.PortalTaskApprovals", "POST")}
     # The registry is exactly the scoped routes the confinement tests pin
-    # (relations included since 21c38083 gave them a client serializer).
-    assert SR.SCOPE_TESTED_ENDPOINTS == SCOPED
-    for endpoint, _m in SR.SCOPE_TESTED_ENDPOINTS:
+    # (relations included since 21c38083 gave them a client serializer), plus
+    # the PORTAL-2 portal reads (tests/test_portal.py).
+    from tests.test_portal import PORTAL_READS
+    assert SR.SCOPE_TESTED_ENDPOINTS == SCOPED | PORTAL_READS
+    for endpoint, _m in SR.SCOPE_TESTED_ENDPOINTS | SR.CLIENT_WRITE_ENDPOINTS:
         assert endpoint in rules, endpoint
+    # The production allow-list is exactly health, the OpenAPI document and the portal.
+    assert helpers.CLIENT_ALLOWED_ENDPOINTS == (SR.CLIENT_UNSCOPED_ENDPOINTS | PORTAL_READS
+                                                | SR.CLIENT_WRITE_ENDPOINTS)
 
 
 def test_the_facade_is_unconfined_for_staff(japp):
@@ -327,7 +337,7 @@ def test_a_refusal_has_its_own_type_and_the_routes_slug():
 
 def test_every_client_scope_reader_is_guarded_on_both_adapters():
     """Architecture round 2 P2-3: every public storage method that takes
-    ``client_scope`` is one of the nine, identically on both adapters."""
+    ``client_scope`` is one of ``SCOPED_CALLS`` (the scoped reads plus the PORTAL-2 client writes), identically on both adapters."""
     import inspect
     from app.storage.dynamo import DynamoBackend
     from app.storage.postgres import PostgresBackend
@@ -336,7 +346,7 @@ def test_every_client_scope_reader_is_guarded_on_both_adapters():
         found[cls.__name__] = {
             n for n in dir(cls) if not n.startswith("_") and callable(getattr(cls, n))
             and "client_scope" in inspect.signature(getattr(cls, n)).parameters}
-    assert found["PostgresBackend"] == found["DynamoBackend"] == set(SR.SCOPED_READS)
+    assert found["PostgresBackend"] == found["DynamoBackend"] == set(SR.SCOPED_CALLS)
 
 
 def test_a_class_level_patch_applies_and_stays_guarded(japp, monkeypatch):

@@ -258,7 +258,8 @@ def _assert_every_money_route_denies(app, c, h, slug):
     # the guard's, so adapter/guard message drift is caught too.
     reference = c.get(f"/api/v1/projects/{ghost}/tasks", headers=h["grantor"])
     assert reference.status_code == 404
-    rules = [r for r in _money_rules(app) if not _is_listed_own_time(app, r)]
+    rules = [r for r in _money_rules(app) if not _is_listed_own_time(app, r)
+             and not _is_listed_portal(app, r)]
     for rule in rules:
         url_real, url_ghost = _url(rule, slug), _url(rule, ghost)
         # The URL really routes to this rule (no werkzeug routing 404).
@@ -286,6 +287,35 @@ def _is_listed_own_time(app, rule) -> bool:
     the billing walk without editing this file."""
     bp_name = rule.endpoint.rpartition(".")[0]
     return bp_name in _OWN_TIME_BLUEPRINTS and helpers.is_own_time_guarded(app, rule)
+
+
+def _is_listed_portal(app, rule) -> bool:
+    """PORTAL-2: a rule whose blueprint is LISTED in ``_CLIENT_PORTAL_BLUEPRINTS``
+    and carries the client-portal guard as its first hook (same rule as
+    ``_is_listed_own_time``: the guard on any other blueprint does not count)."""
+    bp_name = rule.endpoint.rpartition(".")[0]
+    return bp_name in _CLIENT_PORTAL_BLUEPRINTS and helpers.is_client_portal_guarded(app, rule)
+
+
+def _assert_every_portal_route_denies_non_clients(app, c, h, slug):
+    """PORTAL-2: every portal rule, every method, answers EVERY non-client
+    token (global admins, admin agents, billing holders, managers, staff,
+    writers, strangers, the grantor) with the unknown-URL 404, byte for byte,
+    even with a body that would fail validation (the guard runs before
+    parsing); no token is 401. Returns the rules walked."""
+    unknown = c.get(f"/api/v1/no-such-route-{uuid.uuid4().hex}", headers=h["grantor"])
+    assert unknown.status_code == 404
+    rules = [r for r in _money_rules(app) if _is_listed_portal(app, r)]
+    for rule in rules:
+        url = _url(rule, slug)
+        for method in _walk_methods(rule):
+            kw = {"json": {"bogus": "x" * 5}} if method not in ("GET", "OPTIONS") else {}
+            for who in _DENIED + ("grantor",):
+                r = c.open(url, method=method, headers=h[who], **kw)
+                assert r.status_code == 404, (rule.rule, method, who, r.status_code)
+                assert r.get_data() == unknown.get_data(), (rule.rule, method, who)
+            assert c.open(url, method=method, **kw).status_code == 401, (rule.rule, method)
+    return rules
 
 
 _HUMAN = "spec-humans"
@@ -376,18 +406,24 @@ def test_every_money_route_in_the_app_is_guarded_and_project_scoped(backend):
     try:
         rules = _money_rules(app, include_probes=False)
         unguarded = [r.rule for r in rules if not helpers.is_money_guarded(app, r)
-                     and not _is_listed_own_time(app, r)]
+                     and not _is_listed_own_time(app, r) and not _is_listed_portal(app, r)]
         assert unguarded == [], (
             "Money/time/report routes without the ACCESS-11 guard. Register the "
             "blueprint with helpers.guard_money_blueprint, or decorate every "
             f"method with helpers.money_route: {unguarded}")
         unscoped = [r.rule for r in rules if "/projects/<slug>" not in r.rule
-                    and r.rule not in _SLUGLESS_OWN_TIME_RULES]
+                    and r.rule not in _SLUGLESS_OWN_TIME_RULES | _SLUGLESS_PORTAL_RULES]
         assert unscoped == [], f"Money routes must be project-scoped: {unscoped}"
         # The slug-less allow-list is exact: an entry that no longer exists, or
         # one that lost the own-time guard, fails here too.
-        slugless = {r.rule for r in rules if "/projects/<slug>" not in r.rule}
+        slugless = {r.rule for r in rules if "/projects/<slug>" not in r.rule
+                    and not _is_listed_portal(app, r)}
         assert slugless == _SLUGLESS_OWN_TIME_RULES, slugless
+        # PORTAL-2: the portal rules are exact, and all carry the portal guard.
+        portal_bps = {r.rule for r in app.url_map.iter_rules()
+                      if r.endpoint.rpartition(".")[0] in _CLIENT_PORTAL_BLUEPRINTS}
+        assert portal_bps == _PORTAL_RULES, portal_bps
+        assert {r.rule for r in rules if _is_listed_portal(app, r)} == _PORTAL_RULES
         assert all(_is_listed_own_time(app, r) for r in rules if r.rule in slugless)
         # The own-time rules are exact too: every rule of a listed blueprint.
         own_bps = {r.rule for r in app.url_map.iter_rules()
@@ -406,8 +442,9 @@ def test_every_money_route_in_the_app_denies_admins_like_a_missing_project(backe
         slug = _project(c, h)
         walked = _assert_every_money_route_denies(app, c, h, slug)
         own = _assert_every_own_time_route_denies(app, c, h, slug, rsa_key)
-        # Together the two walks cover every money route in the app.
-        assert ({r.rule for r in walked} | {r.rule for r in own}
+        portal = _assert_every_portal_route_denies_non_clients(app, c, h, slug)
+        # Together the three walks cover every money route in the app.
+        assert ({r.rule for r in walked} | {r.rule for r in own} | {r.rule for r in portal}
                 == {r.rule for r in _money_rules(app)})
     finally:
         app._teardown()
@@ -485,7 +522,7 @@ def test_no_existing_route_is_a_money_route_today(backend):
     try:
         # TIME-4: the own-time routes (see _OWN_TIME_RULES); BILLING-3: rates.
         assert {r.rule for r in _money_rules(app, include_probes=False)} == (
-            _OWN_TIME_RULES | _RATE_RULES)
+            _OWN_TIME_RULES | _RATE_RULES | _PORTAL_RULES)
     finally:
         app._teardown()
 
@@ -530,6 +567,28 @@ _NON_MONEY_BLUEPRINTS = frozenset({
 #: tests/test_reports_api.py); with billing it is everything. Same gate as
 #: "timers", so it is listed here rather than behind the billing-only guard.
 _OWN_TIME_BLUEPRINTS = frozenset({"timers", "reports"})
+#: PORTAL-2: blueprints registered through ``helpers.guard_client_portal_blueprint``
+#: (a VERIFIED client token only; everyone else the unknown-URL 404). ``portal``
+#: is a money word, so every rule is a money rule; walked by
+#: ``_assert_every_portal_route_denies_non_clients``. A client never holds
+#: billing, so any time or money a portal route shows a client is that route's
+#: own H3 decision (a manager's per-client opt-in, PORTAL-3) and is tested in
+#: tests/test_portal*.py. Adding a name here, or a rule below, needs the
+#: security gate.
+_CLIENT_PORTAL_BLUEPRINTS = frozenset({"portal"})
+_PORTAL_RULES = frozenset({
+    "/api/v1/portal/projects",
+    "/api/v1/portal/projects/<slug>",
+    "/api/v1/portal/projects/<slug>/tasks",
+    "/api/v1/portal/projects/<slug>/epics",
+    "/api/v1/portal/projects/<slug>/tasks/<task_id>",
+    "/api/v1/portal/projects/<slug>/tasks/<task_id>/relations",
+    "/api/v1/portal/projects/<slug>/tasks/<task_id>/status-history",
+    "/api/v1/portal/projects/<slug>/tasks/<task_id>/comments",
+    "/api/v1/portal/projects/<slug>/tasks/<task_id>/approvals",
+})
+#: The one slug-less portal rule: the client's own projects list.
+_SLUGLESS_PORTAL_RULES = frozenset({"/api/v1/portal/projects"})
 #: BILLING-3: the rate routes (blueprint "rates", ``guard_money_blueprint``).
 _RATE_RULES = frozenset({
     "/api/v1/projects/<slug>/rates",
@@ -567,12 +626,20 @@ def test_every_blueprint_is_classified_money_or_not(backend):
     try:
         names = set(app.blueprints)
         assert not (_OWN_TIME_BLUEPRINTS & (_MONEY_BLUEPRINTS | _NON_MONEY_BLUEPRINTS))
+        assert not (_CLIENT_PORTAL_BLUEPRINTS & (_MONEY_BLUEPRINTS | _NON_MONEY_BLUEPRINTS
+                                                 | _OWN_TIME_BLUEPRINTS))
+        for name in _CLIENT_PORTAL_BLUEPRINTS:
+            bp = app.blueprints[name]
+            assert getattr(bp, helpers._PORTAL_GUARD_ATTR, False), name
+            hooks = app.before_request_funcs.get(name) or []
+            assert hooks and hooks[0] is getattr(bp, helpers._PORTAL_GUARD_HOOK_ATTR), name
         for name in _OWN_TIME_BLUEPRINTS:
             bp = app.blueprints[name]
             assert getattr(bp, helpers._TIME_GUARD_ATTR, False), name
             hooks = app.before_request_funcs.get(name) or []
             assert hooks and hooks[0] is getattr(bp, helpers._TIME_GUARD_HOOK_ATTR), name
-        unclassified = names - _MONEY_BLUEPRINTS - _NON_MONEY_BLUEPRINTS - _OWN_TIME_BLUEPRINTS
+        unclassified = (names - _MONEY_BLUEPRINTS - _NON_MONEY_BLUEPRINTS - _OWN_TIME_BLUEPRINTS
+                        - _CLIENT_PORTAL_BLUEPRINTS)
         assert unclassified == set(), (
             "Classify each new blueprint in tests/test_money_isolation.py "
             f"(_MONEY_BLUEPRINTS or _NON_MONEY_BLUEPRINTS): {sorted(unclassified)}")

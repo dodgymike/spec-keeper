@@ -5539,3 +5539,36 @@ Decided by: feature-runner, gates in AGENT_LOG.md. Follows the ACCESS-7 rule tha
     conditioned on the seq it read. It also reconciles stale markers.
   - A reaped run is always terminal: the Postgres CHECK `ck_agent_runs_reaped_closed`, and on DynamoDB the reaper's
     own write. Tested on both backends.
+
+## 2026-11-22 — PORTAL-2: the client portal API (task 068ce08e-79e4-479c-9c81-deec8cd26763)
+
+Decided by: feature-runner with five gates over four rounds (AGENT_LOG.md), plus the human decisions named below.
+
+- **A separate `portal` blueprint, client tokens only.** `/api/v1/portal/...` is the only project data a client
+  reaches; the staff routes stay off `CLIENT_ALLOWED_ENDPOINTS`. `portal` is a money word, so the blueprint is a
+  third audited money-isolation category (`helpers.guard_client_portal_blueprint`, first hook; every non-client
+  verified token, and no Cognito, is the unknown-URL 404; `tests/test_money_isolation.py` walks every rule).
+- **Hand-over clip (human decision 2a1e9051).** A per-level `client_changed_at` marker (projects, epics, tasks;
+  migration 16 `q16clientsince`, reserved) moves with every change of the stored override (a task also on an epic
+  change), atomically with it (Postgres mapper events; DynamoDB the same item write). `clients.client_since` takes
+  the max over the levels on the task's CURRENT effective path; any change of the effective client moves a marker
+  on that path, so it never under-clips. Unknown (a missing marker) fails closed. It clips status history, notes
+  (plus a note stamped with another client), and clamps created/updated/completed/status-entered times and
+  relation times; `status_seconds` is never on a client view (human decision 2026-11-21 "clip both").
+- **Existing data (human decision 2026-11-21):** the hand-over time is the backfill time,
+  `scripts/backfill_client_markers.py` (conditional where missing; all mode forward-only for the roll-forward
+  re-stamp; dry run unless applied). On DynamoDB `client_changed_at` joins `_UNVERSIONED_TASK_ATTRS` (also pinned
+  in the supersedes flip), or a live full-item Put would put an old marker back (reliability R3-1).
+- **Client writes are client-scoped storage methods** (`append_client_note`, `record_client_approval`), not the
+  staff writes: the effective client is re-checked INSIDE the write (Postgres FOR SHARE task -> epic -> project,
+  the order `delete_project` takes; DynamoDB ConditionChecks with a bounded retry, then 503). The guard admits
+  them only with the exact verified scope and only on `CLIENT_WRITE_ENDPOINTS`. Comments are stamped with the
+  client they were made as, authored by the verified caller (L8).
+- **Sign-offs are their own entity** (migration 17 `r17clientapprovals`, reserved; DynamoDB
+  `APPROVAL#<task>#<client>#...` items), also echoed to the staff event feed as `client_approval`; `POST /events`
+  refuses `client_*` types so a writer cannot forge one. No task status changes (H11); any status accepted.
+- **Rejected, with reasons:** the top-down client lock order (architecture round 2 N4; it would cycle with
+  `delete_project`, which deletes the children before locking the project; the gate withdrew it). An environ
+  "sanction" letting exactly-shaped raw writes through the guard (round 1; replaced by scoped storage methods).
+- **Recorded:** the Postgres `q` filter now escapes LIKE wildcards (security P3, parity with DynamoDB
+  `contains`); staff `q` on Postgres treats `%`/`_` literally from now on.

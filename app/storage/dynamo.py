@@ -91,6 +91,7 @@ from .dto import (
     ChainRunDTO,
     ChainStepDTO,
     ChangeDTO,
+    ClientApprovalDTO,
     ClientDTO,
     ClientMemberDTO,
     CommitRefDTO,
@@ -395,8 +396,14 @@ class _DstFlipLost(Exception):
 #: it read (``complete_task`` gets the same in adde6a5b; ``add_relation``'s
 #: supersedes flip is a filed follow-up). Postgres needs no twin: its ORM
 #: writes only changed columns, under the row lock.
+#: PORTAL-2 (reliability round 3 R3-1): ``client_changed_at`` too, which
+#: ``scripts/backfill_client_markers.py`` stamps in place without a version
+#: bump. Unpinned, a live Put built from a pre-stamp read would put the old
+#: marker back: absent again (fail closed), or under ``--all`` an OLDER value,
+#: which shows a client history from before a hand-over. A write that moves
+#: the marker itself still works: the pin is the value it READ.
 _UNVERSIONED_TASK_ATTRS = ("lease_expires_at", "jira_issue_key",
-                           "jira_sync_error", "superseded_by")
+                           "jira_sync_error", "superseded_by", "client_changed_at")
 
 
 class _GuardLost(VersionConflict):
@@ -642,7 +649,7 @@ class DynamoBackend:
             actions.append({"Put": put})
         return actions
 
-    def _transact_raw(self, actions):
+    def _transact_raw(self, actions, *, client_request_token=None):
         """``TransactWriteItems`` of pre-built action dicts (Put/Update/Delete).
 
         Used by the change-log write path (UI-DELTA) to bundle an entity Update or
@@ -663,19 +670,25 @@ class DynamoBackend:
         ``CancellationReasons`` at all) so a caller that cares can discriminate;
         every OTHER existing caller of this method still just catches ``Conflict``
         and is unaffected."""
-        self._send_txn(actions)
+        self._send_txn(actions, client_request_token=client_request_token)
 
-    def _send_txn(self, actions, *, guard: bool = True) -> None:
+    def _send_txn(self, actions, *, guard: bool = True,
+                  client_request_token=None) -> None:
         """``_transact_raw``'s body. Internal writes that are not a caller's
         "durable commit" (``_put``, a counter's create) call this directly, so
         a test that wraps ``_transact_raw`` sees the same calls as before
-        f59957e9. ``guard=False`` (a timer stop only) sends no META guard."""
+        f59957e9. ``guard=False`` (a timer stop only) sends no META guard.
+        ``client_request_token`` (PORTAL-2, a client approval only): DynamoDB's
+        idempotency token, so an SDK resend of the same payload commits once;
+        the guard resend below re-sends the same actions with the same token.)"""
         # f59957e9: the META guard goes AFTER the caller's actions, so every
         # index a caller uses to classify a cancellation is unchanged.
         actions, guards = self._guard_actions(actions) if guard else (actions, [])
         for attempt in range(_GUARD_CONFLICT_ATTEMPTS):
             try:
-                self._client.transact_write_items(TransactItems=actions)
+                kw = ({} if client_request_token is None
+                      else {"ClientRequestToken": client_request_token})
+                self._client.transact_write_items(TransactItems=actions, **kw)
                 return
             except ClientError as exc:
                 code = exc.response.get("Error", {}).get("Code", "")
@@ -822,6 +835,7 @@ class DynamoBackend:
             "description": data.get("description"),
             "default_branch": data.get("default_branch", "main"),
             "created_at": now, "updated_at": now,
+            CL.CHANGED_ATTR: now,  # PORTAL-2: client marker, set at create
             "GSI5PK": K.gsi5_pk(), "GSI5SK": K.gsi5_sk(slug),
         }
         if not creator_sub:
@@ -888,7 +902,10 @@ class DynamoBackend:
                     raise CL.change_refused()
             cid = patch.get("client_id")
             now = _now_iso()
-            upd, names, vals = _patch_update_expr(patch, now)
+            # PORTAL-2: the marker moves in this same Update when the stored
+            # client_id value changes (a same-value PATCH leaves it).
+            upd, names, vals = _patch_update_expr(
+                _with_client_marker(patch, item, now), now)
             cond = "attribute_exists(PK)"
             if "updated_at" in item:
                 cond += " AND #upd = :prev_upd"
@@ -2427,6 +2444,7 @@ class DynamoBackend:
             "section": data.get("section", "backlog"),
             "position": data.get("position", 1000.0),
             "created_at": now, "updated_at": now,
+            CL.CHANGED_ATTR: now,  # PORTAL-2: client marker, set at create
         }
         if cid:
             item[CL.CLIENT_ATTR] = cid
@@ -2517,7 +2535,9 @@ class DynamoBackend:
                     raise CL.change_refused()
             cid = patch.get("client_id")
             now = _now_iso()
-            upd, names, vals = _patch_update_expr(patch, now)
+            # PORTAL-2: marker moves in this same Update when client_id changes.
+            upd, names, vals = _patch_update_expr(
+                _with_client_marker(patch, item, now), now)
             cond = "attribute_exists(PK)"
             if "updated_at" in item:
                 cond += " AND #upd = :prev_upd"
@@ -2576,13 +2596,22 @@ class DynamoBackend:
     def list_epic_notes(self, slug: str, key: str, *,
                         client_scope: str | None = None) -> list[NoteDTO]:
         meta = self._project_item(slug)
-        self._scoped_epic_item(slug, key, meta, client_scope)
+        epic = self._scoped_epic_item(slug, key, meta, client_scope)
         rows = self._query(
             KeyConditionExpression=Key("PK").eq(K.pk(slug))
             & Key("SK").begins_with(f"EPIC#{key}#NOTE#")
         )
-        # ACCESS-7: a scoped (client) read gets client-visible notes only.
-        return CL.scoped_notes([self._note_dto(r) for r in rows], client_scope)
+        notes = [self._note_dto(r) for r in rows]
+        if client_scope is None:
+            return notes
+        # ACCESS-7: a scoped (client) read gets client-visible notes only,
+        # PORTAL-2: clipped at the epic's hand-over (unknown: none).
+        def mark(it):
+            return _dt(it[CL.CHANGED_ATTR]) if it.get(CL.CHANGED_ATTR) else None
+        since = CL.epic_since(mark(epic), bool(epic.get(CL.CLIENT_ATTR)), mark(meta))
+        if since is None:
+            CL.log_history_unknown("list_epic_notes")
+        return CL.clip_notes(notes, since, client_scope)
 
     def append_epic_note(self, slug: str, key: str, data: dict, *,
                          author_label=AUTH.DERIVE) -> NoteDTO:
@@ -2611,10 +2640,12 @@ class DynamoBackend:
                        created_at=_dt(it["created_at"]),
                        visibility=CL.stored_note_visibility(
                            it.get(CL.NOTE_VISIBILITY_ATTR)),
-                       author_label=it.get("author_label"))
+                       author_label=it.get("author_label"),
+                       client_id=it.get(CL.CLIENT_ATTR))  # PORTAL-2
 
     def _build_note_item(self, slug, *, kind, ref_key, data,
-                         task_display=None, epic_key=None, author_label=AUTH.DERIVE):
+                         task_display=None, epic_key=None, author_label=AUTH.DERIVE,
+                         client_id=None):
         """Build (do not write) a note item; the caller writes it together with its
         parent-entity change entry in one TransactWriteItems (UI-DELTA atomicity)."""
         ts = _now().isoformat()
@@ -2638,6 +2669,8 @@ class DynamoBackend:
             CL.NOTE_VISIBILITY_ATTR: CL.note_visibility_for_write(data.get("visibility")),
             "scope": "task" if kind == "task" else "epic",
             "task": task_display, "epic": epic_key,
+            # PORTAL-2: the client a portal comment was made AS (absent = staff).
+            CL.CLIENT_ATTR: client_id,
             "GSI4PK": K.gsi4_feed_pk(slug, feed), "GSI4SK": K.gsi4_sk(ts, uid),
         }
 
@@ -2782,32 +2815,103 @@ class DynamoBackend:
         meta = self._get(K.pk(slug), K.project_sk(), consistent=True)
         return CL.effective_client_id(None, None, meta.get(CL.CLIENT_ATTR) if meta else None)
 
-    def _effective_map(self, slug: str, rows: list, meta=None) -> dict:
+    def _client_view(self, slug: str, item: dict):
+        """PORTAL-2: ``(effective client, since, epic item, META item)`` of ONE
+        task item from ONE read set: the task item as passed (the caller read it
+        strongly) plus at most the epic and META GetItems (strong), the levels
+        ``_effective_for`` walks. The scope check and ``CL.client_since`` both
+        come from these same items, so they cannot disagree. A marker is read off
+        the item; absent = None (unknown)."""
+        def mark(it):
+            return _dt(it.get(CL.CHANGED_ATTR)) if it and it.get(CL.CHANGED_ATTR) else None
+
+        task_own = item.get(CL.CLIENT_ATTR) or None
+        ep = meta = None
+        if not task_own and item.get("epic_key"):
+            ep = self._get(K.pk(slug), K.epic_sk(item["epic_key"]), consistent=True)
+            if ep is not None and ep.get("type") != "epic":
+                ep = None
+        epic_own = (ep.get(CL.CLIENT_ATTR) or None) if ep else None
+        if not task_own and not epic_own:
+            meta = self._get(K.pk(slug), K.project_sk(), consistent=True)
+        effective = CL.effective_client_id(
+            task_own, epic_own, meta.get(CL.CLIENT_ATTR) if meta else None)
+        since = CL.client_since(mark(item), bool(task_own), ep is not None, mark(ep),
+                                bool(epic_own), mark(meta))
+        return effective, since, ep, meta
+
+    def _client_task(self, slug: str, ident: str, scope: str, *, read: str | None = None):
+        """A task for a client-scoped read: resolved and read STRONGLY, scope
+        checked, ``since`` from the same read set. Out of scope = the missing
+        task's NotFound. ``read`` names the caller for the unknown-since log
+        (None: the caller logs itself). Returns ``(base, effective, since)``."""
+        base = self._get_task_base(slug, ident, consistent=True)
+        effective, since, _, _ = self._client_view(slug, base)
+        if not CL.in_scope(effective, scope):
+            raise NotFound(f"Task '{ident}' not found.")
+        if since is None and read:
+            CL.log_history_unknown(read)
+        return base, effective, since
+
+    def _effective_map(self, slug: str, rows: list, meta=None,
+                       since_out: dict | None = None) -> dict:
         """CLIENT-4: ``{task public_id: effective_client_id}`` for a LIST page:
         at most one META GetItem and ONE ``EPIC#`` Query per request (only when a
         row inherits), never a read per row. Eventually consistent, like the list
-        Query itself."""
+        Query itself.
+
+        PORTAL-2: with ``since_out`` (a dict, filled ``{public_id: since}``, None =
+        unknown) the SAME epic Query also returns each epic's marker (all epics,
+        not only overridden ones; the filtered-out items are read either way, so
+        no extra read), and META supplies the project marker: ``CL.client_since``
+        per row with no read per row."""
+        def mark(it):
+            return _dt(it.get(CL.CHANGED_ATTR)) if it and it.get(CL.CHANGED_ATTR) else None
+
         inherit = [r for r in rows if not r.get(CL.CLIENT_ATTR)]
         out = {r["public_id"]: r[CL.CLIENT_ATTR] for r in rows if r.get(CL.CLIENT_ATTR)}
+        if since_out is not None:
+            for r in rows:
+                if r.get(CL.CLIENT_ATTR):
+                    since_out[r["public_id"]] = CL.client_since(
+                        mark(r), True, False, None, False, None)
         if not inherit:
             return out
         epic_map: dict = {}
+        epics: dict = {}
         if any(r.get("epic_key") for r in inherit):
-            for ep in self._query(
-                    KeyConditionExpression=Key("PK").eq(K.pk(slug))
-                    & Key("SK").begins_with("EPIC#"),
-                    FilterExpression=Attr("type").eq("epic")
-                    & Attr(CL.CLIENT_ATTR).exists(),
-                    ProjectionExpression="#k, #c, #t",
-                    ExpressionAttributeNames={"#k": "key", "#c": CL.CLIENT_ATTR,
-                                              "#t": "type"}):
-                epic_map[ep["key"]] = ep[CL.CLIENT_ATTR]
+            if since_out is None:
+                for ep in self._query(
+                        KeyConditionExpression=Key("PK").eq(K.pk(slug))
+                        & Key("SK").begins_with("EPIC#"),
+                        FilterExpression=Attr("type").eq("epic")
+                        & Attr(CL.CLIENT_ATTR).exists(),
+                        ProjectionExpression="#k, #c, #t",
+                        ExpressionAttributeNames={"#k": "key", "#c": CL.CLIENT_ATTR,
+                                                  "#t": "type"}):
+                    epic_map[ep["key"]] = ep[CL.CLIENT_ATTR]
+            else:
+                for ep in self._query(
+                        KeyConditionExpression=Key("PK").eq(K.pk(slug))
+                        & Key("SK").begins_with("EPIC#"),
+                        FilterExpression=Attr("type").eq("epic"),
+                        ProjectionExpression="#k, #c, #t, #m",
+                        ExpressionAttributeNames={"#k": "key", "#c": CL.CLIENT_ATTR,
+                                                  "#t": "type", "#m": CL.CHANGED_ATTR}):
+                    epics[ep["key"]] = ep
+                    if ep.get(CL.CLIENT_ATTR):
+                        epic_map[ep["key"]] = ep[CL.CLIENT_ATTR]
         if meta is None:
             meta = self._get(K.pk(slug), K.project_sk())
         project_cid = meta.get(CL.CLIENT_ATTR) if meta else None
         for r in inherit:
             out[r["public_id"]] = CL.effective_client_id(
                 None, epic_map.get(r.get("epic_key")), project_cid)
+            if since_out is not None:
+                ep = epics.get(r.get("epic_key"))
+                since_out[r["public_id"]] = CL.client_since(
+                    mark(r), False, ep is not None, mark(ep),
+                    bool(ep and ep.get(CL.CLIENT_ATTR)), mark(meta))
         return out
 
     def _written_dto(self, slug, written) -> TaskDTO:
@@ -2960,9 +3064,12 @@ class DynamoBackend:
         # ACCESS-6 (architecture P1-1): confine by the task itself, so a caller
         # holding only a pubid never gets another client's timeline. A task
         # that is gone (deleted, history kept) is never shown to a client.
-        base = self._get_task_base(slug, task_pubid)
-        if not CL.in_scope(self._effective_for(slug, base), client_scope):
-            raise NotFound(f"Task '{task_pubid}' not found.")
+        # PORTAL-2: scope AND since from one strongly consistent read set; clip
+        # to when the task became this client's (fails closed on an unknown
+        # marker).
+        _, _, since = self._client_task(slug, task_pubid, client_scope,
+                                        read="list_task_status_intervals")
+        dtos = CL.clip_intervals(dtos, since)
         # ACCESS-6: the epic a task left a status under is shown to a scoped
         # reader only if that epic is in its scope now (the task-row rule).
         visible = self._visible_epic_keys(slug, meta, client_scope)
@@ -4009,7 +4116,8 @@ class DynamoBackend:
         raise BackendUnavailable("delete_time_entry did not settle; retry.")
 
     # ----- tasks: CRUD ------------------------------------------------- #
-    def _filtered_sorted_tasks(self, slug: str, flt: dict, client_scope: str | None = None
+    def _filtered_sorted_tasks(self, slug: str, flt: dict, client_scope: str | None = None,
+                               since_out: dict | None = None
                                ) -> tuple[list[dict], dict | None]:
         """The WHOLE filtered+sorted (but un-paged) row set for ``list_tasks``.
 
@@ -4083,7 +4191,9 @@ class DynamoBackend:
             # caller slices it, so the total and has-more describe the filtered
             # set (Postgres: COALESCE in the SQL). The META read above plus at
             # most one EPIC# Query, eventually consistent like the list Query.
-            eff = self._effective_map(slug, rows, meta=meta)
+            eff = self._effective_map(
+                slug, rows, meta=meta,
+                since_out=since_out if client_scope is not None else None)
             if "client" in flt:
                 rows = [r for r in rows if eff[r["public_id"]] == flt["client"]]
             if client_scope is not None:
@@ -4100,13 +4210,27 @@ class DynamoBackend:
         base item (scalar fields + ``tags``, no ``commits``/``notes``) — NOT
         ``_dto_for``, which fires one extra ``Query`` per row to hydrate those
         two collections. Matches the Postgres adapter's ``_task_core_dto`` use."""
-        rows, eff = self._filtered_sorted_tasks(slug, flt, client_scope)
+        sinces: dict = {}
+        rows, eff = self._filtered_sorted_tasks(slug, flt, client_scope, sinces)
         offset, limit = flt["offset"], flt["limit"]
         rows = rows[offset:offset + limit]
         if eff is None:
             eff = self._effective_map(slug, rows)
-        return self._scope_rows(slug, [self._task_dto(r, effective=eff[r["public_id"]])
-                                       for r in rows], client_scope)
+        return self._clamp_rows(self._scope_rows(
+            slug, [self._task_dto(r, effective=eff[r["public_id"]]) for r in rows],
+            client_scope), client_scope, sinces, "list_tasks")
+
+    @staticmethod
+    def _clamp_rows(dtos: list, client_scope, sinces: dict, read: str) -> list:
+        """PORTAL-2: clamp each client-visible row's timestamps to its ``since``
+        (``sinces`` from ``_effective_map``); one log line per call when any is
+        unknown. Staff rows pass unchanged."""
+        if client_scope is None:
+            return dtos
+        got = [sinces.get(d.public_id) for d in dtos]
+        if any(sn is None for sn in got):
+            CL.log_history_unknown(read)
+        return [CL.clamp_task_times(d, sn) for d, sn in zip(dtos, got)]
 
     def _scope_rows(self, slug: str, dtos: list, client_scope: str | None,
                     meta=None) -> list:
@@ -4130,15 +4254,16 @@ class DynamoBackend:
         slice — no second partition read. Rows use ``_task_dto`` (LIST
         projection, no notes/commits, no per-row hydration query) — see
         ``list_tasks``."""
-        rows, eff = self._filtered_sorted_tasks(slug, flt, client_scope)
+        sinces: dict = {}
+        rows, eff = self._filtered_sorted_tasks(slug, flt, client_scope, sinces)
         total = len(rows)
         offset, limit = flt["offset"], flt["limit"]
         page = rows[offset:offset + limit]
         if eff is None:  # CLIENT-5: a client filter already built it
             eff = self._effective_map(slug, page)
-        return ListPage(items=self._scope_rows(
+        return ListPage(items=self._clamp_rows(self._scope_rows(
             slug, [self._task_dto(r, effective=eff[r["public_id"]]) for r in page],
-            client_scope), total=total)
+            client_scope), client_scope, sinces, "list_tasks_page"), total=total)
 
     def iter_tasks(self, slug: str):
         """Single O(n) pass over every task item in the project partition
@@ -4200,6 +4325,7 @@ class DynamoBackend:
             "position": data.get("position", 1000.0), "version": 1,
             "tags": tags, "created_by": data.get("created_by"),
             "created_at": now, "updated_at": now, "completed_at": None,
+            CL.CHANGED_ATTR: now,  # PORTAL-2: client marker, set at create
         }
         # STATUSLOG-2: a new task opens its status clock; creation closes no
         # interval.
@@ -4275,16 +4401,23 @@ class DynamoBackend:
 
     def get_task(self, slug: str, ident: str, *, client_scope: str | None = None) -> TaskDTO:
         meta = self._project_item(slug)
-        base = self._get_task_base(slug, ident)
         if client_scope is None:
-            return self._dto_for(slug, base)
+            return self._dto_for(slug, self._get_task_base(slug, ident))
         # ACCESS-6: decide scope BEFORE hydrating notes/commits, so an
-        # out-of-scope 404 does no more work than a missing one.
-        if not CL.in_scope(self._effective_for(slug, base), client_scope):
-            raise NotFound(f"Task '{ident}' not found.")
-        dto = self._scope_rows(slug, [self._dto_for(slug, base)], client_scope, meta)[0]
-        # ACCESS-7: the detail's notes hydration is confined like the notes read.
-        return dataclasses.replace(dto, notes=CL.scoped_notes(dto.notes, client_scope))
+        # out-of-scope 404 does no more work than a missing one. PORTAL-2: the
+        # task is read strongly and scope + since come from one read set.
+        base, effective, since = self._client_task(slug, ident, client_scope,
+                                                   read="get_task")
+        _, commits, notes = self._load_task_full(slug, base["public_id"],
+                                                 consistent=True)
+        dto = self._scope_rows(
+            slug, [self._task_dto(base, commits, notes, effective=effective)],
+            client_scope, meta)[0]
+        # ACCESS-7: the detail's notes hydration is confined like the notes read,
+        # PORTAL-2: clipped at the hand-over, and the timestamps clamped.
+        return dataclasses.replace(
+            CL.clamp_task_times(dto, since),
+            notes=CL.clip_notes(dto.notes, since, client_scope))
 
     def update_task(self, slug: str, ident: str, patch: dict,
                     expected_version: str | None, *, agent: str | None = None,
@@ -4382,6 +4515,11 @@ class DynamoBackend:
                 base[k] = v
             base["version"] = cur_v + 1
             base["updated_at"] = now.isoformat()
+            # PORTAL-2: the marker moves in this same version-guarded Put when
+            # the task's client_id or epic_key value changes.
+            if ((base.get("epic_key") or None) != (read_ek or None)
+                    or (base.get(CL.CLIENT_ATTR) or None) != (read_own or None)):
+                base[CL.CHANGED_ATTR] = now.isoformat()
             extra = self._apply_clock(slug, meta, base, upd)
             self._apply_task_gsi(base)
             self._put_task_versioned_with_change(slug, base, cur_v, pins=pins,
@@ -5416,16 +5554,21 @@ class DynamoBackend:
     def list_task_notes(self, slug: str, ident: str, *,
                         client_scope: str | None = None) -> list[NoteDTO]:
         self._project_item(slug)
-        base = self._get_task_base(slug, ident)
-        if client_scope is not None and not CL.in_scope(
-                self._effective_for(slug, base), client_scope):
-            raise NotFound(f"Task '{ident}' not found.")
+        since = None
+        if client_scope is None:
+            base = self._get_task_base(slug, ident)
+        else:
+            base, _, since = self._client_task(slug, ident, client_scope,
+                                               read="list_task_notes")
         rows = self._query(
             KeyConditionExpression=Key("PK").eq(K.pk(slug))
-            & Key("SK").begins_with(f"TASK#{base['public_id']}#NOTE#")
+            & Key("SK").begins_with(f"TASK#{base['public_id']}#NOTE#"),
+            ConsistentRead=client_scope is not None,
         )
-        # ACCESS-7: a scoped (client) read gets client-visible notes only.
-        return CL.scoped_notes([self._note_dto(r) for r in rows], client_scope)
+        # ACCESS-7: a scoped (client) read gets client-visible notes only,
+        # PORTAL-2: clipped at the hand-over (unknown: none).
+        notes = [self._note_dto(r) for r in rows]
+        return notes if client_scope is None else CL.clip_notes(notes, since, client_scope)
 
     def append_task_note(self, slug: str, ident: str, data: dict, *,
                          author_label=AUTH.DERIVE) -> NoteDTO:
@@ -5449,6 +5592,227 @@ class DynamoBackend:
         self._transact([(note_item, None, None, None), (change, None, None, None),
                         (event, None, None, None)])
         return self._note_dto(note_item)
+
+    # ----- PORTAL-2: client-scoped writes ------------------------------ #
+    def _check_action(self, pk: str, sk: str, cond: str, names=None, values=None):
+        """A ``ConditionCheck`` transaction action."""
+        cc = {"TableName": self.table_name,
+              "Key": {"PK": _ser.serialize(pk), "SK": _ser.serialize(sk)},
+              "ConditionExpression": cond}
+        if names:
+            cc["ExpressionAttributeNames"] = names
+        if values:
+            cc["ExpressionAttributeValues"] = {
+                k: _ser.serialize(_ddbify(v)) for k, v in values.items()}
+        return {"ConditionCheck": cc}
+
+    def _client_scope_checks(self, slug: str, base: dict, ep, meta_pid: str,
+                             meta_cid) -> list:
+        """The ConditionChecks that make a client write's scope decision
+        atomic with the write: the task item by ``version`` (every change of its
+        own ``client_id`` / ``epic_key`` bumps it); when the task inherits, the
+        epic item (exists with the very ``client_id`` read, or still absent);
+        when the epic does not decide either, META's ``client_id`` as read. META
+        is always pinned to THIS project (``public_id``), so nothing is written
+        under a deleted or re-created slug. A failed check is re-read by the
+        caller, never reported as an answer."""
+        pk = K.pk(slug)
+        checks = [self._check_action(
+            pk, K.task_sk(base["public_id"]), "#v = :v", {"#v": "version"},
+            {":v": int(_pyify(base["version"]))})]
+        decided_by_meta = False
+        if not base.get(CL.CLIENT_ATTR):
+            decided_by_meta = True
+            if base.get("epic_key"):
+                esk = K.epic_sk(base["epic_key"])
+                if ep is None:
+                    checks.append(self._check_action(pk, esk, "attribute_not_exists(PK)"))
+                elif ep.get(CL.CLIENT_ATTR):
+                    decided_by_meta = False
+                    checks.append(self._check_action(
+                        pk, esk, "attribute_exists(PK) AND #c = :c",
+                        {"#c": CL.CLIENT_ATTR}, {":c": ep[CL.CLIENT_ATTR]}))
+                else:
+                    checks.append(self._check_action(
+                        pk, esk, "attribute_exists(PK) AND attribute_not_exists(#c)",
+                        {"#c": CL.CLIENT_ATTR}))
+        cond, names, vals = "attribute_exists(PK) AND #pid = :pid", {"#pid": "public_id"}, {
+            ":pid": meta_pid}
+        if decided_by_meta:
+            names["#c"] = CL.CLIENT_ATTR
+            if meta_cid:
+                cond += " AND #c = :c"
+                vals[":c"] = meta_cid
+            else:
+                cond += " AND attribute_not_exists(#c)"
+        checks.append(self._check_action(pk, K.project_sk(), cond, names, vals))
+        return checks
+
+    def _client_write(self, slug: str, ident: str, scope: str, build, what: str,
+                      *, write: str = "", token_of=None, own_get=None):
+        """Run a client-only write whose scope is decided AT the write: read the
+        task, its epic and META strongly (one read set), refuse a task outside
+        ``scope`` with the missing task's NotFound, then commit ``build(base,
+        meta)``'s actions together with ``_client_scope_checks`` in ONE
+        ``TransactWriteItems``. A cancelled transaction (a concurrent hand-over,
+        or any task write) is re-read and retried (bounded); only the FRESH read
+        can answer NotFound, so a task that stayed in scope is never refused by
+        an unrelated version bump. Out of attempts: a retry-safe 503.
+
+        Idempotent resend (``token_of`` / ``own_get``): ``token_of(result)`` is a
+        stable ``ClientRequestToken`` for THIS attempt, so an SDK resend of a
+        commit whose response was lost carries the identical payload. If the
+        cancellation's ONLY failed condition is action 0's own
+        ``attribute_not_exists`` (the write's guard item), ``own_get(actions, result)``
+        re-reads that item: found means this logical write already committed and
+        its result is returned, never retried under a new id."""
+        target = ident
+        for attempt in range(_UNGUARDED_ATTEMPTS):
+            meta = self._get(K.pk(slug), K.project_sk(), consistent=True)
+            if meta is None:
+                raise NotFound(f"Project '{slug}' not found.")
+            try:
+                base = self._get_task_base(slug, target, consistent=True)
+            except NotFound:
+                raise NotFound(f"Task '{ident}' not found.") from None
+            effective, _, ep, meta2 = self._client_view(slug, base)
+            if not CL.in_scope(effective, scope):
+                raise NotFound(f"Task '{ident}' not found.")
+            if not SC.is_trackable(base["public_id"]):  # no uuid key (legacy id)
+                raise NotFound(f"Task '{ident}' not found.")
+            target = base["public_id"]
+            meta_cid = (meta2 if meta2 is not None else meta).get(CL.CLIENT_ATTR)
+            actions, result = build(base, meta)
+            try:
+                self._transact_raw(
+                    [*actions, *self._client_scope_checks(
+                        slug, base, ep, meta["public_id"], meta_cid)],
+                    client_request_token=token_of(result) if token_of else None)
+                return result
+            except Conflict as exc:
+                reasons = getattr(exc, "cancellation_reasons", None) or []
+                codes = [(r or {}).get("Code") for r in reasons]
+                failed = [i for i, c in enumerate(codes) if c not in (None, "None")]
+                if own_get is not None and failed == [0] and codes[0] == _CCF:
+                    committed = own_get(actions, result)
+                    if committed is not None:
+                        return committed
+                retryable = (not reasons or any(
+                    c in (_CCF, _TXN_CONFLICT) or "Throttl" in (c or "")
+                    or c == "ProvisionedThroughputExceeded" for c in codes))
+                if not retryable:
+                    raise BackendUnavailable(f"The {what} was rejected: {codes}") from exc
+                if attempt + 1 < _UNGUARDED_ATTEMPTS:
+                    _txn_backoff(attempt)
+        CL.log_write_exhausted(write or what)
+        raise BackendUnavailable(
+            f"The {what} did not commit after {_UNGUARDED_ATTEMPTS} attempts "
+            "(concurrent updates); retry.")
+
+    @staticmethod
+    def _approval_dto(it) -> ClientApprovalDTO:
+        return ClientApprovalDTO(
+            public_id=it["public_id"], task_pubid=it["task_pubid"],
+            client_id=it[CL.CLIENT_ATTR], decision=it["decision"],
+            comment=it.get("comment"), agent_sub=it.get("agent_sub"),
+            created_at=_dt(it["created_at"]))
+
+    def record_client_approval(self, slug: str, ident: str, data: dict, *,
+                               client_scope: str | None = None) -> ClientApprovalDTO:
+        scope = CL.require_client_scope(client_scope)
+        decision, comment = CL.validate_approval(data)
+
+        def build(base, meta):
+            created = _now()
+            apid = _uuid()
+            pubid = base["public_id"]
+            item = {
+                "PK": K.pk(slug),
+                "SK": K.approval_sk(pubid, scope, created, apid),
+                "type": "client_approval",
+                "project_public_id": meta.get("public_id"),
+                "public_id": apid, "task_pubid": pubid, CL.CLIENT_ATTR: scope,
+                "decision": decision, "comment": comment,
+                "agent_sub": AUTH.verified_sub(),
+                "created_at": K.interval_ts(created),
+            }
+            # The staff event feed still shows it (H11), in the SAME transaction.
+            event = self._event_item(
+                slug, CL.APPROVAL_EVENT, created.isoformat(), _uuid(), agent=None,
+                message=f"client {decision}",
+                payload={"decision": decision, "comment": comment,
+                         "client_id": scope},
+                task_pubid=pubid, task_key=base.get("key"))
+            puts = [{"Put": {"TableName": self.table_name,
+                             "Item": _serialize_for_txn(item),
+                             "ConditionExpression": "attribute_not_exists(PK)"}},
+                    {"Put": {"TableName": self.table_name,
+                             "Item": _serialize_for_txn(event)}}]
+            return puts, self._approval_dto(item)
+
+        def own_get(actions, result):
+            # The approval item's own key (action 0): an existing item with
+            # this public_id means a lost-response resend already committed it.
+            key = actions[0]["Put"]["Item"]
+            it = self._get(key["PK"]["S"], key["SK"]["S"], consistent=True)
+            return (self._approval_dto(it)
+                    if it is not None and it.get("public_id") == result.public_id
+                    else None)
+
+        return self._client_write(
+            slug, ident, scope, build, "client approval",
+            write="record_client_approval",
+            token_of=lambda r: r.public_id, own_get=own_get)
+
+    def list_client_approvals(self, slug: str, ident: str, *,
+                              client_scope: str | None = None, limit: int = 50,
+                              offset: int = 0) -> list[ClientApprovalDTO]:
+        scope = CL.require_client_scope(client_scope)
+        self._project_item(slug)
+        base, _, _ = self._client_task(slug, ident, scope)
+        if not SC.is_trackable(base["public_id"]):
+            return []
+        offset, limit = max(int(offset), 0), max(int(limit), 0)
+        # Newest first straight off the base-table SK (fixed-width timestamp,
+        # then public_id), strongly consistent, Limit pushed down: the client
+        # filter is the key prefix itself, so offset/limit apply AFTER it.
+        rows = self._query_first(
+            offset + limit,
+            KeyConditionExpression=Key("PK").eq(K.pk(slug))
+            & Key("SK").begins_with(K.approval_prefix(base["public_id"], scope)),
+            ScanIndexForward=False, ConsistentRead=True)
+        return [self._approval_dto(r) for r in rows[offset:offset + limit]
+                if r.get("type") == "client_approval"]
+
+    def append_client_note(self, slug: str, ident: str, body: str, *,
+                           client_scope: str | None = None) -> NoteDTO:
+        scope = CL.require_client_scope(client_scope)
+        body = CL.validate_client_note_body(body)
+
+        def build(base, meta):
+            display = base.get("key") or base["public_id"]
+            note_item = self._build_note_item(
+                slug, kind="task", ref_key=base["public_id"], data={"body": body},
+                task_display=display, author_label=None, client_id=scope)
+            # ``visibility`` and ``author``: always the client's, never asserted.
+            note_item[CL.NOTE_VISIBILITY_ATTR] = CL.NOTE_CLIENT
+            note_item["author"] = AUTH.verified_caller()
+            note_item["author_label"] = None
+            seq = self._next_change_seq(slug)
+            change = self._change_item(slug, seq, "task", base["public_id"], "upsert",
+                                       int(_pyify(base["version"])),
+                                       task_snapshot(self._task_dto(base)))
+            event = self._event_item(
+                slug, "note", note_item["created_at"], _uuid(), agent=None,
+                message=f"note on {display}: {body[:120]}",
+                payload={"visibility": CL.NOTE_CLIENT},
+                task_pubid=base["public_id"], task_key=base.get("key"))
+            return ([{"Put": {"TableName": self.table_name,
+                              "Item": _serialize_for_txn(i)}}
+                     for i in (note_item, change, event)], self._note_dto(note_item))
+
+        return self._client_write(slug, ident, scope, build, "client comment",
+                                  write="append_client_note")
 
     def add_relation(self, slug: str, ident: str, target: str, kind: str) -> str:
         meta = self._project_item(slug)
@@ -5526,6 +5890,13 @@ class DynamoBackend:
         # STATUSLOG-2: the destination's interval, from its item as read and
         # pinned to ``cur_v`` by the guarded Put below; a destination already
         # superseded (by another source) changes no status and writes none.
+        # PORTAL-2 (reliability round 4): pin the unversioned attributes as
+        # READ (the lease, Jira fields, superseded_by, client_changed_at), as
+        # every other full-item task Put does, so this re-put cannot put back
+        # a value written in place meanwhile (the hand-over marker the backfill
+        # stamps). A lost pin cancels at ``dst_idx`` and is retried as
+        # ``_DstFlipLost`` like a lost version.
+        dst_pins = _unversioned_pins(dst)
         now = _now()
         clock = self._status_change(slug, dst, TaskStatus.superseded,
                                     source="supersede", now=now)
@@ -5548,7 +5919,7 @@ class DynamoBackend:
         puts = [
             (rel, None, None, None),
             (rel_in, None, None, None),
-            (dst, "#v = :expected", {"#v": "version"}, {":expected": cur_v}),
+            (dst, *_pinned_condition(cur_v, dst_pins)),
             (change, None, None, None),
             (dst_change, None, None, None),
             *dst_interval,
@@ -5748,10 +6119,12 @@ class DynamoBackend:
     def list_relations(self, slug: str, ident: str, *,
                        client_scope: str | None = None) -> list[dict]:
         self._project_item(slug)
-        task = self._get_task_base(slug, ident, consistent=True)
-        if client_scope is not None and not CL.in_scope(
-                self._effective_for(slug, task), client_scope):
-            raise NotFound(f"Task '{ident}' not found.")
+        since = None
+        if client_scope is None:
+            task = self._get_task_base(slug, ident, consistent=True)
+        else:
+            task, _, since = self._client_task(slug, ident, client_scope,
+                                               read="list_relations")
         pubid = task["public_id"]
 
         def hidden(other_pubid: str) -> bool:
@@ -5794,6 +6167,9 @@ class DynamoBackend:
                 "created_at": _dt(r.get("created_at")),
             })
         out.sort(key=lambda e: (e["created_at"] is not None, e["created_at"]))
+        if client_scope is not None:  # PORTAL-2: nothing from before the hand-over
+            for e in out:
+                e["created_at"] = CL.clamp_relation_time(e["created_at"], since)
         return out
 
     def _display_for(self, slug: str, pubid: str) -> str:
@@ -7903,6 +8279,7 @@ class DynamoBackend:
             item = existing or {
                 "PK": K.pk(slug), "SK": K.epic_sk(ekey), "type": "epic",
                 "public_id": _uuid(), "key": ekey, "created_at": now,
+                CL.CHANGED_ATTR: now,  # PORTAL-2: client marker, set at create
             }
             item.update({"title": pe.title, "section": pe.section,
                          "position": pe.position, "updated_at": now})
@@ -7955,6 +8332,7 @@ class DynamoBackend:
                     "section": pt.section, "owner": None, "lease_expires_at": None,
                     "position": pt.position, "version": 1, "tags": desired_tags,
                     "created_at": now, "updated_at": now, "completed_at": None,
+                    CL.CHANGED_ATTR: now,  # PORTAL-2: client marker, set at create
                     **self._clock_attrs(SC.opened(pt.status, now_dt)),
                 }
                 created_tasks += 1
@@ -8033,6 +8411,8 @@ class DynamoBackend:
         item = dict(read)
         item.update(fields)
         item["version"] = int(_pyify(read.get("version", 1))) + 1
+        if (read.get("epic_key") or None) != (item.get("epic_key") or None):
+            item[CL.CHANGED_ATTR] = now.isoformat()  # PORTAL-2: epic move
         if read.get("status") != item.get("status"):
             item.update(self._clock_attrs(SC.reset(item["status"], now)))
         self._apply_task_gsi(item)
@@ -8704,6 +9084,7 @@ class DynamoBackend:
                 "PK": K.pk(slug), "SK": K.epic_sk(ekey), "type": "epic",
                 "public_id": _uuid(), "key": ekey,
                 "created_at": _iso(pe.get("created_at")) or now,
+                CL.CHANGED_ATTR: now,  # PORTAL-2: client marker, set at create
             }
             item.update({
                 "title": pe.get("title") or ekey,
@@ -8777,6 +9158,7 @@ class DynamoBackend:
                     "created_at": _iso(t.get("created_at")) or now,
                     "updated_at": _iso(t.get("updated_at")) or now,
                     "completed_at": _iso(t.get("completed_at")),
+                    CL.CHANGED_ATTR: now,  # PORTAL-2: client marker, set at create
                     **self._clock_attrs(SC.opened(t.get("status") or "todo", now_dt)),
                 }
                 created_tasks += 1
@@ -9089,6 +9471,17 @@ _TERMINAL = frozenset(s.value for s in TERMINAL_STATUSES)
 # should a future schema field ever collide with an internal attribute.
 _UNPATCHABLE = frozenset({"PK", "SK", "type", "public_id", "slug", "key",
                           "created_at", "updated_at"})
+
+
+def _with_client_marker(patch: dict, item: dict, now_iso: str) -> dict:
+    """PORTAL-2: ``patch`` plus the ``client_changed_at`` marker when the patch
+    changes the stored ``client_id`` of ``item`` (the item as read; the Update is
+    pinned to it). Absent and null are the same stored value, so a same-value
+    PATCH does not move the marker. Only for the Update expression."""
+    if ("client_id" in patch
+            and (patch["client_id"] or None) != (item.get(CL.CLIENT_ATTR) or None)):
+        return {**patch, CL.CHANGED_ATTR: now_iso}
+    return patch
 
 
 def _patch_update_expr(patch: dict, now_iso: str):

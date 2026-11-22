@@ -923,8 +923,12 @@ class ClientTaskOut(Schema):
     status_entered_at = fields.AwareDateTime(allow_none=True, dump_only=True, metadata={
         "description": "When the task entered its current status (server clock)."})
     notes = fields.List(fields.Nested(ClientNoteOut), dump_only=True)
-    created_at = fields.DateTime(dump_only=True)
-    updated_at = fields.DateTime(dump_only=True)
+    created_at = fields.DateTime(allow_none=True, dump_only=True, metadata={
+        "description": "When the task was created, or when it became your client's if "
+                       "that was later (never earlier than the hand-over); null when the "
+                       "hand-over time is not recorded."})
+    updated_at = fields.DateTime(allow_none=True, dump_only=True, metadata={
+        "description": "Never earlier than the hand-over; null when it is not recorded."})
     completed_at = fields.DateTime(allow_none=True, dump_only=True)
 
 
@@ -1816,8 +1820,22 @@ class ExportDocOut(Schema):
 # --------------------------------------------------------------------------- #
 # Events (append-only log) and decisions
 # --------------------------------------------------------------------------- #
+#: PORTAL-2 (architecture P1-1): event types the server alone writes. A client
+#: approval is recorded by the portal with the verified client's sub; the
+#: generic events endpoint must not let a writer forge one.
+RESERVED_EVENT_PREFIX = "client_"
+
+
+def _not_reserved_event_type(v: str) -> None:
+    if v.strip().casefold().startswith(RESERVED_EVENT_PREFIX):
+        raise ValidationError("Event types starting with 'client_' are written by the "
+                              "server only.")
+
+
 class EventIn(Schema):
-    event_type = fields.Str(load_default="note")
+    event_type = fields.Str(load_default="note", validate=_not_reserved_event_type,
+        metadata={"description": "Free text, except the reserved prefix 'client_' "
+                                 "(server-written, e.g. client_approval): 422."})
     agent = fields.Str(allow_none=True, validate=validate.Length(max=256), metadata={
         "description": "Who is acting (an agent slug). Stored as sent, unverified; the "
                        "verified caller is recorded separately as 'agent_sub' (L8)."})
@@ -3140,3 +3158,92 @@ class ModelPriceOut(BillingGatedSchema):
         "description": "Integer minor units per request, keyed web_search, web_fetch."}))
     created_by = fields.Str(dump_only=True, metadata={"description": "The operator who added it."})
     created_at = fields.DateTime(dump_only=True)
+
+
+# --------------------------------------------------------------------------- #
+# PORTAL-2: the client portal (``/api/v1/portal``, app/blueprints/portal.py).
+# Every response schema is a client ALLOW-LIST; the task, epic, note, relation
+# and status-history ones are the ACCESS-7 / 21c38083 / STATUSLOG-9 schemas
+# above. Input schemas keep marshmallow's default ``unknown=RAISE``.
+# --------------------------------------------------------------------------- #
+class ClientProjectOut(Schema):
+    """A project as a client sees it. An explicit ALLOW-LIST, deliberately NOT
+    derived from ``ProjectOut``: never ``public_id``, ``default_branch``, the
+    client override or the timestamps."""
+    slug = fields.Str(dump_only=True)
+    name = fields.Str(dump_only=True)
+    description = fields.Str(allow_none=True, dump_only=True)
+
+
+#: Largest ``offset`` a portal list accepts (security round 2 P3: an unbounded
+#: offset overflowed a Postgres bigint / a DynamoDB Limit).
+PORTAL_MAX_OFFSET = 100_000
+
+
+class PortalTaskQuery(Schema):
+    """The portal board's filters. ``owner``, ``priority`` and ``tag`` name
+    fields a client is never shown: sending one is a 422 (``Unknown field.``)
+    whatever its value. There is no ``client`` filter: the portal always shows
+    the caller's own client's work. Other unknown parameters are ignored."""
+    class Meta:
+        unknown = EXCLUDE
+
+    status = fields.Str(validate=validate.OneOf(STATUS_VALUES))
+    epic = fields.Str(metadata={"description": "Epic key (one the client can see; "
+                                               "any other is the missing-epic 404)."})
+    q = fields.Str(metadata={"description": "Free-text match on title/description."})
+    limit = fields.Int(load_default=200, validate=validate.Range(min=1, max=1000))
+    offset = fields.Int(load_default=0, validate=validate.Range(min=0, max=PORTAL_MAX_OFFSET))
+
+
+class PortalStatusHistoryQuery(StatusHistoryQuery):
+    """The portal's status-history query: the staff one with the portal
+    ``offset`` cap (architecture round 3 F1: one offset contract on every
+    portal list)."""
+    offset = fields.Int(load_default=0, validate=validate.Range(min=0, max=PORTAL_MAX_OFFSET))
+
+
+class PortalCommentIn(Schema):
+    """A client comment. ``body`` only: it is always client-visible and its
+    author is the verified caller, never anything the request says."""
+    body = fields.Str(required=True, validate=validate.Length(min=1, max=MAX_TEXT_LEN),
+                      metadata={"description": "The comment text."})
+
+
+#: H11: what a client may decide on a task (the storage rule's own tuple).
+from .storage.clients import APPROVAL_COMMENT_MAX as _APPROVAL_COMMENT_MAX  # noqa: E402
+from .storage.clients import APPROVAL_DECISIONS as PORTAL_APPROVAL_DECISIONS  # noqa: E402
+
+
+class PortalApprovalIn(Schema):
+    decision = fields.Str(required=True, validate=validate.OneOf(PORTAL_APPROVAL_DECISIONS),
+                          metadata={"description": "approve or request_changes."})
+    # One cap with storage (``clients.APPROVAL_COMMENT_MAX``), so the OpenAPI
+    # maxLength is the real limit (architecture N3, reliability P3-4).
+    comment = fields.Str(allow_none=True, load_default=None,
+                         validate=validate.Length(max=_APPROVAL_COMMENT_MAX), metadata={
+                             "description": "Optional reason. Kept with the approval for "
+                                            "the studio; it is not posted as a comment."})
+
+
+class PortalApprovalQuery(Schema):
+    limit = fields.Int(load_default=50, validate=validate.Range(min=1, max=200))
+    offset = fields.Int(load_default=0, validate=validate.Range(min=0, max=PORTAL_MAX_OFFSET))
+
+
+class PortalApprovalOut(Schema):
+    """One sign-off as recorded (H11: no task status changes)."""
+    id = fields.Str(dump_only=True, metadata={"description": "The sign-off's public id."})
+    task_id = fields.Str(dump_only=True, metadata={"description": "The task's public id."})
+    decision = fields.Str(dump_only=True)
+    comment = fields.Str(allow_none=True, dump_only=True)
+    created_at = fields.DateTime(dump_only=True)
+    from_you = fields.Bool(dump_only=True, metadata={
+        "description": "True when you made it; false for another user of your client. "
+                       "Never who that user is."})
+
+
+class PortalRelationOut(ClientRelationOut):
+    """A portal relation row: the client allow-list plus the other task's
+    ``title``. Only edges whose other end your client can see are listed."""
+    title = fields.Str(dump_only=True, metadata={"description": "The OTHER task's title."})

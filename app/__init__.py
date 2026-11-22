@@ -94,6 +94,7 @@ def create_app(config_object: type = Config) -> Flask:
     from .blueprints.reports import blp as reports_blp  # BILLING-5
     from .blueprints.telemetry import blp as telemetry_blp  # TELEM-2
     from .blueprints.model_prices import blp as model_prices_blp  # TELEM-3
+    from .blueprints.portal import blp as portal_blp  # PORTAL-2 client portal
 
     api.register_blueprint(projects_blp)
     api.register_blueprint(agents_blp)
@@ -117,6 +118,7 @@ def create_app(config_object: type = Config) -> Flask:
     api.register_blueprint(reports_blp)  # BILLING-5 reports (own-time guard; money by billing)
     api.register_blueprint(telemetry_blp)  # TELEM-2 agent-run ingestion (agents only, no money)
     api.register_blueprint(model_prices_blp)  # TELEM-3 model prices (money guard, billing only)
+    api.register_blueprint(portal_blp)  # PORTAL-2 (client-portal guard: client tokens only)
 
     _register_cli(app)
     return app
