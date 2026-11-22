@@ -1171,11 +1171,16 @@ def _admin_usernames(client, pool_id, admin_group) -> set[str]:
 def _disable_and_strip(client, pool_id, username, cfg) -> None:
     """Disable the Cognito user and remove every spec-* group it holds.
 
-    That includes the human marker (``AUTH_GROUP_HUMAN``): it grants nothing,
-    but stripping it means a wrongly-marked account is corrected by block ->
-    unblock -> re-approve (``human`` true or false) with no console access."""
+    That includes the human marker (``AUTH_GROUP_HUMAN``) and the agent
+    marker (``AUTH_GROUP_AGENT``, 9e76b046): neither grants anything, but
+    stripping them means a wrongly-marked account is corrected by block ->
+    unblock -> re-approve (``human`` true or false) with no console access. A
+    real agent that is blocked and unblocked is re-marked by
+    scripts/backfill_agents.py (an enrolled one whose enrolment row has expired
+    needs ``--confirm-swept <username>`` there)."""
+    from ..helpers import agent_group
     client.admin_disable_user(UserPoolId=pool_id, Username=username)
-    spec = _spec_groups(cfg) | {human_group(cfg)}
+    spec = _spec_groups(cfg) | {human_group(cfg), agent_group(cfg)}
     for g in _user_groups(client, pool_id, username):
         if g in spec:
             client.admin_remove_user_from_group(
