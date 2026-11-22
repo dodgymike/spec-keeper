@@ -1,0 +1,150 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("../auth/session", () => ({
+  isCognitoConfigured: vi.fn(() => false),
+  getAccessToken: vi.fn(() => Promise.resolve(undefined)),
+  recoverFromUnauthorized: vi.fn(() => Promise.resolve(undefined)),
+}));
+
+import { SPRINT_PAGE_CAP, addEpicSprint, listSprints, nextLink, removeEpicSprint, safeNextPath } from "./sprints";
+
+const sp = (key: string) => ({ key, name: key, state: "active", kind: "iteration" });
+const BASE = "http://localhost:8080";
+const P = "/api/v1/projects/p/sprints";
+
+function page(rows: object[], opts: { more?: string; link?: string } = {}) {
+  const h: Record<string, string> = {};
+  if (opts.more !== undefined) h["X-Has-More"] = opts.more;
+  if (opts.link !== undefined) h["Link"] = opts.link;
+  return {
+    status: 200,
+    ok: true,
+    text: () => Promise.resolve(JSON.stringify(rows)),
+    headers: { get: (k: string) => h[Object.keys(h).find((x) => x.toLowerCase() === k.toLowerCase()) ?? ""] ?? null },
+  } as unknown as Response;
+}
+
+function stub(...rs: Response[]) {
+  const fn = vi.fn();
+  for (const r of rs) fn.mockResolvedValueOnce(r);
+  fn.mockResolvedValue(rs[rs.length - 1]);
+  (globalThis as unknown as { fetch: typeof fn }).fetch = fn;
+  return fn;
+}
+const urlOf = (fn: ReturnType<typeof stub>, i: number) => String((fn.mock.calls[i] as [string])[0]);
+
+beforeEach(() => vi.clearAllMocks());
+afterEach(() => vi.clearAllMocks());
+
+describe("nextLink / safeNextPath", () => {
+  it("reads rel=next only", () => {
+    expect(nextLink(`<${BASE}${P}?offset=200>; rel="next", <x>; rel="prev"`)).toBe(`${BASE}${P}?offset=200`);
+    expect(nextLink(`<x>; rel="prev"`)).toBeNull();
+    expect(nextLink(null)).toBeNull();
+  });
+  it("accepts same origin + same project path, refuses the rest", () => {
+    expect(safeNextPath(`${BASE}${P}?offset=200`, "p", BASE)).toBe(`${P}?offset=200`);
+    expect(safeNextPath(`${P}?offset=200`, "p", BASE)).toBe(`${P}?offset=200`);
+    expect(safeNextPath(`https://evil.example${P}?offset=1`, "p", BASE)).toBeNull();
+    expect(safeNextPath(`${BASE}/api/v1/projects/other/sprints?offset=1`, "p", BASE)).toBeNull();
+    expect(safeNextPath(`${BASE}/api/v1/projects/p/tasks`, "p", BASE)).toBeNull();
+  });
+});
+
+describe("listSprints", () => {
+  it("reads a single page", async () => {
+    const fn = stub(page([sp("a"), sp("b")], { more: "false" }));
+    const r = await listSprints("p", { state: "active" });
+    expect(r.sprints.map((s) => s.key)).toEqual(["a", "b"]);
+    expect(r.truncated).toBe(false);
+    expect(fn).toHaveBeenCalledTimes(1);
+    const u = new URL(urlOf(fn, 0));
+    expect(u.pathname).toBe(P);
+    expect(u.searchParams.get("state")).toBe("active");
+    expect(u.searchParams.get("limit")).toBe("200");
+  });
+  it("follows Link across pages while X-Has-More is true", async () => {
+    const fn = stub(
+      page([sp("a")], { more: "true", link: `<${BASE}${P}?offset=1&limit=200>; rel="next"` }),
+      page([sp("b")], { more: "false" }),
+    );
+    const r = await listSprints("p");
+    expect(r.sprints.map((s) => s.key)).toEqual(["a", "b"]);
+    expect(r.truncated).toBe(false);
+    expect(fn).toHaveBeenCalledTimes(2);
+    expect(urlOf(fn, 1)).toBe(`${BASE}${P}?offset=1&limit=200`);
+  });
+  it("stops when X-Has-More is not 'true' even if a Link is present", async () => {
+    const fn = stub(page([sp("a")], { more: "false", link: `<${BASE}${P}?offset=1>; rel="next"` }));
+    const r = await listSprints("p");
+    expect(fn).toHaveBeenCalledTimes(1);
+    expect(r.truncated).toBe(false);
+  });
+  it("refuses a cross-origin next link: truncated, nothing sent there", async () => {
+    const fn = stub(page([sp("a")], { more: "true", link: `<https://evil.example${P}?offset=1>; rel="next"` }));
+    const r = await listSprints("p");
+    expect(r).toMatchObject({ truncated: true });
+    expect(fn).toHaveBeenCalledTimes(1);
+  });
+  it("refuses a next link to another path or another project", async () => {
+    for (const link of [`<${BASE}/api/v1/projects/p/tasks?offset=1>; rel="next"`, `<${BASE}/api/v1/projects/q/sprints?offset=1>; rel="next"`]) {
+      const fn = stub(page([sp("a")], { more: "true", link }));
+      const r = await listSprints("p");
+      expect(r.truncated).toBe(true);
+      expect(fn).toHaveBeenCalledTimes(1);
+    }
+  });
+  it("is truncated when more remain but there is no Link", async () => {
+    stub(page([sp("a")], { more: "true" }));
+    expect((await listSprints("p")).truncated).toBe(true);
+  });
+  it("stops at the page cap and says truncated", async () => {
+    const fn = stub(page([sp("a")], { more: "true", link: `<${BASE}${P}?offset=1>; rel="next"` }));
+    const r = await listSprints("p");
+    expect(fn).toHaveBeenCalledTimes(SPRINT_PAGE_CAP);
+    expect(r.truncated).toBe(true);
+  });
+  it("refuses a slash-containing slug", async () => {
+    stub(page([]));
+    await expect(listSprints("a/b")).rejects.toThrow();
+  });
+});
+
+describe("epic sprint writes", () => {
+  function stubWrite(body: object) {
+    const fn = vi.fn().mockResolvedValue({ status: 200, ok: true, text: () => Promise.resolve(JSON.stringify(body)) });
+    (globalThis as unknown as { fetch: typeof fn }).fetch = fn;
+    return fn;
+  }
+  it("POST sends the sprint key; DELETE sends no body or Content-Type", async () => {
+    const fn = stubWrite({ key: "E", sprints: ["S1"] });
+    await addEpicSprint("p", "E", "S1");
+    let [url, init] = fn.mock.calls[0] as [string, RequestInit & { headers: Record<string, string> }];
+    expect(new URL(url).pathname).toBe("/api/v1/projects/p/epics/E/sprints");
+    expect(init.method).toBe("POST");
+    expect(JSON.parse(String(init.body))).toEqual({ sprint: "S1" });
+    await removeEpicSprint("p", "E", "S1");
+    [url, init] = fn.mock.calls[1] as [string, RequestInit & { headers: Record<string, string> }];
+    expect(new URL(url).pathname).toBe("/api/v1/projects/p/epics/E/sprints/S1");
+    expect(init.method).toBe("DELETE");
+    expect(init.body).toBeUndefined();
+    expect(Object.keys(init.headers).map((k) => k.toLowerCase())).not.toContain("content-type");
+  });
+});
+
+describe("listSprints re-applies the filter (security P2-2)", () => {
+  it("drops rows of another state from a page whose next link lost the query", async () => {
+    const page = (rows: unknown[], more: boolean, link?: string) => ({
+      status: 200,
+      ok: true,
+      headers: { get: (h: string) => (h === "X-Has-More" ? (more ? "true" : "false") : h === "Link" ? link ?? null : null) },
+      text: () => Promise.resolve(JSON.stringify(rows)),
+    });
+    const fn = vi.fn()
+      .mockResolvedValueOnce(page([{ key: "S1", state: "planned", kind: "iteration" }], true, `</api/v1/projects/p/sprints?offset=1>; rel="next"`))
+      .mockResolvedValueOnce(page([{ key: "S9", state: "closed", kind: "iteration" }, { key: "S2", state: "planned", kind: "iteration" }], false));
+    (globalThis as unknown as { fetch: typeof fn }).fetch = fn;
+    const out = await listSprints("p", { state: "planned" });
+    expect(out.sprints.map((s) => s.key)).toEqual(["S1", "S2"]);
+  });
+});

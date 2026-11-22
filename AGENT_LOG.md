@@ -13430,3 +13430,59 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
 
 **Branch.** `deploy/wave-24-09d3ee4`, worktree `/mnt/sdb4/claude-tmp/worktrees/deploy-w24_wt`, base `main` @
 `09d3ee4`.
+
+## 2026-11-22 — feature-runner — SPRINT-17 (`b0f014c8`): sprint on tasks and epics, advisories and sprint errors in the dashboard
+
+**Task.** Show and edit the sprint on tasks and epics, surface `advisories` inline, and turn the sprint refusals
+(409 `sprint_not_open`, 404 `Sprint not found.`, 422 `sprint_required`) into field errors (`SPRINTS_DEEPDIVE.md` §8,
+first bullet). UI only (`ui/`). Branch `agent/sprint-17-ui-b0f014c8`, worktree
+`/mnt/sdb4/claude-tmp/worktrees/sprint-ui`, stacked on SPRINT-8 `e2eb319` (not yet on `main`), with `main` @ `6a78951`
+merged in (merge `bcfca26`, AGENT_LOG only) so the stale-base pre-flight passes. No rebase.
+
+**What changed.**
+- `ui/src/api/sprints.ts` (new): `listSprints` (follows `Link` only while `X-Has-More` is `true`, only to the API
+  origin and this project's `/sprints` path, 10-page cap, re-applies the filter to every page), `listOpenSprints`,
+  `addEpicSprint`, `removeEpicSprint`. `useSprints` hook.
+- `ui/src/api/tasksWrite.ts`: `sprint` on task create/PATCH bodies; `writeJson` DELETE with no body; a 2xx body's
+  `advisories` are taken off the record and filed in a WeakMap (`lib/advisories.ts` `advisoriesOf`), so no stored
+  task or epic carries a stale key.
+- Task form (`TaskFormFields`, `NewTaskDialog`, `TaskEditPanel`, `lib/taskForm.ts`, `lib/taskEdit.ts`): Sprint select
+  (No sprint / Backlog (unscheduled) / active / planned; the task's own closed sprint kept as "(not open)"); PATCH
+  sends `sprint` only when it changed. Task modal: Sprint row.
+- Epics: epic card "Sprint(s):" line; `EpicSprintsField` in the epic dialog (create: starting set sent with the POST;
+  edit: each add/remove writes at once, idempotent; the dialog says so in its legend, Review and Discard copy).
+- `AdvisoryNotice` (visual) plus `advisorySpeech` appended to each surface's always-mounted status region.
+  Known codes get our copy; an unknown code gets "Saved, with a server note (<code>)."; server prose is never shown.
+- `lib/sprintChoice.ts` `sprintFailure`: the three refusals → our copy + Sprint field error; recovery
+  `reload_sprints` reloads the sprint list. Readers see the row/line but no controls (H-S8: writers, agents
+  included, get them; the server enforces).
+
+**Proof.**
+- `cd ui && npx vitest run`: 58 files, **1008 passed** (baseline 943; +65 new: `advisories.test.ts`,
+  `sprints.test.ts`, `tasksWrite.sprint.test.ts`, `sprintChoice.test.ts`, `SprintUi.test.tsx`, `taskEdit.test.ts`
+  case). `npx tsc --noEmit` clean. `vite build` OK.
+- Headless Chromium against a mock of the final contract under the production CSP
+  (`/mnt/sdb4/claude-tmp/sprint-ui-browser`, `FLOW=flow17.mjs ./run.sh`, own ports per run): **58/58**. Covers
+  375/768/1280 light+dark (no sideways scroll, no `[style]`, no CSP violation), Link paging, the PATCH body and
+  `If-Match`, advisory copy and its announcement in the mounted region, 409/404/422 copy + `aria-invalid` + focus,
+  closed-sprint handling, epic chips (POST, DELETE with no body/Content-Type, advisory, focus), epic create with
+  `sprints`, and the epic dialog's "already saved" copy.
+
+**Gates (run concurrently; every CHANGES-REQUESTED re-verified by the same gate).**
+- test-engineer: wrote 60 tests, no defects.
+- reviewer: APPROVE (code), P1 stale base + unstaged README, 4 P2 → fixed → **re-verify APPROVE**.
+- security: APPROVE with 2 P2 (unknown-code prose; per-page filter) → fixed → **re-verify APPROVE**.
+- ui-reviewer: CHANGES-REQUESTED (P1 advisories not announced; P1 epic "saves at once" trap; copy; 7 P2) → fixed →
+  re-verify CHANGES-REQUESTED (B1: empty live regions hidden with `display:none`) → clip pattern → **round-2 re-verify
+  APPROVE**.
+- Deferred (optional, ui-reviewer P2-7): an "Open <task>" link beside the create-advisory note's Dismiss.
+
+**Consumer surface (definition of done).** `ui/README.md`:
+- "### Project detail view", in the existing "New epic and Edit epic (BOARDUI-13)" bullet: added "Sprints
+  (SPRINT-17): the epic card shows a "Sprint(s):" line, and the dialog has a Sprints chip field …".
+- "### Boards view", under "New task (BOARDUI-11)": replaced "Sprints are not built yet …" with "Sprint (SPRINT-17).
+  `TaskFormFields` has a Sprint select after Epic …" and added "Sprint refusals and advisories (SPRINT-17). …".
+- "## API client": added "Sprint calls (SPRINT-17) live in `src/api/sprints.ts`: …".
+
+**Not done here.** The server does not emit `sprint_missing` or `sprint_required` yet (SPRINT-12); the UI handles
+both against the documented shapes. No merge, no deploy.

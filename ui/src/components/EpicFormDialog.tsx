@@ -18,7 +18,9 @@ import {
   type EpicField,
 } from "../lib/epicForm";
 import { epicWriteFailure } from "../lib/epicWriteFailure";
+import type { SprintChoices } from "../lib/sprintChoice";
 import type { TaskWriteRecovery } from "../lib/taskForm";
+import { EpicSprintsField, type EpicSprintsEdit } from "./EpicSprintsField";
 import "./TaskFormFields.css";
 import "./NewTaskDialog.css";
 import "./TaskEditPanel.css";
@@ -29,14 +31,22 @@ export interface EpicFormDialogProps {
   /** Keys already in the project, to refuse a duplicate before sending. */
   existingKeys: ReadonlyArray<string>;
   /** `POST .../epics`. */
-  create: (body: { key: string; title: string; description?: string }) => Promise<Epic>;
+  create: (body: { key: string; title: string; description?: string; sprints?: string[] }) => Promise<Epic>;
   /** `PATCH .../epics/{key}` after a re-read (`updateEpic`): rejects with `EpicStaleError` when it moved. */
   update: (seen: Epic, patch: { title?: string; description?: string | null }) => Promise<Epic>;
   /** Re-read one epic. */
   reload: (key: string) => Promise<Epic>;
   /** Whether the project has a client (new epics use it): only changes the create note. */
   projectHasClient?: boolean;
-  /** Created or saved. The page closes the dialog. */
+  /**
+   * SPRINT-17: the project's joinable sprints. With it the form shows a
+   * Sprints field: on create the starting set (sent with the create); on edit
+   * chips written at once through `sprintWrites`. Absent: no Sprints field.
+   */
+  sprints?: SprintChoices;
+  /** Edit mode's immediate sprint writes; required for the field in edit mode. */
+  sprintWrites?: Omit<EpicSprintsEdit, "kind" | "epic">;
+  /** Created or saved. The page closes the dialog (and shows `advisoriesOf(epic)`). */
   onDone: (epic: Epic) => void;
   onCancel: () => void;
   onRecovery?: (recovery: TaskWriteRecovery | "reload_epic") => void;
@@ -57,7 +67,19 @@ const LABELS: Record<EpicField, string> = { key: "Key", title: "Title", tldr: "T
  * it would change moved (epics have no version: this narrows the race, it is
  * not a lock).
  */
-export function EpicFormDialog({ epic, existingKeys, create, update, reload, onDone, onCancel, onRecovery, projectHasClient = false }: EpicFormDialogProps) {
+export function EpicFormDialog({
+  epic,
+  existingKeys,
+  create,
+  update,
+  reload,
+  onDone,
+  onCancel,
+  onRecovery,
+  projectHasClient = false,
+  sprints,
+  sprintWrites,
+}: EpicFormDialogProps) {
   const creating = epic === undefined;
   const dialogRef = useRef<HTMLDialogElement>(null);
   const titleId = useId();
@@ -65,6 +87,11 @@ export function EpicFormDialog({ epic, existingKeys, create, update, reload, onD
   const [base, setBase] = useState<Epic | undefined>(epic);
   const [draft, setDraft] = useState<EpicDraft>(() => (epic ? draftFromEpic(epic) : EMPTY_EPIC));
   const [errors, setErrors] = useState<EpicErrors>({});
+  // SPRINT-17: the new epic's starting sprints, and a sprint refusal of the create.
+  const [createSprints, setCreateSprints] = useState<string[]>([]);
+  const [sprintError, setSprintError] = useState<string | undefined>(undefined);
+  // Edit mode: a sprint chip write landed in this dialog. It is already saved, whatever happens to the form.
+  const [sprintsSaved, setSprintsSaved] = useState(false);
   const [phase, setPhase] = useState<Phase>("editing");
   const [message, setMessage] = useState<{ text: string; error: boolean }>({ text: "", error: false });
   // After a stale refusal: the other writer's value of each field the user also edited, shown under it.
@@ -89,10 +116,12 @@ export function EpicFormDialog({ epic, existingKeys, create, update, reload, onD
       mounted.current = false;
     };
   }, []);
-  const [focusTarget, setFocusTarget] = useState<EpicField | "review" | "keep" | "message" | null>(null);
+  const sprintsRef = useRef<HTMLDivElement>(null);
+  const [focusTarget, setFocusTarget] = useState<EpicField | "review" | "keep" | "message" | "sprints" | null>(null);
   useEffect(() => {
     if (focusTarget === null) return;
-    if (focusTarget === "review") reviewRef.current?.focus();
+    if (focusTarget === "sprints") sprintsRef.current?.querySelector<HTMLElement>("select")?.focus();
+    else if (focusTarget === "review") reviewRef.current?.focus();
     else if (focusTarget === "keep") keepRef.current?.focus();
     else if (focusTarget === "message") messageRef.current?.focus();
     else refs.current[focusTarget]?.focus();
@@ -117,7 +146,7 @@ export function EpicFormDialog({ epic, existingKeys, create, update, reload, onD
 
   const busy = phase === "saving";
   const initial = epic ? draftFromEpic(epic) : EMPTY_EPIC;
-  const dirty = ORDER.some((f) => draft[f] !== initial[f]);
+  const dirty = ORDER.some((f) => draft[f] !== initial[f]) || (creating && createSprints.length > 0);
   const patch = base ? buildEpicPatch(base, draft) : {};
   const preview = tldrPreview(draft);
 
@@ -145,6 +174,7 @@ export function EpicFormDialog({ epic, existingKeys, create, update, reload, onD
   const fail = async (err: unknown) => {
     const failure = epicWriteFailure(err, creating ? "created" : "saved", creating ? draft.key.trim() : base?.key ?? "");
     onRecovery?.(failure.recovery);
+    setSprintError(failure.sprint);
     if (failure.recovery === "read_only") {
       setPhase("read_only");
       setMessage({ text: failure.message, error: true });
@@ -181,6 +211,10 @@ export function EpicFormDialog({ epic, existingKeys, create, update, reload, onD
     }
     setPhase("editing");
     if (ORDER.some((f) => failure.fields[f] !== undefined)) showErrors(failure.fields, text);
+    else if (failure.sprint) {
+      setMessage({ text, error: true });
+      setFocusTarget("sprints");
+    }
     else {
       setMessage({ text, error: true });
       setFocusTarget("message");
@@ -198,9 +232,10 @@ export function EpicFormDialog({ epic, existingKeys, create, update, reload, onD
       return;
     }
     setErrors({});
+    setSprintError(undefined);
     if (!creating) {
       if (Object.keys(patch).length === 0) {
-        setMessage({ text: "No changes to review.", error: false });
+        setMessage({ text: sprintsSaved ? "Sprint changes are already saved. No other changes to review." : "No changes to review.", error: false });
         return;
       }
       setMessage({ text: "", error: false });
@@ -211,7 +246,8 @@ export function EpicFormDialog({ epic, existingKeys, create, update, reload, onD
     setPhase("saving");
     setMessage({ text: "Creating epic…", error: false });
     try {
-      const created = await create(buildEpicCreate(draft));
+      const body = buildEpicCreate(draft);
+      const created = await create(createSprints.length > 0 ? { ...body, sprints: createSprints } : body);
       if (!mounted.current) return;
       done.current = true;
       onDone(created);
@@ -390,6 +426,35 @@ export function EpicFormDialog({ epic, existingKeys, create, update, reload, onD
                 <span className="task-form__label">Card shows: </span>
                 {preview === "" ? "nothing" : draft.tldr.trim() === "" ? `${preview} (from Details)` : preview}
               </p>
+              {sprints && (creating || (sprintWrites && base)) && (
+                <div ref={sprintsRef}>
+                  <EpicSprintsField
+                    mode={
+                      creating || !base || !sprintWrites
+                        ? {
+                            kind: "create",
+                            value: createSprints,
+                            onChange: (next) => {
+                              setCreateSprints(next);
+                              setSprintError(undefined);
+                            },
+                          }
+                        : {
+                            kind: "edit",
+                            epic: base,
+                            ...sprintWrites,
+                            onChanged: (changed) => {
+                              setSprintsSaved(true);
+                              sprintWrites.onChanged(changed);
+                            },
+                          }
+                    }
+                    choices={sprints}
+                    disabled={busy || phase === "read_only"}
+                    error={sprintError}
+                  />
+                </div>
+              )}
             </div>
           )}
           {creating && (
@@ -409,7 +474,11 @@ export function EpicFormDialog({ epic, existingKeys, create, update, reload, onD
         {phase === "discard" ? (
           <div className="task-form-dialog__discard" role="group" aria-labelledby={`${formId}-discard`}>
             <p className="task-form-dialog__question" id={`${formId}-discard`}>
-              {creating ? "Discard this new epic? What you typed will be lost." : "Discard your changes to this epic?"}
+              {creating
+                ? "Discard this new epic? What you typed will be lost."
+                : sprintsSaved
+                  ? "Discard your title and text changes? Sprint changes are already saved."
+                  : "Discard your changes to this epic?"}
             </p>
             <div className="task-form-dialog__buttons">
               <button

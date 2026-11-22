@@ -12,12 +12,15 @@
  * manager), and `agent` is an unverified assertion: sending the holder's name
  * would walk past that guard. The dashboard lets the server decide.
  *
- * Sprints (SPRINT-5's `sprint_key`) are not built; when they are, the field
- * joins {@link EditDraft}, {@link buildPatch} and {@link describeChanges}.
+ * Sprint (SPRINT-17): `sprint` is sent only when it changed, as a key,
+ * `"backlog"` or `null`. Sending the task's own sprint back is harmless (the
+ * server changes nothing, even for a closed sprint), but it is never sent.
  */
+import type { Sprint } from "../api/sprints";
 import type { TaskPatchBody } from "../api/tasksWrite";
 import type { Epic, Priority, Project, Task } from "../api/types";
 import { clientName, type ClientNames } from "./clientCascade";
+import { sprintLabel } from "./sprintChoice";
 import { codePoints, validateTaskDraft, type FieldErrors, type TaskDraft } from "./taskForm";
 
 /** `app/schemas.py` `TASK_OWNER_MAX_LEN` (code points) and `TASK_OWNER_MAX_BYTES` (UTF-8). */
@@ -39,6 +42,7 @@ export function draftFromTask(task: Task): EditDraft {
     epicKey: task.epic_key ?? "",
     priority: task.priority ?? "",
     component: task.component ?? "",
+    sprint: task.sprint ?? "",
     owner: task.owner ?? "",
   };
 }
@@ -111,6 +115,8 @@ export function buildPatch(base: Task, draft: EditDraft): TaskPatchBody {
   if ((component ?? "") !== (base.component ?? "").trim()) patch.component = component;
   const owner = draft.owner.trim() === "" ? null : draft.owner.trim();
   if ((owner ?? "") !== (base.owner ?? "").trim()) patch.owner = owner;
+  const sprint = draft.sprint === "" ? null : draft.sprint;
+  if (sprint !== (base.sprint ?? null)) patch.sprint = sprint;
   return patch;
 }
 
@@ -167,7 +173,12 @@ function epicLabel(key: string | null | undefined, epics: ReadonlyArray<Pick<Epi
 }
 
 /** One line per changed field, old → new, for the review step. A long description is summarised, not echoed. */
-export function describeChanges(base: Task, patch: TaskPatchBody, epics: ReadonlyArray<Pick<Epic, "key" | "title">>): ChangeLine[] {
+export function describeChanges(
+  base: Task,
+  patch: TaskPatchBody,
+  epics: ReadonlyArray<Pick<Epic, "key" | "title">>,
+  sprints: ReadonlyArray<Sprint> = [],
+): ChangeLine[] {
   const lines: ChangeLine[] = [];
   const chars = (t: string) => `${codePoints(t).toLocaleString("en-GB")} characters`;
   if (patch.title !== undefined) lines.push({ label: "Title", from: base.title, to: patch.title });
@@ -181,6 +192,7 @@ export function describeChanges(base: Task, patch: TaskPatchBody, epics: Readonl
     });
   }
   if (patch.epic_key !== undefined) lines.push({ label: "Epic", from: epicLabel(base.epic_key, epics), to: epicLabel(patch.epic_key, epics) });
+  if (patch.sprint !== undefined) lines.push({ label: "Sprint", from: sprintLabel(base.sprint, sprints), to: sprintLabel(patch.sprint, sprints) });
   if (patch.priority !== undefined) lines.push({ label: "Priority", from: base.priority ?? "No priority", to: patch.priority ?? "No priority" });
   if (patch.component !== undefined) lines.push({ label: "Component", from: base.component ?? "No component", to: patch.component ?? "No component" });
   if (patch.owner !== undefined) lines.push({ label: "Owner", from: base.owner ?? "No owner", to: patch.owner ?? "No owner" });

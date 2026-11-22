@@ -55,6 +55,9 @@ import { useClientNames } from "../hooks/useClientNames";
 import { useRateAccess } from "../hooks/useRateAccess";
 import { ClientOverrideEditor } from "../components/ClientOverrideEditor";
 import { NewTaskDialog } from "../components/NewTaskDialog";
+import { AdvisoryNotice, advisorySpeech } from "../components/AdvisoryNotice";
+import { useSprints } from "../hooks/useSprints";
+import { advisoriesOf, type Advisory } from "../lib/advisories";
 import { MoveToEpicDialog } from "../components/MoveToEpicDialog";
 import { planReorder } from "../lib/boardOrder";
 import {
@@ -311,6 +314,10 @@ export function BoardsPage() {
     setFocusToggle(null);
   });
   const timerState = useMyTimer();
+  // SPRINT-17: the joinable sprints (the Sprint pickers), and a create's advisories shown on the page.
+  const { choices: sprints, reloadSprints } = useSprints(slug, reload);
+  const [createdNote, setCreatedNote] = useState<{ subject: string; advisories: ReadonlyArray<Advisory> } | null>(null);
+  useEffect(() => setCreatedNote(null), [slug]);
   // BOARDUI-11: the open "New task" form; `before`/`since` let a lost answer be checked (findCreatedTask).
   const [newTask, setNewTask] = useState<{ before: ReadonlySet<string>; since: number } | null>(null);
   const newTaskButtonRef = useRef<HTMLButtonElement>(null);
@@ -845,6 +852,8 @@ export function BoardsPage() {
   const onTaskCreated = useCallback(
     (task: Task) => {
       setNewTask(null);
+      const advisories = advisoriesOf(task);
+      setCreatedNote(advisories.length > 0 ? { subject: task.display_id, advisories } : null);
       createdHere.current.add(task.public_id);
       // Under `?client=` the server decides membership: show the task only when it bills to that client.
       const inFilter = clientParam === null || task.effective_client_id === clientParam;
@@ -856,7 +865,8 @@ export function BoardsPage() {
         );
       }
       const shown = inFilter && filterBoardTasks([task], epicParam, query).length === 1;
-      announce(`${task.display_id} created in the Created column: ${task.title}.${shown ? "" : " Hidden by the board's filters."}`);
+      const note = advisorySpeech(advisories, "task");
+      announce(`${task.display_id} created in the Created column: ${task.title}.${shown ? "" : " Hidden by the board's filters."}${note ? ` ${note}` : ""}`);
       // Focus moves once the dialog has unmounted (inside an open modal the page is inert):
       // to the new card when it is shown, else back to "New task".
       if (shown) setFocusCard(task.public_id);
@@ -868,8 +878,9 @@ export function BoardsPage() {
     (recovery: TaskWriteRecovery) => {
       if (recovery === "read_only") setForcedReadOnly(true);
       if (recovery === "reload_epics") refresh();
+      if (recovery === "reload_sprints") reloadSprints();
     },
-    [refresh],
+    [refresh, reloadSprints],
   );
   // --- edit (BOARDUI-12) -----------------------------------------------------
   const components = useMemo(() => knownComponents(tasks), [tasks]);
@@ -940,6 +951,9 @@ export function BoardsPage() {
       >
         {shown.text}
       </p>
+      {createdNote && (
+        <AdvisoryNotice advisories={createdNote.advisories} entity="task" subject={createdNote.subject} onDismiss={() => setCreatedNote(null)} />
+      )}
       <p className="boards-page__refresh-error" role="status">
         {state.status === "ready" && state.refreshFailed ? "Couldn't refresh the board. Showing what was loaded last." : ""}
       </p>
@@ -1012,6 +1026,7 @@ export function BoardsPage() {
           billing={rateAccess === "billing" ? true : rateAccess === "denied" ? false : null}
           components={components}
           initialEpicKey={boardEpicKey}
+          sprints={sprints}
           create={createOnBoard}
           reconcile={reconcileOnBoard}
           onCreated={onTaskCreated}
@@ -1075,6 +1090,7 @@ export function BoardsPage() {
           clientEdit={taskClientEdit}
           clientEditLocked={clientsLocked}
           edit={taskEdit}
+          sprints={sprints}
           onClose={closeTask}
           actions={(() => {
             const task = tasks.find((t) => t.public_id === openTaskId);

@@ -2,6 +2,7 @@ import { forwardRef, useImperativeHandle, useRef } from "react";
 
 import type { Epic, Project } from "../api/types";
 import { clientName, type ClientNames } from "../lib/clientCascade";
+import { sprintOptions, type SprintChoices } from "../lib/sprintChoice";
 import {
   COMPONENT_MAX,
   DESCRIPTION_MAX,
@@ -29,12 +30,14 @@ export interface TaskFormFieldsProps {
   components: ReadonlyArray<string>;
   /** While a write runs: nothing can be changed, but focus stays where it is. */
   readOnly: boolean;
+  /** SPRINT-17: the project's joinable sprints (`useSprints`), for the Sprint select. */
+  sprints: SprintChoices;
   /**
    * BOARDUI-12 edit mode: the task's current epic and its own client override.
    * The billing hint then shows only when the epic CHANGES and that changes
    * which client the task bills to (a task with its own client keeps it).
    */
-  edit?: { epicKey: string; ownClient: string | null };
+  edit?: { epicKey: string; ownClient: string | null; sprint?: string };
 }
 
 /** Focus one control by field name (the first invalid one after a failed submit). */
@@ -46,10 +49,11 @@ export interface TaskFormFieldsHandle {
  * The task fields (BOARDUI-11 create, reused by the BOARDUI-12 edit mode):
  * title, description, epic, priority, component. Every control has a visible
  * label; an error is tied to its control with `aria-describedby` and
- * `aria-invalid`. Sprints (SPRINT-5's `sprint_key`) will be a select after Epic.
+ * `aria-invalid`. Sprint (SPRINT-17) is a select after Epic: No sprint, Backlog,
+ * then the open sprints.
  */
 export const TaskFormFields = forwardRef<TaskFormFieldsHandle, TaskFormFieldsProps>(function TaskFormFields(
-  { idPrefix, draft, onChange, errors, epics, project, clientNames, billing, components, readOnly, edit },
+  { idPrefix, draft, onChange, errors, epics, project, clientNames, billing, components, readOnly, sprints, edit },
   ref,
 ) {
   const refs = useRef<Partial<Record<TaskField, HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement | null>>>({});
@@ -70,6 +74,19 @@ export const TaskFormFields = forwardRef<TaskFormFieldsHandle, TaskFormFieldsPro
   const moved = edit !== undefined && draft.epicKey !== edit.epicKey;
   const elsewhere = edit === undefined ? epicBillsElsewhere(epic, project) : moved && edit.ownClient === null ? epicBillsElsewhere(epic, project) : null;
   const sortedEpics = [...epics].sort((a, b) => a.key.localeCompare(b.key));
+  // The task's own sprint is no longer open (closed, cancelled): say so, and that it can stay.
+  const ownSprint = edit?.sprint ?? "";
+  const options = sprintOptions(sprints, draft.sprint, ownSprint);
+  const sprintNotOpen =
+    sprints.status === "ready" && draft.sprint !== "" && draft.sprint === ownSprint && options.find((o) => o.value === draft.sprint)?.label.endsWith("(not open)");
+  const sprintHint =
+    sprints.status === "loading"
+      ? "Loading the sprints…"
+      : sprints.status === "error"
+        ? "Couldn't load this project's sprints, so only No sprint and Backlog are offered."
+        : sprintNotOpen
+          ? `${draft.sprint} is no longer open and takes no new tasks. This task can stay in it.`
+          : null;
 
   return (
     <div className="task-form__fields">
@@ -159,6 +176,38 @@ export const TaskFormFields = forwardRef<TaskFormFieldsHandle, TaskFormFieldsPro
             </p>
           )}
           {error("epicKey")}
+        </div>
+
+        <div className="task-form__field task-form__field--wide">
+          <label className="task-form__label" htmlFor={id("sprint")}>
+            Sprint
+          </label>
+          <select
+            ref={(el) => {
+              refs.current.sprint = el;
+            }}
+            id={id("sprint")}
+            className="task-form__select"
+            value={draft.sprint}
+            onChange={(e) => {
+              if (!readOnly) onChange("sprint", e.currentTarget.value);
+            }}
+            aria-disabled={readOnly || undefined}
+            aria-invalid={errors.sprint ? true : undefined}
+            aria-describedby={describedBy("sprint", sprintHint !== null)}
+          >
+            {options.map((o) => (
+              <option key={o.value} value={o.value}>
+                {o.label}
+              </option>
+            ))}
+          </select>
+          {sprintHint !== null && (
+            <p className="task-form__hint" id={hintId("sprint")}>
+              {sprintHint}
+            </p>
+          )}
+          {error("sprint")}
         </div>
 
         <div className="task-form__field">

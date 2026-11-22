@@ -63,7 +63,7 @@ describe("buildCreateBody", () => {
 
   it("sends every filled field, the description as typed and the component trimmed", () => {
     expect(
-      buildCreateBody({ title: "Brief", description: " Line one\n", epicKey: "WEB", priority: "P1", component: " UI " }),
+      buildCreateBody({ title: "Brief", description: " Line one\n", epicKey: "WEB", priority: "P1", component: " UI ", sprint: "" }),
     ).toEqual({ title: "Brief", description: " Line one\n", epic_key: "WEB", priority: "P1", component: "UI" });
   });
 });

@@ -15,7 +15,11 @@
  * ApiError` still catches everything and callers can branch on the type:
  * - 412 -> {@link TaskVersionConflictError}: re-read the task and retry.
  * - 409 -> {@link TaskConflictError}, carrying the server's string `code`
- *   (`lease_not_held` / `already_complete`), or `null` when the body has none.
+ *   (`lease_not_held` / `already_complete`; `sprint_not_open` for a sprint that
+ *   can't be joined, SPRINT-17), or `null` when the body has none.
+ * - A 2xx may carry `advisories` (SPRINT-1): `send` takes them off the record
+ *   and files them beside it; read them with `advisoriesOf(result)`
+ *   (`lib/advisories.ts`).
  * - 403 -> {@link TaskForbiddenError}. `blockedByEdge` is `false` for a
  *   permission denial (no write access to this project) and `true` for the edge
  *   WAF's non-JSON 403 page, which blocks the request BODY (e.g. shell-shaped
@@ -46,6 +50,7 @@
  */
 import { ApiError } from "./client";
 import type { Priority, Task, TaskStatus } from "./types";
+import { readAdvisories, rememberAdvisories } from "../lib/advisories";
 
 import { getAccessToken, isCognitoConfigured, recoverFromUnauthorized } from "../auth/session";
 
@@ -55,7 +60,7 @@ const API_BASE = import.meta.env.VITE_API_BASE ?? "http://localhost:8080";
 export type TaskRef = Pick<Task, "public_id" | "version">;
 
 /** The string codes the server sends on a task 409 (`app/storage/errors.py`). */
-export type TaskConflictCode = "lease_not_held" | "already_complete";
+export type TaskConflictCode = "lease_not_held" | "already_complete" | "sprint_not_open";
 
 /** 412: the task changed since you read it (`If-Match` did not match). */
 export class TaskVersionConflictError extends ApiError {
@@ -68,8 +73,9 @@ export class TaskVersionConflictError extends ApiError {
 /**
  * 409: the write conflicts with the task's state. `code` is the server's
  * machine-readable discriminator: `lease_not_held` (another agent owns the
- * task) or `already_complete` (the task is already done, superseded or
- * cancelled). It is `null` when the body has no string `code` (the generic 409
+ * task), `already_complete` (the task is already done, superseded or
+ * cancelled) or `sprint_not_open` (the chosen sprint is closing, closed or
+ * cancelled; the body names it in `sprint`). It is `null` when the body has no string `code` (the generic 409
  * envelope carries the number 409 there instead).
  */
 export class TaskConflictError extends ApiError {
@@ -137,6 +143,12 @@ export interface TaskPatchBody {
    * (403 otherwise); see `setTaskClient` in `clients.ts`.
    */
   client_id?: string | null;
+  /**
+   * SPRINT-5: a sprint key, `"backlog"`, or `null` to take the task out of its
+   * sprint. 409 `sprint_not_open` for a closing, closed or cancelled sprint; 404
+   * `Sprint not found.` for an unknown one.
+   */
+  sprint?: string | null;
 }
 
 /** Body of `POST .../complete` (`app/schemas.py` `CompleteIn`). Every field is optional. */
@@ -202,6 +214,8 @@ export interface TaskCreateBody {
   epic_key?: string | null;
   priority?: Priority | null;
   component?: string | null;
+  /** SPRINT-5: a sprint key or `"backlog"`. Omitted for "no sprint". */
+  sprint?: string;
 }
 
 /**
@@ -251,7 +265,7 @@ async function writeTask(method: "POST" | "PATCH", slug: string, task: TaskRef, 
  * sent only when given: projects and epics carry no version, so there is
  * nothing to send for them. `path` must already be encoded segment by segment.
  */
-export function writeJson<T>(method: "PATCH" | "POST", path: string, body: object, ifMatch?: string): Promise<T> {
+export function writeJson<T>(method: "PATCH" | "POST" | "DELETE", path: string, body: object | undefined, ifMatch?: string): Promise<T> {
   // Task writes always carry If-Match (this module's invariant): never let this helper bypass it.
   if (ifMatch === undefined && /\/projects\/[^/]+\/tasks(\/|$)/.test(path)) {
     return Promise.reject(new ApiError(0, "Refusing a task write without If-Match; use the task helpers.", { path }));
@@ -266,11 +280,10 @@ async function getToken(): Promise<string | undefined> {
   return import.meta.env.VITE_DEV_TOKEN || undefined;
 }
 
-async function send<T>(method: string, path: string, body: object, ifMatch: string | undefined, retried: boolean): Promise<T> {
-  const headers: Record<string, string> = {
-    Accept: "application/json",
-    "Content-Type": "application/json",
-  };
+async function send<T>(method: string, path: string, body: object | undefined, ifMatch: string | undefined, retried: boolean): Promise<T> {
+  const headers: Record<string, string> = { Accept: "application/json" };
+  // A DELETE carries no body (`writeJson("DELETE", path, undefined)`): no Content-Type either.
+  if (body !== undefined) headers["Content-Type"] = "application/json";
   if (ifMatch !== undefined) headers["If-Match"] = ifMatch;
   const token = await getToken();
   if (token) headers["Authorization"] = `Bearer ${token}`;
@@ -278,7 +291,7 @@ async function send<T>(method: string, path: string, body: object, ifMatch: stri
   const url = new URL(path.replace(/^\//, ""), API_BASE.replace(/\/?$/, "/")).toString();
   let response: Response;
   try {
-    response = await fetch(url, { method, headers, body: JSON.stringify(body), cache: "no-store" });
+    response = await fetch(url, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), cache: "no-store" });
   } catch (cause) {
     throw new TaskNetworkError(cause);
   }
@@ -302,6 +315,13 @@ async function send<T>(method: string, path: string, body: object, ifMatch: stri
   if (response.ok) {
     if (!parsed) {
       throw new ApiError(response.status, `Non-JSON response from the Spec Server API (HTTP ${response.status}).`, undefined);
+    }
+    // SPRINT-1: a 2xx write may carry `advisories`. Taken OFF the record (so it never sticks to a task or
+    // epic the page stores) and kept beside it: `advisoriesOf(result)` in `lib/advisories.ts`.
+    if (typeof data === "object" && data !== null && !Array.isArray(data) && "advisories" in data) {
+      const { advisories, ...rest } = data as Record<string, unknown>;
+      rememberAdvisories(rest, readAdvisories(advisories));
+      return rest as T;
     }
     return data as T;
   }

@@ -227,6 +227,16 @@ URL so it survives reload and can be shared:
   retry"; a permission 403 makes the page read-only). Focus starts in Key (new)
   or Title (edit), and returns to the epic's Edit button, else "New epic", after
   the dialog closes.
+  Sprints (SPRINT-17): the epic card shows a "Sprint(s):" line, and the dialog
+  has a Sprints chip field (`src/components/EpicSprintsField.tsx`). On create
+  the chips are the starting set, sent as `sprints` in `POST .../epics`. On
+  edit (legend "Sprints (saved on change)") each add or remove writes at once (`POST` / `DELETE
+  .../epics/{key}/sprints`, idempotent; `addEpicSprint` / `removeEpicSprint` in
+  `src/api/sprints.ts`), separate from "Review changes" and "Save changes";
+  after one lands, "Review changes" with nothing else edited says "Sprint
+  changes are already saved", and Discard says it keeps them. A
+  reader sees the line but no chips. Sprint refusals and advisories show as
+  described under "New task" in "Boards view".
 - **Move to epic** (BOARDUI-14): with an epic selected, a writer can drag a
   task card from the status board onto any epic card (or "No epic") in the
   panel above; while a card is dragged every other epic card is outlined as a
@@ -419,9 +429,31 @@ Created column), in the server's default `backlog` section, with no owner.
   "<display id> created in epic <KEY>: <title>.". The Epic select spans the
   form's width. Below 600px the form is full screen, with 16px inputs (so iOS
   does not zoom), one field per line, and the buttons pinned at the bottom.
-- Sprints are not built yet. When the server takes a task's `sprint_key`
-  (SPRINT-5), it joins `TaskDraft`, `validateTaskDraft` and `buildCreateBody` in
-  `src/lib/taskForm.ts`, and a select after Epic in `TaskFormFields`.
+- Sprint (SPRINT-17). `TaskFormFields` has a Sprint select after Epic (choice
+  logic in `src/lib/sprintChoice.ts`, list from `useSprints`
+  in `src/hooks/useSprints.ts`): "No sprint", "Backlog (unscheduled)", then the
+  project's open sprints, active before planned. A task whose current sprint is closed
+  keeps it in the list, marked "(not open)", so the form never silently moves
+  it. Create sends it as `sprint` in `POST .../tasks`; Edit sends `sprint` in
+  the PATCH only when it changed (with the same `If-Match`). The task modal
+  shows a Sprint row. A reader sees the Sprint row and the epic's sprint line
+  but no controls; writers (agents included) get the controls, and the server
+  enforces.
+- Sprint refusals and advisories (SPRINT-17). A 409 `sprint_not_open` and a 404
+  "Sprint not found." become an error on the Sprint field and reload the sprint
+  list; a 422 `sprint_required` (the project enforces a sprint on every task,
+  SPRINT-12) becomes an actionable error on the Sprint field. A 2xx write's
+  `advisories` are stripped from the record by the write transport
+  (`src/api/tasksWrite.ts`, parsed in `src/lib/advisories.ts`) and shown as a
+  calm note by `AdvisoryNotice`: in the task modal after a save, and as a
+  dismissable page note after a create. The note is not a live region (one
+  inserted already filled is often not read out); its text is appended to the
+  status region the surface keeps mounted ("Changes saved. …", the created
+  line, the epic Sprints field's status line), so a screen reader hears it with
+  the write. Known codes (`sprint_missing`,
+  `reopen_without_flag`) get UI copy; an unknown code gets one generic line
+  naming the code ("Saved, with a server note (<code>)."). The server's
+  `message` is never shown.
 
 Edit a task (BOARDUI-12). The same writer gets "Edit" beside Close in the task
 modal, here and on the project page, once the full record has loaded (never from
@@ -1142,6 +1174,15 @@ rather than denying permission), `TaskNotFoundError` (404) and
 outcome is unknown, so re-read the task before rolling back. `message` is
 diagnostic: map the error class and `code` to UI copy. It uses the same base
 URL, auth header and single 401 refresh-and-retry as `request()`.
+
+Sprint calls (SPRINT-17) live in `src/api/sprints.ts`: `listSprints(slug,
+{state, kind, milestone})` follows `Link: rel="next"` while `X-Has-More` is
+true, only to the same origin and the same project's `/sprints` path, at most 10
+pages (then `truncated`); `listOpenSprints(slug)` reads `state=active` (the
+backlog included) and `state=planned`; `addEpicSprint(slug, key, sprint)` and
+`removeEpicSprint(slug, key, sprint)` write the epic's sprint set. `writeJson`
+in `tasksWrite.ts` now supports `DELETE` with no body, and strips a 2xx
+response's `advisories` from the record (see `src/lib/advisories.ts`).
 
 Timer and time-entry calls (TIME-7) live in `src/api/timers.ts`: `getMyTimer()`,
 `stopMyTimer()`, `startTimer(slug, taskId, switchTimer)` (a fresh
