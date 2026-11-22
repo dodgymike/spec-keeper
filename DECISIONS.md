@@ -4764,6 +4764,33 @@ AGENT_LOG.md). Implements `BOARDS_DEEPDIVE.md` §6.4 and the §6.5 "invite" row 
 - **Folded in.** 877aa0fd: signups-approve checks the pepper before `transition_signup`, so a missing pepper is a 503
   with the row still `email-validated`. 2e09b554: `INVITE_TTL_DAYS` is clamped to 1-90 at boot and at use; a
   non-integer still fails boot.
+
+## 2026-11-21 — SPRINT-1: advisories are injected by one app-level hook; reopen keeps its WARNING as its only log line (task 0da523bd-9ca6-4f88-ab97-cdd3cf4b3195)
+
+- **Context.** SPRINTS_DEEPDIVE §7.1 wants a machine-readable advisory on successful writes, body-authoritative
+  because `scripts/agent_token.authorized_request` drops headers (L2), and BOARDUI-5's `reopen_without_flag` routed
+  through it (L3).
+- **Decision 1: one `after_request` hook** (`app/advisories.py:apply`) injects `advisories` into any 2xx
+  POST/PUT/PATCH/DELETE JSON-object body and sets `X-Spec-Advisory`; producers call `advisories.add()`. The collector
+  lives in `request.environ`, not `flask.g` (a held app context would leak `g` across requests). Rejected: a
+  marshmallow field filled per schema, which would make every schema re-implement "absent when empty, never on GET".
+  OpenAPI: `AdvisoryOut` plus a doc-only `TaskOut.advisories` (excluded from `TaskListOut`); every route that later
+  emits a code must add `_advisories_out()` to its response schema (SPRINT-12: `EpicOut`).
+- **Decision 2: `reopen_without_flag` passes `log=False`.** The task text asks for one INFO line per advisory; the
+  existing `{"status_event":"reopen_without_flag"}` WARNING already is that event's structured line, and a second
+  line would double-count it. architecture-reviewer and reviewer agreed.
+- **Decision 3: the generic INFO line is `{"advisory": <code>, "field", "phase", "project", ...}`**, not §7.1's
+  `sprint_advisory`. SPRINT-12 must either emit its own `sprint_advisory` line with `log=False`, or SPRINT-21's metric
+  filter keys on `$.advisory` — to be settled in SPRINT-12 (architecture-reviewer P2-4).
+- **Deferred (architecture-reviewer P2-2):** a guard test that every emitted advisory code's route documents
+  `advisories` on its response schema. With one emitting route it would check a list of one; it is owed by
+  **SPRINT-12**, when `EpicOut` becomes the second emitting route (noted on that task).
+- **Declined (architecture-reviewer P2-3):** re-raising an invalid code/phase/field under `current_app.testing`. The
+  tests exercise the drop-and-log path under `TestConfig`, and an invalid producer value already logs at ERROR with a
+  traceback (`advisory emission failed`), so a typo is visible. SPRINT-12 may assert "no ERROR from
+  `app.advisories`" in its producer test instead.
+- **Decision 4: the header is NOT added to the CORS expose list** (`app/config.py`, `infra/terraform/apigw.tf`
+  untouched): the dashboard reads the body (L4).
 ## 2026-11-21 — ACCESS-6: client confinement is a storage-layer `client_scope`, forced by the server, with no route opened yet (task 0e1dd850-f6d0-4b9c-aadf-65181ef85b9f)
 
 Decided by: feature-runner, gates in AGENT_LOG.md. Implements BOARDS_DEEPDIVE §6.2-6.3 under H2/H3.

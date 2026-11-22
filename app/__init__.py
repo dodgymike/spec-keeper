@@ -62,6 +62,9 @@ def create_app(config_object: type = Config) -> Flask:
     _register_client_confinement(app)
     _register_error_handlers(app)
     _register_cors(app)
+    # SPRINT-1: ``advisories`` on 2xx write responses + X-Spec-Advisory.
+    from . import advisories
+    advisories.register(app)
     # 257ba424: registered LAST so it runs FIRST among after_request hooks,
     # so its 404 still gets the CORS headers like every other 404.
     from .scoped_reads import client_scope_backstop

@@ -229,8 +229,11 @@ def test_task_list_out_field_set_is_task_out_minus_commits_notes():
 
     detail_fields = set(TaskOut().fields)
     list_fields = set(TaskListOut().fields)
-    assert detail_fields - list_fields == {"commits", "notes"}
-    assert list_fields == detail_fields - {"commits", "notes"}
+    # SPRINT-1: ``advisories`` is documented on the detail schema only (it is a
+    # write-response key, never on a list row), so it is excluded too.
+    omitted = {"commits", "notes", "advisories"}
+    assert detail_fields - list_fields == omitted
+    assert list_fields == detail_fields - omitted
 
 
 def test_task_list_out_meta_inherits_task_out_meta():
