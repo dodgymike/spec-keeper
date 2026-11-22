@@ -3721,7 +3721,8 @@ class PostgresBackend:
 
     # ----- agent runs (TELEM-2) ------------------------------------------- #
     def agent_run_scope(self, slug: str):
-        return self._project(slug).id
+        # (slug, id): the slug only names the project in a 404 (45429d8a).
+        return (slug, self._project(slug).id)
 
     def upsert_agent_run(self, scope, record: dict, *, agent_sub: str, now):
         """ONE ``INSERT ... ON CONFLICT DO UPDATE ... WHERE`` (agent-run v1).
@@ -3732,7 +3733,7 @@ class PostgresBackend:
         sub-selects inside the same statement, scoped to this project, and only
         take effect on the INSERT branch. Zero rows -> one re-read and
         ``AR.classify``. Every value is a bound parameter."""
-        pid = int(scope)
+        slug, pid = scope[0], int(scope[1])
         run_id = record["run_id"]
         t = AgentRun.__table__
         task = record.get("task_id")
@@ -3797,6 +3798,19 @@ class PostgresBackend:
                 # (usage, producer_cost, agent_sub), and this message is logged.
                 raise BackendUnavailable(
                     f"postgres: {type(getattr(exc, 'orig', exc)).__name__}") from None
+            except IntegrityError as exc:
+                db.session.rollback()
+                # 45429d8a: the project was deleted after ``agent_run_scope``
+                # read it (the insert's FK check waited on the delete's row
+                # lock, then failed): the project's 404, as on DynamoDB, never
+                # a 500. ``from None``: the driver text carries bound values.
+                orig = getattr(exc, "orig", None)
+                sqlstate = getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)
+                if sqlstate == "23503":
+                    raise NotFound(f"Project '{slug}' not found.") from None
+                # Any other constraint (a CHECK the schema already guards): a
+                # 500 that carries no driver text (security P2-2).
+                raise RuntimeError(f"agent run write failed: IntegrityError {sqlstate}") from None
             except Exception:
                 db.session.rollback()
                 raise

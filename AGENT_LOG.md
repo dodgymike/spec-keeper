@@ -12429,3 +12429,37 @@ preflight required it; merge, not rebase). Code only: not merged, not deployed. 
 - **Follow-ups filed / noted.** SPRINT-12 note (log key `advisory` vs `sprint_advisory`, `EpicOut.advisories`, the
   deferred code→route→schema guard test); 7ce15985 (audit `re.match` + `$` validators); e7505206 (triage a
   `completed_at` without timezone seen by the reviewer on Postgres).
+## 2026-11-22 — decisions lane: 45429d8a agent runs are deleted with their project (feature-runner)
+
+- **Human decision 2026-11-21** (noted on the task): agent-run telemetry is deleted with its project, never blocks the
+  delete, no billing gate (no priced value is stored on a run; cost is computed at read time).
+- **Branch** `agent/45429d8a-runs-deleted-with-project`, worktree `/mnt/sdb4/claude-tmp/worktrees/dl-45429d8a`, base
+  `main` @ `277d295` (built on `09d3ee4`: TELEM-2 `255350f`, TELEM-3 `d0e4bf4`, delete fence `09d3ee4`; main then
+  fast-forwarded to `109f344` (ACCESS-8/10, SPRINT-1), which touches none of the logic files). One commit.
+- **Change.** DynamoDB `agent_run_scope` is one consistent META read, 404 when the project is gone or carries the
+  f59957e9 `deleting` marker (reaper uses it too). The run CREATE transaction carries a META `ConditionCheck` pinned to
+  the scope's `public_id` (reviewer + data-reviewer P1: a stale scope, e.g. a batch, could create or clobber a run in a
+  project re-created on the slug); its CCF maps to the project 404 in `_run_txn`. The steady-state open post stays a
+  plain UpdateItem (requires its item and `project_public_id`), documented in the fence's exception list. Postgres
+  `agent_run_scope` returns `(slug, id)`; FK 23503 on the run insert is the same `Project '<slug>' not found.`, any
+  other IntegrityError a 500 without driver text. `flask reap-agent-runs` reports a deleted or being-deleted project
+  as skipped, not failed.
+- **Gates** (run concurrently, two rounds): reviewer CHANGES-REQUESTED (P1 stale scope) -> APPROVE on the final edit;
+  data-reviewer CHANGES-REQUESTED (same P1, plus P2s) -> APPROVE; security APPROVE (P2s) -> APPROVE on the final edit;
+  reliability-reviewer APPROVE (P3s) -> APPROVE on the final edit. ui-reviewer not needed: no UI change.
+- **Tests** (own Postgres `dl-pg` 127.0.0.1:55461 + DynamoDB Local `-inMemory -sharedDb` 127.0.0.1:8461, per-run
+  `TEST_DATABASE_URL`, `/tmp` exec tmpfs, `.git` read-only, `--rm`, TEST_BACKENDS=postgres,dynamodb): narrow
+  test_agent_runs + test_delete_project_fence + test_run_pricing 161 passed / 17 skipped. Mutations: dropping the
+  scope fence fails 3 fence tests on DynamoDB; dropping the META public_id pin fails
+  `test_run_write_with_a_stale_project_scope_is_404[dynamodb-True]`. Full suite on the `09d3ee4` base: **4076 passed, 364 skipped, 0 failed** (1:09:32, both backends); on
+  the final `109f344` base: in the AGENT_LOG addendum commit that follows.
+- **Consumer surface.** `AGENTS_API.md` → existing paragraph "`DELETE /projects/{slug}` removes the project and
+  everything it owns": added "agent runs (telemetry)" to the removed list and the agent-run write to the 404 list (with
+  the mid-batch per-run 404 rule); the existing c3cd9384 audit paragraph: "Agent runs do not count ... no billing
+  check"; section "Report agent-run telemetry (agent-run v1)": bullet "**Runs are deleted with their project, on both
+  backends** (45429d8a) ...". `README.md` → existing bullet "Agent-run reaper and model prices (TELEM-3)": "A project
+  deleted (or being deleted) mid-sweep is printed as `<slug>: skipped (project deleted or being deleted)`".
+  `DECISIONS.md` entry "45429d8a — agent runs are deleted with their project".
+- **Follow-ups filed:** 86654e60 (nested guard retry vs deadline), 271a5233 (tests: mid-sweep reaper NotFound,
+  re-created-slug leftovers, batch 404 in OpenAPI), e2262478 (stop a batch after project-gone; delete-outcome alarm).
+- Not merged, not deployed. No reservation taken (no migration).

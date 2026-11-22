@@ -148,7 +148,8 @@ same HA-7 guards) plus, for preview/redeem, the single-use-token semantics descr
   `STORAGE_BACKEND=dynamodb` and `DYNAMODB_TABLE`, so it is an aws-infra / deploy-coordinator action.
 - **Agent-run reaper and model prices** (TELEM-3) — `flask reap-agent-runs [SLUG] [--ttl-hours 12] [--limit 500]`
   closes open agent runs with no post for the TTL as `aborted` (`source=reaped`; a later higher-`seq` post
-  reopens one). `flask model-prices-add FILE --by NAME` inserts price rows from a JSON list (insert-only,
+  reopens one). A project deleted (or being deleted) mid-sweep is printed as `<slug>: skipped (project deleted or being deleted)`
+  and is not counted as a failure. `flask model-prices-add FILE --by NAME` inserts price rows from a JSON list (insert-only,
   effective-dated; every row is validated first, then rows are written one at a time, so after a failure re-run
   only the rows not echoed `added`). Read them at `GET /projects/{slug}/model-prices` (billing only). See `AGENTS_API.md` →
   "Rates (billing only)".
