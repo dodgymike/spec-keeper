@@ -1570,15 +1570,19 @@ curl -s -X POST "$API/sprints/S14/cancel" -H "$AUTH" -H 'If-Match: "v1"' \
 - **The target.** `carry_over_to` is a sprint key, public_id or `backlog`, and must be open (`planned`/`active`, or
   the backlog; else **409** `sprint_not_open`). Omitted: the ONE other `planned` sprint of the same milestone, if
   there is exactly one. With no target and unfinished work: **422** `{"code": "carry_over_target_required"}`, nothing
-  written (never a guess between several). With nothing unfinished no target is needed (`carry_over_to: null`).
+  written (never a guess between several). With nothing unfinished no target is needed (`carry_over_to: null`). One
+  exception to "nothing written": if unfinished work appears just after such a target-less start (a task reopened, or
+  joined, at the same moment), the same 422 carries `"state": "closing"` (or `"cancelled"`): the sprint did change, and a
+  re-send with `carry_over_to` finishes it.
   Unknown target, or the sprint itself: **422** `carry_over_target_invalid`.
 - **Close** is `active → closing → closed` and bumps `version` twice (`closed_at` set). While `closing` nothing can
   join the sprint (409 `sprint_not_open`), it still holds the project's active slot and its milestone cannot close.
   At `closed` the slot is free: `?sprint=active` is empty and another sprint can start, on both backends. Only an
   active sprint closes: **409** `sprint_not_active` otherwise (`sprint_is_backlog` for the backlog). **Cancel** is
-  `planned → cancelled` (one `version` bump), then the same sweep.
-- **It is resumable, so re-send it.** The sweep works in chunks (10 tasks per transaction), and one request spends at
-  most about 15 seconds. **202** with `"complete": false` (state `closing`, or `cancelled` with tasks left) means
+  `planned → cancelled` (one `version` bump), then the same sweep. A resume that replaces the target (below) bumps
+  `version` once more.
+- **It is resumable, so re-send it.** The sweep works in chunks (up to 10 tasks per transaction), and one request
+  spends about 8 seconds on it. Which tasks a partial sweep moved first is unspecified. **202** with `"complete": false` (state `closing`, or `cancelled` with tasks left) means
   out of time: re-send the SAME request. So does a **503** or a timeout: every chunk that committed is kept, nothing
   half-moved. A re-send resumes with the RECORDED `carry_over_to` and does not check `If-Match` (the close was
   already decided); `carried` counts THIS request's moves. A different target while the recorded one is still open
@@ -1586,7 +1590,8 @@ curl -s -X POST "$API/sprints/S14/cancel" -H "$AUTH" -H 'If-Match: "v1"' \
   cancelled meanwhile, the one you send (or the default) replaces it. Once finished, a re-sent close is **409**
   `sprint_not_active` and a re-sent cancel **409** `sprint_not_planned`: GET the sprint, `closed`/`cancelled` means
   done.
-- A task reopened after its sprint closed stays, open, in the closed sprint; move it with a PATCH of `sprint`.
+- A task reopened after its sprint closed stays, open, in the closed sprint; move it with a PATCH of `sprint`. A task
+  reopened in a CANCELLED sprint is different: a re-sent cancel sweeps it (with the same target rules).
 
 **Put a task in a sprint (SPRINT-5).** A task is in at most ONE sprint at a time (decision H-S3 A). Send `sprint` on
 `POST /tasks` or `PATCH /tasks/{id}`: a sprint key (or its `public_id`), `"backlog"` (the backlog sprint, created on

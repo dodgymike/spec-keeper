@@ -1807,14 +1807,16 @@ class PostgresBackend:
     def _join_sprint_row(self, project: Project, slug: str, ref: str, *,
                          ensure: bool = True) -> Sprint:
         """The sprint ``ref`` names, locked FOR SHARE until the caller commits
-        (a cancel/close takes FOR UPDATE, so it waits for this transaction and
-        this one sees its committed state). ``backlog`` creates the backlog
+        (a cancel/close takes FOR NO KEY UPDATE, which conflicts with FOR SHARE,
+        so it waits for this transaction and this one sees its committed
+        state). SPRINT-9: a bounded lock wait (5 s, then a retry-safe 503). ``backlog`` creates the backlog
         sprint on first use in its OWN short transaction (idempotent): callers
         must therefore take no lock and write nothing before this call, and
         re-read the project afterwards (``_project_after_join``).
         ``ensure=False``: the caller already ensured it (never commits)."""
         if ensure and SM.wants_backlog(ref):
             self.ensure_backlog_sprint(slug)
+        db.session.execute(sa.text("SET LOCAL lock_timeout = '5s'"))
         conds = [Sprint.key == ref] if MS.key_ok(ref) else []
         if MS.public_id_ok(ref):
             conds.append(Sprint.public_id == ref)
@@ -4418,11 +4420,14 @@ class PostgresBackend:
     # FOR NO KEY UPDATE (so the FOR KEY SHARE a task move's FK check takes on it
     # never waits on it), then the target FOR SHARE, then the chunk's tasks by
     # id (FOR NO KEY UPDATE on ``sprint_id = :swept``, which READ COMMITTED
-    # re-evaluates, so a task that moved out meanwhile is skipped), then their
+    # re-evaluates, so a task that moved out meanwhile is skipped; NO KEY
+    # rather than the note's FOR UPDATE because no key changes, and it still
+    # conflicts with every task writer's FOR UPDATE), then their
     # epics by id, and only then the change counter (record_change). A join
     # takes the target FOR SHARE first too, so the two never wait in a cycle.
-    # A deadlock or lock timeout rolls back that one transaction and is a
-    # retry-safe 503: the request is resumable.
+    # Every transaction sets ``lock_timeout = 5s``. A deadlock or lock
+    # timeout rolls back that one transaction and is a retry-safe 503: the
+    # request is resumable.
     def close_sprint(self, slug: str, ident: str, carry_over_to=None,
                      expected_version: str | None = None, *,
                      max_chunks: int | None = None) -> SC_.CloseResult:
@@ -5133,15 +5138,23 @@ class _PgSweep:
         db.session.commit()
 
     def _project(self) -> Project:
-        return self.be._project(self.slug)
+        """The pinned project row (by id: a slug reused meanwhile is never
+        followed; security P3-4)."""
+        project = db.session.get(Project, self.project_id)
+        if project is None:
+            db.session.rollback()
+            raise NotFound(f"Project '{self.slug}' not found.")
+        return project
 
     def _dto(self, row: Sprint) -> SprintDTO:
         return self.be._sprint_dto(row, self.be._milestone_key_of(row.milestone_id))
 
-    def _lock_swept(self, *, share: bool = False) -> Sprint:
-        stmt = sa.select(Sprint).where(Sprint.id == self.sid)
-        stmt = (stmt.with_for_update(read=True) if share
-                else stmt.with_for_update(key_share=True))
+    def _lock_swept(self) -> Sprint:
+        """The swept sprint FOR NO KEY UPDATE: the FIRST lock of every sweep
+        transaction, so it also sets the bounded lock wait (reliability P2-2)."""
+        db.session.execute(sa.text("SET LOCAL lock_timeout = '5s'"))
+        stmt = (sa.select(Sprint).where(Sprint.id == self.sid)
+                .with_for_update(key_share=True))
         row = db.session.execute(
             stmt.execution_options(populate_existing=True)).scalar_one_or_none()
         if row is None:  # the project was deleted meanwhile
@@ -5236,23 +5249,25 @@ class _PgSweep:
     def sweep(self, cur, target, budget) -> "SC_.SweepOutcome":
         out = SC_.SweepOutcome()
         while True:
-            if not budget.take():
-                out.out_of_budget = True
-                return out
-            moved = self._chunk(cur, target)
-            if moved is None:
+            moved = self._chunk(cur, target, budget)
+            if moved is SC_.NEEDS_TARGET:
                 out.needs_target = True
+                return out
+            if moved is SC_.OUT_OF_BUDGET:
+                out.out_of_budget = True
                 return out
             if moved == 0:
                 return out
             out.moved += moved
 
-    def _chunk(self, cur, target):
+    def _chunk(self, cur, target, budget):
         """Move up to ``CHUNK`` unfinished tasks in ONE transaction. Returns the
-        number moved, or None when there is work but no target."""
+        number moved, ``NEEDS_TARGET`` when there is work but no target, or
+        ``OUT_OF_BUDGET`` when there is work but the budget is spent (checked
+        only once work is known to remain, as DynamoDB does: data P1-1)."""
         swept = self._lock_swept()
-        if (swept.state != SC_.sweeping_state(self.action)
-                or (swept.carry_over_to or None) != (target.key if target else None)):
+        if swept.state != SC_.sweeping_state(self.action) or (
+                target is not None and swept.carry_over_to != target.key):
             db.session.rollback()
             raise SC_.Restart()
         to = None
@@ -5273,7 +5288,10 @@ class _PgSweep:
             return 0
         if to is None:
             db.session.rollback()
-            return None
+            return SC_.NEEDS_TARGET
+        if not budget.take():
+            db.session.rollback()
+            return SC_.OUT_OF_BUDGET
         epic_ids = sorted({t.epic_id for t in tasks if t.epic_id is not None})
         epics = db.session.execute(
             sa.select(Epic).where(Epic.id.in_(epic_ids)).order_by(Epic.id)
@@ -5308,6 +5326,9 @@ class _PgSweep:
         if row.state != SP.CLOSING or row.version != cur.version:
             db.session.rollback()
             raise SC_.Restart()
+        # Narrows, but cannot close, the reopen window: a reopen takes no lock
+        # on the sprint, so one committing after this check lands in the
+        # closed sprint, as on DynamoDB (reliability P3-1).
         if db.session.execute(sa.select(self._unfinished())).scalar():
             db.session.rollback()
             raise SC_.Restart()

@@ -334,6 +334,8 @@ class _FlakyClient:
     def __getattr__(self, name):
         return getattr(self._real, name)
 
+    index = -1   # which action the injected reason names (-1: the META guard)
+
     def transact_write_items(self, **kw):
         from botocore.exceptions import ClientError
         items = kw["TransactItems"]
@@ -341,7 +343,7 @@ class _FlakyClient:
             self.fails -= 1
             self.calls += 1
             reasons = [{"Code": "None"}] * len(items)
-            reasons[-1] = {"Code": self.code}
+            reasons[self.index] = {"Code": self.code}
             raise ClientError({"Error": {"Code": "TransactionCanceledException",
                                          "Message": "injected"},
                                "CancellationReasons": reasons}, "TransactWriteItems")
@@ -540,3 +542,184 @@ def test_dynamo_pointers_follow_the_sweep(app, client, plan):
         by.setdefault(r["sprint_key"], set()).add(r["entity_pubid"])
     assert by.get("S2") == {plan[t]["public_id"] for t in ("open1", "open2", "blocked")}
     assert by.get("S1") == {plan[t]["public_id"] for t in ("done", "gone")}
+
+
+# --------------------------------------------------------------------------- #
+# gate round 2
+# --------------------------------------------------------------------------- #
+def _count_calls(st, name):
+    """Count calls of one method on a FRESH backend instance (never the shared
+    app.storage)."""
+    real = getattr(st, name)
+    seen = {"n": 0}
+
+    def wrapped(*a, **kw):
+        seen["n"] += 1
+        return real(*a, **kw)
+    setattr(st, name, wrapped)
+    return seen
+
+
+def test_dynamo_task_guard_loss_reruns_the_chunk(app, client, plan):
+    """reliability P2-1: a cancellation at a TASK index (not the META guard,
+    which _send_txn absorbs) re-reads the chunk and retries it."""
+    if app._backend != "dynamodb":
+        pytest.skip("DynamoDB-only fault injection.")
+    st = _fresh_dynamo(app)
+    st._client = _FlakyClient(st._client, fails=2, code="ConditionalCheckFailed", min_items=8)
+    st._client.index = 2
+    from app.storage import dynamo as dyn
+    ops_calls = {"n": 0}
+    real = dyn._DynSweep._move_chunk
+
+    class Counting(dyn._DynSweep):
+        def _move_chunk(self, *a, **kw):
+            ops_calls["n"] += 1
+            return real(self, *a, **kw)
+    with app.app_context():
+        ops = Counting(st, SLUG, "S1", SC_.CLOSE)
+        res = SC_.run(ops, action=SC_.CLOSE, ref="S2", expected_version=None,
+                      budget=SC_.Budget())
+    assert res.complete and res.carried == 3 and ops_calls["n"] == 3
+    for title in ("open1", "open2", "blocked"):
+        rows = [x for x in _get(client, f"/tasks/{plan[title]['public_id']}/sprint-history")
+                if x["left_at"]]
+        assert len(rows) == 1, rows
+
+
+def test_dynamo_swept_check_loss_restarts_bounded(app, client, plan):
+    """A cancellation at index 0 (the swept-sprint check) is a Restart, bounded
+    by RESTARTS, then a retry-safe 503; a plain re-send then finishes."""
+    if app._backend != "dynamodb":
+        pytest.skip("DynamoDB-only fault injection.")
+    st = _fresh_dynamo(app)
+    st._client = _FlakyClient(st._client, fails=100, code="ConditionalCheckFailed",
+                              min_items=8)
+    st._client.index = 0
+    with app.app_context(), pytest.raises(BackendUnavailable):
+        st.close_sprint(SLUG, "S1", "S2")
+    assert st._client.calls == SC_.RESTARTS
+    r = _close(client, "S1")
+    assert r.status_code == 200 and r.get_json()["carried"] == 3
+
+
+def test_resume_with_dead_target_and_nothing_left_closes(app, client, plan):
+    """reviewer P1 (parity): the recorded target is gone, nothing is
+    unfinished and there is no default: the close finishes on both."""
+    _sprint(client, "S3")
+    _sprint(client, "S4")
+    first = _call(app, "close_sprint", SLUG, "S1", "S2", max_chunks=0)
+    assert first.sprint.state == "closing"
+    assert client.post(f"{API}/sprints/S2/cancel").status_code == 200
+    for t in ("open1", "open2", "blocked"):
+        assert client.patch(f"{API}/tasks/{plan[t]['public_id']}",
+                            json={"status": "cancelled"}).status_code == 200
+    r = _close(client, "S1")
+    assert r.status_code == 200 and r.get_json()["state"] == "closed", r.get_json()
+
+
+def test_budget_spent_on_the_last_chunk_still_closes(app, client, project):
+    """data P1-1 (parity): exactly CHUNK tasks and one chunk of budget: both
+    backends finish (200, closed), the budget is checked only for real work."""
+    _milestone(client)
+    _sprint(client, "S1")
+    _sprint(client, "S2")
+    client.post(f"{API}/sprints/S1/start")
+    for i in range(SC_.CHUNK):
+        _task(client, f"t{i}", "S1")
+    res = _call(app, "close_sprint", SLUG, "S1", "S2", max_chunks=1)
+    assert (res.complete, res.sprint.state, res.carried) == (True, "closed", SC_.CHUNK)
+
+
+def test_full_chunk_with_ten_epics_commits(app, client, project):
+    """data P2-3: the largest chunk (10 tasks, 10 epics joining the target)
+    fits one transaction; every epic joins and gets one change entry."""
+    _milestone(client)
+    _sprint(client, "S1")
+    _sprint(client, "S2")
+    client.post(f"{API}/sprints/S1/start")
+    for i in range(SC_.CHUNK):
+        assert client.post(f"{API}/epics", json={"key": f"E{i}", "title": "e",
+                                                 "sprints": ["S1"]}).status_code == 201
+        _task(client, f"t{i}", "S1", epic_key=f"E{i}")
+    since = client.get(f"{API}/changes/head").get_json()["cursor"]
+    res = _call(app, "close_sprint", SLUG, "S1", "S2", max_chunks=1)
+    assert res.complete and res.carried == SC_.CHUNK
+    for i in range(SC_.CHUNK):
+        assert _get(client, f"/epics/E{i}")["sprints"] == ["S1", "S2"]
+    feed = client.get(f"{API}/changes", query_string={"since": since}).get_json()["changes"]
+    kinds = [c["entity_type"] for c in feed]
+    assert kinds.count("task") == SC_.CHUNK and kinds.count("epic") == SC_.CHUNK
+    seqs = [c["seq"] for c in feed]
+    assert seqs == sorted(set(seqs))
+
+
+def test_dynamo_chunks_are_bounded_by_bytes(app, client, project, monkeypatch):
+    """data P2-2: big task bodies split a chunk under the transaction cap."""
+    if app._backend != "dynamodb":
+        pytest.skip("DynamoDB-only bound.")
+    monkeypatch.setattr(SC_, "CHUNK_BYTES", 15_000)
+    _milestone(client)
+    _sprint(client, "S1")
+    _sprint(client, "S2")
+    client.post(f"{API}/sprints/S1/start")
+    for i in range(4):
+        _task(client, f"t{i}", "S1", description="x" * 10_000)
+    res = _call(app, "close_sprint", SLUG, "S1", "S2", max_chunks=2)
+    assert (res.complete, res.carried) == (False, 2)   # one task per chunk
+    assert _close(client, "S1").get_json()["carried"] == 2
+
+
+def test_dynamo_close_survives_a_missing_or_foreign_guard(app, client, plan):
+    """data P3-4: a lost SPACTIVE guard does not block the close; a guard
+    naming another sprint is left alone."""
+    if app._backend != "dynamodb":
+        pytest.skip("DynamoDB-only guard drift.")
+    t = app._dynamo_table
+    key = {"PK": K.pk(SLUG), "SK": K.sprint_active_sk()}
+    guard = t.get_item(Key=key, ConsistentRead=True)["Item"]
+    t.put_item(Item={**guard, "sprint_key": "OTHER"})
+    assert _close(client, "S1", "S2").status_code == 200
+    assert t.get_item(Key=key, ConsistentRead=True)["Item"]["sprint_key"] == "OTHER"
+    t.delete_item(Key=key)
+    _sprint(client, "S9")
+    assert client.post(f"{API}/sprints/S2/start").status_code == 200
+    t.delete_item(Key=key)   # drift: S2 active with no guard
+    assert _close(client, "S2", "S9").status_code == 200
+    assert "Item" not in t.get_item(Key=key, ConsistentRead=True)
+
+
+def test_target_less_start_then_unfinished_work_is_a_stateful_422(app, client, project):
+    """reliability P2-3: a reopen after a target-less start: the 422 carries
+    the new state, and a re-send with a target finishes."""
+    _milestone(client)
+    _sprint(client, "S1")
+    client.post(f"{API}/sprints/S1/start")
+    d = _task(client, "d", "S1", "done")
+    # Stop a target-less close after its start (a crash before finish), on a
+    # fresh backend instance, never the shared one.
+    if app._backend == "dynamodb":
+        from app.storage.dynamo import _DynSweep as Ops
+        st = _fresh_dynamo(app)
+    else:
+        from app.storage.postgres import PostgresBackend
+        from app.storage.postgres import _PgSweep as Ops
+        st = PostgresBackend()
+
+    class Crash(Ops):
+        def finish(self, cur):
+            raise BackendUnavailable("injected crash before finish")
+    with app.app_context(), pytest.raises(BackendUnavailable):
+        SC_.run(Crash(st, SLUG, "S1", SC_.CLOSE), action=SC_.CLOSE, ref=None,
+                expected_version=None, budget=SC_.Budget())
+    got = _get(client, "/sprints/S1")
+    assert (got["state"], got["carry_over_to"]) == ("closing", None)
+    r = client.post(f"{API}/tasks/{d['public_id']}/status",
+                    json={"status": "todo", "reopen": True})
+    assert r.status_code == 200, r.get_json()
+    r = _close(client, "S1")
+    assert r.status_code == 422, r.get_json()
+    assert (r.get_json()["code"], r.get_json()["state"]) == ("carry_over_target_required",
+                                                            "closing")
+    r = _close(client, "S1", "backlog")
+    assert r.status_code == 200 and r.get_json()["carried"] == 1
