@@ -1490,6 +1490,28 @@ class PostgresBackend:
         return epic
 
     def add_epic_sprint(self, slug: str, key: str, sprint_ref: str) -> EpicDTO:
+        return self._epic_membership_txn(self._add_epic_sprint, slug, key, sprint_ref)
+
+    def remove_epic_sprint(self, slug: str, key: str, sprint_ref: str) -> EpicDTO:
+        return self._epic_membership_txn(self._remove_epic_sprint, slug, key, sprint_ref)
+
+    @staticmethod
+    def _epic_membership_txn(fn, slug, key, sprint_ref) -> EpicDTO:
+        """A deadlock or lock timeout (e.g. against a concurrent project delete,
+        whose cascade needs the sprint row this holds FOR SHARE) is a
+        retry-safe 503: both calls are idempotent (reliability P3)."""
+        try:
+            return fn(slug, key, sprint_ref)
+        except OperationalError as exc:
+            db.session.rollback()
+            code = getattr(exc.orig, "sqlstate", None) or getattr(exc.orig, "pgcode", None)
+            if code in ("40P01", "40001", "55P03"):
+                raise BackendUnavailable(
+                    f"Epic '{key}' sprint change was blocked by concurrent writes; "
+                    "nothing was written, retry.") from None
+            raise
+
+    def _add_epic_sprint(self, slug: str, key: str, sprint_ref: str) -> EpicDTO:
         project = self._project(slug)
         epic_id = self._epic(project.id, key).id
         ref = SM.require_ref(sprint_ref)
@@ -1508,7 +1530,7 @@ class PostgresBackend:
         db.session.add(EpicSprint(epic_id=epic.id, sprint_id=row.id, joined_at=utcnow()))
         return self._commit_epic_membership(project, epic)
 
-    def remove_epic_sprint(self, slug: str, key: str, sprint_ref: str) -> EpicDTO:
+    def _remove_epic_sprint(self, slug: str, key: str, sprint_ref: str) -> EpicDTO:
         project = self._project(slug)
         epic_id = self._epic(project.id, key).id
         ref = SM.require_ref(sprint_ref)

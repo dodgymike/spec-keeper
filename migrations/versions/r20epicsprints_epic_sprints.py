@@ -28,6 +28,8 @@ depends_on = None
 
 def upgrade():
     if "epic_sprints" in sa.inspect(op.get_bind()).get_table_names():
+        op.create_index("ix_epic_sprints_sprint", "epic_sprints", ["sprint_id"],
+                        if_not_exists=True)
         return
     op.create_table(
         "epic_sprints",

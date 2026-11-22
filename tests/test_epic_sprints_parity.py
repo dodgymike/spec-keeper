@@ -238,6 +238,9 @@ def test_concurrent_add_and_remove_of_one_sprint_stay_consistent(app, project):
     rows = _hist(app, e.public_id)
     for a, b in zip(rows, rows[1:]):
         assert a.left_at <= b.joined_at
+    snaps = [c.snapshot for c in _call(app, "list_changes", SLUG, 0, 1000)
+             if c.entity_pubid == e.public_id]
+    assert snaps[-1]["sprints"] == e.sprints
 
 
 def _private_dynamo_backend(app):
@@ -366,9 +369,17 @@ def test_project_delete_takes_epic_memberships(app, client, project):
     _plan(app, "S1")
     e = _epic(app, sprints=["S1"])
     _call(app, "remove_epic_sprint", SLUG, "E1", "S1")
+    _epic(app, "E2", sprints=["S1"])  # a LIVE membership at delete time
     assert client.delete(API).status_code == 204
     assert client.post("/api/v1/projects", json={"slug": SLUG, "name": "x"}).status_code == 201
     assert _hist(app, e.public_id) == []
+    _plan(app, "S1")
+    assert _epic(app, "E2").sprints == []
+    if app._backend == "dynamodb":
+        raw = app._dynamo_table.query(
+            KeyConditionExpression=Key("PK").eq(K.pk(SLUG)) & Key("SK").begins_with("SPITEM#"),
+            ConsistentRead=True)["Items"]
+        assert raw == []
 
 
 @pytest.mark.postgres_only

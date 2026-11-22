@@ -8743,6 +8743,10 @@ class DynamoBackend:
                 KeyConditionExpression=Key("PK").eq(K.pk(slug))
                 & Key("SK").begins_with("EPIC#"),
                 FilterExpression=Attr("type").eq("epic"),
+                # SPRINT-6 (reliability P3): strong, so an epic created a moment
+                # ago is updated SET-only, never re-put whole (which would drop
+                # its sprint_keys and orphan its SPITEM# pointers).
+                ConsistentRead=True,
             ) if it.get("key")
         }
         epic_writes = []
@@ -9527,6 +9531,10 @@ class DynamoBackend:
                 KeyConditionExpression=Key("PK").eq(K.pk(slug))
                 & Key("SK").begins_with("EPIC#"),
                 FilterExpression=Attr("type").eq("epic"),
+                # SPRINT-6 (reliability P3): strong, so an epic created a moment
+                # ago is updated SET-only, never re-put whole (which would drop
+                # its sprint_keys and orphan its SPITEM# pointers).
+                ConsistentRead=True,
             ) if it.get("key")
         }
         epic_writes = []
