@@ -4674,6 +4674,57 @@ write is either deleted with it or a 404 after it. Parity is the reference: the 
   marker an allowed concurrent delete adopted; that delete re-marks before its next chunk (P3, accepted). Measured load
   (performance-reviewer, 14 days of production metrics): zero TransactionConflicts today; modelled guard conflict rate
   ~0.2% average, 3.5-11% at concurrent peaks; cost about $0.06 a month.
+## 2026-11-21 — ACCESS-8: role invites are applied at approval to the account that redeemed them (task bc87961f-85ff-4e30-b5cd-9cbe5d667b48; folds in 877aa0fd and 2e09b554)
+
+Decided by: feature-runner. Gates: reviewer, security, data-reviewer and reliability-reviewer (verdicts per round in
+AGENT_LOG.md). Implements `BOARDS_DEEPDIVE.md` §6.4 and the §6.5 "invite" row within H1, H3 and 7dd9ba19.
+
+- **Who may send which role.** A plain invite stays admin-only. A role invite needs a HUMAN caller, so agents and
+  `API_KEYS` mode never send one. `staff` needs the members-route right on every listed project: a global admin, or a
+  manager of it. `manager` needs a global admin who is a billing grantor. `client` needs billing with write on EVERY
+  project the client is attached to now. There is no global-admin bypass; this is the 8f18886d currency rule, so a
+  manager can never make a contact who sees another manager's projects. Every client refusal is the identical 422
+  `Client not found.`. Staff and manager invites need `PROJECT_ISOLATION_ENFORCED`, because without it the write group
+  they get applies everywhere (security P2-5). A role needs an e-mail, and `approved` is refused alongside a role.
+- **The grant is tied to the redeeming ACCOUNT, not to an address (the P1 all four gates raised).** The first draft
+  matched the user's verified e-mail. That let a deleted user's grant reach a later account with the same address,
+  blocked approval for good when two invites matched, and let a client invitee un-verify their own e-mail to fall
+  through to a plain reader approval. PreSignUp now stamps `used_by` on the burn: `r1:` + HMAC(INVITE_PEPPER,
+  "redeemer:" + Cognito userName). It is keyed, so it holds no address even if userName were the e-mail. Approve
+  matches on that stamp only. Approve uses the account's CANONICAL Cognito username, because the pool also accepts the
+  e-mail as an alias (round-2 P1). Any awaiting role burn for the user's address near their creation time that the
+  stamp does not tie to them (an older PreSignUp, or a userName that is not the Username) is a 409, never a guess. This
+  guard does NOT cover a rotated `INVITE_PEPPER`: the e-mail binding is peppered too, so such an approve falls through
+  to a plain approval. Drain the awaiting role invites before rotating the pepper (reliability round 3). PreSignUp
+  refuses an empty userName. Rejected: the reliability/security suggestion to match `used_at` against
+  `UserCreateDate` alone. Two people signing up in the same minute would match each other's invites.
+- **Server conditions refuse, grant conditions void.** A target group missing from the pool, or
+  `PROJECT_ISOLATION_ENFORCED` off at approve for a staff/manager grant, is a 503 checked before any write and voids
+  nothing, so fixing the config lets the same approve succeed (reliability round 3).
+- **A grant that cannot apply is voided, never left to block.** A project deleted or re-created (the e11815c0
+  `public_id` pin), an archived client, a user already linked to another client or already a client contact, a sender
+  who lost standing, or a late approve all stamp `voided_at` and answer 409. The next approve is then plain, or the
+  client group with no client for a client invite.
+- **The sender's standing is re-read at approval, from Cognito and storage** (security P2-1). The sender must be
+  enabled, human and not a client. Admin-sent grants need the sender still admin; a manager grant needs them still a
+  grantor; manager-sent staff needs them still a manager of each project; a client grant needs them still holding
+  billing on every attached project.
+- **A defined approval window instead of a TTL race.** Mint writes `approve_by` (the redemption deadline + 90 days) and
+  `purge_at` (+30 more). The burn moves the TTL attribute to `purge_at` with `if_not_exists`, so plain invites keep
+  their TTL. The burn condition still reads the old `expires_at`, so the redemption deadline is unchanged (verified on
+  DynamoDB Local). A late approve is a loud, voiding 409. Only an approve more than 30 days after the window finds
+  nothing: the stated residual.
+- **Once a client contact, always the client group.** A user who ever redeemed a client invite, or has a client link or
+  the client group, is approved into the client group ONLY. Sending `group` or `human`, or already holding a
+  permission group, is refused. A crash after the group add is converged by stamping only, so a membership removed
+  since is never re-granted (reliability P2-1).
+- **Writes.** Every refusal is decided before any write except voiding the refused grant. The stamp is a whole-item
+  conditional PutItem pinned to the scanned `used_at`/`used_by`, because the API role holds PutItem, not UpdateItem, on
+  the invites table. No IAM change. Residual (filed): a project delete and re-create in the milliseconds between the
+  check and `add_member` lands on the new instance. A storage-level `expected_public_id` is the real fix.
+- **Folded in.** 877aa0fd: signups-approve checks the pepper before `transition_signup`, so a missing pepper is a 503
+  with the row still `email-validated`. 2e09b554: `INVITE_TTL_DAYS` is clamped to 1-90 at boot and at use; a
+  non-integer still fails boot.
 ## 2026-11-21 — ACCESS-6: client confinement is a storage-layer `client_scope`, forced by the server, with no route opened yet (task 0e1dd850-f6d0-4b9c-aadf-65181ef85b9f)
 
 Decided by: feature-runner, gates in AGENT_LOG.md. Implements BOARDS_DEEPDIVE §6.2-6.3 under H2/H3.

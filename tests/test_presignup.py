@@ -59,12 +59,15 @@ class FakeDynamo:
     def __init__(self):
         self.store: dict[str, dict] = {}
 
-    def seed(self, code_hash, status="active", expires_in=3600, email_binding=None):
+    def seed(self, code_hash, status="active", expires_in=3600, email_binding=None,
+             purge_in=None):
         item = {
             "code_hash": {"S": code_hash},
             "status": {"S": status},
             "expires_at": {"N": str(int(time.time()) + expires_in)},
         }
+        if purge_in is not None:
+            item["purge_at"] = {"N": str(int(time.time()) + purge_in)}
         if email_binding is not None:
             item["email_binding"] = {"S": email_binding}
         self.store[code_hash] = item
@@ -110,6 +113,13 @@ class FakeDynamo:
         names = ExpressionAttributeNames
         for lhs, rhs in re.findall(r"([#\w]+)\s*=\s*(:\w+)", UpdateExpression):
             item[names.get(lhs, lhs)] = vals[rhs]
+        # ACCESS-8: `a = if_not_exists(b, a)` (evaluated on the pre-image, like DynamoDB).
+        for lhs, src, dflt in re.findall(
+                r"(\w+)\s*=\s*if_not_exists\((\w+),\s*(\w+)\)", UpdateExpression):
+            if src in item:
+                item[lhs] = item[src]
+            elif dflt in item:
+                item[lhs] = item[dflt]
         return {}
 
 
@@ -260,7 +270,10 @@ def test_burn_writes_no_email_hash(fake):
     item = fake.store[_sha(code)]
     assert "used_email_hash" not in item
     assert "used_email_hash" not in fake.last_call["UpdateExpression"]
-    assert set(item) == {"code_hash", "status", "expires_at", "email_binding", "used_at"}
+    # ACCESS-8 adds used_by: a keyed HMAC of the redeeming userName (r1:), never
+    # a bare hash. Nothing else is written.
+    assert set(item) == {"code_hash", "status", "expires_at", "email_binding", "used_at", "used_by"}
+    assert item["used_by"]["S"].startswith("r1:")
 
 
 @pytest.mark.parametrize("pepper", [None, "", "too-short"])
@@ -315,3 +328,72 @@ def test_mint_and_verify_constants_agree():
     assert admin_bp.EMAIL_BINDING_PREFIX == handler_mod.EMAIL_BINDING_PREFIX
     assert admin_bp.INVITE_PEPPER_MIN_LEN == handler_mod.INVITE_PEPPER_MIN_LEN
     assert admin_bp._norm_email(" A@B.c ") == handler_mod._norm_email(" A@B.c ")
+
+
+# --------------------------------------------------------------------------- #
+# ACCESS-8: the burn stamps the redeemer and keeps a role row until purge_at.
+# --------------------------------------------------------------------------- #
+def _r1(username: str, pepper: str = PEPPER) -> str:
+    """Independent re-implementation of the ``r1:`` redeemer binding."""
+    msg = ("redeemer:" + username).encode("utf-8")
+    return "r1:" + hmac.new(pepper.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+
+
+def test_burn_stamps_the_redeemer_as_a_keyed_hash(fake):
+    code = "role-code"
+    fake.seed(_sha(code))
+    ev = _event(code)
+    ev["userName"] = "0b3c7a52-1111-4222-8333-944455556666"
+    handler_mod.handler(ev)
+    stored = fake.store[_sha(code)]
+    assert stored["used_by"]["S"] == _r1("0b3c7a52-1111-4222-8333-944455556666")
+    # Never the raw userName or the address, even if userName were the e-mail.
+    assert "alice@example.com" not in str(stored)
+
+
+def test_burn_keeps_a_role_row_until_purge_at(fake):
+    code = "role-code"
+    fake.seed(_sha(code), expires_in=3600, purge_in=200 * 86400)
+    purge = fake.store[_sha(code)]["purge_at"]["N"]
+    handler_mod.handler(_event(code))
+    assert fake.store[_sha(code)]["expires_at"]["N"] == purge
+
+
+def test_burn_leaves_a_plain_rows_ttl_alone(fake):
+    code = "plain-code"
+    fake.seed(_sha(code), expires_in=3600)
+    before = fake.store[_sha(code)]["expires_at"]["N"]
+    handler_mod.handler(_event(code))
+    assert fake.store[_sha(code)]["expires_at"]["N"] == before
+    assert "if_not_exists(purge_at, expires_at)" in fake.last_call["UpdateExpression"]
+
+
+def test_expired_role_row_still_refuses_to_burn(fake):
+    # The condition reads the pre-image expires_at: purge_at never extends redemption.
+    code = "role-code"
+    fake.seed(_sha(code), expires_in=-10, purge_in=200 * 86400)
+    with pytest.raises(Exception):
+        handler_mod.handler(_event(code))
+    assert fake.store[_sha(code)]["status"]["S"] == "active"
+
+
+@pytest.mark.parametrize("username", [
+    "0b3c7a52-1111-4222-8333-944455556666", "Alice@Example.com", "", "ünï",
+])
+@pytest.mark.parametrize("pepper", [PEPPER, "Z" * 48])
+def test_mint_and_verify_redeemer_bindings_agree(username, pepper):
+    from app.blueprints import admin as admin_bp
+
+    assert admin_bp._redeemer_binding(username, pepper) == handler_mod._redeemer_binding(username, pepper)
+    assert admin_bp._redeemer_binding(username, pepper) == _r1(username, pepper)
+    assert admin_bp.REDEEMER_PREFIX == handler_mod.REDEEMER_PREFIX
+
+
+def test_burn_without_username_fails_closed(fake):
+    code = "role-code"
+    fake.seed(_sha(code))
+    ev = _event(code)
+    ev["userName"] = ""
+    with pytest.raises(Exception, match="invite-only"):
+        handler_mod.handler(ev)
+    assert fake.store[_sha(code)]["status"]["S"] == "active"

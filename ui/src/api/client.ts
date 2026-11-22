@@ -567,7 +567,7 @@ export function redeemEnrollment(token: string): Promise<EnrollRedeemOut> {
   });
 }
 
-/** List a project's members (principal -> role). Global-admin-gated. */
+/** List a project's members (principal -> role). A global admin, or a manager of that project (ACCESS-4); 403 otherwise. */
 export function listMembers(slug: string): Promise<Member[]> {
   return request<Member[]>(`/api/v1/projects/${encodeURIComponent(slug)}/members`);
 }
