@@ -1,0 +1,18 @@
+{
+  "events": [
+    "stdin-SessionStart-startup.json",
+    "stdin-UserPromptSubmit.json",
+    "stdin-PreToolUse-Bash.json",
+    "stdin-PostToolUse-Bash.json",
+    "stdin-PreToolUse-Agent.json",
+    "stdin-SubagentStart.json",
+    "stdin-PostToolUse-Agent.json",
+    "stdin-PreToolUse-Bash-subagent.json",
+    "stdin-Stop.json",
+    "stdin-PostToolUse-Bash-subagent.json",
+    "stdin-SubagentStop.json",
+    "stdin-UserPromptSubmit-task-notification.json",
+    "stdin-Stop-final.json",
+    "stdin-SessionEnd.json"
+  ]
+}

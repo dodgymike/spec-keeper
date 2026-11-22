@@ -1,0 +1,9 @@
+{
+  "custom_instructions": null,
+  "cwd": "/fixture/project",
+  "hook_event_name": "PreCompact",
+  "prompt_id": "00000000-0000-4000-8000-0000000000b2",
+  "session_id": "00000000-0000-4000-8000-00000000a001",
+  "transcript_path": "/fixture/.claude/projects/-fixture-project/00000000-0000-4000-8000-00000000a001.jsonl",
+  "trigger": "manual"
+}

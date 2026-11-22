@@ -1,0 +1,11 @@
+{
+  "context_tokens": 26000,
+  "cwd": "/fixture/project",
+  "estimated_cache_write_usd": 0.01,
+  "hook_event_name": "SessionStart",
+  "prompt_cache_likely_expired": false,
+  "seconds_since_last_response": 42,
+  "session_id": "00000000-0000-4000-8000-00000000a002",
+  "source": "fork",
+  "transcript_path": "/fixture/.claude/projects/-fixture-project/00000000-0000-4000-8000-00000000a002.jsonl"
+}

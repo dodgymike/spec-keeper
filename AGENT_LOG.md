@@ -12013,6 +12013,55 @@ per-project probe), 5c4f7871-8f96-4768-ad6f-6346e176d88d (P3: UI polish from the
   first bullet lists the fields. (A storage task: no route, so the section says plainly nothing is callable yet.)
 - **Notes posted** on SPRINT-4 (actors from identity, auth, unknown=RAISE, bounded If-Match, paging) and SPRINT-15
   (export/copy omit milestones until then).
+## 2026-11-21 — CCPLUGIN-2: Claude Code hook payload and transcript spike (task 8b2c43f0-8037-47ee-bc53-f799761c6049)
+
+- **Agent:** feature-runner (CCPLUGIN foundations lane). Branch `agent/ccplugin-2-spike-8b2c43f0`. Gated code commit
+  **`d6a0973`**, on `main@56671cf`.
+- **Task:** confirm the hook payloads and the transcript format on the current Claude Code (2.1.329). Commit only
+  synthetic fixtures.
+- **What landed:**
+  - `DECISIONS.md`: a dated entry with a 15-row table of observations, a "Not exercised" list, and the design
+    consequences for CCPLUGIN-3, 8, 9 and 10.
+  - `tests/plugin/fixtures/`: 25 hook stdin payloads, 6 hook sequences (one marked synthetic) and a synthetic
+    session (main, subagent plus meta, fork replay, torn last line), all with their own README.
+  - `tests/plugin/test_fixtures.py`: pins the fixtures to the observed key sets. Its privacy scan is default-deny.
+- **The three unknowns:**
+  - **`agent_id` in subagent hooks: yes.** Subagent hooks carry `agent_id` and `agent_type`; main-context hooks
+    carry neither.
+  - **`SubagentStop` transcript path: yes.** It carries `agent_transcript_path` =
+    `<session>/subagents/agent-<agent_id>.jsonl`. The exception is the compaction `SubagentStop`, which has an empty
+    `agent_type` and a path that does not exist.
+  - **`SessionEnd`:** it fires with `reason: "other"` under `-p`, on a normal exit, on resume, fork and compact, on
+    an argument error, and on SIGTERM and SIGHUP sent after `Stop`. It does **not** fire on SIGKILL. `prompt_id` is
+    optional.
+- **Method:**
+  - eleven headless runs of a stub `--plugin-dir` logger;
+  - a read-only scan of real transcripts that printed counts and key names only.
+  - Nothing real is committed. The spike harness and its evidence live outside the repo.
+- **Implementer role:** feature-runner implemented this itself. test-engineer ran as a gate.
+- **Gates** (spawned concurrently; every CHANGES-REQUESTED was re-verified by the same gate, ending on `d6a0973`):
+  - **reviewer:** CHANGES-REQUESTED on `2923025`. The biggest finding: stderr is merged into `tool_response.stdout`.
+    My logger had checked the whole object, so the row was wrong. The other findings were a task-notification
+    `prompt_id` subtlety, an optional `SessionEnd.prompt_id`, and n=1 markers. CHANGES-REQUESTED again on `8314f88`:
+    the flush-race row, the signal timing, and `Stop` not being terminal. **APPROVE on `07b6dcf` and on `d6a0973`.**
+  - **security:** CHANGES-REQUESTED on `2923025`, because the leak test could not catch a real transcript. It is now
+    default-deny, with exact allowlists for placeholders, keys, paths, ids, hook names and notification tags.
+    **APPROVE on `8314f88`, `07b6dcf` and `d6a0973`**, with P2s filed as follow-ups. No fixture leaks private data;
+    every value was audited, printing counts only, and `redaction_guard` was CLEAN.
+  - **reliability-reviewer** (the task's extra gate): CHANGES-REQUESTED on `2923025` with findings F1–F10. A second
+    spike resolved them: `PostToolUseFailure`, hook concurrency, a timed-out hook being killed, `setsid` survival,
+    SIGTERM/SIGHUP behaviour, and fork rows keeping their timestamps. It requested changes again (R1–R3) on
+    `8314f88`. **APPROVE on `07b6dcf` and on `d6a0973`.**
+  - **test-engineer:** APPROVE on `2923025` with an edit (id-hygiene tests, folded in). CHANGES-REQUESTED on
+    `07b6dcf`, because several allowlist patterns admitted free text. **APPROVE on `d6a0973`.**
+- **Tests:** `tests/plugin`: **187 passed** in `spec-keeper-test-git:latest`. It needs no database. The suite is
+  test- and doc-only; the full suite runs once on the lane's final commit.
+- **Consumer surface:**
+  - `tests/plugin/fixtures/README.md` is new and is the fixtures' consumer surface.
+  - The DECISIONS entry is the spike's acceptance artefact.
+  - This task adds no route, field, flag or env var.
+- **Follow-ups filed:** listed in the task's completion note: a repo-wide privacy guard, a spike for the
+  unexercised cases, and a torn-line digit cap.
 ## 2026-11-21 — feature-runner: BOARDUI-9 client override editor and `?client=` board filter (c3e06650)
 
 - **Task:** BOARDUI-9 (`c3e06650-1f04-4ebc-9013-6dcf8972fb6d`): a billing holder sets, changes or clears `client_id`
@@ -12098,6 +12147,70 @@ per-project probe), 5c4f7871-8f96-4768-ad6f-6346e176d88d (P3: UI polish from the
   client principal can read (ACCESS-6).**", the client allow-list list gained "task relations: `direction`, `kind`,
   `task_id` (the OTHER task's `public_id`, never its key) and `created_at` (21c38083) ...", and the relations caveat
   was removed from the paragraph "The redacted serializers have landed ...". Schema docstring on `ClientRelationOut`.
+## 2026-11-21 — CCPLUGIN-4: shared redaction, hashing and blob-encoding library (task 31eda3fc-caa6-429f-8fea-e68325942c89)
+
+- **Agent:** feature-runner (CCPLUGIN foundations lane). Branch `agent/ccplugin-4-redact-31eda3fc`, stacked on
+  CCPLUGIN-3 (`fa6fca2`). Gated code commit **`115c23b`**.
+- **What landed:**
+  - `plugins/spec-keeper/lib/speckeeper/redact.py`: one versioned rule set (`RULESET_VERSION`).
+  - `app/telemetry_redact.py`: the server loads that exact file by path, so there is no copy to drift.
+  - `scripts/build_lambda.sh`: ships that one file into the zip at the same path. A real build was verified: the
+    zip holds both files.
+  - Tests in `tests/plugin/test_redact.py`.
+  - A DECISIONS entry: in body mode the prompt hash covers the redacted text.
+- **Acceptance:** each rule has a positive and a negative test; the fail-closed path (missing file, key or
+  denylist leads to hash only) is tested; the server import is tested in-process and in a fresh interpreter.
+- **Gates:**
+  - **reviewer:** CHANGES-REQUESTED on `fbaa9a3`.
+    - P1: a secret containing a denylisted literal leaked the rest of the secret.
+    - P2: a literal could match inside a placeholder; `tokens: 5000` was over-redacted; surrogate handling
+      differed between the hash and the blob.
+    - CHANGES-REQUESTED on `ccf56eb`: my own P2 fix regressed. A letter lookbehind dropped camelCase and compound keys (accessToken, clientSecret, dbpassword), and the digit exemption let numeric passwords through. **APPROVE on `115c23b`.**
+  - **security** (also the task's extra gate): CHANGES-REQUESTED on `fbaa9a3`.
+    - P0: quadratic ReDoS in `aws-account-id` (8.8 s on 20 KB) and in `jwt`.
+    - P1: the original-text hash next to the redacted body was a brute-force oracle; dashed, spaced and JSON
+      account ids were missed.
+    - P2: various.
+    - **H-P6 encoding signed off.** CHANGES-REQUESTED on `ccf56eb`, for the same credential-assignment regression. **APPROVE on `115c23b`**: leaks closed, still linear, H-P6 still holds. Its P2 (compound keys such as `secret_token` keep digits) is filed as CCPLUGIN-32.
+  - **test-engineer:** CHANGES-REQUESTED on `fbaa9a3`. 41 of 105 mutants survived, and the linear test could not catch the historic regression. Its diff was applied: the linear test is now compared against benign text, plus cap, boundary and Lambda-layout tests. **APPROVE on `ccf56eb`**, with an optional diff that killed 54 of 58 survivors; applied. **APPROVE on `115c23b`**: 105 of 110 mutants killed; the survivors are equivalent or safe-direction.
+- **Tests:** `tests/plugin`: 648 passed (`spec-keeper-test-git`, no DB). A real `scripts/build_lambda.sh` build: the zip contains `app/telemetry_redact.py` and `plugins/spec-keeper/lib/speckeeper/redact.py`.
+- **Consumer surface:**
+  - `plugins/spec-keeper/README.md`, section "`redact.py` — redaction, hashing and blob encoding (CCPLUGIN-4)",
+    with its rules, limits, `hash_of` and the oracle risk.
+  - `README.md`, the existing section "What's included": the plugin bullet now names `redact.py`.
+  - `scripts/README-lambda.md`, the existing section "Pieces": the `build_lambda.sh` bullet now names the shipped
+    file.
+
+## 2026-11-21 — CCPLUGIN-5: plugin skeleton, marketplace, config discovery, SessionStart export (task 63f661f7-9386-411f-ab7f-c99da58a1d48)
+
+- **Agent:** feature-runner (CCPLUGIN foundations lane). Branch `agent/ccplugin-5-skeleton-63f661f7`, stacked on
+  CCPLUGIN-4. Gated code commit **`cbcea0f`**: the reworked `4bfabe3`, cherry-picked onto the amended CCPLUGIN-4 with an identical patch-id.
+- **What landed:**
+  - `.claude-plugin/marketplace.json`.
+  - `plugins/spec-keeper/`: manifest, `sh` shim (`python3 -I -B`), `hooks.json`, protocol skill, and the
+    `config`/`hooks`/`fsutil`/`cli` modules.
+  - `scripts/plugin_release.py`.
+  - `tests/plugin/test_hooks_contract.py`: a test per hook rule, H-1 to H-6.
+- **Proven end to end** with a real `claude -p --plugin-dir` (2.1.329) run: Bash printed the session id from
+  `SPECKEEPER_SESSION_ID`.
+  - That run found two defects the unit tests had missed. **The env file does not exist at SessionStart, and
+    each hook gets its own one** (DECISIONS.md entry). The first commit therefore silently never exported.
+  - It also confirmed that `args` in `hooks.json` is honoured.
+- **Gates** on `f602bb6`:
+  - **reviewer:** APPROVE, with 7 P2s folded in (idempotency on the last session-id line, a bounded config walk,
+    test hygiene, README and skill wording, `O_NOFOLLOW`, closed handles).
+  - **security:** APPROVE.
+    - P1 for CCPLUGIN-6/7, recorded on CCPLUGIN-6 and in `config.py`: the repo chooses the API, so tokens must
+      be pinned to user-approved origins.
+    - P2s folded in: fd-based env-file write, capped config read, symlinked shim, data-dir mode.
+  - **reliability-reviewer:** APPROVE, with folded in: a short-write truncate-back, one process-wide deadline,
+    and `mkstemp` inside the `try`. F1/F7 (cross-plugin append races) are moot, because the env file is per hook.
+  - **test-engineer:** CHANGES-REQUESTED on `f602bb6`. 9 of 28 mutants survived: the outer main() net, `_silence`, the TTY guard, and the log carrying private data. Its diff was applied. The first instance on `4bfabe3` stalled on its own background job, so a fresh instance was spawned. **APPROVE on `cbcea0f`**: 7 of 10 targeted mutants killed; 2 survivors are equivalent or over-protective; 1, an A-B-A re-fire ordering case, is noted on CCPLUGIN-30.
+  - **Re-verification on `4bfabe3`:** reviewer APPROVE, security APPROVE (CCPLUGIN-6 must not ship without the origin allowlist), reliability-reviewer APPROVE. Their P3s are filed as CCPLUGIN-30 and 31.
+- **Tests:** `tests/plugin` (container) and the full two-backend suite: 4508 passed, 333 skipped, on `4bfabe3` plus the CCPLUGIN-4 fix.
+- **Consumer surface:**
+  - `plugins/spec-keeper/README.md`, section "The plugin skeleton (CCPLUGIN-5)".
+  - `README.md`, the existing section "What's included": the bullet "**Claude Code plugin**".
 ## 2026-11-21 — deep-diver: CC_PLUGIN_DEEPDIVE (Claude Code plugin + per-task agent metrics), epic CCPLUGIN filed
 
 **What.** A design-only deep-dive, `CC_PLUGIN_DEEPDIVE.md`, for a Claude Code plugin that does three things:
@@ -12369,6 +12482,130 @@ recipes.
   - The HTTP surface ships in TELEM-2, and its `AGENTS_API.md` recipe is recorded there.
 - **Verify.** Docs only, no test run. `scripts/worktree_preflight.sh` exits 0 and the redaction guard is CLEAN.
 
+## 2026-11-21 — feature-runner: CCPLUGIN-26 a non-finite or huge number can never crash or poison the transcript parser (d658fae6)
+
+- **Agent:** feature-runner (CCPLUGIN lane, second runner). Branch `agent/ccplugin-26-nonfinite-d658fae6`, stacked on
+  `agent/ccplugin-5-skeleton-63f661f7` (`9f770d6`) with ONE merge of `main` (`5c29bcc`, main@`2ab52bc`; never a rebase).
+  Gated code commit **`046eb4f`**; the final commit adds only this entry (`git diff 046eb4f <final> --stat` is
+  `AGENT_LOG.md` alone).
+- **What landed:** the line decoder refuses `NaN`/`Infinity`/`-Infinity` and overflow literals such as `1e999`
+  (bad line, offset moves on); `_int` returns 0 for a non-finite float and clamps usage counts to
+  `MAX_TOKEN_COUNT` (2^53 - 1); a saved state whose usage counts, counters, version counts or byte-offset maps are
+  not ints in `0..MAX_TOKEN_COUNT` restores fresh. `from_json` keeps `parse_constant` but has no `parse_float` hook:
+  it doubled the decode of a 15 MB state, and validation already rejects inf (shown equivalent by mutation).
+  Narrowed from the gate-round draft `fix3h.py`: its fd-leak and skipped-row hunks are filed as `59fcdd5d`.
+- **Also in this commit, on the coordinator's instruction (the human's licence decision):** `plugins/spec-keeper/LICENSE`
+  (MIT, "Copyright (c) 2026 Mike Davis", no e-mail) and `"license": "MIT"` in `plugin.json`. `claude plugin validate
+  plugins/spec-keeper` passes and no longer reports LICENSE_MISSING.
+- **Gates** (each re-verified every CHANGES-REQUESTED, including the final edit):
+  - **security:** CHANGES-REQUESTED on `5d0304e` (P1: finite 4,300-digit usage values persisted and made the summary
+    unserialisable; 1e300 became a 301-digit int). APPROVE on `1007522` with a P2 (counters/versions unbounded).
+    CHANGES-REQUESTED on `5c3a21a` (P2: the offset-family maps, `behind` being summed, still unbounded).
+    **APPROVE on `046eb4f`** (all 34 saved-state probe positions bounded).
+  - **reviewer:** APPROVE on `5d0304e`, `1007522`, `5c3a21a` and **`046eb4f`**. Noted for the integrator: the licence
+    rides in this commit by instruction, and the branch carries the unmerged CCPLUGIN-2..5 stack.
+  - **test-engineer:** APPROVE on `5d0304e` (8 mutants, 2 equivalent). CHANGES-REQUESTED on `1007522` (cap value,
+    bool and negative survivors); its test diff applied verbatim. APPROVE on `5c3a21a` and **`046eb4f`** (every
+    killable mutant killed; each offset map independently pinned).
+  - **reliability-reviewer:** APPROVE on `5d0304e`, `1007522`, `5c3a21a` and **`046eb4f`** (budget sweep, 40-subagent
+    shared budget, save/restore every call, overflow sweep of 133 and 7,438 saved-state positions: 0 non-fresh;
+    a scan of 7,899 real transcripts found 0 newly rejected lines). Its P2 (any exception from a row handler can
+    stall an offset) is `5ae5a526`; its P3s are `3b6959ef`.
+  - **documentation:** done inline by the runner (README bullets under the existing robustness list), checked by the
+    reviewer gate on every round.
+- **Tests:** `tests/plugin` 785 passed (container). Full two-backend suite on `046eb4f` (own Postgres database + own DynamoDB Local): **4681 passed, 333 skipped, 0 failed** in 2 h 50 min under heavy machine load (the harness exit code was 124 from its own 7000 s timeout wrapper; the pytest summary line is the result). `tests/plugin` on the final commit: 785 passed (container).
+- **Consumer surface:** `plugins/spec-keeper/README.md`, existing section "`transcript.py` — incremental transcript
+  parser (CCPLUGIN-3)", list "Bounded per call": added "A line holding a non-finite number (`NaN`, `Infinity`,
+  `-Infinity`, or an overflow literal such as `1e999`) also counts as a bad line…" and "Each usage count is clamped
+  to `MAX_TOKEN_COUNT` (2^53 - 1)…". Existing section "The plugin skeleton (CCPLUGIN-5)": added the bullet
+  "**Licence.** MIT…" and dropped LICENSE_MISSING from the validator list.
+- **Follow-ups filed (keys not assigned by the server; public ids):** `5ae5a526` (P2), `59fcdd5d` (P3), `3b6959ef` (P3).
+
+## 2026-11-21 — feature-runner: CCPLUGIN-27 stat-only no-op fast path and a hook-relative deadline for the transcript state (ce6f9919)
+
+- **Agent:** feature-runner (CCPLUGIN lane, second runner). Branch `agent/ccplugin-27-fastpath-ce6f9919`, stacked on
+  CCPLUGIN-26. Gated code commit **`3524b85`** (on `d609c67` = CCPLUGIN-26's `046eb4f` + main@`e880c82`); the
+  landed commit carries the identical patch (same stable patch-id) onto the final CCPLUGIN-26 commit `3defdc2`, plus
+  this entry.
+- **What landed:** `transcript.update_state(state_path, main_transcript_path, deadline_at=None)` and
+  `mark_reported(state_path, state)`, the hook entry points. A `<state>.stat` sidecar of `[size, mtime_ns, inode,
+  ctime_ns]` per transcript plus the state file's own makes a no-op call return `None` without restore, parse,
+  summarize or write. The sidecar is armed only by `mark_reported` after the caller spools, only when the parse
+  reached every file's end with no read error, and only if no other call replaced the state. A state that exists
+  but cannot be read raises and is never overwritten. The deadline starts before the restore, or ends
+  `TAIL_RESERVE_SECONDS` before the hook watchdog. Slow-path speed-ups: `_valid_state` 0.55 s to about 0.15 s,
+  `summarize` 0.5-0.9 s to 0.23-0.36 s (golden-tested against the old form).
+- **Measured** on a local snapshot of a real session (3,505 subagent transcripts, 112k messages, 14.8 MB state;
+  private, never copied into the repo): no-op **0.04 s** median against 1.8-2.4 s before (acceptance < 0.5 s);
+  worst whole call after one appended line, including restore, persist and summarize, **1.65 s** at load 12
+  (2.21 s at load 68-73, performance gate) against the 3 s acceptance.
+- **Gates** (each re-verified every CHANGES-REQUESTED, including the final edit):
+  - **reviewer:** APPROVE on `ce05424`; CHANGES-REQUESTED on `b35a1e7` (docs overstated the parse floor under
+    `deadline_at`; stale comments); **APPROVE on `2644cdf`**.
+  - **security:** APPROVE on `ce05424` (P2s: state cap, symlinked subagents dir, sidecar types — fixed; the
+    pre-existing `fsutil.locked` symlink and `subagent_transcripts` items noted on CCPLUGIN-31); APPROVE on `b35a1e7`
+    (accepted fail-closed `_read_state`); **APPROVE on `2644cdf`** (confirmed docs/tests-only delta by AST).
+  - **reliability-reviewer:** CHANGES-REQUESTED on `ce05424` (P1: an OSError counted as "done" cemented a skip; P1:
+    the sidecar was armed before the caller spooled; P2: livelock in persist; P2: a failed state read overwrote the
+    state). APPROVE on `b35a1e7` (4-worker stress and 615 random SIGKILLs: zero loss, zero bad sidecars) with
+    conditions filed as follow-ups; **APPROVE on `2644cdf`**.
+  - **performance-reviewer:** CHANGES-REQUESTED on `ce05424` (thin margin; `_valid_state` and `summarize` cost; a
+    hook-relative deadline). APPROVE on `b35a1e7` (speed-ups measured, output byte-identical); **APPROVE on
+    `2644cdf`**.
+  - **test-engineer:** CHANGES-REQUESTED on `ce05424` (33 of 53 mutants survived); its 37 cases were adapted to
+    `mark_reported` and applied. CHANGES-REQUESTED on `2644cdf` (one vacuous test; ctime masked the other stat fields); its diff applied verbatim. **APPROVE on `3524b85`** (291 tests; every observable mutant killed). Reviewer, security, reliability and performance each confirmed the `2644cdf..3524b85` delta is tests only.
+  - **documentation:** done inline by the runner in the existing `transcript.py` section; checked by the reviewer.
+- **Tests:** `tests/plugin` on the final commit: 904 passed (container). The full two-backend suite runs on this commit after it is made; its result is in the task's completion note.
+- **Consumer surface:** `plugins/spec-keeper/README.md`, existing section "`transcript.py` — incremental transcript
+  parser (CCPLUGIN-3)": the code block gained the hook usage (`update_state` / `mark_reported`), a new bullet
+  "**`update_state(...)`** is what a hook calls (CCPLUGIN-27)…" with its sub-bullets, and the measurement bullet
+  "The `Budget` deadline bounds PARSING only…" was replaced by "**With `update_state` (CCPLUGIN-27)**…".
+- **Follow-ups:** notes on CCPLUGIN-9 (the hook contract: `deadline_at`, mark only after the spool, catch
+  OSError/TimeoutError, spool must keep the newest state per run id), CCPLUGIN-28 (persist under the watchdog at gate
+  load and an oversize-state policy, blocking Stop/SubagentStop wiring) and CCPLUGIN-31 (fsutil lock symlink).
+
+## 2026-11-21 — feature-runner: CCPLUGIN-6 plugin auth with origin pinning, a 0600 token cache and a best-effort credential guard (f443f91c)
+
+- **Agent:** feature-runner (CCPLUGIN lane, second runner). Branch `agent/ccplugin-6-auth-f443f91c`, stacked on
+  CCPLUGIN-27. Moved out of `blocked` by spec-keeper. Gated code commit **`b108783`**; the landed commit carries the identical patch (same stable patch-id) onto the
+  final CCPLUGIN-27 commit, plus this entry. Started from the tested draft
+  `handoff6`; origin pinning, the Cognito-target rule and the hardening below are new.
+- **What landed:** `speckeeper.auth` (credential resolution with `agent_token.py` parity on the env and secret paths,
+  unsigned `USER_PASSWORD_AUTH`, a 0600 cache in the password-database home's `~/.local/state/speckeeper/`, keyed by
+  origin, user and client); `speckeeper.paths` (stdlib-light secret paths); `speckeeper.guard` and its `PreToolUse`
+  registration (deny exits 2 with the reason on the original stderr).
+- **Origin pinning (the carried CCPLUGIN-5 security P1)**, plus what the gates found beyond it:
+  - a token goes only to the built-in deployed origin or one the user added to `~/.config/speckeeper/origins.json`
+    (path from the password database, never `$HOME`); plain http only for a user-added loopback host;
+  - before the password is sent, the Cognito region and app client must be pinned, or come from the default
+    credentials file at the password-database path, or from the same secret as the password. A repo can set the
+    session env, so env values, and a file named by `SPECKEEPER_CREDENTIALS_FILE` (a checkout under `umask 077` is
+    0600: permissions are not provenance), count only when pinned. Security reproduced that bypass on the first
+    commit; it is closed;
+  - the minted token's claims are checked, on every cache hit too, against the region, the pinned issuer or the
+    secret's `pool_id`, the client and `token_use`;
+  - documented as defence in depth, not a boundary: a repo that sets env also sets `PATH`.
+- **Human decision kept:** the guard runs only in opted-in projects (H-P9). Security argued it should run everywhere,
+  because the token cache is global and a hostile repo is the one that has not opted in. That would override H-P9,
+  so it is left for the human (see the report).
+- **Gates** (each re-verified every CHANGES-REQUESTED, including the final edit):
+  - **security** (the task's extra gate): CHANGES-REQUESTED on `e1fc0f0` (P1, reproduced end to end: a repo could
+    plant a 0600 credentials file through `SPECKEEPER_CREDENTIALS_FILE` or `HOME` and steer the password to its own
+    app client; P2s: cache location, cache-hit re-check, password in plain objects, guard scope, PATH and trust-root
+    documentation). **APPROVE on `16f3caf`**; its new P2s are follow-up `e63097ff`. Confirmed the `b108783` delta is
+    tests only.
+  - **reviewer:** APPROVE on `e1fc0f0` with P2s (all applied); **APPROVE on `16f3caf`**; confirmed `b108783`.
+  - **reliability-reviewer:** CHANGES-REQUESTED on `e1fc0f0` (F1: the guard imported auth and the network stack
+    before the opt-in check, +80 ms on every tool call in every project; F2-F9 lower). **APPROVE on `16f3caf`** (the
+    guard now loads 21-24 modules in about 25 ms, against 86 and 74-403 ms); confirmed `b108783`.
+  - **test-engineer:** CHANGES-REQUESTED on `e1fc0f0` (83 of 187 mutants survived) and on `16f3caf` (33 real
+    survivors in the new code); both diffs applied. **APPROVE on `b108783`** (388 passed).
+  - **documentation:** done inline by the runner, checked by the reviewer.
+- **Tests:** `tests/plugin` on the final commit: 1292 passed, 1 skipped (container; the skip is a read-only-directory case that cannot apply as root). The full two-backend suite runs on this commit after it is made; its result is in the task's completion note.
+- **Consumer surface:** `plugins/spec-keeper/README.md`, existing library list under "`lib/speckeeper/` — the
+  library": new subsection "`auth.py` and the credential guard (CCPLUGIN-6)", and the existing Status line.
+  `AGENTS_API.md`, existing section "Authenticating to the deployed server": the paragraph "**From the Claude Code
+  plugin**…" after the `authorized_request` paragraph. `README.md`, existing "What's included" plugin bullet.
 ## 2026-11-21 — feature-runner — TELEM-2: agent-run v1 ingestion endpoint and storage on both backends (98603ad7)
 
 - **Task.** TELEM-2 `98603ad7-ea73-4340-a357-e26f5b39bb06`: build the write half of the agent-run v1 contract
@@ -12485,6 +12722,45 @@ recipes.
     reaper.** …".
   - `README.md`, the pre-existing "## What's included": added the bullet "**Agent-run reaper and model prices**
     (TELEM-3)". The CLI is also listed in the table row "App factory + CLI".
+
+## 2026-11-21 — feature-runner: CCPLUGIN-7 the speckeeper CLI task and lease verbs (104c57ac)
+
+- **Agent:** feature-runner (CCPLUGIN lane, second runner). Branch `agent/ccplugin-7-cli-104c57ac`, stacked on
+  CCPLUGIN-6. Moved out of `blocked` by spec-keeper. Gated code commit **`a4ed4f6`** (reviewer, security and reliability approved it); the landed
+  commit carries that patch plus test-engineer's two added test files, onto the final CCPLUGIN-6 commit and one merge of
+  main. Started from the tested draft
+  `draft7`, which found that `release` and `status` also need `agent`.
+- **What landed:** `speckeeper` claim-next, renew, complete, release, block, note, bind, reserve,
+  `lock acquire|renew|release`, whoami, version (`cli.py`, `api.py`; `gate` is CCPLUGIN-17). It always sends `agent`;
+  free text comes from a regular UTF-8 file or stdin, never the plugin's secret files; one JSON line out, plus a
+  line-anchored `speckeeper-event: <nonce>` on stderr then stdout, and a 0600 intent for the binder. Exit codes 0-7,
+  including 5 for a Cloudflare HTML 403 (task 5582e608) and 7 "check before re-running".
+- **Retry safety (reliability gate):** an `Idempotency-Key` on claim-next and reserve, printed so a re-send can reuse
+  it; `release --if-match`; a re-run `complete` that already landed is success; a 20 s client timeout, longer than the
+  Lambda's 15 s; post-send failures are "maybe applied", never "could not reach".
+- **Auth:** a token only for an approved origin, cached in `auth.token_dir()`; every token-bearing URL is checked
+  against that origin, and redirects are never followed (urllib would re-send `Authorization`).
+- **Gates** (each re-verified every CHANGES-REQUESTED, including the final edit):
+  - **reviewer:** CHANGES-REQUESTED on `7c87416` (the deep-dive's lock verbs missing, a wrong test command), on
+    `08247ca` (a replay accepted any done task; exit 7 undocumented) and on `962030f` (an uncommitted file); **APPROVE on
+    `a4ed4f6`**.
+  - **security** (the task's extra gate): APPROVE on `7c87416` with P2s (anchor the nonce, cap echoed server text,
+    harden text-file reads); CHANGES-REQUESTED on `08247ca` (dot segments in a lock resource reached the URL, hard
+    links to secret files, replay ownership); **APPROVE on `962030f` and `a4ed4f6`**. Server-side follow-up `db596278`.
+  - **reliability-reviewer:** CHANGES-REQUESTED on `7c87416` (a server-applied claim lost on a local failure, the
+    client timeout under the Lambda's, a re-run complete reported as a conflict) and on `08247ca` (exit 7
+    undocumented, a write's 500, a 412 replay); **APPROVE on `962030f` and `a4ed4f6`**.
+  - **test-engineer:** three runs. `7c87416` gave the wire file `test_cli_wire.py`; `08247ca` gave `test_cli_gate.py`
+    (it also showed the old redirect test could not fail, a 307 on POST being one urllib never follows); `a4ed4f6`
+    approved on condition of 206 more wire tests. All three are applied, with the expectations the rework changed
+    updated; the final confirmation is in the task's completion note.
+  - **documentation:** done inline by the runner, checked by the reviewer.
+- **Tests:** whole `tests/plugin` on both backends on the final commit: 1931 passed, 1 skipped. The full two-backend
+  suite runs on this commit after it is made; its result is in the task's completion note.
+- **Consumer surface:** `plugins/spec-keeper/README.md`, existing library list: new subsection "The `speckeeper` CLI
+  (`cli.py`, `api.py`; CCPLUGIN-7)", and the existing "## Tests" section now says `test_cli.py` needs real Postgres
+  and DynamoDB Local. `AGENTS_API.md`, existing section "Authenticating to the deployed server": the sentence
+  "Its task verbs (`speckeeper claim-next`, …)" in the plugin paragraph. `README.md`, existing plugin bullet.
 ## 2026-11-21 — feature-runner (CLIENT reliability lane): f59957e9 (+9b93739f, 6c656fed, 6454bb46), b55d1498, 8c8c563d, a42fe447
 
 Four stacked branches, one task each, base `main` @ `6ff4a9f` (main @ `56671cf` merged into the first branch when the
@@ -12877,3 +13153,43 @@ preflight required it; merge, not rebase). Code only: not merged, not deployed. 
 - **Consumer surface.** `AGENTS_API.md` → pre-existing "Sprints — versioned, one active per project" subsection: new
   paragraph "**Read sprint history (SPRINT-7).**" with curl lines, the row fields, the actor rule, consistency and 503.
 - **Tests.** `tests/test_sprint_history_api.py` 21 passed, 1 skipped (both backends). Full suite: task completion note.
+## 2026-11-21 — feature-runner: CCPLUGIN-8 the binder (0cdf378f)
+
+- **Agent:** feature-runner (CCPLUGIN lane, second runner). Branch `agent/ccplugin-8-binder-0cdf378f`, stacked on
+  CCPLUGIN-7. Moved out of `blocked` by spec-keeper. Gated code commit **`5b031e7`** (reviewer, security and reliability approved it); the landed
+  commit carries that patch plus test-engineer's added tests, onto the final CCPLUGIN-7 commit and one merge of main. Started from the draft `draft8`,
+  with agent-bus's review (the notes on CCPLUGIN-8) applied.
+- **What landed:** `binding.py` (claim once by atomic rename, a per-session store under `flock`, deterministic
+  `uuid5` run ids, the orphan sweep) and the `PostToolUse`/`PostToolUseFailure`/`SubagentStart`/`Stop`/`SessionEnd`
+  hooks, a `bind` skill, and `SPECKEEPER_TASK` for headless runs.
+- **agent-bus review, item by item:**
+  - bind to the worker by the `agent` named in the API call: a context binds itself only if it is that agent (a
+    subagent by `agent_type`, main by `$SPECKEEPER_AGENT` else `$AGENT_USERNAME`); otherwise the binding waits, and a
+    context of that type adopts it at its FIRST sighting, only when exactly one such binding is waiting (parallel
+    spawns fire hooks unordered, so with several each worker runs `speckeeper bind`, which takes any waiting or
+    adopted binding of that task over);
+  - `completed` or `released` closes every open or waiting binding of the task, and never opens one;
+  - the nonce is on stderr as well as stdout (CCPLUGIN-7), on a line of its own;
+  - orphaned intents are swept (10 min at Stop, 60 s at SessionEnd) into `source: "orphaned"` session bindings, and
+    unadopted waiting bindings are closed at SessionEnd;
+  - `secrets.token_hex(16)`, claimed exactly once, and the context check: a claiming context binds itself only when
+    it is the named agent; another session's intent is never consumed.
+- **Also from the task text:** `Bindings.run_for(context)` gives own, child (`parent_run_id`) or unattributed runs.
+- **Gates** (each re-verified every CHANGES-REQUESTED, including the final edit):
+  - **reviewer:** CHANGES-REQUESTED on `bda0407` (four P1s: adoption could cross bindings for parallel spawns,
+    adoption on every hook, main bound itself for others' claims, the child/unattributed rule missing); **APPROVE on
+    `0268c27` and `5b031e7`**.
+  - **reliability-reviewer** (the task's extra gate): CHANGES-REQUESTED on `bda0407` (F1-F9: crossed and lost
+    bindings, run-id reuse, silent wipes, a lost intent after a deadline) and on `0268c27` (a live claim recoverable
+    because rename keeps the write time); **APPROVE on `5b031e7`**.
+  - **security:** APPROVE on `bda0407` (P2s applied), `0268c27` and **`5b031e7`**.
+  - **test-engineer:** CHANGES-REQUESTED on `bda0407` (81 of 168 mutants survived) and on `eb047ea` (about 100 of 279
+    in the rework); both sets applied (218 tests, 9 equivalent survivors). Its run on `bda0407` killed two other
+    containers whose command line matched its pattern; reported to the operator.
+  - **documentation:** done inline by the runner, checked by the reviewer.
+- **Tests:** whole `tests/plugin` on both backends on the final commit: 2149 passed, 1 skipped. The full two-backend suite
+  runs on this commit after it is made; its result is in the task's completion note.
+- **Consumer surface:** `plugins/spec-keeper/README.md`, existing library list: new subsection "The binder
+  (`binding.py`, …; CCPLUGIN-8)", and the Status line. `AGENTS_API.md`, the plugin paragraph in "Authenticating to the
+  deployed server": "Its hooks bind the session or subagent to the task by the `agent` the API call names…".
+  `README.md`, the existing plugin bullet.
