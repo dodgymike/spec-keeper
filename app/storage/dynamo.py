@@ -2600,7 +2600,9 @@ class DynamoBackend:
                     raise SM.not_open(failed) from None
                 codes = [(r or {}).get("Code") for r in
                          (getattr(exc, "cancellation_reasons", None) or [])]
-                if not checks or (codes and codes[0] == _CCF):
+                # SPRINT-6: a transient conflict on a SPRINT# item (concurrent
+                # joins) is retried below, never reported as a duplicate key.
+                if (not checks and not sprint_actions) or (codes and codes[0] == _CCF):
                     raise Conflict(f"Epic '{data['key']}' already exists.") from exc
                 # CLIENT-4: a TransactionConflict on the attachment (a concurrent
                 # override or detach mark) or throttling is transient: back off
@@ -2691,7 +2693,8 @@ class DynamoBackend:
                 return self._epic_dto(new, meta)
             except Conflict as exc:
                 codes = self._txn_codes(exc)
-                if add and len(codes) > 2 and codes[2] == _CCF:
+                # The pinned epic Update (index 0) losing wins: re-read first.
+                if add and codes[:1] != [_CCF] and len(codes) > 2 and codes[2] == _CCF:
                     raise SM.not_open(skey) from None
                 if not (codes[:1] == [_CCF] or self._transient(codes)):
                     raise BackendUnavailable(
@@ -4664,6 +4667,8 @@ class DynamoBackend:
         """The key of the first sprint whose join ConditionCheck failed, among
         ``sprint_actions`` placed from index ``start`` of a cancelled txn."""
         codes = self._txn_codes(exc)
+        if codes[:1] == [_CCF]:  # the entity's own guard lost: it decides
+            return None
         for i, a in enumerate(sprint_actions):
             if "ConditionCheck" in a and len(codes) > start + i and codes[start + i] == _CCF:
                 sk = _deser.deserialize(a["ConditionCheck"]["Key"]["SK"])

@@ -240,6 +240,44 @@ def test_concurrent_add_and_remove_of_one_sprint_stay_consistent(app, project):
         assert a.left_at <= b.joined_at
 
 
+def _private_dynamo_backend(app):
+    return type(app.storage)(table=app.storage.table_name)
+
+
+@pytest.mark.parametrize("path", ["create", "add"])
+def test_dynamo_transient_conflict_on_the_sprint_item_is_retried(app, project, path):
+    """Concurrent joins ConditionCheck ONE sprint item; a TransactionConflict
+    there is transient: retried, never a 409 / duplicate-key (SPRINT-5
+    data-reviewer P1, the epic twin)."""
+    if app._backend != "dynamodb":
+        pytest.skip("DynamoDB cancellation classification")
+    from app.storage.errors import Conflict
+    _plan(app, "S1")
+    if path == "add":
+        _epic(app)
+    mover = _private_dynamo_backend(app)
+    real = mover._transact_raw
+    seen = []
+
+    def wrapped(actions):
+        idx = [i for i, a in enumerate(actions)
+               if a.get("ConditionCheck", {}).get("Key", {}).get("SK", {}).get("S", "")
+               .startswith("SPRINT#")]
+        if idx and not seen:
+            seen.append(idx[0])
+            exc = Conflict("transaction condition failed")
+            exc.cancellation_reasons = [{"Code": "TransactionConflict" if i == idx[0]
+                                         else "None"} for i in range(len(actions))]
+            raise exc
+        return real(actions)
+    mover._transact_raw = wrapped
+    with app.app_context():
+        out = (mover.create_epic(SLUG, {"key": "E1", "title": "e", "sprints": ["S1"]})
+               if path == "create" else mover.add_epic_sprint(SLUG, "E1", "S1"))
+    assert seen and out.sprints == ["S1"]
+    _assert_pointers(app, out)
+
+
 def test_http_add_remove(app, client, project):
     _plan(app, "S1")
     assert client.post(f"{API}/epics", json={"key": "E1", "title": "e",
@@ -301,6 +339,8 @@ def test_migration_round_trip(app, monkeypatch):
         command.upgrade(cfg, "r20epicsprints")
         eng = sa.create_engine(url)
         assert "epic_sprints" in sa.inspect(eng).get_table_names()
+        command.stamp(cfg, "q19tasksprints")  # the documented rollback
+        command.upgrade(cfg, "r20epicsprints")
         command.downgrade(cfg, "q19tasksprints")
         assert "epic_sprints" not in sa.inspect(eng).get_table_names()
         command.upgrade(cfg, "r20epicsprints")

@@ -14,7 +14,8 @@ CASCADE. History reuses ``sprint_memberships`` (``entity_type='epic'``). The
 DynamoDB twin needs no DDL (``sprint_keys`` set + ``SPITEM#...#E#`` pointers).
 
 Additive: rollback is the previous image with this table left in place; run
-``alembic stamp q19tasksprints`` before rolling the Postgres server back.
+``alembic stamp q19tasksprints`` before rolling the Postgres server back. Rolling
+forward again needs no stamp: ``upgrade()`` skips a table that already exists.
 """
 from alembic import op
 import sqlalchemy as sa
@@ -26,6 +27,8 @@ depends_on = None
 
 
 def upgrade():
+    if "epic_sprints" in sa.inspect(op.get_bind()).get_table_names():
+        return
     op.create_table(
         "epic_sprints",
         sa.Column("epic_id", sa.Integer(), nullable=False),
