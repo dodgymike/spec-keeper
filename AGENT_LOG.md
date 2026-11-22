@@ -12851,3 +12851,29 @@ preflight required it; merge, not rebase). Code only: not merged, not deployed. 
 - **Consumer surface.** `AGENTS_API.md` → pre-existing "Sprints — versioned, one active per project" subsection: new
   paragraph "**Put an epic in sprints (SPRINT-6).**" with curl lines, codes and the idempotency/retry rule.
 - **Tests.** `tests/test_epic_sprints_parity.py` 40 passed, 4 skipped (both backends). Full suite: task completion note.
+
+## 2026-11-22 — feature-runner (SPRINT lane): SPRINT-7 sprint history reads (task 808a76e1-9cf4-4893-a46d-32936d3a71c5)
+
+- **Branch** `agent/sprint-7-history-808a76e1`, worktree `/mnt/sdb4/claude-tmp/worktrees/sprint-7`, stacked on
+  SPRINT-6. Commits `462727f` (feature), `2dd6802` (gate fixes), plus a merge of the SPRINT-6 branch (AGENT_LOG only).
+  Merged, never rebased. Code only. Nothing reserved (no migration).
+- **Surface.** `GET /tasks/{id}/sprint-history`, `GET /epics/{key}/sprint-history` (closed intervals + the open
+  one(s), `left_at: null`), `GET /sprints/{key}/history` (past members by `left_at`; `kind`, `start`, `end`), all paged
+  with `Link`/`X-Has-More`/`X-Total-Count`; schema `SprintHistoryOut` (`entity_type, entity_id, entity_key, sprint,
+  sprint_id, joined_at, left_at, left_reason, to_sprint, actor_sub, actor_label, entity_version`). Actors follow the
+  status-history rule (billing or own move). Storage `sprint_history(slug, type, pubid, *, entity_key)` and
+  `list_sprint_past_members(...) -> ListPage`; `sprint_membership.consistent_history` (open/closed/open re-read, 4
+  attempts, then 503).
+- **Implementer/test-engineer roles done by this feature-runner** (the four gates ran as separate agents).
+- **Gates, round 1 on `462727f`:** reliability APPROVE (P2s); reviewer and security CHANGES-REQUESTED (P1: actor fields
+  shown to every reader, though a sprint move can share a PATCH with a status change at the same version, so it would
+  unmask the redacted status-history actor); data-reviewer CHANGES-REQUESTED (P1: DynamoDB epic open rows could show a
+  sprint just left, with an invented joined_at). **Round 2 on `2dd6802`: all four APPROVE.**
+- **Deferred P3s (to file):** jittered backoff between `consistent_history` attempts and the epic `pubs` map built
+  once; task drift fallback on the closing write to match the read; `_epic_joined_at` never `_now()`; stale
+  `_epic_leave_actions` docstring; a 503-exhaustion test; an epic case in the actor test; `alt_response(503)` on the
+  history routes; DynamoDB past members still read the whole range (cap offset / continuation token, as for
+  status-history).
+- **Consumer surface.** `AGENTS_API.md` → pre-existing "Sprints — versioned, one active per project" subsection: new
+  paragraph "**Read sprint history (SPRINT-7).**" with curl lines, the row fields, the actor rule, consistency and 503.
+- **Tests.** `tests/test_sprint_history_api.py` 21 passed, 1 skipped (both backends). Full suite: task completion note.
