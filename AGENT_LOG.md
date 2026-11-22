@@ -13193,3 +13193,31 @@ preflight required it; merge, not rebase). Code only: not merged, not deployed. 
   (`binding.py`, …; CCPLUGIN-8)", and the Status line. `AGENTS_API.md`, the plugin paragraph in "Authenticating to the
   deployed server": "Its hooks bind the session or subagent to the task by the `agent` the API call names…".
   `README.md`, the existing plugin bullet.
+
+## 2026-11-22 — feature-runner (SPRINT lane): SPRINT-8 sprint filters and sprint items (task e7fb83c0-29c6-4864-a724-53245e2a5ddc)
+
+- **Branch** `agent/sprint-8-filters-e7fb83c0`, worktree `/mnt/sdb4/claude-tmp/worktrees/sprint-8`, stacked on
+  SPRINT-7. Commits `cf7c2cc` (feature), `5f78e45` (gate fixes), plus a merge of the SPRINT-7 branch (AGENT_LOG
+  only). Merged, never rebased. Code only. Nothing reserved (no migration; uses `ix_tasks_sprint` from SPRINT-5).
+- **Surface.** `GET /tasks?sprint=<key|public_id|backlog|none|active>` (ANDed with every filter, before paging; 404
+  unknown, 422 malformed; 422 for client callers, `sprint` in `CLIENT_DENIED_TASK_FILTERS`); `GET /epics?sprint=` (same
+  values); `GET /sprints/{key}/items?kind=task|epic&status=&limit=&offset=` (current members; `kind=task` = task-list
+  rows, `kind=epic` = epic rows). `none`/`active` (and `backlog`) reserved as sprint keys. Storage:
+  `flt["sprint"]` on `list_tasks`/`list_tasks_page`, `list_sprint_epics(slug, ref)`; DynamoDB reads the sprint's
+  `SPITEM#` pointers (ConsistentRead) + BatchGetItem (3 s per-request back-off budget, then 503), `active` via the
+  `SPACTIVE` guard GetItem, a `pointer_drift` warning line.
+- **Implementer/test-engineer roles done by this feature-runner** (the five gates ran as separate agents).
+- **Gates, round 1 on `cf7c2cc`:** security, reliability and performance APPROVE (P2/P3s); reviewer and data-reviewer
+  CHANGES-REQUESTED (the epic sprint views were eventually consistent on DynamoDB but documented as strong; a legacy
+  sprint keyed `none`/`active` read as the keyword in `/items`; `/epics?sprint=none|active` 404). **Round 2 on
+  `5f78e45`: all five APPROVE.**
+- **Deferred (to file):** pointer-side `position`/`status` so a big sprint's page batch-gets only limit+1 (perf P1-1:
+  `?sprint=<1,450 of 2,000>&limit=50` costs 1,536 RCU, 1.8x the full read); measure 30 parallel joins on AWS (perf
+  P1-2); parallel BatchGet; `/items` resolves by key unless it is a keyword (the public_id resolution adds a SPRINT#
+  Query) and drops its double sprint/META read; `pointer_drift` should also count deleted-task pointers; `/items`
+  OpenAPI declares only TaskListOut (epic shape in prose); SPRINT-9 MUST delete `SPACTIVE` in the close transaction
+  or DynamoDB `?sprint=active` diverges from Postgres.
+- **Consumer surface.** `AGENTS_API.md` → pre-existing "Sprints — versioned, one active per project" subsection: new
+  paragraph "**List a sprint's current members (SPRINT-8).**"; pre-existing "Filtering ("my specs" and more)" section:
+  the line `GET /projects/{slug}/tasks?sprint=S12 # in sprint S12 now; also backlog | none | active (SPRINT-8)`.
+- **Tests.** `tests/test_sprint_filters_api.py` 24 passed, 2 skipped (both backends). Full suite: task completion note.
