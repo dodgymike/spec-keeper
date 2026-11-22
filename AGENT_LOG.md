@@ -11858,6 +11858,114 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
   acted (L8).** Every event returns `agent` and `agent_sub`. ...". `.claude/agents/report-writer.md` step 1: "Attribute
   each note to its `author_label` when present ...". Schema descriptions on `NoteIn`/`NoteOut`/`ProjectNoteOut`/
   `EventIn`/`EventOut`/`EventQuery`.
+## 2026-11-21 — feature-runner: ACCESS-8 role invites (bc87961f-85ff-4e30-b5cd-9cbe5d667b48), with 877aa0fd and 2e09b554 folded in
+
+**Task.** Invites carry a role (`staff`, `manager` or `client`), projects and a client. Approval applies the group,
+the memberships and the `client_members` link keyed on `sub`. Branch `agent/access-8-invite-roles`, worktree
+`/mnt/sdb4/claude-tmp/worktrees/access8_wt`, base `main` @ `6ff4a9f`, fast-forwarded (no rebase) to `main` @ `56671cf` (CLIENT-8, UI-only) before the commit.
+
+**Chain.** spec-keeper flipped ACCESS-8 from `blocked` to `todo`, since ACCESS-3/4/5 were done, then claimed it and
+both follow-ups for feature-runner. Implementer and test-engineer: performed by feature-runner in-thread. The design
+context (four DECISIONS entries, the deep-dive, the gate history) could not be handed to a fresh agent without loss;
+the independent gates below are the check on it. Documentation: the documentation agent, two passes.
+
+**Gates.**
+- Round 1: reviewer, security, data-reviewer and reliability-reviewer all returned CHANGES-REQUESTED, on one root
+  cause. The grant was matched by the user's e-mail, not by the redeeming account, and it could vanish with the TTL
+  and fall back to a plain reader approval. Fixed in round 2 (DECISIONS 2026-11-21 ACCESS-8).
+- Round 2: data-reviewer and reliability-reviewer APPROVE. Reviewer and security CHANGES-REQUESTED on one new P1:
+  the redeemer was bound from the URL path, and the pool accepts the e-mail as a username alias. Fixed in round 3
+  with the canonical Username, plus a widened fail-closed guard, an empty-userName refusal, an approve-time isolation
+  re-check, a target-group check before any write (reliability's new P2), `approve_by` in the list, and doc fixes.
+- Round 3: reviewer, security, data-reviewer and reliability-reviewer all APPROVE, with non-blocking P2s. Those P2s
+  were then applied as a final delta: an isolation-off approve is a 503 that voids nothing; the human self-target 403
+  runs before the plan; the docstrings are corrected; and the round-3 claim that the guard covers a rotated
+  INVITE_PEPPER is corrected (it does not), with "approve awaiting role invites before rotating" in README,
+  AGENTS_API and DECISIONS.
+- Final delta: all four gates re-verified it and returned APPROVE. Two doc-only lines they suggested were then added:
+  the BILLING_GRANTOR_SUBS runbook line in README, and stamp-only recovery noted under the isolation 503. One
+  test-only assertion was added after the ACCESS-10 security gate asked for it: the exact client-contact refusal text
+  that the dashboard matches is now pinned in `test_approve_applies_client_grant_with_client_group_only`.
+
+**Tests.**
+- Full suite on the final tree, `TEST_BACKENDS=postgres,dynamodb`, own Postgres database and DynamoDB Local
+  (`-inMemory -sharedDb`, own port), `--rm` container, `.git` read-only: **3983 passed, 333 skipped, 0 failed**
+  (1:25:06 under load average ~60).
+- Targeted suites on the final code: 288 passed (`test_invites_roles`, `test_presignup`, `test_admin_users`,
+  `test_admin_invites`, `test_signup`, `test_human_marker`). The invite tests were re-run after the test-only pin:
+  119 passed (both backends).
+- PreSignUp `if_not_exists(purge_at, expires_at)` was verified on DynamoDB Local: a role row's TTL moved and a plain
+  row's did not.
+
+**Consumer surface (definition of done).**
+- `AGENTS_API.md`, under the existing "## Admin: invite-only human signup", added "**Role invites (ACCESS-8).** Three
+  more optional body fields."
+- `AGENTS_API.md`, under the existing "Approve a pending user" in "## Admin: user lifecycle (HA-5)", added
+  "**Role invites (ACCESS-8).**".
+- `AGENTS_API.md`, "### Admin: the signups bridge": the 503 sentence now says the 503 comes BEFORE any transition
+  (877aa0fd).
+- `README.md` env table: the `INVITE_TTL_DAYS`, `INVITE_PEPPER` and `AUTH_GROUP_CLIENT` rows. `.env.example`: the
+  same three knobs.
+
+**Infra the deploy needs** (code only here; nothing was applied):
+- Redeploy the PreSignUp Lambda BEFORE the API. The existing `depends_on` already orders it.
+- Create `spec-clients` (`terraform apply -target=aws_cognito_user_group.clients`, pre-check `aece19bb`). Until then
+  a client invite is a 503 at mint.
+- No IAM change and no migration.
+
+**Follow-ups filed.** 29bf712d-4f95-40f7-9fad-ee11bf87de78 (P2: project-instance guard and in-flight grants), c71a8747-2804-47bf-9b9b-471950e8e8df
+(P2: GSI on used_by plus per-sender mint cap), f607abf4-efdf-4efd-822c-6e84c436602d (P1 deploy: PreSignUp first, live
+check that PreSignUp's userName equals the Username, create spec-clients), e8539b51-f8cf-4514-8410-4f5c9aa0574e (P3
+alarms), dd4fd407-929a-4e2a-ab02-b7b325f13462 (P3 Cognito verify-before-update), 1401ba8d-462a-4fa4-8ac7-ca519c2dbb76
+(P3 client rows past the window).
+
+## 2026-11-21 — feature-runner: ACCESS-10 admin invite UI (04dafe32-8b32-4ab7-9b2f-e2044c24cb30)
+
+**Task.** A manager can invite staff or a client contact from the admin UI, with plain-language copy; CSP-clean.
+Branch `agent/access-10-invite-ui`, stacked on ACCESS-8 (`0929cae`, `agent/access-8-invite-roles`), worktree
+`/mnt/sdb4/claude-tmp/worktrees/access10_wt`. UI-only: nothing outside `ui/` differs from `0929cae`.
+
+**Chain.** spec-keeper flipped ACCESS-10 from `blocked` to `todo` once ACCESS-8 was done, and claimed it for
+feature-runner. Implementer and test-engineer: performed by feature-runner in-thread. The code was drafted in a scratch
+worktree while ACCESS-8's suite ran, then moved onto the stacked branch byte-identical (cmp-verified). The draft
+predated the claim; recorded here as a deviation. Documentation: feature-runner, in `ui/README.md`.
+
+**What changed.**
+- `ui/src/pages/AdminPage.tsx`: the Invites panel asks "What will they be able to do?" (Decide later / Staff /
+  Manager / Client contact), with projects or project-then-client pickers. Errors are shown after a submit attempt
+  (`aria-disabled`, `role="alert"`).
+- The invite list shows Access / Status / Deadline / Who can use it, including redeemed invites awaiting approval.
+- A non-admin writer gets an "Invite people" page (Staff and Client contact only, projects they manage).
+- The Users tab keeps one Approve (`human: true`). Only on ACCESS-8's exact client-contact 409 does the row offer
+  "Approve as client contact" (`{}`), with a confirm.
+- `ui/src/lib/inviteForm.ts` holds the pure form rules. `AppLayout.tsx` shows the "Invite" link to non-admin writers.
+  `types.ts` mirrors InviteIn/InviteOut. The `listMembers` docstring is fixed.
+
+**Gates.**
+- Round 1: ui-reviewer CHANGES-REQUESTED (stale base, two Approve buttons, disabled submit hid its reason, P2s and a
+  copy table). Reviewer CHANGES-REQUESTED (stale base, an untracked npm cache). Security APPROVE on security, with
+  the stale-base process P1.
+- Round 2: ui-reviewer APPROVE (4 P2s). Reviewer CHANGES-REQUESTED on hygiene only (uncommitted tree). Security
+  CHANGES-REQUESTED: the 409 match also caught ACCESS-8's voided-grant text, so the follow-up would have granted
+  spec-readers under the wrong label. Fixed: exact-sentence match, plus negative tests built from the real server texts.
+- Round 3: ui-reviewer APPROVE and security APPROVE. Their recommended last edit (try/finally fallback, email in labels,
+  one more negative test) was re-confirmed: ui-reviewer APPROVE, security APPROVE. The reviewer's remaining item was
+  the uncommitted tree, closed by this commit.
+- The ACCESS-8 server test now pins the refusal sentence verbatim, as security asked.
+
+**Tests.** In this worktree: `npm ci`, tsc exit 0, vitest **745/745** (38 files), `npm run build` OK. A headless
+Chromium run (Playwright 1.61) served the build with the production CSP header from `infra/terraform/cloudfront.tf`
+`ui_csp`, mocking the API and Cognito. It passed **18/18 checks with zero securitypolicyviolation events**, for an
+admin persona and a manager persona: mint bodies, invite list, keyboard radio and submit, the single-Approve flow,
+and a voided-grant 409 producing no client-contact follow-up. Python full suite: see the ACCESS-8 entry. This commit
+changes no Python file.
+
+**Consumer surface.** `ui/README.md`, under the existing "### Admin console (UI-9 / HA-5-UI)", the Invites bullet
+gains "**ACCESS-10:** the form first asks "What will they be able to do?"...", and a new bullet "**Managers who are not
+admins (ACCESS-10).**" sits in the same list.
+
+**Follow-ups filed.** 41b6361d-44aa-4461-a515-661182a5209b (P2: a caller's-own-memberships endpoint to replace the
+per-project probe), 5c4f7871-8f96-4768-ad6f-6346e176d88d (P3: UI polish from the gates).
 ## 2026-11-21 — feature-runner: BOARDUI-9 client override editor and `?client=` board filter (c3e06650)
 
 - **Task:** BOARDUI-9 (`c3e06650-1f04-4ebc-9013-6dcf8972fb6d`): a billing holder sets, changes or clears `client_id`
@@ -11943,3 +12051,453 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
   client principal can read (ACCESS-6).**", the client allow-list list gained "task relations: `direction`, `kind`,
   `task_id` (the OTHER task's `public_id`, never its key) and `created_at` (21c38083) ...", and the relations caveat
   was removed from the paragraph "The redacted serializers have landed ...". Schema docstring on `ClientRelationOut`.
+## 2026-11-21 — deep-diver: CC_PLUGIN_DEEPDIVE (Claude Code plugin + per-task agent metrics), epic CCPLUGIN filed
+
+**What.** A design-only deep-dive, `CC_PLUGIN_DEEPDIVE.md`, for a Claude Code plugin that does three things:
+- it wraps the Spec Server API;
+- it binds a session or subagent to a task through its own CLI and a PostToolUse binder;
+- it posts one cumulative, idempotent agent-run summary per agent context and task.
+
+The summary reuses and extends the TELEM contract (BOARDS_DEEPDIVE.md section 9) as agent-run v1. It does not
+create a second contract. Nothing is implemented.
+
+**Evidence gathered.**
+- **Manual `kind=model` notes.** A sample of 996 notes held 165 `kind=model` notes, and only 8 of those carried
+  numbers.
+- **Transcript usage.** The usage is repeated per content block: 355 assistant rows carry 218 unique message ids.
+- **Human prompts.** They can be told apart by `origin.kind`.
+- **Subagent usage.** It exists only in the subagent transcripts, under `<session>/subagents/`.
+- **The agent-bus plugin.** It was read without changes. Its packaging and hook lessons are reused; it contains no
+  telemetry.
+
+**Backlog.** spec-keeper filed epic CCPLUGIN `b78a842a` with 22 tasks and 35 relations, and added notes to TELEM-1,
+TELEM-2 and TELEM-3. The public_ids are in the deep-dive, section 10.
+- CCPLUGIN-2, 3 and 4 are `todo`.
+- The other tasks are `blocked`: either on human decisions H-P1 to H-P11 (CCPLUGIN-1) or on dependencies.
+
+**Chain.** This is a docs-only design artefact with no code change, so implementer, test-engineer, reviewer and
+security were not run. The design is reviewed through CCPLUGIN-1 and CCPLUGIN-20. Branch `docs/cc-plugin-deepdive`
+is not merged.
+
+**Consumer surface.** None yet. This change is design only, and CCPLUGIN-22 owns the AGENTS_API.md and README
+recipes.
+
+## 2026-11-21 — feature-runner: BOARDUI-11 New task form on the board and the project page (59fdb1ec)
+
+- **Task:** BOARDUI-11 (`59fdb1ec-7e6f-4f74-8c92-4a1b26ba6ba5`), first of the board editing lane (BOARDUI-11..14,
+  filed by spec-keeper in the BOARDUI epic with `blocks` relations 11→12→13→14). A writer creates a task from
+  `/boards/<slug>` and `/projects/<slug>`: title (required), description, epic, priority, component, `POST
+  .../tasks`. Readers see no button. UI only; no server change. Branch `agent/boardui-11-new-task-form-59fdb1ec`,
+  worktree `/mnt/sdb4/claude-tmp/worktrees/fr-boardedit_wt`. **Stacked on BOARDUI-9 `b31710f`**, which had not landed
+  on `main` when this was built (`main` @ `56671cf` is its ancestor); merge BOARDUI-9 first. Not merged or deployed.
+- **Files:** new `ui/src/components/NewTaskDialog.tsx`/`.css`/`.test.tsx`, `TaskFormFields.tsx`/`.css` (BOARDUI-12
+  reuses it), `ui/src/lib/taskForm.ts`/`.test.ts`; changed `ui/src/api/tasksWrite.ts` (`createTask`, `TaskCreateBody`)
+  and its test, `ui/src/pages/BoardsPage.tsx`, `ProjectDetailPage.tsx`/`.css`, `ui/README.md`, `DECISIONS.md`.
+- **Design points:** `createTask` is the one task write without `If-Match` (nothing to match; it calls the module's
+  transport directly, `writeJson` still refuses task routes without one). Task create has no idempotency key, so a
+  lost answer is reconciled by a narrowed re-list, never re-sent (`DECISIONS.md` 2026-11-21 BOARDUI-11). An epic that
+  bills to another client is flagged under Epic and in the footer note before submit; its 403 is told apart from a
+  permission 403 by the server's fixed message (pinned by a test reading `app/storage/clients.py`). The edge WAF's
+  HTML 403 (`blockedByEdge`) reads "edit the title or description and retry", keeping the draft. Sprint hook named
+  (`sprint_key`, SPRINT-5) in `taskForm.ts`/`TaskFormFields`, not built.
+- **Tests:** in `ui/`, `npx vitest run` 41 files, **805 passed**; `npm run typecheck` clean; `npm run build` OK.
+  Browser: headless Chromium over CDP against a same-origin mock API serving the production edge CSP (harness outside
+  the repo: `/mnt/sdb4/claude-tmp/fr-boardedit-browser`, `build.sh` typechecks then builds; `run.sh be1|auth`):
+  **58/58** on the production bundle, **58/58** on a development (StrictMode) bundle, **8/8** signed-in reader/writer
+  gating (fake `spec-readers`/`spec-writers` tokens fulfilled over CDP). Covers 375/768/1280 light and dark with the
+  dialog open, focus (Title first, first invalid field, message, new card or "New task" after close), empty submit
+  sends nothing, exact POST body without If-Match, billing hint and 403, edge 403, 422, permission 403 → read-only,
+  Escape/discard, lost answer after commit (found, one POST) and before (not found, "Create again"), project page,
+  no web storage, no CSP reports.
+- **Implementer, test-engineer and documentation roles:** done by feature-runner (UI-only; every gate reviewed code,
+  tests and README). reviewer, security and ui-reviewer ran concurrently. No storage change: no data-reviewer or
+  reliability-reviewer.
+- **Gates:**
+  - **security:** APPROVE on `e715a05` (P2s: reconcile could false-match → fixed; server idempotency key →
+    follow-up); APPROVE on `934a65a` (P2: no length cap on `q` → follow-up).
+  - **reviewer:** CHANGES-REQUESTED on `e715a05`: P1 StrictMode `mounted` ref left the dialog stuck on "Creating…" in
+    dev; P1 focus went to `<body>` after a create (the button was focused while the modal made the page inert); P2s
+    (billing-message drift test, non-JSON 2xx, reconcile ignoring a full page, `before` missing tasks this page
+    created, form not reset on board change). All fixed in `934a65a`. CHANGES-REQUESTED on `934a65a`: P1 the drift
+    test imported `node:fs`, which the UI has no types for, so `tsc`/`npm run build`/CI failed (the feature-runner had
+    reported "tsc clean" without re-running it; the harness build skipped tsc, and now runs it); P2 a backslash in
+    `q` is a LIKE escape on Postgres. Both fixed in the final commit (`?raw` import; backslash → "can't tell").
+  - **ui-reviewer:** CHANGES-REQUESTED on `e715a05`: P1 a non-JSON 2xx read "Nothing was created"; the harness dist
+    predated the commit; copy table ("Created in Created" → "<display_id> created in the Created column: <title>.",
+    the unknown-outcome strings, billing, edge); P2s (double "required", no announcement while saving, IME Escape,
+    epic select clipped, footer billing note). All applied in `934a65a`; APPROVE on `934a65a` with P2s (tighter
+    "can't tell" copy; no "Create again" when it can't tell), both applied in the final commit. Not taken (filed as
+    follow-ups): one shared primary-button style, backdrop/shadow tokens, 401 re-sign-in that keeps the draft.
+  - Final re-verification of the last commit by all three gates is recorded in the task's completion note.
+- **Consumer surface:** `ui/README.md`, section "### Boards view" (existing): added the paragraph "New task
+  (BOARDUI-11). A writer gets a "New task" button in the header…" with its five bullets, after the read-only
+  paragraph. Section "### Project detail view" (existing): added the bullet "**New task** (BOARDUI-11): a writer gets
+  a "New task" button in the header…".
+- **Follow-ups (spec-keeper):** server `Idempotency-Key` on task create; length cap on `q`; escape LIKE metacharacters
+  in `q` on Postgres; a machine-readable `code` on the billing 403; `ClientOverrideEditor`'s same StrictMode `mounted`
+  bug (BOARDUI-9); 401 re-sign-in keeping a draft; shared primary-button style and dialog tokens.
+
+## 2026-11-21 — feature-runner: BOARDUI-12 Edit mode in the task modal (806e1c92)
+
+- **Task:** BOARDUI-12 (`806e1c92-1813-416a-bb7e-999672bd425b`): a writer edits title, description, priority, owner,
+  component and epic in the task modal (Boards view and project page), PATCH with `If-Match`. UI only; no server
+  change. Branch `agent/boardui-12-task-edit-mode-806e1c92`, worktree `/mnt/sdb4/claude-tmp/worktrees/fr-boardedit2_wt`,
+  **stacked on BOARDUI-11 `0e50153`** (itself on BOARDUI-9 `b31710f`). Not merged or deployed.
+- **Files:** new `ui/src/components/TaskEditPanel.tsx`/`.css`, `ui/src/lib/taskEdit.ts`/`.test.ts`; changed
+  `TaskDetailModal.tsx`/`.css`/`.test.tsx` (Edit, edit mode), `TaskFormFields.tsx` (edit-mode Epic hint),
+  `ui/src/lib/taskForm.ts` (owner 422 mapping, edit 404 copy), `BoardsPage.tsx`, `ProjectDetailPage.tsx`, `ui/README.md`.
+- **Design points:** Edit → form → "Review changes" (old → new plus consequences) → "Save changes": PATCH of only the
+  changed fields (trimmed comparison) with `If-Match` from the version Edit was pressed on. Never sends `agent` (the
+  ownership guard decides; asserting the holder would bypass it). A 412 or lost answer re-reads and keeps only the
+  user's edits (`rebaseDraft`), so a concurrent change to an untouched field is never undone. An epic move that changes
+  the effective client says so (and that billing is needed) before Save. Setting an owner says it locks other writers
+  out until done; an unknown owner name gets a spelling check. Sprint hook named (`sprint_key`) in `taskEdit.ts`.
+- **Tests:** in `ui/`, vitest 42 files, **824 passed**; `npm run typecheck` clean; `npm run build` OK. Browser (harness
+  `/mnt/sdb4/claude-tmp/fr-boardedit-browser`, BE-2 dists `-be2`): `run.sh be2` **46/46** on the production bundle and
+  **46/46** on the StrictMode development bundle; on the same build `run.sh be1` 58/58 and `run.sh auth` **9/9**
+  (signed-in writer sees Edit, reader does not). The harness caught one real bug before review: after a 412 the
+  original draft sent a concurrently changed description back as its old value (fixed by `rebaseDraft`). Not driven in
+  the browser: losing write access elsewhere on the page while the editor is open (nothing else on the page can 403
+  while the modal is up in the mock); the code path is the `withdrawn` prop.
+- **Implementer, test-engineer and documentation roles:** done by feature-runner (UI-only). reviewer, security and
+  ui-reviewer ran concurrently. No storage change: no data-reviewer or reliability-reviewer.
+- **Gates (on `6e3f1dc`):** reviewer APPROVE (P2s: trimmed comparison in `buildPatch`; owner 422 not marked; board
+  card stale after a recovered save; take-over copy wrong on the project page; edit 404 copy; all fixed in the final
+  commit). security APPROVE (P2s: read-only state when the page withdraws `edit`; trimmed comparison; both fixed).
+  ui-reviewer CHANGES-REQUESTED: P1 the 412 copy claimed a reload that failed; P1 owner assignment locks out
+  non-managers without saying so; P1 free-text owner needs suggestions and a spelling check, hint for people too; P1
+  held note wrong on the project page; P1 same-length description edits read "N → N characters"; plus a copy table
+  (empty-value labels, billing-false wording, epic hint only when the epic changes, stale "Changes saved.", review
+  group described by its list). All applied in the final commit. Not taken: dropping `role="alert"` on the focused
+  message (kept consistent with BOARDUI-9/11, which the same gate approved) and disabling Review after a 409 (a
+  manager can still save).
+- **Re-verification of `427d459`:** security APPROVE and ui-reviewer APPROVE, each with P2s (the owner spelling check
+  could be false on a filtered or capped list → "No loaded task is owned by …"; the reconcile copy overclaimed "nothing
+  was saved" → "not on the task yet"; the `withdrawn` effect skipped a save in flight → it now re-runs on every phase
+  change). reviewer CHANGES-REQUESTED: P1 the BOARDUI-12 README rewrite had silently deleted BOARDUI-9's "Clients on the
+  board" section (a slice that ran to the next heading); restored verbatim from `6e3f1dc`, and the README diff against
+  `6e3f1dc` now touches only BOARDUI-12 text. All of these, plus an owner-422 unit test, are in the final commit. Final
+  re-verification by all three gates is recorded in the task's completion note.
+- **Consumer surface:** `ui/README.md`, section "### Boards view" (existing): added the paragraph "Edit a task
+  (BOARDUI-12). The same writer gets "Edit" beside Close in the task modal…" with its five bullets, after "New task
+  (BOARDUI-11)". Section "### Project detail view" (existing): added the bullet "**Edit** (BOARDUI-12): a writer gets
+  "Edit" in the task modal…".
+
+## 2026-11-21 — feature-runner: BOARDUI-13 New epic and epic editing (808632cd)
+
+- **Task:** BOARDUI-13 (`808632cd-3f37-40ce-8c90-43920da07ad2`): "New epic" and epic editing (title, TL;DR,
+  description) on the project page. UI only; no server change. Branch `agent/boardui-13-epic-editing-808632cd`, worktree
+  `/mnt/sdb4/claude-tmp/worktrees/fr-boardedit3_wt`, **stacked on BOARDUI-12**. Not merged or deployed.
+- **Files:** new `ui/src/components/EpicFormDialog.tsx`, `ui/src/lib/epicForm.ts`/`.test.ts`,
+  `ui/src/lib/epicWriteFailure.ts`, `ui/src/api/epicsWrite.ts`/`.test.ts`; changed `ui/src/pages/ProjectDetailPage.tsx`/
+  `.css`/`.test.tsx`, `ui/README.md`, `DECISIONS.md`.
+- **Design points:** epics have no version and ignore `If-Match`: Save re-reads the epic and writes nothing when a
+  field it would write moved (`EpicStaleError`), then PATCHes only the changed fields; the form reloads keeping only
+  the user's edits. The residual race is named in `DECISIONS.md` 2026-11-21 (BOARDUI-13) and `ui/README.md`; task
+  `3f354e2a` (server-side precondition) only covered epic/project `client_id`, so spec-keeper added a note that it must
+  cover every epic PATCH field. TL;DR = the description's first paragraph (no API field); the form previews the card.
+  New-epic key rule `^[A-Z][A-Z0-9_-]{0,31}$` (all 25 real keys match) is UI-only; server validation is a follow-up.
+- **Tests:** in `ui/`, vitest 44 files, **842 passed**; `npm run typecheck` clean; `npm run build` OK. Browser (harness
+  `/mnt/sdb4/claude-tmp/fr-boardedit-browser`, BE-3 dists `-be3`, runs sequential with a per-run Chrome port): `run.sh
+  be3` **30/30** on the production and **30/30** on the StrictMode development bundle; on the same build be1 58/58 and
+  be2 46/46 (both bundles) and auth 9/9. Covers 375/768/1280 light and dark with each dialog open, the New epic and Edit
+  buttons, key upper-casing and an existing key refused before sending, the exact POST body (joined description, no
+  If-Match), the card in Backlog with focus on its Edit, a server 409 marking the Key, edit field split, "Nothing has
+  changed yet.", the review naming the race, Save = GET then PATCH of only the title without If-Match, a stale epic
+  refused with no PATCH and edits kept, the edge 403 copy, and a permission 403 making the page read-only.
+- **Implementer, test-engineer and documentation roles:** done by feature-runner (UI-only). reviewer, security and
+  ui-reviewer ran concurrently. No storage change: no data-reviewer or reliability-reviewer.
+- **Consumer surface:** `ui/README.md`, section "### Project detail view" (existing): added the bullet "**New epic and
+  Edit epic** (BOARDUI-13): a writer gets "New epic" in the Epics header and "Edit" on each epic card…", which names
+  the residual race and points to `DECISIONS.md` 2026-11-21 (BOARDUI-13) and task `3f354e2a`.
+- **Gates (on `ac00508`):** security APPROVE (P2s: `getEpic` lacks the dot-segment guard, unreachable here; key and
+  length rules UI-only, follow-up d715bae6; the race remains, 3f354e2a). reviewer APPROVE (P2s: Details compared with
+  `trim()` hid indentation-only edits → `trimEnd`, leading indentation now kept; a failed re-read was worded "may have
+  been saved" → `EpicCheckError`, "nothing was saved"; a no-op replace; an "or saw" doc comment; all fixed).
+  ui-reviewer CHANGES-REQUESTED: P1 after a stale refusal the other writer's text was never shown, so Save overwrote
+  it blind → "Now saved: …" under each field both edited (`conflictingFields`), tied to the field; P1 the stale message
+  named "description", a field the form lacks → names title / TL;DR / details (`movedParts`); P1 the race line was
+  jargon and overclaimed → "Save checks the epic first… Two saves at the same moment can still overwrite each other.";
+  P2s taken: preview in TL;DR's `aria-describedby`, Escape from the discard prompt returns to Key on create, Key
+  caret kept while upper-casing, `aria-required` dropped, "New epic" pinned beside the heading, a 2.75rem Edit on
+  coarse pointers, a lost create recognised by key + title, the copy table. All in the final commit; browser flow now
+  35/35 on both bundles. The same blind-overwrite shape exists for a task description after a BOARDUI-12 412 (review
+  shows character counts): filed as a follow-up rather than reopening the approved BOARDUI-12. Final re-verification
+  by all three gates is recorded in the task's completion note.
+
+## 2026-11-21 — feature-runner: BOARDUI-14 Move a task to another epic, and reorder cards in a column (97a72308)
+
+- **Task:** BOARDUI-14 (`97a72308-db61-4238-b0d4-7297d5e93fe3`): move a task to another epic by dragging it onto an
+  epic card or with a "Move to epic…" action (`PATCH {epic_key}`), and reorder cards within a column (`PATCH
+  {position}`), each with keyboard and mobile alternatives. UI only; no server change. Branch
+  `agent/boardui-14-epic-move-reorder-97a72308`, worktree `/mnt/sdb4/claude-tmp/worktrees/fr-boardedit4_wt`, **stacked on
+  BOARDUI-13**. Not merged or deployed.
+- **Files:** new `ui/src/components/MoveToEpicDialog.tsx`/`.test.tsx`, `ui/src/lib/boardOrder.ts`/`.test.ts`; changed
+  `ui/src/components/StatusBoard.tsx` (card-level drop handlers, additive), `ui/src/components/Card.tsx` (optional drag
+  handlers, additive), `ui/src/pages/BoardsPage.tsx`/`.css`/`.test.tsx` (menu items, reorder, same-column drop, the
+  dialog), `ui/src/pages/ProjectDetailPage.tsx`/`.css`/`.test.tsx` (draggable status cards, epic cards and "No epic" as
+  drop targets, a "Move to epic…" button per card), `ui/README.md`, `DECISIONS.md`.
+- **Design points:** keyboard and touch use the card's existing "Move to…" menu, extended with "Up/Down in this column"
+  and "Another epic…" (Boards view), and a "Move to epic…" button on each card of the project page's epic board. A
+  reorder writes one task, never a column renumber, and lands at the near edge of a run of equal positions, announcing
+  the real resulting place (`DECISIONS.md` 2026-11-21 BOARDUI-14). A drop on an epic card never writes by itself: it
+  opens the confirmation, which states the client change and the billing requirement (decision cb325a28).
+- **Tests:** in `ui/`, vitest 46 files, **860 passed**; `npm run typecheck` clean; `npm run build` OK. Browser (harness
+  `/mnt/sdb4/claude-tmp/fr-boardedit-browser`, BE-4 dists `-be4`, sequential runs, per-run Chrome port): on the
+  reviewed commit `36cfa5f` be4 **37/37** production and **37/37** StrictMode, be3 35/35, be2 46/46 and be1 58/58 on
+  both bundles, auth 9/9. The final commit's numbers are in the task's completion note (flow-be4 grew to cover the
+  gate fixes: own epic not a target, "No epic" always shown, menu rules, focus to the card's toggle, project-page
+  dialog shots).
+- **Implementer, test-engineer and documentation roles:** done by feature-runner (UI-only). reviewer, security and
+  ui-reviewer ran concurrently. No storage change: no data-reviewer or reliability-reviewer.
+- **Gates (on `36cfa5f`):** reviewer APPROVE (fuzzed `planReorder` over 1,500 columns; P2s: announce when no position
+  fits → "no room to move it there"; the "No epic" drag-leave flicker; a stray BOARDUI-13 log line re-added by a stash
+  merge → removed; a `planReorder` comment; all fixed). security APPROVE (P2s: the flicker, fixed; an unbounded float
+  `position` is server-side → follow-up). ui-reviewer CHANGES-REQUESTED: P1 the 412 reorder copy said "edit again" →
+  worded by kind ("T-2 changed elsewhere. Its place was not changed. The board has been reloaded.", "T-2 is held by
+  agent-7. Only they or a project manager can reorder it…"); P1 a drop on the task's own epic was accepted but only
+  announced → the own epic (or "No epic" for a task without one) is no longer a target. P2s taken: full-width menu
+  rules, focus back on the card's "Move to…" after a reorder and after Cancel, "No epic" always shown to a writer,
+  focus to "No epic" when that is the destination, the select reset after a reload, spacing, project-page shots, the
+  copy table (incl. the shared billing line "so the server will refuse this"). Not taken: renaming "Move to…" to
+  "Move…" (BOARDUI-7's established control, named across its docs and tests); drag-to-last (Down covers it).
+- **Re-verification of `e806ae5`:** security APPROVE. reviewer and ui-reviewer both CHANGES-REQUESTED on the same
+  defect this round introduced: a drop on the card just below the dragged one is a no-op (`planReorder` returns null),
+  but the new "no room" branch announced "no room to move it there". Fixed: a silent return when the card would not
+  move, and that card is no longer offered as a drop target (no bar, no preventDefault); flow-be4 checks it. Also: the
+  `planReorder` comment now says `to` is the final index; the focus guard (`focusIsOnCardOrNowhere`) is back before
+  returning focus to the toggle; the 412 copy reads "Reloading the board." (it is announced before the reload ends).
+  flow-be4 47/47 on both bundles. Final re-verification by all three gates is recorded in the task's completion note.
+- **Consumer surface:** `ui/README.md`, section "### Boards view" (existing): added the paragraph "Order and epic
+  (BOARDUI-14). A writer's card menu ("Move to…") also offers…" with three bullets, before "Clients on the board".
+  Section "### Project detail view" (existing): added the bullet "**Move to epic** (BOARDUI-14): with an epic selected,
+  a writer can drag a task card…".
+
+## 2026-11-21 — feature-runner — TELEM-1: agent-run v1 recorded as the decided telemetry contract (b8024dfd)
+
+- **Task.** TELEM-1 `b8024dfd-ad51-4a60-b027-89292399f4e1`: record the agreed ingestion contract and answer O-T1 to O-T5.
+  The human chose H-P5 (a) on 2026-11-21, so the contract is agent-run v1 (`CC_PLUGIN_DEEPDIVE.md` §5, branch
+  `docs/cc-plugin-deepdive` @ `d2300e7`). spec-keeper took the blocked task with a PATCH to `in_progress`, owner
+  `feature-runner`.
+- **Change.** Docs only: a new `DECISIONS.md` entry, "2026-11-21 — TELEM-1: the telemetry ingestion contract is
+  agent-run v1". The task asked for no code. The deep-dive is not on `main`, so this entry is the record a consumer
+  reads.
+- **Branch and commit.** Branch `agent/telem-1-contract-b8024dfd`, one commit. The commit was amended through four gate
+  rounds and is not pushed.
+- **I disagreed with the brief, and said so.** The orchestrator's brief put the opt-in prompt text inside TELEM-2: the
+  per-project setting, the server redaction, and the 90-day blob. architecture-reviewer recommended against that.
+  reviewer, security and data-reviewer each found the blob rules unsettled. The reasons:
+  - CCPLUGIN-4's shared redaction rules do not exist yet;
+  - two implementations of one security rule set is a defect;
+  - the security sign-off belongs where the decoding happens.
+
+  The contract therefore gives the blob to CCPLUGIN-11 (`d31c6020`), with security's decode rules and storage
+  conditions written down as its acceptance. TELEM-2 accepts `prompt.body_gz_b64` and discards it (`prompt_stored:
+  false`).
+- **Gates.** Six gates were spawned concurrently: reviewer, security, data-reviewer, reliability-reviewer,
+  performance-reviewer and architecture-reviewer (the last is listed on the task).
+  - Round 1 (509e34e): all six CHANGES-REQUESTED.
+  - Round 2 (8512178, 970198e, f624dee): fixes verified. New findings on the RUNIDX# pointer and the GSI2 open
+    marker, from data-reviewer and reliability-reviewer, were fixed with an update-first write.
+  - Final edits: d5556fa, then 6e6f55b after the reviewer found an inverted seq comparison in d5556fa.
+  - Every gate re-verified the final DECISIONS.md text at 6e6f55b. All six APPROVED.
+  - Non-blocking nits left as recorded, not edited:
+    - data-reviewer: a pointer-only cancellation of a reopen is "503" in one paragraph and "back to step 1" in
+      another. Both end in a retryable 503.
+    - reliability-reviewer: a run with a missing pointer, reachable only by manual repair, is not covered by
+      reconciliation.
+    - performance-reviewer: the reopen transaction (about 9 WCU) and the worst case under the loop bound (about
+      60 WCU) are not priced in the text.
+- **Session note.** The session-wide limit of 20 concurrent subagents, shared with other lanes, delayed several
+  re-verifies. No gate was skipped.
+- **Follow-ups filed (spec-keeper, epic TELEM):**
+  - `9e76b046`: DECISION, positive agent marker (blocked, for a human);
+  - `45429d8a`: DECISION, whether runs block a project delete (blocked, for a human);
+  - `11847dc6`: copy_backend must carry agent runs or count them as skipped;
+  - `aa548e98`: API Gateway route throttle on the agent-runs routes;
+  - `380c033c`: bounded botocore retry config on the DynamoDB client. This is a hard deploy prerequisite of TELEM-2.
+- **Consumer surface.**
+  - `DECISIONS.md`: new entry, "2026-11-21 — TELEM-1 …".
+  - The task itself: a note recording the contract, posted by spec-keeper.
+  - The HTTP surface ships in TELEM-2, and its `AGENTS_API.md` recipe is recorded there.
+- **Verify.** Docs only, no test run. `scripts/worktree_preflight.sh` exits 0 and the redaction guard is CLEAN.
+
+## 2026-11-21 — feature-runner — TELEM-2: agent-run v1 ingestion endpoint and storage on both backends (98603ad7)
+
+- **Task.** TELEM-2 `98603ad7-ea73-4340-a357-e26f5b39bb06`: build the write half of the agent-run v1 contract
+  (DECISIONS.md, TELEM-1). Branch `agent/telem-2-agent-runs-98603ad7`, stacked on TELEM-1.
+- **Reserved.** Namespace `migration`, value **13**, from `POST /reservations`, so the alembic revision is
+  `o13agentruns` (`down_revision n9deletedtasks`). Values 10 to 12 belong to other lanes (`o10notevisibility` on
+  access-7 and `o11milestones` on sprint-2; 12 is unseen). The integrator chains the heads at merge.
+- **Surface.**
+  - Routes: `POST /api/v1/projects/{slug}/agent-runs` and `POST /api/v1/projects/{slug}/agent-runs/batch`. Agents
+    only, through `helpers.require_agent_writer`.
+  - The 409 `code=run_frozen` comes from the new `RunFrozen` error.
+  - Schemas: `AgentRunIn` and its nested schemas, `AgentRunBatchIn`/`Out`, `AgentRunWriteOut`.
+  - Postgres table `agent_runs`.
+  - DynamoDB items `RUN#<run_id>` and the `RUNIDX#<run_id>` pointer, which carries GSI1 `RUNTASK`, GSI4 `FEED#RUN`
+    and the sparse GSI2 `RUNOPEN`.
+  - Storage methods: `agent_run_scope`, `upsert_agent_run`, `get_agent_run`.
+- **Deliberately not in this task.**
+  - The read routes, which are CCPLUGIN-12/13.
+  - The prompt blob, the opt-in and the server redaction, which are CCPLUGIN-11 (see the TELEM-1 entry for why this
+    disagrees with the brief). `body_gz_b64` is validated and discarded.
+- **Deploy prerequisite.** `380c033c`, the bounded botocore retry config. performance-reviewer made it a hard
+  prerequisite.
+- **Tests.**
+  - The full suite ran on `aba09ca` (`f725437` plus `main@082c22f` merged in), one backend per container, with its
+    own Postgres database and its own DynamoDB Local (`-inMemory -sharedDb`, 127.0.0.1:8731). `/tmp` was an exec
+    tmpfs, `.git` was mounted read-only, and containers ran with `--rm`.
+    - `TEST_BACKENDS=postgres`: **2356 passed, 212 skipped, 0 failed**.
+    - `TEST_BACKENDS=dynamodb`: **2432 passed, 136 skipped, 0 failed**.
+  - New file `tests/test_agent_runs.py`: 106 passed and 1 skipped across both backends. Migration o13 was proved up,
+    down and up on a fresh Postgres, with fillfactor 80 and five indexes.
+  - **One miss to own.** The first gate round approved `edf3fa0` while the money-isolation tripwire in
+    `tests/test_money_isolation.py` was red for the new blueprint and its input fields. Only the full suite caught
+    it. `f725437` classifies `telemetry` as non-money and allow-lists the four `AgentRunIn` inputs; reviewer and
+    security re-verified that change.
+- **Gates.** reviewer, security, data-reviewer, reliability-reviewer and performance-reviewer ran concurrently;
+  test-engineer could not get a slot under the session-wide limit of 20 subagents.
+  - On `5e0eed7`:
+    - reviewer: CHANGES-REQUESTED. The batch deadline was checked only per run, a Postgres error logged bound
+      parameters, a BotoCoreError leaked, and the batch echoed a non-UUID run_id.
+    - security: APPROVED, with P2s.
+    - data-reviewer: APPROVED, after re-running the tree.
+    - reliability-reviewer: CHANGES-REQUESTED. A year-9999 timestamp gave a 500 that poisons a spool.
+    - performance-reviewer: CHANGES-REQUESTED. Deadline gaps, a redundant read, and non-HOT Postgres updates.
+  - On `edf3fa0`: all five APPROVED.
+  - On `f725437` (the money-isolation test change only): reviewer and security APPROVED.
+- **Recorded, not fixed.** These are follow-ups:
+  - `67d7380c`: the duplicate project META read;
+  - `ecb08e58`: an alarm on batch outcomes;
+  - `a5353777`: the chunked-body read cap;
+  - `2e502e0a`: alembic and read-view parity tests;
+  - `b50c826c`: Postgres driver faults, the no-ALL_OLD test, and DynamoDB error codes in logs.
+
+  Also filed during TELEM-1: `9e76b046`, `45429d8a`, `11847dc6`, `aa548e98`, and `380c033c` (a **deploy
+  prerequisite**).
+- **Consumer surface.**
+  - `AGENTS_API.md`, the pre-existing "## The workflow → API mapping" table: added the row "Report your run's
+    telemetry (duration, tokens, errors) | `POST /projects/{slug}/agent-runs` (or `/agent-runs/batch`)".
+  - `AGENTS_API.md`, under the pre-existing "## Keep a claimed task's lease alive (heartbeat)": added the subsection
+    "### Report agent-run telemetry (agent-run v1)".
+  - `README.md`, the pre-existing "## What's included": added the bullet "Agent-run telemetry (`POST
+    /projects/{slug}/agent-runs`, `/agent-runs/batch`)".
+
+## 2026-11-21 — feature-runner — TELEM-3: model price table, run pricing and the agent-run reaper (22b3d6ce)
+
+- **Task.** TELEM-3 `22b3d6ce-45a8-43d3-9b7d-79c56208d559`: "Effective-dated model prices price tokens in minor
+  units; unfinished runs are closed after a TTL with source reaped." The brief adds H-P4 server pricing: cost is money
+  (`x-money`), kept out of idempotency bodies and gated on billing.
+  - Branch `agent/telem-3-model-prices-22b3d6ce`, stacked on TELEM-2 at `aba09ca`, which merged `main@082c22f`.
+    TELEM-2 must land first.
+- **Reserved.** Namespace `migration`, value **15**, from `POST /reservations`, giving revision `o15modelprices`
+  (`down_revision o13agentruns`). Value 14 belongs to another lane, which must re-chain when it lands.
+- **Surface.**
+  - Route: `GET /api/v1/projects/{slug}/model-prices`, billing only through `guard_money_blueprint`. Paged with
+    `price_class`/`limit`/`offset`. `currency`, `per_mtok_minor` and `per_request_minor` are `x-money` on
+    `ModelPriceOut`.
+  - No write route: CLI `flask model-prices-add FILE --by NAME`, plus `flask reap-agent-runs [SLUG] [--ttl-hours 12]
+    [--limit 500]`.
+  - Shared code: `app/storage/model_prices.py` and `billing.price_agent_run`.
+  - Storage methods `create_model_price`, `list_model_prices`, `model_price_at` and `reap_agent_runs` on both
+    backends: Postgres table `model_prices`; DynamoDB `PK=PRICES, SK=MPRICE#…`.
+  - Decision recorded: `DECISIONS.md`, "2026-11-21 — TELEM-3 …".
+- **Tests.**
+  - The full suite ran on `5f05673`, one backend per container, with its own Postgres database and its own DynamoDB
+    Local (`-inMemory -sharedDb`, 127.0.0.1:8731). `/tmp` was an exec tmpfs, `.git` was mounted read-only, and
+    containers ran with `--rm`.
+    - `TEST_BACKENDS=postgres`: **2377 passed, 214 skipped, 0 failed**.
+    - `TEST_BACKENDS=dynamodb`: **2455 passed, 136 skipped, 0 failed**.
+  - New file `tests/test_run_pricing.py`: 33 passed and 2 skipped across both backends. The skips are a
+    DynamoDB-only reconciliation test and a throttle test.
+- **Gates.** reviewer, security, data-reviewer, reliability-reviewer and performance-reviewer ran concurrently.
+  - On `dc329f4`:
+    - reviewer, security and performance-reviewer: APPROVED, with P2s.
+    - data-reviewer: CHANGES-REQUESTED. P1: the two backends picked different runs when `--limit` stopped a sweep.
+      Also a vacuous Postgres race test.
+    - reliability-reviewer: CHANGES-REQUESTED. A throttled DynamoDB close was swallowed as "a racer won", so the
+      CLI exited 0. Also the non-atomic `model-prices-add` was undocumented.
+  - On `5f05673`: all five APPROVED.
+    - Postgres candidates are now in `(last_received_at, run_id)` order on both backends.
+    - A throttled close is now a 503.
+    - The race test is now a real SKIP LOCKED test.
+    - Postgres status filters are now literals. performance-reviewer measured the partial index used under a forced
+      generic plan: 43.7 ms against 220 ms before.
+  - Nits left as recorded:
+    - the `reap_agent_runs` docstring still says "in run-id order";
+    - an empty cancellation-reason list fails closed, and that deserves a comment.
+- **Follow-ups.**
+  - `1fc6bd4e`: bound the reaper's DynamoDB reads by `--limit`, schedule the reaper, add a deadline.
+  - A PriceBook note on CCPLUGIN-13 (`a46566c4`): bulk pricing must load the price table once.
+  - `copy_backend` notes on `11847dc6`.
+- **Consumer surface.**
+  - `AGENTS_API.md`, under the pre-existing "### Rates (billing only)": added "#### Model prices (billing only,
+    read-only)".
+  - `AGENTS_API.md`, under the pre-existing "### Report agent-run telemetry (agent-run v1)": added the bullet "**The
+    reaper.** …".
+  - `README.md`, the pre-existing "## What's included": added the bullet "**Agent-run reaper and model prices**
+    (TELEM-3)". The CLI is also listed in the table row "App factory + CLI".
+## 2026-11-21 — feature-runner (CLIENT reliability lane): f59957e9 (+9b93739f, 6c656fed, 6454bb46), b55d1498, 8c8c563d, a42fe447
+
+Four stacked branches, one task each, base `main` @ `6ff4a9f` (main @ `56671cf` merged into the first branch when the
+preflight required it; merge, not rebase). Code only: not merged, not deployed. Worktrees under
+`/mnt/sdb4/claude-tmp/worktrees/client-rel-wt{,2,3,4}`.
+
+- **f59957e9** — `agent/client-delete-fence-f59957e9`, commits `3caaf50` → merge `3f9f94b` (main @ `56671cf`) → `6d055ce` → `36c9382` → `7bd463c` (test-only fix found by the full suite; reviewer APPROVE) → merge `78175e7` (main @ `082c22f`, ACCESS-6; clean).
+  DynamoDB `delete_project` marks META `deleting` (pinned to `public_id`) before deleting anything; every
+  transactional child write (`_send_txn` → `_guard_actions`, `_put`, keyless and keyed lock acquire, import chunks of 99)
+  carries a META ConditionCheck, so a write racing the delete is 404 and leaves nothing (9b93739f, 6c656fed, 6454bb46
+  folded in). Counters are created only by a guarded Put. Jira write-back no longer upserts. `deleting_begun` lets a
+  refused delete take its marker back. Timer closes (exact shapes) are exempt. Gates over four rounds: reviewer,
+  security, data-reviewer, reliability-reviewer, performance-reviewer — all APPROVE on the final edit (data-reviewer and
+  reviewer on `36c9382`, the others on `6d055ce`; security read `36c9382` too).
+- **b55d1498** — `agent/client-delete-stream-b55d1498`, commit `b74b9ab` (gated as `d4b8a81`; moved onto `78175e7` unchanged). Page-by-page per-group
+  read-and-delete; the bulk group reads only the gaps between the other groups' prefixes (round-1 P1 from security,
+  data-reviewer, reliability, performance); bounded UnprocessedItems re-sends with backoff and a META re-read after each;
+  sentinels per batch; one `delete_project_event` JSON line per call. All five gates APPROVE (round 2) on `d4b8a81`, same content as `b74b9ab`.
+- **8c8c563d** — `agent/client-boto-timeouts-8c8c563d`, commit `5c352f8` (gated as `022c788`; same content). botocore `Config(connect 2 s,
+  read 5 s, standard retries, total_max_attempts 3)` on the adapter's client and resource. All five gates APPROVE (reviewer after its DECISIONS re-verify). Also covers TELEM's `380c033c` (marked superseded by 8c8c563d).
+- **a42fe447** — `agent/client-keys-note-a42fe447`, commit `10cb7f5` (gated as `a27dc34`; same content). keys.py header: items outside
+  `P#<slug>` that name a project and how each is handled; AGENTS_API enrollment sentence corrected (e11815c0).
+  reviewer, security, data-reviewer, reliability-reviewer APPROVE on `a27dc34`. performance-reviewer skipped:
+  comment and doc only, no runtime change.
+- **Tests** (own Postgres + DynamoDB Local `-inMemory -sharedDb` on 127.0.0.1, `/tmp` exec, `.git` read-only, per-run
+  `TEST_DATABASE_URL`, `--rm`, temp under /mnt/sdb4): full suite, both backends: task 1 final `78175e7` **3917 passed, 350 skipped, 0 failed**; stack tip `10cb7f5` (tasks 1-4) **3930 passed, 360 skipped, 0 failed**. Earlier runs found one failure, `test_members_parity::test_dynamo_member_write_errors_are_backend_unavailable[dynamodb]` (its mock no longer reached the guarded `_put`), fixed in `7bd463c`. Tasks 2 and 3 have no separate full run; their code is inside the tip run, plus focused runs (task 2: 203 passed / 53 skipped; task 3: config tests plus 156 passed). DynamoDB Local is strongly consistent and serial: the real-AWS TransactionConflict on a shared META ConditionCheck and throttling are tested by injection only.
+- **Consumer surface.** `AGENTS_API.md` → existing paragraph "`DELETE /projects/{slug}` removes the project and
+  everything it owns" (section on projects/epics PATCH and DELETE): added "**A write that races the DELETE leaves nothing
+  behind, on both backends** (f59957e9) ..." and "Repeated attempts make progress: on DynamoDB each call reads ... a page at
+  a time (b55d1498) ... one `{"delete_project_event": ...}` JSON log line"; the c3cd9384 paragraph: "an audited write ...
+  cannot land once a DELETE has started"; import lines "transactions of up to 99 items". `README.md` → existing
+  paragraph "The DynamoDB adapter reads its own settings straight from `os.environ`": added "Its boto3 client uses
+  explicit limits rather than botocore's defaults (8c8c563d) ...". Route docstring `app/blueprints/projects.py`
+  503/403 descriptions; `app/storage/base.py` contract comment.
+- **Follow-ups filed:** 6ed00d1c (pin public_id in the guard), 99bc3a7b (claim-next deadline + real-AWS contention
+  probe), 5f9dea16 (alarms), 3c406e37 (note event in the note transaction), 8ccc3609 (DELETE public_id precondition),
+  41763c46 (show a project is being deleted), e635e961 (explicit META-create flag), 80d126da (import wall-clock budget),
+  a7bfdfe3 (test_import_large margin), 241b9815 (P1 parity: existing epic re-import keeps title/position),
+  affaab31 (timeouts for the other DynamoDB clients), 1b06b6bd (worst-case call time), b5c33119 (delete_task batch 500),
+  2f97740f (client_cascade Postgres flake).
+- **Skipped gate, justified:** performance-reviewer on a42fe447 — a comment and one doc sentence, no runtime change.
+- **Stacking.** Tasks 2-4 were moved (rebased) onto my own task-1 commits after its gate fixes and after the main
+  merge; never rebased onto `main` (the merges carry main in). Merge order: 1 → 2 → 3 → 4.
+
+## 2026-11-21 — feature-runner: ACCESS-8 addendum, main merged in after the commit (bc87961f)
+
+- `main` moved to `082c22f` (ACCESS-6, client-scoped reads, both adapters) after `0929cae`. Per the lane rule it was
+  MERGED in, not rebased: `f11d499`. One conflict, `AGENTS_API.md` (the `spec-clients` auth-table row): kept
+  ACCESS-6's sentence and ACCESS-8's, and dropped the stale "no API adds a user to spec-clients yet". The same merge
+  also corrected the `POST /admin/invites` permission-table row (a role invite needs write plus a human caller).
+- The reviewer checked the merge read-only: APPROVE. Nothing reverted (each side's diff is identical file by file),
+  ACCESS-6 code intact, and no ACCESS-6 interaction with the approve or mint paths needs a change.
+- Full suite on `f11d499`, both backends, own DB and ports: **4028 passed, 333 skipped, 0 failed** (1:34:35). main then moved to `e83930d` (BOARDUI-9: ui/, DECISIONS, AGENT_LOG only) and was merged in too; the Python tree is byte-identical to `f11d499` (`git diff f11d499 HEAD -- app infra tests` is empty), so that run stands.
+
+## 2026-11-21 — feature-runner: ACCESS-10 addendum, stale-base commit and the merges (04dafe32)
+
+- **Process error, stated plainly.** `b1eace2` was committed with the pre-flight piped into `tail`, so the commit ran
+  on `tail`'s exit status while the pre-flight itself reported STALE BASE (main had gained ACCESS-6). Nothing was
+  reverted: the branch then merged the updated ACCESS-8 branch (`e6f420c`), which contains `main@082c22f`. The
+  pre-flight now exits 0, checked by its own exit code. Run the pre-flight bare, never through a pipe.
+- `git diff f11d499 HEAD` touches only `ui/` and `AGENT_LOG.md`. On the first merged tree: tsc 0, vitest 745/745, build OK.
+  The reviewer re-checked the merges: APPROVE.
+- The Python full suite for this tree is ACCESS-8's run on `f11d499` (this branch adds no Python): **4028 passed, 333 skipped, 0 failed**. main later moved to `e83930d` (BOARDUI-9, UI-only) and reached this branch through the ACCESS-8 branch; on that merged tree: tsc 0, vitest 796/796, build OK, headless under the production CSP 18/18 with zero violations.

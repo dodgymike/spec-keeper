@@ -266,3 +266,19 @@ describe("TaskDetailModal client editing (BOARDUI-9)", () => {
     expect(html).not.toContain("Change client");
   });
 });
+
+describe("TaskDetailModal edit mode (BOARDUI-12)", () => {
+  const edit = { save: vi.fn(), billing: null, components: [], owners: [], takeOverHint: "To take it over, use Move to… on its card." };
+
+  it("offers Edit beside Close once the full record is loaded, and only to a writer", () => {
+    const loaded = render({ initialDetail: { status: "ready", value: full }, initialRelations: { status: "ready", value: [] }, edit });
+    expect(loaded).toContain('<button type="button" class="task-detail__close">Edit<span class="sr-only"> task</span></button>');
+    expect(loaded).toContain('<p class="task-detail__edit-status" role="status"></p>');
+    const reader = render({ initialDetail: { status: "ready", value: full }, initialRelations: { status: "ready", value: [] } });
+    expect(reader).not.toContain(">Edit<");
+  });
+
+  it("offers no Edit while only the list row is shown (its version may be older than the record)", () => {
+    expect(render({ edit })).not.toContain(">Edit<");
+  });
+});

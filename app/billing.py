@@ -396,3 +396,31 @@ def to_csv(dumped: dict, group_by: str) -> str:
             line.append(_cell(";".join(r.get("price_flags") or [])))
         w.writerow(line)
     return buf.getvalue()
+
+
+# --------------------------------------------------------------------------- #
+# TELEM-3: pricing an agent run (H-P4 a; DECISIONS.md TELEM-1 "Pricing").
+# --------------------------------------------------------------------------- #
+def price_agent_run(storage, run: dict) -> dict:
+    """Price one stored agent run (``storage.get_agent_run``'s dict) at its fixed
+    ``started_at``, from the effective-dated model price table.
+
+    Read time, never stored on the run: a back-dated price correction reaches
+    existing runs. Exact integer sums, one half-even rounding per currency
+    (``model_prices.price_usage``); a class with no price is UNPRICED, never 0;
+    each currency is its own line, never added to another. The result is MONEY:
+    only a billing-gated schema may serialise it, and never an event, a note or
+    an idempotency replay body.
+
+    Returns ``{"costs": {currency: minor}, "unpriced": [price classes]}``."""
+    from .storage import model_prices as MP
+
+    at = run["started_at"]
+    cache: dict = {}
+
+    def price_at(cls):
+        if cls not in cache:
+            cache[cls] = storage.model_price_at(cls, at)
+        return cache[cls]
+
+    return MP.price_usage(run.get("usage") or {}, price_at)

@@ -520,3 +520,30 @@ describe("BoardsProjectList, more", () => {
     expect(html).toContain('href="/boards/z"');
   });
 });
+
+describe("CardActions order and epic items (BOARDUI-14)", () => {
+  it("adds Up/Down in this column and Another epic… to the Move to… list, only when they apply", () => {
+    const html = renderToStaticMarkup(
+      <CardActions
+        labelId="k"
+        targets={["in_progress"]}
+        busy={false}
+        open
+        onToggle={vi.fn()}
+        onPick={vi.fn()}
+        reorder={{ up: false, down: true, onMove: vi.fn() }}
+        onMoveEpic={vi.fn()}
+      />,
+    );
+    expect(html).not.toContain("Up in this column");
+    expect(html).toContain(">Down in this column</button>");
+    expect(html).toContain(">Another epic…</button>");
+  });
+
+  it("offers the menu for a card with no column moves but a place to reorder", () => {
+    const html = renderToStaticMarkup(
+      <CardActions labelId="k" targets={[]} busy={false} open={false} onToggle={vi.fn()} onPick={vi.fn()} reorder={{ up: true, down: false, onMove: vi.fn() }} />,
+    );
+    expect(html).toContain("Move to…");
+  });
+});

@@ -33,13 +33,25 @@ import type {
   MemberRole,
   Project,
 } from "../api/types";
+import { listProjectClients, type ProjectClient } from "../api/rates";
 import { useAuth } from "../auth/AuthContext";
-import { adminGroup, isAdminUser, writeGroup } from "../auth/session";
+import { adminGroup, isAdminUser, isWriterUser, writeGroup } from "../auth/session";
 import { Badge } from "../components/Badge";
 import { Card } from "../components/Card";
 import { StatChip } from "../components/StatChip";
 import { formatRelativeTime, useLiveRefresh } from "../hooks/useLiveRefresh";
 import { agentsFromUsers, buildAgentCards } from "../lib/agentStats";
+import {
+  INVITE_MAX_TTL_DAYS,
+  emptyInviteForm,
+  inviteAccessLabel,
+  inviteBody,
+  inviteFormProblem,
+  inviteKinds,
+  inviteStage,
+  managedSlugs,
+  type InviteFormState,
+} from "../lib/inviteForm";
 import "./AdminPage.css";
 
 /** Admin data changes rarely; a slower background refresh than the boards. */
@@ -132,7 +144,9 @@ export function AdminPage() {
 
   const [usersState, setUsersState] = useState<UsersState>({ status: "loading" });
 
+  const admin = isAdminUser(user);
   useEffect(() => {
+    if (!admin) return;
     let cancelled = false;
     setUsersState({ status: "loading" });
     listAdminUsers()
@@ -153,9 +167,26 @@ export function AdminPage() {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [reload]);
+  }, [reload, admin]);
 
-  if (!isAdminUser(user)) {
+  if (!admin) {
+    // ACCESS-10: a manager is not an admin but can invite people to the
+    // projects they manage. Any writer sees the form; the server decides.
+    if (isWriterUser(user)) {
+      return (
+        <section className="admin-page">
+          <header className="admin-page__header">
+            <div>
+              <h1 className="admin-page__title">Invite people</h1>
+              <p className="admin-page__subtitle">
+                Invite staff to projects you manage, or a contact at one of your clients.
+              </p>
+            </div>
+          </header>
+          <InvitesPanel reload={reload} onChanged={refresh} isAdmin={false} sub={user?.sub} />
+        </section>
+      );
+    }
     return (
       <section className="admin-page">
         <h1 className="admin-page__title">Admin</h1>
@@ -222,7 +253,7 @@ export function AdminPage() {
       )}
       {tab === "invites" && (
         <div role="tabpanel" id="admin-panel-invites" aria-labelledby="admin-tab-invites">
-          <InvitesPanel reload={reload} onChanged={refresh} />
+          <InvitesPanel reload={reload} onChanged={refresh} isAdmin sub={user?.sub} />
         </div>
       )}
     </section>
@@ -316,8 +347,31 @@ function UserStatusBadge({ user }: { user: Pick<AdminUser, "enabled" | "status">
 // Users panel
 // -------------------------------------------------------------------------
 
+/**
+ * True ONLY for ACCESS-8's refusal of `human: true` for a client contact (409,
+ * "This user is a client contact; do not mark them human..."): the one 409 a
+ * retry without `human` resolves. Other approve 409s also mention client
+ * contacts (a voided grant, "cannot also be a client contact") and must NOT
+ * match: retrying those without `human` would do something else. Exported for
+ * the test.
+ */
+export function isClientContactRefusal(err: unknown): boolean {
+  return (
+    err instanceof ApiError &&
+    err.status === 409 &&
+    /is a client contact; do not mark them human/i.test(err.message)
+  );
+}
+
+/** Shown when that happens; the row then offers the client-contact approve. */
+export function clientContactPrompt(who: string): string {
+  return `${who} signed up with a client invite. Use "Approve as client contact".`;
+}
+
 function UsersPanel({ state, onChanged }: { state: UsersState; onChanged: () => void }) {
   const [pendingOnly, setPendingOnly] = useState(false);
+  // ACCESS-10: the one user whose plain approve the server refused as a client contact.
+  const [clientRetry, setClientRetry] = useState<string | null>(null);
   const { busy, message, run } = useRowAction(onChanged);
 
   if (state.status === "loading") return <PanelSkeleton label="Loading users" />;
@@ -366,7 +420,7 @@ function UsersPanel({ state, onChanged }: { state: UsersState; onChanged: () => 
                     </td>
                     <td className="admin-table__groups">{u.groups.length ? u.groups.join(", ") : "-"}</td>
                     <td className="admin-table__actions">
-                      {u.status === "pending" ? (
+                      {u.status === "pending" && clientRetry !== u.username ? (
                         <button
                           type="button"
                           disabled={isRowBusy}
@@ -375,16 +429,54 @@ function UsersPanel({ state, onChanged }: { state: UsersState; onChanged: () => 
                             // human: true — this panel lists humans only; it is the
                             // dashboard path that adds the spec-humans marker (53e2f746).
                             // Confirmed because the panel's isAgent filter is e-mail-based
-                            // and an agent can rewrite its own e-mail.
+                            // and an agent can rewrite its own e-mail. ACCESS-8 refuses it
+                            // for a client contact (409); that one case is offered below.
                             void run(
                               u.username,
-                              `Approved ${u.username}`,
-                              () => approveUser(u.username, { human: true }),
-                              `Approve ${u.email ?? u.username} as a person? Grants spec-readers and adds spec-humans.`
+                              `Approved ${u.email ?? u.username}`,
+                              async () => {
+                                try {
+                                  await approveUser(u.username, { human: true });
+                                } catch (err) {
+                                  if (isClientContactRefusal(err)) {
+                                    setClientRetry(u.username);
+                                    throw new Error(clientContactPrompt(u.email ?? u.username));
+                                  }
+                                  throw err;
+                                }
+                              },
+                              `Approve ${u.email ?? u.username}? They get the access their invite gives, or spec-readers if it gave none. Adds spec-humans.`
                             )
                           }
                         >
                           Approve
+                        </button>
+                      ) : null}
+                      {u.status === "pending" && clientRetry === u.username ? (
+                        <button
+                          type="button"
+                          disabled={isRowBusy}
+                          aria-label={`Approve ${u.email ?? u.username} as a client contact`}
+                          onClick={() =>
+                            // Offered only after the server said this user is a client
+                            // contact: it gets the client group only, never spec-humans.
+                            void run(
+                              u.username,
+                              `Approved ${u.email ?? u.username} as a client contact`,
+                              async () => {
+                                try {
+                                  await approveUser(u.username, {});
+                                } finally {
+                                  // On failure the row falls back to plain Approve; if the
+                                  // user is still a client contact that re-raises the refusal.
+                                  setClientRetry(null);
+                                }
+                              },
+                              `Approve ${u.email ?? u.username} as a client contact? They see only their client's work.`
+                            )
+                          }
+                        >
+                          Approve as client contact
                         </button>
                       ) : null}
                       {u.enabled ? (
@@ -748,20 +840,298 @@ function formatTokens(n: number): string {
 }
 
 // -------------------------------------------------------------------------
-// Invites panel
+// Invite form (ACCESS-10). Pure render from props so it is SSR-testable; the
+// panel owns the state and the calls.
 // -------------------------------------------------------------------------
 
-function InvitesPanel({ reload, onChanged }: { reload: number; onChanged: () => void }) {
+export type InviteScope =
+  | { status: "loading" }
+  | { status: "error"; message: string }
+  | { status: "ready"; slugs: string[] };
+
+export type InviteClients =
+  | { status: "idle" }
+  | { status: "loading" }
+  | { status: "error"; message: string }
+  | { status: "ready"; clients: ProjectClient[] };
+
+export interface InviteFieldsProps {
+  isAdmin: boolean;
+  form: InviteFormState;
+  scope: InviteScope;
+  clients: InviteClients;
+  busy: boolean;
+  problem: string | null;
+  /** Show `problem` (after a submit attempt), as an alert under the button. */
+  showProblem?: boolean;
+  onChange: (patch: Partial<InviteFormState>) => void;
+  onSubmit: (event: FormEvent) => void;
+}
+
+export function InviteFields({ isAdmin, form, scope, clients, busy, problem, showProblem = false, onChange, onSubmit }: InviteFieldsProps) {
+  const kinds = inviteKinds(isAdmin);
+  const needsProjects = form.kind === "staff" || form.kind === "manager";
+  const slugs = scope.status === "ready" ? scope.slugs : [];
+  return (
+    <form className="admin-invite-mint__form admin-invite-mint__form--stacked" onSubmit={onSubmit} noValidate>
+      <fieldset className="admin-invite-kind">
+        <legend className="admin-field__label">What will they be able to do?</legend>
+        <div className="admin-invite-kind__grid">
+        {kinds.map((k) => (
+          <label
+            key={k.id}
+            className={form.kind === k.id ? "admin-invite-kind__option admin-invite-kind__option--on" : "admin-invite-kind__option"}
+          >
+            <input
+              type="radio"
+              name="invite-kind"
+              value={k.id}
+              checked={form.kind === k.id}
+              onChange={() => onChange({ kind: k.id })}
+            />
+            <span className="admin-invite-kind__text">
+              <span className="admin-invite-kind__label">{k.label}</span>
+              <span className="admin-invite-kind__hint">{k.hint}</span>
+            </span>
+          </label>
+        ))}
+        </div>
+      </fieldset>
+
+      <div className="admin-invite-mint__row">
+        <label className="admin-field">
+          <span className="admin-field__label">
+            {form.kind === "plain" ? "Email (optional; locks the invite to this address)" : "Their email"}
+          </span>
+          <input
+            type="email"
+            className="admin-field__input"
+            value={form.email}
+            onChange={(e) => onChange({ email: e.target.value })}
+            autoComplete="off"
+            required={form.kind !== "plain"}
+          />
+        </label>
+        <label className="admin-field">
+          <span className="admin-field__label">Days to accept</span>
+          <input
+            type="number"
+            min={1}
+            max={INVITE_MAX_TTL_DAYS}
+            className="admin-field__input admin-field__input--short"
+            value={form.ttlDays}
+            onChange={(e) => onChange({ ttlDays: e.target.value })}
+          />
+        </label>
+        {form.kind === "plain" ? (
+          <label className="admin-field admin-field--check">
+            <input type="checkbox" checked={form.approved} onChange={(e) => onChange({ approved: e.target.checked })} />
+            <span className="admin-field__label">Pre-approved (lands in spec-readers)</span>
+          </label>
+        ) : null}
+      </div>
+
+      {needsProjects ? (
+        <fieldset className="admin-invite-projects">
+          <legend className="admin-field__label">
+            {form.kind === "manager" ? "Projects they will manage" : "Projects they will work on"}
+          </legend>
+          {scope.status === "loading" ? (
+            <p className="admin-invite-note">Loading your projects…</p>
+          ) : scope.status === "error" ? (
+            <p className="admin-invite-note admin-invite-note--error" role="alert">{scope.message}</p>
+          ) : slugs.length === 0 ? (
+            <p className="admin-invite-note">
+              {isAdmin ? "There are no projects yet." : "You do not manage any projects."}
+            </p>
+          ) : (
+            <ul className="admin-invite-projects__list">
+              {slugs.map((slug) => (
+                <li key={slug}>
+                  <label className="admin-field admin-field--check">
+                    <input
+                      type="checkbox"
+                      checked={form.projects.includes(slug)}
+                      onChange={(e) =>
+                        onChange({
+                          projects: e.target.checked
+                            ? [...form.projects, slug]
+                            : form.projects.filter((s) => s !== slug),
+                        })
+                      }
+                    />
+                    <span>{slug}</span>
+                  </label>
+                </li>
+              ))}
+            </ul>
+          )}
+        </fieldset>
+      ) : null}
+
+      {form.kind === "client" ? (
+        <div className="admin-invite-mint__row">
+          <label className="admin-field">
+            <span className="admin-field__label">Project the client is on</span>
+            <select
+              className="admin-field__input"
+              value={form.clientProject}
+              onChange={(e) => onChange({ clientProject: e.target.value, clientId: "" })}
+            >
+              <option value="">Choose a project</option>
+              {slugs.map((slug) => (
+                <option key={slug} value={slug}>
+                  {slug}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="admin-field">
+            <span className="admin-field__label">Client</span>
+            <select
+              className="admin-field__input"
+              value={form.clientId}
+              disabled={clients.status !== "ready"}
+              onChange={(e) => onChange({ clientId: e.target.value })}
+            >
+              <option value="">
+                {clients.status === "loading" ? "Loading clients…" : "Choose a client"}
+              </option>
+              {clients.status === "ready"
+                ? clients.clients
+                    .filter((cl) => cl.archived_at === null)
+                    .map((cl) => (
+                      <option key={cl.public_id} value={cl.public_id}>
+                        {cl.name}
+                      </option>
+                    ))
+                : null}
+            </select>
+          </label>
+          {clients.status === "error" ? (
+            <p className="admin-invite-note admin-invite-note--error" role="alert">{clients.message}</p>
+          ) : null}
+          {clients.status === "ready" && clients.clients.every((cl) => cl.archived_at !== null) ? (
+            <p className="admin-invite-note">No clients on this project.</p>
+          ) : null}
+          <p className="admin-invite-note">
+            They see this client&apos;s work on every project the client is on. You need billing access on all
+            of those projects to send this.
+          </p>
+        </div>
+      ) : null}
+
+      {form.kind !== "plain" ? (
+        <p className="admin-invite-note">
+          After they sign up, an admin approves them; their access starts then.
+        </p>
+      ) : null}
+
+      <button
+        type="submit"
+        className="admin-invite-mint__submit"
+        aria-busy={busy}
+        disabled={busy}
+        aria-disabled={problem !== null || undefined}
+        aria-describedby={showProblem && problem ? "invite-problem" : undefined}
+      >
+        Create invite
+      </button>
+      {showProblem && problem ? (
+        <p className="admin-invite-note admin-invite-note--error" id="invite-problem" role="alert">
+          {problem}
+        </p>
+      ) : null}
+    </form>
+  );
+}
+
+// -------------------------------------------------------------------------
+// Invites panel (ACCESS-10): invite staff, managers and client contacts with
+// the access they get when an admin approves them (ACCESS-8). Admins see every
+// kind and the invite list; a manager who is not an admin can invite staff to
+// the projects they manage and contacts of clients on them. The server checks
+// every rule; the form only avoids sending what it would refuse.
+// -------------------------------------------------------------------------
+
+function errorMessage(err: unknown): string {
+  return err instanceof ApiError ? err.message : err instanceof Error ? err.message : String(err);
+}
+
+/** How many members requests a non-admin's project probe sends at once. */
+const SCOPE_PROBE_BATCH = 5;
+
+/** The projects this sender may name: all of them for an admin, managed ones otherwise. */
+function useInviteScope(isAdmin: boolean, sub: string | undefined, reload: number): InviteScope {
+  const [scope, setScope] = useState<InviteScope>({ status: "loading" });
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const projects = await listProjects();
+        const all = projects.map((p) => p.slug).sort();
+        if (isAdmin) {
+          if (!cancelled) setScope({ status: "ready", slugs: all });
+          return;
+        }
+        // A non-admin may list members only where they manage (403 elsewhere),
+        // so ask each project, a few at a time, once per visit (not per refresh).
+        const bySlug: Record<string, Member[] | null> = {};
+        for (let i = 0; i < all.length; i += SCOPE_PROBE_BATCH) {
+          const batch = all.slice(i, i + SCOPE_PROBE_BATCH);
+          const results = await Promise.allSettled(batch.map((slug) => listMembers(slug)));
+          if (cancelled) return;
+          for (let j = 0; j < batch.length; j++) {
+            const r = results[j];
+            if (r.status === "fulfilled") {
+              bySlug[batch[j]] = r.value;
+            } else if (r.reason instanceof ApiError && r.reason.status === 403) {
+              bySlug[batch[j]] = null; // not a manager there
+            } else {
+              // An outage is not "you manage nothing": say what failed.
+              setScope({ status: "error", message: `Could not load your projects: ${errorMessage(r.reason)}` });
+              return;
+            }
+          }
+        }
+        if (!cancelled) setScope({ status: "ready", slugs: managedSlugs(bySlug, sub) });
+      } catch (err) {
+        if (!cancelled) setScope({ status: "error", message: errorMessage(err) });
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // An admin's project list follows refreshes; a non-admin's probe does not
+    // (one members request per project), so it runs once per visit.
+  }, [isAdmin, sub, isAdmin ? reload : 0]);
+  return scope;
+}
+
+function InvitesPanel({
+  reload,
+  onChanged,
+  isAdmin,
+  sub,
+}: {
+  reload: number;
+  onChanged: () => void;
+  isAdmin: boolean;
+  sub: string | undefined;
+}) {
   const [state, setState] = useState<InvitesState>({ status: "loading" });
-  const [email, setEmail] = useState("");
-  const [ttlDays, setTtlDays] = useState("14");
-  const [approved, setApproved] = useState(false);
+  const [form, setForm] = useState<InviteFormState>(() => emptyInviteForm(isAdmin));
+  const [clients, setClients] = useState<InviteClients>({ status: "idle" });
   const [minting, setMinting] = useState(false);
   const [minted, setMinted] = useState<InviteMint | null>(null);
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState("");
+  const [tried, setTried] = useState(false);
+  const scope = useInviteScope(isAdmin, sub, reload);
 
   useEffect(() => {
+    // The invite list is admin-only on the server.
+    if (!isAdmin) return;
     let cancelled = false;
     setState({ status: "loading" });
     listInvites()
@@ -776,27 +1146,47 @@ function InvitesPanel({ reload, onChanged }: { reload: number; onChanged: () => 
     return () => {
       cancelled = true;
     };
-  }, [reload]);
+  }, [reload, isAdmin]);
+
+  useEffect(() => {
+    if (form.kind !== "client" || form.clientProject === "") {
+      setClients({ status: "idle" });
+      return;
+    }
+    let cancelled = false;
+    setClients({ status: "loading" });
+    listProjectClients(form.clientProject)
+      .then((list) => {
+        if (!cancelled) setClients({ status: "ready", clients: list });
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          setClients({ status: "error", message: `Could not load the clients on this project: ${errorMessage(err)}` });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [form.kind, form.clientProject]);
+
+  const problem = inviteFormProblem(form);
 
   async function handleMint(event: FormEvent) {
     event.preventDefault();
-    if (minting) return;
+    setTried(true);
+    if (minting || problem) return;
     setError("");
     setMinted(null);
     setCopied(false);
     setMinting(true);
     try {
-      const ttl = ttlDays.trim() === "" ? undefined : Number(ttlDays);
-      const result = await mintInvite({
-        email: email.trim() || undefined,
-        ttl_days: ttl,
-        approved,
-      });
+      const result = await mintInvite(inviteBody(form));
       setMinted(result);
-      setEmail("");
+      setTried(false);
+      setForm((f) => ({ ...f, email: "" }));
       onChanged();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : err instanceof Error ? err.message : String(err));
+      setError(errorMessage(err));
     } finally {
       setMinting(false);
     }
@@ -819,99 +1209,124 @@ function InvitesPanel({ reload, onChanged }: { reload: number; onChanged: () => 
   return (
     <div className="admin-panel">
       <Card className="admin-invite-mint">
-        <h2 className="admin-invite-mint__title">Mint invite</h2>
-        <form className="admin-invite-mint__form" onSubmit={(e) => void handleMint(e)}>
-          <label className="admin-field">
-            <span className="admin-field__label">Email (optional - pins the invite)</span>
-            <input
-              type="email"
-              className="admin-field__input"
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              autoComplete="off"
-            />
-          </label>
-          <label className="admin-field">
-            <span className="admin-field__label">TTL (days)</span>
-            <input
-              type="number"
-              min={1}
-              max={90}
-              className="admin-field__input"
-              value={ttlDays}
-              onChange={(e) => setTtlDays(e.target.value)}
-            />
-          </label>
-          <label className="admin-field admin-field--check">
-            <input type="checkbox" checked={approved} onChange={(e) => setApproved(e.target.checked)} />
-            <span className="admin-field__label">Pre-approved (lands in spec-readers)</span>
-          </label>
-          <button type="submit" className="admin-invite-mint__submit" aria-busy={minting}>
-            Mint invite
-          </button>
-        </form>
+        <h2 className="admin-invite-mint__title">Invite someone</h2>
+        {!isAdmin && scope.status === "ready" && scope.slugs.length === 0 ? (
+          <p className="admin-invite-note">
+            You do not manage any projects, so you cannot send invites. Ask an admin.
+          </p>
+        ) : (
+          <InviteFields
+            isAdmin={isAdmin}
+            form={form}
+            scope={scope}
+            clients={clients}
+            busy={minting}
+            problem={problem}
+            showProblem={tried}
+            onChange={(patch) => {
+              setError("");
+              setForm((f) => ({ ...f, ...patch }));
+            }}
+            onSubmit={(e) => void handleMint(e)}
+          />
+        )}
         {error ? (
           <p className="admin-page__action-msg admin-page__action-msg--error" role="alert">
             {error}
           </p>
         ) : null}
-        {minted ? (
-          <div className="admin-invite-mint__result" role="status" aria-live="polite">
-            <p className="admin-invite-mint__once">Shown once - copy it now.</p>
-            <p className="admin-invite-mint__code">
-              <span className="admin-invite-mint__code-label">Code</span>
-              <code>{minted.code}</code>
-            </p>
-            <p className="admin-invite-mint__url">
-              <span className="admin-invite-mint__code-label">Join URL</span>
-              <code>{minted.join_url}</code>
-            </p>
-            <button type="button" onClick={() => void copyJoinUrl(minted)}>
-              {copied ? "Copied" : "Copy join URL"}
-            </button>
-          </div>
-        ) : null}
+        {minted ? <InviteCreated minted={minted} copied={copied} onCopy={() => void copyJoinUrl(minted)} /> : null}
       </Card>
 
-      <h2 className="admin-page__section-title">Active invites</h2>
-      {state.status === "loading" ? (
-        <PanelSkeleton label="Loading invites" />
-      ) : state.status === "error" ? (
-        <PanelError message={state.error.message} />
-      ) : sortedInvites.length === 0 ? (
-        <Card>
-          <p>No active invites.</p>
-        </Card>
-      ) : (
-        <div className="admin-table__scroll">
-          <table className="admin-table">
-            <thead>
-              <tr>
-                <th scope="col">Code hash</th>
-                <th scope="col">Status</th>
-                <th scope="col">Expires</th>
-                <th scope="col">Bound</th>
-                <th scope="col">Approved</th>
+      {isAdmin ? (
+        <>
+          <h2 className="admin-page__section-title">Invites</h2>
+          {state.status === "loading" ? (
+            <PanelSkeleton label="Loading invites" />
+          ) : state.status === "error" ? (
+            <PanelError message={state.error.message} />
+          ) : sortedInvites.length === 0 ? (
+            <Card>
+              <p>No open invites. Nobody waiting for approval.</p>
+            </Card>
+          ) : (
+            <InvitesTable invites={sortedInvites} />
+          )}
+        </>
+      ) : null}
+    </div>
+  );
+}
+
+/** The once-only result of a mint. Exported for the SSR test. */
+export function InviteCreated({ minted, copied, onCopy }: { minted: InviteMint; copied: boolean; onCopy: () => void }) {
+  return (
+    <div className="admin-invite-mint__result" role="status" aria-live="polite">
+      <p className="admin-invite-mint__created">Invite created: {inviteAccessLabel(minted)}.</p>
+      <p className="admin-invite-mint__once">
+        Shown once. Copy the link and send it yourself; we do not email it.
+      </p>
+      <p className="admin-invite-mint__url">
+        <span className="admin-invite-mint__code-label">Join link</span>
+        <code>{minted.join_url}</code>
+      </p>
+      <p className="admin-invite-mint__code">
+        <span className="admin-invite-mint__code-label">Code</span>
+        <code>{minted.code}</code>
+      </p>
+      <button type="button" onClick={onCopy}>
+        {copied ? "Copied" : "Copy join link"}
+      </button>
+    </div>
+  );
+}
+
+/** Open invites and redeemed ones waiting for approval. Exported for the SSR test. */
+export function InvitesTable({ invites }: { invites: Invite[] }) {
+  return (
+    <div className="admin-table__scroll">
+      <table className="admin-table">
+        <thead>
+          <tr>
+            <th scope="col">Code hash</th>
+            <th scope="col">Access</th>
+            <th scope="col">Status</th>
+            <th scope="col">Deadline</th>
+            <th scope="col">Who can use it</th>
+          </tr>
+        </thead>
+        <tbody>
+          {invites.map((inv) => {
+            const awaiting = inviteStage(inv) === "awaiting";
+            const deadline = awaiting ? inv.approve_by : inv.expires_at;
+            return (
+              <tr key={inv.code_hash}>
+                <td className="admin-table__hash" title={inv.code_hash}>
+                  {inv.code_hash.slice(0, 12)}
+                </td>
+                <td>{inviteAccessLabel(inv)}</td>
+                <td>
+                  <Badge
+                    label={awaiting ? "Awaiting approval" : "Not used"}
+                    status={awaiting ? "in_progress" : "todo"}
+                  />
+                </td>
+                <td>
+                  {deadline ? (
+                    <>
+                      {awaiting ? "Approve by " : "Use by "}
+                      {new Date(deadline * 1000).toLocaleDateString()}
+                    </>
+                  ) : (
+                    "-"
+                  )}
+                </td>
+                <td>{inv.email_bound ? "Their email only" : "Anyone with the link"}</td>
               </tr>
-            </thead>
-            <tbody>
-              {sortedInvites.map((inv) => (
-                <tr key={inv.code_hash}>
-                  <td className="admin-table__hash" title={inv.code_hash}>
-                    {inv.code_hash.slice(0, 12)}
-                  </td>
-                  <td>
-                    <Badge label={inv.status} status={inv.status === "active" ? "in_progress" : "todo"} />
-                  </td>
-                  <td>{inv.expires_at ? new Date(inv.expires_at * 1000).toLocaleDateString() : "-"}</td>
-                  <td>{inv.email_bound ? "email" : "open"}</td>
-                  <td>{inv.approved ? "yes" : "no"}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
+            );
+          })}
+        </tbody>
+      </table>
     </div>
   );
 }

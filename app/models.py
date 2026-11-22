@@ -1479,3 +1479,120 @@ class JiraProjectConfig(Base):
     )
 
     project: Mapped[Project] = relationship()
+
+
+# --------------------------------------------------------------------------- #
+# TELEM-2: agent-run telemetry (contract "agent-run v1", DECISIONS.md TELEM-1)
+# --------------------------------------------------------------------------- #
+#: The statuses of an agent run. ``running``/``blocked`` are OPEN; the rest are
+#: terminal (``app/storage/agent_runs.py``).
+AGENT_RUN_STATUSES = ("running", "blocked", "completed", "released", "aborted")
+
+
+class AgentRun(Base):
+    """One agent run's cumulative summary: one row per ``(project, run_id)``,
+    REPLACED (never added to) by every applied post with a higher ``seq``.
+
+    A billing record with no TTL. It is the Postgres twin of the DynamoDB item
+    ``PK=P#<slug>, SK=RUN#<run_id>``; the upsert is ONE
+    ``INSERT ... ON CONFLICT (project_id, run_id) DO UPDATE ... WHERE`` whose SET
+    list names only the replaceable fields, so the fields fixed at the first
+    write (``storage.agent_runs.IMMUTABLE``) can never change.
+
+    ``task_public_id`` and ``parent_run_id`` carry NO foreign key: a run may name
+    a task that is missing or later deleted (``task_missing``), and it outlives
+    a deleted task. The project FK cascades: a project delete erases its runs,
+    as the DynamoDB partition sweep does.
+    """
+
+    __tablename__ = "agent_runs"
+    __table_args__ = (
+        UniqueConstraint("project_id", "run_id", name="uq_agent_runs_project_run"),
+        CheckConstraint(
+            "status IN (" + ", ".join(f"'{s}'" for s in AGENT_RUN_STATUSES) + ")",
+            name="ck_agent_runs_status",
+        ),
+        CheckConstraint("source IN ('producer', 'reaped')", name="ck_agent_runs_source"),
+        # A reaped run is always closed: the DynamoDB conditions rely on it, so
+        # the TELEM-3 reaper can never write an open reaped run.
+        CheckConstraint("source <> 'reaped' OR status IN ('completed', 'released', 'aborted')",
+                        name="ck_agent_runs_reaped_closed"),
+        CheckConstraint("seq >= 0", name="ck_agent_runs_seq"),
+        Index("ix_agent_runs_task", "project_id", "task_public_id", "started_at", "run_id"),
+        Index("ix_agent_runs_started", "project_id", "started_at", "run_id"),
+        # Keyed on fixed columns only, so a steady-state post (which changes
+        # last_received_at and the JSON fields, never status) is a HOT update
+        # with no index writes; the reaper filters last_received_at over this
+        # small open set.
+        Index("ix_agent_runs_open", "project_id", "started_at",
+              postgresql_where=sa.text("status IN ('running', 'blocked')")),
+        # fillfactor 80 is set by migration o13 only (room for HOT updates); a
+        # ``create_all`` test database lacks it, which changes speed, not behaviour.
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    project_id: Mapped[int] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"), nullable=False)
+    run_id: Mapped[str] = mapped_column(PGUUID(as_uuid=False), nullable=False)
+    # Fixed at the first write.
+    agent_sub: Mapped[str] = mapped_column(sa.Text, nullable=False)
+    task_public_id: Mapped[str | None] = mapped_column(PGUUID(as_uuid=False))
+    task_missing: Mapped[bool] = mapped_column(sa.Boolean, nullable=False, default=False)
+    parent_run_id: Mapped[str | None] = mapped_column(PGUUID(as_uuid=False))
+    parent_missing: Mapped[bool] = mapped_column(sa.Boolean, nullable=False, default=False)
+    chain_run_id: Mapped[str | None] = mapped_column(PGUUID(as_uuid=False))
+    chain_step: Mapped[str | None] = mapped_column(sa.Text)
+    session_ref: Mapped[str | None] = mapped_column(sa.Text)
+    started_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True), nullable=False)
+    prompt: Mapped[dict | None] = mapped_column(JSONB)
+    first_received_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False)
+    # Replaced by every applied post.
+    seq: Mapped[int] = mapped_column(sa.BigInteger, nullable=False)
+    status: Mapped[str] = mapped_column(sa.Text, nullable=False)
+    source: Mapped[str] = mapped_column(sa.Text, nullable=False, default="producer")
+    agent_label: Mapped[str | None] = mapped_column(sa.Text)
+    binding_source: Mapped[str | None] = mapped_column(sa.Text)
+    producer: Mapped[dict | None] = mapped_column(JSONB)
+    events: Mapped[list | None] = mapped_column(JSONB)
+    ended_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
+    last_activity_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
+    wall_seconds: Mapped[int | None] = mapped_column(sa.BigInteger)
+    active_seconds: Mapped[int | None] = mapped_column(sa.BigInteger)
+    human_wait_seconds: Mapped[int | None] = mapped_column(sa.BigInteger)
+    usage: Mapped[dict | None] = mapped_column(JSONB)
+    human: Mapped[dict | None] = mapped_column(JSONB)
+    errors: Mapped[dict | None] = mapped_column(JSONB)
+    producer_cost: Mapped[dict | None] = mapped_column(JSONB)
+    shared_prompts: Mapped[bool | None] = mapped_column(sa.Boolean)
+    last_received_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False)
+
+
+# --------------------------------------------------------------------------- #
+# TELEM-3: effective-dated model prices (H-P4 a; app/storage/model_prices.py)
+# --------------------------------------------------------------------------- #
+class ModelPrice(Base):
+    """One price row for one PRICE CLASS (``<model>|<speed>|<tier>|<context>``),
+    INSERT-ONLY and effective-dated, like ``Rate``. GLOBAL (no project): vendor
+    list prices, written only by the operator CLI. Amounts are integer minor
+    units of ``currency`` -- per million tokens (``per_mtok_minor``) and per
+    request (``per_request_minor``). The DynamoDB twin is ``PK=PRICES,
+    SK=MPRICE#<class>#<effective_from>#<created_at>#<public_id>``."""
+
+    __tablename__ = "model_prices"
+    __table_args__ = (
+        CheckConstraint("currency ~ '^[A-Z]{3}$'", name="ck_model_prices_currency"),
+        Index("ix_model_prices_class_from", "price_class", "effective_from",
+              "created_at", "public_id"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    public_id: Mapped[str] = mapped_column(PGUUID(as_uuid=False), unique=True, nullable=False)
+    price_class: Mapped[str] = mapped_column(sa.Text, nullable=False)
+    currency: Mapped[str] = mapped_column(sa.Text, nullable=False)
+    effective_from: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True), nullable=False)
+    per_mtok_minor: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    per_request_minor: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    created_by: Mapped[str] = mapped_column(sa.Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True), nullable=False)

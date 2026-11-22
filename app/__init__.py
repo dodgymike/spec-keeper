@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 import click
 from flask import Flask
@@ -20,6 +20,7 @@ from .storage.errors import (
     NotFound,
     NotPermitted,
     ReportTooLarge,
+    RunFrozen,
     TimerRunning,
     VersionConflict,
 )
@@ -91,6 +92,8 @@ def create_app(config_object: type = Config) -> Flask:
     from .blueprints.timers import blp as timers_blp  # TIME-4
     from .blueprints.rates import blp as rates_blp  # BILLING-3
     from .blueprints.reports import blp as reports_blp  # BILLING-5
+    from .blueprints.telemetry import blp as telemetry_blp  # TELEM-2
+    from .blueprints.model_prices import blp as model_prices_blp  # TELEM-3
 
     api.register_blueprint(projects_blp)
     api.register_blueprint(agents_blp)
@@ -112,6 +115,8 @@ def create_app(config_object: type = Config) -> Flask:
     api.register_blueprint(timers_blp)  # TIME-4 timers + time entries (own-time guard)
     api.register_blueprint(rates_blp)  # BILLING-3 rates (money guard, billing only)
     api.register_blueprint(reports_blp)  # BILLING-5 reports (own-time guard; money by billing)
+    api.register_blueprint(telemetry_blp)  # TELEM-2 agent-run ingestion (agents only, no money)
+    api.register_blueprint(model_prices_blp)  # TELEM-3 model prices (money guard, billing only)
 
     _register_cli(app)
     return app
@@ -544,6 +549,13 @@ def _register_error_handlers(app: Flask) -> None:
 
     app.register_error_handler(ReportTooLarge, _report_too_large)
 
+    def _run_frozen(err):
+        """TELEM-2: ``409 code=run_frozen`` (string ``code``, as ``lock_held``)."""
+        return jsonify(code=err.code, status=HTTP_STATUS_CODES.get(409, "Conflict"),
+                       message=str(err)), 409
+
+    app.register_error_handler(RunFrozen, _run_frozen)
+
     def _too_large(err):  # PORT-6: oversize import body -> a useful 413, not 500.
         limit = app.config.get("MAX_CONTENT_LENGTH")
         approx = f" (~{limit // 4096} tasks)" if limit else ""
@@ -666,6 +678,103 @@ def _register_cli(app: Flask) -> None:
         if failed:
             raise click.ClickException(
                 f"{len(failed)} project(s) could not be swept: {', '.join(failed)}")
+
+    @app.cli.command("reap-agent-runs")
+    @click.argument("slug", required=False)
+    @click.option("--ttl-hours", default=None, type=click.FloatRange(min=0, min_open=True),
+                  help="Close open runs with no post for this long (default 12).")
+    @click.option("--limit", default=500, show_default=True, type=click.IntRange(min=1),
+                  help="Stop after closing this many runs per project; re-run for the rest.")
+    def reap_agent_runs(slug: str | None, ttl_hours: float | None, limit: int) -> None:
+        """Close abandoned agent runs (TELEM-3). One project, or all.
+
+        An OPEN run (running/blocked) whose last post (the server-owned
+        ``last_received_at``) is older than the TTL is closed as ``aborted``
+        with ``source=reaped`` and ``ended_at`` = its last activity. The close
+        is conditional (still open, same seq), so a racing post wins. It is a
+        SOFT freeze: a later higher-seq post from the run's owner reopens it.
+        On DynamoDB the sweep also clears stale open-run markers. Idempotent.
+
+            flask reap-agent-runs              # every project
+            flask reap-agent-runs spec-server  # one project
+
+        Against the DEPLOYED table this needs prod credentials plus
+        STORAGE_BACKEND=dynamodb and DYNAMODB_TABLE=<table>: aws-infra /
+        deploy-coordinator territory, not a routine agent action.
+        """
+        from .storage import agent_runs as AR
+
+        store = app.storage
+        hours = ttl_hours if ttl_hours is not None else AR.REAP_TTL_HOURS
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
+        if slug:
+            try:
+                store.get_project(slug)
+            except NotFound:
+                raise click.ClickException(f"No such project: {slug}") from None
+            slugs = [slug]
+        else:
+            slugs = [p.slug for p in store.list_projects()]
+        total, failed = 0, []
+        for one in slugs:
+            try:
+                n = store.reap_agent_runs(one, cutoff=cutoff, limit=limit)
+            except Exception as exc:  # noqa: BLE001 -- report, carry on
+                db.session.rollback()
+                failed.append(one)
+                click.echo(f"{one}: FAILED ({type(exc).__name__})", err=True)
+                continue
+            total += n
+            click.echo(f"{one}: {n} run(s) reaped"
+                       + (" (limit reached; re-run)" if n >= limit else ""))
+        click.echo(f"total: {total} run(s) reaped across {len(slugs)} project(s)")
+        if failed:
+            raise click.ClickException(
+                f"{len(failed)} project(s) could not be swept: {', '.join(failed)}")
+
+    @app.cli.command("model-prices-add")
+    @click.argument("path", type=click.Path(exists=True, dir_okay=False))
+    @click.option("--by", "created_by", required=True,
+                  help="Who is adding these prices (recorded on each row).")
+    def model_prices_add(path: str, created_by: str) -> None:
+        """Add model price rows from a JSON file (TELEM-3). Insert-only.
+
+        The file is a JSON list of objects, each with ``price_class``
+        (``<model>|<speed>|<tier>|<context>``), ``currency``, optional
+        ``effective_from`` (ISO-8601 with an offset; default now), and
+        ``per_mtok_minor`` / ``per_request_minor`` (integer minor units). Every
+        row is validated before any is written; a change is a new row with a
+        later ``effective_from``, a correction a back-dated one.
+
+        Rows are then written ONE AT A TIME, not atomically: on a failure, the
+        rows already echoed ``added`` were written. Re-run only the remainder;
+        re-running the whole file adds duplicate rows (harmless for pricing --
+        an identical newer row wins the tie -- but noisy in the history).
+
+            flask model-prices-add prices.json --by operator-name
+        """
+        import json as _json
+        from .storage import model_prices as MP
+        from .storage.errors import InvalidInput
+
+        with open(path, encoding="utf-8") as fh:
+            rows = _json.load(fh)
+        if not isinstance(rows, list) or not rows:
+            raise click.ClickException("The file must hold a non-empty JSON list.")
+        now = datetime.now(timezone.utc)
+        try:
+            MP.require_created_by(created_by)
+        except InvalidInput as exc:
+            raise click.ClickException(f"--by: {exc}") from None
+        try:
+            for i, row in enumerate(rows):
+                MP.validate_new(row, now=now)
+        except InvalidInput as exc:
+            raise click.ClickException(f"row {i}: {exc}") from None
+        for row in rows:
+            dto = app.storage.create_model_price(row, created_by=created_by)
+            click.echo(f"added {dto.price_class} from {dto.effective_from.isoformat()} "
+                       f"({dto.public_id})")
 
     @app.cli.command("reap-timers")
     @click.argument("slug", required=False)

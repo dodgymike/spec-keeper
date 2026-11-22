@@ -24,6 +24,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 import sqlalchemy as sa
+from boto3.dynamodb.conditions import Key
 
 from app.models import AUDIT_ACTIONS, AUDIT_ENTITY_TYPES
 from app.storage import audit as AU
@@ -413,10 +414,50 @@ def test_project_delete_without_entries_needs_no_permission(app, project):
             app.storage.get_project(project)
 
 
-def test_dynamo_entry_landing_mid_delete_stops_it_and_is_kept(app, client, project):
-    """c3cd9384: an audit entry written after a sweep's snapshot is not in it,
-    so that sweep cannot delete it; the next sweep sees it and refuses. The
-    project (META) and the entry survive."""
+def test_dynamo_audited_write_mid_delete_is_refused_and_the_delete_finishes(
+        app, client, project, monkeypatch):
+    """f59957e9: once the delete has marked META, an audited change cannot
+    land: its transaction fails the META guard and is a 404, as on Postgres
+    once the delete has committed. The delete then finishes, with no audit
+    entry left behind. (Before the marker, c3cd9384 had to stop such a delete
+    part-way with 403 because the entry did land.)"""
+    if not _dyn(app):
+        pytest.skip("DynamoDB-only: Postgres checks under the project row lock.")
+    from app.storage.errors import NotFound
+    assert client.post(f"/api/v1/projects/{project}/tasks",
+                       json={"title": "T"}).status_code == 201
+    st = app.storage
+    real = st._has_children
+    state = {"n": 0, "refused": 0}
+
+    def query_then_audit(pk):
+        out = real(pk)
+        state["n"] += 1
+        if state["n"] == 1:   # the first sweep, after the marker
+            with pytest.raises(NotFound):
+                _audited_project_change(app, project, [_entry()])
+            state["refused"] += 1
+        return out
+
+    monkeypatch.setitem(vars(st), "_has_children", query_then_audit)
+    with app.app_context():
+        st.delete_project(project)
+    monkeypatch.delitem(vars(st), "_has_children")
+    assert state["refused"] == 1
+    assert client.get(f"/api/v1/projects/{project}").status_code == 404
+    resp = st.table.query(KeyConditionExpression=Key("PK").eq(K.pk(project)),
+                          ConsistentRead=True)
+    assert resp["Items"] == []
+
+
+def test_dynamo_unguarded_entry_landing_mid_delete_stops_it_and_is_kept(
+        app, client, project, monkeypatch):
+    """c3cd9384, kept as defence in depth: an audit entry that reaches the
+    partition anyway (written here straight to DynamoDB, past the META guard)
+    after the delete's audit checks is never deleted: the audit group refuses
+    (b55d1498 reads it page by page), still before the membership rank. The project (META), the
+    members and the entry survive; the project stays marked, so it takes no
+    writes until a caller allowed to erase audit entries finishes the delete."""
     if not _dyn(app):
         pytest.skip("DynamoDB-only: Postgres checks under the project row lock.")
     from app.storage.errors import NotPermitted
@@ -424,30 +465,37 @@ def test_dynamo_entry_landing_mid_delete_stops_it_and_is_kept(app, client, proje
                        json={"title": "T"}).status_code == 201
     ent = _uid()
     st = app.storage
-    real = st._query
+    real = st._has_children
     state = {"n": 0}
 
-    def query_then_audit(**kw):
-        out = real(**kw)
+    def query_then_audit(pk):
+        out = real(pk)
         state["n"] += 1
-        if state["n"] == 1:   # the first sweep's snapshot has no audit entry
-            assert not any(r["SK"].startswith("AUDIT#") for r in out)
-            _audited_project_change(app, project, [_entry(entity_id=ent)])
+        if state["n"] == 1:   # the first sweep, after its audit check
+            pid = st._get(K.pk(project), K.project_sk(), consistent=True)["public_id"]
+            st._client.transact_write_items(TransactItems=[st._audit_put(
+                _entry(entity_id=ent), slug=project, project_public_id=pid)])
         return out
 
-    import unittest.mock as um
     member = _uid()
     with app.app_context():
         st.add_member(project, member, None, "staff", billing=True)
-    with um.patch.object(st, "_query", query_then_audit), app.app_context():
-        with pytest.raises(NotPermitted):
-            st.delete_project(project)
+    monkeypatch.setitem(vars(st), "_has_children", query_then_audit)
+    with app.app_context(), pytest.raises(NotPermitted):
+        st.delete_project(project)
+    monkeypatch.delitem(vars(st), "_has_children")
     with app.app_context():
         assert st.get_project(project).slug == project
-        # reliability P2-2: the re-check before the membership rank refuses
-        # with the members intact, so a billing member can still finish it.
+        # reliability P2-2: the audit group refuses before the membership
+        # rank (b55d1498), with the members intact, so a billing member can
+        # still finish it. The rank-4 re-check stays as defence in depth.
         assert st.get_membership(project, member) is not None
     assert len(_list(app, project=project, entity_type="rate", entity_id=ent)) == 1
+    assert client.post(f"/api/v1/projects/{project}/tasks",
+                       json={"title": "after"}).status_code == 404
+    with app.app_context():
+        st.delete_project(project, allow_audit_erasure=True)
+    assert client.get(f"/api/v1/projects/{project}").status_code == 404
 
 
 def test_dynamo_members_are_deleted_in_their_own_last_rank(app):
@@ -752,3 +800,83 @@ def test_migration_upgrade_downgrade_and_matches_models(app, monkeypatch):
         with admin.connect() as c:
             c.execute(sa.text(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)'))
         admin.dispose()
+
+
+def _race_audit_past_precheck(app, monkeypatch):
+    """The audit pre-check answers "none" once, as if the entry committed just
+    after it and before the marker."""
+    st = app.storage
+    real = st._has_audit_entries
+    state = {"n": 0}
+
+    def once(pk):
+        state["n"] += 1
+        return False if state["n"] == 1 else real(pk)
+    monkeypatch.setitem(vars(st), "_has_audit_entries", once)
+
+
+def test_refused_delete_leaves_the_project_writable(app, client, project, monkeypatch):
+    """f59957e9 (reliability R1), parity: a refused delete changes nothing on
+    Postgres, so on DynamoDB a delete refused before deleting anything takes
+    its marker back and the project takes writes again."""
+    from app.storage.errors import NotPermitted
+    _audited_project_change(app, project, [_entry()])
+    if _dyn(app):
+        _race_audit_past_precheck(app, monkeypatch)
+    with app.app_context(), pytest.raises(NotPermitted):
+        app.storage.delete_project(project)
+    monkeypatch.undo()
+    assert client.post(f"/api/v1/projects/{project}/tasks",
+                       json={"title": "after"}).status_code == 201
+    if _dyn(app):
+        from app.storage.dynamo import _DELETING_ATTR
+        meta = app.storage._get(K.pk(project), K.project_sk(), consistent=True)
+        assert _DELETING_ATTR not in meta
+
+
+def test_dynamo_failed_take_back_is_a_503_and_the_next_refusal_repairs_it(
+        app, client, project, monkeypatch):
+    """reliability R1: if taking the marker back fails, the answer is a 503
+    (repeat), never a 403 that leaves the project write-frozen; the repeated,
+    still refused DELETE then takes it back."""
+    if not _dyn(app):
+        pytest.skip("DynamoDB-only.")
+    import app.storage.dynamo as dyn
+    from botocore.exceptions import ClientError
+    from app.storage.errors import BackendUnavailable, NotPermitted
+    _audited_project_change(app, project, [_entry()])
+    _race_audit_past_precheck(app, monkeypatch)
+    real = dyn._retry_txn_conflict
+
+    def fail_remove(call, **kw):
+        if kw.get("UpdateExpression", "").startswith("REMOVE"):
+            raise ClientError({"Error": {"Code": "InternalServerError",
+                                         "Message": "injected"}}, "UpdateItem")
+        return real(call, **kw)
+    monkeypatch.setattr(dyn, "_retry_txn_conflict", fail_remove)
+    with app.app_context(), pytest.raises(BackendUnavailable):
+        app.storage.delete_project(project)
+    monkeypatch.undo()
+    assert client.post(f"/api/v1/projects/{project}/tasks",
+                       json={"title": "x"}).status_code == 404  # still marked
+    with app.app_context(), pytest.raises(NotPermitted):
+        app.storage.delete_project(project)
+    assert client.post(f"/api/v1/projects/{project}/tasks",
+                       json={"title": "x"}).status_code == 201
+
+
+def test_dynamo_refusal_never_takes_back_a_marker_a_delete_has_begun_under(
+        app, client, project):
+    """reliability R3: once any delete has begun deleting under the marker, a
+    refused delete leaves it, so a part-deleted project never becomes writable."""
+    if not _dyn(app):
+        pytest.skip("DynamoDB-only.")
+    import app.storage.dynamo as dyn
+    st = app.storage
+    with app.app_context():
+        pid = st._get(K.pk(project), K.project_sk(), consistent=True)["public_id"]
+        st._mark_project_deleting(project, pid, "tok", "p")
+        assert st._begin_deleting(project, pid, "p") == "marked"
+        st._unmark_project_deleting(project, "p")
+        meta = st._get(K.pk(project), K.project_sk(), consistent=True)
+    assert meta[dyn._DELETING_ATTR] == "tok"

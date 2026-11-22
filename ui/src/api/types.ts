@@ -294,11 +294,16 @@ export interface AdminApproveIn {
   human?: boolean;
 }
 
-// app.schemas.InviteIn — mint a single-use invite.
+// app.schemas.InviteIn — mint a single-use invite. ACCESS-8: a role, with
+// project_slugs (staff/manager) or client_id (client); a role needs email.
+export type InviteRole = "staff" | "manager" | "client";
 export interface InviteIn {
   email?: string | null;
   ttl_days?: number | null;
   approved?: boolean;
+  role?: InviteRole;
+  project_slugs?: string[];
+  client_id?: string;
 }
 
 // app.schemas.InviteOut — a listed invite (hashes/status/expiry ONLY).
@@ -309,6 +314,13 @@ export interface Invite {
   expires_at: number | null;
   email_bound: boolean;
   approved: boolean;
+  /** ACCESS-8: a redeemed role invite whose user is not approved yet. */
+  awaiting_approval?: boolean;
+  /** ACCESS-8: approve the user before this (epoch seconds), or the grant is voided. */
+  approve_by?: number | null;
+  role?: InviteRole | null;
+  project_slugs?: string[] | null;
+  client_id?: string | null;
 }
 
 // app.schemas.InviteMintOut — the ONLY place a plaintext code is emitted.
@@ -319,6 +331,9 @@ export interface InviteMint {
   expires_at: number;
   email_bound: boolean;
   approved: boolean;
+  role?: InviteRole | null;
+  project_slugs?: string[] | null;
+  client_id?: string | null;
 }
 
 // ---- Agent enrollment + membership (ONBOARD-4) -------------------------
