@@ -1,0 +1,107 @@
+"""SPRINT-5: shared rules for sprint MEMBERSHIP (``SPRINTS_DEEPDIVE.md`` §4.4,
+§4.6, §5.2). Both adapters import this so the two backends behave identically.
+
+* A task is in at most ONE sprint at a time (H-S3 A): ``sprint_key`` on the
+  task, plus ``sprint_entered_at`` (when it joined). ``None`` = no sprint.
+* The value a caller sends is a sprint key, ``backlog`` (the project's backlog
+  sprint, created on first use) or ``null`` (leave every sprint). A canonical
+  sprint ``public_id`` also resolves; the task always reads back the KEY.
+* Only an OPEN sprint can be joined: ``planned`` or ``active`` (the backlog is
+  always ``active``). Joining a ``closing``/``closed``/``cancelled`` sprint is
+  409 ``sprint_not_open``; an unknown sprint is 404. The check is atomic with
+  the write on both backends (Postgres ``FOR SHARE`` on the sprint row,
+  DynamoDB a ``ConditionCheck`` on the sprint item). Sending the sprint the task
+  is ALREADY in changes nothing and is never refused, whatever its state.
+* Leaving a sprint writes ONE closed, append-only history interval
+  (``SprintMembershipDTO``) in the same transaction as the move. The open
+  interval is the task's current ``sprint_key``/``sprint_entered_at``; history
+  rows are never updated or deleted (only a project delete removes them).
+* ``left_reason``: ``moved`` (to another sprint), ``removed`` (``null``),
+  ``deleted`` (the task was deleted). ``carried_over``, ``sprint_cancelled`` and
+  ``backfill`` are written by SPRINT-9/SPRINT-13.
+"""
+from __future__ import annotations
+
+from datetime import datetime
+
+from . import milestones as MS
+from . import sprints as SP
+from .errors import InvalidInput
+
+ENTITY_TASK = "task"
+ENTITY_EPIC = "epic"
+ENTITY_TYPES = (ENTITY_TASK, ENTITY_EPIC)
+#: The one-letter entity code used inside DynamoDB keys.
+ENTITY_CODE = {ENTITY_TASK: "T", ENTITY_EPIC: "E"}
+
+MOVED, REMOVED, DELETED = "moved", "removed", "deleted"
+CARRIED_OVER, SPRINT_CANCELLED, BACKFILL = "carried_over", "sprint_cancelled", "backfill"
+LEFT_REASONS = (MOVED, CARRIED_OVER, SPRINT_CANCELLED, REMOVED, DELETED, BACKFILL)
+
+#: Sprint states a task or epic may JOIN.
+JOINABLE_STATES = (SP.PLANNED, SP.ACTIVE)
+
+
+def parse_ref(value):
+    """The ``sprint`` value of a task create/patch: ``None`` (no sprint) or a
+    string that is a sprint key or canonical public_id. ``backlog`` is a key."""
+    if value is None:
+        return None
+    if isinstance(value, str) and (MS.key_ok(value) or MS.public_id_ok(value)):
+        return value
+    raise InvalidInput("sprint must be a sprint key, 'backlog' or null.")
+
+
+def wants_backlog(ref) -> bool:
+    """Exactly ``backlog`` names the backlog sprint (created on first use)."""
+    return ref == SP.BACKLOG_KEY
+
+
+def not_open(key: str, state: str | None = None) -> SP.SprintConflict:
+    named = f" is {state}" if state else " is not open"
+    return SP.SprintConflict(
+        "sprint_not_open",
+        f"Sprint '{key}'{named}; only a planned or active sprint (or the backlog) "
+        "can be joined.", sprint=key)
+
+
+def require_joinable(key: str, state: str, kind: str) -> None:
+    if kind == SP.KIND_BACKLOG or state in JOINABLE_STATES:
+        return
+    raise not_open(key, state)
+
+
+def left_reason_for(to_key) -> str:
+    return MOVED if to_key is not None else REMOVED
+
+
+def require_trackable_task(pubid) -> None:
+    """Membership keys need a canonical uuid task id. Postgres ids always are;
+    a DynamoDB task imported before STATUSLOG-5 may not be."""
+    from .status_clock import is_trackable
+    if not is_trackable(pubid):
+        raise InvalidInput("This task's id predates sprint tracking; it cannot be "
+                           "put in a sprint. Re-create it.")
+
+
+def interval(*, entity_type: str, entity_pubid: str, entity_key, sprint_key: str,
+             sprint_pubid, joined_at: datetime, left_at: datetime, left_reason: str,
+             to_sprint_key, entity_version, actor) -> dict:
+    """One closed history interval as plain fields (both adapters store these).
+    ``left_at`` is clamped to ``joined_at`` so the order CHECK can never fail
+    on a clock step backwards between two servers."""
+    if left_reason not in LEFT_REASONS:  # pragma: no cover - programming error
+        raise ValueError("unknown left_reason")
+    if left_at < joined_at:
+        left_at = joined_at
+    return {"entity_type": entity_type, "entity_pubid": entity_pubid,
+            "entity_key": entity_key, "sprint_key": sprint_key,
+            "sprint_pubid": sprint_pubid, "joined_at": joined_at, "left_at": left_at,
+            "left_reason": left_reason, "to_sprint_key": to_sprint_key,
+            "actor_sub": actor[0], "actor_label": actor[1],
+            "entity_version": entity_version}
+
+
+def sort_history(rows):
+    """Oldest first, by ``(joined_at, left_at)``; identical on both backends."""
+    return sorted(rows, key=lambda r: (r.joined_at, r.left_at, r.sprint_key))

@@ -63,6 +63,7 @@ from . import keys as K
 from . import locks as L
 from . import milestones as MS
 from . import sprints as SP
+from . import sprint_membership as SM
 from . import rates as RT
 from . import reopen as RO
 from . import report as RP
@@ -108,6 +109,7 @@ from .dto import (
     ProjectNoteDTO,
     RateDTO,
     SprintDTO,
+    SprintMembershipDTO,
     ReservationDTO,
     StatusIntervalDTO,
     TaskDTO,
@@ -2732,6 +2734,8 @@ class DynamoBackend:
             **self._clock_fields(base),
             client_id=base.get(CL.CLIENT_ATTR),
             effective_client_id=effective,
+            sprint_key=base.get("sprint_key"),
+            sprint_entered_at=_dt(base.get("sprint_entered_at")),
         )
 
     @staticmethod
@@ -4141,6 +4145,128 @@ class DynamoBackend:
                 continue
             yield self._task_dto(r)
 
+    # ----- tasks: sprint membership (SPRINT-5) -------------------------- #
+    # Shared rules: app/storage/sprint_membership.py. The pointer and history
+    # items live in the BASE table (keys.py "Sprint membership"), written in the
+    # SAME TransactWriteItems as the version-guarded task write.
+    def _join_sprint_item(self, slug: str, pid: str, ref: str) -> dict:
+        """The sprint item ``ref`` names (strong read; 404 otherwise).
+        ``backlog`` creates the backlog sprint on first use."""
+        if SM.wants_backlog(ref):
+            self.ensure_backlog_sprint(slug)
+        return self._sprint_item(slug, pid, ref)
+
+    def _sprint_join_actions(self, slug: str, pid: str, sprint_it: dict,
+                             task_pubid: str, joined_at: datetime) -> list:
+        """[ConditionCheck: the sprint is still open, Put: the pointer]. The
+        check is FIRST so a caller can classify its cancellation by index."""
+        skey = sprint_it["key"]
+        pointer = {"PK": K.pk(slug), "SK": K.sprint_item_sk(skey, SM.ENTITY_TASK, task_pubid),
+                   "type": "sprint_item", "project_public_id": pid, "sprint_key": skey,
+                   "entity_type": SM.ENTITY_TASK, "entity_pubid": task_pubid,
+                   "joined_at": K.interval_ts(joined_at)}
+        return [
+            {"ConditionCheck": {
+                "TableName": self.table_name,
+                "Key": {"PK": _ser.serialize(K.pk(slug)),
+                        "SK": _ser.serialize(K.sprint_sk(skey))},
+                "ConditionExpression": ("attribute_exists(PK) AND #pid = :pid AND "
+                                        "(#st IN (:planned, :active) OR #kind = :backlog)"),
+                "ExpressionAttributeNames": {"#pid": "project_public_id", "#st": "state",
+                                             "#kind": "kind"},
+                "ExpressionAttributeValues": {
+                    ":pid": _ser.serialize(pid), ":planned": _ser.serialize(SP.PLANNED),
+                    ":active": _ser.serialize(SP.ACTIVE),
+                    ":backlog": _ser.serialize(SP.KIND_BACKLOG)}}},
+            {"Put": {"TableName": self.table_name, "Item": _serialize_for_txn(pointer)}},
+        ]
+
+    def _sprint_leave_actions(self, slug: str, pid: str, read: dict, to_key,
+                              reason: str, now: datetime) -> list:
+        """[Delete: the old pointer, Put: the closed history interval] for the
+        task item AS READ, or [] when it is in no sprint. The Delete is
+        unconditional, so a pointer lost to drift (L7) never wedges a move."""
+        old = read.get("sprint_key")
+        if not old:
+            return []
+        pubid = read["public_id"]
+        joined = _dt(read.get("sprint_entered_at")) or now
+        iv = SM.interval(
+            entity_type=SM.ENTITY_TASK, entity_pubid=pubid, entity_key=read.get("key"),
+            sprint_key=old, sprint_pubid=read.get("sprint_pubid"), joined_at=joined,
+            left_at=now, left_reason=reason, to_sprint_key=to_key,
+            entity_version=int(_pyify(read["version"])), actor=SC.current_actor())
+        hist = _strip_none({
+            "PK": K.pk(slug),
+            "SK": K.sprint_hist_sk(SM.ENTITY_TASK, pubid, iv["joined_at"], uuid.uuid4().hex),
+            "type": "sprint_hist", "project_public_id": pid,
+            **{k: v for k, v in iv.items() if k not in ("joined_at", "left_at")},
+            "joined_at": K.interval_ts(iv["joined_at"]),
+            "left_at": K.interval_ts(iv["left_at"]),
+            "GSI1PK": K.gsi1_sprint_hist_pk(slug, old),
+            "GSI1SK": K.gsi1_sprint_hist_sk(iv["left_at"], SM.ENTITY_TASK, pubid)})
+        return [
+            {"Delete": {"TableName": self.table_name,
+                        "Key": {"PK": _ser.serialize(K.pk(slug)),
+                                "SK": _ser.serialize(
+                                    K.sprint_item_sk(old, SM.ENTITY_TASK, pubid))}}},
+            {"Put": {"TableName": self.table_name, "Item": _serialize_for_txn(hist),
+                     "ConditionExpression": "attribute_not_exists(PK)"}},
+        ]
+
+    def _sprint_move_plan(self, slug: str, pid: str, read: dict, target, now: datetime,
+                          reason: str | None = None) -> list:
+        """Apply a move of the task item ``read`` (as read; mutated in place) to
+        sprint item ``target`` (``None`` = no sprint) and return the txn actions:
+        the join ConditionCheck FIRST (when joining), then the pointer Put, the old
+        pointer Delete and the history Put. Same sprint -> no-op, never refused."""
+        old = read.get("sprint_key")
+        new = target["key"] if target is not None else None
+        if old == new:
+            return []
+        if target is not None:
+            SM.require_joinable(target["key"], target.get("state"), target.get("kind"))
+            SM.require_trackable_task(read["public_id"])
+        actions = (self._sprint_join_actions(slug, pid, target, read["public_id"], now)
+                   if target is not None else [])
+        if old:
+            SM.require_trackable_task(read["public_id"])
+        actions += self._sprint_leave_actions(slug, pid, read, new,
+                                              reason or SM.left_reason_for(new), now)
+        if target is not None:
+            read["sprint_key"], read["sprint_pubid"] = new, target.get("public_id")
+            read["sprint_entered_at"] = now.isoformat()
+        else:
+            for a in ("sprint_key", "sprint_pubid", "sprint_entered_at"):
+                read.pop(a, None)
+        return actions
+
+    def _sprint_check_failed(self, exc, index: int, target) -> bool:
+        codes = self._txn_codes(exc)
+        return target is not None and len(codes) > index and codes[index] == _CCF
+
+    def list_sprint_memberships(self, slug: str, entity_type: str,
+                                entity_pubid: str) -> list[SprintMembershipDTO]:
+        pid = self._milestone_meta_pid(slug)
+        if entity_type not in SM.ENTITY_TYPES or not MS.public_id_ok(entity_pubid):
+            return []
+        rows = self._query(
+            KeyConditionExpression=Key("PK").eq(K.pk(slug))
+            & Key("SK").begins_with(K.sprint_hist_prefix(entity_type, entity_pubid)),
+            ConsistentRead=True)
+        return SM.sort_history([
+            SprintMembershipDTO(
+                entity_type=it["entity_type"], entity_pubid=it["entity_pubid"],
+                entity_key=it.get("entity_key"), sprint_key=it["sprint_key"],
+                sprint_pubid=it.get("sprint_pubid"), joined_at=_dt(it["joined_at"]),
+                left_at=_dt(it["left_at"]), left_reason=it["left_reason"],
+                to_sprint_key=it.get("to_sprint_key"), actor_sub=it.get("actor_sub"),
+                actor_label=it.get("actor_label"),
+                entity_version=(int(_pyify(it["entity_version"]))
+                                if it.get("entity_version") is not None else None))
+            for it in rows
+            if it.get("type") == "sprint_hist" and it.get("project_public_id") == pid])
+
     def create_task(self, slug: str, data: dict, *,
                     client_change_allowed: bool = True) -> TaskDTO:
         meta = self._project_item(slug)
@@ -4218,6 +4344,15 @@ class DynamoBackend:
             if meta is None:
                 raise NotFound(f"Project '{slug}' not found.")
             checks = self._override_checks(slug, cid, meta["public_id"])
+        # SPRINT-5: after the project/epic/key/client checks (their errors win);
+        # the ConditionCheck rides in the create's transaction, so a concurrent
+        # cancel/close cannot slip between the open check and the write.
+        sprint_target, sprint_actions = None, []
+        ref = SM.parse_ref(data.get("sprint"))
+        if ref is not None:
+            sprint_target = self._join_sprint_item(slug, meta["public_id"], ref)
+            sprint_actions = self._sprint_move_plan(slug, meta["public_id"], item,
+                                                    sprint_target, now_dt)
         self._apply_task_gsi(item)
         # Write the task and its change entry all-or-nothing (UI-DELTA). The
         # attribute_not_exists(PK) guard still trips on a (near-impossible) pubid
@@ -4232,9 +4367,11 @@ class DynamoBackend:
                 self._transact([
                     (item, "attribute_not_exists(PK)", None, None),
                     (change, None, None, None),
-                ], raw=checks)
+                ], raw=[*checks, *sprint_actions])
                 break
             except Conflict as exc:
+                if self._sprint_check_failed(exc, 2 + len(checks), sprint_target):
+                    raise SM.not_open(sprint_target["key"]) from None
                 if not checks:
                     raise
                 if self._override_lost(exc, 2, 2):
@@ -4271,6 +4408,16 @@ class DynamoBackend:
                     require_owner: bool = False,
                     client_change_allowed: bool = True) -> TaskDTO:
         meta = self._project_item(slug)
+        # SPRINT-5: resolve the target sprint first (404 before 412, as on
+        # Postgres, which locks it before the task); whether it may be joined
+        # is decided inside the attempt and pinned by a ConditionCheck.
+        patch = dict(patch)
+        move_sprint = "sprint" in patch
+        sprint_target = None
+        if move_sprint:
+            ref = SM.parse_ref(patch.pop("sprint"))
+            if ref is not None:
+                sprint_target = self._join_sprint_item(slug, meta["public_id"], ref)
         # BOARDS-PRE-8: without If-Match a lost version guard is re-read and
         # retried (Postgres serialises on the row lock instead of 412ing).
         # 39d1ef7d: a retry re-reads by the public_id the first read resolved,
@@ -4360,13 +4507,20 @@ class DynamoBackend:
                     base.pop(CL.CLIENT_ATTR, None)
             for k, v in data.items():
                 base[k] = v
+            # SPRINT-5: from the item AS READ (its version is cur_v), before
+            # the bump below.
+            sprint_actions = (self._sprint_move_plan(slug, meta["public_id"], base,
+                                                     sprint_target, now)
+                              if move_sprint else [])
             base["version"] = cur_v + 1
             base["updated_at"] = now.isoformat()
             extra = self._apply_clock(slug, meta, base, upd)
             self._apply_task_gsi(base)
             self._put_task_versioned_with_change(slug, base, cur_v, pins=pins,
                                                  extra=extra, timers=timers,
-                                                 client_checks=checks)
+                                                 client_checks=checks,
+                                                 sprint_actions=sprint_actions,
+                                                 sprint_target=sprint_target)
             return self._written_dto(slug, base)
         return self._retry_unguarded(expected_version, _attempt, "task PATCH", slug, ident)
 
@@ -4424,6 +4578,12 @@ class DynamoBackend:
                     rec[GONE_CLIENT_ATTR] = str(base[CL.CLIENT_ATTR])
                 gone = [{"Put": {"TableName": self.table_name,
                                  "Item": _serialize_for_txn(rec)}}]
+            # SPRINT-5 (L6): the membership pointer lives OUTSIDE the TASK#
+            # collection, so it is deleted explicitly here, with the open
+            # interval closed as ``deleted``, in the SAME transaction.
+            sprint = (self._sprint_leave_actions(slug, meta.get("public_id"), base, None,
+                                                 SM.DELETED, _now())
+                      if base.get("sprint_key") and SC.is_trackable(pubid) else [])
             try:
                 self._transact_raw([
                     {"Delete": {
@@ -4440,6 +4600,7 @@ class DynamoBackend:
                     *gone,
                     *interval,
                     *timers,
+                    *sprint,
                 ])
                 break
             except Conflict as exc:
@@ -4616,7 +4777,8 @@ class DynamoBackend:
 
     def _put_task_versioned_with_change(self, slug: str, item: dict, expected: int,
                                         *, pins: dict, extra=(), timers=(),
-                                        client_checks=()):
+                                        client_checks=(), sprint_actions=(),
+                                        sprint_target=None):
         """Version-guarded task Put + its change entry in ONE TransactWriteItems
         (UI-DELTA), so the mutation and the change commit all-or-nothing. ``item``
         already carries the bumped version; a lost update (someone else bumped
@@ -4648,11 +4810,17 @@ class DynamoBackend:
                 # LAST. A start that moved TRUN# cancels this; the caller's
                 # retry loop re-reads (a lost condition is retried under If-Match
                 # too, and the re-read's If-Match check decides any 412).
-                raw=[*client_checks, *timers])
+                # SPRINT-5: the sprint move (``_sprint_move_plan``), after all
+                # of the above so their indexes are unchanged; its join
+                # ConditionCheck is first, so a refused join is classified here.
+                raw=[*client_checks, *timers, *sprint_actions])
         except Conflict as exc:
             if client_checks and self._override_lost(
                     exc, 2 + len(extra), len(client_checks)):
                 raise CL.override_rejected() from None
+            if sprint_actions and self._sprint_check_failed(
+                    exc, 2 + len(extra) + len(client_checks) + len(timers), sprint_target):
+                raise SM.not_open(sprint_target["key"]) from None
             raise _GuardLost("Version conflict: re-read and retry.") from exc
 
     # ----- tasks: atomic guarantees + lifecycle ------------------------ #

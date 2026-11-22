@@ -148,6 +148,11 @@ class TaskDTO:
     #: on read, never stored and never in a change snapshot. ``iter_tasks``
     #: (export / SPEC render) leaves it ``None``.
     effective_client_id: str | None = None
+    #: SPRINT-5: the KEY of the task's current sprint (``None`` = no sprint) and
+    #: when it joined it (the open membership interval). Sprint keys are
+    #: immutable, so the key is a stable pointer.
+    sprint_key: str | None = None
+    sprint_entered_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -423,6 +428,31 @@ class SprintDTO:
     updated_at: datetime
     created_by_sub: str | None
     created_by_label: str | None
+
+
+@dataclass(frozen=True)
+class SprintMembershipDTO:
+    """One CLOSED sprint-membership interval (SPRINT-5; ``SPRINTS_DEEPDIVE.md``
+    §4.4): ``entity_type`` (``task``/``epic``) ``entity_pubid`` was in
+    ``sprint_key`` from ``joined_at`` until ``left_at``, then left for
+    ``left_reason`` (to ``to_sprint_key``, ``None`` when removed or deleted).
+    ``entity_pubid`` is the stable pointer and outlives the entity;
+    ``entity_key`` is display only, as of the move. ``actor_sub`` is the verified
+    caller or ``None``; ``actor_label`` is display only. ``entity_version`` is
+    the task's version BEFORE the move (``None`` for epics). Append-only; built
+    identically by both adapters."""
+    entity_type: str
+    entity_pubid: str
+    entity_key: str | None
+    sprint_key: str
+    sprint_pubid: str | None
+    joined_at: datetime
+    left_at: datetime
+    left_reason: str
+    to_sprint_key: str | None
+    actor_sub: str | None
+    actor_label: str | None
+    entity_version: int | None
 
 
 @dataclass(frozen=True)

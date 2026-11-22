@@ -262,6 +262,64 @@ def sprint_active_sk() -> str:
     return "SPACTIVE"
 
 
+# Sprint membership (SPRINT-5; SPRINTS_DEEPDIVE.md §4.4/§4.5, L6, L8). Both live
+# in the BASE table under ``P#<slug>``, outside the ``TASK#`` collection (so a
+# task delete must remove the pointer explicitly, L6), and are read with
+# ConsistentRead (L8: a GSI would make DynamoDB counts stale where Postgres's
+# are fresh).
+#
+# * Pointer (current membership): ``SPITEM#<sprint_key>#<T|E>#<pubid>``, keys
+#   and ``joined_at`` only. "Items in sprint S" is ``begins_with
+#   sprint_item_prefix(S)`` -- the TRAILING ``#`` is load-bearing, so sprint
+#   ``S1`` never matches ``S10``'s pointers.
+# * History (closed intervals, append-only, Put with attribute_not_exists only):
+#   ``SPHIST#<T|E>#<pubid>#<interval_ts(joined_at)>#<uid>``; an entity's history
+#   is ``begins_with sprint_hist_prefix(...)`` (trailing ``#`` again). A sprint's
+#   past members are GSI1 ``P#<slug>#SPHIST#<sprint_key>`` /
+#   ``<interval_ts(left_at)>#<T|E>#<pubid>`` (eventually consistent: a history
+#   view only, never an input to a guarantee or a count).
+#
+# Sprint keys are validated by ``milestones.KEY_RE`` (no ``#``) and entity ids
+# must be canonical uuids, so no segment can forge another. ``SPITEM#`` and
+# ``SPHIST#`` share no prefix with each other, with ``SPRINT#``/``SPACTIVE``
+# (third/second character differs) or with any other SK family here.
+def _entity_code(entity_type: str) -> str:
+    from .sprint_membership import ENTITY_CODE
+    return ENTITY_CODE[entity_type]
+
+
+def sprint_item_prefix(sprint_key: str, entity_type: str | None = None) -> str:
+    """begins_with prefix: every pointer of one sprint, or of one entity type
+    in it. Always ends in ``#``."""
+    from .milestones import require_key
+    base = f"SPITEM#{require_key(sprint_key)}#"
+    return base if entity_type is None else f"{base}{_entity_code(entity_type)}#"
+
+
+def sprint_item_sk(sprint_key: str, entity_type: str, pubid: str) -> str:
+    return f"{sprint_item_prefix(sprint_key, entity_type)}{_require_uuid(pubid)}"
+
+
+def sprint_hist_prefix(entity_type: str, pubid: str) -> str:
+    """begins_with prefix returning ONE entity's closed sprint intervals."""
+    return f"SPHIST#{_entity_code(entity_type)}#{_require_uuid(pubid)}#"
+
+
+def sprint_hist_sk(entity_type: str, pubid: str, joined_at: datetime, uid: str) -> str:
+    if not uid or "#" in uid:
+        raise ValueError("sprint history uid must be non-empty and contain no '#'")
+    return f"{sprint_hist_prefix(entity_type, pubid)}{interval_ts(joined_at)}#{uid}"
+
+
+def gsi1_sprint_hist_pk(slug: str, sprint_key: str) -> str:
+    from .milestones import require_key
+    return f"P#{slug}#SPHIST#{require_key(sprint_key)}"
+
+
+def gsi1_sprint_hist_sk(left_at: datetime, entity_type: str, pubid: str) -> str:
+    return f"{interval_ts(left_at)}#{_entity_code(entity_type)}#{_require_uuid(pubid)}"
+
+
 # Status intervals (STATUSLOG-1; BOARDS_DEEPDIVE.md §4). One CLOSED interval per
 # status transition. The SK is deliberately OUTSIDE the ``TASK#`` prefix: the task
 # list reads the whole ``begins_with(SK, 'TASK#')`` range and filters afterwards,

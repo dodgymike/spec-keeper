@@ -1223,6 +1223,9 @@ with no `client_id` (or `null`) that inherits the project's client needs only wr
 attached to the project is `422 {"message":"Client not found."}`. See "Clients and project
 attachments".
 
+Add `"sprint": "<sprint key>"` (or `"backlog"`) to put the new task in a sprint; the response carries `sprint` and
+`sprint_entered_at`. See "Put a task in a sprint (SPRINT-5)" under Sprints.
+
 ## Optimistic locking (avoid lost updates)
 
 1. `GET .../tasks/{id}` → read `version` (also returned as `ETag: "v3"`).
@@ -1398,6 +1401,30 @@ curl -s -X POST "$API/sprints" -H "$AUTH" -H 'Content-Type: application/json' \
 - Text fields refuse NUL and lone surrogates (422, on both backends); `title` and `name` also refuse control,
   bidi-override, zero-width and line-separator characters. `start` and `cancel` take no body: an absent body or `{}` is fine,
   any JSON field (such as `version`) or a JSON `null` is 422, and a non-JSON body is ignored. Use `If-Match`.
+
+**Put a task in a sprint (SPRINT-5).** A task is in at most ONE sprint at a time (decision H-S3 A). Send `sprint` on
+`POST /tasks` or `PATCH /tasks/{id}`: a sprint key (or its `public_id`), `"backlog"` (the backlog sprint, created on
+first use) or `null` (no sprint). Every task response, list rows included, carries `sprint` (the KEY, or null) and
+`sprint_entered_at` (when it joined; null without a sprint); so does the task's change-feed snapshot.
+
+```bash
+curl -s -X POST "$API/tasks" -H "$AUTH" -H 'Content-Type: application/json' \
+  -d '{"title":"cache rule previews","sprint":"S12"}'                       # 201, "sprint": "S12"
+curl -s -X PATCH "$API/tasks/<id>" -H "$AUTH" -H 'If-Match: "v1"' -H 'Content-Type: application/json' \
+  -d '{"sprint":"backlog"}'                                                 # 200, moved; ETag: "v2"
+```
+
+- Only a `planned` or `active` sprint (or the backlog) can be joined: **409** `{"code": "sprint_not_open", "sprint":
+  "<key>"}` for a closing, closed or cancelled one, checked atomically with the write. An unknown sprint is **404**
+  `Sprint not found.`; a malformed value is **422**. Nothing is written on any of these.
+- A move is an ordinary task PATCH: it bumps `version`, honours `If-Match` (**412**) and the ownership guard (**409**
+  `lease_not_held`). On a PATCH an unknown sprint is reported before a stale `If-Match`, and `sprint_not_open` after it.
+- **Sending the sprint the task is already in changes nothing and is never refused**, even when that sprint has since
+  closed, so a client that sends the whole form back is safe. Leaving a sprint is always allowed.
+- Each move appends one closed interval to the task's **sprint history** (which sprint, when it joined and left, why:
+  `moved`, `removed` or `deleted`, and the version before the move), atomically with the move. Deleting a task closes
+  its interval as `deleted`. History is append-only; the read endpoint arrives with SPRINT-7.
+- `claim-next`, `renew`, `release`, `complete`, `/status` and imports never change a task's sprint.
 
 ### Per-user project folders (`/me/project-folders`) — `If-Match` is REQUIRED here
 

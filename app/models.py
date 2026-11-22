@@ -255,6 +255,8 @@ class Task(Base):
             "position",
         ),
         Index("ix_tasks_owner", "project_id", "owner"),
+        # SPRINT-5: "items in sprint S" (SPRINT-8) and the FK's own lookups.
+        Index("ix_tasks_sprint", "sprint_id"),
         # CLIENT-1: a task's client override must be attached to its project.
         ForeignKeyConstraint(
             ["project_id", "client_id"],
@@ -332,12 +334,23 @@ class Task(Base):
     # Unused until CLIENT-4. See ``ProjectClient`` for the cascade.
     client_id: Mapped[int | None] = mapped_column(sa.Integer)
 
+    # SPRINT-5 (``SPRINTS_DEEPDIVE.md`` §4.4): the task's CURRENT sprint (at most
+    # one, H-S3) and when it joined it (the open membership interval; closed
+    # ones live in ``sprint_memberships``). No ON DELETE: sprints are never
+    # deleted except with their project, and ``delete_project`` removes tasks
+    # before the project row. DynamoDB twin: ``sprint_key``/``sprint_entered_at``
+    # attributes plus a ``SPITEM#`` pointer item.
+    sprint_id: Mapped[int | None] = mapped_column(ForeignKey("sprints.id"))
+    sprint_entered_at: Mapped[datetime | None] = mapped_column(
+        sa.DateTime(timezone=True))
+
     # Jira integration (JIRA-7): nullable columns for bi-directional sync
     jira_issue_key: Mapped[str | None] = mapped_column(sa.Text)  # e.g. "PROJ-123"
     jira_sync_error: Mapped[str | None] = mapped_column(sa.Text)  # last sync error message
 
     project: Mapped[Project] = relationship(back_populates="tasks")
     epic: Mapped[Epic | None] = relationship(back_populates="tasks")
+    sprint: Mapped["Sprint | None"] = relationship("Sprint")
     tags: Mapped[list["Tag"]] = relationship(
         secondary="task_tags", back_populates="tasks"
     )
@@ -997,6 +1010,59 @@ class Sprint(Base):
     updated_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True), nullable=False)
     created_by_sub: Mapped[str | None] = mapped_column(sa.Text)
     created_by_label: Mapped[str | None] = mapped_column(sa.Text)
+
+
+SPRINT_MEMBERSHIP_ENTITY_TYPES = ("task", "epic")
+SPRINT_LEFT_REASONS = ("moved", "carried_over", "sprint_cancelled", "removed",
+                       "deleted", "backfill")
+
+
+class SprintMembership(Base):
+    """One CLOSED sprint-membership interval (SPRINT-5; ``SPRINTS_DEEPDIVE.md``
+    §4.4): a task or epic was in ``sprint_key`` from ``joined_at`` until
+    ``left_at``. Append-only: written in the SAME transaction as the move that
+    closes it; nothing updates or deletes a row except the project's delete
+    (CASCADE). The open interval is not a row (``tasks.sprint_id`` +
+    ``sprint_entered_at``). ``entity_pubid`` is the stable pointer and has no FK,
+    so history outlives a deleted task or epic; ``sprint_id`` CASCADEs with the
+    sprint (sprints are only deleted with their project). Shared rules:
+    ``app/storage/sprint_membership.py``. ``entity_version`` (tasks only) is the
+    version BEFORE the move. There is deliberately no (pubid, version) UNIQUE:
+    a deleted task can be re-imported under the same public_id with its version
+    restarted, and the version-guarded move is what makes each interval single
+    (as on DynamoDB, whose ``SPHIST#`` SK carries a random uid)."""
+
+    __tablename__ = "sprint_memberships"
+    __table_args__ = (
+        Index("ix_sprint_memberships_entity",
+              "project_id", "entity_type", "entity_pubid", "joined_at"),
+        Index("ix_sprint_memberships_sprint_left", "sprint_id", "left_at"),
+        CheckConstraint("entity_type IN ('task', 'epic')",
+                        name="ck_sprint_memberships_entity_type"),
+        CheckConstraint(
+            "left_reason IN (" + ", ".join(f"'{r}'" for r in SPRINT_LEFT_REASONS) + ")",
+            name="ck_sprint_memberships_left_reason"),
+        CheckConstraint("left_at >= joined_at", name="ck_sprint_memberships_order"),
+        CheckConstraint("(entity_type = 'task') = (entity_version IS NOT NULL)",
+                        name="ck_sprint_memberships_version"),
+    )
+
+    id: Mapped[int] = mapped_column(sa.BigInteger, primary_key=True)
+    project_id: Mapped[int] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"), nullable=False)
+    entity_type: Mapped[str] = mapped_column(sa.Text, nullable=False)
+    entity_pubid: Mapped[str] = mapped_column(PGUUID(as_uuid=False), nullable=False)
+    entity_key: Mapped[str | None] = mapped_column(sa.Text)
+    sprint_id: Mapped[int] = mapped_column(
+        ForeignKey("sprints.id", ondelete="CASCADE"), nullable=False)
+    sprint_key: Mapped[str] = mapped_column(sa.Text, nullable=False)
+    joined_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True), nullable=False)
+    left_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True), nullable=False)
+    left_reason: Mapped[str] = mapped_column(sa.Text, nullable=False)
+    to_sprint_key: Mapped[str | None] = mapped_column(sa.Text)
+    actor_sub: Mapped[str | None] = mapped_column(sa.Text)
+    actor_label: Mapped[str | None] = mapped_column(sa.Text)
+    entity_version: Mapped[int | None] = mapped_column(sa.Integer)
 
 
 class Client(Base):

@@ -740,6 +740,25 @@ def _plan_key(value):
         raise ValidationError(_MS.KEY_MESSAGE)
 
 
+def _sprint_ref(value):
+    if value is not None and not (_MS.key_ok(value) or _MS.public_id_ok(value)):
+        raise ValidationError("Must be a sprint key, 'backlog' or null.")
+
+
+_SPRINT_REF_DOC = (
+    "SPRINT-5: the sprint this task is in (one at a time): a sprint key (or its "
+    "public_id), `backlog` (the project's backlog sprint, created on first use) or "
+    "null (no sprint). Only a planned or active sprint (or the backlog) can be "
+    "joined: 409 `sprint_not_open` otherwise; an unknown sprint is 404. Sending the "
+    "sprint the task is already in changes nothing. Leaving a sprint records a "
+    "closed interval in the task's sprint history.")
+
+
+def _sprint_ref_field():
+    return fields.Str(allow_none=True, validate=_sprint_ref,
+                      metadata={"description": _SPRINT_REF_DOC})
+
+
 def _no_control_chars(value):
     """Names and titles: the folder-name character rule (no control, surrogate,
     private-use, line/paragraph-separator or format characters such as bidi
@@ -1011,6 +1030,12 @@ class TaskOut(Schema):
                            "for an older task that has not changed status since."})
     client_id = _client_override_out()
     effective_client_id = _effective_client_out("task ?? epic ?? project")
+    # SPRINT-5: the current sprint (one at a time, H-S3).
+    sprint = fields.Str(attribute="sprint_key", allow_none=True, dump_only=True, metadata={
+        "description": "Key of the sprint the task is in now (`backlog` for the backlog "
+                       "sprint), or null. Set it with `sprint` on create or PATCH."})
+    sprint_entered_at = fields.AwareDateTime(allow_none=True, dump_only=True, metadata={
+        "description": "When the task joined its current sprint; null without one."})
     advisories = _advisories_out()
 
     class Meta:
@@ -1138,6 +1163,7 @@ class TaskIn(Schema):
     created_by = fields.Str(allow_none=True)
     tags = fields.List(fields.Str(), load_default=list)
     client_id = _client_override_field()
+    sprint = _sprint_ref_field()
 
 
 #: Cap on a task's ``owner``/``agent`` — the agent slug the task-identity surface
@@ -1303,6 +1329,7 @@ class TaskPatch(Schema):
         "Move the task to this epic (null = none). A move that changes the task's "
         "effective client needs billing on the project, else 403 (decision cb325a28).")})
     client_id = _client_override_field()
+    sprint = _sprint_ref_field()
     agent = _acting_agent_field()   # not a task field: popped by the route
 
 

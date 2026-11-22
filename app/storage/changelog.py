@@ -74,6 +74,9 @@ def task_snapshot(dto) -> dict:
         # epic PATCH would otherwise make every cached task snapshot stale. The
         # UI computes the effective client from its own cache.
         "client_id": dto.client_id,
+        # SPRINT-5: the current sprint, so the UI delta cache follows moves.
+        "sprint": getattr(dto, "sprint_key", None),
+        "sprint_entered_at": _iso(getattr(dto, "sprint_entered_at", None)),
     }
 
 

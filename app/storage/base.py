@@ -43,6 +43,7 @@ from .dto import (
     ProjectNoteDTO,
     RateDTO,
     SprintDTO,
+    SprintMembershipDTO,
     ReportTupleDTO,
     ReservationDTO,
     StatusIntervalDTO,
@@ -1135,6 +1136,30 @@ class StorageBackend(Protocol):
                      expected_version: str | None = None) -> SprintDTO: ...
     def cancel_sprint(self, slug: str, ident: str,
                       expected_version: str | None = None) -> SprintDTO: ...
+
+    # --- sprint membership of tasks (SPRINT-5) ------------------------------
+    # Shared rules: ``app/storage/sprint_membership.py``. ``create_task`` and
+    # ``update_task`` accept ``sprint`` (a sprint key or public_id, ``backlog``
+    # or ``None``) and every ``TaskDTO`` carries ``sprint_key`` and
+    # ``sprint_entered_at``.
+    # * Error order on PATCH: unknown sprint 404 (``sprints.not_found``) BEFORE
+    #   the 412 and ``lease_not_held`` checks; ``sprint_not_open``
+    #   (``SprintConflict``) AFTER them. On create: after the epic/key/client
+    #   checks. Sending the current sprint is a no-op, never refused.
+    # * A move writes, all-or-nothing with the version-bumping task write and
+    #   its change entry: the closed interval of the sprint left (``moved`` /
+    #   ``removed``, ``entity_version`` = the version before the move) and, on
+    #   DynamoDB, the old pointer Delete + new pointer Put + the join
+    #   ConditionCheck. Postgres holds the target sprint FOR SHARE (taken BEFORE
+    #   the task row) instead.
+    # * ``delete_task`` closes the open interval as ``deleted`` and (DynamoDB)
+    #   deletes the pointer, in the delete's transaction (L6).
+    # * Lifecycle writes (claim, complete, release, status, renew) and imports
+    #   never change a task's sprint.
+    def list_sprint_memberships(self, slug: str, entity_type: str,
+                                entity_pubid: str) -> list[SprintMembershipDTO]: ...
+    """The CLOSED intervals of one task/epic, ``sprint_membership.sort_history``
+    order; ``[]`` for an unknown or malformed id. Strongly consistent on both."""
 
     # --- rates (BILLING-2) -------------------------------------------------
     # Insert-only, effective-dated billing rates (decisions H6, H7, H8;
