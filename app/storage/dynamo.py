@@ -4224,6 +4224,7 @@ class DynamoBackend:
         new = target["key"] if target is not None else None
         if old == new:
             return []
+        now = SM.move_time(now, _dt(read.get("sprint_entered_at")) if old else None)
         if target is not None:
             SM.require_joinable(target["key"], target.get("state"), target.get("kind"))
             SM.require_trackable_task(read["public_id"])
@@ -4242,7 +4243,14 @@ class DynamoBackend:
         return actions
 
     def _sprint_check_failed(self, exc, index: int, target) -> bool:
+        """True when the join ConditionCheck at ``index`` failed AND the
+        entity's own guard at index 0 did not. A lost version / pin /
+        existence guard wins (as in ``_override_lost``): the caller re-reads,
+        and the re-read decides 412 vs ``sprint_not_open``, as Postgres orders
+        them (reliability P1)."""
         codes = self._txn_codes(exc)
+        if codes[:1] == [_CCF]:
+            return False
         return target is not None and len(codes) > index and codes[index] == _CCF
 
     def list_sprint_memberships(self, slug: str, entity_type: str,
@@ -4370,16 +4378,20 @@ class DynamoBackend:
                 ], raw=[*checks, *sprint_actions])
                 break
             except Conflict as exc:
+                # Classified in the same order as a PATCH: the client override
+                # first, then the sprint (gate fix, reviewer P3).
+                if checks and self._override_lost(exc, 2, 2):
+                    raise CL.override_rejected() from None
                 if self._sprint_check_failed(exc, 2 + len(checks), sprint_target):
                     raise SM.not_open(sprint_target["key"]) from None
-                if not checks:
+                if not checks and not sprint_actions:
                     raise
-                if self._override_lost(exc, 2, 2):
-                    raise CL.override_rejected() from None
                 codes = [(r or {}).get("Code") for r in
                          (getattr(exc, "cancellation_reasons", None) or [])]
                 # A TransactionConflict on the attachment (a concurrent override
-                # or detach mark) is transient: back off and retry, bounded.
+                # or detach mark) or on the sprint item (SPRINT-5: concurrent
+                # joins all ConditionCheck one SPRINT# item; data-reviewer P1)
+                # is transient: back off and retry, bounded, then 503.
                 if codes and codes[0] == _CCF:
                     raise
                 if not any(c == _TXN_CONFLICT or "Throttl" in (c or "")
@@ -4388,7 +4400,8 @@ class DynamoBackend:
                         f"Task create was rejected: {codes}") from exc
                 if attempt + 1 >= _UNGUARDED_ATTEMPTS:
                     raise BackendUnavailable(
-                        "Task create kept conflicting on its client; retry.") from exc
+                        "Task create kept conflicting on its client or sprint; "
+                        "retry.") from exc
                 _txn_backoff(attempt)
         return self._task_dto(item, effective=self._effective_for(slug, item))
 

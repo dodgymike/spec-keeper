@@ -1561,7 +1561,9 @@ class PostgresBackend:
         """The sprint ``ref`` names, locked FOR SHARE until the caller commits
         (a cancel/close takes FOR UPDATE, so it waits for this transaction and
         this one sees its committed state). ``backlog`` creates the backlog
-        sprint on first use (its own short transaction, idempotent)."""
+        sprint on first use in its OWN short transaction (idempotent): callers
+        must therefore take no lock and write nothing before this call, and
+        re-read the project afterwards (``_project_after_join``)."""
         if SM.wants_backlog(ref):
             self.ensure_backlog_sprint(slug)
         conds = [Sprint.key == ref] if MS.key_ok(ref) else []
@@ -1578,6 +1580,12 @@ class PostgresBackend:
             raise SP.not_found()
         return row
 
+    def _project_after_join(self, slug: str, ref) -> Project:
+        """After a ``backlog`` join committed the backlog sprint, the session's
+        ``project`` is expired; re-read it so a project deleted meanwhile is the
+        usual 404, never an ObjectDeletedError 500 (reliability P3)."""
+        return self._project(slug)
+
     def _move_task_sprint(self, project: Project, task: Task, to: Sprint | None,
                           reason: str) -> None:
         """Move the LOCKED ``task`` to sprint ``to`` (``None`` = no sprint),
@@ -1588,7 +1596,8 @@ class PostgresBackend:
             return
         if to is not None:
             SM.require_joinable(to.key, to.state, to.kind)
-        now = utcnow()
+        now = SM.move_time(utcnow(), _utc(task.sprint_entered_at)
+                           if task.sprint_id is not None else None)
         if task.sprint_id is not None:
             left = db.session.get(Sprint, task.sprint_id)
             iv = SM.interval(
@@ -1669,6 +1678,8 @@ class PostgresBackend:
             ref = SM.parse_ref(data.pop("sprint"))
             if ref is not None:
                 sprint_row = self._join_sprint_row(project, slug, ref)
+                if SM.wants_backlog(ref):
+                    project = self._project_after_join(slug, ref)
                 SM.require_joinable(sprint_row.key, sprint_row.state, sprint_row.kind)
         task = Task(project_id=project.id, epic_id=epic_id, **data)
         if sprint_row is not None:
@@ -1724,6 +1735,8 @@ class PostgresBackend:
             ref = SM.parse_ref(data.pop("sprint"))
             if ref is not None:
                 sprint_row = self._join_sprint_row(project, slug, ref)
+                if SM.wants_backlog(ref):
+                    project = self._project_after_join(slug, ref)
         task = self._task(project.id, ident, for_update=True)
         self._check_version(task, expected_version)
         self._check_owner(task, agent, require_owner)

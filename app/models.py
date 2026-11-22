@@ -257,6 +257,9 @@ class Task(Base):
         Index("ix_tasks_owner", "project_id", "owner"),
         # SPRINT-5: "items in sprint S" (SPRINT-8) and the FK's own lookups.
         Index("ix_tasks_sprint", "sprint_id"),
+        # SPRINT-5 (data-reviewer P2): the open interval is all-or-nothing.
+        CheckConstraint("(sprint_id IS NULL) = (sprint_entered_at IS NULL)",
+                        name="ck_tasks_sprint_pair"),
         # CLIENT-1: a task's client override must be attached to its project.
         ForeignKeyConstraint(
             ["project_id", "client_id"],

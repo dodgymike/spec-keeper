@@ -17,6 +17,9 @@ DynamoDB twin needs no DDL (``SPITEM#``/``SPHIST#`` items, existing GSI1).
 
 Additive and nullable: rollback is the previous image with these left in
 place; run ``alembic stamp p12sprints`` before rolling the Postgres server back.
+Rolling forward again needs no stamp: ``upgrade()`` skips what already exists
+(inspector guards), so ``alembic upgrade head`` at boot succeeds after that
+rollback.
 Chained onto ``main``'s single head at the time of writing (``p12sprints``).
 """
 from alembic import op
@@ -33,12 +36,23 @@ _LEFT_REASONS = ("moved", "carried_over", "sprint_cancelled", "removed", "delete
 
 
 def upgrade():
-    op.add_column("tasks", sa.Column("sprint_id", sa.Integer(), nullable=True))
-    op.add_column("tasks", sa.Column("sprint_entered_at", sa.DateTime(timezone=True),
-                                     nullable=True))
-    op.create_foreign_key("tasks_sprint_id_fkey", "tasks", "sprints",
-                          ["sprint_id"], ["id"])
-    op.create_index("ix_tasks_sprint", "tasks", ["sprint_id"])
+    insp = sa.inspect(op.get_bind())
+    cols = {c["name"] for c in insp.get_columns("tasks")}
+    if "sprint_id" not in cols:
+        op.add_column("tasks", sa.Column("sprint_id", sa.Integer(), nullable=True))
+    if "sprint_entered_at" not in cols:
+        op.add_column("tasks", sa.Column("sprint_entered_at", sa.DateTime(timezone=True),
+                                         nullable=True))
+    if "tasks_sprint_id_fkey" not in {f["name"] for f in insp.get_foreign_keys("tasks")}:
+        op.create_foreign_key("tasks_sprint_id_fkey", "tasks", "sprints",
+                              ["sprint_id"], ["id"])
+    if "ix_tasks_sprint" not in {i["name"] for i in insp.get_indexes("tasks")}:
+        op.create_index("ix_tasks_sprint", "tasks", ["sprint_id"])
+    if "ck_tasks_sprint_pair" not in {c["name"] for c in insp.get_check_constraints("tasks")}:
+        op.create_check_constraint("ck_tasks_sprint_pair", "tasks",
+                                   "(sprint_id IS NULL) = (sprint_entered_at IS NULL)")
+    if "sprint_memberships" in insp.get_table_names():
+        return
     op.create_table(
         "sprint_memberships",
         sa.Column("id", sa.BigInteger(), primary_key=True),
@@ -74,6 +88,7 @@ def upgrade():
 
 def downgrade():
     op.drop_table("sprint_memberships")
+    op.drop_constraint("ck_tasks_sprint_pair", "tasks", type_="check")
     op.drop_index("ix_tasks_sprint", table_name="tasks")
     op.drop_constraint("tasks_sprint_id_fkey", "tasks", type_="foreignkey")
     op.drop_column("tasks", "sprint_entered_at")
