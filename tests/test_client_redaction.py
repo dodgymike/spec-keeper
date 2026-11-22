@@ -40,7 +40,7 @@ CLIENT_TASK_FIELDS = {"public_id", "epic_key", "title", "description", "status",
                       "status_entered_at", "notes", "created_at", "updated_at",
                       "completed_at"}
 CLIENT_EPIC_FIELDS = {"public_id", "key", "title", "description"}
-CLIENT_NOTE_FIELDS = {"body", "created_at"}
+CLIENT_NOTE_FIELDS = {"body", "created_at", "from_you"}  # from_you: PORTAL-3
 CLIENT_RELATION_FIELDS = {"direction", "kind", "task_id", "created_at"}  # 21c38083
 #: Never on any client schema (BOARDS_DEEPDIVE §6.3 + the ACCESS-6 checklist).
 NEVER = {"owner", "lease_expires_at", "commits", "proof_cmd", "jira_issue_key",
@@ -123,7 +123,8 @@ def test_client_task_detail_is_the_allow_list(world, toks, allow, japp):
     body = _assert_clean(c.get(f"/api/v1/projects/{slug}/tasks/{pub}", headers=toks["a"]))
     assert set(body) == CLIENT_TASK_FIELDS
     assert body["public_id"] == pub and body["status"] == "in_progress"
-    assert body["notes"] == [{"body": "for the client", "created_at": body["notes"][0]["created_at"]}]
+    assert body["notes"] == [{"body": "for the client", "created_at": body["notes"][0]["created_at"],
+                              "from_you": False}]
     # No ETag (no version on the allow-list).
     r = c.get(f"/api/v1/projects/{slug}/tasks/{pub}", headers=toks["a"])
     assert r.get_json() == body and "ETag" not in r.headers
@@ -159,7 +160,7 @@ def test_client_epics_are_the_allow_list(world, toks, allow):
     one = c.get(f"{base}/EA", headers=toks["a"]).get_json()
     assert set(one) == CLIENT_EPIC_FIELDS and one["key"] == "EA"
     notes = c.get(f"{base}/EA/notes", headers=toks["a"]).get_json()
-    assert notes == [{"body": "note on EA", "created_at": notes[0]["created_at"]}]
+    assert notes == [{"body": "note on EA", "created_at": notes[0]["created_at"], "from_you": False}]
     staff = c.get(f"{base}/EA/notes", headers=toks["writer"]).get_json()
     assert sorted((n["body"], n["visibility"]) for n in staff) == [
         ("internal on EA", "internal"), ("note on EA", "client")]

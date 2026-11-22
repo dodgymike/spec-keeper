@@ -356,3 +356,32 @@ def test_a_class_level_patch_applies_and_stays_guarded(japp, monkeypatch):
     monkeypatch.setattr(cls, "ping", lambda self: "patched")
     with japp.app_context():
         assert japp.storage.ping() == "patched"
+
+
+def test_class_level_storage_calls_stay_in_two_files():
+    """Architecture (PORTAL-3 P1-2): ``type(store).<method>(store, ...)`` steps
+    past the per-instance client guard. Only the guard itself
+    (``app/scoped_reads.py``) and the one scoped composite read
+    (``app/storage/client_billing.py``) may take a class that way; anywhere else
+    under ``app/`` it is a red test. ``type(x).__name__`` (logging) is fine."""
+    import ast
+    import pathlib
+    root = pathlib.Path(__file__).resolve().parent.parent / "app"
+    allowed = {"scoped_reads.py", "storage/client_billing.py"}
+
+    def is_type_call(node):
+        return (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id == "type" and len(node.args) == 1)
+    hits = []
+    for path in root.rglob("*.py"):
+        rel = path.relative_to(root).as_posix()
+        if rel in allowed:
+            continue
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.Attribute) and is_type_call(node.value) \
+                    and node.attr != "__name__":
+                hits.append((rel, node.lineno))
+            if isinstance(node, (ast.Assign, ast.AnnAssign)) and is_type_call(node.value):
+                hits.append((rel, node.lineno))
+    assert hits == [], hits
+

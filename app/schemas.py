@@ -785,6 +785,22 @@ class ClientNoteOut(Schema):
     storage read filters them, this schema does not)."""
     body = fields.Str()
     created_at = fields.DateTime(dump_only=True)
+    from_you = fields.Method("_from_you", dump_only=True, metadata={
+        "description": "True when you wrote it through the portal (it carries your "
+                       "client's stamp and your verified identity as its author); "
+                       "false for everything else. Never who wrote it."})
+
+    @staticmethod
+    def _from_you(note) -> bool:
+        """46be3e06 (folded into PORTAL-3): the stored author is the VERIFIED
+        caller (L8: username, else sub) and a portal comment is stamped with the
+        client it was made as, so a staff note can never match: compare both."""
+        from .helpers import verified_client_scopes
+        from .storage.authorship import verified_caller
+        me = verified_caller()
+        mine = set(verified_client_scopes().values())  # this request's verified client
+        return bool(me) and getattr(note, "client_id", None) in mine \
+            and getattr(note, "author", None) == me
 
 
 class ProjectNoteOut(Schema):
@@ -3276,3 +3292,104 @@ class PortalRelationOut(ClientRelationOut):
     """A portal relation row: the client allow-list plus the other task's
     ``title``. Only edges whose other end your client can see are listed."""
     title = fields.Str(dump_only=True, metadata={"description": "The OTHER task's title."})
+
+
+# --------------------------------------------------------------------------- #
+# PORTAL-3: the client billing summary (H3) and the manager opt-in setter.
+# Every money/time field below is a CLIENT field shown only when a manager opted
+# that client in (``clients.portal_settings``): a client never holds billing, so
+# these are NOT ``money_field``s (which strip for non-billing callers); they are
+# on the tripwire allow-list in tests/test_money_isolation.py with this reason.
+# --------------------------------------------------------------------------- #
+#: PORTAL-3: the default portal billing window (reliability F2: a cheaper
+#: read on every page view than the full 366 days).
+PORTAL_BILLING_DEFAULT_DAYS = 90
+
+
+def _report_year(v) -> None:
+    from .storage.report import MAX_YEAR, MIN_YEAR
+    if not MIN_YEAR <= v.year <= MAX_YEAR:
+        raise ValidationError(f"Dates must fall in the years {MIN_YEAR} to {MAX_YEAR}.")
+
+
+class PortalBillingQuery(Schema):
+    """``from``/``to`` are UTC calendar dates in 2000-2999, ``to`` inclusive,
+    at most ``REPORT_MAX_DAYS`` apart AFTER the defaults are applied: ``to``
+    defaults to today, ``from`` to ``PORTAL_BILLING_DEFAULT_DAYS`` - 1 days
+    before ``to``. The filled-in range is put back on the loaded data
+    (``from_``/``to`` always present)."""
+    from_ = fields.Date(data_key="from", validate=_report_year,
+                        metadata={"description": "First day (UTC)."})
+    to = fields.Date(validate=_report_year, metadata={
+        "description": "Last day (UTC), inclusive. Default today."})
+
+    @post_load
+    def _fill_and_check(self, data, **_kw):
+        from datetime import datetime as _dt, timezone as _tz
+        to = data.get("to") or _dt.now(_tz.utc).date()
+        frm = data.get("from_") or (to - timedelta(days=PORTAL_BILLING_DEFAULT_DAYS - 1))
+        if to < frm:
+            raise ValidationError("to must not be before from.", "to")
+        if (to - frm).days + 1 > REPORT_MAX_DAYS:
+            raise ValidationError(f"The range may span at most {REPORT_MAX_DAYS} days.", "to")
+        return {"from_": frm, "to": to}
+
+
+class PortalBillingTotalsOut(Schema):
+    hours = fields.Float(dump_only=True, metadata={
+        "description": "Hours with two decimals: the sum of the task rows."})
+    fully_priced = fields.Bool(allow_none=True, dump_only=True, metadata={
+        "description": "False when some of these hours have no rate your studio set, so "
+                       "amount_minor covers only the rest; null unless amounts are enabled."})
+    amount_minor = fields.Int(allow_none=True, dump_only=True, metadata={
+        "description": "Integer minor units of `currency` (the sum of the task rows); "
+                       "null unless amounts are enabled. Negative for a credit."})
+
+
+class PortalBillingEpicOut(PortalBillingTotalsOut):
+    epic_key = fields.Str(allow_none=True, dump_only=True, metadata={
+        "description": "The epic, or null for your tasks in no epic you can see."})
+    title = fields.Str(allow_none=True, dump_only=True)
+
+
+class PortalBillingTaskOut(PortalBillingTotalsOut):
+    public_id = fields.Str(dump_only=True)
+    title = fields.Str(dump_only=True)
+    epic_key = fields.Str(allow_none=True, dump_only=True)
+
+
+class PortalBillingOut(Schema):
+    """Your client's time (and money) on this project, as your studio chose to
+    share it. Not shared: ``hours_enabled`` false and everything else empty,
+    identical for every project. Hours are your tasks' closed, booked time since
+    each task became yours; never rates, never per-person time. Rows are rounded
+    once each (hours to hundredths, money half-even to minor units) and every
+    epic row and total is the sum of its task rows, so it always adds up (the
+    studio's own reports round totals from exact sums and may differ by a few
+    minor units)."""
+    hours_enabled = fields.Bool(dump_only=True)
+    amounts_enabled = fields.Bool(dump_only=True)
+    currency = fields.Str(allow_none=True, dump_only=True, metadata={
+        "description": "ISO 4217 code; null unless amounts are enabled."})
+    currency_exponent = fields.Int(allow_none=True, dump_only=True, metadata={
+        "description": "Digits after the decimal point of the currency's minor unit "
+                       "(2 for EUR/GBP, 0 for JPY); amount = amount_minor / 10**exponent."})
+    from_ = fields.Date(data_key="from", dump_only=True)
+    to = fields.Date(dump_only=True)
+    totals = fields.Nested(PortalBillingTotalsOut, allow_none=True, dump_only=True)
+    epics = fields.List(fields.Nested(PortalBillingEpicOut), dump_only=True)
+    tasks = fields.List(fields.Nested(PortalBillingTaskOut), dump_only=True)
+
+
+class ClientPortalSettingsIn(Schema):
+    """The manager opt-in (H3). Both default false; ``show_amounts`` needs
+    ``show_hours``."""
+    # Strict booleans (security P3): JSON true/false only, never "yes"/"1".
+    show_hours = fields.Bool(required=True, truthy={True}, falsy={False})
+    show_amounts = fields.Bool(load_default=False, truthy={True}, falsy={False})
+
+    @validates_schema
+    def _amounts_need_hours(self, data, **_kw):
+        if data.get("show_amounts") and not data.get("show_hours"):
+            raise ValidationError("show_amounts requires show_hours.", "show_amounts")
+

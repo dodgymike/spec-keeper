@@ -26,6 +26,7 @@ from .dto import (
     ChainRunDTO,
     ChainStepDTO,
     ChangeDTO,
+    ClientBillingInputsDTO,
     ClientDTO,
     ClientMemberDTO,
     CounterDTO,
@@ -367,6 +368,28 @@ class StorageBackend(Protocol):
     # item (attach today; a CLIENT-6 import or copier later) MUST, in the SAME
     # transaction, ``ADD attach_seq :1, attached_slugs :{slug}`` on the client
     # item, or it silently bypasses this fence on DynamoDB only (a parity bug).
+    def set_client_portal_settings(self, slug: str, client_id: str, settings, *,
+                                   actor_sub: str,
+                                   attached_within: frozenset | None = None
+                                   ) -> ClientDTO: ...  # NotFound; Conflict; ValueError; InvalidInput
+    # PORTAL-3, the H3 opt-in setter: what a client may be shown of time and
+    # money. ``settings`` is validated by ``clients.validate_portal_settings``
+    # (``ValueError`` on an unknown key, a non-boolean, or ``show_amounts``
+    # without ``show_hours``; ``None`` = the defaults, everything off). The
+    # client must be attached to ``slug`` NOW (else ``NotFound(CLIENT_NOT_FOUND)``,
+    # the same body as an unknown client). ``attached_within`` is the
+    # ``update_client`` fence (8f18886d), same semantics: Postgres re-reads the
+    # attachments under the client row's FOR UPDATE; DynamoDB conditions the
+    # write on ``attach_seq`` and retries, then ``Conflict(CLIENT_ATTACH_CHANGED)``.
+    # AUDIT: in the SAME transaction exactly one entry, ``entity_type="client"``,
+    # ``entity_id=<client public id>``, ``action="update"``, ``before``/``after``
+    # = ``{"show_amounts": bool, "show_hours": bool}`` ONLY (an explicit
+    # allow-list, normalised: ``None``/``{}`` read as both false), ``actor_sub``
+    # the VERIFIED sub the route passes, scoped to PROJECT ``slug`` (read it with
+    # ``list_audit_entries(project=slug, entity_type="client", entity_id=<id>)``,
+    # behind billing). A write that changes nothing (same normalised settings)
+    # writes NO entry and no row, and returns the client. Staff only: a client
+    # request never reaches it (the storage guard refuses it).
     def list_client_projects(self, client_id: str) -> list[tuple[str, str]]: ...  # NotFound (malformed)
     # Sorted ``(slug, project public_id)`` of the projects the client is attached to NOW, read
     # consistently (DynamoDB: never the eventually consistent GSI alone).
@@ -1064,6 +1087,27 @@ class StorageBackend(Protocol):
     cross-project report bound the whole request with one shared,
     thread-safe budget."""
 
+    # --- client billing inputs (PORTAL-3) -----------------------------------
+    def client_billing_inputs(self, slug: str, *, client_scope: str,
+                              start: datetime, end: datetime
+                              ) -> ClientBillingInputsDTO: ...  # NotPermitted (no scope); NotFound; InvalidInput; ReportTooLarge
+    # The ONE client-facing money read (H3). ``client_scope`` is REQUIRED (the
+    # server's own verified value; none -> ``NotPermitted``). Returns, for
+    # project ``slug`` and that client, only what its billing summary needs: the
+    # client's EFFECTIVE tasks (existing ones; epic_key None when the epic is not
+    # visible to it), and the closed tracked slices of exactly those tasks inside
+    # ``[start, end)``, CLIPPED at each task's hand-over time (PORTAL-2 ``since``;
+    # unknown since -> no slices; ``seconds`` recomputed, floored). A client sees
+    # only totals of ITS effective-client work after the hand-over: never another
+    # client's time, never a running timer, never a deleted task, never a
+    # person (``principal_sub`` is stripped) and never a rate on a response: the
+    # project's and the client's rates are returned for PRICING by the route,
+    # which must not serialise them. It is a single method on both adapters
+    # backed by ``client_billing.build`` (parity by construction); it composes
+    # the adapter's public reads on the CLASS, bypassing the request-scope guard
+    # on purpose (it is itself the guarded, scoped entry point). Bounded by one
+    # ``report.Budget`` (``ReportTooLarge`` -> 422). List it in
+    # ``scoped_reads.SCOPED_READS``.
     # --- audit log (ACCESS-2) ---------------------------------------------
     # Append-only. An entry is WRITTEN only inside the transaction of the change
     # it records, never through a public append method, so the change and its

@@ -57,6 +57,7 @@ from ..models import (
 )
 from . import agent_runs as AR
 from . import audit as AU
+from . import client_billing as CBL
 from . import authorship as AUTH
 from . import model_prices as MP
 from . import clients as CL
@@ -569,7 +570,8 @@ class DynamoBackend:
             raise ClientError({"Error": {"Code": "ConditionalCheckFailedException",
                                          "Message": str(exc)}}, "PutItem") from exc
 
-    def _query(self, *, max_items: int | None = None, **kwargs):
+    def _query(self, *, max_items: int | None = None, budget=None,
+               budget_project: str | None = None, **kwargs):
         """Query with automatic pagination -> list of items.
 
         ``max_items``, when given, stops requesting further pages once the
@@ -589,7 +591,11 @@ class DynamoBackend:
                 resp = self.table.query(**kwargs)
             except (ClientError, BotoCoreError) as exc:  # pragma: no cover
                 raise BackendUnavailable(str(exc)) from exc
-            items.extend(resp.get("Items", []))
+            page = resp.get("Items", [])
+            items.extend(page)
+            if budget is not None:  # raises ReportTooLarge as soon as over
+                budget.take(sum(1 for i in page if i.get("type") == "task"),
+                            project=budget_project)
             if max_items is not None and len(items) > max_items:
                 return items
             lek = resp.get("LastEvaluatedKey")
@@ -1518,6 +1524,112 @@ class DynamoBackend:
             except BotoCoreError as exc:
                 raise self._client_unavailable(exc) from None
         raise Conflict(CL.CLIENT_ATTACH_CHANGED)
+
+    def set_client_portal_settings(self, slug: str, client_id: str, settings, *,
+                                   actor_sub: str,
+                                   attached_within: frozenset | None = None
+                                   ) -> ClientDTO:
+        """PORTAL-3, the H3 opt-in setter; contract on ``StorageBackend``. ONE
+        ``TransactWriteItems``: the client item's Update (fenced on
+        ``attach_seq`` as ``_update_client_fenced``, and pinned to the
+        ``updated_at`` this pass read so ``before`` is exactly what it
+        replaced), a ConditionCheck on the project META and a PLAIN one on the
+        attachment (present and this project's; deliberately NOT the
+        ``detaching`` clause of ``_override_checks``: this write creates no
+        reference a detach could orphan, and Postgres commits it too), and the
+        ``client`` audit Put LAST. A write that changes nothing (same
+        normalised settings) sends nothing."""
+        clean = CBL.validate_settings(settings)
+        AU.require_actor(actor_sub)
+        last_ccf = True  # did the last cancellation carry a failed condition?
+        for attempt in range(_CLIENT_ATTACH_ATTEMPTS):
+            if attempt:
+                _txn_backoff(attempt)
+            try:
+                meta = self._get(K.pk(slug), K.project_sk(), consistent=True)
+                if meta is None:
+                    raise NotFound(f"Project '{slug}' not found.")
+                cid = CL.parse_client_id(client_id)  # after the project lookup
+                pid = meta["public_id"]
+                if self._attachment(slug, cid, pid) is None:
+                    raise NotFound(CL.CLIENT_NOT_FOUND)
+                # attach_seq FIRST, then the attachments (the 8f18886d order).
+                it = self._get(K.client_pk(cid), K.client_sk(), consistent=True)
+                if it is None:
+                    raise NotFound(CL.CLIENT_NOT_FOUND)
+                if attached_within is not None and not (
+                        self._client_attached_projects(cid, it) <= attached_within):
+                    raise Conflict(CL.CLIENT_SETTINGS_CHANGED)
+            except (ClientError, BotoCoreError) as exc:
+                raise self._client_unavailable(exc) from None
+            before = CBL.settings_snapshot(it.get("portal_settings"))
+            after = CBL.settings_snapshot(clean)
+            if before == after:
+                return self._client_dto(it)
+            now = AU.now()  # ONE clock read: client updated_at == audit at
+            now_iso = now.isoformat()
+            entry = AU.new_entry(actor_sub=actor_sub, entity_type="client",
+                                 entity_id=cid, action="update", before=before,
+                                 after=after, at=now)
+            names = {"#ps": "portal_settings", "#upd": "updated_at",
+                     "#seq": "attach_seq"}
+            values = {":upd": _ser.serialize(now_iso),
+                      ":oldupd": _ser.serialize(it["updated_at"])}
+            if clean is None:
+                expr = "SET #upd = :upd REMOVE #ps"
+            else:
+                expr = "SET #upd = :upd, #ps = :ps"
+                values[":ps"] = _ser.serialize(_ddbify(clean))
+            cond = "attribute_exists(PK) AND #upd = :oldupd"
+            if "attach_seq" in it:
+                cond += " AND #seq = :seq"
+                values[":seq"] = _ser.serialize(it["attach_seq"])
+            else:
+                cond += " AND attribute_not_exists(#seq)"
+            actions = [
+                {"Update": {
+                    "TableName": self.table_name,
+                    "Key": {"PK": _ser.serialize(K.client_pk(cid)),
+                            "SK": _ser.serialize(K.client_sk())},
+                    "UpdateExpression": expr, "ConditionExpression": cond,
+                    "ExpressionAttributeNames": names,
+                    "ExpressionAttributeValues": values}},
+                self._override_checks(slug, cid, pid)[0],  # META is this project
+                {"ConditionCheck": {  # attached to it (no ``detaching`` clause)
+                    "TableName": self.table_name,
+                    "Key": {"PK": _ser.serialize(K.pk(slug)),
+                            "SK": _ser.serialize(K.project_client_sk(cid))},
+                    "ConditionExpression":
+                        "attribute_exists(PK) AND #ppid = :ppid",
+                    "ExpressionAttributeNames": {"#ppid": "project_public_id"},
+                    "ExpressionAttributeValues": {
+                        ":ppid": _ser.serialize(pid)}}},
+                self._audit_put(entry, slug=slug, project_public_id=pid),  # LAST
+            ]
+            try:
+                self._transact_raw(actions)
+            except Conflict as exc:
+                codes = [(r or {}).get("Code") for r in
+                         (getattr(exc, "cancellation_reasons", None) or [])]
+                audit_idx = len(actions) - 1
+                last_ccf = (not codes) or any(c == _CCF for c in codes)
+                if len(codes) > audit_idx and codes[audit_idx] == _CCF:
+                    _log.error("client audit Put refused (entry %s): never retried",
+                               entry.public_id)
+                    raise BackendUnavailable(
+                        "Portal settings were not saved (audit entry refused); "
+                        "retry.") from None
+                # Re-read and re-validate: a gone client/attachment (cancelled at
+                # the attachment index) is NotFound at the top, moved -> retry.
+                continue
+            except (ClientError, BotoCoreError) as exc:
+                raise self._client_unavailable(exc) from None
+            return self._client_dto(_strip_none(
+                {**it, "updated_at": now_iso,
+                 "portal_settings": _ddbify(clean) if clean is not None else None}))
+        if not last_ccf:  # throttling / TransactionConflict / validation only
+            raise BackendUnavailable("Storage backend unavailable.")
+        raise Conflict(CL.CLIENT_SETTINGS_CHANGED)
 
     def archive_client(self, client_id: str) -> ClientDTO:
         cid = CL.parse_client_id(client_id)
@@ -4117,7 +4229,7 @@ class DynamoBackend:
 
     # ----- tasks: CRUD ------------------------------------------------- #
     def _filtered_sorted_tasks(self, slug: str, flt: dict, client_scope: str | None = None,
-                               since_out: dict | None = None
+                               since_out: dict | None = None, budget=None
                                ) -> tuple[list[dict], dict | None]:
         """The WHOLE filtered+sorted (but un-paged) row set for ``list_tasks``.
 
@@ -4146,18 +4258,21 @@ class DynamoBackend:
                 IndexName=K.GSI2,
                 KeyConditionExpression=Key("GSI2PK").eq(
                     K.gsi2_owner_pk(slug, flt["owner"])),
+                budget=budget, budget_project=slug,
             )
         elif "status" in flt:
             rows = self._query(
                 IndexName=K.GSI1,
                 KeyConditionExpression=Key("GSI1PK").eq(
                     K.gsi1_status_pk(slug, flt["status"])),
+                budget=budget, budget_project=slug,
             )
         else:
             rows = self._query(
                 KeyConditionExpression=Key("PK").eq(K.pk(slug))
                 & Key("SK").begins_with("TASK#"),
                 FilterExpression=Attr("type").eq("task"),
+                budget=budget, budget_project=slug,
             )
 
         def keep(r):
@@ -4231,6 +4346,28 @@ class DynamoBackend:
         if any(sn is None for sn in got):
             CL.log_history_unknown(read)
         return [CL.clamp_task_times(d, sn) for d, sn in zip(dtos, got)]
+
+    # ----- PORTAL-3: client billing inputs (contract on StorageBackend) -- #
+    def client_billing_inputs(self, slug: str, *, client_scope, start, end):
+        return CBL.build(self, slug, client_scope=client_scope, start=start, end=end)
+
+    def _client_task_sinces(self, slug: str, client_scope: str,
+                            budget=None) -> tuple[dict, dict]:
+        """``({task public_id: (title, epic_key or None)}, {task public_id:
+        since or None})`` of every existing task whose effective client is
+        ``client_scope``: ONE partition Query plus the META/``EPIC#`` reads
+        ``_effective_map`` makes (never a read per row). ``epic_key`` is None for
+        an epic the client cannot see (ACCESS-6)."""
+        meta = self._project_item(slug)
+        since_all: dict = {}
+        # The partition Query charges ``budget`` per page (every task item read,
+        # before the client filter: the scope filter is applied after the read).
+        rows, _eff = self._filtered_sorted_tasks(slug, {}, client_scope, since_all,
+                                                 budget)
+        visible = self._visible_epic_keys(slug, meta, client_scope)
+        tasks = {r["public_id"]: (r["title"], CL.scoped_epic_key(
+            r.get("epic_key"), visible, client_scope)) for r in rows}
+        return tasks, {pid: since_all.get(pid) for pid in tasks}
 
     def _scope_rows(self, slug: str, dtos: list, client_scope: str | None,
                     meta=None) -> list:

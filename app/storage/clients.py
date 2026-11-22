@@ -32,6 +32,10 @@ CLIENT_DETACH_BUSY = ("Client attachment was changed by a concurrent request; "
 #: re-runs the check against the new attachments.
 CLIENT_ATTACH_CHANGED = ("Client attachments changed during the currency "
                          "update; retry.")
+#: The same race for the PORTAL-3 portal-settings write (neutral wording: it is
+#: not a currency update). Retryable: list it in ``blueprints.clients._RETRYABLE_409``.
+CLIENT_SETTINGS_CHANGED = ("Client attachments changed during the update; "
+                           "retry.")
 
 #: ACCESS-5: a principal can be linked to one client only; re-linking it to
 #: another needs the old link removed first (never a silent move).

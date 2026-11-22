@@ -40,6 +40,7 @@ PORTAL_READS = frozenset({
     ("portal.PortalTasks", "GET"), ("portal.PortalEpics", "GET"),
     ("portal.PortalTask", "GET"), ("portal.PortalTaskRelations", "GET"),
     ("portal.PortalTaskStatusHistory", "GET"), ("portal.PortalTaskApprovals", "GET"),
+    ("portal.PortalBilling", "GET"),  # PORTAL-3, tests/test_portal_billing.py
 })
 PROBES = frozenset({("probe_rawnote", "POST"), ("probe_rawevent", "POST"),
                     ("probe_getwrite", "GET")})
@@ -311,7 +312,7 @@ def test_comment_is_client_visible_and_verified(world, toks, japp):
     url = f"{P}/{slug}/tasks/{ids['A-1']}/comments"
     r = c.post(url, json={"body": "looks good"}, headers=toks["a"])
     assert r.status_code == 201, r.get_data(as_text=True)
-    assert set(r.get_json()) == {"body", "created_at"} and r.get_json()["body"] == "looks good"
+    assert set(r.get_json()) == {"body", "created_at", "from_you"} and r.get_json()["from_you"] is True
     with japp.app_context():
         notes = japp.storage.list_task_notes(slug, "A-1")
     mine = [n for n in notes if n.body == "looks good"]

@@ -95,6 +95,7 @@ from ..services import (
 from ..specmd import render_spec
 from . import agent_runs as AR
 from . import audit as AU
+from . import client_billing as CBL
 from . import model_prices as MP
 from . import clients as CL
 from . import locks as L
@@ -819,6 +820,52 @@ class PostgresBackend:
             db.session.rollback()
             raise
         return dto
+
+    def set_client_portal_settings(self, slug: str, client_id: str, settings, *,
+                                   actor_sub: str,
+                                   attached_within: frozenset | None = None
+                                   ) -> ClientDTO:
+        """PORTAL-3, the H3 opt-in setter; contract on ``StorageBackend``. The
+        change and its ``client`` audit entry commit together; a write that
+        changes nothing (same normalised settings) writes neither."""
+        clean = CBL.validate_settings(settings)
+        AU.require_actor(actor_sub)
+        try:
+            project = self._project(slug)
+            self._attached_client_pk(project.id, client_id)  # NotFound(CLIENT_NOT_FOUND)
+            row = self._client_row(client_id, for_update=True)
+            # Re-check attachment after taking the client row lock, and apply
+            # the 8f18886d fence exactly as update_client (re-read under FOR
+            # UPDATE). This is a plain SELECT, not a lock on the attachment: a
+            # detach can still commit between it and our commit. That is fine:
+            # the result is serializable as "setter, then detach" (the write
+            # creates no reference that could block the detach, and the
+            # detached client's settings are simply no longer reachable).
+            self._attached_client_pk(project.id, client_id)
+            if (attached_within is not None
+                    and not self._client_projects(row.id) <= attached_within):
+                raise Conflict(CL.CLIENT_SETTINGS_CHANGED)
+            before = CBL.settings_snapshot(row.portal_settings)
+            after = CBL.settings_snapshot(clean)
+            if before == after:
+                dto = self._client_dto(row)
+                db.session.rollback()  # release the row lock; nothing written
+                return dto
+            now = AU.now()
+            row.portal_settings = clean if clean is not None else sa.null()
+            row.updated_at = now
+            db.session.flush()
+            db.session.refresh(row)
+            dto = self._client_dto(row)
+            entry = AU.new_entry(actor_sub=actor_sub, entity_type="client",
+                                 entity_id=str(row.public_id), action="update",
+                                 before=before, after=after, at=now)
+            self._audit_add(entry, project_id=project.id)  # LAST, then commit
+            db.session.commit()
+            return dto
+        except Exception:
+            db.session.rollback()
+            raise
 
     def archive_client(self, client_id: str) -> ClientDTO:
         try:
@@ -3220,6 +3267,36 @@ class PostgresBackend:
                         epic_clients=epic_clients, epic_keys=epic_keys, tasks=tasks,
                         entries=entries, intervals=intervals, gone=gone.values(),
                         start=start, end=end, now=at, include=inc)
+
+    # ----- PORTAL-3: client billing inputs (contract on StorageBackend) --
+    def client_billing_inputs(self, slug: str, *, client_scope, start, end):
+        return CBL.build(self, slug, client_scope=client_scope, start=start, end=end)
+
+    def _client_task_sinces(self, slug: str, client_scope: str,
+                            budget=None) -> tuple[dict, dict]:
+        """``({task public_id: (title, epic_key or None)}, {task public_id:
+        since or None})`` of every existing task whose effective client is
+        ``client_scope``, in one task query (the epic and project rows the
+        hand-over time needs are joined, not read per row). ``epic_key`` is None
+        for an epic the client cannot see (ACCESS-6)."""
+        project = self._project(slug)
+        stmt = (self._task_query(project, {}, client_scope)
+                .options(joinedload(Task.epic)).order_by(Task.id))
+        if budget is not None:  # read at most one row past the bound, then raise
+            rows = db.session.execute(
+                stmt.limit(budget.remaining + 1)).scalars().all()
+            budget.take(len(rows), project=slug)
+        else:
+            rows = db.session.execute(stmt).scalars().all()
+        visible = self._visible_epic_keys(project, client_scope)
+        tasks, sinces = {}, {}
+        for t in rows:
+            pid = str(t.public_id)
+            ek = (t.epic.key if t.epic is not None and t.epic.project_id == t.project_id
+                  else None)
+            tasks[pid] = (t.title, CL.scoped_epic_key(ek, visible, client_scope))
+            sinces[pid] = _task_since(t)
+        return tasks, sinces
 
     # ----- status intervals (STATUSLOG-2; contract on StorageBackend) ----
     def list_status_intervals(self, slug: str, *, start, end) -> list[StatusIntervalDTO]:

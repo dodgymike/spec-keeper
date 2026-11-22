@@ -62,7 +62,7 @@ def _entry(action="create", *, entity_id=None, at=None, before=None, after=None,
 # Shared validator (pure)
 # --------------------------------------------------------------------------- #
 def test_vocabularies():
-    assert AUDIT_ENTITY_TYPES == ("rate", "time_entry")
+    assert AUDIT_ENTITY_TYPES == ("rate", "time_entry", "client")
     assert AUDIT_ACTIONS == ("create", "update", "delete")
 
 

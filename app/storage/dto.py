@@ -383,6 +383,33 @@ class ReportTupleDTO:
 
 
 @dataclass(frozen=True)
+class ClientBillingInputsDTO:
+    """PORTAL-3: everything one client's billing summary needs for one project,
+    built by ``app/storage/client_billing.py`` (one implementation for both
+    adapters). H3: only the client's OWN effective work, only AFTER the
+    hand-over, only closed tracked time, never a person.
+
+    ``client``: the client (its currency). ``tasks``: ``{task public_id: (title,
+    epic_key or None)}`` for every existing task whose effective client is the
+    client (``epic_key`` None when its epic is not visible to the client);
+    ``sinces``: ``{task public_id: hand-over time or None}`` for the same keys.
+    ``epics``: ``{epic_key: (epic public_id, title)}`` for the epics visible to
+    the client. ``epic_ids``: ``{epic_key: epic public_id}`` for every epic key on
+    ``tuples`` (visible or not; PRICING only, the key of an invisible epic must
+    never reach a response). ``tuples``: closed tracked slices of those tasks,
+    clipped at each task's ``since``, with ``principal_sub`` removed.
+    ``rates``: the project's rates plus the client's own (``RateDTO``; pricing
+    input only, never serialised to a client)."""
+    client: ClientDTO
+    tasks: dict
+    sinces: dict
+    epics: dict
+    epic_ids: dict
+    tuples: list
+    rates: list
+
+
+@dataclass(frozen=True)
 class AuditEntryDTO:
     """One append-only audit entry (ACCESS-2). Exactly one of ``project`` (the
     owning project's slug) and ``client_id`` (a client ``public_id``) is set.

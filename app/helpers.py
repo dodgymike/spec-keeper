@@ -525,6 +525,7 @@ PORTAL_CLIENT_ENDPOINTS = frozenset({
     ("portal.PortalTaskComments", "POST"),
     ("portal.PortalTaskApprovals", "POST"),
     ("portal.PortalTaskApprovals", "GET"),
+    ("portal.PortalBilling", "GET"),  # PORTAL-3
 })
 
 CLIENT_ALLOWED_ENDPOINTS = frozenset({

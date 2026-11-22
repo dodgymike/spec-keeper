@@ -5599,3 +5599,29 @@ Decided by: feature-runner with five gates over four rounds (AGENT_LOG.md), plus
   "sanction" letting exactly-shaped raw writes through the guard (round 1; replaced by scoped storage methods).
 - **Recorded:** the Postgres `q` filter now escapes LIKE wildcards (security P3, parity with DynamoDB
   `contains`); staff `q` on Postgres treats `%`/`_` literally from now on.
+
+## 2026-11-22 — PORTAL-3: the client billing summary and the H3 opt-in (task c63761a0-deb1-4d9c-9b44-bd4a9fb95881)
+
+Decided by: the coordinator (rounding, money shape, setter placement) and feature-runner with the five gates.
+
+- **Client-view rounding differs from the staff report, on purpose.** Each task row is rounded once (hours to
+  hundredths, money half-even to minor units); epic rows and totals are the sums of the rounded task rows, so the
+  client's page always adds up. Staff reports keep rounding totals once from the exact sum. `billing.client_summary`
+  is a separate function from the staff `aggregate`; both price through the same `price()`.
+- **Money shape:** integer `amount_minor` plus `currency` and `currency_exponent` (ISO 4217; the UI formats it),
+  never a float or a preformatted string. `fully_priced: false` marks rows whose hours include time with no usable
+  rate (the staff report's `no_rate`), rather than silently showing a smaller amount (architecture P1-3).
+- **What a client is shown:** closed tracked time only (no running timers: they reveal who works now), its own
+  effective-client existing tasks only, clipped at the hand-over (2a1e9051). Never rates or per-person time.
+  Default range 90 days (cheaper per page view; reliability F2); at most 366.
+- **The opt-in is the client's `portal_settings`** (one setting per client, shown on all its portals), set by
+  `PUT /projects/{slug}/clients/{id}/portal-settings`: billing on the URL project AND on every project the client
+  is attached to (the currency-change rule, fenced with `attached_within`), exempt from the global client-manager
+  gate (a project manager sets it, not a global admin). Audited as entity `client` (migration 18 `s18clientaudit`,
+  reserved), project-scoped to the URL project (managers there can read it; managers of the client's other
+  projects do not see it there: accepted, architecture P2-6). Consequence on both backends (data-reviewer
+  P2-4): those entries go with that project (Postgres `ON DELETE CASCADE`; DynamoDB swept with
+  `allow_audit_erasure`), and their presence makes that project's delete need the c3cd9384 audit-erasure flag.
+  A client-scoped entry (`client_id=`, already allowed by `ck_audit_log_one_scope`) is a filed follow-up.
+- **The class-level storage calls** in `app/storage/client_billing.py` (the one composite client read) are the only
+  ones allowed outside the guard itself; `tests/test_client_confinement_backstop.py` fails on any other.

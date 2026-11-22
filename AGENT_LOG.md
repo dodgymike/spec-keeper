@@ -12629,3 +12629,22 @@ preflight required it; merge, not rebase). Code only: not merged, not deployed. 
   lists the portal routes); the existing "Money isolation is structural" list gained "The client portal is the
   third audited category"; the existing "## Log your work and record decisions" section gained "**Reserved
   types.**". `scripts/README-backfill-client-markers.md` (new runbook); q16/r17 docstrings (rollback re-stamp).
+
+## 2026-11-22 — PORTAL-3: the client portal billing summary + H3 opt-in + from_you (feature-runner, portal API lane)
+
+- **Task:** `c63761a0-deb1-4d9c-9b44-bd4a9fb95881`, with `46be3e06-dd75-474e-9b92-dc72bab96002` (from_you on
+  client notes) folded in. Branch `agent/portal-3-billing`, stacked on the PORTAL-2 commit `da72d3a`. Migration
+  number 18 reserved via the server (`s18clientaudit`).
+- **Change:** `GET /api/v1/portal/projects/{slug}/billing` (`app/blueprints/portal.py`), `billing.client_summary`
+  and `currency_exponent` (`app/billing.py`), the client-scoped storage read `client_billing_inputs` (one shared
+  implementation, `app/storage/client_billing.py`, both adapters), the audited setter
+  `PUT /api/v1/projects/{slug}/clients/{client_id}/portal-settings` (`app/blueprints/clients.py`, storage
+  `set_client_portal_settings` on both adapters), `from_you` on `ClientNoteOut`; tests
+  (`tests/test_portal_billing.py`, `tests/test_client_billing_storage.py`; registry/tripwire edits).
+- **Gates:** round 1 security PASS, reviewer/reliability/architecture CHANGES-REQUESTED (date-edge 500, unbounded
+  `from`, unpriced time, guard-bypass pin, docs drift), data-reviewer pending at the time of the fix batch; fixes
+  re-gated on the commit (see the task's completion note).
+- **Consumer surface.** `AGENTS_API.md` → existing "### Clients and project attachments": the new bullet
+  "**Opting a client in (PORTAL-3, H3).**" after the existing `portal_settings` bullet; the existing "The client
+  portal (PORTAL-2)" route table gained the row "`GET /portal/projects/{slug}/billing` | PORTAL-3 (H3)." and the
+  task row's `notes` now name `from_you`.

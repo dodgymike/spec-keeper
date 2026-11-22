@@ -15,6 +15,8 @@ a client never names a task by key):
   * ``POST /projects/{slug}/tasks/{task}/comments``  ``{body}``: a client-visible note
   * ``POST /projects/{slug}/tasks/{task}/approvals`` ``{decision, comment?}``: a sign-off
   * ``GET  /projects/{slug}/tasks/{task}/approvals`` past sign-offs by your client, newest first
+  * ``GET  /projects/{slug}/billing``                your client's hours (and amounts) per task
+    and epic, only when a manager opted your client in (H3; PORTAL-3)
 
 Every refusal is a 404 byte-identical to a missing resource; a portal route
 never answers 403 (no token is 401, bad input 422, throttling 429).
@@ -35,17 +37,18 @@ staff event feed as ``client_approval``, and changes no task status.
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime, time as dtime, timedelta, timezone
 
 from flask.views import MethodView
 from flask_smorest import Blueprint
-from flask import request
+from flask import current_app, request
 
+from .. import billing as B
 from .. import helpers
 from ..helpers import list_page_response
 from ..helpers import current_identity
 from ..scoped_reads import ClientScopeRefused, client_projects, portal_reads
-from ..storage.errors import NotFound
+from ..storage.errors import NotFound, ReportTooLarge
 from ..schemas import (
     ClientEpicOut,
     ClientNoteOut,
@@ -56,6 +59,8 @@ from ..schemas import (
     PortalApprovalIn,
     PortalApprovalOut,
     PortalApprovalQuery,
+    PortalBillingOut,
+    PortalBillingQuery,
     PortalStatusHistoryQuery,
     PortalCommentIn,
     PortalTaskQuery,
@@ -223,3 +228,55 @@ class PortalTaskApprovals(MethodView):
         is. Each call is a new record."""
         return _approval_row(portal_reads(slug).client_approval(
             task_id, data["decision"], data.get("comment")))
+
+
+def _billing_range(args):
+    """``[from 00:00Z, to + 1 day 00:00Z)`` of the range ``PortalBillingQuery``
+    filled in and checked (years 2000-2999, at most 366 days)."""
+    frm, to = args["from_"], args["to"]
+    start = datetime.combine(frm, dtime.min, tzinfo=timezone.utc)
+    end = datetime.combine(to + timedelta(days=1), dtime.min, tzinfo=timezone.utc)
+    return frm, to, start, end
+
+
+#: One client-worded refusal for a summary too large to build (reliability F2):
+#: never the cap, the project's volume or the staff report wording.
+_TOO_LARGE = "This summary is too large to build. Choose a shorter date range."
+_NO_STORE = {"Cache-Control": "private, no-store"}
+
+
+@blp.route("/projects/<slug>/billing")
+class PortalBilling(MethodView):
+    @blp.arguments(PortalBillingQuery, location="query")
+    @blp.response(200, PortalBillingOut, headers={"Cache-Control": {
+        "description": "Always private, no-store: client money.", "schema": {"type": "string"}}})
+    @blp.alt_response(404, description=_NOT_FOUND)
+    @blp.alt_response(422, description="A bad date (years 2000-2999), to before from, a range "
+                                       "over 366 days, or a summary too large to build.")
+    @blp.alt_response(429, description="Too many summaries in a short time; slow down.")
+    def get(self, args, slug):
+        """Your client's booked hours on this project, per task and per epic, and
+        the amounts if your studio shares them (H3). Not shared answers
+        ``hours_enabled: false`` with nothing else, whatever time exists."""
+        reads = portal_reads(slug)
+        project = reads.get_project()  # the facade read (and the project public id)
+        frm, to, start, end = _billing_range(args)
+        client = current_app.storage.get_client(reads.scope)  # own link only (guard)
+        ps = client.portal_settings if isinstance(client.portal_settings, dict) else {}
+        if ps.get("show_hours") is not True:  # cheap path: no throttle, no report read
+            return {**B.client_summary_disabled(), "from_": frm, "to": to}, 200, _NO_STORE
+        from .reports import _throttle
+        _throttle(_me())
+        try:
+            inp = reads.client_billing_inputs(start, end)
+        except ReportTooLarge:
+            from flask_smorest import abort
+            abort(422, message=_TOO_LARGE)
+        if inp is None:  # opted out between the two reads: the read decides
+            return {**B.client_summary_disabled(), "from_": frm, "to": to}, 200, _NO_STORE
+        ips = inp.client.portal_settings
+        body = B.client_summary(slug=slug, project_public_id=project.public_id,
+                                client=inp.client, tuples=inp.tuples, tasks=inp.tasks,
+                                epics=inp.epics, epic_ids=inp.epic_ids, rates=inp.rates,
+                                show_amounts=ips.get("show_amounts") is True)
+        return {**body, "from_": frm, "to": to}, 200, _NO_STORE

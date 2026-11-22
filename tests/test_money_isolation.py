@@ -522,7 +522,7 @@ def test_no_existing_route_is_a_money_route_today(backend):
     try:
         # TIME-4: the own-time routes (see _OWN_TIME_RULES); BILLING-3: rates.
         assert {r.rule for r in _money_rules(app, include_probes=False)} == (
-            _OWN_TIME_RULES | _RATE_RULES | _PORTAL_RULES)
+            _OWN_TIME_RULES | _RATE_RULES | _PORTAL_RULES | _CLIENT_SETTINGS_RULES)
     finally:
         app._teardown()
 
@@ -586,6 +586,14 @@ _PORTAL_RULES = frozenset({
     "/api/v1/portal/projects/<slug>/tasks/<task_id>/status-history",
     "/api/v1/portal/projects/<slug>/tasks/<task_id>/comments",
     "/api/v1/portal/projects/<slug>/tasks/<task_id>/approvals",
+    # PORTAL-3: the opted-in client billing summary (H3; tests/test_portal_billing.py).
+    "/api/v1/portal/projects/<slug>/billing",
+})
+#: PORTAL-3: the H3 opt-in setter on the (non-money) clients blueprint, guarded
+#: per method with ``money_route("write")`` (billing on the URL project; the
+#: route also requires billing on every project the client is attached to).
+_CLIENT_SETTINGS_RULES = frozenset({
+    "/api/v1/projects/<slug>/clients/<client_id>/portal-settings",
 })
 #: The one slug-less portal rule: the client's own projects list.
 _SLUGLESS_PORTAL_RULES = frozenset({"/api/v1/portal/projects"})
@@ -700,7 +708,7 @@ def test_stand_in_money_routes_deny_every_non_billing_caller(app_on, h):
     assert {r.rule for r in walked} == {
         f"/api/v1/projects/<slug>/{p}" for p in _ROUTES} | {
         "/_t/billing/<slug>", "/_t/billing-w/<slug>",
-        "/api/v1/projects/<slug>/portal/<int:cid>"} | _RATE_RULES
+        "/api/v1/projects/<slug>/portal/<int:cid>"} | _RATE_RULES | _CLIENT_SETTINGS_RULES
     assert all(helpers.is_money_guarded(app_on, r) for r in walked
                if r.endpoint not in _TEST_PROBES)
 
@@ -875,6 +883,18 @@ _FIELD_ALLOW_LIST = {
     # an amount (the amounts and currency on ModelPriceOut are money_fields).
     # ModelPriceQuery.price_class is the filter of the money-guarded route.
     "ModelPriceOut.price_class", "ModelPriceQuery.price_class",
+    # PORTAL-3 (H3): the client billing summary. A client never holds billing,
+    # so a money_field would strip these for the only audience they have; they
+    # are served only on the client-portal-guarded route, only for the
+    # caller's own client, and only when a manager opted that client in
+    # (``portal_settings``; disabled = every field empty). Totals per task and
+    # per epic, never rates or per-person time (tests/test_portal_billing.py).
+    "PortalBillingOut.hours_enabled", "PortalBillingOut.amounts_enabled",
+    "PortalBillingTotalsOut.hours", "PortalBillingTotalsOut.amount_minor",
+    "PortalBillingEpicOut.hours", "PortalBillingEpicOut.amount_minor",
+    "PortalBillingTaskOut.hours", "PortalBillingTaskOut.amount_minor",
+    # PORTAL-3: the INPUT of the billing-guarded opt-in setter (money_route).
+    "ClientPortalSettingsIn.show_hours", "ClientPortalSettingsIn.show_amounts",
 }
 
 

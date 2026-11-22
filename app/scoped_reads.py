@@ -78,7 +78,7 @@ _SCOPE_USED_ENV = "spec.client_scope_used"
 #: The client-scoped storage READS the guard and the facade cover: ACCESS-6's
 #: scoped reads plus PORTAL-2's sign-off read, each taking ``client_scope=``
 #: keyword-only. The writes are ``CLIENT_SCOPED_WRITES``; both are ``SCOPED_CALLS``.
-SCOPED_READS = ("list_client_approvals",
+SCOPED_READS = ("list_client_approvals", "client_billing_inputs",
                 "list_tasks", "list_tasks_page", "get_task", "list_task_notes",
                 "list_relations", "list_task_status_intervals", "list_epics",
                 "get_epic", "list_epic_notes")
@@ -131,6 +131,7 @@ SCOPE_TESTED_ENDPOINTS = frozenset({
     ("portal.PortalTasks", "GET"), ("portal.PortalEpics", "GET"),
     ("portal.PortalTask", "GET"), ("portal.PortalTaskRelations", "GET"),
     ("portal.PortalTaskStatusHistory", "GET"), ("portal.PortalTaskApprovals", "GET"),
+    ("portal.PortalBilling", "GET"),  # PORTAL-3 (tests/test_portal_billing.py)
 })
 
 #: PORTAL-2: the client WRITE endpoints. Each writes only through a
@@ -338,6 +339,19 @@ class _ScopedReads:
         return self._store().record_client_approval(
             self.slug, self._ident(ident), {"decision": decision, "comment": comment},
             client_scope=self.scope)
+
+    def client_billing_inputs(self, start, end):
+        """PORTAL-3: the client's own closed, clipped tracked slices and what
+        pricing them needs (``storage.client_billing``), or ``None`` when no
+        manager opted the client in (H3). The opt-in is decided HERE, from the
+        client the storage read returns, so money inputs are never handed to a
+        route for a client that is not opted in (architecture P2-2), and the
+        flags and the priced data come from the same read (P2-3)."""
+        self._require_client()
+        inp = self._store().client_billing_inputs(self.slug, client_scope=self.scope,
+                                                  start=start, end=end)
+        ps = inp.client.portal_settings if isinstance(inp.client.portal_settings, dict) else {}
+        return inp if ps.get("show_hours") is True else None
 
     def client_approvals(self, ident: str, *, limit: int, offset: int):
         """The task's sign-offs made AS the caller's client, newest first."""

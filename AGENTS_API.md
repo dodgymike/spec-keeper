@@ -289,7 +289,7 @@ route MUST be guarded, or `tests/test_money_isolation.py` fails:
   A storage failure during the check is a 503 (DynamoDB) or 500 (Postgres), never an allow.
 - The rate routes (`/projects/{slug}/rates` and `/projects/{slug}/clients/{client_id}/rates`,
   BILLING-3, blueprint `rates`) are money routes behind `guard_money_blueprint`; see "Rates (billing
-  only)" below. The time and report routes are described under "Status keywords" (Timers and time entries, Reports), and no portal route exists yet. (The `clients` blueprint is declared non-money, and its `portal_settings`, `show_hours` and `show_amounts` response fields carry the `money_field` marker, so they are absent from `GET /projects/{slug}/clients` for callers without billing.) The `SPEC.md` export (markdown and
+  only)" below. The time and report routes are described under "Status keywords" (Timers and time entries, Reports), and the client portal routes (`/api/v1/portal`) are the third audited category below. (The `clients` blueprint is declared non-money, and its `portal_settings`, `show_hours` and `show_amounts` response fields carry the `money_field` marker, so they are absent from `GET /projects/{slug}/clients` for callers without billing.) The `SPEC.md` export (markdown and
   `?format=json`), `/events`, `/changes`, `/changes/head` and `/notes` carry no membership or billing
   data, and a JSON import that carries rate or time-entry keys stores none of them. The `billing` flag in the members list is
   membership metadata, visible only to global admins and managers of that project, and is needed to
@@ -333,11 +333,23 @@ again.
   unknown or archived client is that same 404.
 - **Validation.** 422 with fixed messages: currency must match `^[A-Z]{3}$`; name is 1-255 chars as
   sent, trimmed, no control characters. `portal_settings` is NOT accepted on create or patch (422
-  unknown field); there is no write route for it yet.
+  unknown field); it has its own route (below).
 - **`portal_settings`** appears on `GET /projects/{slug}/clients` rows only when the caller holds
   billing on THAT project (absent, not null, otherwise, global admins included). It is always
   exactly `{"show_hours": bool, "show_amounts": bool}`. Readers must test each flag for exactly
   `true`. `show_amounts` is only true together with `show_hours`. Both default to false (H3).
+- **Opting a client in (PORTAL-3, H3).** `PUT /projects/{slug}/clients/{client_id}/portal-settings` with
+  `{"show_hours": bool, "show_amounts": bool}` (`show_amounts` defaults false and needs `show_hours`,
+  else 422). It needs **billing (write) on this project** (a human manager, or a member granted
+  billing; a global admin or an admin agent without billing cannot), and, like a currency change,
+  billing on **every** project the client is attached to, because the setting is the client's and shows
+  on all its portals. Anyone else gets the missing-project 404 (another project lacking billing: `404
+  Client not found.`); an unattached client is `404 Client not found.`. Answers `200` with the
+  `ProjectClientOut` row (portal_settings included). Every change writes one audit entry (entity
+  `client`, action `update`, `before`/`after` the two flags only, the verified sub); a same-value write
+  is a no-op with no entry. `409` with `Retry-After` when the client was attached to another project
+  meanwhile; retry re-runs the billing check. The client then sees `GET /portal/projects/{slug}/billing`
+  (see "The client portal").
 - **Detach and attach errors.**
   - 409 "Client is still set on this project, one of its epics or one of its tasks; clear those
     first." is NOT retryable until those references are cleared.
@@ -498,12 +510,13 @@ again.
   | `GET /portal/projects/{slug}` | One of them: `{slug, name, description}`. |
   | `GET /portal/projects/{slug}/tasks` | Your client's tasks in board order (list-row fields above, no `notes`). Filters `status`, `epic`, `q`, `limit` (default 200, max 1000), `offset`. `owner`, `priority` and `tag` are `422 Unknown field.`; there is no `client` filter. Truncation is in the headers `X-Has-More`, `X-Total-Count` and `Link`: follow `Link` until `X-Has-More` is false. |
   | `GET /portal/projects/{slug}/epics` | `[{public_id, key, title, description}]` for the epics you can see. |
-  | `GET /portal/projects/{slug}/tasks/{task}` | One task with its client-visible `notes` (`body`, `created_at`). |
+  | `GET /portal/projects/{slug}/tasks/{task}` | One task with its client-visible `notes` (`body`, `created_at`, `from_you`: true only for a comment you wrote through the portal, never who wrote any other note; PORTAL-3). |
   | `GET /portal/projects/{slug}/tasks/{task}/relations` | `[{direction, kind, task_id, title, created_at}]` (`title` is the OTHER task's), only edges whose other end you can see; edges to anything else are not listed at all. |
   | `GET /portal/projects/{slug}/tasks/{task}/status-history` | Closed status intervals, oldest first; query `start`, `end` (both with a zone), `limit`, `offset`. |
   | `POST /portal/projects/{slug}/tasks/{task}/comments` | Body `{"body": "..."}` and nothing else (any other key is `422`). `201 {body, created_at}`. |
   | `POST /portal/projects/{slug}/tasks/{task}/approvals` | Body `{"decision": "approve" \| "request_changes", "comment"?: "..."}`. `201 {id, task_id, decision, comment, created_at, from_you}`. Accepted on a task in any status the client can see; the server does not restrict sign-off by status. |
   | `GET /portal/projects/{slug}/tasks/{task}/approvals` | Sign-offs on the task made as YOUR client, newest first: `[{id, task_id, decision, comment, created_at, from_you}]`; query `limit` (default 50, max 200) and `offset`, paged with `X-Has-More`/`Link`. The first row is the latest decision. `from_you` is true for your own, false for a colleague's (never who). A task handed over from another client shows none of that client's sign-offs. Read from the sign-off store by task and client (strongly consistent), never the event feed. |
+  | `GET /portal/projects/{slug}/billing` | PORTAL-3 (H3). Your client's booked hours, and the amounts if your studio shares them, per task and per epic. Query `from`, `to` (UTC dates in the years 2000-2999, `to` inclusive; default `to` today and `from` 89 days before it, i.e. 90 days; at most 366 days after the defaults are applied, else `422`). Not shared: `{"hours_enabled": false, "amounts_enabled": false, "currency": null, "currency_exponent": null, "totals": null, "epics": [], "tasks": [], "from", "to"}`, identical whatever time exists and never throttled. Shared: `{hours_enabled: true, amounts_enabled, currency, currency_exponent, from, to, totals: {hours, amount_minor, fully_priced}, epics: [{epic_key, title, hours, amount_minor, fully_priced}], tasks: [{public_id, title, epic_key, hours, amount_minor, fully_priced}]}`. `hours` is a number with two decimals; `amount_minor` an integer in the currency's minor units (amount = `amount_minor / 10**currency_exponent`; negative for a credit); `fully_priced` is `false` when some of those hours had no rate your studio set (they count in `hours` but add nothing to `amount_minor`); `amount_minor` and `fully_priced` are null when only hours are shared. Only your client's closed, booked (tracked) time since each task became yours; running timers, other clients, deleted tasks, rates and per-person time never appear. Each task row is rounded once (hours to hundredths, money half-even); every epic row and the totals are the SUM OF THE ROUNDED TASK ROWS, so the page always adds up. The studio's own reports round totals from exact sums instead, so they can differ by a few minor units. `epic_key` null groups tasks in no epic you can see. Always `Cache-Control: private, no-store`. `422` "This summary is too large to build. Choose a shorter date range." when the project's time in the range exceeds the read budget; `429` when called too often (the per-person report budget). |
 
   Status history shows ONLY the time since the task became the client's (human decision 2a1e9051): earlier
   intervals are not listed, an interval that began earlier is shown starting at that moment, and a task whose
