@@ -47,7 +47,7 @@ Auth is evaluated per request with a precedence ladder (`app/helpers.require_api
    | Marker group | Meaning |
    |---|---|
    | `spec-humans` (`AUTH_GROUP_HUMAN`) | The caller is a **human** (staff, manager or client). Grants **no** permission on its own; read only by `app.helpers.caller_is_human()` for human-only behaviour (required for every timer and time-entry route, TIME-4), and **required by every billing check** (7dd9ba19; see "Project membership roles and the billing permission"). |
-   | `spec-clients` (`AUTH_GROUP_CLIENT`) | The caller is a **client** principal (lookhere portal; ACCESS-5). Grants **no** permission and **confines** the token: it reaches only the client allow-list (`app.helpers.CLIENT_ALLOWED_ENDPOINTS`; today just `GET /healthz`, `/readyz` and `/openapi.json`, until the portal routes ship). Every other route, for every method, answers exactly like an unknown URL (`404 {"code": 404, "status": "Not Found"}`), before the body is parsed, **even if the token also carries a permission group or the user holds a project membership**. A client never holds billing, even with `spec-humans`. Where a portal route is allow-listed, a client reads a project only while the client it is linked to (`client_members`, one client per user) is attached to that project and not archived; anything else is the missing-project 404. Within such a project it reads only its own client's tasks and epics, and nothing else; see "Clients and project attachments" → "What a client principal can read" (ACCESS-6). The server refuses to boot if `AUTH_GROUP_CLIENT` names a permission group or `AUTH_GROUP_HUMAN`. No API adds a user to `spec-clients` or links one to a client yet (invites will, ACCESS-8): `/admin/users/{u}/approve` accepts only `spec-readers`/`spec-writers`. |
+   | `spec-clients` (`AUTH_GROUP_CLIENT`) | The caller is a **client** principal (lookhere portal; ACCESS-5). Grants **no** permission and **confines** the token: it reaches only the client allow-list (`app.helpers.CLIENT_ALLOWED_ENDPOINTS`; today just `GET /healthz`, `/readyz` and `/openapi.json`, until the portal routes ship). Every other route, for every method, answers exactly like an unknown URL (`404 {"code": 404, "status": "Not Found"}`), before the body is parsed, **even if the token also carries a permission group or the user holds a project membership**. A client never holds billing, even with `spec-humans`. Where a portal route is allow-listed, a client reads a project only while the client it is linked to (`client_members`, one client per user) is attached to that project and not archived; anything else is the missing-project 404. Within such a project it reads only its own client's tasks and epics, and nothing else; see "Clients and project attachments" → "What a client principal can read" (ACCESS-6). The server refuses to boot if `AUTH_GROUP_CLIENT` names a permission group or `AUTH_GROUP_HUMAN`. A user joins `spec-clients` and is linked to a client only by redeeming a `client` invite and being approved (ACCESS-8; see "Admin: invite-only human signup" and "Approve a pending user"); `approve`'s `group` still accepts only `spec-readers`/`spec-writers`. |
 
    `spec-humans` is the **only** human-vs-agent signal. Never decide "human" from the
    `@agents.spec-server.internal` e-mail suffix: e-mail is user-writable, and the suffix does
@@ -78,7 +78,7 @@ which takes priority over no auth.
 | `GET` / `HEAD` (any resource) | read |
 | Mutating calls on `projects` / `agents` | admin |
 | All other mutating calls (tasks, epics, reservations, ports, log, chains) | write |
-| `GET` / `POST /admin/invites` | admin (both methods — invite listing/minting is admin-only, overriding the default `read` a `GET` would otherwise get) |
+| `GET` / `POST /admin/invites` | admin (both methods — invite listing/minting is admin-only, overriding the default `read` a `GET` would otherwise get). ACCESS-8: a `POST` that carries a `role` needs write plus a human caller instead, with per-role rules (a project manager may send staff and client invites); see "Admin: invite-only human signup" |
 | `/admin/users` and `/admin/users/{username}/*` (list/approve/reject/block/unblock/promote/demote/delete) | admin (all methods, overriding the default `read` a `GET` would otherwise get) |
 | `/admin/signups` and `/admin/signups/{email_hash}/*` (list/approve/reject) | admin (all methods) |
 | `GET`/`POST /admin/agent-enrollments`, `DELETE /admin/agent-enrollments/{token_hash}` | admin (all methods — mint/list/revoke of agent-enrollment tokens is admin-only) |
@@ -556,6 +556,37 @@ curl -s "$B/projects/lookhere/clients/<client uuid>/rates"
 # Without billing (a global admin, any agent, staff): 404 {"message":"Project 'lookhere' not found."}
 ```
 
+#### Model prices (billing only, read-only)
+
+The price table agent runs are costed from (TELEM-3). It is vendor list pricing, global to the server,
+not per project.
+
+- **Key.** A price is one row per price class `<model>|<normal|fast>|<tier>|<base|long>`, the same key
+  agent-run `usage` is posted under, so pricing is an exact lookup. Amounts are integer minor units of
+  one `currency` (an ISO 4217 code): `per_mtok_minor` per million tokens (`input`, `output`,
+  `cache_write_5m`, `cache_write_1h`, `cache_read`) and `per_request_minor` per request (`web_search`,
+  `web_fetch`).
+- **Insert-only, effective-dated.** There is no update or delete. A change is a new row with a later
+  `effective_from`; the price in force at T is the row with the latest `effective_from <= T` (ties:
+  newest `created_at`, then `public_id`). A correction is a back-dated row.
+- **Read.** `GET /projects/{slug}/model-prices`, query `price_class`, `limit` 1-1000 default 200,
+  `offset`. A bare array ordered by price class, then `effective_from`, `created_at`, `public_id`, with
+  `X-Has-More`, `X-Total-Count` and `Link`: follow `Link`.
+- **Who.** Billing on the URL's project, exactly as for rates. Everyone else (agents, staff, a bare
+  `spec-admins`, API_KEYS mode, clients) gets the same missing-project 404.
+- **Money fields.** The amounts and `currency` are `x-money` on `ModelPriceOut`.
+- **No write route.** Operators add rows with `flask model-prices-add FILE --by NAME` (a JSON list;
+  every row is validated before any is written, but rows are then written one at a time, not atomically:
+  after a failure, the rows echoed `added` were written, so re-run only the remainder).
+- **How a run is priced.** At read time, at the run's fixed `started_at`, so a back-dated correction
+  reaches existing runs; nothing is stored on the run. A class with no price (or a nonzero count its
+  row does not price) is unpriced, never 0. Each currency is its own total and currencies are never
+  mixed. Each currency is rounded half-even once, at the end.
+
+```bash
+curl -s "$B/projects/lookhere/model-prices?price_class=<model>%7Cnormal%7C<tier>%7Cbase"
+```
+
 ### Authenticating to the deployed server
 
 Locally the server runs with **auth off** — no `Authorization` header, no token, nothing to do.
@@ -615,6 +646,7 @@ the caller posts them.
 | Read the backlog | `GET /projects/{slug}/tasks?status=todo` |
 | **Pick exactly one task** | `POST /projects/{slug}/tasks/claim-next` |
 | Keep a long claim alive (heartbeat) | `POST /projects/{slug}/tasks/{id}/renew` |
+| Report your run's telemetry (duration, tokens, errors) | `POST /projects/{slug}/agent-runs` (or `/agent-runs/batch`) — see "Report agent-run telemetry" |
 | Restate / inspect a task | `GET /projects/{slug}/tasks/{id}` (returns `ETag`) |
 | Record a discovered follow-up | `POST /projects/{slug}/tasks` |
 | Reserve a migration/table/queue number | `POST /projects/{slug}/reservations` |
@@ -750,6 +782,75 @@ curl -s -H 'Content-Type: application/json' \
   lease to be **live** (an expired lease is never revived, above); `complete` does **not** consult
   lease liveness at all — an owner can complete its own task even after the lease has expired. See
   "Complete a task" below.
+
+### Report agent-run telemetry (agent-run v1)
+
+`POST /projects/{slug}/agent-runs` records one run's duration, token usage and errors; it is
+separate from the task lease above (it does not renew anything). Contract: `agent-run/1`. The read
+routes (list, detail, summary) come with CCPLUGIN-12/13; today these routes only write.
+
+**Who may call.** Agents only. A `spec-humans` caller gets **403**, a client token gets **404**, shared
+`API_KEYS` mode gets **403** (no per-principal identity to own a run), and auth-open local mode stores
+the owner `local`. The run's owner is the verified token's `sub`, never a body field; another
+principal's `run_id` is a 404. The gate and the size cap run before the body is parsed, so a caller
+who may not write learns nothing from a 422.
+
+```bash
+curl -s -X POST "$B/projects/$SLUG/agent-runs" -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' -d '{
+  "contract": "agent-run/1",
+  "run_id": "<uuid5 of session|context|task|n, canonical lowercase>",
+  "seq": 3,
+  "status": "running",
+  "started_at": "2026-11-21T10:00:00Z",
+  "task_id": "<full task public_id, or null>",
+  "usage": {"<model>|normal|<tier>|base": {"input": 1200, "output": 340, "cache_read": 5000}}
+}'
+# -> 201 {"run_id": "...", "seq": 3, "status": "running", "applied": true, "prompt_stored": false}
+```
+
+- **`run_id`** is a canonical lowercase UUID, deterministic per (session, context, task, ordinal `n`):
+  uuid5 of `<session_id>|<context_id>|<task_public_id>|<n>`. That is what makes a restarted sender
+  idempotent. `task_id` must be the FULL public id (an 8-character prefix is a 422) or null.
+- **`usage`** is keyed by price class `<model>|<normal|fast>|<tier>|<base|long>`.
+- **Cumulative SET, with `seq`.** Every post carries the run's totals so far plus a monotonic integer
+  `seq`; an applied post REPLACES the mutable fields, never adds, so a retry cannot double-count.
+  - Higher `seq`: **201** (run created) or **200**, `applied: true`.
+  - Equal or lower `seq`: **200**, `applied: false`, with the **stored** `seq` and `status`. A safe retry.
+  - `completed`, `released` and `aborted` are terminal and freeze the run. A terminal post must carry
+    `ended_at` (else 422). A HIGHER `seq` after a terminal post is **409** `code=run_frozen`: permanent,
+    drop it (a duplicate of the final post is the 200 above, not a 409).
+- **The reaper.** An open (`running`/`blocked`) run with no post for 12 h is closed as `aborted` with
+  `source=reaped` by the operator command `flask reap-agent-runs [SLUG] [--ttl-hours 12] [--limit 500]`.
+  It is a soft freeze: a later higher-`seq` post from the run's owner reopens it. It is not a 409.
+- **Fixed at the first write** (a later value is ignored, never an error): `task_id`, `parent_run_id`,
+  `chain_run_id`, `chain_step`, `session_ref`, `started_at`, and the prompt hash/length/redactions.
+  Timestamps and durations are clamped server-side (at most 120 s in the future; at most 72 h per run).
+- **An unknown task, or one in another project, is accepted**: the run is stored as non-billable and
+  the response never says so (the producer's spool still drains).
+- **Limits.** One post is at most **64 KiB** (else 413). Unknown keys are a **422** at every level, and so is
+  any timestamp outside the years 2000-2100.
+- **`POST /projects/{slug}/agent-runs/batch`** takes `{"runs": [ ... ]}`: 1 to 25 runs, at most
+  256 KiB (422 for an empty or over-long list, 413 for the body). The 200 response is
+  `{"results": [ ... ]}`, one outcome per run in order: `index`, `run_id`, `status_code` (what that run
+  would have got alone) and either the single-post body or `code`/`message`/`errors` (`not_found`,
+  `run_frozen`, `invalid`, `too_large`, `backend_unavailable`, `not_attempted`, `deadline`, or `internal`
+  for an unexpected error in that one run, which never stops the others).
+  - The batch **stops at the first storage fault**, or after **10 s**. The faulted run gets 503
+    `backend_unavailable`; every run after it gets 503 `not_attempted` (or `deadline`). All are
+    retryable. If the FIRST run faulted, the whole response is 503 with `Retry-After: 5`.
+- **`prompt.body_gz_b64`** is validated (base64url, at most 24,576 characters) then discarded
+  undecoded: `prompt_stored` is always `false` until CCPLUGIN-11. Send `sha256`/`length`/`redactions`.
+- **The response never carries tokens or money**: `{run_id, seq, status, applied, prompt_stored}`.
+  `Idempotency-Key` is ignored (the `seq` rule is the idempotency); no event is emitted.
+- **What a sender does with each answer (spool table):**
+
+  | Answer | Action |
+  |---|---|
+  | 200 or 201 (whatever `applied` says) | Success: drain it from the spool. |
+  | Network failure, 429, 5xx, or a per-run 503 | Retry with jittered backoff. |
+  | 404, 409, 413, 422, per-run 500 `internal` | Permanent: drop it and log locally. A 409 `run_frozen` means a producer bug. |
+  | 401 or 403 on the whole request | Stop sending and keep the spool: the token expired (re-mint it) or the agent lost `write` on the project. |
 
 ## Complete a task (definition-of-done)
 
@@ -1141,15 +1242,97 @@ It is honoured by `PATCH`, `POST .../status`, `POST .../complete` and (since BOA
 On a 412 from a release you **retried after a timeout**, re-read the task first: if `owner` is null and `status` equals your `reset_to`, your first release already landed — do not re-send it. Re-send only if the fresh read still shows YOU as `owner`, with `agent` and the `If-Match` from that read (pinning that version also pins you as owner). Admins/managers and `spec-admins` are exempt from the ownership guard, so for them this re-read check is the ONLY protection against releasing another agent's fresh claim. A 409 `already_complete` on the retry means the task was finished meanwhile: stop.
 The check is atomic on both backends: among concurrent writers sending the same `If-Match`, exactly one succeeds and the rest get 412, so re-read and retry. The loser of a concurrent `/complete` that sent `If-Match` gets 412 on both backends (BOARDS-PRE-7; DynamoDB used to return 409 `already_complete`). A `PATCH`, `POST .../status` or `POST .../release` sent **without** `If-Match` never gets 412 on either backend (BOARDS-PRE-8): concurrent unconditional writes all succeed, each bumping `version` once (Postgres serialises on the row lock; DynamoDB re-reads and retries). On DynamoDB only, an unconditional write that keeps losing to concurrent writers can return **503** after its retries; nothing was written. The same holds for a `PATCH`, `/status` or `/release` sent **with** `If-Match` whose version is still current but which keeps losing to a lease heartbeat or Jira write-back (those bump no `version`, so they are retried rather than 412'd; 39d1ef7d). Since c5fb5e4b a transient backend conflict on those three routes (throttling, a transaction conflict) is retried the same way with or without `If-Match`, so it never produces a 412; out of retries is the 503 above. Since e0d057e8 a 412 on those three routes means only that your `If-Match` is stale: on DynamoDB a rare non-retryable backend rejection (such as an item-size limit) is a **503** at once, with or without `If-Match`, and writes nothing (it used to surface as 412 under `If-Match`); a re-send can fail the same way, so bound your retries (e.g. 3 with backoff), then stop and report. Postgres never maps a storage failure to 412 either (it is a 500 there, rolled back, nothing written). A `PATCH` or `/status` is safe to re-send; for a release that got 503: if it sent `If-Match`, re-send with the SAME `If-Match` (a 503 wrote nothing; a 412 then means the task moved, so stop); otherwise re-read first and re-send only if the fresh read still shows YOU as `owner`, with `agent` and the `If-Match` from that read (pinning that version also pins you as owner). Admins/managers and `spec-admins` are exempt from the ownership guard, so for them that re-read is the ONLY protection against releasing another agent's fresh claim. On DynamoDB those retries can leave gaps in the change `seq`; follow the cursor, never `seq + 1`. `DELETE .../tasks/{id}` is serialised the same way (STATUSLOG-7): of several concurrent deletes exactly one gets 204 and the rest 404 (one delete tombstone in the change feed), and a delete racing a PATCH or status write still deletes the task — Postgres waits on the row lock, DynamoDB re-reads and retries (503 after its retries on DynamoDB only; nothing was deleted, re-send it). A DELETE you re-send after a timeout that returns 404 means the first one landed: treat that 404 as success. `POST .../complete` behaves the same way since adde6a5b: without `If-Match` it never 412s on a race, and on DynamoDB it can 503 after its retries with nothing written (see "Complete a task").
 
+### Advisories on successful writes (`advisories`, `X-Spec-Advisory`)
+
+A write that **succeeded** but relied on behaviour that is about to change (a flag that will become required, a field
+that will be enforced) says so in the response, so you can fix your caller before the 4xx arrives (SPRINT-1). Read it on
+every 2xx `POST`/`PUT`/`PATCH`/`DELETE`:
+
+```python
+status, body = authorized_request("POST", f"{B}/projects/{slug}/tasks/{tid}/status",
+                                  data=json.dumps({"status": "todo"}).encode(),
+                                  headers={"Content-Type": "application/json"})
+for adv in json.loads(body).get("advisories", []):   # absent when there is nothing to say
+    log.warning("server advisory %s on %s: %s", adv["code"], adv["field"], adv["message"])
+# -> 200 {..., "status": "todo",
+#         "advisories": [{"code": "reopen_without_flag", "field": "reopen", "phase": "advisory",
+#                         "enforce_after": null,
+#                         "message": "This moved a finished task back to an open status without ..."}]}
+#    X-Spec-Advisory: reopen_without_flag
+```
+
+- **The body is authoritative.** `advisories` is a top-level array on the JSON object the route already returns. Each
+  entry is `{"code", "field", "phase", "enforce_after", "message"}`: branch on **`code`** (stable); `message` is prose and
+  may change; `field` names the request field concerned (or `null`); `phase` is `"advisory"` (accepted and warned; a
+  later phase rejects the same request); `enforce_after` is an informational date or `null`; nothing flips on it.
+- **The key is absent** when there is nothing to say, so compare with `body.get("advisories", [])`, never
+  `body["advisories"]`. It never appears on a `GET`, on a list row, or on an error response, and it does not change the
+  `ETag` (that is still the `version`).
+- **`X-Spec-Advisory`** mirrors the codes as a comma-separated list on the same responses, for curl, logs and proxies.
+  It is the only channel when the response body is not a JSON object (a list or an empty `204`). The house client
+  `scripts/agent_token.authorized_request` returns `(status, body)` and drops headers, which is why the body is
+  primary. The header is **not** in the CORS expose list; browser code reads the body.
+- **Codes today:** `reopen_without_flag` on `POST .../tasks/{id}/status` (see "Status keywords"). New codes are added
+  beside the endpoint that emits them; ignore a code you do not know, and any key inside an entry you do not know,
+  rather than fail.
+- A re-sent write whose first attempt already landed (a timeout retry, or an `Idempotency-Key` replay) normally comes back
+  **without** the advisory, because this request changed nothing; the server log still recorded the first one. So an
+  advisory is a hint to fix your caller, never a record you can rely on receiving.
+
 ### Projects and epics — no version, `If-Match` ignored
 
 Projects and epics carry no `version`/ETag and ignore `If-Match` (never 412). `PATCH` on `/projects/{slug}` and `/projects/{slug}/epics/{key}` is field-level on both backends: concurrent PATCHes of different fields both persist. Concurrent PATCHes of the same field are last-writer-wins, so a read-modify-write of one field by several agents is not protected. Both accept `client_id`, the client override (on a project, a change of the effective client needs billing; on an epic, any non-null value needs billing, and `null` needs it when the epic has an override to clear; see "Clients and project attachments"); the project's and the epic's change-feed snapshots then carry that `client_id`. Every project PATCH, even an empty one, bumps the project's `updated_at`. A PATCH racing a project DELETE returns 404 and never recreates the row (epics have no DELETE route; they go with their project). The change-log snapshot an epic PATCH writes to `GET .../changes` always includes a concurrent PATCH's committed fields. A project PATCH likewise writes one `entity_type: "project"` upsert to `GET .../changes` (keyed by the project's `public_id`, snapshot = the `GET /projects/{slug}` body), on both backends, so a delta-synced client sees project changes; a feed consumer should ignore entity types it does not know rather than fail. A 503 on an epic or project PATCH usually means it lost repeated races to other PATCHes of the same epic or project (DynamoDB only); it is safe to retry. On DynamoDB, those retries can leave gaps in the change `seq`; follow the cursor, never `seq + 1`.
 
 `POST /projects` requires `slug` to match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}` (1-64 chars, ASCII letter or digit first, then letters, digits, `.`, `_`, `-`; the same pattern `/me/project-folders` uses). Anything else (`#`, `/`, whitespace, non-ASCII, over 64 chars) is **422** with `{"code":422,"errors":{"json":{"slug":["Project slug must be 1-64 characters: ..."]}},"status":"Unprocessable Entity"}` and nothing is created, on both backends. (`#` is rejected because DynamoDB keys embed the slug.) The rule applies at creation only: there is no project rename, and an existing project whose slug predates the rule (or arrived via `scripts/copy_backend.py`) stays readable, patchable, deletable and mintable. `POST /projects/{slug}/import` loads into an existing project; the document's own `project.slug` does not create one.
 
-`DELETE /projects/{slug}` removes the project and everything it owns: members, client attachments, epics, tasks, agents, locks, reservations and counters, status intervals, idempotency records and the event/change log. A new project created later with the same slug starts empty and inherits none of it, on both backends. On Postgres the delete is one transaction. On DynamoDB it runs in batches, with a time budget, and removes the project itself last. So if a DELETE fails with any 5xx (503 included) or times out, the project usually still exists (`GET` returns 200, and re-creating the slug returns 409) with some of its contents gone. Repeat the DELETE until it returns 204 or 404. Both mean the project is gone; 404 means an earlier attempt finished it. Repeated attempts make progress. Do not reuse the slug before then. Two gaps remain. On DynamoDB, a write that races the DELETE (for example a member being added at the same moment) can, rarely, survive it and be inherited by a re-created slug. On both backends, an unredeemed agent-enrollment token minted for the old project still works against a new project with the same slug until it expires. Both are filed as follow-up tasks (`f59957e9` and `e11815c0`).
+`DELETE /projects/{slug}` removes the project and everything it owns: members, client attachments, epics, tasks, agents, locks, reservations and counters, status intervals, idempotency records and the event/change log. A new project created later with the same slug starts empty and inherits none of it, on both backends. On Postgres the delete is one transaction. On DynamoDB it runs in batches, with a time budget, and removes the project itself last. So if a DELETE fails with any 5xx (503 included) or times out, the project usually still exists (`GET` returns 200, and re-creating the slug returns 409) with some of its contents gone. Repeat the DELETE until it returns 204 or 404. Both mean the project is gone; 404 means an earlier attempt finished it. Repeated attempts make progress: on DynamoDB each call reads the project's contents a page at a time and deletes each page before reading the next (b55d1498), so every call deletes something however large the project is, and a call slowed by DynamoDB throttling stops at its time budget with the same 503 instead of running into the server's timeout. Each call writes one `{"delete_project_event": ...}` JSON log line saying how it stopped (`done`, `gone`, `not_found`, `refused_audit`, or for a 503 `budget`, `throttled`, `storage_error`, `sweeps_exhausted`) with the counts of sweeps, items deleted, chunks and pages read, so an operator can follow a long delete. Do not reuse the slug before then, and do not repeat a DELETE once you know the slug may have been re-created: a DELETE that starts after the old project is gone deletes the new one, on both backends. **A write that races the DELETE leaves nothing behind, on both backends** (f59957e9). Once the delete has committed, every write gets 404 on both backends; on Postgres a write that was blocked behind the delete's lock may instead fail with a retryable error. On DynamoDB the DELETE first marks the project as being deleted. From then on every write that creates or rewrites something in it returns 404 `Project '<slug>' not found.`, the same answer Postgres gives once its delete has committed. That covers every task, epic, note, event, decision, reservation, lock acquire (fresh or re-acquire), agent, membership, client override (never the `422 Client not found.`), rate, audit and import write. So a project that a failed DELETE left half-deleted still answers `GET` with 200 and still holds its slug, but nothing can be added to it until a repeated DELETE finishes. A few small in-place updates of something that already exists still succeed until the DELETE removes that item, and never recreate it once it is gone: a task-lease renewal, a lock renew or release, a membership role change sent with `expected`, the Jira sync write-back. Stopping a timer that runs in the project also still works, and so does switching away from it (starting a timer in another project, or a move there that starts one automatically), so the person can always start one elsewhere. A re-created slug never continues the old project's counters: reservations, lock fences and the change feed start again at 1. Two DELETEs of the same project can run at once; if one finishes and the slug is re-created while the other is still working, the other stops without touching the new project. On DynamoDB an import writes in chunks of up to 99 items, so one that the DELETE interrupts can have written some of its new tasks before it gets 404: if the DELETE finishes they go with the project; if the project still exists afterwards (the DELETE was refused), repeat the import. An import can also stop part-way with a 503 when the table is busy (throttling); what it wrote is kept, and repeating the same import finishes it (already-imported tasks read back as unchanged). On Postgres an import is one transaction. On both backends, an unredeemed agent-enrollment token minted for the old project is not revoked, but it is bound to that project and is refused against a new project with the same slug (`e11815c0`, see "Redeem failure modes").
 
-**A project with audit-log entries needs a human with billing to delete it (c3cd9384, decided 2026-11-20).** A project's audit log is its money history (decision H6: every rate change and time-entry edit is recorded), and deleting the project erases it on both backends. So when the project has at least one audit entry, `DELETE /projects/{slug}` additionally requires the caller to hold **billing on that project** as a **human**: a `spec-humans` token whose membership of the project has role `manager` or `billing: true` and whose role and groups grant write (the same test as every other money write, see "Project membership roles and the billing permission"). Everyone else who passes the admin gate, including admin agents (even with a billing membership: agents never hold billing) and global or project admins without billing, gets **403** `{"code":403,"status":"Forbidden","message":"This project has audit-log entries. Deleting it erases them, which needs a human caller (spec-humans) with billing on this project."}` and nothing is deleted. Do not retry a 403: the repeat-until-204-or-404 rule above is for 5xx only. A project without audit entries is deleted exactly as before. In `API_KEYS` mode nobody holds billing, so a project with audit entries cannot be deleted through the API; in the open local mode it can. On DynamoDB, an audit entry written while a multi-batch DELETE is already running stops that DELETE part-way with the same 403: the project, its memberships and all its audit entries remain (memberships are deleted last, after a re-check), some other contents such as tasks may be gone, and only a human with billing can finish it. If nobody holds billing on the project any more, a billing grantor (`BILLING_GRANTOR_SUBS`) must grant it first. On Postgres the delete is atomic; if it is blocked by concurrent writes (a deadlock or a lock wait over 5 s) it answers a retry-safe 503 with nothing deleted, so repeat it.
+**A project with audit-log entries needs a human with billing to delete it (c3cd9384, decided 2026-11-20).** A project's audit log is its money history (decision H6: every rate change and time-entry edit is recorded), and deleting the project erases it on both backends. So when the project has at least one audit entry, `DELETE /projects/{slug}` additionally requires the caller to hold **billing on that project** as a **human**: a `spec-humans` token whose membership of the project has role `manager` or `billing: true` and whose role and groups grant write (the same test as every other money write, see "Project membership roles and the billing permission"). Everyone else who passes the admin gate, including admin agents (even with a billing membership: agents never hold billing) and global or project admins without billing, gets **403** `{"code":403,"status":"Forbidden","message":"This project has audit-log entries. Deleting it erases them, which needs a human caller (spec-humans) with billing on this project."}` and nothing is deleted. Do not retry a 403: the repeat-until-204-or-404 rule above is for 5xx only. A project without audit entries is deleted exactly as before. In `API_KEYS` mode nobody holds billing, so a project with audit entries cannot be deleted through the API; in the open local mode it can. On DynamoDB, an audited write (a rate change, a time-entry edit) cannot land once a DELETE has started: it gets 404 like every other write (see above), so it cannot stop the DELETE part-way. If one committed just before the DELETE marked the project, the DELETE refuses with the same 403 before deleting anything, and the project takes writes again. Memberships are still deleted last, after a final audit re-check, so if an audit entry ever does turn up part-way, the DELETE stops with the 403 and the project, its memberships and all its audit entries remain. Some other contents such as tasks may be gone, the project takes no writes, and only a human with billing can finish the delete. If nobody holds billing on the project any more, a billing grantor (`BILLING_GRANTOR_SUBS`) must grant it first. On Postgres the delete is atomic; if it is blocked by concurrent writes (a deadlock or a lock wait over 5 s) it answers a retry-safe 503 with nothing deleted, so repeat it.
+
+### Milestones — versioned, unlike epics (storage only; routes arrive with SPRINT-4)
+
+A **milestone** is a per-project target that sprints aim at ("Client X brand refresh v1"; `SPRINTS_DEEPDIVE.md`
+§4.1). It is stored on both backends since SPRINT-2, but has **no HTTP route yet**: `/projects/{slug}/milestones`
+lands with SPRINT-4, so nothing below is callable over the API today. What is already fixed, and what the routes will
+expose:
+
+- Fields: `public_id`, `key`, `title`, `description` (or null), `due_date` (`YYYY-MM-DD` or null; informational, nothing
+  flips on it), `state` (`open` | `closed`, default `open`), `version`, `created_at`, `updated_at`, `created_by_sub`,
+  `created_by_label` (the verified caller, never taken from the body).
+- `key` matches `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` (no `#`, no spaces), is unique per project (a duplicate is
+  **409**, and of several concurrent creates of one key exactly one wins), and is **immutable**. A milestone resolves by
+  `key` or `public_id`; a key is tried first, because a key may itself look like a uuid.
+- **Unlike epics, milestones carry `version` and honour `If-Match`:** every update bumps `version` (even an empty one),
+  and a stale `If-Match` is **412** with nothing written; of several concurrent updates sending the same `If-Match`
+  exactly one wins. Without `If-Match` an update never 412s (on DynamoDB it can 503 after its retries; nothing written).
+- A **412 or 409 right after a timeout or 5xx may be your own write** that landed: re-read (and compare
+  `created_by_sub`) before retrying.
+- No delete: close it (`state: closed`). A project delete removes its milestones.
+- Not yet in `GET .../changes`, export/import or `copy_backend` (SPRINT-15).
+
+### Sprints — versioned, one active per project (storage only; routes arrive with SPRINT-4)
+
+A **sprint** is a per-project iteration (`SPRINTS_DEEPDIVE.md` §4.2–§4.3, decisions H-S4/H-S5 accepted 2026-11-21).
+Stored on both backends since SPRINT-3; **no HTTP route yet** (SPRINT-4). What is fixed:
+
+- Fields: `public_id`, `key` (same shape as a milestone key, immutable), `name`, `goal` (or null), `start_date`,
+  `end_date`, `state`, `kind`, `milestone` (the target milestone's key), `carry_over_to`, `closed_at`, `version`,
+  `created_at`, `updated_at`, `created_by_sub`, `created_by_label`.
+- `kind: "iteration"` targets exactly one **open** milestone and needs both dates (`end_date >= start_date`).
+  `kind: "backlog"` is the project's single `key: "backlog"` sprint ("nobody has scheduled this"): created on first
+  use, no milestone, no dates, always `state: "active"`, never started, cancelled or closed. The key `backlog` (any
+  case) is reserved.
+- States: `planned → active` (start) and `planned → cancelled` (cancel); `active → closing → closed` arrives with
+  SPRINT-9. Nothing flips on dates. **At most one `active` or `closing` iteration per project**, also under a race:
+  the loser gets **409** `sprint_active_exists` naming the active sprint.
+  "The current sprint" is the `kind: "iteration"` one in `active`/`closing`; filtering on `state: "active"` alone also
+  returns the backlog.
+- `name`/`goal` change any time; dates only while `planned` or `active` (else **409** `sprint_not_open`); the milestone
+  only while `planned` (**409** `sprint_not_planned`). A sprint cannot target a closed milestone (**409**
+  `milestone_closed`), and **a milestone cannot be closed while a planned, active or closing sprint targets it**
+  (**409** `milestone_has_open_sprints`); both checks are atomic with the write.
+- Like milestones: `version` + `If-Match` (412), resolution by `key` then `public_id`, no delete (cancel it), removed
+  with the project, not yet in the change feed or export (SPRINT-15).
 
 ### Per-user project folders (`/me/project-folders`) — `If-Match` is REQUIRED here
 
@@ -1399,7 +1582,9 @@ open status (`todo`, `in_progress`, `blocked`, `deferred`) should carry the opti
 without it with **409** `reopen_required`. Today it is **not enforced** — the move still succeeds — but the server logs a
 `{"status_event":"reopen_without_flag",...}` warning naming the project, the task and your `agent` label (omitted if it
 looks like an e-mail address; the verified token's opaque `sub` is logged as `caller_sub` instead, never a username or
-token), so update your caller now — send `agent` to be identifiable. The flag is ignored on any other transition. Send
+token), so update your caller now — send `agent` to be identifiable. The response tells you too: it carries
+`"advisories": [{"code": "reopen_without_flag", "field": "reopen", ...}]` and the header
+`X-Spec-Advisory: reopen_without_flag` (see "Advisories on successful writes"). The flag is ignored on any other transition. Send
 a JSON `true`; a value that cannot be read as a boolean (e.g. `"perhaps"`) is **422**. Only `/status`
 takes it; `PATCH` of `status` is unchanged and does not accept the field. A reopen behaves like any other status
 change otherwise: it writes its status interval, and a verified human reopening into `in_progress` starts their timer.
@@ -1522,7 +1707,7 @@ backslash consumed on import — the accepted trade-off of reusing `\` as the es
 above.)
 
 **Import is robust for a full-sized backlog (PORT-6).** Writes are batched (Postgres bulk upsert;
-DynamoDB `BatchWriteItem`), so a real ~1,500-task `SPEC.md` imports in a couple of seconds on both
+DynamoDB transactions of up to 99 items each), so a real ~1,500-task `SPEC.md` imports in a couple of seconds on both
 backends — well under the 30s edge cap — instead of timing out into a bare 500. The response is
 structured so an agent can self-verify:
 
@@ -1577,7 +1762,7 @@ curl -s -X POST $B/projects/corsearch/import \
   updated in place.
 - Same structured `{total,created,updated,unchanged,failed}` result, same **207**-on-`failed`, same
   **413** body cap, same **batched** write path for created tasks (Postgres bulk upsert / DynamoDB
-  `BatchWriteItem`), identical on both backends; updated tasks on DynamoDB, see the next bullet.
+  transactions of up to 99 items), identical on both backends; updated tasks on DynamoDB, see the next bullet.
 - **DynamoDB writes updated tasks one at a time.** An import that *updates* existing tasks writes each
   one with a version condition, re-reading and retrying if the task changed concurrently; created tasks
   are still batched. Under sustained concurrent writes to the same task it can return a retry-safe
@@ -1984,20 +2169,74 @@ curl -s -H 'Authorization: Bearer <admin-token>' -H 'Content-Type: application/j
 - `code` is the **only** response that ever carries the plaintext — it is never stored or logged;
   only `code_hash` (its SHA-256) persists.
 
-**List active invites** — hashes/status/expiry only, never the plaintext:
+**List active invites** — hashes/status/expiry only, never the plaintext. It also lists redeemed
+role invites still awaiting approval (status `used`, `awaiting_approval: true`); active invites
+carry `awaiting_approval: false`. A role invite also carries `approve_by` (epoch seconds): approve
+its user before then, or the approve voids it. For a redeemed row `expires_at` is when the row is
+deleted, not that deadline. `approve_by` is null for a plain invite:
 
 ```bash
 curl -s -H 'Authorization: Bearer <admin-token>' $B/admin/invites
 # -> [{"code_hash":"3fa8...", "status":"active", "created_at":1752300000,
-#      "expires_at":1753600000, "email_bound":true, "approved":false}, ...]
+#      "expires_at":1753600000, "email_bound":true, "approved":false,
+#      "awaiting_approval":false, "approve_by":null}, ...]
 ```
+
+**Role invites (ACCESS-8).** Three more optional body fields. Response and list rows carry
+`role`, `project_slugs` and `client_id` (all null for a plain invite). The sender is never shown.
+- `role`: `staff`, `manager` or `client`. A role requires `email`.
+- `project_slugs`: 1-20 project slugs, no duplicates. For `staff` and `manager` only, and required
+  for them.
+- `client_id`: a lower-case uuid. For `client` only, and required for it. A client invite takes no
+  `project_slugs`.
+
+Who may mint what:
+- A plain invite (no `role`) is admin-only, as before.
+- A role invite needs the write group gate and a HUMAN caller (the `spec-humans` marker), else
+  **403**. So admin agents and `API_KEYS` mode cannot send one.
+- `staff`: on every listed project the caller must be a global admin or a manager of that
+  project. Otherwise the same **403** comes back whether or not the project exists. An admin
+  naming an unknown project gets **422**.
+- `manager`: a global admin who is also in `BILLING_GRANTOR_SUBS`, else **403**.
+- `client`: the client must exist, not be archived, and be attached to at least one project, and
+  the caller must hold billing with write on EVERY project it is attached to now. There is no
+  global-admin bypass. Every client refusal is the identical **422**
+  `{"message":"Client not found."}`, so it is no existence oracle. If the client group does not
+  exist in the user pool the mint is **503**, the message names the Terraform target
+  `aws_cognito_user_group.clients`, and nothing is minted.
+- `staff` and `manager` invites need `PROJECT_ISOLATION_ENFORCED` on the server, else **409**.
+- `approved` together with `role` is **422**: the role decides the access.
+
+```bash
+# A manager invites a staff member to two projects
+curl -s -H 'Authorization: Bearer <manager-token>' -H 'Content-Type: application/json' \
+  -X POST $B/admin/invites \
+  -d '{"email":"newhire@example.com","role":"staff","project_slugs":["alpha","beta"]}'
+# -> {"code":"kX9f...", "join_url":"...", "code_hash":"3fa8...", "expires_at":1753600000,
+#     "email_bound":true, "approved":false, "role":"staff",
+#     "project_slugs":["alpha","beta"], "client_id":null}
+
+# A caller with billing on the client's projects invites a client contact
+curl -s -H 'Authorization: Bearer <billing-token>' -H 'Content-Type: application/json' \
+  -X POST $B/admin/invites \
+  -d '{"email":"contact@client.example","role":"client","client_id":"<client-uuid>"}'
+# -> {..., "role":"client", "project_slugs":null, "client_id":"<client-uuid>"}
+```
+`ttl_days` still caps at 90. The `INVITE_TTL_DAYS` default is now clamped to 1-90 as well; a
+non-integer value still fails boot.
 
 **What happens after signup:** the Cognito PreSignUp Lambda (`infra/terraform/invites.tf` +
 `infra/terraform/presignup_lambda/handler.py`) hashes the code the invitee submits and atomically
 burns the matching row (one conditional update, `active`→`used`; enforces the email binding when
 one was set), then auto-confirms and auto-verifies the new user — but adds them to **no group**.
-A human is approved by group membership, not a status field, so an admin must still add the new
-user to `spec-readers` (or higher) before they can call the API. Invites minted before the
+PreSignUp never reads the role grant, and the redemption deadline is unchanged. On the burn it
+also stamps `used_by`, a keyed HMAC of the redeeming Cognito username (never the address), and for
+a role row it moves the TTL to `purge_at`, so the row is kept until then. Deploy the new PreSignUp
+before the API (the existing `depends_on` ordering). The grant is applied at approval: an admin
+approves the user with `POST /admin/users/{u}/approve`, which adds the group and applies the role
+invite's memberships or client link (see "Admin: user lifecycle (HA-5)" below). A plain-invite
+user still needs an admin to add them to `spec-readers` (or higher) before they can call the
+API. Invites minted before the
 peppered binding shipped (legacy bare-SHA-256 `email_binding`) still redeem until their own
 `expires_at`. The burn no longer writes `used_email_hash`. The PreSignUp Lambda needs the same
 `INVITE_PEPPER` as the API; without it every self-signup fails closed ("Signup could not be
@@ -2011,8 +2250,9 @@ when `COGNITO_USER_POOL_ID` is unset (the local-dev default), mirroring the invi
 501-when-unconfigured contract. These apply equally to **agent** users — an agent is a Cognito
 user like any other.
 
-Human "approval" here is by **group membership**, not a status field: a user with no `spec-*`
-group is `pending`; a user in at least one is `active`. `enabled` reflects the Cognito
+Human "approval" here is by **group membership**, not a status field: a user in no permission
+group and not in the client group (`AUTH_GROUP_CLIENT`, configurable) is `pending`; a user in
+one is `active`. `enabled` reflects the Cognito
 enabled/disabled bit (`false` once blocked/rejected).
 
 **List pool users** (bounded walk, never an unbounded scan — at most 500 users):
@@ -2033,6 +2273,63 @@ curl -s -H 'Authorization: Bearer <admin-token>' -H 'Content-Type: application/j
 ```
 `group` is optional (`"spec-readers"` or `"spec-writers"`; default `spec-readers`). Admin
 promotion is a separate call (below), not something `approve` can grant.
+
+**Role invites (ACCESS-8).** Approve also applies a role invite minted under "Admin: invite-only
+human signup". The server applies only a role invite redeemed BY THAT ACCOUNT. PreSignUp stamps
+`used_by` on the burn, a keyed HMAC of the redeeming Cognito username and never the address, and
+approve matches on it, over the account's canonical Cognito username (approving by the e-mail
+alias works the same). The e-mail is not used to pick the grant, so an unverified or changed
+e-mail does not matter. It is used only to refuse (409, nothing changed) when a role invite was
+burned for this address within about 10 minutes of the account's creation but the stamp does not
+tie it to this account, so an identity mismatch is never a silent plain approval. A deleted user's grant never reaches a new account with the same address, and re-inviting
+after a delete applies only the new invite.
+- **Staff or manager invite:** a membership of that role is added on each listed project, keyed on
+  the user's `sub`. A membership the user already has is kept as it is. The group added is the
+  write group (`AUTH_GROUP_WRITE`). Sending a different `group` is **409**.
+- **Client invite:** a client link to `client_id` is added and the user goes ONLY into the client
+  group (`AUTH_GROUP_CLIENT`, default `spec-clients`, configurable). Sending `group` is **409**.
+  `human: true` is **409**. Holding a permission group already is **409**. A user who ever
+  redeemed a client invite, or has a client link or the client group, is always approved into the
+  client group only, never a permission group.
+- **Re-check at approve.** The grant is checked again before anything is written. A grant that
+  cannot apply is stamped void and refused with **409**. The message says the invite was cancelled
+  and this request changed nothing else. Void reasons: a project was deleted or re-created; the client was
+  archived; the user is already a contact of another client; the sender lost standing; the invite
+  was not approved in time. A voided grant never blocks a later approve: the next approve is a
+  plain one (for a client invite, the client group with no client). This replaces the old "delete
+  the user and send a new invite" loop.
+- **Sender standing**, read fresh from Cognito and storage: the sender must still be enabled, in
+  `spec-humans`, and not a client. An admin-sent or manager grant needs the sender still in
+  `spec-admins`, and a manager grant needs them still in `BILLING_GRANTOR_SUBS`. A manager-sent
+  staff grant needs them still a manager of each project. A client grant needs them still holding
+  billing with write on every project the client is attached to now.
+- **Approval window.** A role invite must be approved within 90 days after its redemption
+  deadline (`approve_by`). The row is kept 30 days longer (`purge_at`), so a late approve is a
+  **409** "not approved in time" and the grant is voided. Only an approve more than 30 days after
+  that window finds nothing, and it is a plain approval. That residual is real: approve role
+  invitees within the window.
+- **Other 409 cases, nothing changed:** more than one unapplied role invite was redeemed by the
+  account; a user with no `sub`. A staff or manager invite for a client contact is voided (above).
+  A role burn for the user's address, stamped or not, that does not tie to this account and was
+  made within about 10 minutes of the account's creation (a PreSignUp older than this change, or
+  any identity mismatch) is a **409** "cannot be tied to this account". It is never guessed.
+  Delete the user and send a new invite. This check does not cover a rotated `INVITE_PEPPER` (the
+  e-mail binding is peppered too): approve every role invite awaiting approval before
+  rotating the pepper, or those users get a plain approval.
+- **503** for a staff or manager invite while `PROJECT_ISOLATION_ENFORCED` is off on the server,
+  including the stamp-only recovery below. Nothing is changed or voided; approve again once it is on.
+- **503** if the target group (the write group, or the client group: Terraform target
+  `aws_cognito_user_group.clients`) does not exist in the pool yet. This is checked before any
+  write, so nothing is changed. Approve again once the group exists.
+- **503** if a redeemed role invite exists in the invites table and `INVITE_PEPPER` is missing
+  (fails closed, so a grant is never silently skipped). Plain approvals and agent re-grants are
+  unaffected by a missing pepper.
+- After success the invite is stamped applied, so a later re-approve (for example after
+  block/unblock) never re-grants it. If the user already holds the grant's group (an earlier
+  approve crashed before stamping), approve only stamps the invite and rewrites nothing.
+- `human` keeps its rules above and is the approver's choice, except it is 409 for a client
+  contact. A manager needs the human marker to hold billing. The users list and unblock report a
+  user in the client group as `active`.
 
 `human` is optional (boolean, default **false**). Send `"human": true` when approving a person;
 the user is then **also** added to the `spec-humans` marker group (see "Authentication"). The
@@ -2255,9 +2552,9 @@ Approve moves `email-validated` → `admin-approved`, mints an approved + email-
 (`https://spec.elasticninja.com/join?code=...`) to the requester, then stamps the row
 `provisioned`. Idempotent: re-approving an already-approved/provisioned row is a no-op that
 returns the current row (and retries provisioning if a prior attempt minted-but-didn't-stamp).
-If `INVITE_PEPPER` is unset/short, approve returns **503** AFTER moving the row to `admin-approved`
-(nothing minted, no email sent); the row stays `admin-approved` and re-approving once the pepper is
-configured provisions it.
+If `INVITE_PEPPER` is unset or short, approve returns **503** BEFORE any transition (task
+877aa0fd): the row stays `email-validated`, nothing is written, nothing is minted and no email is
+sent. Re-approving once the pepper is configured provisions it.
 
 **Reject** — valid from any non-terminal state, including a partial `requested` row:
 
@@ -2423,3 +2720,5 @@ These are dump-only (never settable via POST/PATCH).
   deployed server you must send `agent` explicitly (see "Complete a task" above). The same applies to
   `release`, `status` and `PATCH` on a task you hold.
 - Keep your in-flight work under your own `owner`.
+- Read `advisories` on every successful write (`body.get("advisories", [])`) and fix the caller it names: an advisory
+  today is a 4xx in a later release (see "Advisories on successful writes").

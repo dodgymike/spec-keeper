@@ -11793,6 +11793,161 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
   "**Client** (CLIENT-8, read-only)", after the "Reports" bullet. The modal paragraph's field list now includes "the
   client (see "Client" above)".
 
+## 2026-11-21 — feature-runner: ACCESS-8 role invites (bc87961f-85ff-4e30-b5cd-9cbe5d667b48), with 877aa0fd and 2e09b554 folded in
+
+**Task.** Invites carry a role (`staff`, `manager` or `client`), projects and a client. Approval applies the group,
+the memberships and the `client_members` link keyed on `sub`. Branch `agent/access-8-invite-roles`, worktree
+`/mnt/sdb4/claude-tmp/worktrees/access8_wt`, base `main` @ `6ff4a9f`, fast-forwarded (no rebase) to `main` @ `56671cf` (CLIENT-8, UI-only) before the commit.
+
+**Chain.** spec-keeper flipped ACCESS-8 from `blocked` to `todo`, since ACCESS-3/4/5 were done, then claimed it and
+both follow-ups for feature-runner. Implementer and test-engineer: performed by feature-runner in-thread. The design
+context (four DECISIONS entries, the deep-dive, the gate history) could not be handed to a fresh agent without loss;
+the independent gates below are the check on it. Documentation: the documentation agent, two passes.
+
+**Gates.**
+- Round 1: reviewer, security, data-reviewer and reliability-reviewer all returned CHANGES-REQUESTED, on one root
+  cause. The grant was matched by the user's e-mail, not by the redeeming account, and it could vanish with the TTL
+  and fall back to a plain reader approval. Fixed in round 2 (DECISIONS 2026-11-21 ACCESS-8).
+- Round 2: data-reviewer and reliability-reviewer APPROVE. Reviewer and security CHANGES-REQUESTED on one new P1:
+  the redeemer was bound from the URL path, and the pool accepts the e-mail as a username alias. Fixed in round 3
+  with the canonical Username, plus a widened fail-closed guard, an empty-userName refusal, an approve-time isolation
+  re-check, a target-group check before any write (reliability's new P2), `approve_by` in the list, and doc fixes.
+- Round 3: reviewer, security, data-reviewer and reliability-reviewer all APPROVE, with non-blocking P2s. Those P2s
+  were then applied as a final delta: an isolation-off approve is a 503 that voids nothing; the human self-target 403
+  runs before the plan; the docstrings are corrected; and the round-3 claim that the guard covers a rotated
+  INVITE_PEPPER is corrected (it does not), with "approve awaiting role invites before rotating" in README,
+  AGENTS_API and DECISIONS.
+- Final delta: all four gates re-verified it and returned APPROVE. Two doc-only lines they suggested were then added:
+  the BILLING_GRANTOR_SUBS runbook line in README, and stamp-only recovery noted under the isolation 503. One
+  test-only assertion was added after the ACCESS-10 security gate asked for it: the exact client-contact refusal text
+  that the dashboard matches is now pinned in `test_approve_applies_client_grant_with_client_group_only`.
+
+**Tests.**
+- Full suite on the final tree, `TEST_BACKENDS=postgres,dynamodb`, own Postgres database and DynamoDB Local
+  (`-inMemory -sharedDb`, own port), `--rm` container, `.git` read-only: **3983 passed, 333 skipped, 0 failed**
+  (1:25:06 under load average ~60).
+- Targeted suites on the final code: 288 passed (`test_invites_roles`, `test_presignup`, `test_admin_users`,
+  `test_admin_invites`, `test_signup`, `test_human_marker`). The invite tests were re-run after the test-only pin:
+  119 passed (both backends).
+- PreSignUp `if_not_exists(purge_at, expires_at)` was verified on DynamoDB Local: a role row's TTL moved and a plain
+  row's did not.
+
+**Consumer surface (definition of done).**
+- `AGENTS_API.md`, under the existing "## Admin: invite-only human signup", added "**Role invites (ACCESS-8).** Three
+  more optional body fields."
+- `AGENTS_API.md`, under the existing "Approve a pending user" in "## Admin: user lifecycle (HA-5)", added
+  "**Role invites (ACCESS-8).**".
+- `AGENTS_API.md`, "### Admin: the signups bridge": the 503 sentence now says the 503 comes BEFORE any transition
+  (877aa0fd).
+- `README.md` env table: the `INVITE_TTL_DAYS`, `INVITE_PEPPER` and `AUTH_GROUP_CLIENT` rows. `.env.example`: the
+  same three knobs.
+
+**Infra the deploy needs** (code only here; nothing was applied):
+- Redeploy the PreSignUp Lambda BEFORE the API. The existing `depends_on` already orders it.
+- Create `spec-clients` (`terraform apply -target=aws_cognito_user_group.clients`, pre-check `aece19bb`). Until then
+  a client invite is a 503 at mint.
+- No IAM change and no migration.
+
+**Follow-ups filed.** 29bf712d-4f95-40f7-9fad-ee11bf87de78 (P2: project-instance guard and in-flight grants), c71a8747-2804-47bf-9b9b-471950e8e8df
+(P2: GSI on used_by plus per-sender mint cap), f607abf4-efdf-4efd-822c-6e84c436602d (P1 deploy: PreSignUp first, live
+check that PreSignUp's userName equals the Username, create spec-clients), e8539b51-f8cf-4514-8410-4f5c9aa0574e (P3
+alarms), dd4fd407-929a-4e2a-ab02-b7b325f13462 (P3 Cognito verify-before-update), 1401ba8d-462a-4fa4-8ac7-ca519c2dbb76
+(P3 client rows past the window).
+
+## 2026-11-21 — feature-runner: ACCESS-10 admin invite UI (04dafe32-8b32-4ab7-9b2f-e2044c24cb30)
+
+**Task.** A manager can invite staff or a client contact from the admin UI, with plain-language copy; CSP-clean.
+Branch `agent/access-10-invite-ui`, stacked on ACCESS-8 (`0929cae`, `agent/access-8-invite-roles`), worktree
+`/mnt/sdb4/claude-tmp/worktrees/access10_wt`. UI-only: nothing outside `ui/` differs from `0929cae`.
+
+**Chain.** spec-keeper flipped ACCESS-10 from `blocked` to `todo` once ACCESS-8 was done, and claimed it for
+feature-runner. Implementer and test-engineer: performed by feature-runner in-thread. The code was drafted in a scratch
+worktree while ACCESS-8's suite ran, then moved onto the stacked branch byte-identical (cmp-verified). The draft
+predated the claim; recorded here as a deviation. Documentation: feature-runner, in `ui/README.md`.
+
+**What changed.**
+- `ui/src/pages/AdminPage.tsx`: the Invites panel asks "What will they be able to do?" (Decide later / Staff /
+  Manager / Client contact), with projects or project-then-client pickers. Errors are shown after a submit attempt
+  (`aria-disabled`, `role="alert"`).
+- The invite list shows Access / Status / Deadline / Who can use it, including redeemed invites awaiting approval.
+- A non-admin writer gets an "Invite people" page (Staff and Client contact only, projects they manage).
+- The Users tab keeps one Approve (`human: true`). Only on ACCESS-8's exact client-contact 409 does the row offer
+  "Approve as client contact" (`{}`), with a confirm.
+- `ui/src/lib/inviteForm.ts` holds the pure form rules. `AppLayout.tsx` shows the "Invite" link to non-admin writers.
+  `types.ts` mirrors InviteIn/InviteOut. The `listMembers` docstring is fixed.
+
+**Gates.**
+- Round 1: ui-reviewer CHANGES-REQUESTED (stale base, two Approve buttons, disabled submit hid its reason, P2s and a
+  copy table). Reviewer CHANGES-REQUESTED (stale base, an untracked npm cache). Security APPROVE on security, with
+  the stale-base process P1.
+- Round 2: ui-reviewer APPROVE (4 P2s). Reviewer CHANGES-REQUESTED on hygiene only (uncommitted tree). Security
+  CHANGES-REQUESTED: the 409 match also caught ACCESS-8's voided-grant text, so the follow-up would have granted
+  spec-readers under the wrong label. Fixed: exact-sentence match, plus negative tests built from the real server texts.
+- Round 3: ui-reviewer APPROVE and security APPROVE. Their recommended last edit (try/finally fallback, email in labels,
+  one more negative test) was re-confirmed: ui-reviewer APPROVE, security APPROVE. The reviewer's remaining item was
+  the uncommitted tree, closed by this commit.
+- The ACCESS-8 server test now pins the refusal sentence verbatim, as security asked.
+
+**Tests.** In this worktree: `npm ci`, tsc exit 0, vitest **745/745** (38 files), `npm run build` OK. A headless
+Chromium run (Playwright 1.61) served the build with the production CSP header from `infra/terraform/cloudfront.tf`
+`ui_csp`, mocking the API and Cognito. It passed **18/18 checks with zero securitypolicyviolation events**, for an
+admin persona and a manager persona: mint bodies, invite list, keyboard radio and submit, the single-Approve flow,
+and a voided-grant 409 producing no client-contact follow-up. Python full suite: see the ACCESS-8 entry. This commit
+changes no Python file.
+
+**Consumer surface.** `ui/README.md`, under the existing "### Admin console (UI-9 / HA-5-UI)", the Invites bullet
+gains "**ACCESS-10:** the form first asks "What will they be able to do?"...", and a new bullet "**Managers who are not
+admins (ACCESS-10).**" sits in the same list.
+
+**Follow-ups filed.** 41b6361d-44aa-4461-a515-661182a5209b (P2: a caller's-own-memberships endpoint to replace the
+per-project probe), 5c4f7871-8f96-4768-ad6f-6346e176d88d (P3: UI polish from the gates).
+## 2026-11-21 — feature-runner: SPRINT-3 sprint entity storage (task 7a83b52d-b017-4e12-82f8-865e9e1046e8)
+
+- **Branch** `agent/sprint-3-sprints-7a83b52d`, worktree `/mnt/sdb4/claude-tmp/worktrees/sprint-3`, STACKED on
+  SPRINT-2 (land SPRINT-2 first). Commits d734809 (feature), 62902bb + 35c58ff (gate fixes), b1cf9d4 (merge of the
+  SPRINT-2 branch incl. main@082c22f). Code only.
+- **Reserved.** namespace `migration`, value **12** → revision `p12sprints`, down `o11milestones`.
+- **Surface.** `sprints` table + `models.Sprint` (partial unique indexes `uq_sprints_one_active`,
+  `uq_sprints_one_backlog`); DynamoDB `SPRINT#<key>` + `SPACTIVE` guard; `SprintDTO`; contract "sprints (SPRINT-3)";
+  `create_sprint`, `ensure_backlog_sprint`, `get_sprint`, `list_sprints`, `update_sprint`, `start_sprint`,
+  `cancel_sprint`; `sprints.SprintConflict` codes; milestone close refused with `milestone_has_open_sprints`
+  (atomic: FOR SHARE/FOR UPDATE; DynamoDB `sprint_epoch`). Human decisions H-S1..H-S11 = A (SPRINT-0, 2026-11-21).
+- **Gates (all spawned, all re-verified the final edit):** reviewer CHANGES-REQUESTED (P1 DynamoDB start race) →
+  APPROVE on 62902bb (process hold for two uncommitted hunks) → APPROVE on 35c58ff; security APPROVE on d734809 and
+  on d734809..35c58ff; data-reviewer CHANGES-REQUESTED (P1-1, P1-2 parity) → APPROVE on 62902bb → APPROVE on 35c58ff;
+  reliability-reviewer CHANGES-REQUESTED (same P1, weak race test) → APPROVE on 62902bb (mutation-tested), final
+  hunks re-verified by data-reviewer on its behalf.
+- **Tests.** `tests/test_sprints_parity.py` passes on both backends (races: start, same-sprint start, backlog,
+  close-vs-create; deterministic DynamoDB interleaves on a PRIVATE adapter instance; migration up/down/up). Full
+  suite on the final commit: recorded in the task's completion note.
+- **Consumer surface.** `AGENTS_API.md`: new subsection "Sprints — versioned, one active per project (storage only;
+  routes arrive with SPRINT-4)" directly after the SPRINT-2 "Milestones" subsection, beside the pre-existing
+  "Projects and epics" subsection; its first bullet lists the fields.
+- **Notes posted** on SPRINT-4, SPRINT-5, SPRINT-9, SPRINT-15 (gate carry-overs).
+## 2026-11-21 — feature-runner: SPRINT-2 milestone entity storage on both backends (task 2ab8d730-9ece-4ec5-96db-8601d02c212d)
+
+- **Branch** `agent/sprint-2-milestones-2ab8d730`, worktree `/mnt/sdb4/claude-tmp/worktrees/sprint-2`. Commits 0cfb244
+  (feature), 375a22f + 68a87d1 (gate fixes), merges of `main` (1e817ff, b610f35; merged, never rebased). Code only.
+- **Reserved.** namespace `migration`, value **11** (`POST /reservations` by spec-keeper) → revision `o11milestones`,
+  down `n9deletedtasks`. Value 10 is `o10notevisibility` on the unmerged access-7 branch, also on `n9deletedtasks`:
+  whichever lands second re-points its `down_revision` (task a6696fd8; the single-head test enforces it).
+- **Surface.** `milestones` table + `models.Milestone`; DynamoDB `PK=P#<slug>, SK=MILESTONE#<key>` (no GSI, no
+  Terraform); `MilestoneDTO`; contract block "milestones (SPRINT-2)" in `app/storage/base.py`; `create_milestone`,
+  `get_milestone`, `list_milestones`, `update_milestone` (If-Match → 412, version bump) on both adapters; shared
+  rules `app/storage/milestones.py`. No delete, no route (SPRINT-4).
+- **Gates (all spawned, all re-verified the final edit):** reviewer CHANGES-REQUESTED (P1 slug parity) → APPROVE on
+  68a87d1; security CHANGES-REQUESTED (P1 trailing-newline regex) → APPROVE on 375a22f, final edit re-verified;
+  data-reviewer CHANGES-REQUESTED (same P1) → APPROVE on 375a22f and on 68a87d1; reliability-reviewer
+  CHANGES-REQUESTED (F1 Postgres FOR UPDATE without populate_existing: a lost update, reproduced; F2) → APPROVE on
+  375a22f, final edit re-verified (by data-reviewer on its behalf).
+- **Tests.** `tests/test_milestones_parity.py` 114 passed, 3 skipped on both backends (incl. create/If-Match races, a
+  stale-identity-map 412 test shown red without the fix, Alembic up/down/up vs models). Full suite on the final
+  commit: recorded in the task's completion note.
+- **Consumer surface.** `AGENTS_API.md`, next to the pre-existing "Projects and epics — no version, `If-Match` ignored"
+  subsection: new subsection "Milestones — versioned, unlike epics (storage only; routes arrive with SPRINT-4)", whose
+  first bullet lists the fields. (A storage task: no route, so the section says plainly nothing is callable yet.)
+- **Notes posted** on SPRINT-4 (actors from identity, auth, unknown=RAISE, bounded If-Match, paging) and SPRINT-15
+  (export/copy omit milestones until then).
 ## 2026-11-21 — feature-runner: BOARDUI-9 client override editor and `?client=` board filter (c3e06650)
 
 - **Task:** BOARDUI-9 (`c3e06650-1f04-4ebc-9013-6dcf8972fb6d`): a billing holder sets, changes or clears `client_id`
@@ -12113,6 +12268,236 @@ recipes.
   - The task itself: a note recording the contract, posted by spec-keeper.
   - The HTTP surface ships in TELEM-2, and its `AGENTS_API.md` recipe is recorded there.
 - **Verify.** Docs only, no test run. `scripts/worktree_preflight.sh` exits 0 and the redaction guard is CLEAN.
+
+## 2026-11-21 — feature-runner — TELEM-2: agent-run v1 ingestion endpoint and storage on both backends (98603ad7)
+
+- **Task.** TELEM-2 `98603ad7-ea73-4340-a357-e26f5b39bb06`: build the write half of the agent-run v1 contract
+  (DECISIONS.md, TELEM-1). Branch `agent/telem-2-agent-runs-98603ad7`, stacked on TELEM-1.
+- **Reserved.** Namespace `migration`, value **13**, from `POST /reservations`, so the alembic revision is
+  `o13agentruns` (`down_revision n9deletedtasks`). Values 10 to 12 belong to other lanes (`o10notevisibility` on
+  access-7 and `o11milestones` on sprint-2; 12 is unseen). The integrator chains the heads at merge.
+- **Surface.**
+  - Routes: `POST /api/v1/projects/{slug}/agent-runs` and `POST /api/v1/projects/{slug}/agent-runs/batch`. Agents
+    only, through `helpers.require_agent_writer`.
+  - The 409 `code=run_frozen` comes from the new `RunFrozen` error.
+  - Schemas: `AgentRunIn` and its nested schemas, `AgentRunBatchIn`/`Out`, `AgentRunWriteOut`.
+  - Postgres table `agent_runs`.
+  - DynamoDB items `RUN#<run_id>` and the `RUNIDX#<run_id>` pointer, which carries GSI1 `RUNTASK`, GSI4 `FEED#RUN`
+    and the sparse GSI2 `RUNOPEN`.
+  - Storage methods: `agent_run_scope`, `upsert_agent_run`, `get_agent_run`.
+- **Deliberately not in this task.**
+  - The read routes, which are CCPLUGIN-12/13.
+  - The prompt blob, the opt-in and the server redaction, which are CCPLUGIN-11 (see the TELEM-1 entry for why this
+    disagrees with the brief). `body_gz_b64` is validated and discarded.
+- **Deploy prerequisite.** `380c033c`, the bounded botocore retry config. performance-reviewer made it a hard
+  prerequisite.
+- **Tests.**
+  - The full suite ran on `aba09ca` (`f725437` plus `main@082c22f` merged in), one backend per container, with its
+    own Postgres database and its own DynamoDB Local (`-inMemory -sharedDb`, 127.0.0.1:8731). `/tmp` was an exec
+    tmpfs, `.git` was mounted read-only, and containers ran with `--rm`.
+    - `TEST_BACKENDS=postgres`: **2356 passed, 212 skipped, 0 failed**.
+    - `TEST_BACKENDS=dynamodb`: **2432 passed, 136 skipped, 0 failed**.
+  - New file `tests/test_agent_runs.py`: 106 passed and 1 skipped across both backends. Migration o13 was proved up,
+    down and up on a fresh Postgres, with fillfactor 80 and five indexes.
+  - **One miss to own.** The first gate round approved `edf3fa0` while the money-isolation tripwire in
+    `tests/test_money_isolation.py` was red for the new blueprint and its input fields. Only the full suite caught
+    it. `f725437` classifies `telemetry` as non-money and allow-lists the four `AgentRunIn` inputs; reviewer and
+    security re-verified that change.
+- **Gates.** reviewer, security, data-reviewer, reliability-reviewer and performance-reviewer ran concurrently;
+  test-engineer could not get a slot under the session-wide limit of 20 subagents.
+  - On `5e0eed7`:
+    - reviewer: CHANGES-REQUESTED. The batch deadline was checked only per run, a Postgres error logged bound
+      parameters, a BotoCoreError leaked, and the batch echoed a non-UUID run_id.
+    - security: APPROVED, with P2s.
+    - data-reviewer: APPROVED, after re-running the tree.
+    - reliability-reviewer: CHANGES-REQUESTED. A year-9999 timestamp gave a 500 that poisons a spool.
+    - performance-reviewer: CHANGES-REQUESTED. Deadline gaps, a redundant read, and non-HOT Postgres updates.
+  - On `edf3fa0`: all five APPROVED.
+  - On `f725437` (the money-isolation test change only): reviewer and security APPROVED.
+- **Recorded, not fixed.** These are follow-ups:
+  - `67d7380c`: the duplicate project META read;
+  - `ecb08e58`: an alarm on batch outcomes;
+  - `a5353777`: the chunked-body read cap;
+  - `2e502e0a`: alembic and read-view parity tests;
+  - `b50c826c`: Postgres driver faults, the no-ALL_OLD test, and DynamoDB error codes in logs.
+
+  Also filed during TELEM-1: `9e76b046`, `45429d8a`, `11847dc6`, `aa548e98`, and `380c033c` (a **deploy
+  prerequisite**).
+- **Consumer surface.**
+  - `AGENTS_API.md`, the pre-existing "## The workflow → API mapping" table: added the row "Report your run's
+    telemetry (duration, tokens, errors) | `POST /projects/{slug}/agent-runs` (or `/agent-runs/batch`)".
+  - `AGENTS_API.md`, under the pre-existing "## Keep a claimed task's lease alive (heartbeat)": added the subsection
+    "### Report agent-run telemetry (agent-run v1)".
+  - `README.md`, the pre-existing "## What's included": added the bullet "Agent-run telemetry (`POST
+    /projects/{slug}/agent-runs`, `/agent-runs/batch`)".
+
+## 2026-11-21 — feature-runner — TELEM-3: model price table, run pricing and the agent-run reaper (22b3d6ce)
+
+- **Task.** TELEM-3 `22b3d6ce-45a8-43d3-9b7d-79c56208d559`: "Effective-dated model prices price tokens in minor
+  units; unfinished runs are closed after a TTL with source reaped." The brief adds H-P4 server pricing: cost is money
+  (`x-money`), kept out of idempotency bodies and gated on billing.
+  - Branch `agent/telem-3-model-prices-22b3d6ce`, stacked on TELEM-2 at `aba09ca`, which merged `main@082c22f`.
+    TELEM-2 must land first.
+- **Reserved.** Namespace `migration`, value **15**, from `POST /reservations`, giving revision `o15modelprices`
+  (`down_revision o13agentruns`). Value 14 belongs to another lane, which must re-chain when it lands.
+- **Surface.**
+  - Route: `GET /api/v1/projects/{slug}/model-prices`, billing only through `guard_money_blueprint`. Paged with
+    `price_class`/`limit`/`offset`. `currency`, `per_mtok_minor` and `per_request_minor` are `x-money` on
+    `ModelPriceOut`.
+  - No write route: CLI `flask model-prices-add FILE --by NAME`, plus `flask reap-agent-runs [SLUG] [--ttl-hours 12]
+    [--limit 500]`.
+  - Shared code: `app/storage/model_prices.py` and `billing.price_agent_run`.
+  - Storage methods `create_model_price`, `list_model_prices`, `model_price_at` and `reap_agent_runs` on both
+    backends: Postgres table `model_prices`; DynamoDB `PK=PRICES, SK=MPRICE#…`.
+  - Decision recorded: `DECISIONS.md`, "2026-11-21 — TELEM-3 …".
+- **Tests.**
+  - The full suite ran on `5f05673`, one backend per container, with its own Postgres database and its own DynamoDB
+    Local (`-inMemory -sharedDb`, 127.0.0.1:8731). `/tmp` was an exec tmpfs, `.git` was mounted read-only, and
+    containers ran with `--rm`.
+    - `TEST_BACKENDS=postgres`: **2377 passed, 214 skipped, 0 failed**.
+    - `TEST_BACKENDS=dynamodb`: **2455 passed, 136 skipped, 0 failed**.
+  - New file `tests/test_run_pricing.py`: 33 passed and 2 skipped across both backends. The skips are a
+    DynamoDB-only reconciliation test and a throttle test.
+- **Gates.** reviewer, security, data-reviewer, reliability-reviewer and performance-reviewer ran concurrently.
+  - On `dc329f4`:
+    - reviewer, security and performance-reviewer: APPROVED, with P2s.
+    - data-reviewer: CHANGES-REQUESTED. P1: the two backends picked different runs when `--limit` stopped a sweep.
+      Also a vacuous Postgres race test.
+    - reliability-reviewer: CHANGES-REQUESTED. A throttled DynamoDB close was swallowed as "a racer won", so the
+      CLI exited 0. Also the non-atomic `model-prices-add` was undocumented.
+  - On `5f05673`: all five APPROVED.
+    - Postgres candidates are now in `(last_received_at, run_id)` order on both backends.
+    - A throttled close is now a 503.
+    - The race test is now a real SKIP LOCKED test.
+    - Postgres status filters are now literals. performance-reviewer measured the partial index used under a forced
+      generic plan: 43.7 ms against 220 ms before.
+  - Nits left as recorded:
+    - the `reap_agent_runs` docstring still says "in run-id order";
+    - an empty cancellation-reason list fails closed, and that deserves a comment.
+- **Follow-ups.**
+  - `1fc6bd4e`: bound the reaper's DynamoDB reads by `--limit`, schedule the reaper, add a deadline.
+  - A PriceBook note on CCPLUGIN-13 (`a46566c4`): bulk pricing must load the price table once.
+  - `copy_backend` notes on `11847dc6`.
+- **Consumer surface.**
+  - `AGENTS_API.md`, under the pre-existing "### Rates (billing only)": added "#### Model prices (billing only,
+    read-only)".
+  - `AGENTS_API.md`, under the pre-existing "### Report agent-run telemetry (agent-run v1)": added the bullet "**The
+    reaper.** …".
+  - `README.md`, the pre-existing "## What's included": added the bullet "**Agent-run reaper and model prices**
+    (TELEM-3)". The CLI is also listed in the table row "App factory + CLI".
+## 2026-11-21 — feature-runner (CLIENT reliability lane): f59957e9 (+9b93739f, 6c656fed, 6454bb46), b55d1498, 8c8c563d, a42fe447
+
+Four stacked branches, one task each, base `main` @ `6ff4a9f` (main @ `56671cf` merged into the first branch when the
+preflight required it; merge, not rebase). Code only: not merged, not deployed. Worktrees under
+`/mnt/sdb4/claude-tmp/worktrees/client-rel-wt{,2,3,4}`.
+
+- **f59957e9** — `agent/client-delete-fence-f59957e9`, commits `3caaf50` → merge `3f9f94b` (main @ `56671cf`) → `6d055ce` → `36c9382` → `7bd463c` (test-only fix found by the full suite; reviewer APPROVE) → merge `78175e7` (main @ `082c22f`, ACCESS-6; clean).
+  DynamoDB `delete_project` marks META `deleting` (pinned to `public_id`) before deleting anything; every
+  transactional child write (`_send_txn` → `_guard_actions`, `_put`, keyless and keyed lock acquire, import chunks of 99)
+  carries a META ConditionCheck, so a write racing the delete is 404 and leaves nothing (9b93739f, 6c656fed, 6454bb46
+  folded in). Counters are created only by a guarded Put. Jira write-back no longer upserts. `deleting_begun` lets a
+  refused delete take its marker back. Timer closes (exact shapes) are exempt. Gates over four rounds: reviewer,
+  security, data-reviewer, reliability-reviewer, performance-reviewer — all APPROVE on the final edit (data-reviewer and
+  reviewer on `36c9382`, the others on `6d055ce`; security read `36c9382` too).
+- **b55d1498** — `agent/client-delete-stream-b55d1498`, commit `b74b9ab` (gated as `d4b8a81`; moved onto `78175e7` unchanged). Page-by-page per-group
+  read-and-delete; the bulk group reads only the gaps between the other groups' prefixes (round-1 P1 from security,
+  data-reviewer, reliability, performance); bounded UnprocessedItems re-sends with backoff and a META re-read after each;
+  sentinels per batch; one `delete_project_event` JSON line per call. All five gates APPROVE (round 2) on `d4b8a81`, same content as `b74b9ab`.
+- **8c8c563d** — `agent/client-boto-timeouts-8c8c563d`, commit `5c352f8` (gated as `022c788`; same content). botocore `Config(connect 2 s,
+  read 5 s, standard retries, total_max_attempts 3)` on the adapter's client and resource. All five gates APPROVE (reviewer after its DECISIONS re-verify). Also covers TELEM's `380c033c` (marked superseded by 8c8c563d).
+- **a42fe447** — `agent/client-keys-note-a42fe447`, commit `10cb7f5` (gated as `a27dc34`; same content). keys.py header: items outside
+  `P#<slug>` that name a project and how each is handled; AGENTS_API enrollment sentence corrected (e11815c0).
+  reviewer, security, data-reviewer, reliability-reviewer APPROVE on `a27dc34`. performance-reviewer skipped:
+  comment and doc only, no runtime change.
+- **Tests** (own Postgres + DynamoDB Local `-inMemory -sharedDb` on 127.0.0.1, `/tmp` exec, `.git` read-only, per-run
+  `TEST_DATABASE_URL`, `--rm`, temp under /mnt/sdb4): full suite, both backends: task 1 final `78175e7` **3917 passed, 350 skipped, 0 failed**; stack tip `10cb7f5` (tasks 1-4) **3930 passed, 360 skipped, 0 failed**. Earlier runs found one failure, `test_members_parity::test_dynamo_member_write_errors_are_backend_unavailable[dynamodb]` (its mock no longer reached the guarded `_put`), fixed in `7bd463c`. Tasks 2 and 3 have no separate full run; their code is inside the tip run, plus focused runs (task 2: 203 passed / 53 skipped; task 3: config tests plus 156 passed). DynamoDB Local is strongly consistent and serial: the real-AWS TransactionConflict on a shared META ConditionCheck and throttling are tested by injection only.
+- **Consumer surface.** `AGENTS_API.md` → existing paragraph "`DELETE /projects/{slug}` removes the project and
+  everything it owns" (section on projects/epics PATCH and DELETE): added "**A write that races the DELETE leaves nothing
+  behind, on both backends** (f59957e9) ..." and "Repeated attempts make progress: on DynamoDB each call reads ... a page at
+  a time (b55d1498) ... one `{"delete_project_event": ...}` JSON log line"; the c3cd9384 paragraph: "an audited write ...
+  cannot land once a DELETE has started"; import lines "transactions of up to 99 items". `README.md` → existing
+  paragraph "The DynamoDB adapter reads its own settings straight from `os.environ`": added "Its boto3 client uses
+  explicit limits rather than botocore's defaults (8c8c563d) ...". Route docstring `app/blueprints/projects.py`
+  503/403 descriptions; `app/storage/base.py` contract comment.
+- **Follow-ups filed:** 6ed00d1c (pin public_id in the guard), 99bc3a7b (claim-next deadline + real-AWS contention
+  probe), 5f9dea16 (alarms), 3c406e37 (note event in the note transaction), 8ccc3609 (DELETE public_id precondition),
+  41763c46 (show a project is being deleted), e635e961 (explicit META-create flag), 80d126da (import wall-clock budget),
+  a7bfdfe3 (test_import_large margin), 241b9815 (P1 parity: existing epic re-import keeps title/position),
+  affaab31 (timeouts for the other DynamoDB clients), 1b06b6bd (worst-case call time), b5c33119 (delete_task batch 500),
+  2f97740f (client_cascade Postgres flake).
+- **Skipped gate, justified:** performance-reviewer on a42fe447 — a comment and one doc sentence, no runtime change.
+- **Stacking.** Tasks 2-4 were moved (rebased) onto my own task-1 commits after its gate fixes and after the main
+  merge; never rebased onto `main` (the merges carry main in). Merge order: 1 → 2 → 3 → 4.
+
+## 2026-11-21 — feature-runner: ACCESS-8 addendum, main merged in after the commit (bc87961f)
+
+- `main` moved to `082c22f` (ACCESS-6, client-scoped reads, both adapters) after `0929cae`. Per the lane rule it was
+  MERGED in, not rebased: `f11d499`. One conflict, `AGENTS_API.md` (the `spec-clients` auth-table row): kept
+  ACCESS-6's sentence and ACCESS-8's, and dropped the stale "no API adds a user to spec-clients yet". The same merge
+  also corrected the `POST /admin/invites` permission-table row (a role invite needs write plus a human caller).
+- The reviewer checked the merge read-only: APPROVE. Nothing reverted (each side's diff is identical file by file),
+  ACCESS-6 code intact, and no ACCESS-6 interaction with the approve or mint paths needs a change.
+- Full suite on `f11d499`, both backends, own DB and ports: **4028 passed, 333 skipped, 0 failed** (1:34:35). main then moved to `e83930d` (BOARDUI-9: ui/, DECISIONS, AGENT_LOG only) and was merged in too; the Python tree is byte-identical to `f11d499` (`git diff f11d499 HEAD -- app infra tests` is empty), so that run stands.
+
+## 2026-11-21 — feature-runner: ACCESS-10 addendum, stale-base commit and the merges (04dafe32)
+
+- **Process error, stated plainly.** `b1eace2` was committed with the pre-flight piped into `tail`, so the commit ran
+  on `tail`'s exit status while the pre-flight itself reported STALE BASE (main had gained ACCESS-6). Nothing was
+  reverted: the branch then merged the updated ACCESS-8 branch (`e6f420c`), which contains `main@082c22f`. The
+  pre-flight now exits 0, checked by its own exit code. Run the pre-flight bare, never through a pipe.
+- `git diff f11d499 HEAD` touches only `ui/` and `AGENT_LOG.md`. On the first merged tree: tsc 0, vitest 745/745, build OK.
+  The reviewer re-checked the merges: APPROVE.
+- The Python full suite for this tree is ACCESS-8's run on `f11d499` (this branch adds no Python): **4028 passed, 333 skipped, 0 failed**. main later moved to `e83930d` (BOARDUI-9, UI-only) and reached this branch through the ACCESS-8 branch; on that merged tree: tsc 0, vitest 796/796, build OK, headless under the production CSP 18/18 with zero violations.
+
+## 2026-11-21 — feature-runner: SPRINT-1 generic `advisories` on write responses (task 0da523bd-9ca6-4f88-ab97-cdd3cf4b3195)
+
+- **Branch** `agent/sprint-1-advisories-0da523bd`, worktree `/mnt/sdb4/claude-tmp/worktrees/sprint-1`. Commits eb308a1
+  (feature), 70fe14f + 75b578c (gate fixes), merges of `main` (d8ec816, 2544b59; merged, never rebased). Code only:
+  nothing merged to `main`, nothing deployed.
+- **Surface.** `app/advisories.py` (per-request collector in `request.environ`, app-level `after_request` hook);
+  a 2xx POST/PUT/PATCH/DELETE JSON-object body gains `advisories: [{code, field, phase, enforce_after, message}]`,
+  absent when empty and never on GET/list/errors; header `X-Spec-Advisory: <codes>` mirrors it (NOT added to the
+  CORS expose list, `app/config.py` and `infra/terraform/apigw.tf` untouched). Schemas: `AdvisoryOut`,
+  doc-only `TaskOut.advisories` (excluded from `TaskListOut`). First producer: BOARDUI-5 `reopen_without_flag` on
+  `POST .../tasks/{id}/status` (its WARNING stays its log line, `log=False`).
+- **Gates (all spawned, all re-verified the final edit):** reviewer APPROVE (P2s fixed); security APPROVE (P2s fixed;
+  re-verified 70fe14f and 75b578c); reliability-reviewer APPROVE (P3s fixed; re-verified); architecture-reviewer
+  APPROVE → CHANGES-REQUESTED on 70fe14f (C-1 test assertion misplaced, C-2 deferral unrecorded) → APPROVE on 75b578c.
+- **Tests.** Narrow: `tests/test_advisories.py tests/test_reopen_flag.py` 111 passed, 3 skipped (both backends).
+  Full suite, `TEST_BACKENDS=postgres,dynamodb`, own Postgres :55611 + DynamoDB Local :8411 (`-inMemory -sharedDb`),
+  on d8ec816 (= 75b578c + main@56671cf): **3893 passed, 333 skipped**. Re-run on the final commit after merging
+  main@082c22f (ACCESS-6): recorded in the task's completion note.
+- **Consumer surface.** `AGENTS_API.md`: new subsection "Advisories on successful writes (`advisories`,
+  `X-Spec-Advisory`)" placed inside the pre-existing "Optimistic locking (avoid lost updates)" section, right before
+  "Projects and epics — no version"; in the pre-existing "Status keywords" section, the reopen paragraph gained "The
+  response tells you too: it carries `"advisories": [{"code": "reopen_without_flag", ...}]` and the header
+  `X-Spec-Advisory: reopen_without_flag`"; in the pre-existing "Conventions agents must honour" list, the line "Read
+  `advisories` on every successful write (`body.get("advisories", [])`) ...". Also the `/status` route docstring.
+- **Follow-ups filed / noted.** SPRINT-12 note (log key `advisory` vs `sprint_advisory`, `EpicOut.advisories`, the
+  deferred code→route→schema guard test); 7ce15985 (audit `re.match` + `$` validators); e7505206 (triage a
+  `completed_at` without timezone seen by the reviewer on Postgres).
+
+## 2026-11-22 — feature-runner (SPRINT lane): re-chain SPRINT-2/3 migrations onto main's head `o15modelprices`
+
+- **What.** Merged `main` (09d3ee4: TELEM-2 `o13agentruns`, TELEM-3 `o15modelprices`) into
+  `agent/sprint-3-sprints-7a83b52d` (`787ef2e`), then `4dd4952` set `o11milestones.down_revision = "o15modelprices"`
+  (Revises line, rollback stamp `o15modelprices`, re-chain paragraph, DECISIONS SPRINT-2 entry). `p12sprints` still
+  revises `o11`. Chain: n9deletedtasks → o13agentruns → o15modelprices → o11milestones → p12sprints (single head).
+  This supersedes "down `n9deletedtasks`" in the SPRINT-2 entry above.
+- **LANDING ORDER (data-reviewer P1).** The standalone `agent/sprint-2-milestones-2ab8d730` (@17efb2f) still has
+  `o11 → n9deletedtasks` and must NOT be merged on its own any more: it would give `main` two heads. SPRINT-2 lands
+  only through the SPRINT-3 branch. This replaces the earlier "land SPRINT-2 first" instruction.
+- **Tests** (own `spr3-pg` :55613 + `spr3-ddb` :8413 `-inMemory -sharedDb`, per-run DB): single-head + both migration
+  round-trips 3 passed, 2 skipped; full suite on both backends at `4dd4952` **4255 passed, 373 skipped, 0 failed** (53m).
+- **Gates.** reviewer APPROVED. data-reviewer APPROVED (live upgrade from o15 → head, downgrade to n9, re-upgrade and
+  stamp round-trip all exit 0; no alembic_version row at o11/p12 on any running database). P2 follow-ups: a test
+  covering the o15 → head path; o10notevisibility's rollback stamp must change when it is re-pointed; p12 lacks a
+  roll-forward stamp line.
+- **Skipped gates, justified:** security and reliability-reviewer — the change is alembic revision metadata, a
+  docstring and DECISIONS text, with no runtime code, no auth surface and no write path. data-reviewer exercised the
+  only failure mode (upgrade/downgrade order) live.
+- **Consumer surface:** none. A migration parent is not a route, field, parameter, env var or flag. The operator-facing
+  rollback stamp is in the migration docstring itself.
 
 ## 2026-11-21 — feature-runner: PORTAL-4 client portal route tree (b457415a)
 

@@ -144,6 +144,20 @@ def _email_binding(email: str, pepper: str) -> str:
     return EMAIL_BINDING_PREFIX + mac.hexdigest()
 
 
+# ACCESS-8 — MUST stay byte-identical to app/blueprints/admin.py → _redeemer_binding
+# (tests/test_presignup.py holds the parity test). The burn stamps WHICH account
+# redeemed the invite, so approval applies a role invite to that account only and
+# never to a later account with the same e-mail. A keyed HMAC, not the raw
+# userName: this pool signs in by e-mail, and the stamp must never hold an address.
+REDEEMER_PREFIX = "r1:"
+
+
+def _redeemer_binding(username: str, pepper: str) -> str:
+    """``r1:`` + HMAC-SHA256(pepper, "redeemer:" + Cognito userName), hex."""
+    msg = ("redeemer:" + (username or "")).encode("utf-8")
+    return REDEEMER_PREFIX + hmac.new(pepper.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+
+
 def _legacy_email_binding(email: str) -> str:
     """Bare SHA-256 of the normalized e-mail — the PRE-ACCESS-3 format.
 
@@ -176,7 +190,7 @@ def _registering_email(event: dict) -> str:
     return _norm_email(attrs.get("email") or event.get("userName") or "")
 
 
-def _burn(code: str, email: str) -> None:
+def _burn(code: str, email: str, username: str = "") -> None:
     """Atomically validate AND consume ``code``; raise :class:`InviteError` else.
 
     A single conditional ``UpdateItem`` flips ``status`` ``active -> used`` and
@@ -194,9 +208,19 @@ def _burn(code: str, email: str) -> None:
 
     No e-mail hash is written on burn (ACCESS-3 dropped ``used_email_hash`` — it
     had no reader and was an extra un-peppered copy of the address hash).
+
+    ACCESS-8: the burn also stamps ``used_by`` (:func:`_redeemer_binding` of the
+    Cognito ``userName``) and, for a role invite, moves the TTL attribute
+    ``expires_at`` to the row's ``purge_at`` (set at mint), so the grant outlives
+    the redemption deadline until an admin approves. ``if_not_exists`` leaves
+    a plain invite's ``expires_at`` unchanged. The condition still reads the
+    pre-image ``expires_at``, so the redemption deadline is unchanged.
     """
     if not code:
         raise InviteError("missing invite code")
+    if not username:
+        # Fail closed: an unstamped-by-account burn could never be applied.
+        raise InviteError("missing userName")
 
     pepper = _invite_pepper()  # PepperNotConfigured -> fail closed in handler()
     now = int(time.time())
@@ -209,7 +233,10 @@ def _burn(code: str, email: str) -> None:
         _dynamo().update_item(
             TableName=_table_name(),
             Key={"code_hash": {"S": code_hash}},
-            UpdateExpression="SET #s = :used, used_at = :now",
+            UpdateExpression=(
+                "SET #s = :used, used_at = :now, used_by = :ub, "
+                "expires_at = if_not_exists(purge_at, expires_at)"
+            ),
             ConditionExpression=(
                 "attribute_exists(code_hash) AND #s = :active AND expires_at > :now "
                 "AND (attribute_not_exists(email_binding) OR email_binding = :eb "
@@ -222,6 +249,7 @@ def _burn(code: str, email: str) -> None:
                 ":now": {"N": str(now)},
                 ":eb": {"S": email_binding},
                 ":eb_legacy": {"S": legacy_binding},
+                ":ub": {"S": _redeemer_binding(username, pepper)},
             },
         )
     except ClientError as exc:
@@ -247,12 +275,15 @@ def handler(event, context=None):
 
     code = _invite_code(event)
     email = _registering_email(event)
+    # The account being created (this pool: a generated id; the approve route is
+    # keyed on the same Cognito username).
+    username = str(event.get("userName") or "")
 
     # 1+2+3. Validate + atomically consume the invite (email-binding enforced in
     # the same conditional write). Any failure BLOCKS the signup via a generic
     # raise (Cognito contract; no enumeration oracle; plaintext code never logged).
     try:
-        _burn(code, email)
+        _burn(code, email, username)
     except InviteError:
         _log.warning("presignup: rejected signup (invalid/used/expired/email-unbound invite)")
         raise Exception("Signup is invite-only. Your invite code is invalid or has expired.")

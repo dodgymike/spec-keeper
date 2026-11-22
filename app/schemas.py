@@ -35,6 +35,7 @@ from .models import (Priority, RelationKind, TaskStatus, LeaseState,  # noqa: F4
 from .storage.base import RESERVE_SEED_MAX
 from .storage.changelog import CHANGELOG_NAMESPACE
 from .storage.locks import LOCK_FENCE_NAMESPACE
+from .config import INVITE_TTL_MAX_DAYS
 from .storage.rates import MAX_AMOUNT_MINOR_PER_HOUR
 
 # RES-1 P1-B: reservations share the SAME ``counters``/audit keyspace as the
@@ -765,6 +766,34 @@ class NoteQuery(Schema):
     offset = fields.Int(load_default=0, validate=validate.Range(min=0))
 
 
+class AdvisoryOut(Schema):
+    """SPRINT-1: one advisory on a successful write response (see
+    ``app/advisories.py``). ``code`` is the stable contract; ``message`` is
+    prose and may change."""
+    code = fields.Str(required=True, metadata={
+        "description": "Stable machine-readable code, e.g. reopen_without_flag. Branch on this."})
+    field = fields.Str(allow_none=True, metadata={
+        "description": "The request field the advisory is about, or null."})
+    phase = fields.Str(metadata={
+        "description": "Rollout phase: 'advisory' = accepted and warned; a later phase "
+                       "will reject the same request."})
+    enforce_after = fields.Str(allow_none=True, metadata={
+        "description": "Informational ISO date after which enforcement is planned, or "
+                       "null. Nothing flips automatically on it."})
+    message = fields.Str(metadata={"description": "Human-readable prose; may change."})
+
+
+#: SPRINT-1: the ``advisories`` key documented on write-response schemas. It is
+#: filled by the app-level ``after_request`` hook (``app/advisories.py``), never
+#: by the DTO, so marshmallow never emits it itself.
+def _advisories_out():
+    return fields.List(fields.Nested(AdvisoryOut), dump_only=True, metadata={
+        "description": "Present ONLY on a successful write (POST/PUT/PATCH/DELETE) "
+                       "that has something to warn about; absent otherwise, and never "
+                       "on GET or list rows. Mirrored by the X-Spec-Advisory header "
+                       "(comma-separated codes)."})
+
+
 class TaskOut(Schema):
     public_id = fields.Str(dump_only=True)
     display_id = fields.Str(dump_only=True)
@@ -816,6 +845,7 @@ class TaskOut(Schema):
                            "for an older task that has not changed status since."})
     client_id = _client_override_out()
     effective_client_id = _effective_client_out("task ?? epic ?? project")
+    advisories = _advisories_out()
 
     class Meta:
         # Deliberately present (not just implicit) so TaskListOut.Meta below can
@@ -840,7 +870,7 @@ class TaskListOut(TaskOut):
         # Inherits (rather than shadows) whatever TaskOut.Meta carries — see the
         # comment on TaskOut.Meta above — while still adding the list-only
         # exclusion below.
-        exclude = ("commits", "notes")
+        exclude = ("commits", "notes", "advisories")
 
 
 # --------------------------------------------------------------------------- #
@@ -1885,6 +1915,16 @@ class ChainRunQuery(Schema):
 # returned ONCE by the mint endpoint and NEVER stored or listed; the table (and
 # every read schema below) only ever carries the SHA-256 `code_hash`.
 # --------------------------------------------------------------------------- #
+#: ACCESS-8: the roles an invite may carry. ``staff`` and ``manager`` become
+#: project memberships of that role; ``client`` becomes a ``client_members``
+#: link (ACCESS-5) and the client group. Applied at approval, keyed on ``sub``.
+INVITE_ROLE_STAFF, INVITE_ROLE_MANAGER, INVITE_ROLE_CLIENT = "staff", "manager", "client"
+INVITE_ROLES = (INVITE_ROLE_STAFF, INVITE_ROLE_MANAGER, INVITE_ROLE_CLIENT)
+#: Cap on the projects one staff/manager invite may name.
+INVITE_MAX_PROJECTS = 20
+_CANONICAL_UUID_RE = r"\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z"
+
+
 class InviteIn(Schema):
     email = fields.Email(
         allow_none=True,
@@ -1894,13 +1934,14 @@ class InviteIn(Schema):
             "address can redeem it. Omit for an open, admin-reviewed invite. The "
             "address itself is never stored — only email_binding, a keyed HMAC-SHA256 "
             "under a server-held pepper (INVITE_PEPPER), so a leaked table cannot be "
-            "dictionary-reversed without that key. 503 if the server has no pepper."
+            "dictionary-reversed without that key. 503 if the server has no pepper. "
+            "REQUIRED when role is set."
         )},
     )
     ttl_days = fields.Int(
         allow_none=True,
         load_default=None,
-        validate=validate.Range(min=1, max=90),
+        validate=validate.Range(min=1, max=INVITE_TTL_MAX_DAYS),
         metadata={"description": "Override the invite validity window in days (default INVITE_TTL_DAYS)."},
     )
     approved = fields.Bool(
@@ -1911,6 +1952,69 @@ class InviteIn(Schema):
             "the invitee lands pending until an admin grants a group."
         )},
     )
+    role = fields.Str(
+        allow_none=True,
+        load_default=None,
+        validate=validate.OneOf(INVITE_ROLES),
+        metadata={"description": (
+            "ACCESS-8: the access the invitee gets when an admin approves them. "
+            "'staff' or 'manager' = a membership of that role on every project in "
+            "project_slugs (and the write group); 'client' = a contact of client_id "
+            "(the client group, no permission group). Omit for a plain invite. "
+            "Needs email. Who may mint which role: see AGENTS_API.md."
+        )},
+    )
+    project_slugs = fields.List(
+        fields.Str(validate=PROJECT_SLUG_VALIDATOR),
+        allow_none=True,
+        load_default=None,
+        validate=validate.Length(min=1, max=INVITE_MAX_PROJECTS),
+        metadata={"description": (
+            f"Projects a staff or manager invite grants (1-{INVITE_MAX_PROJECTS}, "
+            "no duplicates). Required for those roles; not allowed otherwise."
+        )},
+    )
+    client_id = fields.Str(
+        allow_none=True,
+        load_default=None,
+        validate=validate.Regexp(_CANONICAL_UUID_RE, error="Client not found."),
+        metadata={"description": (
+            "The client a 'client' invite's contact belongs to (a lower-case uuid). "
+            "Required for role client; not allowed otherwise."
+        )},
+    )
+
+    @validates_schema
+    def _role_shape(self, data, **kwargs):
+        role = data.get("role")
+        slugs = data.get("project_slugs")
+        client_id = data.get("client_id")
+        if role is None:
+            if slugs is not None:
+                raise ValidationError("project_slugs needs role staff or manager.", "project_slugs")
+            if client_id is not None:
+                raise ValidationError("client_id needs role client.", "client_id")
+            return
+        if not data.get("email"):
+            raise ValidationError("An invite with a role must be pinned to an email.", "email")
+        if data.get("approved"):
+            raise ValidationError(
+                "approved does not apply to an invite with a role: the role decides "
+                "the access.", "approved")
+        if role == INVITE_ROLE_CLIENT:
+            if client_id is None:
+                raise ValidationError("A client invite needs client_id.", "client_id")
+            if slugs is not None:
+                raise ValidationError(
+                    "A client invite takes no project_slugs: a client contact sees "
+                    "the projects its client is attached to.", "project_slugs")
+            return
+        if client_id is not None:
+            raise ValidationError("client_id needs role client.", "client_id")
+        if not slugs:
+            raise ValidationError(f"A {role} invite needs project_slugs.", "project_slugs")
+        if len(set(slugs)) != len(slugs):
+            raise ValidationError("project_slugs has duplicates.", "project_slugs")
 
 
 class InviteMintOut(Schema):
@@ -1921,6 +2025,9 @@ class InviteMintOut(Schema):
     expires_at = fields.Int(dump_only=True, metadata={"description": "Epoch seconds when the invite expires (TTL)."})
     email_bound = fields.Bool(dump_only=True, metadata={"description": "Whether the invite is pinned to one address."})
     approved = fields.Bool(dump_only=True)
+    role = fields.Str(dump_only=True, allow_none=True, metadata={"description": "ACCESS-8: staff, manager, client, or null for a plain invite."})
+    project_slugs = fields.List(fields.Str(), dump_only=True, allow_none=True)
+    client_id = fields.Str(dump_only=True, allow_none=True)
 
 
 class InviteOut(Schema):
@@ -1931,6 +2038,16 @@ class InviteOut(Schema):
     expires_at = fields.Int(dump_only=True)
     email_bound = fields.Bool(dump_only=True)
     approved = fields.Bool(dump_only=True)
+    awaiting_approval = fields.Bool(dump_only=True, metadata={"description": (
+        "ACCESS-8: true for a redeemed role invite whose user has not been approved "
+        "yet (status 'used'); false for an active invite.")})
+    approve_by = fields.Int(dump_only=True, allow_none=True, metadata={"description": (
+        "ACCESS-8: for a role invite, epoch seconds by which its user must be approved "
+        "(a later approve voids it). Null for a plain invite. For a redeemed row, "
+        "expires_at is when the row is deleted, not this deadline.")})
+    role = fields.Str(dump_only=True, allow_none=True)
+    project_slugs = fields.List(fields.Str(), dump_only=True, allow_none=True)
+    client_id = fields.Str(dump_only=True, allow_none=True)
 
 
 # --------------------------------------------------------------------------- #
@@ -2680,3 +2797,261 @@ class ReportOut(BillingGatedSchema):
     currency_totals = money_field(fields.List(fields.Nested(ReportAmountOut), dump_only=True))
     rounding = fields.Str(dump_only=True)
     truncated = fields.Bool(dump_only=True)
+
+
+# --------------------------------------------------------------------------- #
+# TELEM-2: agent-run telemetry ingestion (contract "agent-run v1", DECISIONS.md
+# TELEM-1). Every free string is a bounded pattern, so a run summary never
+# carries shell-shaped text (the WAF, 5582e608). Unknown keys are a 422 at every
+# level (marshmallow's default RAISE): a new field is a new contract version.
+# --------------------------------------------------------------------------- #
+from .storage import agent_runs as _AR  # noqa: E402
+
+_RUN_MAX_COUNT = 10 ** 12
+_RUN_UUID_MSG = "Must be a canonical lowercase UUID."
+
+
+def _canonical_uuid(v):
+    try:
+        ok = isinstance(v, str) and str(_uuid_mod.UUID(v)) == v
+    except (ValueError, AttributeError, TypeError):
+        ok = False
+    if not ok:
+        raise ValidationError(_RUN_UUID_MSG)
+
+
+def _count(**kw):
+    return fields.Int(strict=True, validate=validate.Range(min=0, max=_RUN_MAX_COUNT), **kw)
+
+
+_RUN_SLUG = validate.Regexp(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z",
+                            error="Must be 1-64 of letters, digits, '.', '_' or '-'.")
+_RUN_ID_TOKEN = validate.Regexp(r"\A[A-Za-z0-9_-]{1,64}\Z",
+                                error="Must be 1-64 of letters, digits, '_' or '-'.")
+#: ``<model>|<speed>|<tier>|<context>``: the price class TELEM-3 prices.
+_PRICE_CLASS = validate.Regexp(
+    r"\A[A-Za-z0-9._:@/-]{1,100}\|(normal|fast)\|[a-z0-9_-]{1,32}\|(base|long)\Z",
+    error="Must be '<model>|<normal|fast>|<tier>|<base|long>'.")
+_TOOL_NAME = validate.Regexp(r"\A[A-Za-z0-9_.:-]{1,64}\Z",
+                             error="Must be 1-64 of letters, digits, '_', '.', ':' or '-'.")
+_VERSION = validate.Regexp(r"\A[A-Za-z0-9.+_-]{1,32}\Z",
+                           error="Must be 1-32 of letters, digits, '.', '+', '_' or '-'.")
+_HEX64 = validate.Regexp(r"\A[0-9a-f]{64}\Z", error="Must be 64 lowercase hex digits.")
+_RUN_EVENTS = ("started", "blocked", "unblocked", "completed", "released", "aborted")
+
+
+def _run_ts(v):
+    """A run timestamp must fall in 2000-2100: a year-9999 value with an
+    offset passes AwareDateTime but overflows on conversion to UTC, which would
+    be a 500 that a spool retries forever (reliability-reviewer)."""
+    if not (2000 <= v.year <= 2100):
+        raise ValidationError("Must be a timestamp between the years 2000 and 2100.")
+
+
+def _ts(**kw):
+    return fields.AwareDateTime(validate=_run_ts, **kw)
+
+
+class AgentRunUsageIn(Schema):
+    input = _count()
+    output = _count()
+    thinking = _count(metadata={"description": "A subset of output, not an addition to it."})
+    cache_write_5m = _count()
+    cache_write_1h = _count()
+    cache_read = _count()
+    web_search_requests = _count()
+    web_fetch_requests = _count()
+    api_calls = _count()
+
+
+class AgentRunHumanIn(Schema):
+    prompt_ids = fields.List(fields.Str(validate=_RUN_ID_TOKEN), validate=validate.Length(max=200),
+                             metadata={"description": "Transcript promptId values of human "
+                                       "prompts (ids, never text), at most 200."})
+    correction_prompt_ids = fields.List(
+        fields.Str(validate=_RUN_ID_TOKEN), validate=validate.Length(max=200),
+        metadata={"description": "The prompt_ids marked by the explicit "
+                  "/spec-keeper:correction (H-P2 b); a subset of prompt_ids."})
+    prompt_count = _count()
+    interrupts = _count()
+    tool_denials = _count()
+
+    @validates_schema
+    def _subset(self, data, **kwargs):
+        extra = set(data.get("correction_prompt_ids") or ()) - set(data.get("prompt_ids") or ())
+        if extra:
+            raise ValidationError("correction_prompt_ids must be a subset of prompt_ids.",
+                                  "correction_prompt_ids")
+
+
+class AgentRunGateIn(Schema):
+    changes_requested = _count()
+    approved = _count()
+    blocked = _count()
+    source = fields.Str(validate=validate.OneOf(["explicit", "heuristic"]))
+
+
+class AgentRunErrorsIn(Schema):
+    tool_errors = fields.Dict(keys=fields.Str(validate=_TOOL_NAME), values=_count(),
+                              validate=validate.Length(max=64))
+    api_errors = _count()
+    refusals = _count()
+    test_failures = _count()
+    hook_errors = _count()
+    spool_dropped = _count()
+    gate_rounds = fields.Dict(keys=fields.Str(validate=_RUN_SLUG),
+                              values=fields.Nested(AgentRunGateIn),
+                              validate=validate.Length(max=16))
+
+
+class AgentRunPromptIn(Schema):
+    sha256 = fields.Str(validate=_HEX64)
+    length = _count()
+    redactions = _count()
+    body_gz_b64 = fields.Str(
+        validate=[validate.Length(max=24_576),
+                  validate.Regexp(r"\A[A-Za-z0-9_-]+={0,2}\Z", error="Must be base64url.")],
+        load_only=True,
+        metadata={"description": "Opt-in prompt text, gzip then base64url. TELEM-2 checks "
+                  "the alphabet and the 24,576-character cap, then DISCARDS it "
+                  "undecoded (prompt_stored: false); storing it is CCPLUGIN-11's."})
+
+
+class AgentRunProducerIn(Schema):
+    name = fields.Str(validate=_RUN_SLUG)
+    version = fields.Str(validate=_VERSION)
+    cc_version = fields.Str(validate=_VERSION)
+
+
+class AgentRunProducerCostIn(Schema):
+    usd_micros = fields.Int(strict=True, validate=validate.Range(min=0, max=10 ** 15))
+    source = fields.Str(validate=_RUN_SLUG)
+
+
+class AgentRunEventIn(Schema):
+    event = fields.Str(required=True, validate=validate.OneOf(_RUN_EVENTS))
+    at = _ts(required=True)
+    event_id = fields.Str(required=True, validate=_RUN_ID_TOKEN)
+
+
+class AgentRunIn(Schema):
+    """One agent-run v1 post: the run's CUMULATIVE totals so far plus a
+    monotonic ``seq``. The server keeps the highest ``seq``; an equal or lower
+    one is a 200 ``applied: false`` (a safe retry)."""
+    contract = fields.Str(required=True, validate=validate.OneOf([_AR.CONTRACT]))
+    run_id = fields.Str(required=True, validate=_canonical_uuid, metadata={
+        "description": "Canonical lowercase UUID, deterministic per (session, context, "
+                       "task binding, ordinal): uuid5 of '<session_id>|<context_id>|"
+                       "<task_public_id>|<n>'."})
+    seq = fields.Int(required=True, strict=True, validate=validate.Range(min=0, max=2 ** 53 - 1))
+    task_id = fields.Str(allow_none=True, validate=_canonical_uuid, metadata={
+        "description": "The FULL task public_id (an 8-character prefix is a 422) or null. "
+                       "Fixed at the first write."})
+    parent_run_id = fields.Str(allow_none=True, validate=_canonical_uuid)
+    chain_run_id = fields.Str(allow_none=True, validate=_canonical_uuid)
+    chain_step = fields.Str(allow_none=True, validate=_RUN_SLUG)
+    agent_label = fields.Str(allow_none=True, validate=_RUN_SLUG)
+    binding_source = fields.Str(allow_none=True, validate=validate.OneOf(["cli", "explicit"]))
+    producer = fields.Nested(AgentRunProducerIn, allow_none=True)
+    session_ref = fields.Str(allow_none=True, validate=_HEX64,
+                             metadata={"description": "sha256 of the session id (never the id)."})
+    status = fields.Str(required=True, validate=validate.OneOf(list(_AR.STATUSES)))
+    events = fields.List(fields.Nested(AgentRunEventIn), validate=validate.Length(max=64))
+    started_at = _ts(required=True)
+    ended_at = _ts(allow_none=True)
+    last_activity_at = _ts(allow_none=True)
+    wall_seconds = _count(allow_none=True)
+    active_seconds = _count(allow_none=True)
+    human_wait_seconds = _count(allow_none=True)
+    usage = fields.Dict(keys=fields.Str(validate=_PRICE_CLASS),
+                        values=fields.Nested(AgentRunUsageIn),
+                        validate=validate.Length(max=32), metadata={
+                            "description": "Token counts keyed by price class "
+                                           "'<model>|<speed>|<tier>|<context>'; 'long' "
+                                           "context = a request whose input, cache read and "
+                                           "cache write tokens sum above 200,000."})
+    human = fields.Nested(AgentRunHumanIn, allow_none=True)
+    errors = fields.Nested(AgentRunErrorsIn, allow_none=True)
+    prompt = fields.Nested(AgentRunPromptIn, allow_none=True)
+    producer_cost = fields.Nested(AgentRunProducerCostIn, allow_none=True, metadata={
+        "description": "Informational only (O-T3); never drives billing."})
+    shared_prompts = fields.Bool(allow_none=True)
+
+    @validates_schema
+    def _coherent(self, data, **kwargs):
+        status = data.get("status")
+        events = [e["event"] for e in data.get("events") or ()]
+        terminal_events = [e for e in events if e in _AR.TERMINAL_STATUSES]
+        if status in _AR.TERMINAL_STATUSES:
+            if data.get("ended_at") is None:
+                raise ValidationError("A terminal post must carry ended_at.", "ended_at")
+            if terminal_events and terminal_events[-1] != status:
+                raise ValidationError("The last terminal event must equal the status.", "events")
+        elif terminal_events:
+            raise ValidationError("An open post may not carry a terminal event.", "events")
+
+
+class AgentRunBatchIn(Schema):
+    runs = fields.List(fields.Dict(), required=True,
+                       validate=validate.Length(min=1, max=_AR.MAX_BATCH_RUNS), metadata={
+                           "description": "1-25 AgentRunIn bodies, each validated and written "
+                                          "independently, in order."})
+
+
+class AgentRunWriteOut(Schema):
+    """What a post returns: the STORED seq and status after it. Never tokens,
+    never money."""
+    run_id = fields.Str()
+    seq = fields.Int()
+    status = fields.Str()
+    applied = fields.Bool(metadata={"description": "False: an equal or lower seq changed nothing."})
+    prompt_stored = fields.Bool()
+
+
+class AgentRunBatchResultOut(Schema):
+    index = fields.Int()
+    run_id = fields.Str(allow_none=True)
+    status_code = fields.Int(metadata={"description": "The code this run would get posted alone."})
+    seq = fields.Int()
+    status = fields.Str()
+    applied = fields.Bool()
+    prompt_stored = fields.Bool()
+    code = fields.Str(metadata={"description": "On an error: not_found, run_frozen, invalid, "
+                                "too_large, backend_unavailable, not_attempted or deadline."})
+    message = fields.Str()
+    errors = fields.Dict()
+
+
+class AgentRunBatchOut(Schema):
+    results = fields.List(fields.Nested(AgentRunBatchResultOut))
+
+
+# --------------------------------------------------------------------------- #
+# TELEM-3: model prices (global, insert-only, effective-dated). Billing-gated
+# read only; written by the operator CLI. Amounts are money: absent, not null,
+# for a caller without billing on the URL's project.
+# --------------------------------------------------------------------------- #
+class ModelPriceQuery(Schema):
+    price_class = fields.Str(validate=_PRICE_CLASS, metadata={
+        "description": "Only this price class '<model>|<speed>|<tier>|<context>'."})
+    limit = fields.Int(load_default=200, validate=validate.Range(min=1, max=1000))
+    offset = fields.Int(load_default=0, validate=validate.Range(min=0))
+
+
+class ModelPriceOut(BillingGatedSchema):
+    """One insert-only, effective-dated model price. The price of a class at T is
+    the newest ``effective_from <= T`` (ties: newest ``created_at``, then
+    ``public_id``). A run is priced at its fixed ``started_at``; a class with no
+    price is unpriced, never 0."""
+    public_id = fields.Str(dump_only=True)
+    price_class = fields.Str(dump_only=True, metadata={
+        "description": "'<model>|<normal|fast>|<tier>|<base|long>', as in agent-run usage."})
+    currency = money_field(fields.Str(dump_only=True, metadata={"description": "ISO 4217."}))
+    effective_from = fields.DateTime(dump_only=True)
+    per_mtok_minor = money_field(fields.Dict(dump_only=True, metadata={
+        "description": "Integer minor units per million tokens, keyed input, output, "
+                       "cache_write_5m, cache_write_1h, cache_read."}))
+    per_request_minor = money_field(fields.Dict(dump_only=True, metadata={
+        "description": "Integer minor units per request, keyed web_search, web_fetch."}))
+    created_by = fields.Str(dump_only=True, metadata={"description": "The operator who added it."})
+    created_at = fields.DateTime(dump_only=True)

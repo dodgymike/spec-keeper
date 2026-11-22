@@ -8,6 +8,33 @@ mirrors ``infra/terraform/dynamodb.tf``.
 Conventions
 -----------
 * Every item for a project lives under partition ``P#<slug>``.
+  ``delete_project`` removes that partition and nothing else, so ANY item stored
+  outside it that names a project (its slug or public_id) must either be removed
+  by ``delete_project`` too or be harmless to a later project on the same slug
+  (a42fe447). Today's such items, and how each is handled:
+
+  - the running-timer sentinel ``PRINCIPAL#<sub>/TIMER`` (names a time entry):
+    ``delete_project`` drops it right after the batch that deleted its entry
+    (TIME-3). One left by a crash in between is stale, and the person's next
+    start replaces it (``_sentinel_state``), so it never blocks a timer;
+  - the folder layout ``PRINCIPAL#<sub>/PROJECT_FOLDERS`` (stores SLUGS): kept;
+    readers filter it to the slugs the caller can see now
+    (``app/blueprints/me.py:_filtered``), so it never reveals a project and a
+    deleted one drops out. A slug re-created before the owner's next save,
+    and visible to them, does reappear in the old folder: a layout quirk, not
+    an access path (82d52534, open);
+  - a client's ``attached_slugs`` set on ``CLIENT#<id>/META``: never shrunk by
+    design (the currency fence, 8f18886d); readers confirm each slug by
+    consistent reads of META and ``PCLIENT#<id>`` with matching
+    ``project_public_id``, both in the project partition, which go with it;
+  - agent-enrollment tokens (their own table, not this one) are not revoked by
+    a delete, but each is bound to the project's ``public_id`` at mint (legacy
+    rows by ``created_at``, failing closed), and preview and redeem refuse once
+    the slug names another project, so a re-created slug cannot be joined
+    (e11815c0).
+
+  A new item kind outside ``P#<slug>`` that names a project needs an entry here
+  and either a step in ``delete_project`` or the reason it is harmless.
 * A task's children (notes/commits/relations) share the ``TASK#<pubid>`` SK
   prefix so one ``Query begins_with`` returns the task + its children.
 * ``<ts>`` is an ISO-8601 UTC timestamp (lexicographically sortable).
@@ -40,6 +67,9 @@ FEED_EPIC_NOTE = "EN"
 #: TIME-2: the project's time entries by start time (a date-range report read).
 #: Its own GSI4 partition, so no event or note feed read can return an entry.
 FEED_TIME_ENTRY = "TE"
+#: TELEM-2: the project's agent runs by start time. Carried by the ``RUNIDX#``
+#: pointer item only, never by the run item (DECISIONS.md, TELEM-1).
+FEED_RUN = "RUN"
 
 _ALL_PROJECTS = "PROJECTS"
 _ALL_CLIENTS = "CLIENTS"
@@ -187,6 +217,49 @@ def lock_sk(resource: str) -> str:
 def lock_prefix() -> str:
     """begins_with prefix returning a project's resource-lease item collection."""
     return "LOCK#"
+
+
+# Milestones (SPRINT-2; SPRINTS_DEEPDIVE.md §4.1/§4.5). One item per milestone
+# under the project partition: ``PK=P#<slug>, SK=MILESTONE#<key>``, no GSI
+# attribute. The key is validated by ``milestones.KEY_RE`` (no ``#``, L5) before
+# it is ever interpolated here, so it can never forge a second SK segment. A
+# project's milestones are one ``begins_with(SK, 'MILESTONE#')`` read. Items
+# carry ``project_public_id``; readers drop one that does not match META (a
+# leftover of an interrupted ``delete_project``), as the rate and audit readers
+# do. ``MILESTONE#`` shares no prefix with any other SK family under ``P#<slug>``
+# (``MEMBER#`` differs at the second character).
+def milestone_sk(key: str) -> str:
+    from .milestones import require_key
+    return f"MILESTONE#{require_key(key)}"
+
+
+def milestone_prefix() -> str:
+    """begins_with prefix returning a project's milestone items."""
+    return "MILESTONE#"
+
+
+# Sprints (SPRINT-3; SPRINTS_DEEPDIVE.md §4.2/§4.5). ``PK=P#<slug>,
+# SK=SPRINT#<key>`` (key validated by ``milestones.KEY_RE``, so no ``#``), no
+# GSI attribute, carrying ``project_public_id`` like milestones. The project's
+# single active-or-closing iteration is pinned by ONE guard item at the fixed
+# ``SK=SPACTIVE`` (``sprint_key`` = the holder), Put with
+# ``attribute_not_exists`` in the same TransactWriteItems as ``planned ->
+# active`` and deleted when the sprint closes (SPRINT-9). ``SPRINT#`` and
+# ``SPACTIVE`` share no prefix with each other (``SPR`` vs ``SPA``) or with any
+# other SK family under ``P#<slug>`` (``STINT#`` differs at the second char).
+def sprint_sk(key: str) -> str:
+    from .milestones import require_key
+    return f"SPRINT#{require_key(key)}"
+
+
+def sprint_prefix() -> str:
+    """begins_with prefix returning a project's sprint items."""
+    return "SPRINT#"
+
+
+def sprint_active_sk() -> str:
+    """The project's active-sprint guard item (H-S4)."""
+    return "SPACTIVE"
 
 
 # Status intervals (STATUSLOG-1; BOARDS_DEEPDIVE.md §4). One CLOSED interval per
@@ -678,3 +751,71 @@ def gsi7_changes_pk(slug: str) -> str:
 
 def gsi7_sk(seq: int) -> str:
     return f"{seq:020d}"
+
+
+# --------------------------------------------------------------------------- #
+# TELEM-2: agent runs (contract "agent-run v1", DECISIONS.md TELEM-1)
+#
+# * ``PK=P#<slug>, SK=RUN#<run_id>`` -- the run summary, replaced by every
+#   applied post. It carries NO GSI attribute: GSI1/GSI2/GSI4 are ALL-projection,
+#   so a run item on them would pay its full size again on every post.
+# * ``PK=P#<slug>, SK=RUNIDX#<run_id>`` -- a small pointer written with the run
+#   in the create transaction. Its GSI1 (by task) and GSI4 (by date) keys derive
+#   only from fixed fields, so they never change. Its sparse GSI2 ``RUNOPEN``
+#   attributes are its only mutable part: set while the run is open.
+#
+# ``RUN#`` / ``RUNIDX#`` share no prefix with ``RES#``, ``CRUN#`` or ``TRUN#``;
+# a ``begins_with("RUN#")`` read does not match ``RUNIDX#``.
+# --------------------------------------------------------------------------- #
+#: The GSI1 task segment of a run bound to no task (the "unattributed" row).
+RUN_NO_TASK = "none"
+
+
+def run_sk(run_id: str) -> str:
+    return f"RUN#{_require_uuid(run_id)}"
+
+
+def run_prefix() -> str:
+    return "RUN#"
+
+
+def run_index_sk(run_id: str) -> str:
+    return f"RUNIDX#{_require_uuid(run_id)}"
+
+
+def gsi1_run_task_pk(slug: str, task_pubid: str | None) -> str:
+    seg = RUN_NO_TASK if task_pubid is None else _require_uuid(task_pubid)
+    return f"P#{slug}#RUNTASK#{seg}"
+
+
+def run_gsi_sk(started_at: datetime, run_id: str) -> str:
+    """GSI1 and GSI4 sort key of a run pointer: fixed-width start time, then the
+    run id, so a ``BETWEEN`` on start time is one range read."""
+    return f"{interval_ts(started_at)}#{_require_uuid(run_id)}"
+
+
+def gsi2_open_runs_pk(slug: str) -> str:
+    """The sparse open-run partition the reaper (TELEM-3) queries."""
+    return f"P#{slug}#RUNOPEN"
+
+
+# --------------------------------------------------------------------------- #
+# TELEM-3: model prices -- GLOBAL, one partition. A price class matches
+# ``[A-Za-z0-9._:@/|-]`` (no ``#``), so ``MPRICE#<class>#`` is an exact prefix.
+# --------------------------------------------------------------------------- #
+PRICES_PK = "PRICES"
+
+
+def model_price_prefix(price_class: str | None = None) -> str:
+    return "MPRICE#" if price_class is None else f"MPRICE#{price_class}#"
+
+
+def model_price_sk(price_class: str, effective_from: datetime, created_at: datetime,
+                   public_id: str) -> str:
+    return (f"{model_price_prefix(price_class)}{interval_ts(effective_from)}#"
+            f"{interval_ts(created_at)}#{_require_uuid(public_id)}")
+
+
+def model_price_upto(price_class: str, at: datetime) -> str:
+    """Inclusive upper bound of the rows effective at or before ``at``."""
+    return f"{model_price_prefix(price_class)}{interval_ts(at)}~"

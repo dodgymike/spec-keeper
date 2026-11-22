@@ -11,6 +11,21 @@ def _bool(name: str, default: bool = False) -> bool:
     return val.strip().lower() in {"1", "true", "yes", "on"}
 
 
+#: The longest an invite may stay valid, in days. ``InviteIn.ttl_days`` enforces
+#: it on a mint; ``invite_ttl_days`` clamps the ``INVITE_TTL_DAYS`` default to
+#: it too (2e09b554), so the PreSignUp legacy-binding window (ACCESS-3) is
+#: bounded by config as well as by the schema.
+INVITE_TTL_MAX_DAYS = 90
+
+
+def invite_ttl_days(raw: str | None) -> int:
+    """``INVITE_TTL_DAYS`` (default 14) clamped to ``1..INVITE_TTL_MAX_DAYS``.
+
+    Parsing is unchanged: a value that is not an integer still raises at boot."""
+    days = int(raw) if raw is not None else 14
+    return max(1, min(INVITE_TTL_MAX_DAYS, days))
+
+
 class Config:
     # --- Database -------------------------------------------------------
     SQLALCHEMY_DATABASE_URI = os.environ.get(
@@ -129,7 +144,8 @@ class Config:
     # local run without the table is graceful rather than crashing.
     INVITES_TABLE = os.environ.get("INVITES_TABLE") or None
     # Days a freshly-minted invite stays valid (TTL). ~14d mirrors the bird gate.
-    INVITE_TTL_DAYS = int(os.environ.get("INVITE_TTL_DAYS", "14"))
+    # Clamped to 1..INVITE_TTL_MAX_DAYS (90), the same bound InviteIn.ttl_days has.
+    INVITE_TTL_DAYS = invite_ttl_days(os.environ.get("INVITE_TTL_DAYS"))
     # Base URL the join link is built from (e.g. https://spec.elasticninja.com).
     # The plaintext code is appended as ?code=<code>; empty => a relative link.
     INVITE_JOIN_BASE_URL = os.environ.get("INVITE_JOIN_BASE_URL", "")

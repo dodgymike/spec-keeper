@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import enum
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 import sqlalchemy as sa
 from sqlalchemy import (
@@ -883,6 +883,122 @@ class DeletedTask(Base):
     )
 
 
+MILESTONE_STATES = ("open", "closed")
+#: The milestone/sprint key shape (``app/storage/milestones.py:KEY_RE``).
+MILESTONE_KEY_RE = "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+
+
+class Milestone(Base):
+    """A per-project milestone (SPRINT-2; ``SPRINTS_DEEPDIVE.md`` §4.1): the
+    target a sprint (SPRINT-3) aims at, e.g. "Client X brand refresh v1".
+
+    ``key`` is unique per project and immutable; ``version`` is the ETag (every
+    update bumps it, ``If-Match`` mismatch is 412). No delete: a milestone is
+    closed instead; the project's delete takes it (CASCADE). Shared rules live
+    in ``app/storage/milestones.py``; the CHECKs below are backstops only (the
+    storage layer validates on BOTH backends, and DynamoDB has no CHECK).
+    DynamoDB twin: ``PK=P#<slug>, SK=MILESTONE#<key>`` (``keys.milestone_sk``)."""
+
+    __tablename__ = "milestones"
+    __table_args__ = (
+        UniqueConstraint("project_id", "key", name="uq_milestones_project_key"),
+        CheckConstraint(f"key ~ '{MILESTONE_KEY_RE}'", name="ck_milestones_key"),
+        CheckConstraint("state IN ('open', 'closed')", name="ck_milestones_state"),
+        CheckConstraint("version >= 1", name="ck_milestones_version"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    public_id: Mapped[str] = mapped_column(
+        PGUUID(as_uuid=False), default=_uuid, unique=True, nullable=False
+    )
+    project_id: Mapped[int] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
+    )
+    key: Mapped[str] = mapped_column(sa.Text, nullable=False)
+    title: Mapped[str] = mapped_column(sa.Text, nullable=False)
+    description: Mapped[str | None] = mapped_column(sa.Text)
+    due_date: Mapped[date | None] = mapped_column(sa.Date)
+    state: Mapped[str] = mapped_column(sa.Text, nullable=False, default="open",
+                                       server_default="open")
+    version: Mapped[int] = mapped_column(sa.Integer, nullable=False, default=1,
+                                         server_default="1")
+    created_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False
+    )
+    created_by_sub: Mapped[str | None] = mapped_column(sa.Text)
+    created_by_label: Mapped[str | None] = mapped_column(sa.Text)
+
+
+SPRINT_STATES = ("planned", "active", "closing", "closed", "cancelled")
+SPRINT_KINDS = ("iteration", "backlog")
+
+
+class Sprint(Base):
+    """A per-project iteration (SPRINT-3; ``SPRINTS_DEEPDIVE.md`` §4.2/§4.3/§4.6).
+
+    ``kind='iteration'`` targets exactly ONE milestone and has dates;
+    ``kind='backlog'`` is the single lazily created ``key='backlog'`` sprint of
+    the project (no milestone, no dates, state ``active``, never closed). Shared
+    rules: ``app/storage/sprints.py``. The partial unique indexes are the
+    guarantees: at most one ``active``/``closing`` iteration per project (H-S4)
+    and at most one backlog. ``milestone_id`` has no ON DELETE: milestones are
+    never deleted except with their project, which CASCADEs both. DynamoDB twin:
+    ``PK=P#<slug>, SK=SPRINT#<key>`` plus the ``SPACTIVE`` guard item."""
+
+    __tablename__ = "sprints"
+    __table_args__ = (
+        UniqueConstraint("project_id", "key", name="uq_sprints_project_key"),
+        CheckConstraint(f"key ~ '{MILESTONE_KEY_RE}'", name="ck_sprints_key"),
+        CheckConstraint("state IN ('planned', 'active', 'closing', 'closed', 'cancelled')",
+                        name="ck_sprints_state"),
+        CheckConstraint("kind IN ('iteration', 'backlog')", name="ck_sprints_kind"),
+        CheckConstraint("(kind = 'backlog') = (key = 'backlog')", name="ck_sprints_backlog_key"),
+        CheckConstraint(
+            "kind = 'backlog' OR (milestone_id IS NOT NULL AND start_date IS NOT NULL "
+            "AND end_date IS NOT NULL AND end_date >= start_date)",
+            name="ck_sprints_iteration_fields"),
+        CheckConstraint(
+            "kind = 'iteration' OR (milestone_id IS NULL AND start_date IS NULL "
+            "AND end_date IS NULL AND state = 'active')",
+            name="ck_sprints_backlog_fields"),
+        CheckConstraint("version >= 1", name="ck_sprints_version"),
+        Index("uq_sprints_one_active", "project_id", unique=True,
+              postgresql_where=sa.text("kind = 'iteration' AND state IN ('active', 'closing')")),
+        Index("uq_sprints_one_backlog", "project_id", unique=True,
+              postgresql_where=sa.text("kind = 'backlog'")),
+        Index("ix_sprints_milestone", "milestone_id"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    public_id: Mapped[str] = mapped_column(
+        PGUUID(as_uuid=False), default=_uuid, unique=True, nullable=False
+    )
+    project_id: Mapped[int] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
+    )
+    key: Mapped[str] = mapped_column(sa.Text, nullable=False)
+    name: Mapped[str] = mapped_column(sa.Text, nullable=False)
+    goal: Mapped[str | None] = mapped_column(sa.Text)
+    start_date: Mapped[date | None] = mapped_column(sa.Date)
+    end_date: Mapped[date | None] = mapped_column(sa.Date)
+    state: Mapped[str] = mapped_column(sa.Text, nullable=False, default="planned",
+                                       server_default="planned")
+    kind: Mapped[str] = mapped_column(sa.Text, nullable=False, default="iteration",
+                                      server_default="iteration")
+    milestone_id: Mapped[int | None] = mapped_column(ForeignKey("milestones.id"))
+    carry_over_to: Mapped[str | None] = mapped_column(sa.Text)
+    closed_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
+    version: Mapped[int] = mapped_column(sa.Integer, nullable=False, default=1,
+                                         server_default="1")
+    created_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True), nullable=False)
+    created_by_sub: Mapped[str | None] = mapped_column(sa.Text)
+    created_by_label: Mapped[str | None] = mapped_column(sa.Text)
+
+
 class Client(Base):
     """A client of the studio (CLIENT-1; ``BOARDS_DEEPDIVE.md`` §5 and §10).
 
@@ -1454,3 +1570,120 @@ class JiraProjectConfig(Base):
     )
 
     project: Mapped[Project] = relationship()
+
+
+# --------------------------------------------------------------------------- #
+# TELEM-2: agent-run telemetry (contract "agent-run v1", DECISIONS.md TELEM-1)
+# --------------------------------------------------------------------------- #
+#: The statuses of an agent run. ``running``/``blocked`` are OPEN; the rest are
+#: terminal (``app/storage/agent_runs.py``).
+AGENT_RUN_STATUSES = ("running", "blocked", "completed", "released", "aborted")
+
+
+class AgentRun(Base):
+    """One agent run's cumulative summary: one row per ``(project, run_id)``,
+    REPLACED (never added to) by every applied post with a higher ``seq``.
+
+    A billing record with no TTL. It is the Postgres twin of the DynamoDB item
+    ``PK=P#<slug>, SK=RUN#<run_id>``; the upsert is ONE
+    ``INSERT ... ON CONFLICT (project_id, run_id) DO UPDATE ... WHERE`` whose SET
+    list names only the replaceable fields, so the fields fixed at the first
+    write (``storage.agent_runs.IMMUTABLE``) can never change.
+
+    ``task_public_id`` and ``parent_run_id`` carry NO foreign key: a run may name
+    a task that is missing or later deleted (``task_missing``), and it outlives
+    a deleted task. The project FK cascades: a project delete erases its runs,
+    as the DynamoDB partition sweep does.
+    """
+
+    __tablename__ = "agent_runs"
+    __table_args__ = (
+        UniqueConstraint("project_id", "run_id", name="uq_agent_runs_project_run"),
+        CheckConstraint(
+            "status IN (" + ", ".join(f"'{s}'" for s in AGENT_RUN_STATUSES) + ")",
+            name="ck_agent_runs_status",
+        ),
+        CheckConstraint("source IN ('producer', 'reaped')", name="ck_agent_runs_source"),
+        # A reaped run is always closed: the DynamoDB conditions rely on it, so
+        # the TELEM-3 reaper can never write an open reaped run.
+        CheckConstraint("source <> 'reaped' OR status IN ('completed', 'released', 'aborted')",
+                        name="ck_agent_runs_reaped_closed"),
+        CheckConstraint("seq >= 0", name="ck_agent_runs_seq"),
+        Index("ix_agent_runs_task", "project_id", "task_public_id", "started_at", "run_id"),
+        Index("ix_agent_runs_started", "project_id", "started_at", "run_id"),
+        # Keyed on fixed columns only, so a steady-state post (which changes
+        # last_received_at and the JSON fields, never status) is a HOT update
+        # with no index writes; the reaper filters last_received_at over this
+        # small open set.
+        Index("ix_agent_runs_open", "project_id", "started_at",
+              postgresql_where=sa.text("status IN ('running', 'blocked')")),
+        # fillfactor 80 is set by migration o13 only (room for HOT updates); a
+        # ``create_all`` test database lacks it, which changes speed, not behaviour.
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    project_id: Mapped[int] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"), nullable=False)
+    run_id: Mapped[str] = mapped_column(PGUUID(as_uuid=False), nullable=False)
+    # Fixed at the first write.
+    agent_sub: Mapped[str] = mapped_column(sa.Text, nullable=False)
+    task_public_id: Mapped[str | None] = mapped_column(PGUUID(as_uuid=False))
+    task_missing: Mapped[bool] = mapped_column(sa.Boolean, nullable=False, default=False)
+    parent_run_id: Mapped[str | None] = mapped_column(PGUUID(as_uuid=False))
+    parent_missing: Mapped[bool] = mapped_column(sa.Boolean, nullable=False, default=False)
+    chain_run_id: Mapped[str | None] = mapped_column(PGUUID(as_uuid=False))
+    chain_step: Mapped[str | None] = mapped_column(sa.Text)
+    session_ref: Mapped[str | None] = mapped_column(sa.Text)
+    started_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True), nullable=False)
+    prompt: Mapped[dict | None] = mapped_column(JSONB)
+    first_received_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False)
+    # Replaced by every applied post.
+    seq: Mapped[int] = mapped_column(sa.BigInteger, nullable=False)
+    status: Mapped[str] = mapped_column(sa.Text, nullable=False)
+    source: Mapped[str] = mapped_column(sa.Text, nullable=False, default="producer")
+    agent_label: Mapped[str | None] = mapped_column(sa.Text)
+    binding_source: Mapped[str | None] = mapped_column(sa.Text)
+    producer: Mapped[dict | None] = mapped_column(JSONB)
+    events: Mapped[list | None] = mapped_column(JSONB)
+    ended_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
+    last_activity_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
+    wall_seconds: Mapped[int | None] = mapped_column(sa.BigInteger)
+    active_seconds: Mapped[int | None] = mapped_column(sa.BigInteger)
+    human_wait_seconds: Mapped[int | None] = mapped_column(sa.BigInteger)
+    usage: Mapped[dict | None] = mapped_column(JSONB)
+    human: Mapped[dict | None] = mapped_column(JSONB)
+    errors: Mapped[dict | None] = mapped_column(JSONB)
+    producer_cost: Mapped[dict | None] = mapped_column(JSONB)
+    shared_prompts: Mapped[bool | None] = mapped_column(sa.Boolean)
+    last_received_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), nullable=False)
+
+
+# --------------------------------------------------------------------------- #
+# TELEM-3: effective-dated model prices (H-P4 a; app/storage/model_prices.py)
+# --------------------------------------------------------------------------- #
+class ModelPrice(Base):
+    """One price row for one PRICE CLASS (``<model>|<speed>|<tier>|<context>``),
+    INSERT-ONLY and effective-dated, like ``Rate``. GLOBAL (no project): vendor
+    list prices, written only by the operator CLI. Amounts are integer minor
+    units of ``currency`` -- per million tokens (``per_mtok_minor``) and per
+    request (``per_request_minor``). The DynamoDB twin is ``PK=PRICES,
+    SK=MPRICE#<class>#<effective_from>#<created_at>#<public_id>``."""
+
+    __tablename__ = "model_prices"
+    __table_args__ = (
+        CheckConstraint("currency ~ '^[A-Z]{3}$'", name="ck_model_prices_currency"),
+        Index("ix_model_prices_class_from", "price_class", "effective_from",
+              "created_at", "public_id"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    public_id: Mapped[str] = mapped_column(PGUUID(as_uuid=False), unique=True, nullable=False)
+    price_class: Mapped[str] = mapped_column(sa.Text, nullable=False)
+    currency: Mapped[str] = mapped_column(sa.Text, nullable=False)
+    effective_from: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True), nullable=False)
+    per_mtok_minor: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    per_request_minor: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    created_by: Mapped[str] = mapped_column(sa.Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True), nullable=False)
