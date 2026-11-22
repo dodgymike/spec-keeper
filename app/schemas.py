@@ -796,6 +796,52 @@ class EpicSprintIn(Schema):
                        "404."})
 
 
+class SprintHistoryOut(Schema):
+    """One interval of sprint membership (SPRINT-7). A row with ``left_at`` null
+    is the OPEN interval: the entity is in that sprint now."""
+    entity_type = fields.Str(metadata={"description": "task or epic."})
+    entity_id = fields.Str(attribute="entity_pubid", metadata={
+        "description": "The task's or epic's public_id (outlives the entity)."})
+    entity_key = fields.Str(allow_none=True, metadata={
+        "description": "Display only, as of the move."})
+    sprint = fields.Str(attribute="sprint_key")
+    sprint_id = fields.Str(attribute="sprint_pubid", allow_none=True)
+    joined_at = fields.AwareDateTime()
+    left_at = fields.AwareDateTime(allow_none=True, metadata={
+        "description": "Null for the open interval (a current membership)."})
+    left_reason = fields.Str(allow_none=True, metadata={
+        "description": "moved, removed, deleted (later also carried_over, "
+                       "sprint_cancelled, backfill); null when open."})
+    to_sprint = fields.Str(attribute="to_sprint_key", allow_none=True, metadata={
+        "description": "The sprint it moved to (tasks); null when removed, deleted or open."})
+    actor_sub = fields.Str(allow_none=True, metadata={
+        "description": "The VERIFIED caller who made the move; null without a verified "
+                       "token, and on open rows."})
+    actor_label = fields.Str(allow_none=True, metadata={
+        "description": "Display label only, never an identity."})
+    entity_version = fields.Int(allow_none=True, metadata={
+        "description": "Tasks: the version BEFORE the move. Null for epics and open rows."})
+
+
+class SprintHistoryQuery(Schema):
+    limit = fields.Int(load_default=200, validate=validate.Range(min=1, max=1000))
+    offset = fields.Int(load_default=0, validate=validate.Range(min=0))
+
+
+class SprintPastMembersQuery(SprintHistoryQuery):
+    kind = fields.Str(validate=validate.OneOf(("task", "epic")), metadata={
+        "description": "Only tasks or only epics."})
+    start = fields.AwareDateTime(metadata={"description": "Only rows that LEFT at or after "
+                                                          "this time (with a zone)."})
+    end = fields.AwareDateTime(metadata={"description": "Only rows that LEFT at or before "
+                                                        "this time (with a zone)."})
+
+    @validates_schema
+    def _order(self, data, **kwargs):
+        if data.get("start") and data.get("end") and data["end"] < data["start"]:
+            raise ValidationError("end must not be before start.", "end")
+
+
 def _no_control_chars(value):
     """Names and titles: the folder-name character rule (no control, surrogate,
     private-use, line/paragraph-separator or format characters such as bidi

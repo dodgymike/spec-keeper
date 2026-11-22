@@ -1860,6 +1860,50 @@ class PostgresBackend:
         db.session.commit()
         return SM.sort_history([_membership_dto(r, pub) for r, pub in rows])
 
+    # ----- sprint history reads (SPRINT-7) ------------------------------ #
+    def sprint_history(self, slug: str, entity_type: str,
+                       entity_pubid: str) -> list[SprintMembershipDTO]:
+        closed = self.list_sprint_memberships(slug, entity_type, entity_pubid)
+        project = self._project(slug)
+        if entity_type not in SM.ENTITY_TYPES or not MS.public_id_ok(entity_pubid):
+            return closed
+        if entity_type == SM.ENTITY_TASK:
+            rows = db.session.execute(
+                sa.select(Task.key, Task.sprint_entered_at, Sprint.key, Sprint.public_id)
+                .join(Sprint, Sprint.id == Task.sprint_id)
+                .where(Task.project_id == project.id,
+                       Task.public_id == entity_pubid)).all()
+        else:
+            rows = db.session.execute(
+                sa.select(Epic.key, EpicSprint.joined_at, Sprint.key, Sprint.public_id)
+                .join(EpicSprint, EpicSprint.epic_id == Epic.id)
+                .join(Sprint, Sprint.id == EpicSprint.sprint_id)
+                .where(Epic.project_id == project.id,
+                       Epic.public_id == entity_pubid)).all()
+        db.session.commit()
+        return SM.sort_history(closed + [
+            SM.open_row(entity_type=entity_type, entity_pubid=entity_pubid,
+                        entity_key=ekey, sprint_key=skey, sprint_pubid=str(spub),
+                        joined_at=_utc(joined))
+            for ekey, joined, skey, spub in rows])
+
+    def list_sprint_past_members(self, slug: str, sprint_ident: str, *,
+                                 entity_type: str | None = None, start=None,
+                                 end=None) -> list[SprintMembershipDTO]:
+        project = self._project(slug)
+        sprint = self._sprint_row(project.id, sprint_ident)
+        stmt = (sa.select(SprintMembership)
+                .where(SprintMembership.sprint_id == sprint.id))
+        if entity_type is not None:
+            stmt = stmt.where(SprintMembership.entity_type == entity_type)
+        if start is not None:
+            stmt = stmt.where(SprintMembership.left_at >= start)
+        if end is not None:
+            stmt = stmt.where(SprintMembership.left_at <= end)
+        rows = db.session.execute(stmt).scalars().all()
+        db.session.commit()
+        return SM.sort_past_members([_membership_dto(r, sprint.public_id) for r in rows])
+
     def create_task(self, slug: str, data: dict, *,
                     client_change_allowed: bool = True) -> TaskDTO:
         project = self._project(slug)

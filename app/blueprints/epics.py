@@ -6,13 +6,15 @@ from flask.views import MethodView
 from flask_smorest import Blueprint
 
 from ..helpers import (
-    client_change_allowed, require_client_note_writer,
+    client_change_allowed, list_page_response, require_client_note_writer,
     require_project_perm,
 )
 from ..scoped_reads import scoped_reads
 from ..schemas import (
     ClientEpicOut, ClientNoteOut, EpicIn, EpicOut, EpicPatch, EpicSprintIn, NoteIn, NoteOut,
+    SprintHistoryOut, SprintHistoryQuery,
 )
+from .tasks import _LIST_TRUNCATION_HEADERS, _history_page
 
 blp = Blueprint(
     "epics", __name__, url_prefix="/api/v1/projects/<slug>/epics",
@@ -89,6 +91,22 @@ class EpicSprintItem(MethodView):
         the epic's sprint history."""
         require_project_perm(slug, "write")
         return current_app.storage.remove_epic_sprint(slug, key, sprint)
+
+
+@blp.route("/<key>/sprint-history")
+class EpicSprintHistory(MethodView):
+    @blp.arguments(SprintHistoryQuery, location="query")
+    @blp.response(200, SprintHistoryOut(many=True), headers=_LIST_TRUNCATION_HEADERS)
+    @blp.alt_response(404, description="No such epic.")
+    def get(self, flt, slug, key):
+        """The epic's sprint membership history (SPRINT-7), oldest first: one
+        CLOSED interval per sprint it left, and one OPEN interval (``left_at``
+        null) per sprint it is in now (an epic may be in several). Strongly
+        consistent on both backends. Paginated like the task list."""
+        reads = scoped_reads(slug)
+        epic = reads.get_epic(key)
+        rows = current_app.storage.sprint_history(slug, "epic", epic.public_id)
+        return _history_page(SprintHistoryOut(many=True), rows, flt)
 
 
 @blp.route("/<key>/notes")

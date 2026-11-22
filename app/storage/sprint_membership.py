@@ -134,5 +134,31 @@ def interval(*, entity_type: str, entity_pubid: str, entity_key, sprint_key: str
 
 
 def sort_history(rows):
-    """Oldest first, by ``(joined_at, left_at)``; identical on both backends."""
-    return sorted(rows, key=lambda r: (r.joined_at, r.left_at, r.sprint_key))
+    """Oldest first, by ``joined_at``; a closed interval before an open one
+    that joined at the same instant; then ``left_at``, then the sprint key.
+    Identical on both backends."""
+    return sorted(rows, key=lambda r: (r.joined_at, r.left_at is None,
+                                       r.left_at or r.joined_at, r.sprint_key))
+
+
+def sort_past_members(rows):
+    """A sprint's past members: by ``left_at``, then entity type and id."""
+    return sorted(rows, key=lambda r: (r.left_at, r.entity_type, r.entity_pubid,
+                                       r.joined_at))
+
+
+def open_row(*, entity_type: str, entity_pubid: str, entity_key, sprint_key: str,
+             sprint_pubid, joined_at):
+    """SPRINT-7: the OPEN interval of a current membership, as a history row
+    (``left_at`` and everything about leaving ``None``)."""
+    from .dto import SprintMembershipDTO
+    return SprintMembershipDTO(
+        entity_type=entity_type, entity_pubid=entity_pubid, entity_key=entity_key,
+        sprint_key=sprint_key, sprint_pubid=sprint_pubid, joined_at=joined_at,
+        left_at=None, left_reason=None, to_sprint_key=None, actor_sub=None,
+        actor_label=None, entity_version=None)
+
+
+def in_left_range(row, start, end) -> bool:
+    return ((start is None or row.left_at >= start)
+            and (end is None or row.left_at <= end))

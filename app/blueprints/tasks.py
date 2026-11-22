@@ -42,6 +42,8 @@ from ..schemas import (
     RelationIn,
     RelationOut,
     ReleaseIn,
+    SprintHistoryOut,
+    SprintHistoryQuery,
     StatusHistoryQuery,
     StatusIn,
     StatusIntervalClientOut,
@@ -651,6 +653,34 @@ class TaskStatusHistory(MethodView):
         link = {k: (v.isoformat() if isinstance(v, datetime) else v)
                 for k, v in flt.items()}
         return list_page_response(schema, page, link, total=len(rows))
+
+
+_SPRINT_HISTORY_OUT = SprintHistoryOut(many=True)
+
+
+def _history_page(schema, rows, flt):
+    """SPRINT-7: an in-memory page of history rows (tens per entity), with the
+    ``Link``/``X-Has-More``/``X-Total-Count`` contract."""
+    offset, limit = flt["offset"], flt["limit"]
+    link = {k: (v.isoformat() if hasattr(v, "isoformat") else v) for k, v in flt.items()}
+    return list_page_response(schema, rows[offset:offset + limit + 1], link, total=len(rows))
+
+
+@blp.route("/<ident>/sprint-history")
+class TaskSprintHistory(MethodView):
+    @blp.arguments(SprintHistoryQuery, location="query")
+    @blp.response(200, SprintHistoryOut(many=True), headers=_LIST_TRUNCATION_HEADERS)
+    @blp.alt_response(404, description="No such task (a deleted task's history is kept "
+                                        "but answers like a task that never existed).")
+    def get(self, flt, slug, ident):
+        """The task's sprint membership history (SPRINT-7), oldest first: one
+        CLOSED interval per sprint it left, then the OPEN interval (``left_at``
+        null) for the sprint it is in now. Strongly consistent on both
+        backends. Paginated: ``X-Has-More``, ``Link``, ``X-Total-Count``."""
+        reads = scoped_reads(slug)
+        task = reads.get_task(ident)
+        rows = current_app.storage.sprint_history(slug, "task", task.public_id)
+        return _history_page(_SPRINT_HISTORY_OUT, rows, flt)
 
 
 @blp.route("/<ident>/relations")

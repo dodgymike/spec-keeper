@@ -1303,6 +1303,21 @@ class StorageBackend(Protocol):
     """The CLOSED intervals of one task/epic, ``sprint_membership.sort_history``
     order; ``[]`` for an unknown or malformed id. Strongly consistent on both."""
 
+    # --- sprint history reads (SPRINT-7) -------------------------------------
+    # * ``sprint_history``: the closed intervals PLUS the open one(s) from the
+    #   current membership (``sprint_membership.open_row``: ``left_at`` None),
+    #   ``sort_history`` order. Strongly consistent on both backends. The caller
+    #   resolves the entity first (404 / client scope); history outlives it.
+    # * ``list_sprint_past_members``: closed intervals whose sprint is
+    #   ``sprint_ident`` (404 if no such sprint), optionally one ``entity_type``
+    #   and a ``left_at`` range, ``sort_past_members`` order. DynamoDB reads a
+    #   GSI (eventually consistent; Postgres is immediate): a history view only.
+    def sprint_history(self, slug: str, entity_type: str,
+                       entity_pubid: str) -> list[SprintMembershipDTO]: ...
+    def list_sprint_past_members(self, slug: str, sprint_ident: str, *,
+                                 entity_type: str | None = None, start=None,
+                                 end=None) -> list[SprintMembershipDTO]: ...
+
     # --- rates (BILLING-2) -------------------------------------------------
     # Insert-only, effective-dated billing rates (decisions H6, H7, H8;
     # ``BOARDS_DEEPDIVE.md`` §8.1). Shared rules: ``app/storage/rates.py``.

@@ -495,15 +495,19 @@ class SprintMembershipDTO:
     ``entity_key`` is display only, as of the move. ``actor_sub`` is the verified
     caller or ``None``; ``actor_label`` is display only. ``entity_version`` is
     the task's version BEFORE the move (``None`` for epics). Append-only; built
-    identically by both adapters."""
+    identically by both adapters.
+
+    SPRINT-7: a history READ also returns the OPEN interval(s) synthesized from
+    the current membership: ``left_at``, ``left_reason``, ``to_sprint_key``,
+    the actor fields and ``entity_version`` are then all ``None``."""
     entity_type: str
     entity_pubid: str
     entity_key: str | None
     sprint_key: str
     sprint_pubid: str | None
     joined_at: datetime
-    left_at: datetime
-    left_reason: str
+    left_at: datetime | None
+    left_reason: str | None
     to_sprint_key: str | None
     actor_sub: str | None
     actor_label: str | None

@@ -31,7 +31,10 @@ from ..helpers import (
     require_project_perm,
     verified_actor,
 )
-from ..schemas import SprintActionIn, SprintIn, SprintOut, SprintPatch, SprintQuery
+from ..schemas import (
+    SprintActionIn, SprintHistoryOut, SprintIn, SprintOut, SprintPastMembersQuery, SprintPatch,
+    SprintQuery,
+)
 from ..storage import sprints as SP
 from .milestones import ETAG_HEADER, LIST_HEADERS
 
@@ -155,3 +158,25 @@ class SprintCancel(MethodView):
         expected = parsed_version_from_request()
         sp = current_app.storage.cancel_sprint(slug, key, expected_version=expected)
         return sp, 200, etag_headers(sp)
+
+
+@blp.route("/<key>/history")
+class SprintHistory(MethodView):
+    @blp.arguments(SprintPastMembersQuery, location="query")
+    @blp.response(200, SprintHistoryOut(many=True), headers=LIST_HEADERS)
+    @blp.alt_response(404, description="No such sprint.")
+    def get(self, flt, slug, key):
+        """Past members of a sprint (SPRINT-7): every CLOSED interval of a task
+        or epic in it, by ``left_at``. Current members are not listed (see the
+        task list's sprint filter). ``kind`` narrows to tasks or epics;
+        ``start``/``end`` bound ``left_at``. On DynamoDB this reads a secondary
+        index, so a move made a moment ago can be missing briefly (Postgres is
+        immediate). Paginated: ``X-Has-More``, ``Link``, ``X-Total-Count``."""
+        require_project_perm(slug, "read")
+        rows = current_app.storage.list_sprint_past_members(
+            slug, key, entity_type=flt.get("kind"), start=flt.get("start"),
+            end=flt.get("end"))
+        offset, limit = flt["offset"], flt["limit"]
+        link = {k: (v.isoformat() if hasattr(v, "isoformat") else v) for k, v in flt.items()}
+        return list_page_response(SprintHistoryOut(many=True),
+                                  rows[offset:offset + limit + 1], link, total=len(rows))
