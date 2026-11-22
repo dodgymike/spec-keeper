@@ -36,6 +36,8 @@ Copy `.env.example` to `.env.local` and adjust as needed:
 | `VITE_WRITE_GROUP` | `spec-writers` | Cognito group the admin console **grants** when approving an agent for write access. Override to match a pool that renamed `AUTH_GROUP_WRITE` (`app/config.py:271`). A mismatch silently grants a group the pool does not have, and hides write controls from real writers. It is also a cosmetic display gate: `isWriterUser` (`src/auth/session.ts`) is true for this group or `VITE_ADMIN_GROUP` (admin implies write, as on the server) and gates write controls (board move handles). It reads only global groups, not per-project membership, so with `PROJECT_ISOLATION_ENFORCED` on, a writer who is a `reader` on a project still sees the controls and gets a 403; the server enforces every write. |
 | `VITE_AGENT_EMAIL_DOMAIN` | `agents.spec-server.internal` | DNS-style domain used to synthesize agent usernames/emails (`<slug>@<domain>`), matching Terraform's `agent_username_domain`. Used by the admin console's Agents tab to tell agent users apart from humans. |
 | `VITE_TURNSTILE_SITE_KEY` | unset | Cloudflare Turnstile site key. When set, a widget placeholder renders on the public `/request` access-request form. Loading the Turnstile script itself is a deploy follow-up (see below). |
+| `VITE_CLIENT_GROUP` | `spec-clients` | PORTAL-4: the Cognito group that marks an external client (server knob `AUTH_GROUP_CLIENT`). A signed-in user in it gets the client portal at `/portal` and is redirected there from every staff URL, even if it also carries a staff group (the server treats it the same way). Cosmetic: the server confines a client token to the portal endpoints and 404s everything else. See "Client portal" below. |
+| `VITE_PORTAL_BRAND` | `Client portal` | PORTAL-4: the name shown in the client portal's header, tab titles and sign-in screen, e.g. the studio's name. |
 
 Cognito is considered "configured" when `VITE_COGNITO_REGION`,
 `VITE_COGNITO_CLIENT_ID`, and `VITE_COGNITO_USER_POOL_ID` are all set;
@@ -80,6 +82,13 @@ OAuth/PKCE redirect. The auth code lives in `src/auth/`:
 
 There is no `/callback` route - sign-in never leaves the page (no
 redirect-based OAuth flow to complete).
+
+**Clients sign in to the portal (PORTAL-4).** The same Cognito sign-in serves
+external clients (users in `VITE_CLIENT_GROUP`, default `spec-clients`, invited
+through the ACCESS-8 client invite). After sign-in a client lands on `/portal`
+from any URL and never mounts the staff dashboard; a staff session that opens
+a `/portal` URL is sent to `/`. Signed out, a `/portal` URL shows the same
+sign-in in portal branding. See "Client portal" below.
 
 **WebAuthn RP ID:** the relying-party ID is the site host
 (`window.location.hostname`) - i.e. the CloudFront host in production.
@@ -805,6 +814,73 @@ helpers in `src/lib/reports.ts`; money uses `formatMinor` from `src/lib/rates.ts
   page restored from the back/forward cache drops its report and asks again.
   Server messages are not rendered.
 - No inline styles.
+
+### Client portal (PORTAL-4)
+
+`/portal/*` (`src/portal/`) is what an external client sees: the work the
+studio has shared with them, in plain language, and nothing else. It is the
+same SPA as the dashboard but a separate route tree with its own layout
+(`PortalApp.tsx`, styles scoped under `.portal`). It mounts none of the staff
+shell (no `AppLayout`, timer, auto-refresh or staff nav), so a client session
+sends no staff requests. Who gets which tree is decided in `src/portal/access.ts`
+(`chooseShell`), and that decision is cosmetic: the server is the boundary.
+
+**Built against the PROPOSED PORTAL-2 contract** (the portal API is not merged
+yet). Re-verify against the real API before deploying. The portal calls only
+`/api/v1/portal/...` through `src/portal/api.ts`, which cannot build any other
+path:
+
+| Route | Calls | Shows |
+| --- | --- | --- |
+| `/portal` | `GET /projects` | Your projects. Empty: "No projects yet". |
+| `/portal/projects/:slug` | `GET /projects/{slug}`, `/epics`, `/tasks` | The project's work, with search (`?q=`), status (`?status=`) and workstream (`?epic=`) filters kept in the URL, "Showing N of M" from `X-Total-Count`, and "Show more" from the `Link: rel="next"` header. Only the header's `offset` is read; its URL is never followed. `X-Has-More: false` ends paging. Empty: "Nothing to show yet", or "Nothing matches these filters" with a clear. |
+| `/portal/projects/:slug/tasks/:public_id` | `GET /tasks/{id}`, `/relations`, `/status-history`; `POST /comments`, `POST /approval` | One piece of work: status, workstream, dates, its reference (the lowercase `public_id`), description, progress history, linked work ("View" links, with the other task's reference beside them), the conversation with a message box, and a sign-off ("Approve" / "Request changes"). Sign-off is offered only on work in progress, on hold or done (`SIGN_OFF_STATUSES`, the UI's assumption until PORTAL-2 says which statuses accept it). "Request changes" needs a note and sends nothing without one. The thank-you after a sign-off is not kept across a reload: the contract has no way to read past sign-offs. |
+
+Rules the portal keeps:
+
+- **Tasks are named only by their lowercase `public_id`.** Links, the
+  reference line and linked work all use it. An uppercase id in the URL
+  redirects to the lowercase one. Keys and display ids are never shown.
+- **One "not found".** Every 404 and every 403, and every slug or id the
+  client refuses to send (not a UUID, dot segments), renders the same page
+  (a 403 is folded in so a "not yours" refusal can never look different from a
+  missing page; the cost is that an edge-WAF 403 on a page load also reads as
+  not found). This applies to loading a page only. Once a page is open, a
+  message or sign-off that fails with 403 (most likely the edge WAF refusing
+  the text, open item `5582e608`) says "That didn't go through", and only a
+  404 says the page is gone: "We can't find that
+  page. The link may be out of date, or the page may not be shared with you."
+  It never echoes the id or slug, and server error text is never shown
+  anywhere in the portal. Other failures say "We couldn't load ..." with
+  "Try again". A send that fails says "That didn't go through".
+- **Allow-listed fields only.** Each response is normalised to the contract's
+  fields (`toProject`, `toEpic`, `toTaskRow`, `toTask`, `toNote`,
+  `toRelation`, `toInterval`, `toApproval`). Anything else the server sends,
+  such as owner, keys, commits, note authors or money, is dropped before it
+  reaches a component. Every field is optional; a row without a usable
+  `public_id` is dropped.
+- **Notes.** `from_you` (optional in the contract) labels a note "You" or
+  "The team"; without it the note has no label. A comment the client just
+  sent is shown as theirs.
+- **Statuses in client words:** Not started, In progress, On hold, Postponed,
+  Done, Replaced, Cancelled. Epics are called workstreams.
+- **Relations and history are optional.** If either fails to load, that section
+  says so (history) or is left out (linked work), and the page stays usable.
+
+Accessibility: each page's `<h1>` takes focus on navigation (a page that failed
+to load makes its error message the `<h1>`) and sets the tab
+title to "<page> · <brand>". There is a skip link and labelled breadcrumbs.
+Every control is labelled and at least 44px tall. Changing a filter keeps
+focus on that control; "Clear filters" moves it to the search box; "Show more"
+moves it to the first new row. Send results and failures
+are announced, and focus moves to them. The layout works at 375px, in light
+and dark. CSP: no inline styles (status colours come from `[data-status]`),
+and everything is rendered as text.
+
+Local development: with Cognito unconfigured (auth `disabled`), `/portal`
+renders the portal against `VITE_API_BASE` so it can be built against a local
+or mock server. Production always configures Cognito, so only `spec-clients`
+users reach it there.
 
 ### Coordination view (LOCK-9)
 
