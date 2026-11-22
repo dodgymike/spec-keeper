@@ -1426,6 +1426,29 @@ curl -s -X PATCH "$API/tasks/<id>" -H "$AUTH" -H 'If-Match: "v1"' -H 'Content-Ty
   its interval as `deleted`. History is append-only; the read endpoint arrives with SPRINT-7.
 - `claim-next`, `renew`, `release`, `complete`, `/status` and imports never change a task's sprint.
 
+**Put an epic in sprints (SPRINT-6).** An epic may be in SEVERAL sprints at once (it normally spans iterations;
+decision H-S3 A). Epics carry no `version`, so the set is never PATCHed (a `sprints` field on `PATCH /epics/{key}` is
+**422**): change it with two idempotent calls, or give the starting set on create.
+
+```bash
+curl -s -X POST "$API/epics" -H "$AUTH" -H 'Content-Type: application/json' \
+  -d '{"key":"RULEPERF","title":"Rule performance","sprints":["S12"]}'   # 201, "sprints": ["S12"]
+curl -s -X POST "$API/epics/RULEPERF/sprints" -H "$AUTH" -H 'Content-Type: application/json' \
+  -d '{"sprint":"S13"}'                                                  # 200, "sprints": ["S12","S13"]
+curl -s -X DELETE "$API/epics/RULEPERF/sprints/S12" -H "$AUTH"           # 200, "sprints": ["S13"]
+```
+
+- Every epic response (`GET /epics`, `GET /epics/{key}`, create, PATCH) and the epic's change-feed snapshot carry
+  `sprints`: the current sprint keys, sorted (`[]` for none).
+- `POST .../epics/{key}/sprints` takes `{"sprint": "<key, public_id or backlog>"}`. Already a member: **200**, nothing
+  written, never refused (whatever the sprint's state). Otherwise only a `planned` or `active` sprint (or the backlog)
+  can be joined: **409** `{"code": "sprint_not_open"}`. Unknown epic or sprint: **404**; a null or malformed sprint:
+  **422**.
+- `DELETE .../epics/{key}/sprints/{sprint}`: not a member: **200**, nothing written. Leaving is always allowed and
+  appends one closed interval (`removed`) to the epic's sprint history, atomically with the change.
+- `POST /epics` may carry `"sprints": [...]` (at most 20; the same open rule, 404 and 409; duplicates collapse).
+- Retrying either call after a timeout is safe: both are set operations, so a repeat answers 200 with the same set.
+
 ### Per-user project folders (`/me/project-folders`) — `If-Match` is REQUIRED here
 
 Each caller has ONE private folder layout grouping the projects they can see (the dashboard's

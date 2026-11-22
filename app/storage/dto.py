@@ -80,6 +80,8 @@ class EpicDTO:
     #: CLIENT-4: ``client_id ?? project.client_id``, computed on read, never
     #: stored and never in a change snapshot.
     effective_client_id: str | None = None
+    #: SPRINT-6: the KEYS of the epic's current sprints, sorted (a set; H-S3).
+    sprints: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)

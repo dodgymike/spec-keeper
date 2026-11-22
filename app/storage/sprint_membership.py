@@ -52,6 +52,29 @@ def parse_ref(value):
     raise InvalidInput("sprint must be a sprint key, 'backlog' or null.")
 
 
+#: Most sprints an epic may be created in at once.
+EPIC_CREATE_SPRINTS_MAX = 20
+
+
+def require_ref(value) -> str:
+    """A non-null sprint reference (the epic add/remove calls)."""
+    if value is None:
+        raise InvalidInput("sprint must be a sprint key or 'backlog'.")
+    return parse_ref(value)
+
+
+def parse_ref_list(value) -> list:
+    """The initial ``sprints`` of an epic create: ``None``/absent or a list of
+    at most ``EPIC_CREATE_SPRINTS_MAX`` non-null references, de-duplicated in
+    order (two refs that resolve to one sprint are de-duplicated later)."""
+    if value is None:
+        return []
+    if not isinstance(value, (list, tuple)) or len(value) > EPIC_CREATE_SPRINTS_MAX:
+        raise InvalidInput(f"sprints must be a list of at most "
+                           f"{EPIC_CREATE_SPRINTS_MAX} sprint keys.")
+    return list(dict.fromkeys(require_ref(v) for v in value))
+
+
 def wants_backlog(ref) -> bool:
     """Exactly ``backlog`` names the backlog sprint (created on first use)."""
     return ref == SP.BACKLOG_KEY

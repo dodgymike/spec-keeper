@@ -234,6 +234,11 @@ class Epic(Base):
         back_populates="epic", cascade="all, delete-orphan",
         order_by="EpicNote.created_at",
     )
+    # SPRINT-6: the epic's CURRENT sprints (a set, H-S3; ``epic_sprints``).
+    # Read-only here: membership changes only through the storage add/remove
+    # calls, never by assigning this list.
+    sprints: Mapped[list["Sprint"]] = relationship(
+        "Sprint", secondary="epic_sprints", viewonly=True, order_by="Sprint.key")
 
 
 class Task(Base):
@@ -1063,6 +1068,28 @@ class SprintMembership(Base):
     actor_sub: Mapped[str | None] = mapped_column(sa.Text)
     actor_label: Mapped[str | None] = mapped_column(sa.Text)
     entity_version: Mapped[int | None] = mapped_column(sa.Integer)
+
+
+class EpicSprint(Base):
+    """One CURRENT sprint of an epic (SPRINT-6; ``SPRINTS_DEEPDIVE.md`` §4.4,
+    L1): an epic is in a SET of sprints. Rows are inserted and deleted only by
+    the idempotent add/remove calls (epics carry no version, so a PATCHed list
+    would lose updates); leaving writes a closed ``sprint_memberships`` row in
+    the same transaction. Both FKs CASCADE (the epic's ORM delete in
+    ``delete_project``, and the project's). DynamoDB twin: the ``sprint_keys``
+    string set on the epic item plus a ``SPITEM#<sprint>#E#<epic_pubid>``
+    pointer."""
+
+    __tablename__ = "epic_sprints"
+    __table_args__ = (
+        Index("ix_epic_sprints_sprint", "sprint_id"),
+    )
+
+    epic_id: Mapped[int] = mapped_column(
+        ForeignKey("epics.id", ondelete="CASCADE"), primary_key=True)
+    sprint_id: Mapped[int] = mapped_column(
+        ForeignKey("sprints.id", ondelete="CASCADE"), primary_key=True)
+    joined_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True), nullable=False)
 
 
 class Client(Base):

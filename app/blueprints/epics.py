@@ -6,7 +6,7 @@ from flask.views import MethodView
 from flask_smorest import Blueprint
 
 from ..helpers import client_change_allowed, client_read_scope, require_project_perm
-from ..schemas import EpicIn, EpicOut, EpicPatch, NoteIn, NoteOut
+from ..schemas import EpicIn, EpicOut, EpicPatch, EpicSprintIn, NoteIn, NoteOut
 
 blp = Blueprint(
     "epics", __name__, url_prefix="/api/v1/projects/<slug>/epics",
@@ -46,6 +46,37 @@ class EpicItem(MethodView):
         require_project_perm(slug, "write")
         return current_app.storage.update_epic(
             slug, key, data, client_change_allowed=client_change_allowed(slug, data))
+
+
+_NOT_OPEN = ("code=sprint_not_open — the sprint is closing, closed or cancelled; only a "
+             "planned or active sprint (or the backlog) can be joined. Nothing was written.")
+
+
+@blp.route("/<key>/sprints")
+class EpicSprints(MethodView):
+    @blp.arguments(EpicSprintIn)
+    @blp.response(200, EpicOut)
+    @blp.alt_response(404, description="No such epic, or no such sprint.")
+    @blp.alt_response(409, description=_NOT_OPEN)
+    def post(self, data, slug, key):
+        """Add the epic to a sprint (SPRINT-6). Idempotent: an epic already in
+        the sprint is returned unchanged (never refused, whatever the sprint's
+        state). Epics carry no version, so membership changes only through
+        this call and the DELETE below, never through PATCH."""
+        require_project_perm(slug, "write")
+        return current_app.storage.add_epic_sprint(slug, key, data["sprint"])
+
+
+@blp.route("/<key>/sprints/<sprint>")
+class EpicSprintItem(MethodView):
+    @blp.response(200, EpicOut)
+    @blp.alt_response(404, description="No such epic, or no such sprint.")
+    def delete(self, slug, key, sprint):
+        """Take the epic out of a sprint (SPRINT-6). Idempotent: an epic not in
+        the sprint is returned unchanged. Leaving records a closed interval in
+        the epic's sprint history."""
+        require_project_perm(slug, "write")
+        return current_app.storage.remove_epic_sprint(slug, key, sprint)
 
 
 @blp.route("/<key>/notes")

@@ -168,6 +168,9 @@ class _RefBudgetExceeded(Exception):
 _LOCK_TXN_ATTEMPTS = 5
 #: The ``CancellationReasons`` code a failed ``ConditionExpression`` reports.
 _CCF = "ConditionalCheckFailed"
+#: SPRINT-6: the epic item's string set of current sprint keys (absent = none;
+#: DynamoDB has no empty set).
+EPIC_SPRINTS_ATTR = "sprint_keys"
 #: The raw client override a ``TGONE#`` record carries (faffc225). Deliberately
 #: NOT ``CL.CLIENT_ATTR``: the record is history, not an override, so nothing
 #: that looks for overrides naming a client (detach, CLIENT-2) may see it.
@@ -2370,6 +2373,7 @@ class DynamoBackend:
             client_id=own,
             effective_client_id=CL.effective_client_id(
                 own, None, meta.get(CL.CLIENT_ATTR) if meta else None),
+            sprints=sorted(it.get(EPIC_SPRINTS_ATTR) or ()),
         )
 
     def list_epics(self, slug: str, *, client_scope: str | None = None) -> list[EpicDTO]:
@@ -2432,6 +2436,21 @@ class DynamoBackend:
         if cid:
             item[CL.CLIENT_ATTR] = cid
         checks = self._override_checks(slug, cid, meta["public_id"]) if cid else []
+        # SPRINT-6: the initial sprints (after the duplicate-key and client
+        # checks), each pinned open by a ConditionCheck in this transaction.
+        pid = meta["public_id"]
+        targets = {}
+        for ref in SM.parse_ref_list(data.get("sprints")):
+            it = self._join_sprint_item(slug, pid, ref)
+            SM.require_joinable(it["key"], it.get("state"), it.get("kind"))
+            targets.setdefault(it["key"], it)
+        sprint_actions = []
+        if targets:
+            item[EPIC_SPRINTS_ATTR] = set(targets)
+            joined = _now()
+            for it in targets.values():
+                sprint_actions += self._sprint_join_actions(
+                    slug, pid, it, item["public_id"], joined, entity_type=SM.ENTITY_EPIC)
         for attempt in range(_EPIC_PATCH_ATTEMPTS):
             seq = self._next_change_seq(slug)
             change = self._change_item(slug, seq, "epic", item["public_id"], "upsert",
@@ -2440,11 +2459,14 @@ class DynamoBackend:
                 self._transact([
                     (item, "attribute_not_exists(PK)", None, None),
                     (change, None, None, None),
-                ], raw=checks)
+                ], raw=[*checks, *sprint_actions])
                 return self._epic_dto(item, meta)
             except Conflict as exc:
                 if checks and self._override_lost(exc, 2, 2):
                     raise CL.override_rejected() from None
+                failed = self._failed_sprint_check(exc, 2 + len(checks), sprint_actions)
+                if failed:
+                    raise SM.not_open(failed) from None
                 codes = [(r or {}).get("Code") for r in
                          (getattr(exc, "cancellation_reasons", None) or [])]
                 if not checks or (codes and codes[0] == _CCF):
@@ -2464,6 +2486,115 @@ class DynamoBackend:
     def get_epic(self, slug: str, key: str, *, client_scope: str | None = None) -> EpicDTO:
         meta = self._project_item(slug)
         return self._epic_dto(self._scoped_epic_item(slug, key, meta, client_scope), meta)
+
+    # ----- epics: sprint membership (SPRINT-6) -------------------------- #
+    # Shared rules: app/storage/sprint_membership.py. One TransactWriteItems
+    # per change: the epic Update (string-set ADD/DELETE of the sprint key,
+    # SET updated_at, pinned to the updated_at it read, exactly as update_epic
+    # pins it, so the change snapshot is never built from a stale read), the
+    # change entry, then the join ConditionCheck + pointer Put (add) or the
+    # pointer Delete + history Put (remove).
+    def add_epic_sprint(self, slug: str, key: str, sprint_ref: str) -> EpicDTO:
+        return self._epic_membership(slug, key, sprint_ref, add=True)
+
+    def remove_epic_sprint(self, slug: str, key: str, sprint_ref: str) -> EpicDTO:
+        return self._epic_membership(slug, key, sprint_ref, add=False)
+
+    def _epic_membership(self, slug: str, key: str, sprint_ref: str, *, add: bool) -> EpicDTO:
+        meta = self._project_item(slug)
+        pid = meta["public_id"]
+        sk = K.epic_sk(key)
+        if self._get(K.pk(slug), sk, consistent=True) is None:
+            raise NotFound(f"Epic '{key}' not found.")
+        ref = SM.require_ref(sprint_ref)
+        target = (self._join_sprint_item(slug, pid, ref) if add
+                  else self._sprint_item(slug, pid, ref))
+        skey = target["key"]
+        for attempt in range(_EPIC_PATCH_ATTEMPTS):
+            item = self._get(K.pk(slug), sk, consistent=True)
+            if item is None:
+                raise NotFound(f"Epic '{key}' not found.")
+            current = set(item.get(EPIC_SPRINTS_ATTR) or ())
+            if (skey in current) == add:   # idempotent: nothing to change
+                return self._epic_dto(item, meta)
+            now = _now()
+            new = dict(item)
+            new["updated_at"] = now.isoformat()
+            if add:
+                SM.require_joinable(skey, target.get("state"), target.get("kind"))
+                new[EPIC_SPRINTS_ATTR] = current | {skey}
+                tail = self._sprint_join_actions(slug, pid, target, item["public_id"], now,
+                                                 entity_type=SM.ENTITY_EPIC)
+                expr = "ADD #sp :s SET #upd = :now"
+            else:
+                rest = current - {skey}
+                if rest:
+                    new[EPIC_SPRINTS_ATTR] = rest
+                else:
+                    new.pop(EPIC_SPRINTS_ATTR, None)
+                tail = self._epic_leave_actions(slug, pid, item, target, now)
+                expr = "DELETE #sp :s SET #upd = :now"
+            names = {"#sp": EPIC_SPRINTS_ATTR, "#upd": "updated_at"}
+            vals = {":s": {skey}, ":now": new["updated_at"]}
+            cond = "attribute_exists(PK)"
+            if "updated_at" in item:
+                cond += " AND #upd = :prev_upd"
+                vals[":prev_upd"] = item["updated_at"]
+            else:
+                cond += " AND attribute_not_exists(#upd)"
+            seq = self._next_change_seq(slug)
+            change = self._change_item(slug, seq, "epic", item["public_id"], "upsert",
+                                       None, epic_snapshot(self._epic_dto(new)))
+            try:
+                self._transact_raw([
+                    {"Update": {
+                        "TableName": self.table_name,
+                        "Key": {"PK": _ser.serialize(K.pk(slug)), "SK": _ser.serialize(sk)},
+                        "UpdateExpression": expr, "ConditionExpression": cond,
+                        "ExpressionAttributeNames": names,
+                        "ExpressionAttributeValues": {
+                            k: _ser.serialize(_ddbify(v)) for k, v in vals.items()}}},
+                    {"Put": {"TableName": self.table_name, "Item": _serialize_for_txn(change)}},
+                    *tail,
+                ])
+                return self._epic_dto(new, meta)
+            except Conflict as exc:
+                codes = self._txn_codes(exc)
+                if add and len(codes) > 2 and codes[2] == _CCF:
+                    raise SM.not_open(skey) from None
+                if not (codes[:1] == [_CCF] or self._transient(codes)):
+                    raise BackendUnavailable(
+                        f"Epic '{key}' sprint change was rejected: {codes}") from exc
+                if attempt + 1 < _EPIC_PATCH_ATTEMPTS:
+                    _txn_backoff(attempt)
+        if self._get(K.pk(slug), sk, consistent=True) is None:
+            raise NotFound(f"Epic '{key}' not found.")
+        raise BackendUnavailable(
+            f"Epic '{key}' sprint change did not commit after {_EPIC_PATCH_ATTEMPTS} "
+            "attempts (concurrent updates); retry.")
+
+    def _epic_leave_actions(self, slug: str, pid: str, epic: dict, sprint_it: dict,
+                            now: datetime) -> list:
+        """[Delete: the epic's pointer, Put: its closed history interval]. The
+        interval's ``joined_at`` is the pointer's (strong read; ``now`` if the
+        pointer was lost to drift, L7)."""
+        skey, pubid = sprint_it["key"], epic["public_id"]
+        SM.require_trackable_task(pubid)
+        psk = K.sprint_item_sk(skey, SM.ENTITY_EPIC, pubid)
+        pointer = self._get(K.pk(slug), psk, consistent=True) or {}
+        joined = _dt(pointer.get("joined_at")) or now
+        iv = SM.interval(
+            entity_type=SM.ENTITY_EPIC, entity_pubid=pubid, entity_key=epic.get("key"),
+            sprint_key=skey, sprint_pubid=sprint_it.get("public_id"), joined_at=joined,
+            left_at=now, left_reason=SM.REMOVED, to_sprint_key=None, entity_version=None,
+            actor=SC.current_actor())
+        return [
+            {"Delete": {"TableName": self.table_name,
+                        "Key": {"PK": _ser.serialize(K.pk(slug)), "SK": _ser.serialize(psk)}}},
+            {"Put": {"TableName": self.table_name,
+                     "Item": _serialize_for_txn(self._sprint_hist_item(slug, pid, iv)),
+                     "ConditionExpression": "attribute_not_exists(PK)"}},
+        ]
 
     def update_epic(self, slug: str, key: str, patch: dict, *,
                     client_change_allowed: bool = True) -> EpicDTO:
@@ -4157,13 +4288,14 @@ class DynamoBackend:
         return self._sprint_item(slug, pid, ref)
 
     def _sprint_join_actions(self, slug: str, pid: str, sprint_it: dict,
-                             task_pubid: str, joined_at: datetime) -> list:
+                             task_pubid: str, joined_at: datetime, *,
+                             entity_type: str = SM.ENTITY_TASK) -> list:
         """[ConditionCheck: the sprint is still open, Put: the pointer]. The
         check is FIRST so a caller can classify its cancellation by index."""
         skey = sprint_it["key"]
-        pointer = {"PK": K.pk(slug), "SK": K.sprint_item_sk(skey, SM.ENTITY_TASK, task_pubid),
+        pointer = {"PK": K.pk(slug), "SK": K.sprint_item_sk(skey, entity_type, task_pubid),
                    "type": "sprint_item", "project_public_id": pid, "sprint_key": skey,
-                   "entity_type": SM.ENTITY_TASK, "entity_pubid": task_pubid,
+                   "entity_type": entity_type, "entity_pubid": task_pubid,
                    "joined_at": K.interval_ts(joined_at)}
         return [
             {"ConditionCheck": {
@@ -4196,15 +4328,7 @@ class DynamoBackend:
             sprint_key=old, sprint_pubid=read.get("sprint_pubid"), joined_at=joined,
             left_at=now, left_reason=reason, to_sprint_key=to_key,
             entity_version=int(_pyify(read["version"])), actor=SC.current_actor())
-        hist = _strip_none({
-            "PK": K.pk(slug),
-            "SK": K.sprint_hist_sk(SM.ENTITY_TASK, pubid, iv["joined_at"], uuid.uuid4().hex),
-            "type": "sprint_hist", "project_public_id": pid,
-            **{k: v for k, v in iv.items() if k not in ("joined_at", "left_at")},
-            "joined_at": K.interval_ts(iv["joined_at"]),
-            "left_at": K.interval_ts(iv["left_at"]),
-            "GSI1PK": K.gsi1_sprint_hist_pk(slug, old),
-            "GSI1SK": K.gsi1_sprint_hist_sk(iv["left_at"], SM.ENTITY_TASK, pubid)})
+        hist = self._sprint_hist_item(slug, pid, iv)
         return [
             {"Delete": {"TableName": self.table_name,
                         "Key": {"PK": _ser.serialize(K.pk(slug)),
@@ -4213,6 +4337,20 @@ class DynamoBackend:
             {"Put": {"TableName": self.table_name, "Item": _serialize_for_txn(hist),
                      "ConditionExpression": "attribute_not_exists(PK)"}},
         ]
+
+    @staticmethod
+    def _sprint_hist_item(slug: str, pid: str, iv: dict) -> dict:
+        """One closed interval (``sprint_membership.interval``) as a SPHIST# item."""
+        et, pubid = iv["entity_type"], iv["entity_pubid"]
+        return _strip_none({
+            "PK": K.pk(slug),
+            "SK": K.sprint_hist_sk(et, pubid, iv["joined_at"], uuid.uuid4().hex),
+            "type": "sprint_hist", "project_public_id": pid,
+            **{k: v for k, v in iv.items() if k not in ("joined_at", "left_at")},
+            "joined_at": K.interval_ts(iv["joined_at"]),
+            "left_at": K.interval_ts(iv["left_at"]),
+            "GSI1PK": K.gsi1_sprint_hist_pk(slug, iv["sprint_key"]),
+            "GSI1SK": K.gsi1_sprint_hist_sk(iv["left_at"], et, pubid)})
 
     def _sprint_move_plan(self, slug: str, pid: str, read: dict, target, now: datetime,
                           reason: str | None = None) -> list:
@@ -4240,6 +4378,16 @@ class DynamoBackend:
             for a in ("sprint_key", "sprint_pubid", "sprint_entered_at"):
                 read.pop(a, None)
         return actions
+
+    def _failed_sprint_check(self, exc, start: int, sprint_actions) -> str | None:
+        """The key of the first sprint whose join ConditionCheck failed, among
+        ``sprint_actions`` placed from index ``start`` of a cancelled txn."""
+        codes = self._txn_codes(exc)
+        for i, a in enumerate(sprint_actions):
+            if "ConditionCheck" in a and len(codes) > start + i and codes[start + i] == _CCF:
+                sk = _deser.deserialize(a["ConditionCheck"]["Key"]["SK"])
+                return sk.split("#", 1)[1]
+        return None
 
     def _sprint_check_failed(self, exc, index: int, target) -> bool:
         codes = self._txn_codes(exc)

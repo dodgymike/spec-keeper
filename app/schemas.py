@@ -686,6 +686,9 @@ class ProjectFoldersOut(Schema):
 # --------------------------------------------------------------------------- #
 # Epics
 # --------------------------------------------------------------------------- #
+from .storage.sprint_membership import EPIC_CREATE_SPRINTS_MAX as _EPIC_CREATE_SPRINTS_MAX  # noqa: E402,E501
+
+
 class EpicIn(Schema):
     key = fields.Str(required=True, metadata={"description": "ID prefix, e.g. 'RULEPERF'"})
     title = fields.Str(required=True)
@@ -696,6 +699,16 @@ class EpicIn(Schema):
     )
     position = fields.Float(load_default=1000.0)
     client_id = _client_override_field()
+    # SPRINT-6: the sprints the epic starts in. ``_sprint_ref`` is defined in the
+    # sprints section below; the lambda looks it up when a value is validated.
+    sprints = fields.List(
+        fields.Str(validate=lambda v: _sprint_ref(v)),
+        validate=validate.Length(max=_EPIC_CREATE_SPRINTS_MAX), metadata={
+            "description": "SPRINT-6: sprints the new epic starts in (keys, public_ids or "
+                           f"`backlog`; at most {_EPIC_CREATE_SPRINTS_MAX}). Each must be "
+                           "planned or active (or the backlog): 409 `sprint_not_open` "
+                           "otherwise, 404 for an unknown one. Afterwards use POST/DELETE "
+                           ".../epics/{key}/sprints."})
 
 
 class EpicOut(Schema):
@@ -707,6 +720,10 @@ class EpicOut(Schema):
     position = fields.Float()
     client_id = _client_override_out()
     effective_client_id = _effective_client_out("epic ?? project")
+    sprints = fields.List(fields.Str(), dump_only=True, metadata={
+        "description": "SPRINT-6: keys of the sprints the epic is in now, sorted (an epic "
+                       "may be in several). Change with POST/DELETE .../epics/{key}/sprints; "
+                       "PATCH does not accept it."})
 
 
 class EpicPatch(Schema):
@@ -757,6 +774,15 @@ _SPRINT_REF_DOC = (
 def _sprint_ref_field():
     return fields.Str(allow_none=True, validate=_sprint_ref,
                       metadata={"description": _SPRINT_REF_DOC})
+
+
+class EpicSprintIn(Schema):
+    """Add an epic to one sprint (SPRINT-6). Idempotent."""
+    sprint = fields.Str(required=True, validate=_sprint_ref, metadata={
+        "description": "A sprint key (or public_id) or `backlog`. Already a member: 200, "
+                       "nothing changes (never refused). Otherwise the sprint must be "
+                       "planned or active (or the backlog): 409 `sprint_not_open`; unknown: "
+                       "404."})
 
 
 def _no_control_chars(value):

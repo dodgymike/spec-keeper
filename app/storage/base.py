@@ -1156,6 +1156,20 @@ class StorageBackend(Protocol):
     #   deletes the pointer, in the delete's transaction (L6).
     # * Lifecycle writes (claim, complete, release, status, renew) and imports
     #   never change a task's sprint.
+    # --- sprint membership of epics (SPRINT-6) ------------------------------
+    # An epic is in a SET of sprints (``EpicDTO.sprints``, sorted keys). It
+    # changes only through these two idempotent calls (and ``create_epic``'s
+    # optional ``sprints`` list), never through ``update_epic`` (epics have no
+    # version, L1). Errors: epic 404, then a malformed ref ``InvalidInput``,
+    # then sprint 404 (``sprints.not_found``); add of a non-member to a sprint
+    # that is not open is ``SprintConflict`` ``sprint_not_open``. Already a
+    # member (add) / not a member (remove) returns the epic unchanged, writing
+    # nothing. A real change writes the epic's change entry and, on remove,
+    # one closed ``sprint_memberships`` interval (``removed``, no version), in
+    # one transaction.
+    def add_epic_sprint(self, slug: str, key: str, sprint_ref: str) -> EpicDTO: ...
+    def remove_epic_sprint(self, slug: str, key: str, sprint_ref: str) -> EpicDTO: ...
+
     def list_sprint_memberships(self, slug: str, entity_type: str,
                                 entity_pubid: str) -> list[SprintMembershipDTO]: ...
     """The CLOSED intervals of one task/epic, ``sprint_membership.sort_history``

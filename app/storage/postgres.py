@@ -57,6 +57,7 @@ from ..models import (
     Milestone,
     Sprint,
     SprintMembership,
+    EpicSprint,
     Priority,
     Project,
     ProjectClient,
@@ -248,6 +249,7 @@ def _epic_dto(e: Epic, cmap=None) -> EpicDTO:
         section=e.section, position=e.position, client_id=own,
         effective_client_id=CL.effective_client_id(
             own, None, cmap.get(project_cid) if project_cid is not None else None),
+        sprints=sorted(s.key for s in e.sprints),
     )
 
 
@@ -1303,6 +1305,7 @@ class PostgresBackend:
         project = self._project(slug)
         rows = db.session.execute(
             sa.select(Epic).where(Epic.project_id == project.id)
+            .options(selectinload(Epic.sprints))
             .order_by(Epic.position, Epic.key)
         ).scalars().all()
         cmap = _client_pubids([project.client_id, *(e.client_id for e in rows)])
@@ -1343,11 +1346,25 @@ class PostgresBackend:
         # the project's client (it would stop following a later project change).
         if new is not None and not client_change_allowed:
             self._refuse_change()
+        # SPRINT-6: the initial sprints, each FOR SHARE until commit (after the
+        # duplicate-key and client checks; their errors win).
+        joined = []
+        for ref in SM.parse_ref_list(data.pop("sprints", None)):
+            row = self._join_sprint_row(project, slug, ref)
+            SM.require_joinable(row.key, row.state, row.kind)
+            if row.id not in {r.id for r in joined}:
+                joined.append(row)
         client_pk = self._override_pk(project.id, new)
         epic = Epic(project_id=project.id, client_id=client_pk, **data)
         db.session.add(epic)
         with self._override_write():
             db.session.flush()
+            now = utcnow()
+            for row in joined:
+                db.session.add(EpicSprint(epic_id=epic.id, sprint_id=row.id, joined_at=now))
+            if joined:
+                db.session.flush()
+                db.session.expire(epic, ["sprints"])
             dto = _epic_dto(epic)
             record_change(project.id, "epic", epic.public_id, "upsert",
                           snapshot=epic_snapshot(dto))
@@ -1357,6 +1374,68 @@ class PostgresBackend:
     def get_epic(self, slug: str, key: str, *, client_scope: str | None = None) -> EpicDTO:
         project = self._project(slug)
         return _epic_dto(self._scoped_epic(project, key, client_scope))
+
+    # ----- epics: sprint membership (SPRINT-6) -------------------------- #
+    # Shared rules: app/storage/sprint_membership.py. Lock order sprint (FOR
+    # SHARE) -> epic (FOR NO KEY UPDATE), as for tasks.
+    def _lock_epic(self, epic_id: int, key: str) -> Epic:
+        epic = db.session.execute(
+            sa.select(Epic).where(Epic.id == epic_id)
+            .with_for_update(key_share=True)
+            .execution_options(populate_existing=True)).scalar_one_or_none()
+        if epic is None:  # deleted meanwhile (its project is being deleted)
+            db.session.rollback()
+            raise NotFound(f"Epic '{key}' not found.")
+        return epic
+
+    def add_epic_sprint(self, slug: str, key: str, sprint_ref: str) -> EpicDTO:
+        project = self._project(slug)
+        epic_id = self._epic(project.id, key).id
+        ref = SM.require_ref(sprint_ref)
+        row = self._join_sprint_row(project, slug, ref)
+        epic = self._lock_epic(epic_id, key)
+        present = db.session.execute(
+            sa.select(EpicSprint.epic_id).where(EpicSprint.epic_id == epic.id,
+                                                EpicSprint.sprint_id == row.id)).first()
+        if present is not None:  # idempotent: already a member, never refused
+            dto = _epic_dto(epic)
+            db.session.commit()
+            return dto
+        SM.require_joinable(row.key, row.state, row.kind)
+        db.session.add(EpicSprint(epic_id=epic.id, sprint_id=row.id, joined_at=utcnow()))
+        return self._commit_epic_membership(project, epic)
+
+    def remove_epic_sprint(self, slug: str, key: str, sprint_ref: str) -> EpicDTO:
+        project = self._project(slug)
+        epic_id = self._epic(project.id, key).id
+        ref = SM.require_ref(sprint_ref)
+        row = self._sprint_row(project.id, ref)
+        epic = self._lock_epic(epic_id, key)
+        joined_at = db.session.execute(
+            sa.delete(EpicSprint)
+            .where(EpicSprint.epic_id == epic.id, EpicSprint.sprint_id == row.id)
+            .returning(EpicSprint.joined_at)).scalar_one_or_none()
+        if joined_at is None:  # idempotent: not a member
+            dto = _epic_dto(epic)
+            db.session.commit()
+            return dto
+        iv = SM.interval(
+            entity_type=SM.ENTITY_EPIC, entity_pubid=str(epic.public_id),
+            entity_key=epic.key, sprint_key=row.key, sprint_pubid=row.public_id,
+            joined_at=joined_at, left_at=utcnow(), left_reason=SM.REMOVED,
+            to_sprint_key=None, entity_version=None, actor=SC.current_actor())
+        iv.pop("sprint_pubid")
+        db.session.add(SprintMembership(project_id=project.id, sprint_id=row.id, **iv))
+        return self._commit_epic_membership(project, epic)
+
+    def _commit_epic_membership(self, project: Project, epic: Epic) -> EpicDTO:
+        db.session.flush()
+        db.session.expire(epic, ["sprints"])
+        dto = _epic_dto(epic)
+        record_change(project.id, "epic", epic.public_id, "upsert",
+                      snapshot=epic_snapshot(dto))
+        db.session.commit()
+        return dto
 
     def update_epic(self, slug: str, key: str, patch: dict, *,
                     client_change_allowed: bool = True) -> EpicDTO:

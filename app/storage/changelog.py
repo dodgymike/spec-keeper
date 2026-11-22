@@ -90,6 +90,7 @@ def epic_snapshot(dto) -> dict:
         "section": dto.section,
         "position": dto.position,
         "client_id": dto.client_id,  # CLIENT-4: the override only
+        "sprints": list(getattr(dto, "sprints", None) or []),  # SPRINT-6
     }
 
 
