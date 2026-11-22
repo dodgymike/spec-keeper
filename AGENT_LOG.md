@@ -12534,6 +12534,15 @@ preflight required it; merge, not rebase). Code only: not merged, not deployed. 
 - **main merged again** (`40cce80`, main@109f344: SPRINT-1 advisories), merged, never rebased; clean, no overlap with
   the sprint/milestone code (an app-level after_request hook). The full suite is re-run on the merged tree; the
   result is in the task's completion note.
+- **Close-out (resumed runner after a reboot).** All four gates' APPROVE on `f6dc38d` (final SPRINT-4 code) confirmed
+  from this entry and the task notes; no CHANGES-REQUESTED left unverified. `main@aa41d3a` (the SPRINT-2/3 landing
+  merge) merged in as `7327306`, merged, never rebased: AGENT_LOG.md only (union reorder, no line lost). The app/tests
+  hunks since `f6dc38d` are byte-for-byte SPRINT-1's own diff (`109f344^1..109f344`), no conflict resolution, so no
+  gate re-run. Full suite on `7327306`, both backends (`TEST_BACKENDS=postgres,dynamodb`, own `spr3-pg` :55613
+  database `specserver_test_sprint4_full5_<pid>` created and dropped, `spr3-ddb` :8413 `-inMemory -sharedDb`, 3-hour
+  cap): **4605 passed, 375 skipped, 0 failed** (29m57s). Process note: the preflight cannot pass mid-merge (HEAD is
+  still the pre-merge commit), so the merge commit was gated on `MERGE_HEAD == main` + `scripts/redaction_guard.sh`,
+  and the full preflight then passed on `7327306`.
 
 ## 2026-11-22 — feature-runner (SPRINT lane): re-chain SPRINT-2/3 migrations onto main's head `o15modelprices`
 
