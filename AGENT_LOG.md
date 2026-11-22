@@ -12537,3 +12537,21 @@ preflight required it; merge, not rebase). Code only: not merged, not deployed. 
 - **Follow-ups filed / noted.** SPRINT-12 note (log key `advisory` vs `sprint_advisory`, `EpicOut.advisories`, the
   deferred code→route→schema guard test); 7ce15985 (audit `re.match` + `$` validators); e7505206 (triage a
   `completed_at` without timezone seen by the reviewer on Postgres).
+- **Gate round 3 on `f6dc38d` (final code): all four APPROVE**, each re-verifying the final edit. reviewer APPROVE
+  (P3: docs could also list `W/"3"`); security APPROVE (probes 174/174 both backends; weak tag bounded, never echoed);
+  data-reviewer APPROVE (P2: add a stale weak-tag 412 test); reliability-reviewer APPROVE (mutants: the Postgres
+  index-removal and DynamoDB scan-then-write mutants now fail the new deterministic tests; a GetItem-then-put guard
+  mutant is caught only by the racing test, 8/8; P3 nits N1 that mutant, N2 "whether your first call landed or not"
+  overstates (an unlanded first call just starts on retry), N3 the OpenAPI 412 descriptions still merge the two 412s).
+  P3/P2 nits left unfixed to avoid an unverified edit; recorded here and on the task.
+- **Tests.** Full suite on `f6dc38d`, both backends (`TEST_BACKENDS=postgres,dynamodb`, own `spr3-pg` :55613 database
+  `specserver_test_sprint4_full3_<pid>` created and dropped, `spr3-ddb` :8413 `-inMemory -sharedDb`, 3-hour cap):
+  **4563 passed, 375 skipped, 0 failed** (42m28s).
+- **Deploy note (reliability F6).** Until SPRINT-9 (close) ships, a started sprint cannot be undone and holds the
+  project's single active slot; deploy-coordinator should decide whether SPRINT-4 deploys alone.
+- **Follow-ups filed:** `d3ff2c8c` (storage paging), `bccf33f6` (NUL in all free text), `dd181bfb` (bounded
+  unknown-field 422 echo; one visible character in names), `d25e86e2` (DynamoDB BotoCoreError → 503),
+  `0a52ad6b` (Idempotency-Key on sprint/milestone create and start).
+- **main merged again** (`40cce80`, main@109f344: SPRINT-1 advisories), merged, never rebased; clean, no overlap with
+  the sprint/milestone code (an app-level after_request hook). The full suite is re-run on the merged tree; the
+  result is in the task's completion note.
