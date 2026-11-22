@@ -12469,3 +12469,26 @@ preflight required it; merge, not rebase). Code only: not merged, not deployed. 
 - `git diff f11d499 HEAD` touches only `ui/` and `AGENT_LOG.md`. On the first merged tree: tsc 0, vitest 745/745, build OK.
   The reviewer re-checked the merges: APPROVE.
 - The Python full suite for this tree is ACCESS-8's run on `f11d499` (this branch adds no Python): **4028 passed, 333 skipped, 0 failed**. main later moved to `e83930d` (BOARDUI-9, UI-only) and reached this branch through the ACCESS-8 branch; on that merged tree: tsc 0, vitest 796/796, build OK, headless under the production CSP 18/18 with zero violations.
+
+## 2026-11-22 — feature-runner (SPRINT lane): SPRINT-4 milestone and sprint HTTP routes (task 8f8ef113-9ddc-45bd-a982-c1a0c7366221)
+
+- **Branch** `agent/sprint-4-routes-8f8ef113`, worktree `/mnt/sdb4/claude-tmp/worktrees/sprint-4`, STACKED on
+  `agent/sprint-3-sprints-7a83b52d` @ `5302e21` (SPRINT-2 + SPRINT-3), with `main@277d295` merged in (`6467758`,
+  merged, never rebased). Land SPRINT-3 first. Code only. Nothing reserved (no migration, no storage change).
+- **Surface.** New blueprints `milestones` and `sprints` (`app/blueprints/milestones.py`, `app/blueprints/sprints.py`):
+  `GET|POST /projects/{slug}/milestones`, `GET|PATCH .../milestones/{key}`, `GET|POST .../sprints`,
+  `GET|PATCH .../sprints/{key}`, `POST .../sprints/{key}/start`, `POST .../sprints/{key}/cancel`. Schemas
+  `MilestoneIn/Patch/Out/Query`, `SprintIn/Patch/Out/Query` (unknown fields RAISE; keys via `key_ok` fullmatch; no
+  control characters in titles/names). Helpers `parsed_version_from_request` (If-Match → bounded canonical version, junk
+  → 412) and `verified_actor` (created_by_* from the verified token only). `SprintConflict` handler → 409 with a string
+  `code` plus its details (`active_sprint`). `?kind=` filter on the sprint list (current sprint =
+  `?state=active&kind=iteration`). `POST /sprints {"kind":"backlog"}` → 200, the backlog sprint (ensure). Permission
+  H-S8 A: `read` for GETs, `write` for every write, agents included; off the client allow-list. Both blueprints
+  classified non-money in `tests/test_money_isolation.py`.
+- **Implementer and test-engineer roles were done by this feature-runner itself** (justification: the change is a thin
+  HTTP skin over gated storage, and the independent value of the chain is in the gates, which were all spawned as
+  separate agents below).
+- **Consumer surface.** `AGENTS_API.md` → the pre-existing "Milestones — versioned, unlike epics" and "Sprints —
+  versioned, one active per project" subsections (headings lose "storage only; routes arrive with SPRINT-4"); under each
+  a new paragraph "**HTTP recipe (SPRINT-4).**" with curl lines, the 409 codes, the If-Match rule, paging, the current
+  sprint query and the retried-start/create guidance.
