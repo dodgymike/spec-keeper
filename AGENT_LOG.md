@@ -12648,3 +12648,27 @@ preflight required it; merge, not rebase). Code only: not merged, not deployed. 
   "**Opting a client in (PORTAL-3, H3).**" after the existing `portal_settings` bullet; the existing "The client
   portal (PORTAL-2)" route table gained the row "`GET /portal/projects/{slug}/billing` | PORTAL-3 (H3)." and the
   task row's `notes` now name `from_you`.
+
+## 2026-11-22 — Portal API lane resumed after a reboot: PORTAL-2 and PORTAL-3 re-gated and completed (feature-runner)
+
+- **State found.** `agent/portal-2-api` @ `32513bd` (PORTAL-2 `da72d3a` + merge of main@aa41d3a); `agent/portal-3-billing` @
+  `2ae5c78`, with an uncommitted data-reviewer round-2 P1-A fix in its worktree. The old `portal-2-wip` worktree was
+  compared file by file (3-way against its base `c5e595c`) with `da72d3a`: every change in it is in `da72d3a` (its one
+  differing doc row is an older wording of the `spec-clients` row), so nothing is missing and it was left untouched.
+- **PORTAL-2 gates.** All five (reviewer, security, data, reliability, architecture) approved `da72d3a` in round 3 per its
+  log entry, and the portal code files in the reviewed WIP tree are byte-identical to `da72d3a`. The only later change is
+  the `32513bd` merge resolution in `app/__init__.py` (advisories hook registered before the client-scope backstop); it
+  was verified sound by the PORTAL-3 reviewer, security and architecture gates below, which reviewed it explicitly.
+- **PORTAL-3.** Committed the P1-A fix as `3ea67e7` (Postgres charges the project's task count against the report budget,
+  as DynamoDB does). Re-ran all five gates concurrently on `3ea67e7` (round 1 verdicts were lost): reviewer APPROVE,
+  security APPROVE, data-reviewer APPROVE (P1-A re-verified and pinned), reliability-reviewer APPROVE (F1/F2 re-verified),
+  architecture-reviewer APPROVE (P1-3 re-verified). No P0/P1 open. No code changed after the gates.
+- **Alembic:** single head `s18clientaudit` (p12sprints → o10notevisibility → p14authorlabel → q16clientsince →
+  r17clientapprovals → s18clientaudit); migration numbers 16, 17, 18 confirmed on the server's reservation log.
+- **Tests:** full suite, both backends (Postgres 16 + DynamoDB Local -inMemory -sharedDb, own database and ports) on
+  `3ea67e7`: 4737 passed, 386 skipped, 0 failed in 48m44s. `main` had not moved (still `aa41d3a`), so no merge.
+- **Follow-ups filed (PORTAL epic):** P2 18b3aaaf (attach of an opted-in client exposes billing with no audit there;
+  needs a human H3 decision), f85121a6 (integer hours_hundredths before PORTAL-5), ca28e316, 359914e7, ebb4da15, 9ce338a2;
+  P3 bb6c423b, b3cc1335, fed5701c, a43621d2, e260cfdc, 83723a89, 29f4ab6c, 663c9a33.
+- **Consumer surface.** No new surface in this entry: the PORTAL-2 and PORTAL-3 entries above record the AGENTS_API.md
+  sections and lines; the one docs drift found (comment POST now also returns `from_you`) is follow-up 83723a89.
