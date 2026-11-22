@@ -640,9 +640,9 @@ def test_migration_round_trip(app, monkeypatch):
             fixture = sorted(db.session.execute(q).all())
         assert [r[1] for r in migrated] == [r[1] for r in fixture] and len(migrated) >= 7
         # The documented rollback (stamp, leave the schema) then roll forward.
-        command.stamp(cfg, "p12sprints")
+        command.stamp(cfg, "s18clientaudit")
         command.upgrade(cfg, "q19tasksprints")
-        command.downgrade(cfg, "p12sprints")
+        command.downgrade(cfg, "s18clientaudit")
         insp = sa.inspect(eng)
         assert "sprint_memberships" not in insp.get_table_names()
         assert "sprint_id" not in {c["name"] for c in insp.get_columns("tasks")}

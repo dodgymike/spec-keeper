@@ -1,7 +1,7 @@
 """Add task sprint assignment and sprint membership history (SPRINT-5, task c6cd407d)
 
 Revision ID: q19tasksprints
-Revises: p12sprints
+Revises: s18clientaudit
 Create Date: 2026-11-22
 
 Migration number reserved via the Spec Server (``POST /reservations``, namespace
@@ -16,18 +16,20 @@ pointer is a bare ``entity_pubid`` so history outlives the task or epic. The
 DynamoDB twin needs no DDL (``SPITEM#``/``SPHIST#`` items, existing GSI1).
 
 Additive and nullable: rollback is the previous image with these left in
-place; run ``alembic stamp p12sprints`` before rolling the Postgres server back.
+place; run ``alembic stamp s18clientaudit`` before rolling the Postgres server back.
 Rolling forward again needs no stamp: ``upgrade()`` skips what already exists
 (inspector guards), so ``alembic upgrade head`` at boot succeeds after that
 rollback.
-Chained onto ``main``'s single head at the time of writing (``p12sprints``).
+Chained onto ``s18clientaudit``, the single head once the portal stack
+(``p12sprints`` -> o10 -> p14 -> q16 -> r17 -> s18) lands on ``main`` first
+(coordinator, 2026-11-22); it was ``p12sprints`` before that re-chain.
 """
 from alembic import op
 import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
 
 revision = "q19tasksprints"
-down_revision = "p12sprints"
+down_revision = "s18clientaudit"
 branch_labels = None
 depends_on = None
 
