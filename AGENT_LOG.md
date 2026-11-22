@@ -12725,6 +12725,46 @@ preflight required it; merge, not rebase). Code only: not merged, not deployed. 
   The reviewer re-checked the merges: APPROVE.
 - The Python full suite for this tree is ACCESS-8's run on `f11d499` (this branch adds no Python): **4028 passed, 333 skipped, 0 failed**. main later moved to `e83930d` (BOARDUI-9, UI-only) and reached this branch through the ACCESS-8 branch; on that merged tree: tsc 0, vitest 796/796, build OK, headless under the production CSP 18/18 with zero violations.
 
+## 2026-11-22 — feature-runner (SPRINT lane): SPRINT-4 milestone and sprint HTTP routes (task 8f8ef113-9ddc-45bd-a982-c1a0c7366221)
+
+- **Branch** `agent/sprint-4-routes-8f8ef113`, worktree `/mnt/sdb4/claude-tmp/worktrees/sprint-4`, STACKED on
+  `agent/sprint-3-sprints-7a83b52d` @ `5302e21` (SPRINT-2 + SPRINT-3), with `main@277d295` merged in (`6467758`,
+  merged, never rebased). Land SPRINT-3 first. Code only. Nothing reserved (no migration, no storage change).
+- **Surface.** New blueprints `milestones` and `sprints` (`app/blueprints/milestones.py`, `app/blueprints/sprints.py`):
+  `GET|POST /projects/{slug}/milestones`, `GET|PATCH .../milestones/{key}`, `GET|POST .../sprints`,
+  `GET|PATCH .../sprints/{key}`, `POST .../sprints/{key}/start`, `POST .../sprints/{key}/cancel`. Schemas
+  `MilestoneIn/Patch/Out/Query`, `SprintIn/Patch/Out/Query` (unknown fields RAISE; keys via `key_ok` fullmatch; no
+  control characters in titles/names). Helpers `parsed_version_from_request` (If-Match → bounded canonical version, junk
+  → 412) and `verified_actor` (created_by_* from the verified token only). `SprintConflict` handler → 409 with a string
+  `code` plus its details (`active_sprint`). `?kind=` filter on the sprint list (current sprint =
+  `?state=active&kind=iteration`). `POST /sprints {"kind":"backlog"}` → 200, the backlog sprint (ensure). Permission
+  H-S8 A: `read` for GETs, `write` for every write, agents included; off the client allow-list. Both blueprints
+  classified non-money in `tests/test_money_isolation.py`.
+- **Implementer and test-engineer roles were done by this feature-runner itself** (justification: the change is a thin
+  HTTP skin over gated storage, and the independent value of the chain is in the gates, which were all spawned as
+  separate agents below).
+- **Consumer surface.** `AGENTS_API.md` → the pre-existing "Milestones — versioned, unlike epics" and "Sprints —
+  versioned, one active per project" subsections (headings lose "storage only; routes arrive with SPRINT-4"); under each
+  a new paragraph "**HTTP recipe (SPRINT-4).**" with curl lines, the 409 codes, the If-Match rule, paging, the current
+  sprint query and the retried-start/create guidance.
+- **Gate round 1 on `26f2589`.** reviewer APPROVE (5 P2s); data-reviewer CHANGES-REQUESTED (P1 parity: NUL or a lone
+  surrogate in milestone/sprint text was a Postgres 500 and a DynamoDB 201); security CHANGES-REQUESTED (the same P1;
+  P2 bidi/zero-width in names). Fix commit: `milestones.require_storable` in the shared storage rules (title,
+  description, name, goal → `InvalidInput` 422 on both adapters) plus schema validators; names/titles use the
+  folder-name character rule; `SprintActionIn` (start/cancel refuse any body field); ETag/404 OpenAPI declarations;
+  retry wording (always send If-Match; null `created_by_sub` without per-principal auth); `created_by_label` pinned.
+  Storage helper change → data-reviewer and reliability-reviewer re-verify.
+- **Gate round 2 on `e7dd834`.** reviewer APPROVE (P3s: base.py contract line, storage update_sprint test);
+  data-reviewer APPROVE (P2s: SprintActionIn is JSON-only, null body 422 undocumented, storage update tests);
+  reliability-reviewer (first pass, on `26f2589` + `e7dd834`) CHANGES-REQUESTED: F1 `created_by_sub` is per Cognito
+  user, shared by parallel agent instances, so a retried create must compare the fields it sent; F2 a compressing proxy
+  (Cloudflare) can weaken the ETag, and the strict parser 412'd `W/"v3"` forever; F3 start-retry rule should be by
+  outcome; F4 the racing tests pass against a check-then-write mutant; F5 BotoCoreError in `_send_txn` is a raw 500
+  (pre-existing, filed); F6 a start cannot be undone until SPRINT-9 (documented; deploy-gating). Fix commit: weak
+  `W/"v<n>"` accepted, malformed-If-Match 412 says "do not retry"; outcome-based retry docs; "compare every field you
+  sent"; "a start cannot be undone yet"; deterministic one-active tests (Postgres index refuses a direct second
+  active row; DynamoDB `SPACTIVE` item is what refuses); base.py contract bullet; storage update tests; JSON-only body
+  wording. Follow-ups filed: `d3ff2c8c` (paging in storage), `bccf33f6` (NUL in all free text).
 ## 2026-11-21 — feature-runner: SPRINT-1 generic `advisories` on write responses (task 0da523bd-9ca6-4f88-ab97-cdd3cf4b3195)
 
 - **Branch** `agent/sprint-1-advisories-0da523bd`, worktree `/mnt/sdb4/claude-tmp/worktrees/sprint-1`. Commits eb308a1
@@ -12752,6 +12792,33 @@ preflight required it; merge, not rebase). Code only: not merged, not deployed. 
 - **Follow-ups filed / noted.** SPRINT-12 note (log key `advisory` vs `sprint_advisory`, `EpicOut.advisories`, the
   deferred code→route→schema guard test); 7ce15985 (audit `re.match` + `$` validators); e7505206 (triage a
   `completed_at` without timezone seen by the reviewer on Postgres).
+- **Gate round 3 on `f6dc38d` (final code): all four APPROVE**, each re-verifying the final edit. reviewer APPROVE
+  (P3: docs could also list `W/"3"`); security APPROVE (probes 174/174 both backends; weak tag bounded, never echoed);
+  data-reviewer APPROVE (P2: add a stale weak-tag 412 test); reliability-reviewer APPROVE (mutants: the Postgres
+  index-removal and DynamoDB scan-then-write mutants now fail the new deterministic tests; a GetItem-then-put guard
+  mutant is caught only by the racing test, 8/8; P3 nits N1 that mutant, N2 "whether your first call landed or not"
+  overstates (an unlanded first call just starts on retry), N3 the OpenAPI 412 descriptions still merge the two 412s).
+  P3/P2 nits left unfixed to avoid an unverified edit; recorded here and on the task.
+- **Tests.** Full suite on `f6dc38d`, both backends (`TEST_BACKENDS=postgres,dynamodb`, own `spr3-pg` :55613 database
+  `specserver_test_sprint4_full3_<pid>` created and dropped, `spr3-ddb` :8413 `-inMemory -sharedDb`, 3-hour cap):
+  **4563 passed, 375 skipped, 0 failed** (42m28s).
+- **Deploy note (reliability F6).** Until SPRINT-9 (close) ships, a started sprint cannot be undone and holds the
+  project's single active slot; deploy-coordinator should decide whether SPRINT-4 deploys alone.
+- **Follow-ups filed:** `d3ff2c8c` (storage paging), `bccf33f6` (NUL in all free text), `dd181bfb` (bounded
+  unknown-field 422 echo; one visible character in names), `d25e86e2` (DynamoDB BotoCoreError → 503),
+  `0a52ad6b` (Idempotency-Key on sprint/milestone create and start).
+- **main merged again** (`40cce80`, main@109f344: SPRINT-1 advisories), merged, never rebased; clean, no overlap with
+  the sprint/milestone code (an app-level after_request hook). The full suite is re-run on the merged tree; the
+  result is in the task's completion note.
+- **Close-out (resumed runner after a reboot).** All four gates' APPROVE on `f6dc38d` (final SPRINT-4 code) confirmed
+  from this entry and the task notes; no CHANGES-REQUESTED left unverified. `main@aa41d3a` (the SPRINT-2/3 landing
+  merge) merged in as `7327306`, merged, never rebased: AGENT_LOG.md only (union reorder, no line lost). The app/tests
+  hunks since `f6dc38d` are byte-for-byte SPRINT-1's own diff (`109f344^1..109f344`), no conflict resolution, so no
+  gate re-run. Full suite on `7327306`, both backends (`TEST_BACKENDS=postgres,dynamodb`, own `spr3-pg` :55613
+  database `specserver_test_sprint4_full5_<pid>` created and dropped, `spr3-ddb` :8413 `-inMemory -sharedDb`, 3-hour
+  cap): **4605 passed, 375 skipped, 0 failed** (29m57s). Process note: the preflight cannot pass mid-merge (HEAD is
+  still the pre-merge commit), so the merge commit was gated on `MERGE_HEAD == main` + `scripts/redaction_guard.sh`,
+  and the full preflight then passed on `7327306`.
 
 ## 2026-11-22 — feature-runner (SPRINT lane): re-chain SPRINT-2/3 migrations onto main's head `o15modelprices`
 

@@ -115,6 +115,7 @@ def is_reserved(key) -> bool:
 def _name(v) -> str:
     if not isinstance(v, str) or not v.strip():
         raise InvalidInput("name is required and must be a non-empty string.")
+    MS.require_storable("name", v)
     if len(v) > NAME_MAX:
         raise InvalidInput(f"name must be at most {NAME_MAX} characters.")
     return v
@@ -125,6 +126,7 @@ def _goal(v):
         return None
     if not isinstance(v, str):
         raise InvalidInput("goal must be a string or null.")
+    MS.require_storable("goal", v)
     if len(v) > GOAL_MAX:
         raise InvalidInput(f"goal must be at most {GOAL_MAX} characters.")
     return v

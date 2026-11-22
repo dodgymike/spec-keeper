@@ -1474,6 +1474,49 @@ def expected_version_from_request() -> str | None:
     return if_match.strip().strip('"').lstrip("v")
 
 
+#: SPRINT-4: the shape of a version ``If-Match`` (``"v3"``, ``v3``, ``"3"`` or
+#: ``3``, optionally weak ``W/"v3"``) and its upper bound (a Postgres INTEGER
+#: column; DynamoDB stores a Number). The weak form is accepted because a proxy
+#: that compresses the body (Cloudflare does) may weaken the ETag it forwards; the
+#: tag is a version number, so weak and strong mean the same thing here.
+_IF_MATCH_VERSION_RE = re.compile(r'(?:W/)?"v?([0-9]{1,10})"|v?([0-9]{1,10})')
+_IF_MATCH_VERSION_MAX = 2**31 - 1
+
+
+def parsed_version_from_request() -> str | None:
+    """Parse ``If-Match`` into a canonical decimal version string, or ``None``
+    when the header is absent (milestones and sprints, SPRINT-4).
+
+    Stricter than :func:`expected_version_from_request`: the header must be one
+    version (``"v<n>"``, ``v<n>``, ``"<n>"``, ``<n>`` or a weak ``W/"v<n>"``, at
+    most 10 digits and at most 2**31-1). Anything else (a list, ``*``, junk) can
+    never match a stored version, so it is a 412 here, before storage sees it,
+    with a message that says not to retry the same header (a stale version's 412
+    says "Version conflict"). The header is never echoed back. Leading zeros are
+    normalised (``v03`` is 3)."""
+    raw = request.headers.get("If-Match")
+    if raw is None:
+        return None
+    m = _IF_MATCH_VERSION_RE.fullmatch(raw.strip())
+    digits = m and (m.group(1) or m.group(2))
+    if not digits or int(digits) > _IF_MATCH_VERSION_MAX:
+        abort(412, message='If-Match must be one version, e.g. If-Match: "v3". This '
+                           "header can never match: do not retry it; send the ETag "
+                           "of a fresh GET.")
+    return str(int(digits))
+
+
+def verified_actor() -> tuple[str | None, str | None]:
+    """``(sub, label)`` of the verified caller, for ``created_by_*`` stamps.
+
+    Read from the verified token only (``current_identity()``), never from a
+    request body or header: ``(None, None)`` when auth is off or in shared
+    ``API_KEYS`` mode, where there is no per-principal identity."""
+    identity = current_identity() or {}
+    sub, label = identity.get("sub"), identity.get("username")
+    return (str(sub) if sub else None), (str(label) if label else None)
+
+
 # --------------------------------------------------------------------------- #
 # List-truncation headers (GET .../tasks, GET .../events)
 # --------------------------------------------------------------------------- #

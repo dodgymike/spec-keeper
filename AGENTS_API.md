@@ -1307,12 +1307,10 @@ Projects and epics carry no `version`/ETag and ignore `If-Match` (never 412). `P
 
 **A project with audit-log entries needs a human with billing to delete it (c3cd9384, decided 2026-11-20).** A project's audit log is its money history (decision H6: every rate change and time-entry edit is recorded), and deleting the project erases it on both backends. So when the project has at least one audit entry, `DELETE /projects/{slug}` additionally requires the caller to hold **billing on that project** as a **human**: a `spec-humans` token whose membership of the project has role `manager` or `billing: true` and whose role and groups grant write (the same test as every other money write, see "Project membership roles and the billing permission"). Everyone else who passes the admin gate, including admin agents (even with a billing membership: agents never hold billing) and global or project admins without billing, gets **403** `{"code":403,"status":"Forbidden","message":"This project has audit-log entries. Deleting it erases them, which needs a human caller (spec-humans) with billing on this project."}` and nothing is deleted. Do not retry a 403: the repeat-until-204-or-404 rule above is for 5xx only. A project without audit entries is deleted exactly as before. In `API_KEYS` mode nobody holds billing, so a project with audit entries cannot be deleted through the API; in the open local mode it can. On DynamoDB, an audited write (a rate change, a time-entry edit) cannot land once a DELETE has started: it gets 404 like every other write (see above), so it cannot stop the DELETE part-way. If one committed just before the DELETE marked the project, the DELETE refuses with the same 403 before deleting anything, and the project takes writes again. Memberships are still deleted last, after a final audit re-check, so if an audit entry ever does turn up part-way, the DELETE stops with the 403 and the project, its memberships and all its audit entries remain. Some other contents such as tasks may be gone, the project takes no writes, and only a human with billing can finish the delete. If nobody holds billing on the project any more, a billing grantor (`BILLING_GRANTOR_SUBS`) must grant it first. On Postgres the delete is atomic; if it is blocked by concurrent writes (a deadlock or a lock wait over 5 s) it answers a retry-safe 503 with nothing deleted, so repeat it.
 
-### Milestones — versioned, unlike epics (storage only; routes arrive with SPRINT-4)
+### Milestones — versioned, unlike epics
 
 A **milestone** is a per-project target that sprints aim at ("Client X brand refresh v1"; `SPRINTS_DEEPDIVE.md`
-§4.1). It is stored on both backends since SPRINT-2, but has **no HTTP route yet**: `/projects/{slug}/milestones`
-lands with SPRINT-4, so nothing below is callable over the API today. What is already fixed, and what the routes will
-expose:
+§4.1). Stored on both backends since SPRINT-2; routes since SPRINT-4.
 
 - Fields: `public_id`, `key`, `title`, `description` (or null), `due_date` (`YYYY-MM-DD` or null; informational, nothing
   flips on it), `state` (`open` | `closed`, default `open`), `version`, `created_at`, `updated_at`, `created_by_sub`,
@@ -1323,15 +1321,40 @@ expose:
 - **Unlike epics, milestones carry `version` and honour `If-Match`:** every update bumps `version` (even an empty one),
   and a stale `If-Match` is **412** with nothing written; of several concurrent updates sending the same `If-Match`
   exactly one wins. Without `If-Match` an update never 412s (on DynamoDB it can 503 after its retries; nothing written).
-- A **412 or 409 right after a timeout or 5xx may be your own write** that landed: re-read (and compare
-  `created_by_sub`) before retrying.
+- A **412 or 409 right after a timeout or 5xx may be your own write** that landed: re-read and compare the fields
+  you sent before retrying (`created_by_sub` names a Cognito user, which parallel agent instances share).
 - No delete: close it (`state: closed`). A project delete removes its milestones.
 - Not yet in `GET .../changes`, export/import or `copy_backend` (SPRINT-15).
 
-### Sprints — versioned, one active per project (storage only; routes arrive with SPRINT-4)
+**HTTP recipe (SPRINT-4).** Reads need `read` on the project; every write needs `write` (decision H-S8 A: agents in
+`spec-writers` plan milestones and sprints too). A client token gets 404 (off the client allow-list).
+
+```bash
+API=https://api.spec.elasticninja.com/api/v1/projects/$SLUG
+curl -s -X POST "$API/milestones" -H "$AUTH" -H 'Content-Type: application/json' \
+  -d '{"key":"v1","title":"Spec Server 1.0","due_date":"2027-03-31"}'      # 201, ETag: "v1"
+curl -s "$API/milestones?state=open&limit=200" -H "$AUTH"                   # paged list, by key
+curl -s -i "$API/milestones/v1" -H "$AUTH"                                  # one, with ETag
+curl -s -X PATCH "$API/milestones/v1" -H "$AUTH" -H 'If-Match: "v1"' \
+  -H 'Content-Type: application/json' -d '{"state":"closed"}'               # 200, ETag: "v2"
+```
+
+- `POST /milestones` takes `key`, `title` (required, no control characters, at most 500), `description`, `due_date`,
+  `state`. `PATCH /milestones/{key}` takes any of `title`, `description`, `due_date`, `state`. **Any other body field is
+  422**, including `created_by_sub`/`created_by_label`: the creator is always your verified token.
+- `If-Match` must be one version: `"v3"`, `v3`, `"3"`, `3`, or the weak `W/"v3"` a compressing proxy may hand you.
+  Anything else (`*`, a list, more than 10 digits) is **412** `If-Match must be one version, ...` with nothing
+  written: **do not retry that header**, it can never match. A stale version is a different 412, `Version conflict:
+  ...`: re-GET and retry. Send the `ETag` of an item response, or `"v<version>"` from its body.
+- `PATCH` to `state: closed` while a planned, active or closing sprint targets the milestone is **409**
+  `{"code": "milestone_has_open_sprints", ...}` (a string `code`, like `lock_held`). Cancel or close the sprint first.
+- `GET /milestones` is paged like `GET /tasks`: `limit` 1-1000 (default 200), `offset`; headers `X-Total-Count`,
+  `X-Has-More` and, when more remain, `Link: rel="next"`. Follow `Link` until `X-Has-More` is `false`.
+
+### Sprints — versioned, one active per project
 
 A **sprint** is a per-project iteration (`SPRINTS_DEEPDIVE.md` §4.2–§4.3, decisions H-S4/H-S5 accepted 2026-11-21).
-Stored on both backends since SPRINT-3; **no HTTP route yet** (SPRINT-4). What is fixed:
+Stored on both backends since SPRINT-3; routes since SPRINT-4. What is fixed:
 
 - Fields: `public_id`, `key` (same shape as a milestone key, immutable), `name`, `goal` (or null), `start_date`,
   `end_date`, `state`, `kind`, `milestone` (the target milestone's key), `carry_over_to`, `closed_at`, `version`,
@@ -1351,6 +1374,48 @@ Stored on both backends since SPRINT-3; **no HTTP route yet** (SPRINT-4). What i
   (**409** `milestone_has_open_sprints`); both checks are atomic with the write.
 - Like milestones: `version` + `If-Match` (412), resolution by `key` then `public_id`, no delete (cancel it), removed
   with the project, not yet in the change feed or export (SPRINT-15).
+
+**HTTP recipe (SPRINT-4).** Same permissions, `If-Match` rule, unknown-field 422 and paging as milestones above. Close,
+items, progress and history are later tasks (SPRINT-7 to SPRINT-10).
+
+```bash
+curl -s -X POST "$API/sprints" -H "$AUTH" -H 'Content-Type: application/json' \
+  -d '{"key":"S12","name":"Sprint 12","milestone":"v1","start_date":"2027-01-04","end_date":"2027-01-15"}'
+                                                                            # 201 planned, ETag: "v1"
+curl -s -X POST "$API/sprints/S12/start" -H "$AUTH" -H 'If-Match: "v1"'    # 200 active, ETag: "v2"
+curl -s "$API/sprints?state=active&kind=iteration" -H "$AUTH"               # the current sprint ([] if none)
+curl -s -X POST "$API/sprints" -H "$AUTH" -H 'Content-Type: application/json' \
+  -d '{"kind":"backlog"}'                                                   # 200, the backlog sprint
+```
+
+- `POST /sprints` with `kind` omitted (or `iteration`) needs `key`, `name` (no control characters, at most 200),
+  `milestone`, `start_date`, `end_date`; `goal` is optional. **404** `Milestone not found.` for an unknown milestone,
+  **409** `{"code": "milestone_closed"}` for a closed one, **409** `{"code": 409, "message": "Sprint 'S12' already
+  exists."}` for a duplicate key, **422** for `backlog` as a key. `{"kind": "backlog"}` alone (any other field is 422)
+  returns the project's backlog sprint with **200**, creating it on first use; every call returns the same one.
+- `PATCH /sprints/{key}` takes `name`, `goal`, `start_date`, `end_date`, `milestone`; `key`, `kind`, `state` and anything
+  else are 422. State changes only through `POST /sprints/{key}/start` and `POST /sprints/{key}/cancel` (no body; send
+  `If-Match`).
+- Every sprint 409 carries a **string** `code`: `sprint_active_exists` (with `active_sprint`, the active sprint's key),
+  `sprint_not_planned`, `sprint_not_open`, `sprint_is_backlog`, `milestone_closed`. A duplicate key is the plain
+  numeric-`code` 409.
+- `GET /sprints` is paged (as above) and filters on `state`, `kind` and `milestone`; order is the backlog first, then
+  `start_date`, then key. **The current sprint is `?state=active&kind=iteration`**: `?state=active` alone also returns
+  the backlog sprint, which is always active.
+- **Retrying a start (or a create) after a timeout or 5xx.** Your first call may have landed. **Always send `If-Match`
+  on start and cancel**: without it a retried start answers **409** `sprint_not_planned` whether your first call landed
+  or not. With it, a retry answers **412**. Then `GET /sprints/{key}` and decide by the OUTCOME, not by who did it
+  (there is no `started_by`): `state: "active"` means the start you wanted is done, so carry on (even if `version` is
+  higher: someone may have renamed it since); `state: "planned"` at a higher version means someone changed it, so
+  re-read and decide; `state: "cancelled"` means stop; **409** `sprint_active_exists` naming a different sprint is a
+  real loss. For a retried create that answers 409, GET the key and **compare every field you sent** (name,
+  milestone, dates, goal): `created_by_sub` identifies a Cognito user, not an agent instance, and parallel instances of
+  one role share a user (in open local or `API_KEYS` mode it is null).
+- **A start cannot be undone yet.** Cancel works only on a planned sprint, and close arrives with SPRINT-9, so until
+  then an active sprint holds the project's single active slot for good. Start deliberately, with `If-Match`.
+- Text fields refuse NUL and lone surrogates (422, on both backends); `title` and `name` also refuse control,
+  bidi-override, zero-width and line-separator characters. `start` and `cancel` take no body: an absent body or `{}` is fine,
+  any JSON field (such as `version`) or a JSON `null` is 422, and a non-JSON body is ignored. Use `If-Match`.
 
 ### Per-user project folders (`/me/project-folders`) — `If-Match` is REQUIRED here
 

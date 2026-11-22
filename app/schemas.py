@@ -720,6 +720,172 @@ class EpicPatch(Schema):
 
 
 # --------------------------------------------------------------------------- #
+# Milestones and sprints (SPRINT-4; SPRINTS_DEEPDIVE.md §4.1, §4.2, §5.1)
+# The field rules live in app/storage/milestones.py and app/storage/sprints.py,
+# which both adapters also apply. These schemas restate the bounds so OpenAPI
+# shows them and a bad body is a 422 before storage sees it. Unknown fields keep
+# marshmallow's default RAISE (422). Keys are checked with ``key_ok`` (a
+# fullmatch), never ``validate.Regexp``: that uses ``re.match``, and ``$`` also
+# matches before a final newline.
+# --------------------------------------------------------------------------- #
+from .storage import milestones as _MS  # noqa: E402
+from .storage import sprints as _SP  # noqa: E402
+
+_PLAN_KEY_DOC = ("1-64 characters: letters, digits, '.', '_' or '-', starting with a "
+                 "letter or digit. Unique per project, immutable.")
+
+
+def _plan_key(value):
+    if not _MS.key_ok(value):
+        raise ValidationError(_MS.KEY_MESSAGE)
+
+
+def _no_control_chars(value):
+    """Names and titles: the folder-name character rule (no control, surrogate,
+    private-use, line/paragraph-separator or format characters such as bidi
+    overrides and zero-width spaces; ZWJ and emoji tag characters allowed), so a
+    name shown in the dashboard cannot be reversed or look blank."""
+    _storable_text(value)
+    if not all(_folder_name_char_ok(ch) for ch in value):
+        raise ValidationError("Must not contain control, bidi-override or zero-width "
+                              "characters (tabs and newlines included).")
+
+
+def _storable_text(value):
+    """NUL and lone surrogates: Postgres cannot store them, DynamoDB would, so
+    both are refused (the same rule as storage ``milestones.require_storable``)."""
+    if "\x00" in value or any(unicodedata.category(ch) == "Cs" for ch in value):
+        raise ValidationError("Must not contain NUL or lone surrogate characters.")
+
+
+def _page_limit():
+    return fields.Int(load_default=200, validate=validate.Range(min=1, max=1000), metadata={
+        "description": "Page size, 1-1000 (default 200). Follow `Link` until `X-Has-More` "
+                       "is false."})
+
+
+def _page_offset():
+    return fields.Int(load_default=0, validate=validate.Range(min=0))
+
+
+class MilestoneIn(Schema):
+    key = fields.Str(required=True, validate=_plan_key, metadata={"description": _PLAN_KEY_DOC})
+    title = fields.Str(required=True, validate=[
+        validate.Length(min=1, max=_MS.TITLE_MAX), _no_control_chars])
+    description = fields.Str(allow_none=True, validate=[
+        _storable_text, validate.Length(max=_MS.DESCRIPTION_MAX)])
+    due_date = fields.Date(allow_none=True, metadata={
+        "description": "YYYY-MM-DD; informational, nothing changes on it."})
+    state = fields.Str(validate=validate.OneOf(_MS.STATES), metadata={
+        "description": "Default `open`."})
+
+
+class MilestonePatch(Schema):
+    title = fields.Str(validate=[validate.Length(min=1, max=_MS.TITLE_MAX), _no_control_chars])
+    description = fields.Str(allow_none=True, validate=[
+        _storable_text, validate.Length(max=_MS.DESCRIPTION_MAX)])
+    due_date = fields.Date(allow_none=True)
+    state = fields.Str(validate=validate.OneOf(_MS.STATES), metadata={
+        "description": "`closed` is refused with 409 `milestone_has_open_sprints` while a "
+                       "planned, active or closing sprint targets the milestone."})
+
+
+class MilestoneOut(Schema):
+    public_id = fields.Str()
+    key = fields.Str()
+    title = fields.Str()
+    description = fields.Str(allow_none=True)
+    due_date = fields.Date(allow_none=True)
+    state = fields.Str()
+    version = fields.Int()
+    created_at = fields.DateTime()
+    updated_at = fields.DateTime()
+    created_by_sub = fields.Str(allow_none=True, metadata={
+        "description": "The verified creator; null in open local or API-key mode."})
+    created_by_label = fields.Str(allow_none=True)
+
+
+class MilestoneQuery(Schema):
+    state = fields.Str(validate=validate.OneOf(_MS.STATES))
+    limit = _page_limit()
+    offset = _page_offset()
+
+
+_SPRINT_ITERATION_REQUIRED = ("key", "name", "start_date", "end_date", "milestone")
+
+
+class SprintIn(Schema):
+    """An iteration (``kind`` omitted or ``iteration``): ``key``, ``name``,
+    ``start_date``, ``end_date`` and ``milestone`` required. ``{"kind":
+    "backlog"}`` alone returns the project's backlog sprint, creating it on first
+    use."""
+    kind = fields.Str(load_default=_SP.KIND_ITERATION, validate=validate.OneOf(_SP.KINDS))
+    key = fields.Str(validate=_plan_key, metadata={
+        "description": _PLAN_KEY_DOC + " `backlog` (any case) is reserved."})
+    name = fields.Str(validate=[validate.Length(min=1, max=_SP.NAME_MAX), _no_control_chars])
+    goal = fields.Str(allow_none=True, validate=[_storable_text, validate.Length(max=_SP.GOAL_MAX)])
+    start_date = fields.Date(metadata={"description": "YYYY-MM-DD; planning data only."})
+    end_date = fields.Date(metadata={"description": "YYYY-MM-DD, not before start_date."})
+    milestone = fields.Str(validate=_plan_key, metadata={
+        "description": "Key of an OPEN milestone of this project."})
+
+    @validates_schema
+    def _by_kind(self, data, **kwargs):
+        if data.get("kind") == _SP.KIND_BACKLOG:
+            if set(data) - {"kind"}:
+                raise ValidationError("A backlog sprint takes no other fields.", "kind")
+            return
+        missing = [f for f in _SPRINT_ITERATION_REQUIRED if f not in data]
+        if missing:
+            raise ValidationError({f: ["Missing data for required field."] for f in missing})
+
+
+class SprintPatch(Schema):
+    name = fields.Str(validate=[validate.Length(min=1, max=_SP.NAME_MAX), _no_control_chars])
+    goal = fields.Str(allow_none=True, validate=[_storable_text, validate.Length(max=_SP.GOAL_MAX)])
+    start_date = fields.Date(metadata={"description": "Only while planned or active."})
+    end_date = fields.Date(metadata={"description": "Only while planned or active."})
+    milestone = fields.Str(validate=_plan_key, metadata={
+        "description": "Only while planned; an OPEN milestone."})
+
+
+class SprintOut(Schema):
+    public_id = fields.Str()
+    key = fields.Str()
+    name = fields.Str()
+    goal = fields.Str(allow_none=True)
+    start_date = fields.Date(allow_none=True)
+    end_date = fields.Date(allow_none=True)
+    state = fields.Str(metadata={"description": "planned, active, closing, closed or cancelled."})
+    kind = fields.Str(metadata={"description": "iteration or backlog."})
+    milestone = fields.Str(attribute="milestone_key", allow_none=True)
+    carry_over_to = fields.Str(allow_none=True)
+    closed_at = fields.DateTime(allow_none=True)
+    version = fields.Int()
+    created_at = fields.DateTime()
+    updated_at = fields.DateTime()
+    created_by_sub = fields.Str(allow_none=True)
+    created_by_label = fields.Str(allow_none=True)
+
+
+class SprintActionIn(Schema):
+    """Start and cancel take no body. An absent body or ``{}`` is fine; any JSON
+    field (or a JSON ``null``) is a 422, so a JSON ``version`` is never mistaken
+    for an If-Match. A non-JSON body is not parsed at all (ignored)."""
+
+
+class SprintQuery(Schema):
+    state = fields.Str(validate=validate.OneOf(_SP.STATES), metadata={
+        "description": "`active` also matches the backlog sprint; add `kind=iteration` "
+                       "for the current sprint."})
+    kind = fields.Str(validate=validate.OneOf(_SP.KINDS))
+    milestone = fields.Str(validate=_plan_key, metadata={
+        "description": "Only sprints targeting this milestone key."})
+    limit = _page_limit()
+    offset = _page_offset()
+
+
+# --------------------------------------------------------------------------- #
 # Tasks
 # --------------------------------------------------------------------------- #
 class CommitRefOut(Schema):

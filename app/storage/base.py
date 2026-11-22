@@ -1117,6 +1117,9 @@ class StorageBackend(Protocol):
     #   ``milestone_has_open_sprints`` while a planned/active/closing sprint
     #   targets it, atomically with a concurrent sprint create or retarget.
     # * Project delete takes its sprints (Postgres CASCADE; DynamoDB sweep).
+    # * Free text (milestone ``title``/``description``, sprint ``name``/``goal``)
+    #   refuses NUL and lone surrogates with ``InvalidInput`` on both backends
+    #   (``milestones.require_storable``): Postgres cannot store them (SPRINT-4).
     def create_sprint(self, slug: str, data: dict, *, actor_sub: str | None = None,
                       actor_label: str | None = None) -> SprintDTO: ...
     def ensure_backlog_sprint(self, slug: str, *, actor_sub: str | None = None,
