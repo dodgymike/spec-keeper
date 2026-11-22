@@ -4400,10 +4400,7 @@ class DynamoBackend:
             if sprint_mode != SM.FILTER_NONE:
                 pid = meta["public_id"]
                 if sprint_mode == SM.FILTER_ACTIVE:
-                    act = [it for it in self._sprint_items(slug, pid)
-                           if it.get("kind") == SP.KIND_ITERATION
-                           and it.get("state") in SP.ACTIVE_SLOT_STATES]
-                    sprint_key = act[0]["key"] if act else None
+                    sprint_key = self._active_sprint_key(slug, pid)
                 else:
                     sprint_key = self._sprint_item(slug, pid, sprint_mode)["key"]
 
@@ -4460,6 +4457,15 @@ class DynamoBackend:
                     return False
             return True
 
+        if sprint_key is not None:
+            # Reliability F2: drift (L7) is invisible to this pointer read in one
+            # direction; log what it CAN see, a pointer whose task is gone or
+            # has moved, so a reconcile (SPRINT-15) is prompted.
+            stale = sum(1 for r in rows if r.get("sprint_key") != sprint_key)
+            if stale:
+                _log.warning("%s", json.dumps({"sprint_event": "pointer_drift",
+                                               "project": slug, "sprint": sprint_key,
+                                               "stale_pointers": stale}))
         rows = [r for r in rows if keep(r)]
         eff = None
         if "client" in flt or client_scope is not None:
@@ -4481,6 +4487,45 @@ class DynamoBackend:
         return rows, eff
 
     _SPRINT_BATCH_ATTEMPTS = 6
+    #: Total back-off one sprint read may spend on throttled BatchGetItem keys
+    #: before a retry-safe 503, so it never outlives the 29 s API Gateway limit
+    #: (security P3-1).
+    _SPRINT_BATCH_SLEEP_BUDGET_S = 3.0
+
+    def _active_sprint_key(self, slug: str, pid: str) -> str | None:
+        """The project's active-or-closing iteration (H-S4): ONE strong GetItem
+        of the ``SPACTIVE`` guard (O(1), performance/data P2), which holds the
+        sprint's key while it is active or closing. A guard of another project
+        incarnation is ignored, as ``start_sprint`` ignores it."""
+        g = self._get(K.pk(slug), K.sprint_active_sk(), consistent=True)
+        if not g or g.get("project_public_id") != pid:
+            return None
+        return g.get("sprint_key")
+
+    def list_sprint_epics(self, slug: str, ref: str) -> list[EpicDTO]:
+        """SPRINT-8: the epics in sprint ``ref`` now (``parse_filter``: a key or
+        public_id, ``none`` = in no sprint, ``active`` = the active iteration's,
+        empty when none). A STRONG read of the project's epics (data-reviewer
+        P1: the plain epic list is eventually consistent, the sprint views are
+        not), filtered on the epic's ``sprint_keys``; ``list_epics`` order."""
+        meta = self._project_item(slug)
+        pid = meta["public_id"]
+        mode = SM.parse_filter(ref)
+        key = None
+        if mode == SM.FILTER_ACTIVE:
+            key = self._active_sprint_key(slug, pid)
+            if key is None:
+                return []
+        elif mode != SM.FILTER_NONE:
+            key = self._sprint_item(slug, pid, mode)["key"]
+        rows = self._query(
+            KeyConditionExpression=Key("PK").eq(K.pk(slug)) & Key("SK").begins_with("EPIC#"),
+            FilterExpression=Attr("type").eq("epic"), ConsistentRead=True)
+        rows.sort(key=lambda r: (_pyify(r.get("position", 1000.0)), r["key"]))
+        keep = [r for r in rows
+                if (key in (r.get(EPIC_SPRINTS_ATTR) or ()) if key is not None
+                    else not r.get(EPIC_SPRINTS_ATTR))]
+        return [self._epic_dto(r, meta) for r in keep]
 
     def _sprint_task_items(self, slug: str, pid: str, sprint_key: str, budget=None) -> list:
         """The task items of one sprint (SPRINT-8): its ``SPITEM#<S>#T#``
@@ -4496,11 +4541,16 @@ class DynamoBackend:
         keys = [{"PK": K.pk(slug), "SK": K.task_sk(p["entity_pubid"])}
                 for p in ptrs if p.get("project_public_id") == pid and p.get("entity_pubid")]
         found = []
+        slept = 0.0
         for i in range(0, len(keys), 100):
             pending = keys[i:i + 100]
             for attempt in range(self._SPRINT_BATCH_ATTEMPTS):
                 if attempt:
-                    time.sleep(random.uniform(0, min(1.0, 0.05 * 2 ** attempt)))
+                    pause = random.uniform(0, min(1.0, 0.05 * 2 ** attempt))
+                    if slept + pause > self._SPRINT_BATCH_SLEEP_BUDGET_S:
+                        raise BackendUnavailable("Sprint task reads were throttled; retry.")
+                    time.sleep(pause)
+                    slept += pause
                 try:
                     resp = self._resource.batch_get_item(RequestItems={
                         self.table_name: {"Keys": pending, "ConsistentRead": True}})

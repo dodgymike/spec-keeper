@@ -193,16 +193,18 @@ class SprintItems(MethodView):
         task-list projection (no notes/commits) and takes ``status``;
         ``kind=epic`` returns epic rows. Strongly consistent on both backends
         (DynamoDB reads the sprint's base-table pointers, then batch-gets the
-        task items). Past members: ``GET .../sprints/{key}/history``."""
+        task items, and reads the epics with a consistent read). Past members:
+        ``GET .../sprints/{key}/history``."""
         require_project_perm(slug, "read")
-        sprint_key = current_app.storage.get_sprint(slug, key).key
+        # The resolved public_id, never the key: a legacy sprint keyed `none` or
+        # `active` must not turn into the filter keyword (data-reviewer P2-1).
+        sprint_id = current_app.storage.get_sprint(slug, key).public_id
         if flt["kind"] == "epic":
-            epics = [e for e in current_app.storage.list_epics(slug)
-                     if sprint_key in e.sprints]
+            epics = current_app.storage.list_sprint_epics(slug, sprint_id)
             offset, limit = flt["offset"], flt["limit"]
             return list_page_response(EpicOut(many=True), epics[offset:offset + limit + 1],
                                       flt, total=len(epics))
-        q = {"sprint": sprint_key, "offset": flt["offset"], "limit": flt["limit"] + 1}
+        q = {"sprint": sprint_id, "offset": flt["offset"], "limit": flt["limit"] + 1}
         if flt.get("status"):
             q["status"] = flt["status"]
         page = current_app.storage.list_tasks_page(slug, q)

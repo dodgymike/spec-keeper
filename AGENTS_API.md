@@ -1488,8 +1488,8 @@ Stored on both backends since SPRINT-3; routes since SPRINT-4. What is fixed:
 - Like milestones: `version` + `If-Match` (412), resolution by `key` then `public_id`, no delete (cancel it), removed
   with the project, not yet in the change feed or export (SPRINT-15).
 
-**HTTP recipe (SPRINT-4).** Same permissions, `If-Match` rule, unknown-field 422 and paging as milestones above. Close,
-items, progress and history are later tasks (SPRINT-7 to SPRINT-10).
+**HTTP recipe (SPRINT-4).** Same permissions, `If-Match` rule, unknown-field 422 and paging as milestones above.
+History (SPRINT-7) and items (SPRINT-8) are below; close and progress are later tasks (SPRINT-9, SPRINT-10).
 
 ```bash
 curl -s -X POST "$API/sprints" -H "$AUTH" -H 'Content-Type: application/json' \
@@ -1551,7 +1551,7 @@ curl -s -X PATCH "$API/tasks/<id>" -H "$AUTH" -H 'If-Match: "v1"' -H 'Content-Ty
   closed, so a client that sends the whole form back is safe. Leaving a sprint is always allowed.
 - Each move appends one closed interval to the task's **sprint history** (which sprint, when it joined and left, why:
   `moved`, `removed` or `deleted`, and the version before the move), atomically with the move. Deleting a task closes
-  its interval as `deleted`. History is append-only; the read endpoint arrives with SPRINT-7.
+  its interval as `deleted`. History is append-only; read it with "Read sprint history (SPRINT-7)" below.
 - `claim-next`, `renew`, `release`, `complete`, `/status` and imports never change a task's sprint.
 
 **Put an epic in sprints (SPRINT-6).** An epic may be in SEVERAL sprints at once (it normally spans iterations;
@@ -1618,8 +1618,12 @@ curl -s "$API/sprints/S12/items?kind=epic" -H "$AUTH"       # S12's epics
 - `GET /sprints/{key}/items` returns the sprint's CURRENT members, paged like the task list: `kind=task` (default,
   takes `status`) gives task-list rows (no `notes`/`commits`), in task-list order; `kind=epic` gives epic rows.
   `status` with `kind=epic` is **422**; an unknown sprint is **404**.
-- Strongly consistent on both backends: on DynamoDB a sprint filter reads the sprint's pointer items with a consistent
-  read and fetches only those tasks, never the whole task list. `?sprint=` is not available to client (portal) callers.
+- `?sprint=` on `GET /epics` takes the same values (`none` = epics in no sprint).
+- A sprint key, `backlog` or `active` filter, `GET /sprints/{key}/items` and `GET /epics?sprint=` are strongly
+  consistent on both backends (on DynamoDB the task filter reads the sprint's pointer items and fetches only those
+  tasks, never the whole task list). `?sprint=none` on the task list, like the unfiltered list, is eventually
+  consistent on DynamoDB. `?sprint=` is not available to client (portal) callers: **422**. `active` is resolved once
+  per request: a sprint closing during the read can give a page of its members or an empty page.
 
 ### Per-user project folders (`/me/project-folders`) — `If-Match` is REQUIRED here
 

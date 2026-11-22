@@ -155,6 +155,98 @@ def test_dynamo_sprint_filter_never_reads_the_task_collection(app, client, board
     assert any("SPITEM#S1#T#" in s for s in seen), seen
 
 
-def test_client_cannot_filter_on_sprint():
+def test_client_cannot_filter_on_sprint(app):
+    from werkzeug.exceptions import HTTPException
+
     from app import helpers
     assert "sprint" in helpers.CLIENT_DENIED_TASK_FILTERS
+    with app.test_request_context():
+        with pytest.raises(HTTPException) as ei:
+            helpers.reject_client_task_filters("11111111-1111-4111-8111-111111111111",
+                                               {"sprint": "S1"})
+    assert ei.value.code == 422
+    assert not any(ep.startswith("sprints.") for ep, _m in helpers.CLIENT_ALLOWED_ENDPOINTS)
+
+
+# --------------------------------------------------------------------------- #
+# gate fixes
+# --------------------------------------------------------------------------- #
+def test_epic_filters_are_read_after_write_and_take_keywords(app, client, board):
+    """data-reviewer P1/P2-3: strongly consistent on both; `none`/`active` as
+    on the task list."""
+    client.post(f"{API}/epics", json={"key": "E1", "title": "e1"})
+    client.post(f"{API}/epics", json={"key": "E2", "title": "e2"})
+    assert client.post(f"{API}/epics/E1/sprints", json={"sprint": "S1"}).status_code == 200
+    keys = lambda r: [e["key"] for e in r.get_json()]
+    assert keys(client.get(f"{API}/sprints/S1/items?kind=epic")) == ["E1"]
+    assert keys(client.get(f"{API}/epics?sprint=S1")) == ["E1"]
+    assert keys(client.get(f"{API}/epics?sprint=none")) == ["E2"]
+    assert keys(client.get(f"{API}/epics?sprint=active")) == []
+    _call(app, "start_sprint", SLUG, "S1")
+    assert keys(client.get(f"{API}/epics?sprint=active")) == ["E1"]
+
+
+def test_legacy_keyword_keyed_sprint_lists_its_own_items(app, client, project, monkeypatch):
+    """data-reviewer P2-1 / reliability F1: /items resolves by public_id, so a
+    sprint keyed `none` (created before the keys were reserved) is not read as
+    the keyword."""
+    from app.storage import sprints as SPmod
+    monkeypatch.setattr(SPmod, "RESERVED_KEYS", ("backlog",))
+    _plan(app, "none")
+    client.post(f"{API}/tasks", json={"title": "member", "sprint": _call(
+        app, "get_sprint", SLUG, "none").public_id})
+    client.post(f"{API}/tasks", json={"title": "loose"})
+    assert _titles(client.get(f"{API}/sprints/none/items")) == ["member"]
+
+
+def test_another_projects_sprint_is_404(app, client, board):
+    assert client.post("/api/v1/projects", json={"slug": "other", "name": "o"}).status_code == 201
+    _call(app, "create_milestone", "other", {"key": "MB", "title": "MB"})
+    b = _call(app, "create_sprint", "other", {
+        "key": "SB", "name": "SB", "start_date": "2027-01-04", "end_date": "2027-01-15",
+        "milestone": "MB"})
+    for ref in ("SB", b.public_id):
+        assert client.get(f"{API}/tasks?sprint={ref}").status_code == 404
+        assert client.get(f"{API}/epics?sprint={ref}").status_code == 404
+        assert client.get(f"{API}/sprints/{ref}/items").status_code == 404
+
+
+class _Throttled:
+    """A boto3 resource stand-in whose batch_get_item returns everything as
+    UnprocessedKeys ``times`` times, then delegates."""
+
+    def __init__(self, real, times):
+        self.real, self.times, self.calls = real, times, 0
+
+    def batch_get_item(self, RequestItems):
+        self.calls += 1
+        if self.times:
+            self.times -= 1
+            (table, spec), = RequestItems.items()
+            return {"Responses": {table: []}, "UnprocessedKeys": {table: spec}}
+        return self.real.batch_get_item(RequestItems=RequestItems)
+
+    def __getattr__(self, name):
+        return getattr(self.real, name)
+
+
+def test_dynamo_large_sprint_chunks_and_retries(app, project):
+    """reliability/data P2-5: >100 members (two BatchGetItem chunks), an
+    UnprocessedKeys retry that clears, and a 503 once throttling outlasts the
+    sleep budget. A PRIVATE adapter only."""
+    if app._backend != "dynamodb":
+        pytest.skip("DynamoDB BatchGetItem")
+    from app.storage.errors import BackendUnavailable
+    _plan(app, "S1")
+    for i in range(130):
+        _call(app, "create_task", SLUG, {"title": f"t{i:03d}", "sprint": "S1"})
+    reader = type(app.storage)(table=app.storage.table_name)
+    reader._resource = _Throttled(reader._resource, 2)
+    with app.app_context():
+        page = reader.list_tasks_page(SLUG, {"sprint": "S1", "limit": 1000, "offset": 0})
+    assert page.total == 130 and reader._resource.calls == 4  # 2 throttled + 2 chunks
+    reader._resource = _Throttled(reader._resource.real, 10 ** 6)
+    reader._SPRINT_BATCH_SLEEP_BUDGET_S = 0.05
+    with app.app_context():
+        with pytest.raises(BackendUnavailable):
+            reader.list_tasks_page(SLUG, {"sprint": "S1", "limit": 10, "offset": 0})

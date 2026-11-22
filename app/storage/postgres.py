@@ -1875,6 +1875,34 @@ class PostgresBackend:
         db.session.commit()
         return SM.sort_history([_membership_dto(r, pub) for r, pub in rows])
 
+    def list_sprint_epics(self, slug: str, ref: str) -> list[EpicDTO]:
+        """SPRINT-8: the epics in sprint ``ref`` now (``parse_filter``)."""
+        project = self._project(slug)
+        mode = SM.parse_filter(ref)
+        stmt = (sa.select(Epic).where(Epic.project_id == project.id)
+                .options(selectinload(Epic.sprints)).order_by(Epic.position, Epic.key))
+        in_any = sa.exists().where(EpicSprint.epic_id == Epic.id)
+        if mode == SM.FILTER_NONE:
+            stmt = stmt.where(~in_any)
+        else:
+            if mode == SM.FILTER_ACTIVE:
+                sid = db.session.execute(
+                    sa.select(Sprint.id).where(
+                        Sprint.project_id == project.id, Sprint.kind == SP.KIND_ITERATION,
+                        Sprint.state.in_(SP.ACTIVE_SLOT_STATES))).scalar_one_or_none()
+                if sid is None:
+                    db.session.commit()
+                    return []
+            else:
+                sid = self._sprint_row(project.id, mode).id
+            stmt = stmt.where(sa.exists().where(EpicSprint.epic_id == Epic.id,
+                                                EpicSprint.sprint_id == sid))
+        rows = db.session.execute(stmt).scalars().all()
+        cmap = _client_pubids([project.client_id, *(e.client_id for e in rows)])
+        dtos = [_epic_dto(e, cmap) for e in rows]
+        db.session.commit()
+        return dtos
+
     # ----- sprint history reads (SPRINT-7) ------------------------------ #
     def sprint_history(self, slug: str, entity_type: str, entity_pubid: str, *,
                        entity_key: str | None = None) -> list[SprintMembershipDTO]:

@@ -851,9 +851,10 @@ def _sprint_filter(value):
 
 
 class EpicListQuery(Schema):
-    sprint = fields.Str(validate=lambda v: _sprint_ref(v), metadata={"description": (
-        "SPRINT-8: only epics in this sprint now (a key, public_id or `backlog`); an "
-        "unknown sprint is 404.")})
+    sprint = fields.Str(validate=lambda v: _sprint_filter(v), metadata={"description": (
+        "SPRINT-8: only epics in this sprint now (a key, public_id or `backlog`); `none` "
+        "for epics in no sprint; `active` for the active iteration's (empty when none). "
+        "An unknown sprint is 404. Strongly consistent on both backends.")})
 
 
 class SprintItemsQuery(Schema):

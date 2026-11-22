@@ -1303,6 +1303,15 @@ class StorageBackend(Protocol):
     """The CLOSED intervals of one task/epic, ``sprint_membership.sort_history``
     order; ``[]`` for an unknown or malformed id. Strongly consistent on both."""
 
+    # --- sprint filters (SPRINT-8) -------------------------------------------
+    # ``list_tasks``/``list_tasks_page`` take ``flt["sprint"]``
+    # (``sprint_membership.parse_filter``: key/public_id, ``none``, ``active``),
+    # applied before paging; unknown sprint 404. DynamoDB reads the sprint's
+    # SPITEM# pointers + BatchGetItem (strong) for a key or ``active``.
+    # ``list_sprint_epics``: the epics in that sprint now, strongly consistent,
+    # ``list_epics`` order.
+    def list_sprint_epics(self, slug: str, ref: str) -> list[EpicDTO]: ...
+
     # --- sprint history reads (SPRINT-7) -------------------------------------
     # * ``sprint_history``: the closed intervals PLUS the open one(s) from the
     #   current membership (``sprint_membership.open_row``: ``left_at`` None),

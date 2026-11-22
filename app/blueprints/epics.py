@@ -40,11 +40,8 @@ class EpicsCollection(MethodView):
         if "sprint" in flt:
             # The sprints of an epic are not in the client view (ACCESS-7).
             reject_client_task_filters(reads.scope, flt)
-        epics = reads.list_epics()
-        if "sprint" in flt:
-            key = current_app.storage.get_sprint(slug, flt["sprint"]).key
-            epics = [e for e in epics if key in e.sprints]
-        return reads.serialize(epics, _CLIENT_EPICS_OUT)
+            return current_app.storage.list_sprint_epics(slug, flt["sprint"])
+        return reads.serialize(reads.list_epics(), _CLIENT_EPICS_OUT)
 
     @blp.arguments(EpicIn)
     @blp.response(201, EpicOut)
