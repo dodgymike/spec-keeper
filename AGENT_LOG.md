@@ -12498,3 +12498,54 @@ preflight required it; merge, not rebase). Code only: not merged, not deployed. 
   only failure mode (upgrade/downgrade order) live.
 - **Consumer surface:** none. A migration parent is not a route, field, parameter, env var or flag. The operator-facing
   rollback stamp is in the migration docstring itself.
+
+## 2026-11-21 — feature-runner: PORTAL-4 client portal route tree (b457415a)
+
+- **Task:** PORTAL-4 (`b457415a-2c6f-40eb-ab61-262862264bfa`): a separate portal layout and routes that call only portal
+  endpoints, usable by a non-technical external client, CSP-clean. Branch `agent/portal-4-ui-route-tree-b457415a`,
+  worktree `/mnt/sdb4/claude-tmp/worktrees/portal-ui`. Commits `604674f` (feature), `77a11a7` (gate fixes), `60acc49`
+  (ui-reviewer round-3 P2s), `4d0a5fa` (merge of `main`). UI only, no server change. Not merged, not deployed.
+- **Unblocking:** spec-keeper flipped PORTAL-4 from blocked to todo (v4), then owner `feature-runner` and `in_progress`
+  (v5). Its dependency PORTAL-2 (portal API) is in progress in the portal API lane. A note on the task records that
+  the UI is built against the PROPOSED PORTAL-2 contract and must be re-checked against the real API before deploy.
+- **What it does:** a `spec-clients` user gets `/portal/*` (`ui/src/portal/`): its own layout, none of the staff shell.
+  `chooseShell` sends a client to `/portal` from any staff URL, even with staff groups (same rule as the server's
+  `caller_is_client`), and a staff session away from `/portal`. `portal/api.ts` can only reach `/api/v1/portal`,
+  accepts only lowercase-UUID task ids, normalises every response to an allow-list, and reads only the `offset` from
+  the `Link` header. Pages: your projects, a project's work (URL filters, Show more), and one piece of work (history,
+  linked work, conversation, sign-off). There is one not-found state for every 404/403 or refused id; it echoes
+  nothing, and server error text is never shown.
+- **Contract assumptions** (sent to the portal API lane by the coordinator): `/relations` lists only tasks shared with
+  the client; relation rows should gain `title`; there is no way to read past sign-offs; every refusal must be a
+  byte-identical 404, never 403. Also: list rows are a subset of the detail fields; status history is shaped like
+  `StatusIntervalClientOut`; sign-off is offered only for `in_progress`/`blocked`/`done` (the UI's guess).
+- **Tests:** in `ui/`, `npx vitest run` passes 50 files and **914 tests**. `npx tsc --noEmit` is clean and `npm run
+  build` is OK. Browser: headless Chromium against a same-origin mock of the proposed contract, served with the
+  production CSP, **81/81 pass**. The harness is outside the repo in `/mnt/sdb4/claude-tmp/portal-ui-browser`, and
+  each run gets its own build dir and ports. It covers 375/768/1280 light and dark, only portal requests, leaky mock
+  fields never reaching the page, an identical not-found page for six cases plus 403, filter focus, a stale Show-more
+  dropped after a filter change, navigation to linked work, POST bodies, and the send-error and sign-off rules.
+- **Implementer, test-engineer and documentation roles:** done by feature-runner. It is a UI-only change, and every
+  gate reviewed the code, the tests and the README. reviewer, security and ui-reviewer ran concurrently. There is no
+  storage change, so no data-reviewer or reliability-reviewer.
+- **Gates** (each re-verified the final state, `4d0a5fa`):
+  - **ui-reviewer:** CHANGES-REQUESTED on `604674f` with three P1s: filter changes dropped focus, linked work used raw
+    UUIDs as link text, and sign-off had no guard. Fixed in `77a11a7`; APPROVE on `77a11a7` with three P2s (a 403 on a
+    send read as "page gone", a repeated empty change request, Show-more focus on duplicates). Fixed in `60acc49`;
+    **APPROVE on `60acc49`/`4d0a5fa`** with no findings.
+  - **reviewer:** APPROVE on `604674f`, `77a11a7` and **`4d0a5fa`**.
+  - **security:** APPROVE on `604674f`, `77a11a7` and **`4d0a5fa`** (the 403/404 split on sends was judged safe: a send
+    only exists on a page that loaded).
+- **Process breach, recorded for the integrator:** `60acc49` was committed while `scripts/worktree_preflight.sh`
+  returned 1. `main` had gained `a0035d2`/`e880c82` (`AGENT_LOG.md` and `DECISIONS.md` only), and my command did not
+  chain the commit on the preflight. Fixed by merging `main` in (`4d0a5fa`); reviewer confirmed the merge is clean and
+  that `git diff main...HEAD` is `ui/` only, so nothing on `main` is reverted. Every later commit runs as
+  `scripts/worktree_preflight.sh && git commit`.
+- **Follow-ups:** the `buildUrl` origin check (`ui/src/api/client.ts`, predates this work); a deploy checklist line
+  saying `VITE_CLIENT_GROUP` must equal `AUTH_GROUP_CLIENT`; unit tests for the send-error split and the focus fixes
+  (no jsdom in the repo, so these are browser-only today); "No new work to show." when Show more adds nothing; ACCESS-8
+  invite links should point at `/portal`; server portal POSTs should 404, not 403, once access is withdrawn.
+- **Consumer surface:** `ui/README.md`. Under the existing "## Configuration" table, added the rows `VITE_CLIENT_GROUP`
+  and `VITE_PORTAL_BRAND`. Under the existing "### Human sign-in (UI-7 / AUTH-5 / HA-4)", added the paragraph
+  "**Clients sign in to the portal (PORTAL-4).**". Added a "### Client portal (PORTAL-4)" section before the existing
+  "### Coordination view (LOCK-9)". Also `ui/.env.example` (the two knobs).
