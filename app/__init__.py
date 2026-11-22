@@ -447,6 +447,7 @@ def _register_error_handlers(app: Flask) -> None:
     from flask import jsonify
     from werkzeug.exceptions import RequestEntityTooLarge
     from .storage.sprints import SprintConflict
+    from .storage.sprint_close import SprintUnprocessable
     from werkzeug.http import HTTP_STATUS_CODES
 
     def _handler(status: int):
@@ -581,6 +582,20 @@ def _register_error_handlers(app: Flask) -> None:
         return jsonify(body), 409
 
     app.register_error_handler(SprintConflict, _sprint_conflict)
+
+    def _sprint_unprocessable(err):
+        """SPRINT-9: a close/cancel 422 with its STRING ``code``
+        (``carry_over_target_required``, ``carry_over_target_invalid``); the
+        subclass handler keeps the discriminator the ``InvalidInput`` handler
+        would replace with 422."""
+        body = {"code": err.code,
+                "status": HTTP_STATUS_CODES.get(422, "Unprocessable Entity"),
+                "message": str(err)}
+        for k, v in (err.details or {}).items():
+            body.setdefault(k, v)
+        return jsonify(body), 422
+
+    app.register_error_handler(SprintUnprocessable, _sprint_unprocessable)
 
     def _too_large(err):  # PORT-6: oversize import body -> a useful 413, not 500.
         limit = app.config.get("MAX_CONTENT_LENGTH")

@@ -1006,6 +1006,30 @@ class SprintActionIn(Schema):
     for an If-Match. A non-JSON body is not parsed at all (ignored)."""
 
 
+class SprintCloseIn(Schema):
+    """SPRINT-9: the optional body of ``close`` and ``cancel``. Any other field
+    (or a JSON ``null`` body) is a 422, as for start."""
+    carry_over_to = fields.Str(validate=_sprint_ref, metadata={
+        "description": "Where unfinished tasks go: a sprint key (or public_id) or "
+                       "`backlog`. Omitted: the ONE other planned sprint of the same "
+                       "milestone, if there is exactly one; otherwise 422 "
+                       "`carry_over_target_required` when there is unfinished work. "
+                       "Ignored-equal on a resume; a different one while the recorded "
+                       "target is open is 409 `close_in_progress`."})
+
+
+class SprintCloseOut(SprintOut):
+    """SPRINT-9: the sprint after this request plus what the sweep did."""
+    carried = fields.Int(metadata={"description": "Tasks THIS request moved to the target."})
+    stayed_done = fields.Int(metadata={
+        "description": "Tasks of the sprint that are done (they stay in it)."})
+    stayed_excluded = fields.Int(metadata={
+        "description": "Tasks of the sprint that are cancelled or superseded (they stay)."})
+    complete = fields.Bool(metadata={
+        "description": "False (with HTTP 202): the sweep ran out of time; re-send the "
+                       "same request to finish."})
+
+
 class SprintQuery(Schema):
     state = fields.Str(validate=validate.OneOf(_SP.STATES), metadata={
         "description": "`active` also matches the backlog sprint; add `kind=iteration` "

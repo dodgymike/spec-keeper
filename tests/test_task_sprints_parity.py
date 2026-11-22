@@ -176,7 +176,8 @@ def test_remove_and_rejoin(app, project):
 
 def test_same_sprint_is_a_no_op_even_when_it_is_no_longer_open(app, project):
     _plan(app, "S1")
-    t = _task(app, sprint="S1")
+    # Done, so the cancel's sweep (SPRINT-9) leaves it in the cancelled sprint.
+    t = _task(app, sprint="S1", status="done")
     _call(app, "cancel_sprint", SLUG, "S1")
     out = _patch(app, t.public_id, {"sprint": "S1", "title": "renamed"})
     assert (out.sprint_key, out.sprint_entered_at, out.title) == (

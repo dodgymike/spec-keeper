@@ -65,6 +65,7 @@ from . import keys as K
 from . import locks as L
 from . import milestones as MS
 from . import sprints as SP
+from . import sprint_close as SC_
 from . import sprint_membership as SM
 from . import rates as RT
 from . import reopen as RO
@@ -4687,25 +4688,34 @@ class DynamoBackend:
         """[ConditionCheck: the sprint is still open, Put: the pointer]. The
         check is FIRST so a caller can classify its cancellation by index."""
         skey = sprint_it["key"]
-        pointer = {"PK": K.pk(slug), "SK": K.sprint_item_sk(skey, entity_type, task_pubid),
+        return [self._sprint_open_check(slug, pid, skey),
+                self._sprint_pointer_put(slug, pid, skey, entity_type, task_pubid,
+                                         joined_at)]
+
+    def _sprint_open_check(self, slug: str, pid: str, skey: str) -> dict:
+        """ConditionCheck: sprint ``skey`` of this project incarnation can still
+        be joined (planned or active, or the backlog)."""
+        return {"ConditionCheck": {
+            "TableName": self.table_name,
+            "Key": {"PK": _ser.serialize(K.pk(slug)),
+                    "SK": _ser.serialize(K.sprint_sk(skey))},
+            "ConditionExpression": ("attribute_exists(PK) AND #pid = :pid AND "
+                                    "(#st IN (:planned, :active) OR #kind = :backlog)"),
+            "ExpressionAttributeNames": {"#pid": "project_public_id", "#st": "state",
+                                         "#kind": "kind"},
+            "ExpressionAttributeValues": {
+                ":pid": _ser.serialize(pid), ":planned": _ser.serialize(SP.PLANNED),
+                ":active": _ser.serialize(SP.ACTIVE),
+                ":backlog": _ser.serialize(SP.KIND_BACKLOG)}}}
+
+    def _sprint_pointer_put(self, slug: str, pid: str, skey: str, entity_type: str,
+                            pubid: str, joined_at: datetime) -> dict:
+        """Put: the ``SPITEM#`` membership pointer of ``pubid`` in ``skey``."""
+        pointer = {"PK": K.pk(slug), "SK": K.sprint_item_sk(skey, entity_type, pubid),
                    "type": "sprint_item", "project_public_id": pid, "sprint_key": skey,
-                   "entity_type": entity_type, "entity_pubid": task_pubid,
+                   "entity_type": entity_type, "entity_pubid": pubid,
                    "joined_at": K.interval_ts(joined_at)}
-        return [
-            {"ConditionCheck": {
-                "TableName": self.table_name,
-                "Key": {"PK": _ser.serialize(K.pk(slug)),
-                        "SK": _ser.serialize(K.sprint_sk(skey))},
-                "ConditionExpression": ("attribute_exists(PK) AND #pid = :pid AND "
-                                        "(#st IN (:planned, :active) OR #kind = :backlog)"),
-                "ExpressionAttributeNames": {"#pid": "project_public_id", "#st": "state",
-                                             "#kind": "kind"},
-                "ExpressionAttributeValues": {
-                    ":pid": _ser.serialize(pid), ":planned": _ser.serialize(SP.PLANNED),
-                    ":active": _ser.serialize(SP.ACTIVE),
-                    ":backlog": _ser.serialize(SP.KIND_BACKLOG)}}},
-            {"Put": {"TableName": self.table_name, "Item": _serialize_for_txn(pointer)}},
-        ]
+        return {"Put": {"TableName": self.table_name, "Item": _serialize_for_txn(pointer)}}
 
     def _sprint_leave_actions(self, slug: str, pid: str, read: dict, to_key,
                               reason: str, now: datetime) -> list:
@@ -8083,16 +8093,31 @@ class DynamoBackend:
                     ("#st = :planned", {"#st": "state"}, {":planned": SP.PLANNED}), on_fail)
         return self._sprint_mutate(slug, ident, expected_version, plan)
 
+    # ----- sprint close / cancel with carry-over (SPRINT-9) ------------- #
+    # Shared rules: app/storage/sprint_close.py (``run`` decides; ``_DynSweep``
+    # does the writes). Each chunk is ONE TransactWriteItems: [ConditionCheck
+    # the swept sprint is still being swept into this target, ConditionCheck
+    # the target is open, then per task: the version- and sprint-guarded task
+    # Update, the new pointer Put, the old pointer Delete, the history Put, and
+    # per epic joining the target: its pinned Update + pointer Put; the change
+    # entries last]. ``SPACTIVE`` is kept through ``closing`` and deleted in the
+    # same transaction that sets ``closed``, so ``?sprint=active`` (which reads
+    # the guard) matches Postgres's partial unique index at every step.
+    def close_sprint(self, slug: str, ident: str, carry_over_to=None,
+                     expected_version: str | None = None, *,
+                     max_chunks: int | None = None) -> SC_.CloseResult:
+        return SC_.run(_DynSweep(self, slug, ident, SC_.CLOSE), action=SC_.CLOSE,
+                       ref=SC_.parse_target(carry_over_to),
+                       expected_version=expected_version,
+                       budget=SC_.Budget(max_chunks=max_chunks))
+
     def cancel_sprint(self, slug: str, ident: str,
-                      expected_version: str | None = None) -> SprintDTO:
-        def plan(cur, pid):
-            if cur.kind == SP.KIND_BACKLOG:
-                raise SP.backlog_immutable()
-            if cur.state != SP.PLANNED:
-                raise SP.not_planned("cancelled")
-            return ({"state": SP.CANCELLED}, [],
-                    ("#st = :planned", {"#st": "state"}, {":planned": SP.PLANNED}), None)
-        return self._sprint_mutate(slug, ident, expected_version, plan)
+                      expected_version: str | None = None, *, carry_over_to=None,
+                      max_chunks: int | None = None) -> SC_.CloseResult:
+        return SC_.run(_DynSweep(self, slug, ident, SC_.CANCEL), action=SC_.CANCEL,
+                       ref=SC_.parse_target(carry_over_to),
+                       expected_version=expected_version,
+                       budget=SC_.Budget(max_chunks=max_chunks))
 
     # ----- rates (BILLING-2) -------------------------------------------- #
     # Contract: the "rates (BILLING-2)" block in base.py; shared rules:
@@ -8393,7 +8418,15 @@ class DynamoBackend:
         same cursor semantics as the Postgres counter."""
         return self._counter_bump(slug, CHANGELOG_NAMESPACE)
 
-    def _counter_bump(self, slug: str, namespace: str, *, seed: int | None = None) -> int:
+    def _next_change_seqs(self, slug: str, n: int) -> list[int]:
+        """SPRINT-9: ``n`` consecutive change seqs from ONE atomic ``ADD :n``
+        (the same counter as ``_next_change_seq``), for a transaction that
+        writes several change entries."""
+        last = self._counter_bump(slug, CHANGELOG_NAMESPACE, n=n)
+        return list(range(last - n + 1, last + 1))
+
+    def _counter_bump(self, slug: str, namespace: str, *, seed: int | None = None,
+                      n: int = 1) -> int:
         """Atomically increment the ``COUNTER#<namespace>`` item and return the
         new value: one UpdateItem, serialised by DynamoDB per item, so every
         caller gets a distinct, strictly increasing integer.
@@ -8411,7 +8444,7 @@ class DynamoBackend:
         is ``seed + 1``, and an existing counter ignores it."""
         key = {"PK": K.pk(slug), "SK": K.counter_sk(namespace)}
         if seed is None:
-            expr, values, first = "ADD current_value :one", {":one": 1}, 1
+            expr, values, first = "ADD current_value :one", {":one": n}, n
         else:
             expr = "SET current_value = if_not_exists(current_value, :seed) + :one"
             values, first = {":one": 1, ":seed": seed}, seed + 1
@@ -10292,3 +10325,272 @@ class _View:
 
     def __init__(self, **kw):
         self.__dict__.update(kw)
+
+
+class _DynSweep:
+    """SPRINT-9: the DynamoDB operations ``sprint_close.run`` drives (see the
+    note above ``DynamoBackend.close_sprint``). The sprint is pinned by key AND
+    public_id, so a sprint re-created on the key is never touched."""
+
+    def __init__(self, be: "DynamoBackend", slug: str, ident: str, action: str):
+        self.be, self.slug, self.action = be, slug, action
+        self.pid = be._milestone_meta_pid(slug)
+        it = be._sprint_item(slug, self.pid, ident)
+        self.key, self.pubid = it["key"], it["public_id"]
+        self._last: list | None = None   # the latest strong read of members
+
+    # --- reads ------------------------------------------------------------
+    def _item(self) -> dict:
+        it = self.be._get(K.pk(self.slug), K.sprint_sk(self.key), consistent=True)
+        if not self.be._sprint_ok(it, self.pid) or it.get("public_id") != self.pubid:
+            raise SP.not_found()
+        return it
+
+    def read(self) -> SprintDTO:
+        return self.be._sprint_dto(self._item())
+
+    def resolve(self, ref) -> SprintDTO:
+        if SM.wants_backlog(ref):
+            self.be.ensure_backlog_sprint(self.slug)
+        try:
+            return self.be._sprint_dto(self.be._sprint_item(self.slug, self.pid, ref))
+        except NotFound:
+            raise SC_.unknown_target() from None
+
+    def sprints(self) -> list[SprintDTO]:
+        return self.be.list_sprints(self.slug)
+
+    def _members(self) -> list:
+        """The task items in this sprint now: its pointers + strong BatchGet,
+        keeping only items that still name it (a stale pointer is ignored)."""
+        rows = self.be._sprint_task_items(self.slug, self.pid, self.key)
+        self._last = [r for r in rows if r.get("type") == "task"
+                      and r.get("sprint_key") == self.key]
+        return self._last
+
+    def has_unfinished(self, cur) -> bool:
+        return any(m.get("status") not in _TERMINAL for m in self._members())
+
+    def stayed(self, cur) -> tuple[int, int]:
+        rows = self._last if self._last is not None else self._members()
+        counts: dict = {}
+        for m in rows:
+            counts[m.get("status")] = counts.get(m.get("status"), 0) + 1
+        return SC_.tally(counts.items())
+
+    # --- sprint transitions -----------------------------------------------
+    def _transition(self, cur, from_state: str, changes: dict, extra=()) -> SprintDTO:
+        """ONE transaction: [the sprint Update, guarded on ``from_state`` and
+        the version read, *extra]. A failed condition anywhere is ``Restart``
+        (the fresh read decides 412 / state / target); a transient
+        cancellation is retried, bounded, then 503."""
+        be = self.be
+        now = _now()
+        changes = {**changes, "version": cur.version + 1, "updated_at": now.isoformat()}
+        names = {"#ver": "version", "#pid": "project_public_id", "#st": "state",
+                 "#pub": "public_id"}
+        vals = {":v": cur.version, ":pid": self.pid, ":from": from_state,
+                ":pub": self.pubid}
+        sets, removes = [], []
+        for i, (k, v) in enumerate(sorted(changes.items())):
+            names[f"#f{i}"] = k
+            if v is None:
+                removes.append(f"#f{i}")
+            else:
+                sets.append(f"#f{i} = :f{i}")
+                vals[f":f{i}"] = v
+        expr = "SET " + ", ".join(sets) + (" REMOVE " + ", ".join(removes) if removes else "")
+        upd = {"Update": {
+            "TableName": be.table_name,
+            "Key": {"PK": _ser.serialize(K.pk(self.slug)),
+                    "SK": _ser.serialize(K.sprint_sk(self.key))},
+            "UpdateExpression": expr,
+            "ConditionExpression": "#ver = :v AND #pid = :pid AND #st = :from AND #pub = :pub",
+            "ExpressionAttributeNames": names,
+            "ExpressionAttributeValues": {k: _ser.serialize(_ddbify(v))
+                                          for k, v in vals.items()}}}
+        for attempt in range(be._SPRINT_ATTEMPTS):
+            try:
+                be._transact_raw([upd, *extra])
+            except Conflict as exc:
+                codes = be._txn_codes(exc)
+                if _CCF in codes or not be._transient(codes):
+                    raise SC_.Restart() from None
+                if attempt + 1 < be._SPRINT_ATTEMPTS:
+                    _txn_backoff(attempt)
+                continue
+            fields = {k: v for k, v in changes.items() if k != "updated_at"}
+            if "closed_at" in fields:
+                fields["closed_at"] = _dt(fields["closed_at"])
+            return dataclasses.replace(cur, **fields, updated_at=now)
+        raise BackendUnavailable("Sprint update did not commit (concurrent writes); retry.")
+
+    def begin(self, cur, expected_version, target) -> SprintDTO:
+        start = SP.ACTIVE if self.action == SC_.CLOSE else SP.PLANNED
+        extra = ([self.be._sprint_open_check(self.slug, self.pid, target.key)]
+                 if target is not None else [])
+        return self._transition(cur, start, {
+            "state": SC_.sweeping_state(self.action),
+            "carry_over_to": target.key if target is not None else None}, extra)
+
+    def retarget(self, cur, target) -> SprintDTO:
+        return self._transition(
+            cur, SC_.sweeping_state(self.action), {"carry_over_to": target.key},
+            [self.be._sprint_open_check(self.slug, self.pid, target.key)])
+
+    def finish(self, cur) -> SprintDTO:
+        be = self.be
+        guard = be._get(K.pk(self.slug), K.sprint_active_sk(), consistent=True)
+        extra = []
+        if guard and guard.get("project_public_id") == self.pid:
+            if guard.get("sprint_key") == self.key:
+                extra = [{"Delete": {
+                    "TableName": be.table_name,
+                    "Key": {"PK": _ser.serialize(K.pk(self.slug)),
+                            "SK": _ser.serialize(K.sprint_active_sk())},
+                    "ConditionExpression": "#sk = :s AND #pid = :pid",
+                    "ExpressionAttributeNames": {"#sk": "sprint_key",
+                                                 "#pid": "project_public_id"},
+                    "ExpressionAttributeValues": {":s": _ser.serialize(self.key),
+                                                  ":pid": _ser.serialize(self.pid)}}}]
+            else:  # pragma: no cover - the slot names another sprint: drift
+                _log.warning("sprint close: SPACTIVE names %r, not the closing %r "
+                             "(project=%s); left in place", guard.get("sprint_key"),
+                             self.key, self.slug)
+        return self._transition(cur, SP.CLOSING, {"state": SP.CLOSED,
+                                                  "closed_at": _now_iso()}, extra)
+
+    # --- the sweep ----------------------------------------------------------
+    def sweep(self, cur, target, budget) -> "SC_.SweepOutcome":
+        out = SC_.SweepOutcome()
+        fails = 0
+        while True:
+            todo = sorted((m for m in self._members() if m.get("status") not in _TERMINAL),
+                          key=lambda m: m["public_id"])
+            if not todo:
+                return out
+            if target is None:
+                out.needs_target = True
+                return out
+            i = 0
+            while i < len(todo):
+                if not budget.take():
+                    out.out_of_budget = True
+                    return out
+                chunk = todo[i:i + SC_.CHUNK]
+                moved = self._move_chunk(target, chunk)
+                if moved is None:
+                    fails += 1
+                    if fails >= SC_.CHUNK_ATTEMPTS:
+                        _log.warning("sprint close: chunk kept failing (project=%s "
+                                     "sprint=%s)", self.slug, self.key)
+                        raise BackendUnavailable(
+                            "The sprint close kept meeting concurrent writes; what was "
+                            "carried so far is kept. Re-send the same request.")
+                    _txn_backoff(fails)
+                    fresh = [self.be._get(K.pk(self.slug), K.task_sk(m["public_id"]),
+                                          consistent=True) for m in chunk]
+                    todo[i:i + SC_.CHUNK] = [
+                        f for f in fresh if f and f.get("type") == "task"
+                        and f.get("sprint_key") == self.key
+                        and f.get("status") not in _TERMINAL]
+                    continue
+                fails = 0
+                out.moved += moved
+                i += len(chunk)
+
+    def _swept_check(self, target_key: str) -> dict:
+        return {"ConditionCheck": {
+            "TableName": self.be.table_name,
+            "Key": {"PK": _ser.serialize(K.pk(self.slug)),
+                    "SK": _ser.serialize(K.sprint_sk(self.key))},
+            "ConditionExpression": "#st = :st AND #co = :co AND #pid = :pid AND #pub = :pub",
+            "ExpressionAttributeNames": {"#st": "state", "#co": "carry_over_to",
+                                         "#pid": "project_public_id", "#pub": "public_id"},
+            "ExpressionAttributeValues": {
+                ":st": _ser.serialize(SC_.sweeping_state(self.action)),
+                ":co": _ser.serialize(target_key), ":pid": _ser.serialize(self.pid),
+                ":pub": _ser.serialize(self.pubid)}}}
+
+    def _move_chunk(self, target, chunk) -> int | None:
+        """Move ``chunk`` (task items as read) into ``target`` in ONE
+        transaction. Returns the count moved, None when a task/epic guard or a
+        transient cancellation lost (re-read and retry), and raises ``Restart``
+        when the swept sprint or the target moved."""
+        be, slug, pid = self.be, self.slug, self.pid
+        now = _now()
+        reason = SC_.reason(self.action)
+        acts = [self._swept_check(target.key),
+                be._sprint_open_check(slug, pid, target.key)]
+        changes = []
+        for read in chunk:
+            pubid = read["public_id"]
+            cur_v = int(_pyify(read["version"]))
+            at = SM.move_time(now, _dt(read.get("sprint_entered_at")))
+            leave = be._sprint_leave_actions(slug, pid, read, target.key, reason, at)
+            cond, names, values = _pinned_condition(cur_v, _unversioned_pins(read))
+            names.update({"#sk": "sprint_key", "#sp": "sprint_pubid",
+                          "#se": "sprint_entered_at", "#upd": "updated_at"})
+            values.update({":oldsk": self.key, ":sk": target.key, ":sp": target.public_id,
+                           ":se": at.isoformat(), ":nv": cur_v + 1,
+                           ":now": now.isoformat()})
+            acts += [{"Update": {
+                "TableName": be.table_name,
+                "Key": {"PK": _ser.serialize(K.pk(slug)),
+                        "SK": _ser.serialize(K.task_sk(pubid))},
+                "UpdateExpression": ("SET #sk = :sk, #sp = :sp, #se = :se, #v = :nv, "
+                                     "#upd = :now"),
+                "ConditionExpression": f"{cond} AND #sk = :oldsk",
+                "ExpressionAttributeNames": names,
+                "ExpressionAttributeValues": {k: _ser.serialize(_ddbify(v))
+                                              for k, v in values.items()}}},
+                be._sprint_pointer_put(slug, pid, target.key, SM.ENTITY_TASK, pubid, at),
+                *leave]
+            new = dict(read, sprint_key=target.key, sprint_pubid=target.public_id,
+                       sprint_entered_at=at.isoformat(), version=cur_v + 1,
+                       updated_at=now.isoformat())
+            changes.append(("task", pubid, cur_v + 1,
+                            task_snapshot(be._task_dto(new))))
+        for ek in sorted({r["epic_key"] for r in chunk if r.get("epic_key")}):
+            epic = be._get(K.pk(slug), K.epic_sk(ek), consistent=True)
+            if (not epic or epic.get("type") != "epic"
+                    or target.key in (epic.get(EPIC_SPRINTS_ATTR) or ())
+                    or not SC.is_trackable(epic.get("public_id"))):
+                continue
+            vals = {":s": {target.key}, ":now": now.isoformat()}
+            cond = "attribute_exists(PK)"
+            if "updated_at" in epic:
+                cond += " AND #upd = :prev_upd"
+                vals[":prev_upd"] = epic["updated_at"]
+            else:
+                cond += " AND attribute_not_exists(#upd)"
+            acts += [{"Update": {
+                "TableName": be.table_name,
+                "Key": {"PK": _ser.serialize(K.pk(slug)),
+                        "SK": _ser.serialize(K.epic_sk(ek))},
+                "UpdateExpression": "ADD #sp :s SET #upd = :now",
+                "ConditionExpression": cond,
+                "ExpressionAttributeNames": {"#sp": EPIC_SPRINTS_ATTR, "#upd": "updated_at"},
+                "ExpressionAttributeValues": {k: _ser.serialize(_ddbify(v))
+                                              for k, v in vals.items()}}},
+                be._sprint_pointer_put(slug, pid, target.key, SM.ENTITY_EPIC,
+                                       epic["public_id"], now)]
+            new_e = dict(epic, updated_at=now.isoformat())
+            new_e[EPIC_SPRINTS_ATTR] = set(epic.get(EPIC_SPRINTS_ATTR) or ()) | {target.key}
+            changes.append(("epic", epic["public_id"], None,
+                            epic_snapshot(be._epic_dto(new_e))))
+        seqs = be._next_change_seqs(slug, len(changes))
+        for (etype, pubid, version, snap), seq in zip(changes, seqs):
+            acts.append({"Put": {"TableName": be.table_name, "Item": _serialize_for_txn(
+                be._change_item(slug, seq, etype, pubid, "upsert", version, snap))}})
+        try:
+            be._transact_raw(acts)
+        except Conflict as exc:
+            codes = be._txn_codes(exc)
+            if codes[:2] and _CCF in codes[:2]:
+                raise SC_.Restart() from None
+            if not (_CCF in codes or be._transient(codes)):
+                raise BackendUnavailable(
+                    f"The sprint close was rejected: {codes}") from exc
+            return None
+        return len(chunk)
