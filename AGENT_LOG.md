@@ -12532,3 +12532,17 @@ preflight required it; merge, not rebase). Code only: not merged, not deployed. 
   only failure mode (upgrade/downgrade order) live.
 - **Consumer surface:** none. A migration parent is not a route, field, parameter, env var or flag. The operator-facing
   rollback stamp is in the migration docstring itself.
+
+### 2026-11-22 addendum — 45429d8a resumed after the machine reboot (feature-runner)
+
+- The previous runner's gate verdicts (all four APPROVE on `57c9fd6`) are recorded above; its full-suite run on the final
+  base never completed (cut off by the reboot at ~37%).
+- `main` @ `aa41d3a` (SPRINT-2 milestones + SPRINT-3 sprints) merged in (merge `cb8ffb8`, automatic, no conflicts;
+  `main` touched `app/storage/dynamo.py`, `postgres.py`, `models.py` in disjoint hunks). Merge re-gated: **reviewer
+  APPROVE** (feature diff vs main byte-identical to `109f344..57c9fd6`, no semantic interaction) and **data-reviewer
+  APPROVE** (no duplicate defs, seam helpers untouched, MILESTONE#/SPRINT#/SPACTIVE swept by the partition delete,
+  Postgres CASCADE for milestones/sprints/agent_runs, single alembic head `p12sprints`). security and
+  reliability-reviewer not re-run for the merge: it brings in no change to this feature's code (byte-identical delta)
+  and both approved the feature itself.
+- **Full suite on the merge** (both backends, own Postgres 127.0.0.1:55471 db `specserver_test_dlr_t1_*`, DynamoDB Local
+  `-inMemory -sharedDb` 127.0.0.1:8471, `-x`): **4436 passed, 374 skipped, 0 failed** (46:26).
