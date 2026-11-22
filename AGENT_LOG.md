@@ -12510,3 +12510,30 @@ preflight required it; merge, not rebase). Code only: not merged, not deployed. 
   sent"; "a start cannot be undone yet"; deterministic one-active tests (Postgres index refuses a direct second
   active row; DynamoDB `SPACTIVE` item is what refuses); base.py contract bullet; storage update tests; JSON-only body
   wording. Follow-ups filed: `d3ff2c8c` (paging in storage), `bccf33f6` (NUL in all free text).
+## 2026-11-21 — feature-runner: SPRINT-1 generic `advisories` on write responses (task 0da523bd-9ca6-4f88-ab97-cdd3cf4b3195)
+
+- **Branch** `agent/sprint-1-advisories-0da523bd`, worktree `/mnt/sdb4/claude-tmp/worktrees/sprint-1`. Commits eb308a1
+  (feature), 70fe14f + 75b578c (gate fixes), merges of `main` (d8ec816, 2544b59; merged, never rebased). Code only:
+  nothing merged to `main`, nothing deployed.
+- **Surface.** `app/advisories.py` (per-request collector in `request.environ`, app-level `after_request` hook);
+  a 2xx POST/PUT/PATCH/DELETE JSON-object body gains `advisories: [{code, field, phase, enforce_after, message}]`,
+  absent when empty and never on GET/list/errors; header `X-Spec-Advisory: <codes>` mirrors it (NOT added to the
+  CORS expose list, `app/config.py` and `infra/terraform/apigw.tf` untouched). Schemas: `AdvisoryOut`,
+  doc-only `TaskOut.advisories` (excluded from `TaskListOut`). First producer: BOARDUI-5 `reopen_without_flag` on
+  `POST .../tasks/{id}/status` (its WARNING stays its log line, `log=False`).
+- **Gates (all spawned, all re-verified the final edit):** reviewer APPROVE (P2s fixed); security APPROVE (P2s fixed;
+  re-verified 70fe14f and 75b578c); reliability-reviewer APPROVE (P3s fixed; re-verified); architecture-reviewer
+  APPROVE → CHANGES-REQUESTED on 70fe14f (C-1 test assertion misplaced, C-2 deferral unrecorded) → APPROVE on 75b578c.
+- **Tests.** Narrow: `tests/test_advisories.py tests/test_reopen_flag.py` 111 passed, 3 skipped (both backends).
+  Full suite, `TEST_BACKENDS=postgres,dynamodb`, own Postgres :55611 + DynamoDB Local :8411 (`-inMemory -sharedDb`),
+  on d8ec816 (= 75b578c + main@56671cf): **3893 passed, 333 skipped**. Re-run on the final commit after merging
+  main@082c22f (ACCESS-6): recorded in the task's completion note.
+- **Consumer surface.** `AGENTS_API.md`: new subsection "Advisories on successful writes (`advisories`,
+  `X-Spec-Advisory`)" placed inside the pre-existing "Optimistic locking (avoid lost updates)" section, right before
+  "Projects and epics — no version"; in the pre-existing "Status keywords" section, the reopen paragraph gained "The
+  response tells you too: it carries `"advisories": [{"code": "reopen_without_flag", ...}]` and the header
+  `X-Spec-Advisory: reopen_without_flag`"; in the pre-existing "Conventions agents must honour" list, the line "Read
+  `advisories` on every successful write (`body.get("advisories", [])`) ...". Also the `/status` route docstring.
+- **Follow-ups filed / noted.** SPRINT-12 note (log key `advisory` vs `sprint_advisory`, `EpicOut.advisories`, the
+  deferred code→route→schema guard test); 7ce15985 (audit `re.match` + `$` validators); e7505206 (triage a
+  `completed_at` without timezone seen by the reviewer on Postgres).
