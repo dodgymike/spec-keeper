@@ -462,7 +462,8 @@ class Copier:
             ekey, n = item
             self.dest.impl.append_epic_note(slug, ekey, {
                 "body": n.body, "author": n.author,
-            })
+                "visibility": n.visibility,  # ACCESS-7
+            }, author_label=n.author_label)  # L8: kept, not re-derived
             return "copied"
 
         self._write_each("epic_notes", notes, write)
@@ -520,7 +521,8 @@ class Copier:
                 return "skipped"
             self.dest.impl.append_task_note(slug, ident, {
                 "body": n.body, "author": n.author,
-            })
+                "visibility": n.visibility,  # ACCESS-7
+            }, author_label=n.author_label)  # L8: kept, not re-derived
             return "copied"
 
         self._write_each("task_notes", notes, write)
@@ -566,7 +568,7 @@ class Copier:
             self.dest.impl.create_event(slug, {
                 "event_type": e.event_type, "agent": e.agent,
                 "message": e.message, "payload": e.payload or {},
-            })
+            }, agent_sub=e.agent_sub)  # L8: kept, not re-derived
             return "copied"
 
         self._write_each("events", events, write)

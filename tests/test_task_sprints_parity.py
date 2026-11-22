@@ -213,10 +213,12 @@ def test_error_order_404_then_412_then_not_open(app, project):
 
 
 def test_owner_guard_applies_to_a_move(app, project):
+    """lease_not_held comes BEFORE sprint_not_open (S1 is cancelled)."""
     from app.storage.errors import LeaseNotHeld
     _plan(app, "S1")
     t = _task(app)
     _patch(app, t.public_id, {"owner": "alice"})
+    _call(app, "cancel_sprint", SLUG, "S1")
     with pytest.raises(LeaseNotHeld):
         _call(app, "update_task", SLUG, t.public_id, {"sprint": "S1"}, None,
               agent="bob", require_owner=True)
@@ -231,7 +233,15 @@ def test_lifecycle_writes_keep_the_sprint(app, project):
     assert claimed.public_id == t.public_id and claimed.sprint_key == "S1"
     done = _call(app, "complete_task", SLUG, t.public_id, {}, None, agent="agent-a")
     assert done.sprint_key == "S1" and done.sprint_entered_at == t.sprint_entered_at
-    assert _hist(app, t.public_id) == []
+    u = _task(app, sprint="S1")
+    with app.app_context():
+        app.storage.claim_next(SLUG, "agent-b")
+    rel = _call(app, "release_task", SLUG, u.public_id, "todo", agent="agent-b")
+    st = _call(app, "set_status", SLUG, u.public_id, "blocked", None, False, None)
+    assert rel.sprint_key == st.sprint_key == "S1"
+    assert st.sprint_entered_at == u.sprint_entered_at
+    assert _hist(app, t.public_id) == [] and _hist(app, u.public_id) == []
+    _assert_pointer_matches(app, st)
 
 
 def test_change_snapshot_carries_the_sprint(app, project):
@@ -274,6 +284,31 @@ def test_project_delete_takes_history(app, client, project):
     assert _hist(app, t.public_id) == []
     if app._backend == "dynamodb":
         assert _pointers(app) == []
+        raw = app._dynamo_table.query(
+            KeyConditionExpression=Key("PK").eq(K.pk(SLUG)) & Key("SK").begins_with("SPHIST#"),
+            ConsistentRead=True)["Items"]
+        assert raw == []
+
+
+def test_another_projects_sprint_cannot_be_joined(app, client, project):
+    """security P3: a sprint of project B (by key or public_id) is a 404 for a
+    task of project A, and nothing is written."""
+    _plan(app, "S1")
+    assert client.post("/api/v1/projects", json={"slug": "other", "name": "o"}).status_code == 201
+    _call(app, "create_milestone", "other", {"key": "MB", "title": "MB"})
+    b = _call(app, "create_sprint", "other", {
+        "key": "SB", "name": "SB", "start_date": "2027-01-04", "end_date": "2027-01-15",
+        "milestone": "MB"})
+    t = _task(app, sprint="S1")
+    for ref in ("SB", b.public_id):
+        with pytest.raises(NotFound):
+            _task(app, sprint=ref)
+        with pytest.raises(NotFound):
+            _patch(app, t.public_id, {"sprint": ref})
+    assert _call(app, "get_task", SLUG, t.public_id).sprint_key == "S1"
+    assert len(_call(app, "list_tasks", SLUG, {"limit": 10, "offset": 0})) == 1
+    assert _hist(app, t.public_id) == []
+    _assert_pointer_matches(app, _call(app, "get_task", SLUG, t.public_id))
 
 
 # --------------------------------------------------------------------------- #
@@ -347,6 +382,139 @@ def test_dynamo_sprint_cancelled_after_the_read_refuses_the_join(app, project, p
     assert _code(ei) == "sprint_not_open"
     assert _pointers(app) == []
     assert _call(app, "get_task", SLUG, t.public_id).version == t.version
+
+
+def test_dynamo_lost_version_guard_outranks_the_sprint_check(app, project):
+    """reliability P1: the task's version moves AND the sprint is cancelled
+    between the attempt's read and its transaction. With If-Match the lost
+    guard wins: 412 (as Postgres, which checks the version first), not 409."""
+    if app._backend != "dynamodb":
+        pytest.skip("DynamoDB cancellation classification")
+    _plan(app, "S1")
+    t = _task(app)
+    mover = _private_dynamo_backend(app)
+    real = mover._sprint_move_plan
+    fired = []
+
+    def interleave(*a, **kw):
+        out = real(*a, **kw)
+        if not fired:
+            fired.append(1)
+            with app.app_context():
+                app.storage.update_task(SLUG, t.public_id, {"title": "racer"}, None)
+                app.storage.cancel_sprint(SLUG, "S1")
+        return out
+    mover._sprint_move_plan = interleave
+    with app.app_context():
+        with pytest.raises(VersionConflict):
+            mover.update_task(SLUG, t.public_id, {"sprint": "S1"}, str(t.version))
+    assert fired and _pointers(app) == []
+
+
+def _fail_once_at_sprint_check(mover, code):
+    """Wrap ``_transact_raw`` of a PRIVATE adapter: the first transaction that
+    carries a join ConditionCheck is cancelled with ``code`` at exactly that
+    action's index (and None elsewhere), as DynamoDB reports it."""
+    from app.storage.errors import Conflict
+    real = mover._transact_raw
+    state = {"seen": None}
+
+    def wrapped(actions):
+        idx = [i for i, a in enumerate(actions)
+               if a.get("ConditionCheck", {}).get("Key", {}).get("SK", {}).get("S", "")
+               .startswith("SPRINT#")]
+        if idx and state["seen"] is None:
+            state["seen"] = (idx[0], len(actions))
+            exc = Conflict("transaction condition failed")
+            exc.cancellation_reasons = [{"Code": code if i == idx[0] else "None"}
+                                        for i in range(len(actions))]
+            raise exc
+        return real(actions)
+    mover._transact_raw = wrapped
+    return state
+
+
+@pytest.mark.parametrize("path", ["create", "patch"])
+def test_dynamo_transient_conflict_on_the_sprint_item_is_retried(app, project, path):
+    """data-reviewer P1: concurrent joins ConditionCheck ONE sprint item, so
+    real DynamoDB cancels some with TransactionConflict. That is transient:
+    retried, never a 409 (Postgres FOR SHARE locks do not conflict)."""
+    if app._backend != "dynamodb":
+        pytest.skip("DynamoDB cancellation classification")
+    _plan(app, "S1")
+    t = _task(app)
+    mover = _private_dynamo_backend(app)
+    state = _fail_once_at_sprint_check(mover, "TransactionConflict")
+    with app.app_context():
+        out = (mover.create_task(SLUG, {"title": "x", "sprint": "S1"}) if path == "create"
+               else mover.update_task(SLUG, t.public_id, {"sprint": "S1"}, None))
+    assert state["seen"] and out.sprint_key == "S1"
+    _assert_pointer_matches(app, out)
+
+
+def test_dynamo_sprint_check_is_classified_past_status_actions(app, project):
+    """reliability T2: a PATCH that also changes status carries the interval
+    Put before the sprint actions; the ConditionCheck's failure must still be
+    recognised at its real index (kills an index that ignores them)."""
+    if app._backend != "dynamodb":
+        pytest.skip("DynamoDB cancellation classification")
+    _plan(app, "S1")
+    t = _task(app)
+    mover = _private_dynamo_backend(app)
+    state = _fail_once_at_sprint_check(mover, "ConditionalCheckFailed")
+    with app.app_context():
+        with pytest.raises(SP.SprintConflict) as ei:
+            mover.update_task(SLUG, t.public_id,
+                              {"sprint": "S1", "status": "in_progress"}, None)
+    assert _code(ei) == "sprint_not_open" and state["seen"][0] > 2  # item, change, interval
+
+
+@pytest.mark.postgres_only
+def test_postgres_update_holds_the_sprint_until_commit(app, project):
+    """reliability T3, end to end: inside update_task (after the join, before
+    the commit) a second connection cannot take the sprint FOR UPDATE."""
+    import sqlalchemy as sa
+
+    from app.extensions import db
+    _plan(app, "S1")
+    t = _task(app)
+    mover = type(app.storage)()
+    real = mover._move_task_sprint
+    blocked = []
+
+    def probe(*a, **kw):
+        eng = sa.create_engine(db.engine.url)
+        try:
+            with eng.connect() as other:
+                other.execute(sa.text("SET lock_timeout = '300ms'"))
+                try:
+                    other.execute(sa.text(
+                        "SELECT 1 FROM sprints WHERE key = 'S1' FOR UPDATE"))
+                except sa.exc.OperationalError:
+                    blocked.append(1)
+        finally:
+            eng.dispose()
+        return real(*a, **kw)
+    mover._move_task_sprint = probe
+    with app.app_context():
+        out = mover.update_task(SLUG, t.public_id, {"sprint": "S1"}, None)
+    assert blocked == [1] and out.sprint_key == "S1"
+
+
+def test_clock_step_back_keeps_history_monotonic(app, project, monkeypatch):
+    """reliability P3: a move stamped earlier than the interval it closes uses
+    the old joined_at for both ends, so history never inverts."""
+    from datetime import timedelta
+
+    from app.storage import sprint_membership
+    _plan(app, "S1", "S2")
+    t = _task(app, sprint="S1")
+    real = sprint_membership.move_time
+    monkeypatch.setattr(sprint_membership, "move_time",
+                        lambda now, old: real(now - timedelta(hours=1), old))
+    moved = _patch(app, t.public_id, {"sprint": "S2"})
+    [iv] = _hist(app, t.public_id)
+    assert iv.left_at == iv.joined_at == moved.sprint_entered_at == t.sprint_entered_at
 
 
 @pytest.mark.postgres_only
@@ -462,7 +630,19 @@ def test_migration_round_trip(app, monkeypatch):
         insp = sa.inspect(eng)
         assert "sprint_memberships" in insp.get_table_names()
         assert {"sprint_id", "sprint_entered_at"} <= {c["name"] for c in insp.get_columns("tasks")}
-        command.downgrade(cfg, "p12sprints")
+        from app.extensions import db
+        q = sa.text("SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint "
+                    "WHERE conrelid = 'sprint_memberships'::regclass "
+                    "OR (conrelid = 'tasks'::regclass AND conname LIKE '%sprint%')")
+        with eng.connect() as conn:
+            migrated = sorted(conn.execute(q).all())
+        with app.app_context():
+            fixture = sorted(db.session.execute(q).all())
+        assert [r[1] for r in migrated] == [r[1] for r in fixture] and len(migrated) >= 7
+        # The documented rollback (stamp, leave the schema) then roll forward.
+        command.stamp(cfg, "s18clientaudit")
+        command.upgrade(cfg, "q19tasksprints")
+        command.downgrade(cfg, "s18clientaudit")
         insp = sa.inspect(eng)
         assert "sprint_memberships" not in insp.get_table_names()
         assert "sprint_id" not in {c["name"] for c in insp.get_columns("tasks")}

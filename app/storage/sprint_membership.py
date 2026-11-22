@@ -94,6 +94,14 @@ def require_joinable(key: str, state: str, kind: str) -> None:
     raise not_open(key, state)
 
 
+def move_time(now: datetime, old_joined_at) -> datetime:
+    """The ONE timestamp of a move: the old interval's ``left_at`` AND the new
+    one's ``joined_at``. Never before the interval it closes, so a clock that
+    steps backwards between servers cannot invert an entity's history
+    (reliability P3)."""
+    return old_joined_at if old_joined_at is not None and old_joined_at > now else now
+
+
 def left_reason_for(to_key) -> str:
     return MOVED if to_key is not None else REMOVED
 

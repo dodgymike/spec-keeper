@@ -161,7 +161,13 @@
 
 .timeline__actor {
   font-weight: 600;
-  overflow-wrap: anywhere;
+  min-width: 0;
+  overflow-wrap: break-word;
+}
+
+/* L8: the verified poster on its own line in the narrow actor column. */
+.timeline__actor .actor__via {
+  display: block;
 }
 
 .timeline__what {
