@@ -12581,3 +12581,60 @@ preflight required it; merge, not rebase). Code only: not merged, not deployed. 
   a 404 resolves to not-shared).
 - **Consumer surface:** `ui/README.md`, in the existing "### Client portal (PORTAL-4)" section: added the route-table row
   "`/portal/projects/:slug/billing`" and the paragraph "**Hours and costs (PORTAL-5).**" with the binding recipe.
+
+## 2026-11-22 — feature-runner: PORTAL-5 billing view bound to PORTAL-3 (b7dd07f1)
+
+- **Task:** PORTAL-5 (`b7dd07f1-879e-4e27-a42a-5908329f5359`): bind the client-portal hours-and-costs shell to the
+  final PORTAL-3 contract, `GET /api/v1/portal/projects/{slug}/billing?from=&to=` (81e8a7b). spec-keeper moved it
+  `blocked` → `in_progress` (v5 → v6). Branch `agent/portal-5-billing-view-b7dd07f1`, worktree
+  `/mnt/sdb4/claude-tmp/worktrees/portal-ui-5`. `main` merged in (never rebased) at `e18e194`, which brought PORTAL-4
+  (0b4ef5e). Commits: `572185a` (binding), `c658f4c` (gate round 1), `cb7f5e1` (gate round 2). UI only. Not merged,
+  not deployed.
+- **What changed:** `portalBillingSource` is now the default `BillingSource`. The allow-list follows the final wire:
+  - `amount_minor` must be a safe integer.
+  - `currency` and `currency_exponent` (0-4) must both be valid, or no money is shown at all.
+  - `fully_priced` is read; `hours_hundredths` is preferred over `hours`.
+
+  Other changes:
+  - `formatMoney` is integer-safe: a BigInt split, with `Intl` laying out the digits. The fraction is written in the
+    formatter's own numerals.
+  - Partial-pricing copy is in plain words, and each such cost is marked "Excludes time with no rate".
+  - A Period picker, kept in the URL and validated like the server. 422 and 429 states.
+  - `cache: "no-store"`, via a new optional `cache` field on `requestWithHeaders`.
+  - The project-page link probe asks for today only.
+  - A billing 404 shows the shared not-found page.
+  - `from_you` on notes was already wired by PORTAL-4 and is unchanged.
+- **Tests:** in `ui/`, `npx vitest run` passes 53 files and **969 tests**, `npx tsc --noEmit` is clean, and `vite build`
+  is OK. A new test pins `formatMoney` to Intl's exact decimal-string formatting in 14 locales, including ar-EG,
+  fa-IR and th-u-nu-thai. The browser harness (`/mnt/sdb4/claude-tmp/portal-ui-browser`, outside the repo, per-run
+  port) gives **122/122 with `PORTAL5=1`**. Without `PORTAL5=1` it runs only 81 checks and does NOT cover billing. The
+  harness mock now implements the PORTAL-3 billing route (modes off/hours/amounts/partial/empty, a 422 range check, a
+  held response). The useSummary race and the slug keying are tested ONLY there: harness checks "billing race" and
+  "billing slug switch". The repo's vitest suite is SSR-only and covers neither (follow-up filed).
+- **Gates** (each re-verified the final commit `cb7f5e1`):
+  - **security:** APPROVED on `572185a`, `c658f4c` and `cb7f5e1`. Its P2 about keying `last` by slug is fixed. Its
+    P2 about the probe spending the report budget is filed as a follow-up.
+  - **reviewer:** CHANGES-REQUESTED on `572185a`. The P1 was the fraction written in Latin digits under non-Latin
+    numerals. It was fixed in `c658f4c`, then **APPROVED**. Two P2s on `c658f4c`:
+    - My claim that "the harness covers the race" was false. Corrected by adding the race and slug-switch harness
+      checks.
+    - Refused-submit announcement. Fixed in `cb7f5e1`.
+
+    **APPROVED** `cb7f5e1`.
+  - **ui-reviewer:** CHANGES-REQUESTED on `572185a`, with two P1s: focus lost on "Last 90 days", and partial copy
+    that implied a charge was coming. Fixed in `c658f4c`. Then CHANGES-REQUESTED again on `c658f4c` for B1: the
+    marker squeezed the label column at 375px. Fixed in `cb7f5e1`, then **APPROVED**.
+
+  Implementer, test-engineer and documentation work was done by feature-runner. No storage change, so no
+  data-reviewer or reliability-reviewer.
+- **Follow-ups filed via spec-keeper:**
+  - PORTAL-4's sign-off POSTs to `/approval`, but the server serves `/approvals`. This is on `main` and breaks
+    client sign-off.
+  - The link probe spends the report budget.
+  - A DOM test environment for the portal hooks.
+  - Picker a11y polish: iOS rAF re-focus, and the error's position.
+- **Consumer surface:** `ui/README.md`, in the existing "### Client portal (PORTAL-4)" section.
+  - The route-table row "`/portal/projects/:slug/billing`" now names `GET /projects/{slug}/billing?from=&to=`.
+  - The paragraph "**Hours and costs (PORTAL-5).**" is rewritten for the bound endpoint, with bullets Request,
+    project page link, allow-list, Numbers, Partial pricing, Date range, What renders and Failures.
+  - The existing "**Notes.**" bullet now gives `from_you`'s PORTAL-3 meaning.
