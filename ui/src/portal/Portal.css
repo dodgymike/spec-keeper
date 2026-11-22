@@ -563,7 +563,7 @@
   gap: var(--space-2);
 }
 
-/* "Partly priced" sits under the amount, on its own line, in words (not colour alone). */
+/* "Excludes time with no rate" sits under the amount, on its own line, in words (not colour alone). */
 .portal__partial {
   display: block;
   color: var(--color-text-muted);
@@ -588,4 +588,16 @@
   .portal__range-actions {
     flex-basis: 100%;
   }
+}
+
+/* Wraps under the amount; the cell's nowrap is for the figure only (else the marker squeezes the label column at 375px). */
+.portal__table .portal__partial {
+  white-space: normal;
+  max-width: 9em;
+  margin-inline-start: auto;
+}
+
+/* Column headers are single short words: never break one mid-word ("WORKSTRE / AM"). */
+.portal__table thead th {
+  overflow-wrap: normal;
 }

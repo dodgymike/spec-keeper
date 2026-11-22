@@ -222,6 +222,8 @@ function RangePicker({ from, to, custom, onRange }: { from: string; to: string; 
   const [start, setStart] = useState(from);
   const [end, setEnd] = useState(to);
   const [problem, setProblem] = useState<string | null>(null);
+  // Bumped on every refused submit, so focus moves (and the error is read) each time.
+  const [refused, setRefused] = useState(0);
   const startRef = useRef<HTMLInputElement>(null);
   const showRef = useRef<HTMLButtonElement>(null);
   // Follow the range the server actually used (e.g. its default, or after Back/Forward).
@@ -236,11 +238,20 @@ function RangePicker({ from, to, custom, onRange }: { from: string; to: string; 
     const why = rangeProblem(start, end);
     setProblem(why);
     if (why) {
-      startRef.current?.focus();
+      setRefused((n) => n + 1);
       return;
     }
     onRange({ from: start, to: end });
   };
+  // After the render that ties the error to the inputs (aria-describedby): move focus to From so
+  // the error is read with it. If From already had focus (Enter pressed in it), blur first, or
+  // nothing would be announced.
+  useEffect(() => {
+    const el = startRef.current;
+    if (!refused || !el) return;
+    if (document.activeElement === el) el.blur();
+    el.focus();
+  }, [refused]);
   const shownFrom = formatDay(from);
   const shownTo = formatDay(to);
 
