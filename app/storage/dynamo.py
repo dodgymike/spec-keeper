@@ -66,6 +66,7 @@ from . import locks as L
 from . import milestones as MS
 from . import sprints as SP
 from . import sprint_close as SC_
+from . import sprint_progress as SPG
 from . import sprint_membership as SM
 from . import rates as RT
 from . import reopen as RO
@@ -4534,13 +4535,34 @@ class DynamoBackend:
         of those task items, 100 keys per call; unprocessed keys are retried
         (bounded, jittered), then a retry-safe 503. Pointers of another
         incarnation of the slug are dropped."""
+        return self._batch_get_tasks(
+            slug, self._sprint_task_pubids(slug, pid, sprint_key, budget=budget),
+            budget=budget)
+
+    def _sprint_task_pubids(self, slug: str, pid: str, sprint_key: str, budget=None) -> list:
+        """The task public_ids of one sprint's ``SPITEM#<S>#T#`` pointers (base
+        table, ConsistentRead); pointers of another incarnation are dropped."""
         ptrs = self._query(
             KeyConditionExpression=Key("PK").eq(K.pk(slug))
             & Key("SK").begins_with(K.sprint_item_prefix(sprint_key, SM.ENTITY_TASK)),
             ConsistentRead=True, ProjectionExpression="entity_pubid, project_public_id",
             budget=budget, budget_project=slug)
-        keys = [{"PK": K.pk(slug), "SK": K.task_sk(p["entity_pubid"])}
-                for p in ptrs if p.get("project_public_id") == pid and p.get("entity_pubid")]
+        return [p["entity_pubid"] for p in ptrs
+                if p.get("project_public_id") == pid and p.get("entity_pubid")]
+
+    def _batch_get_tasks(self, slug: str, pubids, *, budget=None, projection=None,
+                         names=None) -> list:
+        """ConsistentRead BatchGetItem of task items, 100 keys per call;
+        unprocessed keys are retried (bounded, jittered, within a 3 s back-off
+        budget), then a retry-safe 503. ``projection`` (with ``names``) trims
+        what comes back (SPRINT-10: statuses only; the read units are the
+        same)."""
+        keys = [{"PK": K.pk(slug), "SK": K.task_sk(p)} for p in pubids]
+        spec = {"ConsistentRead": True}
+        if projection:
+            spec["ProjectionExpression"] = projection
+            if names:
+                spec["ExpressionAttributeNames"] = names
         found = []
         slept = 0.0
         for i in range(0, len(keys), 100):
@@ -4554,7 +4576,7 @@ class DynamoBackend:
                     slept += pause
                 try:
                     resp = self._resource.batch_get_item(RequestItems={
-                        self.table_name: {"Keys": pending, "ConsistentRead": True}})
+                        self.table_name: {"Keys": pending, **spec}})
                 except (ClientError, BotoCoreError) as exc:
                     raise BackendUnavailable(str(exc)) from exc
                 rows = resp.get("Responses", {}).get(self.table_name, [])
@@ -8092,6 +8114,54 @@ class DynamoBackend:
             return ({"state": SP.ACTIVE}, [guard],
                     ("#st = :planned", {"#st": "state"}, {":planned": SP.PLANNED}), on_fail)
         return self._sprint_mutate(slug, ident, expected_version, plan)
+
+    # ----- progress (SPRINT-10) ----------------------------------------- #
+    # Shared rules: app/storage/sprint_progress.py. Strong reads only: the
+    # milestone's sprints (``SPRINT#`` Query), each sprint's ``SPITEM#``
+    # pointers, then ONE ConsistentRead BatchGetItem pass over the unique task
+    # ids, projected to the status and sprint. A task is attributed by the
+    # sprint its ITEM names (a stale pointer cannot count it twice, and a task
+    # that moved between two of the milestone's sprints during the read is
+    # counted once, under its current sprint). Read cost: about one read unit
+    # per task (af20e062 would copy status onto the pointers).
+    def _milestone_progress(self, slug: str, pid: str, m_item: dict):
+        mkey = m_item["key"]
+        sprints = [self._sprint_dto(it) for it in self._sprint_items(slug, pid)
+                   if it.get("milestone_key") == mkey]
+        keys = {s.key for s in sprints}
+        pubids = list(dict.fromkeys(
+            p for s in sprints for p in self._sprint_task_pubids(slug, pid, s.key)))
+        items = self._batch_get_tasks(
+            slug, pubids, projection="#ty, #st, #sk",
+            names={"#ty": "type", "#st": "status", "#sk": "sprint_key"})
+        tally = {}
+        for it in items:
+            if it.get("type") == "task" and it.get("sprint_key") in keys:
+                k = (it["sprint_key"], it.get("status"))
+                tally[k] = tally.get(k, 0) + 1
+        return SPG.build_milestone(self._milestone_dto(m_item), sprints,
+                                   [(sk, st, n) for (sk, st), n in tally.items()])
+
+    def milestone_progress(self, slug: str, ident: str):
+        pid = self._milestone_meta_pid(slug)
+        return self._milestone_progress(slug, pid, self._milestone_item(slug, pid, ident))
+
+    def sprint_progress(self, slug: str, ident: str):
+        pid = self._milestone_meta_pid(slug)
+        sp = self._sprint_item(slug, pid, ident)
+        mkey = sp.get("milestone_key")
+        if mkey:
+            m = self._get(K.pk(slug), K.milestone_sk(mkey), consistent=True)
+            if self._milestone_ok(m, pid):
+                return SPG.build_sprint(self._sprint_dto(sp), (),
+                                        self._milestone_progress(slug, pid, m))
+        items = self._batch_get_tasks(
+            slug, self._sprint_task_pubids(slug, pid, sp["key"]),
+            projection="#ty, #st, #sk",
+            names={"#ty": "type", "#st": "status", "#sk": "sprint_key"})
+        pairs = [(it.get("status"), 1) for it in items
+                 if it.get("type") == "task" and it.get("sprint_key") == sp["key"]]
+        return SPG.build_sprint(self._sprint_dto(sp), pairs, None)
 
     # ----- sprint close / cancel with carry-over (SPRINT-9) ------------- #
     # Shared rules: app/storage/sprint_close.py (``run`` decides; ``_DynSweep``

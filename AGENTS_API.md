@@ -1455,6 +1455,8 @@ A **milestone** is a per-project target that sprints aim at ("Client X brand ref
 - A **412 or 409 right after a timeout or 5xx may be your own write** that landed: re-read and compare the fields
   you sent before retrying (`created_by_sub` names a Cognito user, which parallel agent instances share).
 - No delete: close it (`state: closed`). A project delete removes its milestones.
+- **Progress (SPRINT-10):** `GET /milestones/{key}/progress` (read) says how far the milestone is. See "Read
+  progress" below.
 - Not yet in `GET .../changes`, export/import or `copy_backend` (SPRINT-15).
 
 **HTTP recipe (SPRINT-4).** Reads need `read` on the project; every write needs `write` (decision H-S8 A: agents in
@@ -1482,6 +1484,39 @@ curl -s -X PATCH "$API/milestones/v1" -H "$AUTH" -H 'If-Match: "v1"' \
 - `GET /milestones` is paged like `GET /tasks`: `limit` 1-1000 (default 200), `offset`; headers `X-Total-Count`,
   `X-Has-More` and, when more remain, `Link: rel="next"`. Follow `Link` until `X-Has-More` is `false`.
 
+**Read progress (SPRINT-10).** Decisions H-S1 A and H-S2 A. A milestone's progress counts every task whose CURRENT
+sprint targets the milestone, in any sprint state: planned, active, closing, closed or cancelled. Tasks are counted
+with no weighting.
+
+```bash
+curl -s "$API/milestones/v1/progress" -H "$AUTH"
+# -> 200 {"milestone":"v1","milestone_id":"<uuid>","title":"Spec Server 1.0","state":"open","due_date":"2027-03-31",
+#         "total":42,"done":30,"excluded":2,"open":10,
+#         "by_status":{"todo":6,"in_progress":3,"blocked":1,"deferred":0},"percent_done":75.0,
+#         "by_sprint":[{"sprint":"S12","sprint_id":"<uuid>","name":"Sprint 12","state":"closed",
+#                       "start_date":"2027-01-04","end_date":"2027-01-15","total":20,"done":18, ...}, ...]}
+curl -s "$API/sprints/S13/progress" -H "$AUTH"
+# -> 200 {"sprint":"S13","sprint_id":"<uuid>","name":"Sprint 13","state":"active","kind":"iteration",
+#         "milestone":"v1","total":22,"done":12, ...,"milestone_progress":{...the body above...}}
+```
+
+- The counts are `total` (tasks in scope), `done`, `excluded` (`cancelled` + `superseded`, kept out of the
+  denominator) and `open` (everything else). `by_status` splits `open` by status, and every key is always present.
+- `percent_done` is `100 * done / (total - excluded)`, rounded to one decimal. It is `null` when nothing is countable.
+- `by_sprint` lists every sprint that targets the milestone, including empty ones, in sprint-list order.
+- A sprint's own counts are its current tasks. They equal its `by_sprint` row. For the backlog sprint,
+  `milestone` and `milestone_progress` are null.
+- **What stays in scope.** A task finished in a closed sprint keeps that sprint, so done work stays counted. Carried-over
+  work moves to a sprint of the same milestone and stays counted. A task moved to another milestone's sprint, or to
+  the backlog, leaves scope. Work that is in no sprint is not counted, so progress reads high early on. Plan future
+  work into `planned` sprints of the milestone.
+- Progress is computed on every read and is strongly consistent on both backends. A completion shows up at once.
+- **The response is small, but the read is not cheap.** On DynamoDB it reads about one read unit per task in scope,
+  so a 2,000-task milestone costs about 20 BatchGetItem calls. Do not poll it. A live view should add up its
+  delta-synced task rows instead.
+- Unknown milestone or sprint: **404**. Both routes need `read`. They are off the client allow-list, so a client
+  token gets **404**.
+
 ### Sprints — versioned, one active per project
 
 A **sprint** is a per-project iteration (`SPRINTS_DEEPDIVE.md` §4.2–§4.3, decisions H-S4/H-S5 accepted 2026-11-21).
@@ -1507,7 +1542,8 @@ Stored on both backends since SPRINT-3; routes since SPRINT-4. What is fixed:
   with the project, not yet in the change feed or export (SPRINT-15).
 
 **HTTP recipe (SPRINT-4).** Same permissions, `If-Match` rule, unknown-field 422 and paging as milestones above.
-History (SPRINT-7), items (SPRINT-8) and close (SPRINT-9) are below; progress is a later task (SPRINT-10).
+History (SPRINT-7), items (SPRINT-8) and close (SPRINT-9) are below; progress (SPRINT-10) is under "Read progress"
+above.
 
 ```bash
 curl -s -X POST "$API/sprints" -H "$AUTH" -H 'Content-Type: application/json' \

@@ -3,7 +3,8 @@
 
 * ``GET /projects/{slug}/milestones`` (read; paged, ``?state=``),
   ``GET .../milestones/{key}`` (read; ``ETag``), ``POST .../milestones`` (write),
-  ``PATCH .../milestones/{key}`` (write; ``If-Match`` -> 412). ``{key}`` is the
+  ``PATCH .../milestones/{key}`` (write; ``If-Match`` -> 412),
+  ``GET .../milestones/{key}/progress`` (read; SPRINT-10). ``{key}`` is the
   milestone key or its ``public_id``.
 * Permission (H-S8 A): every write needs ``write`` on the project, so agents in
   ``spec-writers`` plan milestones too. Off the client allow-list (404).
@@ -27,7 +28,8 @@ from ..helpers import (
     require_project_perm,
     verified_actor,
 )
-from ..schemas import MilestoneIn, MilestoneOut, MilestonePatch, MilestoneQuery
+from ..schemas import (MilestoneIn, MilestoneOut, MilestonePatch, MilestoneProgressOut,
+                       MilestoneQuery)
 
 blp = Blueprint(
     "milestones", __name__, url_prefix="/api/v1/projects/<slug>/milestones",
@@ -103,3 +105,18 @@ class MilestoneItem(MethodView):
         expected = parsed_version_from_request()
         ms = current_app.storage.update_milestone(slug, key, data, expected_version=expected)
         return ms, 200, etag_headers(ms)
+
+
+@blp.route("/<key>/progress")
+class MilestoneProgress(MethodView):
+    @blp.response(200, MilestoneProgressOut)
+    @blp.alt_response(404, description=_NF)
+    def get(self, slug, key):
+        """How far the milestone is (SPRINT-10; H-S1 A, H-S2 A): every task whose
+        CURRENT sprint targets it, counted. `percent_done` = done / (total -
+        excluded); `by_sprint` splits it per sprint. Computed on read, strongly
+        consistent on both backends. A few hundred bytes, but on DynamoDB it
+        reads about one unit per task in scope: do not poll it; a live view can
+        add up its delta-synced task rows instead."""
+        require_project_perm(slug, "read")
+        return current_app.storage.milestone_progress(slug, key)

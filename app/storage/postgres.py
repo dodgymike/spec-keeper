@@ -104,6 +104,7 @@ from . import locks as L
 from . import milestones as MS
 from . import sprints as SP
 from . import sprint_close as SC_
+from . import sprint_progress as SPG
 from . import sprint_membership as SM
 from . import rates as RT
 from . import reopen as RO
@@ -4411,6 +4412,46 @@ class PostgresBackend:
             row.state = SP.ACTIVE
             return current.milestone_key
         return self._sprint_mutate(slug, ident, expected_version, apply)
+
+    # ----- progress (SPRINT-10) ----------------------------------------- #
+    # Shared rules: app/storage/sprint_progress.py. ONE grouped statement per
+    # milestone (sprints LEFT JOIN their current tasks), so the sprint list
+    # and the counts come from one snapshot.
+    def _milestone_progress(self, project: Project, m: Milestone):
+        rows = db.session.execute(
+            sa.select(Sprint, Task.status, sa.func.count(Task.id))
+            .outerjoin(Task, Task.sprint_id == Sprint.id)
+            .where(Sprint.project_id == project.id, Sprint.milestone_id == m.id)
+            .group_by(Sprint.id, Task.status)).all()
+        sprints = {}
+        tally = []
+        for sp, status, n in rows:
+            sprints[sp.id] = self._sprint_dto(sp, m.key)
+            if status is not None:
+                tally.append((sp.key, status.value, n))
+        return SPG.build_milestone(self._milestone_dto(m), list(sprints.values()), tally)
+
+    def milestone_progress(self, slug: str, ident: str):
+        project = self._project(T.require_slug(slug))
+        out = self._milestone_progress(project, self._milestone_row(project.id, ident))
+        db.session.commit()
+        return out
+
+    def sprint_progress(self, slug: str, ident: str):
+        project = self._project(T.require_slug(slug))
+        row = self._sprint_row(project.id, ident)
+        if row.milestone_id is not None:
+            m = db.session.get(Milestone, row.milestone_id)
+            mp = self._milestone_progress(project, m)
+            out = SPG.build_sprint(self._sprint_dto(row, m.key), (), mp)
+        else:
+            pairs = db.session.execute(
+                sa.select(Task.status, sa.func.count(Task.id))
+                .where(Task.sprint_id == row.id).group_by(Task.status)).all()
+            out = SPG.build_sprint(self._sprint_dto(row, None),
+                                   [(st.value, n) for st, n in pairs], None)
+        db.session.commit()
+        return out
 
     # ----- sprint close / cancel with carry-over (SPRINT-9) ------------- #
     # Shared rules: app/storage/sprint_close.py (``run`` decides; ``_PgSweep``

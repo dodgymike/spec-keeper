@@ -36,7 +36,7 @@ from ..helpers import (
 )
 from ..schemas import (
     EpicOut, SprintActionIn, SprintCloseIn, SprintCloseOut, SprintHistoryOut, SprintIn,
-    SprintItemsQuery, SprintOut,
+    SprintItemsQuery, SprintOut, SprintProgressOut,
     SprintPastMembersQuery, SprintPatch, SprintQuery, TaskListOut,
 )
 from ..storage import sprints as SP
@@ -273,3 +273,17 @@ class SprintItems(MethodView):
             q["status"] = flt["status"]
         page = current_app.storage.list_tasks_page(slug, q)
         return list_page_response(TaskListOut(many=True), page.items, flt, total=page.total)
+
+
+@blp.route("/<key>/progress")
+class SprintProgress(MethodView):
+    @blp.response(200, SprintProgressOut)
+    @blp.alt_response(404, description=_NF)
+    def get(self, slug, key):
+        """The sprint's own counts (its CURRENT tasks) and, for an iteration, its
+        milestone's progress (SPRINT-10; the same body as
+        `GET /milestones/{key}/progress`, `milestone_progress`; null for the
+        backlog). The sprint's counts equal its `by_sprint` row. Strongly
+        consistent on both backends; do not poll it (see the milestone route)."""
+        require_project_perm(slug, "read")
+        return current_app.storage.sprint_progress(slug, key)

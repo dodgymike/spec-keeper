@@ -1262,6 +1262,16 @@ class StorageBackend(Protocol):
                       expected_version: str | None = None) -> SprintDTO: ...
     def start_sprint(self, slug: str, ident: str,
                      expected_version: str | None = None) -> SprintDTO: ...
+    # --- progress (SPRINT-10) -------------------------------------------------
+    # Shared rules: ``app/storage/sprint_progress.py`` (H-S1 A, H-S2 A).
+    # ``milestone_progress``: ``MilestoneProgressDTO`` over every sprint that
+    # targets the milestone (404 ``Milestone not found.``). ``sprint_progress``:
+    # ``SprintProgressDTO``, the sprint's own counts plus its milestone's
+    # progress (``None`` for the backlog); 404 ``Sprint not found.``. Computed
+    # on read, strongly consistent on both backends (never a GSI).
+    def milestone_progress(self, slug: str, ident: str): ...
+    def sprint_progress(self, slug: str, ident: str): ...
+
     # --- close / cancel with carry-over (SPRINT-9) ---------------------------
     # Shared rules (one decision path for both backends):
     # ``app/storage/sprint_close.py``. ``close_sprint``: ``active -> closing ->

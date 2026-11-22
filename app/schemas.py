@@ -1030,6 +1030,64 @@ class SprintCloseOut(SprintOut):
                        "same request to finish."})
 
 
+class ProgressByStatusOut(Schema):
+    todo = fields.Int()
+    in_progress = fields.Int()
+    blocked = fields.Int()
+    deferred = fields.Int()
+
+
+class _ProgressCountsMixin(Schema):
+    """SPRINT-10 counts (H-S1 A / H-S2 A: tasks, counted)."""
+    total = fields.Int(attribute="counts.total", metadata={
+        "description": "Tasks in scope (currently in the sprint / in a sprint targeting "
+                       "the milestone)."})
+    done = fields.Int(attribute="counts.done")
+    excluded = fields.Int(attribute="counts.excluded", metadata={
+        "description": "cancelled + superseded: out of the denominator."})
+    open = fields.Int(attribute="counts.open", metadata={
+        "description": "Everything else (total - done - excluded)."})
+    by_status = fields.Nested(ProgressByStatusOut, attribute="counts.by_status", metadata={
+        "description": "`open` split by status; every key always present."})
+    percent_done = fields.Float(attribute="counts.percent_done", allow_none=True, metadata={
+        "description": "100 * done / (total - excluded), one decimal; null when that is 0."})
+
+
+class SprintProgressRowOut(_ProgressCountsMixin):
+    sprint = fields.Str(attribute="sprint.key")
+    sprint_id = fields.Str(attribute="sprint.public_id")
+    name = fields.Str(attribute="sprint.name")
+    state = fields.Str(attribute="sprint.state")
+    start_date = fields.Date(attribute="sprint.start_date", allow_none=True)
+    end_date = fields.Date(attribute="sprint.end_date", allow_none=True)
+
+
+class MilestoneProgressOut(_ProgressCountsMixin):
+    """SPRINT-10: a milestone's progress over every sprint that targets it."""
+    milestone = fields.Str(attribute="milestone.key")
+    milestone_id = fields.Str(attribute="milestone.public_id")
+    title = fields.Str(attribute="milestone.title")
+    state = fields.Str(attribute="milestone.state")
+    due_date = fields.Date(attribute="milestone.due_date", allow_none=True)
+    by_sprint = fields.List(fields.Nested(SprintProgressRowOut), metadata={
+        "description": "Every sprint targeting the milestone (any state), backlog-first "
+                       "sprint-list order (start_date, key); zero rows included."})
+
+
+class SprintProgressOut(_ProgressCountsMixin):
+    """SPRINT-10: a sprint's own counts plus its milestone's progress."""
+    sprint = fields.Str(attribute="sprint.key")
+    sprint_id = fields.Str(attribute="sprint.public_id")
+    name = fields.Str(attribute="sprint.name")
+    state = fields.Str(attribute="sprint.state")
+    kind = fields.Str(attribute="sprint.kind")
+    milestone = fields.Str(attribute="sprint.milestone_key", allow_none=True)
+    milestone_progress = fields.Nested(MilestoneProgressOut, attribute="milestone",
+                                       allow_none=True, metadata={
+        "description": "The milestone's progress (as GET /milestones/{key}/progress); null "
+                       "for the backlog sprint."})
+
+
 class SprintQuery(Schema):
     state = fields.Str(validate=validate.OneOf(_SP.STATES), metadata={
         "description": "`active` also matches the backlog sprint; add `kind=iteration` "
