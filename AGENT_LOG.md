@@ -12789,3 +12789,65 @@ preflight required it; merge, not rebase). Code only: not merged, not deployed. 
   and `VITE_PORTAL_BRAND`. Under the existing "### Human sign-in (UI-7 / AUTH-5 / HA-4)", added the paragraph
   "**Clients sign in to the portal (PORTAL-4).**". Added a "### Client portal (PORTAL-4)" section before the existing
   "### Coordination view (LOCK-9)". Also `ui/.env.example` (the two knobs).
+
+## 2026-11-22 — feature-runner (SPRINT lane): SPRINT-5 task sprint assignment + membership history (task c6cd407d-0097-4075-a506-83929c20a3fc)
+
+- **Branch** `agent/sprint-5-task-sprint-c6cd407d`, worktree `/mnt/sdb4/claude-tmp/worktrees/sprint-5`, stacked on
+  SPRINT-4 (`agent/sprint-4-routes-8f8ef113` @ `a0ff7a3`). Commits: `005fcfd` (feature), `e5ba6e7` (gate fixes),
+  `a7b4c81` (merge of `agent/portal-3-billing` @ `81e8a7b`, coordinator instruction: the portal stack lands on main
+  first; conflict only `app/__init__.py` blueprint registrations, both kept), `0df2de7` (re-chain), `8a91c5d` (merge
+  of `main` @ `0b4ef5e`). Merged, never rebased. Code only.
+- **Reserved:** namespace `migration`, value **19** (spec-keeper, POST /reservations). Migration `q19tasksprints`,
+  `down_revision = "s18clientaudit"` (the portal head; it was `p12sprints` until the coordinator's re-chain). Single
+  Alembic head. Whichever of this lane and the portal lane lands second no longer needs a re-chain: this branch
+  already contains the portal stack.
+- **Surface.** `sprint` on `POST /tasks` and `PATCH /tasks/{id}` (sprint key, public_id, `backlog`, or null);
+  `sprint` + `sprint_entered_at` on `TaskOut`/`TaskListOut` and on the task change snapshot. 404 unknown sprint,
+  409 `{"code": "sprint_not_open", "sprint": ...}`, 422 malformed; PATCH order 404 → 412 → `lease_not_held` → 409;
+  the current sprint is a no-op. Storage: `tasks.sprint_id` + `sprint_entered_at` + `ck_tasks_sprint_pair`,
+  append-only `sprint_memberships` (Postgres); `sprint_key`/`sprint_pubid`/`sprint_entered_at` on the task item +
+  base-table `SPITEM#<sprint>#T#<pubid>` pointer + `SPHIST#T#...` history with GSI1 `P#<slug>#SPHIST#<sprint>`
+  (DynamoDB), in the task's transaction; delete closes the interval as `deleted` and removes the pointer (L6). Shared
+  rules `app/storage/sprint_membership.py`; storage read `list_sprint_memberships` (routes in SPRINT-7).
+- **Implementer/test-engineer roles done by this feature-runner** (justification: the gates are the independent
+  value and all four ran as separate agents).
+- **Gates, round 1 on `005fcfd`:** security APPROVE (P3s); reviewer APPROVE (P2 lost guard must win, P3s);
+  reliability CHANGES-REQUESTED (P1 DynamoDB both-fail 409 vs Postgres 412; P2 SPRINT-9 lock design; P3 clock step,
+  backlog commit expiring `project`; missing deterministic tests); data-reviewer CHANGES-REQUESTED (P1 DynamoDB create
+  TransactionConflict on the SPRINT# item → 409; P2 idempotent q19, `ck_tasks_sprint_pair`, hot SPRINT# item; P3s).
+  **Round 2 on `0df2de7`: all four APPROVE**, each re-verifying the fixes (reliability mutants M3/M4 now die).
+- **Deferred, recorded:** SPRINT-9 must lock the closing sprint FOR NO KEY UPDATE, lock carry-over target then tasks
+  ORDER BY id, re-check `sprint_id` after the lock, map 40P01 to 503 (reliability (a)-(e) + T4), filed as a note on
+  SPRINT-9; hot `SPRINT#` item under concurrent joins carried to SPRINT-8's performance gate; P3s not done: composite
+  `(project_id, sprint_id)` FKs, the create-timestamp microsecond difference, a T5 test for the create override-vs-
+  sprint classification order, renew/import lifecycle asserts.
+- **Consumer surface.** `AGENTS_API.md` → pre-existing "Sprints — versioned, one active per project" subsection: new
+  paragraph "**Put a task in a sprint (SPRINT-5).**" with curl lines, codes, order and no-op rule; pre-existing "Create
+  a task" section: the line "Add `"sprint": "<sprint key>"` (or `"backlog"`) to put the new task in a sprint ...".
+- **Tests.** `tests/test_task_sprints_parity.py` 66 passed, 9 skipped (both backends). Full suite on the final commit:
+  in the task's completion note.
+
+## 2026-11-22 — feature-runner (SPRINT lane): SPRINT-6 epic sprint membership set (task 85de9ea6-9501-404f-9596-a2ed567ba116)
+
+- **Branch** `agent/sprint-6-epic-sprints-85de9ea6`, worktree `/mnt/sdb4/claude-tmp/worktrees/sprint-6`, stacked on
+  SPRINT-5. Commits: `ddf6830` (feature), `418064e` (SPRINT-5 lessons carried to epics), `9e728a9` + `592d8b1` (gate
+  fixes), merges of the SPRINT-5 branch (`1ce0e72`, `a257b01`, and this close-out's). Merged, never rebased. Code only.
+- **Reserved:** namespace `migration`, value **20**. Migration `r20epicsprints` revises `q19tasksprints` (single head).
+- **Surface.** `EpicOut.sprints` (sorted keys; not in `ClientEpicOut`) and the epic change snapshot; `POST
+  /epics/{key}/sprints {"sprint": ...}` and `DELETE /epics/{key}/sprints/{sprint}` (write; idempotent: a member / a
+  non-member returns 200, nothing written, never refused); `sprints` (≤20) on `POST /epics`; `PATCH /epics/{key}` keeps
+  refusing `sprints` (422). 409 `sprint_not_open`, 404 epic/sprint, 422 null/malformed (checked first over HTTP).
+  Postgres `epic_sprints` (PK epic+sprint, CASCADE); DynamoDB `sprint_keys` string set + `SPITEM#<sprint>#E#<pubid>` +
+  `SPHIST#E#...`, one TransactWriteItems pinned on the epic's `updated_at`. Remove writes a `removed` interval.
+- **Implementer/test-engineer roles done by this feature-runner** (the four gates ran as separate agents).
+- **Gates, round 1 on `418064e`:** security APPROVE (P3s); reviewer, data-reviewer and reliability-reviewer all
+  CHANGES-REQUESTED on the SAME P1, each reproducing it independently: on Postgres, `sprints: ["S1", "backlog"]` let the
+  backlog's own commit release S1's FOR SHARE, so an epic could join a sprint cancelled in that window (DynamoDB
+  refused: parity break). Fixed in `9e728a9` (backlog ensured before any lock; `_join_sprint_row(ensure=False)`),
+  plus P3s in `592d8b1`. **Round 2 on `592d8b1`: all four APPROVE** (the P1 test fails against the old loop).
+- **Deferred:** `ensure_backlog_sprint` still commits on its no-op branch (all callers call it before any lock);
+  `_scoped_epic`'s extra lazy `.sprints` load; the SPRINT-5 task-join path has no 40P01 → 503 mapping; export/copy of
+  memberships is SPRINT-15; no `ClientRequestToken` on epic-create retries (pre-existing).
+- **Consumer surface.** `AGENTS_API.md` → pre-existing "Sprints — versioned, one active per project" subsection: new
+  paragraph "**Put an epic in sprints (SPRINT-6).**" with curl lines, codes and the idempotency/retry rule.
+- **Tests.** `tests/test_epic_sprints_parity.py` 40 passed, 4 skipped (both backends). Full suite: task completion note.
