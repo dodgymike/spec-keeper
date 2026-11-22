@@ -12492,3 +12492,10 @@ preflight required it; merge, not rebase). Code only: not merged, not deployed. 
   versioned, one active per project" subsections (headings lose "storage only; routes arrive with SPRINT-4"); under each
   a new paragraph "**HTTP recipe (SPRINT-4).**" with curl lines, the 409 codes, the If-Match rule, paging, the current
   sprint query and the retried-start/create guidance.
+- **Gate round 1 on `26f2589`.** reviewer APPROVE (5 P2s); data-reviewer CHANGES-REQUESTED (P1 parity: NUL or a lone
+  surrogate in milestone/sprint text was a Postgres 500 and a DynamoDB 201); security CHANGES-REQUESTED (the same P1;
+  P2 bidi/zero-width in names). Fix commit: `milestones.require_storable` in the shared storage rules (title,
+  description, name, goal → `InvalidInput` 422 on both adapters) plus schema validators; names/titles use the
+  folder-name character rule; `SprintActionIn` (start/cancel refuse any body field); ETag/404 OpenAPI declarations;
+  retry wording (always send If-Match; null `created_by_sub` without per-principal auth); `created_by_label` pinned.
+  Storage helper change → data-reviewer and reliability-reviewer re-verify.

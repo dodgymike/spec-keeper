@@ -81,9 +81,23 @@ def require_key(key) -> str:
     return key
 
 
+def require_storable(name: str, v: str) -> str:
+    """Refuse text one backend cannot store: Postgres ``text`` rejects NUL, and a
+    lone surrogate cannot be encoded as UTF-8 (a 500 on Postgres, stored as-is on
+    DynamoDB Local) -- a parity break, so both answer 422 here (SPRINT-4)."""
+    if "\x00" in v:
+        raise InvalidInput(f"{name} must not contain NUL characters.")
+    try:
+        v.encode("utf-8")
+    except UnicodeEncodeError:
+        raise InvalidInput(f"{name} must be valid Unicode text (no lone surrogates).") from None
+    return v
+
+
 def _title(v) -> str:
     if not isinstance(v, str) or not v.strip():
         raise InvalidInput("title is required and must be a non-empty string.")
+    require_storable("title", v)
     if len(v) > TITLE_MAX:
         raise InvalidInput(f"title must be at most {TITLE_MAX} characters.")
     return v
@@ -94,6 +108,7 @@ def _description(v):
         return None
     if not isinstance(v, str):
         raise InvalidInput("description must be a string or null.")
+    require_storable("description", v)
     if len(v) > DESCRIPTION_MAX:
         raise InvalidInput(f"description must be at most {DESCRIPTION_MAX} characters.")
     return v

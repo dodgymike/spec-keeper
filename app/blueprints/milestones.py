@@ -46,6 +46,7 @@ LIST_HEADERS = {
 ETAG_HEADER = {"ETag": {"description": 'The version, e.g. "v3"; send it back as If-Match.',
                         "schema": {"type": "string"}}}
 _OUT_MANY = MilestoneOut(many=True)
+_NF = "`Milestone not found.` (or the project)."
 
 
 @blp.route("")
@@ -78,6 +79,7 @@ class Milestones(MethodView):
 @blp.route("/<key>")
 class MilestoneItem(MethodView):
     @blp.response(200, MilestoneOut, headers=ETAG_HEADER)
+    @blp.alt_response(404, description=_NF)
     def get(self, slug, key):
         """One milestone by key or public_id."""
         require_project_perm(slug, "read")
@@ -86,6 +88,7 @@ class MilestoneItem(MethodView):
 
     @blp.arguments(MilestonePatch)
     @blp.response(200, MilestoneOut, headers=ETAG_HEADER)
+    @blp.alt_response(404, description=_NF)
     @blp.alt_response(409, description=(
         "`code: milestone_has_open_sprints`: closing it while a planned, active or "
         "closing sprint targets it. Close or cancel the sprint first."))

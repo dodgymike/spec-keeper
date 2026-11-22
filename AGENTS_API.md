@@ -1346,12 +1346,17 @@ curl -s -X POST "$API/sprints" -H "$AUTH" -H 'Content-Type: application/json' \
 - `GET /sprints` is paged (as above) and filters on `state`, `kind` and `milestone`; order is the backlog first, then
   `start_date`, then key. **The current sprint is `?state=active&kind=iteration`**: `?state=active` alone also returns
   the backlog sprint, which is always active.
-- **Retrying a start (or a create) after a timeout or 5xx.** Your first call may have landed. A retried start then
-  answers **409** `sprint_not_planned` (or **412** if you sent `If-Match`), which looks like a lost race but is not.
-  Tell them apart with `GET /sprints/{key}`: `state: "active"` with `version` one more than the `If-Match` you sent is
-  your own start; `state: "active"` with a higher version means someone else changed it since, and
-  `sprint_active_exists` naming a different sprint is a real loss. For a retried create that answers 409, GET the key
-  and compare `created_by_sub` with your own sub.
+- **Retrying a start (or a create) after a timeout or 5xx.** Your first call may have landed. **Always send `If-Match`
+  on start and cancel**: without it a retried start answers **409** `sprint_not_planned` whether your first call landed
+  or someone else's did, and the two cannot be told apart. With it, a retry answers **412**; then `GET /sprints/{key}`:
+  `state: "active"` with `version` exactly one more than the `If-Match` you sent means the start was done as you asked
+  (by you, or by an identical start on the same version; there is no `started_by`). A higher version means someone
+  changed it since, and `sprint_active_exists` naming a different sprint is a real loss. For a retried create that
+  answers 409, GET the key and compare `created_by_sub` with your own sub; in open local or `API_KEYS` mode
+  `created_by_sub` is null, so compare the fields you sent instead.
+- Text fields refuse NUL and lone surrogates (422, on both backends); `title` and `name` also refuse control,
+  bidi-override, zero-width and line-separator characters. `start` and `cancel` take no body: an empty body is fine,
+  any field (such as `version`) is 422 — use `If-Match`.
 
 ### Per-user project folders (`/me/project-folders`) — `If-Match` is REQUIRED here
 

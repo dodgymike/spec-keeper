@@ -31,7 +31,7 @@ from ..helpers import (
     require_project_perm,
     verified_actor,
 )
-from ..schemas import SprintIn, SprintOut, SprintPatch, SprintQuery
+from ..schemas import SprintActionIn, SprintIn, SprintOut, SprintPatch, SprintQuery
 from ..storage import sprints as SP
 from .milestones import ETAG_HEADER, LIST_HEADERS
 
@@ -44,9 +44,11 @@ blp = Blueprint(
 _OUT_MANY = SprintOut(many=True)
 _STALE = ("If-Match is stale or not one version (`\"v<n>\"`). Nothing written; re-GET "
           "and retry.")
-_RETRY = ("After a timeout or 5xx your first call may have landed: GET the sprint and "
-          "compare `state` and `version` (one more than the If-Match you sent) before "
-          "treating a 409 or 412 as a lost race.")
+_RETRY = ("Always send If-Match so a retry can be classified: after a timeout or 5xx "
+          "your first call may have landed. GET the sprint: the target state with "
+          "`version` one more than your If-Match means it was done as you asked (by you, "
+          "or by an identical call on the same version).")
+_NF = "`Sprint not found.` (or the project)."
 
 
 @blp.route("")
@@ -68,7 +70,7 @@ class Sprints(MethodView):
 
     @blp.arguments(SprintIn)
     @blp.response(201, SprintOut, headers=ETAG_HEADER)
-    @blp.alt_response(200, schema=SprintOut, description=(
+    @blp.alt_response(200, schema=SprintOut, headers=ETAG_HEADER, description=(
         '`{"kind": "backlog"}`: the project\'s backlog sprint, created on first use; '
         "every call returns the same one."))
     @blp.alt_response(404, description="`Milestone not found.` (or the project).")
@@ -92,6 +94,7 @@ class Sprints(MethodView):
 @blp.route("/<key>")
 class SprintItem(MethodView):
     @blp.response(200, SprintOut, headers=ETAG_HEADER)
+    @blp.alt_response(404, description=_NF)
     def get(self, slug, key):
         """One sprint by key or public_id."""
         require_project_perm(slug, "read")
@@ -100,6 +103,7 @@ class SprintItem(MethodView):
 
     @blp.arguments(SprintPatch)
     @blp.response(200, SprintOut, headers=ETAG_HEADER)
+    @blp.alt_response(404, description=_NF)
     @blp.alt_response(409, description=(
         "`code`: `sprint_not_open` (re-dating a closing, closed or cancelled sprint), "
         "`sprint_not_planned` (a milestone change after start), `sprint_is_backlog`, "
@@ -116,14 +120,16 @@ class SprintItem(MethodView):
 
 @blp.route("/<key>/start")
 class SprintStart(MethodView):
+    @blp.arguments(SprintActionIn, required=False)
     @blp.response(200, SprintOut, headers=ETAG_HEADER)
+    @blp.alt_response(404, description=_NF)
     @blp.alt_response(409, description=(
         "`code: sprint_active_exists` (with `active_sprint`, the active sprint's key): "
         "the project already has an active sprint; at most one, also under a race. "
         "`code: sprint_not_planned`: the sprint is not planned (already started, "
         "cancelled or closed). `code: sprint_is_backlog`. " + _RETRY))
     @blp.alt_response(412, description=_STALE)
-    def post(self, slug, key):
+    def post(self, _body, slug, key):
         """`planned -> active`. No body. Send `If-Match: "v<n>"` so a retry cannot
         start a sprint someone else changed."""
         require_project_perm(slug, "write")
@@ -134,12 +140,14 @@ class SprintStart(MethodView):
 
 @blp.route("/<key>/cancel")
 class SprintCancel(MethodView):
+    @blp.arguments(SprintActionIn, required=False)
     @blp.response(200, SprintOut, headers=ETAG_HEADER)
+    @blp.alt_response(404, description=_NF)
     @blp.alt_response(409, description=(
         "`code: sprint_not_planned` (only a planned sprint can be cancelled) or "
         "`sprint_is_backlog`. " + _RETRY))
     @blp.alt_response(412, description=_STALE)
-    def post(self, slug, key):
+    def post(self, _body, slug, key):
         """`planned -> cancelled`. No body. Send `If-Match: "v<n>"`."""
         require_project_perm(slug, "write")
         expected = parsed_version_from_request()

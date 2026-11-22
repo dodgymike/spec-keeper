@@ -404,3 +404,111 @@ def test_auth_actor_and_permissions(capp, rsa_key):
             assert c.get(base + path, headers=h[who]).status_code == 404, (who, path)
     assert c.get(f"{base}/sprints").status_code == 401
     assert c.get(f"{base}/milestones/M1", headers=h["agent"]).get_json()["version"] == 1
+
+
+# --------------------------------------------------------------------------- #
+# Gate fixes (data-reviewer + security P1, reviewer/security P2)
+# --------------------------------------------------------------------------- #
+def _raw(client, method, path, raw):
+    return getattr(client, method)(path, data=raw, content_type="application/json")
+
+
+@pytest.mark.parametrize("bad", [r"a\u0000b", r"a\ud800b", r"\udfff"])
+def test_nul_and_lone_surrogates_are_422_on_both_backends(client, project, bad):
+    """Postgres cannot store NUL or a lone surrogate (it 500ed), DynamoDB did:
+    both now answer 422 and write nothing."""
+    _ms(client)
+    _sp(client)
+    for method, path, raw in [
+        ("post", f"{API}/milestones", '{"key":"M9","title":"%s"}' % bad),
+        ("post", f"{API}/milestones", '{"key":"M9","title":"t","description":"%s"}' % bad),
+        ("patch", f"{API}/milestones/M1", '{"title":"%s"}' % bad),
+        ("patch", f"{API}/milestones/M1", '{"description":"%s"}' % bad),
+        ("post", f"{API}/sprints", '{"key":"S9","milestone":"M1","start_date":"2027-01-04",'
+                                   '"end_date":"2027-01-15","name":"%s"}' % bad),
+        ("post", f"{API}/sprints", '{"key":"S9","milestone":"M1","start_date":"2027-01-04",'
+                                   '"end_date":"2027-01-15","name":"n","goal":"%s"}' % bad),
+        ("patch", f"{API}/sprints/S1", '{"name":"%s"}' % bad),
+        ("patch", f"{API}/sprints/S1", '{"goal":"%s"}' % bad),
+    ]:
+        r = _raw(client, method, path, raw)
+        assert r.status_code == 422, (method, path, r.status_code, r.get_json())
+    assert [m["key"] for m in client.get(f"{API}/milestones").get_json()] == ["M1"]
+    assert client.get(f"{API}/milestones/M1").get_json()["version"] == 1
+    assert [s["key"] for s in client.get(f"{API}/sprints").get_json()] == ["S1"]
+    assert client.get(f"{API}/sprints/S1").get_json()["version"] == 1
+
+
+@pytest.mark.parametrize("bad", ["a\x00b", "a\ud800b"])
+def test_storage_rules_refuse_unstorable_text_on_both_backends(app, project, bad):
+    from app.storage.errors import InvalidInput
+    with app.app_context():
+        st = app.storage
+        st.create_milestone("demo", {"key": "M1", "title": "t"})
+        with pytest.raises(InvalidInput):
+            st.create_milestone("demo", {"key": "M2", "title": "t", "description": bad})
+        with pytest.raises(InvalidInput):
+            st.update_milestone("demo", "M1", {"title": bad})
+        with pytest.raises(InvalidInput):
+            st.create_sprint("demo", {"key": "S1", "milestone": "M1", "name": "n", "goal": bad,
+                                      "start_date": "2027-01-04", "end_date": "2027-01-15"})
+        with pytest.raises(InvalidInput):
+            st.create_sprint("demo", {"key": "S1", "milestone": "M1", "name": bad,
+                                      "start_date": "2027-01-04", "end_date": "2027-01-15"})
+        assert [m.key for m in st.list_milestones("demo")] == ["M1"]
+        assert st.list_sprints("demo") == []
+
+
+@pytest.mark.parametrize("name", ["a‮b", "a b", "​", "ab"])
+def test_names_refuse_bidi_separator_zero_width_private_use(client, project, name):
+    r = client.post(f"{API}/milestones", json={"key": "M1", "title": name})
+    assert r.status_code == 422
+    _ms(client)
+    r = client.post(f"{API}/sprints", json={"key": "S1", "milestone": "M1", **{**SPRINT, "name": name}})
+    assert r.status_code == 422
+
+
+def test_emoji_zwj_names_are_allowed(client, project):
+    r = client.post(f"{API}/milestones", json={"key": "M1", "title": "Team \U0001F468‍\U0001F4BB"})
+    assert r.status_code == 201, r.get_json()
+
+
+@pytest.mark.parametrize("action", ["start", "cancel"])
+def test_start_cancel_refuse_a_body_field(client, project, action):
+    _ms(client)
+    _sp(client)
+    r = client.post(f"{API}/sprints/S1/{action}", json={"version": 1})
+    assert r.status_code == 422
+    assert client.get(f"{API}/sprints/S1").get_json()["version"] == 1
+    assert client.post(f"{API}/sprints/S1/{action}", json={}).status_code == 200
+
+
+def test_backlog_ensure_and_actions_declare_etag_and_404(client):
+    paths = client.get("/openapi.json").get_json()["paths"]
+    post = paths["/api/v1/projects/{slug}/sprints"]["post"]["responses"]
+    assert "ETag" in post["200"]["headers"]
+    for p in ("/api/v1/projects/{slug}/sprints/{key}/start",
+              "/api/v1/projects/{slug}/sprints/{key}/cancel"):
+        assert "404" in paths[p]["post"]["responses"], p
+
+
+def test_created_by_label_is_the_verified_username(capp, rsa_key):
+    import time
+    from tests.test_membership_roles import AUDIENCE, ISSUER
+    h = _h(rsa_key)
+    c = capp.test_client()
+    slug = _setup(c, h)
+    now = int(time.time())
+    claims = {"iss": ISSUER, "sub": "writer-sub", "client_id": AUDIENCE, "aud": AUDIENCE,
+              "token_use": "access", "iat": now, "nbf": now - 1, "exp": now + 3600,
+              "username": "planner-agent", "cognito:groups": [G_WRITE]}
+    tok = {"Authorization": "Bearer " + jwt.encode(claims, rsa_key, algorithm="RS256",
+                                                   headers={"kid": KID})}
+    base = f"/api/v1/projects/{slug}"
+    m = c.post(f"{base}/milestones", json={"key": "M1", "title": "t"}, headers=tok).get_json()
+    assert (m["created_by_sub"], m["created_by_label"]) == ("writer-sub", "planner-agent")
+    s = c.post(f"{base}/sprints", json={"key": "S1", "milestone": "M1", **SPRINT},
+               headers=tok).get_json()
+    assert (s["created_by_sub"], s["created_by_label"]) == ("writer-sub", "planner-agent")
+    r = c.post(f"{base}/sprints/S1/cancel", headers={**tok, "If-Match": '"v1"'})
+    assert r.status_code == 200 and r.get_json()["state"] == "cancelled"

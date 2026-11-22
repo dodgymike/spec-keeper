@@ -741,8 +741,21 @@ def _plan_key(value):
 
 
 def _no_control_chars(value):
-    if any(unicodedata.category(ch) == "Cc" for ch in value):
-        raise ValidationError("Must not contain control characters (tabs and newlines included).")
+    """Names and titles: the folder-name character rule (no control, surrogate,
+    private-use, line/paragraph-separator or format characters such as bidi
+    overrides and zero-width spaces; ZWJ and emoji tag characters allowed), so a
+    name shown in the dashboard cannot be reversed or look blank."""
+    _storable_text(value)
+    if not all(_folder_name_char_ok(ch) for ch in value):
+        raise ValidationError("Must not contain control, bidi-override or zero-width "
+                              "characters (tabs and newlines included).")
+
+
+def _storable_text(value):
+    """NUL and lone surrogates: Postgres cannot store them, DynamoDB would, so
+    both are refused (the same rule as storage ``milestones.require_storable``)."""
+    if "\x00" in value or any(unicodedata.category(ch) == "Cs" for ch in value):
+        raise ValidationError("Must not contain NUL or lone surrogate characters.")
 
 
 def _page_limit():
@@ -759,7 +772,8 @@ class MilestoneIn(Schema):
     key = fields.Str(required=True, validate=_plan_key, metadata={"description": _PLAN_KEY_DOC})
     title = fields.Str(required=True, validate=[
         validate.Length(min=1, max=_MS.TITLE_MAX), _no_control_chars])
-    description = fields.Str(allow_none=True, validate=validate.Length(max=_MS.DESCRIPTION_MAX))
+    description = fields.Str(allow_none=True, validate=[
+        _storable_text, validate.Length(max=_MS.DESCRIPTION_MAX)])
     due_date = fields.Date(allow_none=True, metadata={
         "description": "YYYY-MM-DD; informational, nothing changes on it."})
     state = fields.Str(validate=validate.OneOf(_MS.STATES), metadata={
@@ -768,7 +782,8 @@ class MilestoneIn(Schema):
 
 class MilestonePatch(Schema):
     title = fields.Str(validate=[validate.Length(min=1, max=_MS.TITLE_MAX), _no_control_chars])
-    description = fields.Str(allow_none=True, validate=validate.Length(max=_MS.DESCRIPTION_MAX))
+    description = fields.Str(allow_none=True, validate=[
+        _storable_text, validate.Length(max=_MS.DESCRIPTION_MAX)])
     due_date = fields.Date(allow_none=True)
     state = fields.Str(validate=validate.OneOf(_MS.STATES), metadata={
         "description": "`closed` is refused with 409 `milestone_has_open_sprints` while a "
@@ -808,7 +823,7 @@ class SprintIn(Schema):
     key = fields.Str(validate=_plan_key, metadata={
         "description": _PLAN_KEY_DOC + " `backlog` (any case) is reserved."})
     name = fields.Str(validate=[validate.Length(min=1, max=_SP.NAME_MAX), _no_control_chars])
-    goal = fields.Str(allow_none=True, validate=validate.Length(max=_SP.GOAL_MAX))
+    goal = fields.Str(allow_none=True, validate=[_storable_text, validate.Length(max=_SP.GOAL_MAX)])
     start_date = fields.Date(metadata={"description": "YYYY-MM-DD; planning data only."})
     end_date = fields.Date(metadata={"description": "YYYY-MM-DD, not before start_date."})
     milestone = fields.Str(validate=_plan_key, metadata={
@@ -827,7 +842,7 @@ class SprintIn(Schema):
 
 class SprintPatch(Schema):
     name = fields.Str(validate=[validate.Length(min=1, max=_SP.NAME_MAX), _no_control_chars])
-    goal = fields.Str(allow_none=True, validate=validate.Length(max=_SP.GOAL_MAX))
+    goal = fields.Str(allow_none=True, validate=[_storable_text, validate.Length(max=_SP.GOAL_MAX)])
     start_date = fields.Date(metadata={"description": "Only while planned or active."})
     end_date = fields.Date(metadata={"description": "Only while planned or active."})
     milestone = fields.Str(validate=_plan_key, metadata={
@@ -851,6 +866,11 @@ class SprintOut(Schema):
     updated_at = fields.DateTime()
     created_by_sub = fields.Str(allow_none=True)
     created_by_label = fields.Str(allow_none=True)
+
+
+class SprintActionIn(Schema):
+    """Start and cancel take no body. An empty or absent body is fine; any field
+    is a 422, so a body ``version`` is never mistaken for an If-Match."""
 
 
 class SprintQuery(Schema):
