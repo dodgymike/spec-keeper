@@ -65,8 +65,9 @@ class Milestones(MethodView):
     @blp.response(201, MilestoneOut, headers=ETAG_HEADER)
     @blp.alt_response(409, description=(
         "`Milestone '<key>' already exists.` Of concurrent creates of one key exactly "
-        "one wins. After a timeout, GET the key and compare `created_by_sub` with your "
-        "own before treating a 409 as someone else's."))
+        "one wins. After a timeout, GET the key and compare every field you sent before "
+        "treating a 409 as someone else's (`created_by_sub` is per Cognito user, not "
+        "per agent instance)."))
     def post(self, data, slug):
         """Create a milestone (write; agents included). The creator is the verified
         caller, never the body."""

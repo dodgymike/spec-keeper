@@ -72,7 +72,7 @@ def test_milestone_crud_round_trip(client, project):
 
 
 @pytest.mark.parametrize("if_match", [
-    '"v1", "v2"', "*", 'W/"v1"', '"v1', "v99999999999", "v2147483648", "vx", "", '""',
+    '"v1", "v2"', "*", 'W/v1', 'w/"v1"', '"v1', "v99999999999", "v2147483648", "vx", "", '""',
     "1" * 200,
 ])
 def test_if_match_is_parsed_and_bounded(client, project, if_match):
@@ -84,7 +84,7 @@ def test_if_match_is_parsed_and_bounded(client, project, if_match):
     assert (got["title"], got["version"]) == ("Milestone M1", 1)
 
 
-@pytest.mark.parametrize("if_match", ['"v1"', "v1", '"1"', "1", "v01", ' "v1" '])
+@pytest.mark.parametrize("if_match", ['"v1"', "v1", '"1"', "1", "v01", ' "v1" ', 'W/"v1"'])
 def test_if_match_accepted_shapes(client, project, if_match):
     _ms(client)
     r = client.patch(f"{API}/milestones/M1", json={"title": "X"}, headers={"If-Match": if_match})
@@ -447,8 +447,10 @@ def test_storage_rules_refuse_unstorable_text_on_both_backends(app, project, bad
         st.create_milestone("demo", {"key": "M1", "title": "t"})
         with pytest.raises(InvalidInput):
             st.create_milestone("demo", {"key": "M2", "title": "t", "description": bad})
-        with pytest.raises(InvalidInput):
-            st.update_milestone("demo", "M1", {"title": bad})
+        for field in ("title", "description"):
+            with pytest.raises(InvalidInput):
+                st.update_milestone("demo", "M1", {field: bad})
+        assert st.get_milestone("demo", "M1").version == 1
         with pytest.raises(InvalidInput):
             st.create_sprint("demo", {"key": "S1", "milestone": "M1", "name": "n", "goal": bad,
                                       "start_date": "2027-01-04", "end_date": "2027-01-15"})
@@ -457,6 +459,12 @@ def test_storage_rules_refuse_unstorable_text_on_both_backends(app, project, bad
                                       "start_date": "2027-01-04", "end_date": "2027-01-15"})
         assert [m.key for m in st.list_milestones("demo")] == ["M1"]
         assert st.list_sprints("demo") == []
+        st.create_sprint("demo", {"key": "S1", "milestone": "M1", "name": "n",
+                                  "start_date": "2027-01-04", "end_date": "2027-01-15"})
+        for field in ("name", "goal"):
+            with pytest.raises(InvalidInput):
+                st.update_sprint("demo", "S1", {field: bad})
+        assert st.get_sprint("demo", "S1").version == 1
 
 
 @pytest.mark.parametrize("name", ["a‮b", "a b", "​", "ab"])

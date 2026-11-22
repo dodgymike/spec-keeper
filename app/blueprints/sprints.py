@@ -45,9 +45,10 @@ _OUT_MANY = SprintOut(many=True)
 _STALE = ("If-Match is stale or not one version (`\"v<n>\"`). Nothing written; re-GET "
           "and retry.")
 _RETRY = ("Always send If-Match so a retry can be classified: after a timeout or 5xx "
-          "your first call may have landed. GET the sprint: the target state with "
-          "`version` one more than your If-Match means it was done as you asked (by you, "
-          "or by an identical call on the same version).")
+          "your first call may have landed. GET the sprint and decide by the outcome: "
+          "the target state means it is done as you asked; planned at a higher version "
+          "means someone changed it; `sprint_active_exists` naming another sprint is a "
+          "real loss.")
 _NF = "`Sprint not found.` (or the project)."
 
 
@@ -76,7 +77,8 @@ class Sprints(MethodView):
     @blp.alt_response(404, description="`Milestone not found.` (or the project).")
     @blp.alt_response(409, description=(
         "`Sprint '<key>' already exists.` (numeric code), or `code: milestone_closed`. "
-        "After a timeout, GET the key and compare `created_by_sub` with your own."))
+        "After a timeout, GET the key and compare every field you sent "
+        "(`created_by_sub` is per Cognito user, not per agent instance)."))
     def post(self, data, slug):
         """Create a `planned` iteration targeting an open milestone (write; agents
         included), or ensure the backlog sprint with `{"kind": "backlog"}`."""

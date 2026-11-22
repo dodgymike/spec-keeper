@@ -1266,8 +1266,8 @@ A **milestone** is a per-project target that sprints aim at ("Client X brand ref
 - **Unlike epics, milestones carry `version` and honour `If-Match`:** every update bumps `version` (even an empty one),
   and a stale `If-Match` is **412** with nothing written; of several concurrent updates sending the same `If-Match`
   exactly one wins. Without `If-Match` an update never 412s (on DynamoDB it can 503 after its retries; nothing written).
-- A **412 or 409 right after a timeout or 5xx may be your own write** that landed: re-read (and compare
-  `created_by_sub`) before retrying.
+- A **412 or 409 right after a timeout or 5xx may be your own write** that landed: re-read and compare the fields
+  you sent before retrying (`created_by_sub` names a Cognito user, which parallel agent instances share).
 - No delete: close it (`state: closed`). A project delete removes its milestones.
 - Not yet in `GET .../changes`, export/import or `copy_backend` (SPRINT-15).
 
@@ -1287,9 +1287,10 @@ curl -s -X PATCH "$API/milestones/v1" -H "$AUTH" -H 'If-Match: "v1"' \
 - `POST /milestones` takes `key`, `title` (required, no control characters, at most 500), `description`, `due_date`,
   `state`. `PATCH /milestones/{key}` takes any of `title`, `description`, `due_date`, `state`. **Any other body field is
   422**, including `created_by_sub`/`created_by_label`: the creator is always your verified token.
-- `If-Match` must be one version: `"v3"`, `v3`, `"3"` or `3`. Anything else (`*`, a list, a weak tag, more than 10
-  digits) is **412** `If-Match must be one version, ...` with nothing written. The `ETag` of every item response is the
-  value to send.
+- `If-Match` must be one version: `"v3"`, `v3`, `"3"`, `3`, or the weak `W/"v3"` a compressing proxy may hand you.
+  Anything else (`*`, a list, more than 10 digits) is **412** `If-Match must be one version, ...` with nothing
+  written: **do not retry that header**, it can never match. A stale version is a different 412, `Version conflict:
+  ...`: re-GET and retry. Send the `ETag` of an item response, or `"v<version>"` from its body.
 - `PATCH` to `state: closed` while a planned, active or closing sprint targets the milestone is **409**
   `{"code": "milestone_has_open_sprints", ...}` (a string `code`, like `lock_held`). Cancel or close the sprint first.
 - `GET /milestones` is paged like `GET /tasks`: `limit` 1-1000 (default 200), `offset`; headers `X-Total-Count`,
@@ -1348,15 +1349,18 @@ curl -s -X POST "$API/sprints" -H "$AUTH" -H 'Content-Type: application/json' \
   the backlog sprint, which is always active.
 - **Retrying a start (or a create) after a timeout or 5xx.** Your first call may have landed. **Always send `If-Match`
   on start and cancel**: without it a retried start answers **409** `sprint_not_planned` whether your first call landed
-  or someone else's did, and the two cannot be told apart. With it, a retry answers **412**; then `GET /sprints/{key}`:
-  `state: "active"` with `version` exactly one more than the `If-Match` you sent means the start was done as you asked
-  (by you, or by an identical start on the same version; there is no `started_by`). A higher version means someone
-  changed it since, and `sprint_active_exists` naming a different sprint is a real loss. For a retried create that
-  answers 409, GET the key and compare `created_by_sub` with your own sub; in open local or `API_KEYS` mode
-  `created_by_sub` is null, so compare the fields you sent instead.
+  or not. With it, a retry answers **412**. Then `GET /sprints/{key}` and decide by the OUTCOME, not by who did it
+  (there is no `started_by`): `state: "active"` means the start you wanted is done, so carry on (even if `version` is
+  higher: someone may have renamed it since); `state: "planned"` at a higher version means someone changed it, so
+  re-read and decide; `state: "cancelled"` means stop; **409** `sprint_active_exists` naming a different sprint is a
+  real loss. For a retried create that answers 409, GET the key and **compare every field you sent** (name,
+  milestone, dates, goal): `created_by_sub` identifies a Cognito user, not an agent instance, and parallel instances of
+  one role share a user (in open local or `API_KEYS` mode it is null).
+- **A start cannot be undone yet.** Cancel works only on a planned sprint, and close arrives with SPRINT-9, so until
+  then an active sprint holds the project's single active slot for good. Start deliberately, with `If-Match`.
 - Text fields refuse NUL and lone surrogates (422, on both backends); `title` and `name` also refuse control,
-  bidi-override, zero-width and line-separator characters. `start` and `cancel` take no body: an empty body is fine,
-  any field (such as `version`) is 422 — use `If-Match`.
+  bidi-override, zero-width and line-separator characters. `start` and `cancel` take no body: an absent body or `{}` is fine,
+  any JSON field (such as `version`) or a JSON `null` is 422, and a non-JSON body is ignored. Use `If-Match`.
 
 ### Per-user project folders (`/me/project-folders`) — `If-Match` is REQUIRED here
 

@@ -12499,3 +12499,14 @@ preflight required it; merge, not rebase). Code only: not merged, not deployed. 
   folder-name character rule; `SprintActionIn` (start/cancel refuse any body field); ETag/404 OpenAPI declarations;
   retry wording (always send If-Match; null `created_by_sub` without per-principal auth); `created_by_label` pinned.
   Storage helper change → data-reviewer and reliability-reviewer re-verify.
+- **Gate round 2 on `e7dd834`.** reviewer APPROVE (P3s: base.py contract line, storage update_sprint test);
+  data-reviewer APPROVE (P2s: SprintActionIn is JSON-only, null body 422 undocumented, storage update tests);
+  reliability-reviewer (first pass, on `26f2589` + `e7dd834`) CHANGES-REQUESTED: F1 `created_by_sub` is per Cognito
+  user, shared by parallel agent instances, so a retried create must compare the fields it sent; F2 a compressing proxy
+  (Cloudflare) can weaken the ETag, and the strict parser 412'd `W/"v3"` forever; F3 start-retry rule should be by
+  outcome; F4 the racing tests pass against a check-then-write mutant; F5 BotoCoreError in `_send_txn` is a raw 500
+  (pre-existing, filed); F6 a start cannot be undone until SPRINT-9 (documented; deploy-gating). Fix commit: weak
+  `W/"v<n>"` accepted, malformed-If-Match 412 says "do not retry"; outcome-based retry docs; "compare every field you
+  sent"; "a start cannot be undone yet"; deterministic one-active tests (Postgres index refuses a direct second
+  active row; DynamoDB `SPACTIVE` item is what refuses); base.py contract bullet; storage update tests; JSON-only body
+  wording. Follow-ups filed: `d3ff2c8c` (paging in storage), `bccf33f6` (NUL in all free text).

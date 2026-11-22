@@ -869,8 +869,9 @@ class SprintOut(Schema):
 
 
 class SprintActionIn(Schema):
-    """Start and cancel take no body. An empty or absent body is fine; any field
-    is a 422, so a body ``version`` is never mistaken for an If-Match."""
+    """Start and cancel take no body. An absent body or ``{}`` is fine; any JSON
+    field (or a JSON ``null``) is a 422, so a JSON ``version`` is never mistaken
+    for an If-Match. A non-JSON body is not parsed at all (ignored)."""
 
 
 class SprintQuery(Schema):
