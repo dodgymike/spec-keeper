@@ -582,3 +582,10 @@
 .portal__range > .portal__quiet {
   margin: 0 0 var(--space-2);
 }
+
+@media (max-width: 480px) {
+  /* The buttons get their own row, so From and To are the same width. */
+  .portal__range-actions {
+    flex-basis: 100%;
+  }
+}

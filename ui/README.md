@@ -869,36 +869,48 @@ portal"), through ONE seam: `BillingSource` in `src/portal/billing.ts`, read wit
   They read "12.25 hours", "1 hour", "0 hours". Money is `amount_minor` (an
   integer) and `currency_exponent`: `formatMoney` splits it with BigInt and
   lets `Intl` lay out the digits, sign and symbol, so `amount_minor` never
-  passes through a float ("£1,250.00", "-£30.00" for a credit). A value that is
+  passes through a float ("£1,250.00", "-£30.00" for a credit). The fraction is
+  written in the formatter's own numerals, so locales with non-Latin digits
+  (ar-EG, fa-IR, ...) never mix scripts; a test pins it against Intl's exact
+  decimal-string formatting in 14 locales. Table cells show hours to two places
+  ("10.50 hours") so the decimal points line up; the totals do not. A value that is
   not a safe integer reads "Not available". The UI sums nothing: PORTAL-3 rounds
   each task row once and makes epic rows and totals the sums of those, so the
   page adds up.
-- **Partial pricing.** When any figure has `fully_priced: false`, the page says
-  "Some of this time doesn't have a rate yet, so it isn't included in the
-  costs. Costs marked "Partly priced" cover only the time that has a rate.",
-  and each such cost has "Partly priced" under it in words.
+- **Partial pricing.** When any figure has `fully_priced: false` (some, possibly
+  all, of its hours had no rate), the page says "Some of this time has no rate,
+  so it isn't counted in the costs. It is still counted in the hours. Costs
+  marked "Excludes time with no rate" cover only the time that has a rate. If
+  you have questions, ask your project contact.", and each such cost has
+  "Excludes time with no rate" under it, in words. Not "partly priced": the
+  wire cannot tell some from none, and nothing implies a charge to come.
 - **Date range.** A "Period" form with labelled From and To date inputs (min
   2000-01-01, max 2999-12-31) and "Show". It checks the range the way the
   server does (both dates, To on or after From, at most 366 days) and sends
-  nothing until it passes. A problem is said in words, marks the inputs
-  `aria-invalid` and moves focus to From. A good range goes into the URL, so
-  Back and Forward work. "Last 90 days" clears it. Above the inputs: "Showing
-  <from> to <to>. Days run midnight to midnight UTC.", from the range the
-  server used (read as UTC days, never shifted by the local zone).
+  nothing until it passes ("Enter a start date and an end date.", "The end date
+  must be on or after the start date.", "Choose dates no more than 366 days
+  apart."). A problem is said in words, tied to the inputs with `aria-invalid`
+  and `aria-describedby`, and focus moves to From. A good range goes into the
+  URL, so Back and Forward work. "Last 90 days" clears it and leaves focus on
+  "Show". Above the inputs: "Showing <from> to <to>. Each day runs midnight to
+  midnight UTC (Greenwich Mean Time).", from the range the server used (read as
+  UTC days, never shifted by the local zone; blank while the default range
+  loads). At 375px the buttons take their own row.
 - **What renders:** the heading is "Hours" when only hours are shared and "Hours
   and costs" otherwise. Not shared shows one state with no figures and no date
   picker (the server's answer is the same for any range). Shared shows the
   totals, then "By workstream" (work in no epic the client can see reads "Other
   work") and "By piece of work" (titles link to the work). There is a cost
-  column only when amounts are shared. Opted in with no time: zero totals and
-  "No time recorded in this period." Each table sits in a keyboard-scrollable
+  column only when amounts are shared. The totals sit under a visually hidden
+  "Totals" heading. Opted in with no time: zero totals and "No time recorded in
+  this period.", said once, with no empty tables. Each table sits in a keyboard-scrollable
   region so a wide row never widens the page. An unknown or unshared project
   is the usual not-found, and so is a billing 404, never "not shared"; the
   project is loaded before the summary is asked for.
-- **Failures.** A `422` (a refused or too-large range): "We can't show a summary
-  for those dates. Try a shorter date range, of up to 366 days.", with the
-  picker kept. A `429`: "Please wait a minute, then try again." with "Try
-  again". Anything else: "We couldn't load hours and costs." The server's text
+- **Failures.** A `422` (a refused or too-large range): "We can't show those
+  dates. Choose an end date on or after the start date, no more than 366 days
+  later.", with the picker kept. A `429`: "This page has been refreshed a lot
+  in a short time. Wait a minute, then try again." with "Try again". Anything else: "We couldn't load hours and costs." The server's text
   is never shown.
 
 Rules the portal keeps:

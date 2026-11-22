@@ -223,6 +223,24 @@ describe("formatMoney (integer-safe)", () => {
     expect(formatMoney(30, 2, "USD")).toBe("$0.30");
   });
 
+  it("matches Intl's exact decimal formatting in every locale, non-Latin numerals included", () => {
+    // Reference: Intl formats a decimal STRING exactly (Intl.NumberFormat v3), no float involved.
+    const exact = (minor: number, exp: number, cur: string, loc: string) => {
+      const abs = BigInt(Math.abs(minor));
+      const base = BigInt(10) ** BigInt(exp);
+      const frac = (abs % base).toString().padStart(exp, "0");
+      const str = `${minor < 0 ? "-" : ""}${abs / base}${exp ? "." + frac : ""}`;
+      const nf = new Intl.NumberFormat(loc, { style: "currency", currency: cur, minimumFractionDigits: exp, maximumFractionDigits: exp });
+      return (nf.format as unknown as (v: string) => string)(str);
+    };
+    const locales = ["en-GB", "de-DE", "fr-FR", "ja-JP", "en-IN", "ar-EG", "ar-SA", "fa-IR", "bn-BD", "mr-IN", "my-MM", "hi-IN-u-nu-deva", "th-TH-u-nu-thai", "en-US-u-cf-account"];
+    const cases: [number, number, string][] = [
+      [125000, 2, "GBP"], [-5, 2, "GBP"], [-123456, 2, "EUR"], [1500, 0, "JPY"], [1234, 3, "BHD"], [98765, 4, "CLF"], [Number.MAX_SAFE_INTEGER, 2, "USD"], [-Number.MAX_SAFE_INTEGER, 2, "USD"],
+    ];
+    for (const loc of locales) for (const [m, e, c] of cases) expect([loc, formatMoney(m, e, c, loc)]).toEqual([loc, exact(m, e, c, loc)]);
+    expect(formatMoney(125000, 2, "GBP", "ar-EG")).not.toMatch(/[0-9]/);
+  });
+
   it("says Not available for anything missing or malformed", () => {
     expect(formatMoney(null, 2, "GBP")).toBe("Not available");
     expect(formatMoney(100, null, "GBP")).toBe("Not available");
@@ -240,15 +258,17 @@ describe("hours and dates", () => {
     expect(formatHours(1)).toBe("0.01 hours");
     expect(formatHours(0)).toBe("0 hours");
     expect(formatHours(null)).toBe("Not available");
+    expect(formatHours(1050, true)).toBe("10.50 hours");
+    expect(formatHours(100, true)).toBe("1.00 hours");
   });
 
   it("checks days and ranges the way the server does", () => {
     expect(isDay("2028-02-29")).toBe(true);
     for (const d of ["2026-02-30", "1999-12-31", "3000-01-01", "2026-1-01", "", null]) expect(isDay(d)).toBe(false);
     expect(rangeProblem("2028-01-01", "2028-12-31")).toBeNull(); // 366 days, a leap year
-    expect(rangeProblem("2026-01-01", "2027-01-02")).toBe("Choose a range of 366 days or fewer.");
+    expect(rangeProblem("2026-01-01", "2027-01-02")).toBe("Choose dates no more than 366 days apart.");
     expect(rangeProblem("2026-02-02", "2026-02-01")).toBe("The end date must be on or after the start date.");
-    expect(rangeProblem("", "2026-02-01")).toBe("Enter both dates, between 2000 and 2999.");
+    expect(rangeProblem("", "2026-02-01")).toBe("Enter a start date and an end date.");
     expect(rangeProblem("2026-02-01", "2026-02-01")).toBeNull();
   });
 
@@ -270,9 +290,10 @@ describe("billing page", () => {
     expect(html).not.toMatch(/<table|<input|Total time|\d hours?\b|Period/);
   });
 
-  it("loading on first visit shows no picker and no figures", () => {
+  it("loading on first visit shows no picker and no figures; an hours-only page never says costs", () => {
     const html = r(<BillingView project={project} state={{ phase: "loading" }} />);
     expect(html).toContain("Loading hours and costs…");
+    expect(r(<BillingView project={project} state={{ phase: "loading" }} last={shared({ ...WIRE, amounts_enabled: false })} />)).toContain("Loading hours…");
     expect(html).not.toMatch(/<input|<table|Total time/);
   });
 
@@ -281,7 +302,7 @@ describe("billing page", () => {
     expect(html).toContain(">Hours</h1>");
     expect(html).toContain("Total time");
     expect(html).toContain("12.5 hours");
-    expect(html).not.toMatch(/Cost|Total cost|£|1,250|1250|Partly priced/);
+    expect(html).not.toMatch(/Cost|Total cost|£|1,250|1250|Excludes time/);
   });
 
   it("hours and amounts: totals, by workstream, by work, linked by lowercase id, as text", () => {
@@ -294,7 +315,13 @@ describe("billing page", () => {
     expect(html).toContain('<th scope="col" class="portal__num">Cost</th>');
     expect(html).toContain(`href="/portal/projects/acme/tasks/${ID}"`);
     expect(html).toContain("Hero &lt;b&gt;image&lt;/b&gt;");
-    expect(html).not.toMatch(/Jane|rate|LH-4|No id|£200|Partly priced/i);
+    expect(html).not.toMatch(/Jane|rate|LH-4|No id|£200/i);
+    // Table cells always show two places, so the decimal points line up; totals do not.
+    expect(html).toContain(">1.00 hours</td>");
+    expect(html).toContain(">11.50 hours</td>");
+    expect(html).toContain("<dd>12.5 hours</dd>");
+    // The totals have their own (visually hidden) heading, not "Period".
+    expect(html).toContain('<h2 id="portal-billing-totals" class="sr-only">Totals</h2>');
     expect(html).toContain('<div class="portal__table-wrap" role="region" aria-labelledby="portal-billing-tasks" tabindex="0">');
   });
 
@@ -304,7 +331,7 @@ describe("billing page", () => {
     expect(html).toContain('<label for="portal-billing-to">To</label>');
     expect(html).toMatch(/id="portal-billing-from"[^>]*type="date"[^>]*min="2000-01-01"[^>]*max="2999-12-31"[^>]*value="2026-08-25"/);
     expect(html).toMatch(/id="portal-billing-to"[^>]*value="2026-11-22"/);
-    expect(html).toContain("Days run midnight to midnight UTC.");
+    expect(html).toContain("Each day runs midnight to midnight UTC (Greenwich Mean Time).");
     expect(html).toContain(">Show</button>");
     expect(html).not.toContain("Last 90 days"); // only offered once a custom range is chosen
     expect(r(<BillingView project={project} state={ready(toBillingSummary(WIRE))} range={{ from: "2026-01-01", to: "2026-01-31" }} />)).toContain(
@@ -321,9 +348,11 @@ describe("billing page", () => {
     const s = shared(raw);
     expect(anyPartlyPriced(s)).toBe(true);
     const html = r(<BillingView project={project} state={ready(s)} />);
-    expect(html).toContain("Some of this time doesn&#x27;t have a rate yet, so it isn&#x27;t included in the costs.");
-    expect(html).toContain("cover only the time that has a rate.");
-    expect(html.match(/<span class="portal__partial">Partly priced<\/span>/g)).toHaveLength(2);
+    expect(html).toContain("Some of this time has no rate, so it isn&#x27;t counted in the costs. It is still counted in the hours.");
+    expect(html).toContain("cover only the time that has a rate. If you have questions, ask your project contact.");
+    expect(html).not.toMatch(/yet|Partly priced/);
+    // The marker is spaced from the amount, so assistive tech reads them as two words.
+    expect(html.match(/ <span class="portal__partial">Excludes time with no rate<\/span>/g)).toHaveLength(2);
     expect(anyPartlyPriced(shared({ ...raw, amounts_enabled: false }))).toBe(false);
   });
 
@@ -333,21 +362,30 @@ describe("billing page", () => {
     expect(html).toContain("0 hours");
     expect(html).toContain("£0.00");
     expect(html).toContain("No time recorded in this period.");
-    expect(html).toContain("No time recorded against a workstream in this period.");
+    // Said once, not three times: no empty tables under it.
+    expect(html).not.toMatch(/No time recorded against|By workstream|<table/);
   });
 
   it("a refused range keeps the picker; a busy server offers a retry; neither shows the server's text", () => {
     const last = shared(WIRE);
     const bad = r(<BillingView project={project} state={{ phase: "range" }} range={{ from: "2020-01-01", to: "2026-01-01" }} />);
-    expect(bad).toContain("We can&#x27;t show a summary for those dates.");
+    expect(bad).toContain("We can&#x27;t show those dates.");
+    expect(bad).toContain("Choose an end date on or after the start date, no more than 366 days later.");
     expect(bad).toContain("<input");
     expect(bad).toContain('role="alert"');
     const busy = r(<BillingView project={project} state={{ phase: "busy" }} last={last} />);
-    expect(busy).toContain("Please wait a minute, then try again.");
+    expect(busy).toContain("This page has been refreshed a lot in a short time.");
+    expect(busy).toContain("Wait a minute, then try again.");
     expect(busy).toContain(">Try again</button>");
     const err = r(<BillingView project={project} state={{ phase: "error" }} last={last} />);
     expect(err).toContain("We couldn&#x27;t load hours and costs.");
     for (const html of [bad, busy, err]) expect(html).not.toMatch(/<table|INTERNAL|message/);
+  });
+
+  it("while the default range loads after a custom one, the picker does not announce the old range", () => {
+    const html = r(<BillingView project={project} state={{ phase: "loading" }} last={shared(WIRE)} range={{}} />);
+    expect(html).toMatch(/id="portal-billing-from"[^>]*value=""/);
+    expect(html).not.toContain("Showing");
   });
 
   it("while a new range loads, the previous figures are not shown under it", () => {

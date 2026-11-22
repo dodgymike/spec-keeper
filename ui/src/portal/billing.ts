@@ -14,8 +14,10 @@
  * - `amount_minor` is an integer in the currency's minor units; the amount is
  *   `amount_minor / 10**currency_exponent`. It is never turned into a float:
  *   `formatMoney` splits it with BigInt and lets `Intl` lay it out.
- * - `fully_priced: false` means some of the hours had no rate, so the amount
- *   covers only the rest. The page says so in plain words.
+ * - `fully_priced: false` means some (possibly all) of the hours had no rate,
+ *   so the amount covers only the rest. The page says so in plain words and
+ *   marks such a cost "Excludes time with no rate" (not "partly priced": the
+ *   wire cannot tell some from none).
  * - Task rows are rounded once on the server; epic rows and totals are sums of
  *   the rounded task rows, so the page adds up. Nothing is summed here.
  *
@@ -128,9 +130,9 @@ export function todayUtc(now: Date = new Date()): string {
 export function rangeProblem(from: string, to: string): string | null {
   const a = dayMs(from);
   const b = dayMs(to);
-  if (a === null || b === null) return "Enter both dates, between 2000 and 2999.";
+  if (a === null || b === null) return "Enter a start date and an end date.";
   if (b < a) return "The end date must be on or after the start date.";
-  if ((b - a) / 86_400_000 + 1 > MAX_RANGE_DAYS) return `Choose a range of ${MAX_RANGE_DAYS} days or fewer.`;
+  if ((b - a) / 86_400_000 + 1 > MAX_RANGE_DAYS) return `Choose dates no more than ${MAX_RANGE_DAYS} days apart.`;
   return null;
 }
 
@@ -228,12 +230,19 @@ export function anyPartlyPriced(summary: SharedBillingSummary): boolean {
 
 // ---- formatting -----------------------------------------------------------------
 
-const HOURS_FMT = new Intl.NumberFormat(undefined, { style: "unit", unit: "hour", unitDisplay: "long", maximumFractionDigits: 2 });
+const HOURS_OPTS = { style: "unit", unit: "hour", unitDisplay: "long", maximumFractionDigits: 2 } as const;
+const HOURS_FMT = new Intl.NumberFormat(undefined, HOURS_OPTS);
+/** Two places always, so a table column's decimal points line up ("10.50 hours" over "2.25 hours"). */
+const HOURS_FIXED_FMT = new Intl.NumberFormat(undefined, { ...HOURS_OPTS, minimumFractionDigits: 2 });
 
-/** "12.25 hours", "1 hour", "0 hours", or "Not available" (a missing figure is not "no time"). */
-export function formatHours(hundredths: number | null): string {
+/**
+ * "12.25 hours", "1 hour", "0 hours", or "Not available" (a missing figure is not
+ * "no time"). `fixed` always shows two places, for table cells.
+ */
+export function formatHours(hundredths: number | null, fixed = false): string {
   // Hours are not money: hundredths / 100 is exact to the two places shown.
-  return hundredths === null ? "Not available" : HOURS_FMT.format(hundredths / 100);
+  if (hundredths === null) return "Not available";
+  return (fixed ? HOURS_FIXED_FMT : HOURS_FMT).format(hundredths / 100);
 }
 
 const NUMERIC_PARTS = new Set(["integer", "group", "decimal", "fraction"]);
@@ -241,21 +250,29 @@ const NUMERIC_PARTS = new Set(["integer", "group", "decimal", "fraction"]);
 /**
  * "£1,250.00" from (125000, 2, "GBP"), integer-safe: the whole and fractional
  * parts are split with BigInt and never pass through a float. `Intl` lays out
- * the digits, grouping, separators, sign and symbol for the reader's locale.
- * "Not available" for anything missing or malformed.
+ * the digits, grouping, separators, sign and symbol for the reader's locale,
+ * and the fraction is written in the formatter's own numerals (so "١٬٢٥٠٫٠٠"
+ * in ar-EG, never a mix of Arabic-Indic and Latin digits).
+ * "Not available" for anything missing or malformed. `locale` is for tests.
  */
-export function formatMoney(minor: number | null, exponent: number | null, currency: string | null): string {
+export function formatMoney(minor: number | null, exponent: number | null, currency: string | null, locale?: string): string {
   if (minor === null || exponent === null || currency === null || !Number.isSafeInteger(minor)) return "Not available";
   try {
-    const nf = new Intl.NumberFormat(undefined, {
+    const nf = new Intl.NumberFormat(locale, {
       style: "currency",
       currency,
       minimumFractionDigits: exponent,
       maximumFractionDigits: exponent,
     });
+    // The formatter's own glyph for each digit 0-9 (its numbering system, whatever the locale).
+    const glyph = (d: number) => nf.formatToParts(BigInt(d)).find((p) => p.type === "integer")?.value ?? String(d);
+    const glyphs = Array.from({ length: 10 }, (_, d) => glyph(d));
     const abs = BigInt(Math.abs(minor));
     const base = BigInt(10) ** BigInt(exponent);
-    const fraction = (abs % base).toString().padStart(exponent, "0");
+    const fraction = (abs % base)
+      .toString()
+      .padStart(exponent, "0")
+      .replace(/[0-9]/g, (c) => glyphs[Number(c)]);
     // The digits of |amount|: the whole part formatted by Intl, the fraction swapped in exactly.
     const digits = nf
       .formatToParts(abs / base)

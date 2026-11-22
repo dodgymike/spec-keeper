@@ -56,7 +56,8 @@ function useSummary(slug: string | null, range: BillingRange): { state: SummaryS
   const [held, setHeld] = useState<{ key: string | null; state: SummaryState }>({ key, state: { phase: "loading" } });
   const [attempt, setAttempt] = useState(0);
   // The last shared summary, so the date picker stays put while a new range loads.
-  const last = useRef<SharedBillingSummary | null>(null);
+  // Keyed by slug: another project's sharing flags and dates never show under this one.
+  const last = useRef<{ slug: string; summary: SharedBillingSummary } | null>(null);
   const rangeRef = useRef(range);
   rangeRef.current = range;
 
@@ -67,7 +68,7 @@ function useSummary(slug: string | null, range: BillingRange): { state: SummaryS
     source.summary(slug, rangeRef.current).then(
       (summary) => {
         if (!live) return;
-        last.current = summary.shared ? summary : null;
+        last.current = summary.shared ? { slug, summary } : null;
         setHeld({ key, state: { phase: "ready", summary } });
       },
       (err) => {
@@ -83,7 +84,8 @@ function useSummary(slug: string | null, range: BillingRange): { state: SummaryS
   }, [source, slug, key, attempt]);
 
   const reload = useCallback(() => setAttempt((n) => n + 1), []);
-  return { state: held.key === key ? held.state : { phase: "loading" }, last: last.current, reload };
+  const kept = last.current && last.current.slug === slug ? last.current.summary : null;
+  return { state: held.key === key ? held.state : { phase: "loading" }, last: kept, reload };
 }
 
 export function PortalBillingPage() {
@@ -97,7 +99,7 @@ export function PortalBillingPage() {
   useDocumentTitle(ready ? `${billingTitle(known)} · ${ready.name}` : null);
 
   if (project.phase === "not-found" || summary.phase === "not-found") return <NotFound />;
-  if (project.phase === "loading") return <Loading label="Loading hours and costs…" />;
+  if (project.phase === "loading") return <Loading label="Loading…" />;
   if (project.phase === "error") return <LoadError what="this page" onRetry={reloadProject} page />;
   const onRange = (next: BillingRange) => {
     const same = next.from === range.from && next.to === range.to;
@@ -159,35 +161,47 @@ export function BillingView({
           ) : null}
           {picker ? (
             <RangePicker
-              from={(state.phase === "ready" && current?.shared ? current.from : null) ?? range.from ?? shown?.from ?? ""}
-              to={(state.phase === "ready" && current?.shared ? current.to : null) ?? range.to ?? shown?.to ?? ""}
+              from={pickerDay("from", state, range, shown)}
+              to={pickerDay("to", state, range, shown)}
               custom={Boolean(range.from || range.to)}
               onRange={onRange}
             />
           ) : null}
-          <SummaryBody state={state} slug={project.slug} onRetry={onRetry} />
+          <SummaryBody state={state} slug={project.slug} onRetry={onRetry} loading={`Loading ${title.toLowerCase()}…`} />
         </>
       )}
     </section>
   );
 }
 
-function SummaryBody({ state, slug, onRetry }: { state: SummaryState; slug: string; onRetry: () => void }) {
+/**
+ * The day a picker input shows: the server's range once it answered, else the
+ * one asked for. While the server's DEFAULT range is loading, nothing (so the
+ * "Showing" line never announces the previous range).
+ */
+function pickerDay(end: "from" | "to", state: SummaryState, range: BillingRange, shown: SharedBillingSummary | null): string {
+  if (state.phase === "ready" && state.summary.shared) return state.summary[end] ?? range[end] ?? "";
+  if (range[end]) return range[end] ?? "";
+  // Loading the default range: blank until the server says what it used. After a refusal or error, the last range shown.
+  return state.phase === "loading" ? "" : shown?.[end] ?? "";
+}
+
+function SummaryBody({ state, slug, onRetry, loading }: { state: SummaryState; slug: string; onRetry: () => void; loading: string }) {
   switch (state.phase) {
     case "loading":
-      return <Loading label="Loading hours and costs…" />;
+      return <Loading label={loading} />;
     case "range":
       return (
         <div className="portal__state" role="alert">
-          <p className="portal__state-title">We can&apos;t show a summary for those dates.</p>
-          <p>Try a shorter date range, of up to 366 days.</p>
+          <p className="portal__state-title">We can&apos;t show those dates.</p>
+          <p>Choose an end date on or after the start date, no more than 366 days later.</p>
         </div>
       );
     case "busy":
       return (
         <div className="portal__state" role="alert">
-          <p className="portal__state-title">This summary was asked for many times in a short while.</p>
-          <p>Please wait a minute, then try again.</p>
+          <p className="portal__state-title">This page has been refreshed a lot in a short time.</p>
+          <p>Wait a minute, then try again.</p>
           <p>
             <button type="button" className="portal__button portal__button--secondary" onClick={onRetry}>
               Try again
@@ -209,6 +223,7 @@ function RangePicker({ from, to, custom, onRange }: { from: string; to: string; 
   const [end, setEnd] = useState(to);
   const [problem, setProblem] = useState<string | null>(null);
   const startRef = useRef<HTMLInputElement>(null);
+  const showRef = useRef<HTMLButtonElement>(null);
   // Follow the range the server actually used (e.g. its default, or after Back/Forward).
   useEffect(() => {
     setStart(from);
@@ -236,7 +251,7 @@ function RangePicker({ from, to, custom, onRange }: { from: string; to: string; 
       </h2>
       {shownFrom && shownTo ? (
         <p className="portal__quiet" aria-live="polite">
-          Showing {shownFrom} to {shownTo}. Days run midnight to midnight UTC.
+          Showing {shownFrom} to {shownTo}. Each day runs midnight to midnight UTC (Greenwich Mean Time).
         </p>
       ) : null}
       <div className="portal__filters">
@@ -268,18 +283,23 @@ function RangePicker({ from, to, custom, onRange }: { from: string; to: string; 
           />
         </div>
         <div className="portal__range-actions">
-          <button type="submit" className="portal__button">
+          <button type="submit" className="portal__button" ref={showRef}>
             Show
           </button>
           {custom ? (
-            <button type="button" className="portal__button portal__button--secondary" onClick={() => onRange({})}>
+            <button type="button" className="portal__button portal__button--secondary" onClick={() => {
+                // This button goes away once the range is cleared: keep focus in the form.
+                showRef.current?.focus();
+                onRange({});
+              }}
+            >
               Last 90 days
             </button>
           ) : null}
         </div>
       </div>
       {problem ? (
-        <p id="portal-billing-range-error" className="portal__error" role="alert">
+        <p id="portal-billing-range-error" className="portal__error">
           {problem}
         </p>
       ) : null}
@@ -287,12 +307,13 @@ function RangePicker({ from, to, custom, onRange }: { from: string; to: string; 
   );
 }
 
-const PARTLY = "Partly priced";
+const PARTLY = "Excludes time with no rate";
 
 function Money({ f, summary }: { f: BillingFigures; summary: SharedBillingSummary }) {
   return (
     <>
       {formatMoney(f.amountMinor, summary.exponent, summary.currency)}
+      {f.fullyPriced === false ? " " : null}
       {f.fullyPriced === false ? <span className="portal__partial">{PARTLY}</span> : null}
     </>
   );
@@ -303,46 +324,56 @@ function BillingTables({ summary, slug }: { summary: SharedBillingSummary; slug:
   const empty = summary.totals.hundredths === 0 && summary.epics.length === 0 && summary.tasks.length === 0;
   return (
     <>
-      <dl className="portal__facts portal__billing-totals">
-        <div>
-          <dt>Total time</dt>
-          <dd>{formatHours(summary.totals.hundredths)}</dd>
-        </div>
-        {money ? (
+      {/* Its own (visually hidden) heading, so the totals do not sit under "Period" in the outline. */}
+      <section aria-labelledby="portal-billing-totals">
+        <h2 id="portal-billing-totals" className="sr-only">
+          Totals
+        </h2>
+        <dl className="portal__facts portal__billing-totals">
           <div>
-            <dt>Total cost</dt>
-            <dd>
-              <Money f={summary.totals} summary={summary} />
-            </dd>
+            <dt>Total time</dt>
+            <dd>{formatHours(summary.totals.hundredths)}</dd>
           </div>
+          {money ? (
+            <div>
+              <dt>Total cost</dt>
+              <dd>
+                <Money f={summary.totals} summary={summary} />
+              </dd>
+            </div>
+          ) : null}
+        </dl>
+        {anyPartlyPriced(summary) ? (
+          <p className="portal__note-partial">
+            Some of this time has no rate, so it isn&apos;t counted in the costs. It is still counted in the hours. Costs marked
+            &ldquo;{PARTLY}&rdquo; cover only the time that has a rate. If you have questions, ask your project contact.
+          </p>
         ) : null}
-      </dl>
-      {anyPartlyPriced(summary) ? (
-        <p className="portal__note-partial">
-          Some of this time doesn&apos;t have a rate yet, so it isn&apos;t included in the costs. Costs marked &ldquo;{PARTLY}
-          &rdquo; cover only the time that has a rate.
-        </p>
-      ) : null}
-      {empty ? <p className="portal__quiet">No time recorded in this period.</p> : null}
-
-      <BillingTable
-        id="portal-billing-epics"
-        slug={slug}
-        caption="By workstream"
-        firstHeader="Workstream"
-        summary={summary}
-        empty="No time recorded against a workstream in this period."
-        rows={summary.epics.map((e, i) => ({ key: `e${i}`, label: e.title, f: e }))}
-      />
-      <BillingTable
-        id="portal-billing-tasks"
-        slug={slug}
-        caption="By piece of work"
-        firstHeader="Work"
-        summary={summary}
-        empty="No time recorded against a piece of work in this period."
-        rows={summary.tasks.map((t) => ({ key: t.public_id, label: t.title, f: t, publicId: t.public_id }))}
-      />
+      </section>
+      {empty ? (
+        <p className="portal__quiet">No time recorded in this period.</p>
+      ) : (
+        <>
+          <BillingTable
+            id="portal-billing-epics"
+            slug={slug}
+            caption="By workstream"
+            firstHeader="Workstream"
+            summary={summary}
+            empty="No time recorded against a workstream in this period."
+            rows={summary.epics.map((e, i) => ({ key: `e${i}`, label: e.title, f: e }))}
+          />
+          <BillingTable
+            id="portal-billing-tasks"
+            slug={slug}
+            caption="By piece of work"
+            firstHeader="Work"
+            summary={summary}
+            empty="No time recorded against a piece of work in this period."
+            rows={summary.tasks.map((t) => ({ key: t.public_id, label: t.title, f: t, publicId: t.public_id }))}
+          />
+        </>
+      )}
     </>
   );
 }
@@ -406,7 +437,7 @@ function BillingTable({
                       r.label
                     )}
                   </th>
-                  <td className="portal__num">{formatHours(r.f.hundredths)}</td>
+                  <td className="portal__num">{formatHours(r.f.hundredths, true)}</td>
                   {money ? (
                     <td className="portal__num">
                       <Money f={r.f} summary={summary} />
