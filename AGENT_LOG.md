@@ -12789,3 +12789,40 @@ preflight required it; merge, not rebase). Code only: not merged, not deployed. 
   and `VITE_PORTAL_BRAND`. Under the existing "### Human sign-in (UI-7 / AUTH-5 / HA-4)", added the paragraph
   "**Clients sign in to the portal (PORTAL-4).**". Added a "### Client portal (PORTAL-4)" section before the existing
   "### Coordination view (LOCK-9)". Also `ui/.env.example` (the two knobs).
+
+## 2026-11-22 — feature-runner (SPRINT lane): SPRINT-5 task sprint assignment + membership history (task c6cd407d-0097-4075-a506-83929c20a3fc)
+
+- **Branch** `agent/sprint-5-task-sprint-c6cd407d`, worktree `/mnt/sdb4/claude-tmp/worktrees/sprint-5`, stacked on
+  SPRINT-4 (`agent/sprint-4-routes-8f8ef113` @ `a0ff7a3`). Commits: `005fcfd` (feature), `e5ba6e7` (gate fixes),
+  `a7b4c81` (merge of `agent/portal-3-billing` @ `81e8a7b`, coordinator instruction: the portal stack lands on main
+  first; conflict only `app/__init__.py` blueprint registrations, both kept), `0df2de7` (re-chain), `8a91c5d` (merge
+  of `main` @ `0b4ef5e`). Merged, never rebased. Code only.
+- **Reserved:** namespace `migration`, value **19** (spec-keeper, POST /reservations). Migration `q19tasksprints`,
+  `down_revision = "s18clientaudit"` (the portal head; it was `p12sprints` until the coordinator's re-chain). Single
+  Alembic head. Whichever of this lane and the portal lane lands second no longer needs a re-chain: this branch
+  already contains the portal stack.
+- **Surface.** `sprint` on `POST /tasks` and `PATCH /tasks/{id}` (sprint key, public_id, `backlog`, or null);
+  `sprint` + `sprint_entered_at` on `TaskOut`/`TaskListOut` and on the task change snapshot. 404 unknown sprint,
+  409 `{"code": "sprint_not_open", "sprint": ...}`, 422 malformed; PATCH order 404 → 412 → `lease_not_held` → 409;
+  the current sprint is a no-op. Storage: `tasks.sprint_id` + `sprint_entered_at` + `ck_tasks_sprint_pair`,
+  append-only `sprint_memberships` (Postgres); `sprint_key`/`sprint_pubid`/`sprint_entered_at` on the task item +
+  base-table `SPITEM#<sprint>#T#<pubid>` pointer + `SPHIST#T#...` history with GSI1 `P#<slug>#SPHIST#<sprint>`
+  (DynamoDB), in the task's transaction; delete closes the interval as `deleted` and removes the pointer (L6). Shared
+  rules `app/storage/sprint_membership.py`; storage read `list_sprint_memberships` (routes in SPRINT-7).
+- **Implementer/test-engineer roles done by this feature-runner** (justification: the gates are the independent
+  value and all four ran as separate agents).
+- **Gates, round 1 on `005fcfd`:** security APPROVE (P3s); reviewer APPROVE (P2 lost guard must win, P3s);
+  reliability CHANGES-REQUESTED (P1 DynamoDB both-fail 409 vs Postgres 412; P2 SPRINT-9 lock design; P3 clock step,
+  backlog commit expiring `project`; missing deterministic tests); data-reviewer CHANGES-REQUESTED (P1 DynamoDB create
+  TransactionConflict on the SPRINT# item → 409; P2 idempotent q19, `ck_tasks_sprint_pair`, hot SPRINT# item; P3s).
+  **Round 2 on `0df2de7`: all four APPROVE**, each re-verifying the fixes (reliability mutants M3/M4 now die).
+- **Deferred, recorded:** SPRINT-9 must lock the closing sprint FOR NO KEY UPDATE, lock carry-over target then tasks
+  ORDER BY id, re-check `sprint_id` after the lock, map 40P01 to 503 (reliability (a)-(e) + T4), filed as a note on
+  SPRINT-9; hot `SPRINT#` item under concurrent joins carried to SPRINT-8's performance gate; P3s not done: composite
+  `(project_id, sprint_id)` FKs, the create-timestamp microsecond difference, a T5 test for the create override-vs-
+  sprint classification order, renew/import lifecycle asserts.
+- **Consumer surface.** `AGENTS_API.md` → pre-existing "Sprints — versioned, one active per project" subsection: new
+  paragraph "**Put a task in a sprint (SPRINT-5).**" with curl lines, codes, order and no-op rule; pre-existing "Create
+  a task" section: the line "Add `"sprint": "<sprint key>"` (or `"backlog"`) to put the new task in a sprint ...".
+- **Tests.** `tests/test_task_sprints_parity.py` 66 passed, 9 skipped (both backends). Full suite on the final commit:
+  in the task's completion note.
