@@ -1242,6 +1242,43 @@ It is honoured by `PATCH`, `POST .../status`, `POST .../complete` and (since BOA
 On a 412 from a release you **retried after a timeout**, re-read the task first: if `owner` is null and `status` equals your `reset_to`, your first release already landed — do not re-send it. Re-send only if the fresh read still shows YOU as `owner`, with `agent` and the `If-Match` from that read (pinning that version also pins you as owner). Admins/managers and `spec-admins` are exempt from the ownership guard, so for them this re-read check is the ONLY protection against releasing another agent's fresh claim. A 409 `already_complete` on the retry means the task was finished meanwhile: stop.
 The check is atomic on both backends: among concurrent writers sending the same `If-Match`, exactly one succeeds and the rest get 412, so re-read and retry. The loser of a concurrent `/complete` that sent `If-Match` gets 412 on both backends (BOARDS-PRE-7; DynamoDB used to return 409 `already_complete`). A `PATCH`, `POST .../status` or `POST .../release` sent **without** `If-Match` never gets 412 on either backend (BOARDS-PRE-8): concurrent unconditional writes all succeed, each bumping `version` once (Postgres serialises on the row lock; DynamoDB re-reads and retries). On DynamoDB only, an unconditional write that keeps losing to concurrent writers can return **503** after its retries; nothing was written. The same holds for a `PATCH`, `/status` or `/release` sent **with** `If-Match` whose version is still current but which keeps losing to a lease heartbeat or Jira write-back (those bump no `version`, so they are retried rather than 412'd; 39d1ef7d). Since c5fb5e4b a transient backend conflict on those three routes (throttling, a transaction conflict) is retried the same way with or without `If-Match`, so it never produces a 412; out of retries is the 503 above. Since e0d057e8 a 412 on those three routes means only that your `If-Match` is stale: on DynamoDB a rare non-retryable backend rejection (such as an item-size limit) is a **503** at once, with or without `If-Match`, and writes nothing (it used to surface as 412 under `If-Match`); a re-send can fail the same way, so bound your retries (e.g. 3 with backoff), then stop and report. Postgres never maps a storage failure to 412 either (it is a 500 there, rolled back, nothing written). A `PATCH` or `/status` is safe to re-send; for a release that got 503: if it sent `If-Match`, re-send with the SAME `If-Match` (a 503 wrote nothing; a 412 then means the task moved, so stop); otherwise re-read first and re-send only if the fresh read still shows YOU as `owner`, with `agent` and the `If-Match` from that read (pinning that version also pins you as owner). Admins/managers and `spec-admins` are exempt from the ownership guard, so for them that re-read is the ONLY protection against releasing another agent's fresh claim. On DynamoDB those retries can leave gaps in the change `seq`; follow the cursor, never `seq + 1`. `DELETE .../tasks/{id}` is serialised the same way (STATUSLOG-7): of several concurrent deletes exactly one gets 204 and the rest 404 (one delete tombstone in the change feed), and a delete racing a PATCH or status write still deletes the task — Postgres waits on the row lock, DynamoDB re-reads and retries (503 after its retries on DynamoDB only; nothing was deleted, re-send it). A DELETE you re-send after a timeout that returns 404 means the first one landed: treat that 404 as success. `POST .../complete` behaves the same way since adde6a5b: without `If-Match` it never 412s on a race, and on DynamoDB it can 503 after its retries with nothing written (see "Complete a task").
 
+### Advisories on successful writes (`advisories`, `X-Spec-Advisory`)
+
+A write that **succeeded** but relied on behaviour that is about to change (a flag that will become required, a field
+that will be enforced) says so in the response, so you can fix your caller before the 4xx arrives (SPRINT-1). Read it on
+every 2xx `POST`/`PUT`/`PATCH`/`DELETE`:
+
+```python
+status, body = authorized_request("POST", f"{B}/projects/{slug}/tasks/{tid}/status",
+                                  data=json.dumps({"status": "todo"}).encode(),
+                                  headers={"Content-Type": "application/json"})
+for adv in json.loads(body).get("advisories", []):   # absent when there is nothing to say
+    log.warning("server advisory %s on %s: %s", adv["code"], adv["field"], adv["message"])
+# -> 200 {..., "status": "todo",
+#         "advisories": [{"code": "reopen_without_flag", "field": "reopen", "phase": "advisory",
+#                         "enforce_after": null,
+#                         "message": "This moved a finished task back to an open status without ..."}]}
+#    X-Spec-Advisory: reopen_without_flag
+```
+
+- **The body is authoritative.** `advisories` is a top-level array on the JSON object the route already returns. Each
+  entry is `{"code", "field", "phase", "enforce_after", "message"}`: branch on **`code`** (stable); `message` is prose and
+  may change; `field` names the request field concerned (or `null`); `phase` is `"advisory"` (accepted and warned; a
+  later phase rejects the same request); `enforce_after` is an informational date or `null`; nothing flips on it.
+- **The key is absent** when there is nothing to say, so compare with `body.get("advisories", [])`, never
+  `body["advisories"]`. It never appears on a `GET`, on a list row, or on an error response, and it does not change the
+  `ETag` (that is still the `version`).
+- **`X-Spec-Advisory`** mirrors the codes as a comma-separated list on the same responses, for curl, logs and proxies.
+  It is the only channel when the response body is not a JSON object (a list or an empty `204`). The house client
+  `scripts/agent_token.authorized_request` returns `(status, body)` and drops headers, which is why the body is
+  primary. The header is **not** in the CORS expose list; browser code reads the body.
+- **Codes today:** `reopen_without_flag` on `POST .../tasks/{id}/status` (see "Status keywords"). New codes are added
+  beside the endpoint that emits them; ignore a code you do not know, and any key inside an entry you do not know,
+  rather than fail.
+- A re-sent write whose first attempt already landed (a timeout retry, or an `Idempotency-Key` replay) normally comes back
+  **without** the advisory, because this request changed nothing; the server log still recorded the first one. So an
+  advisory is a hint to fix your caller, never a record you can rely on receiving.
+
 ### Projects and epics — no version, `If-Match` ignored
 
 Projects and epics carry no `version`/ETag and ignore `If-Match` (never 412). `PATCH` on `/projects/{slug}` and `/projects/{slug}/epics/{key}` is field-level on both backends: concurrent PATCHes of different fields both persist. Concurrent PATCHes of the same field are last-writer-wins, so a read-modify-write of one field by several agents is not protected. Both accept `client_id`, the client override (on a project, a change of the effective client needs billing; on an epic, any non-null value needs billing, and `null` needs it when the epic has an override to clear; see "Clients and project attachments"); the project's and the epic's change-feed snapshots then carry that `client_id`. Every project PATCH, even an empty one, bumps the project's `updated_at`. A PATCH racing a project DELETE returns 404 and never recreates the row (epics have no DELETE route; they go with their project). The change-log snapshot an epic PATCH writes to `GET .../changes` always includes a concurrent PATCH's committed fields. A project PATCH likewise writes one `entity_type: "project"` upsert to `GET .../changes` (keyed by the project's `public_id`, snapshot = the `GET /projects/{slug}` body), on both backends, so a delta-synced client sees project changes; a feed consumer should ignore entity types it does not know rather than fail. A 503 on an epic or project PATCH usually means it lost repeated races to other PATCHes of the same epic or project (DynamoDB only); it is safe to retry. On DynamoDB, those retries can leave gaps in the change `seq`; follow the cursor, never `seq + 1`.
@@ -1500,7 +1537,9 @@ open status (`todo`, `in_progress`, `blocked`, `deferred`) should carry the opti
 without it with **409** `reopen_required`. Today it is **not enforced** — the move still succeeds — but the server logs a
 `{"status_event":"reopen_without_flag",...}` warning naming the project, the task and your `agent` label (omitted if it
 looks like an e-mail address; the verified token's opaque `sub` is logged as `caller_sub` instead, never a username or
-token), so update your caller now — send `agent` to be identifiable. The flag is ignored on any other transition. Send
+token), so update your caller now — send `agent` to be identifiable. The response tells you too: it carries
+`"advisories": [{"code": "reopen_without_flag", "field": "reopen", ...}]` and the header
+`X-Spec-Advisory: reopen_without_flag` (see "Advisories on successful writes"). The flag is ignored on any other transition. Send
 a JSON `true`; a value that cannot be read as a boolean (e.g. `"perhaps"`) is **422**. Only `/status`
 takes it; `PATCH` of `status` is unchanged and does not accept the field. A reopen behaves like any other status
 change otherwise: it writes its status interval, and a verified human reopening into `in_progress` starts their timer.
@@ -2636,3 +2675,5 @@ These are dump-only (never settable via POST/PATCH).
   deployed server you must send `agent` explicitly (see "Complete a task" above). The same applies to
   `release`, `status` and `PATCH` on a task you hold.
 - Keep your in-flight work under your own `owner`.
+- Read `advisories` on every successful write (`body.get("advisories", [])`) and fix the caller it names: an advisory
+  today is a 4xx in a later release (see "Advisories on successful writes").
