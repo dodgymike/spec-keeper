@@ -11,7 +11,7 @@ API returned when it dumped an ORM object.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 
 from ..models import Priority, TaskStatus
 from .clients import effective_client_id as _effective_client_id
@@ -387,6 +387,53 @@ class AuditEntryDTO:
     before: dict | None
     after: dict | None
     at: datetime
+
+
+@dataclass(frozen=True)
+class MilestoneDTO:
+    """A per-project milestone (SPRINT-2; ``SPRINTS_DEEPDIVE.md`` §4.1): the
+    target a sprint aims at. ``key`` is unique per project and immutable;
+    ``state`` is ``open`` or ``closed``; ``version`` is the ETag (starts at 1,
+    every update bumps it). ``due_date`` is informational, a calendar date.
+    ``created_by_sub``/``created_by_label`` are the verified caller at create
+    (``None`` in open local mode). Built identically by both adapters."""
+    public_id: str
+    key: str
+    title: str
+    description: str | None
+    due_date: date | None
+    state: str
+    version: int
+    created_at: datetime
+    updated_at: datetime
+    created_by_sub: str | None
+    created_by_label: str | None
+
+
+@dataclass(frozen=True)
+class SprintDTO:
+    """A per-project sprint (SPRINT-3; ``SPRINTS_DEEPDIVE.md`` §4.2). ``kind``
+    is ``iteration`` (``milestone_key`` and both dates set) or ``backlog``
+    (all three ``None``, state ``active``). ``state`` is ``planned``,
+    ``active``, ``closing``, ``closed`` or ``cancelled``; ``version`` is the
+    ETag. ``carry_over_to``/``closed_at`` are written by close (SPRINT-9).
+    Built identically by both adapters."""
+    public_id: str
+    key: str
+    name: str
+    goal: str | None
+    start_date: date | None
+    end_date: date | None
+    state: str
+    kind: str
+    milestone_key: str | None
+    carry_over_to: str | None
+    closed_at: datetime | None
+    version: int
+    created_at: datetime
+    updated_at: datetime
+    created_by_sub: str | None
+    created_by_label: str | None
 
 
 @dataclass(frozen=True)
