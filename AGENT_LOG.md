@@ -11840,6 +11840,114 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
   first bullet lists the fields. (A storage task: no route, so the section says plainly nothing is callable yet.)
 - **Notes posted** on SPRINT-4 (actors from identity, auth, unknown=RAISE, bounded If-Match, paging) and SPRINT-15
   (export/copy omit milestones until then).
+## 2026-11-21 — feature-runner: ACCESS-8 role invites (bc87961f-85ff-4e30-b5cd-9cbe5d667b48), with 877aa0fd and 2e09b554 folded in
+
+**Task.** Invites carry a role (`staff`, `manager` or `client`), projects and a client. Approval applies the group,
+the memberships and the `client_members` link keyed on `sub`. Branch `agent/access-8-invite-roles`, worktree
+`/mnt/sdb4/claude-tmp/worktrees/access8_wt`, base `main` @ `6ff4a9f`, fast-forwarded (no rebase) to `main` @ `56671cf` (CLIENT-8, UI-only) before the commit.
+
+**Chain.** spec-keeper flipped ACCESS-8 from `blocked` to `todo`, since ACCESS-3/4/5 were done, then claimed it and
+both follow-ups for feature-runner. Implementer and test-engineer: performed by feature-runner in-thread. The design
+context (four DECISIONS entries, the deep-dive, the gate history) could not be handed to a fresh agent without loss;
+the independent gates below are the check on it. Documentation: the documentation agent, two passes.
+
+**Gates.**
+- Round 1: reviewer, security, data-reviewer and reliability-reviewer all returned CHANGES-REQUESTED, on one root
+  cause. The grant was matched by the user's e-mail, not by the redeeming account, and it could vanish with the TTL
+  and fall back to a plain reader approval. Fixed in round 2 (DECISIONS 2026-11-21 ACCESS-8).
+- Round 2: data-reviewer and reliability-reviewer APPROVE. Reviewer and security CHANGES-REQUESTED on one new P1:
+  the redeemer was bound from the URL path, and the pool accepts the e-mail as a username alias. Fixed in round 3
+  with the canonical Username, plus a widened fail-closed guard, an empty-userName refusal, an approve-time isolation
+  re-check, a target-group check before any write (reliability's new P2), `approve_by` in the list, and doc fixes.
+- Round 3: reviewer, security, data-reviewer and reliability-reviewer all APPROVE, with non-blocking P2s. Those P2s
+  were then applied as a final delta: an isolation-off approve is a 503 that voids nothing; the human self-target 403
+  runs before the plan; the docstrings are corrected; and the round-3 claim that the guard covers a rotated
+  INVITE_PEPPER is corrected (it does not), with "approve awaiting role invites before rotating" in README,
+  AGENTS_API and DECISIONS.
+- Final delta: all four gates re-verified it and returned APPROVE. Two doc-only lines they suggested were then added:
+  the BILLING_GRANTOR_SUBS runbook line in README, and stamp-only recovery noted under the isolation 503. One
+  test-only assertion was added after the ACCESS-10 security gate asked for it: the exact client-contact refusal text
+  that the dashboard matches is now pinned in `test_approve_applies_client_grant_with_client_group_only`.
+
+**Tests.**
+- Full suite on the final tree, `TEST_BACKENDS=postgres,dynamodb`, own Postgres database and DynamoDB Local
+  (`-inMemory -sharedDb`, own port), `--rm` container, `.git` read-only: **3983 passed, 333 skipped, 0 failed**
+  (1:25:06 under load average ~60).
+- Targeted suites on the final code: 288 passed (`test_invites_roles`, `test_presignup`, `test_admin_users`,
+  `test_admin_invites`, `test_signup`, `test_human_marker`). The invite tests were re-run after the test-only pin:
+  119 passed (both backends).
+- PreSignUp `if_not_exists(purge_at, expires_at)` was verified on DynamoDB Local: a role row's TTL moved and a plain
+  row's did not.
+
+**Consumer surface (definition of done).**
+- `AGENTS_API.md`, under the existing "## Admin: invite-only human signup", added "**Role invites (ACCESS-8).** Three
+  more optional body fields."
+- `AGENTS_API.md`, under the existing "Approve a pending user" in "## Admin: user lifecycle (HA-5)", added
+  "**Role invites (ACCESS-8).**".
+- `AGENTS_API.md`, "### Admin: the signups bridge": the 503 sentence now says the 503 comes BEFORE any transition
+  (877aa0fd).
+- `README.md` env table: the `INVITE_TTL_DAYS`, `INVITE_PEPPER` and `AUTH_GROUP_CLIENT` rows. `.env.example`: the
+  same three knobs.
+
+**Infra the deploy needs** (code only here; nothing was applied):
+- Redeploy the PreSignUp Lambda BEFORE the API. The existing `depends_on` already orders it.
+- Create `spec-clients` (`terraform apply -target=aws_cognito_user_group.clients`, pre-check `aece19bb`). Until then
+  a client invite is a 503 at mint.
+- No IAM change and no migration.
+
+**Follow-ups filed.** 29bf712d-4f95-40f7-9fad-ee11bf87de78 (P2: project-instance guard and in-flight grants), c71a8747-2804-47bf-9b9b-471950e8e8df
+(P2: GSI on used_by plus per-sender mint cap), f607abf4-efdf-4efd-822c-6e84c436602d (P1 deploy: PreSignUp first, live
+check that PreSignUp's userName equals the Username, create spec-clients), e8539b51-f8cf-4514-8410-4f5c9aa0574e (P3
+alarms), dd4fd407-929a-4e2a-ab02-b7b325f13462 (P3 Cognito verify-before-update), 1401ba8d-462a-4fa4-8ac7-ca519c2dbb76
+(P3 client rows past the window).
+
+## 2026-11-21 — feature-runner: ACCESS-10 admin invite UI (04dafe32-8b32-4ab7-9b2f-e2044c24cb30)
+
+**Task.** A manager can invite staff or a client contact from the admin UI, with plain-language copy; CSP-clean.
+Branch `agent/access-10-invite-ui`, stacked on ACCESS-8 (`0929cae`, `agent/access-8-invite-roles`), worktree
+`/mnt/sdb4/claude-tmp/worktrees/access10_wt`. UI-only: nothing outside `ui/` differs from `0929cae`.
+
+**Chain.** spec-keeper flipped ACCESS-10 from `blocked` to `todo` once ACCESS-8 was done, and claimed it for
+feature-runner. Implementer and test-engineer: performed by feature-runner in-thread. The code was drafted in a scratch
+worktree while ACCESS-8's suite ran, then moved onto the stacked branch byte-identical (cmp-verified). The draft
+predated the claim; recorded here as a deviation. Documentation: feature-runner, in `ui/README.md`.
+
+**What changed.**
+- `ui/src/pages/AdminPage.tsx`: the Invites panel asks "What will they be able to do?" (Decide later / Staff /
+  Manager / Client contact), with projects or project-then-client pickers. Errors are shown after a submit attempt
+  (`aria-disabled`, `role="alert"`).
+- The invite list shows Access / Status / Deadline / Who can use it, including redeemed invites awaiting approval.
+- A non-admin writer gets an "Invite people" page (Staff and Client contact only, projects they manage).
+- The Users tab keeps one Approve (`human: true`). Only on ACCESS-8's exact client-contact 409 does the row offer
+  "Approve as client contact" (`{}`), with a confirm.
+- `ui/src/lib/inviteForm.ts` holds the pure form rules. `AppLayout.tsx` shows the "Invite" link to non-admin writers.
+  `types.ts` mirrors InviteIn/InviteOut. The `listMembers` docstring is fixed.
+
+**Gates.**
+- Round 1: ui-reviewer CHANGES-REQUESTED (stale base, two Approve buttons, disabled submit hid its reason, P2s and a
+  copy table). Reviewer CHANGES-REQUESTED (stale base, an untracked npm cache). Security APPROVE on security, with
+  the stale-base process P1.
+- Round 2: ui-reviewer APPROVE (4 P2s). Reviewer CHANGES-REQUESTED on hygiene only (uncommitted tree). Security
+  CHANGES-REQUESTED: the 409 match also caught ACCESS-8's voided-grant text, so the follow-up would have granted
+  spec-readers under the wrong label. Fixed: exact-sentence match, plus negative tests built from the real server texts.
+- Round 3: ui-reviewer APPROVE and security APPROVE. Their recommended last edit (try/finally fallback, email in labels,
+  one more negative test) was re-confirmed: ui-reviewer APPROVE, security APPROVE. The reviewer's remaining item was
+  the uncommitted tree, closed by this commit.
+- The ACCESS-8 server test now pins the refusal sentence verbatim, as security asked.
+
+**Tests.** In this worktree: `npm ci`, tsc exit 0, vitest **745/745** (38 files), `npm run build` OK. A headless
+Chromium run (Playwright 1.61) served the build with the production CSP header from `infra/terraform/cloudfront.tf`
+`ui_csp`, mocking the API and Cognito. It passed **18/18 checks with zero securitypolicyviolation events**, for an
+admin persona and a manager persona: mint bodies, invite list, keyboard radio and submit, the single-Approve flow,
+and a voided-grant 409 producing no client-contact follow-up. Python full suite: see the ACCESS-8 entry. This commit
+changes no Python file.
+
+**Consumer surface.** `ui/README.md`, under the existing "### Admin console (UI-9 / HA-5-UI)", the Invites bullet
+gains "**ACCESS-10:** the form first asks "What will they be able to do?"...", and a new bullet "**Managers who are not
+admins (ACCESS-10).**" sits in the same list.
+
+**Follow-ups filed.** 41b6361d-44aa-4461-a515-661182a5209b (P2: a caller's-own-memberships endpoint to replace the
+per-project probe), 5c4f7871-8f96-4768-ad6f-6346e176d88d (P3: UI polish from the gates).
 ## 2026-11-21 — feature-runner: BOARDUI-9 client override editor and `?client=` board filter (c3e06650)
 
 - **Task:** BOARDUI-9 (`c3e06650-1f04-4ebc-9013-6dcf8972fb6d`): a billing holder sets, changes or clears `client_id`
@@ -12342,3 +12450,22 @@ preflight required it; merge, not rebase). Code only: not merged, not deployed. 
   only failure mode (upgrade/downgrade order) live.
 - **Consumer surface:** none. A migration parent is not a route, field, parameter, env var or flag. The operator-facing
   rollback stamp is in the migration docstring itself.
+## 2026-11-21 — feature-runner: ACCESS-8 addendum, main merged in after the commit (bc87961f)
+
+- `main` moved to `082c22f` (ACCESS-6, client-scoped reads, both adapters) after `0929cae`. Per the lane rule it was
+  MERGED in, not rebased: `f11d499`. One conflict, `AGENTS_API.md` (the `spec-clients` auth-table row): kept
+  ACCESS-6's sentence and ACCESS-8's, and dropped the stale "no API adds a user to spec-clients yet". The same merge
+  also corrected the `POST /admin/invites` permission-table row (a role invite needs write plus a human caller).
+- The reviewer checked the merge read-only: APPROVE. Nothing reverted (each side's diff is identical file by file),
+  ACCESS-6 code intact, and no ACCESS-6 interaction with the approve or mint paths needs a change.
+- Full suite on `f11d499`, both backends, own DB and ports: **4028 passed, 333 skipped, 0 failed** (1:34:35). main then moved to `e83930d` (BOARDUI-9: ui/, DECISIONS, AGENT_LOG only) and was merged in too; the Python tree is byte-identical to `f11d499` (`git diff f11d499 HEAD -- app infra tests` is empty), so that run stands.
+
+## 2026-11-21 — feature-runner: ACCESS-10 addendum, stale-base commit and the merges (04dafe32)
+
+- **Process error, stated plainly.** `b1eace2` was committed with the pre-flight piped into `tail`, so the commit ran
+  on `tail`'s exit status while the pre-flight itself reported STALE BASE (main had gained ACCESS-6). Nothing was
+  reverted: the branch then merged the updated ACCESS-8 branch (`e6f420c`), which contains `main@082c22f`. The
+  pre-flight now exits 0, checked by its own exit code. Run the pre-flight bare, never through a pipe.
+- `git diff f11d499 HEAD` touches only `ui/` and `AGENT_LOG.md`. On the first merged tree: tsc 0, vitest 745/745, build OK.
+  The reviewer re-checked the merges: APPROVE.
+- The Python full suite for this tree is ACCESS-8's run on `f11d499` (this branch adds no Python): **4028 passed, 333 skipped, 0 failed**. main later moved to `e83930d` (BOARDUI-9, UI-only) and reached this branch through the ACCESS-8 branch; on that merged tree: tsc 0, vitest 796/796, build OK, headless under the production CSP 18/18 with zero violations.

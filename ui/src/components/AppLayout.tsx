@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import { NavLink } from "react-router-dom";
 import { useAuth } from "../auth/AuthContext";
-import { isAdminUser } from "../auth/session";
+import { isAdminUser, isWriterUser } from "../auth/session";
 import { AutoRefreshControl } from "./AutoRefreshControl";
 import { useMyTimer } from "../hooks/useMyTimer";
 import { TimerPill } from "./TimerPill";
@@ -15,6 +15,9 @@ interface AppLayoutProps {
 export function AppLayout({ children }: AppLayoutProps) {
   const { status, user, signOut } = useAuth();
   const showAdmin = status === "signed-in" && isAdminUser(user);
+  // ACCESS-10: a manager (not an admin) invites people from the same page; any
+  // writer may be one, and the page says so if they manage nothing.
+  const showInvite = status === "signed-in" && !showAdmin && isWriterUser(user);
   const timer = useMyTimer();
   // "My time" stays visible when time tracking is not on for the account yet
   // (it is where that is explained); hidden only on a server without timers.
@@ -80,6 +83,16 @@ export function AppLayout({ children }: AppLayoutProps) {
               }
             >
               Admin
+            </NavLink>
+          ) : null}
+          {showInvite ? (
+            <NavLink
+              to="/admin"
+              className={({ isActive }) =>
+                isActive ? "app-layout__link app-layout__link--active" : "app-layout__link"
+              }
+            >
+              Invite
             </NavLink>
           ) : null}
           {status === "signed-in" ? (

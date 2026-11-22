@@ -47,7 +47,7 @@ Auth is evaluated per request with a precedence ladder (`app/helpers.require_api
    | Marker group | Meaning |
    |---|---|
    | `spec-humans` (`AUTH_GROUP_HUMAN`) | The caller is a **human** (staff, manager or client). Grants **no** permission on its own; read only by `app.helpers.caller_is_human()` for human-only behaviour (required for every timer and time-entry route, TIME-4), and **required by every billing check** (7dd9ba19; see "Project membership roles and the billing permission"). |
-   | `spec-clients` (`AUTH_GROUP_CLIENT`) | The caller is a **client** principal (lookhere portal; ACCESS-5). Grants **no** permission and **confines** the token: it reaches only the client allow-list (`app.helpers.CLIENT_ALLOWED_ENDPOINTS`; today just `GET /healthz`, `/readyz` and `/openapi.json`, until the portal routes ship). Every other route, for every method, answers exactly like an unknown URL (`404 {"code": 404, "status": "Not Found"}`), before the body is parsed, **even if the token also carries a permission group or the user holds a project membership**. A client never holds billing, even with `spec-humans`. Where a portal route is allow-listed, a client reads a project only while the client it is linked to (`client_members`, one client per user) is attached to that project and not archived; anything else is the missing-project 404. Within such a project it reads only its own client's tasks and epics, and nothing else; see "Clients and project attachments" → "What a client principal can read" (ACCESS-6). The server refuses to boot if `AUTH_GROUP_CLIENT` names a permission group or `AUTH_GROUP_HUMAN`. No API adds a user to `spec-clients` or links one to a client yet (invites will, ACCESS-8): `/admin/users/{u}/approve` accepts only `spec-readers`/`spec-writers`. |
+   | `spec-clients` (`AUTH_GROUP_CLIENT`) | The caller is a **client** principal (lookhere portal; ACCESS-5). Grants **no** permission and **confines** the token: it reaches only the client allow-list (`app.helpers.CLIENT_ALLOWED_ENDPOINTS`; today just `GET /healthz`, `/readyz` and `/openapi.json`, until the portal routes ship). Every other route, for every method, answers exactly like an unknown URL (`404 {"code": 404, "status": "Not Found"}`), before the body is parsed, **even if the token also carries a permission group or the user holds a project membership**. A client never holds billing, even with `spec-humans`. Where a portal route is allow-listed, a client reads a project only while the client it is linked to (`client_members`, one client per user) is attached to that project and not archived; anything else is the missing-project 404. Within such a project it reads only its own client's tasks and epics, and nothing else; see "Clients and project attachments" → "What a client principal can read" (ACCESS-6). The server refuses to boot if `AUTH_GROUP_CLIENT` names a permission group or `AUTH_GROUP_HUMAN`. A user joins `spec-clients` and is linked to a client only by redeeming a `client` invite and being approved (ACCESS-8; see "Admin: invite-only human signup" and "Approve a pending user"); `approve`'s `group` still accepts only `spec-readers`/`spec-writers`. |
 
    `spec-humans` is the **only** human-vs-agent signal. Never decide "human" from the
    `@agents.spec-server.internal` e-mail suffix: e-mail is user-writable, and the suffix does
@@ -78,7 +78,7 @@ which takes priority over no auth.
 | `GET` / `HEAD` (any resource) | read |
 | Mutating calls on `projects` / `agents` | admin |
 | All other mutating calls (tasks, epics, reservations, ports, log, chains) | write |
-| `GET` / `POST /admin/invites` | admin (both methods — invite listing/minting is admin-only, overriding the default `read` a `GET` would otherwise get) |
+| `GET` / `POST /admin/invites` | admin (both methods — invite listing/minting is admin-only, overriding the default `read` a `GET` would otherwise get). ACCESS-8: a `POST` that carries a `role` needs write plus a human caller instead, with per-role rules (a project manager may send staff and client invites); see "Admin: invite-only human signup" |
 | `/admin/users` and `/admin/users/{username}/*` (list/approve/reject/block/unblock/promote/demote/delete) | admin (all methods, overriding the default `read` a `GET` would otherwise get) |
 | `/admin/signups` and `/admin/signups/{email_hash}/*` (list/approve/reject) | admin (all methods) |
 | `GET`/`POST /admin/agent-enrollments`, `DELETE /admin/agent-enrollments/{token_hash}` | admin (all methods — mint/list/revoke of agent-enrollment tokens is admin-only) |
@@ -2130,20 +2130,74 @@ curl -s -H 'Authorization: Bearer <admin-token>' -H 'Content-Type: application/j
 - `code` is the **only** response that ever carries the plaintext — it is never stored or logged;
   only `code_hash` (its SHA-256) persists.
 
-**List active invites** — hashes/status/expiry only, never the plaintext:
+**List active invites** — hashes/status/expiry only, never the plaintext. It also lists redeemed
+role invites still awaiting approval (status `used`, `awaiting_approval: true`); active invites
+carry `awaiting_approval: false`. A role invite also carries `approve_by` (epoch seconds): approve
+its user before then, or the approve voids it. For a redeemed row `expires_at` is when the row is
+deleted, not that deadline. `approve_by` is null for a plain invite:
 
 ```bash
 curl -s -H 'Authorization: Bearer <admin-token>' $B/admin/invites
 # -> [{"code_hash":"3fa8...", "status":"active", "created_at":1752300000,
-#      "expires_at":1753600000, "email_bound":true, "approved":false}, ...]
+#      "expires_at":1753600000, "email_bound":true, "approved":false,
+#      "awaiting_approval":false, "approve_by":null}, ...]
 ```
+
+**Role invites (ACCESS-8).** Three more optional body fields. Response and list rows carry
+`role`, `project_slugs` and `client_id` (all null for a plain invite). The sender is never shown.
+- `role`: `staff`, `manager` or `client`. A role requires `email`.
+- `project_slugs`: 1-20 project slugs, no duplicates. For `staff` and `manager` only, and required
+  for them.
+- `client_id`: a lower-case uuid. For `client` only, and required for it. A client invite takes no
+  `project_slugs`.
+
+Who may mint what:
+- A plain invite (no `role`) is admin-only, as before.
+- A role invite needs the write group gate and a HUMAN caller (the `spec-humans` marker), else
+  **403**. So admin agents and `API_KEYS` mode cannot send one.
+- `staff`: on every listed project the caller must be a global admin or a manager of that
+  project. Otherwise the same **403** comes back whether or not the project exists. An admin
+  naming an unknown project gets **422**.
+- `manager`: a global admin who is also in `BILLING_GRANTOR_SUBS`, else **403**.
+- `client`: the client must exist, not be archived, and be attached to at least one project, and
+  the caller must hold billing with write on EVERY project it is attached to now. There is no
+  global-admin bypass. Every client refusal is the identical **422**
+  `{"message":"Client not found."}`, so it is no existence oracle. If the client group does not
+  exist in the user pool the mint is **503**, the message names the Terraform target
+  `aws_cognito_user_group.clients`, and nothing is minted.
+- `staff` and `manager` invites need `PROJECT_ISOLATION_ENFORCED` on the server, else **409**.
+- `approved` together with `role` is **422**: the role decides the access.
+
+```bash
+# A manager invites a staff member to two projects
+curl -s -H 'Authorization: Bearer <manager-token>' -H 'Content-Type: application/json' \
+  -X POST $B/admin/invites \
+  -d '{"email":"newhire@example.com","role":"staff","project_slugs":["alpha","beta"]}'
+# -> {"code":"kX9f...", "join_url":"...", "code_hash":"3fa8...", "expires_at":1753600000,
+#     "email_bound":true, "approved":false, "role":"staff",
+#     "project_slugs":["alpha","beta"], "client_id":null}
+
+# A caller with billing on the client's projects invites a client contact
+curl -s -H 'Authorization: Bearer <billing-token>' -H 'Content-Type: application/json' \
+  -X POST $B/admin/invites \
+  -d '{"email":"contact@client.example","role":"client","client_id":"<client-uuid>"}'
+# -> {..., "role":"client", "project_slugs":null, "client_id":"<client-uuid>"}
+```
+`ttl_days` still caps at 90. The `INVITE_TTL_DAYS` default is now clamped to 1-90 as well; a
+non-integer value still fails boot.
 
 **What happens after signup:** the Cognito PreSignUp Lambda (`infra/terraform/invites.tf` +
 `infra/terraform/presignup_lambda/handler.py`) hashes the code the invitee submits and atomically
 burns the matching row (one conditional update, `active`→`used`; enforces the email binding when
 one was set), then auto-confirms and auto-verifies the new user — but adds them to **no group**.
-A human is approved by group membership, not a status field, so an admin must still add the new
-user to `spec-readers` (or higher) before they can call the API. Invites minted before the
+PreSignUp never reads the role grant, and the redemption deadline is unchanged. On the burn it
+also stamps `used_by`, a keyed HMAC of the redeeming Cognito username (never the address), and for
+a role row it moves the TTL to `purge_at`, so the row is kept until then. Deploy the new PreSignUp
+before the API (the existing `depends_on` ordering). The grant is applied at approval: an admin
+approves the user with `POST /admin/users/{u}/approve`, which adds the group and applies the role
+invite's memberships or client link (see "Admin: user lifecycle (HA-5)" below). A plain-invite
+user still needs an admin to add them to `spec-readers` (or higher) before they can call the
+API. Invites minted before the
 peppered binding shipped (legacy bare-SHA-256 `email_binding`) still redeem until their own
 `expires_at`. The burn no longer writes `used_email_hash`. The PreSignUp Lambda needs the same
 `INVITE_PEPPER` as the API; without it every self-signup fails closed ("Signup could not be
@@ -2157,8 +2211,9 @@ when `COGNITO_USER_POOL_ID` is unset (the local-dev default), mirroring the invi
 501-when-unconfigured contract. These apply equally to **agent** users — an agent is a Cognito
 user like any other.
 
-Human "approval" here is by **group membership**, not a status field: a user with no `spec-*`
-group is `pending`; a user in at least one is `active`. `enabled` reflects the Cognito
+Human "approval" here is by **group membership**, not a status field: a user in no permission
+group and not in the client group (`AUTH_GROUP_CLIENT`, configurable) is `pending`; a user in
+one is `active`. `enabled` reflects the Cognito
 enabled/disabled bit (`false` once blocked/rejected).
 
 **List pool users** (bounded walk, never an unbounded scan — at most 500 users):
@@ -2179,6 +2234,63 @@ curl -s -H 'Authorization: Bearer <admin-token>' -H 'Content-Type: application/j
 ```
 `group` is optional (`"spec-readers"` or `"spec-writers"`; default `spec-readers`). Admin
 promotion is a separate call (below), not something `approve` can grant.
+
+**Role invites (ACCESS-8).** Approve also applies a role invite minted under "Admin: invite-only
+human signup". The server applies only a role invite redeemed BY THAT ACCOUNT. PreSignUp stamps
+`used_by` on the burn, a keyed HMAC of the redeeming Cognito username and never the address, and
+approve matches on it, over the account's canonical Cognito username (approving by the e-mail
+alias works the same). The e-mail is not used to pick the grant, so an unverified or changed
+e-mail does not matter. It is used only to refuse (409, nothing changed) when a role invite was
+burned for this address within about 10 minutes of the account's creation but the stamp does not
+tie it to this account, so an identity mismatch is never a silent plain approval. A deleted user's grant never reaches a new account with the same address, and re-inviting
+after a delete applies only the new invite.
+- **Staff or manager invite:** a membership of that role is added on each listed project, keyed on
+  the user's `sub`. A membership the user already has is kept as it is. The group added is the
+  write group (`AUTH_GROUP_WRITE`). Sending a different `group` is **409**.
+- **Client invite:** a client link to `client_id` is added and the user goes ONLY into the client
+  group (`AUTH_GROUP_CLIENT`, default `spec-clients`, configurable). Sending `group` is **409**.
+  `human: true` is **409**. Holding a permission group already is **409**. A user who ever
+  redeemed a client invite, or has a client link or the client group, is always approved into the
+  client group only, never a permission group.
+- **Re-check at approve.** The grant is checked again before anything is written. A grant that
+  cannot apply is stamped void and refused with **409**. The message says the invite was cancelled
+  and this request changed nothing else. Void reasons: a project was deleted or re-created; the client was
+  archived; the user is already a contact of another client; the sender lost standing; the invite
+  was not approved in time. A voided grant never blocks a later approve: the next approve is a
+  plain one (for a client invite, the client group with no client). This replaces the old "delete
+  the user and send a new invite" loop.
+- **Sender standing**, read fresh from Cognito and storage: the sender must still be enabled, in
+  `spec-humans`, and not a client. An admin-sent or manager grant needs the sender still in
+  `spec-admins`, and a manager grant needs them still in `BILLING_GRANTOR_SUBS`. A manager-sent
+  staff grant needs them still a manager of each project. A client grant needs them still holding
+  billing with write on every project the client is attached to now.
+- **Approval window.** A role invite must be approved within 90 days after its redemption
+  deadline (`approve_by`). The row is kept 30 days longer (`purge_at`), so a late approve is a
+  **409** "not approved in time" and the grant is voided. Only an approve more than 30 days after
+  that window finds nothing, and it is a plain approval. That residual is real: approve role
+  invitees within the window.
+- **Other 409 cases, nothing changed:** more than one unapplied role invite was redeemed by the
+  account; a user with no `sub`. A staff or manager invite for a client contact is voided (above).
+  A role burn for the user's address, stamped or not, that does not tie to this account and was
+  made within about 10 minutes of the account's creation (a PreSignUp older than this change, or
+  any identity mismatch) is a **409** "cannot be tied to this account". It is never guessed.
+  Delete the user and send a new invite. This check does not cover a rotated `INVITE_PEPPER` (the
+  e-mail binding is peppered too): approve every role invite awaiting approval before
+  rotating the pepper, or those users get a plain approval.
+- **503** for a staff or manager invite while `PROJECT_ISOLATION_ENFORCED` is off on the server,
+  including the stamp-only recovery below. Nothing is changed or voided; approve again once it is on.
+- **503** if the target group (the write group, or the client group: Terraform target
+  `aws_cognito_user_group.clients`) does not exist in the pool yet. This is checked before any
+  write, so nothing is changed. Approve again once the group exists.
+- **503** if a redeemed role invite exists in the invites table and `INVITE_PEPPER` is missing
+  (fails closed, so a grant is never silently skipped). Plain approvals and agent re-grants are
+  unaffected by a missing pepper.
+- After success the invite is stamped applied, so a later re-approve (for example after
+  block/unblock) never re-grants it. If the user already holds the grant's group (an earlier
+  approve crashed before stamping), approve only stamps the invite and rewrites nothing.
+- `human` keeps its rules above and is the approver's choice, except it is 409 for a client
+  contact. A manager needs the human marker to hold billing. The users list and unblock report a
+  user in the client group as `active`.
 
 `human` is optional (boolean, default **false**). Send `"human": true` when approving a person;
 the user is then **also** added to the `spec-humans` marker group (see "Authentication"). The
@@ -2401,9 +2513,9 @@ Approve moves `email-validated` → `admin-approved`, mints an approved + email-
 (`https://spec.elasticninja.com/join?code=...`) to the requester, then stamps the row
 `provisioned`. Idempotent: re-approving an already-approved/provisioned row is a no-op that
 returns the current row (and retries provisioning if a prior attempt minted-but-didn't-stamp).
-If `INVITE_PEPPER` is unset/short, approve returns **503** AFTER moving the row to `admin-approved`
-(nothing minted, no email sent); the row stays `admin-approved` and re-approving once the pepper is
-configured provisions it.
+If `INVITE_PEPPER` is unset or short, approve returns **503** BEFORE any transition (task
+877aa0fd): the row stays `email-validated`, nothing is written, nothing is minted and no email is
+sent. Re-approving once the pepper is configured provisions it.
 
 **Reject** — valid from any non-terminal state, including a partial `requested` row:
 
