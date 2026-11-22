@@ -631,6 +631,24 @@ headers = {"Authorization": f"Bearer {get_token()}"}
 `authorized_request` retries once on a 401 after re-authenticating, which is exactly the
 token-expiry case.
 
+**From the Claude Code plugin** (`plugins/spec-keeper`, CCPLUGIN-6): `speckeeper` resolves the same credentials in
+the same order, plus a 0600 `~/.config/speckeeper/credentials.json`, and caches the token 0600 in
+`~/.local/state/speckeeper/`. It sends a token only to an **approved API origin**: the deployed API is built in, and any other
+(including the local `http://localhost:8080` stack) must be added by you to `~/.config/speckeeper/origins.json`.
+It also refuses to send the password to a Cognito region or app client that came from the environment (or from a
+credentials file the environment named) unless that file pins the same value, because a repository can set both the
+API base and the session environment. See
+`plugins/spec-keeper/README.md` → "`auth.py` and the credential guard". Its task verbs (`speckeeper claim-next`,
+`renew`, `complete`, `release`, `block`, `note`, `bind`, `reserve`, `lock acquire|renew|release`; CCPLUGIN-7)
+always send `agent`, send and print an `Idempotency-Key` on `claim-next` and `reserve` (exit 7 means "may have been
+applied": re-send only with that key, re-read before anything else), read free text
+from a file or stdin, never follow a redirect, and report a Cloudflare HTML 403 as a possible WAF block (exit 5), not
+as an auth failure: see `plugins/spec-keeper/README.md` → "The `speckeeper` CLI". Its hooks bind the session or
+subagent to the task by the `agent` the API call names (CCPLUGIN-8), so a spec-keeper subagent claiming on a worker's
+behalf binds the worker, not itself (adopted at the worker's first appearance when it is the only waiting claim of
+its type); a worker that should own a task claimed elsewhere runs `speckeeper bind <task>` first, which is always
+right (`plugins/spec-keeper/README.md` → "The binder").
+
 **If the helper fails or is blocked, STOP and report.** Do not fall back to the by-hand
 `aws cognito-idp initiate-auth` flow above — that block documents what the helper does, it is not a
 fallback, and it needs the `$AGENT_PASSWORD` you do not have. Do not read the credentials secret,

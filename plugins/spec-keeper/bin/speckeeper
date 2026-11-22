@@ -1,0 +1,38 @@
+#!/bin/sh
+# speckeeper shim: runs the plugin's stdlib-only Python package in isolated mode (-I: no user site, no PYTHON*
+# environment, no script directory on sys.path) without writing bytecode (-B). __main__.py puts ../lib on sys.path.
+# python3 is taken from PATH, so a version manager (pyenv, asdf, mise) may pick among INSTALLED interpreters from a
+# repo's .python-version; that selects an interpreter, it does not run repo code.
+# It evaluates nothing and passes the caller's arguments through unchanged.
+set -u
+case $0 in
+*/*) self=$0 ;;
+*) self=$(command -v -- "$0") || self= ;;
+esac
+# Resolve a symlinked shim (e.g. ~/.local/bin/speckeeper -> .../bin/speckeeper) so ../lib is the plugin's own.
+n=0
+while [ -n "$self" ] && [ -L "$self" ] && [ "$n" -lt 16 ]; do
+	t=$(readlink -- "$self" 2>/dev/null) || { self=; break; }
+	case $t in
+	/*) self=$t ;;
+	*) self=${self%/*}/$t ;;
+	esac
+	n=$((n + 1))
+done
+if [ -z "$self" ]; then
+	[ "${1-}" = hook ] && exit 0
+	echo "speckeeper: cannot determine the shim's own location" >&2; exit 127
+fi
+# Builtins only (no dirname): a hook must exit 0 silently even with an empty PATH.
+dir=$(CDPATH= cd -P -- "${self%/*}" 2>/dev/null && pwd -P) || {
+	[ "${1-}" = hook ] && exit 0
+	echo "speckeeper: cannot resolve the shim directory" >&2; exit 127; }
+py=$(command -v python3 2>/dev/null) || py=
+if [ -z "$py" ]; then
+	# A hook must never fail loudly (H-1): with no python3, hook invocations exit 0 silently.
+	[ "${1-}" = hook ] && exit 0
+	echo "speckeeper: python3 not found" >&2
+	exit 127
+fi
+# -B: never write __pycache__ into the plugin directory (-I ignores PYTHONDONTWRITEBYTECODE).
+exec "$py" -I -B "$dir/../lib/speckeeper/__main__.py" "$@"

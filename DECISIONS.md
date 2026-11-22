@@ -4635,6 +4635,84 @@ Sharpens `BOARDS_DEEPDIVE.md` §8.2.
   `sprint_not_open`, `sprint_is_backlog`, `milestone_closed`, `milestone_has_open_sprints`); SPRINT-4 maps them to
   the `{"code": "<string>"}` envelope like `lock_held`.
 - **Cancel** moves no members yet (there are none until SPRINT-5); SPRINT-5/9 add the member move.
+## 2026-11-21 — CCPLUGIN-2: Claude Code hook payloads and transcript invariants, observed on 2.1.329 (task 8b2c43f0-8037-47ee-bc53-f799761c6049)
+
+- **Method.**
+  - **Claude Code version:** 2.1.329, run headless (`claude -p --model haiku`).
+  - **Harness:** a throwaway directory outside the repo, with a stub logger plugin loaded by `--plugin-dir`. The
+    stub registered every hook event. Its summary log kept payload keys, enum values, timings and booleans:
+    whether a path existed, and whether a marker or `tool_use_id` appeared in it. Because the runs were synthetic,
+    it also kept their full payloads locally. Those payloads are not committed.
+  - **Runs (eleven):**
+    - a main session that spawned one subagent;
+    - `--resume`;
+    - `--resume --fork-session`;
+    - `--resume` running `/compact`;
+    - background Bash;
+    - a SIGKILLed run;
+    - an argument-error run;
+    - a failing Bash call, a hook that overran its timeout, and two parallel subagents;
+    - a SIGTERM and a SIGHUP run, each with a hook that spawned `setsid` children.
+  - **Real transcripts:** separately, files under `~/.claude/projects/` were scanned **read-only, printing counts
+    and key names only**. On 2026-11-21 that was the newest 40 main and 300 subagent files, written by 2.1.220 to
+    2.1.325. A rerun would cover different files.
+  - **Committed artefacts:** none from a real transcript. The fixtures in `tests/plugin/fixtures/` are synthetic;
+    their shapes match what was observed and every value is invented.
+- **Sample sizes.** "(n=1)" marks a claim seen once. Treat it as an observation, not an invariant.
+
+| # | Question | Observed (2.1.329 unless stated) |
+|---|---|---|
+| 1 | Do hooks inside a subagent carry `agent_id`/`agent_type`? | **Yes.** `PreToolUse` and `PostToolUse` fired by a subagent carry both, and two parallel subagents carried distinct `agent_id`s. The same hooks fired from the main context carry **neither**, so a missing `agent_id` means the main context. `SubagentStart` and `SubagentStop` carry both. |
+| 2 | Does `SubagentStop` carry a transcript path? | **Yes, `agent_transcript_path`** = `<session>/subagents/agent-<agent_id>.jsonl`, and the file existed when the hook fired. Nothing showed that its LAST row was already written (see 15). **Compaction exception:** `/compact` fires a `SubagentStop` with **no matching `SubagentStart`**, `agent_type: ""`, and an `agent_transcript_path` whose file does not exist. Skip it on `agent_type == ""`, never on "the file is missing", because a real subagent's file may not exist yet. Compaction's own token usage is in no transcript, so transcript-derived metrics miss it (a known gap). Only `trigger: manual` was observed. |
+| 3 | How does `SessionEnd` behave? | It fires with `reason: "other"` on a normal `-p` exit, on resume, fork and compact runs, on an argument-error exit, and on **SIGTERM and SIGHUP delivered after `Stop` while the session idled on a background shell** (n=1 each; the exact signal time was not logged). A signal during a foreground tool or in the middle of a turn was not exercised. **It does not fire on SIGKILL** (n=1): the run was killed after `Stop` while a background shell held it open, and its last event was that `Stop`. Keys: `session_id, transcript_path, cwd, hook_event_name, reason`, plus `prompt_id` **only if a prompt was submitted**. There is no `permission_mode`. No payload carries a pid or any liveness signal. |
+| 4 | `SessionStart` sources | Four were observed. **`startup`**. **`resume`** (`--resume`): it appends to the same file under the same session id. **`fork`** (`--fork-session`): a new session id and a new file. **`compact`** (after `/compact`, same file). `resume` and `fork` add `seconds_since_last_response, context_tokens, prompt_cache_likely_expired, estimated_cache_write_usd`. `compact` adds `model, prompt_id`. **A fork's payload has no link to its parent session.** At `startup`, `resume` and `fork` the transcript file may not exist yet (`startup` and `fork` both showed it missing). `clear` was not observed. |
+| 5 | `PostToolUse` fields for Bash | The fields are `tool_use_id`, `tool_input{command, description[, run_in_background]}`, `tool_response{stdout, stderr, interrupted, isImage, noOutputExpected[, backgroundTaskId]}`, `duration_ms`, `effort{level}`, `prompt_id` and `permission_mode`. **The command's stderr is merged into `tool_response.stdout`. The `stderr` key was present but empty on every observed call.** `sh -c 'echo A; echo B >&2'` gave `stdout = "A\nB"`, and the same command with `>/dev/null` gave `stdout = "B"`. A marker written to stderr therefore survives a stdout redirect, but it arrives in `stdout`. **Background Bash** fires `PostToolUse` at launch, with empty output and a `backgroundTaskId`. |
+| 6 | Does a failing Bash call fire `PostToolUse`? | **No. It fires `PostToolUseFailure`** (n=1, exit code 3). Its keys are those of `PostToolUse` with no `tool_response`, plus `error` (a string: `"Exit code 3\n"` followed by the call's output, so a stderr marker is in it) and `is_interrupt` (bool). If that holds generally (n=1), a binder that matches only `PostToolUse` misses every CLI call that exits non-zero. |
+| 7 | Is the assistant `tool_use` row in the JSONL before `PostToolUse` fires? | **Not reliably; it is written asynchronously, a fraction of a second behind the hook.** In the first spike the logger read the transcript at once: all 6 main-context `PreToolUse` calls saw their id absent, and 1 of 6 `PostToolUse` calls did. In the second spike the logger slept 0.3 s first: 7 of 8 `PreToolUse` calls and every `PostToolUse`/`PostToolUseFailure` call (8 of 8) saw the id present. A subagent's call was present in its own file at `PostToolUse`. Given row 1's `agent_id`, the transcript-search fallback (CC_PLUGIN_DEEPDIVE §4.3 step 2.2) is unnecessary and racy. Use `agent_id`, and treat its absence as the main context. |
+| 8 | Does `UserPromptSubmit` fire for task notifications? | **Yes.** Each `prompt` starts with `<task-notification>` and holds the tags `task-id, tool-use-id, output-file, status, summary`. A subagent's notification also has `note, result, usage`: `usage` is a session-visible token total for that subagent, with no per-model breakdown. A **subagent** completion gets a new `prompt_id`. A **background-shell** completion **reused the current turn's `prompt_id`** and arrived mid-turn, before that turn's `Stop` (n=1). Its `<tool-use-id>` links it back to the launching Bash call. The hook's `prompt_id` equals the transcript row's `promptId`. |
+| 9 | Hook environment | `CLAUDE_PLUGIN_DATA` was **set, and its directory existed, for every hook**. Under `--plugin-dir` it ends `<name>-inline`, so an installed plugin will get a DIFFERENT directory, and state made under one is invisible to the other. The installed case was not observed. `CLAUDE_PLUGIN_ROOT` and `CLAUDE_PROJECT_DIR` were always set. `CLAUDE_ENV_FILE` was set **only** for `SessionStart`. |
+| 10 | Hook concurrency, timeouts and detached children | **Hooks run concurrently and unordered, across contexts and within one context.** With a 0.3 s logger, 6 hook pairs overlapped in the parallel-subagent run. `SubagentStart` landed before the parent's `PostToolUse(Agent)`, and the hooks of two parallel `Agent` calls in the main context overlapped. The main `Stop` ran while subagents were live. **A hook that overran its `timeout` (3 s, sleeping 8 s) was killed** without a Python exception (n=1), and **a `setsid` child it had spawned did not survive** either (n=1). **A hook that exited promptly left its `setsid` children alive**: through the hook's exit and through `SessionEnd`. Children of a `PostToolUse` hook and of a `SessionEnd` hook both wrote markers 3 s and 25 s later (n=2). Survival past the `claude` process's own exit is **inferred** from the order the marker lines were appended relative to `SessionEnd`. The exit time itself was not recorded. So spawn the sender, then exit at once; never wait for it inside the hook. |
+| 11 | Is `Stop` the end of a turn or a session? | **Neither.** The main `Stop` fired while an async subagent was still running (`background_tasks: [{type: subagent, status: running}]`), and **before** that subagent's `SubagentStop`. The subagent's notification then started a new turn, which ended with a second `Stop` (`background_tasks: []`). A `Stop` with a running `shell` in `background_tasks` was also seen. An empty `background_tasks` means no task is RUNNING, but completion notifications already queued can still start more turns: with two parallel subagents, a `Stop` with `background_tasks: []` was followed by the second subagent's notification, another turn, and another `Stop`. Only `SessionEnd`, or an idle threshold, ends a session. |
+| 12 | Usage repeated per content block | **Yes.** One API message is written as one row per content block, and every row has an identical `usage`. In the real scan, `output_tokens` was identical on every row of all 13,259 split messages (first = last). In the spike, main had 8 assistant rows with 5 unique ids, and the subagent had 4 rows with 2. Dedupe by `message.id`. First or last gives the same answer today; take the **last**, which stays correct if streaming ever grows the count. |
+| 13 | Replayed message ids across files | **Yes, after a fork.** A forked session's new file replays the parent's history as a **prefix**, with the same `message.id`s (5 of 6 ids in the spike). **The replayed rows keep their original `uuid` and `timestamp`** (33 of 33 shared uuids), but they are **rewritten to the fork's new `sessionId`**. A dedupe keyed on `(sessionId, uuid)` would miss them, so key on `message.id` (or `uuid`) alone. So a run whose window starts at its own `bound_at` (or at the fork's `SessionStart`) excludes the replay. Because a fork is a new session and therefore a new run, that window is what prevents a double count; per-file dedupe alone would not. In the real scan, all 547 cross-file duplicate ids were main-to-main within one project directory, and in the two files checked the replay was a prefix (329 and 218 ids). A resume under `-p` appends to the same file. |
+| 14 | Human prompts and `origin.kind` | Values of `origin.kind` in the real scan: `human`, `task-notification`, `peer`, `coordinator`. **A headless `-p` prompt has NO `origin`**; it has `promptSource: "sdk"`, `turnOrigin: "sdk"` and `entrypoint: "sdk-cli"`. **Interrupts** are user text rows starting `[Request interrupted by user`, with no `origin`. **Denials** are user rows with a `toolDenialKind` of `user-rejected`, `automode-blocked`, `automode-unavailable`, `permission-rule` or `interrupted`. **The `tool_result` of a denial also has `is_error: true`, so a tool-error count must exclude denied calls.** A compaction summary is a user row with `isCompactSummary: true` and no `origin`. |
+| 15 | API errors, refusals, `cost-state`, layout | **API errors** are assistant rows with `isApiErrorMessage: true` and `model: "<synthetic>"`; the `error` values seen were `rate_limit`, `authentication_failed`, `server_error` and `invalid_request`. **These rows carry a `usage`, which must not be counted.** **Refusals** are `stop_reason: "refusal"`, plus `system` rows `model_refusal_fallback`/`model_refusal_no_fallback`. **Layout:** `<session>/subagents/agent-<agentId>.jsonl` plus a `.meta.json` (`agentType, toolUseId, spawnDepth, finished, model, …`). Subagent rows carry `isSidechain: true` and `agentId`. **`cost-state`** appears only in the main file. Its `modelUsage` is keyed by model, with `inputTokens, outputTokens, cacheRead/CreationInputTokens, cacheCreationEphemeral5m/1hInputTokens, thinkingTokens, webSearchRequests, costUSD`. `usage.speed` is `"standard"`, not `"normal"` as the design's example has it. |
+
+- **Not exercised.** These are open, so no downstream code may assume them:
+  - interactive mode, including its `SessionEnd` reasons and `/clear` (whether it changes the session id inside one
+    process);
+  - auto-compaction in the middle of a turn;
+  - nested subagents (`spawnDepth > 1`: does `agent_id` name the innermost agent?);
+  - a subagent killed together with its parent, and the `.meta.json` `finished` value afterwards;
+  - an installed plugin, as opposed to one loaded with `--plugin-dir`;
+  - whether the last assistant row is in the file when `Stop`/`SubagentStop` fires;
+  - SIGTERM/SIGHUP during a foreground tool, in the middle of a turn, or while a subagent is running;
+  - a process killed mid-tool (a `PreToolUse` with no `PostToolUse`). The `killed-mid-tool` sequence fixture is
+    synthetic, not observed.
+- **Consequences for the design.** Agent-bus's review of CC_PLUGIN_DEEPDIVE §4.3–4.5 was relayed by the
+  orchestrator. Its findings, and the corrections below, are posted as notes on CCPLUGIN-5, 8, 9 and 10.
+  - **Binder (CCPLUGIN-8).**
+    - Resolve the context from `agent_id` (row 1), not from a transcript search (row 7).
+    - Match `PostToolUse` **and `PostToolUseFailure`** (row 6).
+    - Read the nonce from `tool_response.stdout`, or from `error` on a failure. Writing it to stderr as well
+      survives stdout redirects only because stderr is merged (row 5).
+    - Background Bash has no nonce at `PostToolUse`. Its completion notification links back by
+      `<tool-use-id>` (row 8). An orphan sweep is still needed.
+  - **Metrics hooks and spool (CCPLUGIN-9, CCPLUGIN-10).**
+    - `SessionEnd` does not fire on SIGKILL (row 3), and nothing signals liveness. Any hook may re-parse other
+      sessions' open runs for usage, but **a re-parse never ends a run**. `aborted` comes only after a long idle
+      threshold, and it is reversible: a resumed session re-opens the run.
+    - `Stop` is not terminal (row 11), not even with an empty `background_tasks`, so no parse made at `Stop` is
+      final. Throttling must still not suppress a `Stop` whose `background_tasks` is empty.
+    - Spawn the sender detached and exit the hook at once (row 10).
+    - Hooks are concurrent (row 10), so the stores need `flock`.
+  - **Parser (CCPLUGIN-3).**
+    - Dedupe by `message.id` **across files**, keeping the last row.
+    - Window each run by its `bound_at`; that window is what excludes a fork's replay (row 13).
+    - Exclude `isApiErrorMessage` rows from usage.
+    - Count denials apart from tool errors.
+    - Treat `origin.kind=human` as the only human marker.
+    - Advance a saved offset only past a line that ends in `\n`, and never treat a parse made at `Stop` as final.
 ## 2026-11-21 — f59957e9: DynamoDB delete_project marks META `deleting` first, and every transactional child write checks it (with 9b93739f, 6c656fed, 6454bb46)
 
 Context: the DynamoDB delete is many batches, so a write that passed its own checks before or during the delete could
@@ -4823,6 +4901,41 @@ Decided by: feature-runner, gates in AGENT_LOG.md. Implements BOARDS_DEEPDIVE §
   the last client change) are filed as a follow-up. Task keys and
   display ids are shown as they are, even when a key prefix names another client's epic; ACCESS-7 owns field
   redaction.
+
+## 2026-11-21 — CCPLUGIN-4: what the prompt hash covers when a redacted body is stored (task 31eda3fc-caa6-429f-8fea-e68325942c89)
+
+- **Context.** H-P1 (b): runs send a prompt hash and length by default, and a project may opt in to a redacted
+  body. The CCPLUGIN-4 security gate showed that storing the ORIGINAL text's SHA-256 next to its REDACTED body is an
+  oracle. Substituting guesses into each `[REDACTED:…]` placeholder and comparing hashes recovered `hunter2` from
+  `password=hunter2` with a 3-word list, and a 12-digit account id is about 10^12 guesses.
+- **Decision.** `prepare_prompt` reports `hash_of`.
+  - Hash-only mode (the default) keeps `"original"`: the SHA-256 of the original text, so identical prompts still
+    line up across runs. It is NOT a body plus hash, so there is no oracle beyond guessing the whole prompt.
+  - Body mode reports `"redacted"`: the SHA-256 of the redacted text actually stored.
+  - The cost: a run with a body and a run without do not share a hash for the same prompt. Rollups align prompts by
+    `(hash_of, sha256)`.
+- **Accepted risk, recorded.** Any unsalted hash lets its holder confirm or brute-force a short or common prompt.
+  Only high-entropy prompts are safe. An HMAC with a per-project key was considered. It would close this, but it
+  would lose cross-project alignment and needs a key store, so it is deferred unless a human asks for it.
+- **Encoding (H-P6).** The security gate signed off `encode_blob`/`decode_blob` (gzip + base64url, a 16 KiB stored
+  cap, a 64 KiB decompression cap, strict alphabet, no trailing data).
+
+## 2026-11-21 — CCPLUGIN-5: how the SessionStart env file actually behaves (task 63f661f7-9386-411f-ab7f-c99da58a1d48)
+
+- **Observed on Claude Code 2.1.329** with real `claude -p --plugin-dir` runs on the plugin. This adds to the
+  CCPLUGIN-2 table above; the CCPLUGIN-2 spike recorded only that `CLAUDE_ENV_FILE` is set.
+  - **Each SessionStart hook gets its OWN env file**, `.../sessionstart-hook-<n>.sh`.
+  - **The file does not exist when the hook runs.** Its directory exists, and the hook must create the file.
+  - The exec form `command` plus `args` in `hooks.json` IS honoured: a debug hook received both arguments.
+- **Consequence.**
+  - The first skeleton (`f602bb6`) required an existing regular file, as agent-bus `env.sh`'s `[ -f ]` does, so
+    its export silently never happened. That was proven end to end: Bash saw an empty `SPECKEEPER_SESSION_ID`.
+  - The hook now creates the file (`O_CREAT|O_EXCL|O_NOFOLLOW`, 0600) or appends only to a regular, single-link
+    file it owns. A real run then printed the session id from Bash.
+  - Because the file is per hook, no other plugin's hook appends to it. The cross-plugin append races raised by
+    the reliability gate cannot occur.
+- **Unit tests missed this** because they pre-created the env file. The fixture now leaves it absent, as Claude
+  Code does.
 
 ## 2026-11-21 — b55d1498: DynamoDB delete_project streams each group page by page, bounds throttled re-sends, and logs one line per call
 
