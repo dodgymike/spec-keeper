@@ -12516,6 +12516,7 @@ preflight required it; merge, not rebase). Code only: not merged, not deployed. 
   human:true 409 on a marked user), 58656434 (membership-row evidence; bulk confirm), ce8f8319 (one Terraform variable
   for the group name), c939f287 (fallback log volume + alarms), 543ae28e (docs/test nits).
 - Not merged, not deployed, Terraform not applied. No reservation taken.
+
 ## 2026-11-22 — feature-runner (SPRINT lane): re-chain SPRINT-2/3 migrations onto main's head `o15modelprices`
 
 - **What.** Merged `main` (09d3ee4: TELEM-2 `o13agentruns`, TELEM-3 `o15modelprices`) into
@@ -12537,3 +12538,18 @@ preflight required it; merge, not rebase). Code only: not merged, not deployed. 
   only failure mode (upgrade/downgrade order) live.
 - **Consumer surface:** none. A migration parent is not a route, field, parameter, env var or flag. The operator-facing
   rollback stamp is in the migration docstring itself.
+
+### 2026-11-22 addendum — 9e76b046 resumed after the machine reboot (feature-runner)
+
+- The previous runner's gate verdicts (all four APPROVE on `6abd469`) are recorded above; its full-suite run never
+  completed (cut off by the reboot).
+- `main` @ `aa41d3a` (SPRINT-2/3) merged in (merge `26e4b65`, automatic; `main` overlapped only on AGENTS_API.md,
+  DECISIONS.md, AGENT_LOG.md). Merge re-gated by **reviewer: APPROVE** (every code/config/script/test/Terraform line
+  identical to `6abd469`; no new caller of `require_agent_writer`, no colliding group names). The only nit (a blank
+  line the union merge dropped before the SPRINT entry) is fixed in this commit. security, data-reviewer and
+  reliability-reviewer not re-run for the merge: it changes no line of this feature.
+- **Full suite on the merge** (both backends, own Postgres 127.0.0.1:55471, DynamoDB Local `-inMemory -sharedDb`
+  127.0.0.1:8472): **4467 passed, 373 skipped, 0 failed** (46:58).
+- **Infra the deploy needs** (unchanged, aws-infra / deploy-coordinator, in order): deploy code (switch off) ->
+  `terraform apply -target='aws_cognito_user_group.agents'` -> `scripts/backfill_agents.py` dry run then `--apply` ->
+  the three-part gate in `infra/README.md` -> `auth_require_agent_group = true` reviewed apply. Terraform NOT applied.
