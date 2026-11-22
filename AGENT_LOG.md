@@ -12826,3 +12826,28 @@ preflight required it; merge, not rebase). Code only: not merged, not deployed. 
   a task" section: the line "Add `"sprint": "<sprint key>"` (or `"backlog"`) to put the new task in a sprint ...".
 - **Tests.** `tests/test_task_sprints_parity.py` 66 passed, 9 skipped (both backends). Full suite on the final commit:
   in the task's completion note.
+
+## 2026-11-22 — feature-runner (SPRINT lane): SPRINT-6 epic sprint membership set (task 85de9ea6-9501-404f-9596-a2ed567ba116)
+
+- **Branch** `agent/sprint-6-epic-sprints-85de9ea6`, worktree `/mnt/sdb4/claude-tmp/worktrees/sprint-6`, stacked on
+  SPRINT-5. Commits: `ddf6830` (feature), `418064e` (SPRINT-5 lessons carried to epics), `9e728a9` + `592d8b1` (gate
+  fixes), merges of the SPRINT-5 branch (`1ce0e72`, `a257b01`, and this close-out's). Merged, never rebased. Code only.
+- **Reserved:** namespace `migration`, value **20**. Migration `r20epicsprints` revises `q19tasksprints` (single head).
+- **Surface.** `EpicOut.sprints` (sorted keys; not in `ClientEpicOut`) and the epic change snapshot; `POST
+  /epics/{key}/sprints {"sprint": ...}` and `DELETE /epics/{key}/sprints/{sprint}` (write; idempotent: a member / a
+  non-member returns 200, nothing written, never refused); `sprints` (≤20) on `POST /epics`; `PATCH /epics/{key}` keeps
+  refusing `sprints` (422). 409 `sprint_not_open`, 404 epic/sprint, 422 null/malformed (checked first over HTTP).
+  Postgres `epic_sprints` (PK epic+sprint, CASCADE); DynamoDB `sprint_keys` string set + `SPITEM#<sprint>#E#<pubid>` +
+  `SPHIST#E#...`, one TransactWriteItems pinned on the epic's `updated_at`. Remove writes a `removed` interval.
+- **Implementer/test-engineer roles done by this feature-runner** (the four gates ran as separate agents).
+- **Gates, round 1 on `418064e`:** security APPROVE (P3s); reviewer, data-reviewer and reliability-reviewer all
+  CHANGES-REQUESTED on the SAME P1, each reproducing it independently: on Postgres, `sprints: ["S1", "backlog"]` let the
+  backlog's own commit release S1's FOR SHARE, so an epic could join a sprint cancelled in that window (DynamoDB
+  refused: parity break). Fixed in `9e728a9` (backlog ensured before any lock; `_join_sprint_row(ensure=False)`),
+  plus P3s in `592d8b1`. **Round 2 on `592d8b1`: all four APPROVE** (the P1 test fails against the old loop).
+- **Deferred:** `ensure_backlog_sprint` still commits on its no-op branch (all callers call it before any lock);
+  `_scoped_epic`'s extra lazy `.sprints` load; the SPRINT-5 task-join path has no 40P01 → 503 mapping; export/copy of
+  memberships is SPRINT-15; no `ClientRequestToken` on epic-create retries (pre-existing).
+- **Consumer surface.** `AGENTS_API.md` → pre-existing "Sprints — versioned, one active per project" subsection: new
+  paragraph "**Put an epic in sprints (SPRINT-6).**" with curl lines, codes and the idempotency/retry rule.
+- **Tests.** `tests/test_epic_sprints_parity.py` 40 passed, 4 skipped (both backends). Full suite: task completion note.
