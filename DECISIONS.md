@@ -4596,6 +4596,45 @@ Sharpens `BOARDS_DEEPDIVE.md` §8.2.
 - **Not a person.** Reports, like timers, need a `spec-humans` person; the page reads the shared timer state before
   calling a project 404 "not a member", so a person not yet switched on is told that, not that they are an agent.
 
+## 2026-11-21 — SPRINT-2: milestone storage shape (task 2ab8d730-9ece-4ec5-96db-8601d02c212d)
+
+- **Migration number** from `POST /reservations` (namespace `migration`, value **11**) → revision `o11milestones`,
+  down `o15modelprices` (re-chained 2026-11-21: first written against `n9deletedtasks`, then TELEM-2 `o13agentruns` and
+  TELEM-3 `o15modelprices` landed on `main` revising that same parent, so `o11` now revises `main`'s single head;
+  `p12sprints` still revises `o11`). Value 10 is `o10notevisibility` on the unmerged `agent/access-7-client-redaction`,
+  which still revises `n9deletedtasks`: whichever line lands second re-points its lowest revision at the other's head
+  (one linear head, not a merge revision; data-reviewer). `tests/test_migrations_single_head.py` fails the merge until
+  that is done.
+- **Resolution order:** `ident` is tried as a `key` first, then (only if it is a canonical lowercase uuid) as a
+  `public_id`, identically on both backends. `KEY_RE` allows a key that looks like a uuid, so the order has to be
+  fixed; lowercase-only stops Postgres's case-insensitive uuid cast from diverging from DynamoDB's string compare.
+- **DynamoDB leftovers:** items carry `project_public_id`; readers drop one that does not match META, and create's
+  Put condition (`attribute_not_exists(PK) OR project_public_id <> :pid`) overwrites such a leftover rather than
+  answering 409 for a key that reads as free. Postgres cannot have leftovers (CASCADE), so both observe the same.
+- **List order is by key**; no change-feed, export/import or copy_backend support until SPRINT-15.
+
+## 2026-11-21 — SPRINT-3: sprint storage shape (task 7a83b52d-b017-4e12-82f8-865e9e1046e8)
+
+- **Migration** from `POST /reservations` (namespace `migration`, value **12**) → `p12sprints`, down `o11milestones`
+  (stacked on SPRINT-2's branch, which it depends on).
+- **One active iteration (H-S4):** Postgres partial unique index `uq_sprints_one_active` on `project_id WHERE
+  kind='iteration' AND state IN ('active','closing')`; DynamoDB a `SPACTIVE` guard item Put with
+  `attribute_not_exists(PK) OR project_public_id <> :pid` in the same TransactWriteItems as `planned → active`.
+  SPRINT-9 must delete it in the `closing → closed` transaction.
+- **Backlog (H-S5):** `kind='backlog'`, `key='backlog'`, state `active`, no milestone/dates; one per project
+  (`uq_sprints_one_backlog`; DynamoDB the fixed SK). `ensure_backlog_sprint` creates it lazily and is race-safe.
+  State `active` was chosen because the backlog is always open to join; "the active sprint" therefore always means
+  `kind='iteration'`.
+- **Milestone close guard (pulled into this task):** the deep-dive lists `milestone_has_open_sprints` under SPRINT-4,
+  but it must be atomic with sprint creation, so it lives in storage. Postgres: sprint create/retarget takes
+  `FOR SHARE` on the milestone row, the close takes `FOR UPDATE` and checks for planned/active/closing sprints.
+  DynamoDB: sprint create/retarget `ADD sprint_epoch :1` on the milestone (conditioned `state = open`) in its
+  transaction, and the close conditions on the `sprint_epoch` it read — so the milestone's `version`/ETag does not
+  change when a sprint is created against it.
+- **409s carry a string `code`** via `sprints.SprintConflict` (`sprint_active_exists`, `sprint_not_planned`,
+  `sprint_not_open`, `sprint_is_backlog`, `milestone_closed`, `milestone_has_open_sprints`); SPRINT-4 maps them to
+  the `{"code": "<string>"}` envelope like `lock_held`.
+- **Cancel** moves no members yet (there are none until SPRINT-5); SPRINT-5/9 add the member move.
 ## 2026-11-21 — f59957e9: DynamoDB delete_project marks META `deleting` first, and every transactional child write checks it (with 9b93739f, 6c656fed, 6454bb46)
 
 Context: the DynamoDB delete is many batches, so a write that passed its own checks before or during the delete could

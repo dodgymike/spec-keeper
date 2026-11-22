@@ -1294,6 +1294,51 @@ Projects and epics carry no `version`/ETag and ignore `If-Match` (never 412). `P
 
 **A project with audit-log entries needs a human with billing to delete it (c3cd9384, decided 2026-11-20).** A project's audit log is its money history (decision H6: every rate change and time-entry edit is recorded), and deleting the project erases it on both backends. So when the project has at least one audit entry, `DELETE /projects/{slug}` additionally requires the caller to hold **billing on that project** as a **human**: a `spec-humans` token whose membership of the project has role `manager` or `billing: true` and whose role and groups grant write (the same test as every other money write, see "Project membership roles and the billing permission"). Everyone else who passes the admin gate, including admin agents (even with a billing membership: agents never hold billing) and global or project admins without billing, gets **403** `{"code":403,"status":"Forbidden","message":"This project has audit-log entries. Deleting it erases them, which needs a human caller (spec-humans) with billing on this project."}` and nothing is deleted. Do not retry a 403: the repeat-until-204-or-404 rule above is for 5xx only. A project without audit entries is deleted exactly as before. Agent runs do not count: a project with runs but no audit entries is deleted as before, with no billing check, because runs are not money (decision 2026-11-21, 45429d8a). In `API_KEYS` mode nobody holds billing, so a project with audit entries cannot be deleted through the API; in the open local mode it can. On DynamoDB, an audited write (a rate change, a time-entry edit) cannot land once a DELETE has started: it gets 404 like every other write (see above), so it cannot stop the DELETE part-way. If one committed just before the DELETE marked the project, the DELETE refuses with the same 403 before deleting anything, and the project takes writes again. Memberships are still deleted last, after a final audit re-check, so if an audit entry ever does turn up part-way, the DELETE stops with the 403 and the project, its memberships and all its audit entries remain. Some other contents such as tasks may be gone, the project takes no writes, and only a human with billing can finish the delete. If nobody holds billing on the project any more, a billing grantor (`BILLING_GRANTOR_SUBS`) must grant it first. On Postgres the delete is atomic; if it is blocked by concurrent writes (a deadlock or a lock wait over 5 s) it answers a retry-safe 503 with nothing deleted, so repeat it.
 
+### Milestones — versioned, unlike epics (storage only; routes arrive with SPRINT-4)
+
+A **milestone** is a per-project target that sprints aim at ("Client X brand refresh v1"; `SPRINTS_DEEPDIVE.md`
+§4.1). It is stored on both backends since SPRINT-2, but has **no HTTP route yet**: `/projects/{slug}/milestones`
+lands with SPRINT-4, so nothing below is callable over the API today. What is already fixed, and what the routes will
+expose:
+
+- Fields: `public_id`, `key`, `title`, `description` (or null), `due_date` (`YYYY-MM-DD` or null; informational, nothing
+  flips on it), `state` (`open` | `closed`, default `open`), `version`, `created_at`, `updated_at`, `created_by_sub`,
+  `created_by_label` (the verified caller, never taken from the body).
+- `key` matches `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` (no `#`, no spaces), is unique per project (a duplicate is
+  **409**, and of several concurrent creates of one key exactly one wins), and is **immutable**. A milestone resolves by
+  `key` or `public_id`; a key is tried first, because a key may itself look like a uuid.
+- **Unlike epics, milestones carry `version` and honour `If-Match`:** every update bumps `version` (even an empty one),
+  and a stale `If-Match` is **412** with nothing written; of several concurrent updates sending the same `If-Match`
+  exactly one wins. Without `If-Match` an update never 412s (on DynamoDB it can 503 after its retries; nothing written).
+- A **412 or 409 right after a timeout or 5xx may be your own write** that landed: re-read (and compare
+  `created_by_sub`) before retrying.
+- No delete: close it (`state: closed`). A project delete removes its milestones.
+- Not yet in `GET .../changes`, export/import or `copy_backend` (SPRINT-15).
+
+### Sprints — versioned, one active per project (storage only; routes arrive with SPRINT-4)
+
+A **sprint** is a per-project iteration (`SPRINTS_DEEPDIVE.md` §4.2–§4.3, decisions H-S4/H-S5 accepted 2026-11-21).
+Stored on both backends since SPRINT-3; **no HTTP route yet** (SPRINT-4). What is fixed:
+
+- Fields: `public_id`, `key` (same shape as a milestone key, immutable), `name`, `goal` (or null), `start_date`,
+  `end_date`, `state`, `kind`, `milestone` (the target milestone's key), `carry_over_to`, `closed_at`, `version`,
+  `created_at`, `updated_at`, `created_by_sub`, `created_by_label`.
+- `kind: "iteration"` targets exactly one **open** milestone and needs both dates (`end_date >= start_date`).
+  `kind: "backlog"` is the project's single `key: "backlog"` sprint ("nobody has scheduled this"): created on first
+  use, no milestone, no dates, always `state: "active"`, never started, cancelled or closed. The key `backlog` (any
+  case) is reserved.
+- States: `planned → active` (start) and `planned → cancelled` (cancel); `active → closing → closed` arrives with
+  SPRINT-9. Nothing flips on dates. **At most one `active` or `closing` iteration per project**, also under a race:
+  the loser gets **409** `sprint_active_exists` naming the active sprint.
+  "The current sprint" is the `kind: "iteration"` one in `active`/`closing`; filtering on `state: "active"` alone also
+  returns the backlog.
+- `name`/`goal` change any time; dates only while `planned` or `active` (else **409** `sprint_not_open`); the milestone
+  only while `planned` (**409** `sprint_not_planned`). A sprint cannot target a closed milestone (**409**
+  `milestone_closed`), and **a milestone cannot be closed while a planned, active or closing sprint targets it**
+  (**409** `milestone_has_open_sprints`); both checks are atomic with the write.
+- Like milestones: `version` + `If-Match` (412), resolution by `key` then `public_id`, no delete (cancel it), removed
+  with the project, not yet in the change feed or export (SPRINT-15).
+
 ### Per-user project folders (`/me/project-folders`) — `If-Match` is REQUIRED here
 
 Each caller has ONE private folder layout grouping the projects they can see (the dashboard's
