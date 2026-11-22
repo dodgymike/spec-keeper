@@ -3282,12 +3282,16 @@ class PostgresBackend:
         project = self._project(slug)
         stmt = (self._task_query(project, {}, client_scope)
                 .options(joinedload(Task.epic)).order_by(Task.id))
-        if budget is not None:  # read at most one row past the bound, then raise
-            rows = db.session.execute(
-                stmt.limit(budget.remaining + 1)).scalars().all()
-            budget.take(len(rows), project=slug)
-        else:
-            rows = db.session.execute(stmt).scalars().all()
+        if budget is not None:
+            # Data-reviewer round 2 P1-A (parity): charge the PROJECT's task count,
+            # the quantity DynamoDB charges (every task item of the partition, read
+            # before the client filter), so the cap trips at the same project size
+            # on both backends. Bounded: at most one row past the cap is counted.
+            n = db.session.execute(sa.select(sa.func.count()).select_from(
+                sa.select(Task.id).where(Task.project_id == project.id)
+                .limit(budget.remaining + 1).subquery())).scalar_one()
+            budget.take(n, project=slug)
+        rows = db.session.execute(stmt).scalars().all()  # <= the count just charged
         visible = self._visible_epic_keys(project, client_scope)
         tasks, sinces = {}, {}
         for t in rows:

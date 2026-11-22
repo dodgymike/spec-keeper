@@ -397,3 +397,21 @@ def test_the_task_read_is_bounded_by_the_request_budget(japp, world):
             s._client_task_sinces(world["slug"], world["a"], RP.Budget(2))
         tasks, _ = s._client_task_sinces(world["slug"], world["a"], RP.Budget(500))
         assert world["ta"] in tasks
+
+
+def test_the_task_budget_charges_the_same_quantity_on_both_backends(japp, world):
+    """Data-reviewer round 2 P1-A: a budget the CLIENT's tasks fit in but the
+    PROJECT's tasks do not is refused on BOTH backends (both charge every task
+    in the project); a budget the project fits in passes on both."""
+    from app.storage import report as RP
+    from app.storage.errors import ReportTooLarge
+    s = japp.storage
+    with japp.app_context():
+        mine, _ = s._client_task_sinces(world["slug"], world["a"])
+        total = len(s.list_tasks(world["slug"], {"limit": 1000, "offset": 0}))
+        assert len(mine) < total  # the world holds another client's tasks too
+        with pytest.raises(ReportTooLarge):
+            s._client_task_sinces(world["slug"], world["a"], RP.Budget(len(mine)))
+        tasks, _ = s._client_task_sinces(world["slug"], world["a"], RP.Budget(total))
+        assert set(tasks) == set(mine)
+
