@@ -12320,3 +12320,25 @@ preflight required it; merge, not rebase). Code only: not merged, not deployed. 
 - **Skipped gate, justified:** performance-reviewer on a42fe447 — a comment and one doc sentence, no runtime change.
 - **Stacking.** Tasks 2-4 were moved (rebased) onto my own task-1 commits after its gate fixes and after the main
   merge; never rebased onto `main` (the merges carry main in). Merge order: 1 → 2 → 3 → 4.
+
+## 2026-11-22 — feature-runner (SPRINT lane): re-chain SPRINT-2/3 migrations onto main's head `o15modelprices`
+
+- **What.** Merged `main` (09d3ee4: TELEM-2 `o13agentruns`, TELEM-3 `o15modelprices`) into
+  `agent/sprint-3-sprints-7a83b52d` (`787ef2e`), then `4dd4952` set `o11milestones.down_revision = "o15modelprices"`
+  (Revises line, rollback stamp `o15modelprices`, re-chain paragraph, DECISIONS SPRINT-2 entry). `p12sprints` still
+  revises `o11`. Chain: n9deletedtasks → o13agentruns → o15modelprices → o11milestones → p12sprints (single head).
+  This supersedes "down `n9deletedtasks`" in the SPRINT-2 entry above.
+- **LANDING ORDER (data-reviewer P1).** The standalone `agent/sprint-2-milestones-2ab8d730` (@17efb2f) still has
+  `o11 → n9deletedtasks` and must NOT be merged on its own any more: it would give `main` two heads. SPRINT-2 lands
+  only through the SPRINT-3 branch. This replaces the earlier "land SPRINT-2 first" instruction.
+- **Tests** (own `spr3-pg` :55613 + `spr3-ddb` :8413 `-inMemory -sharedDb`, per-run DB): single-head + both migration
+  round-trips 3 passed, 2 skipped; full suite on both backends at `4dd4952` **4255 passed, 373 skipped, 0 failed** (53m).
+- **Gates.** reviewer APPROVED. data-reviewer APPROVED (live upgrade from o15 → head, downgrade to n9, re-upgrade and
+  stamp round-trip all exit 0; no alembic_version row at o11/p12 on any running database). P2 follow-ups: a test
+  covering the o15 → head path; o10notevisibility's rollback stamp must change when it is re-pointed; p12 lacks a
+  roll-forward stamp line.
+- **Skipped gates, justified:** security and reliability-reviewer — the change is alembic revision metadata, a
+  docstring and DECISIONS text, with no runtime code, no auth surface and no write path. data-reviewer exercised the
+  only failure mode (upgrade/downgrade order) live.
+- **Consumer surface:** none. A migration parent is not a route, field, parameter, env var or flag. The operator-facing
+  rollback stamp is in the migration docstring itself.
