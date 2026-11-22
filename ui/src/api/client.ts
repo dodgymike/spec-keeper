@@ -107,8 +107,12 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
   return (await requestWithHeaders<T>(path, options)).data;
 }
 
-/** `request`, but also returns the response headers (for `ETag`). */
-async function requestWithHeaders<T>(
+/**
+ * `request`, but also returns the response headers (for `ETag`). Exported for
+ * the client portal (`portal/api.ts`), which wraps it in a path lock so it can
+ * only ever reach `/api/v1/portal/...`; staff code keeps using `request`.
+ */
+export async function requestWithHeaders<T>(
   path: string,
   options: RequestOptions = {},
   _retried = false,

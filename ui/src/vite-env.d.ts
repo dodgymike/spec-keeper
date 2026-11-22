@@ -30,6 +30,14 @@ interface ImportMetaEnv {
    * disables the widget and leaves the intake flow unchanged.
    */
   readonly VITE_TURNSTILE_SITE_KEY?: string;
+  /**
+   * PORTAL-4: the Cognito group that marks an external client (backend knob
+   * `AUTH_GROUP_CLIENT`). Defaults to `spec-clients`. A signed-in user in it
+   * gets the client portal at `/portal` and never the staff dashboard.
+   */
+  readonly VITE_CLIENT_GROUP?: string;
+  /** PORTAL-4: the name in the client portal's header and sign-in screen. Defaults to "Client portal". */
+  readonly VITE_PORTAL_BRAND?: string;
 }
 
 interface ImportMeta {
