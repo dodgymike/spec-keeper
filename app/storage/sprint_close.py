@@ -24,7 +24,7 @@ backends.
   ``carry_over_target_required``, nothing written. With no unfinished work no
   target is needed. Unknown, or the sprint itself: 422
   ``carry_over_target_invalid``; not open: 409 ``sprint_not_open``.
-* **Resumable**: one request sweeps for at most ``TIME_BUDGET_S``; a request
+* **Resumable**: one request sweeps for about ``TIME_BUDGET_S``; a request
   that stops early (budget, a 503, a crash) leaves the sprint ``closing`` (or
   ``cancelled`` with unfinished members). Re-sending the close (or cancel)
   resumes with the RECORDED target; ``If-Match`` is not checked on a resume (the
@@ -33,8 +33,13 @@ backends.
   default) replaces it. A resend after the work is done answers as a repeated
   start does: 409 ``sprint_not_active`` (close) / ``sprint_not_planned``
   (cancel).
-* Every sprint transition bumps the sprint's ``version``; the sweep itself does
-  not.
+* Every sprint transition bumps the sprint's ``version`` (a retarget too); the
+  sweep itself does not. Which tasks a partial (202) sweep moved first is
+  unspecified (Postgres takes them by row id, DynamoDB by public_id).
+* A 422 ``carry_over_target_required`` normally means nothing was written. The
+  exception: unfinished work appearing after a target-less start committed (a
+  reopen racing it, or on DynamoDB a join); that 422 carries ``state``
+  (``closing``/``cancelled``) and a re-send with a target finishes it.
 """
 from __future__ import annotations
 
@@ -47,11 +52,18 @@ from .errors import InvalidInput
 
 CLOSE, CANCEL = "close", "cancel"
 #: Tasks moved per transaction. DynamoDB: 2 sprint checks + 5 items per task +
-#: 3 per epic joining the target + the META guard = at most 83 of 100.
+#: 2 per epic joining the target (Update + pointer) + 1 change entry per epic +
+#: the META guard = at most 83 of 100 (tested).
 CHUNK = 10
 #: Wall-clock a single request may spend sweeping before it answers 202 and
-#: asks to be re-sent (the API Gateway limit is 29 s).
-TIME_BUDGET_S = 15.0
+#: asks to be re-sent. Well under the 15 s LAMBDA timeout (``lambda.tf``),
+#: which is the limit that applies (API Gateway's 29 s is never reached): the
+#: clock starts after auth and the first member read, and a chunk already
+#: started runs to its end (reliability P1-1).
+TIME_BUDGET_S = 8.0
+#: Most serialized bytes of change snapshots one DynamoDB chunk carries, under
+#: the 4 MB TransactWriteItems cap (data P2-2 / reliability P2-4).
+CHUNK_BYTES = 2_500_000
 #: Consecutive failed chunk attempts (lost task guards, transient
 #: cancellations) before a retry-safe 503.
 CHUNK_ATTEMPTS = 8
@@ -72,6 +84,11 @@ class SprintUnprocessable(InvalidInput):
         self.details = details
 
 
+#: Sentinels a sweep chunk may return instead of a moved count.
+NEEDS_TARGET = object()
+OUT_OF_BUDGET = object()
+
+
 class Restart(Exception):
     """Internal: the sprint or its target moved under this request; decide
     again from a fresh read (bounded by ``RESTARTS``)."""
@@ -85,6 +102,17 @@ def target_required(recorded: str | None = None) -> SprintUnprocessable:
         why + "This sprint has unfinished tasks and no carry-over target: send "
         "\"carry_over_to\" (a sprint key or \"backlog\"). A default is used only "
         "when the milestone has exactly one other planned sprint.")
+
+
+def target_required_after_start(state: str) -> SprintUnprocessable:
+    """Unfinished work appeared after a target-less start had committed (a
+    reopen, or on DynamoDB a join racing the start): unlike
+    ``target_required``, the sprint HAS changed state (reliability P2-3)."""
+    return SprintUnprocessable(
+        "carry_over_target_required",
+        f"The sprint is now {state}, but unfinished tasks appeared after it started "
+        "and it has no carry-over target. Re-send with \"carry_over_to\" (a sprint "
+        "key or \"backlog\") to finish.", state=state)
 
 
 def target_invalid(message: str) -> SprintUnprocessable:
@@ -243,7 +271,7 @@ def run(ops, *, action: str, ref, expected_version, budget: Budget) -> CloseResu
                     # reopen, or a DynamoDB join that raced the start).
                     target = default_target(cur, ops.sprints())
                     if target is None:
-                        raise target_required()
+                        raise target_required_after_start(cur.state)
                     cur = ops.retarget(cur, target)
                     continue
                 break

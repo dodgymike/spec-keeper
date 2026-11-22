@@ -406,6 +406,34 @@ def test_auth_actor_and_permissions(capp, rsa_key):
     assert c.get(f"{base}/milestones/M1", headers=h["agent"]).get_json()["version"] == 1
 
 
+def test_close_and_cancel_permissions(capp, rsa_key):
+    """SPRINT-9 (security P3-1): close/cancel need write; a reader is 403, a
+    non-member 403, a client token 404, no token 401; nothing changes."""
+    h = _h(rsa_key)
+    c = capp.test_client()
+    slug = _setup(c, h)
+    base = f"/api/v1/projects/{slug}"
+    assert c.post(f"{base}/milestones", json={"key": "M1", "title": "t"},
+                  headers=h["agent"]).status_code == 201
+    for k in ("S1", "S2"):
+        assert c.post(f"{base}/sprints", json={"key": k, "milestone": "M1", **SPRINT},
+                      headers=h["agent"]).status_code == 201
+    assert c.post(f"{base}/sprints/S1/start", headers=h["agent"]).status_code == 200
+    for path in ("/sprints/S1/close", "/sprints/S2/cancel"):
+        body = {"carry_over_to": "backlog"}
+        assert c.post(base + path, json=body, headers=h["reader"]).status_code == 403, path
+        # A non-member writer is refused as every write is (403); a client token
+        # never sees the route (404, off the allow-list).
+        assert c.post(base + path, json=body, headers=h["stranger"]).status_code == 403, path
+        assert c.post(base + path, json=body, headers=h["client"]).status_code == 404, path
+        assert c.post(base + path, json=body).status_code == 401, path
+    states = {s["key"]: s["state"] for s in
+              c.get(f"{base}/sprints", headers=h["agent"]).get_json()}
+    assert (states["S1"], states["S2"]) == ("active", "planned")
+    r = c.post(f"{base}/sprints/S1/close", json={"carry_over_to": "S2"}, headers=h["agent"])
+    assert r.status_code == 200 and r.get_json()["state"] == "closed", r.get_json()
+
+
 # --------------------------------------------------------------------------- #
 # Gate fixes (data-reviewer + security P1, reviewer/security P2)
 # --------------------------------------------------------------------------- #

@@ -8512,6 +8512,7 @@ class DynamoBackend:
         ``seed`` (RES-SEED, reservations only) is the value a NEW counter starts
         from, as ``if_not_exists(current_value, :seed) + 1`` did: the first value
         is ``seed + 1``, and an existing counter ignores it."""
+        assert n == 1 or seed is None, "a seeded counter bumps by one"
         key = {"PK": K.pk(slug), "SK": K.counter_sk(namespace)}
         if seed is None:
             expr, values, first = "ADD current_value :one", {":one": n}, n
@@ -10484,8 +10485,11 @@ class _DynSweep:
                 be._transact_raw([upd, *extra])
             except Conflict as exc:
                 codes = be._txn_codes(exc)
-                if _CCF in codes or not be._transient(codes):
+                if _CCF in codes:
                     raise SC_.Restart() from None
+                if not be._transient(codes):  # cannot succeed on a retry
+                    raise BackendUnavailable(
+                        f"The sprint update was rejected: {codes}") from exc
                 if attempt + 1 < be._SPRINT_ATTEMPTS:
                     _txn_backoff(attempt)
                 continue
@@ -10547,7 +10551,7 @@ class _DynSweep:
                 if not budget.take():
                     out.out_of_budget = True
                     return out
-                chunk = todo[i:i + SC_.CHUNK]
+                chunk = self._next_chunk(todo, i)
                 moved = self._move_chunk(target, chunk)
                 if moved is None:
                     fails += 1
@@ -10560,14 +10564,30 @@ class _DynSweep:
                     _txn_backoff(fails)
                     fresh = [self.be._get(K.pk(self.slug), K.task_sk(m["public_id"]),
                                           consistent=True) for m in chunk]
-                    todo[i:i + SC_.CHUNK] = [
-                        f for f in fresh if f and f.get("type") == "task"
-                        and f.get("sprint_key") == self.key
-                        and f.get("status") not in _TERMINAL]
+                    keep = [f for f in fresh if f and f.get("type") == "task"
+                            and f.get("sprint_key") == self.key
+                            and f.get("status") not in _TERMINAL]
+                    if len(keep) < len(chunk):
+                        fails = 0   # someone else moved some: progress, not a loss
+                    todo[i:i + len(chunk)] = keep
                     continue
                 fails = 0
                 out.moved += moved
                 i += len(chunk)
+
+    @staticmethod
+    def _next_chunk(todo: list, i: int) -> list:
+        """Up to ``CHUNK`` tasks from ``todo[i]``, also bounded by the bytes of
+        their change snapshots (``CHUNK_BYTES``, under the 4 MB transaction
+        cap); always at least one task."""
+        chunk, size = [], 0
+        for m in todo[i:i + SC_.CHUNK]:
+            n = len(json.dumps(m, default=str))
+            if chunk and size + n > SC_.CHUNK_BYTES:
+                break
+            chunk.append(m)
+            size += n
+        return chunk
 
     def _swept_check(self, target_key: str) -> dict:
         return {"ConditionCheck": {

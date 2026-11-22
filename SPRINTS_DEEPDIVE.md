@@ -236,7 +236,7 @@ All of these are single guarded writes, never read-then-write:
 | Sprint and milestone mutations honour `If-Match` (412) and bump `version` | `UPDATE ... WHERE version = :v` | `ConditionExpression version = :v` |
 | At most one active iteration per project | partial unique index `sprints(project_id) WHERE state IN ('active','closing') AND kind='iteration'` | `Put SPACTIVE` with `attribute_not_exists(PK)` in the same transaction as the `planned→active` update; deleted in the `closing→closed` transaction |
 | One backlog sprint per project | partial unique index `WHERE kind='backlog'` | the fixed SK `SPRINT#backlog` + `attribute_not_exists` |
-| You can only join a sprint that is open (`planned`, `active` or backlog) | the assignment takes `SELECT ... FOR SHARE` on the sprint row; close/cancel take `FOR UPDATE` | `ConditionCheck` on the sprint item `#state IN (:planned, :active) OR kind = :backlog` inside the assignment's `TransactWriteItems` |
+| You can only join a sprint that is open (`planned`, `active` or backlog) | the assignment takes `SELECT ... FOR SHARE` on the sprint row; close/cancel take `FOR NO KEY UPDATE` (SPRINT-9) | `ConditionCheck` on the sprint item `#state IN (:planned, :active) OR kind = :backlog` inside the assignment's `TransactWriteItems` |
 | A sprint targets an open milestone | `FOR SHARE` on the milestone row in the create/patch transaction | `ConditionCheck` on `MILESTONE#<key>` `#state = :open` |
 | A task move bumps the task `version` (existing invariant) and respects the ownership guard (`lease_not_held`) | existing update path | existing update path |
 | A task move writes task + pointer delete + pointer put + history row + change entry atomically | one transaction | one `TransactWriteItems`, at most 6 items with a status change |
@@ -302,8 +302,8 @@ visibility of milestone progress is open question Q2.
   milestone with the earliest `start_date` when exactly one exists. Otherwise 422 `carry_over_target_required`. Never
   guess between several.
 - **Resumable on both backends:** a close that fails mid-sweep leaves the sprint `closing`. Re-sending the same close
-  resumes the sweep. A different `carry_over_to` on a `closing` sprint is 409 `close_in_progress`. On Postgres the whole
-  close is one transaction, so `closing` is never observed there. The observable contract is the same on both: a
+  resumes the sweep. A different `carry_over_to` on a `closing` sprint is 409 `close_in_progress`. (As built in SPRINT-9, Postgres is
+  chunked too, so `closing` is observable on both.) The observable contract is the same on both: a
   successful close returns `closed` with every open task moved, and a retried close is safe.
 - **Response:** the closed sprint plus `{"carried": n, "stayed_done": n, "stayed_excluded": n}`.
 - A task reopened after its sprint closed sits, open, in a closed sprint. Its next PATCH must move it (§7.3). The sprint
