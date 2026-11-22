@@ -334,6 +334,22 @@ export async function postPortalApproval(
   return toApproval(data) ?? { decision, created_at: null };
 }
 
+const DAY_PARAM_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * PORTAL-5: the raw billing summary (PORTAL-3), for `billing.ts` to normalise.
+ * Only well-formed `YYYY-MM-DD` dates are sent; anything else is left to the
+ * server's default. Fetched with `cache: "no-store"`: client money never goes
+ * into the browser's HTTP cache.
+ */
+export async function getPortalBilling(slug: string, range: { from?: string; to?: string } = {}): Promise<unknown> {
+  const params: { from?: string; to?: string } = {};
+  if (range.from && DAY_PARAM_RE.test(range.from)) params.from = range.from;
+  if (range.to && DAY_PARAM_RE.test(range.to)) params.to = range.to;
+  const { data } = await requestWithHeaders<unknown>(`${projectPath(slug)}/billing`, { params, cache: "no-store" });
+  return data;
+}
+
 /**
  * True when an error should read as "not found": a 404, an id we refused to
  * send, or a 403. A 403 is folded in so that a "this exists but is not yours"

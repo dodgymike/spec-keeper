@@ -1,131 +1,214 @@
 /**
  * PORTAL-5: the client's view of hours and money, and the ONE seam where it gets
- * its data.
+ * its data: `GET /api/v1/portal/projects/{slug}/billing` (PORTAL-3).
  *
- * The server side (PORTAL-3, the portal billing summary) is not designed yet, so
- * nothing here calls the network. `BillingSource` is the interface the page reads
- * through; the default, `unboundBillingSource`, always answers "not shared", which
- * is also what a client sees by default (H3: hours and money are hidden unless a
- * manager opts the client in). Binding the real endpoint means writing one
- * `BillingSource` that GETs it and passes the body to `toBillingSummary`, then
- * providing it with `BillingSourceProvider` (see ui/README.md, "Client portal").
+ * The wire shape (PORTAL-3, final):
+ *   `{ hours_enabled, amounts_enabled, currency, currency_exponent, from, to,
+ *      totals: null | {hours, amount_minor, fully_priced},
+ *      epics: [{epic_key, title, hours, amount_minor, fully_priced}],
+ *      tasks: [{public_id, title, epic_key, hours, amount_minor, fully_priced}] }`
+ * - Not shared is `hours_enabled: false` with null currency/totals and empty
+ *   lists: one fixed body whatever time exists (H3, oracle-safe).
+ * - `hours` is a number with two decimals; the integer `hours_hundredths`
+ *   (follow-up f85121a6) is read first when present.
+ * - `amount_minor` is an integer in the currency's minor units; the amount is
+ *   `amount_minor / 10**currency_exponent`. It is never turned into a float:
+ *   `formatMoney` splits it with BigInt and lets `Intl` lay it out.
+ * - `fully_priced: false` means some of the hours had no rate, so the amount
+ *   covers only the rest. The page says so in plain words.
+ * - Task rows are rounded once on the server; epic rows and totals are sums of
+ *   the rounded task rows, so the page adds up. Nothing is summed here.
  *
- * ASSUMPTIONS about PORTAL-3 (to be checked when it is designed):
- * - Wire shape: `{ hours_enabled, amounts_enabled, currency, totals: {hours, amount},
- *   epics: [{epic_key, title, hours, amount}], tasks: [{public_id, title, hours, amount}] }`.
- *   `hours` is a decimal number of hours; `amount` is a decimal string (or number)
- *   in `currency` (ISO 4217).
- * - "Not shared" is either `hours_enabled: false` or a 404 from the endpoint after
- *   the project itself loaded (PORTAL-3 says the disabled response is oracle-safe).
- * - Totals are per task and per epic only (H3): never rates, never per person.
- *
- * `toBillingSummary` is an allow-list: rates, people, notes and anything else are
- * dropped, and amounts are dropped unless `amounts_enabled` is true AND the
- * currency is a valid code, so money can never render by accident. Task ids are
+ * `toBillingSummary` is an allow-list: rates, people, notes and anything else
+ * are dropped, hours are dropped unless `hours_enabled` is exactly true, and
+ * amounts are dropped unless `amounts_enabled` is exactly true AND the currency
+ * and exponent are valid, so money can never render by accident. Task ids are
  * normalised to lowercase and must then be a UUID; a repeated id keeps its first row.
+ *
+ * Nothing is cached: every summary is fetched with `cache: "no-store"` (the
+ * server also sends `Cache-Control: private, no-store`) and lives only in the
+ * state of the component that asked for it.
  */
 import { createContext, useContext } from "react";
-import { isPublicId } from "./api";
+import { getPortalBilling, isPublicId } from "./api";
 
-export interface BillingTotals {
-  /** Decimal hours, or null when not given. */
-  hours: number | null;
-  /** Decimal amount as a string, or null. Always null when amounts are not shared. */
-  amount: string | null;
+export interface BillingFigures {
+  /** Hours in hundredths (an integer), or null when not given. */
+  hundredths: number | null;
+  /** Integer minor units of the currency, or null. Always null when amounts are not shared. */
+  amountMinor: number | null;
+  /** False when some of the hours have no rate (the amount covers only the rest); null when unknown or not shared. */
+  fullyPriced: boolean | null;
 }
 
-export interface BillingEpicLine extends BillingTotals {
+export interface BillingEpicLine extends BillingFigures {
   title: string;
 }
 
-export interface BillingTaskLine extends BillingTotals {
+export interface BillingTaskLine extends BillingFigures {
   public_id: string;
   title: string;
 }
 
-export type BillingSummary =
-  | { shared: false }
-  | {
-      shared: true;
-      /** True only when the manager shared amounts too, and a valid currency came with them. */
-      showAmounts: boolean;
-      currency: string | null;
-      totals: BillingTotals;
-      epics: BillingEpicLine[];
-      tasks: BillingTaskLine[];
-    };
+export type SharedBillingSummary = {
+  shared: true;
+  /** True only when the manager shared amounts too, and a valid currency and exponent came with them. */
+  showAmounts: boolean;
+  currency: string | null;
+  exponent: number | null;
+  /** The range the server used (`YYYY-MM-DD`, `to` inclusive), or null if it sent none. */
+  from: string | null;
+  to: string | null;
+  totals: BillingFigures;
+  epics: BillingEpicLine[];
+  tasks: BillingTaskLine[];
+};
+
+export type BillingSummary = { shared: false } | SharedBillingSummary;
+
+/** A date range to ask for. Either end may be left to the server's default. */
+export interface BillingRange {
+  from?: string;
+  to?: string;
+}
 
 export interface BillingSource {
   /**
-   * The summary for one project. Resolve `{ shared: false }` when the client is
-   * not opted in (including the endpoint's 404). Reject only on a real failure.
+   * The summary for one project and range. Resolves `{ shared: false }` when the
+   * client is not opted in. Rejects with the `ApiError` on any failure (404, 422, 429, ...).
    */
-  summary(slug: string): Promise<BillingSummary>;
+  summary(slug: string, range?: BillingRange): Promise<BillingSummary>;
 }
 
 export const NOT_SHARED: BillingSummary = { shared: false };
 
-/** The default until PORTAL-3 exists: nothing is shared, and nothing is fetched. */
-export const unboundBillingSource: BillingSource = {
-  summary: () => Promise.resolve(NOT_SHARED),
+/** The real source: the PORTAL-3 endpoint, through the allow-list. */
+export const portalBillingSource: BillingSource = {
+  summary: async (slug, range = {}) => toBillingSummary(await getPortalBilling(slug, range)),
 };
 
-const BillingSourceContext = createContext<BillingSource>(unboundBillingSource);
+const BillingSourceContext = createContext<BillingSource>(portalBillingSource);
 
+/** Tests (and only tests) swap the source with this. */
 export const BillingSourceProvider = BillingSourceContext.Provider;
 
 export function useBillingSource(): BillingSource {
   return useContext(BillingSourceContext);
 }
 
+// ---- dates ------------------------------------------------------------------------
+
+const DAY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+/** The server's limits (PORTAL-3): years 2000-2999, at most 366 days, `to` inclusive. */
+export const MIN_DAY = "2000-01-01";
+export const MAX_DAY = "2999-12-31";
+export const MAX_RANGE_DAYS = 366;
+
+/** Milliseconds at UTC midnight of a real `YYYY-MM-DD` day in 2000-2999, else null. */
+function dayMs(value: string | null | undefined): number | null {
+  const m = value ? DAY_RE.exec(value) : null;
+  if (!m) return null;
+  const [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])];
+  if (y < 2000 || y > 2999) return null;
+  const ms = Date.UTC(y, mo - 1, d);
+  const back = new Date(ms);
+  return back.getUTCFullYear() === y && back.getUTCMonth() === mo - 1 && back.getUTCDate() === d ? ms : null;
+}
+
+export function isDay(value: string | null | undefined): value is string {
+  return dayMs(value) !== null;
+}
+
+/** Today as a UTC `YYYY-MM-DD`. */
+export function todayUtc(now: Date = new Date()): string {
+  return now.toISOString().slice(0, 10);
+}
+
+/** Why a range cannot be asked for, in the client's words, or null when it can. */
+export function rangeProblem(from: string, to: string): string | null {
+  const a = dayMs(from);
+  const b = dayMs(to);
+  if (a === null || b === null) return "Enter both dates, between 2000 and 2999.";
+  if (b < a) return "The end date must be on or after the start date.";
+  if ((b - a) / 86_400_000 + 1 > MAX_RANGE_DAYS) return `Choose a range of ${MAX_RANGE_DAYS} days or fewer.`;
+  return null;
+}
+
+const DAY_FMT = new Intl.DateTimeFormat(undefined, { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
+
+/** A `YYYY-MM-DD` day in the reader's locale, read as a UTC day (never shifted by the local zone). */
+export function formatDay(value: string | null | undefined): string | null {
+  const ms = dayMs(value);
+  return ms === null ? null : DAY_FMT.format(new Date(ms));
+}
+
 // ---- normaliser (allow-list) --------------------------------------------------
 
 const CURRENCY_RE = /^[A-Z]{3}$/;
-/**
- * At most 15 significant digits (12 whole + 3 decimal), so `Number(amount)`
- * formats exactly what the server sent. Negative amounts are allowed (a credit);
- * negative hours are not.
- */
-const AMOUNT_RE = /^-?\d{1,12}(\.\d{1,3})?$/;
+/** ISO 4217 minor-unit exponents run 0-4. */
+const MAX_EXPONENT = 4;
 
 function obj(v: unknown): Record<string, unknown> | null {
   return typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
 }
 
-function hoursOf(v: unknown): number | null {
-  return typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null;
+function hundredthsOf(o: Record<string, unknown> | null): number | null {
+  const exact = o?.hours_hundredths;
+  if (typeof exact === "number" && Number.isSafeInteger(exact) && exact >= 0) return exact;
+  const hours = o?.hours;
+  if (typeof hours !== "number" || !Number.isFinite(hours) || hours < 0) return null;
+  const n = Math.round(hours * 100);
+  return Number.isSafeInteger(n) ? n : null;
 }
 
-function amountOf(v: unknown): string | null {
-  // A numeric amount is fixed to 3 places first, so float noise (0.30000000000000004) still validates.
-  const s = typeof v === "number" && Number.isFinite(v) ? v.toFixed(3) : typeof v === "string" ? v.trim() : null;
-  return s !== null && AMOUNT_RE.test(s) ? s : null;
+function minorOf(v: unknown): number | null {
+  return typeof v === "number" && Number.isSafeInteger(v) ? v : null;
 }
 
-function totalsOf(o: Record<string, unknown> | null, withAmounts: boolean): BillingTotals {
-  return { hours: hoursOf(o?.hours), amount: withAmounts ? amountOf(o?.amount) : null };
+function figuresOf(o: Record<string, unknown> | null, withAmounts: boolean): BillingFigures {
+  return {
+    hundredths: hundredthsOf(o),
+    amountMinor: withAmounts ? minorOf(o?.amount_minor) : null,
+    fullyPriced: withAmounts && typeof o?.fully_priced === "boolean" ? o.fully_priced : null,
+  };
+}
+
+function currencyOk(currency: string, exponent: number): boolean {
+  try {
+    new Intl.NumberFormat(undefined, { style: "currency", currency, minimumFractionDigits: exponent, maximumFractionDigits: exponent });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function toBillingSummary(raw: unknown): BillingSummary {
   const o = obj(raw);
   if (!o || o.hours_enabled !== true) return NOT_SHARED;
   const currency = typeof o.currency === "string" && CURRENCY_RE.test(o.currency) ? o.currency : null;
-  const showAmounts = o.amounts_enabled === true && currency !== null;
+  const e = o.currency_exponent;
+  const exponent = typeof e === "number" && Number.isInteger(e) && e >= 0 && e <= MAX_EXPONENT ? e : null;
+  const showAmounts = o.amounts_enabled === true && currency !== null && exponent !== null && currencyOk(currency, exponent);
   const list = (v: unknown) => (Array.isArray(v) ? v.map(obj).filter((x): x is Record<string, unknown> => x !== null) : []);
+  const text = (v: unknown) => (typeof v === "string" && v.trim() ? v : null);
   return {
     shared: true,
     showAmounts,
     currency: showAmounts ? currency : null,
-    totals: totalsOf(obj(o.totals), showAmounts),
-    epics: list(o.epics).map((e) => ({
-      title: typeof e.title === "string" && e.title ? e.title : "Other work",
-      ...totalsOf(e, showAmounts),
+    exponent: showAmounts ? exponent : null,
+    from: isDay(o.from as string) ? (o.from as string) : null,
+    to: isDay(o.to as string) ? (o.to as string) : null,
+    totals: figuresOf(obj(o.totals), showAmounts),
+    epics: list(o.epics).map((ep) => ({
+      // A null epic_key groups the client's work in no epic it can see.
+      title: text(ep.title) ?? (ep.epic_key == null ? "Other work" : "Untitled workstream"),
+      ...figuresOf(ep, showAmounts),
     })),
     tasks: list(o.tasks)
       .map((t) => {
         const id = typeof t.public_id === "string" ? t.public_id.toLowerCase() : "";
         if (!isPublicId(id)) return null;
-        return { public_id: id, title: typeof t.title === "string" && t.title ? t.title : "Untitled", ...totalsOf(t, showAmounts) };
+        return { public_id: id, title: text(t.title) ?? "Untitled", ...figuresOf(t, showAmounts) };
       })
       .filter((t): t is BillingTaskLine => t !== null)
       .filter((t, i, all) => all.findIndex((x) => x.public_id === t.public_id) === i),
@@ -138,23 +221,58 @@ export function billingLinkLabel(summary: BillingSummary): string | null {
   return summary.showAmounts ? "Hours and costs on this project" : "Hours on this project";
 }
 
-// ---- formatting -----------------------------------------------------------------
-
-const HOURS_FMT = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
-
-/** "12.5 hours", "1 hour", "Under 0.1 hours", or "Not available" (a missing figure is not "no time"). */
-export function formatHours(hours: number | null): string {
-  if (hours === null) return "Not available";
-  if (hours > 0 && hours < 0.05) return "Under 0.1 hours";
-  const text = HOURS_FMT.format(hours);
-  return `${text} ${text === "1" ? "hour" : "hours"}`;
+/** True when any figure on the page is partly priced (some hours had no rate). */
+export function anyPartlyPriced(summary: SharedBillingSummary): boolean {
+  return summary.showAmounts && [summary.totals, ...summary.epics, ...summary.tasks].some((f) => f.fullyPriced === false);
 }
 
-/** "£1,250.00", or "Not available" for a missing amount or currency. */
-export function formatAmount(amount: string | null, currency: string | null): string {
-  if (amount === null || currency === null) return "Not available";
+// ---- formatting -----------------------------------------------------------------
+
+const HOURS_FMT = new Intl.NumberFormat(undefined, { style: "unit", unit: "hour", unitDisplay: "long", maximumFractionDigits: 2 });
+
+/** "12.25 hours", "1 hour", "0 hours", or "Not available" (a missing figure is not "no time"). */
+export function formatHours(hundredths: number | null): string {
+  // Hours are not money: hundredths / 100 is exact to the two places shown.
+  return hundredths === null ? "Not available" : HOURS_FMT.format(hundredths / 100);
+}
+
+const NUMERIC_PARTS = new Set(["integer", "group", "decimal", "fraction"]);
+
+/**
+ * "£1,250.00" from (125000, 2, "GBP"), integer-safe: the whole and fractional
+ * parts are split with BigInt and never pass through a float. `Intl` lays out
+ * the digits, grouping, separators, sign and symbol for the reader's locale.
+ * "Not available" for anything missing or malformed.
+ */
+export function formatMoney(minor: number | null, exponent: number | null, currency: string | null): string {
+  if (minor === null || exponent === null || currency === null || !Number.isSafeInteger(minor)) return "Not available";
   try {
-    return new Intl.NumberFormat(undefined, { style: "currency", currency }).format(Number(amount));
+    const nf = new Intl.NumberFormat(undefined, {
+      style: "currency",
+      currency,
+      minimumFractionDigits: exponent,
+      maximumFractionDigits: exponent,
+    });
+    const abs = BigInt(Math.abs(minor));
+    const base = BigInt(10) ** BigInt(exponent);
+    const fraction = (abs % base).toString().padStart(exponent, "0");
+    // The digits of |amount|: the whole part formatted by Intl, the fraction swapped in exactly.
+    const digits = nf
+      .formatToParts(abs / base)
+      .filter((p) => NUMERIC_PARTS.has(p.type))
+      .map((p) => (p.type === "fraction" ? fraction : p.value))
+      .join("");
+    // Sign, symbol and spacing from the same formatter, with the digits dropped into place.
+    let out = "";
+    let placed = false;
+    for (const p of nf.formatToParts(minor < 0 ? -1 : 1)) {
+      if (!NUMERIC_PARTS.has(p.type)) out += p.value;
+      else if (!placed) {
+        out += digits;
+        placed = true;
+      }
+    }
+    return out;
   } catch {
     return "Not available";
   }
