@@ -2716,8 +2716,8 @@ class DynamoBackend:
         skey, pubid = sprint_it["key"], epic["public_id"]
         SM.require_trackable_task(pubid)
         psk = K.sprint_item_sk(skey, SM.ENTITY_EPIC, pubid)
-        pointer = self._get(K.pk(slug), psk, consistent=True) or {}
-        joined = _dt(pointer.get("joined_at")) or now
+        pointer = self._get(K.pk(slug), psk, consistent=True)
+        joined = self._epic_joined_at(pointer, epic)
         iv = SM.interval(
             entity_type=SM.ENTITY_EPIC, entity_pubid=pubid, entity_key=epic.get("key"),
             sprint_key=skey, sprint_pubid=sprint_it.get("public_id"), joined_at=joined,
@@ -4713,59 +4713,108 @@ class DynamoBackend:
                             if it.get("entity_version") is not None else None))
 
     # ----- sprint history reads (SPRINT-7) ------------------------------ #
-    def sprint_history(self, slug: str, entity_type: str,
-                       entity_pubid: str) -> list[SprintMembershipDTO]:
-        """Closed intervals (strong base-table read) plus the OPEN one(s) from
-        the current membership. Epics carry no pubid index, so the epic item is
-        found by its public_id among the project's epics."""
-        closed = self.list_sprint_memberships(slug, entity_type, entity_pubid)
+    def sprint_history(self, slug: str, entity_type: str, entity_pubid: str, *,
+                       entity_key: str | None = None) -> list[SprintMembershipDTO]:
+        """Closed intervals (strong base-table Query) plus the OPEN one(s) from
+        the current membership, re-read around the closed read so the result
+        describes one moment (``sprint_membership.consistent_history``). An
+        epic is read by ``entity_key`` (GetItem) and its pointers by a strong
+        BatchGetItem."""
         pid = self._milestone_meta_pid(slug)
         if entity_type not in SM.ENTITY_TYPES or not MS.public_id_ok(entity_pubid):
-            return closed
-        opened = []
-        if entity_type == SM.ENTITY_TASK:
-            t = self._get(K.pk(slug), K.task_sk(entity_pubid), consistent=True)
-            if t and t.get("sprint_key"):
-                opened.append(SM.open_row(
+            return []
+
+        def read_open():
+            if entity_type == SM.ENTITY_TASK:
+                t = self._get(K.pk(slug), K.task_sk(entity_pubid), consistent=True)
+                if not (t and t.get("sprint_key")):
+                    return []
+                return [SM.open_row(
                     entity_type=entity_type, entity_pubid=entity_pubid,
                     entity_key=t.get("key"), sprint_key=t["sprint_key"],
                     sprint_pubid=t.get("sprint_pubid"),
-                    joined_at=_dt(t.get("sprint_entered_at"))))
-        else:
-            epics = self._query(
-                KeyConditionExpression=Key("PK").eq(K.pk(slug))
-                & Key("SK").begins_with("EPIC#"),
-                FilterExpression=Attr("type").eq("epic") & Attr("public_id").eq(entity_pubid),
-                ConsistentRead=True)
-            keys = sorted(epics[0].get(EPIC_SPRINTS_ATTR) or ()) if epics else []
-            if keys:
-                pubs = {it["key"]: it.get("public_id") for it in self._sprint_items(slug, pid)}
-                psks = [K.sprint_item_sk(k, SM.ENTITY_EPIC, entity_pubid) for k in keys]
-                pointers = []
-                for i in range(0, len(psks), 100):
-                    pointers += self._snapshot([(K.pk(slug), sk) for sk in psks[i:i + 100]])
-                for k, ptr in zip(keys, pointers):
-                    joined = _dt((ptr or {}).get("joined_at")) or _dt(epics[0].get("created_at"))
-                    opened.append(SM.open_row(
-                        entity_type=entity_type, entity_pubid=entity_pubid,
-                        entity_key=epics[0].get("key"), sprint_key=k,
-                        sprint_pubid=pubs.get(k), joined_at=joined))
-        return SM.sort_history(closed + opened)
+                    # Drift only (every writer sets both): never a None that
+                    # would 500 the sort.
+                    joined_at=_dt(t.get("sprint_entered_at")) or _dt(t.get("created_at")))]
+            if not entity_key:
+                return []
+            e = self._get(K.pk(slug), K.epic_sk(entity_key), consistent=True)
+            if not (e and e.get("type") == "epic" and e.get("public_id") == entity_pubid):
+                return []
+            keys = sorted(e.get(EPIC_SPRINTS_ATTR) or ())
+            if not keys:
+                return []
+            pubs = {it["key"]: it.get("public_id") for it in self._sprint_items(slug, pid)}
+            ptrs = {p["SK"]: p for p in self._batch_get_consistent(
+                [{"PK": K.pk(slug), "SK": K.sprint_item_sk(k, SM.ENTITY_EPIC, entity_pubid)}
+                 for k in keys])}
+            out = []
+            for k in keys:
+                ptr = ptrs.get(K.sprint_item_sk(k, SM.ENTITY_EPIC, entity_pubid))
+                if ptr is None:
+                    _log.warning("sprint pointer drift: project=%s epic=%s sprint=%s",
+                                 slug, entity_pubid, k)
+                out.append(SM.open_row(
+                    entity_type=entity_type, entity_pubid=entity_pubid,
+                    entity_key=e.get("key"), sprint_key=k, sprint_pubid=pubs.get(k),
+                    joined_at=self._epic_joined_at(ptr, e)))
+            return out
+
+        return SM.consistent_history(
+            read_open, lambda: self.list_sprint_memberships(slug, entity_type, entity_pubid))
+
+    @staticmethod
+    def _epic_joined_at(pointer, epic):
+        """An epic membership's ``joined_at``: the pointer's; under drift (L7, a
+        lost pointer) the epic's ``created_at``, the SAME fallback on read and
+        on the closing write (reliability P3)."""
+        return _dt((pointer or {}).get("joined_at")) or _dt(epic.get("created_at")) or _now()
+
+    _CONSISTENT_BATCH_ATTEMPTS = 6
+
+    def _batch_get_consistent(self, keys: list) -> list:
+        """ConsistentRead BatchGetItem, 100 keys per call; unprocessed keys are
+        retried (bounded, jittered), then a retry-safe 503."""
+        found = []
+        for i in range(0, len(keys), 100):
+            pending = keys[i:i + 100]
+            for attempt in range(self._CONSISTENT_BATCH_ATTEMPTS):
+                if attempt:
+                    time.sleep(random.uniform(0, min(1.0, 0.05 * 2 ** attempt)))
+                try:
+                    resp = self._resource.batch_get_item(RequestItems={
+                        self.table_name: {"Keys": pending, "ConsistentRead": True}})
+                except (ClientError, BotoCoreError) as exc:
+                    raise BackendUnavailable(str(exc)) from exc
+                found.extend(resp.get("Responses", {}).get(self.table_name, []))
+                pending = (resp.get("UnprocessedKeys", {})
+                           .get(self.table_name, {}).get("Keys", []))
+                if not pending:
+                    break
+            else:
+                raise BackendUnavailable("Reads were throttled; retry.")
+        return found
 
     def list_sprint_past_members(self, slug: str, sprint_ident: str, *,
-                                 entity_type: str | None = None, start=None,
-                                 end=None) -> list[SprintMembershipDTO]:
-        """GSI1 ``P#<slug>#SPHIST#<sprint>``: eventually consistent (a history
+                                 entity_type: str | None = None, start=None, end=None,
+                                 limit: int = 200, offset: int = 0) -> ListPage:
+        """GSI1 ``P#<slug>#SPHIST#<sprint>`` with the ``left_at`` range in the
+        KEY condition (GSI1SK leads with ``interval_ts(left_at)``), then the
+        shared total order and the page. Eventually consistent (a history
         view, never an input to a guarantee; ``keys.py``)."""
         pid = self._milestone_meta_pid(slug)
         sprint = self._sprint_item(slug, pid, sprint_ident)
-        rows = self._query(
-            IndexName=K.GSI1,
-            KeyConditionExpression=Key("GSI1PK").eq(K.gsi1_sprint_hist_pk(slug, sprint["key"])))
+        cond = Key("GSI1PK").eq(K.gsi1_sprint_hist_pk(slug, sprint["key"]))
+        lo = K.interval_ts(start) if start is not None else "0"  # below every year
+        hi = (K.interval_ts(end) + "#~") if end is not None else "~"
+        if start is not None or end is not None:
+            cond = cond & Key("GSI1SK").between(lo, hi)
+        rows = self._query(IndexName=K.GSI1, KeyConditionExpression=cond)
         out = [self._hist_dto(it) for it in rows
                if it.get("type") == "sprint_hist" and it.get("project_public_id") == pid
                and (entity_type is None or it.get("entity_type") == entity_type)]
-        return SM.sort_past_members([r for r in out if SM.in_left_range(r, start, end)])
+        out = SM.sort_past_members([r for r in out if SM.in_left_range(r, start, end)])
+        return ListPage(items=out[offset:offset + limit], total=len(out))
 
     def create_task(self, slug: str, data: dict, *,
                     client_change_allowed: bool = True) -> TaskDTO:

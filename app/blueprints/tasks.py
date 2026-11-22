@@ -658,12 +658,19 @@ class TaskStatusHistory(MethodView):
 _SPRINT_HISTORY_OUT = SprintHistoryOut(many=True)
 
 
-def _history_page(schema, rows, flt):
-    """SPRINT-7: an in-memory page of history rows (tens per entity), with the
-    ``Link``/``X-Has-More``/``X-Total-Count`` contract."""
+def sprint_history_page(slug, rows, flt, *, total=None, sliced=False):
+    """SPRINT-7: a page of sprint-history rows with the ``Link`` /
+    ``X-Has-More`` / ``X-Total-Count`` contract. ``actor_sub``/``actor_label``
+    follow status-history's rule (``_redact_actors``: billing, or your own
+    move): a sprint move can ride in the same PATCH as a status change, at the
+    same version and instant, so an unredacted mover would reveal the status
+    change's actor (security + reviewer P1). ``sliced``: ``rows`` is already
+    the over-fetched page (storage paged it) and ``total`` its count."""
     offset, limit = flt["offset"], flt["limit"]
+    page = rows if sliced else rows[offset:offset + limit + 1]
     link = {k: (v.isoformat() if hasattr(v, "isoformat") else v) for k, v in flt.items()}
-    return list_page_response(schema, rows[offset:offset + limit + 1], link, total=len(rows))
+    return list_page_response(_SPRINT_HISTORY_OUT, _redact_actors(slug, page), link,
+                              total=len(rows) if total is None else total)
 
 
 @blp.route("/<ident>/sprint-history")
@@ -680,7 +687,7 @@ class TaskSprintHistory(MethodView):
         reads = scoped_reads(slug)
         task = reads.get_task(ident)
         rows = current_app.storage.sprint_history(slug, "task", task.public_id)
-        return _history_page(_SPRINT_HISTORY_OUT, rows, flt)
+        return sprint_history_page(slug, rows, flt)
 
 
 @blp.route("/<ident>/relations")

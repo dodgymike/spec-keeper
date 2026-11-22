@@ -1581,8 +1581,9 @@ curl -s -X DELETE "$API/epics/RULEPERF/sprints/S12" -H "$AUTH"           # 200, 
 `X-Has-More` is false; `X-Total-Count` is the row count). Each row: `entity_type` (`task`/`epic`), `entity_id` (the
 public_id; outlives the entity), `entity_key` (display, as of the move), `sprint`, `sprint_id`, `joined_at`,
 `left_at`, `left_reason` (`moved`, `removed`, `deleted`; later `carried_over`, `sprint_cancelled`, `backfill`),
-`to_sprint`, `actor_sub`/`actor_label` (the verified mover; the label is display only), `entity_version` (tasks: the
-version before the move).
+`to_sprint`, `actor_sub`/`actor_label` (the verified mover; the label is display only; **both null unless you hold
+billing on the project or it is your own move**, the status-history rule, because a move can ride in the same PATCH as
+a status change), `entity_version` (tasks: the version before the move).
 
 ```bash
 curl -s "$API/tasks/RULEPERF-10/sprint-history" -H "$AUTH"   # closed intervals, then the open one
@@ -1591,7 +1592,8 @@ curl -s "$API/sprints/S12/history?kind=task&start=2027-01-01T00:00:00Z" -H "$AUT
 ```
 
 - `GET /tasks/{id}/sprint-history` and `GET /epics/{key}/sprint-history`: oldest first; the row(s) with `left_at:
-  null` are the CURRENT membership (one for a task, one per sprint for an epic). Strongly consistent on both backends.
+  null` are the CURRENT membership (one for a task, one per sprint for an epic). Strongly consistent on both backends,
+  and never torn by a concurrent move (re-read and retried; a **503** if it kept changing: retry).
   **404** for an unknown entity, including a deleted task (its history is kept but answers like a task that never
   existed).
 - `GET /sprints/{key}/history`: the PAST members (closed rows only) of one sprint, by `left_at`; `kind=task|epic`,

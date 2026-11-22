@@ -14,7 +14,7 @@ from ..schemas import (
     ClientEpicOut, ClientNoteOut, EpicIn, EpicOut, EpicPatch, EpicSprintIn, NoteIn, NoteOut,
     SprintHistoryOut, SprintHistoryQuery,
 )
-from .tasks import _LIST_TRUNCATION_HEADERS, _history_page
+from .tasks import _LIST_TRUNCATION_HEADERS, sprint_history_page
 
 blp = Blueprint(
     "epics", __name__, url_prefix="/api/v1/projects/<slug>/epics",
@@ -105,8 +105,9 @@ class EpicSprintHistory(MethodView):
         consistent on both backends. Paginated like the task list."""
         reads = scoped_reads(slug)
         epic = reads.get_epic(key)
-        rows = current_app.storage.sprint_history(slug, "epic", epic.public_id)
-        return _history_page(SprintHistoryOut(many=True), rows, flt)
+        rows = current_app.storage.sprint_history(slug, "epic", epic.public_id,
+                                                  entity_key=epic.key)
+        return sprint_history_page(slug, rows, flt)
 
 
 @blp.route("/<key>/notes")

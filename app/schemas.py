@@ -815,10 +815,13 @@ class SprintHistoryOut(Schema):
     to_sprint = fields.Str(attribute="to_sprint_key", allow_none=True, metadata={
         "description": "The sprint it moved to (tasks); null when removed, deleted or open."})
     actor_sub = fields.Str(allow_none=True, metadata={
-        "description": "The VERIFIED caller who made the move; null without a verified "
-                       "token, and on open rows."})
+        "description": "The VERIFIED caller who made the move. Null without a verified token, "
+                       "on open rows, AND unless you hold billing on the project or it is "
+                       "your own move (the status-history rule: a move can share a PATCH "
+                       "with a status change)."})
     actor_label = fields.Str(allow_none=True, metadata={
-        "description": "Display label only, never an identity."})
+        "description": "Display label only, never an identity (can be an e-mail address). "
+                       "Null under the same rule as actor_sub."})
     entity_version = fields.Int(allow_none=True, metadata={
         "description": "Tasks: the version BEFORE the move. Null for epics and open rows."})
 

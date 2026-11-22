@@ -1312,11 +1312,16 @@ class StorageBackend(Protocol):
     #   ``sprint_ident`` (404 if no such sprint), optionally one ``entity_type``
     #   and a ``left_at`` range, ``sort_past_members`` order. DynamoDB reads a
     #   GSI (eventually consistent; Postgres is immediate): a history view only.
-    def sprint_history(self, slug: str, entity_type: str,
-                       entity_pubid: str) -> list[SprintMembershipDTO]: ...
+    #   Both re-read the open state around the closed read and retry (bounded,
+    #   then 503) if it moved, so a response never tears across a concurrent
+    #   move. ``entity_key`` (the epic's key) lets DynamoDB GetItem the epic.
+    #   ``list_sprint_past_members`` is paged in storage: ``ListPage`` of
+    #   ``limit`` rows from ``offset`` in ``past_member_key`` order + a total.
+    def sprint_history(self, slug: str, entity_type: str, entity_pubid: str, *,
+                       entity_key: str | None = None) -> list[SprintMembershipDTO]: ...
     def list_sprint_past_members(self, slug: str, sprint_ident: str, *,
-                                 entity_type: str | None = None, start=None,
-                                 end=None) -> list[SprintMembershipDTO]: ...
+                                 entity_type: str | None = None, start=None, end=None,
+                                 limit: int = 200, offset: int = 0) -> ListPage: ...
 
     # --- rates (BILLING-2) -------------------------------------------------
     # Insert-only, effective-dated billing rates (decisions H6, H7, H8;

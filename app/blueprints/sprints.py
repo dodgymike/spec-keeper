@@ -172,11 +172,9 @@ class SprintHistory(MethodView):
         ``start``/``end`` bound ``left_at``. On DynamoDB this reads a secondary
         index, so a move made a moment ago can be missing briefly (Postgres is
         immediate). Paginated: ``X-Has-More``, ``Link``, ``X-Total-Count``."""
+        from .tasks import sprint_history_page
         require_project_perm(slug, "read")
-        rows = current_app.storage.list_sprint_past_members(
+        page = current_app.storage.list_sprint_past_members(
             slug, key, entity_type=flt.get("kind"), start=flt.get("start"),
-            end=flt.get("end"))
-        offset, limit = flt["offset"], flt["limit"]
-        link = {k: (v.isoformat() if hasattr(v, "isoformat") else v) for k, v in flt.items()}
-        return list_page_response(SprintHistoryOut(many=True),
-                                  rows[offset:offset + limit + 1], link, total=len(rows))
+            end=flt.get("end"), limit=flt["limit"] + 1, offset=flt["offset"])
+        return sprint_history_page(slug, page.items, flt, total=page.total, sliced=True)

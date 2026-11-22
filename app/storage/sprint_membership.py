@@ -135,16 +135,42 @@ def interval(*, entity_type: str, entity_pubid: str, entity_key, sprint_key: str
 
 def sort_history(rows):
     """Oldest first, by ``joined_at``; a closed interval before an open one
-    that joined at the same instant; then ``left_at``, then the sprint key.
-    Identical on both backends."""
+    that joined at the same instant; then ``left_at``, the sprint key and the
+    remaining fields, so the order is total (identical on both backends)."""
     return sorted(rows, key=lambda r: (r.joined_at, r.left_at is None,
-                                       r.left_at or r.joined_at, r.sprint_key))
+                                       r.left_at or r.joined_at, r.sprint_key,
+                                       r.left_reason or "", r.to_sprint_key or "",
+                                       r.entity_version or -1))
+
+
+def past_member_key(r):
+    """The TOTAL order of a sprint's past members, by ``left_at`` first. The
+    Postgres ORDER BY mirrors it (``C`` collation, NULLS FIRST): ``""`` and
+    ``-1`` stand for NULL and sort before every real value."""
+    return (r.left_at, r.entity_type, r.entity_pubid, r.joined_at, r.left_reason or "",
+            r.to_sprint_key or "", r.entity_version if r.entity_version is not None else -1)
 
 
 def sort_past_members(rows):
-    """A sprint's past members: by ``left_at``, then entity type and id."""
-    return sorted(rows, key=lambda r: (r.left_at, r.entity_type, r.entity_pubid,
-                                       r.joined_at))
+    return sorted(rows, key=past_member_key)
+
+
+#: Attempts at a torn-free history read before a retry-safe 503.
+HISTORY_READ_ATTEMPTS = 4
+
+
+def consistent_history(read_open, read_closed):
+    """Closed + open intervals that describe ONE moment. Every move writes its
+    closed interval and the new current membership atomically, so if the open
+    state is the same before and after the closed read, nothing moved in
+    between (data-reviewer P1 / reliability P2). Otherwise re-read, bounded."""
+    from .errors import BackendUnavailable
+    for _ in range(HISTORY_READ_ATTEMPTS):
+        before = read_open()
+        closed = read_closed()
+        if read_open() == before:
+            return sort_history(closed + before)
+    raise BackendUnavailable("Sprint history kept changing while it was read; retry.")
 
 
 def open_row(*, entity_type: str, entity_pubid: str, entity_key, sprint_key: str,
