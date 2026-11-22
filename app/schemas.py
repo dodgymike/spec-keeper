@@ -3221,3 +3221,50 @@ class ModelPriceOut(BillingGatedSchema):
         "description": "Integer minor units per request, keyed web_search, web_fetch."}))
     created_by = fields.Str(dump_only=True, metadata={"description": "The operator who added it."})
     created_at = fields.DateTime(dump_only=True)
+
+
+#: Mirrors ``app.storage.model_prices`` (TOKEN_KEYS, REQUEST_KEYS, MAX_PRICE_MINOR,
+#: MAX_BATCH); ``tests/test_model_prices_post.py`` pins that they agree.
+_PRICE_TOKEN_KEYS = ("input", "output", "cache_write_5m", "cache_write_1h", "cache_read")
+_PRICE_REQUEST_KEYS = ("web_search", "web_fetch")
+_MAX_PRICE_MINOR = 10 ** 9
+MODEL_PRICES_MAX_BATCH = 25
+
+
+def _price_amounts(keys, unit):
+    return fields.Dict(
+        keys=fields.Str(validate=validate.OneOf(keys)),
+        values=fields.Int(strict=True, validate=validate.Range(min=0, max=_MAX_PRICE_MINOR)),
+        metadata={"description": f"Integer minor units of `currency` {unit}, keyed "
+                                 + ", ".join(keys) + "."})
+
+
+class ModelPriceIn(Schema):
+    """One new model price row (task 7e71f6fa): the row ``flask model-prices-add``
+    takes. At least one amount is required. Input only: ``x-money`` marks the
+    RESPONSE fields (``ModelPriceOut``), where the per-caller strip acts; a
+    marker on a loadable field would strip nothing (tests/test_money_isolation.py
+    refuses it). The route itself is billing-gated."""
+    price_class = fields.Str(required=True, validate=_PRICE_CLASS, metadata={
+        "description": "'<model>|<normal|fast>|<tier>|<base|long>', as in agent-run usage."})
+    currency = fields.Str(required=True, validate=validate.Regexp(r"^[A-Z]{3}$"),
+                          metadata={"description": "ISO 4217."})
+    effective_from = fields.AwareDateTime(metadata={
+        "description": "When the price takes effect (an offset is required). Default: now. "
+                       "An earlier value is a back-dated correction; nothing is ever updated."})
+    per_mtok_minor = _price_amounts(_PRICE_TOKEN_KEYS, "per million tokens")
+    per_request_minor = _price_amounts(_PRICE_REQUEST_KEYS, "per request")
+
+
+class ModelPriceBatchIn(Schema):
+    """``POST /projects/{slug}/model-prices`` (task 7e71f6fa): 1-25 rows, validated
+    together before any is written, then written with their audit entries in one
+    all-or-nothing transaction."""
+    prices = fields.List(fields.Nested(ModelPriceIn), required=True,
+                         validate=validate.Length(min=1, max=MODEL_PRICES_MAX_BATCH),
+                         metadata={"description": "The rows to add, 1-25."})
+
+
+class ModelPriceBatchOut(Schema):
+    """The rows a ``POST /projects/{slug}/model-prices`` added, in input order."""
+    prices = fields.List(fields.Nested(ModelPriceOut), dump_only=True)

@@ -309,7 +309,14 @@ class StorageBackend(Protocol):
     def update_project(self, slug: str, patch: dict, *,
                        client_change_allowed: bool = True) -> ProjectDTO: ...  # NotFound; NotPermitted
     def delete_project(self, slug: str, *,
-                       allow_audit_erasure: bool = False) -> None: ...        # NotFound; NotPermitted; cascade
+                       allow_audit_erasure: bool = False,
+                       allow_price_audit_erasure: bool = False) -> None: ...  # NotFound; NotPermitted; cascade
+    # 7e71f6fa: a project holding ``model_price`` audit entries (the audit of a
+    # GLOBAL price change, ``create_model_prices``) additionally needs
+    # ``allow_price_audit_erasure=True`` (the route passes it only for the global
+    # price authority), else ``NotPermitted`` (403,
+    # ``model_prices.PRICE_AUDIT_DELETE_MSG``) with nothing deleted. Checked at
+    # the same points, under the same locks/markers, as the rule below.
     # c3cd9384 (human decision 2026-11-20): a project with project-scope audit
     # entries is deleted only with ``allow_audit_erasure=True`` (the route
     # passes it for a human caller with billing on the project); otherwise
@@ -1573,6 +1580,30 @@ class StorageBackend(Protocol):
     def create_model_price(self, data: dict, *, created_by: str): ...           # -> ModelPriceDTO; InvalidInput
     def list_model_prices(self, *, price_class: str | None = None) -> list: ...   # -> [ModelPriceDTO], sort_key order
     def model_price_at(self, price_class: str, at: datetime): ...               # -> ModelPriceDTO | None
+    def create_model_prices(self, rows: list, *, actor_sub: str, slug: str,
+                            idempotency_key: str | None = None,
+                            serialize=None) -> IdempotentOutcome: ...  # NotFound; InvalidInput; BackendUnavailable
+    """The audited batch create behind ``POST /projects/{slug}/model-prices``
+    (task 7e71f6fa). ALL-OR-NOTHING: every row is validated first
+    (``model_prices.validate_batch``: 1..``MAX_BATCH`` rows, each through
+    ``validate_new``), then every row, one ``audit_log`` entry per row (entity
+    ``model_price``, entity id = the row's ``public_id``, action ``create``,
+    ``after`` = ``model_prices.snapshot``, project scope = ``slug``) and, with a
+    key, the idempotency record commit in ONE transaction (Postgres) / ONE
+    ``TransactWriteItems`` (DynamoDB: META ConditionCheck pinning ``public_id``,
+    the row Puts, the idempotency Puts, then the audit Puts LAST: 2n+2, at most
+    2n+11 = 61 actions). Two rows with one ``(price_class, effective_from)`` in
+    one batch are ``InvalidInput``. ``created_by`` on each row is ``actor_sub``, which must be the
+    VERIFIED Cognito sub (``audit.require_actor``; open local mode and API_KEYS
+    mode cannot write here). The prices stay GLOBAL: ``slug`` only scopes the
+    audit entries and the Idempotency-Key record (endpoint
+    ``model_prices.create_idem_endpoint(actor_sub)``), looked up after
+    validation and before any write, so a retry after a lost response replays.
+    The record is stored through ``serialize`` (the route passes
+    ``idempotency.withhold_money``, b25d80dc: no amount or currency in a stored
+    body). Losing the same-key race replays the winner. ``NotFound`` when the
+    project is missing (or deleted mid-write). ``result`` is the list of new
+    ``ModelPriceDTO`` in input order. Nothing here checks permissions."""
 
     # --- ports (SPEC.md round-trip) ------------------------------------
     def import_spec(self, slug: str, parsed) -> dict: ...

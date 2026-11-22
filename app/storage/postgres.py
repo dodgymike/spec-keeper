@@ -638,7 +638,8 @@ class PostgresBackend:
             db.session.commit()
         return dto
 
-    def delete_project(self, slug: str, *, allow_audit_erasure: bool = False) -> None:
+    def delete_project(self, slug: str, *, allow_audit_erasure: bool = False,
+                       allow_price_audit_erasure: bool = False) -> None:
         project = self._project(slug)
         try:
             # c3cd9384 (reliability P2-1): keep the pre-existing lock order --
@@ -665,6 +666,12 @@ class PostgresBackend:
             ).scalar():
                 db.session.rollback()
                 raise NotPermitted(AU.AUDITED_PROJECT_DELETE_MSG)
+            if not allow_price_audit_erasure and db.session.execute(
+                sa.select(sa.exists().where(AuditLog.project_id == project.id,
+                                            AuditLog.entity_type == MP.AUDIT_ENTITY))
+            ).scalar():
+                db.session.rollback()
+                raise NotPermitted(MP.PRICE_AUDIT_DELETE_MSG)  # 7e71f6fa
             db.session.delete(project)
             db.session.commit()
         except OperationalError as exc:
@@ -4221,6 +4228,52 @@ class PostgresBackend:
             db.session.rollback()
             raise
         return self._price_dto(obj)
+
+    def create_model_prices(self, rows: list, *, actor_sub: str, slug: str,
+                            idempotency_key=None, serialize=None) -> IdempotentOutcome:
+        # 7e71f6fa: the audited batch. Validate every row first; one transaction.
+        try:
+            clean = MP.validate_batch(rows, now=utcnow())
+            AU.require_actor(actor_sub)
+            T.require_slug(slug)
+            project = self._project(slug)
+            endpoint = MP.create_idem_endpoint(actor_sub) if idempotency_key else None
+            if endpoint is not None:
+                existing = lookup_idempotent(project.id, endpoint, idempotency_key)
+                if existing is not None:
+                    db.session.rollback()
+                    return _replay(existing)
+            now = AU.now()
+            objs = [ModelPrice(**row, created_by=actor_sub, created_at=now) for row in clean]
+            db.session.add_all(objs)
+            dtos = [self._price_dto(o) for o in objs]
+            if endpoint is not None and serialize is not None:
+                # In THIS transaction, before the audit entries (ACCESS-2). Losing
+                # the uq_idempotency race rolls everything back and replays.
+                stored, won = store_idempotent(project.id, endpoint, idempotency_key,
+                                               serialize(dtos), 201)
+                if not won:
+                    return _replay(stored)
+            for dto in dtos:  # LAST, then commit (ACCESS-2)
+                self._audit_add(AU.new_entry(
+                    actor_sub=actor_sub, entity_type=MP.AUDIT_ENTITY,
+                    entity_id=dto.public_id, action="create",
+                    after=MP.snapshot(dto), at=now), project_id=project.id)
+            db.session.commit()
+            return IdempotentOutcome(result=dtos)
+        except IntegrityError as exc:
+            db.session.rollback()
+            diag = getattr(getattr(exc, "orig", None), "diag", None)
+            if (getattr(diag, "constraint_name", None) or "").endswith("project_id_fkey"):
+                raise NotFound(f"Project '{slug}' not found.") from None
+            raise
+        except OperationalError as exc:
+            db.session.rollback()
+            raise BackendUnavailable(
+                f"postgres: {type(getattr(exc, 'orig', exc)).__name__}") from None
+        except Exception:
+            db.session.rollback()
+            raise
 
     def list_model_prices(self, *, price_class: str | None = None) -> list:
         q = sa.select(ModelPrice)

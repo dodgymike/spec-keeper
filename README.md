@@ -150,7 +150,9 @@ same HA-7 guards) plus, for preview/redeem, the single-use-token semantics descr
   closes open agent runs with no post for the TTL as `aborted` (`source=reaped`; a later higher-`seq` post
   reopens one). `flask model-prices-add FILE --by NAME` inserts price rows from a JSON list (insert-only,
   effective-dated; every row is validated first, then rows are written one at a time, so after a failure re-run
-  only the rows not echoed `added`). Read them at `GET /projects/{slug}/model-prices` (billing only). See `AGENTS_API.md` →
+  only the rows not echoed `added`). Read them at `GET /projects/{slug}/model-prices` (billing only); add them over HTTP,
+  audited and all-or-nothing, with `POST /projects/{slug}/model-prices` (1-25 rows; a global admin who is a billing
+  grantor, with billing on the project; 7e71f6fa). See `AGENTS_API.md` →
   "Rates (billing only)".
 - **Invite-only human signup admin endpoints** (HA-2) — mint/list single-use invite codes
   (hash-only storage, admin-gated); see "Invite-only human signup" below.

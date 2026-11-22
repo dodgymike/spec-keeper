@@ -13143,3 +13143,79 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
 
 **Branch.** `deploy/wave-24-09d3ee4`, worktree `/mnt/sdb4/claude-tmp/worktrees/deploy-w24_wt`, base `main` @
 `09d3ee4`.
+
+## 2026-11-22 — feature-runner: 7e71f6fa, an audited, billing-only API route to load model prices (decisions-2 lane)
+
+**Task.** Human decision 2026-11-22. spec-keeper filed task 7e71f6fa in TELEM with the decision note. Add an audited,
+billing-only HTTP write of the model price table, insert-only and effective-dated like `flask model-prices-add`. Every
+write is audited, Idempotency-Key bodies never store money, money fields carry `x-money`, and every row is validated
+before any is written. Branch `agent/telem-model-prices-post-7e71f6fa`, worktree
+`/mnt/sdb4/claude-tmp/worktrees/dec2-prices`, base `main` @ `6a78951`. Migration number **21** was reserved through
+spec-keeper (`POST /reservations`, namespace `migration`).
+
+**Decisions** (DECISIONS.md 2026-11-22).
+- **Route.** `POST /api/v1/projects/{slug}/model-prices`, not a global route. Every money route must be
+  project-scoped, and the audit and idempotency stores are project-scoped.
+- **Gate.** Billing on the URL project, AND a global admin who is a billing grantor. Otherwise 404 or 403.
+- **Atomicity.** A batch is 1-25 rows, all-or-nothing, with one `model_price` audit entry per row.
+- **`x-money`** is on the response rows. The lint forbids it on loadable fields.
+- **Delete fence.** A project holding price audit entries is deleted only by the price authority. This was added on
+  the data, reliability and security gates' findings.
+- The CLI is unchanged and unaudited.
+
+**Surface.**
+- `POST /api/v1/projects/{slug}/model-prices`: 201, 403, 404, 422, 503.
+- Schemas `ModelPriceIn`, `ModelPriceBatchIn`, `ModelPriceBatchOut`.
+- Helper `helpers.caller_may_write_model_prices`.
+- Storage `create_model_prices` on base and both adapters.
+- `delete_project(..., allow_price_audit_erasure=False)` on base and both adapters.
+- Audit entity type `model_price`.
+- Migration `t21modelpriceaudit`, a CHECK change chained on `p12sprints`.
+
+**Gates.** All spawned, all returned, and every CHANGES-REQUESTED was re-verified by its gate.
+- **reviewer:** APPROVED. Then APPROVED on the delete fence and tidy-ups. Then a procedural CR for a stale base
+  (`main` gained the wave-24 AGENT_LOG), closed by fast-forward and a preflight exit 0, its stated condition.
+- **security:** APPROVED, with P2-1 to P2-4. P2-1 and P2-2 were fixed and P2-3 documented. Then APPROVED again.
+- **data-reviewer:** CR. The P1 audit erasure is fixed, the duplicate row is refused and the comments are fixed.
+  Then APPROVED on the final tree.
+- **reliability-reviewer:** CR on the "503 means nothing written" doc and the `$(uuidgen)` recipe. Fixed.
+  - Then CR on a P1 parity race in the DynamoDB delete fence. Fixed: the re-check runs until deleting has begun,
+    plus an audit-page backstop.
+  - Then APPROVED.
+- **test-engineer:** APPROVED. Its mutation table covers the gate, the grantor and admin halves, `withhold_money`,
+  commit order in both adapters, validation, key scoping, the delete fence in both adapters and the route, the
+  duplicate rule, and the idempotency index. It added 7 tests.
+
+**Tests.** `tests/test_model_prices_post.py`, `test_audit_log.py` and `test_project_delete_audited.py` on both
+backends: **198 passed, 14 skipped**. The full suite runs on the commit and is recorded in the completion.
+
+**Consumer surface.**
+- `AGENTS_API.md`, the pre-existing "#### Model prices" section, retitled "(billing only; audited writes by the
+  global price authority)". The bullet "**No write route.**" is replaced by "**Write over HTTP (7e71f6fa).**
+  `POST /projects/{slug}/model-prices` …", with Who / Why a project URL / All or nothing / Idempotency-Key / Where
+  the audit lives, and a curl recipe with `K=$(uuidgen)` minted once.
+- The same file's pre-existing c3cd9384 paragraph ("**A project with audit-log entries needs a human with billing to
+  delete it**"). Appended "**A project holding the audit of a global model price change (7e71f6fa)** … additionally
+  needs the global price authority".
+- `README.md`, the pre-existing "**Agent-run reaper and model prices** (TELEM-3)" bullet. Added "add them over HTTP,
+  audited and all-or-nothing, with `POST /projects/{slug}/model-prices`".
+
+**Integrator: migration collision with the portal and sprint stack.**
+- `s18clientaudit` (on `agent/portal-3-billing` and the `agent/sprint-5..8` branches) rewrites the same
+  `ck_audit_log_entity_type` with a hardcoded `('rate','time_entry','client')`. It also descends from `p12sprints`.
+- **If t21 lands first:** re-chain `o10notevisibility` onto `t21modelpriceaudit`. Widen s18 to
+  `_NEW=('rate','time_entry','model_price','client')` and `_OLD=('rate','time_entry','model_price')`, and make
+  `models.AUDIT_ENTITY_TYPES` match. Do NOT use a merge migration.
+- **If the stack lands first:** re-chain t21 onto the live head. Set `_NEW` to that head's list plus `model_price`,
+  in `AUDIT_ENTITY_TYPES` order, and set `_OLD` to that head's full list.
+- `tests/test_migrations_single_head.py` and the new
+  `test_the_migration_that_last_rewrites_the_entity_check_matches_the_models` are the mechanical backstops.
+
+**Follow-ups (to file).**
+- Route `flask model-prices-add` through `create_model_prices`, so it is audited.
+- Fingerprint Idempotency-Key bodies.
+- `GET` pages in storage.
+- Alarm on "audit Put refused".
+- DynamoDB `_begin_deleting` pinned to the sweep's marker token (reliability P3).
+- Tests for the t21 downgrade refusal and the DynamoDB audit-refused 503.
+- An `audit_entity_types` lookup table to replace the CHECK.

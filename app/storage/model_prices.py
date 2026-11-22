@@ -9,14 +9,18 @@
   with a later ``effective_from``; a correction is a back-dated row. The price
   of a class at T is the row with the latest ``effective_from <= T`` (ties: the
   latest ``created_at``, then the id) -- ``newest`` is the reference rule.
-* Prices are GLOBAL (vendor list prices), not per project. They are written
-  only by the operator CLI (``flask model-prices-add``); the one HTTP surface is
-  a billing-gated read.
+* Prices are GLOBAL (vendor list prices), not per project. They are written by
+  the operator CLI (``flask model-prices-add``) or, audited, by
+  ``POST /projects/{slug}/model-prices`` (task 7e71f6fa): a global admin who is
+  a billing grantor AND holds billing on the URL's project. The URL's project is
+  where the batch's audit entries and its Idempotency-Key record live, never a
+  scope on the prices themselves (``create_model_prices``).
 * Amounts are integer MINOR units of ``currency``: per million tokens for token
   counts, per request for web search/fetch. Never floats.
 """
 from __future__ import annotations
 
+import hashlib
 import re
 import uuid
 from datetime import datetime, timezone
@@ -146,3 +150,71 @@ def require_created_by(v) -> str:
     if not isinstance(v, str) or not 1 <= len(v) <= 200 or not v.isprintable():
         raise InvalidInput("created_by must be 1-200 printable characters.")
     return v
+
+
+#: Most rows one ``create_model_prices`` call (one HTTP POST) may add. Bounded by
+#: DynamoDB's 100-action ``TransactWriteItems``: one Put per row, one audit Put
+#: per row, the project META check and the idempotency record (1 Put, plus up to
+#: 9 overflow parts for a very large stored body): 2n+2, at most 2n+11 = 61.
+MAX_BATCH = 25
+#: 7e71f6fa (data/reliability/security gates): a project holding the audit of a
+#: GLOBAL price change is deleted only by the global price authority, so a
+#: project-level billing holder cannot erase it. Fixed text, both backends.
+PRICE_AUDIT_DELETE_MSG = (
+    "This project holds the audit log of global model price changes. Deleting it "
+    "erases them, which needs a global admin (spec-admins) who is a billing grantor, "
+    "with billing on this project.")
+#: The audit entity type a batch create writes (``models.AUDIT_ENTITY_TYPES``).
+AUDIT_ENTITY = "model_price"
+#: The idempotency endpoint label of a batch create (``create_idem_endpoint``).
+CREATE_ENDPOINT = "model-prices-create"
+
+
+def validate_batch(rows, *, now: datetime) -> list[dict]:
+    """Validate EVERY row before any is written (7e71f6fa, the CLI's rule): a
+    list of 1..``MAX_BATCH`` rows, each through ``validate_new``. The first bad
+    row raises ``InvalidInput`` naming its index; nothing is returned partially."""
+    if not isinstance(rows, list) or not 1 <= len(rows) <= MAX_BATCH:
+        raise InvalidInput(f"prices must be a list of 1 to {MAX_BATCH} rows.")
+    out, seen = [], {}
+    for i, row in enumerate(rows):
+        try:
+            clean = validate_new(row, now=now)
+        except InvalidInput as exc:
+            raise InvalidInput(f"prices[{i}]: {exc}") from None
+        # Two rows of one class and effective_from in ONE batch share created_at,
+        # so the uuid would pick the price in force: refuse it (data gate P2).
+        k = (clean["price_class"], clean["effective_from"])
+        if k in seen:
+            raise InvalidInput(f"prices[{i}]: duplicates prices[{seen[k]}] "
+                               "(same price_class and effective_from).")
+        seen[k] = i
+        out.append(clean)
+    return out
+
+
+def create_idem_endpoint(sub: str) -> str:
+    """The idempotency endpoint of a batch create, scoped to the creator (the
+    ``rates.create_idem_endpoint`` pattern): a key reused by another person misses
+    the stored record. Hashed, so it is fixed-width on both backends."""
+    digest = hashlib.sha256(f"{sub}\x00model-prices".encode("utf-8")).hexdigest()
+    return f"{CREATE_ENDPOINT}:{digest}"
+
+
+def _ts(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def snapshot(row) -> dict:
+    """The audit ``after`` snapshot of a new price: an explicit allow-list of its
+    fields (no free text; ``created_by`` is the verified sub, also the entry's
+    ``actor_sub``). Fixed-width UTC timestamps so both backends store equal JSON."""
+    return {
+        "public_id": row.public_id,
+        "price_class": row.price_class,
+        "currency": row.currency,
+        "effective_from": _ts(row.effective_from),
+        "per_mtok_minor": {k: int(v) for k, v in sorted(row.per_mtok_minor.items())},
+        "per_request_minor": {k: int(v) for k, v in sorted(row.per_request_minor.items())},
+        "created_at": _ts(row.created_at),
+    }

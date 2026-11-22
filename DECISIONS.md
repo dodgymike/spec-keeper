@@ -5504,3 +5504,46 @@ safe: no new item can appear while the delete runs, except through an adapter by
     conditioned on the seq it read. It also reconciles stale markers.
   - A reaped run is always terminal: the Postgres CHECK `ck_agent_runs_reaped_closed`, and on DynamoDB the reaper's
     own write. Tested on both backends.
+
+## 2026-11-22 — Model prices get an audited HTTP write, on a project URL, gated on the global price authority (task 7e71f6fa-4ab2-4a88-a4ed-82a6c26b41aa)
+
+Human decision 2026-11-22: add an audited, billing-only API route to load model prices, insert-only and
+effective-dated like `flask model-prices-add`. The human left the URL shape to the gates. This revises TELEM-3's
+"written only by the operator" (2026-11-21 entry above), not its pricing rules.
+
+- **Route: `POST /api/v1/projects/{slug}/model-prices`, not a global `/api/v1/model-prices`.**
+  - Every money route must be project-scoped: `helpers._require_money_access` fails closed without a `<slug>`,
+    and `tests/test_money_isolation.py` walks the URL map to enforce it. A global route would be the first money
+    route outside that invariant.
+  - The audit log and the Idempotency-Key store are both project-scoped (`audit_log` needs exactly one of a
+    project or a client; `idempotency_keys.project_id` is NOT NULL and the DynamoDB record lives in the project
+    partition). A global route would need a new global scope in both stores, on both backends.
+  - So the URL's project is where the batch's audit entries and key record live. The prices stay global.
+- **Gate: billing on the URL's project AND a global admin who is a billing grantor.**
+  - Billing on one project alone is not enough, because one row reprices every project's agent runs. TELEM-3
+    recorded exactly that hazard as its reason for having no write route.
+  - `BILLING_GRANTOR_SUBS` is the existing server-wide human money authority. It is empty by default, so nobody
+    can write unless the operator lists them.
+  - The 403 comes after the money guard's 404, so it reveals nothing to a caller without billing.
+- **All-or-nothing, one audit entry per row.** The new audit entity type is `model_price` (migration
+  `t21modelpriceaudit`, number 21 reserved). The batch is capped at 25 rows so that the DynamoDB transaction
+  (2n+2 actions, at most 2n+11 = 61) stays well under 100.
+- **`x-money` stays on the response.** In this codebase `x-money` means "stripped for a caller without billing",
+  which only means something on a dump. The lint refuses it on loadable fields. So the input amounts are
+  allow-listed as money inputs of a money-guarded route, and the 201 and replay rows are `ModelPriceOut`, whose
+  amounts and currency are `x-money`.
+- **The audit of a global change outlives a project billing holder.** data-reviewer (P1), reliability-reviewer and
+  security all found that `DELETE /projects/{slug}` by a billing holder (c3cd9384) would erase the only audit
+  history of rows that keep pricing every project. So `delete_project` takes `allow_price_audit_erasure`:
+  - A project holding any `model_price` audit entry is deleted only when the route passes that flag, which it does
+    only for the global price authority. Anyone else gets a fixed 403, on both backends, at the same check points as
+    c3cd9384.
+  - Operators should post prices under one long-lived ops project.
+- **This also tightens c3cd9384 on DynamoDB.** The up-front audit re-check now runs on every sweep until deleting
+  has begun, not only on sweep 0. Reliability found that a concurrent refused delete can take the marker back and
+  let an audited write land in the gap. The same rule covers c3cd9384, and an audit-page backstop refuses any
+  `model_price` key. Postgres was already safe, because it deletes in one transaction under `FOR UPDATE`.
+- **A batch may not hold two rows with the same `(price_class, effective_from)`.** They would share `created_at`,
+  so a uuid would pick the row in force.
+- **The CLI is unchanged and unaudited.** It is the operator's path, with no verified actor and no project. "Every
+  write audited" is read as every HTTP write. Routing the CLI through `create_model_prices` is a follow-up.

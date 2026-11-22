@@ -172,6 +172,8 @@ _CCF = "ConditionalCheckFailed"
 GONE_CLIENT_ATTR = "gone_client_id"
 #: The per-item code for "another transaction was in flight on this item".
 _TXN_CONFLICT = "TransactionConflict"
+#: 7e71f6fa: the SK prefix of a GLOBAL model price change's audit entries.
+_PRICE_AUDIT_PREFIX = "AUDIT#model_price#"
 #: TELEM-2: a failed condition whose ALL_OLD item was not returned (DynamoDB
 #: Local versions without it, or an absent item): the caller re-reads.
 _MISSING_OLD = object()
@@ -949,7 +951,8 @@ class DynamoBackend:
             f"Project '{slug}' update did not commit after {_PROJECT_PATCH_ATTEMPTS} "
             "attempts (concurrent updates); retry.")
 
-    def delete_project(self, slug: str, *, allow_audit_erasure: bool = False) -> None:
+    def delete_project(self, slug: str, *, allow_audit_erasure: bool = False,
+                       allow_price_audit_erasure: bool = False) -> None:
         """Delete every item in ``P#<slug>``, the ``META`` item LAST.
 
         DynamoDB cannot delete a whole partition atomically (TransactWriteItems
@@ -1004,7 +1007,8 @@ class DynamoBackend:
         started = time.monotonic()
         outcome = "error"
         try:
-            outcome = self._delete_project(slug, allow_audit_erasure, stats, started)
+            outcome = self._delete_project(slug, allow_audit_erasure, stats, started,
+                                           allow_price_audit_erasure=allow_price_audit_erasure)
         except NotFound:
             outcome = "not_found"
             raise
@@ -1030,7 +1034,7 @@ class DynamoBackend:
                 "elapsed_ms": int((time.monotonic() - started) * 1000)}))
 
     def _delete_project(self, slug: str, allow_audit_erasure: bool, stats: dict,
-                        started: float) -> str:
+                        started: float, *, allow_price_audit_erasure: bool = False) -> str:
         """``delete_project``'s body. Returns how it ended: ``"done"`` (this
         call removed META) or ``"gone"`` (the project was already gone or the
         slug re-created); raises otherwise."""
@@ -1041,12 +1045,13 @@ class DynamoBackend:
         pid = meta["public_id"]
         partial = (f"Project '{slug}' was only partly deleted; repeat the DELETE "
                    "to finish it.")
-        if not allow_audit_erasure and self._has_audit_entries(pk):
+        refusal = self._audit_refusal(pk, allow_audit_erasure, allow_price_audit_erasure)
+        if refusal is not None:
             if _DELETING_ATTR in meta and _BEGUN_ATTR not in meta:
                 # A marker left by an earlier refused delete whose take-back
                 # failed: nothing was deleted under it, so take it back now.
                 self._unmark_project_deleting(slug, partial)
-            raise NotPermitted(AU.AUDITED_PROJECT_DELETE_MSG)
+            raise NotPermitted(refusal)
         token = _uuid()
         deadline = started + _DELETE_PROJECT_BUDGET_S
         for sweep in range(_DELETE_PROJECT_MAX_SWEEPS):
@@ -1056,10 +1061,12 @@ class DynamoBackend:
             # c3cd9384: an entry that committed between the check above and
             # the marker. It is refused before anything is deleted, and the
             # marker is taken back while no delete has begun under it.
-            if sweep == 0 and not allow_audit_erasure and self._has_audit_entries(pk):
+            refusal = (self._audit_refusal(pk, allow_audit_erasure, allow_price_audit_erasure)
+                       if not stats["begun"] else None)
+            if refusal is not None:
                 if not stats["begun"]:
                     self._unmark_project_deleting(slug, partial)
-                raise NotPermitted(AU.AUDITED_PROJECT_DELETE_MSG)
+                raise NotPermitted(refusal)
             if not self._has_children(pk):
                 if self._delete_marked_meta(slug, pid, partial):
                     return "done"
@@ -1079,6 +1086,11 @@ class DynamoBackend:
                         # c3cd9384: never delete an audit entry unless allowed.
                         if rank == _AUDIT_RANK and not allow_audit_erasure:
                             raise NotPermitted(AU.AUDITED_PROJECT_DELETE_MSG)
+                        # 7e71f6fa backstop: never delete the audit of a global
+                        # price change unless allowed (same stop-part-way shape).
+                        if (rank == _AUDIT_RANK and not allow_price_audit_erasure
+                                and any(k.startswith(_PRICE_AUDIT_PREFIX) for k in keys)):
+                            raise NotPermitted(MP.PRICE_AUDIT_DELETE_MSG)
                         # TIME-3: a running entry's sentinel (outside this
                         # partition) goes right AFTER the entry, never before
                         # (reliability P1-1); a crash in between leaves a stale
@@ -1209,6 +1221,28 @@ class DynamoBackend:
         meta = self._get(K.pk(slug), K.project_sk(), consistent=True)
         if meta is None or _DELETING_ATTR in meta:
             raise NotFound(f"Project '{slug}' not found.")
+
+    def _audit_refusal(self, pk: str, allow_audit_erasure: bool,
+                       allow_price_audit_erasure: bool) -> str | None:
+        """The NotPermitted message a delete of ``pk`` must stop with, or None:
+        c3cd9384 (any audit entry) first, then 7e71f6fa (a ``model_price``
+        entry, the audit of a GLOBAL change), as Postgres checks them. Run on
+        every sweep until a delete has BEGUN: before that a concurrent refused
+        delete may take the marker back and let an audited write land (reliability
+        re-verify, 7e71f6fa); once begun the marker cannot be taken back, and the
+        ``_AUDIT_RANK`` page checks are the backstop."""
+        if not allow_audit_erasure and self._has_audit_entries(pk):
+            return AU.AUDITED_PROJECT_DELETE_MSG
+        if not allow_price_audit_erasure and self._has_price_audit_entries(pk):
+            return MP.PRICE_AUDIT_DELETE_MSG
+        return None
+
+    def _has_price_audit_entries(self, pk: str) -> bool:
+        """7e71f6fa: one consistent read of at most one ``AUDIT#model_price#`` key."""
+        return bool(self._query_first(
+            1, KeyConditionExpression=Key("PK").eq(pk)
+            & Key("SK").begins_with(_PRICE_AUDIT_PREFIX),
+            ConsistentRead=True, ProjectionExpression="PK, SK"))
 
     def _has_audit_entries(self, pk: str) -> bool:
         """c3cd9384: one consistent read of at most one ``AUDIT#`` key."""
@@ -8543,6 +8577,92 @@ class DynamoBackend:
         except ClientError as exc:
             raise BackendUnavailable(type(exc).__name__) from None
         return self._price_dto(item)
+
+    _PRICE_TXN_ATTEMPTS = 3
+
+    def create_model_prices(self, rows: list, *, actor_sub: str, slug: str,
+                            idempotency_key=None, serialize=None) -> IdempotentOutcome:
+        # 7e71f6fa: the audited batch, as Postgres. One TransactWriteItems:
+        # [META check] + n price Puts + idempotency Puts + n audit Puts (LAST).
+        clean = MP.validate_batch(rows, now=_now())
+        AU.require_actor(actor_sub)
+        T.require_slug(slug)
+        if self._get(K.pk(slug), K.project_sk(), consistent=True) is None:
+            raise NotFound(f"Project '{slug}' not found.")
+        endpoint = MP.create_idem_endpoint(actor_sub) if idempotency_key else None
+        if endpoint is not None:
+            stored = self._lookup_idem(slug, endpoint, idempotency_key, consistent=True)
+            if stored is not None:
+                return IdempotentOutcome(replay_body=stored["response_json"],
+                                         replay_status=int(stored["status_code"]))
+        keyed = endpoint is not None and serialize is not None
+        for attempt in range(self._PRICE_TXN_ATTEMPTS):
+            # Re-read and rebuild everything per attempt (ACCESS-2 rule 1).
+            meta = self._get(K.pk(slug), K.project_sk(), consistent=True)
+            if meta is None:
+                raise NotFound(f"Project '{slug}' not found.")
+            pid = meta["public_id"]
+            now = AU.now()
+            items, dtos = [], []
+            for row in clean:
+                pub = _uuid()
+                item = {
+                    "PK": K.PRICES_PK,
+                    "SK": K.model_price_sk(row["price_class"], row["effective_from"], now, pub),
+                    "type": "model_price", "public_id": pub,
+                    "price_class": row["price_class"], "currency": row["currency"],
+                    "effective_from": row["effective_from"].isoformat(),
+                    "per_mtok_minor": AR.canonical_json(row["per_mtok_minor"]),
+                    "per_request_minor": AR.canonical_json(row["per_request_minor"]),
+                    "created_by": actor_sub, "created_at": now.isoformat(),
+                }
+                items.append(item)
+                dtos.append(self._price_dto(item))
+            actions = [{"ConditionCheck": {
+                "TableName": self.table_name,
+                "Key": {"PK": _ser.serialize(K.pk(slug)),
+                        "SK": _ser.serialize(K.project_sk())},
+                "ConditionExpression": "attribute_exists(PK) AND public_id = :pid",
+                "ExpressionAttributeValues": {":pid": _ser.serialize(pid)}}}]
+            actions += [{"Put": {"TableName": self.table_name,
+                                 "Item": _serialize_for_txn(it),
+                                 "ConditionExpression": "attribute_not_exists(PK)"}}
+                        for it in items]
+            idem_index = len(actions)
+            if keyed:
+                actions += self._idem_put_actions(slug, endpoint, idempotency_key,
+                                                  serialize(dtos), 201)
+            audit_from = len(actions)
+            for dto in dtos:  # LAST (ACCESS-2)
+                actions.append(self._audit_put(AU.new_entry(
+                    actor_sub=actor_sub, entity_type=MP.AUDIT_ENTITY,
+                    entity_id=dto.public_id, action="create",
+                    after=MP.snapshot(dto), at=now), slug=slug, project_public_id=pid))
+            try:
+                self._transact_raw(actions)
+                return IdempotentOutcome(result=dtos)
+            except Conflict as exc:
+                if keyed:
+                    replay = self._idem_replay_after_cancel(
+                        slug, endpoint, idempotency_key, exc, index=idem_index)
+                    if replay is not None:
+                        return replay
+                codes = [(r or {}).get("Code") for r in
+                         (getattr(exc, "cancellation_reasons", None) or [])]
+                if codes[:1] == ["ConditionalCheckFailed"]:
+                    # META went away (or was re-created) between the read and the write.
+                    raise NotFound(f"Project '{slug}' not found.") from None
+                if any(c == "ConditionalCheckFailed" for c in codes[audit_from:]):
+                    _log.error("model price audit Put refused: never retried")
+                    raise BackendUnavailable(
+                        "Model prices were not saved (audit entry refused); retry.") from None
+                transient = any(c == _TXN_CONFLICT or "Throttl" in (c or "")
+                                or c == "ProvisionedThroughputExceeded" for c in codes)
+                if transient and attempt + 1 < self._PRICE_TXN_ATTEMPTS:
+                    _txn_backoff(attempt)
+                    continue
+                raise BackendUnavailable("Model prices were not saved; retry.") from None
+        raise BackendUnavailable("Model prices were not saved; retry.")  # pragma: no cover
 
     def list_model_prices(self, *, price_class: str | None = None) -> list:
         rows = self._query(

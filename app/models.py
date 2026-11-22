@@ -1225,7 +1225,7 @@ class TimeEntry(Base):
 #: What an audit entry can be about (ACCESS-2). BILLING-2 writes ``rate``;
 #: time-entry edits write ``time_entry``. Extend this tuple (and the CHECK, by a
 #: migration) for a new audited entity.
-AUDIT_ENTITY_TYPES = ("rate", "time_entry")
+AUDIT_ENTITY_TYPES = ("rate", "time_entry", "model_price")
 #: What happened to the entity. ``create`` carries only ``after``, ``delete``
 #: only ``before``, ``update`` both (``ck_audit_log_snapshots``).
 AUDIT_ACTIONS = ("create", "update", "delete")
