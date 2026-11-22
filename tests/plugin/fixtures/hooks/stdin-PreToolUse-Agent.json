@@ -1,0 +1,18 @@
+{
+  "cwd": "/fixture/project",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "PreToolUse",
+  "permission_mode": "default",
+  "prompt_id": "00000000-0000-4000-8000-0000000000b1",
+  "session_id": "00000000-0000-4000-8000-00000000a001",
+  "tool_input": {
+    "description": "<synthetic>",
+    "prompt": "<synthetic subagent prompt>",
+    "subagent_type": "general-purpose"
+  },
+  "tool_name": "Agent",
+  "tool_use_id": "toolu_fixture_0004",
+  "transcript_path": "/fixture/.claude/projects/-fixture-project/00000000-0000-4000-8000-00000000a001.jsonl"
+}

@@ -1,0 +1,8 @@
+{
+  "events": [
+    "stdin-SessionStart-fork.json",
+    "stdin-UserPromptSubmit.json",
+    "stdin-Stop-final.json",
+    "stdin-SessionEnd.json"
+  ]
+}
