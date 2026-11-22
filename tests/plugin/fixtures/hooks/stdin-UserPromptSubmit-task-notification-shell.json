@@ -1,0 +1,9 @@
+{
+  "cwd": "/fixture/project",
+  "hook_event_name": "UserPromptSubmit",
+  "permission_mode": "default",
+  "prompt": "<task-notification> <task-id>bfixture01</task-id> <tool-use-id>toolu_fixture_0003</tool-use-id> <output-file><synthetic></output-file> <status>completed</status> <summary><synthetic></summary> </task-notification>",
+  "prompt_id": "00000000-0000-4000-8000-0000000000b1",
+  "session_id": "00000000-0000-4000-8000-00000000a001",
+  "transcript_path": "/fixture/.claude/projects/-fixture-project/00000000-0000-4000-8000-00000000a001.jsonl"
+}

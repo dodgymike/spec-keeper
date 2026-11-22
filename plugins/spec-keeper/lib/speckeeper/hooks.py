@@ -1,0 +1,339 @@
+"""Hook entry points: ``speckeeper hook <event>`` (CCPLUGIN-5).
+
+Hard rules (CC_PLUGIN_DEEPDIVE §4.5); each one has a test in tests/plugin/test_hooks_contract.py:
+
+* **H-1, always exit 0.** No config, no credentials, bad stdin, an exception, or the deadline: all exit 0. Trouble
+  goes to the local log, never to the exit code. The ONE planned exception is the PreToolUse credential guard
+  (CCPLUGIN-6): a deny exits 2 with its reason on stderr, as agent-bus ``store-guard.sh`` does. A parse error in
+  the guard still exits 0.
+* **H-2, never write to stdout.** stdout and stderr are pointed at /dev/null before anything else runs, because
+  hook stdout becomes model context.
+* **H-3, never read a TTY.** stdin is read only if it is not a terminal, with a size cap and a short wait.
+* **H-4, stay inside the 5 s timeout.** A watchdog alarm ends the hook at ``DEADLINE_SECONDS`` (3 s), and it still
+  exits 0. Network work (later tasks) is spooled for a detached sender, never awaited here.
+* **H-5, atomic writes and locking.** See ``fsutil``.
+* **H-6, send nothing private.** The skeleton sends nothing at all. The log records the event name and an error
+  class, never a path, a command, a payload or a message.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import select
+import signal
+import stat
+import sys
+import time
+
+DEADLINE_SECONDS = 3.0
+#: ONE process-wide budget, armed first thing in main(): stdin read + dispatch + final log, inside the 5 s hook
+#: timeout with margin for interpreter start-up (reliability gate F3). A blocking syscall in uninterruptible sleep
+#: (e.g. a hard-mounted NFS home) cannot be bounded in-process.
+PROCESS_BUDGET_SECONDS = 3.5
+MAX_ENV_FILE_BYTES = 64 * 1024
+MAX_STDIN_BYTES = 1024 * 1024
+STDIN_WAIT_SECONDS = 1.0
+_EVENT = re.compile(r"[A-Za-z]{1,32}")
+_SESSION = re.compile(r"[A-Za-z0-9-]{1,64}")
+LOG_NAME = "log"
+MAX_LOG_BYTES = 256 * 1024
+
+
+class _Deadline(BaseException):
+    """Raised by the watchdog; a BaseException so a broad ``except Exception`` in a handler cannot swallow it."""
+
+
+def _silence() -> None:
+    devnull = os.open(os.devnull, os.O_WRONLY)
+    os.dup2(devnull, 1)
+    os.dup2(devnull, 2)
+    os.close(devnull)
+    sys.stdout = open(os.devnull, "w")  # noqa: SIM115 - process-lifetime handle
+    sys.stderr = sys.stdout
+
+
+def read_payload(stream=None, limit: int = MAX_STDIN_BYTES, wait: float = STDIN_WAIT_SECONDS) -> dict:
+    """The hook's JSON payload, or {} when stdin is a TTY, empty, too big, slow, or not a JSON object."""
+    stream = stream if stream is not None else sys.stdin
+    try:
+        fd = stream.fileno()
+        if os.isatty(fd):
+            return {}
+        chunks, total, end = [], 0, time.monotonic() + wait
+        while True:
+            left = end - time.monotonic()
+            if left <= 0:
+                return {}
+            r, _, _ = select.select([fd], [], [], left)
+            if not r:
+                return {}
+            b = os.read(fd, 65536)
+            if not b:
+                break
+            total += len(b)
+            if total > limit:
+                return {}
+            chunks.append(b)
+        d = json.loads(b"".join(chunks) or b"null")
+    except (OSError, ValueError, AttributeError):
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def log(event: str, what: str) -> None:
+    """Append one line to the local log: time, event name, a short code. Never a path, payload or message."""
+    try:
+        from speckeeper.fsutil import data_dir
+        path = os.path.join(data_dir(), LOG_NAME)
+        if os.path.exists(path) and os.path.getsize(path) > MAX_LOG_BYTES:
+            os.replace(path, path + ".1")
+        line = "%s %s %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                               event if _EVENT.fullmatch(event or "") else "?", re.sub(r"[^A-Za-z0-9_.:-]", "", what)[:64])
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(fd, line.encode("ascii", "replace"))
+        finally:
+            os.close(fd)
+    except Exception:  # noqa: BLE001 - logging must never break a hook
+        pass
+
+
+# ---------------------------------------------------------------------------------------- handlers
+def on_session_start(payload: dict, cfg) -> None:
+    """Export ``SPECKEEPER_SESSION_ID`` to the session's Bash commands through ``$CLAUDE_ENV_FILE``.
+
+    Observed on Claude Code 2.1.329: each SessionStart hook gets its OWN env file (``.../sessionstart-hook-<n>.sh``),
+    and the file does NOT exist yet when the hook runs; the hook creates it. So this function:
+
+    * creates the file with ``O_CREAT|O_EXCL|O_NOFOLLOW`` (mode 0600) in its existing parent directory; or, if it
+      already exists (a re-fired SessionStart: resume, compact, fork), appends to it only if it is a regular file
+      owned by this user with a single link, opened ``O_NOFOLLOW`` and checked with ``fstat`` on that descriptor;
+    * is idempotent: nothing is written when the LAST ``export SPECKEEPER_SESSION_ID=`` line already names this
+      session; a fork's new id is appended and, the file being sourced in order, wins;
+    * writes one ``\n``-terminated line in a single write, preceded by a newline if the file does not end in one;
+      a short write (disk full) is truncated back so the sourced file never holds a torn line.
+    Writes nothing when ``CLAUDE_ENV_FILE`` is unset or relative, or the session id is not id-shaped."""
+    envfile = os.environ.get("CLAUDE_ENV_FILE")
+    sid = payload.get("session_id")
+    if not envfile or not os.path.isabs(envfile) or not (isinstance(sid, str) and _SESSION.fullmatch(sid)):
+        return
+    line = ("export SPECKEEPER_SESSION_ID='%s'\n" % sid).encode("ascii")  # id-shaped: no quote can occur
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(envfile, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_EXCL | nofollow, 0o600)
+    except FileExistsError:
+        try:
+            fd = os.open(envfile, os.O_RDWR | os.O_APPEND | nofollow | getattr(os, "O_NONBLOCK", 0))
+        except OSError:
+            return  # a symlink (ELOOP), a directory, or unopenable: declined, not an error
+    except OSError:
+        return  # e.g. the parent directory is missing: nothing to export into
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1:
+            return
+        existing = os.pread(fd, min(st.st_size, MAX_ENV_FILE_BYTES), max(0, st.st_size - MAX_ENV_FILE_BYTES))
+        ours = [ln for ln in existing.split(b"\n") if ln.startswith(b"export SPECKEEPER_SESSION_ID=")]
+        if ours and ours[-1] + b"\n" == line:
+            return
+        buf = (b"\n" if existing and not existing.endswith(b"\n") else b"") + line
+        n = os.write(fd, buf)
+        if n != len(buf):
+            os.ftruncate(fd, st.st_size)  # never leave a torn line in a file Claude Code sources
+    finally:
+        os.close(fd)
+
+
+def _session_of(payload: dict) -> str | None:
+    sid = payload.get("session_id")
+    return sid if isinstance(sid, str) and _SESSION.fullmatch(sid) else None
+
+
+def _context_agent(binding, payload: dict, ctx: str) -> str | None:
+    """The claiming context's agent: a subagent's ``agent_type``; for main (which carries none) the slug the CLI would
+    send, ``$SPECKEEPER_AGENT`` else ``$AGENT_USERNAME``."""
+    if ctx != binding.MAIN:
+        return binding.agent_type_of(payload)
+    a = os.environ.get("SPECKEEPER_AGENT") or os.environ.get("AGENT_USERNAME")
+    return a if binding.is_agent(a) else None
+
+
+def on_post_tool_use(payload: dict, cfg) -> None:
+    """Binder (CCPLUGIN-8): a subagent context seen for the first time adopts a binding waiting for its type, then
+    each CLI intent named by a nonce in this call's output is claimed and bound (see ``binding``)."""
+    from speckeeper import binding
+    from speckeeper.fsutil import data_dir
+    sid = _session_of(payload)
+    if sid is None:
+        return
+    d = data_dir()
+    store = binding.Bindings(d, sid)
+    ctx = binding.context_of(payload)
+    ctype = _context_agent(binding, payload, ctx)
+    if ctx != binding.MAIN:
+        store.adopt(ctx, ctype)  # only acts at this context's first sighting (normally SubagentStart got it)
+    for n in binding.find_nonces(payload):
+        rec = binding.claim_intent(d, n, sid)  # another session's intent is left pending, never consumed here
+        if rec is None or rec.get("session") not in (None, sid):
+            continue
+        # claim time, not the intent's own "at": a forged or stale value must not reorder the adoption queue
+        store.apply(ctx, rec, context_agent=ctype)
+        binding.done_intent(rec.get("_claimed"))  # only now: a hook killed before this leaves it to recover
+
+
+def on_subagent_start(payload: dict, cfg) -> None:
+    """A new subagent is seen: it may adopt the single binding waiting for its type (CCPLUGIN-8)."""
+    from speckeeper import binding
+    from speckeeper.fsutil import data_dir
+    sid = _session_of(payload)
+    if sid is not None:
+        binding.Bindings(data_dir(), sid).adopt(binding.context_of(payload), binding.agent_type_of(payload))
+
+
+def on_stop(payload: dict, cfg) -> None:
+    """Stop: sweep this session's intents unclaimed for ``STOP_ORPHAN_AFTER_SECONDS`` (subagents may still be
+    running). SessionEnd: the short sweep, and close bindings no worker adopted (CCPLUGIN-8)."""
+    from speckeeper import binding
+    from speckeeper.fsutil import data_dir
+    sid = _session_of(payload)
+    if sid is None:
+        return
+    store = binding.Bindings(data_dir(), sid)
+    end = payload.get("hook_event_name") == "SessionEnd"
+    binding.recover_claimed(data_dir(), store)
+    binding.sweep_orphans(data_dir(), store,
+                          older_than=binding.ORPHAN_AFTER_SECONDS if end else binding.STOP_ORPHAN_AFTER_SECONDS)
+    if end:
+        store.close_unadopted()
+
+
+def on_session_start_all(payload: dict, cfg) -> None:
+    """SessionStart: export the session id, then honour ``SPECKEEPER_TASK`` (a headless run's explicit binding), once:
+    a re-fired SessionStart (resume, compact) never reopens it."""
+    on_session_start(payload, cfg)
+    task = os.environ.get("SPECKEEPER_TASK")
+    sid = _session_of(payload)
+    if task and sid:
+        from speckeeper import binding
+        from speckeeper.fsutil import data_dir
+        if binding.is_id(task):
+            store = binding.Bindings(data_dir(), sid)
+            # the durable per-context counter survives trimming, unlike the binding list
+            if not store.counts().get(f"{binding.MAIN}|{task}") and not any(
+                    b["context"] == binding.MAIN and b["task"] == task for b in store.all()):
+                store.apply(binding.MAIN, {"event": "bound", "task": task}, source="explicit")
+
+
+HANDLERS = {"SessionStart": on_session_start_all, "PostToolUse": on_post_tool_use,
+            "PostToolUseFailure": on_post_tool_use, "SubagentStart": on_subagent_start, "Stop": on_stop,
+            "SessionEnd": on_stop}
+
+
+def run(event: str, payload: dict, deadline: float = DEADLINE_SECONDS) -> None:
+    """Dispatch one hook event under the watchdog. Never raises. ``deadline`` bounds this dispatch; ``main`` passes
+    what is left of the process budget."""
+    from speckeeper.config import load_config
+
+    def _alarm(signum, frame):
+        raise _Deadline()
+
+    old = signal.signal(signal.SIGALRM, _alarm)
+    signal.setitimer(signal.ITIMER_REAL, max(0.01, deadline))
+    try:
+        cfg = load_config(os.environ.get("CLAUDE_PROJECT_DIR"),
+                          payload.get("cwd") if isinstance(payload.get("cwd"), str) else None)
+        if cfg is None:
+            return  # not opted in: silent no-op
+        handler = HANDLERS.get(event)
+        if handler is not None:
+            handler(payload, cfg)
+    except _Deadline:
+        log(event, "deadline")
+    except Exception as e:  # noqa: BLE001 - H-1: nothing escapes
+        log(event, "error:" + type(e).__name__)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
+
+
+def _plugin_data_path() -> str:
+    """``fsutil.data_dir()``'s location without creating or chmod-ing it."""
+    base = os.environ.get("CLAUDE_PLUGIN_DATA")
+    if base and os.path.isabs(base):
+        return base
+    state = os.environ.get("XDG_STATE_HOME")
+    if not state or not os.path.isabs(state):
+        state = os.path.join(os.path.expanduser("~"), ".local", "state")
+    return os.path.join(state, "speckeeper")
+
+
+def guard_reason(payload: dict, deadline: float = DEADLINE_SECONDS) -> str | None:
+    """PreToolUse credential guard (CCPLUGIN-6): the reason to deny, or None to allow. Runs under the same watchdog
+    as ``run``; a deadline, an exception or a project that is not opted in all allow. Never raises."""
+    def _alarm(signum, frame):
+        raise _Deadline()
+
+    old = signal.signal(signal.SIGALRM, _alarm)
+    signal.setitimer(signal.ITIMER_REAL, max(0.01, deadline))
+    try:
+        from speckeeper.config import load_config
+        if load_config(os.environ.get("CLAUDE_PROJECT_DIR"),
+                       payload.get("cwd") if isinstance(payload.get("cwd"), str) else None) is None:
+            return None  # not opted in: nothing else is imported, so the call costs no network-stack import
+        from speckeeper import guard, paths
+        found: list[str] = []
+        # Each source on its own: one that cannot be resolved drops only its own path, never the whole guard, and
+        # nothing here creates a file or directory (reliability gate, CCPLUGIN-6).
+        for source in (lambda: guard.guarded_paths(paths.token_dir_path(), "", ""),
+                       lambda: guard.guarded_paths(_plugin_data_path(), "", ""),
+                       lambda: guard.guarded_paths("", paths.default_credentials_file(), ""),
+                       lambda: guard.guarded_paths("", paths.trusted_credentials_file(), ""),
+                       lambda: guard.guarded_paths("", "", paths.default_approvals_file())):
+            try:
+                found += source()
+            except Exception:  # noqa: BLE001
+                continue
+        return guard.check(payload, found)
+    except BaseException:  # noqa: BLE001 - fail open, including the watchdog
+        return None
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
+
+
+def main(argv: list[str]) -> int:
+    """Always 0, with ONE exception: a PreToolUse guard deny exits 2 with its reason on the ORIGINAL stderr, as
+    agent-bus store-guard.sh does (Claude Code blocks the call and shows the reason to the model)."""
+    start = time.monotonic()
+    err_fd = None
+    try:
+        try:
+            # the ORIGINAL stderr, for the one guard deny, at fd >= 3 so _silence() can never overwrite it (fd 1 may be
+            # closed at start-up); if fd 2 itself is closed there is simply no reason to write
+            import fcntl
+            err_fd = fcntl.fcntl(2, fcntl.F_DUPFD_CLOEXEC, 3)
+        except OSError:
+            err_fd = None
+        _silence()
+        event = argv[0] if argv and _EVENT.fullmatch(argv[0]) else ""
+        payload = read_payload(wait=min(STDIN_WAIT_SECONDS, PROCESS_BUDGET_SECONDS / 3))
+        if event:
+            left = PROCESS_BUDGET_SECONDS - (time.monotonic() - start)
+            if left > 0.05 and event == "PreToolUse":
+                reason = guard_reason(payload, deadline=min(DEADLINE_SECONDS, left))
+                if reason:
+                    if err_fd is not None:
+                        os.write(err_fd, reason.encode("utf-8", "replace") + b"\n")
+                    return 2
+            elif left > 0.05:
+                run(event, payload, deadline=min(DEADLINE_SECONDS, left))
+    except BaseException:  # noqa: BLE001 - H-1: exit 0 on every path, including KeyboardInterrupt
+        pass
+    finally:
+        if err_fd is not None:
+            try:
+                os.close(err_fd)
+            except OSError:
+                pass
+    return 0

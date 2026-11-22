@@ -1,0 +1,7 @@
+{
+  "events": [
+    "stdin-SessionStart-startup.json",
+    "stdin-UserPromptSubmit.json",
+    "stdin-PreToolUse-Bash.json"
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "name": "spec-server",
+  "description": "Claude Code plugins for the Spec Server task backlog.",
+  "owner": {
+    "name": "spec-server"
+  },
+  "plugins": [
+    {
+      "name": "spec-keeper",
+      "description": "Drive Spec Server task interactions from Claude Code and report per-task agent metrics. Silent in projects without .claude/speckeeper.json.",
+      "version": "0.1.0",
+      "source": "./plugins/spec-keeper",
+      "category": "development"
+    }
+  ]
+}
