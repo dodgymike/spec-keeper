@@ -1,5 +1,5 @@
 {
-  "description": "spec-keeper: export the session id at session start, bind this session or subagent to the task a speckeeper command named, and deny tool calls that name the plugin's token cache, credentials file or approved-origins file (best effort). Silent, and writes nothing, in projects without .claude/speckeeper.json.",
+  "description": "spec-keeper: export the session id at session start, bind this session or subagent to the task a speckeeper command named, and deny tool calls that name the plugin's token cache, credentials file or approved-origins file (best effort, in EVERY project). Apart from that guard, silent and writes nothing in projects without .claude/speckeeper.json.",
   "hooks": {
     "SessionStart": [
       {

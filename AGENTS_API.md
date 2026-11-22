@@ -637,7 +637,9 @@ the same order, plus a 0600 `~/.config/speckeeper/credentials.json`, and caches 
 (including the local `http://localhost:8080` stack) must be added by you to `~/.config/speckeeper/origins.json`.
 It also refuses to send the password to a Cognito region or app client that came from the environment (or from a
 credentials file the environment named) unless that file pins the same value, because a repository can set both the
-API base and the session environment. See
+API base and the session environment. Its `PreToolUse` credential guard, which denies a tool call naming the token
+cache, the credentials file or the approved-origins file (exit 2), runs in **every** project, opted in or not
+(2cf2a6f2); every other hook stays opt-in. See
 `plugins/spec-keeper/README.md` → "`auth.py` and the credential guard". Its task verbs (`speckeeper claim-next`,
 `renew`, `complete`, `release`, `block`, `note`, `bind`, `reserve`, `lock acquire|renew|release`; CCPLUGIN-7)
 always send `agent`, send and print an `Idempotency-Key` on `claim-next` and `reserve` (exit 7 means "may have been
