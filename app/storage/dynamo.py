@@ -2655,6 +2655,7 @@ class DynamoBackend:
             new["updated_at"] = now.isoformat()
             if add:
                 SM.require_joinable(skey, target.get("state"), target.get("kind"))
+                SM.require_trackable_task(item["public_id"])
                 new[EPIC_SPRINTS_ATTR] = current | {skey}
                 tail = self._sprint_join_actions(slug, pid, target, item["public_id"], now,
                                                  entity_type=SM.ENTITY_EPIC)

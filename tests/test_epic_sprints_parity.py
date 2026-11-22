@@ -278,6 +278,68 @@ def test_dynamo_transient_conflict_on_the_sprint_item_is_retried(app, project, p
     _assert_pointers(app, out)
 
 
+@pytest.mark.postgres_only
+def test_postgres_create_keeps_every_sprint_locked_with_backlog_in_the_list(app, project):
+    """reviewer P1: ``sprints: ["S1", "backlog"]`` must not let the backlog's
+    own commit release S1's FOR SHARE before the epic insert commits."""
+    import sqlalchemy as sa
+
+    from app.extensions import db
+    _plan(app, "S1")
+    mover = type(app.storage)()
+    real = mover._join_sprint_row
+    probes = []
+
+    def probe(project, slug, ref, **kw):
+        row = real(project, slug, ref, **kw)
+        if ref == "backlog":
+            eng = sa.create_engine(db.engine.url)
+            try:
+                with eng.connect() as other:
+                    other.execute(sa.text("SET lock_timeout = '300ms'"))
+                    try:
+                        other.execute(sa.text(
+                            "SELECT 1 FROM sprints WHERE key = 'S1' FOR UPDATE"))
+                        probes.append("free")
+                    except sa.exc.OperationalError:
+                        probes.append("held")
+            finally:
+                eng.dispose()
+        return row
+    mover._join_sprint_row = probe
+    with app.app_context():
+        e = mover.create_epic(SLUG, {"key": "E1", "title": "e", "sprints": ["S1", "backlog"]})
+    assert e.sprints == ["S1", "backlog"] and probes == ["held"]
+
+
+def test_another_projects_sprint_is_404(app, client, project):
+    """security P3: by key or public_id, on add, remove and create."""
+    _plan(app, "S1")
+    _epic(app)
+    assert client.post("/api/v1/projects", json={"slug": "other", "name": "o"}).status_code == 201
+    _call(app, "create_milestone", "other", {"key": "MB", "title": "MB"})
+    b = _call(app, "create_sprint", "other", {
+        "key": "SB", "name": "SB", "start_date": "2027-01-04", "end_date": "2027-01-15",
+        "milestone": "MB"})
+    for ref in ("SB", b.public_id):
+        with pytest.raises(NotFound):
+            _call(app, "add_epic_sprint", SLUG, "E1", ref)
+        with pytest.raises(NotFound):
+            _call(app, "remove_epic_sprint", SLUG, "E1", ref)
+        with pytest.raises(NotFound):
+            _epic(app, "E2", sprints=[ref])
+    assert _call(app, "get_epic", SLUG, "E1").sprints == []
+
+
+@pytest.mark.parametrize("bad", ["S1%23X", "a%23b", "x" * 65, "%20"])
+def test_malformed_sprint_in_the_path_is_4xx(app, client, project, bad):
+    _plan(app, "S1")
+    _epic(app, sprints=["S1"])
+    r = client.delete(f"{API}/epics/E1/sprints/{bad}")
+    assert 400 <= r.status_code < 500
+    assert _call(app, "get_epic", SLUG, "E1").sprints == ["S1"]
+
+
 def test_http_add_remove(app, client, project):
     _plan(app, "S1")
     assert client.post(f"{API}/epics", json={"key": "E1", "title": "e",

@@ -107,11 +107,11 @@ def left_reason_for(to_key) -> str:
 
 
 def require_trackable_task(pubid) -> None:
-    """Membership keys need a canonical uuid task id. Postgres ids always are;
-    a DynamoDB task imported before STATUSLOG-5 may not be."""
+    """Membership keys need a canonical uuid task/epic id. Postgres ids always
+    are; a DynamoDB item imported before STATUSLOG-5 may not be."""
     from .status_clock import is_trackable
     if not is_trackable(pubid):
-        raise InvalidInput("This task's id predates sprint tracking; it cannot be "
+        raise InvalidInput("This item's id predates sprint tracking; it cannot be "
                            "put in a sprint. Re-create it.")
 
 

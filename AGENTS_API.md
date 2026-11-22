@@ -1571,7 +1571,7 @@ curl -s -X DELETE "$API/epics/RULEPERF/sprints/S12" -H "$AUTH"           # 200, 
 - `POST .../epics/{key}/sprints` takes `{"sprint": "<key, public_id or backlog>"}`. Already a member: **200**, nothing
   written, never refused (whatever the sprint's state). Otherwise only a `planned` or `active` sprint (or the backlog)
   can be joined: **409** `{"code": "sprint_not_open"}`. Unknown epic or sprint: **404**; a null or malformed sprint:
-  **422**.
+  **422** (checked first, before the epic is looked up).
 - `DELETE .../epics/{key}/sprints/{sprint}`: not a member: **200**, nothing written. Leaving is always allowed and
   appends one closed interval (`removed`) to the epic's sprint history, atomically with the change.
 - `POST /epics` may carry `"sprints": [...]` (at most 20; the same open rule, 404 and 409; duplicates collapse).

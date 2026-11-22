@@ -1443,8 +1443,15 @@ class PostgresBackend:
         # SPRINT-6: the initial sprints, each FOR SHARE until commit (after the
         # duplicate-key and client checks; their errors win).
         joined = []
-        for ref in SM.parse_ref_list(data.pop("sprints", None)):
-            row = self._join_sprint_row(project, slug, ref)
+        refs = SM.parse_ref_list(data.pop("sprints", None))
+        if any(SM.wants_backlog(r) for r in refs):
+            # Its own short transaction: BEFORE any FOR SHARE below, or its
+            # commit would release the locks of sprints already checked
+            # (reviewer P1, SPRINT-6).
+            self.ensure_backlog_sprint(slug)
+            project = self._project_after_join(slug, SP.BACKLOG_KEY)
+        for ref in refs:
+            row = self._join_sprint_row(project, slug, ref, ensure=False)
             SM.require_joinable(row.key, row.state, row.kind)
             if row.id not in {r.id for r in joined}:
                 joined.append(row)
@@ -1487,6 +1494,8 @@ class PostgresBackend:
         epic_id = self._epic(project.id, key).id
         ref = SM.require_ref(sprint_ref)
         row = self._join_sprint_row(project, slug, ref)
+        if SM.wants_backlog(ref):
+            project = self._project_after_join(slug, ref)
         epic = self._lock_epic(epic_id, key)
         present = db.session.execute(
             sa.select(EpicSprint.epic_id).where(EpicSprint.epic_id == epic.id,
@@ -1757,14 +1766,16 @@ class PostgresBackend:
 
     # ----- tasks: sprint membership (SPRINT-5) -------------------------- #
     # Shared rules: app/storage/sprint_membership.py.
-    def _join_sprint_row(self, project: Project, slug: str, ref: str) -> Sprint:
+    def _join_sprint_row(self, project: Project, slug: str, ref: str, *,
+                         ensure: bool = True) -> Sprint:
         """The sprint ``ref`` names, locked FOR SHARE until the caller commits
         (a cancel/close takes FOR UPDATE, so it waits for this transaction and
         this one sees its committed state). ``backlog`` creates the backlog
         sprint on first use in its OWN short transaction (idempotent): callers
         must therefore take no lock and write nothing before this call, and
-        re-read the project afterwards (``_project_after_join``)."""
-        if SM.wants_backlog(ref):
+        re-read the project afterwards (``_project_after_join``).
+        ``ensure=False``: the caller already ensured it (never commits)."""
+        if ensure and SM.wants_backlog(ref):
             self.ensure_backlog_sprint(slug)
         conds = [Sprint.key == ref] if MS.key_ok(ref) else []
         if MS.public_id_ok(ref):
