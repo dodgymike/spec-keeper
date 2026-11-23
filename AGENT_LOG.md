@@ -12819,6 +12819,40 @@ preflight required it; merge, not rebase). Code only: not merged, not deployed. 
   cap): **4605 passed, 375 skipped, 0 failed** (29m57s). Process note: the preflight cannot pass mid-merge (HEAD is
   still the pre-merge commit), so the merge commit was gated on `MERGE_HEAD == main` + `scripts/redaction_guard.sh`,
   and the full preflight then passed on `7327306`.
+## 2026-11-22 — decisions lane: 45429d8a agent runs are deleted with their project (feature-runner)
+
+- **Human decision 2026-11-21** (noted on the task): agent-run telemetry is deleted with its project, never blocks the
+  delete, no billing gate (no priced value is stored on a run; cost is computed at read time).
+- **Branch** `agent/45429d8a-runs-deleted-with-project`, worktree `/mnt/sdb4/claude-tmp/worktrees/dl-45429d8a`, base
+  `main` @ `277d295` (built on `09d3ee4`: TELEM-2 `255350f`, TELEM-3 `d0e4bf4`, delete fence `09d3ee4`; main then
+  fast-forwarded to `109f344` (ACCESS-8/10, SPRINT-1), which touches none of the logic files). One commit.
+- **Change.** DynamoDB `agent_run_scope` is one consistent META read, 404 when the project is gone or carries the
+  f59957e9 `deleting` marker (reaper uses it too). The run CREATE transaction carries a META `ConditionCheck` pinned to
+  the scope's `public_id` (reviewer + data-reviewer P1: a stale scope, e.g. a batch, could create or clobber a run in a
+  project re-created on the slug); its CCF maps to the project 404 in `_run_txn`. The steady-state open post stays a
+  plain UpdateItem (requires its item and `project_public_id`), documented in the fence's exception list. Postgres
+  `agent_run_scope` returns `(slug, id)`; FK 23503 on the run insert is the same `Project '<slug>' not found.`, any
+  other IntegrityError a 500 without driver text. `flask reap-agent-runs` reports a deleted or being-deleted project
+  as skipped, not failed.
+- **Gates** (run concurrently, two rounds): reviewer CHANGES-REQUESTED (P1 stale scope) -> APPROVE on the final edit;
+  data-reviewer CHANGES-REQUESTED (same P1, plus P2s) -> APPROVE; security APPROVE (P2s) -> APPROVE on the final edit;
+  reliability-reviewer APPROVE (P3s) -> APPROVE on the final edit. ui-reviewer not needed: no UI change.
+- **Tests** (own Postgres `dl-pg` 127.0.0.1:55461 + DynamoDB Local `-inMemory -sharedDb` 127.0.0.1:8461, per-run
+  `TEST_DATABASE_URL`, `/tmp` exec tmpfs, `.git` read-only, `--rm`, TEST_BACKENDS=postgres,dynamodb): narrow
+  test_agent_runs + test_delete_project_fence + test_run_pricing 161 passed / 17 skipped. Mutations: dropping the
+  scope fence fails 3 fence tests on DynamoDB; dropping the META public_id pin fails
+  `test_run_write_with_a_stale_project_scope_is_404[dynamodb-True]`. Full suite on the `09d3ee4` base: **4076 passed, 364 skipped, 0 failed** (1:09:32, both backends); on
+  the final `109f344` base: in the AGENT_LOG addendum commit that follows.
+- **Consumer surface.** `AGENTS_API.md` → existing paragraph "`DELETE /projects/{slug}` removes the project and
+  everything it owns": added "agent runs (telemetry)" to the removed list and the agent-run write to the 404 list (with
+  the mid-batch per-run 404 rule); the existing c3cd9384 audit paragraph: "Agent runs do not count ... no billing
+  check"; section "Report agent-run telemetry (agent-run v1)": bullet "**Runs are deleted with their project, on both
+  backends** (45429d8a) ...". `README.md` → existing bullet "Agent-run reaper and model prices (TELEM-3)": "A project
+  deleted (or being deleted) mid-sweep is printed as `<slug>: skipped (project deleted or being deleted)`".
+  `DECISIONS.md` entry "45429d8a — agent runs are deleted with their project".
+- **Follow-ups filed:** 86654e60 (nested guard retry vs deadline), 271a5233 (tests: mid-sweep reaper NotFound,
+  re-created-slug leftovers, batch 404 in OpenAPI), e2262478 (stop a batch after project-gone; delete-outcome alarm).
+- Not merged, not deployed. No reservation taken (no migration).
 
 ## 2026-11-22 — feature-runner (SPRINT lane): re-chain SPRINT-2/3 migrations onto main's head `o15modelprices`
 
@@ -13143,3 +13177,17 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
 
 **Branch.** `deploy/wave-24-09d3ee4`, worktree `/mnt/sdb4/claude-tmp/worktrees/deploy-w24_wt`, base `main` @
 `09d3ee4`.
+
+### 2026-11-22 addendum — 45429d8a resumed after the machine reboot (feature-runner)
+
+- The previous runner's gate verdicts (all four APPROVE on `57c9fd6`) are recorded above; its full-suite run on the final
+  base never completed (cut off by the reboot at ~37%).
+- `main` @ `aa41d3a` (SPRINT-2 milestones + SPRINT-3 sprints) merged in (merge `cb8ffb8`, automatic, no conflicts;
+  `main` touched `app/storage/dynamo.py`, `postgres.py`, `models.py` in disjoint hunks). Merge re-gated: **reviewer
+  APPROVE** (feature diff vs main byte-identical to `109f344..57c9fd6`, no semantic interaction) and **data-reviewer
+  APPROVE** (no duplicate defs, seam helpers untouched, MILESTONE#/SPRINT#/SPACTIVE swept by the partition delete,
+  Postgres CASCADE for milestones/sprints/agent_runs, single alembic head `p12sprints`). security and
+  reliability-reviewer not re-run for the merge: it brings in no change to this feature's code (byte-identical delta)
+  and both approved the feature itself.
+- **Full suite on the merge** (both backends, own Postgres 127.0.0.1:55471 db `specserver_test_dlr_t1_*`, DynamoDB Local
+  `-inMemory -sharedDb` 127.0.0.1:8471, `-x`): **4436 passed, 374 skipped, 0 failed** (46:26).
