@@ -178,6 +178,10 @@ Runbook, one line per alarm (each alarm's description carries the same text):
   billing summary returned 404. Fix the billing route's scope.
 - **`spec-server-dev-client-history-unknown`**: a client read found no client-attach marker and showed no history.
   Run `scripts/backfill_client_markers.py` (dry run, then `--apply`).
+- **`spec-server-dev-client-audit-refused`** (highest priority; email only, to the shared cost-alerts inbox; there is
+  no pager): `client audit Put refused (entry <id>)` or `rate audit Put refused (entry <id>)`. A portal-settings or
+  rate write was not saved because its audit row was refused. Look the entry up before anyone retries; never disable
+  this alarm. The `rate` line is already on `main`; the `client` line ships with PORTAL-3.
 
 Until `agent/portal-3-billing` (PORTAL-2/3) merges, nothing on `main` emits the scope-bypass, billing-denied or
 history-unknown lines, so those three alarms watch lines that never appear (only `client_confined` is live). **When it

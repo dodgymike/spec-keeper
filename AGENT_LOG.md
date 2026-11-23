@@ -13305,3 +13305,40 @@ in an object (reviewer P3), the phrase at INFO, in a traceback, in another field
 gains one runbook line per new alarm, the `client_scope_bypass` apply target, a note that these three alarms watch
 lines nothing on `main` emits until PORTAL-2/3 merges (security P3-4), and the step to re-run test-metric-filter when
 `agent/portal-3-billing` merges (reviewer P3).
+
+## 2026-11-23 — aws-infra (`infra/client-alarms-v2`, commit 3 of 3): audit Put refused alarm, client and rate (ccc4bf34)
+
+**Change.** `infra/terraform/client_alarms.tf` gains two anchored-regex filters, `client_audit_refused` and
+`rate_audit_refused`, on the ERROR lines `client audit Put refused` and `rate audit Put refused` from
+app/storage/dynamo.py (portal-settings write at line 1617 and rate write at line 7739, both at `81e8a7b`; the rate
+line is already on `main`). Both feed one metric, `AuditPutRefused`, behind one alarm, `audit_refused`. Moved out of
+ae2e0b02 into its own task (reviewer P2) and widened to the rate line (security P2-3). Wording (security P2-2): "highest
+priority, email only, shared cost-alerts inbox"; there is no pager.
+test-metric-filter: each pattern matches its own genuine line only, never the other line, the WARNING form, a
+traceback, or the phrase mid-line.
+
+**Consumer surface.** The `infra/README.md` sub-section "Client group rollout and the client alarms" gains the
+audit-refused runbook line.
+
+**Read-only plan of the branch tip** (commits 1 to 3; `-lock=false -detailed-exitcode`, against a zip whose SHA-256
+equals the deployed `CodeSha256`): exit 2, `15 to add, 2 to change, 0 to destroy`.
+- New (13):
+  - `aws_cloudwatch_log_metric_filter.client_alarms` (8 filters): `confined`, `unscoped_read`, `storage_denied`,
+    `scope_unused`, `billing_inputs`, `history_unknown`, `client_audit_refused`, `rate_audit_refused`.
+  - `aws_cloudwatch_metric_alarm.client_alarms` (4 alarms): `confined`, `billing_denied`, `history_unknown`,
+    `audit_refused`.
+  - `aws_cloudwatch_metric_alarm.client_scope_bypass`.
+- Known excluded (4), all untouched:
+  - `aws_cognito_user_group.agents` + create;
+  - `aws_cognito_user_group.clients` + create (apply it only after the alarms and the pre-check);
+  - `aws_lambda_function.app` (the cosmetic `filename` path only);
+  - `aws_scheduler_schedule.reaper` `DISABLED -> ENABLED` (open decision).
+
+**Cost.** About $0.60/month: 4 single-metric alarms plus one 2-metric math alarm, at about $0.10 per alarm metric.
+Filters are free.
+
+**Credential deviation (previously authorised, see 2026-08-15):** there is no `spec-server-infra` profile on this
+box. Ambient default credentials were checked against `$AWS_ACCOUNT_ID` in `.env` and used read-only:
+`plan -lock=false`, `test-metric-filter`, `get-metric-data`, `get-function`.
+
+**Gates for v2:** reviewer and security re-verification PENDING (run by the orchestrator).

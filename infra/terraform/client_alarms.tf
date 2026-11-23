@@ -37,6 +37,14 @@
 #                        A client read found no client-attach marker and showed
 #                        no history (scripts/backfill_client_markers.py).
 #
+#   audit_refused        app/storage/dynamo.py, ERROR, plain text, two emitters:
+#     (ccc4bf34)           client audit Put refused (entry <id>): never retried
+#                          rate audit Put refused (entry <id>): never retried
+#                        The audit-row Put, the LAST action of the portal-settings
+#                        (client) or rate write TransactWriteItems, was cancelled by
+#                        its condition: the write was NOT saved (503). Audit
+#                        integrity is in question. Highest priority; email only.
+#
 # Not alarmed: `client_write_exhausted` (WARNING; a 503 the client may retry).
 # The scope_bypass/billing_denied/history_unknown emitters are on
 # agent/portal-3-billing (81e8a7b), not yet on main: until that merges, those
@@ -108,6 +116,17 @@ locals {
         "No figures were returned.",
       ]
     }
+    audit_refused = {
+      metric = "AuditPutRefused"
+      description = [
+        "HIGHEST PRIORITY (email only, shared cost-alerts inbox): a client portal-settings or rate write was",
+        "cancelled because its audit-row Put was refused (ERROR line 'client audit Put refused' or 'rate",
+        "audit Put refused', app/storage/dynamo.py). The write was NOT saved and the caller got a 503; an",
+        "audit entry was refused by its condition, which should never happen. Runbook: filter the API log",
+        "group on 'audit Put refused' for the entry id, look the entry up in the data table, and check for",
+        "a duplicate audit id or a concurrent writer before anyone retries. Do not disable this alarm.",
+      ]
+    }
     history_unknown = {
       metric = "ClientHistoryUnknown"
       description = [
@@ -146,6 +165,14 @@ locals {
     billing_inputs = {
       metric  = "ClientBillingDenied"
       pattern = "${local.client_json_error}client_[a-z_]+.,.read.:.client_billing_inputs.[,}]%"
+    }
+    client_audit_refused = {
+      metric  = "AuditPutRefused"
+      pattern = "%^\\[ERROR\\]\\t\\S+\\t\\S+\\tclient audit Put refused %"
+    }
+    rate_audit_refused = {
+      metric  = "AuditPutRefused"
+      pattern = "%^\\[ERROR\\]\\t\\S+\\t\\S+\\trate audit Put refused %"
     }
     history_unknown = {
       metric  = "ClientHistoryUnknown"
