@@ -13478,3 +13478,39 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
   and both approved the feature itself.
 - **Full suite on the merge** (both backends, own Postgres 127.0.0.1:55471 db `specserver_test_dlr_t1_*`, DynamoDB Local
   `-inMemory -sharedDb` 127.0.0.1:8471, `-x`): **4436 passed, 374 skipped, 0 failed** (46:26).
+
+## 2026-11-23 — feature-runner (SPRINT lane): SPRINT-9 sprint close and carry-over (task 1d02d939-01d2-43e6-a9e8-5d26821171ca)
+
+- **Branch** `agent/sprint-9-close-1d02d939`, worktree `/mnt/sdb4/claude-tmp/worktrees/sprint-9`, stacked on SPRINT-8
+  (`e2eb319`). Commits: `bc05f32` (feature), `8379606` (gate fixes, round 1), `b08cb91` (round 2), plus merges of
+  `main` (`81fe947`, `9cd5ff9`, `329593e` at `a2c34ed`). Merged, never rebased. Code only. No migration and nothing
+  reserved (`carry_over_to`, `closed_at` and the `carried_over`/`sprint_cancelled` left reasons already existed).
+- **Surface.** `POST /sprints/{key}/close` (new) and `POST /sprints/{key}/cancel` (now sweeps), optional body
+  `{"carry_over_to": "<key|public_id|backlog>"}`; response = SprintOut fields + `carried`, `stayed_done`,
+  `stayed_excluded`, `complete`; 200 done, 202 out of time (re-send). Codes: 422 `carry_over_target_required` (with
+  `state` when a target-less start already committed), 422 `carry_over_target_invalid`, 409 `sprint_not_active`,
+  `close_in_progress` (with `carry_over_to`), `sprint_not_open` (target). Storage `close_sprint`/`cancel_sprint` ->
+  `sprint_close.CloseResult`; shared decisions in `app/storage/sprint_close.py` (`run`, `_decide`), ops `_PgSweep` /
+  `_DynSweep`. Chunks of 10 tasks per transaction (DynamoDB also byte-bounded, at most 83 items), 8 s per request.
+  DynamoDB deletes `SPACTIVE` in the transaction that sets `closed`. Postgres: swept sprint FOR NO KEY UPDATE (also
+  `_sprint_row(for_update=True)` for every caller), target FOR SHARE, tasks by id, epics, then the change counter;
+  `SET LOCAL lock_timeout 5s`; 40P01/40001/55P03 -> 503 on the sweep and on every sprint join (task create/PATCH,
+  epic create with sprints).
+- **Implementer/test-engineer/documentation roles done by this feature-runner** (the four gates ran as separate agents).
+- **Gates.** Round 1 on `bc05f32`: security APPROVE (P3s); reviewer CHANGES-REQUESTED (P1: a Postgres resume with a
+  dead recorded target and nothing unfinished looped to 503); data-reviewer CHANGES-REQUESTED (P1: last-chunk budget
+  gave 202 on Postgres, 200 on DynamoDB; P2: 4 MB txn bound, 100-item test, "nothing written" 422); reliability
+  CHANGES-REQUESTED (P1: 15 s budget = Lambda timeout; P2: injected cancellation hit the META guard; no
+  lock_timeout; stateful 422; non-transient rejections). Round 2 on `8379606`: reviewer, security, reliability
+  APPROVE; data-reviewer CHANGES-REQUESTED (P1, introduced by the round-1 lock_timeout: epic create with sprints
+  escaped 55P03 as a 500). Round 3 on `b08cb91`: **all four APPROVE**.
+- **Deferred (to file):** BotoCoreError mid-sweep -> 500 not 503; Lambda Duration/Errors alarms and a
+  `sprint_close_incomplete` log metric; the first `_members()` read outside the time budget; SPRINT-15 acceptance:
+  reconcile pointer drift so the close sweep sees pointer-less members; an epic-create-with-backlog test case.
+- **Consumer surface.** `AGENTS_API.md` → pre-existing "Sprints — versioned, one active per project" subsection: new
+  paragraph "**Close a sprint, with carry-over (SPRINT-9).**" plus edited bullets (states, the start bullet, body
+  rules, string codes, history `left_reason`). `DECISIONS.md`: "SPRINT-9: how a sprint close behaves beyond the
+  design doc".
+- **Tests.** `tests/test_sprint_close_api.py` (new, both backends) and `tests/test_sprints_api.py::
+  test_close_and_cancel_permissions`; narrow sprint suites on `b08cb91`: 342 passed, 23 skipped. Full suite: task
+  completion note.
