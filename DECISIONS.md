@@ -6083,3 +6083,19 @@ placement (moved here from SPRINT-12). Shared rules: `app/storage/sprint_port.py
   pattern stays forbidden, because it is forgeable by an object at the end of a text line.
 - **Rejected.** One alternation regex per metric would fill all 5 slots and block every later alarm on the group.
   App-emitted EMF needs an app change and has its own raw-stdout surface.
+
+## 2026-11-23 — DynamoDB epic open-work markers (a0611675, 0c2f2109)
+
+- **Decision.** On DynamoDB, "does epic E have open work" is read from one base-table marker item per task with an
+  epic, `EPTASK#<sha256(epic key)>#<o|c>#<task pubid>`, moved in the same transaction as the task write; the read is
+  one strong descending `Limit 1` query (`o` sorts after `c`). Option (a) of the previous runner, chosen by the
+  coordinator. Postgres keeps its indexed EXISTS pair.
+- **The epic segment is a hash**, not the escaped key: epic keys are unbounded free text, and an escaped key could push
+  the sort key past DynamoDB's 1024 bytes where `EPIC#<key>` still fits (data/reliability P1, a parity break). The
+  marker keeps the key itself in an attribute.
+- **Readiness is a per-project META flag** (`eptask_ready`), set at create and by `scripts/reconcile_epic_markers.py`,
+  never cleared by code. Until set, the old subtree read runs capped (2 pages / 1 s); over the cap the advisory says
+  nothing (0c2f2109). Rollback safety is a runbook step (reconcile after any rollback past this change), not code.
+- **Rejected.** An open-task counter on the epic item (one hot item per epic, contended by every task write in it, and
+  a counter cannot be reconciled item by item); a sparse GSI (eventually consistent, so unusable for a pre-write check,
+  and needs Terraform).

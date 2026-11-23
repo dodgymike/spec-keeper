@@ -14501,3 +14501,60 @@ Nothing applied.
   hours_hundredths / 100`), and epic rows and `totals` carry the integer sum of the task rows' `hours_hundredths`.
   Read `hours_hundredths` rather than re-summing or formatting the float `hours` (kept for compatibility)".
 - Nothing reserved. No DECISIONS.md entry (no decision made).
+
+## 2026-11-23 — feature-runner: constant-cost epic open-work check on DynamoDB (tasks a0611675 + 0c2f2109)
+
+- **Tasks:** `a0611675-3c0c-473b-b0f2-2d781cbc1634` (P2, SPRINT, blocker of SPRINT-14) and
+  `0c2f2109-0846-44b2-b097-9bb64a5fb5d8` (P2, SPRINT), done as one change as the coordinator instructed. spec-keeper
+  moved both todo → in_progress (v2, owner feature-runner). Branch `agent/sprint-final-epic-open-a0611675`, worktree
+  `/mnt/sdb4/claude-tmp/worktrees/sprint-final`, base `agent/sprint-15-port-346e4615@b34c9b9`. Code only: not
+  merged, not deployed. No migration (Postgres unchanged), nothing reserved.
+- **Merges of main (never rebased):** `a633f11` = main @ e665230 (CLIENT data stack), hand-resolved hunk by hunk across
+  7 files; SPRINT-15 and CLIENT-6 had both reshaped `import_doc` on both backends (combined signature; services
+  `want_sprint` vs `want`; Postgres `prepare` once + CLIENT-6's one FK-trip re-run of `_import_doc_once`; one combined
+  DynamoDB `import_doc`; `_import_put_moved`/`_import_task_txn` carry client checks + sprint actions in one
+  transaction). One merge slip caught in review of my own resolution before commit: a mechanical "both" put main's
+  `client_id` inside `ExportSprintOut`; moved back to `ExportProjectOut`. `285dfb5` = main @ 0d91937, clean.
+  The coordinator's blueprint-order warning (portal/milestones/sprints in `app/__init__.py`) did not apply: neither
+  main touched that file; re-check on the merge that brings SPRINT-5..12 in.
+- **Feature commit `40f3781`.** DynamoDB marker items `EPTASK#<sha256(epic)>#<o|c>#<task pubid>`, moved in the same
+  transaction as every task write that crosses the terminal boundary or changes epic (create, PATCH/release/status via
+  `_put_task_versioned_with_change`, complete, supersede, delete, both imports incl. client-naming rows); read with ONE
+  strong descending `Limit 1` query. `eptask_sk` on the task item, pinned in `_UNVERSIONED_TASK_ATTRS`; `eptask_ready`
+  on META (set at project create and by the reconcile). Not ready: the old subtree read capped at 2 pages / 1 s,
+  `EpicStateUnknown` over it; the advisory then emits nothing and logs a warning (0c2f2109). New
+  `scripts/reconcile_epic_markers.py` (backfill/repair, paced, META incarnation guard).
+- **Tests:** `tests/test_epic_markers.py` (both backends: every write path with the reconcile classifier as the
+  invariant check, long/`#`-heavy epic keys, one-query read, cap, advisory over the cap, reconcile shapes and exit
+  codes, client-naming import). FULL suite at `40f3781`, both backends (`TEST_BACKENDS=postgres,dynamodb`, own Postgres
+  database, own DynamoDB Local `-inMemory -sharedDb` :8977): **7714 passed, 442 skipped, 0 failed** (1:02:57).
+- **Gates** (first round concurrent on the uncommitted diff; second round concurrent on `40f3781`):
+  - **data-reviewer:** CHANGES-REQUESTED (P1 marker SK over 1024 bytes for long/`#`-heavy epic keys, a parity break;
+    P2 rollback; P3s) → fixed (sha256 epic segment, runbook, reconcile hardening) → **APPROVED @40f3781** (also
+    reviewed merge `a633f11`: both sides kept on both backends).
+  - **reliability-reviewer:** CHANGES-REQUESTED (same P1; P2 rollback; P3s) → fixed → **APPROVED @40f3781** (merge
+    `a633f11` cancellation classification and retries verified).
+  - **performance-reviewer:** APPROVED (conditional) → cap lowered to 2 pages / 1 s, one descending query, paced
+    reconcile → **APPROVED @40f3781**.
+  - **security:** APPROVED (P2-2 key length, P3 `%r` logs, script prints the error code only, unattributed marker) →
+    fixed → **APPROVED @40f3781** (ports.py import permission + billing checks not weakened by the merge).
+  - **reviewer:** CHANGES-REQUESTED only because the tree was uncommitted, plus test P3s → fixed and committed →
+    **APPROVED @40f3781**.
+  - documentation ran for the consumer surfaces below.
+- **Consumer surface:** `AGENTS_API.md`, the existing `**\`sprint_missing\` (SPRINT-12).**` paragraph: the DynamoDB
+  sentence now says the open-work read is strongly consistent from per-task markers, and adds "A project created
+  before those markers existed and not yet backfilled by an operator (`scripts/reconcile_epic_markers.py`) is read the
+  slow way, and one too large to check within the read budget gets no epic advisory (the write still succeeds with
+  200/201; nothing is wrong with the request)." Also `scripts/README-copy-backend.md` (the existing
+  `reconcile_sprint_pointers.py` bullet), `.claude/agents/deploy-coordinator.md` "Order of operations" step 5 (run the
+  reconcile after the wave, after drain, and after any rollback), and the new `scripts/README-reconcile-epic-markers.md`.
+- **Carried into SPRINT-13/14 (next tasks in this lane):** enforcement must use the strict resolvers so
+  `EpicStateUnknown`/`BackendUnavailable` is a 503, never an allow (security P2-1); refuse switching a DynamoDB project to
+  `enforced` until it is `eptask_ready` (reliability, performance, data P2); fold the META + epic reads in the
+  pre-write check (performance P3-1).
+- **Follow-ups filed (P3):** reconcile `--unready` rollback mode; import plan-count parity under a detach race (Postgres
+  FK re-run, `client_lost`); conditional new-task Puts in `_import_put_new` and pins on the plain version-less import
+  Put; a scheduled reconcile dry-run alarm and a metric filter on the scan-over-cap warning; script `ClientError`
+  tracebacks and two stale docstrings.
+- **Gate-to-sha summary for the integrator:** code tip `40f3781`: data-reviewer, reliability-reviewer,
+  performance-reviewer, security, reviewer all APPROVED @40f3781. This entry's commit is AGENT_LOG/DECISIONS only.
