@@ -14079,3 +14079,34 @@ the completion).
   for "`/portal/projects/:slug/tasks/:public_id`" now names `GET /approvals?limit=1` and `POST /approvals`. Its text
   is rewritten to describe the sign-off section: statuses, the latest decision after a reload, "Sign off again" /
   "Add your sign-off", the thank-you, and the check's live region.
+
+## 2026-11-23 — feature-runner: merge main @ b3082f4 into SPRINT-12 (`93d189d`), clearing the integrator's refusal
+
+- **Why.** The integrator refused the sprint stacks over one real conflict in `app/__init__.py`. Both sides added the
+  same three blueprint imports and `register_blueprint` lines (portal, milestones, sprints) in a different order.
+  Branch `agent/sprint-12-policy-92f5075f`, `37423b6` + `b3082f4` → merge `93d189d`. The merge was a merge, not a
+  rebase. It was done in a fresh worktree, `/mnt/sdb4/claude-tmp/worktrees/sprint-12-merge`, because
+  `/mnt/sdb4/claude-tmp/worktrees/sprint-12` was checked out on the SPRINT-15 lane's branch, and I left that tree alone.
+- **Resolution.** Each blueprint is imported once and registered once, in main's order: portal, milestones, sprints.
+  Order is immaterial. The advisories hook and then the client-scope backstop are app-level `after_request` hooks
+  installed in `create_app` before any blueprint, and that is byte-identical to main. The portal guard is a
+  blueprint-scoped `before_request`. The URL spaces are disjoint. The only effect of order is OpenAPI path order,
+  which now matches main. The union driver dropped two heading blank lines (AGENT_LOG before PORTAL-5, DECISIONS
+  before 2cf2a6f2), and both are restored. Alembic has one head, `u23sprintpolicy`:
+  `s18clientaudit → q19tasksprints → r20epicsprints → t22claimsprint → u23sprintpolicy`.
+- **Gate.** The commit was gated on MERGE_HEAD == `b3082f4` plus `scripts/redaction_guard.sh` (CLEAN). After it,
+  `scripts/worktree_preflight.sh` exits 0.
+- **Tests.** Full suite on `93d189d`, both backends (`TEST_BACKENDS=postgres,dynamodb`, own Postgres 16 :55712 with
+  database `specserver_test_spr12m_full`, own DynamoDB Local 2.5.2 `-inMemory -sharedDb` :8712, 3 h cap):
+  **7505 passed, 419 skipped, 0 failed** (1:07:00). The skip count equals the pre-merge SPRINT-12 run.
+- **reviewer: APPROVED** (static).
+  - `git merge-tree --write-tree 37423b6 b3082f4` differs from `93d189d` in only three files: the two
+    `app/__init__.py` hunks (main's side verbatim) and the two restored blank lines.
+  - Nothing from main or the sprint side is reverted.
+  - The three blueprints are imported and registered once each, with the other 22 registrations unchanged.
+  - The order claim could not be broken.
+  - The alembic chain is verified from `down_revision`.
+  - No line was lost from the union files, and there are no conflict markers.
+- **Security.** Not re-run for this merge. It adds no code beyond the two parents' already-gated code, and the
+  resolution took one side's identical lines. The redaction guard ran on the commit.
+- **Consumer surface.** None. This is a merge of already-documented work and adds no new route, field or flag.
