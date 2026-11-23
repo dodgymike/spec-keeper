@@ -138,7 +138,7 @@ describe("task page", () => {
     expect(html).toContain("<strong>You</strong>");
     expect(html).toContain("Unknown author");
     expect(html).not.toMatch(/feature-runner|Jane Staff|WEB</);
-    expect(html).toContain("Your sign-off");
+    expect(html).toContain(">Sign-off</h2>");
     // The sign-off form waits for the earlier-sign-off check (see "sign-off" below).
     expect(html).toContain("Checking for an earlier sign-off…");
     expect(html).toContain('for="portal-comment"');
@@ -185,11 +185,11 @@ describe("words", () => {
 });
 
 describe("sign-off", () => {
-  it("is offered on work in every status the client can see (the server accepts any)", () => {
+  it("is shown on work in every status the client can see (the server accepts any)", () => {
     const base = toTask({ public_id: ID, title: "T", status: "todo" })!;
     for (const status of ["todo", "in_progress", "blocked", "deferred", "done", "superseded", "cancelled", "mystery"]) {
       const html = r(<TaskView slug="acme" data={{ task: { ...base, status }, project: null, epics: [] }} relations={{ phase: "loading" }} history={{ phase: "loading" }} />);
-      expect(html).toContain("Your sign-off");
+      expect(html).toContain(">Sign-off</h2>");
     }
   });
 
@@ -213,19 +213,44 @@ describe("sign-off", () => {
     expect(html).toContain("You approved this work.");
     expect(html).toContain(">Sign off again</button>");
     expect(html).not.toMatch(/<textarea|portal__success/);
+    // Not a live region: an earlier sign-off is page content, not an announcement on every load.
+    expect(html).not.toMatch(/role="status"[^>]*>You approved/);
+  });
+
+  it("after a colleague's sign-off the button adds yours, it does not say again", () => {
+    const html = r(
+      <ApprovalSection slug="acme" publicId={ID} initial={{ phase: "ready", approval: { decision: "approve", created_at: null, from_you: false }, fresh: false }} />,
+    );
+    expect(html).toContain("A colleague approved this work.");
+    expect(html).toContain(">Add your sign-off</button>");
+    expect(html).not.toContain("Sign off again");
+  });
+
+  it("cancelled or replaced work: the latest sign-off is shown, no new one is offered", () => {
+    const prior = { phase: "ready" as const, approval: { decision: "approve" as const, created_at: null, from_you: true }, fresh: false };
+    const cancelled = r(<ApprovalSection slug="acme" publicId={ID} status="cancelled" initial={prior} />);
+    expect(cancelled).toContain("You approved this work.");
+    expect(cancelled).toContain("This work was cancelled, so there&#x27;s nothing to sign off.");
+    expect(cancelled).not.toMatch(/<textarea|Sign off again|Add your sign-off|Approve<\/button>/);
+    const replaced = r(<ApprovalSection slug="acme" publicId={ID} status="superseded" initial={{ phase: "ready", approval: null, fresh: false }} />);
+    expect(replaced).toContain("This work was replaced. You can sign off on the work that replaced it.");
+    expect(replaced).not.toMatch(/<textarea|Approve<\/button>/);
+    for (const status of ["todo", "deferred", "done", "mystery"]) {
+      expect(r(<ApprovalSection slug="acme" publicId={ID} status={status} initial={{ phase: "ready", approval: null, fresh: false }} />)).toContain("<textarea");
+    }
   });
 
   it("a fresh sign-off thanks the client", () => {
     const html = r(
       <ApprovalSection slug="acme" publicId={ID} initial={{ phase: "ready", approval: { decision: "request_changes", created_at: null, from_you: true }, fresh: true }} />,
     );
-    expect(html).toContain("Thank you. We&#x27;ve received your change request and will be in touch.");
+    expect(html).toContain("Thank you. You asked for changes. We&#x27;ll be in touch.");
     expect(html).toContain('class="portal__success"');
   });
 
   it("an unreadable history still lets the client sign off", () => {
     const html = r(<ApprovalSection slug="acme" publicId={ID} initial={{ phase: "error" }} />);
-    expect(html).toContain("We couldn&#x27;t check for an earlier sign-off.");
+    expect(html).toContain('role="status">We couldn&#x27;t check whether this has already been signed off.</p>');
     expect(html).toContain(">Approve</button>");
   });
 

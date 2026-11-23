@@ -181,7 +181,7 @@ export function TaskView({
         <CommentForm slug={slug} publicId={task.public_id} onSent={(note) => setNotes((prev) => [...prev, note])} />
       </section>
 
-      <ApprovalSection slug={slug} publicId={task.public_id} />
+      <ApprovalSection slug={slug} publicId={task.public_id} status={task.status} />
 
       <p className="portal__back">
         <Link to={projectHref}>Back to {project?.name ?? "the project"}</Link>
@@ -349,12 +349,40 @@ export function approvalSummary(a: PortalApproval): string {
 }
 
 /**
- * Sign-off is offered on every task the client can see (the server accepts it in
- * any status and never changes the status). The latest decision is read back
+ * Work that is over: the latest sign-off is still shown, but no new one is
+ * offered. The server would accept it, but a change request there reaches no one.
+ */
+const CLOSED_SIGN_OFF: Record<string, string> = {
+  cancelled: "This work was cancelled, so there's nothing to sign off.",
+  superseded: "This work was replaced. You can sign off on the work that replaced it.",
+};
+
+/** "Thank you. ..." straight after sending, in the same " on <date>" wording as the summary. */
+function thankYou(a: PortalApproval): string {
+  const when = formatDateTime(a.created_at);
+  const on = when ? ` on ${when}` : "";
+  return a.decision === "approve"
+    ? `Thank you. You approved this work${on}.`
+    : `Thank you. You asked for changes${on}. We'll be in touch.`;
+}
+
+/**
+ * Sign-off is offered on every task the client can see except cancelled or
+ * replaced work (the server accepts it in any status and never changes the status). The latest decision is read back
  * (`GET .../approvals`, newest first), so it is still shown after a reload, with
  * "Sign off again" to record a new one. `initial` skips that read (tests, SSR).
  */
-export function ApprovalSection({ slug, publicId, initial }: { slug: string; publicId: string; initial?: LatestApproval }) {
+export function ApprovalSection({
+  slug,
+  publicId,
+  status = null,
+  initial,
+}: {
+  slug: string;
+  publicId: string;
+  status?: string | null;
+  initial?: LatestApproval;
+}) {
   const [comment, setComment] = useState("");
   const [busy, setBusy] = useState<ApprovalDecision | null>(null);
   const [error, setError] = useState("");
@@ -416,37 +444,40 @@ export function ApprovalSection({ slug, publicId, initial }: { slug: string; pub
   }
 
   const known = latest.phase === "ready" ? latest.approval : null;
-  const showForm = latest.phase === "error" || (latest.phase === "ready" && (known === null || editing));
+  const closed = status !== null ? CLOSED_SIGN_OFF[status] ?? null : null;
+  const showForm = !closed && (latest.phase === "error" || (latest.phase === "ready" && (known === null || editing)));
+  const fresh = latest.phase === "ready" && latest.fresh;
 
   return (
     <section className="portal__section portal__approval" aria-labelledby="portal-approval">
       <h2 id="portal-approval" className="portal__section-title">
-        Your sign-off
+        Sign-off
       </h2>
-      {latest.phase === "loading" ? (
-        <p className="portal__quiet" role="status">
-          Checking for an earlier sign-off…
-        </p>
-      ) : null}
-      {latest.phase === "error" ? <p className="portal__quiet">We couldn&apos;t check for an earlier sign-off.</p> : null}
+      {/* One live region for the check, so both "checking" and a failure are announced. Empty once known. */}
+      <p className="portal__quiet portal__approval-check" role="status">
+        {latest.phase === "loading"
+          ? "Checking for an earlier sign-off…"
+          : latest.phase === "error"
+            ? "We couldn't check whether this has already been signed off."
+            : ""}
+      </p>
       {known && !editing ? (
         <div className="portal__approval-latest">
-          <p className={latest.phase === "ready" && latest.fresh ? "portal__success" : undefined} role="status" tabIndex={-1} ref={doneRef}>
-            {latest.phase === "ready" && latest.fresh
-              ? `${
-                  known.decision === "approve"
-                    ? "Thank you. You've approved this work."
-                    : "Thank you. We've received your change request and will be in touch."
-                }${formatDateTime(known.created_at) ? ` (${formatDateTime(known.created_at)})` : ""}`
-              : approvalSummary(known)}
+          {/* Not a live region: on load it is just page content; after a send or Cancel it takes focus. */}
+          <p className={fresh ? "portal__success" : undefined} tabIndex={-1} ref={doneRef}>
+            {fresh ? thankYou(known) : approvalSummary(known)}
           </p>
-          <p>
-            <button type="button" className="portal__button portal__button--secondary" onClick={() => setEditing(true)}>
-              Sign off again
-            </button>
-          </p>
+          {closed ? null : (
+            <p>
+              <button type="button" className="portal__button portal__button--secondary" onClick={() => setEditing(true)}>
+                {known.from_you === true ? "Sign off again" : "Add your sign-off"}
+              </button>
+            </p>
+          )}
         </div>
       ) : null}
+      {closed && latest.phase !== "loading" ? <p className="portal__quiet">{closed}</p> : null}
+      {known && editing && !closed ? <p className="portal__quiet">{approvalSummary(known)}</p> : null}
       {showForm ? (
         <form className="portal__form" onSubmit={(e) => e.preventDefault()}>
           <p>

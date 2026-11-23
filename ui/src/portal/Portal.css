@@ -601,3 +601,13 @@
 .portal__table thead th {
   overflow-wrap: normal;
 }
+
+/* 8875ee48: the sign-off check's live region stays in the page (so it is announced) but takes no space when empty. */
+.portal__approval-check:empty {
+  margin: 0;
+}
+
+/* Cancel lines up with the buttons above it (the link button's own padding indents it). */
+.portal__approval .portal__link-button {
+  margin-left: calc(-1 * var(--space-1));
+}
