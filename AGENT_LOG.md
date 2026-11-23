@@ -13419,3 +13419,48 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
 - **Infra the deploy needs** (unchanged, aws-infra / deploy-coordinator, in order): deploy code (switch off) ->
   `terraform apply -target='aws_cognito_user_group.agents'` -> `scripts/backfill_agents.py` dry run then `--apply` ->
   the three-part gate in `infra/README.md` -> `auth_require_agent_group = true` reviewed apply. Terraform NOT applied.
+
+## 2026-11-21 — CCPLUGIN-3: stdlib transcript parser library (task e62c602a-e010-4a31-8aa4-85e2dd64fb28)
+
+- **Agent:** feature-runner (CCPLUGIN foundations lane). Branch `agent/ccplugin-3-transcript-e62c602a`, stacked on
+  CCPLUGIN-2 (`6eb55a5`). Gated code commit **`fa6fca2` (one commit on a merge of `main@082c22f`, cff05fa, made because the preflight found the base had moved`**.
+- **Task:** `plugins/spec-keeper/lib/speckeeper/transcript.py`, a pure, offline, stdlib-only, incremental parser.
+  It produces:
+  - per-model usage, deduped by `message.id` with the last row winning, across files;
+  - human prompts, by `origin.kind == "human"` and not meta;
+  - interrupts, denials, tool errors, API errors and refusals;
+  - wall, active, human-wait and idle seconds;
+  - `cc_version`.
+- **Acceptance:**
+  - `test_message_split_across_rows_is_counted_once` asserts against the naive per-row sum.
+  - `test_task_notification_and_peer_rows_are_not_human` covers task-notification, peer, coordinator, meta and
+    sdk rows.
+  - The fixtures are synthetic only: CCPLUGIN-2's, plus rows built in `tmp_path`.
+- **Gates** (spawned concurrently; every CHANGES-REQUESTED was re-verified by the same gate on the final commit):
+  - **reviewer:**
+    - APPROVE on `c546860`, with 9 P2s, all folded in.
+    - CHANGES-REQUESTED on `6f882a5`: `from_json` validation was incomplete, and a replayed error was
+      double-counted.
+    - CHANGES-REQUESTED on `7f9b2f9`: NaN or out-of-range timestamps in a saved state, and a shared-budget
+      starvation regression, both reproduced.
+    - APPROVE on `fa6fca2`. P3 nits: a counter that depends on where the budget runs out, and a dead branch.
+  - **security:**
+    - CHANGES-REQUESTED on `6f882a5`, with P1s: paths, e-mails and model-chosen tool names reached labels;
+      summary maps were uncapped; subagent meta was unfiltered.
+    - APPROVE on `7f9b2f9`, with P2s folded in: a usage-fold undercount, an off-by-one at the line cap,
+      FIFO/TOCTOU opens, and 12-digit ids in meta. Then on `fa6fca2`: **APPROVE**, with a P1 recommended before merge and filed as a follow-up: a usage value of `1e999`, NaN or Infinity in a transcript line raises in `_int` on every `consume`, and an overflow literal survives `from_json`. The prepared fix is `/mnt/sdb4/claude-tmp/ccplugin/fix3h.py`.
+  - **test-engineer:** CHANGES-REQUESTED on `6f882a5`. Its mutation suite found 20+ surviving mutants. Its
+    proposed tests were applied. CHANGES-REQUESTED on `7f9b2f9`: flaky timing tests, a rewrite-during-skip source bug, and a vacuous boundary test. Its diff was applied. **APPROVE on `fa6fca2`**: 122 of 135 mutants killed, the 12 survivors judged equivalent, 32 of 32 parallel runs green.
+  - **performance-reviewer** (the task's extra gate):
+    - CHANGES-REQUESTED on `6f882a5`: the time model was quadratic (61 s at 20k segments); validation re-ran
+      `summarize`; there was no budget across files.
+    - On `7f9b2f9` the code was approved, with the docs corrected to say the deadline bounds parsing only.
+    - Sharding and a no-op fast path are deferred as hard blockers on the hook-wiring task. **APPROVE on `fa6fca2`**: `from_json` +9%, everything else flat.
+- **Tests:** `tests/plugin`: 331 passed (`spec-keeper-test-git` container, no DB).
+- **Consumer surface:**
+  - `plugins/spec-keeper/README.md`, section "`transcript.py` — incremental transcript parser (CCPLUGIN-3)" (new
+    package README).
+  - `README.md`, the existing section "What's included": the bullet "**Claude Code plugin libraries**".
+  - `README.md`, the existing section "Running the tests": the line "The Claude Code plugin library tests
+    (`tests/plugin/`) need no database or network".
+- **Follow-ups filed:** see the completion note on the task: a non-finite-number crash (P1, blocks CCPLUGIN-9), a stat-only no-op fast path with a whole-call deadline (P1, blocks CCPLUGIN-9), a sharding DECISION (P2), and a test-failure flag (P2).
