@@ -156,7 +156,8 @@ membership and every agent's telemetry then 403s. Reverting the code alone is sa
 `aws_cognito_user_group.clients` (`spec-clients`) is created only after its alarms exist:
 
 1. Apply the alarms (aws-infra / deploy-coordinator): `terraform apply
-   -target='aws_cloudwatch_log_metric_filter.client_alarms' -target='aws_cloudwatch_metric_alarm.client_alarms'`
+   -target='aws_cloudwatch_log_metric_filter.client_alarms' -target='aws_cloudwatch_metric_alarm.client_alarms'
+   -target='aws_cloudwatch_metric_alarm.client_scope_bypass'`
    (`infra/terraform/client_alarms.tf`; every alarm goes to the cost-alerts topic, about $0.10/month each).
 2. Confirm the group is absent or empty in the live pool:
    `aws cognito-idp list-users-in-group --user-pool-id "$COGNITO_USER_POOL_ID" --group-name spec-clients`
@@ -170,6 +171,19 @@ Runbook, one line per alarm (each alarm's description carries the same text):
   method=...` WARN line). A staff user is in `spec-clients` by mistake: remove them from the group and have them
   sign in again (groups apply only at token refresh, within 1 h). A real client can trip it too: `endpoint=None` is
   an unrouted URL (a typed or stale link), so one hit is not proof. Repeated hits on a portal page are a portal UI bug.
+- **`spec-server-dev-client-scope-bypass`**: `client_event` = `client_unscoped_read`, `client_storage_denied` or
+  `client_scope_unused`, billing reads excepted (metric math: all refusals minus billing). A portal route bypassed
+  the scoped-read facade and a client got a 404 (nothing leaked). The log line's `read`/`endpoint` names the route.
+- **`spec-server-dev-client-billing-denied`**: the same refusal with `read` = `client_billing_inputs`. The client's
+  billing summary returned 404. Fix the billing route's scope.
+- **`spec-server-dev-client-history-unknown`**: a client read found no client-attach marker and showed no history.
+  Run `scripts/backfill_client_markers.py` (dry run, then `--apply`).
+
+Until `agent/portal-3-billing` (PORTAL-2/3) merges, nothing on `main` emits the scope-bypass, billing-denied or
+history-unknown lines, so those three alarms watch lines that never appear (only `client_confined` is live). **When it
+merges, re-run the pattern check before relying on them** (read-only): `aws logs test-metric-filter --filter-pattern
+"<pattern>" --log-event-messages "<line>"` for each filter in `client_alarms.tf`, against one genuine line per event
+copied from the merged emitter and the forgeries that file lists. Every genuine line must match and no forgery may.
 
 Every pattern is a regex anchored to the Lambda TEXT log prefix (`[LEVEL]\t<ts>\t<request-id>\t`), never a JSON field
 pattern (a raw JSON object at the end of a caller-influenced text line forges those). If the function ever moves to

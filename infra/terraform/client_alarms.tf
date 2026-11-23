@@ -16,6 +16,31 @@
 #                        is an unrouted URL. A real client can trip it too (a stale
 #                        tab, a typed URL), so a single hit is not proof of a
 #                        mis-grouped user.
+#   scope_bypass         app/scoped_reads.py `_client_event`, ERROR, one compact
+#     (ae2e0b02)         JSON object, `client_event` the first key:
+#                          client_unscoped_read  - a scoped storage read without
+#                                                  the verified client scope;
+#                          client_storage_denied - any other storage call
+#                                                  refused in a client request;
+#                          client_scope_unused   - a client 2xx with no facade
+#                                                  read, replaced by a 404.
+#                        A portal route bypassed the facade and a real client got
+#                        a 404. Reads of `client_billing_inputs` are subtracted
+#                        (metric math), so they alert only as billing_denied.
+#   billing_denied       The same refusal with `read` = `client_billing_inputs`
+#     (ae2e0b02)         (storage_denied OR unscoped_read: the guard in
+#                        `install_scope_guard` logs a wrong-scope call of a
+#                        SCOPED_READS method as client_unscoped_read). The
+#                        client's billing summary was refused.
+#   history_unknown      app/storage/clients.py `log_history_unknown`, WARNING:
+#     (ae2e0b02)           {"client_event":"client_history_unknown","read":"<m>"}
+#                        A client read found no client-attach marker and showed
+#                        no history (scripts/backfill_client_markers.py).
+#
+# Not alarmed: `client_write_exhausted` (WARNING; a 503 the client may retry).
+# The scope_bypass/billing_denied/history_unknown emitters are on
+# agent/portal-3-billing (81e8a7b), not yet on main: until that merges, those
+# alarms watch lines nothing emits. Re-run the test-metric-filter check when it does.
 #
 # LEVELS: the root logger is set to LOG_LEVEL (default INFO; lambda.tf sets no
 # override) by app/__init__.py, which keeps the Lambda runtime's handler, so
@@ -59,6 +84,7 @@
 # redone in the same change.
 locals {
   # Alarm key => metric name and the alarm description (its runbook).
+  # scope_bypass is NOT here: it is a metric-math alarm (below).
   client_alarms = {
     confined = {
       metric = "ClientConfined"
@@ -72,13 +98,58 @@ locals {
         "one client on a portal page are a portal UI bug.",
       ]
     }
+    billing_denied = {
+      metric = "ClientBillingDenied"
+      description = [
+        "The client billing summary read was refused (client_event = client_storage_denied or",
+        "client_unscoped_read with read = client_billing_inputs, app/scoped_reads.py). The client got a 404",
+        "on GET /api/v1/portal/projects/{slug}/billing. Runbook: filter the API log group on",
+        "client_billing_inputs for the endpoint; the billing route did not pass the verified client scope.",
+        "No figures were returned.",
+      ]
+    }
+    history_unknown = {
+      metric = "ClientHistoryUnknown"
+      description = [
+        "A client-scoped read found no client-attach marker, so the client is shown no history",
+        "(client_event = client_history_unknown, app/storage/clients.py). Runbook: filter the API log group",
+        "on client_history_unknown for the read; run scripts/backfill_client_markers.py as a dry run, then",
+        "with --apply, for the client's projects.",
+      ]
+    }
   }
 
-  # Filter key => the alarm whose metric it feeds, and its anchored pattern.
+  # Prefix shared by the JSON-line regexes: `[LEVEL]\t<ts>\t<request-id>\t{"client_event":"`
+  # with `.` for each double quote.
+  client_json_error = "%^\\[ERROR\\]\\t\\S+\\t\\S+\\t\\{.client_event.:."
+
+  # Filter key => the metric it publishes to, and its anchored pattern. Several
+  # filters may feed one metric (CloudWatch regex has no alternation group).
+  # `.[,}]` closes a value, so a longer event name never matches a prefix.
   client_alarm_filters = {
     confined = {
-      alarm   = "confined"
+      metric  = "ClientConfined"
       pattern = "%^\\[WARNING\\]\\t\\S+\\t\\S+\\tclient_confined endpoint=%"
+    }
+    unscoped_read = {
+      metric  = "ClientScopeRefusals"
+      pattern = "${local.client_json_error}client_unscoped_read.[,}]%"
+    }
+    storage_denied = {
+      metric  = "ClientScopeRefusals"
+      pattern = "${local.client_json_error}client_storage_denied.[,}]%"
+    }
+    scope_unused = {
+      metric  = "ClientScopeRefusals"
+      pattern = "${local.client_json_error}client_scope_unused.[,}]%"
+    }
+    billing_inputs = {
+      metric  = "ClientBillingDenied"
+      pattern = "${local.client_json_error}client_[a-z_]+.,.read.:.client_billing_inputs.[,}]%"
+    }
+    history_unknown = {
+      metric  = "ClientHistoryUnknown"
+      pattern = "%^\\[WARNING\\]\\t\\S+\\t\\S+\\t\\{.client_event.:.client_history_unknown.[,}]%"
     }
   }
 }
@@ -91,7 +162,7 @@ resource "aws_cloudwatch_log_metric_filter" "client_alarms" {
   pattern        = each.value.pattern
 
   metric_transformation {
-    name      = local.client_alarms[each.value.alarm].metric
+    name      = each.value.metric
     namespace = "SpecServer/${local.name_prefix}"
     value     = "1"
     unit      = "Count"
@@ -122,6 +193,61 @@ resource "aws_cloudwatch_metric_alarm" "client_alarms" {
   # statement (budgets.tf, aws:SourceAccount-scoped) covers every alarm in this
   # account, so no policy edit is needed; depends_on keeps the grant first.
   # Email only: there is no pager.
+  alarm_actions = [aws_sns_topic.cost_alerts.arn]
+
+  depends_on = [aws_sns_topic_policy.cost_alerts, aws_cloudwatch_log_metric_filter.client_alarms]
+
+  tags = local.tags
+}
+
+# scope_bypass (ae2e0b02): every confinement refusal EXCEPT billing reads.
+# A billing refusal line is counted by BOTH ClientScopeRefusals (unscoped_read or
+# storage_denied) and ClientBillingDenied, so the difference is the non-billing
+# count and one event sends one email. (CloudWatch regex has no negation or
+# lookahead, so the exclusion cannot live in the pattern.) FILL makes "no data"
+# a 0, never a missing point.
+resource "aws_cloudwatch_metric_alarm" "client_scope_bypass" {
+  alarm_name = "${local.name_prefix}-client-scope-bypass"
+  alarm_description = join(" ", [
+    "A client portal request was refused by the confinement backstop (client_event = client_unscoped_read,",
+    "client_storage_denied or client_scope_unused, app/scoped_reads.py), billing reads excepted. A portal",
+    "route bypassed the scoped-read facade and a real client got a 404. Runbook: filter the API log group",
+    "on client_event for the read, endpoint and method; the route is the bug (it must read through",
+    "scoped_reads). No client data was returned: the backstop answered 404.",
+  ])
+
+  metric_query {
+    id          = "bypass"
+    expression  = "FILL(refusals, 0) - FILL(billing, 0)"
+    label       = "ClientScopeBypass"
+    return_data = true
+  }
+
+  metric_query {
+    id = "refusals"
+    metric {
+      namespace   = "SpecServer/${local.name_prefix}"
+      metric_name = "ClientScopeRefusals"
+      period      = 300
+      stat        = "Sum"
+    }
+  }
+
+  metric_query {
+    id = "billing"
+    metric {
+      namespace   = "SpecServer/${local.name_prefix}"
+      metric_name = "ClientBillingDenied"
+      period      = 300
+      stat        = "Sum"
+    }
+  }
+
+  evaluation_periods  = 1
+  threshold           = 1
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  treat_missing_data  = "notBreaching"
+
   alarm_actions = [aws_sns_topic.cost_alerts.arn]
 
   depends_on = [aws_sns_topic_policy.cost_alerts, aws_cloudwatch_log_metric_filter.client_alarms]

@@ -13277,3 +13277,31 @@ the confined runbook line. The existing comment on `aws_cognito_user_group.clien
 lock_event object at the end of a WARNING text line; reproduced with test-metric-filter), `c908bf2d` (security P3-2:
 throttle runs before the client_confined log line), `18286afe` (security P3-3: gate the clients group behind a
 variable), `ccc4bf34` (audit-refused alarms, client and rate; commit 3).
+
+## 2026-11-23 — aws-infra (`infra/client-alarms-v2`, commit 2 of 3): client_event alarms (ae2e0b02)
+
+**Change.** `infra/terraform/client_alarms.tf` gains:
+- Five anchored-regex filters on the API log group: `unscoped_read`, `storage_denied` and `scope_unused` feed metric
+  `ClientScopeRefusals`, `billing_inputs` feeds `ClientBillingDenied`, and `history_unknown` feeds
+  `ClientHistoryUnknown`.
+- Alarms `billing_denied` and `history_unknown`.
+- A metric-math alarm `client_scope_bypass` = `FILL(refusals,0) - FILL(billing,0)`.
+
+CloudWatch regex rejects `"`, `(...)` groups and lookahead (an `InvalidParameterException` from test-metric-filter).
+So `.` stands in for each quote, alternation became several filters on one metric, and the billing exclusion is
+metric math. That keeps bypass and billing disjoint, which the reviewer gate approved. `get-metric-data` (read-only)
+accepted the expression. Log formats were read from `agent/portal-3-billing@81e8a7b`.
+
+**Security P2-1 (forgery), measured, not argued.** `aws logs test-metric-filter`, read-only, 2026-11-23. The 23199f7
+JSON field patterns (`{ $.client_event = ... }`) DID match a raw client_event object at the END of a WARNING/ERROR text
+line: the dynamo `acquire_lock ... resource=` line with an object tail, and a Flask `Exception on ...` line that ends
+in one. A mid-line object did not match. So every client pattern is now a regex anchored at `^` to
+`[LEVEL]\t<ts>\t<request-id>\t` plus the message's opening characters. The test set matched every genuine line and no
+forgery. The forgeries were: those end-of-line objects, the same objects mid-line, a `jira_sync` WARNING line ending
+in an object (reviewer P3), the phrase at INFO, in a traceback, in another field, and mid-line. The same hole in
+`lock_alarms.tf` was reproduced and filed as `290b5215`.
+
+**Consumer surface.** The `infra/README.md` sub-section "Client group rollout and the client alarms" (added in commit 1)
+gains one runbook line per new alarm, the `client_scope_bypass` apply target, a note that these three alarms watch
+lines nothing on `main` emits until PORTAL-2/3 merges (security P3-4), and the step to re-run test-metric-filter when
+`agent/portal-3-billing` merges (reviewer P3).
