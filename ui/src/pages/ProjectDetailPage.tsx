@@ -546,6 +546,12 @@ export function ProjectDetailPage() {
             Progress
           </Link>
           <Link
+            to={`/projects/${encodeURIComponent(slug)}/milestones`}
+            className="project-detail-page__activity-link"
+          >
+            Milestones
+          </Link>
+          <Link
             to={`/projects/${encodeURIComponent(slug)}/activity`}
             className="project-detail-page__activity-link"
           >

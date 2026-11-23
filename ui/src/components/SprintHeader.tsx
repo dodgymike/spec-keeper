@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react";
+import { Link } from "react-router-dom";
 
 import type { Sprint } from "../api/sprints";
 import { BACKLOG_LABEL } from "../lib/sprintChoice";
@@ -37,6 +38,8 @@ export interface SprintHeaderProps {
   onClose?: (sprint: Sprint, target: string | undefined, progress: (text: string) => void) => Promise<CloseOutcome>;
   /** Unfinished tasks of the chosen sprint on this board (they would move), or null when unknown. */
   unfinished?: number | null;
+  /** SPRINT-19: where a milestone's progress lives; the header's "Milestone <key>" links there. */
+  milestoneHref?: (key: string) => string;
 }
 
 /**
@@ -46,7 +49,7 @@ export interface SprintHeaderProps {
  * announced in an always-mounted status line; refusals in an always-mounted
  * alert, both inside this component.
  */
-export function SprintHeader({ sprints, sprintsFailed, selected, onSelect, onStart, onClose, unfinished = null }: SprintHeaderProps) {
+export function SprintHeader({ sprints, sprintsFailed, selected, onSelect, onStart, onClose, unfinished = null, milestoneHref }: SprintHeaderProps) {
   const id = useId();
   const [phase, setPhase] = useState<"idle" | "confirm" | "starting" | "close" | "closing">("idle");
   const [target, setTarget] = useState("");
@@ -227,7 +230,15 @@ export function SprintHeader({ sprints, sprintsFailed, selected, onSelect, onSta
             <>
               <p className="sprint-header__meta">
                 {dates && <span>{dates}</span>}
-                {sprint.milestone && <span>Milestone {sprint.milestone}</span>}
+                {sprint.milestone &&
+                  (milestoneHref ? (
+                    <Link to={milestoneHref(sprint.milestone)}>
+                      Milestone {sprint.milestone}
+                      <span className="sr-only"> progress</span>
+                    </Link>
+                  ) : (
+                    <span>Milestone {sprint.milestone}</span>
+                  ))}
               </p>
               {sprint.goal && <p className="sprint-header__goal">{sprint.goal}</p>}
             </>

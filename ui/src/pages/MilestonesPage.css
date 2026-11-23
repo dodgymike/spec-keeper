@@ -1,0 +1,235 @@
+/* SPRINT-19: milestone progress. No inline styles (CSP): the bars are native <progress>. Fits 375px. */
+.milestones-page__back {
+  margin-bottom: var(--space-4);
+  font-size: var(--font-size-sm);
+}
+
+.milestones-page__header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3);
+  margin-bottom: var(--space-3);
+}
+
+.milestones-page__title {
+  font-size: var(--font-size-xl);
+  font-weight: 700;
+  margin-bottom: var(--space-1);
+}
+
+.milestones-page__controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.milestones-page__muted,
+.milestone-card__muted {
+  font-size: var(--font-size-sm);
+  color: var(--color-text-muted);
+  overflow-wrap: anywhere;
+}
+
+.milestones-page__task-error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin-bottom: var(--space-3);
+}
+
+.milestones-page__note:not(:empty) {
+  margin-bottom: var(--space-3);
+  font-size: var(--font-size-sm);
+  color: var(--color-text-muted);
+}
+
+.milestones-page__button {
+  min-height: 2.75rem;
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-raised);
+  color: var(--color-text);
+  font: inherit;
+  font-size: var(--font-size-sm);
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .milestones-page__button:hover {
+    border-color: var(--color-accent);
+  }
+}
+
+.milestones-page__button:focus-visible,
+.milestone-card__sprints summary:focus-visible,
+.milestone-card__table a:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
+.milestones-page__error {
+  color: var(--color-status-blocked);
+}
+
+.milestones-page__list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.milestone-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-raised);
+  min-width: 0;
+}
+
+.milestone-card--selected {
+  border-color: var(--color-accent);
+  /* A ring, not a thicker border: selection never shifts the layout. */
+  box-shadow: 0 0 0 1px var(--color-accent);
+}
+
+.milestone-card__top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-1) var(--space-2);
+  min-width: 0;
+}
+
+.milestone-card__title {
+  font-size: var(--font-size-md);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.milestone-card__key {
+  font-family: var(--font-family-mono);
+  font-size: var(--font-size-xs);
+  color: var(--color-text-muted);
+}
+
+.milestone-card__state {
+  padding: 2px var(--space-3);
+  border-radius: var(--radius-pill);
+  background: var(--color-status-in_progress-bg);
+  color: var(--color-status-in_progress);
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+}
+
+.milestone-card__state[data-state="closed"] {
+  background: var(--color-status-done-bg);
+  color: var(--color-status-done);
+}
+
+.milestone-card__due {
+  font-size: var(--font-size-sm);
+}
+
+.milestone-card__due--overdue {
+  color: var(--color-status-blocked);
+  font-weight: 600;
+}
+
+.milestone-card__bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-3);
+}
+
+/* Styled explicitly (not accent-color alone): the track and fill keep >= 3:1 in both themes (WCAG 1.4.11). */
+.milestone-card__bar progress {
+  flex: 1 1 12rem;
+  min-width: 0;
+  height: 0.75rem;
+  appearance: none;
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-pill);
+  background: var(--color-bg);
+  overflow: hidden;
+}
+
+.milestone-card__bar progress::-webkit-progress-bar {
+  background: var(--color-bg);
+}
+
+.milestone-card__bar progress::-webkit-progress-value {
+  background: var(--color-status-done);
+}
+
+.milestone-card__bar progress::-moz-progress-bar {
+  background: var(--color-status-done);
+}
+
+.milestone-card__line {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.milestone-card__server-error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--color-status-blocked);
+  font-size: var(--font-size-sm);
+}
+
+.milestone-card__sprints summary {
+  /* list-item keeps the disclosure triangle (flex would hide it); the padding keeps a 44px target. */
+  display: list-item;
+  padding-block: var(--space-2);
+  cursor: pointer;
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+}
+
+/* A wide table scrolls inside its card on a phone; the page never scrolls sideways. */
+.milestone-card__table-wrap {
+  overflow-x: auto;
+  max-width: 100%;
+}
+
+.milestone-card__table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--font-size-sm);
+  font-variant-numeric: tabular-nums;
+}
+
+.milestone-card__table th,
+.milestone-card__table td {
+  padding: var(--space-1) var(--space-2);
+  border-bottom: 1px solid var(--color-border);
+  text-align: left;
+  vertical-align: top;
+  white-space: nowrap;
+}
+
+.milestone-card__table thead th {
+  color: var(--color-text-muted);
+  font-weight: 600;
+}
+
+.milestone-card__table tbody th {
+  font-weight: 400;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  min-width: 8rem;
+}

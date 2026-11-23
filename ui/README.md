@@ -165,6 +165,28 @@ URL so it survives reload and can be shared:
   `/projects/:slug/reports` for every signed-in person, with or without billing
   (without it the report is your own tracked time), and none with sign-in off.
   See "Reports" below.
+- **Milestones** (SPRINT-19): the header's "Milestones" link opens
+  `/projects/:slug/milestones[?milestone=<key>]` (`src/pages/MilestonesPage.tsx`,
+  counting in `src/lib/milestoneProgress.ts`). One card per milestone, open ones
+  first by due date, then closed: title, key, Open/Closed, the due date
+  ("Overdue 8d · due <date>" for an open milestone past due, "Was due <date>" for a
+  closed one), a native
+  `<progress>` bar (none when nothing is countable) with "P% · N/M done" (M excludes cancelled and superseded
+  tasks), the open work by status, and a "Sprints" table of every sprint that
+  targets it, each linking to its sprint board. `?milestone=<key>` highlights
+  that card and opens its sprints. The counts are made in the browser, with the
+  server's rules (scope is the tasks whose current sprint targets the milestone),
+  from the delta-synced task list (the same cheap head-cursor polling as the
+  Progress page) plus the milestone and sprint lists, which load once and on
+  Refresh. `GET .../milestones/{key}/progress` is costly and rate-limited, so it
+  is called only when the loaded task list may be incomplete (at the 1000-task
+  hydrate cap, or an older server that returns no `sprint` on tasks), for ONE
+  milestone (the chosen one, else the first open one; the note names it), at
+  most once per milestone per page load, never on a timer and not on Refresh.
+  A 429 says the count is rate-limited and to reload the page in a minute (no
+  retry button); a 503 offers "Try again"; a malformed answer is never shown.
+  If the tasks fail to load, the cards show no counts (never a false "No
+  tasks") and an alert offers "Try again". Read access is enough.
 - **Client** (CLIENT-8, read-only): when the project has a client, the header
   shows "Client: <name>" under the slug. An epic card whose epic has a client
   shows it under the title with where it comes from: "Set on this epic" (the
@@ -341,7 +363,8 @@ modal. URL params:
 Sprint picker and header (SPRINT-18). The "Sprint" select above the board
 offers "All tasks", "Backlog (unscheduled)", then the project's sprints in
 groups: Active, Planned and Past. With a sprint chosen, its header shows the
-name, state, dates, milestone and goal. A writer also gets "Start sprint" on a
+name, state, dates, milestone and goal; the "Milestone <key>" in it links to that
+milestone on the Milestones page (`?milestone=<key>`). A writer also gets "Start sprint" on a
 planned sprint. It asks first ("Start <key>? It becomes the active sprint. …"; Escape or "Keep it planned" backs out), then sends
 `POST /projects/{slug}/sprints/{key}/start` with `If-Match`. A 409
 `sprint_active_exists` names the sprint that is already active and offers a
@@ -1204,6 +1227,11 @@ All go through a shared `request()` helper (`src/api/client.ts`) that:
 - Throws a typed `ApiError` (with `status` and parsed `body`) on non-2xx
   responses, so callers can render a graceful error state instead of a blank
   screen.
+
+Milestones (SPRINT-19) live in `src/api/milestones.ts`: `listMilestones(slug)`
+(follows the `Link` header like `listSprints`) and `getMilestoneProgress(slug, key)`
+(the server's count: costly and rate-limited, so the Milestones page calls it
+at most once per milestone per page load; a body of the wrong shape is refused).
 
 Task writes (BOARDUI-1) live in their own module, `src/api/tasksWrite.ts`:
 `setTaskStatus(slug, task, status, note?, { reopen? })`, `releaseTask(slug, task, resetTo?)`,

@@ -1126,6 +1126,7 @@ export function BoardsPage() {
         onSelect={(key) => updateParams((p) => (key ? p.set(SPRINT_PARAM, key) : p.delete(SPRINT_PARAM)))}
         onStart={canWrite ? onStartSprint : undefined}
         onClose={canWrite ? onCloseSprint : undefined}
+        milestoneHref={(key) => `/projects/${encodeURIComponent(slug)}/milestones?milestone=${encodeURIComponent(key)}`}
         // Unknown (null: a target is then always required) when the board is capped at TASK_FETCH_LIMIT rows, or
         // filtered by `?client=` (it lists only that client's tasks, so "none unfinished here" proves nothing).
         unfinished={(state.status === "ready" && state.tasks.length >= TASK_FETCH_LIMIT) || clientParam !== null ? null : unfinishedHere}

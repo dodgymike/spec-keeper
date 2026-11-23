@@ -82,7 +82,7 @@ export function nextLink(header: string | null | undefined): string | null {
  * origin or this project's `/sprints` route (never followed: a header is not
  * a licence to send the bearer token anywhere).
  */
-export function safeNextPath(link: string, slug: string, base = API_BASE): string | null {
+export function safeNextPath(link: string, slug: string, base = API_BASE, resource: "sprints" | "milestones" = "sprints"): string | null {
   let url: URL;
   let origin: URL;
   try {
@@ -92,7 +92,7 @@ export function safeNextPath(link: string, slug: string, base = API_BASE): strin
     return null;
   }
   if (url.origin !== origin.origin) return null;
-  if (url.pathname !== `/api/v1/projects/${encodeURIComponent(slug)}/sprints`) return null;
+  if (url.pathname !== `/api/v1/projects/${encodeURIComponent(slug)}/${resource}`) return null;
   return `${url.pathname}${url.search}`;
 }
 

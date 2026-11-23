@@ -13751,3 +13751,53 @@ several times (the gates found a focus race on a 61/62 run; it is fixed and has 
   server, SPRINT-18 board). A writer gets "Close sprint…" …".
 - "## API client", "Sprint calls (SPRINT-17)": replaced "There is deliberately no `closeSprint` yet" with
   "`closeSprint(slug, sprint, carryOverTo?)` posts …".
+
+## 2026-11-23 — feature-runner — SPRINT-19 (`647d6335`): the milestone progress view
+
+**Task.** A view of a project's milestones with done over total, a per-sprint breakdown and the due date, preferring
+client-side computation from the delta-synced task list over the progress endpoint (`SPRINTS_DEEPDIVE.md` §8). Added
+by the coordinator as the lane's third task once SPRINT-10 (progress) was done. UI only. Branch
+`agent/sprint-19-ui-647d6335`, worktree `/mnt/sdb4/claude-tmp/worktrees/sprint-ui-19`, stacked on the SPRINT-18
+Close follow-up `ca82f75` (which carries the SPRINT-9/10 stack `2ccb42e` and `main` @ `d79823a`). Pre-flight exit 0.
+
+**What changed.**
+- `/projects/:slug/milestones[?milestone=<key>]` (`pages/MilestonesPage.tsx`), linked from the project header
+  ("Milestones") and from the sprint board header ("Milestone <key>", `SprintHeader` `milestoneHref`).
+- `lib/milestoneProgress.ts`: `computeProgress` with the server's rules. `percentDone` rounds ties to EVEN, like
+  Python's `round(x, 1)`, so a browser count never disagrees with a server count. `cacheMayBeIncomplete`,
+  `serverReadKey`, `ProgressReadLedger`, plus the copy helpers.
+- `api/milestones.ts`: `listMilestones` (Link paging through the shared `safeNextPath`) and `getMilestoneProgress`
+  (validated with `isMilestoneProgress`). The server read happens only when the loaded task list may be incomplete,
+  for ONE milestone, at most once per milestone per page load, never on a timer, and not on Refresh.
+
+**Proof.**
+- `cd ui && npx vitest run`: 63 files, **1153 passed**. That includes a brute-force check of the rounding against an
+  integer half-to-even reference. `tsc --noEmit` clean.
+- Headless Chromium vs the contract mock under the production CSP (`FLOW=flow19.mjs`): **30/30**. It covers:
+  - layout at 375/768/1280 in light and dark;
+  - ordering, counts, overdue and closed wording, text-only rendering;
+  - zero server reads with a complete task list, exactly one with an incomplete list, none on Refresh;
+  - 429 and 503 handling, a task-load failure, dark-mode bar contrast, and both links.
+- flow18 is still 64/64 on this branch.
+
+**Gates.**
+- test-engineer: two rounds, no defects.
+- security: APPROVE with 3 P2 (validate the body, slug isolation, a duplicated Link guard) → fixed → re-verify
+  **APPROVE** with an optional P2-4 (type-check each sprint row's state/dates) → applied after the other gates had
+  approved (validation only, with a test).
+- reviewer: CHANGES-REQUESTED. The P1 was rounding: `Math.round` rounds ties up, the server rounds to even, so 1/16
+  showed 6.3% instead of 6.2%. There were also slug isolation and a read-limit proof → fixed → re-verify **APPROVE**
+  with 4 P3. Two were applied afterwards (the rounding comment now says parity holds below 2000 countable tasks;
+  a stale test title). The other two are noted: the brute-force test is a reference copy, and the read budget is
+  per mount.
+- ui-reviewer: CHANGES-REQUESTED. Four P1s: the "highlighted" note was wrong, a 429 offered no path, a task-load
+  failure showed "No tasks", and the disclosure marker and dark-mode bar contrast were missing. There were also 7 P2
+  and 18 copy rows → fixed (the bar moving into the top row at >= 768px is not done) → re-verify **APPROVE**
+  (nits: weight of "No tasks" on empty cards; the top-row bar).
+
+**Consumer surface.** `ui/README.md`:
+- "### Project detail view", the header-links list: added "**Milestones** (SPRINT-19): the header's "Milestones"
+  link opens `/projects/:slug/milestones[?milestone=<key>]` …".
+- "### Boards view", in the "Sprint picker and header (SPRINT-18)" paragraph: "the "Milestone <key>" in it links to
+  that milestone on the Milestones page".
+- "## API client": "Milestones (SPRINT-19) live in `src/api/milestones.ts` …".
