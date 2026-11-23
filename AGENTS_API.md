@@ -1510,7 +1510,10 @@ A **milestone** is a per-project target that sprints aim at ("Client X brand ref
 - No delete: close it (`state: closed`). A project delete removes its milestones.
 - **Progress (SPRINT-10):** `GET /milestones/{key}/progress` (read) says how far the milestone is. See "Read
   progress" below.
-- Not yet in `GET .../changes`, export/import or `copy_backend` (SPRINT-15).
+- **Change feed, export/import, copy (SPRINT-15):** every create and update writes one `entity_type: "milestone"`
+  upsert to `GET .../changes` (snapshot = the `GET /milestones/{key}` body; never a tombstone, as there is no
+  delete). The JSON export carries every milestone and the import creates the ones the project lacks (an existing
+  one is never changed); `copy_backend` copies them. See "Full-fidelity JSON export" under the import recipe.
 
 **HTTP recipe (SPRINT-4).** Reads need `read` on the project; every write needs `write` (decision H-S8 A: agents in
 `spec-writers` plan milestones and sprints too). A client token gets 404 (off the client allow-list).
@@ -1601,7 +1604,10 @@ Stored on both backends since SPRINT-3; routes since SPRINT-4. What is fixed:
   `milestone_closed`), and **a milestone cannot be closed while a planned, active or closing sprint targets it**
   (**409** `milestone_has_open_sprints`); both checks are atomic with the write.
 - Like milestones: `version` + `If-Match` (412), resolution by `key` then `public_id`, no delete (cancel it), removed
-  with the project, not yet in the change feed or export (SPRINT-15).
+  with the project. **SPRINT-15:** every create (the backlog's included), update, start, cancel and close step
+  (`closing`, then `closed`) writes one `entity_type: "sprint"` upsert to `GET .../changes` (snapshot = the
+  `GET /sprints/{key}` body); export/import and `copy_backend` carry sprints in their state, the active one taking
+  the destination's single active slot.
 
 **HTTP recipe (SPRINT-4).** Same permissions, `If-Match` rule, unknown-field 422 and paging as milestones above.
 History (SPRINT-7), items (SPRINT-8) and close (SPRINT-9) are below; progress (SPRINT-10) is under "Read progress"
@@ -2251,6 +2257,27 @@ curl -s -X POST $B/projects/corsearch/import \
   their `key` (their `public_id` is minted fresh on import). Because a task's `public_id` is globally
   unique on Postgres, the JSON transport targets a **fresh** project/server; re-import into the same
   project is the idempotent no-op.
+- **Sprints, milestones and the sprint settings are carried (SPRINT-15).** The document adds
+  `milestones` and `sprints` (every one, any state), `project.claim_prefers_active_sprint` /
+  `sprint_policy` / `sprint_enforce_after` (the STORED values), each task's `sprint` key and each epic's
+  `sprints` keys. Membership history is not carried. The import, in order: applies a setting that is
+  present and differs (`sprint_policy`/`sprint_enforce_after` need project admin or manager and
+  `claim_prefers_active_sprint` admin, as on PATCH; otherwise **403** and nothing is written; an
+  unchanged setting needs only write; `enforced` is 422 as on PATCH); creates the milestones and
+  sprints the project does not have, in the document's state (an existing one is never changed;
+  an `active`/`closing` sprint while the project already has an active one, or a
+  planned/active/closing sprint whose milestone is missing or closed, is not created and is listed
+  in `plan_failed`, which makes the response **207**); then sets each task's sprint (`sprint` absent
+  = keep it; `null` = none; a key the project does not have = `backlog`, counted in
+  `sprint_unknown_to_backlog`) and ADDS each epic's listed memberships (never removes one). A task
+  whose sprint changes counts as `updated`, its `version` goes up once, and the sprint it leaves
+  gets the usual history interval. **While the project's `effective_sprint_policy` is not `off`, an
+  open task that would end up without an open sprint is placed in `backlog`** and counted in
+  `tasks_placed_in_backlog` (tasks only, not epics); the SPEC.md import does the same. The result adds
+  `milestones_created`, `sprints_created`, `sprint_unknown_to_backlog`, `tasks_placed_in_backlog`,
+  `project_settings_updated` and `plan_failed`. Settings, milestones and sprints are written before
+  the tasks, each in its own write: an import that fails part-way keeps them, and re-sending the
+  same document converges.
 - **Client overrides are not carried yet** (CLIENT-6): the export has no `client_id`, and an import
   leaves every stored project, epic and task `client_id` as it was (on both backends). A migration
   to a fresh server loses them; re-attach the clients and re-set the overrides there.

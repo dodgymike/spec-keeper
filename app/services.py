@@ -542,7 +542,7 @@ def claim_next_task(project_id: int, agent: str, epic_id=None,
     return task
 
 
-def import_spec(project_id: int, parsed: ParsedSpec) -> dict:
+def import_spec(project_id: int, parsed: ParsedSpec, sprints=None) -> dict:
     """Idempotently upsert a parsed SPEC.md tree into the project. Tasks are
     keyed by ``(project_id, key)`` so re-importing the same file is a no-op.
 
@@ -623,13 +623,22 @@ def import_spec(project_id: int, parsed: ParsedSpec) -> dict:
     # lock the rows this import will CHANGE (as judged on the unlocked read),
     # re-read them, and let the loop below re-judge them on the locked state,
     # so a transition committed since the bulk read is seen, not merged with.
+    # SPRINT-15: the import's sprint placement (``sprint_port`` step 5). The
+    # target sprints are locked FOR SHARE BEFORE any task, as a join does.
+    sp = sprints if sprints is not None else _NoSprints()
+    sp.lock()
+
+    def _sprint_of(key, task, status):
+        return sp.want(f"key:{key}", None, task, status.value)
+
     vanished = _lock_changed(project_id, [
         existing_tasks[k] for k, pt in deduped.items()
-        if k in existing_tasks and not _task_unchanged(
+        if k in existing_tasks and not (_task_unchanged(
             existing_tasks[k], pt, TaskStatus(pt.status),
             Priority(pt.priority) if pt.priority else None,
             epics_by_key[pt.epic_key].id if pt.epic_key in epics_by_key else None,
-            list(dict.fromkeys(pt.tags or [])))])
+            list(dict.fromkeys(pt.tags or []))) and not sp.differs(
+                existing_tasks[k], _sprint_of(k, existing_tasks[k], TaskStatus(pt.status))))])
     for key, pt in deduped.items():
         epic_id = epics_by_key[pt.epic_key].id if pt.epic_key in epics_by_key else None
         status = TaskStatus(pt.status)
@@ -637,8 +646,10 @@ def import_spec(project_id: int, parsed: ParsedSpec) -> dict:
         desired_tags = list(dict.fromkeys(pt.tags or []))
         task = existing_tasks.get(key)
         if task is not None and task.id in vanished:
+            sp.forget(f"key:{key}")
             unchanged_tasks += 1  # deleted since the bulk read: stays deleted
             continue
+        want = _sprint_of(key, task, status)
         if task is None:
             db.session.add(Task(
                 project_id=project_id, key=pt.key, title=pt.title,
@@ -646,12 +657,14 @@ def import_spec(project_id: int, parsed: ParsedSpec) -> dict:
                 component=pt.component, proof_cmd=pt.proof_cmd,
                 section=pt.section, position=pt.position, epic_id=epic_id,
                 tags=[_tag(k) for k in desired_tags],
-                **_import_clock(None, status, now),
+                **_import_clock(None, status, now), **sp.joined(want, now),
             ))
             created_tasks += 1
-        elif _task_unchanged(task, pt, status, priority, epic_id, desired_tags):
+        elif (_task_unchanged(task, pt, status, priority, epic_id, desired_tags)
+              and not sp.differs(task, want)):
             unchanged_tasks += 1  # no write, no version bump
         else:
+            sp.move(task, want)
             task.title = pt.title
             task.description = pt.description
             _import_status(task, status, now)
@@ -675,7 +688,7 @@ def import_spec(project_id: int, parsed: ParsedSpec) -> dict:
     }
 
 
-def import_doc(project_id: int, doc: dict) -> dict:
+def import_doc(project_id: int, doc: dict, sprints=None) -> dict:
     """Idempotently upsert a full-fidelity JSON document (PORT-8) into the project.
 
     Unlike ``import_spec`` (which dedups tasks on their human ``key`` and so drops
@@ -778,18 +791,29 @@ def import_doc(project_id: int, doc: dict) -> dict:
         else:
             keyless_rows.append(t)
 
+    # SPRINT-15: sprint assignment and placement (``sprint_port`` steps 4-5),
+    # target sprints locked FOR SHARE before any task (a join's lock order).
+    sp = sprints if sprints is not None else _NoSprints()
+    sp.lock()
+
+    def _status_of(t):
+        return TaskStatus(t["status"]) if t.get("status") else TaskStatus.todo
+
+    def _sprint_of(pid, t, task):
+        return sp.want(pid, t, task, _status_of(t).value)
+
     # See import_spec: lock and re-read the rows this import will change.
     vanished = _lock_changed(project_id, [
         existing_tasks[pid] for pid, t in deduped.items()
-        if pid in existing_tasks and not _doc_task_unchanged(
-            existing_tasks[pid], t,
-            TaskStatus(t["status"]) if t.get("status") else TaskStatus.todo,
+        if pid in existing_tasks and not (_doc_task_unchanged(
+            existing_tasks[pid], t, _status_of(t),
             Priority(t["priority"]) if t.get("priority") else None,
             (epics_by_key[t["epic_key"]].id
              if t.get("epic_key") and t["epic_key"] in epics_by_key else None),
             t.get("section") or "backlog",
             t.get("position", 1000.0) if t.get("position") is not None else 1000.0,
-            list(dict.fromkeys(t.get("tags") or [])))])
+            list(dict.fromkeys(t.get("tags") or []))) and not sp.differs(
+                existing_tasks[pid], _sprint_of(pid, t, existing_tasks[pid])))])
     for t in list(deduped.values()) + keyless_rows:
         pubid = t.get("public_id") or _uuid()
         epic_key = t.get("epic_key")
@@ -805,8 +829,10 @@ def import_doc(project_id: int, doc: dict) -> dict:
         if task is not None and task.id in vanished:
             # Deleted since the bulk read: it stays deleted (never re-created
             # under its old public_id), counted like DynamoDB counts it.
+            sp.forget(pubid)
             unchanged_tasks += 1
             continue
+        want = _sprint_of(pubid, t, task)
         if task is None:
             db.session.add(Task(
                 project_id=project_id, public_id=pubid, key=t.get("key"),
@@ -818,13 +844,15 @@ def import_doc(project_id: int, doc: dict) -> dict:
                 created_at=t.get("created_at") or utcnow(),
                 updated_at=t.get("updated_at") or utcnow(),
                 completed_at=t.get("completed_at"),
-                **_import_clock(None, status, now),
+                **_import_clock(None, status, now), **sp.joined(want, now),
             ))
             created_tasks += 1
-        elif _doc_task_unchanged(task, t, status, priority, epic_id, section,
-                                 position, desired_tags):
+        elif (_doc_task_unchanged(task, t, status, priority, epic_id, section,
+                                  position, desired_tags)
+              and not sp.differs(task, want)):
             unchanged_tasks += 1  # no write, no version bump
         else:
+            sp.move(task, want)
             task.key = t.get("key")
             task.title = t["title"]
             task.description = t.get("description")
@@ -850,6 +878,29 @@ def import_doc(project_id: int, doc: dict) -> dict:
         "tasks_created": created_tasks, "tasks_updated": updated_tasks,
         "tasks_unchanged": unchanged_tasks, "failed": failed,
     }
+
+
+class _NoSprints:
+    """The import's sprint resolver when there is none (a caller outside the
+    Postgres adapter): every task keeps its sprint, nothing is placed."""
+
+    def lock(self):
+        return None
+
+    def want(self, pubid, row, task, status):
+        return None
+
+    def differs(self, task, want):
+        return False
+
+    def joined(self, want, now):
+        return {}
+
+    def move(self, task, want):
+        return None
+
+    def forget(self, pubid):
+        return None
 
 
 def _lock_changed(project_id: int, tasks: list) -> set:

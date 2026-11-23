@@ -11,8 +11,12 @@ from flask.views import MethodView
 from flask_smorest import Blueprint, abort
 from marshmallow import ValidationError
 
-from ..helpers import caller_has_project_billing, require_project_perm
+from ..helpers import (caller_has_project_billing, caller_is_project_admin_or_manager,
+                       require_project_perm)
+from ..sprint_policy import POLICY_FIELDS
 from ..storage import clients as CL
+from ..storage import sprint_port as SPP
+from ..storage.errors import InvalidInput
 from ..schemas import ExportDocOut, ImportResultOut, MessageOut
 from ..specmd import normalize, parse_spec
 
@@ -38,25 +42,60 @@ def _require_import_client_billing(slug: str) -> None:
         abort(403, message=CL.CLIENT_CHANGE_NEEDS_BILLING)
 
 
+def _require_import_settings_perm(slug: str, doc: dict) -> None:
+    """SPRINT-15: an import that CHANGES project settings needs what the
+    project PATCH of those settings needs: ``sprint_policy`` and
+    ``sprint_enforce_after`` project admin or manager, anything else (here
+    ``claim_prefers_active_sprint``) project admin. A document whose settings
+    equal the project's (a re-import) needs only write. Checked before any
+    write, so a refused import writes nothing."""
+    try:
+        changed = set(SPP.settings_patch(current_app.storage.get_project(slug),
+                                         (doc or {}).get("project")))
+    except InvalidInput as exc:
+        abort(422, message=f"Invalid export document: {exc}")
+    if not changed:
+        return
+    if changed <= POLICY_FIELDS and caller_is_project_admin_or_manager(slug):
+        return
+    require_project_perm(slug, "admin")
+
+
 def _import_result(counts: dict) -> dict:
     """Shape the storage adapter's counts into the structured ``ImportResultOut``
     body (shared by the SPEC.md and full-fidelity JSON import paths)."""
     failed = counts.get("failed") or []
+    plan_failed = counts.get("plan_failed") or []
     created, updated = counts["tasks_created"], counts["tasks_updated"]
     unchanged = counts.get("tasks_unchanged", 0)
+    sprint_counts = {k: counts.get(k, 0) for k in (
+        "milestones_created", "sprints_created", "sprint_unknown_to_backlog",
+        "tasks_placed_in_backlog")}
+    sprint_msg = "".join(
+        f"; {n} {label}" for n, label in (
+            (sprint_counts["milestones_created"], "milestone(s) created"),
+            (sprint_counts["sprints_created"], "sprint(s) created"),
+            (len(plan_failed), "milestone(s)/sprint(s) failed"),
+            (sprint_counts["sprint_unknown_to_backlog"],
+             "assignment(s) to unknown sprints placed in backlog"),
+            (sprint_counts["tasks_placed_in_backlog"],
+             "unscheduled open task(s) placed in backlog")) if n)
     return {
         "message": (
             f"imported: {created} task(s) created, {updated} updated, "
             f"{unchanged} unchanged"
             + (f", {len(failed)} failed" if failed else "")
             + f"; {counts['epics_created']} epic(s) created, "
-            f"{counts['epics_updated']} updated."
+            f"{counts['epics_updated']} updated" + sprint_msg + "."
         ),
         "total": created + updated + unchanged + len(failed),
         "created": created, "updated": updated, "unchanged": unchanged,
         "failed": failed,
         "epics_created": counts["epics_created"],
         "epics_updated": counts["epics_updated"],
+        **sprint_counts,
+        "project_settings_updated": list(counts.get("project_settings_updated") or []),
+        "plan_failed": plan_failed,
     }
 
 
@@ -73,6 +112,7 @@ def _import_json(slug: str) -> dict:
         doc = ExportDocOut().load(raw)
     except ValidationError as exc:
         abort(422, message=f"Invalid export document: {exc.messages}")
+    _require_import_settings_perm(slug, doc)
     return current_app.storage.import_doc(slug, doc)
 
 
@@ -108,7 +148,7 @@ class ImportSpec(MethodView):
             parsed = parse_spec(request.get_data(as_text=True))
             counts = current_app.storage.import_spec(slug, parsed)
         result = _import_result(counts)
-        return (result, 207) if result["failed"] else result
+        return (result, 207) if result["failed"] or result["plan_failed"] else result
 
 
 @blp.route("/export")

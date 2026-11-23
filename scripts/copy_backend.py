@@ -33,7 +33,12 @@ Copied faithfully: slugs, human keys, titles, descriptions, status, priority,
 component, proof_cmd, section, position, tags, task<->epic links, task<->task
 relations, reservation values + counter high-water marks (so numbering keeps
 climbing), agent roster, epic/task note *bodies*, commit SHAs, event/decision
-*content*.
+*content*, and (SPRINT-15) milestones, sprints in their state, the project's
+``claim_prefers_active_sprint``/``sprint_policy``/``sprint_enforce_after`` and
+every keyed task's and epic's CURRENT sprint (``copy_sprint_plan``). Sprint
+membership HISTORY is not copied; with a policy that is not ``off``, an open
+task without a sprint lands in ``backlog`` on the destination. Against a
+DynamoDB destination, run ``scripts/reconcile_sprint_pointers.py`` afterwards.
 
 Cannot be perfectly preserved (the destination generates them, or the neutral
 write API resets them) — reported honestly per run:
@@ -307,6 +312,7 @@ class Report:
 ENTITY_ORDER = [
     "projects", "agents", "epics", "epic_notes", "tasks",
     "commits", "task_notes", "relations",
+    "project_settings", "milestones", "sprints", "sprint_assignments",
     "reservations", "counters", "events", "decisions", "chain_runs",
 ]
 
@@ -606,6 +612,83 @@ class Copier:
 
         self._write_each("chain_runs", runs, write)
 
+    def copy_sprint_plan(self, slug: str):
+        """SPRINT-15 (d5adf1d9): milestones, sprints, the project's sprint
+        settings and every task's and epic's CURRENT sprint, through the
+        destination's own full-fidelity import (``import_doc``), so the rules
+        are the import's (``app/storage/sprint_port.py``): an existing
+        milestone or sprint is never changed, an active sprint takes the
+        destination's single active slot (``SPACTIVE`` on DynamoDB), and with
+        a policy that is not ``off`` an open task left without a sprint lands in
+        ``backlog``. Tasks are matched by KEY (``copy_tasks`` mints new
+        public_ids): the destination's own task rows are sent back with only
+        ``sprint`` changed, so nothing else about them moves. A keyless task's
+        sprint cannot be matched and counts as failed. Membership HISTORY is
+        not copied (the history rows name the source's task public_ids).
+        Run ``scripts/reconcile_sprint_pointers.py`` against a DynamoDB
+        destination afterwards (see its docstring)."""
+        src_doc = self.src.impl.export_doc(slug)
+        settings = {k: src_doc["project"].get(k) for k in
+                    ("claim_prefers_active_sprint", "sprint_policy", "sprint_enforce_after")}
+        src_tasks = src_doc.get("tasks") or []
+        by_key = {t["key"]: t.get("sprint") for t in src_tasks if t.get("key")}
+        keyless = [t for t in src_tasks if not t.get("key") and t.get("sprint")]
+        epic_sprints = {e["key"]: list(e.get("sprints") or [])
+                        for e in src_doc.get("epics") or []}
+        n_assign = sum(1 for v in by_key.values() if v) + sum(
+            len(v) for v in epic_sprints.values())
+        if self.dry_run:
+            self.report.add("project_settings", would=1)
+            self.report.add("milestones", would=len(src_doc.get("milestones") or []))
+            self.report.add("sprints", would=len(src_doc.get("sprints") or []))
+            self.report.add("sprint_assignments", would=n_assign)
+            return
+        try:
+            dest_doc = self.dest.impl.export_doc(slug)
+            tasks = []
+            for t in dest_doc.get("tasks") or []:
+                if t.get("key") in by_key:
+                    tasks.append({**t, "sprint": by_key[t["key"]]})
+            # Only epics WITH sprints: an epic row is an update on DynamoDB.
+            epics = [{**e, "sprints": epic_sprints[e["key"]]}
+                     for e in dest_doc.get("epics") or [] if epic_sprints.get(e["key"])]
+            counts = self.dest.impl.import_doc(slug, {
+                "format": src_doc.get("format"),
+                "project": {**dest_doc["project"], **settings},
+                "milestones": src_doc.get("milestones") or [],
+                "sprints": src_doc.get("sprints") or [],
+                "epics": epics, "tasks": tasks,
+            })
+        except Exception as exc:  # noqa: BLE001 — one failed step, reported
+            self.report.add("sprint_assignments", failed=n_assign or 1)
+            self.report.warn(f"sprint_plan: {type(exc).__name__}: {exc}")
+            return
+        plan_failed = counts.get("plan_failed") or []
+        failed_m = [f for f in plan_failed if f["item"].startswith("milestone ")]
+        failed_s = [f for f in plan_failed if f["item"].startswith("sprint ")]
+        for f in plan_failed:
+            self.report.warn(f"{f['item']}: {f['error']}")
+        n_m, n_s = len(src_doc.get("milestones") or []), len(src_doc.get("sprints") or [])
+        self.report.add("project_settings",
+                        copied=1 if counts.get("project_settings_updated") else 0,
+                        skipped=0 if counts.get("project_settings_updated") else 1)
+        self.report.add("milestones", copied=counts.get("milestones_created", 0),
+                        failed=len(failed_m),
+                        skipped=n_m - counts.get("milestones_created", 0) - len(failed_m))
+        self.report.add("sprints", copied=counts.get("sprints_created", 0),
+                        failed=len(failed_s),
+                        skipped=n_s - counts.get("sprints_created", 0) - len(failed_s))
+        self.report.add("sprint_assignments", copied=n_assign, failed=len(keyless))
+        for t in keyless:
+            self.report.warn(f"sprint_assignments: keyless task '{t['title'][:40]}' in "
+                             f"sprint {t['sprint']!r} cannot be matched — not copied")
+        if counts.get("sprint_unknown_to_backlog") or counts.get("tasks_placed_in_backlog"):
+            self.report.warn(
+                f"sprint_assignments: {counts.get('sprint_unknown_to_backlog', 0)} "
+                "assignment(s) to a sprint the destination lacks and "
+                f"{counts.get('tasks_placed_in_backlog', 0)} unscheduled open task(s) "
+                "were placed in 'backlog'")
+
     # ---- per-project driver ------------------------------------------- #
     def copy_project_all(self, slug: str):
         self._log(f"== project {slug} ==")
@@ -618,6 +701,7 @@ class Copier:
         self.copy_commits(slug, tasks)
         self.copy_task_notes(slug, tasks)
         self.copy_relations(slug, tasks)
+        self.copy_sprint_plan(slug)   # SPRINT-15: after every task exists
         self.copy_reservations(slug)
         self.copy_counters(slug)
         self.copy_events(slug)

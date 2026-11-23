@@ -5918,3 +5918,33 @@ less, measured. A deny is exit 2 with a stderr reason; every other path exits 0 
   - The password-database paths are checked before any environment-derived path is resolved, so a hung mount cannot
     fail the trusted check open.
   - A `hooks` module that fails to import exits 0 silently.
+## 2026-11-23 — SPRINT-15: sprints and milestones in the change feed, export/import, copy_backend and reconcile (task 346e4615-fae2-421f-9ba9-99a5db49e1d5)
+
+Decided by: feature-runner (SPRINT lane), gates in AGENT_LOG.md. Implements SPRINTS_DEEPDIVE §6 and the §7.3 import
+placement (moved here from SPRINT-12). Shared rules: `app/storage/sprint_port.py`.
+
+- **Change feed:** `milestone` and `sprint` join `ENTITY_TYPES`; every create (the backlog's only on the call that creates
+  it), update, start, cancel and close step writes one upsert in the SAME transaction as the write (snapshot = the GET
+  body). No tombstones: neither entity is ever deleted.
+- **Import never changes an existing milestone or sprint**; it creates the missing ones in the document's state. Their
+  lifecycle is runtime state, and overwriting it could break the one-active rule or close a milestone under an open
+  sprint. An active/closing sprint while the slot is held, or a planned/active/closing sprint whose milestone is
+  missing or closed, is not created (`plan_failed`, 207); its assignments land in `backlog`.
+- **Task `sprint` is sync, epic `sprints` is add-only.** Present = the task ends there (null = none), absent = keep it
+  (an old document changes nothing). Epics have no version (L1), so an import only adds memberships. A sprint change
+  is a task update: one version bump and the normal history interval, in the same write.
+- **Placement uses the policy predicate**, not just null: an open task with no sprint or a closed/cancelled one lands
+  in `backlog` while the effective policy is not `off`, for every task the document lists (both import paths), and the
+  count only includes tasks that actually move. Epics are not placed (their open state needs the subtree, a0611675).
+- **Settings on import need the PATCH permissions** and are checked before any write; a document whose settings equal
+  the project's needs only write, so a writer's re-import of an export still works.
+- **Steps 1-3 are not atomic with the task import** on either backend (each its own write, then the tasks). Every step
+  is idempotent, so a re-sent import converges. The Postgres import takes every sprint of the project FOR SHARE before
+  any epic or task write (a join's lock order), so it serialises with a close sweep instead of deadlocking with it.
+- **History is not exported or copied.** The history rows name the source's task public_ids, which `copy_backend`
+  regenerates; carrying them would need a remap and a raw history writer on both adapters. Left for data-reviewer.
+- **copy_backend uses the destination's `import_doc`** (its own task rows sent back with only `sprint` changed), so the
+  copy and the import share one implementation of the rules. Keyless tasks' sprints cannot be matched: `failed`.
+- **The pointer reconcile is DynamoDB-only** (`scripts/reconcile_sprint_pointers.py`): Postgres keeps no second copy of
+  the membership. Each repair is one transaction conditioned on what was read; an unknown sprint is reported, never
+  repaired.

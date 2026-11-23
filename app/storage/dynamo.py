@@ -68,6 +68,7 @@ from . import sprints as SP
 from . import sprint_close as SC_
 from . import sprint_progress as SPG
 from . import sprint_membership as SM
+from . import sprint_port as SPP
 from . import rates as RT
 from . import reopen as RO
 from . import report as RP
@@ -86,8 +87,8 @@ from .base import (
     shaped_prefix_candidates,
     task_held_by_other,
 )
-from .changelog import (CHANGELOG_NAMESPACE, epic_snapshot, project_snapshot,
-                        task_snapshot)
+from .changelog import (CHANGELOG_NAMESPACE, epic_snapshot, milestone_snapshot,
+                        project_snapshot, sprint_snapshot, task_snapshot)
 from .dto import (
     ModelPriceDTO,
     AgentDTO,
@@ -4772,13 +4773,19 @@ class DynamoBackend:
                 ":active": _ser.serialize(SP.ACTIVE),
                 ":backlog": _ser.serialize(SP.KIND_BACKLOG)}}}
 
+    @staticmethod
+    def _sprint_pointer_item(slug: str, pid: str, skey: str, entity_type: str,
+                             pubid: str, joined_at: datetime) -> dict:
+        """The ``SPITEM#`` membership pointer item of ``pubid`` in ``skey``."""
+        return {"PK": K.pk(slug), "SK": K.sprint_item_sk(skey, entity_type, pubid),
+                "type": "sprint_item", "project_public_id": pid, "sprint_key": skey,
+                "entity_type": entity_type, "entity_pubid": pubid,
+                "joined_at": K.interval_ts(joined_at)}
+
     def _sprint_pointer_put(self, slug: str, pid: str, skey: str, entity_type: str,
                             pubid: str, joined_at: datetime) -> dict:
         """Put: the ``SPITEM#`` membership pointer of ``pubid`` in ``skey``."""
-        pointer = {"PK": K.pk(slug), "SK": K.sprint_item_sk(skey, entity_type, pubid),
-                   "type": "sprint_item", "project_public_id": pid, "sprint_key": skey,
-                   "entity_type": entity_type, "entity_pubid": pubid,
-                   "joined_at": K.interval_ts(joined_at)}
+        pointer = self._sprint_pointer_item(slug, pid, skey, entity_type, pubid, joined_at)
         return {"Put": {"TableName": self.table_name, "Item": _serialize_for_txn(pointer)}}
 
     def _sprint_leave_actions(self, slug: str, pid: str, read: dict, to_key,
@@ -7788,6 +7795,17 @@ class DynamoBackend:
             created_by_sub=it.get("created_by_sub"),
             created_by_label=it.get("created_by_label"))
 
+    def _plan_change_put(self, slug: str, entity_type: str, dto) -> dict:
+        """SPRINT-15: the txn Put of a milestone's or sprint's change-feed
+        upsert, appended LAST to the write's transaction (so every index a
+        caller classifies a cancellation by is unchanged). A seq burnt by a
+        cancelled attempt is a gap, as on every other txn writer."""
+        snap = (milestone_snapshot(dto) if entity_type == "milestone"
+                else sprint_snapshot(dto))
+        item = self._change_item(slug, self._next_change_seq(slug), entity_type,
+                                 dto.public_id, "upsert", dto.version, snap)
+        return {"Put": {"TableName": self.table_name, "Item": _serialize_for_txn(item)}}
+
     def _milestone_meta_pid(self, slug: str) -> str:
         """The live project's ``public_id`` (consistent read), else 404."""
         T.require_slug(slug)
@@ -7851,6 +7869,7 @@ class DynamoBackend:
                              "attribute_not_exists(PK) OR project_public_id <> :pid",
                          "ExpressionAttributeValues": {":pid": _ser.serialize(pid)}}},
             ]
+            actions.append(self._plan_change_put(slug, "milestone", self._milestone_dto(item)))
             try:
                 self._transact_raw(actions)
                 return self._milestone_dto(item)
@@ -7929,27 +7948,27 @@ class DynamoBackend:
             expr = "SET " + ", ".join(sets)
             if removes:
                 expr += " REMOVE " + ", ".join(removes)
+            dto = self._milestone_dto(new)
+            # SPRINT-15: the update and its change-feed entry are one
+            # transaction (index 0 is the milestone's own Update).
+            upd = {"Update": {
+                "TableName": self.table_name,
+                "Key": {"PK": _ser.serialize(it["PK"]), "SK": _ser.serialize(it["SK"])},
+                "UpdateExpression": expr, "ConditionExpression": cond,
+                "ExpressionAttributeNames": names,
+                "ExpressionAttributeValues": {k: _ser.serialize(_ddbify(v))
+                                              for k, v in vals.items()}}}
             try:
-                self.table.update_item(
-                    Key={"PK": it["PK"], "SK": it["SK"]},
-                    UpdateExpression=expr,
-                    ConditionExpression=cond,
-                    ExpressionAttributeNames=names,
-                    ExpressionAttributeValues=vals)
-                return self._milestone_dto(new)
-            except ClientError as exc:
-                code = exc.response.get("Error", {}).get("Code", "")
-                retryable = code in ("ConditionalCheckFailedException",
-                                     "TransactionConflictException") or "Throttl" in code \
-                    or code == "ProvisionedThroughputExceededException"
-                if not retryable:
-                    raise BackendUnavailable("Milestone update was rejected; retry.") from exc
+                self._transact_raw([upd, self._plan_change_put(slug, "milestone", dto)])
+                return dto
+            except Conflict as exc:
+                codes = self._txn_codes(exc)
+                if not (codes[:1] == [_CCF] or self._transient(codes)):
+                    raise BackendUnavailable("Milestone update was rejected; retry.") from None
                 # Lost a race: re-read. A stale If-Match then 412s, a vanished
                 # milestone 404s; an unconditional update tries again.
                 if attempt + 1 < self._MILESTONE_ATTEMPTS:
                     _txn_backoff(attempt)
-            except BotoCoreError as exc:  # pragma: no cover - infra
-                raise BackendUnavailable(str(exc)) from exc
         # Out of attempts: a stale If-Match (or a vanished milestone) must still
         # answer 412 (404), exactly as Postgres does, never 503.
         it = self._milestone_item(slug, self._milestone_meta_pid(slug), ident)
@@ -8071,7 +8090,9 @@ class DynamoBackend:
                                "attribute_not_exists(PK) OR project_public_id <> :pid",
                            "ExpressionAttributeValues": {":pid": _ser.serialize(pid)}}}
             try:
-                self._transact_raw([self._meta_check(slug, pid), m_action, put])
+                self._transact_raw([self._meta_check(slug, pid), m_action, put,
+                                    self._plan_change_put(slug, "sprint",
+                                                          self._sprint_dto(item))])
                 return self._sprint_dto(item)
             except Conflict as exc:
                 codes = self._txn_codes(exc)
@@ -8104,7 +8125,9 @@ class DynamoBackend:
                                "attribute_not_exists(PK) OR project_public_id <> :pid",
                            "ExpressionAttributeValues": {":pid": _ser.serialize(pid)}}}
             try:
-                self._transact_raw([self._meta_check(slug, pid), put])
+                self._transact_raw([self._meta_check(slug, pid), put,
+                                    self._plan_change_put(slug, "sprint",
+                                                          self._sprint_dto(item))])
                 return self._sprint_dto(item)
             except Conflict as exc:
                 codes = self._txn_codes(exc)
@@ -8117,6 +8140,75 @@ class DynamoBackend:
                     continue
                 raise BackendUnavailable("Backlog sprint was not saved; retry.") from None
         raise BackendUnavailable("Backlog sprint was not saved; retry.")
+
+    def _import_sprint(self, slug: str, clean: dict) -> SprintDTO:
+        """SPRINT-15: create an imported sprint in its document state: ONE
+        transaction [META check, the milestone (open + ``sprint_epoch`` bump
+        for a planned/active/closing sprint, else it exists), the sprint Put,
+        the ``SPACTIVE`` guard Put for an active/closing one, the change entry].
+        Index 2 failing is a duplicate key, index 3 the held active slot."""
+        for attempt in range(self._SPRINT_ATTEMPTS):
+            pid = self._milestone_meta_pid(slug)
+            mkey = clean["milestone"]
+            if clean["state"] in SP.MILESTONE_BLOCKING_STATES:
+                m_action = self._open_milestone_action(slug, pid, mkey)
+            else:
+                m = self._get(K.pk(slug), K.milestone_sk(mkey), consistent=True)
+                if not self._milestone_ok(m, pid):
+                    raise SP.milestone_not_found()
+                m_action = {"ConditionCheck": {
+                    "TableName": self.table_name,
+                    "Key": {"PK": _ser.serialize(K.pk(slug)),
+                            "SK": _ser.serialize(K.milestone_sk(mkey))},
+                    "ConditionExpression": "attribute_exists(PK) AND #pid = :pid",
+                    "ExpressionAttributeNames": {"#pid": "project_public_id"},
+                    "ExpressionAttributeValues": {":pid": _ser.serialize(pid)}}}
+            now = _now()
+            closed_at = clean["closed_at"] or (now if clean["state"] == SP.CLOSED else None)
+            item = self._new_sprint_item(
+                slug, pid, now, key=clean["key"], name=clean["name"], goal=clean["goal"],
+                start_date=clean["start_date"].isoformat(),
+                end_date=clean["end_date"].isoformat(), state=clean["state"],
+                kind=SP.KIND_ITERATION, milestone_key=mkey,
+                carry_over_to=clean["carry_over_to"],
+                closed_at=closed_at.isoformat() if closed_at is not None else None)
+            acts = [self._meta_check(slug, pid), m_action,
+                    {"Put": {"TableName": self.table_name, "Item": _serialize_for_txn(item),
+                             "ConditionExpression":
+                                 "attribute_not_exists(PK) OR project_public_id <> :pid",
+                             "ExpressionAttributeValues": {":pid": _ser.serialize(pid)}}}]
+            slot = clean["state"] in SP.ACTIVE_SLOT_STATES
+            if slot:
+                acts.append({"Put": {
+                    "TableName": self.table_name,
+                    "Item": _serialize_for_txn({
+                        "PK": K.pk(slug), "SK": K.sprint_active_sk(),
+                        "type": "sprint_active", "sprint_key": clean["key"],
+                        "project_public_id": pid}),
+                    "ConditionExpression":
+                        "attribute_not_exists(PK) OR project_public_id <> :pid",
+                    "ExpressionAttributeValues": {":pid": _ser.serialize(pid)}}})
+            dto = self._sprint_dto(item)
+            acts.append(self._plan_change_put(slug, "sprint", dto))
+            try:
+                self._transact_raw(acts)
+                return dto
+            except Conflict as exc:
+                codes = self._txn_codes(exc)
+                if codes[:1] == [_CCF]:
+                    raise NotFound(f"Project '{slug}' not found.") from None
+                if len(codes) > 1 and codes[1] == _CCF:
+                    continue   # the milestone moved: the re-read decides
+                if len(codes) > 2 and codes[2] == _CCF:
+                    raise SP.duplicate(clean["key"]) from None
+                if slot and len(codes) > 3 and codes[3] == _CCF:
+                    g = self._get(K.pk(slug), K.sprint_active_sk(), consistent=True)
+                    raise SP.active_exists((g or {}).get("sprint_key")) from None
+                if self._transient(codes) and attempt + 1 < self._SPRINT_ATTEMPTS:
+                    _txn_backoff(attempt)
+                    continue
+                raise BackendUnavailable("Sprint was not saved; retry.") from None
+        raise BackendUnavailable("Sprint was not saved; retry.")
 
     def get_sprint(self, slug: str, ident: str) -> SprintDTO:
         pid = self._milestone_meta_pid(slug)
@@ -8172,7 +8264,8 @@ class DynamoBackend:
                 "ExpressionAttributeValues": {k: _ser.serialize(_ddbify(v))
                                               for k, v in vals.items()}}}
             try:
-                self._transact_raw([upd, *extra])
+                self._transact_raw([upd, *extra, self._plan_change_put(
+                    slug, "sprint", self._sprint_dto(new))])
                 return self._sprint_dto(new)
             except Conflict as exc:
                 codes = self._txn_codes(exc)
@@ -9201,6 +9294,9 @@ class DynamoBackend:
         from ..specmd import validate_parsed_task
 
         self._project_item(slug)
+        prepared = SPP.prepare_spec(self, slug)   # SPRINT-15 placement
+        plan = prepared.plan
+        pid = self._milestone_meta_pid(slug)
         created_epics = updated_epics = 0
         created_tasks = updated_tasks = unchanged_tasks = 0
         failed: list[dict] = []
@@ -9282,26 +9378,37 @@ class DynamoBackend:
                     **self._clock_attrs(SC.opened(pt.status, now_dt)),
                 }
                 created_tasks += 1
-            elif self._task_item_unchanged(existing, pt):
+                skey = self._import_sprint_key(plan, None, {"public_id": pubid}, pt.status)
+            elif (self._task_item_unchanged(existing, pt)
+                  and self._import_sprint_key(plan, existing, None, pt.status)
+                  == existing.get("sprint_key")):
                 unchanged_tasks += 1  # no write, no version bump
                 continue
             else:
-                def _build(read, pt=pt, desired_tags=desired_tags):
-                    if self._task_item_unchanged(read, pt):
+                def _build(read, pt=pt, desired_tags=desired_tags,
+                           pub=existing["public_id"]):
+                    if read is None:   # deleted meanwhile
+                        plan.forget(pub)
                         return None
-                    return self._import_updated_item(read, {
+                    skey = self._import_sprint_key(plan, read, None, pt.status)
+                    if (self._task_item_unchanged(read, pt)
+                            and skey == read.get("sprint_key")):
+                        plan.forget(read["public_id"])
+                        return None
+                    return self._import_move_existing(slug, pid, plan, read,
+                                                      self._import_updated_item(read, {
                         "epic_key": pt.epic_key, "title": pt.title,
                         "description": pt.description, "status": pt.status,
                         "priority": pt.priority, "component": pt.component,
                         "proof_cmd": pt.proof_cmd, "section": pt.section,
                         "position": pt.position, "tags": desired_tags,
                         "updated_at": now,
-                    }, now_dt)
+                    }, now_dt), skey, now_dt)
                 task_updates.append((existing, _build))
                 updated_tasks += 1
                 continue
             self._apply_task_gsi(item)
-            task_writes.append(item)
+            task_writes.append(self._import_join_new(slug, pid, plan, item, skey, now_dt))
 
         self._require_not_deleting(slug)  # f59957e9: before any write
         epic_writes = self._import_epic_updates(  # CLIENT-4
@@ -9310,11 +9417,11 @@ class DynamoBackend:
         moved = self._import_put_updates(task_updates)
         updated_tasks -= moved
         unchanged_tasks += moved
-        return {
+        return SPP.finish({
             "epics_created": created_epics, "epics_updated": updated_epics,
             "tasks_created": created_tasks, "tasks_updated": updated_tasks,
             "tasks_unchanged": unchanged_tasks, "failed": failed,
-        }
+        }, prepared)
 
     def _import_epic_updates(self, slug: str, epic_writes: list, existing: set,
                              fields: tuple) -> list:
@@ -9374,18 +9481,22 @@ class DynamoBackend:
         import reads back as unchanged."""
         # One action per item per transaction: a key repeated in the input
         # (e.g. an epic listed twice) keeps its last write, as a batch did.
-        items = list({(it["PK"], it["SK"]): it for it in items}.values())
+        # SPRINT-15: an element may be a GROUP (a list: an item and its
+        # ``SPITEM#`` pointers), which always lands in ONE chunk, so an import
+        # never leaves a task with a sprint key but no pointer (L7).
+        groups = [g if isinstance(g, list) else [g] for g in items]
+        groups = list({(g[0]["PK"], g[0]["SK"]): g for g in groups}.values())
         chunk: list = []
         size = 0
-        for item in items:
-            put = {"Put": {"TableName": self.table_name,
-                           "Item": _serialize_for_txn(item)}}
-            n = len(json.dumps(put["Put"]["Item"], default=str))
-            if chunk and (len(chunk) >= _IMPORT_TXN_ITEMS
+        for group in groups:
+            puts = [{"Put": {"TableName": self.table_name,
+                             "Item": _serialize_for_txn(item)}} for item in group]
+            n = sum(len(json.dumps(p["Put"]["Item"], default=str)) for p in puts)
+            if chunk and (len(chunk) + len(puts) > _IMPORT_TXN_ITEMS
                           or size + n > _IMPORT_TXN_BYTES):
                 self._send_import_chunk(chunk)
                 chunk, size = [], 0
-            chunk.append(put)
+            chunk.extend(puts)
             size += n
         if chunk:
             self._send_import_chunk(chunk)
@@ -9424,6 +9535,21 @@ class DynamoBackend:
                 if item is None:
                     became_unchanged += 1
                     break
+                if isinstance(item, tuple):
+                    # SPRINT-15: a sprint move rides the same write: ONE
+                    # transaction [the guarded task Put, pointer Put, old pointer
+                    # Delete, history Put]. A lost guard re-reads, as below.
+                    item, extra = item
+                    if self._import_put_moved(read, item, extra):
+                        break
+                    read = self._get(read["PK"], read["SK"], consistent=True)
+                    if read is None:
+                        became_unchanged += 1
+                        build(None)
+                        break
+                    if attempt + 1 < _UNGUARDED_ATTEMPTS:
+                        _txn_backoff(attempt)
+                    continue
                 try:
                     if "version" in read:
                         # 39d1ef7d: also pin the attributes other writers change
@@ -9453,6 +9579,7 @@ class DynamoBackend:
                     # Deleted since the import's read: it stays deleted and,
                     # as on Postgres, is counted unchanged (nothing written).
                     became_unchanged += 1
+                    build(None)   # SPRINT-15: lets the builder forget its plan
                     break
                 if attempt + 1 < _UNGUARDED_ATTEMPTS:
                     _txn_backoff(attempt)
@@ -9461,6 +9588,139 @@ class DynamoBackend:
                     f"Import of task {item.get('public_id')!r} did not commit after "
                     f"{_UNGUARDED_ATTEMPTS} attempts (concurrent updates); retry.")
         return became_unchanged
+
+    def _import_put_moved(self, read: dict, item: dict, extra: list) -> bool:
+        """SPRINT-15: the task Put of an import update that also moves its
+        sprint, with the move's actions, in ONE transaction. False when the
+        task's guard (or a transient conflict) lost: the caller re-reads."""
+        if "version" in read:
+            cond, names, values = _pinned_condition(
+                int(_pyify(read["version"])), _unversioned_pins(read))
+        else:
+            cond, names, values = "attribute_not_exists(#v)", {"#v": "version"}, {}
+        put = {"Put": {"TableName": self.table_name, "Item": _serialize_for_txn(item),
+                       "ConditionExpression": cond, "ExpressionAttributeNames": names}}
+        if values:
+            put["Put"]["ExpressionAttributeValues"] = {
+                k: _ser.serialize(_ddbify(v)) for k, v in values.items()}
+        try:
+            self._transact_raw([put, *extra])
+            return True
+        except Conflict as exc:
+            codes = self._txn_codes(exc)
+            if codes[:1] == [_CCF] or self._transient(codes):
+                return False
+            raise BackendUnavailable(
+                f"Import of task {item.get('public_id')!r} was rejected: {codes}") from exc
+
+    def _import_sprint_key(self, plan, read: dict | None, row, status) -> str | None:
+        """SPRINT-15: the sprint key the imported task ends in (``plan``
+        decides, ``sprint_port`` steps 4-5). A legacy id that cannot be
+        tracked keeps its sprint."""
+        pubid = (read or {}).get("public_id") or (row or {}).get("public_id")
+        current = (read or {}).get("sprint_key")
+        if not SC.is_trackable(pubid):
+            plan.forget(pubid)
+            return current
+        has = isinstance(row, dict) and "sprint" in row
+        key = plan.task_target(pubid, has_field=has,
+                               wanted=row.get("sprint") if has else None,
+                               current=current, status=status)
+        if key is not None and plan.sprint(key) is None:   # pragma: no cover - defensive
+            plan.forget(pubid)
+            return current
+        return key
+
+    def _import_join_new(self, slug: str, pid: str, plan, item: dict, key, now: datetime):
+        """A NEW imported task item joins sprint ``key``: attributes set in
+        place; returns the group to put (the item and its pointer)."""
+        if key is None:
+            return item
+        target = plan.sprint(key)
+        item.update({"sprint_key": key, "sprint_pubid": target.public_id,
+                     "sprint_entered_at": now.isoformat()})
+        return [item, self._sprint_pointer_item(slug, pid, key, SM.ENTITY_TASK,
+                                                item["public_id"], now)]
+
+    def _import_move_existing(self, slug: str, pid: str, plan, read: dict, item: dict,
+                              key, now: datetime):
+        """An EXISTING task (``read`` as read, ``item`` as rebuilt) moves to
+        sprint ``key``: attributes set on ``item``; returns ``(item, actions)``
+        (the pointer Put, the old pointer Delete, the closed interval Put), or
+        ``item`` unchanged when the sprint stays."""
+        old = read.get("sprint_key")
+        if key == old:
+            return item
+        at = SM.move_time(now, _dt(read.get("sprint_entered_at")) if old else None)
+        acts = []
+        if key is not None:
+            target = plan.sprint(key)
+            acts.append(self._sprint_pointer_put(slug, pid, key, SM.ENTITY_TASK,
+                                                 read["public_id"], at))
+            item.update({"sprint_key": key, "sprint_pubid": target.public_id,
+                         "sprint_entered_at": at.isoformat()})
+        else:
+            for a in ("sprint_key", "sprint_pubid", "sprint_entered_at"):
+                item.pop(a, None)
+        acts += self._sprint_leave_actions(slug, pid, read, key, SM.left_reason_for(key), at)
+        return item, acts
+
+    def _import_epic_sprints(self, slug: str, pid: str, plan, rows: dict,
+                             new_items: list, existing: dict, now: datetime) -> list:
+        """SPRINT-15: epic memberships from the document's epic rows (unknown
+        sprints -> backlog), added, never removed. A NEW epic gets them on its
+        item, its pointers in its group (returned, replacing ``new_items``);
+        an EXISTING epic gets ONE transaction each [ADD to ``sprint_keys``
+        guarded on the epic's public_id, the pointer Puts]."""
+        targets = {k: plan.epic_targets(r["sprints"]) for k, r in rows.items()
+                   if r.get("sprints")}
+        out = []
+        for item in new_items:
+            keys = targets.get(item.get("key")) if item.get("type") == "epic" else None
+            if not keys:
+                out.append(item)
+                continue
+            item[EPIC_SPRINTS_ATTR] = set(keys)
+            out.append([item, *[self._sprint_pointer_item(
+                slug, pid, k, SM.ENTITY_EPIC, item["public_id"], now) for k in keys]])
+        for ekey, keys in sorted(targets.items()):
+            if ekey not in existing:
+                continue
+            for attempt in range(self._SPRINT_ATTEMPTS):
+                epic = self._get(K.pk(slug), K.epic_sk(ekey), consistent=True)
+                if not epic or epic.get("type") != "epic" \
+                        or not SC.is_trackable(epic.get("public_id")):
+                    break
+                missing = sorted(set(keys) - set(epic.get(EPIC_SPRINTS_ATTR) or ()))
+                if not missing:
+                    break
+                acts = [{"Update": {
+                    "TableName": self.table_name,
+                    "Key": {"PK": _ser.serialize(K.pk(slug)),
+                            "SK": _ser.serialize(K.epic_sk(ekey))},
+                    "UpdateExpression": "ADD #sp :s SET #upd = :now",
+                    "ConditionExpression": "attribute_exists(PK) AND #pub = :pub",
+                    "ExpressionAttributeNames": {"#sp": EPIC_SPRINTS_ATTR,
+                                                 "#upd": "updated_at", "#pub": "public_id"},
+                    "ExpressionAttributeValues": {
+                        ":s": _ser.serialize(set(missing)),
+                        ":now": _ser.serialize(now.isoformat()),
+                        ":pub": _ser.serialize(epic["public_id"])}}},
+                    *[self._sprint_pointer_put(slug, pid, k, SM.ENTITY_EPIC,
+                                               epic["public_id"], now) for k in missing]]
+                try:
+                    self._transact_raw(acts)
+                    break
+                except Conflict as exc:
+                    codes = self._txn_codes(exc)
+                    if not (codes[:1] == [_CCF] or self._transient(codes)):
+                        raise BackendUnavailable("Import of epic sprints was rejected; "
+                                                 "repeat the import.") from exc
+                    if attempt + 1 >= self._SPRINT_ATTEMPTS:
+                        raise BackendUnavailable("Import of epic sprints kept meeting "
+                                                 "concurrent writes; repeat the import.") from exc
+                    _txn_backoff(attempt)
+        return out
 
     @staticmethod
     def _task_item_unchanged(existing: dict, pt) -> bool:
@@ -9986,18 +10246,24 @@ class DynamoBackend:
         epics.sort(key=lambda e: (_pyify(e.get("position", 1000.0)), e.get("key") or ""))
         tasks.sort(key=lambda t: (_pyify(t.get("position", 1000.0)),
                                   t.get("created_at", ""), t["public_id"]))
+        # SPRINT-15: milestones, sprints, settings and current assignments.
+        plan = SPP.export_plan(self, slug)
+        settings = SPP.project_settings(self.get_project(slug))
         return {
             "format": _EXPORT_FORMAT,
             "project": {
                 "slug": project["slug"], "name": project.get("name"),
                 "description": project.get("description"),
                 "default_branch": project.get("default_branch", "main"),
+                **settings,
             },
+            **plan,
             "epics": [{
                 "public_id": e.get("public_id"), "key": e["key"],
                 "title": e["title"], "description": e.get("description"),
                 "section": e.get("section", "backlog"),
                 "position": _pyify(e.get("position", 1000.0)),
+                "sprints": sorted(e.get(EPIC_SPRINTS_ATTR) or ()),
             } for e in epics],
             "tasks": [{
                 "public_id": t["public_id"], "key": t.get("key"),
@@ -10011,6 +10277,7 @@ class DynamoBackend:
                 "created_at": _dt(t.get("created_at")),
                 "updated_at": _dt(t.get("updated_at")),
                 "completed_at": _dt(t.get("completed_at")),
+                "sprint": t.get("sprint_key"),
             } for t in tasks],
         }
 
@@ -10027,6 +10294,11 @@ class DynamoBackend:
         from ..specmd import canonical_public_id, validate_doc_task
 
         self._project_item(slug)
+        # SPRINT-15: settings, milestones, sprints (``sprint_port`` steps 1-3).
+        prepared = SPP.prepare(self, slug, doc)
+        plan = prepared.plan
+        pid = self._milestone_meta_pid(slug)
+        epic_rows: dict = {}
         created_epics = updated_epics = 0
         created_tasks = updated_tasks = unchanged_tasks = 0
         failed: list[dict] = []
@@ -10051,6 +10323,7 @@ class DynamoBackend:
             ekey = pe.get("key")
             if not ekey:
                 continue
+            epic_rows[ekey] = pe   # SPRINT-15: last row wins, as for fields
             existing = existing_epics.get(ekey)
             again = created_here.get(ekey)
             if again is not None:
@@ -10131,6 +10404,7 @@ class DynamoBackend:
             position = t.get("position", 1000.0) if t.get("position") is not None else 1000.0
             desired_tags = list(dict.fromkeys(t.get("tags") or []))
             existing = existing_tasks.get(pubid)
+            status = t.get("status") or "todo"
             if existing is None:
                 item = {
                     "PK": K.pk(slug), "SK": K.task_sk(pubid), "type": "task",
@@ -10150,7 +10424,10 @@ class DynamoBackend:
                     **self._clock_attrs(SC.opened(t.get("status") or "todo", now_dt)),
                 }
                 created_tasks += 1
-            elif self._doc_item_unchanged(existing, t, section, position, desired_tags):
+                key = self._import_sprint_key(plan, None, {**t, "public_id": pubid}, status)
+            elif (self._doc_item_unchanged(existing, t, section, position, desired_tags)
+                  and self._import_sprint_key(plan, existing, t, status)
+                  == existing.get("sprint_key")):
                 unchanged_tasks += 1  # no write, no version bump
                 continue
             else:
@@ -10158,9 +10435,15 @@ class DynamoBackend:
                 # spelling — its SK and its child rows (notes, commits, edges)
                 # are keyed on it; rewriting it would orphan them.
                 def _build(read, t=t, section=section, position=position,
-                           desired_tags=desired_tags):
-                    if self._doc_item_unchanged(read, t, section, position,
-                                                desired_tags):
+                           desired_tags=desired_tags, status=status):
+                    if read is None:   # deleted meanwhile
+                        plan.forget(canonical_public_id(t["public_id"]))
+                        return None
+                    key = self._import_sprint_key(plan, read, t, status)
+                    if (self._doc_item_unchanged(read, t, section, position,
+                                                 desired_tags)
+                            and key == read.get("sprint_key")):
+                        plan.forget(read["public_id"])
                         return None
                     fields = {
                         "key": t.get("key"), "epic_key": t.get("epic_key"),
@@ -10175,26 +10458,31 @@ class DynamoBackend:
                     }
                     if t.get("completed_at") is not None:
                         fields["completed_at"] = _iso(t.get("completed_at"))
-                    return self._import_updated_item(read, fields, now_dt)
+                    return self._import_move_existing(
+                        slug, pid, plan, read,
+                        self._import_updated_item(read, fields, now_dt), key, now_dt)
                 task_updates.append((existing, _build))
                 updated_tasks += 1
                 continue
             self._apply_task_gsi(item)
-            task_writes.append(item)
+            task_writes.append(self._import_join_new(slug, pid, plan, item, key, now_dt))
 
         self._require_not_deleting(slug)  # f59957e9: before any write
         epic_writes = self._import_epic_updates(  # CLIENT-4
             slug, epic_writes, set(existing_epics),
             ("title", "description", "section", "position"))
+        if not plan.noop:
+            epic_writes = self._import_epic_sprints(slug, pid, plan, epic_rows, epic_writes,
+                                                    existing_epics, now_dt)
         self._import_put_new([*epic_writes, *task_writes])
         moved = self._import_put_updates(task_updates)
         updated_tasks -= moved
         unchanged_tasks += moved
-        return {
+        return SPP.finish({
             "epics_created": created_epics, "epics_updated": updated_epics,
             "tasks_created": created_tasks, "tasks_updated": updated_tasks,
             "tasks_unchanged": unchanged_tasks, "failed": failed,
-        }
+        }, prepared)
 
     @staticmethod
     def _doc_item_unchanged(existing: dict, t: dict, section: str, position,
@@ -10680,9 +10968,14 @@ class _DynSweep:
             "ExpressionAttributeNames": names,
             "ExpressionAttributeValues": {k: _ser.serialize(_ddbify(v))
                                           for k, v in vals.items()}}}
+        fields = {k: v for k, v in changes.items() if k != "updated_at"}
+        if "closed_at" in fields:
+            fields["closed_at"] = _dt(fields["closed_at"])
+        after = dataclasses.replace(cur, **fields, updated_at=now)
         for attempt in range(be._SPRINT_ATTEMPTS):
             try:
-                be._transact_raw([upd, *extra])
+                # SPRINT-15: the transition's change-feed entry, LAST.
+                be._transact_raw([upd, *extra, be._plan_change_put(self.slug, "sprint", after)])
             except Conflict as exc:
                 codes = be._txn_codes(exc)
                 if _CCF in codes:
@@ -10693,10 +10986,7 @@ class _DynSweep:
                 if attempt + 1 < be._SPRINT_ATTEMPTS:
                     _txn_backoff(attempt)
                 continue
-            fields = {k: v for k, v in changes.items() if k != "updated_at"}
-            if "closed_at" in fields:
-                fields["closed_at"] = _dt(fields["closed_at"])
-            return dataclasses.replace(cur, **fields, updated_at=now)
+            return after
         raise BackendUnavailable("Sprint update did not commit (concurrent writes); retry.")
 
     def begin(self, cur, expected_version, target) -> SprintDTO:
