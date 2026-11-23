@@ -15176,3 +15176,63 @@ credentials were used, checked against `$AWS_ACCOUNT_ID` in `.env` before any mu
   `probe.py` into `check.py`; a client can hold `confined` in ALARM; cross-reference the Text log format from
   `lambda.tf`).
 - Carried over: the `spec-agents` rollout (9e76b046), SPRINT-9, the reaper decision, and the wave 24 items.
+
+## 2026-11-23 — feature-runner (SPRINT enforcement lane): SPRINT-13 sprint backfill and the enforced-switch precondition (task 01e415f0-dd59-4c6c-8bd0-0df21746c5ea)
+
+- **Branch** `agent/sprint-13-backfill-01e415f0`, worktree `/mnt/sdb4/claude-tmp/worktrees/sprint-enforce`, from `main` @
+  `2f88b01`. Commits: `e9130fd` (feature), `d3f6877` (merge of main @ `86890db`, AGENT_LOG only), `1437fbb` (gate round
+  2), `ffbf563` (round 3), `b659684` (round 4, the code every gate approved), `47ecd5e` (merge of main @ `4bab870`,
+  AGENT_LOG only; MERGE_HEAD == main and the redaction guard, then the full preflight), and this log commit. Merged,
+  never rebased. Code only: nothing merged to `main`, nothing deployed, no project's policy changed.
+- **Reserved:** nothing (no migration, table or index).
+- **Surface.** `POST /projects/{slug}/sprint-backfill` (project admin or manager; no body) -> 200 `{tasks_moved,
+  epics_moved, has_more, untrackable, failed}`, 409 `epic_markers_not_ready` (DynamoDB), 503 retry-safe. Moves every open
+  task with no sprint or a closed/cancelled one into `backlog` (history `left_reason: backfill`) and adds every open epic
+  in no open sprint to `backlog`; idempotent, time-budgeted. `PATCH /projects/{slug}` now accepts `sprint_policy:
+  enforced`, refused with 409 `sprint_backfill_required` (`unscheduled_open_count`) or `epic_markers_not_ready`; an
+  import (and `copy_backend`) applies that switch LAST and reports a refusal in `plan_failed` (207); `copy_backend`
+  exits 1 on it. Storage port: `sprint_enforce_state`, `task_sprint_state`, `task_sprint_states`, `unscheduled_open`;
+  internal `sprint_reason` on `update_task`. Shared rules `app/storage/sprint_backfill.py`. Until SPRINT-14, `enforced`
+  only warns (documented).
+- **Implementer / test-engineer / documentation roles done by this feature-runner**; every gate ran as its own agent.
+- **Gates (5: reviewer, security, data-reviewer, reliability-reviewer, performance-reviewer), four rounds:**
+  - r1 on `e9130fd`: security APPROVE, performance APPROVE; reviewer, data-reviewer and reliability-reviewer
+    CHANGES-REQUESTED (P1 the import applied `enforced` before placing items: copy_backend and round trips of an
+    enforced project refused, an import could switch and add an unscheduled epic; data P1 a legacy non-uuid id wedged
+    the backfill on DynamoDB only; P2s strong reads, per-item failure isolation, budget start).
+  - r2 on `1437fbb`: security, reviewer, data-reviewer, performance APPROVE; reliability CHANGES-REQUESTED (P2 a
+    503/404 escaped `finish()` after the import committed, inviting a duplicating retry).
+  - r3 on `ffbf563`: reviewer and data-reviewer APPROVE; security CHANGES-REQUESTED (P1 that fix echoed
+    `BackendUnavailable` text, which can carry ARNs and the account id, into the 207 body, bypassing SEC-FIX-6);
+    reliability CHANGES-REQUESTED (same); performance CHANGES-REQUESTED (P1 one strong read per candidate: 1,606
+    statements / 830 calls at 800 tasks, Lambda timeout cliff).
+  - **r4 on `b659684`: all five APPROVE `b659684`** — security (every echoed error class traced to app-authored
+    text), reliability (leak probe clean on both backends; batched confirm fails closed under unprocessed keys and a
+    throttled later chunk), performance (refused switch at N=800: PG 8 statements / 64 ms, DDB 39 calls / 633 ms;
+    its own bound of 5 PG statements waived as set too low, 4 are pre-existing project lookups), data-reviewer
+    (parity of `task_sprint_states`), reviewer (scope one task, docs match).
+- **Tests.** `tests/test_sprint_backfill.py` (new), additions in `tests/test_sprint_port.py`, `tests/test_sprint_policy.py`.
+  **Full suite on `b659684`, unsharded, both backends** (own Postgres container `sprenf-pg` :55731 with a per-run
+  database created and dropped, own DynamoDB Local `sprenf-ddb2` :8732 `-inMemory -sharedDb`,
+  `TEST_BACKENDS=postgres,dynamodb`, 3-hour cap): **7794 passed, 445 skipped, 0 failed** (55:20). The commits after
+  it are AGENT_LOG-only merges and this log entry.
+- **Consumer surface.** `AGENTS_API.md` -> pre-existing section "Projects and epics — no version", the paragraph on
+  `sprint_policy`: `enforced` added, plus new sentences "**Switching to `enforced` (SPRINT-13)** is refused with
+  **409** ... Fix the first with `POST /projects/{slug}/sprint-backfill` ..." and "**Until SPRINT-14 is deployed,
+  `enforced` only warns, exactly like `advisory`: it refuses nothing.**"; pre-existing JSON import bullet "Sprints,
+  milestones and the sprint settings are carried (SPRINT-15)": the `enforced` clause replaced by "a switch to
+  `enforced` is held back and applied LAST ... retry the PATCH, never the import". Schema/OpenAPI: `ProjectPatch.
+  sprint_policy`, `SprintBackfillOut`, `ImportPlanFailureOut.item`, the PATCH 409 and the new route's descriptions.
+- **Decisions** in DECISIONS.md (2026-11-23 SPRINT-13 entry, incl. rounds 2-4).
+- **Follow-ups filed (spec-keeper):** `8621ab1e-b26a-4d8b-a45f-179697a9c941` (P2 lean per-item backfill path,
+  PERF-SPRINT13-1, incl. per-item backlog ensure); `c552d12c-fd9f-450a-b8c7-d8e4d0bee7c0` (P1, pre-existing: an
+  id-less JSON re-import duplicates keyed tasks on DynamoDB and 500s on Postgres); `c369648b-e93f-47e2-afbd-808d99d1bdfa`
+  (P3 Postgres operational errors on the switch reads -> 503); `761a53d0-bf37-44a7-8eb0-362e5cfc13d9` (P3 backfill
+  observability); `5dad16cc-3346-491f-9f7a-b623c85cea0f` (P3 compare-and-set the import's held-back switch);
+  `b3ad62a1-7852-40df-9dc3-bfbd9521206e` (P3 re-check epics before adding them). Not filed, optional gate P3s: look up
+  the project once per switch (perf P2-R4-1); tests for the unprocessed-keys path and a non-task item under `TASK#`.
+- **Operational precondition (DynamoDB):** before any project is switched to `enforced`, run
+  `scripts/reconcile_epic_markers.py --apply` after the deploy; the switch refuses with `epic_markers_not_ready` until
+  then. Count non-terminal tasks with non-uuid ids first (data-reviewer): they are reported `untrackable` and stay
+  unscheduled under `enforced`.
+- **SPRINT-13 and SPRINT-14 should land together**: until SPRINT-14, `enforced` refuses nothing.
