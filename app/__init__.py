@@ -274,6 +274,16 @@ def _validate_config(app: Flask) -> None:
                 "AUTH_GROUP_CLIENT names a permission group or AUTH_GROUP_HUMAN; "
                 "the client group must be its own group (it confines every token "
                 "that carries it). Set AUTH_GROUP_CLIENT to a distinct group.")
+        # 9e76b046: the agent marker lets its holder write agent-run telemetry.
+        # Naming a permission, human or client group would mark every such
+        # caller an agent. Refuse to boot (require_agent_writer also fails
+        # closed on it, for a config changed after boot).
+        from .helpers import agent_group
+        if agent_group(cfg) in clash | {client_group(cfg)}:
+            raise RuntimeError(
+                "AUTH_GROUP_AGENT names a permission group, AUTH_GROUP_HUMAN or "
+                "AUTH_GROUP_CLIENT; the agent marker must be its own group. Set "
+                "AUTH_GROUP_AGENT to a distinct group.")
 
     # ACCESS-4: billing grantors are verified Cognito subs. Without Cognito the
     # list can never match anyone, and in the no-auth local mode every caller is
