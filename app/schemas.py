@@ -149,6 +149,15 @@ def _effective_client_out(chain: str):
                        "never stored; null when no level names one."})
 
 
+#: SPRINT-11 (H-S9). One text for ProjectOut and ProjectPatch.
+_CLAIM_PREFERS_ACTIVE_SPRINT_DOC = (
+    "SPRINT-11: when true, `claim-next` WITHOUT a `sprint` filter first tries the "
+    "project's active sprint (active or closing), then, when that finds nothing, "
+    "claims as if unfiltered (so backlog and unscheduled tasks are still handed "
+    "out). A `sprint` sent in the claim body always wins. Default false: claims "
+    "ignore sprints. Set with PATCH (project admin).")
+
+
 class ProjectIn(Schema):
     slug = fields.Str(
         required=True,
@@ -173,6 +182,8 @@ class ProjectOut(Schema):
     updated_at = fields.DateTime(dump_only=True)
     # CLIENT-4: also the project's effective client (the top of the cascade).
     client_id = _client_override_out()
+    claim_prefers_active_sprint = fields.Bool(dump_default=False, metadata={
+        "description": _CLAIM_PREFERS_ACTIVE_SPRINT_DOC})
 
 
 class ProjectPatch(Schema):
@@ -182,6 +193,9 @@ class ProjectPatch(Schema):
     # CLIENT-4: not on ProjectIn: a new project has no attachments yet, so attach
     # the client (POST /projects/{slug}/clients/{id}), then PATCH this.
     client_id = _client_override_field()
+    # JSON true/false only (no "yes"/1 coercion), like the portal settings.
+    claim_prefers_active_sprint = fields.Bool(truthy={True}, falsy={False}, metadata={
+        "description": _CLAIM_PREFERS_ACTIVE_SPRINT_DOC})
 
 
 # --------------------------------------------------------------------------- #
@@ -1680,6 +1694,16 @@ class ClaimNextIn(Schema):
     )
     component = fields.Str(allow_none=True)
     lease_ttl = fields.Int(allow_none=True, metadata={"description": "Lease seconds; defaults to server config."})
+    # SPRINT-11 (SPRINTS_DEEPDIVE.md §5.5, H-S9): a filter exactly like ``epic``.
+    sprint = fields.Str(allow_none=True, validate=lambda v: _sprint_filter(v), metadata={
+        "description": (
+            "SPRINT-11: only claim a task in this sprint, with the vocabulary of "
+            "`GET /tasks?sprint=`: a sprint key (or public_id) or `backlog`; `active` "
+            "for the project's active (or closing) sprint; `none` for tasks in no "
+            "sprint. A filter like `epic`: nothing matching is 204, `active` with no "
+            "active sprint is 204, an unknown sprint is 404. Omitted or null: the "
+            "project's `claim_prefers_active_sprint` setting decides (off: any "
+            "task).")})
 
 
 class CompleteIn(Schema):

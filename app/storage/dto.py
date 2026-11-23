@@ -29,6 +29,9 @@ class ProjectDTO:
     #: CLIENT-1: the project's own client override (the client's ``public_id``),
     #: or ``None``. A project's effective client IS this value (CLIENT-4).
     client_id: str | None = None
+    #: SPRINT-11 (H-S9): claim-next with no ``sprint`` filter tries the project's
+    #: active sprint first, then falls back to the unfiltered claim. Default off.
+    claim_prefers_active_sprint: bool = False
 
 
 @dataclass(frozen=True)

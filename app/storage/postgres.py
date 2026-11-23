@@ -227,6 +227,7 @@ def _project_dto(p: Project, cmap=None) -> ProjectDTO:
         public_id=p.public_id, slug=p.slug, name=p.name, description=p.description,
         default_branch=p.default_branch, created_at=p.created_at, updated_at=p.updated_at,
         client_id=cmap.get(p.client_id) if p.client_id is not None else None,
+        claim_prefers_active_sprint=bool(p.claim_prefers_active_sprint),
     )
 
 
@@ -2230,7 +2231,7 @@ class PostgresBackend:
     # ----- tasks: atomic guarantees + lifecycle ------------------------
     def claim_next(self, slug: str, agent: str, *, epic=None, priority_max=None,
                    component=None, lease_ttl=None, idempotency_key=None,
-                   serialize=None) -> IdempotentOutcome:
+                   serialize=None, sprint=None) -> IdempotentOutcome:
         project = self._project(slug)
         if idempotency_key:
             existing = lookup_idempotent(project.id, "claim-next", idempotency_key)
@@ -2241,11 +2242,18 @@ class PostgresBackend:
         if epic:
             epic_id = self._epic(project.id, epic).id
         pmax = Priority(priority_max) if priority_max else None
-        task = claim_next_task(
-            project_id=project.id, agent=agent, epic_id=epic_id,
-            priority_max=pmax, component=component, lease_ttl=lease_ttl,
-            project_slug=slug,
-        )
+        # SPRINT-11: the filters to try, in order. Each is one ordinary
+        # SKIP LOCKED claim; the preference adds a second only on a miss.
+        attempts = self._claim_sprint_attempts(project, sprint)
+        task = None
+        for sprint_id, sprint_none in attempts:
+            task = claim_next_task(
+                project_id=project.id, agent=agent, epic_id=epic_id,
+                priority_max=pmax, component=component, lease_ttl=lease_ttl,
+                project_slug=slug, sprint_id=sprint_id, sprint_none=sprint_none,
+            )
+            if task is not None:
+                break
         if task is None:
             db.session.commit()
             return IdempotentOutcome()
@@ -2263,6 +2271,37 @@ class PostgresBackend:
                 return _replay(stored)
         db.session.commit()
         return IdempotentOutcome(result=dto)
+
+    def _claim_sprint_attempts(self, project: Project, sprint) -> list[tuple]:
+        """SPRINT-11: ``[(sprint_id, sprint_none), ...]`` for ``claim_next_task``.
+
+        An explicit ``sprint`` is one filtered attempt (404 for an unknown key;
+        ``active`` with no active sprint is NO attempt, i.e. 204). Without one,
+        a project with ``claim_prefers_active_sprint`` tries its active sprint
+        first and then the unfiltered claim; any other project makes the single
+        unfiltered claim it always made."""
+        if sprint is not None:
+            mode = SM.parse_filter(sprint)
+            if mode == SM.FILTER_NONE:
+                return [(None, True)]
+            if mode == SM.FILTER_ACTIVE:
+                active = self._active_sprint_id(project.id)
+                return [(active, False)] if active is not None else []
+            return [(self._sprint_row(project.id, mode).id, False)]
+        if project.claim_prefers_active_sprint:
+            active = self._active_sprint_id(project.id)
+            if active is not None:
+                return [(active, False), (None, False)]
+        return [(None, False)]
+
+    @staticmethod
+    def _active_sprint_id(project_id: int) -> int | None:
+        """The project's active-or-closing iteration (H-S4: at most one)."""
+        return db.session.execute(
+            sa.select(Sprint.id).where(
+                Sprint.project_id == project_id,
+                Sprint.kind == SP.KIND_ITERATION,
+                Sprint.state.in_(SP.ACTIVE_SLOT_STATES))).scalar_one_or_none()
 
     def complete_task(self, slug: str, ident: str, data: dict,
                       expected_version: str | None, *,

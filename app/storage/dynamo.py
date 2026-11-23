@@ -827,6 +827,8 @@ class DynamoBackend:
             default_branch=it.get("default_branch", "main"),
             created_at=_dt(it["created_at"]), updated_at=_dt(it["updated_at"]),
             client_id=it.get(CL.CLIENT_ATTR),
+            # SPRINT-11: absent on older items = off (the Postgres default).
+            claim_prefers_active_sprint=bool(it.get("claim_prefers_active_sprint", False)),
         )
 
     def list_projects(self) -> list[ProjectDTO]:
@@ -5541,7 +5543,7 @@ class DynamoBackend:
     # ----- tasks: atomic guarantees + lifecycle ------------------------ #
     def claim_next(self, slug: str, agent: str, *, epic=None, priority_max=None,
                    component=None, lease_ttl=None, idempotency_key=None,
-                   serialize=None) -> IdempotentOutcome:
+                   serialize=None, sprint=None) -> IdempotentOutcome:
         meta = self._project_item(slug)
         if idempotency_key:
             # Strong read (reliability P3): a fast retry inside replication lag
@@ -5554,6 +5556,9 @@ class DynamoBackend:
                                          replay_status=int(stored["status_code"]))
         if epic:
             self._epic_item(slug, epic)
+        # SPRINT-11: the sprint filters to try, in order (Postgres
+        # ``_claim_sprint_attempts``). A key 404s here, before any write.
+        attempts = self._claim_sprint_attempts(slug, meta, sprint)
         ttl = _DEFAULT_LEASE_TTL if lease_ttl is None else lease_ttl
         expires = _now() + timedelta(seconds=ttl)
 
@@ -5563,11 +5568,16 @@ class DynamoBackend:
         # retry replays instead of claiming a SECOND task.
         idem = ((idempotency_key, serialize)
                 if idempotency_key and serialize is not None else None)
+        won = None
         try:
-            won = self._claim_candidate(slug, agent, expires, epic=epic,
-                                        component=component,
-                                        priority_max=priority_max, idem=idem,
-                                        project_pubid=meta.get("public_id"))
+            for sprint_want in attempts:
+                won = self._claim_candidate(slug, agent, expires, epic=epic,
+                                            component=component,
+                                            priority_max=priority_max, idem=idem,
+                                            project_pubid=meta.get("public_id"),
+                                            sprint_want=sprint_want)
+                if won is not None:
+                    break
         except _IdemReplay as replay:
             return replay.outcome
         if won is None:
@@ -5586,10 +5596,56 @@ class DynamoBackend:
         _base, dto = won
         return IdempotentOutcome(result=dto)
 
+    #: SPRINT-11: a ``sprint_want`` meaning "no sprint filter".
+    _ANY_SPRINT = ("any", None)
+
+    def _claim_sprint_attempts(self, slug: str, meta: dict, sprint) -> list[tuple]:
+        """SPRINT-11: the ``sprint_want`` values ``_claim_candidate`` tries, in
+        order: ``("any", None)``, ``("none", None)`` or ``("key", <key>)``.
+
+        Same contract as the Postgres twin: an explicit ``sprint`` is one
+        filtered attempt (404 for an unknown key; ``active`` with no active
+        sprint is NO attempt, i.e. 204); without one, a project with
+        ``claim_prefers_active_sprint`` tries its active sprint (ONE strong
+        GetItem of the ``SPACTIVE`` guard) and then the unfiltered claim."""
+        pid = meta.get("public_id")
+        if sprint is not None:
+            mode = SM.parse_filter(sprint)
+            if mode == SM.FILTER_NONE:
+                return [("none", None)]
+            if mode == SM.FILTER_ACTIVE:
+                key = self._active_sprint_key(slug, pid)
+                return [("key", key)] if key else []
+            return [("key", self._sprint_item(slug, pid, mode)["key"])]
+        if meta.get("claim_prefers_active_sprint"):
+            key = self._active_sprint_key(slug, pid)
+            if key:
+                return [("key", key), self._ANY_SPRINT]
+        return [self._ANY_SPRINT]
+
     def _claim_candidate(self, slug, agent, expires, *, epic, component,
-                         priority_max, idem=None, project_pubid=None):
+                         priority_max, idem=None, project_pubid=None,
+                         sprint_want=_ANY_SPRINT):
         exp_iso = expires.isoformat()
         now_iso = _now_iso()
+
+        # SPRINT-11: the sprint filter is a FilterExpression on the GSI1 status
+        # query (like ``epic``) PLUS the same predicate as one more conjunct of
+        # the claim's ConditionExpression. A conjunct can only make a claim
+        # fail, never add a winner, and it makes a stale GSI candidate (moved
+        # out of the sprint since the index read) lose instead of being claimed.
+        mode, want_key = sprint_want
+        sprint_filter, sprint_cond = None, ""
+        sprint_names, sprint_values = {}, {}
+        if mode == "key":
+            sprint_filter = Attr("sprint_key").eq(want_key)
+            sprint_cond = " AND #sprk = :sprk"
+            sprint_names = {"#sprk": "sprint_key"}
+            sprint_values = {":sprk": want_key}
+        elif mode == "none":
+            sprint_filter = Attr("sprint_key").not_exists()
+            sprint_cond = " AND attribute_not_exists(#sprk)"
+            sprint_names = {"#sprk": "sprint_key"}
 
         # --- 1) fresh todo tasks (priority/position order via GSI1) ---
         todo_filter = None
@@ -5602,6 +5658,9 @@ class DynamoBackend:
             cutoff = K.PRIORITY_RANK[priority_max]
             f = Attr("priority_rank").lte(cutoff)
             todo_filter = f if todo_filter is None else todo_filter & f
+        if sprint_filter is not None:
+            todo_filter = (sprint_filter if todo_filter is None
+                           else todo_filter & sprint_filter)
 
         # Candidates left UNRESOLVED by transient cancellations, across both
         # partitions; decided only after both have run (reliability re-review:
@@ -5611,10 +5670,10 @@ class DynamoBackend:
             slug, status="todo", agent=agent, exp_iso=exp_iso,
             extra_filter=todo_filter,
             condition="(attribute_not_exists(#owner) OR #owner = :agent) "
-                      "AND #status = :cur",
-            values={":cur": "todo"},
+                      "AND #status = :cur" + sprint_cond,
+            values={":cur": "todo", **sprint_values},
             forward=True, idem=idem, transient=transient,
-            project_pubid=project_pubid,
+            project_pubid=project_pubid, extra_names=sprint_names,
         )
         if won is not None:
             return won
@@ -5628,13 +5687,15 @@ class DynamoBackend:
         if priority_max:
             reclaim_filter = reclaim_filter & Attr("priority_rank").lte(
                 K.PRIORITY_RANK[priority_max])
+        if sprint_filter is not None:
+            reclaim_filter = reclaim_filter & sprint_filter
         won = self._try_claim_partition(
             slug, status="in_progress", agent=agent, exp_iso=exp_iso,
             extra_filter=reclaim_filter,
-            condition="#status = :cur AND lease_expires_at < :now",
-            values={":cur": "in_progress", ":now": now_iso},
+            condition="#status = :cur AND lease_expires_at < :now" + sprint_cond,
+            values={":cur": "in_progress", ":now": now_iso, **sprint_values},
             forward=True, idem=idem, transient=transient,
-            project_pubid=project_pubid,
+            project_pubid=project_pubid, extra_names=sprint_names,
         )
         if won is None and transient:
             # Reliability P2: at least one candidate was left unresolved by
@@ -5649,7 +5710,8 @@ class DynamoBackend:
 
     def _try_claim_partition(self, slug, *, status, agent, exp_iso, extra_filter,
                              condition, values, forward, idem=None,
-                             transient=None, project_pubid=None):
+                             transient=None, project_pubid=None,
+                             extra_names=None):
         """Claim the first winnable candidate of one GSI1 status partition.
 
         Returns ``(won_base, dto)`` or ``None``; raises ``_IdemReplay`` when
@@ -5680,7 +5742,8 @@ class DynamoBackend:
         if extra_filter is not None:
             kwargs["FilterExpression"] = extra_filter
         candidates = self._query(**kwargs)
-        names = {"#owner": "owner", "#status": "status", "#v": "version"}
+        names = {"#owner": "owner", "#status": "status", "#v": "version",
+                 **(extra_names or {})}
         base_values = {":agent": agent, ":inprog": "in_progress",
                        ":exp": exp_iso, ":now2": _now_iso(), ":one": 1}
         base_values.update(values)

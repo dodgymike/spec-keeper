@@ -168,7 +168,9 @@ class ClaimNext(MethodView):
         """Atomically claim the next todo task (FOR UPDATE SKIP LOCKED).
 
         Two agents calling at the same time never receive the same task.
-        Returns 204 when nothing is claimable."""
+        Returns 204 when nothing is claimable. SPRINT-11: ``sprint`` filters
+        like ``epic``; without it, a project with
+        ``claim_prefers_active_sprint`` tries its active sprint first."""
         require_project_perm(slug, "write")
         result = current_app.storage.claim_next(
             slug,
@@ -177,6 +179,7 @@ class ClaimNext(MethodView):
             priority_max=data.get("priority_max"),
             component=data.get("component"),
             lease_ttl=data.get("lease_ttl"),
+            sprint=data.get("sprint"),
             idempotency_key=idempotency_key_from_request(),
             serialize=withhold_money(lambda task: TaskOut().dump(task)),
         )

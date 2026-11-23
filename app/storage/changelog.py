@@ -106,4 +106,5 @@ def project_snapshot(dto) -> dict:
         "created_at": _iso(dto.created_at),
         "updated_at": _iso(dto.updated_at),
         "client_id": dto.client_id,  # CLIENT-4 (BOARDS-PRE-5: = ProjectOut)
+        "claim_prefers_active_sprint": dto.claim_prefers_active_sprint,  # SPRINT-11
     }
