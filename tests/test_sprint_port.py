@@ -434,6 +434,28 @@ def test_copy_backend_copies_an_enforced_project(app, client, project):
         assert app.storage.unscheduled_open("copy").count == 0
 
 
+def test_copy_backend_fails_when_the_switch_is_refused(app, client, project):
+    """The destination refuses the held-back switch (it has an unscheduled
+    epic of its own): ``project_settings`` failed, so the exit code is 1."""
+    _seed(app)
+    client.post(f"{API}/sprint-backfill")
+    assert client.patch(API, json={"sprint_policy": "enforced"}).status_code == 200
+    cb = _load("copy_backend")
+    with app.app_context():
+        src = cb.Backend(role="source", kind=app._backend, impl=app.storage)
+        dest = cb.Backend(role="dest", kind=app._backend,
+                          impl=_Shift(app.storage, SLUG, "copy"))
+        report = cb.Report(dry_run=False)
+        copier = cb.Copier(src, dest, report)
+        copier.copy_project(SLUG)
+        app.storage.create_epic("copy", {"key": "E-X", "title": "unscheduled"})
+        copier.copy_epics(SLUG)
+        copier.copy_tasks(SLUG, copier._all_tasks(app.storage, SLUG))
+        copier.copy_sprint_plan(SLUG)
+    assert report.stats["project_settings"].failed == 1
+    assert client.get("/api/v1/projects/copy").get_json()["sprint_policy"] is None
+
+
 def test_round_trip_of_an_enforced_project(app, client, project):
     _seed(app)
     client.post(f"{API}/sprint-backfill")

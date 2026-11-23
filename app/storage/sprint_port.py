@@ -51,7 +51,7 @@ from datetime import date, datetime
 
 from . import milestones as MS
 from . import sprints as SP
-from .errors import Conflict, InvalidInput, NotFound
+from .errors import Conflict, InvalidInput, NotFound, StorageError
 
 #: The project settings an export carries and an import may apply.
 SETTINGS = ("claim_prefers_active_sprint", "sprint_policy", "sprint_enforce_after")
@@ -370,6 +370,15 @@ def finish(counts: dict, prepared: Prepared, be=None, slug: str | None = None) -
         except SP.SprintConflict as exc:
             out["plan_failed"].append({"item": "project sprint_policy",
                                        "error": f"{exc.code}: {exc}"})
+        except StorageError as exc:
+            # reliability r2 P2-A: the import's writes have COMMITTED; a 503/404
+            # now would invite a retry of the whole import (which duplicates an
+            # id-less document). Report it and say what to retry instead.
+            out["plan_failed"].append({
+                "item": "project sprint_policy",
+                "error": (f"{type(exc).__name__}: {exc} The import is committed; retry "
+                          "PATCH /projects/{slug} with sprint_policy enforced, not the "
+                          "import.")[:500]})
         else:
             out["project_settings_updated"] = sorted(
                 {*out.get("project_settings_updated", ()), "sprint_policy"})

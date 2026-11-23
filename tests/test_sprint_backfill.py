@@ -353,3 +353,56 @@ def test_admin_or_manager_runs_the_backfill(cog, who):
 def test_others_cannot_run_the_backfill(cog, who):
     c, h, api = cog
     assert c.post(f"{api}/sprint-backfill", headers=h[who]).status_code == 403
+
+
+# --------------------------------------------------------------------------- #
+# round 3 (reliability r2 P2-A, data r2 P2-B)
+# --------------------------------------------------------------------------- #
+class _StaleIndex:
+    """A wrapper whose candidate read also returns a task the index has not
+    caught up with (it is scheduled now): a DynamoDB GSI lag, made visible."""
+
+    def __init__(self, be, stale_pubid, version):
+        self.be, self.stale = be, (stale_pubid, version)
+
+    def unscheduled_open(self, slug):
+        u = self.be.unscheduled_open(slug)
+        return SB.Unscheduled(tasks=[*u.tasks, self.stale], epics=u.epics)
+
+    def __getattr__(self, name):
+        return getattr(self.be, name)
+
+
+def test_the_switch_confirms_index_candidates_strongly(app, client, project):
+    _plan(app, "S1")
+    t = _task(client, "T-1", sprint="S1")
+    with app.app_context():
+        be = _StaleIndex(app.storage, t["public_id"], t["version"])
+        SB.check_enforce_switch(be, SLUG, {"sprint_policy": "enforced"})   # no 409
+        _task(client, "T-2")
+        with pytest.raises(SB.SP.SprintConflict) as exc:
+            SB.check_enforce_switch(be, SLUG, {"sprint_policy": "enforced"})
+    assert exc.value.details["unscheduled_open_count"] == 1
+
+
+class _Failing:
+    def __init__(self, exc):
+        self.exc = exc
+
+    def update_project(self, *a, **kw):
+        raise self.exc
+
+
+@pytest.mark.parametrize("make", ["unavailable", "gone"])
+def test_a_storage_error_after_the_import_commits_is_reported(make):
+    """The import's writes are committed when the held-back switch runs, so a
+    503/404 there would invite a retry of the whole import: it is a
+    ``plan_failed`` row instead (207)."""
+    from app.storage import sprint_port as SPP
+    from app.storage.errors import BackendUnavailable, NotFound
+    exc = BackendUnavailable("slow down") if make == "unavailable" else NotFound("gone")
+    prepared = SPP.Prepared(SPP.Plan(), {"project_settings_updated": []}, [], "enforced")
+    out = SPP.finish({}, prepared, _Failing(exc), SLUG)
+    assert [f["item"] for f in out["plan_failed"]] == ["project sprint_policy"]
+    assert "not the import" in out["plan_failed"][0]["error"]
+    assert out["project_settings_updated"] == []

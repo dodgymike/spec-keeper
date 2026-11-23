@@ -1924,6 +1924,8 @@ class PostgresBackend:
         try:
             uid = str(_uuid.UUID(str(pubid)))
         except ValueError:
+            uid = None
+        if uid != pubid:   # only the canonical form names a task (DynamoDB parity)
             db.session.commit()
             return None
         row = db.session.execute(

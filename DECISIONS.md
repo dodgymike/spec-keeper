@@ -6131,6 +6131,10 @@ placement (moved here from SPRINT-12). Shared rules: `app/storage/sprint_port.py
   per request on DynamoDB Local and judged chunking unnecessary for a one-off admin operation; the per-item response
   build and GSI3 miss are filed as a follow-up. The backlog is passed by key, not public_id (a public_id ref listed
   every sprint per task on DynamoDB).
+- **Round 3 (reliability r2 P2-A, data r2 P2-A/P2-B):** a storage error from the held-back switch is a `plan_failed`
+  row, never a 503/404 after the import committed (a retried id-less import duplicates its tasks on DynamoDB);
+  `copy_backend` counts a refused switch as `project_settings` failed (exit 1); the switch confirms each index
+  candidate with a strong `task_sprint_state` before refusing (GSI lag after an import's own writes).
 - **A sprint key the reader cannot place is treated as scheduled**, so a candidate read that raced a sprint create
   never moves an item out of a sprint that exists. Only `closed`/`cancelled` count as gone (they never reopen).
 - **Accepted:** a task left open in a `cancelled` sprint whose carry-over was interrupted is moved to `backlog` by the

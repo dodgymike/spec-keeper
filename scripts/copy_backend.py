@@ -1185,9 +1185,15 @@ class Copier:
         for f in plan_failed:
             self.report.warn(f"{f['item']}: {f['error']}")
         n_m, n_s = len(src_doc.get("milestones") or []), len(src_doc.get("sprints") or [])
+        # SPRINT-13: the destination refused the source's switch to enforced
+        # (held back to the end of the import): a FAILED copy, so the exit
+        # code is non-zero (data/reliability r2).
+        policy_refused = any(f["item"] == "project sprint_policy" for f in plan_failed)
         self.report.add("project_settings",
                         copied=1 if counts.get("project_settings_updated") else 0,
-                        skipped=0 if counts.get("project_settings_updated") else 1)
+                        failed=1 if policy_refused else 0,
+                        skipped=0 if (counts.get("project_settings_updated")
+                                      or policy_refused) else 1)
         self.report.add("milestones", copied=counts.get("milestones_created", 0),
                         failed=len(failed_m),
                         skipped=n_m - counts.get("milestones_created", 0) - len(failed_m))

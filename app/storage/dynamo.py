@@ -4607,8 +4607,9 @@ class DynamoBackend:
 
     def task_sprint_state(self, slug: str, pubid: str):
         """SPRINT-13: ``(status, sprint key, version)`` of task ``pubid`` from
-        one strong, projected GetItem by public_id (no GSI3 lookup, no notes or
-        commits), or None when it is gone. 404 for an unknown project."""
+        one strong GetItem of the task item by public_id (no GSI3 lookup; notes
+        and commits are separate items, never read), or None when it is gone.
+        404 for an unknown project."""
         it = self._get(K.pk(slug), K.task_sk(pubid), consistent=True)
         if it is None or it.get("type") != "task":
             self._project_item(slug)   # 404 when the project itself is gone

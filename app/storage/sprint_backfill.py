@@ -167,7 +167,20 @@ def check_enforce_switch(be, slug: str, patch: dict) -> None:
         return
     if not ready:
         raise markers_not_ready()
-    n = be.unscheduled_open(slug).split()[0].count
+    found = be.unscheduled_open(slug).split()[0]
+    if not found.count:
+        return
+    # data r2 P2-B: on DynamoDB the task candidates come from an eventually
+    # consistent index, which lags a sprint just set (an import's own writes,
+    # a backfill just run). Confirm each with a strong read before refusing;
+    # this costs nothing when nothing is unscheduled. Epics are read strongly.
+    gone = {s.key for s in be.list_sprints(slug) if s.state in GONE}
+    tasks = 0
+    for pubid, _ in found.tasks:
+        cur = be.task_sprint_state(slug, pubid)
+        if cur is not None and task_unscheduled(cur[0], cur[1], gone):
+            tasks += 1
+    n = tasks + len(found.epics)
     if n:
         raise backfill_required(n)
 
