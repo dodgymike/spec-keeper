@@ -15579,3 +15579,97 @@ credentials were used, checked against `$AWS_ACCOUNT_ID` in `.env` before any mu
   another agent does not count; reviewer r2 note, `?state=active&kind=iteration` omits a `closing` sprint, so new
   tasks go to `backlog` while one closes (matches the blueprint's own recommendation).
 - Code only: not merged to main, not deployed. Nothing reserved.
+
+## 2026-11-23 — deploy-coordinator: production wave 28 — `main` @ `9a8debb` → API Lambda, SPA
+
+**Authorisation.** The user's standing instruction ("deploy whenever a batch is ready"), relayed by the orchestrator.
+Pinned to `9a8debb394bcceec2a62c8d4e07caf5708f53609`. Scope: `-target=aws_lambda_function.app`, then the SPA. The reaper
+and `aws_cognito_user_group.agents` stay excluded. `SPRINT_POLICY_DEFAULT` was not set. `scripts/reconcile_epic_markers.py`
+and `scripts/reconcile_sprint_pointers.py` were NOT run; the human runs them (below). Cloudflare was not touched.
+
+**What shipped (`0d91937..9a8debb`).** The sprint programme (SPRINT-5 to 12, SPRINT-15), the epic open-work markers
+(a0611675/0c2f2109), and the sprint UI (SPRINT-17/18/19: sprint fields, the sprint board with start and close,
+milestone progress); 18b3aaaf portal opt-in per (client, project); 7e71f6fa billing-only `POST /model-prices`
+(audited); 7710bb3e import counts; the wave 25-27 records. OpenAPI went **97 → 106 paths**.
+
+**Pre-checks.** `git diff 0d91937..9a8debb -- infra/` is empty. The code names GSI1..GSI7, all provisioned; no new table.
+Migrations `q19`..`v24` are alembic (Postgres) only, so there is no DynamoDB step. `v24` legacy attachments inherit the
+client's frozen portal setting on read, so no backfill is needed for correctness. `SPRINT_POLICY_DEFAULT` is in
+neither `infra/` nor the live Lambda env, and the plan's env map did not gain it.
+
+**Pre-state.** api `07aHwsbzl+nf6NjgSo/9w1V10Exdx1Yz428pQKA+DUI=` (wave 27); SPA `index-mx-mS4Rg.js` +
+`index-B_CFGdbc.css`, `index.html` md5 `aa113345…` (wave 26).
+
+**Build.** `scripts/build_lambda.sh` gave `KOP76BTnxrDJ8nWvfh2vT/dXMIXkTWWis2kFkb3tmU8=` (32,737,278 bytes); a second
+build into a separate `BUILD_DIR` was byte-identical (`cmp`).
+
+**Terraform.**
+- **Full plan** (`-detailed-exitcode` 2): `1 to add, 2 to change, 0 to destroy`, exactly the expected set: the app
+  `source_code_hash` (`07aHwsbz…` → `KOP76BTn…` + the cosmetic `filename`, no env change); the reaper
+  `DISABLED -> ENABLED` (excluded); `agents` (excluded).
+- **API:** `-target=aws_lambda_function.app` `0/1/0`, applied 19:33:00Z. It read back as `KOP76BTn…`, `Active`/
+  `Successful`, equal to the local zip, so **no hash reconciliation was needed**.
+- **Post-apply full plan:** `-detailed-exitcode` 2, `1 to add, 1 to change, 0 to destroy`: only `agents` and the reaper
+  (both excluded). The app Lambda is clean.
+
+**SEC-DEPLOY-SMOKE (`https://api.spec.elasticninja.com`):** `/readyz` **200**; `/openapi.json` **200**, valid JSON,
+**106** paths; `/api/v1/projects` no token **401**; with an agent token **200**. No 5xx.
+
+**Wave checks** (as `aws-infra`). Throwaway project `deploy-smoke-w28-5352`:
+- Milestone `M1` **201**; sprint `S1` (iteration, milestone `M1`, dates) **201** planned v1; start with `If-Match: "v1"`
+  **200** active v2.
+- Task with `sprint: "S1"` **201**, response `sprint: "S1"`; `GET /tasks?sprint=active` **200** and returns it.
+- `GET /sprints/S1/progress` **200** (todo 1).
+- **No advisories by default:** the project has `sprint_policy: null`; a task and an epic created without a sprint
+  **201**, with no `advisories` (no `sprint_missing`).
+- Close with `carry_over_to: backlog` **200**: `closed`, `carried: 1`, `complete: true`, v4 (no 202 re-send needed).
+- `GET /milestones/M1/progress` **200** (`by_sprint` lists S1 closed).
+- `POST /model-prices` as an agent without billing **404**, the same body as for a never-created slug.
+- `DELETE` **204**, `GET` **404**; a consistent `Query` on `PK=P#deploy-smoke-w28-5352` found **0** items.
+- An earlier attempt, `deploy-smoke-w28-8759`, sent the sprint without dates (my request: 422, as documented); it
+  was deleted (204, then 404) and its partition also holds **0** items.
+- **Portal oracle:** `/portal/projects`, `/portal/<unknown>`, `/<unknown>` and `/portal/projects/spec-server/billing`
+  with a staff token are all **404**, byte-identical.
+- **CORS:** a preflight on `/api/v1/projects/x/sprints` (`authorization,content-type,if-match`) from
+  `https://spec.elasticninja.com` returned 204 with that origin.
+- **CloudWatch** since 19:32:30Z: **0** `[ERROR]`, `Traceback`, `Task timed out`, `[WARNING]`, `pointer_drift` and
+  `epic open state unknown` lines; `AWS/Lambda Errors` 0 of 42 invocations. All 5 client alarms `OK`; the account's
+  only ALARMs are the two unrelated `birdup-*` ones.
+
+**SPA.** `.env.production` copied from the main checkout, `npm ci`, vitest **1192/1192** (64 files), `npm run build`:
+`index-CB7WneLD.js` md5 `d9bbe4d3…`, `index-DdYDvj3G.css` md5 `0cefbb77…`, `index.html` md5 `9bae5926…` (diff against
+live: the two asset references only; CSP `connect-src` unchanged). Uploaded to `spec-server-dev-ui-6yj1xt`, assets first
+(immutable), then `index.html` (`public,max-age=0,must-revalidate`, `text/html;charset=utf-8`). No deletes. CloudFront
+`E6FJO53ANOBX0` invalidation `ID8F7S4B6CXMCGCTKPQU2UP7M7` (`/`, `/index.html`) **Completed**. `/`, `/boards/x?sprint=`,
+`/projects/x/milestones`, `/portal` and `/approvals` all serve `index-CB7WneLD.js` (200); the served JS is
+byte-identical to the build.
+
+**Rollback, if needed:** SPA: put back an `index.html` referencing `index-mx-mS4Rg.js` + `index-B_CFGdbc.css` (still
+present), then invalidate. API: `update-function-code` with a wave-27 build (`07aHwsbz…`, `main` @ `0d91937`), then
+re-run `scripts/reconcile_epic_markers.py` once the roll-forward is live (its README, "When to run" item 2).
+
+**Data.** No production data was written outside the API. The direct AWS calls were read-only apart from the targeted
+apply, the S3 uploads and the invalidation. Plan/apply outputs and the backend config containing the account id were
+deleted after use.
+
+**Lease.** `deploy:prod` **fence 50** (`GET /locks` was empty; wave 27's fence 49 released). Acquired 19:28:40Z, TTL
+1800; heartbeat under `setsid`. Released after this record.
+
+**Credential deviation (as in previous waves):** no `spec-server-infra` profile on this box; the ambient default
+credentials were used, checked against `$AWS_ACCOUNT_ID` in `.env` before any mutation.
+
+**For the human (DynamoDB only; dry run first, then `--apply`; `<table>` = the Lambda's `DYNAMODB_TABLE`):**
+```
+DYNAMODB_TABLE=<table> AWS_REGION=eu-west-1 python scripts/reconcile_epic_markers.py
+DYNAMODB_TABLE=<table> AWS_REGION=eu-west-1 python scripts/reconcile_epic_markers.py --apply
+DYNAMODB_TABLE=<table> AWS_REGION=eu-west-1 python scripts/reconcile_sprint_pointers.py
+DYNAMODB_TABLE=<table> AWS_REGION=eu-west-1 python scripts/reconcile_sprint_pointers.py --apply
+```
+Until `reconcile_epic_markers.py --apply` has marked a project `eptask_ready`, that project's epic open state is read
+the old way (capped), so answers stay correct; a large project may skip a sprint advisory with a WARNING. Both
+scripts need PITR enabled for `--apply`.
+
+**Still open:**
+- The two reconcile runs above (human).
+- `scripts/backfill_client_markers.py` (human): dry run, then `--apply`.
+- Carried over: the `spec-agents` rollout (9e76b046), the reaper decision, and the wave 24 items.
