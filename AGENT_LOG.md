@@ -13812,3 +13812,45 @@ the completion).
   for "`/portal/projects/:slug/tasks/:public_id`" now names `GET /approvals?limit=1` and `POST /approvals`. Its text
   is rewritten to describe the sign-off section: statuses, the latest decision after a reload, "Sign off again" /
   "Add your sign-off", the thank-you, and the check's live region.
+
+## 2026-11-23 — aws-infra (`infra/client-alarms-v3`): client alarm patterns without regex, after the wave 26 regex quota (242074e3)
+
+**Why.** Wave 26 failed applying v2: CloudWatch Logs allows at most **5 metric filters that use regex per log group**,
+and v2 put 8 `%regex%` filters on the API log group. Live after the failure: the 5 v2 filters `unscoped_read`,
+`storage_denied`, `scope_unused`, `billing_inputs` and `client_audit_refused` (all regex, all in state); `confined`,
+`history_unknown` and `rate_audit_refused` failed with `LimitExceededException`; no client alarms; no `spec-clients`.
+The only other filter on the group, `lock_anomalies`, is a JSON pattern and uses no regex slot.
+
+**Change.** `infra/terraform/client_alarms.tf`: every client filter is now a **space-delimited, positional** pattern,
+which is not regex. One filter per metric (5, down from 8); alternation is `||` inside field 4. Fields 1 to 3 pin
+the runtime prefix (`level`, `ts="20*Z"`, `rid="*-*-*-*-*"`), and field 4 is the message's first token. Alarms, metric
+names and the `client_scope_bypass` math are unchanged. The stale "emitters not on main" notes in the file and README
+are corrected (every emitter is on `main@b3082f4`).
+
+**Options weighed.** (a) Top-level-alternation regex, one per metric: works (`|` is accepted, `(...)` is not), but
+uses all 5 slots, and `|` splits the WHOLE pattern, so each branch needs its own `^` anchor (measured: an
+unanchored branch matched a mid-line forgery). (b) EMF from the app: needs an app change and gates, and a raw
+stdout line has its own forgery surface. Space-delimited (chosen): same forgery results as (a), uses 0 slots,
+leaves all 5 for the ~25 open alarm tasks on this log group and for `290b5215`, and makes the apply quota-safe in
+any order.
+
+**Forgery check, measured** (`aws logs test-metric-filter`, read-only, eu-west-1, against the patterns rendered in
+the saved plan): 5/5 PASS. Every genuine line matches its own filter (billing refusals also count as scope refusals,
+by design), and 28 forgeries match nothing. The forgeries are the v2 set plus the wrong level, near-miss tokens,
+`client_event` not the first key, the runtime's own `[ERROR] <Type>: <message>` line, and a newline plus a forged
+prefix inside one event. The `ts`/`rid` constraints are load-bearing: without them the runtime exception line
+`[ERROR] ValueError: x client audit Put refused` matched. Residual, shared with v2: a whole event written raw to
+stdout with a hand-built prefix (app/ has no print or stdout write).
+
+**Read-only plan** (`-lock=false`): targeted at the three client alarm resources, `10 to add, 0 to change, 5 to
+destroy`; the 5 new filters contain no `%`. The full plan adds only the 4 known exclusions (both Cognito groups, the
+Lambda `filename`/hash, and the reaper schedule `DISABLED -> ENABLED`), all untouched. So the apply must stay
+targeted.
+
+**Consumer surface.** `infra/README.md`, existing section "Client group rollout and the client alarms". Under step 1
+it adds "Keep it targeted: ... One targeted apply is quota-safe in any order". The pattern paragraph now begins
+"Every pattern is a **space-delimited, positional** pattern" and adds "**It is never a `%regex%` either: CloudWatch
+Logs allows at most 5 regex metric filters per log group**".
+
+**Gates.** reviewer and security are NOT yet run (aws-infra cannot spawn them); the orchestrator must invoke them.
+Nothing applied.

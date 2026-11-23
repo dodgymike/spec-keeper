@@ -159,6 +159,9 @@ membership and every agent's telemetry then 403s. Reverting the code alone is sa
    -target='aws_cloudwatch_log_metric_filter.client_alarms' -target='aws_cloudwatch_metric_alarm.client_alarms'
    -target='aws_cloudwatch_metric_alarm.client_scope_bypass'`
    (`infra/terraform/client_alarms.tf`; every alarm goes to the cost-alerts topic, about $0.10/month each).
+   Keep it targeted: an untargeted apply also creates `spec-clients` (step 3) before the alarms are proven. One
+   targeted apply is quota-safe in any order, since no client filter uses regex, so the 5-regex-filter limit can
+   only be approached by the old v2 filters it destroys.
 2. Confirm the group is absent or empty in the live pool:
    `aws cognito-idp list-users-in-group --user-pool-id "$COGNITO_USER_POOL_ID" --group-name spec-clients`
    (`$COGNITO_USER_POOL_ID` from the gitignored `.env`). `ResourceNotFoundException` means the group is absent,
@@ -181,17 +184,21 @@ Runbook, one line per alarm (each alarm's description carries the same text):
 - **`spec-server-dev-client-audit-refused`** (highest priority; email only, to the shared cost-alerts inbox; there is
   no pager): `client audit Put refused (entry <id>)` or `rate audit Put refused (entry <id>)`. A portal-settings or
   rate write was not saved because its audit row was refused. Look the entry up before anyone retries; never disable
-  this alarm. The `rate` line is already on `main`; the `client` line ships with PORTAL-3.
+  this alarm. Both lines are on `main` (`app/storage/dynamo.py`).
 
-Until `agent/portal-3-billing` (PORTAL-2/3) merges, nothing on `main` emits the scope-bypass, billing-denied or
-history-unknown lines, so those three alarms watch lines that never appear (only `client_confined` is live). **When it
-merges, re-run the pattern check before relying on them** (read-only): `aws logs test-metric-filter --filter-pattern
-"<pattern>" --log-event-messages "<line>"` for each filter in `client_alarms.tf`, against one genuine line per event
-copied from the merged emitter and the forgeries that file lists. Every genuine line must match and no forgery may.
+Every emitter is on `main` (b3082f4). **Re-run the pattern check whenever an emitter's format changes** (read-only):
+`aws logs test-metric-filter --filter-pattern "<pattern>" --log-event-messages "<line>"` for each filter in
+`client_alarms.tf`, against one genuine line per event copied from the emitter and the forgeries that file lists. Every
+genuine line must match and no forgery may.
 
-Every pattern is a regex anchored to the Lambda TEXT log prefix (`[LEVEL]\t<ts>\t<request-id>\t`), never a JSON field
-pattern (a raw JSON object at the end of a caller-influenced text line forges those). If the function ever moves to
-JSON log format they stop matching, so redo them in the same change.
+Every pattern is a **space-delimited, positional** pattern anchored to the Lambda TEXT log prefix
+(`[LEVEL]\t<ts>\t<request-id>\t`): field 1 is the level, field 4 the first token of the message. It is never a JSON
+field pattern, because a raw JSON object at the end of a caller-influenced text line forges those. **It is never a
+`%regex%` either: CloudWatch Logs allows at most 5 regex metric filters per log group**, and v2 hit
+`LimitExceededException` at 8 in wave 26. Do not add a regex filter to the API log group without counting the regex
+filters already on it (`aws logs describe-metric-filters`, any pattern containing `%`). Keep `ts="20*Z"` and
+`rid="*-*-*-*-*"` in every pattern: without them the runtime's own `[ERROR] <Type>: <message>` line forges the alarm.
+If the function ever moves to JSON log format they stop matching, so redo them in the same change.
 
 ## Prod hardening (AUTH-8): Cognito MFA + advanced security
 
