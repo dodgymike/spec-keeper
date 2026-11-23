@@ -13699,3 +13699,43 @@ box. Ambient default credentials were checked against `$AWS_ACCOUNT_ID` in `.env
 **Gates for v2 (re-verified at `6dd31ff`):**
 - security (re-verify, v2 @ 6dd31ff): APPROVE. P2-1 fixed: every pattern is a ^-anchored regex on the runtime prefix plus the message start, and caller text never starts a message. The confirmed forgeries no longer match. Scope-bypass math: billing is a subset of refusals, so the result is always >=0 and each event is counted once. P2-2 (email only) and P2-3 (rate audit) are fixed. No leaks. P3: split the billing filter so the subset holds by construction; guard against a switch to JSON log format.
 - reviewer (re-verify, v2 @ 6dd31ff): APPROVE. P1: one commit per task (6eaf56a aece19bb, d9d919f ae2e0b02, 6dd31ff ccc4bf34). P2: audit-refused moved to ccc4bf34. P3s fixed. Regexes checked against every emitter. Bypass/billing disjointness holds. fmt/validate OK on each commit, no account id, reaper untouched. Non-blocking P3s: possible publish skew in the subtraction; the billing pattern is broader than the refusal events; the 'client-client-audit-refused' filter name.
+## 2026-11-23 — feature-runner (SPRINT migration-path lane): SPRINT-11 claim-next sprint filter (task f272cf13-1291-407d-8ab1-0ccdd52aec07)
+
+- **Branch** `agent/sprint-11-claim-filter-f272cf13`, worktree `/mnt/sdb4/claude-tmp/worktrees/sprint-11`, stacked on
+  SPRINT-10 (`2ccb42e`). Commits: `bfb8dfc` (merge of `main` @ `d79823a`; one AGENTS_API.md conflict resolved by keeping
+  this stack's `spec-clients` row and adding main's `spec-agents` row), `8d774c8` (feature), `4112a7d` (gate fixes).
+  Then merge of `main` @ `83fac0b` (infra alarms + AGENT_LOG only, no test reads those files, no overlap).
+  Merged, never rebased. Code only: nothing merged to `main`, nothing deployed, no project policy switched.
+- **Reserved:** namespace `migration`, value **22** -> `t22claimsprint` (chains on the single head `r20epicsprints`).
+- **Surface.** `POST .../tasks/claim-next` body `sprint` (the `?sprint=` vocabulary: key/public_id/`backlog`, `active`,
+  `none`; 204 when nothing matches or no sprint is active, 404 unknown, 422 malformed). Project setting
+  `claim_prefers_active_sprint` (default false; `ProjectOut`, `ProjectPatch` admin, change-feed snapshot): with no
+  `sprint`, try the active (or closing) sprint, then the unfiltered claim. Column `projects.claim_prefers_active_sprint`
+  boolean NOT NULL DEFAULT false; DynamoDB META attribute (absent = false). Shared decision table
+  `app/storage/sprint_membership.claim_attempts`; Postgres WHERE under SKIP LOCKED; DynamoDB GSI1 FilterExpression plus
+  a ConditionExpression conjunct (`#sprk`), plus a strong-re-read pre-check `_sprint_matches`.
+- **Implementer / test-engineer / documentation roles done by this feature-runner** (every gate ran as its own agent).
+- **Gates, round 1 on `8d774c8`: all six APPROVE** — reviewer, security, data-reviewer, reliability-reviewer,
+  performance-reviewer (measured: default-off path byte-identical, DynamoDB 30 RCU / Postgres 13 statements; preference
+  miss ~2x todo-partition RCU), architecture-reviewer (P2-1 duplicated attempt policy). P2/P3s applied in `4112a7d`.
+- **Gates, round 2 (re-verification of `4112a7d`): all six APPROVE `4112a7d`** — reviewer, security, data-reviewer,
+  reliability-reviewer (mutation check: removing the sprint conjunct fails exactly
+  `test_dynamo_claim_condition_carries_the_sprint`), performance-reviewer, architecture-reviewer.
+- **Tests.** `tests/test_claim_sprint.py` (new; threaded no-collision tests for filtered and preferred claims, same-key
+  racers, claims racing sprint moves; closing/closed sprint; the DynamoDB conjunct on a private backend instance).
+  Narrow on `4112a7d`: 144 passed, 4 skipped (both backends). **Full suite on `4112a7d`** (own Postgres :55941, own
+  DynamoDB Local `-inMemory -sharedDb` :8941, `TEST_BACKENDS=postgres,dynamodb`): **7384 passed, 419 skipped, 0 failed**
+  (58:10). Migration verified on postgres:16: upgrade head -> downgrade r20epicsprints -> upgrade head.
+- **Consumer surface.** `AGENTS_API.md` -> pre-existing section "Claim exactly one task (collision-proof)": new bullets
+  "**`sprint` (SPRINT-11)** filters exactly like `epic`, ..." and "**Project preference `claim_prefers_active_sprint`**
+  ...", and the Ordering bullet gained "(with the preference on, within each attempt)". Pre-existing section "Projects
+  and epics — no version, `If-Match` ignored": the sentence "A project PATCH also accepts `claim_prefers_active_sprint`
+  ...". Also `ClaimNextIn.sprint` and `ProjectOut/ProjectPatch.claim_prefers_active_sprint` schema descriptions.
+- **Decision** recorded in DECISIONS.md (2026-11-23 SPRINT-11 entry).
+- **Follow-ups filed (spec-keeper):** `10beeab4-ffa4-4b71-8c2b-15d3b2da0361` (P2, Postgres same-key racer 204 vs DynamoDB
+  replay, pre-existing); `170f2ef4-7b4c-4425-b483-5ebe49cae013` (P2, preference miss reads todo twice);
+  `04028ae5-f7df-4041-9778-fb8398a19ea5` (P2, unfiltered claim reads whole todo partition, pre-existing);
+  `b57009a8-466a-4b06-a091-255069d4d54a` (P3, re-resolve of the active sprint key);
+  `3cd1ac9b-ed96-46cd-ab33-bed2c598c3ae` (P3, t22/u23 migration skip-shape and downgrade);
+  `c964572a-09a3-449b-8f2f-4655093febb2` (P3, claim cost alarm). SPRINT-15 `346e4615` now owns carrying the setting
+  through export/import/copy (note posted).
