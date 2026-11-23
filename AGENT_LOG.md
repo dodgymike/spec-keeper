@@ -12919,6 +12919,40 @@ preflight required it; merge, not rebase). Code only: not merged, not deployed. 
   cap): **4605 passed, 375 skipped, 0 failed** (29m57s). Process note: the preflight cannot pass mid-merge (HEAD is
   still the pre-merge commit), so the merge commit was gated on `MERGE_HEAD == main` + `scripts/redaction_guard.sh`,
   and the full preflight then passed on `7327306`.
+## 2026-11-22 — decisions lane: 45429d8a agent runs are deleted with their project (feature-runner)
+
+- **Human decision 2026-11-21** (noted on the task): agent-run telemetry is deleted with its project, never blocks the
+  delete, no billing gate (no priced value is stored on a run; cost is computed at read time).
+- **Branch** `agent/45429d8a-runs-deleted-with-project`, worktree `/mnt/sdb4/claude-tmp/worktrees/dl-45429d8a`, base
+  `main` @ `277d295` (built on `09d3ee4`: TELEM-2 `255350f`, TELEM-3 `d0e4bf4`, delete fence `09d3ee4`; main then
+  fast-forwarded to `109f344` (ACCESS-8/10, SPRINT-1), which touches none of the logic files). One commit.
+- **Change.** DynamoDB `agent_run_scope` is one consistent META read, 404 when the project is gone or carries the
+  f59957e9 `deleting` marker (reaper uses it too). The run CREATE transaction carries a META `ConditionCheck` pinned to
+  the scope's `public_id` (reviewer + data-reviewer P1: a stale scope, e.g. a batch, could create or clobber a run in a
+  project re-created on the slug); its CCF maps to the project 404 in `_run_txn`. The steady-state open post stays a
+  plain UpdateItem (requires its item and `project_public_id`), documented in the fence's exception list. Postgres
+  `agent_run_scope` returns `(slug, id)`; FK 23503 on the run insert is the same `Project '<slug>' not found.`, any
+  other IntegrityError a 500 without driver text. `flask reap-agent-runs` reports a deleted or being-deleted project
+  as skipped, not failed.
+- **Gates** (run concurrently, two rounds): reviewer CHANGES-REQUESTED (P1 stale scope) -> APPROVE on the final edit;
+  data-reviewer CHANGES-REQUESTED (same P1, plus P2s) -> APPROVE; security APPROVE (P2s) -> APPROVE on the final edit;
+  reliability-reviewer APPROVE (P3s) -> APPROVE on the final edit. ui-reviewer not needed: no UI change.
+- **Tests** (own Postgres `dl-pg` 127.0.0.1:55461 + DynamoDB Local `-inMemory -sharedDb` 127.0.0.1:8461, per-run
+  `TEST_DATABASE_URL`, `/tmp` exec tmpfs, `.git` read-only, `--rm`, TEST_BACKENDS=postgres,dynamodb): narrow
+  test_agent_runs + test_delete_project_fence + test_run_pricing 161 passed / 17 skipped. Mutations: dropping the
+  scope fence fails 3 fence tests on DynamoDB; dropping the META public_id pin fails
+  `test_run_write_with_a_stale_project_scope_is_404[dynamodb-True]`. Full suite on the `09d3ee4` base: **4076 passed, 364 skipped, 0 failed** (1:09:32, both backends); on
+  the final `109f344` base: in the AGENT_LOG addendum commit that follows.
+- **Consumer surface.** `AGENTS_API.md` → existing paragraph "`DELETE /projects/{slug}` removes the project and
+  everything it owns": added "agent runs (telemetry)" to the removed list and the agent-run write to the 404 list (with
+  the mid-batch per-run 404 rule); the existing c3cd9384 audit paragraph: "Agent runs do not count ... no billing
+  check"; section "Report agent-run telemetry (agent-run v1)": bullet "**Runs are deleted with their project, on both
+  backends** (45429d8a) ...". `README.md` → existing bullet "Agent-run reaper and model prices (TELEM-3)": "A project
+  deleted (or being deleted) mid-sweep is printed as `<slug>: skipped (project deleted or being deleted)`".
+  `DECISIONS.md` entry "45429d8a — agent runs are deleted with their project".
+- **Follow-ups filed:** 86654e60 (nested guard retry vs deadline), 271a5233 (tests: mid-sweep reaper NotFound,
+  re-created-slug leftovers, batch 404 in OpenAPI), e2262478 (stop a batch after project-gone; delete-outcome alarm).
+- Not merged, not deployed. No reservation taken (no migration).
 
 ## 2026-11-22 — feature-runner (SPRINT lane): re-chain SPRINT-2/3 migrations onto main's head `o15modelprices`
 
@@ -13430,3 +13464,53 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
 
 **Branch.** `deploy/wave-24-09d3ee4`, worktree `/mnt/sdb4/claude-tmp/worktrees/deploy-w24_wt`, base `main` @
 `09d3ee4`.
+
+### 2026-11-22 addendum — 45429d8a resumed after the machine reboot (feature-runner)
+
+- The previous runner's gate verdicts (all four APPROVE on `57c9fd6`) are recorded above; its full-suite run on the final
+  base never completed (cut off by the reboot at ~37%).
+- `main` @ `aa41d3a` (SPRINT-2 milestones + SPRINT-3 sprints) merged in (merge `cb8ffb8`, automatic, no conflicts;
+  `main` touched `app/storage/dynamo.py`, `postgres.py`, `models.py` in disjoint hunks). Merge re-gated: **reviewer
+  APPROVE** (feature diff vs main byte-identical to `109f344..57c9fd6`, no semantic interaction) and **data-reviewer
+  APPROVE** (no duplicate defs, seam helpers untouched, MILESTONE#/SPRINT#/SPACTIVE swept by the partition delete,
+  Postgres CASCADE for milestones/sprints/agent_runs, single alembic head `p12sprints`). security and
+  reliability-reviewer not re-run for the merge: it brings in no change to this feature's code (byte-identical delta)
+  and both approved the feature itself.
+- **Full suite on the merge** (both backends, own Postgres 127.0.0.1:55471 db `specserver_test_dlr_t1_*`, DynamoDB Local
+  `-inMemory -sharedDb` 127.0.0.1:8471, `-x`): **4436 passed, 374 skipped, 0 failed** (46:26).
+
+## 2026-11-23 — feature-runner (SPRINT lane): SPRINT-9 sprint close and carry-over (task 1d02d939-01d2-43e6-a9e8-5d26821171ca)
+
+- **Branch** `agent/sprint-9-close-1d02d939`, worktree `/mnt/sdb4/claude-tmp/worktrees/sprint-9`, stacked on SPRINT-8
+  (`e2eb319`). Commits: `bc05f32` (feature), `8379606` (gate fixes, round 1), `b08cb91` (round 2), plus merges of
+  `main` (`81fe947`, `9cd5ff9`, `329593e` at `a2c34ed`). Merged, never rebased. Code only. No migration and nothing
+  reserved (`carry_over_to`, `closed_at` and the `carried_over`/`sprint_cancelled` left reasons already existed).
+- **Surface.** `POST /sprints/{key}/close` (new) and `POST /sprints/{key}/cancel` (now sweeps), optional body
+  `{"carry_over_to": "<key|public_id|backlog>"}`; response = SprintOut fields + `carried`, `stayed_done`,
+  `stayed_excluded`, `complete`; 200 done, 202 out of time (re-send). Codes: 422 `carry_over_target_required` (with
+  `state` when a target-less start already committed), 422 `carry_over_target_invalid`, 409 `sprint_not_active`,
+  `close_in_progress` (with `carry_over_to`), `sprint_not_open` (target). Storage `close_sprint`/`cancel_sprint` ->
+  `sprint_close.CloseResult`; shared decisions in `app/storage/sprint_close.py` (`run`, `_decide`), ops `_PgSweep` /
+  `_DynSweep`. Chunks of 10 tasks per transaction (DynamoDB also byte-bounded, at most 83 items), 8 s per request.
+  DynamoDB deletes `SPACTIVE` in the transaction that sets `closed`. Postgres: swept sprint FOR NO KEY UPDATE (also
+  `_sprint_row(for_update=True)` for every caller), target FOR SHARE, tasks by id, epics, then the change counter;
+  `SET LOCAL lock_timeout 5s`; 40P01/40001/55P03 -> 503 on the sweep and on every sprint join (task create/PATCH,
+  epic create with sprints).
+- **Implementer/test-engineer/documentation roles done by this feature-runner** (the four gates ran as separate agents).
+- **Gates.** Round 1 on `bc05f32`: security APPROVE (P3s); reviewer CHANGES-REQUESTED (P1: a Postgres resume with a
+  dead recorded target and nothing unfinished looped to 503); data-reviewer CHANGES-REQUESTED (P1: last-chunk budget
+  gave 202 on Postgres, 200 on DynamoDB; P2: 4 MB txn bound, 100-item test, "nothing written" 422); reliability
+  CHANGES-REQUESTED (P1: 15 s budget = Lambda timeout; P2: injected cancellation hit the META guard; no
+  lock_timeout; stateful 422; non-transient rejections). Round 2 on `8379606`: reviewer, security, reliability
+  APPROVE; data-reviewer CHANGES-REQUESTED (P1, introduced by the round-1 lock_timeout: epic create with sprints
+  escaped 55P03 as a 500). Round 3 on `b08cb91`: **all four APPROVE**.
+- **Deferred (to file):** BotoCoreError mid-sweep -> 500 not 503; Lambda Duration/Errors alarms and a
+  `sprint_close_incomplete` log metric; the first `_members()` read outside the time budget; SPRINT-15 acceptance:
+  reconcile pointer drift so the close sweep sees pointer-less members; an epic-create-with-backlog test case.
+- **Consumer surface.** `AGENTS_API.md` → pre-existing "Sprints — versioned, one active per project" subsection: new
+  paragraph "**Close a sprint, with carry-over (SPRINT-9).**" plus edited bullets (states, the start bullet, body
+  rules, string codes, history `left_reason`). `DECISIONS.md`: "SPRINT-9: how a sprint close behaves beyond the
+  design doc".
+- **Tests.** `tests/test_sprint_close_api.py` (new, both backends) and `tests/test_sprints_api.py::
+  test_close_and_cancel_permissions`; narrow sprint suites on `b08cb91`: 342 passed, 23 skipped. Full suite: task
+  completion note.

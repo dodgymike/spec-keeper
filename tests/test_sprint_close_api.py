@@ -723,3 +723,33 @@ def test_target_less_start_then_unfinished_work_is_a_stateful_422(app, client, p
                                                             "closing")
     r = _close(client, "S1", "backlog")
     assert r.status_code == 200 and r.get_json()["carried"] == 1
+
+
+def test_postgres_join_lock_timeout_is_503_for_every_join_path(app, client, project):
+    """data P1 / reliability NEW-1: a join that waits past the 5 s lock timeout
+    (here behind a row lock held on another connection) is a retry-safe 503
+    with nothing written, for epic create, task create and task PATCH."""
+    if app._backend != "postgres":
+        pytest.skip("Postgres lock wait.")
+    import sqlalchemy as sa
+
+    from app.extensions import db
+    _milestone(client)
+    _sprint(client, "S1")
+    t = _task(client, "t", None)
+    with app.app_context():
+        conn = db.engine.connect()
+        trans = conn.begin()
+        conn.execute(sa.text("SELECT id FROM sprints WHERE key = 'S1' FOR UPDATE"))
+        try:
+            r = client.post(f"{API}/epics", json={"key": "E1", "title": "e", "sprints": ["S1"]})
+            assert r.status_code == 503, r.get_json()
+            r = client.post(f"{API}/tasks", json={"title": "u", "sprint": "S1"})
+            assert r.status_code == 503, r.get_json()
+            r = client.patch(f"{API}/tasks/{t['public_id']}", json={"sprint": "S1"})
+            assert r.status_code == 503, r.get_json()
+        finally:
+            trans.rollback()
+            conn.close()
+    assert client.get(f"{API}/epics/E1").status_code == 404
+    assert _titles(client, "sprint=S1") == []
