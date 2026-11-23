@@ -13812,3 +13812,30 @@ the completion).
   for "`/portal/projects/:slug/tasks/:public_id`" now names `GET /approvals?limit=1` and `POST /approvals`. Its text
   is rewritten to describe the sign-off section: statuses, the latest decision after a reload, "Sign off again" /
   "Add your sign-off", the thank-you, and the check's live region.
+
+## 2026-11-23 — feature-runner: integer `hours_hundredths` on the portal billing summary (task f85121a6)
+
+- **Task:** `f85121a6-60c2-4ce5-996e-415d8dc831cb` (P2, PORTAL). spec-keeper moved it todo → in_progress (v2,
+  owner feature-runner). Branch `agent/f85121a6-portal-hours-hundredths`, worktree
+  `/mnt/sdb4/claude-tmp/worktrees/portal-hh`, base `main@b3082f4`. Code only: not merged, not deployed.
+- **What changed:** `app/billing.py::client_summary` adds an integer `hours_hundredths` next to `hours` on every task
+  row, epic row and `totals` (the same half-even hundredths `hours` is built from; epic rows and totals are integer
+  sums of the task rows). `hours` is kept. `app/schemas.py::PortalBillingTotalsOut` gains `hours_hundredths =
+  fields.Int` (inherited by the epic and task schemas, so OpenAPI lists it as integer on all three). The not-shared
+  body is unchanged. PORTAL-5's `ui/src/portal/billing.ts` already reads it first. No storage change, no migration.
+- **Tests:** full suite, both backends (`TEST_BACKENDS=postgres,dynamodb`, own Postgres database, own DynamoDB Local
+  `-inMemory -sharedDb`): **7153 passed, 390 skipped** in 59:38. New: `test_hours_hundredths_pure_exact_integers_no_float_drift`,
+  `test_hours_hundredths_over_http_and_disabled_and_openapi` (tests/test_portal_billing.py); the money-isolation
+  allow-list gains the three `*.hours_hundredths` names.
+- **Gates** (run concurrently; every one approved the same uncommitted diff, sha256
+  `c82d94cbcdc0468bf840bb0873061e40fb5a5cae5374ec28624db9b8cc341c53`; the commit is that diff plus this entry):
+  - **reviewer:** APPROVED (ran 110 tests on both backends itself).
+  - **security:** APPROVED (P2 test nits only: assert the disabled body exactly; match OpenAPI component names exactly).
+  - **data-reviewer:** APPROVED.
+  - **reliability-reviewer:** APPROVED (P3: the top-of-file shape comment in ui/src/portal/billing.ts omits the field).
+- **Consumer surface:** `AGENTS_API.md`, the existing `GET /portal/projects/{slug}/billing` row of the client portal
+  route table: the "Shared:" shape now lists `hours_hundredths` on `totals`, `epics` and `tasks`, and after "`hours`
+  is a number with two decimals;" it adds "`hours_hundredths` is the same value as an integer (`hours =
+  hours_hundredths / 100`), and epic rows and `totals` carry the integer sum of the task rows' `hours_hundredths`.
+  Read `hours_hundredths` rather than re-summing or formatting the float `hours` (kept for compatibility)".
+- Nothing reserved. No DECISIONS.md entry (no decision made).
