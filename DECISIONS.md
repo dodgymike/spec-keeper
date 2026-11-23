@@ -6172,7 +6172,12 @@ project. Existing settings migrate so nothing visible changes.
   so the merge broke the copy (`test_copy_backend_clients` failed) and would otherwise have dropped every opt-in.
 - **Decision.** The client row is copied without settings; each attachment's settings are written right after its
   `attach_client`, by a direct conditional write (Postgres `UPDATE ... WHERE` still hidden; DynamoDB `UpdateItem`
-  conditioned on `#ps = {}` or absent, bumping `portal_seq` like the setter). Fill-only: equal is skipped, a hidden
-  destination is filled, a destination sharing something different is `failed`, never overwritten.
+  conditioned on `#ps = {}` or absent, bumping `portal_seq` like the setter). Fill-only: equal is skipped, a
+  destination with NOTHING stored is filled, any other stored value (an explicit all-false opt-out included) is
+  `failed`, never overwritten. The gate tests "nothing stored", the same as both write conditions, so the outcome
+  is identical on both backends (gate round 1: a "reads as hidden" gate let an all-false value through to a
+  condition that refused it, failing every re-run and diverging on legacy DynamoDB data). No `created_at` pin:
+  Postgres matches the pair, so a DynamoDB-only pin would itself break parity.
 - **Rejected.** Calling `set_client_portal_settings`: it writes a `client` audit entry under a verified actor sub,
-  which the copy does not have, and the source's own audit entries are already copied verbatim.
+  which the copy does not have, and the source's own audit entries are already copied verbatim; and it is not
+  fill-only, so it would overwrite a destination opt-in.

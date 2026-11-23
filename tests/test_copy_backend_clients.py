@@ -444,3 +444,67 @@ def test_attachment_portal_settings_fill_hidden_and_refuse_divergent(app, fresh_
     assert _failed(report) == {"client_attachments": 1}, report.render()
     with _ctx(app, dest):
         assert settings(dest, ids["a"]) == {"show_hours": True, "show_amounts": True}
+
+
+def _legacy(ddb, cid, client_value):
+    """Make ``cid``'s attachment on ``ddb`` a pre-18b3aaaf item: no
+    ``portal_settings`` attribute, so it inherits the client item's value."""
+    raw = ddb._raw
+    raw.update_item(Key={"PK": K.pk(SLUG), "SK": K.project_client_sk(cid)},
+                    UpdateExpression="REMOVE portal_settings")
+    raw.update_item(Key={"PK": K.client_pk(cid), "SK": K.client_sk()},
+                    UpdateExpression="SET portal_settings = :v",
+                    ExpressionAttributeValues={":v": client_value})
+
+
+@pytest.mark.parametrize("direction", ["from_app", "into_app"])
+def test_an_explicit_all_false_destination_is_failed_not_overwritten(app, fresh_ddb, direction):
+    """Gate round 1 (data-reviewer P1 / reliability P2 / reviewer P2-1): an
+    explicit opt-out stored on the dest is a decision, not "nothing stored": the
+    copy fails it (same on both backends, every run) and never overwrites it."""
+    app_impl = app.storage
+    src, dest = (app_impl, fresh_ddb) if direction == "from_app" else (fresh_ddb, app_impl)
+    kind = {id(app_impl): app._backend, id(fresh_ddb): "dynamodb"}
+    off = {"show_hours": False, "show_amounts": False}
+    with _ctx(app, src):
+        ids = _seed(src)
+    with _ctx(app, app_impl):
+        _copy(src, dest, kind[id(src)], kind[id(dest)])
+    with _ctx(app, dest):
+        dest.set_client_portal_settings(SLUG, ids["a"], off, actor_sub=ACTOR)
+    for _ in range(2):
+        with _ctx(app, app_impl):
+            report = _copy(src, dest, kind[id(src)], kind[id(dest)])
+        assert _failed(report) == {"client_attachments": 1}, report.render()
+        assert "differ" in report.render()
+    with _ctx(app, dest):
+        got = {c.public_id: c.portal_settings for c in dest.list_project_clients(SLUG)}
+        assert got[ids["a"]] == off
+
+
+def test_a_legacy_dynamodb_source_attachment_copies_its_inherited_settings(app, fresh_ddb):
+    """A source attachment written before 18b3aaaf inherits the client item's
+    value; the copy carries that value onto the dest attachment."""
+    want = {"show_hours": True, "show_amounts": True}
+    ids = _seed(fresh_ddb)
+    _legacy(fresh_ddb, ids["a"], want)
+    with _ctx(app, app.storage):
+        report = _copy(fresh_ddb, app.storage, "dynamodb", app._backend)
+        assert _failed(report) == {}, report.render()
+        got = {c.public_id: c.portal_settings for c in app.storage.list_project_clients(SLUG)}
+    assert got[ids["a"]] == want
+
+
+def test_a_legacy_dynamodb_destination_inheriting_all_false_is_failed(app, fresh_ddb):
+    """The DynamoDB twin of the explicit all-false case: a legacy dest
+    attachment inheriting an all-false client value (what ``v24portalpp`` puts
+    in the Postgres column) is failed, as Postgres fails it, never filled."""
+    with _ctx(app, app.storage):
+        ids = _seed(app.storage)
+        _copy(app.storage, fresh_ddb, app._backend, "dynamodb")
+    _legacy(fresh_ddb, ids["a"], {"show_hours": False, "show_amounts": False})
+    with _ctx(app, app.storage):
+        report = _copy(app.storage, fresh_ddb, app._backend, "dynamodb")
+    assert _failed(report) == {"client_attachments": 1}, report.render()
+    raw = fresh_ddb._raw.get_item(Key={"PK": K.pk(SLUG), "SK": K.project_client_sk(ids["a"])})
+    assert "portal_settings" not in raw["Item"]
