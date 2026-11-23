@@ -354,7 +354,10 @@ def test_model_prices_route_is_billing_only(capp, rsa_key):
         if who != "client":
             assert r.get_json()["message"] == f"Project '{slug}' not found."
     assert missing.status_code == 404
-    assert c.post(url, json={}, headers=h["mgr"]).status_code in (404, 405)
+    # a write needs billing (404 otherwise) AND the global price authority (403): 7e71f6fa
+    assert c.post(url, json={}, headers=h["staff"]).status_code == 404
+    r = c.post(url, json={}, headers=h["mgr"])
+    assert r.status_code == 403 and "global" in r.get_json()["message"]
 
 
 def test_openapi_marks_price_amounts_as_money(client):
@@ -362,7 +365,11 @@ def test_openapi_marks_price_amounts_as_money(client):
     props = spec["components"]["schemas"]["ModelPriceOut"]["properties"]
     for k in ("per_mtok_minor", "per_request_minor", "currency"):
         assert props[k].get("x-money") is True, k
-    assert "post" not in spec["paths"]["/api/v1/projects/{slug}/model-prices"]
+    post = spec["paths"]["/api/v1/projects/{slug}/model-prices"]["post"]  # 7e71f6fa
+    assert {"201", "403", "404", "422", "503"} <= set(post["responses"])
+    # the 201 rows are ModelPriceOut, whose amounts and currency are x-money
+    out = post["responses"]["201"]["content"]["application/json"]["schema"]
+    assert out["$ref"].endswith("/ModelPriceBatchOut")
 
 
 def test_reaper_limit_picks_the_same_runs_on_both_backends(app, client, project):

@@ -43,8 +43,13 @@ class ProjectDTO:
 class ClientDTO:
     """A client of the studio (CLIENT-1). ``public_id`` is the cross-backend id
     (a canonical uuid). ``currency`` is one ISO 4217 code. ``portal_settings`` is
-    ``None`` for the defaults, which show the client nothing of time or money
-    (H3). ``archived_at`` is set once archived; clients are never hard-deleted.
+    PER PROJECT (task 18b3aaaf): the settings of the (client, project) pair when
+    the DTO was read THROUGH a project (``list_project_clients``,
+    ``set_client_portal_settings``, ``client_billing_inputs``), and always
+    ``None`` from a global client read (``get_client``, ``list_clients``,
+    create/update/archive), which has no project. ``None`` is the defaults,
+    which show the client nothing of time or money (H3). ``archived_at`` is set
+    once archived; clients are never hard-deleted.
     Built by both adapters from CLIENT-2."""
     public_id: str
     name: str
@@ -370,8 +375,8 @@ class ReportTupleDTO:
     Serve tuples only behind ``require_project_billing``, or for staff with
     ``principal_sub`` forced to their own verified sub and ``include=
     {"tracked"}``. A client (portal) surface may only show totals grouped by
-    client/project/epic/task, never by principal, and only when the client's
-    ``show_hours`` is set. Status tuples carry no person, but an
+    client/project/epic/task, never by principal, and only when the (client,
+    project) ``show_hours`` is set. Status tuples carry no person, but an
     ``in_progress`` slice equals the mover's TIME-5 auto-timer on a task one
     person works alone (the STATUSLOG-3 single-person collapse): serve status
     slices to a non-billing caller only at the level STATUSLOG-3 allows."""

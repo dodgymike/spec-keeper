@@ -297,11 +297,12 @@ def test_portal_settings_only_for_billing(capp, h):
     c = capp.test_client()
     slug = _proj(c, h)
     on, off = _client(c, h, name="On"), _client(c, h, name="Off")
-    with capp.app_context():
-        capp.storage.update_client(on, {"portal_settings": {"show_hours": True,
-                                                            "show_amounts": True}})
     _attach(c, h, slug, on)
     _attach(c, h, slug, off)
+    with capp.app_context():  # per (client, project): set on THIS attachment
+        capp.storage.set_client_portal_settings(
+            slug, on, {"show_hours": True, "show_amounts": True},
+            actor_sub="11111111-2222-4333-8444-555555555555")
     url = f"/api/v1/projects/{slug}/clients"
     for who in ("manager", "staff_billing"):
         rows = c.get(url, headers=h[who]).get_json()
@@ -328,6 +329,14 @@ def test_portal_settings_only_for_billing(capp, h):
     for who in ("manager", "writer"):
         rows = c.get(f"/api/v1/projects/{other}/clients", headers=h[who]).get_json()
         assert len(rows) == 1 and "portal_settings" not in rows[0], who
+    # ... and a project it is newly attached to starts hidden for a billing
+    # holder there, although it is opted in on `slug` (task 18b3aaaf).
+    rows = c.get(f"/api/v1/projects/{other}/clients", headers=h["boss"]).get_json()
+    assert [x["portal_settings"] for x in rows] == [
+        {"show_hours": False, "show_amounts": False}]
+    rows = c.get(url, headers=h["boss"]).get_json()
+    assert {x["name"]: x["portal_settings"]["show_hours"] for x in rows} == {
+        "On": True, "Off": False}
 
 
 def test_portal_settings_cannot_be_written_on_the_global_routes(capp, h):

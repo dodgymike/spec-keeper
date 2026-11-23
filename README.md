@@ -125,8 +125,9 @@ same HA-7 guards) plus, for preview/redeem, the single-use-token semantics descr
   optimistic-lock (`If-Match`/412) guarantees on both (`app/storage/`). To move a backlog between
   them, run `scripts/copy_backend.py --source postgres|dynamodb --dest postgres|dynamodb
   --project SLUG|--all [--dry-run]` (`--help` lists its environment). It also copies clients (CLIENT-7):
-  each client under its own `public_id`, with its name, currency, portal settings and archive state.
-  It copies them before any project names one, along with each project's client attachments, the
+  each client under its own `public_id`, with its name, currency and archive state.
+  It copies them before any project names one, along with each project's client attachments (each
+  with that project's portal settings, filled in only where the destination has none stored), the
   client users linked to those clients, and the project, epic and task `client_id` overrides. `--all`
   copies every client, attached or not; `--project` copies only that project's clients. A re-run
   skips what is already there and fills in an override the destination row lacks (a destination
@@ -174,7 +175,9 @@ same HA-7 guards) plus, for preview/redeem, the single-use-token semantics descr
   reopens one). A project deleted (or being deleted) mid-sweep is printed as `<slug>: skipped (project deleted or being deleted)`
   and is not counted as a failure. `flask model-prices-add FILE --by NAME` inserts price rows from a JSON list (insert-only,
   effective-dated; every row is validated first, then rows are written one at a time, so after a failure re-run
-  only the rows not echoed `added`). Read them at `GET /projects/{slug}/model-prices` (billing only). See `AGENTS_API.md` →
+  only the rows not echoed `added`). Read them at `GET /projects/{slug}/model-prices` (billing only); add them over HTTP,
+  audited and all-or-nothing, with `POST /projects/{slug}/model-prices` (1-25 rows; a global admin who is a billing
+  grantor, with billing on the project; 7e71f6fa). See `AGENTS_API.md` →
   "Rates (billing only)".
 - **Invite-only human signup admin endpoints** (HA-2) — mint/list single-use invite codes
   (hash-only storage, admin-gated); see "Invite-only human signup" below.

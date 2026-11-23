@@ -725,7 +725,8 @@ class PostgresBackend:
             db.session.commit()
         return dto
 
-    def delete_project(self, slug: str, *, allow_audit_erasure: bool = False) -> None:
+    def delete_project(self, slug: str, *, allow_audit_erasure: bool = False,
+                       allow_price_audit_erasure: bool = False) -> None:
         project = self._project(slug)
         try:
             # c3cd9384 (reliability P2-1): keep the pre-existing lock order --
@@ -756,6 +757,12 @@ class PostgresBackend:
             ).scalar():
                 db.session.rollback()
                 raise NotPermitted(AU.AUDITED_PROJECT_DELETE_MSG)
+            if not allow_price_audit_erasure and db.session.execute(
+                sa.select(sa.exists().where(AuditLog.project_id == project.id,
+                                            AuditLog.entity_type == MP.AUDIT_ENTITY))
+            ).scalar():
+                db.session.rollback()
+                raise NotPermitted(MP.PRICE_AUDIT_DELETE_MSG)  # 7e71f6fa
             db.session.delete(project)
             db.session.commit()
         except OperationalError as exc:
@@ -776,10 +783,13 @@ class PostgresBackend:
     # Shared rules (validators, fixed messages, sort order) live in
     # app/storage/clients.py so DynamoDB behaves identically.
     @staticmethod
-    def _client_dto(c: Client) -> ClientDTO:
+    def _client_dto(c: Client, portal_settings=None) -> ClientDTO:
+        """``portal_settings`` is the ATTACHMENT's (task 18b3aaaf), passed by a
+        read made through a project; a global read leaves it ``None``. The
+        legacy ``clients.portal_settings`` column is never read."""
         return ClientDTO(
             public_id=str(c.public_id), name=c.name, currency=c.currency,
-            portal_settings=dict(c.portal_settings) if c.portal_settings is not None else None,
+            portal_settings=CL.portal_settings_out(portal_settings),
             archived_at=c.archived_at, created_at=c.created_at, updated_at=c.updated_at,
         )
 
@@ -806,9 +816,7 @@ class PostgresBackend:
 
     def create_client(self, data: dict) -> ClientDTO:
         clean = CL.validate_client_fields(data, partial=False)
-        ps = clean.get("portal_settings")
-        row = Client(name=clean["name"], currency=clean["currency"],
-                     portal_settings=ps if ps is not None else sa.null())
+        row = Client(name=clean["name"], currency=clean["currency"])
         try:
             db.session.add(row)
             db.session.flush()
@@ -853,8 +861,6 @@ class PostgresBackend:
                     and not self._client_projects(row.id) <= attached_within):
                 raise Conflict(CL.CLIENT_ATTACH_CHANGED)
             for k, v in clean.items():
-                if k == "portal_settings" and v is None:
-                    v = sa.null()
                 setattr(row, k, v)
             row.updated_at = utcnow()
             db.session.flush()
@@ -866,44 +872,55 @@ class PostgresBackend:
             raise
         return dto
 
+    @staticmethod
+    def _attachment_row(project_id: int, client_public_id: str, *,
+                        for_update: bool = False):
+        """``(Client, ProjectClient)`` resolved THROUGH the attachment in one
+        lookup, else ``NotFound(CLIENT_NOT_FOUND)`` (unknown, unattached and
+        malformed alike). ``for_update`` locks the attachment row only."""
+        cid = CL.parse_client_id(client_public_id)
+        stmt = (sa.select(Client, ProjectClient)
+                .join(ProjectClient, ProjectClient.client_id == Client.id)
+                .where(ProjectClient.project_id == project_id, Client.public_id == cid))
+        if for_update:
+            stmt = stmt.with_for_update(of=ProjectClient)
+        got = db.session.execute(stmt).one_or_none()
+        if got is None:
+            raise NotFound(CL.CLIENT_NOT_FOUND)
+        return got
+
+    def client_portal_settings(self, slug: str, client_id: str) -> dict | None:
+        """Task 18b3aaaf; contract on ``StorageBackend``."""
+        project = self._project(slug)
+        _c, pc = self._attachment_row(project.id, client_id)
+        return CL.portal_settings_out(pc.portal_settings)
+
     def set_client_portal_settings(self, slug: str, client_id: str, settings, *,
-                                   actor_sub: str,
-                                   attached_within: frozenset | None = None
-                                   ) -> ClientDTO:
-        """PORTAL-3, the H3 opt-in setter; contract on ``StorageBackend``. The
-        change and its ``client`` audit entry commit together; a write that
-        changes nothing (same normalised settings) writes neither."""
+                                   actor_sub: str) -> ClientDTO:
+        """PORTAL-3, the H3 opt-in setter, per (client, project) pair (task
+        18b3aaaf); contract on ``StorageBackend``. Writes ONLY this project's
+        attachment row, under its FOR UPDATE (a concurrent detach waits, or
+        won and this is NotFound), and its ``client`` audit entry in the same
+        transaction; a write that changes nothing (same normalised settings)
+        writes neither. The client row is not touched (its ``updated_at``
+        does not move)."""
         clean = CBL.validate_settings(settings)
         AU.require_actor(actor_sub)
         try:
             project = self._project(slug)
-            self._attached_client_pk(project.id, client_id)  # NotFound(CLIENT_NOT_FOUND)
-            row = self._client_row(client_id, for_update=True)
-            # Re-check attachment after taking the client row lock, and apply
-            # the 8f18886d fence exactly as update_client (re-read under FOR
-            # UPDATE). This is a plain SELECT, not a lock on the attachment: a
-            # detach can still commit between it and our commit. That is fine:
-            # the result is serializable as "setter, then detach" (the write
-            # creates no reference that could block the detach, and the
-            # detached client's settings are simply no longer reachable).
-            self._attached_client_pk(project.id, client_id)
-            if (attached_within is not None
-                    and not self._client_projects(row.id) <= attached_within):
-                raise Conflict(CL.CLIENT_SETTINGS_CHANGED)
-            before = CBL.settings_snapshot(row.portal_settings)
+            client, pc = self._attachment_row(project.id, client_id, for_update=True)
+            before = CBL.settings_snapshot(pc.portal_settings)
             after = CBL.settings_snapshot(clean)
             if before == after:
-                dto = self._client_dto(row)
+                dto = self._client_dto(client, pc.portal_settings)
                 db.session.rollback()  # release the row lock; nothing written
                 return dto
             now = AU.now()
-            row.portal_settings = clean if clean is not None else sa.null()
-            row.updated_at = now
+            pc.portal_settings = clean if clean is not None else sa.null()
             db.session.flush()
-            db.session.refresh(row)
-            dto = self._client_dto(row)
+            dto = self._client_dto(client, clean)
             entry = AU.new_entry(actor_sub=actor_sub, entity_type="client",
-                                 entity_id=str(row.public_id), action="update",
+                                 entity_id=str(client.public_id), action="update",
                                  before=before, after=after, at=now)
             self._audit_add(entry, project_id=project.id)  # LAST, then commit
             db.session.commit()
@@ -931,10 +948,11 @@ class PostgresBackend:
     def list_project_clients(self, slug: str) -> list[ClientDTO]:
         project = self._project(slug)
         rows = db.session.execute(
-            sa.select(Client).join(ProjectClient, ProjectClient.client_id == Client.id)
+            sa.select(Client, ProjectClient.portal_settings)
+            .join(ProjectClient, ProjectClient.client_id == Client.id)
             .where(ProjectClient.project_id == project.id)
-        ).scalars().all()
-        return CL.sort_clients([self._client_dto(c) for c in rows])
+        ).all()
+        return CL.sort_clients([self._client_dto(c, ps) for c, ps in rows])
 
     def attach_client(self, slug: str, client_id: str, *,
                       allow_archived: bool = False) -> None:
@@ -5200,6 +5218,52 @@ class PostgresBackend:
             raise
         return self._price_dto(obj)
 
+    def create_model_prices(self, rows: list, *, actor_sub: str, slug: str,
+                            idempotency_key=None, serialize=None) -> IdempotentOutcome:
+        # 7e71f6fa: the audited batch. Validate every row first; one transaction.
+        try:
+            clean = MP.validate_batch(rows, now=utcnow())
+            AU.require_actor(actor_sub)
+            T.require_slug(slug)
+            project = self._project(slug)
+            endpoint = MP.create_idem_endpoint(actor_sub) if idempotency_key else None
+            if endpoint is not None:
+                existing = lookup_idempotent(project.id, endpoint, idempotency_key)
+                if existing is not None:
+                    db.session.rollback()
+                    return _replay(existing)
+            now = AU.now()
+            objs = [ModelPrice(**row, created_by=actor_sub, created_at=now) for row in clean]
+            db.session.add_all(objs)
+            dtos = [self._price_dto(o) for o in objs]
+            if endpoint is not None and serialize is not None:
+                # In THIS transaction, before the audit entries (ACCESS-2). Losing
+                # the uq_idempotency race rolls everything back and replays.
+                stored, won = store_idempotent(project.id, endpoint, idempotency_key,
+                                               serialize(dtos), 201)
+                if not won:
+                    return _replay(stored)
+            for dto in dtos:  # LAST, then commit (ACCESS-2)
+                self._audit_add(AU.new_entry(
+                    actor_sub=actor_sub, entity_type=MP.AUDIT_ENTITY,
+                    entity_id=dto.public_id, action="create",
+                    after=MP.snapshot(dto), at=now), project_id=project.id)
+            db.session.commit()
+            return IdempotentOutcome(result=dtos)
+        except IntegrityError as exc:
+            db.session.rollback()
+            diag = getattr(getattr(exc, "orig", None), "diag", None)
+            if (getattr(diag, "constraint_name", None) or "").endswith("project_id_fkey"):
+                raise NotFound(f"Project '{slug}' not found.") from None
+            raise
+        except OperationalError as exc:
+            db.session.rollback()
+            raise BackendUnavailable(
+                f"postgres: {type(getattr(exc, 'orig', exc)).__name__}") from None
+        except Exception:
+            db.session.rollback()
+            raise
+
     def list_model_prices(self, *, price_class: str | None = None) -> list:
         q = sa.select(ModelPrice)
         if price_class is not None:
@@ -5307,17 +5371,25 @@ class PostgresBackend:
         # attachment check fails only that write). A second trip is the override
         # 422 (retryable). SPRINT-15's steps 1-3 (``prepared``) are not re-run:
         # they committed in their own transactions and are idempotent.
+        # Each attempt decides on a FRESH copy of the plan's counters (task
+        # 7710bb3e): the rolled-back attempt's ``causes``/``unknown_epics`` must
+        # not be counted again by the re-run; ``lock()`` also rebinds ``sprints``
+        # on the copy, never on ``prepared``.
         for attempt in range(2):
+            run = dataclasses.replace(prepared, plan=dataclasses.replace(
+                prepared.plan, causes={}, unknown_epics=0, epic_unknown={}))
             try:
                 counts = self._import_doc_once(
-                    slug, doc, prepared=prepared,
+                    slug, doc, prepared=run,
                     client_change_allowed=client_change_allowed,
                     project_fields_allowed=project_fields_allowed)
                 break
             except _ImportFkTrip:  # only the FK trip, raised after a rollback
                 if attempt:
                     raise
-        return SPP.finish(counts, prepared, self, slug)
+        # 7710bb3e: the counts of the attempt that ran (``run``); SPRINT-13: the
+        # held-back ``enforced`` switch is applied by ``finish`` (``self``, ``slug``).
+        return SPP.finish(counts, run, self, slug)
 
     def _import_doc_once(self, slug: str, doc: dict, *, prepared,
                          client_change_allowed: bool,

@@ -7,6 +7,7 @@ from flask_smorest import Blueprint
 
 from ..helpers import (
     caller_has_project_billing,
+    caller_may_write_model_prices,
     caller_is_global_admin,
     caller_is_project_admin_or_manager,
     current_identity,
@@ -170,10 +171,15 @@ class ProjectItem(MethodView):
 
         c3cd9384 (human decision 2026-11-20): a project with audit-log entries
         (money history, H6) is deleted only by a HUMAN caller with billing on
-        it; anyone else gets 403 and the project is kept."""
+        it; anyone else gets 403 and the project is kept. A project holding the
+        audit of a global model price change (7e71f6fa) additionally needs a
+        global admin who is a billing grantor."""
         require_project_perm(slug, "admin")
+        billing = caller_has_project_billing(slug, "write")
         current_app.storage.delete_project(
-            slug, allow_audit_erasure=caller_has_project_billing(slug, "write"))
+            slug, allow_audit_erasure=billing,
+            # 7e71f6fa: the audit of a GLOBAL price change needs the global price authority
+            allow_price_audit_erasure=billing and caller_may_write_model_prices())
         return ""
 
 

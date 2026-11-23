@@ -5680,6 +5680,48 @@ Decided by: feature-runner, gates in AGENT_LOG.md. Follows the ACCESS-7 rule tha
   - A reaped run is always terminal: the Postgres CHECK `ck_agent_runs_reaped_closed`, and on DynamoDB the reaper's
     own write. Tested on both backends.
 
+## 2026-11-22 — Model prices get an audited HTTP write, on a project URL, gated on the global price authority (task 7e71f6fa-4ab2-4a88-a4ed-82a6c26b41aa)
+
+Human decision 2026-11-22: add an audited, billing-only API route to load model prices, insert-only and
+effective-dated like `flask model-prices-add`. The human left the URL shape to the gates. This revises TELEM-3's
+"written only by the operator" (2026-11-21 entry above), not its pricing rules.
+
+- **Route: `POST /api/v1/projects/{slug}/model-prices`, not a global `/api/v1/model-prices`.**
+  - Every money route must be project-scoped: `helpers._require_money_access` fails closed without a `<slug>`,
+    and `tests/test_money_isolation.py` walks the URL map to enforce it. A global route would be the first money
+    route outside that invariant.
+  - The audit log and the Idempotency-Key store are both project-scoped (`audit_log` needs exactly one of a
+    project or a client; `idempotency_keys.project_id` is NOT NULL and the DynamoDB record lives in the project
+    partition). A global route would need a new global scope in both stores, on both backends.
+  - So the URL's project is where the batch's audit entries and key record live. The prices stay global.
+- **Gate: billing on the URL's project AND a global admin who is a billing grantor.**
+  - Billing on one project alone is not enough, because one row reprices every project's agent runs. TELEM-3
+    recorded exactly that hazard as its reason for having no write route.
+  - `BILLING_GRANTOR_SUBS` is the existing server-wide human money authority. It is empty by default, so nobody
+    can write unless the operator lists them.
+  - The 403 comes after the money guard's 404, so it reveals nothing to a caller without billing.
+- **All-or-nothing, one audit entry per row.** The new audit entity type is `model_price` (migration
+  `t21modelpriceaudit`, number 21 reserved). The batch is capped at 25 rows so that the DynamoDB transaction
+  (2n+2 actions, at most 2n+11 = 61) stays well under 100.
+- **`x-money` stays on the response.** In this codebase `x-money` means "stripped for a caller without billing",
+  which only means something on a dump. The lint refuses it on loadable fields. So the input amounts are
+  allow-listed as money inputs of a money-guarded route, and the 201 and replay rows are `ModelPriceOut`, whose
+  amounts and currency are `x-money`.
+- **The audit of a global change outlives a project billing holder.** data-reviewer (P1), reliability-reviewer and
+  security all found that `DELETE /projects/{slug}` by a billing holder (c3cd9384) would erase the only audit
+  history of rows that keep pricing every project. So `delete_project` takes `allow_price_audit_erasure`:
+  - A project holding any `model_price` audit entry is deleted only when the route passes that flag, which it does
+    only for the global price authority. Anyone else gets a fixed 403, on both backends, at the same check points as
+    c3cd9384.
+  - Operators should post prices under one long-lived ops project.
+- **This also tightens c3cd9384 on DynamoDB.** The up-front audit re-check now runs on every sweep until deleting
+  has begun, not only on sweep 0. Reliability found that a concurrent refused delete can take the marker back and
+  let an audited write land in the gap. The same rule covers c3cd9384, and an audit-page backstop refuses any
+  `model_price` key. Postgres was already safe, because it deletes in one transaction under `FOR UPDATE`.
+- **A batch may not hold two rows with the same `(price_class, effective_from)`.** They would share `created_at`,
+  so a uuid would pick the row in force.
+- **The CLI is unchanged and unaudited.** It is the operator's path, with no verified actor and no project. "Every
+  write audited" is read as every HTTP write. Routing the CLI through `create_model_prices` is a follow-up.
 ## 2026-11-22 — PORTAL-2: the client portal API (task 068ce08e-79e4-479c-9c81-deec8cd26763)
 
 Decided by: feature-runner with five gates over four rounds (AGENT_LOG.md), plus the human decisions named below.
@@ -6083,6 +6125,30 @@ placement (moved here from SPRINT-12). Shared rules: `app/storage/sprint_port.py
   pattern stays forbidden, because it is forgeable by an object at the end of a text line.
 - **Rejected.** One alternation regex per metric would fill all 5 slots and block every later alarm on the group.
   App-emitted EMF needs an app change and has its own raw-stdout surface.
+## 2026-11-23 — The portal opt-in is per (client, project); its setter needs billing on that project only (task 18b3aaaf-6f5c-41a4-9b2a-10c19112c703)
+
+Human decision 2026-11-22 (recorded on the task): `show_hours` and `show_amounts` apply per (client, project) pair. A
+newly attached project starts hidden until a manager or billing holder on THAT project opts in, audited on that
+project. Existing settings migrate so nothing visible changes.
+
+- **Storage.** The settings live on the attachment: Postgres `project_clients.portal_settings` (NULL = hidden,
+  CHECK object), DynamoDB a `portal_settings` map plus a `portal_seq` counter on the `PCLIENT#` item. The
+  client-level value is no longer read or written (`clients.portal_settings` is kept only for the rollback image).
+  `create_client`/`update_client` refuse the field; a global client read returns it as `None`.
+- **Migration.** `v24portalpp` (number 24 reserved via `POST /reservations`) copies each client's value onto every
+  attachment; DynamoDB needs no backfill: an attachment item without the attribute inherits the client item's
+  frozen legacy value, and every attach writes the attribute explicitly. A backfill that retires that read-path
+  dependency is a follow-up.
+- **Setter authz changed, deliberately departing from the brief.** The orchestrator's brief said the setter's
+  404/409/422 semantics stay as they are. The old setter ALSO required billing on every other project the client is
+  attached to, and fenced a concurrent attach elsewhere with a retryable 409, because "the setting is the client's,
+  so it shows on all its portals". Under per-pair settings that reason is gone, and keeping the check would stop a
+  billing holder on project A opting in on A whenever the client is also on B, which contradicts the human decision.
+  So the setter now needs billing (write) on THIS project only. The response kinds are unchanged (404 missing
+  project / `Client not found.`, 409 retryable, 422 validation), but the "attached to a project where you lack
+  billing" 404 can no longer occur, and the 409 now means DynamoDB contention on the attachment (Postgres blocks on
+  FOR UPDATE and never returns it). reviewer and architecture-reviewer both agreed the decision overrides the brief.
+- **Currency is unchanged:** changing a client's currency still needs billing on every attached project.
 
 ## 2026-11-23 — DynamoDB epic open-work markers (a0611675, 0c2f2109)
 
@@ -6166,3 +6232,18 @@ placement (moved here from SPRINT-12). Shared rules: `app/storage/sprint_port.py
 - **Not built (product decision for the human, filed as `57b9c7f7-2ff4-43c9-823f-bb66250c21a7`):** refusing
   `DELETE /epics/{key}/sprints/{sprint}` when it would remove an open epic's last open sprint. H-S7 checks create and
   PATCH only; the epic's next PATCH gets the 422.
+## 2026-11-23 — copy_backend carries portal settings on the attachment (18b3aaaf x CLIENT-7)
+- **Context.** CLIENT-7 `copy_backend` (landed on `main` after task 18b3aaaf branched) copied `portal_settings` as a
+  client field; 18b3aaaf moved them to the (client, project) attachment and made `validate_client_fields` refuse them,
+  so the merge broke the copy (`test_copy_backend_clients` failed) and would otherwise have dropped every opt-in.
+- **Decision.** The client row is copied without settings; each attachment's settings are written right after its
+  `attach_client`, by a direct conditional write (Postgres `UPDATE ... WHERE` still hidden; DynamoDB `UpdateItem`
+  conditioned on `#ps = {}` or absent, bumping `portal_seq` like the setter). Fill-only: equal is skipped, a
+  destination with NOTHING stored is filled, any other stored value (an explicit all-false opt-out included) is
+  `failed`, never overwritten. The gate tests "nothing stored", the same as both write conditions, so the outcome
+  is identical on both backends (gate round 1: a "reads as hidden" gate let an all-false value through to a
+  condition that refused it, failing every re-run and diverging on legacy DynamoDB data). No `created_at` pin:
+  Postgres matches the pair, so a DynamoDB-only pin would itself break parity.
+- **Rejected.** Calling `set_client_portal_settings`: it writes a `client` audit entry under a verified actor sub,
+  which the copy does not have, and the source's own audit entries are already copied verbatim; and it is not
+  fill-only, so it would overwrite a destination opt-in.

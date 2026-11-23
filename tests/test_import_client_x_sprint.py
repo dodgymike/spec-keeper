@@ -13,9 +13,8 @@ Pins the interaction the two features were each built without:
   billing, a client change and a sprint move land in the same write.
 
 Ported from agent/sprint-land-superseded-f2da882 onto the gated sprint-final
-consolidation. Its Postgres FK-trip re-run counting test is NOT included: it
-fails here (``sprint_unknown_to_backlog`` 2 vs 1, the plan's counters are not
-copied per attempt); reported as a follow-up rather than patched.
+consolidation. Its Postgres FK-trip re-run counting test was restored by task
+7710bb3e, with the fix it pins (each attempt counts on a fresh plan copy).
 """
 from __future__ import annotations
 
@@ -255,6 +254,42 @@ def test_a_client_change_and_a_sprint_move_land_in_one_write(capp, h):
     # Converges: the same document again writes nothing.
     again = _ok(c.post(f"{g.base}/import", json=doc, headers=h["staff_billing"]))
     assert (again["created"], again["updated"], again["unchanged"]) == (0, 0, 3)
+
+
+def test_postgres_fk_trip_rerun_counts_placements_once(capp, h, monkeypatch):
+    """reliability-reviewer P2: a composite-FK trip at the END of a real first
+    attempt (placements already decided) re-runs the transaction on a fresh
+    copy of the plan's counters, so nothing is counted twice. Patched on THIS
+    test's own app (``capp`` is built per test), never the shared backend."""
+    if capp._backend != "postgres":
+        pytest.skip("Postgres only: the FK-trip re-run is the Postgres path")
+    from app.storage import postgres as PGM
+    c = capp.test_client()
+    g = _gated(capp, c, h)
+    _ok(c.patch(g.base, json={"sprint_policy": "advisory"}, headers=h["boss"]))
+    doc = _ok(c.get(f"{g.base}/export?format=json", headers=h["staff"]))
+    for t in doc["tasks"]:
+        t["sprint"] = None   # policy on: both open tasks are placed in backlog
+    doc["epics"] = [{"key": "EX", "title": "x", "sprints": ["NOPE"]}]  # unknown -> backlog
+    storage = capp.storage
+    real = storage._import_project_head
+    calls = []
+
+    def tripping(*a, **kw):
+        calls.append(1)
+        out = real(*a, **kw)
+        if len(calls) == 1:
+            PGM.db.session.rollback()
+            raise PGM._ImportFkTrip()
+        return out
+
+    monkeypatch.setattr(storage, "_import_project_head", tripping)
+    body = _ok(c.post(f"{g.base}/import", json=doc, headers=h["staff_billing"]))
+    assert len(calls) == 2
+    assert (body["tasks_placed_in_backlog"], body["sprint_unknown_to_backlog"]) == (2, 1), body
+    assert (body["updated"], body["epics_created"]) == (2, 1), body
+    s = _sprints(c, g, h)
+    assert s["T"][0] == s["U"][0] == "backlog"
 
 
 def test_dynamo_a_detach_during_a_sprint_move_or_join_writes_nothing(capp, h):

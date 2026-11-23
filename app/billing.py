@@ -429,7 +429,8 @@ def price_agent_run(storage, run: dict) -> dict:
 # --------------------------------------------------------------------------- #
 # PORTAL-3: the client portal billing summary (H3).
 #
-# What a client sees when a manager opted it in (``clients.portal_settings``):
+# What a client sees when a manager opted it in on THIS project (the (client,
+# project) pair's ``portal_settings``, task 18b3aaaf):
 # hours, or hours and amounts, per task and per epic of ITS OWN effective-client
 # work, after the hand-over (2a1e9051), closed slices only, tracked time only.
 # Never rates, never per-person time (no principal is ever grouped or shown).

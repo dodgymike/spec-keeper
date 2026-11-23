@@ -1574,6 +1574,23 @@ def caller_is_billing_grantor() -> bool:
     return bool(sub) and sub in (cfg.get("BILLING_GRANTOR_SUBS") or frozenset())
 
 
+def caller_may_write_model_prices() -> bool:
+    """The GLOBAL half of the model-price write gate (task 7e71f6fa).
+
+    Model prices are one server-wide table: a row added through any project
+    prices every project's agent runs. So billing on the URL's project (the
+    money blueprint's first hook, which must already have passed) is necessary
+    but not enough: the caller must also be a global admin (``spec-admins``) AND
+    a billing grantor (``BILLING_GRANTOR_SUBS``, the server-wide human money
+    authority; empty by default, so nobody: fail closed). Open local mode ->
+    True (storage then refuses the missing verified actor with 422, as a rate
+    create does). API_KEYS mode has no identity -> False."""
+    cfg = current_app.config
+    if _auth_is_open(cfg):
+        return True
+    return caller_is_global_admin() and caller_is_billing_grantor()
+
+
 def authorize_members_route(slug: str) -> str:
     """Authorize a ``/projects/<slug>/members`` call. Returns ``"admin"`` or ``"manager"``.
 

@@ -887,6 +887,13 @@ _FIELD_ALLOW_LIST = {
     # an amount (the amounts and currency on ModelPriceOut are money_fields).
     # ModelPriceQuery.price_class is the filter of the money-guarded route.
     "ModelPriceOut.price_class", "ModelPriceQuery.price_class",
+    # 7e71f6fa: the POST's input key, and the two batch lists. A list holds
+    # ModelPriceIn/ModelPriceOut rows whose amounts and currency are themselves
+    # money_fields on a BillingGatedSchema, so the strip acts inside each row.
+    "ModelPriceIn.price_class", "ModelPriceBatchIn.prices", "ModelPriceBatchOut.prices",
+    # The POST's money INPUTS (a money input of a money-guarded route; the
+    # response rows carry the markers).
+    "ModelPriceIn.currency", "ModelPriceIn.per_mtok_minor", "ModelPriceIn.per_request_minor",
     # PORTAL-3 (H3): the client billing summary. A client never holds billing,
     # so a money_field would strip these for the only audience they have; they
     # are served only on the client-portal-guarded route, only for the
