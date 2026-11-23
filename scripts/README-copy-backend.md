@@ -126,7 +126,11 @@ python scripts/copy_backend.py --source dynamodb --dest postgres --all
   `scripts/reconcile_sprint_pointers.py --project <slug>` (dry run, then
   `--apply`) afterwards: it repairs a task or epic whose `SPITEM#` pointer is
   missing or stale, which would otherwise drop it out of `?sprint=`, progress and
-  the sprint close sweep. Exit `0` = clean.
+  the sprint close sweep. Exit `0` = clean. The epic markers behind the sprint
+  advisory need no reconcile after a copy into a NEW project: it is created
+  fresh and flagged ready, and both imports write each task's marker with it.
+  Into a project that already existed and is not flagged ready, run
+  `scripts/reconcile_epic_markers.py --project <slug>` (dry run, then `--apply`).
 - **Not perfectly preserved** (regenerated/dropped by the destination):
   `public_id` (new UUID), `version` (reset to 1), all timestamps (copy-time),
   `owner` / `lease_expires_at` (dropped — run against a quiesced source), internal

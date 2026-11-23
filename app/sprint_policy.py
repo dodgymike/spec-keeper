@@ -43,6 +43,7 @@ import logging
 from flask import current_app
 
 from . import advisories
+from .storage.epic_markers import EpicStateUnknown
 
 _log = logging.getLogger(__name__)
 
@@ -202,5 +203,11 @@ def check_epic(slug: str, epic, *, new: bool = False) -> None:
         if policy == OFF or not epic_lacks_sprint(slug, epic, new=new):
             return
         _emit(slug, "epic", epic.public_id, project, policy)
+    except EpicStateUnknown:
+        # 0c2f2109: the capped fallback read could not decide (a DynamoDB
+        # project whose epic markers are not backfilled): no advisory, a
+        # warning, and the committed write is returned as usual.
+        _log.warning("sprint policy check skipped (epic open state unknown): "
+                     "project=%r epic=%r", slug, getattr(epic, "key", None))
     except Exception:  # noqa: BLE001
         _log.exception("sprint policy check failed (epic)")

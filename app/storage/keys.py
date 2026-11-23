@@ -48,6 +48,7 @@ parameterised SQL rule.
 """
 from __future__ import annotations
 
+import hashlib
 import uuid
 from datetime import datetime, timezone
 
@@ -314,6 +315,57 @@ def sprint_item_prefix(sprint_key: str, entity_type: str | None = None) -> str:
 
 def sprint_item_sk(sprint_key: str, entity_type: str, pubid: str) -> str:
     return f"{sprint_item_prefix(sprint_key, entity_type)}{_require_uuid(pubid)}"
+
+
+# Epic task markers (a0611675): ONE item per task that has an epic,
+# ``PK=P#<slug>``, ``SK=EPTASK#<epic hash>#<o|c>#<task_pubid>`` (``o`` = the task
+# is not terminal, ``c`` = it is). "Does epic E have open work" is then ONE
+# ``Limit 1`` strong ``Query begins_with EPTASK#<hash(E)>#`` read in descending
+# order (``o`` sorts after ``c``): constant cost, never a read of the project's
+# task subtree. The epic key is free text of any length, so its segment is the
+# fixed-width SHA-256 hex of its UTF-8 bytes (data-reviewer/reliability P1: an
+# escaped key could push the SK past DynamoDB's 1024-byte limit where
+# ``EPIC#<key>`` still fits). 64 hex characters hold no ``#``, so one epic's
+# prefix can never match another's; the marker item keeps the key itself in its
+# ``epic_key`` attribute. The task pubid comes LAST, after a fixed-width state
+# segment, so a legacy pubid holding ``#`` cannot forge a prefix either.
+# ``EPTASK#`` shares no prefix with any other SK family here (``EPIC#`` differs
+# at the third character).
+EPIC_TASK_OPEN = "o"
+EPIC_TASK_CLOSED = "c"
+
+
+def _epic_segment(epic_key: str) -> str:
+    return hashlib.sha256(str(epic_key).encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def epic_task_family() -> str:
+    """begins_with prefix of every epic task marker of a project."""
+    return "EPTASK#"
+
+
+def epic_task_prefix(epic_key: str, state: str | None = None) -> str:
+    """begins_with prefix: every marker of one epic, or of one state of it.
+    Always ends in ``#``."""
+    if not epic_key:
+        raise ValueError("epic task marker needs an epic key")
+    base = f"EPTASK#{_epic_segment(epic_key)}#"
+    if state is None:
+        return base
+    if state not in (EPIC_TASK_OPEN, EPIC_TASK_CLOSED):
+        raise ValueError("epic task marker state must be 'o' or 'c'")
+    return f"{base}{state}#"
+
+
+def epic_task_sk(epic_key: str, state: str, task_pubid: str) -> str:
+    if not task_pubid:
+        raise ValueError("epic task marker needs a task pubid")
+    return f"{epic_task_prefix(epic_key, state)}{task_pubid}"
+
+
+def epic_task_state(sk: str, epic_key: str) -> str:
+    """The ``o``/``c`` segment of a marker SK of ``epic_key``."""
+    return sk[len(epic_task_prefix(epic_key))]
 
 
 def sprint_hist_prefix(entity_type: str, pubid: str) -> str:

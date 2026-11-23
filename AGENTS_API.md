@@ -1425,8 +1425,12 @@ and `X-Spec-Advisory: sprint_missing`. Fix it by sending `"sprint"` (the active 
 told to move it. Terminal tasks, claim-next, renew, release, complete, `/status` and imports never carry it. The same
 code is on `POST /epics` and `PATCH /epics/{key}` for an epic that is in no open sprint and still has open work (or no
 tasks yet); add it with `POST .../epics/{key}/sprints`. With the policy `off` (the default) nothing is checked. On
-DynamoDB the epic case is best-effort for about a second after a task write or a policy PATCH (eventually consistent
-reads); the task case is decided from the task as written. Imports do not yet place unscheduled tasks in `backlog`
+DynamoDB the epic case is best-effort for about a second after a policy PATCH (the project and its policy are read
+with an eventually consistent `GetItem`); whether the epic still has open work is no longer a reason, since it is
+read strongly from per-task markers, so a task write is seen at once. A project created before those markers existed
+and not yet backfilled by an operator (`scripts/reconcile_epic_markers.py`) is read the slow way, and one too large
+to check within the read budget gets no epic advisory (the write still succeeds with 200/201; nothing is wrong with
+the request). The task case is decided from the task as written. Imports do not yet place unscheduled tasks in `backlog`
 (that arrives with sprint import/export).
 
 ## Optimistic locking (avoid lost updates)

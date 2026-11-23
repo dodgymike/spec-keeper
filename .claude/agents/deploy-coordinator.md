@@ -48,6 +48,9 @@ invalidation — have none at all.
 3. `terraform plan` → review → `terraform apply` (`AWS_PROFILE=spec-server-infra`). Prefer `-target` when the wave is narrow; full apply when many resources changed.
 4. Reconcile untracked-hash Lambdas (the gotcha above) via `update-function-code`.
 5. Run pending DynamoDB data migrations; confirm the last-applied number and that any new GSI is `ACTIVE`.
+   After the first wave that ships the epic markers (a0611675), and after any rollback past it once the
+   roll-forward is live, wait out the 15 s Lambda timeout and run `scripts/reconcile_epic_markers.py`
+   (dry run, then `--apply`) until its dry run exits 0 (`scripts/README-reconcile-epic-markers.md`).
 6. Web sync: `aws s3 sync` the UI build to the bucket + CloudFront invalidation for the changed paths.
 7. Post-deploy: re-run `terraform plan` and confirm it is clean; smoke-check that new routes resolve and a representative endpoint responds over TLS.
 8. **Run the smoke check below and treat a failure as a deploy-blocking regression, not a follow-up.**

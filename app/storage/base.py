@@ -1355,9 +1355,11 @@ class StorageBackend(Protocol):
     # (``app/sprint_policy.py``): ``"open"`` (at least one non-terminal task),
     # ``"closed"`` (tasks, all terminal) or ``"empty"`` (no tasks). 404 for an
     # unknown epic. Strongly consistent on both backends. Postgres: one EXISTS
-    # pair. DynamoDB: ONE paginated base-partition read of the project's task
-    # items (no epic index exists), status projected, stopping at the first
-    # open task -- O(project tasks) at worst, never repeated per status.
+    # pair. DynamoDB (a0611675): one strong descending ``Limit 1`` query of the
+    # epic's ``EPTASK#`` marker items (``epic_markers``), constant cost. While a
+    # project's markers are not backfilled (no ``eptask_ready`` on META), the
+    # SPRINT-12 subtree read, capped in pages and time (0c2f2109); over the cap
+    # it raises ``epic_markers.EpicStateUnknown`` (a ``BackendUnavailable``).
     def epic_open_state(self, slug: str, key: str) -> str: ...
 
     # --- sprint history reads (SPRINT-7) -------------------------------------
