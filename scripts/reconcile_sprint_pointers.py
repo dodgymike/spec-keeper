@@ -208,7 +208,8 @@ def actions_for(f: Finding, pid: str, table_name: str) -> list:
     if f.shape == "missing_task":
         cond = "#sk = :s AND " + ("#se = :se" if f.entity_marker is not None
                                   else "attribute_not_exists(#se)")
-        vals = {":s": f.sprint, **({":se": f.entity_marker} if f.entity_marker else {})}
+        vals = {":s": f.sprint,
+                **({":se": f.entity_marker} if f.entity_marker is not None else {})}
         check = {"ConditionCheck": {
             "TableName": table_name, "Key": _key(f.pk, f.entity_sk),
             "ConditionExpression": cond,

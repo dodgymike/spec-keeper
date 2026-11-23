@@ -598,3 +598,38 @@ def test_reconcile_repairs_a_task_without_sprint_entered_at(app, client, project
     assert "missing_task=1/1" in capsys.readouterr().out
     _call(app, "close_sprint", SLUG, "S1", "backlog")
     assert client.get(f"{API}/tasks/R-1").get_json()["sprint"] == "backlog"
+
+
+def test_an_existing_task_move_re_decides_in_the_same_request(app, client, project,
+                                                               monkeypatch):
+    """data-reviewer r2 P2: moving an EXISTING task into a sprint that closes
+    after the import read it re-reads the sprint and places the task in
+    ``backlog`` within ONE request on both backends."""
+    from app.storage import sprint_port
+    assert client.patch(API, json={"sprint_policy": "advisory"}).status_code == 200
+    _call(app, "create_milestone", SLUG, {"key": "M1", "title": "M1"})
+    _sprint(app, SLUG, "S1", "M1")
+    _call(app, "start_sprint", SLUG, "S1")
+    pub = str(uuid.uuid4())
+    row = {"public_id": pub, "key": "X-1", "title": "x", "status": "todo",
+           "sprint": "backlog"}
+    doc = {"format": "spec-server-full/v1", "project": {"slug": SLUG, "name": "Demo"},
+           "epics": [], "tasks": [row]}
+    assert client.post(f"{API}/import", json=doc).status_code == 200
+    real = sprint_port.prepare
+    fired = []
+
+    def racing(be, slug, d, allowed=None):
+        out = real(be, slug, d, allowed)
+        if not fired:
+            fired.append(1)
+            be.close_sprint(slug, "S1", "backlog")
+        return out
+    monkeypatch.setattr(sprint_port, "prepare", racing)
+    row["sprint"] = "S1"
+    row["title"] = "moved"
+    r = client.post(f"{API}/import", json=doc)
+    assert r.status_code == 200, r.get_json()
+    t = client.get(f"{API}/tasks/X-1").get_json()
+    assert t["sprint"] == "backlog" and t["title"] == "moved"
+    assert client.get(f"{API}/tasks?sprint=S1").get_json() == []

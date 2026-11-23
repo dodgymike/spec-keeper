@@ -9654,7 +9654,12 @@ class DynamoBackend:
             return True
         except Conflict as exc:
             codes = self._txn_codes(exc)
-            if codes[:1] == [_CCF] or self._transient(codes):
+            # Index 0 = the task's guard; the LAST caller action = the target
+            # sprint's state check (data-reviewer r2 P2): both re-read and
+            # rebuild, the latter after refreshing the sprint.
+            check_lost = bool(extra) and "ConditionCheck" in extra[-1] \
+                and len(codes) > len(extra) and codes[len(extra)] == _CCF
+            if codes[:1] == [_CCF] or check_lost or self._transient(codes):
                 return False
             raise BackendUnavailable(
                 f"Import of task {item.get('public_id')!r} was rejected: {codes}") from exc
@@ -9757,7 +9762,13 @@ class DynamoBackend:
         missing. Bounded on lost races; idempotent on a re-run."""
         for ekey, keys in sorted(targets.items()):
             fails = 0   # lost races only: a committed chunk resets nothing
+            # Reliability r2 P3-3: the committed chunks are bounded too.
+            rounds = -(-len(keys) // _EPIC_POINTERS_PER_TXN) + self._SPRINT_ATTEMPTS
             while True:
+                rounds -= 1
+                if rounds < 0:
+                    raise BackendUnavailable("Import of epic sprints kept meeting "
+                                             "concurrent writes; repeat the import.")
                 epic = self._get(K.pk(slug), K.epic_sk(ekey), consistent=True)
                 if not epic or epic.get("type") != "epic" \
                         or not SC.is_trackable(epic.get("public_id")):

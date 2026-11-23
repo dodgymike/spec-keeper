@@ -5364,7 +5364,9 @@ class _PgImportSprints:
         self.by_id = {r.id: r for r in rows}
         # Reliability P1-2: decide placement on the states read NOW (the
         # targets' under the lock), never on prepare's earlier read.
-        self.plan.sprints = dict(self.by_key)
+        # Only the keys prepare knew (reliability r2 P3-2): a sprint created
+        # since is never joined, as it was never locked.
+        self.plan.sprints = {k: r for k, r in self.by_key.items() if k in self.plan.sprints}
 
     def want(self, pubid, row, task, status):
         """The Sprint row the task should end in (or None)."""
