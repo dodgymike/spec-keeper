@@ -2050,6 +2050,11 @@ curl -s -X POST $B/projects/corsearch/import \
     PROJECT header (row `project`) still applies its other fields and keeps its stored override. The
     `unchanged` check compares `client_id`, so a client-only change is one `update` (with a `version`
     bump) and re-importing an export is still a no-op.
+  - **A client change by import is a hand-over, exactly as a PATCH is** (PORTAL-2, decision 2a1e9051). An
+    import that changes a task's, an epic's or the project's `client_id`, or moves a task to another epic,
+    moves that level's hand-over moment, so the new client's portal shows the task's history only from the
+    import on. A row that sets an epic's client and a later row that sets it back changes nothing and moves
+    nothing.
   - **The project header applies** (L9): `name`, `description`, `default_branch` and `client_id`,
     only the fields that differ; the `slug` never changes. Changing them needs **admin** on the project,
     as `PATCH /projects/{slug}` does; without it they are not written and a `project` row in `failed`

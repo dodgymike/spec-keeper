@@ -8570,8 +8570,13 @@ class DynamoBackend:
         item = dict(read)
         item.update(fields)
         item["version"] = int(_pyify(read.get("version", 1))) + 1
-        if (read.get("epic_key") or None) != (item.get("epic_key") or None):
-            item[CL.CHANGED_ATTR] = now.isoformat()  # PORTAL-2: epic move
+        # PORTAL-2 (as the task PATCH): the marker moves in this same
+        # version-pinned write when the epic OR the task's own client_id changes
+        # (CLIENT-6: a JSON import may change the override). Absent == null.
+        if ((read.get("epic_key") or None) != (item.get("epic_key") or None)
+                or (read.get(CL.CLIENT_ATTR) or None)
+                != (item.get(CL.CLIENT_ATTR) or None)):
+            item[CL.CHANGED_ATTR] = now.isoformat()
         if read.get("status") != item.get("status"):
             item.update(self._clock_attrs(SC.reset(item["status"], now)))
         self._apply_task_gsi(item)
@@ -9330,12 +9335,14 @@ class DynamoBackend:
         # CLIENT-6: epic key -> the override this import writes after the epic
         # exists (last occurrence wins, as Postgres's in-memory epic does).
         epic_clients: dict = {}
+        epic_read: dict = {}  # epic key -> the override as read (None: new)
 
         def _epic_client(ekey, pe, stored):
             """Judge an epic row's override against ``stored`` (the override the
             epic will have before this row: an earlier row's, else the read)."""
             nonlocal failed_other
             want, err = _doc_client(pe)
+            epic_read.setdefault(ekey, stored)
             stored = epic_clients.get(ekey, stored)
             if err is None and want is not _KEEP and want != stored:
                 if client_change_allowed:
@@ -9519,6 +9526,10 @@ class DynamoBackend:
             ("title", "description", "section", "position"))
         self._import_put_new([*epic_writes, *task_writes])
         for ekey, want in epic_clients.items():  # CLIENT-6: after the epic exists
+            if want == epic_read.get(ekey):
+                # Set and set back within the document: no change, so no write
+                # and no marker move (Postgres: no attribute history).
+                continue
             if not self._import_epic_client(slug, ekey, want, meta["public_id"]):
                 failed.append({"task_key_or_line": f"epic {ekey}",
                                "error": CL.CLIENT_NOT_FOUND})
@@ -9606,16 +9617,19 @@ class DynamoBackend:
         meanwhile is skipped (True: nothing to report, as Postgres would 404 the
         project instead). Bounded retry on a TransactionConflict."""
         key = {"PK": _ser.serialize(K.pk(slug)), "SK": _ser.serialize(K.epic_sk(ekey))}
-        names = {"#c": CL.CLIENT_ATTR, "#upd": "updated_at"}
+        # PORTAL-2: the client marker moves in the same Update as the override
+        # (as an epic PATCH's _with_client_marker); the caller only sends an
+        # override that differs from the value it read.
+        names = {"#c": CL.CLIENT_ATTR, "#upd": "updated_at", "#m": CL.CHANGED_ATTR}
         for attempt in range(_UNGUARDED_ATTEMPTS):
             if attempt:
                 _txn_backoff(attempt)
             vals = {":upd": _ser.serialize(_now_iso())}
             if cid is None:
-                expr = "SET #upd = :upd REMOVE #c"
+                expr = "SET #upd = :upd, #m = :upd REMOVE #c"
                 checks = []
             else:
-                expr = "SET #c = :c, #upd = :upd"
+                expr = "SET #c = :c, #upd = :upd, #m = :upd"
                 vals[":c"] = _ser.serialize(cid)
                 checks = self._override_checks(slug, cid, project_public_id)
             try:
