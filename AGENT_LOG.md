@@ -14558,3 +14558,39 @@ Nothing applied.
   tracebacks and two stale docstrings.
 - **Gate-to-sha summary for the integrator:** code tip `40f3781`: data-reviewer, reliability-reviewer,
   performance-reviewer, security, reviewer all APPROVED @40f3781. This entry's commit is AGENT_LOG/DECISIONS only.
+
+## 2026-11-23 — feature-runner: sprint-land on the gated sprint-final consolidation (5584254)
+
+- **Plan change (coordinator).** Another lane had already consolidated the sprint stack onto main, gated, as
+  `agent/sprint-final-epic-open-a0611675` @ `5584254`.
+  - My own consolidation (`f2da882`: `main@0d91937` merged into `b34c9b9`, every gate APPROVE, 5509 passed) is
+    superseded. It was committed before the plan change arrived and is kept, unmerged, as
+    `agent/sprint-land-superseded-f2da882` for reference.
+  - `agent/sprint-land` was re-created from `5584254`.
+- **`52da67b`, `app/__init__.py`.** Back to main's blueprint order: portal, milestones, sprints. Each of the 25
+  blueprints is imported and registered once. SPRINT-9's `SprintUnprocessable` 422 handler and SPRINT-12's
+  `SPRINT_POLICY_DEFAULT` boot check are kept. Nothing else changed.
+- **`c048b76`, `tests/test_import_client_x_sprint.py`.** Ported from `f2da882`, because sprint-final had no test of
+  either interaction:
+  - (a) an import that changes an epic's client keeps the epic's sprint memberships;
+  - (b) an import that places tasks in a sprint keeps the client billing gate.
+
+  Both backends: 13 passed, 1 skipped (DynamoDB-only). With the import suites (client import/export, sprint port,
+  epic markers, ports): 188 passed, 21 skipped. No backend is monkeypatched.
+- **Not ported, reported instead: a failing test.** `test_postgres_fk_trip_rerun_counts_placements_once` fails on
+  sprint-final with `assert (2, 2) == (2, 1)`, i.e. `sprint_unknown_to_backlog` is double-counted.
+  - Cause: Postgres `import_doc` passes the same `prepared.plan` to both attempts of the composite-FK-trip re-run,
+    so the rolled-back first attempt's `unknown_epics` (and possibly `causes`) leaks into the response.
+  - Impact: P2, counts only, nothing is stored wrongly.
+  - Fix, as in `f2da882`: give each attempt a fresh copy of the plan's counters, e.g.
+    `dataclasses.replace(plan, causes={}, unknown_epics=0, epic_unknown={})`.
+  - Filed as a follow-up. The test body is at `agent/sprint-land-superseded-f2da882:tests/test_import_client_x_sprint.py`.
+- **reviewer** (verified `52da67b` and `c048b76`): APPROVE. The order fix is exactly the intended change, and the
+  app boots with OpenAPI generated (85 passed on both backends). The tests exercise (a) and (b) on both backends. P2:
+  confirms the leak above is a real, pre-existing defect. P3: link the follow-up id in the test docstring.
+- **Other gates.** data-reviewer, reliability-reviewer and security were not re-run. Justification: neither commit
+  touches the storage layer or the billing path. The code change is a blueprint registration order and the rest is
+  test-only. sprint-final's own gates covered the import resolution.
+- **Consumer surface.** None: a registration order and tests, with no new route, field or behaviour. The interaction
+  is documented by sprint-final's import recipe in `AGENTS_API.md`.
+- Code only: not merged, not deployed. Nothing reserved.
