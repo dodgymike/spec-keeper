@@ -14377,3 +14377,28 @@ Nothing applied.
     - (P3) Delete the plan files that contain the account id.
     - (P3) Cross-reference the Text log format from `lambda.tf`.
 - The P2/P3 items are filed as one follow-up task (see the notes on 242074e3).
+
+## 2026-11-23 — feature-runner: SPRINT-19 UI stack re-based by merge onto the SPRINT-12 tip and main @ dd2ae54
+
+- **What.** Branch `agent/sprint-19-ui-647d6335` was `77e6a1e`, stacked on the old SPRINT-10 `2ccb42e`. It was
+  merged, not rebased, in three steps:
+  - SPRINT-12 `a67859e` (SPRINT-5..12 + main @ b3082f4) → `75fc3c0`. No conflicts.
+  - SPRINT-12 `6e955ae` (adds main @ dd2ae54, infra/ plus the logs) → `8fbf93e`.
+  - `main` @ dd2ae54: already up to date.
+  - Each commit was gated on MERGE_HEAD plus `scripts/redaction_guard.sh`. Preflight exits 0 on the tip.
+- **ui/ changed in the merge.** main's portal stack brought `ui/README.md`, `ui/src/api/client.ts` and
+  `ui/src/portal/*`. The tip's `ui/` tree is `8c85311`, the same as the trial merge the checks ran on.
+  - vitest: 64 files, 1192 passed, run with the whole repo mounted. With only `ui/` mounted,
+    `src/lib/taskForm.test.ts` cannot read `../app/storage/clients.py?raw`. That is a mount artefact.
+  - `tsc --noEmit`: exit 0. `vite build`: exit 0. (node:20-slim)
+- **ui-reviewer: APPROVED.**
+  - Every merged ui file equals one parent's blob, except `ui/README.md`. Its hunks don't overlap, and
+    `git merge-file` reproduces it byte-for-byte.
+  - The sprint side never touched `client.ts`.
+  - There is no route, nav or CSS collision. Portal classes are `.portal`-namespaced.
+  - No inline style, handler or HTML sink was added.
+  - Pre-existing nit: the `request()` section of ui/README.md doesn't list the PORTAL-5 `cache` option.
+- **Python suite** on `75fc3c0`, both backends (own Postgres 16 :55712 `specserver_test_spr19m_full`, own DynamoDB
+  Local 2.5.2 `-inMemory -sharedDb` :8712): **7505 passed, 419 skipped, 0 failed** (57:09). `8fbf93e` differs from
+  `75fc3c0` only in `infra/`, `AGENT_LOG.md` and `DECISIONS.md`.
+- **Consumer surface.** None. This is a merge of already-documented, already-gated work.
