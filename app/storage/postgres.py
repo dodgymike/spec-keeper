@@ -4422,7 +4422,8 @@ class PostgresBackend:
     def _milestone_progress(self, project: Project, m: Milestone):
         rows = db.session.execute(
             sa.select(Sprint, Task.status, sa.func.count(Task.id))
-            .outerjoin(Task, Task.sprint_id == Sprint.id)
+            .outerjoin(Task, sa.and_(Task.sprint_id == Sprint.id,
+                                     Task.project_id == project.id))
             .where(Sprint.project_id == project.id, Sprint.milestone_id == m.id)
             .group_by(Sprint.id, Task.status)).all()
         sprints = {}
@@ -4442,16 +4443,20 @@ class PostgresBackend:
     def sprint_progress(self, slug: str, ident: str):
         project = self._project(T.require_slug(slug))
         row = self._sprint_row(project.id, ident)
-        if row.milestone_id is not None:
-            m = db.session.get(Milestone, row.milestone_id)
-            mp = self._milestone_progress(project, m)
-            out = SPG.build_sprint(self._sprint_dto(row, m.key), (), mp)
-        else:
+
+        def own():
             pairs = db.session.execute(
                 sa.select(Task.status, sa.func.count(Task.id))
-                .where(Task.sprint_id == row.id).group_by(Task.status)).all()
-            out = SPG.build_sprint(self._sprint_dto(row, None),
-                                   [(st.value, n) for st, n in pairs], None)
+                .where(Task.sprint_id == row.id, Task.project_id == project.id)
+                .group_by(Task.status)).all()
+            return [(st.value, n) for st, n in pairs]
+        m = (db.session.get(Milestone, row.milestone_id)
+             if row.milestone_id is not None else None)
+        if m is not None and m.project_id == project.id:
+            out = SPG.build_sprint(self._sprint_dto(row, m.key), own,
+                                   self._milestone_progress(project, m))
+        else:
+            out = SPG.build_sprint(self._sprint_dto(row, None), own, None)
         db.session.commit()
         return out
 

@@ -4551,7 +4551,7 @@ class DynamoBackend:
                 if p.get("project_public_id") == pid and p.get("entity_pubid")]
 
     def _batch_get_tasks(self, slug: str, pubids, *, budget=None, projection=None,
-                         names=None) -> list:
+                         names=None, deadline=None) -> list:
         """ConsistentRead BatchGetItem of task items, 100 keys per call;
         unprocessed keys are retried (bounded, jittered, within a 3 s back-off
         budget), then a retry-safe 503. ``projection`` (with ``names``) trims
@@ -4567,6 +4567,8 @@ class DynamoBackend:
         slept = 0.0
         for i in range(0, len(keys), 100):
             pending = keys[i:i + 100]
+            if deadline is not None and time.monotonic() > deadline:
+                raise BackendUnavailable("Sprint task reads ran out of time; retry.")
             for attempt in range(self._SPRINT_BATCH_ATTEMPTS):
                 if attempt:
                     pause = random.uniform(0, min(1.0, 0.05 * 2 ** attempt))
@@ -8118,22 +8120,44 @@ class DynamoBackend:
     # ----- progress (SPRINT-10) ----------------------------------------- #
     # Shared rules: app/storage/sprint_progress.py. Strong reads only: the
     # milestone's sprints (``SPRINT#`` Query), each sprint's ``SPITEM#``
-    # pointers, then ONE ConsistentRead BatchGetItem pass over the unique task
-    # ids, projected to the status and sprint. A task is attributed by the
-    # sprint its ITEM names (a stale pointer cannot count it twice, and a task
-    # that moved between two of the milestone's sprints during the read is
-    # counted once, under its current sprint). Read cost: about one read unit
+    # pointers, then ConsistentRead BatchGetItem of the unique task ids,
+    # projected to the status and sprint. A task is attributed by the sprint
+    # its ITEM names, so a stale pointer cannot count it twice. The pointer
+    # sets are read one sprint at a time, so a task moved into an EARLIER-read
+    # sprint during the read would be missed: they are re-read after the
+    # BatchGet and any new id is fetched, up to ``POINTER_PASSES`` passes
+    # (a move is one transaction, so a task that stays in the milestone always
+    # has a pointer in one of its sprints; data P1). Bounded by
+    # ``READ_DEADLINE_S``, then a retry-safe 503. Read cost: about one read unit
     # per task (af20e062 would copy status onto the pointers).
     def _milestone_progress(self, slug: str, pid: str, m_item: dict):
         mkey = m_item["key"]
         sprints = [self._sprint_dto(it) for it in self._sprint_items(slug, pid)
                    if it.get("milestone_key") == mkey]
         keys = {s.key for s in sprints}
-        pubids = list(dict.fromkeys(
-            p for s in sprints for p in self._sprint_task_pubids(slug, pid, s.key)))
-        items = self._batch_get_tasks(
-            slug, pubids, projection="#ty, #st, #sk",
-            names={"#ty": "type", "#st": "status", "#sk": "sprint_key"})
+        deadline = time.monotonic() + SPG.READ_DEADLINE_S
+
+        def pointer_ids():
+            out = {}
+            for s in sprints:
+                if time.monotonic() > deadline:
+                    raise BackendUnavailable("Progress read ran out of time; retry.")
+                out.update(dict.fromkeys(self._sprint_task_pubids(slug, pid, s.key)))
+            return out
+        seen: dict = {}
+        items = []
+        for _ in range(SPG.POINTER_PASSES):
+            new = [p for p in pointer_ids() if p not in seen]
+            if not new:
+                break
+            seen.update(dict.fromkeys(new))
+            items += self._batch_get_tasks(
+                slug, new, projection="#ty, #st, #sk",
+                names={"#ty": "type", "#st": "status", "#sk": "sprint_key"},
+                deadline=deadline)
+        else:
+            if any(p not in seen for p in pointer_ids()):
+                raise BackendUnavailable("Progress kept changing while it was read; retry.")
         tally = {}
         for it in items:
             if it.get("type") == "task" and it.get("sprint_key") in keys:
@@ -8150,18 +8174,23 @@ class DynamoBackend:
         pid = self._milestone_meta_pid(slug)
         sp = self._sprint_item(slug, pid, ident)
         mkey = sp.get("milestone_key")
+
+        def own():
+            items = self._batch_get_tasks(
+                slug, self._sprint_task_pubids(slug, pid, sp["key"]),
+                projection="#ty, #st, #sk",
+                names={"#ty": "type", "#st": "status", "#sk": "sprint_key"},
+                deadline=time.monotonic() + SPG.READ_DEADLINE_S)
+            return [(it.get("status"), 1) for it in items
+                    if it.get("type") == "task" and it.get("sprint_key") == sp["key"]]
         if mkey:
             m = self._get(K.pk(slug), K.milestone_sk(mkey), consistent=True)
             if self._milestone_ok(m, pid):
-                return SPG.build_sprint(self._sprint_dto(sp), (),
+                return SPG.build_sprint(self._sprint_dto(sp), own,
                                         self._milestone_progress(slug, pid, m))
-        items = self._batch_get_tasks(
-            slug, self._sprint_task_pubids(slug, pid, sp["key"]),
-            projection="#ty, #st, #sk",
-            names={"#ty": "type", "#st": "status", "#sk": "sprint_key"})
-        pairs = [(it.get("status"), 1) for it in items
-                 if it.get("type") == "task" and it.get("sprint_key") == sp["key"]]
-        return SPG.build_sprint(self._sprint_dto(sp), pairs, None)
+            _log.warning("sprint progress: milestone %r of sprint %r is missing "
+                         "(project=%s); milestone_progress null", mkey, sp["key"], slug)
+        return SPG.build_sprint(self._sprint_dto(sp), own, None)
 
     # ----- sprint close / cancel with carry-over (SPRINT-9) ------------- #
     # Shared rules: app/storage/sprint_close.py (``run`` decides; ``_DynSweep``

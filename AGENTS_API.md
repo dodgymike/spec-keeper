@@ -1501,19 +1501,27 @@ curl -s "$API/sprints/S13/progress" -H "$AUTH"
 ```
 
 - The counts are `total` (tasks in scope), `done`, `excluded` (`cancelled` + `superseded`, kept out of the
-  denominator) and `open` (everything else). `by_status` splits `open` by status, and every key is always present.
+  denominator) and `open` (everything else). `by_status` splits `open` into `todo`, `in_progress`, `blocked`,
+  `deferred` and `other` (a stored status outside the enum, which only a DynamoDB import can write; usually 0). Every
+  key is always present, and they always sum to `open`.
 - `percent_done` is `100 * done / (total - excluded)`, rounded to one decimal. It is `null` when nothing is countable.
 - `by_sprint` lists every sprint that targets the milestone, including empty ones, in sprint-list order.
-- A sprint's own counts are its current tasks. They equal its `by_sprint` row. For the backlog sprint,
-  `milestone` and `milestone_progress` are null.
+- A sprint's own counts are its current tasks. They equal its `by_sprint` row. The sprint body also carries its
+  `start_date` and `end_date`. For the backlog sprint, `milestone` and `milestone_progress` are null (on DynamoDB also
+  if the milestone item is missing after a bad import). `state` is the MILESTONE's state (`open`/`closed`) in the
+  milestone body, and the SPRINT's state in the sprint body and in each `by_sprint` row.
 - **What stays in scope.** A task finished in a closed sprint keeps that sprint, so done work stays counted. Carried-over
   work moves to a sprint of the same milestone and stays counted. A task moved to another milestone's sprint, or to
   the backlog, leaves scope. Work that is in no sprint is not counted, so progress reads high early on. Plan future
   work into `planned` sprints of the milestone.
-- Progress is computed on every read and is strongly consistent on both backends. A completion shows up at once.
+- Progress is computed on every read and is strongly consistent on both backends. A completion shows up at once. A
+  task moved during the read is counted once; on DynamoDB a read that keeps changing is a **503**: retry.
 - **The response is small, but the read is not cheap.** On DynamoDB it reads about one read unit per task in scope,
-  so a 2,000-task milestone costs about 20 BatchGetItem calls. Do not poll it. A live view should add up its
-  delta-synced task rows instead.
+  so a 2,000-task milestone costs about 20 BatchGetItem calls and about 2,100 strongly consistent read units. Call it
+  at most once per page load, never on a timer (an `If-None-Match` saves nothing: the server still reads it all). The
+  body is about 0.5 KB per sprint. A live view should add up its
+  delta-synced task rows instead. The two routes share a per-person budget (30 calls a minute by default): over it,
+  **429** with `Retry-After`.
 - Unknown milestone or sprint: **404**. Both routes need `read`. They are off the client allow-list, so a client
   token gets **404**.
 

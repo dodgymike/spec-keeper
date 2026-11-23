@@ -60,7 +60,8 @@ def test_milestone_progress_counts_tasks_in_its_sprints(client, board):
         "M1", "Brand v1", "open", "2027-03-31")
     assert _counts(body) == {"total": 9, "done": 3, "excluded": 2, "open": 4,
                              "percent_done": round(100 * 3 / 7, 1)}
-    assert body["by_status"] == {"todo": 1, "in_progress": 1, "blocked": 1, "deferred": 1}
+    assert body["by_status"] == {"todo": 1, "in_progress": 1, "blocked": 1, "deferred": 1,
+                                 "other": 0}
     rows = {r["sprint"]: r for r in body["by_sprint"]}
     assert [r["sprint"] for r in body["by_sprint"]] == ["S1", "S2", "S3"]
     assert _counts(rows["S1"]) == {"total": 5, "done": 2, "excluded": 1, "open": 2,
@@ -69,13 +70,14 @@ def test_milestone_progress_counts_tasks_in_its_sprints(client, board):
                                    "percent_done": round(100 / 3, 1)}
     assert _counts(rows["S3"]) == {"total": 0, "done": 0, "excluded": 0, "open": 0,
                                    "percent_done": None}
-    assert rows["S3"]["by_status"] == dict.fromkeys(SPG.OPEN_STATUSES, 0)
+    assert rows["S3"]["by_status"] == dict.fromkeys((*SPG.OPEN_STATUSES, "other"), 0)
     assert rows["S1"]["state"] == "planned" and rows["S1"]["sprint_id"]
 
 
 def test_sprint_progress_has_its_own_and_the_milestones(client, board):
     body = _ok(client.get(f"{API}/sprints/S2/progress"))
     assert (body["sprint"], body["kind"], body["milestone"]) == ("S2", "iteration", "M1")
+    assert (body["start_date"], body["end_date"]) == ("2027-01-18", "2027-02-15")
     assert _counts(body) == {"total": 4, "done": 1, "excluded": 1, "open": 2,
                              "percent_done": round(100 / 3, 1)}
     assert body["milestone_progress"] == _ok(client.get(f"{API}/milestones/M1/progress"))
@@ -127,7 +129,8 @@ def test_only_excluded_work_has_no_percentage(client, project):
 def test_counts_unit():
     c = SPG.counts([("done", 2), ("todo", 1), ("weird", 1), ("superseded", 1), ("done", 1)])
     assert (c.total, c.done, c.excluded, c.open, c.percent_done) == (6, 3, 1, 2, 60.0)
-    assert c.by_status == {"todo": 1, "in_progress": 0, "blocked": 0, "deferred": 0}
+    assert c.by_status == {"todo": 1, "in_progress": 0, "blocked": 0, "deferred": 0, "other": 1}
+    assert sum(c.by_status.values()) == c.open
     assert SPG.counts([]).percent_done is None
 
 
@@ -137,3 +140,92 @@ def test_progress_routes_are_documented_and_read_only(client):
               "/api/v1/projects/{slug}/sprints/{key}/progress"):
         assert set(paths[p]) == {"get"} or set(paths[p]) - {"parameters"} == {"get"}, p
         assert "404" in paths[p]["get"]["responses"], p
+
+
+
+# --------------------------------------------------------------------------- #
+# gate round 1
+# --------------------------------------------------------------------------- #
+def _fresh(app):
+    if app._backend == "dynamodb":
+        from app.storage.dynamo import DynamoBackend
+        with app.app_context():
+            return DynamoBackend()
+    from app.storage.postgres import PostgresBackend
+    return PostgresBackend()
+
+
+def test_dynamo_task_moved_into_an_earlier_read_sprint_is_still_counted(app, client, board):
+    """data P1: the pointer sets are re-read, so a task moved during the read
+    from a sprint not yet read to one already read is counted once."""
+    if app._backend != "dynamodb":
+        pytest.skip("DynamoDB pointer read order.")
+    st = _fresh(app)
+    real = st._sprint_task_pubids
+    moved = {"done": False}
+    s2_task = next(t for t in client.get(f"{API}/tasks?sprint=S2").get_json()
+                   if t["status"] == "blocked")
+
+    def hooked(slug, pid, key, budget=None):
+        if key == "S2" and not moved["done"]:
+            moved["done"] = True
+            r = client.patch(f"{API}/tasks/{s2_task['public_id']}", json={"sprint": "S1"})
+            assert r.status_code == 200, r.get_json()
+        return real(slug, pid, key, budget=budget)
+    st._sprint_task_pubids = hooked
+    with app.app_context():
+        mp = st.milestone_progress(SLUG, "M1")
+    assert moved["done"] and mp.counts.total == 9
+    rows = {r.sprint.key: r.counts.total for r in mp.by_sprint}
+    assert rows == {"S1": 6, "S2": 3, "S3": 0}
+
+
+def test_sprint_retargeted_during_the_read_keeps_its_own_counts(app, client, board):
+    """data P2-a / reliability P3-1: a sprint moved to another milestone between
+    its read and its milestone's read still reports its own tasks."""
+    st = _fresh(app)
+    name = "_milestone_progress"
+    real = getattr(st, name)
+
+    def hooked(*a, **kw):
+        r = client.patch(f"{API}/sprints/S3", json={"milestone": "M2"})
+        assert r.status_code == 200, r.get_json()
+        return real(*a, **kw)
+    setattr(st, name, hooked)
+    _task(client, "S3", "todo")
+    with app.app_context():
+        sp = st.sprint_progress(SLUG, "S3")
+    assert sp.counts.total == 1 and sp.counts.by_status["todo"] == 1
+    assert "S3" not in [r.sprint.key for r in sp.milestone.by_sprint]
+
+
+def test_dynamo_out_of_enum_status_lands_in_other(app, client, board):
+    if app._backend != "dynamodb":
+        pytest.skip("Only a DynamoDB item can hold an out-of-enum status.")
+    from app.storage import keys as K
+    t = next(x for x in client.get(f"{API}/tasks?sprint=S1").get_json()
+             if x["status"] == "todo")
+    app._dynamo_table.update_item(
+        Key={"PK": K.pk(SLUG), "SK": K.task_sk(t["public_id"])},
+        UpdateExpression="SET #s = :w", ExpressionAttributeNames={"#s": "status"},
+        ExpressionAttributeValues={":w": "weird"})
+    row = {r["sprint"]: r for r in _ok(client.get(f"{API}/milestones/M1/progress"))["by_sprint"]}
+    assert row["S1"]["by_status"]["other"] == 1 and row["S1"]["by_status"]["todo"] == 0
+    assert sum(row["S1"]["by_status"].values()) == row["S1"]["open"]
+
+
+def test_progress_is_rate_limited_per_person(app, client, board, monkeypatch):
+    """reliability P2-1: the two routes share a per-person budget -> 429."""
+    import app.api_ratelimit as RL
+    calls = {"n": 0}
+
+    def fake(cfg, sub, *, key_prefix="apisub#"):
+        if key_prefix != "progress#":
+            return False, 0
+        calls["n"] += 1
+        return (calls["n"] > 2), 7
+    monkeypatch.setattr(RL, "check_rate_limit", fake)
+    assert client.get(f"{API}/milestones/M1/progress").status_code == 200
+    assert client.get(f"{API}/sprints/S1/progress").status_code == 200
+    r = client.get(f"{API}/milestones/M1/progress")
+    assert r.status_code == 429 and r.headers["Retry-After"] == "7"

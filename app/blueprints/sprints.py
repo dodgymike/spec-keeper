@@ -279,6 +279,10 @@ class SprintItems(MethodView):
 class SprintProgress(MethodView):
     @blp.response(200, SprintProgressOut)
     @blp.alt_response(404, description=_NF)
+    @blp.alt_response(429, description="Progress rate limit (30 a minute per person by "
+                                       "default, shared with the milestone route); see "
+                                       "Retry-After.")
+    @blp.alt_response(503, description="Throttled or kept changing during the read; retry.")
     def get(self, slug, key):
         """The sprint's own counts (its CURRENT tasks) and, for an iteration, its
         milestone's progress (SPRINT-10; the same body as
@@ -286,4 +290,6 @@ class SprintProgress(MethodView):
         backlog). The sprint's counts equal its `by_sprint` row. Strongly
         consistent on both backends; do not poll it (see the milestone route)."""
         require_project_perm(slug, "read")
+        from .milestones import progress_throttle
+        progress_throttle()
         return current_app.storage.sprint_progress(slug, key)

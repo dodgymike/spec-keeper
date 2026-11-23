@@ -406,6 +406,24 @@ def test_auth_actor_and_permissions(capp, rsa_key):
     assert c.get(f"{base}/milestones/M1", headers=h["agent"]).get_json()["version"] == 1
 
 
+def test_progress_routes_confinement(capp, rsa_key):
+    """SPRINT-10 (security P3-3): progress needs read; a client token gets 404
+    (Q2 default: clients do not see milestone progress); no token 401."""
+    h = _h(rsa_key)
+    c = capp.test_client()
+    slug = _setup(c, h)
+    base = f"/api/v1/projects/{slug}"
+    assert c.post(f"{base}/milestones", json={"key": "M1", "title": "t"},
+                  headers=h["agent"]).status_code == 201
+    assert c.post(f"{base}/sprints", json={"key": "S1", "milestone": "M1", **SPRINT},
+                  headers=h["agent"]).status_code == 201
+    for path in ("/milestones/M1/progress", "/sprints/S1/progress"):
+        assert c.get(base + path, headers=h["reader"]).status_code == 200, path
+        assert c.get(base + path, headers=h["client"]).status_code == 404, path
+        assert c.get(base + path, headers=h["stranger"]).status_code == 404, path
+        assert c.get(base + path).status_code == 401, path
+
+
 def test_close_and_cancel_permissions(capp, rsa_key):
     """SPRINT-9 (security P3-1): close/cancel need write; a reader is 403, a
     non-member 403, a client token 404, no token 401; nothing changes."""

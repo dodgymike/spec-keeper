@@ -16,7 +16,8 @@ the arithmetic and the response shape are one code path.
   every key always present), and ``percent_done`` = ``100 * done / (total -
   excluded)`` rounded to one decimal, or ``None`` when that denominator is 0.
   A stored status outside the enum (only a DynamoDB import can write one) is
-  counted in ``total`` and ``open`` but in no ``by_status`` key.
+  counted in ``total``, ``open`` and the ``other`` bucket, so ``by_status``
+  always sums to ``open``.
 * Computed on read, never stored; strongly consistent on both backends
   (Postgres one grouped join; DynamoDB the sprints' base-table ``SPITEM#``
   pointers and a ConsistentRead BatchGetItem of the task statuses, never a
@@ -31,6 +32,14 @@ from . import sprints as SP
 DONE = "done"
 EXCLUDED = ("cancelled", "superseded")
 OPEN_STATUSES = ("todo", "in_progress", "blocked", "deferred")
+#: ``by_status`` bucket for a stored status outside the enum (only a DynamoDB
+#: import can write one), so the buckets always sum to ``open``.
+OTHER = "other"
+#: Wall-clock a DynamoDB progress read may spend before a retry-safe 503,
+#: under the 15 s Lambda timeout (reliability P2-2).
+READ_DEADLINE_S = 8.0
+#: Pointer re-validation passes of a DynamoDB progress read (data P1).
+POINTER_PASSES = 3
 
 
 @dataclass(frozen=True)
@@ -66,7 +75,7 @@ class SprintProgressDTO:
 
 def counts(pairs) -> ProgressCounts:
     """``ProgressCounts`` from ``(status, n)`` pairs (a status may repeat)."""
-    by = dict.fromkeys(OPEN_STATUSES, 0)
+    by = dict.fromkeys((*OPEN_STATUSES, OTHER), 0)
     total = done = excluded = 0
     for status, n in pairs:
         n = int(n)
@@ -75,8 +84,10 @@ def counts(pairs) -> ProgressCounts:
             done += n
         elif status in EXCLUDED:
             excluded += n
-        elif status in by:
+        elif status in OPEN_STATUSES:
             by[status] += n
+        else:
+            by[OTHER] += n
     denom = total - excluded
     pct = round(100.0 * done / denom, 1) if denom > 0 else None
     return ProgressCounts(total=total, done=done, excluded=excluded,
@@ -101,9 +112,12 @@ def build_milestone(milestone, sprints, rows) -> MilestoneProgressDTO:
 
 def build_sprint(sprint, own_pairs, milestone_progress) -> SprintProgressDTO:
     """The sprint's own counts (taken from its ``by_sprint`` row when the
-    milestone's progress was read, so the two always agree) plus that progress."""
+    milestone's progress was read, so the two always agree) plus that progress.
+    ``own_pairs`` is a callable returning the sprint's ``(status, n)`` pairs,
+    used when the sprint is NOT in ``by_sprint`` (the backlog, or a sprint
+    retargeted to another milestone during the read: data P2-a)."""
     if milestone_progress is not None:
         for row in milestone_progress.by_sprint:
             if row.sprint.public_id == sprint.public_id:
                 return SprintProgressDTO(sprint, row.counts, milestone_progress)
-    return SprintProgressDTO(sprint, counts(own_pairs), milestone_progress)
+    return SprintProgressDTO(sprint, counts(own_pairs()), milestone_progress)
