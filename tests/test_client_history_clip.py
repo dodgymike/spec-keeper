@@ -220,3 +220,154 @@ def test_client_since_rule():
     assert since(t[0], False, True, None, False, t[1]) is None
     assert since(t[0], False, False, None, False, None) is None
     assert CL.clip_intervals([], None) == []
+
+
+# --------------------------------------------------------------------------- #
+# CLIENT-6 x PORTAL-2: a JSON import that changes a client moves the marker
+# exactly as the PATCH path does, on both backends (Postgres: the mapper event;
+# DynamoDB: ``_import_updated_item`` / ``_import_epic_client``).
+# --------------------------------------------------------------------------- #
+def _import(s, slug, edit):
+    doc = s.export_doc(slug)
+    edit(doc)
+    out = s.import_doc(slug, doc)
+    assert out["failed"] == [], out
+
+
+def _epic_row(doc, key):
+    return next(e for e in doc["epics"] if e["key"] == key)
+
+
+def test_import_changing_a_tasks_override_clips_to_the_import(japp):
+    s = japp.storage
+    slug, a, b = _world(japp)
+    with japp.app_context():
+        pubid = s.create_task(slug, {"key": "T-1", "title": "t", "client_id": b}).public_id
+        _flip(s, slug, pubid, 2)
+
+        def edit(doc):
+            next(t for t in doc["tasks"] if t["public_id"] == pubid)["client_id"] = a
+        lo, hi = _change(japp, lambda: _import(s, slug, edit))
+        _flip(s, slug, pubid, 2)
+        assert s.get_task(slug, pubid).client_id == a
+        _assert_clipped(japp, slug, pubid, a, lo, hi, 2)
+
+
+def test_import_changing_an_epics_override_clips_an_inheriting_task(japp):
+    s = japp.storage
+    slug, a, b = _world(japp)
+    with japp.app_context():
+        s.create_epic(slug, {"key": "EX", "title": "x", "client_id": b})
+        pubid = s.create_task(slug, {"key": "T-1", "title": "t",
+                                     "epic_key": "EX"}).public_id
+        _flip(s, slug, pubid, 2)
+        lo, hi = _change(japp, lambda: _import(
+            s, slug, lambda doc: _epic_row(doc, "EX").update(client_id=a)))
+        _flip(s, slug, pubid, 2)
+        _assert_clipped(japp, slug, pubid, a, lo, hi, 2)
+
+
+def test_import_clearing_an_epics_override_clips_to_the_project_client(japp):
+    s = japp.storage
+    slug, a, b = _world(japp)
+    with japp.app_context():
+        s.update_project(slug, {"client_id": a})
+        s.create_epic(slug, {"key": "EX", "title": "x", "client_id": b})
+        pubid = s.create_task(slug, {"key": "T-1", "title": "t",
+                                     "epic_key": "EX"}).public_id
+        _flip(s, slug, pubid, 2)
+        lo, hi = _change(japp, lambda: _import(
+            s, slug, lambda doc: _epic_row(doc, "EX").update(client_id=None)))
+        _flip(s, slug, pubid, 2)
+        _assert_clipped(japp, slug, pubid, a, lo, hi, 2)
+
+
+def test_import_changing_the_project_client_clips_an_inheriting_task(japp):
+    s = japp.storage
+    slug, a, b = _world(japp)
+    with japp.app_context():
+        s.update_project(slug, {"client_id": b})
+        pubid = s.create_task(slug, {"key": "T-1", "title": "t"}).public_id
+        _flip(s, slug, pubid, 2)
+        lo, hi = _change(japp, lambda: _import(
+            s, slug, lambda doc: doc["project"].update(client_id=a)))
+        _flip(s, slug, pubid, 2)
+        _assert_clipped(japp, slug, pubid, a, lo, hi, 2)
+
+
+def test_import_moving_a_task_to_another_epic_clips_to_the_import(japp):
+    s = japp.storage
+    slug, a, b = _world(japp)
+    with japp.app_context():
+        s.create_epic(slug, {"key": "EB", "title": "b", "client_id": b})
+        s.create_epic(slug, {"key": "EA", "title": "a", "client_id": a})
+        pubid = s.create_task(slug, {"key": "T-1", "title": "t",
+                                     "epic_key": "EB"}).public_id
+        _flip(s, slug, pubid, 2)
+
+        def edit(doc):
+            next(t for t in doc["tasks"] if t["public_id"] == pubid)["epic_key"] = "EA"
+        lo, hi = _change(japp, lambda: _import(s, slug, edit))
+        _flip(s, slug, pubid, 2)
+        _assert_clipped(japp, slug, pubid, a, lo, hi, 2)
+
+
+def test_import_setting_an_epic_override_and_back_moves_no_marker(japp):
+    """A document that names the epic twice, B then its stored A, changes
+    nothing: no marker moves, so client A still sees the whole history."""
+    s = japp.storage
+    slug, a, b = _world(japp)
+    with japp.app_context():
+        s.create_epic(slug, {"key": "EX", "title": "x", "client_id": a})
+        pubid = s.create_task(slug, {"key": "T-1", "title": "t",
+                                     "epic_key": "EX"}).public_id
+        _flip(s, slug, pubid, 2)
+        time.sleep(PAUSE)
+
+        def edit(doc):
+            row = _epic_row(doc, "EX")
+            doc["epics"] += [{**row, "client_id": b}, {**row, "client_id": a}]
+        _import(s, slug, edit)
+        _flip(s, slug, pubid, 1)
+        full = s.list_task_status_intervals(slug, pubid)
+        assert len(full) == 3
+        assert s.list_task_status_intervals(slug, pubid, client_scope=a) == full
+
+
+def test_dynamo_import_rebuild_stamps_the_marker_after_a_racing_transition(japp):
+    """reliability-reviewer / data-reviewer P1 on dcbb99b: an import's task
+    update built from a STALE read (a status change committed since the bulk
+    read) loses its version pin and is rebuilt; the marker must come from the
+    rebuild's own clock, never the import's start ``now``, or the interval that
+    racing change closed (the OLD client's) shows to the new client. Driven
+    through ``_import_put_updates`` with a stale read: no monkeypatching."""
+    s = japp.storage
+    if type(s).__name__ != "DynamoBackend":
+        pytest.skip("DynamoDB rebuild path (Postgres stamps at flush, under the "
+                    "row lock _lock_changed takes)")
+    from app.storage import keys as K
+
+    slug, a, b = _world(japp)
+    with japp.app_context():
+        pubid = s.create_task(slug, {"key": "T-1", "title": "t", "client_id": b}).public_id
+        _flip(s, slug, pubid, 1)
+        import_start = _now()                      # the import's ``now``
+        stale = s._get(K.pk(slug), K.task_sk(pubid), consistent=True)
+        time.sleep(PAUSE)                          # races the import:
+        s.update_task(slug, pubid, {"status": "todo"}, None)  # closes in_progress
+        raced = max(s.list_task_status_intervals(slug, pubid), key=lambda iv: iv.left_at)
+        pid = s.get_project(slug).public_id
+
+        def build(read):
+            return s._import_updated_item(read, {CL.CLIENT_ATTR: a}, import_start)
+        moved, refused = s._import_put_updates(
+            [(stale, build, "T-1")], slug=slug, project_public_id=pid)
+        assert (moved, refused) == (0, [])
+        item = s._get(K.pk(slug), K.task_sk(pubid), consistent=True)
+        assert item[CL.CLIENT_ATTR] == a
+        marker = datetime.fromisoformat(item[CL.CHANGED_ATTR])
+        assert marker >= raced.left_at > import_start
+        # The racing transition's interval belonged to B: A never sees it.
+        seen = s.list_task_status_intervals(slug, pubid, client_scope=a)
+        assert all(iv.left_at > marker for iv in seen)
+        assert raced.entered_at not in [iv.entered_at for iv in seen]

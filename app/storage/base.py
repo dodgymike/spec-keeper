@@ -397,7 +397,8 @@ class StorageBackend(Protocol):
     # Stranded attachments are excluded; an unknown client is ``[]``.
     def archive_client(self, client_id: str) -> ClientDTO: ...                # NotFound; idempotent
     def list_project_clients(self, slug: str) -> list[ClientDTO]: ...         # NotFound (project)
-    def attach_client(self, slug: str, client_id: str) -> None: ...           # NotFound; idempotent
+    def attach_client(self, slug: str, client_id: str, *,
+                      allow_archived: bool = False) -> None: ...  # NotFound; idempotent
     def detach_client(self, slug: str, client_id: str) -> None: ...           # NotFound; Conflict
     # detach_client: refused with ``Conflict`` while the project, or any of its
     # epics or tasks, still names ``client_id`` as its override. Postgres: the
@@ -465,7 +466,8 @@ class StorageBackend(Protocol):
     #   (Postgres: one statement, the written row locked; DynamoDB:
     #   TransactGetItems, the written item pinned by version / updated_at), so a
     #   concurrent billing write serialises before or after it. Default True:
-    #   internal callers (import, copy) are not gated here.
+    #   internal callers (copy) are not gated here; import_doc takes the same
+    #   flag (CLIENT-6, see below).
     # * effective_client_id = task ?? epic ?? project is computed on read and
     #   never stored; change snapshots carry the override only. The epic hop on
     #   Postgres requires ``epic.project_id = task.project_id``.
@@ -496,7 +498,11 @@ class StorageBackend(Protocol):
     #   attachments excluded; a detaching-marked one still counts, as the row
     #   still exists on Postgres until the detach commits). False for an unknown
     #   project or a malformed id: no exception, so no oracle.
-    def add_client_member(self, client_id: str, principal_sub: str) -> ClientMemberDTO: ...
+    def add_client_member(self, client_id: str, principal_sub: str, *,
+                          allow_archived: bool = False) -> ClientMemberDTO: ...
+    # ``allow_archived`` (attach_client, add_client_member; CLIENT-7): skip the
+    # archived-client refusal. ONLY copy_backend passes it, to land an archived
+    # source client's attachments and links as they were; no route ever does.
     def remove_client_member(self, client_id: str, principal_sub: str) -> None: ...
     def get_client_member(self, principal_sub: str) -> ClientMemberDTO | None: ...
     def list_client_members(self, client_id: str) -> list[ClientMemberDTO]: ...  # NotFound (malformed)
@@ -1445,8 +1451,9 @@ class StorageBackend(Protocol):
     # * Rates of a deleted project go with it on both backends (Postgres
     #   CASCADE; DynamoDB ``RATE#`` in the partition sweep, before ``AUDIT#``).
     #   Their audit entries make the project's delete need a human with
-    #   billing (c3cd9384). Rates are NOT in ``export_doc``/import or
-    #   ``copy_backend`` (money must not go there, 4410e910).
+    #   billing (c3cd9384). Rates are NOT in ``export_doc``/import (money must
+    #   not go there, 4410e910). ``scripts/copy_backend.py`` copies them store
+    #   to store (28988752), with their audit entries, never into a document.
     # * MONEY (H1, ACCESS-11): every read and write here is billing data.
     #   Serve it only behind ``require_project_billing`` on the project (a
     #   client-scope rate: billing on EVERY project the client is attached
@@ -1820,6 +1827,34 @@ class StorageBackend(Protocol):
     # Lossless: carries EVERY task (keyed AND keyless); import is idempotent on
     # each task's stable ``public_id`` (not its key), so keyless tasks round-trip.
     def export_doc(self, slug: str) -> dict: ...
-    def import_doc(self, slug: str, doc: dict, *, allowed_settings=None) -> dict: ...
+    def import_doc(self, slug: str, doc: dict, *, allowed_settings=None,
+                   client_change_allowed: bool = True,
+                   project_fields_allowed: bool = True) -> dict: ...
     # SPRINT-15: ``allowed_settings`` (sprint_port.prepare) = the project
     # settings the caller may change; a larger change set is Conflict (409).
+    # CLIENT-6: export carries ``client_id`` (the OVERRIDE, a public id, never
+    # the effective client) on the project, every epic and every task, plus the
+    # attached ``clients`` (informational). Import, both backends identically:
+    # * absent ``client_id`` leaves the stored override alone; null clears it;
+    #   an id must name a client attached to THIS project (resolved through the
+    #   attachment, the detach protocol's checks in the same write), else the
+    #   row goes to ``failed`` with ``CL.CLIENT_NOT_FOUND``: a task is skipped,
+    #   an epic or the project header keeps its stored override, the rest of it
+    #   applies. Import never creates or attaches a client.
+    # * the project header (name, description, default_branch, client_id) is
+    #   applied per ``CL.project_import_plan`` (L9): only changed fields, only
+    #   with ``project_fields_allowed`` (admin), the client also needing
+    #   ``client_change_allowed`` (billing); otherwise a ``project`` failed row.
+    # * ``client_change_allowed=False``: no override is ever written; a row whose
+    #   override would change is a ``failed`` row with the billing message,
+    #   judged for a task on the locked (Postgres) / version-pinned (DynamoDB)
+    #   read its write uses. The route refuses (403) a document naming any
+    #   client before calling this, so in practice this decides null-clears.
+    # * the unchanged-row checks compare ``client_id`` when the key is present.
+    # * the ORDER of ``failed`` rows is unspecified (the set is the contract).
+    # * Postgres applies the header AFTER the tasks (task locks, then the
+    #   project row and the change-seq counter: the task writers' order), all in
+    #   one transaction, re-run once on a composite-FK trip (``_ImportFkTrip``).
+    #   DynamoDB is not all-or-nothing: the header is its own update_project
+    #   transaction, and a new epic's override is a second write after the epic
+    #   (a crash in between leaves it unset; re-sending the document heals it).

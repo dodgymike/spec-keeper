@@ -13687,6 +13687,235 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
 - **Infra the deploy needs** (unchanged, aws-infra / deploy-coordinator, in order): deploy code (switch off) ->
   `terraform apply -target='aws_cognito_user_group.agents'` -> `scripts/backfill_agents.py` dry run then `--apply` ->
   the three-part gate in `infra/README.md` -> `auth_require_agent_group = true` reviewed apply. Terraform NOT applied.
+## 2026-11-21 — feature-runner: CLIENT-6 JSON import/export carries client overrides and the project header (64bdbfc9)
+
+**Task.** `64bdbfc9-b094-4d26-b35a-fa20855df658` (CLIENT-6). Restated: the full-fidelity JSON export emits the
+`client_id` override at project, epic and task level plus the attached clients, and the import applies them (only
+attached clients, others to `failed`), compares them in the unchanged checks, and applies the project header (L9).
+spec-keeper flipped it from `blocked` to `todo` (CLIENT-1..5 done), then took it for feature-runner by PATCH.
+
+**Change** (branch `agent/client-6-import-export-64bdbfc9`, worktree `/mnt/sdb4/claude-tmp/worktrees/client-lane`, base
+`main` @ `6ff4a9f`, never rebased; `main` @ `56671cf` merged in). Commits: `f53d951` (feature), `28ae347` (gate round
+1), `79f3edd` (gate round 2). Files: `app/blueprints/ports.py`, `app/schemas.py`, `app/services.py`,
+`app/storage/{base,clients,postgres,dynamo}.py`, `tests/test_client_import_export.py` (new),
+`tests/test_clients_schema.py` (the superseded "export omits client_id" expectation), `AGENTS_API.md`, `DECISIONS.md`.
+
+**Surface.** No new route. `GET .../export?format=json`: `client_id` on `project`, every epic and every task, a
+`clients` array (dump-only). `POST .../import` (JSON): `client_id` absent/null/id semantics, `project` / `epic <KEY>`
+rows in `failed`, 403 for a document naming a client without billing, header changes need admin, `total` counts tasks
+only. Adapter `import_doc(slug, doc, *, client_change_allowed, project_fields_allowed)`; result key `failed_other`.
+
+**Gates.** All four ran on each round, concurrently:
+- Round 1 (`f53d951`): security APPROVE; reviewer, data-reviewer and reliability-reviewer CHANGES-REQUESTED on the
+  same P1, each reproduced it independently. Postgres applied the header (change-seq counter) before the task locks,
+  and that deadlocked against a task PATCH. Reliability also raised a P2 (a DynamoDB client-naming create overwrote a
+  concurrent create) and reviewer a P2 (`total` and the 207 text).
+- Round 2 (`28ae347`): security, data-reviewer and reliability-reviewer APPROVE.
+- Round 3 (`79f3edd`, fixing the reviewer P2 and the reliability P3s): reviewer, security, data-reviewer and
+  reliability-reviewer all APPROVE. Each re-verified by its own experiments: the deadlock probe, the clobber probe,
+  a 32-case parity matrix and mutants (all killed).
+
+**Tests.** Full suite on `79f3edd`, both backends (`TEST_BACKENDS=postgres,dynamodb`, DynamoDB Local `-inMemory
+-sharedDb` on 127.0.0.1, own Postgres 16 on tmpfs, per-run database, `--rm`, `/tmp` exec tmpfs, `.git` read-only):
+**3878 passed, 338 skipped, 0 failed** (54m50s). The later merge of `main` brings only CLIENT-8 `ui/**` files and
+an AGENT_LOG entry.
+
+**Consumer docs** (DoD proof):
+- `AGENTS_API.md` → "Lossless full-fidelity JSON transport (PORT-8)": the bullet "Client overrides and the project
+  header round-trip (CLIENT-6)" replaces the old "not carried yet" bullet.
+- `AGENTS_API.md` → "Clients and project attachments" → "Who": added "A JSON import whose document names a client
+  anywhere ... needs billing too (CLIENT-6, 403 before anything is written)".
+- OpenAPI: the `ExportDocOut` / `ImportResultOut` / 207 descriptions.
+
+**Follow-ups filed** (spec-keeper): `2bd3a2f0` (P1, cross-project public_id import parity), `141c274d` (P2, plain-create
+race), `8063d96d` (P3, import polish). A time-entries note was added to `c225ccd8`.
+
+## 2026-11-21 — feature-runner: CLIENT-7 copy_backend copies clients, attachments, client users and overrides (ee5956b9)
+
+**Task.** `ee5956b9-d277-4080-a865-69f67cc2afaf` (CLIENT-7). Restated: `scripts/copy_backend.py` copies clients and
+their project attachments before projects, epics and tasks, keeps `client_id`, links ACCESS-5 client users, and
+counts any dropped client row in its exit code. spec-keeper flipped it from `blocked` to `todo`.
+
+**Change** (branch `agent/client-7-copy-backend-ee5956b9`, worktree `/mnt/sdb4/claude-tmp/worktrees/client-lane-7`,
+stacked on CLIENT-6, never rebased; CLIENT-6 and `main` @ `56671cf` merged in). Commits: `51449ee` (feature), `0ecf062`
+(gate round 1), `66094c8` (gate round 2), merge `c79b7fe`. Files: `scripts/copy_backend.py`, `app/storage/{base,postgres,dynamo}.py`
+(internal keyword `allow_archived` on `attach_client` / `add_client_member`, copy only), `tests/test_copy_backend_clients.py`
+(new), `README.md`, `AGENTS_API.md`, `DECISIONS.md`.
+
+**Surface.** CLI only. `copy_backend` writes each client under its own `public_id` (validated with
+`validate_client_fields` / `parse_client_id`) and attaches it through `attach_client`, so on DynamoDB the attachment
+carries the destination `project_public_id`, the GSI5 reverse keys and the 8f18886d `attach_seq` / `attached_slugs`
+bump. It also links client users and sets overrides. `--all` copies every client first. Report entities:
+`clients`, `client_attachments`, `project_client`, `client_members`. On a re-run an unset override is filled in; a
+client or override that differs from the source fails and is never overwritten.
+
+**Gates.** All four ran concurrently each round:
+- Round 1 (`51449ee`): security and data-reviewer APPROVE; reliability-reviewer and reviewer CHANGES-REQUESTED. The
+  findings: `--all` with no projects exited 0 on a client failure; overrides were not reconciled on existing
+  destination rows; an attach Conflict counted as skipped; and the "count dropped links" claim was untested (mutant m9
+  survived).
+- Round 2 (`0ecf062`): reviewer, security and data-reviewer APPROVE; reliability-reviewer CHANGES-REQUESTED (an
+  override only the destination has was skipped with exit 0).
+- Round 3 (`66094c8`): all four APPROVE.
+
+**Tests.** Full suite on `66094c8`, both backends (`TEST_BACKENDS=postgres,dynamodb`, DynamoDB Local `-inMemory
+-sharedDb` on 127.0.0.1, own Postgres 16, per-run database, `--rm`): **3908 passed, 338 skipped, 0 failed** (1h20m, a loaded box). The branch then merged CLIENT-6's
+`c500751` (current `main` @ `082c22f`, ACCESS-6) cleanly as `c79b7fe`.
+
+**Consumer docs** (DoD proof):
+- `README.md` → "Features" → "Pluggable storage backend": added "To move a backlog between them, run
+  scripts/copy_backend.py ... It also copies clients (CLIENT-7) ...".
+- `AGENTS_API.md` → "Clients and project attachments": the "Not yet: copy_backend (CLIENT-7)" line now says it copies
+  clients.
+- The script's own `--help` epilog "notes".
+
+**Cd876328 not made worse:** the new client entities never count a non-write as skipped.
+
+**Follow-ups:** the reviewer's surviving test-strength mutants (m6, m14, m18, m19, m21), and the epic/project
+override having no version pin (documented: keep the destination quiet). Filed by spec-keeper.
+
+## 2026-11-21 — feature-runner: copy_backend copies the audit log, rates and memberships (76f47ac6, 28988752, 77281f44)
+
+**Tasks.** `76f47ac6-f596-450e-84ea-b2c95b32c984` (audit_log), `28988752-ac35-42fd-b373-fb8b57ed3915` (rates and their
+audit), `77281f44-00e3-4fe7-a3e8-1b61e894605f` (memberships with role and billing). They are done together because
+a rate and its audit entry must land in one transaction. Restated: a backend switch keeps rate history, the audit
+trail and the project roster, with exit 0 meaning everything was copied. spec-keeper took all three for
+feature-runner by PATCH.
+
+**Change** (branch `agent/copy-backend-audit-rates-members-76f47ac6`, worktree
+`/mnt/sdb4/claude-tmp/worktrees/client-lane-8`, stacked on CLIENT-7, never rebased). Commits: `923b427` (feature),
+`a2699d7` (gate round 1), `38a1608` (gate round 2), plus merges `eaf008d`, `d0f6e97` (conflict resolutions reviewed by
+the gates) and `e071f1d`. Files: `scripts/copy_backend.py`, `tests/test_copy_backend_audit_rates_members.py` (new),
+`app/storage/base.py` (the rates comment), `README.md`, `DECISIONS.md`.
+
+**Surface.** CLI only. New report entities `memberships`, `rates`, `audit_entries`. Rates and entries keep
+`public_id`, `at` and `created_at`, and each rate is written with its own entries in one transaction. Project, epic
+and task rates are re-pointed at the destination's ids. Every source audit row is re-validated through
+`audit.new_entry`. A member who differs on the destination fails and is never overwritten. A failure is reported by
+id and exception type only, never an amount.
+
+**Gates.** All four ran each round:
+- Round 1 (`d0f6e97`): CHANGES-REQUESTED from all four.
+  - reviewer and reliability-reviewer, independently: a P1. A rate whose task or epic failed to copy kept the
+    source's id and was skipped forever on a re-run, so it priced nothing and exited 0.
+  - security and data-reviewer: a P2. A re-run overwrote destination memberships, billing grants included, in both
+    directions.
+- Round 2 (`a2699d7`): all four APPROVE, with P3s.
+- Round 3 (`38a1608`, fixing those P3s): all four APPROVE. The reviewer's untested branches (its surviving mutants)
+  and the data-reviewer's open decision on the snapshot source ids are filed as follow-ups.
+
+**Tests.** Full suite on the final head, both backends (`TEST_BACKENDS=postgres,dynamodb`, DynamoDB Local `-inMemory
+-sharedDb` on 127.0.0.1, own Postgres 16, per-run database, `--rm`): see the completion note on each task.
+
+**Consumer docs** (DoD proof):
+- `README.md` → "Features" → "Pluggable storage backend": added "It also copies each project's members with their role,
+  `billing` grant and name (77281f44 ...), its rates (28988752), and its audit log (76f47ac6) ...".
+- The script's `--help` epilog "notes": the memberships, rates and audit log bullet.
+- `app/storage/base.py` → "rates (BILLING-2)": "`scripts/copy_backend.py` copies them store to store (28988752)".
+
+**Not done:** time entries are still not copied (noted on `c225ccd8`).
+
+## 2026-11-23 — CLIENT data stack re-applied on main d79823a: CLIENT-6, CLIENT-7, copy_backend trio (feature-runner)
+
+- **Why:** the integrator refused `agent/copy-backend-audit-rates-members-76f47ac6` @ `0951094`: trial merge onto
+  `main@d79823a` gave 5 content conflicts in `app/storage/dynamo.py`'s two import paths against f59957e9's fenced
+  import. Re-applied as new commits (no rebase) on `agent/client-data-v2`, worktree
+  `/mnt/sdb4/claude-tmp/worktrees/client-data-v2`, base `d79823a`:
+  - `f0d6ba5` CLIENT-6 (64bdbfc9) = `git diff 082c22f c500751` + conflict resolution + 2 tests;
+  - `1e42433` CLIENT-7 (ee5956b9) = `git diff c500751 ffe6388` (applied cleanly);
+  - `20b0e6e` copy_backend trio (76f47ac6, 28988752, 77281f44) = `git diff ffe6388 0951094` (applied cleanly).
+- **Port decisions** (`DynamoBackend.import_doc` / `import_spec`): new epics and client-less tasks go through
+  `_import_put_new` (META-guarded 99-item chunks); no `batch_writer` in either import. Client-naming task creates and
+  epic override writes stay per-item `_import_task_txn` / `_import_epic_client` transactions via `_transact_raw`, whose
+  `_guard_actions` ANDs `attribute_not_exists(deleting)` into the override's META ConditionCheck (appended for an epic
+  REMOVE). Deliberately NOT put into the chunks: a chunk's Puts are unconditional, and one lost conditional create or
+  attachment check would cancel 98 neighbours and break the create->Conflict->pinned-update fallback. All four gates
+  agreed this meets "every client-gated create goes through the META-guarded path". `created_here` kept;
+  `epic_clients` is now a dict (last row wins) judged in the repeat branch too, matching Postgres's in-memory epic.
+  Billing gate (`client_change_allowed`) unchanged in place.
+- **Gates on `20b0e6e` (covers f0d6ba5, 1e42433, 20b0e6e), run concurrently, one round:**
+  - data-reviewer **APPROVE @20b0e6e**: no P0-P2. P3: epic override set-then-reset still written; `assert` as a runtime
+    guard (`dynamo.py` `_import_put_updates`); header applied before tasks on DynamoDB (pre-existing).
+  - reliability-reviewer **APPROVE @20b0e6e**: no P0/P1. P2-1 no deadline on the per-item client-write loop vs the
+    15 s Lambda; P2-2 the endpoint 404 in the new META test short-circuits at `_require_not_deleting` (helper-level
+    asserts cover the txns; an after-chunks race test is missing); P3s pre-existing (chunk guard not pinned to
+    `public_id`; import resets a claimed task's status keeping owner).
+  - reviewer **APPROVE @20b0e6e**: fidelity line-for-line, no silent revert of main. P3: the
+    `_require_not_deleting  # before any write` comment is no longer literal (header goes first, still guarded); P3
+    `tests/test_client_cascade.py::test_postgres_detach_committed_after_resolution_is_the_same_422` fails 4 cases in a
+    mixed-file run on main AND the branch (test-order isolation, pre-existing).
+  - security **APPROVE @20b0e6e** (run because the billing gate now also covers the repeated-epic branch): no P0-P2;
+    `allow_archived` reachable from `scripts/copy_backend.py` only. P3: same `assert`.
+  - No CHANGES-REQUESTED, so no re-verify round; P2/P3s filed as follow-ups, not fixed here (scope).
+- **Tests:** own Postgres :55851 + DynamoDB Local `-inMemory -sharedDb` :8851. CLIENT-6 slice (client import/export,
+  schema, delete fence, import public_id, ports) 139 passed / 26 skipped; `-k "copy_backend or client"` 726 passed / 85
+  skipped; copy tests after the trio 64 passed / 2 skipped. Full suite both backends: see the next entry / task
+  completion. One alembic head (`p12sprints`); no migration added, nothing reserved.
+- **Consumer surface:** unchanged from the originals, carried verbatim: `AGENTS_API.md` (JSON export/import recipe,
+  client overrides), `README.md` (Pluggable storage backend → copy_backend bullets), `app/storage/base.py` protocol
+  comments. The port adds no route, field, flag or status code.
+- Not merged, not deployed.
+## 2026-11-22 — decisions lane: 7fda45b6 copy_backend keeps audit as recorded + writes an id map (feature-runner)
+
+- **Human decision 2026-11-21** (noted on the task): the copy tool keeps audit history exactly as recorded, and
+  additionally writes a source-to-destination id map (projects, epics, tasks, rates) as a JSON file at a path given by a
+  flag; it contains every id and never money.
+- **Branch** `agent/7fda45b6-copy-id-map`, worktree `/mnt/sdb4/claude-tmp/worktrees/dl-7fda45b6`, built on `0951094`
+  (the CLIENT data stack) and merged with `main` once `0951094` landed (merge, not rebase). One commit.
+- **Change** (`scripts/copy_backend.py` only, plus tests and docs). `--id-map PATH` (and `--id-map-overwrite`).
+  `Copier(map_ids=...)`: with the flag off (and on every dry run) no map work runs at all, so a plain run's exit code
+  cannot change (reviewer P2). Values: non-null = the id of the entity's counterpart on the destination (a rate maps to
+  itself, it keeps its `public_id`), even when the entity is reported failed; null = no counterpart. Keys: every source
+  id the run read (a task deleted mid-run is null). Task ids recorded as they land; a project that aborts is listed in
+  `incomplete_projects` and its source epics/tasks/rates filled best-effort (Postgres session rolled back first; no
+  reads on Ctrl-C). The map is rewritten after each project and in `finally` (`"complete": false`) and finally with
+  `"complete": true` only on exit 0. A map lookup failure never aborts a copy: null + an `id_map` report row (exit 1).
+  An existing PATH is refused unless `--id-map-overwrite` (a keyless task's dest id is only in its run's map). Every key
+  and value is checked to be a canonical UUID before writing; atomic write (mkstemp, fsync, rename, dir fsync), 0600;
+  errors name path, exception type and errno name only.
+- **Gates** (concurrent, three rounds): security APPROVE (P2 canonical-UUID check, applied) -> APPROVE -> APPROVE on the
+  final edit. reviewer CHANGES-REQUESTED (abort gap, no main() test, null wording) -> CHANGES-REQUESTED (P2 bookkeeping
+  without the flag, failed-client test, wrapping) -> APPROVE on the final edit. data-reviewer CHANGES-REQUESTED (dropped
+  task missing, inconsistent null rule) -> APPROVE (P2s: failed-client lookup counted + tested, null wording, PG
+  rollback; all applied) -> APPROVE on the final edit. reliability-reviewer CHANGES-REQUESTED (lookup can abort a
+  project; map lost on crash / overwritten) -> APPROVE (P3s applied) -> APPROVE on the final edit. ui-reviewer not
+  needed: no UI change.
+- **Tests**: `tests/test_copy_backend_id_map.py` (36, both backends; own Postgres 127.0.0.1:55471 + DynamoDB Local
+  `-inMemory -sharedDb` 127.0.0.1:8473); copy tests 94 passed / 2 skipped. Mutation: dropping the `finally` write fails
+  both KeyboardInterrupt cases. Full suite: recorded in the task's completion.
+- **Consumer surface.** `README.md` → existing bullet "**Pluggable storage backend**", after "Audit snapshots are kept
+  as recorded, so they still name the source's ids.": "To translate them, pass `--id-map PATH` (7fda45b6). ...".
+  `scripts/README-copy-backend.md` → existing "## Usage": synopsis gains `[--id-map PATH [--id-map-overwrite]]`, and a
+  paragraph "`--id-map PATH` (7fda45b6) writes a JSON map ..." with the shape and rules. `copy_backend.py` module
+  docstring (Rates and the audit log) and `--help` epilog. `DECISIONS.md` entry "7fda45b6 — copy keeps audit as recorded
+  and writes an id map".
+- **Follow-ups for spec-keeper:** roll back the Postgres session in main's per-project except regardless of
+  `--id-map` (pre-existing, data P2 / reliability P3); `_map_aborted` should return early when the source project was
+  never read (reliability P3); copy_backend's `_write_each`, task-skip and project-abort messages still print
+  `str(exc)` (security P2, pre-existing).
+- Not merged, not deployed. No reservation taken (no migration).
+
+## 2026-11-23 — 7fda45b6 re-applied as 68e5632 on agent/client-data-v2; full suites (feature-runner)
+
+- **Supersedes the provenance in the 2026-11-22 "decisions lane: 7fda45b6" entry above**: that entry says the change
+  was built on `0951094` and would merge with main once `0951094` landed. `0951094` was refused; the id-map patch
+  (`/mnt/sdb4/claude-tmp/dl-lane/7fda45b6-id-map.patch`) is now commit **`68e5632`** on `agent/client-data-v2`, over
+  `943986e` (the re-applied CLIENT stack, entry above). `scripts/copy_backend.py` is unchanged `0951094` -> `943986e`,
+  and the committed code is byte-identical to the gated lane.
+- **Re-verify gates on `68e5632`:** reviewer **APPROVE @68e5632** (commit = patch; storage calls the map uses unchanged
+  on both adapters; P3 log blank line / stale provenance, addressed by this entry). data-reviewer **APPROVE @68e5632**
+  (82 passed / 2 skipped on its own PG/DDB; P3-1 DynamoDB `get_project` ignores the deleting marker so `_map_project`
+  can map a mid-delete dest project, caught via `incomplete_projects`; P3-2 sprints/milestones not copied, pre-existing).
+  security and reliability-reviewer approved the original lane's final edit (entry above) and the code is unchanged.
+- **Full suite, both backends** (`TEST_BACKENDS=postgres,dynamodb`, own Postgres :55851, own DynamoDB Local
+  `-inMemory -sharedDb` :8851/:8852, `spec-keeper-test-git:latest`):
+  - at `20b0e6e`: **6875 passed, 385 skipped, 0 failed** (57:18);
+  - at `68e5632`: **6911 passed, 385 skipped, 0 failed** (53:54).
+  - `-k copy_backend` at `68e5632`: 100 passed, 2 skipped. One alembic head: `p12sprints`.
+- **Gate-to-sha summary for the integrator:** `20b0e6e` (covers f0d6ba5, 1e42433, 20b0e6e): data-reviewer, reliability-
+  reviewer, reviewer, security all APPROVE, no CHANGES-REQUESTED. `68e5632`: reviewer, data-reviewer APPROVE.
+  `943986e` and this commit are AGENT_LOG-only (no gate needed: no code).
+- Not merged, not deployed.
 
 ## 2026-11-23 — aws-infra (`infra/client-alarms-v2`, commit 1 of 3): client_confined alarm before `spec-clients` (aece19bb)
 
@@ -14201,3 +14430,47 @@ Nothing applied.
   changed. **Full suite on `1327e32`, both backends** (same setup): **7559 passed, 423 skipped, 0 failed** (1:00:21).
 - **main merged once more** (main @ `dd2ae54`, infra client alarms v3: infra/terraform, infra/README and logs only, no
   conflict); app/, tests/ and scripts/ remain byte-identical to `b7695cf` and `1327e32`, whose full suite is above.
+
+## 2026-11-23 — client-data-v2 onto main b3082f4 (portal stack): merge + PORTAL-2 marker on import client changes (feature-runner)
+
+- **Why:** the integrator refused `a969c17` against `main@b3082f4`: a textual conflict at the DynamoDB import task
+  create (main's `CL.CHANGED_ATTR`, PORTAL-2 hand-over marker, vs CLIENT-6's `CL.CLIENT_ATTR`) and the semantic gap
+  behind it: an import that changed a task's or epic's client did not move `client_changed_at`, so the new client would
+  see history from before it took over (decision 2a1e9051).
+- **Commits** (on `agent/client-data-v2`, worktree `/mnt/sdb4/claude-tmp/worktrees/client-data-v2`):
+  - `f33ef87` merge of `main@b3082f4` (merge, not rebase); conflict resolved by keeping both attributes. Reviewer
+    confirmed `git diff b3082f4 f33ef87` == `git diff d79823a a969c17` (nothing reverted). Note: the preflight was
+    piped through `tail` for this one commit, so its STALE verdict (expected: the merge was not yet committed) did not
+    stop the commit; re-run on the committed merge: OK, redaction guard CLEAN.
+  - `dcbb99b` DynamoDB: `_import_updated_item` moves the task marker on an `epic_key` OR own `client_id` change (as
+    `update_task`); `_import_epic_client` SETs the marker in the same Update as the override (as `_with_client_marker`);
+    an epic override set and set back within one document is skipped (`epic_read`), as Postgres's ORM sees no change.
+    Postgres needed no code change: the import writes `client_id`/`epic_id` through the ORM and the PORTAL-2 mapper
+    event (`app/models.py` `_stamp_client_changed`) stamps the marker in the same flush. 6 parity tests in
+    `tests/test_client_history_clip.py` (both backends); all 5 DynamoDB import cases fail with the fix removed.
+  - `f41af04` (data-reviewer + reliability-reviewer P1 on dcbb99b): the task marker is stamped from `_now()` at each
+    build, never the import's start `now`; a status change committed during the import otherwise ended after the marker
+    and leaked to the new client. Test `test_dynamo_import_rebuild_stamps_the_marker_after_a_racing_transition` (stale
+    read through `_import_put_updates`, no monkeypatching) fails with the old stamp.
+  - `c61df29` (security P2-b, P2-c; reviewer P1 on dcbb99b): DynamoDB `import_doc` writes new epics, then their client
+    overrides, then new tasks (a new task was briefly visible to the epic's previous client); main's
+    `tests/test_client_portal_storage.py::test_import_doc_creates_with_markers_and_an_epic_move_moves_them` drops the
+    foreign export's `project` header (CLIENT-6's documented semantics; it failed symmetrically on both backends).
+- **Gates (every CHANGES-REQUESTED re-verified by the same gate):**
+  - data-reviewer: CHANGES-REQUESTED @dcbb99b (P1 marker stamp) -> APPROVE @f41af04 -> **APPROVE @c61df29**.
+  - reliability-reviewer: CHANGES-REQUESTED @dcbb99b (P1 marker stamp) -> APPROVE @f41af04 -> **APPROVE @c61df29**.
+  - security (history-leak angle): APPROVE @dcbb99b with P2-a (= the P1), P2-b, P2-c -> **APPROVE @c61df29** (all three
+    closed; new P2 pre-existing, filed).
+  - reviewer: CHANGES-REQUESTED @dcbb99b (main's PORTAL-2 test red) -> **APPROVE @c61df29**.
+- **Consumer surface:** `AGENTS_API.md` → existing "Client overrides and the project header round-trip (CLIENT-6)"
+  bullet list: added "**A client change by import is a hand-over, exactly as a PATCH is** (PORTAL-2, decision
+  2a1e9051) ...".
+- **Follow-ups filed** (not fixed here, scope): P2 `44724720-ff9f-44d5-8052-356030ea5d96` (new epic + override in one
+  conditional txn), P2 `fa543a50-fde2-4700-86e8-8dcbbff8abc8` (own-override task updates before the epic override
+  loop), P3 `0ee7e6c5-0d9d-497d-970f-b2a07bcc9dd0` (order regression test), P3 `641fee2f-0164-418e-bd68-59fba6f66e6e`
+  (status-clock reset vs fresh marker), P3 `8a43e341-5551-4687-a105-7b724bfbb909` (import result does not report the
+  header applied); notes added to `141c274d`, `0b2109ec`, `9eef6947` (the set-then-reset half fixed here, unmerged).
+- **Full suite, both backends** at `c61df29` (`TEST_BACKENDS=postgres,dynamodb`, own Postgres :55852, own DynamoDB
+  Local `-inMemory -sharedDb` :8854): **7275 passed, 399 skipped, 0 failed** (1:02:32). One alembic head (see report).
+- **Gate-to-sha summary for the integrator:** code tip `c61df29`: data-reviewer, reliability-reviewer, security,
+  reviewer all APPROVE @c61df29. This commit is AGENT_LOG-only. Not merged, not deployed.

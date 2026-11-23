@@ -192,6 +192,15 @@ _CLIENT_OVERRIDE_FKS = frozenset({
     "fk_projects_client_attached", "fk_epics_client_attached", "fk_tasks_client_attached"})
 
 
+class _ImportFkTrip(InvalidInput):
+    """CLIENT-6: a JSON import tripped a client-override composite FK (a client
+    detached after it was resolved). The ONLY error the import re-runs on; same
+    body as ``CL.override_rejected()`` when it escapes (a 422)."""
+
+    def __init__(self):
+        super().__init__(CL.CLIENT_NOT_FOUND)
+
+
 def _client_pubids(ids) -> dict:
     """CLIENT-4: integer client id -> public_id for ``ids`` in ONE query, and no
     query at all when none is set. Postgres stores the integer FK; the API speaks
@@ -922,12 +931,13 @@ class PostgresBackend:
         ).scalars().all()
         return CL.sort_clients([self._client_dto(c) for c in rows])
 
-    def attach_client(self, slug: str, client_id: str) -> None:
+    def attach_client(self, slug: str, client_id: str, *,
+                      allow_archived: bool = False) -> None:
         project = self._project(slug)
         cid = CL.parse_client_id(client_id)
+        live = sa.true() if allow_archived else Client.archived_at.is_(None)
         pk = db.session.execute(
-            sa.select(Client.id).where(Client.public_id == cid,
-                                       Client.archived_at.is_(None))
+            sa.select(Client.id).where(Client.public_id == cid, live)
             # FOR SHARE: serialises with archive_client's FOR UPDATE, so an attach
             # cannot commit against a client that is being archived.
             .with_for_update(read=True)
@@ -1006,7 +1016,7 @@ class PostgresBackend:
 
     @staticmethod
     @contextlib.contextmanager
-    def _override_write():
+    def _override_write(fk_error=None):
         """CLIENT-4: wrap an override write's flush + commit. The composite FK
         rejects a client detached after ``_override_pk`` resolved it: that is the
         same 422 as never attached. Losing a deadlock to a concurrent detach (each
@@ -1018,7 +1028,7 @@ class PostgresBackend:
             db.session.rollback()
             diag = getattr(exc.orig, "diag", None)
             if getattr(diag, "constraint_name", None) in _CLIENT_OVERRIDE_FKS:
-                raise CL.override_rejected() from None
+                raise (fk_error or CL.override_rejected)() from None
             raise
         except OperationalError as exc:
             db.session.rollback()
@@ -1079,13 +1089,14 @@ class PostgresBackend:
         return ClientMemberDTO(principal_sub=row[0], client_id=str(row[1]),
                                created_at=row[2])
 
-    def add_client_member(self, client_id: str, principal_sub: str) -> ClientMemberDTO:
+    def add_client_member(self, client_id: str, principal_sub: str, *,
+                          allow_archived: bool = False) -> ClientMemberDTO:
         sub = CL.parse_member_sub(principal_sub)
         cid = CL.parse_client_id(client_id)
+        live = sa.true() if allow_archived else Client.archived_at.is_(None)
         try:
             pk = db.session.execute(
-                sa.select(Client.id).where(Client.public_id == cid,
-                                           Client.archived_at.is_(None))
+                sa.select(Client.id).where(Client.public_id == cid, live)
                 # FOR SHARE: serialises with archive_client's FOR UPDATE, so a
                 # link cannot commit against a client that is being archived.
                 .with_for_update(read=True)
@@ -5148,6 +5159,10 @@ class PostgresBackend:
                 .join(Epic, Epic.id == EpicSprint.epic_id)
                 .where(Epic.project_id == project.id)).all():
             epic_sprints.setdefault(eid, []).append(sprint_key_by_id[sid])
+        # CLIENT-6: the OVERRIDE at each level (never the effective client), as
+        # a public id, from one id map; plus the project's attached clients.
+        cmap = _client_pubids([project.client_id, *(e.client_id for e in epics),
+                               *(t.client_id for t in tasks)])
         return {
             "format": _EXPORT_FORMAT,
             "project": {
@@ -5155,12 +5170,17 @@ class PostgresBackend:
                 "description": project.description,
                 "default_branch": project.default_branch,
                 **SPP.project_settings(project),
+                "client_id": cmap.get(project.client_id),
             },
             **plan,
+            "clients": [{"public_id": c.public_id, "name": c.name,
+                         "currency": c.currency}
+                        for c in self.list_project_clients(slug)],
             "epics": [{
                 "public_id": e.public_id, "key": e.key, "title": e.title,
                 "description": e.description, "section": e.section,
                 "position": e.position, "sprints": sorted(epic_sprints.get(e.id, [])),
+                "client_id": cmap.get(e.client_id),
             } for e in epics],
             "tasks": [{
                 "public_id": t.public_id, "key": t.key,
@@ -5172,33 +5192,92 @@ class PostgresBackend:
                 "status_note": t.status_note, "section": t.section,
                 "position": t.position, "tags": [tag.key for tag in t.tags],
                 "created_at": t.created_at, "updated_at": t.updated_at,
-                "completed_at": t.completed_at,
+                "completed_at": t.completed_at, "client_id": cmap.get(t.client_id),
                 "sprint": sprint_key_by_id.get(t.sprint_id),
             } for t in tasks],
         }
 
-    def import_doc(self, slug: str, doc: dict, *, allowed_settings=None) -> dict:
+    def import_doc(self, slug: str, doc: dict, *, allowed_settings=None,
+                   client_change_allowed: bool = True,
+                   project_fields_allowed: bool = True) -> dict:
         """Idempotent full-fidelity JSON import (PORT-8): upsert each task by its
         stable ``public_id`` (create-with-public_id or update-existing) so KEYLESS
         tasks round-trip losslessly and re-import is a genuine no-op.
 
         SPRINT-15: settings, milestones and sprints first (``sprint_port``
         steps 1-3, their own transactions), then epics, tasks, assignments and
-        epic memberships in ONE transaction."""
+        epic memberships in ONE transaction.
+        CLIENT-6: applies the ``project`` header (L9, ``CL.project_import_plan``)
+        and the epic/task ``client_id`` overrides, all in the ONE import
+        transaction; a client detached meanwhile trips the composite FK, which
+        rolls the whole import back as the override 422."""
         self._project(slug)
         db.session.commit()
         prepared = SPP.prepare(self, slug, doc, allowed_settings)
+        # CLIENT-6: a client detached after it was resolved trips the composite
+        # FK, which rolls the whole import transaction back; ONE re-run resolves
+        # afresh, so that client becomes a ``failed`` row as on DynamoDB (whose
+        # attachment check fails only that write). A second trip is the override
+        # 422 (retryable). SPRINT-15's steps 1-3 (``prepared``) are not re-run:
+        # they committed in their own transactions and are idempotent.
+        for attempt in range(2):
+            try:
+                counts = self._import_doc_once(
+                    slug, doc, prepared=prepared,
+                    client_change_allowed=client_change_allowed,
+                    project_fields_allowed=project_fields_allowed)
+                break
+            except _ImportFkTrip:  # only the FK trip, raised after a rollback
+                if attempt:
+                    raise
+        return SPP.finish(counts, prepared)
+
+    def _import_doc_once(self, slug: str, doc: dict, *, prepared,
+                         client_change_allowed: bool,
+                         project_fields_allowed: bool) -> dict:
+        """One attempt of the import transaction: sprints locked FOR SHARE,
+        epics, tasks (their sprints and client overrides), epic memberships,
+        then the project header (tasks -> project row -> change-seq counter)."""
         try:
             project = self._project(slug)
-            sprints = _PgImportSprints(self, project, prepared.plan)
-            sprints.lock()
-            counts = _import_doc_svc(project.id, doc, sprints=sprints)
-            sprints.epic_memberships(doc)
-            db.session.commit()
+            resolved: dict = {}
+
+            def client_pk(value):
+                key = value if isinstance(value, str) else repr(value)
+                if key not in resolved:
+                    try:
+                        resolved[key] = (self._override_pk(project.id, value), None)
+                    except InvalidInput as exc:
+                        resolved[key] = (None, exc)
+                pk, exc = resolved[key]
+                if exc is not None:
+                    raise exc
+                return pk
+
+            with self._override_write(fk_error=_ImportFkTrip):
+                sprints = _PgImportSprints(self, project, prepared.plan)
+                sprints.lock()
+                counts = _import_doc_svc(project.id, doc, sprints=sprints,
+                                         client_pk=client_pk,
+                                         client_change_allowed=client_change_allowed)
+                sprints.epic_memberships(doc)
+                # AFTER the tasks (reliability P1): tasks -> project row -> change-seq
+                # counter, the order every task writer (claim, complete, PATCH) and
+                # delete_project (children first) take, so no cycle can form.
+                head_failed = self._import_project_head(
+                    project, doc.get("project") or {}, client_pk,
+                    fields_allowed=project_fields_allowed,
+                    client_allowed=client_change_allowed)
+                db.session.flush()
+                db.session.commit()
         except Exception:
+            # SPRINT-15: any failure leaves no half-written import transaction
+            # (``_override_write`` already rolled back its own two error kinds).
             db.session.rollback()
             raise
-        return SPP.finish(counts, prepared)
+        counts["failed"] = head_failed + counts["failed"]
+        counts["failed_other"] = counts.get("failed_other", 0) + len(head_failed)
+        return counts
 
     def _import_sprint(self, slug: str, clean: dict) -> SprintDTO:
         """SPRINT-15: create an imported sprint in its document state (one
@@ -5249,6 +5328,53 @@ class PostgresBackend:
             db.session.rollback()
             raise
         return dto
+
+    def _import_project_head(self, project: Project, head: dict, client_pk, *,
+                             fields_allowed: bool, client_allowed: bool) -> list:
+        """CLIENT-6 / L9: apply the header's changed fields to the project row,
+        read under ``FOR NO KEY UPDATE`` (as a gated PATCH reads it) so the
+        change is judged on the row it writes. Records one ``project`` change
+        when anything changed. Returns the header's ``failed`` rows. The row is
+        locked only when the plan on the unlocked read would write something,
+        so a round-trip re-import never serialises with a project PATCH."""
+        if not any(k in head for k in (*CL.IMPORT_PROJECT_FIELDS, "client_id")):
+            return []
+
+        def _stored(r):
+            out = {k: getattr(r, k) for k in CL.IMPORT_PROJECT_FIELDS}
+            out["client_id"] = _client_pubids([r.client_id]).get(r.client_id)
+            return out
+
+        patch, failed = CL.project_import_plan(
+            head, _stored(project), fields_allowed=fields_allowed,
+            client_allowed=client_allowed)
+        if not patch:
+            return failed
+        slug = project.slug  # before any rollback expires ``project`` (reliability P3)
+        row = db.session.execute(
+            sa.select(Project).where(Project.id == project.id)
+            .with_for_update(key_share=True)
+            .execution_options(populate_existing=True)).scalar_one_or_none()
+        if row is None:
+            db.session.rollback()
+            raise NotFound(f"Project '{slug}' not found.")
+        patch, failed = CL.project_import_plan(
+            head, _stored(row), fields_allowed=fields_allowed,
+            client_allowed=client_allowed)
+        if "client_id" in patch:
+            try:
+                patch["client_id"] = client_pk(patch["client_id"])
+            except InvalidInput:
+                del patch["client_id"]
+                failed.append({"task_key_or_line": CL.IMPORT_PROJECT_ROW,
+                               "error": CL.CLIENT_NOT_FOUND})
+        if patch:
+            for k, v in patch.items():
+                setattr(row, k, v)
+            self._flush_patch(row, f"Project '{slug}' not found.")
+            record_change(row.id, "project", row.public_id, "upsert",
+                          snapshot=project_snapshot(_project_dto(row)))
+        return failed
 
     # ----- jira integration config (SLS-J3) ----------------------------
     @staticmethod

@@ -2225,7 +2225,10 @@ class ImportFailureOut(Schema):
     """One task that could not be imported (validation error). The rest of the
     import still succeeds — this is reported, not fatal."""
     task_key_or_line = fields.Str(metadata={
-        "description": "The offending task's key (or its title/line when keyless)."})
+        "description": (
+            "The offending task's key (or its title/line when keyless). For a JSON "
+            "import (CLIENT-6), 'project' or 'epic <KEY>' when a project or epic "
+            "field could not be applied; the rest of that row is still imported.")})
     error = fields.Str(metadata={"description": "Why the task was skipped."})
 
 
@@ -2234,7 +2237,9 @@ class ImportResultOut(Schema):
     = created + updated + unchanged + failed. HTTP 200 when ``failed`` is empty,
     207 (Multi-Status) when some tasks were skipped but others imported."""
     message = fields.Str()
-    total = fields.Int(metadata={"description": "Tasks processed (created+updated+unchanged+failed)."})
+    total = fields.Int(metadata={"description": (
+        "Tasks processed (created+updated+unchanged+failed TASK rows). A JSON "
+        "import's 'project' / 'epic <KEY>' rows in failed are not counted.")})
     created = fields.Int()
     updated = fields.Int()
     unchanged = fields.Int(metadata={
@@ -2280,6 +2285,14 @@ class ImportPlanFailureOut(Schema):
 # deliberately EXCLUDED — they are per-deployment runtime state, not migration
 # content, and a fresh import starts each task unowned at ``version`` 1.
 # --------------------------------------------------------------------------- #
+#: CLIENT-6: the ``client_id`` of a project, epic or task in the export document.
+_EXPORT_CLIENT_ID_DOC = (
+    "The client OVERRIDE at this level (a client public_id), or null; never the "
+    "effective client. On import: absent leaves the stored override alone, null "
+    "clears it, an id must name a client attached to the destination project "
+    "(else that row is reported in failed). Setting or clearing needs billing.")
+
+
 class ExportProjectOut(Schema):
     """Project header of the export document (identity/config, not runtime)."""
     class Meta:
@@ -2300,6 +2313,7 @@ class ExportProjectOut(Schema):
         "SPRINT-15: the project's STORED `sprint_policy` (null = the server default). "
         "Import accepts the same values as PATCH.")})
     sprint_enforce_after = fields.Date(allow_none=True)
+    client_id = fields.Str(allow_none=True, metadata={"description": _EXPORT_CLIENT_ID_DOC})
 
 
 #: SPRINT-15 (security P2-2): each imported milestone/sprint is its own write.
@@ -2340,6 +2354,18 @@ class ExportSprintOut(Schema):
     closed_at = fields.DateTime(allow_none=True)
 
 
+class ExportClientOut(Schema):
+    """A client attached to the exported project (CLIENT-6). Informational on
+    import: an import never creates or attaches a client, it only references
+    clients already attached to the destination project."""
+    class Meta:
+        unknown = EXCLUDE
+
+    public_id = fields.Str()
+    name = fields.Str()
+    currency = fields.Str()
+
+
 class ExportEpicOut(Schema):
     class Meta:
         unknown = EXCLUDE
@@ -2355,6 +2381,7 @@ class ExportEpicOut(Schema):
         "description": "SPRINT-15: the epic's current sprint keys. Import ADDS these "
                        "memberships (never removes one); an unknown key lands in "
                        "`backlog`."})
+    client_id = fields.Str(allow_none=True, metadata={"description": _EXPORT_CLIENT_ID_DOC})
 
 
 class ExportTaskOut(Schema):
@@ -2392,6 +2419,7 @@ class ExportTaskOut(Schema):
             "sprint; a key the project does not have lands in `backlog`. While the "
             "project's effective sprint policy is not `off`, an open task left "
             "without an open sprint is placed in `backlog`.")})
+    client_id = fields.Str(allow_none=True, metadata={"description": _EXPORT_CLIENT_ID_DOC})
 
 
 class ExportDocOut(Schema):
@@ -2412,6 +2440,8 @@ class ExportDocOut(Schema):
                        f"{_IMPORT_PLAN_MAX})."})
     epics = fields.List(fields.Nested(ExportEpicOut))
     tasks = fields.List(fields.Nested(ExportTaskOut))
+    clients = fields.List(fields.Nested(ExportClientOut), dump_only=True, metadata={
+        "description": "The clients attached to the project (CLIENT-6). Ignored on import."})
 
 
 # --------------------------------------------------------------------------- #
