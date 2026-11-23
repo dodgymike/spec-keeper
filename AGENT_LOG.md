@@ -14875,3 +14875,32 @@ Nothing applied.
   merge is conflict-free, and every non-`ui/` file is byte-identical to the gated `agent/sprint-land`.
 - **Consumer surface.** None: a merge of already-documented work.
 - Code only: not merged to main, not deployed. Nothing reserved.
+
+## 2026-11-23 — feature-runner: 7710bb3e (Postgres import_doc FK-trip re-run double count, P2)
+
+- **Task.** `7710bb3e-6931-435c-ad99-c54ce5af3644`, filed by spec-keeper from the sprint-landing gates. Branch
+  `agent/7710bb3e-import-rerun-counts` from main `d1ebf3a`, worktree `/mnt/sdb4/claude-tmp/worktrees/import-dc`,
+  commit `50bcd4b`.
+- **Change.** `PostgresBackend.import_doc` (`app/storage/postgres.py` around line 5223) gives each attempt of the
+  client-detach FK-trip re-run its own `dataclasses.replace(prepared.plan, causes={}, unknown_epics=0,
+  epic_unknown={})` (inside a copy of `prepared`), and `SPP.finish` reads the winning attempt's copy, so the
+  rolled-back attempt's counters are not counted again. Restored
+  `test_postgres_fk_trip_rerun_counts_placements_once` verbatim from `agent/sprint-land-superseded-f2da882`. With
+  the fix removed, it fails `(2, 2) != (2, 1)`.
+- **Tests.** Full suite on both backends (`TEST_BACKENDS=postgres,dynamodb`, own Postgres 16 `rc3-pg`
+  127.0.0.1:55777 per-run database, own DynamoDB Local `rc3-ddb-8779` `-inMemory -sharedDb`, unsharded) on `50bcd4b`:
+  **7728 passed, 444 skipped, 0 failed** (65:46).
+- **Gates** (all on `50bcd4b`, spawned concurrently):
+  - **data-reviewer: APPROVED.** Parity holds: DynamoDB has no whole-import re-run, and its per-item retries count
+    idempotently.
+    - P3-1: the test pins only the `unknown_epics` half. A plain shallow `replace` with no resets passes it. A
+      detach-fails-a-placed-row case would pin `causes={}`.
+    - P3-2: the comment should say the explicit fresh dicts are needed because `replace` is shallow.
+  - **reliability-reviewer: APPROVED.** `run` is always the winning attempt, and a second trip raises before `finish`.
+    - P3-1: move the reset list into a `Plan.fresh()` beside the fields.
+    - P3-2: copy `sprints`/`targets` too, since DynamoDB mutates `plan.sprints` in place.
+  - **reviewer: APPROVED. security: APPROVED** (one combined agent, both lenses). P3: the same shallow-copy comment.
+  - The P3s are left for a follow-up, not applied, so the approved commit stays the one that was gated.
+- **Consumer surface.** None. Two existing response counters (`sprint_unknown_to_backlog`,
+  `tasks_placed_in_backlog`) become correct on the re-run path. There is no new route, field, parameter or status.
+- Code only: not merged to main, not deployed. Nothing reserved.
