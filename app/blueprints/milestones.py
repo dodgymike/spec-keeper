@@ -3,7 +3,8 @@
 
 * ``GET /projects/{slug}/milestones`` (read; paged, ``?state=``),
   ``GET .../milestones/{key}`` (read; ``ETag``), ``POST .../milestones`` (write),
-  ``PATCH .../milestones/{key}`` (write; ``If-Match`` -> 412). ``{key}`` is the
+  ``PATCH .../milestones/{key}`` (write; ``If-Match`` -> 412),
+  ``GET .../milestones/{key}/progress`` (read; SPRINT-10). ``{key}`` is the
   milestone key or its ``public_id``.
 * Permission (H-S8 A): every write needs ``write`` on the project, so agents in
   ``spec-writers`` plan milestones too. Off the client allow-list (404).
@@ -27,7 +28,8 @@ from ..helpers import (
     require_project_perm,
     verified_actor,
 )
-from ..schemas import MilestoneIn, MilestoneOut, MilestonePatch, MilestoneQuery
+from ..schemas import (MilestoneIn, MilestoneOut, MilestonePatch, MilestoneProgressOut,
+                       MilestoneQuery)
 
 blp = Blueprint(
     "milestones", __name__, url_prefix="/api/v1/projects/<slug>/milestones",
@@ -103,3 +105,45 @@ class MilestoneItem(MethodView):
         expected = parsed_version_from_request()
         ms = current_app.storage.update_milestone(slug, key, data, expected_version=expected)
         return ms, 200, etag_headers(ms)
+
+
+@blp.route("/<key>/progress")
+class MilestoneProgress(MethodView):
+    @blp.response(200, MilestoneProgressOut)
+    @blp.alt_response(404, description=_NF)
+    @blp.alt_response(429, description="Progress rate limit (30 a minute per person by "
+                                       "default); see Retry-After.")
+    @blp.alt_response(503, description="Throttled or kept changing during the read; retry.")
+    def get(self, slug, key):
+        """How far the milestone is (SPRINT-10; H-S1 A, H-S2 A): every task whose
+        CURRENT sprint targets it, counted. `percent_done` = done / (total -
+        excluded); `by_sprint` splits it per sprint. Computed on read, strongly
+        consistent on both backends. About 0.5 KB per sprint, but on DynamoDB it
+        reads about one unit per task in scope: call it at most once per page
+        load, never on a timer; a live view can add up its delta-synced task
+        rows instead."""
+        require_project_perm(slug, "read")
+        progress_throttle()
+        return current_app.storage.milestone_progress(slug, key)
+
+
+def progress_throttle() -> None:
+    """SPRINT-10 (reliability P2-1): a per-person budget on the progress reads,
+    which read about one unit per task in scope, on top of the API-wide one.
+    The ``reports._throttle`` store and fail-open rules, its own ``progress#``
+    key space; 429 with ``Retry-After``."""
+    from flask_smorest import abort
+
+    from ..api_ratelimit import check_rate_limit
+    from ..helpers import current_identity
+    cfg = current_app.config
+    limited, retry_after = check_rate_limit({
+        "API_RATELIMIT_TABLE": cfg.get("API_RATELIMIT_TABLE"),
+        "AWS_REGION": cfg.get("AWS_REGION"),
+        "DYNAMODB_ENDPOINT_URL": cfg.get("DYNAMODB_ENDPOINT_URL"),
+        "API_RATELIMIT_MAX": cfg.get("PROGRESS_RATELIMIT_MAX", 30),
+        "API_RATELIMIT_WINDOW_S": cfg.get("PROGRESS_RATELIMIT_WINDOW_S", 60),
+    }, (current_identity() or {}).get("sub"), key_prefix="progress#")
+    if limited:
+        abort(429, message="Progress rate limit exceeded; slow down.",
+              headers={"Retry-After": str(retry_after)})

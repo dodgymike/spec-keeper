@@ -32,6 +32,7 @@ function dialog(initialEpicKey = "") {
       billing={false}
       components={["UI", "BE"]}
       initialEpicKey={initialEpicKey}
+      sprints={{ status: "ready", sprints: [], truncated: false }}
       create={vi.fn()}
       reconcile={vi.fn()}
       onCreated={vi.fn()}
@@ -85,7 +86,7 @@ describe("TaskFormFields", () => {
     const html = renderToStaticMarkup(
       <TaskFormFields
         idPrefix="f"
-        draft={{ title: "", description: "", epicKey: "", priority: "", component: "" }}
+        draft={{ title: "", description: "", epicKey: "", priority: "", component: "", sprint: "" }}
         onChange={vi.fn()}
         errors={{ title: "Enter a title." }}
         epics={EPICS}
@@ -93,6 +94,7 @@ describe("TaskFormFields", () => {
         clientNames={names}
         billing={true}
         components={[]}
+        sprints={{ status: "loading" }}
         readOnly={false}
       />,
     );
@@ -105,7 +107,7 @@ describe("TaskFormFields", () => {
     const html = renderToStaticMarkup(
       <TaskFormFields
         idPrefix="f"
-        draft={{ title: "", description: "", epicKey: "BRAND", priority: "", component: "" }}
+        draft={{ title: "", description: "", epicKey: "BRAND", priority: "", component: "", sprint: "" }}
         onChange={vi.fn()}
         errors={{}}
         epics={EPICS}
@@ -113,6 +115,7 @@ describe("TaskFormFields", () => {
         clientNames={names}
         billing={true}
         components={[]}
+        sprints={{ status: "loading" }}
         readOnly={false}
       />,
     );

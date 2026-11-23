@@ -413,6 +413,14 @@ class Config:
     # scripts/backfill_agents.py --apply has run: such a caller gets 403.
     AUTH_REQUIRE_AGENT_GROUP = _bool("AUTH_REQUIRE_AGENT_GROUP", False)
 
+    # --- Sprint policy (SPRINT-12, SPRINTS_DEEPDIVE.md §7.4, H-S6) -------
+    # The sprint policy of every project that has never set its own
+    # ``sprint_policy``: ``off`` (default; nothing is checked) or ``advisory``
+    # (task/epic writes that leave an open item without a sprint carry the
+    # ``sprint_missing`` advisory). Never ``enforced``: that is a per-project
+    # decision. Anything else refuses to boot.
+    SPRINT_POLICY_DEFAULT = (os.environ.get("SPRINT_POLICY_DEFAULT") or "off").strip().lower()
+
     # --- Admin user-lifecycle API (HA-5) --------------------------------
     # Cognito user pool the admin endpoints (GET/POST /api/v1/admin/users...)
     # manage humans (and agents) in, via boto3 cognito-idp admin actions.
@@ -494,6 +502,8 @@ class TestConfig(Config):
     API_KEYS = []
     # No billing grantors unless a test opts in (ACCESS-4), same rationale.
     BILLING_GRANTOR_SUBS = frozenset()
+    # SPRINT-12: pinned so a stray SPRINT_POLICY_DEFAULT can't flip the baseline.
+    SPRINT_POLICY_DEFAULT = "off"
     # Per-project isolation OFF by default so a stray PROJECT_ISOLATION_ENFORCED
     # env var can't flip the baseline; the ISO-4 tests set it on a subclass.
     PROJECT_ISOLATION_ENFORCED = False

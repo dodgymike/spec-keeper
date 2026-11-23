@@ -8,6 +8,7 @@ import { CoordinationPage } from "./pages/CoordinationPage";
 import { EnrollPage } from "./pages/EnrollPage";
 import { JoinPage } from "./pages/JoinPage";
 import { LoginPage } from "./pages/LoginPage";
+import { MilestonesPage } from "./pages/MilestonesPage";
 import { MyTimePage } from "./pages/MyTimePage";
 import { ProgressPage } from "./pages/ProgressPage";
 import { ProjectDetailPage } from "./pages/ProjectDetailPage";
@@ -151,6 +152,7 @@ export default function App() {
           <Route path="/projects/:slug" element={<ProjectDetailPage />} />
           <Route path="/projects/:slug/activity" element={<ActivityPage />} />
           <Route path="/projects/:slug/progress" element={<ProgressPage />} />
+          <Route path="/projects/:slug/milestones" element={<MilestonesPage />} />
           <Route path="/projects/:slug/rates" element={<RatesPage />} />
           <Route path="/projects/:slug/reports" element={<ProjectReportsPage />} />
           <Route path="/boards" element={<BoardsIndexPage />} />

@@ -114,6 +114,23 @@ python scripts/copy_backend.py --source dynamodb --dest postgres --all
   epic/task notes, events, decisions, and tasks that have no human key. Run once,
   or run into a fresh destination — including a re-run you launch because a prior
   run exited 1 (see below).
+- **Sprints (SPRINT-15)**: milestones, sprints in their state, the project's
+  `claim_prefers_active_sprint` / `sprint_policy` / `sprint_enforce_after`, and
+  every keyed task's and epic's current sprint are copied (`project_settings`,
+  `milestones`, `sprints`, `sprint_assignments` rows), through the destination's
+  own JSON import, so its rules apply: an existing milestone or sprint is left as
+  it is, an active sprint needs the destination's active slot free, and with a
+  policy other than `off` an open task without a sprint lands in `backlog`. A
+  keyless task's sprint cannot be matched (counted `failed`). Sprint membership
+  **history** is not copied. Into a **DynamoDB** destination, run
+  `scripts/reconcile_sprint_pointers.py --project <slug>` (dry run, then
+  `--apply`) afterwards: it repairs a task or epic whose `SPITEM#` pointer is
+  missing or stale, which would otherwise drop it out of `?sprint=`, progress and
+  the sprint close sweep. Exit `0` = clean. The epic markers behind the sprint
+  advisory need no reconcile after a copy into a NEW project: it is created
+  fresh and flagged ready, and both imports write each task's marker with it.
+  Into a project that already existed and is not flagged ready, run
+  `scripts/reconcile_epic_markers.py --project <slug>` (dry run, then `--apply`).
 - **Not perfectly preserved** (regenerated/dropped by the destination):
   `public_id` (new UUID), `version` (reset to 1), all timestamps (copy-time),
   `owner` / `lease_expires_at` (dropped — run against a quiesced source), internal

@@ -291,6 +291,14 @@ def _validate_config(app: Flask) -> None:
                 "AUTH_GROUP_CLIENT; the agent marker must be its own group. Set "
                 "AUTH_GROUP_AGENT to a distinct group.")
 
+    # SPRINT-12: the server-wide sprint policy default is ``off`` or
+    # ``advisory``; ``enforced`` is only ever a per-project choice (§7.4).
+    from .sprint_policy import DEFAULT_POLICIES
+    if (app.config.get("SPRINT_POLICY_DEFAULT") or "off") not in DEFAULT_POLICIES:
+        raise RuntimeError(
+            "SPRINT_POLICY_DEFAULT must be 'off' or 'advisory' (enforced is a "
+            "per-project setting, never a server default).")
+
     # ACCESS-4: billing grantors are verified Cognito subs. Without Cognito the
     # list can never match anyone, and in the no-auth local mode every caller is
     # treated as a grantor anyway. A configured list therefore signals a deploy
@@ -457,6 +465,7 @@ def _register_error_handlers(app: Flask) -> None:
     from flask import jsonify
     from werkzeug.exceptions import RequestEntityTooLarge
     from .storage.sprints import SprintConflict
+    from .storage.sprint_close import SprintUnprocessable
     from werkzeug.http import HTTP_STATUS_CODES
 
     def _handler(status: int):
@@ -591,6 +600,20 @@ def _register_error_handlers(app: Flask) -> None:
         return jsonify(body), 409
 
     app.register_error_handler(SprintConflict, _sprint_conflict)
+
+    def _sprint_unprocessable(err):
+        """SPRINT-9: a close/cancel 422 with its STRING ``code``
+        (``carry_over_target_required``, ``carry_over_target_invalid``); the
+        subclass handler keeps the discriminator the ``InvalidInput`` handler
+        would replace with 422."""
+        body = {"code": err.code,
+                "status": HTTP_STATUS_CODES.get(422, "Unprocessable Entity"),
+                "message": str(err)}
+        for k, v in (err.details or {}).items():
+            body.setdefault(k, v)
+        return jsonify(body), 422
+
+    app.register_error_handler(SprintUnprocessable, _sprint_unprocessable)
 
     def _too_large(err):  # PORT-6: oversize import body -> a useful 413, not 500.
         limit = app.config.get("MAX_CONTENT_LENGTH")

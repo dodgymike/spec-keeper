@@ -467,7 +467,8 @@
 }
 
 /* CLIENT-8: the epic's effective client and where it comes from. */
-.epic-card__client {
+.epic-card__client,
+.epic-card__sprints {
   margin-top: var(--space-2);
   font-size: var(--font-size-xs);
   overflow-wrap: anywhere;

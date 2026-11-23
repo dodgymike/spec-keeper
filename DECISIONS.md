@@ -5738,6 +5738,24 @@ Decided by: the coordinator (rounding, money shape, setter placement) and featur
   A client-scoped entry (`client_id=`, already allowed by `ck_audit_log_one_scope`) is a filed follow-up.
 - **The class-level storage calls** in `app/storage/client_billing.py` (the one composite client read) are the only
   ones allowed outside the guard itself; `tests/test_client_confinement_backstop.py` fails on any other.
+
+## 2026-11-22 — SPRINT-9: how a sprint close behaves beyond the design doc (task 1d02d939-01d2-43e6-a9e8-5d26821171ca)
+
+Decided by: feature-runner (SPRINT lane), confirmed sound by the reviewer gate; H-S10 A itself was decided by the human.
+
+- **No target is needed when nothing is unfinished.** H-S10's 422 `carry_over_target_required` applies only when
+  there is unfinished work, so closing a finished sprint with no next sprint just works (`carry_over_to: null`).
+- **Chunked on BOTH backends.** §5.3 said Postgres would close in one transaction; it is chunked like DynamoDB
+  (10 tasks per transaction, about 8 s per request, then 202 `complete: false`), so `closing` is observable on both,
+  lock holds stay short, and the resume contract is identical.
+- **A resume does not check `If-Match`.** The close was decided under the starting request's `If-Match`; a re-send
+  only finishes it with the RECORDED target. A different target is 409 `close_in_progress`, unless the recorded one
+  is no longer open, in which case the sent one (or the default) replaces it (a version bump).
+- **A re-send after the work is done is 409** (`sprint_not_active` for close; cancel keeps its `sprint_not_planned`),
+  not an idempotent 200: it matches start/cancel and the existing "GET and decide by the outcome" guidance.
+- **Cancel reuses the sweep** (`left_reason: sprint_cancelled`); a task reopened in a cancelled sprint is swept by a
+  re-sent cancel, while one reopened in a closed sprint stays there.
+- **Budget 8 s, not 15 s**: the Lambda timeout is 15 s (reliability P1-1).
 ## 45429d8a — agent runs are deleted with their project (human decision 2026-11-21)
 
 - **Decision.** Agent-run telemetry is deleted together with its project. It never blocks a project delete and needs
@@ -5923,6 +5941,78 @@ Decided by: the coordinator (rounding, money shape, setter placement) and featur
 - **Rejected:** rewriting audit snapshots to destination ids (history must stay as recorded); a map with names/slugs
   (ids only, enforced by a canonical-UUID check on every key and value).
 
+## 2026-11-23 — SPRINT-12: project sprint policy and the `sprint_missing` advisory (task 92f5075f-1b2a-414b-8d48-9738927ad08d)
+
+Decided by: feature-runner (SPRINT lane), gates in AGENT_LOG.md. Implements SPRINTS_DEEPDIVE §7.1, §7.3, §7.4 under H-S6/H-S7 = A.
+
+- **Log key settled: `sprint_advisory`** (SPRINT-1 Decision 3 left it open). `app/sprint_policy.py` writes one INFO line
+  `{"sprint_advisory": "sprint_missing", "entity", "project", "entity_id", "phase", "policy", "actor"}` exactly as
+  §7.1 and SPRINT-21's metric filter specify, and passes `log=False` to `advisories.add`, so the event is counted once.
+  `actor` is the opaque verified `sub`. Rejected: re-keying SPRINT-21 on the generic `$.advisory` line, which carries no
+  entity and would make the readiness metric count every future advisory code.
+- **Code -> route -> schema guard (SPRINT-1's deferral):** `app/advisories.EMITTERS` registers every code and the
+  OpenAPI routes that emit it. `add()` drops (and logs at ERROR) an unregistered code; `tests/test_advisories.py`
+  asserts that every registered route documents `advisories` on each 2xx JSON response schema. `EpicOut` gains
+  `advisories`.
+- **Stored vs effective:** `sprint_policy` on `ProjectOut` is the stored value (`null` = never set) and
+  `effective_sprint_policy` is the policy in force (stored, else `SPRINT_POLICY_DEFAULT`), mirroring
+  `client_id`/`effective_client_id`. `SPRINT_POLICY_DEFAULT` is `off` or `advisory`; anything else refuses to boot.
+- **`enforced` is refused (422) by SPRINT-12.** It needs the backfill precondition (SPRINT-13) and the 422 itself
+  (SPRINT-14); accepting it now would store a policy that does nothing different.
+- **Permission:** a PATCH whose fields are only `sprint_policy`/`sprint_enforce_after` accepts a global admin or a
+  project member with role admin or manager (`caller_may_override_task_owner`, verified identity only); any other
+  project PATCH still needs `admin`. API_KEYS and open modes are unchanged (admin).
+- **Epics:** "without a sprint" also counts an epic whose only sprints are closed or cancelled (the task rule of §7.3,
+  applied to epics for consistency). "Open" = at least one non-terminal task, or no tasks: one storage read,
+  `StorageBackend.epic_open_state` (gate round 1, architecture-reviewer P1-1: the first cut made up to five
+  `list_tasks` calls, each a full partition read on DynamoDB). Postgres: one EXISTS pair. DynamoDB: ONE strong,
+  paginated base-partition read with the status projected, stopping at the first open task (there is no epic index,
+  so it is O(project tasks) at worst). Only on an epic PATCH while the policy is on and the epic has no open sprint
+  (an epic create is "empty" without a read).
+- **The rule is pure and the facts are separate (architecture-reviewer P2-3, the SPRINT-14 seam):**
+  `sprint_policy.missing_sprint(terminal=, has_open_sprint=, epic_state=)` has no I/O; the resolvers
+  (`sprint_is_open`, `has_open_sprint`, `epic_state`) take `strict=`. The advisory uses `strict=False` (a failed read
+  says nothing). SPRINT-14 MUST use `strict=True` and build the facts BEFORE the write (request body merged with a
+  pre-read for PATCH), so an enforced check fails closed (503), never open. That pre-write PATCH check is a
+  read-then-check: only `If-Match` closes the gap, so the 422 is policy, not an invariant.
+- **Deferred to SPRINT-15 (recorded on SPRINT-15, SPRINT-13 and SPRINT-14):** placing unscheduled open tasks in
+  `backlog` on import (§7.3 last bullet). `import_doc` carries no sprint membership at all yet; SPRINTS_DEEPDIVE §6
+  and the plan table give import/export of sprints to SPRINT-15, and landing tasks in `backlog` needs that same
+  plumbing on both adapters (DynamoDB `SPITEM#` pointers included). SPRINT-12 only guarantees imports never carry the
+  advisory. Consequence for SPRINT-13/14: until SPRINT-15 lands, an import can bring unscheduled open tasks back after
+  the backfill, so `enforced` must not assume the backfill invariant survives imports. Export/import and
+  `copy_backend` also drop `sprint_policy`/`sprint_enforce_after` (and SPRINT-11's setting); safe today (a dropped
+  policy falls back to the default, never `enforced`) but a blocker of SPRINT-14 (data-reviewer P2-4).
+- **The snapshot's `effective_sprint_policy` is as-of-write** (data-reviewer P2-3 accepted it; architecture-reviewer
+  P2-2 preferred dropping it). Kept so the snapshot still equals `ProjectOut` (BOARDS-PRE-5); a change of
+  `SPRINT_POLICY_DEFAULT` writes no change row, so a delta client re-GETs the project after a deploy. `server_default`
+  answers `off` outside an app context, so a caller with no app (a script) never crashes building a snapshot.
+- **`EMITTERS` also checks the emitting route** (architecture-reviewer P2-4): `add()` logs ERROR (and keeps the
+  advisory) when a code is emitted from a route not listed for it.
+- **Manager permission** goes through a named `helpers.caller_is_project_admin_or_manager` (architecture-reviewer
+  P2-5); `caller_may_override_task_owner` delegates to it.
+- **Not checked:** `POST/DELETE /epics/{key}/sprints` (removing an epic's last sprint). H-S7 = A names create and PATCH
+  only; SPRINT-14 must decide whether the enforced phase refuses removing the last open sprint of an open epic.
+## 2026-11-23 — SPRINT-11: claim-next `sprint` filter and `claim_prefers_active_sprint` (task f272cf13-1291-407d-8ab1-0ccdd52aec07)
+
+Decided by: feature-runner (SPRINT lane), gates in AGENT_LOG.md. Implements SPRINTS_DEEPDIVE §5.5 under H-S9 = A.
+
+- **Vocabulary = `GET /tasks?sprint=`** (key/public_id/`backlog`, `active`, `none`), one validator; `active` with no
+  active sprint is 204 (a filter matching nothing), an unknown key 404 (like `epic`). reviewer and architecture-reviewer
+  agreed `none` is consistency, not scope creep.
+- **One decision table** (`app/storage/sprint_membership.claim_attempts`, architecture-reviewer P2-1): both adapters map
+  its steps to their own filter and loop inside their own idempotency/transaction scope (never in the blueprint).
+- **The sprint is a DynamoDB ConditionExpression conjunct, not only a FilterExpression**, so a stale GSI1 candidate
+  loses; the strong re-read also skips a moved candidate cheaply.
+- **No per-call opt-out of the preference** (architecture-reviewer P3-3). Adding an `any` keyword would shadow a sprint
+  keyed `any` in the shared vocabulary (keywords win over keys). A caller narrows with an explicit `sprint`; a project
+  admin turns the preference off.
+- **A transient failure in the active-sprint pass is a 503, never a silent fallback** (reliability-reviewer): falling
+  back would hand out a non-sprint task while sprint tasks may still be claimable.
+- **Deferred:** the setting is not carried by export/import or `copy_backend` (SPRINT-15 must name it; data-reviewer
+  P2-A); DynamoDB preference miss reads the todo partition twice (performance-reviewer P2-1, ~2x RCU on a miss, opt-in);
+  Postgres answers 204 to a same-`Idempotency-Key` racer that found every task locked before the winner committed,
+  where DynamoDB replays (pre-existing, found by the SPRINT-11 race test).
 ## 2026-11-22 — The plugin's credential guard runs in every project; everything else stays opt-in (task 2cf2a6f2-7f0e-4ea6-a783-3fefb8ef9c3f)
 
 Human decision 2026-11-22: the PreToolUse guard that stops a hostile repository reading the Spec Server token cache,
@@ -5945,6 +6035,44 @@ less, measured. A deny is exit 2 with a stderr reason; every other path exits 0 
   - The password-database paths are checked before any environment-derived path is resolved, so a hung mount cannot
     fail the trusted check open.
   - A `hooks` module that fails to import exits 0 silently.
+## 2026-11-23 — SPRINT-15: sprints and milestones in the change feed, export/import, copy_backend and reconcile (task 346e4615-fae2-421f-9ba9-99a5db49e1d5)
+
+Decided by: feature-runner (SPRINT lane), gates in AGENT_LOG.md. Implements SPRINTS_DEEPDIVE §6 and the §7.3 import
+placement (moved here from SPRINT-12). Shared rules: `app/storage/sprint_port.py`.
+
+- **Change feed:** `milestone` and `sprint` join `ENTITY_TYPES`; every create (the backlog's only on the call that creates
+  it), update, start, cancel and close step writes one upsert in the SAME transaction as the write (snapshot = the GET
+  body). No tombstones: neither entity is ever deleted.
+- **Import never changes an existing milestone or sprint**; it creates the missing ones in the document's state. Their
+  lifecycle is runtime state, and overwriting it could break the one-active rule or close a milestone under an open
+  sprint. An active/closing sprint while the slot is held, or a planned/active/closing sprint whose milestone is
+  missing or closed, is not created (`plan_failed`, 207); its assignments land in `backlog`.
+- **Task `sprint` is sync, epic `sprints` is add-only.** Present = the task ends there (null = none), absent = keep it
+  (an old document changes nothing). Epics have no version (L1), so an import only adds memberships. A sprint change
+  is a task update: one version bump and the normal history interval, in the same write.
+- **Placement uses the policy predicate**, not just null: an open task with no sprint or a closed/cancelled one lands
+  in `backlog` while the effective policy is not `off`, for every task the document lists (both import paths), and the
+  count only includes tasks that actually move. Epics are not placed (their open state needs the subtree, a0611675).
+- **Settings on import need the PATCH permissions** and are checked before any write; a document whose settings equal
+  the project's needs only write, so a writer's re-import of an export still works.
+- **Steps 1-3 are not atomic with the task import** on either backend (each its own write, then the tasks). Every step
+  is idempotent, so a re-sent import converges. The Postgres import takes every sprint of the project FOR SHARE before
+  any epic or task write (a join's lock order), so it serialises with a close sweep instead of deadlocking with it.
+- **History is not exported or copied.** The history rows name the source's task public_ids, which `copy_backend`
+  regenerates; carrying them would need a remap and a raw history writer on both adapters. Left for data-reviewer.
+- **copy_backend uses the destination's `import_doc`** (its own task rows sent back with only `sprint` changed), so the
+  copy and the import share one implementation of the rules. Keyless tasks' sprints cannot be matched: `failed`.
+- **The pointer reconcile is DynamoDB-only** (`scripts/reconcile_sprint_pointers.py`): Postgres keeps no second copy of
+  the membership. Each repair is one transaction conditioned on what was read; an unknown sprint is reported, never
+  repaired.
+- **Round 2 (gates on `6d706eb`):** an epic's import memberships go in transactions of at most 90 pointers (a new epic's
+  first 90 with its item, the rest after the puts) and the import caps lists at 1000, so no DynamoDB transaction passes
+  100 actions (security P2-1, reliability P1-1, data F1). Placement is decided on sprint states read at write time:
+  Postgres rebuilds the plan from the rows it locks; DynamoDB checks each target sprint's state in the same
+  transaction and answers a retry-safe 503 when it changed (reliability P1-2; data-reviewer had accepted the race, the
+  stricter reading wins). Postgres locks only the sprints the import may join (reliability P2-2). The import re-checks its
+  settings change set against what the caller was allowed (409, security P2-3). History stays uncopied, accepted by
+  data-reviewer as a documented gap; copy_backend now warns with the count of intervals it did not copy (data F3).
 
 ## 2026-11-23 — Client alarm filters are space-delimited positional patterns, never regex (task 242074e3)
 
@@ -5955,3 +6083,19 @@ less, measured. A deny is exit 2 with a stderr reason; every other path exits 0 
   pattern stays forbidden, because it is forgeable by an object at the end of a text line.
 - **Rejected.** One alternation regex per metric would fill all 5 slots and block every later alarm on the group.
   App-emitted EMF needs an app change and has its own raw-stdout surface.
+
+## 2026-11-23 — DynamoDB epic open-work markers (a0611675, 0c2f2109)
+
+- **Decision.** On DynamoDB, "does epic E have open work" is read from one base-table marker item per task with an
+  epic, `EPTASK#<sha256(epic key)>#<o|c>#<task pubid>`, moved in the same transaction as the task write; the read is
+  one strong descending `Limit 1` query (`o` sorts after `c`). Option (a) of the previous runner, chosen by the
+  coordinator. Postgres keeps its indexed EXISTS pair.
+- **The epic segment is a hash**, not the escaped key: epic keys are unbounded free text, and an escaped key could push
+  the sort key past DynamoDB's 1024 bytes where `EPIC#<key>` still fits (data/reliability P1, a parity break). The
+  marker keeps the key itself in an attribute.
+- **Readiness is a per-project META flag** (`eptask_ready`), set at create and by `scripts/reconcile_epic_markers.py`,
+  never cleared by code. Until set, the old subtree read runs capped (2 pages / 1 s); over the cap the advisory says
+  nothing (0c2f2109). Rollback safety is a runbook step (reconcile after any rollback past this change), not code.
+- **Rejected.** An open-task counter on the epic item (one hot item per epic, contended by every task write in it, and
+  a counter cannot be reconciled item by item); a sparse GSI (eventually consistent, so unusable for a pre-write check,
+  and needs Terraform).

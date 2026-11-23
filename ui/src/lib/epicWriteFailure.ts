@@ -10,6 +10,7 @@ import { ApiError } from "../api/client";
 import { EpicCheckError, EpicStaleError } from "../api/epicsWrite";
 import { splitDescription } from "./epicForm";
 import { TaskConflictError, TaskNotFoundError } from "../api/tasksWrite";
+import { sprintFailure } from "./sprintChoice";
 import { taskWriteFailure, type TaskWriteRecovery } from "./taskForm";
 import type { EpicErrors } from "./epicForm";
 
@@ -18,6 +19,8 @@ export interface EpicWriteFailure {
   message: string;
   recovery: TaskWriteRecovery | "reload_epic";
   fields: EpicErrors;
+  /** SPRINT-17: an error for the Sprints field (a sprint refusal of the create). */
+  sprint?: string;
 }
 
 export function epicWriteFailure(err: unknown, action: "created" | "saved", key: string): EpicWriteFailure {
@@ -37,6 +40,10 @@ export function epicWriteFailure(err: unknown, action: "created" | "saved", key:
       recovery: "edit",
       fields: {},
     };
+  }
+  const sf = sprintFailure(err, none, "epic");
+  if (sf) {
+    return { kind: "other", message: sf.message, recovery: sf.kind === "sprint_required" ? "edit" : "reload_sprints", fields: {}, sprint: sf.field };
   }
   if (action === "created" && err instanceof TaskConflictError) {
     return { kind: "exists", message: `Epic ${key} already exists. Pick another key. ${none}`, recovery: "reload_epics", fields: { key: `Epic ${key} already exists.` } };

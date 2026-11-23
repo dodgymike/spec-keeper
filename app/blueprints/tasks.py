@@ -26,6 +26,7 @@ from ..helpers import (
     require_project_perm,
 )
 from ..scoped_reads import scoped_reads
+from .. import sprint_policy
 from ..idempotency import idempotency_key_from_request, withhold_money
 from ..jira_sync import sync_task_completed, sync_task_created
 from ..schemas import (
@@ -42,6 +43,8 @@ from ..schemas import (
     RelationIn,
     RelationOut,
     ReleaseIn,
+    SprintHistoryOut,
+    SprintHistoryQuery,
     StatusHistoryQuery,
     StatusIn,
     StatusIntervalClientOut,
@@ -154,7 +157,10 @@ class TasksCollection(MethodView):
         # jira_issue_key / jira_sync_error the sync wrote (record_jira_sync does
         # not bump version, so the ETag is unchanged).
         sync_task_created(slug, task)
-        return current_app.storage.get_task(slug, task.public_id)
+        task = current_app.storage.get_task(slug, task.public_id)
+        # SPRINT-12: after the commit, from what was written (§7.3).
+        sprint_policy.check_task(slug, task)
+        return task
 
 
 @blp.route("/claim-next")
@@ -166,7 +172,9 @@ class ClaimNext(MethodView):
         """Atomically claim the next todo task (FOR UPDATE SKIP LOCKED).
 
         Two agents calling at the same time never receive the same task.
-        Returns 204 when nothing is claimable."""
+        Returns 204 when nothing is claimable. SPRINT-11: ``sprint`` filters
+        like ``epic``; without it, a project with
+        ``claim_prefers_active_sprint`` tries its active sprint first."""
         require_project_perm(slug, "write")
         result = current_app.storage.claim_next(
             slug,
@@ -175,6 +183,7 @@ class ClaimNext(MethodView):
             priority_max=data.get("priority_max"),
             component=data.get("component"),
             lease_ttl=data.get("lease_ttl"),
+            sprint=data.get("sprint"),
             idempotency_key=idempotency_key_from_request(),
             serialize=withhold_money(lambda task: TaskOut().dump(task)),
         )
@@ -231,6 +240,7 @@ class TaskItem(MethodView):
         task = current_app.storage.update_task(
             slug, ident, patch, expected_version_from_request(), **guard
         )
+        sprint_policy.check_task(slug, task)  # SPRINT-12: after the commit
         return task, 200, etag_headers(task)
 
     @blp.response(204)
@@ -651,6 +661,41 @@ class TaskStatusHistory(MethodView):
         link = {k: (v.isoformat() if isinstance(v, datetime) else v)
                 for k, v in flt.items()}
         return list_page_response(schema, page, link, total=len(rows))
+
+
+_SPRINT_HISTORY_OUT = SprintHistoryOut(many=True)
+
+
+def sprint_history_page(slug, rows, flt, *, total=None, sliced=False):
+    """SPRINT-7: a page of sprint-history rows with the ``Link`` /
+    ``X-Has-More`` / ``X-Total-Count`` contract. ``actor_sub``/``actor_label``
+    follow status-history's rule (``_redact_actors``: billing, or your own
+    move): a sprint move can ride in the same PATCH as a status change, at the
+    same version and instant, so an unredacted mover would reveal the status
+    change's actor (security + reviewer P1). ``sliced``: ``rows`` is already
+    the over-fetched page (storage paged it) and ``total`` its count."""
+    offset, limit = flt["offset"], flt["limit"]
+    page = rows if sliced else rows[offset:offset + limit + 1]
+    link = {k: (v.isoformat() if hasattr(v, "isoformat") else v) for k, v in flt.items()}
+    return list_page_response(_SPRINT_HISTORY_OUT, _redact_actors(slug, page), link,
+                              total=len(rows) if total is None else total)
+
+
+@blp.route("/<ident>/sprint-history")
+class TaskSprintHistory(MethodView):
+    @blp.arguments(SprintHistoryQuery, location="query")
+    @blp.response(200, SprintHistoryOut(many=True), headers=_LIST_TRUNCATION_HEADERS)
+    @blp.alt_response(404, description="No such task (a deleted task's history is kept "
+                                        "but answers like a task that never existed).")
+    def get(self, flt, slug, ident):
+        """The task's sprint membership history (SPRINT-7), oldest first: one
+        CLOSED interval per sprint it left, then the OPEN interval (``left_at``
+        null) for the sprint it is in now. Strongly consistent on both
+        backends. Paginated: ``X-Has-More``, ``Link``, ``X-Total-Count``."""
+        reads = scoped_reads(slug)
+        task = reads.get_task(ident)
+        rows = current_app.storage.sprint_history(slug, "task", task.public_id)
+        return sprint_history_page(slug, rows, flt)
 
 
 @blp.route("/<ident>/relations")

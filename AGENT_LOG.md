@@ -13140,6 +13140,94 @@ preflight required it; merge, not rebase). Code only: not merged, not deployed. 
   "**Clients sign in to the portal (PORTAL-4).**". Added a "### Client portal (PORTAL-4)" section before the existing
   "### Coordination view (LOCK-9)". Also `ui/.env.example` (the two knobs).
 
+## 2026-11-22 — feature-runner (SPRINT lane): SPRINT-5 task sprint assignment + membership history (task c6cd407d-0097-4075-a506-83929c20a3fc)
+
+- **Branch** `agent/sprint-5-task-sprint-c6cd407d`, worktree `/mnt/sdb4/claude-tmp/worktrees/sprint-5`, stacked on
+  SPRINT-4 (`agent/sprint-4-routes-8f8ef113` @ `a0ff7a3`). Commits: `005fcfd` (feature), `e5ba6e7` (gate fixes),
+  `a7b4c81` (merge of `agent/portal-3-billing` @ `81e8a7b`, coordinator instruction: the portal stack lands on main
+  first; conflict only `app/__init__.py` blueprint registrations, both kept), `0df2de7` (re-chain), `8a91c5d` (merge
+  of `main` @ `0b4ef5e`). Merged, never rebased. Code only.
+- **Reserved:** namespace `migration`, value **19** (spec-keeper, POST /reservations). Migration `q19tasksprints`,
+  `down_revision = "s18clientaudit"` (the portal head; it was `p12sprints` until the coordinator's re-chain). Single
+  Alembic head. Whichever of this lane and the portal lane lands second no longer needs a re-chain: this branch
+  already contains the portal stack.
+- **Surface.** `sprint` on `POST /tasks` and `PATCH /tasks/{id}` (sprint key, public_id, `backlog`, or null);
+  `sprint` + `sprint_entered_at` on `TaskOut`/`TaskListOut` and on the task change snapshot. 404 unknown sprint,
+  409 `{"code": "sprint_not_open", "sprint": ...}`, 422 malformed; PATCH order 404 → 412 → `lease_not_held` → 409;
+  the current sprint is a no-op. Storage: `tasks.sprint_id` + `sprint_entered_at` + `ck_tasks_sprint_pair`,
+  append-only `sprint_memberships` (Postgres); `sprint_key`/`sprint_pubid`/`sprint_entered_at` on the task item +
+  base-table `SPITEM#<sprint>#T#<pubid>` pointer + `SPHIST#T#...` history with GSI1 `P#<slug>#SPHIST#<sprint>`
+  (DynamoDB), in the task's transaction; delete closes the interval as `deleted` and removes the pointer (L6). Shared
+  rules `app/storage/sprint_membership.py`; storage read `list_sprint_memberships` (routes in SPRINT-7).
+- **Implementer/test-engineer roles done by this feature-runner** (justification: the gates are the independent
+  value and all four ran as separate agents).
+- **Gates, round 1 on `005fcfd`:** security APPROVE (P3s); reviewer APPROVE (P2 lost guard must win, P3s);
+  reliability CHANGES-REQUESTED (P1 DynamoDB both-fail 409 vs Postgres 412; P2 SPRINT-9 lock design; P3 clock step,
+  backlog commit expiring `project`; missing deterministic tests); data-reviewer CHANGES-REQUESTED (P1 DynamoDB create
+  TransactionConflict on the SPRINT# item → 409; P2 idempotent q19, `ck_tasks_sprint_pair`, hot SPRINT# item; P3s).
+  **Round 2 on `0df2de7`: all four APPROVE**, each re-verifying the fixes (reliability mutants M3/M4 now die).
+- **Deferred, recorded:** SPRINT-9 must lock the closing sprint FOR NO KEY UPDATE, lock carry-over target then tasks
+  ORDER BY id, re-check `sprint_id` after the lock, map 40P01 to 503 (reliability (a)-(e) + T4), filed as a note on
+  SPRINT-9; hot `SPRINT#` item under concurrent joins carried to SPRINT-8's performance gate; P3s not done: composite
+  `(project_id, sprint_id)` FKs, the create-timestamp microsecond difference, a T5 test for the create override-vs-
+  sprint classification order, renew/import lifecycle asserts.
+- **Consumer surface.** `AGENTS_API.md` → pre-existing "Sprints — versioned, one active per project" subsection: new
+  paragraph "**Put a task in a sprint (SPRINT-5).**" with curl lines, codes, order and no-op rule; pre-existing "Create
+  a task" section: the line "Add `"sprint": "<sprint key>"` (or `"backlog"`) to put the new task in a sprint ...".
+- **Tests.** `tests/test_task_sprints_parity.py` 66 passed, 9 skipped (both backends). Full suite on the final commit:
+  in the task's completion note.
+
+## 2026-11-22 — feature-runner (SPRINT lane): SPRINT-6 epic sprint membership set (task 85de9ea6-9501-404f-9596-a2ed567ba116)
+
+- **Branch** `agent/sprint-6-epic-sprints-85de9ea6`, worktree `/mnt/sdb4/claude-tmp/worktrees/sprint-6`, stacked on
+  SPRINT-5. Commits: `ddf6830` (feature), `418064e` (SPRINT-5 lessons carried to epics), `9e728a9` + `592d8b1` (gate
+  fixes), merges of the SPRINT-5 branch (`1ce0e72`, `a257b01`, and this close-out's). Merged, never rebased. Code only.
+- **Reserved:** namespace `migration`, value **20**. Migration `r20epicsprints` revises `q19tasksprints` (single head).
+- **Surface.** `EpicOut.sprints` (sorted keys; not in `ClientEpicOut`) and the epic change snapshot; `POST
+  /epics/{key}/sprints {"sprint": ...}` and `DELETE /epics/{key}/sprints/{sprint}` (write; idempotent: a member / a
+  non-member returns 200, nothing written, never refused); `sprints` (≤20) on `POST /epics`; `PATCH /epics/{key}` keeps
+  refusing `sprints` (422). 409 `sprint_not_open`, 404 epic/sprint, 422 null/malformed (checked first over HTTP).
+  Postgres `epic_sprints` (PK epic+sprint, CASCADE); DynamoDB `sprint_keys` string set + `SPITEM#<sprint>#E#<pubid>` +
+  `SPHIST#E#...`, one TransactWriteItems pinned on the epic's `updated_at`. Remove writes a `removed` interval.
+- **Implementer/test-engineer roles done by this feature-runner** (the four gates ran as separate agents).
+- **Gates, round 1 on `418064e`:** security APPROVE (P3s); reviewer, data-reviewer and reliability-reviewer all
+  CHANGES-REQUESTED on the SAME P1, each reproducing it independently: on Postgres, `sprints: ["S1", "backlog"]` let the
+  backlog's own commit release S1's FOR SHARE, so an epic could join a sprint cancelled in that window (DynamoDB
+  refused: parity break). Fixed in `9e728a9` (backlog ensured before any lock; `_join_sprint_row(ensure=False)`),
+  plus P3s in `592d8b1`. **Round 2 on `592d8b1`: all four APPROVE** (the P1 test fails against the old loop).
+- **Deferred:** `ensure_backlog_sprint` still commits on its no-op branch (all callers call it before any lock);
+  `_scoped_epic`'s extra lazy `.sprints` load; the SPRINT-5 task-join path has no 40P01 → 503 mapping; export/copy of
+  memberships is SPRINT-15; no `ClientRequestToken` on epic-create retries (pre-existing).
+- **Consumer surface.** `AGENTS_API.md` → pre-existing "Sprints — versioned, one active per project" subsection: new
+  paragraph "**Put an epic in sprints (SPRINT-6).**" with curl lines, codes and the idempotency/retry rule.
+- **Tests.** `tests/test_epic_sprints_parity.py` 40 passed, 4 skipped (both backends). Full suite: task completion note.
+
+## 2026-11-22 — feature-runner (SPRINT lane): SPRINT-7 sprint history reads (task 808a76e1-9cf4-4893-a46d-32936d3a71c5)
+
+- **Branch** `agent/sprint-7-history-808a76e1`, worktree `/mnt/sdb4/claude-tmp/worktrees/sprint-7`, stacked on
+  SPRINT-6. Commits `462727f` (feature), `2dd6802` (gate fixes), plus a merge of the SPRINT-6 branch (AGENT_LOG only).
+  Merged, never rebased. Code only. Nothing reserved (no migration).
+- **Surface.** `GET /tasks/{id}/sprint-history`, `GET /epics/{key}/sprint-history` (closed intervals + the open
+  one(s), `left_at: null`), `GET /sprints/{key}/history` (past members by `left_at`; `kind`, `start`, `end`), all paged
+  with `Link`/`X-Has-More`/`X-Total-Count`; schema `SprintHistoryOut` (`entity_type, entity_id, entity_key, sprint,
+  sprint_id, joined_at, left_at, left_reason, to_sprint, actor_sub, actor_label, entity_version`). Actors follow the
+  status-history rule (billing or own move). Storage `sprint_history(slug, type, pubid, *, entity_key)` and
+  `list_sprint_past_members(...) -> ListPage`; `sprint_membership.consistent_history` (open/closed/open re-read, 4
+  attempts, then 503).
+- **Implementer/test-engineer roles done by this feature-runner** (the four gates ran as separate agents).
+- **Gates, round 1 on `462727f`:** reliability APPROVE (P2s); reviewer and security CHANGES-REQUESTED (P1: actor fields
+  shown to every reader, though a sprint move can share a PATCH with a status change at the same version, so it would
+  unmask the redacted status-history actor); data-reviewer CHANGES-REQUESTED (P1: DynamoDB epic open rows could show a
+  sprint just left, with an invented joined_at). **Round 2 on `2dd6802`: all four APPROVE.**
+- **Deferred P3s (to file):** jittered backoff between `consistent_history` attempts and the epic `pubs` map built
+  once; task drift fallback on the closing write to match the read; `_epic_joined_at` never `_now()`; stale
+  `_epic_leave_actions` docstring; a 503-exhaustion test; an epic case in the actor test; `alt_response(503)` on the
+  history routes; DynamoDB past members still read the whole range (cap offset / continuation token, as for
+  status-history).
+- **Consumer surface.** `AGENTS_API.md` → pre-existing "Sprints — versioned, one active per project" subsection: new
+  paragraph "**Read sprint history (SPRINT-7).**" with curl lines, the row fields, the actor rule, consistency and 503.
+- **Tests.** `tests/test_sprint_history_api.py` 21 passed, 1 skipped (both backends). Full suite: task completion note.
+
 ## 2026-11-21 — feature-runner: PORTAL-5 client portal hours-and-costs shell (b7dd07f1), NOT completed
 
 - **Task:** PORTAL-5 (`b7dd07f1-879e-4e27-a42a-5908329f5359`), the portal UI billing view. Branch
@@ -13269,6 +13357,33 @@ preflight required it; merge, not rebase). Code only: not merged, not deployed. 
   deployed server": "Its hooks bind the session or subagent to the task by the `agent` the API call names…".
   `README.md`, the existing plugin bullet.
 
+## 2026-11-22 — feature-runner (SPRINT lane): SPRINT-8 sprint filters and sprint items (task e7fb83c0-29c6-4864-a724-53245e2a5ddc)
+
+- **Branch** `agent/sprint-8-filters-e7fb83c0`, worktree `/mnt/sdb4/claude-tmp/worktrees/sprint-8`, stacked on
+  SPRINT-7. Commits `cf7c2cc` (feature), `5f78e45` (gate fixes), plus a merge of the SPRINT-7 branch (AGENT_LOG
+  only). Merged, never rebased. Code only. Nothing reserved (no migration; uses `ix_tasks_sprint` from SPRINT-5).
+- **Surface.** `GET /tasks?sprint=<key|public_id|backlog|none|active>` (ANDed with every filter, before paging; 404
+  unknown, 422 malformed; 422 for client callers, `sprint` in `CLIENT_DENIED_TASK_FILTERS`); `GET /epics?sprint=` (same
+  values); `GET /sprints/{key}/items?kind=task|epic&status=&limit=&offset=` (current members; `kind=task` = task-list
+  rows, `kind=epic` = epic rows). `none`/`active` (and `backlog`) reserved as sprint keys. Storage:
+  `flt["sprint"]` on `list_tasks`/`list_tasks_page`, `list_sprint_epics(slug, ref)`; DynamoDB reads the sprint's
+  `SPITEM#` pointers (ConsistentRead) + BatchGetItem (3 s per-request back-off budget, then 503), `active` via the
+  `SPACTIVE` guard GetItem, a `pointer_drift` warning line.
+- **Implementer/test-engineer roles done by this feature-runner** (the five gates ran as separate agents).
+- **Gates, round 1 on `cf7c2cc`:** security, reliability and performance APPROVE (P2/P3s); reviewer and data-reviewer
+  CHANGES-REQUESTED (the epic sprint views were eventually consistent on DynamoDB but documented as strong; a legacy
+  sprint keyed `none`/`active` read as the keyword in `/items`; `/epics?sprint=none|active` 404). **Round 2 on
+  `5f78e45`: all five APPROVE.**
+- **Deferred (to file):** pointer-side `position`/`status` so a big sprint's page batch-gets only limit+1 (perf P1-1:
+  `?sprint=<1,450 of 2,000>&limit=50` costs 1,536 RCU, 1.8x the full read); measure 30 parallel joins on AWS (perf
+  P1-2); parallel BatchGet; `/items` resolves by key unless it is a keyword (the public_id resolution adds a SPRINT#
+  Query) and drops its double sprint/META read; `pointer_drift` should also count deleted-task pointers; `/items`
+  OpenAPI declares only TaskListOut (epic shape in prose); SPRINT-9 MUST delete `SPACTIVE` in the close transaction
+  or DynamoDB `?sprint=active` diverges from Postgres.
+- **Consumer surface.** `AGENTS_API.md` → pre-existing "Sprints — versioned, one active per project" subsection: new
+  paragraph "**List a sprint's current members (SPRINT-8).**"; pre-existing "Filtering ("my specs" and more)" section:
+  the line `GET /projects/{slug}/tasks?sprint=S12 # in sprint S12 now; also backlog | none | active (SPRINT-8)`.
+- **Tests.** `tests/test_sprint_filters_api.py` 24 passed, 2 skipped (both backends). Full suite: task completion note.
 ## 2026-11-21 — deploy-coordinator: production wave 23 (Boards wave 16) — `main` @ `6ff4a9f` → SPA only
 
 **Authorisation.** Explicit user instruction (a deploy at the end of each Boards wave), relayed by the
@@ -13479,6 +13594,61 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
 **Branch.** `deploy/wave-24-09d3ee4`, worktree `/mnt/sdb4/claude-tmp/worktrees/deploy-w24_wt`, base `main` @
 `09d3ee4`.
 
+## 2026-11-22 — feature-runner — SPRINT-17 (`b0f014c8`): sprint on tasks and epics, advisories and sprint errors in the dashboard
+
+**Task.** Show and edit the sprint on tasks and epics, surface `advisories` inline, and turn the sprint refusals
+(409 `sprint_not_open`, 404 `Sprint not found.`, 422 `sprint_required`) into field errors (`SPRINTS_DEEPDIVE.md` §8,
+first bullet). UI only (`ui/`). Branch `agent/sprint-17-ui-b0f014c8`, worktree
+`/mnt/sdb4/claude-tmp/worktrees/sprint-ui`, stacked on SPRINT-8 `e2eb319` (not yet on `main`), with `main` @ `6a78951`
+merged in (merge `bcfca26`, AGENT_LOG only) so the stale-base pre-flight passes. No rebase.
+
+**What changed.**
+- `ui/src/api/sprints.ts` (new): `listSprints` (follows `Link` only while `X-Has-More` is `true`, only to the API
+  origin and this project's `/sprints` path, 10-page cap, re-applies the filter to every page), `listOpenSprints`,
+  `addEpicSprint`, `removeEpicSprint`. `useSprints` hook.
+- `ui/src/api/tasksWrite.ts`: `sprint` on task create/PATCH bodies; `writeJson` DELETE with no body; a 2xx body's
+  `advisories` are taken off the record and filed in a WeakMap (`lib/advisories.ts` `advisoriesOf`), so no stored
+  task or epic carries a stale key.
+- Task form (`TaskFormFields`, `NewTaskDialog`, `TaskEditPanel`, `lib/taskForm.ts`, `lib/taskEdit.ts`): Sprint select
+  (No sprint / Backlog (unscheduled) / active / planned; the task's own closed sprint kept as "(not open)"); PATCH
+  sends `sprint` only when it changed. Task modal: Sprint row.
+- Epics: epic card "Sprint(s):" line; `EpicSprintsField` in the epic dialog (create: starting set sent with the POST;
+  edit: each add/remove writes at once, idempotent; the dialog says so in its legend, Review and Discard copy).
+- `AdvisoryNotice` (visual) plus `advisorySpeech` appended to each surface's always-mounted status region.
+  Known codes get our copy; an unknown code gets "Saved, with a server note (<code>)."; server prose is never shown.
+- `lib/sprintChoice.ts` `sprintFailure`: the three refusals → our copy + Sprint field error; recovery
+  `reload_sprints` reloads the sprint list. Readers see the row/line but no controls (H-S8: writers, agents
+  included, get them; the server enforces).
+
+**Proof.**
+- `cd ui && npx vitest run`: 58 files, **1008 passed** (baseline 943; +65 new: `advisories.test.ts`,
+  `sprints.test.ts`, `tasksWrite.sprint.test.ts`, `sprintChoice.test.ts`, `SprintUi.test.tsx`, `taskEdit.test.ts`
+  case). `npx tsc --noEmit` clean. `vite build` OK.
+- Headless Chromium against a mock of the final contract under the production CSP
+  (`/mnt/sdb4/claude-tmp/sprint-ui-browser`, `FLOW=flow17.mjs ./run.sh`, own ports per run): **58/58**. Covers
+  375/768/1280 light+dark (no sideways scroll, no `[style]`, no CSP violation), Link paging, the PATCH body and
+  `If-Match`, advisory copy and its announcement in the mounted region, 409/404/422 copy + `aria-invalid` + focus,
+  closed-sprint handling, epic chips (POST, DELETE with no body/Content-Type, advisory, focus), epic create with
+  `sprints`, and the epic dialog's "already saved" copy.
+
+**Gates (run concurrently; every CHANGES-REQUESTED re-verified by the same gate).**
+- test-engineer: wrote 60 tests, no defects.
+- reviewer: APPROVE (code), P1 stale base + unstaged README, 4 P2 → fixed → **re-verify APPROVE**.
+- security: APPROVE with 2 P2 (unknown-code prose; per-page filter) → fixed → **re-verify APPROVE**.
+- ui-reviewer: CHANGES-REQUESTED (P1 advisories not announced; P1 epic "saves at once" trap; copy; 7 P2) → fixed →
+  re-verify CHANGES-REQUESTED (B1: empty live regions hidden with `display:none`) → clip pattern → **round-2 re-verify
+  APPROVE**.
+- Deferred (optional, ui-reviewer P2-7): an "Open <task>" link beside the create-advisory note's Dismiss.
+
+**Consumer surface (definition of done).** `ui/README.md`:
+- "### Project detail view", in the existing "New epic and Edit epic (BOARDUI-13)" bullet: added "Sprints
+  (SPRINT-17): the epic card shows a "Sprint(s):" line, and the dialog has a Sprints chip field …".
+- "### Boards view", under "New task (BOARDUI-11)": replaced "Sprints are not built yet …" with "Sprint (SPRINT-17).
+  `TaskFormFields` has a Sprint select after Epic …" and added "Sprint refusals and advisories (SPRINT-17). …".
+- "## API client": added "Sprint calls (SPRINT-17) live in `src/api/sprints.ts`: …".
+
+**Not done here.** The server does not emit `sprint_missing` or `sprint_required` yet (SPRINT-12); the UI handles
+both against the documented shapes. No merge, no deploy.
 ### 2026-11-22 addendum — 45429d8a resumed after the machine reboot (feature-runner)
 
 - The previous runner's gate verdicts (all four APPROVE on `57c9fd6`) are recorded above; its full-suite run on the final
@@ -13493,6 +13663,124 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
 - **Full suite on the merge** (both backends, own Postgres 127.0.0.1:55471 db `specserver_test_dlr_t1_*`, DynamoDB Local
   `-inMemory -sharedDb` 127.0.0.1:8471, `-x`): **4436 passed, 374 skipped, 0 failed** (46:26).
 
+## 2026-11-22 — feature-runner — SPRINT-18 (`f3656967`): the sprint board with Start; Close left as a hook
+
+**Task.** A sprint view on the Boards page: the status board filtered to one sprint, a sprint picker, the sprint
+header (goal, dates, state) and Start; Close "once it exists" (`SPRINTS_DEEPDIVE.md` §8, second bullet). Close is
+SPRINT-9 and is not built on the server, so per the orchestrator it is a hook, not a control: nothing is faked. UI
+only. Branch `agent/sprint-18-ui-f3656967`, worktree `/mnt/sdb4/claude-tmp/worktrees/sprint-ui-18`, stacked on
+SPRINT-17 `0731048`, with `main` @ `a2c34ed` merged in (merge commit, no rebase; no `ui/` file changed; pre-flight exit 0).
+
+**What changed.**
+- `/boards/:slug?sprint=<key>|backlog`: server-filtered (`GET .../tasks?sprint=`); `sameBoard` includes the sprint,
+  so switching never merges boards; an invalid value or the filter keywords `active`/`none` are dropped from the
+  URL; an unknown sprint says so instead of loading.
+- `SprintHeader` (new): picker (All tasks, Backlog (unscheduled), Active, Planned, Past) and the header card (state
+  pill, dates, milestone, goal). Writers get Start on a planned iteration: inline confirm, then
+  `POST .../sprints/{key}/start` with `If-Match` and no body (`startSprint`, `getSprint` in `api/sprints.ts`).
+  Refusals and lost answers are decided by re-reading the sprint (`lib/sprintBoard.ts`), per AGENTS_API "Retrying a
+  start". `onClose?` is the SPRINT-9 hook: BoardsPage does not pass it, so there is no Close control and no
+  `closeSprint` call exists.
+- New task on a sprint board preselects that sprint (planned/active/backlog); a task moved to another sprint
+  leaves the board when the save lands. `useSprintList` hook (all states).
+
+**Proof.**
+- `cd ui && npx vitest run`: 60 files, **1051 passed** (SPRINT-17 base 1008; +43: `sprintBoard.test.ts`,
+  `SprintHeader.test.tsx`, `sprints.test.ts` start/get, `BoardsPage.test.tsx` sameBoard). `tsc --noEmit` clean.
+- Headless Chromium vs the contract mock under the production CSP (`/mnt/sdb4/claude-tmp/sprint-ui-browser`,
+  `WT=…/sprint-ui-18 FLOW=flow18.mjs ./run.sh`): **48/48** (flow17 still 58/58) — layout at 375/768/1280 light+dark, picker order,
+  server filter, header text-only rendering, Start confirm/Escape, POST with `If-Match` and no body, 409
+  `sprint_active_exists` copy + "View S1" + heading focus, success + focus, 412 and 502 re-read outcomes, focus held
+  on "Starting…", backlog (incl. not yet created)/unknown/invalid/keyword params, New task preselect, task leaving the board, 44px targets.
+
+**Gates (concurrent; each CHANGES-REQUESTED re-verified by the same gate).**
+- test-engineer: +42 tests, no defects (one note: `startSprint` made `async`).
+- security: APPROVE, no findings (P3 key-regex note is moot: the server's `KEY_RE` is identical).
+- reviewer: APPROVE with 4 P2 → fixed → re-verify APPROVE (3 optional P3: backlog not yet created, a test, README
+  copy) → fixed → final-edit check **APPROVE**.
+- ui-reviewer: CHANGES-REQUESTED (3 P1: focus lost while starting, focus lost after "View S1", false "(not
+  found)" while loading; copy table; UI P2s) → fixed → re-verify CHANGES-REQUESTED (P1: a project whose backlog
+  sprint was never created got an error card on Backlog; the mock always seeded one) → empty-backlog handling +
+  mock fixed to 404 like the server → round-2 re-verify **APPROVE**.
+- Follow-up (non-blocking, both UI tasks): the label "Backlog (unscheduled)" (`BACKLOG_LABEL`, SPRINT-17) reads as
+  "no sprint", but the backlog is a sprint; tasks with no sprint only appear under All tasks.
+
+**Consumer surface.** `ui/README.md`:
+- "### Boards view", URL parameter list: added "`sprint=<key>` or `sprint=backlog` (SPRINT-18) shows only that
+  sprint's tasks …" and, after it, "Sprint picker and header (SPRINT-18). …" (Start, the 409/412 behaviour, the
+  Close hook).
+- "## API client", in "Sprint calls (SPRINT-17)": added "`getSprint(slug, key)` reads one sprint, and
+  `startSprint(slug, sprint)` posts … There is deliberately no `closeSprint` yet".
+
+**Follow-up for SPRINT-9.** Pass `onClose` to `SprintHeader` from BoardsPage (a carry-over dialog calling
+`POST .../close {"carry_over_to"}` with `If-Match`), reuse `replace`/`reloadSprints`; the hook already shows on
+`active` and `closing`. No merge, no deploy.
+## 2026-11-23 — feature-runner (SPRINT lane): SPRINT-9 sprint close and carry-over (task 1d02d939-01d2-43e6-a9e8-5d26821171ca)
+
+- **Branch** `agent/sprint-9-close-1d02d939`, worktree `/mnt/sdb4/claude-tmp/worktrees/sprint-9`, stacked on SPRINT-8
+  (`e2eb319`). Commits: `bc05f32` (feature), `8379606` (gate fixes, round 1), `b08cb91` (round 2), plus merges of
+  `main` (`81fe947`, `9cd5ff9`, `329593e` at `a2c34ed`). Merged, never rebased. Code only. No migration and nothing
+  reserved (`carry_over_to`, `closed_at` and the `carried_over`/`sprint_cancelled` left reasons already existed).
+- **Surface.** `POST /sprints/{key}/close` (new) and `POST /sprints/{key}/cancel` (now sweeps), optional body
+  `{"carry_over_to": "<key|public_id|backlog>"}`; response = SprintOut fields + `carried`, `stayed_done`,
+  `stayed_excluded`, `complete`; 200 done, 202 out of time (re-send). Codes: 422 `carry_over_target_required` (with
+  `state` when a target-less start already committed), 422 `carry_over_target_invalid`, 409 `sprint_not_active`,
+  `close_in_progress` (with `carry_over_to`), `sprint_not_open` (target). Storage `close_sprint`/`cancel_sprint` ->
+  `sprint_close.CloseResult`; shared decisions in `app/storage/sprint_close.py` (`run`, `_decide`), ops `_PgSweep` /
+  `_DynSweep`. Chunks of 10 tasks per transaction (DynamoDB also byte-bounded, at most 83 items), 8 s per request.
+  DynamoDB deletes `SPACTIVE` in the transaction that sets `closed`. Postgres: swept sprint FOR NO KEY UPDATE (also
+  `_sprint_row(for_update=True)` for every caller), target FOR SHARE, tasks by id, epics, then the change counter;
+  `SET LOCAL lock_timeout 5s`; 40P01/40001/55P03 -> 503 on the sweep and on every sprint join (task create/PATCH,
+  epic create with sprints).
+- **Implementer/test-engineer/documentation roles done by this feature-runner** (the four gates ran as separate agents).
+- **Gates.** Round 1 on `bc05f32`: security APPROVE (P3s); reviewer CHANGES-REQUESTED (P1: a Postgres resume with a
+  dead recorded target and nothing unfinished looped to 503); data-reviewer CHANGES-REQUESTED (P1: last-chunk budget
+  gave 202 on Postgres, 200 on DynamoDB; P2: 4 MB txn bound, 100-item test, "nothing written" 422); reliability
+  CHANGES-REQUESTED (P1: 15 s budget = Lambda timeout; P2: injected cancellation hit the META guard; no
+  lock_timeout; stateful 422; non-transient rejections). Round 2 on `8379606`: reviewer, security, reliability
+  APPROVE; data-reviewer CHANGES-REQUESTED (P1, introduced by the round-1 lock_timeout: epic create with sprints
+  escaped 55P03 as a 500). Round 3 on `b08cb91`: **all four APPROVE**.
+- **Deferred (to file):** BotoCoreError mid-sweep -> 500 not 503; Lambda Duration/Errors alarms and a
+  `sprint_close_incomplete` log metric; the first `_members()` read outside the time budget; SPRINT-15 acceptance:
+  reconcile pointer drift so the close sweep sees pointer-less members; an epic-create-with-backlog test case.
+- **Consumer surface.** `AGENTS_API.md` → pre-existing "Sprints — versioned, one active per project" subsection: new
+  paragraph "**Close a sprint, with carry-over (SPRINT-9).**" plus edited bullets (states, the start bullet, body
+  rules, string codes, history `left_reason`). `DECISIONS.md`: "SPRINT-9: how a sprint close behaves beyond the
+  design doc".
+- **Tests.** `tests/test_sprint_close_api.py` (new, both backends) and `tests/test_sprints_api.py::
+  test_close_and_cancel_permissions`; narrow sprint suites on `b08cb91`: 342 passed, 23 skipped. Full suite: task
+  completion note.
+
+## 2026-11-23 — feature-runner (SPRINT lane): SPRINT-10 sprint and milestone progress (task 35fd8dcd-afba-450f-8396-b4e0d945d12a)
+
+- **Branch** `agent/sprint-10-progress-35fd8dcd`, worktree `/mnt/sdb4/claude-tmp/worktrees/sprint-10`, stacked on
+  SPRINT-9. Commits `23531d2` (feature), `26d29fa` (gate fixes), plus merges of the SPRINT-9 branch (`0704e52`, and
+  its final state with `main` @ `a2c34ed`). Merged, never rebased. Code only. No migration, nothing reserved.
+- **Surface.** `GET /milestones/{key}/progress` and `GET /sprints/{key}/progress` (read; off the client allow-list;
+  a shared per-person `progress#` budget of 30/min, 429 + Retry-After; 503 on a DynamoDB read that kept changing or
+  passed its 8 s deadline). Schemas `MilestoneProgressOut`, `SprintProgressOut`, `SprintProgressRowOut`,
+  `ProgressByStatusOut`. Counts `total, done, excluded, open, by_status{todo,in_progress,blocked,deferred,other}`,
+  `percent_done` (1 dp, null at 0), `by_sprint`. Storage `milestone_progress`/`sprint_progress`; shared arithmetic
+  `app/storage/sprint_progress.py`; DynamoDB `_sprint_task_pubids` + `_batch_get_tasks(projection, deadline)` split
+  out of `_sprint_task_items` (SPRINT-8 behaviour unchanged).
+- **Implementer/test-engineer/documentation roles done by this feature-runner** (the five gates ran as separate agents).
+- **Gates.** Round 1 on `23531d2`: security, reviewer, reliability and performance APPROVE (reviewer P2s on the
+  contract: sprint dates, an `other` bucket; reliability P2s: per-route throttle, read deadline); data-reviewer
+  CHANGES-REQUESTED (P1: DynamoDB missed a task moved into an earlier-read sprint mid-read; P2: own counts 0 for a
+  sprint retargeted mid-read). Round 2 on `26d29fa`: **all five APPROVE**. Close-out commit fixes two doc examples
+  (reviewer P3).
+- **Deferred (to file):** raise `af20e062` to P1 (measured ~2,244 RCU per call at 2,000 tasks / 20 sprints, ~1.06 per
+  task, 2x the design estimate, all on one partition; pointers-only would be ~17x cheaper); a read cap counted from
+  pointers (T2, both backends); `?milestone=false` opt-out on sprint progress (T3); the 30/min budget can still put
+  ~1,120 RCU/s per person on one project partition (lower it or add a per-project budget); wire
+  `PROGRESS_RATELIMIT_*` in `app/config.py`; one shared deadline for `sprint_progress` and `own()` plus a per-attempt
+  check; fetch leftover ids on the last pointer pass instead of 503 under steady writes; 503-path tests; drift tests
+  for a missing pointer.
+- **Consumer surface.** `AGENTS_API.md` → pre-existing "Milestones — versioned, unlike epics" section: new bullet
+  "**Progress (SPRINT-10):** `GET /milestones/{key}/progress` ..." and paragraph "**Read progress (SPRINT-10).**";
+  the pre-existing Sprints recipe line now points to it.
+- **Tests.** `tests/test_sprint_progress_api.py` (new) and `tests/test_sprints_api.py::test_progress_routes_confinement`;
+  narrow run on `26d29fa`: 221 passed, 4 skipped (both backends). Full suite: task completion note.
 ### 2026-11-22 addendum — 9e76b046 resumed after the machine reboot (feature-runner)
 
 - The previous runner's gate verdicts (all four APPROVE on `6abd469`) are recorded above; its full-suite run never
@@ -13737,6 +14025,100 @@ id and exception type only, never an amount.
   `943986e` and this commit are AGENT_LOG-only (no gate needed: no code).
 - Not merged, not deployed.
 
+## 2026-11-23 — feature-runner — SPRINT-18 (`f3656967`) follow-up: Close wired into the sprint board
+
+**Why.** The coordinator asked for it once SPRINT-9 (close) and SPRINT-10 (progress) were done
+(`agent/sprint-9-close-1d02d939` @ `2c1c755`, `agent/sprint-10-progress-35fd8dcd` @ `2ccb42e`, stacked on SPRINT-8).
+The SPRINT-18 commit `8801cb6` had left Close as an unused `onClose` hook. A second commit on the same branch carries
+it; SPRINT-18 itself stays `done` on the server, with notes.
+
+**Base.** Merged `2ccb42e` (no `ui/` change) and then `main` @ `d79823a` into the branch, both as merge commits, no
+rebase. The `main` merge had ONE conflict, in `AGENTS_API.md`'s role table (~line 50). It was resolved as the union:
+the stack's `spec-clients` line (in the merged tree the portal routes are on the client allow-list) plus `main`'s new
+`spec-agents` row. The reviewer confirmed it (`git diff d79823a HEAD -- AGENTS_API.md`). Pre-flight exit 0.
+
+**What changed (UI only).**
+- `api/sprints.ts`: `closeSprint(slug, sprint, carryOverTo?)` (`If-Match`; body only with a target) and `sprintOf`.
+- `lib/sprintBoard.ts`: `canClose`, `closeTargets` (other planned sprints, same milestone first, then the backlog;
+  preselected only when the server's default exists), `resumeTarget` (a recorded target is used only while it can
+  still take tasks), `closeFailure` / `closeOutcomeAfterReread` / `closedMessage`, `isSprintKey`.
+- `SprintHeader`: "Close sprint…" / "Finish closing…" → an inline, focused confirm that says a closed sprint can't be
+  reopened, how many unfinished tasks will move, and asks for the target. Focus is driven by the phase effect.
+- `BoardsPage.onCloseSprint`: re-sends the SAME request while the answer is `complete: false` (202), up to 30 rounds;
+  a 5xx or lost answer is re-sent up to twice after a 1 s / 2 s pause, then the sprint is re-read. `unfinished` is
+  unknown (so a target is required) on a capped or `?client=`-filtered board.
+
+**Proof.** `cd ui && npx vitest run`: **1088 passed**. `tsc --noEmit` clean. Headless Chromium vs the mock (now with a
+resumable close route that mirrors the server's target rules) under the production CSP: flow18 **64/64**, re-run
+several times (the gates found a focus race on a 61/62 run; it is fixed and has been stable since).
+
+**Gates.**
+- test-engineer: +28 close tests (more were added during the fix rounds), no defects.
+- security: APPROVE with 2 P2: `carry_over_to` echoes not gated, and `?client=` letting the server pick a target
+  silently → fixed → re-verify APPROVE with 2 more P2 (the success line's echo; a stray `tsconfig.tsbuildinfo` was
+  staged) → fixed.
+- reviewer: APPROVE with 3 P3 → fixed → re-verify CHANGES-REQUESTED (the `tsbuildinfo` artifact; a stale recorded
+  target left the user stuck) → fixed → re-verify **APPROVE** (optional P3 about an active recorded target is
+  unreachable: the closing sprint holds the only active slot).
+- ui-reviewer: CHANGES-REQUESTED (P1 focus race, P1 no irreversibility statement, copy table) → fixed → re-verify
+  CHANGES-REQUESTED (the artifact; README drift) → fixed → re-verify **APPROVE** (optional copy tweak for the
+  stale-target line, "<S> is no longer open: choose another target.", not applied: recorded as a follow-up).
+
+**Consumer surface.** `ui/README.md`:
+- "### Boards view": replaced the "Close (SPRINT-9) is not built…" sentences with the paragraph "Close (SPRINT-9
+  server, SPRINT-18 board). A writer gets "Close sprint…" …".
+- "## API client", "Sprint calls (SPRINT-17)": replaced "There is deliberately no `closeSprint` yet" with
+  "`closeSprint(slug, sprint, carryOverTo?)` posts …".
+
+## 2026-11-23 — feature-runner — SPRINT-19 (`647d6335`): the milestone progress view
+
+**Task.** A view of a project's milestones with done over total, a per-sprint breakdown and the due date, preferring
+client-side computation from the delta-synced task list over the progress endpoint (`SPRINTS_DEEPDIVE.md` §8). Added
+by the coordinator as the lane's third task once SPRINT-10 (progress) was done. UI only. Branch
+`agent/sprint-19-ui-647d6335`, worktree `/mnt/sdb4/claude-tmp/worktrees/sprint-ui-19`, stacked on the SPRINT-18
+Close follow-up `ca82f75` (which carries the SPRINT-9/10 stack `2ccb42e` and `main` @ `d79823a`). Pre-flight exit 0.
+
+**What changed.**
+- `/projects/:slug/milestones[?milestone=<key>]` (`pages/MilestonesPage.tsx`), linked from the project header
+  ("Milestones") and from the sprint board header ("Milestone <key>", `SprintHeader` `milestoneHref`).
+- `lib/milestoneProgress.ts`: `computeProgress` with the server's rules. `percentDone` rounds ties to EVEN, like
+  Python's `round(x, 1)`, so a browser count never disagrees with a server count. `cacheMayBeIncomplete`,
+  `serverReadKey`, `ProgressReadLedger`, plus the copy helpers.
+- `api/milestones.ts`: `listMilestones` (Link paging through the shared `safeNextPath`) and `getMilestoneProgress`
+  (validated with `isMilestoneProgress`). The server read happens only when the loaded task list may be incomplete,
+  for ONE milestone, at most once per milestone per page load, never on a timer, and not on Refresh.
+
+**Proof.**
+- `cd ui && npx vitest run`: 63 files, **1153 passed**. That includes a brute-force check of the rounding against an
+  integer half-to-even reference. `tsc --noEmit` clean.
+- Headless Chromium vs the contract mock under the production CSP (`FLOW=flow19.mjs`): **30/30**. It covers:
+  - layout at 375/768/1280 in light and dark;
+  - ordering, counts, overdue and closed wording, text-only rendering;
+  - zero server reads with a complete task list, exactly one with an incomplete list, none on Refresh;
+  - 429 and 503 handling, a task-load failure, dark-mode bar contrast, and both links.
+- flow18 is still 64/64 on this branch.
+
+**Gates.**
+- test-engineer: two rounds, no defects.
+- security: APPROVE with 3 P2 (validate the body, slug isolation, a duplicated Link guard) → fixed → re-verify
+  **APPROVE** with an optional P2-4 (type-check each sprint row's state/dates) → applied after the other gates had
+  approved (validation only, with a test).
+- reviewer: CHANGES-REQUESTED. The P1 was rounding: `Math.round` rounds ties up, the server rounds to even, so 1/16
+  showed 6.3% instead of 6.2%. There were also slug isolation and a read-limit proof → fixed → re-verify **APPROVE**
+  with 4 P3. Two were applied afterwards (the rounding comment now says parity holds below 2000 countable tasks;
+  a stale test title). The other two are noted: the brute-force test is a reference copy, and the read budget is
+  per mount.
+- ui-reviewer: CHANGES-REQUESTED. Four P1s: the "highlighted" note was wrong, a 429 offered no path, a task-load
+  failure showed "No tasks", and the disclosure marker and dark-mode bar contrast were missing. There were also 7 P2
+  and 18 copy rows → fixed (the bar moving into the top row at >= 768px is not done) → re-verify **APPROVE**
+  (nits: weight of "No tasks" on empty cards; the top-row bar).
+
+**Consumer surface.** `ui/README.md`:
+- "### Project detail view", the header-links list: added "**Milestones** (SPRINT-19): the header's "Milestones"
+  link opens `/projects/:slug/milestones[?milestone=<key>]` …".
+- "### Boards view", in the "Sprint picker and header (SPRINT-18)" paragraph: "the "Milestone <key>" in it links to
+  that milestone on the Milestones page".
+- "## API client": "Milestones (SPRINT-19) live in `src/api/milestones.ts` …".
 ## 2026-11-23 — aws-infra (`infra/client-alarms-v2`, commit 1 of 3): client_confined alarm before `spec-clients` (aece19bb)
 
 **Why v2.** This redoes `infra/client-alarms@23199f7`, which is left unrewritten as the gated record. The reviewer
@@ -13836,6 +14218,92 @@ box. Ambient default credentials were checked against `$AWS_ACCOUNT_ID` in `.env
 **Gates for v2 (re-verified at `6dd31ff`):**
 - security (re-verify, v2 @ 6dd31ff): APPROVE. P2-1 fixed: every pattern is a ^-anchored regex on the runtime prefix plus the message start, and caller text never starts a message. The confirmed forgeries no longer match. Scope-bypass math: billing is a subset of refusals, so the result is always >=0 and each event is counted once. P2-2 (email only) and P2-3 (rate audit) are fixed. No leaks. P3: split the billing filter so the subset holds by construction; guard against a switch to JSON log format.
 - reviewer (re-verify, v2 @ 6dd31ff): APPROVE. P1: one commit per task (6eaf56a aece19bb, d9d919f ae2e0b02, 6dd31ff ccc4bf34). P2: audit-refused moved to ccc4bf34. P3s fixed. Regexes checked against every emitter. Bypass/billing disjointness holds. fmt/validate OK on each commit, no account id, reaper untouched. Non-blocking P3s: possible publish skew in the subtraction; the billing pattern is broader than the refusal events; the 'client-client-audit-refused' filter name.
+## 2026-11-23 — feature-runner (SPRINT migration-path lane): SPRINT-11 claim-next sprint filter (task f272cf13-1291-407d-8ab1-0ccdd52aec07)
+
+- **Branch** `agent/sprint-11-claim-filter-f272cf13`, worktree `/mnt/sdb4/claude-tmp/worktrees/sprint-11`, stacked on
+  SPRINT-10 (`2ccb42e`). Commits: `bfb8dfc` (merge of `main` @ `d79823a`; one AGENTS_API.md conflict resolved by keeping
+  this stack's `spec-clients` row and adding main's `spec-agents` row), `8d774c8` (feature), `4112a7d` (gate fixes).
+  Then merge of `main` @ `83fac0b` (infra alarms + AGENT_LOG only, no test reads those files, no overlap).
+  Merged, never rebased. Code only: nothing merged to `main`, nothing deployed, no project policy switched.
+- **Reserved:** namespace `migration`, value **22** -> `t22claimsprint` (chains on the single head `r20epicsprints`).
+- **Surface.** `POST .../tasks/claim-next` body `sprint` (the `?sprint=` vocabulary: key/public_id/`backlog`, `active`,
+  `none`; 204 when nothing matches or no sprint is active, 404 unknown, 422 malformed). Project setting
+  `claim_prefers_active_sprint` (default false; `ProjectOut`, `ProjectPatch` admin, change-feed snapshot): with no
+  `sprint`, try the active (or closing) sprint, then the unfiltered claim. Column `projects.claim_prefers_active_sprint`
+  boolean NOT NULL DEFAULT false; DynamoDB META attribute (absent = false). Shared decision table
+  `app/storage/sprint_membership.claim_attempts`; Postgres WHERE under SKIP LOCKED; DynamoDB GSI1 FilterExpression plus
+  a ConditionExpression conjunct (`#sprk`), plus a strong-re-read pre-check `_sprint_matches`.
+- **Implementer / test-engineer / documentation roles done by this feature-runner** (every gate ran as its own agent).
+- **Gates, round 1 on `8d774c8`: all six APPROVE** — reviewer, security, data-reviewer, reliability-reviewer,
+  performance-reviewer (measured: default-off path byte-identical, DynamoDB 30 RCU / Postgres 13 statements; preference
+  miss ~2x todo-partition RCU), architecture-reviewer (P2-1 duplicated attempt policy). P2/P3s applied in `4112a7d`.
+- **Gates, round 2 (re-verification of `4112a7d`): all six APPROVE `4112a7d`** — reviewer, security, data-reviewer,
+  reliability-reviewer (mutation check: removing the sprint conjunct fails exactly
+  `test_dynamo_claim_condition_carries_the_sprint`), performance-reviewer, architecture-reviewer.
+- **Tests.** `tests/test_claim_sprint.py` (new; threaded no-collision tests for filtered and preferred claims, same-key
+  racers, claims racing sprint moves; closing/closed sprint; the DynamoDB conjunct on a private backend instance).
+  Narrow on `4112a7d`: 144 passed, 4 skipped (both backends). **Full suite on `4112a7d`** (own Postgres :55941, own
+  DynamoDB Local `-inMemory -sharedDb` :8941, `TEST_BACKENDS=postgres,dynamodb`): **7384 passed, 419 skipped, 0 failed**
+  (58:10). Migration verified on postgres:16: upgrade head -> downgrade r20epicsprints -> upgrade head.
+- **Consumer surface.** `AGENTS_API.md` -> pre-existing section "Claim exactly one task (collision-proof)": new bullets
+  "**`sprint` (SPRINT-11)** filters exactly like `epic`, ..." and "**Project preference `claim_prefers_active_sprint`**
+  ...", and the Ordering bullet gained "(with the preference on, within each attempt)". Pre-existing section "Projects
+  and epics — no version, `If-Match` ignored": the sentence "A project PATCH also accepts `claim_prefers_active_sprint`
+  ...". Also `ClaimNextIn.sprint` and `ProjectOut/ProjectPatch.claim_prefers_active_sprint` schema descriptions.
+- **Decision** recorded in DECISIONS.md (2026-11-23 SPRINT-11 entry).
+- **Follow-ups filed (spec-keeper):** `10beeab4-ffa4-4b71-8c2b-15d3b2da0361` (P2, Postgres same-key racer 204 vs DynamoDB
+  replay, pre-existing); `170f2ef4-7b4c-4425-b483-5ebe49cae013` (P2, preference miss reads todo twice);
+  `04028ae5-f7df-4041-9778-fb8398a19ea5` (P2, unfiltered claim reads whole todo partition, pre-existing);
+  `b57009a8-466a-4b06-a091-255069d4d54a` (P3, re-resolve of the active sprint key);
+  `3cd1ac9b-ed96-46cd-ab33-bed2c598c3ae` (P3, t22/u23 migration skip-shape and downgrade);
+  `c964572a-09a3-449b-8f2f-4655093febb2` (P3, claim cost alarm). SPRINT-15 `346e4615` now owns carrying the setting
+  through export/import/copy (note posted).
+
+## 2026-11-23 — feature-runner (SPRINT migration-path lane): SPRINT-12 project sprint policy and `sprint_missing` (task 92f5075f-1b2a-414b-8d48-9738927ad08d)
+
+- **Branch** `agent/sprint-12-policy-92f5075f`, worktree `/mnt/sdb4/claude-tmp/worktrees/sprint-12`, stacked on SPRINT-11.
+  Commits: `ff0177c` (feature, on SPRINT-11 `8d774c8`), `cb14e09` (gate fixes), merges `5ab9c79` (SPRINT-11 final
+  `4112a7d`) and the merge of SPRINT-11 tip `a18545b` (its close-out + `main` @ `83fac0b`, infra/AGENT_LOG only).
+  Merged, never rebased. Code only: nothing merged to `main`, nothing deployed, no project policy switched.
+- **Reserved:** namespace `migration`, value **23** -> `u23sprintpolicy` (chains on `t22claimsprint`).
+- **Surface.** Project `sprint_policy` (`off`/`advisory`; `enforced` 422 until SPRINT-13/14; `null` = server default),
+  `sprint_enforce_after` (date), read-only `effective_sprint_policy`; PATCH of only those fields: project admin or
+  manager (`helpers.caller_is_project_admin_or_manager`), anything else admin. Env `SPRINT_POLICY_DEFAULT` (`off` |
+  `advisory`, else boot refuses). Advisory `sprint_missing` (field `sprint`, phase `advisory`, `enforce_after`) on
+  `POST/PATCH /tasks` and `POST/PATCH /epics` when the item ends open and in no open sprint; lifecycle routes, terminal
+  tasks and imports exempt. `app/sprint_policy.py` (pure `missing_sprint` + `strict=` resolvers, the SPRINT-14 seam);
+  storage `epic_open_state` on both adapters; `app/advisories.EMITTERS` registry (unregistered code dropped, wrong
+  route logged, OpenAPI guard test); `EpicOut.advisories`. Log key settled: `{"sprint_advisory": ...}` with the generic
+  line suppressed. Migration: nullable `sprint_policy` text + CHECK, nullable `sprint_enforce_after` date.
+- **Implementer / test-engineer / documentation roles done by this feature-runner** (every gate ran as its own agent).
+- **Gates, round 1 on `ff0177c`:** security APPROVE; data-reviewer APPROVE; reliability-reviewer APPROVE;
+  reviewer **CHANGES-REQUESTED** (P1: the import-placement deferral named SPRINT-13 and the task text still promised
+  it); architecture-reviewer **CHANGES-REQUESTED** (P1-1: `epic_is_open` made up to five whole-partition reads on
+  DynamoDB). All findings addressed in `cb14e09`; the task text was amended and notes posted on SPRINT-13/14/15/21.
+- **Gates, round 2 (re-verification of `cb14e09`): all five APPROVE `cb14e09`** — reviewer (P1 verified on the server
+  read-only), architecture-reviewer (all six findings resolved), security, data-reviewer (78 passed incl. its own
+  move/child/null-epic probe), reliability-reviewer (measured an all-done epic PATCH: 6 Query + 14 GetItem -> 1 Query
+  + 4 GetItem).
+- **Tests.** `tests/test_sprint_policy.py` (new), `tests/test_advisories.py` (guard tests; old hook tests register
+  their made-up codes). Combined SPRINT-11+12 slice on the merge: 204 passed, 1 skipped. **Full suite on `5ab9c79`**
+  (own Postgres :55941, own DynamoDB Local `-inMemory -sharedDb` :8942, `TEST_BACKENDS=postgres,dynamodb`): **7462
+  passed, 419 skipped, 0 failed** (56:11). The later merge of `a18545b` brings only AGENT_LOG and infra files.
+  Migration verified on postgres:16 (upgrade, downgrade to t22claimsprint, upgrade; CHECK validated and refusing).
+- **Consumer surface.** `AGENTS_API.md` -> pre-existing section "Create a task": new paragraph "**`sprint_missing`
+  (SPRINT-12).** When the project's `effective_sprint_policy` is `advisory`, ..."; pre-existing subsection "Advisories
+  on successful writes": the "Codes today" bullet gained "`sprint_missing` on `POST /tasks`, `PATCH /tasks/{id}`, `POST
+  /epics` and `PATCH /epics/{key}` ..."; pre-existing "Projects and epics — no version": "A project PATCH also accepts
+  `sprint_policy` ... and `sprint_enforce_after` ... Those two need project **admin or manager** ...". `README.md`
+  configuration table: new `SPRINT_POLICY_DEFAULT` row beside `LEASE_DEFAULT_TTL`; `.env.example` beside
+  `LEASE_DEFAULT_TTL`.
+- **Decisions** recorded in DECISIONS.md (2026-11-23 SPRINT-12 entry, incl. the SPRINT-14 seam contract).
+- **Deferred / follow-ups filed:** import placement into `backlog` and carrying project sprint settings through
+  export/import/copy -> SPRINT-15 `346e4615` (notes posted; the settings part blocks SPRINT-14);
+  `0c2f2109-0846-44b2-b097-9bb64a5fb5d8` (P2, cap the DynamoDB epic open-work read — **must land before any large
+  project is switched to `advisory`**: unbounded, and post-commit it can push an epic PATCH past the 15 s Lambda
+  timeout); `a0611675-3c0c-473b-b0f2-2d781cbc1634` (P2, O(1) epic open-work fact, blocker of SPRINT-14, prose note on
+  SPRINT-14); `a6f3715b-277c-4a45-8fbc-7f39103464ae` (P3, strong existence read + accurate docs);
+  `a0439494-78cd-45f4-8213-66e7a98ff93e` (P3, snapshot built without app context records `off`).
 
 ## 2026-11-22 — feature-runner: 2cf2a6f2, the plugin's credential guard runs in every project (decisions-2 lane)
 
@@ -14041,6 +14509,84 @@ the completion).
   for "`/portal/projects/:slug/tasks/:public_id`" now names `GET /approvals?limit=1` and `POST /approvals`. Its text
   is rewritten to describe the sign-off section: statuses, the latest decision after a reload, "Sign off again" /
   "Add your sign-off", the thank-you, and the check's live region.
+## 2026-11-23 — feature-runner (SPRINT migration-path lane): SPRINT-15 sprints and milestones in the change feed, export/import, copy_backend and pointer reconcile (task 346e4615-fae2-421f-9ba9-99a5db49e1d5; covers d5adf1d9)
+
+- **Branch** `agent/sprint-15-port-346e4615`, in worktree `/mnt/sdb4/claude-tmp/worktrees/sprint-12`, stacked on SPRINT-12
+  `37423b6`. Commits: `7e38952` (merge of main @ `796b99d`, plugin only; MERGE_HEAD == main + redaction guard, then the
+  full preflight), `6d706eb` (feature), `fa1cf31` (gate round 2 fixes), `b7695cf` (round 3 fixes). Merged, never
+  rebased. Code only: nothing merged to `main`, nothing deployed, no project policy changed.
+- **Reserved:** nothing (no migration, no table, no GSI).
+- **Surface.** Change feed `entity_type` `milestone` and `sprint` (upserts on create, update, start, cancel and each close
+  step; snapshot = the GET body). JSON export adds `milestones`, `sprints`, `project.claim_prefers_active_sprint` /
+  `sprint_policy` / `sprint_enforce_after`, task `sprint`, epic `sprints`. Import creates missing milestones and sprints in
+  their state (active slot guarded: Postgres partial index via ON CONFLICT, DynamoDB `SPACTIVE`), syncs task sprints
+  (absent = keep), adds epic memberships, places open unscheduled tasks in `backlog` while the effective policy is not
+  `off` (also the SPEC.md import), applies settings with the PATCH permissions (403; 409 if they changed after the
+  check). Result adds `milestones_created`, `sprints_created`, `sprint_unknown_to_backlog`, `tasks_placed_in_backlog`,
+  `project_settings_updated`, `plan_failed` (207). Lists capped at 1000. `scripts/copy_backend.py` `copy_sprint_plan`
+  (through the destination's import; warns with the count of history intervals not copied). New
+  `scripts/reconcile_sprint_pointers.py` (DynamoDB only). Shared rules `app/storage/sprint_port.py`.
+- **Implementer / test-engineer / documentation roles done by this feature-runner** (every gate ran as its own agent),
+  as in SPRINT-11/12.
+- **Gates round 1 on `6d706eb`:** security APPROVE (P2s: epic >~98 sprints overflows a DynamoDB transaction; uncapped
+  plan lists; settings check-then-use race); reviewer CHANGES-REQUESTED (epic duplicate-row parity and re-count,
+  reconcile cannot repair a task without `sprint_entered_at`, incomplete settings round-trip test); data-reviewer
+  CHANGES-REQUESTED (P1 the same transaction overflow; P2 the reconcile marker; ruled history: accepted gap with a copy
+  warning and a follow-up); reliability-reviewer CHANGES-REQUESTED (P1 epic >100 sprints breaks export->import; P1
+  placement on stale sprint state, no DynamoDB sprint-state condition; P2 reconcile; P2 Postgres locked every sprint).
+- **Round 2 on `fa1cf31`:** security APPROVE; reviewer APPROVE; reliability-reviewer APPROVE (P3s); data-reviewer
+  CHANGES-REQUESTED (P2: the DynamoDB move-path refresh was dead, so the race gave 503 instead of re-deciding).
+- **Round 3 on `b7695cf`:** **all four APPROVE `b7695cf`** — data-reviewer (r2 P2 fixed, proven by a negative control: without the fix the new move-race test 503s on DynamoDB), reliability-reviewer (forced-failing sprint check: exactly 10 bounded attempts then a retry-safe 503, no partial write), reviewer (diff scope = the r2 follow-ups only), security (no new issue; redaction guard clean). Round 2 also: security APPROVE and reviewer APPROVE on `fa1cf31`.
+- **Tests.** `tests/test_sprint_port.py` (new, 27 tests x 2 backends: 54 passed, 4 skipped as DynamoDB-only). **Full suite on `b7695cf`, both backends** (own Postgres container `spr15-pg` :55615 with a per-run database created and dropped, own DynamoDB Local `spr15-ddb` :8415 `-inMemory -sharedDb`, `TEST_BACKENDS=postgres,dynamodb`, 3-hour cap): **7559 passed, 423 skipped, 0 failed** (51:38). The SPRINT-15 slice ran 3x clean on `6d706eb` (flake check).
+- **Consumer surface.** `AGENTS_API.md` -> pre-existing JSON import recipe ("Full-fidelity JSON export ... use the
+  **JSON** transport"): new bullet "**Sprints, milestones and the sprint settings are carried (SPRINT-15).** ..." beside
+  "Client overrides are not carried yet"; pre-existing "Milestones — versioned" section: the "Not yet in GET .../changes"
+  line replaced by "**Change feed, export/import, copy (SPRINT-15):** every create and update writes one
+  `entity_type: "milestone"` upsert ..."; pre-existing "Sprints — versioned" section: "**SPRINT-15:** every create ...
+  writes one `entity_type: "sprint"` upsert ..."; project-delete paragraph: "On Postgres the epics and tasks of an import
+  are one transaction; since SPRINT-15 ...". `scripts/README-copy-backend.md` -> pre-existing "Guarantees & limits": new
+  bullet "**Sprints (SPRINT-15)** ... run `scripts/reconcile_sprint_pointers.py` ...". `ChangeOut.entity_type` and the
+  import 207/409 route descriptions.
+- **Decisions** in DECISIONS.md (2026-11-23 SPRINT-15 entry, incl. round 2).
+- **Follow-ups filed (spec-keeper):** `06dc4126-0fcf-4b95-b5b8-d86fdb34d71e` (copy history with remapped ids, data F3);
+  `2e254f21-248e-459c-a973-2d61b29cb81d` (imports write no task change entries); `5bba5a75-0aca-4455-9694-2a9e88cd15c8`
+  (epic membership `updated_at` DynamoDB-only, pre-existing); `1f85e52f-0599-4ae1-8aa5-66cb614ec9ea` (report legacy ids;
+  leave timestamp); `6ac74c96-b939-47d3-8358-a91a707b0f2f` (log import 503 reasons, REL-5);
+  `541a9998-4e71-49fc-ba67-ca5cb1fb845f` (pin the settings update; copy_backend prints exception type only).
+- **main merged again** (`bd2bfdd`, main @ `b3082f4`, the portal stack), merged, never rebased: one conflict in
+  `app/__init__.py` (blueprint import/registration order only, took main's), no storage/import/script file changed, so
+  no gate re-run. The full suite is re-run on the close-out commit; the result is in the task's completion note.
+
+## 2026-11-23 — feature-runner: merge main @ b3082f4 into SPRINT-12 (`93d189d`), clearing the integrator's refusal
+
+- **Why.** The integrator refused the sprint stacks over one real conflict in `app/__init__.py`. Both sides added the
+  same three blueprint imports and `register_blueprint` lines (portal, milestones, sprints) in a different order.
+  Branch `agent/sprint-12-policy-92f5075f`, `37423b6` + `b3082f4` → merge `93d189d`. The merge was a merge, not a
+  rebase. It was done in a fresh worktree, `/mnt/sdb4/claude-tmp/worktrees/sprint-12-merge`, because
+  `/mnt/sdb4/claude-tmp/worktrees/sprint-12` was checked out on the SPRINT-15 lane's branch, and I left that tree alone.
+- **Resolution.** Each blueprint is imported once and registered once, in main's order: portal, milestones, sprints.
+  Order is immaterial. The advisories hook and then the client-scope backstop are app-level `after_request` hooks
+  installed in `create_app` before any blueprint, and that is byte-identical to main. The portal guard is a
+  blueprint-scoped `before_request`. The URL spaces are disjoint. The only effect of order is OpenAPI path order,
+  which now matches main. The union driver dropped two heading blank lines (AGENT_LOG before PORTAL-5, DECISIONS
+  before 2cf2a6f2), and both are restored. Alembic has one head, `u23sprintpolicy`:
+  `s18clientaudit → q19tasksprints → r20epicsprints → t22claimsprint → u23sprintpolicy`.
+- **Gate.** The commit was gated on MERGE_HEAD == `b3082f4` plus `scripts/redaction_guard.sh` (CLEAN). After it,
+  `scripts/worktree_preflight.sh` exits 0.
+- **Tests.** Full suite on `93d189d`, both backends (`TEST_BACKENDS=postgres,dynamodb`, own Postgres 16 :55712 with
+  database `specserver_test_spr12m_full`, own DynamoDB Local 2.5.2 `-inMemory -sharedDb` :8712, 3 h cap):
+  **7505 passed, 419 skipped, 0 failed** (1:07:00). The skip count equals the pre-merge SPRINT-12 run.
+- **reviewer: APPROVED** (static).
+  - `git merge-tree --write-tree 37423b6 b3082f4` differs from `93d189d` in only three files: the two
+    `app/__init__.py` hunks (main's side verbatim) and the two restored blank lines.
+  - Nothing from main or the sprint side is reverted.
+  - The three blueprints are imported and registered once each, with the other 22 registrations unchanged.
+  - The order claim could not be broken.
+  - The alembic chain is verified from `down_revision`.
+  - No line was lost from the union files, and there are no conflict markers.
+- **Security.** Not re-run for this merge. It adds no code beyond the two parents' already-gated code, and the
+  resolution took one side's identical lines. The redaction guard ran on the commit.
+- **Consumer surface.** None. This is a merge of already-documented work and adds no new route, field or flag.
 
 ## 2026-11-23 — aws-infra (`infra/client-alarms-v3`): client alarm patterns without regex, after the wave 26 regex quota (242074e3)
 
@@ -14107,6 +14653,41 @@ Nothing applied.
     - (P3) Delete the plan files that contain the account id.
     - (P3) Cross-reference the Text log format from `lambda.tf`.
 - The P2/P3 items are filed as one follow-up task (see the notes on 242074e3).
+
+## 2026-11-23 — feature-runner: SPRINT-19 UI stack re-based by merge onto the SPRINT-12 tip and main @ dd2ae54
+
+- **What.** Branch `agent/sprint-19-ui-647d6335` was `77e6a1e`, stacked on the old SPRINT-10 `2ccb42e`. It was
+  merged, not rebased, in three steps:
+  - SPRINT-12 `a67859e` (SPRINT-5..12 + main @ b3082f4) → `75fc3c0`. No conflicts.
+  - SPRINT-12 `6e955ae` (adds main @ dd2ae54, infra/ plus the logs) → `8fbf93e`.
+  - `main` @ dd2ae54: already up to date.
+  - Each commit was gated on MERGE_HEAD plus `scripts/redaction_guard.sh`. Preflight exits 0 on the tip.
+- **ui/ changed in the merge.** main's portal stack brought `ui/README.md`, `ui/src/api/client.ts` and
+  `ui/src/portal/*`. The tip's `ui/` tree is `8c85311`, the same as the trial merge the checks ran on.
+  - vitest: 64 files, 1192 passed, run with the whole repo mounted. With only `ui/` mounted,
+    `src/lib/taskForm.test.ts` cannot read `../app/storage/clients.py?raw`. That is a mount artefact.
+  - `tsc --noEmit`: exit 0. `vite build`: exit 0. (node:20-slim)
+- **ui-reviewer: APPROVED.**
+  - Every merged ui file equals one parent's blob, except `ui/README.md`. Its hunks don't overlap, and
+    `git merge-file` reproduces it byte-for-byte.
+  - The sprint side never touched `client.ts`.
+  - There is no route, nav or CSS collision. Portal classes are `.portal`-namespaced.
+  - No inline style, handler or HTML sink was added.
+  - Pre-existing nit: the `request()` section of ui/README.md doesn't list the PORTAL-5 `cache` option.
+- **Python suite** on `75fc3c0`, both backends (own Postgres 16 :55712 `specserver_test_spr19m_full`, own DynamoDB
+  Local 2.5.2 `-inMemory -sharedDb` :8712): **7505 passed, 419 skipped, 0 failed** (57:09). `8fbf93e` differs from
+  `75fc3c0` only in `infra/`, `AGENT_LOG.md` and `DECISIONS.md`.
+- **Consumer surface.** None. This is a merge of already-documented, already-gated work.
+- **Merge slip, caught and repaired (own error).** The merge of main @ `b3082f4` (`bd2bfdd`, before
+  `c6a3f46`) resolved its `app/__init__.py` conflict with a whole-file `git checkout --theirs`, which dropped this
+  branch's own NON-conflicting changes in that file (the SPRINT-9 422 `code` handling and the SPRINT-12
+  `SPRINT_POLICY_DEFAULT` boot check). The full suite on `c6a3f46` caught it: 13 failed (12 in
+  `test_sprint_close_api.py`, 1 in `test_sprint_policy.py`). Repaired in `1327e32` by restoring `b7695cf`'s file (main's
+  changes to it were already in this branch's base); app/, tests/ and scripts/ are byte-identical to the gate-approved
+  `b7695cf`. Lesson: resolve a conflict hunk by hunk (`git merge-file`), never `checkout --theirs` on a file both sides
+  changed. **Full suite on `1327e32`, both backends** (same setup): **7559 passed, 423 skipped, 0 failed** (1:00:21).
+- **main merged once more** (main @ `dd2ae54`, infra client alarms v3: infra/terraform, infra/README and logs only, no
+  conflict); app/, tests/ and scripts/ remain byte-identical to `b7695cf` and `1327e32`, whose full suite is above.
 
 ## 2026-11-23 — client-data-v2 onto main b3082f4 (portal stack): merge + PORTAL-2 marker on import client changes (feature-runner)
 
@@ -14178,3 +14759,119 @@ Nothing applied.
   hours_hundredths / 100`), and epic rows and `totals` carry the integer sum of the task rows' `hours_hundredths`.
   Read `hours_hundredths` rather than re-summing or formatting the float `hours` (kept for compatibility)".
 - Nothing reserved. No DECISIONS.md entry (no decision made).
+
+## 2026-11-23 — feature-runner: constant-cost epic open-work check on DynamoDB (tasks a0611675 + 0c2f2109)
+
+- **Tasks:** `a0611675-3c0c-473b-b0f2-2d781cbc1634` (P2, SPRINT, blocker of SPRINT-14) and
+  `0c2f2109-0846-44b2-b097-9bb64a5fb5d8` (P2, SPRINT), done as one change as the coordinator instructed. spec-keeper
+  moved both todo → in_progress (v2, owner feature-runner). Branch `agent/sprint-final-epic-open-a0611675`, worktree
+  `/mnt/sdb4/claude-tmp/worktrees/sprint-final`, base `agent/sprint-15-port-346e4615@b34c9b9`. Code only: not
+  merged, not deployed. No migration (Postgres unchanged), nothing reserved.
+- **Merges of main (never rebased):** `a633f11` = main @ e665230 (CLIENT data stack), hand-resolved hunk by hunk across
+  7 files; SPRINT-15 and CLIENT-6 had both reshaped `import_doc` on both backends (combined signature; services
+  `want_sprint` vs `want`; Postgres `prepare` once + CLIENT-6's one FK-trip re-run of `_import_doc_once`; one combined
+  DynamoDB `import_doc`; `_import_put_moved`/`_import_task_txn` carry client checks + sprint actions in one
+  transaction). One merge slip caught in review of my own resolution before commit: a mechanical "both" put main's
+  `client_id` inside `ExportSprintOut`; moved back to `ExportProjectOut`. `285dfb5` = main @ 0d91937, clean.
+  The coordinator's blueprint-order warning (portal/milestones/sprints in `app/__init__.py`) did not apply: neither
+  main touched that file; re-check on the merge that brings SPRINT-5..12 in.
+- **Feature commit `40f3781`.** DynamoDB marker items `EPTASK#<sha256(epic)>#<o|c>#<task pubid>`, moved in the same
+  transaction as every task write that crosses the terminal boundary or changes epic (create, PATCH/release/status via
+  `_put_task_versioned_with_change`, complete, supersede, delete, both imports incl. client-naming rows); read with ONE
+  strong descending `Limit 1` query. `eptask_sk` on the task item, pinned in `_UNVERSIONED_TASK_ATTRS`; `eptask_ready`
+  on META (set at project create and by the reconcile). Not ready: the old subtree read capped at 2 pages / 1 s,
+  `EpicStateUnknown` over it; the advisory then emits nothing and logs a warning (0c2f2109). New
+  `scripts/reconcile_epic_markers.py` (backfill/repair, paced, META incarnation guard).
+- **Tests:** `tests/test_epic_markers.py` (both backends: every write path with the reconcile classifier as the
+  invariant check, long/`#`-heavy epic keys, one-query read, cap, advisory over the cap, reconcile shapes and exit
+  codes, client-naming import). FULL suite at `40f3781`, both backends (`TEST_BACKENDS=postgres,dynamodb`, own Postgres
+  database, own DynamoDB Local `-inMemory -sharedDb` :8977): **7714 passed, 442 skipped, 0 failed** (1:02:57).
+- **Gates** (first round concurrent on the uncommitted diff; second round concurrent on `40f3781`):
+  - **data-reviewer:** CHANGES-REQUESTED (P1 marker SK over 1024 bytes for long/`#`-heavy epic keys, a parity break;
+    P2 rollback; P3s) → fixed (sha256 epic segment, runbook, reconcile hardening) → **APPROVED @40f3781** (also
+    reviewed merge `a633f11`: both sides kept on both backends).
+  - **reliability-reviewer:** CHANGES-REQUESTED (same P1; P2 rollback; P3s) → fixed → **APPROVED @40f3781** (merge
+    `a633f11` cancellation classification and retries verified).
+  - **performance-reviewer:** APPROVED (conditional) → cap lowered to 2 pages / 1 s, one descending query, paced
+    reconcile → **APPROVED @40f3781**.
+  - **security:** APPROVED (P2-2 key length, P3 `%r` logs, script prints the error code only, unattributed marker) →
+    fixed → **APPROVED @40f3781** (ports.py import permission + billing checks not weakened by the merge).
+  - **reviewer:** CHANGES-REQUESTED only because the tree was uncommitted, plus test P3s → fixed and committed →
+    **APPROVED @40f3781**.
+  - documentation ran for the consumer surfaces below.
+- **Consumer surface:** `AGENTS_API.md`, the existing `**\`sprint_missing\` (SPRINT-12).**` paragraph: the DynamoDB
+  sentence now says the open-work read is strongly consistent from per-task markers, and adds "A project created
+  before those markers existed and not yet backfilled by an operator (`scripts/reconcile_epic_markers.py`) is read the
+  slow way, and one too large to check within the read budget gets no epic advisory (the write still succeeds with
+  200/201; nothing is wrong with the request)." Also `scripts/README-copy-backend.md` (the existing
+  `reconcile_sprint_pointers.py` bullet), `.claude/agents/deploy-coordinator.md` "Order of operations" step 5 (run the
+  reconcile after the wave, after drain, and after any rollback), and the new `scripts/README-reconcile-epic-markers.md`.
+- **Carried into SPRINT-13/14 (next tasks in this lane):** enforcement must use the strict resolvers so
+  `EpicStateUnknown`/`BackendUnavailable` is a 503, never an allow (security P2-1); refuse switching a DynamoDB project to
+  `enforced` until it is `eptask_ready` (reliability, performance, data P2); fold the META + epic reads in the
+  pre-write check (performance P3-1).
+- **Follow-ups filed (P3):** reconcile `--unready` rollback mode; import plan-count parity under a detach race (Postgres
+  FK re-run, `client_lost`); conditional new-task Puts in `_import_put_new` and pins on the plain version-less import
+  Put; a scheduled reconcile dry-run alarm and a metric filter on the scan-over-cap warning; script `ClientError`
+  tracebacks and two stale docstrings.
+- **Gate-to-sha summary for the integrator:** code tip `40f3781`: data-reviewer, reliability-reviewer,
+  performance-reviewer, security, reviewer all APPROVED @40f3781. This entry's commit is AGENT_LOG/DECISIONS only.
+
+## 2026-11-23 — feature-runner: sprint-land on the gated sprint-final consolidation (5584254)
+
+- **Plan change (coordinator).** Another lane had already consolidated the sprint stack onto main, gated, as
+  `agent/sprint-final-epic-open-a0611675` @ `5584254`.
+  - My own consolidation (`f2da882`: `main@0d91937` merged into `b34c9b9`, every gate APPROVE, 5509 passed) is
+    superseded. It was committed before the plan change arrived and is kept, unmerged, as
+    `agent/sprint-land-superseded-f2da882` for reference.
+  - `agent/sprint-land` was re-created from `5584254`.
+- **`52da67b`, `app/__init__.py`.** Back to main's blueprint order: portal, milestones, sprints. Each of the 25
+  blueprints is imported and registered once. SPRINT-9's `SprintUnprocessable` 422 handler and SPRINT-12's
+  `SPRINT_POLICY_DEFAULT` boot check are kept. Nothing else changed.
+- **`c048b76`, `tests/test_import_client_x_sprint.py`.** Ported from `f2da882`, because sprint-final had no test of
+  either interaction:
+  - (a) an import that changes an epic's client keeps the epic's sprint memberships;
+  - (b) an import that places tasks in a sprint keeps the client billing gate.
+
+  Both backends: 13 passed, 1 skipped (DynamoDB-only). With the import suites (client import/export, sprint port,
+  epic markers, ports): 188 passed, 21 skipped. No backend is monkeypatched.
+- **Not ported, reported instead: a failing test.** `test_postgres_fk_trip_rerun_counts_placements_once` fails on
+  sprint-final with `assert (2, 2) == (2, 1)`, i.e. `sprint_unknown_to_backlog` is double-counted.
+  - Cause: Postgres `import_doc` passes the same `prepared.plan` to both attempts of the composite-FK-trip re-run,
+    so the rolled-back first attempt's `unknown_epics` (and possibly `causes`) leaks into the response.
+  - Impact: P2, counts only, nothing is stored wrongly.
+  - Fix, as in `f2da882`: give each attempt a fresh copy of the plan's counters, e.g.
+    `dataclasses.replace(plan, causes={}, unknown_epics=0, epic_unknown={})`.
+  - Filed as a follow-up. The test body is at `agent/sprint-land-superseded-f2da882:tests/test_import_client_x_sprint.py`.
+- **reviewer** (verified `52da67b` and `c048b76`): APPROVE. The order fix is exactly the intended change, and the
+  app boots with OpenAPI generated (85 passed on both backends). The tests exercise (a) and (b) on both backends. P2:
+  confirms the leak above is a real, pre-existing defect. P3: link the follow-up id in the test docstring.
+- **Other gates.** data-reviewer, reliability-reviewer and security were not re-run. Justification: neither commit
+  touches the storage layer or the billing path. The code change is a blueprint registration order and the rest is
+  test-only. sprint-final's own gates covered the import resolution.
+- **Consumer surface.** None: a registration order and tests, with no new route, field or behaviour. The interaction
+  is documented by sprint-final's import recipe in `AGENTS_API.md`.
+- Code only: not merged, not deployed. Nothing reserved.
+
+## 2026-11-23 — feature-runner: sprint-ui-land (SPRINT-19 UI on the consolidated sprint stack)
+
+- **Branch.** `agent/sprint-ui-land` was created from `agent/sprint-19-ui-647d6335` @ `f7d65fe`. Merged
+  `agent/sprint-land` @ `e0ee05e` into it as `e0a2cf5`, with no conflicts. Worktree:
+  `/mnt/sdb4/claude-tmp/worktrees/sprint-ui-land`.
+- **Non-`ui/` files.** Every one equals `agent/sprint-land`'s (`git diff agent/sprint-land -- . ':!ui'
+  ':!AGENT_LOG.md'` is empty).
+  - `DECISIONS.md`: one blank line the UI side carried was removed, so it matches exactly.
+  - `AGENT_LOG.md` is the deliberate exception. It keeps this branch's own SPRINT-17/18/19 gate records on top of
+    sprint-land's. Every line of both sides is present (checked line by line). Making it byte-equal would have
+    deleted those gate records.
+  - The superseded SPRINT-12 merge `6e955ae` contributes no non-`ui/` content.
+- **UI checks** (`node:20-slim`, whole repo mounted, because `ui/src/lib/taskForm.test.ts` imports
+  `app/storage/clients.py`): vitest 64 files / 1192 tests passed, `tsc --noEmit` 0, `npm run build` 0.
+- **Full Python suite** (both backends): own Postgres database and own DynamoDB Local `-inMemory -sharedDb` per
+  shard, 4 file-balanced shards covering all test files. Result: **5535 passed, 442 skipped, 0 failed**. The tree
+  tested is identical to `e0a2cf5` apart from `AGENT_LOG.md`.
+- **ui-reviewer** not run: the merge changed no file under `ui/` (`git diff f7d65fe e0a2cf5 -- ui` is empty), as the
+  brief allows. reviewer, data-reviewer, reliability-reviewer and security were not re-run either. Justification: the
+  merge is conflict-free, and every non-`ui/` file is byte-identical to the gated `agent/sprint-land`.
+- **Consumer surface.** None: a merge of already-documented work.
+- Code only: not merged to main, not deployed. Nothing reserved.

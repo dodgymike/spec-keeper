@@ -151,6 +151,14 @@ describe("rebaseDraft", () => {
     // The untouched description is not sent back as its old value.
     expect(buildPatch(fresh, out)).toEqual({ title: "Mine", priority: "P0" });
   });
+
+  it("after a 412 keeps the user's sprint edit, and never resends the other writer's sprint (reviewer P2-4)", () => {
+    const mine = rebaseDraft({ ...draftFromTask({ ...base, sprint: "S1" } as Task), sprint: "S2" }, { ...base, sprint: "S1" } as Task, { ...base, sprint: "S3", version: 5 } as Task);
+    expect(mine.sprint).toBe("S2");
+    const theirs = rebaseDraft({ ...draftFromTask({ ...base, sprint: "S1" } as Task), title: "Mine" }, { ...base, sprint: "S1" } as Task, { ...base, sprint: "S3", version: 5 } as Task);
+    expect(theirs.sprint).toBe("S3");
+    expect(buildPatch({ ...base, sprint: "S3", version: 5 } as Task, theirs)).toEqual({ title: "Mine" });
+  });
 });
 
 describe("knownOwners", () => {

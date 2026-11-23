@@ -48,6 +48,7 @@ parameterised SQL rule.
 """
 from __future__ import annotations
 
+import hashlib
 import uuid
 from datetime import datetime, timezone
 
@@ -276,6 +277,115 @@ def sprint_prefix() -> str:
 def sprint_active_sk() -> str:
     """The project's active-sprint guard item (H-S4)."""
     return "SPACTIVE"
+
+
+# Sprint membership (SPRINT-5; SPRINTS_DEEPDIVE.md §4.4/§4.5, L6, L8). Both live
+# in the BASE table under ``P#<slug>``, outside the ``TASK#`` collection (so a
+# task delete must remove the pointer explicitly, L6), and are read with
+# ConsistentRead (L8: a GSI would make DynamoDB counts stale where Postgres's
+# are fresh).
+#
+# * Pointer (current membership): ``SPITEM#<sprint_key>#<T|E>#<pubid>``, keys
+#   and ``joined_at`` only. "Items in sprint S" is ``begins_with
+#   sprint_item_prefix(S)`` -- the TRAILING ``#`` is load-bearing, so sprint
+#   ``S1`` never matches ``S10``'s pointers.
+# * History (closed intervals, append-only, Put with attribute_not_exists only):
+#   ``SPHIST#<T|E>#<pubid>#<interval_ts(joined_at)>#<uid>``; an entity's history
+#   is ``begins_with sprint_hist_prefix(...)`` (trailing ``#`` again). A sprint's
+#   past members are GSI1 ``P#<slug>#SPHIST#<sprint_key>`` /
+#   ``<interval_ts(left_at)>#<T|E>#<pubid>`` (eventually consistent: a history
+#   view only, never an input to a guarantee or a count).
+#
+# Sprint keys are validated by ``milestones.KEY_RE`` (no ``#``) and entity ids
+# must be canonical uuids, so no segment can forge another. ``SPITEM#`` and
+# ``SPHIST#`` share no prefix with each other, with ``SPRINT#``/``SPACTIVE``
+# (third/second character differs) or with any other SK family here.
+def _entity_code(entity_type: str) -> str:
+    from .sprint_membership import ENTITY_CODE
+    return ENTITY_CODE[entity_type]
+
+
+def sprint_item_prefix(sprint_key: str, entity_type: str | None = None) -> str:
+    """begins_with prefix: every pointer of one sprint, or of one entity type
+    in it. Always ends in ``#``."""
+    from .milestones import require_key
+    base = f"SPITEM#{require_key(sprint_key)}#"
+    return base if entity_type is None else f"{base}{_entity_code(entity_type)}#"
+
+
+def sprint_item_sk(sprint_key: str, entity_type: str, pubid: str) -> str:
+    return f"{sprint_item_prefix(sprint_key, entity_type)}{_require_uuid(pubid)}"
+
+
+# Epic task markers (a0611675): ONE item per task that has an epic,
+# ``PK=P#<slug>``, ``SK=EPTASK#<epic hash>#<o|c>#<task_pubid>`` (``o`` = the task
+# is not terminal, ``c`` = it is). "Does epic E have open work" is then ONE
+# ``Limit 1`` strong ``Query begins_with EPTASK#<hash(E)>#`` read in descending
+# order (``o`` sorts after ``c``): constant cost, never a read of the project's
+# task subtree. The epic key is free text of any length, so its segment is the
+# fixed-width SHA-256 hex of its UTF-8 bytes (data-reviewer/reliability P1: an
+# escaped key could push the SK past DynamoDB's 1024-byte limit where
+# ``EPIC#<key>`` still fits). 64 hex characters hold no ``#``, so one epic's
+# prefix can never match another's; the marker item keeps the key itself in its
+# ``epic_key`` attribute. The task pubid comes LAST, after a fixed-width state
+# segment, so a legacy pubid holding ``#`` cannot forge a prefix either.
+# ``EPTASK#`` shares no prefix with any other SK family here (``EPIC#`` differs
+# at the third character).
+EPIC_TASK_OPEN = "o"
+EPIC_TASK_CLOSED = "c"
+
+
+def _epic_segment(epic_key: str) -> str:
+    return hashlib.sha256(str(epic_key).encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def epic_task_family() -> str:
+    """begins_with prefix of every epic task marker of a project."""
+    return "EPTASK#"
+
+
+def epic_task_prefix(epic_key: str, state: str | None = None) -> str:
+    """begins_with prefix: every marker of one epic, or of one state of it.
+    Always ends in ``#``."""
+    if not epic_key:
+        raise ValueError("epic task marker needs an epic key")
+    base = f"EPTASK#{_epic_segment(epic_key)}#"
+    if state is None:
+        return base
+    if state not in (EPIC_TASK_OPEN, EPIC_TASK_CLOSED):
+        raise ValueError("epic task marker state must be 'o' or 'c'")
+    return f"{base}{state}#"
+
+
+def epic_task_sk(epic_key: str, state: str, task_pubid: str) -> str:
+    if not task_pubid:
+        raise ValueError("epic task marker needs a task pubid")
+    return f"{epic_task_prefix(epic_key, state)}{task_pubid}"
+
+
+def epic_task_state(sk: str, epic_key: str) -> str:
+    """The ``o``/``c`` segment of a marker SK of ``epic_key``."""
+    return sk[len(epic_task_prefix(epic_key))]
+
+
+def sprint_hist_prefix(entity_type: str, pubid: str) -> str:
+    """begins_with prefix returning ONE entity's closed sprint intervals."""
+    return f"SPHIST#{_entity_code(entity_type)}#{_require_uuid(pubid)}#"
+
+
+def sprint_hist_sk(entity_type: str, pubid: str, joined_at: datetime, uid: str) -> str:
+    if not uid or "#" in uid:
+        raise ValueError("sprint history uid must be non-empty and contain no '#'")
+    return f"{sprint_hist_prefix(entity_type, pubid)}{interval_ts(joined_at)}#{uid}"
+
+
+def gsi1_sprint_hist_pk(slug: str, sprint_key: str) -> str:
+    from .milestones import require_key
+    return f"P#{slug}#SPHIST#{require_key(sprint_key)}"
+
+
+def gsi1_sprint_hist_sk(left_at: datetime, entity_type: str, pubid: str) -> str:
+    return f"{interval_ts(left_at)}#{_entity_code(entity_type)}#{_require_uuid(pubid)}"
 
 
 # Status intervals (STATUSLOG-1; BOARDS_DEEPDIVE.md §4). One CLOSED interval per

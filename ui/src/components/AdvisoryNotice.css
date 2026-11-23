@@ -1,0 +1,44 @@
+/* SPRINT-17: a server advisory on a successful write. Informational, not an error: accent, not red. No inline styles (CSP). */
+.advisory-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--space-1) var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border-left: 3px solid var(--color-accent);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-sunken);
+  color: var(--color-text);
+  font-size: var(--font-size-sm);
+  min-width: 0;
+  margin-block: var(--space-2) var(--space-3);
+}
+
+.advisory-notice__heading {
+  flex: 1 0 100%;
+  font-weight: 600;
+}
+
+.advisory-notice__list {
+  flex: 1 1 16rem;
+  margin: 0;
+  padding-left: var(--space-4);
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.advisory-notice__dismiss {
+  min-height: 2.75rem;
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-raised);
+  color: var(--color-text);
+  font: inherit;
+  cursor: pointer;
+}
+
+.advisory-notice__dismiss:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
