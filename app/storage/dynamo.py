@@ -849,8 +849,8 @@ class DynamoBackend:
                 raise NotFound(f"Project '{pk[len(_PROJECT_PK_PREFIX):]}' not found.")
 
     # ----- projects ---------------------------------------------------- #
-    def _project_item(self, slug: str):
-        item = self._get(K.pk(slug), K.project_sk())
+    def _project_item(self, slug: str, *, consistent: bool = False):
+        item = self._get(K.pk(slug), K.project_sk(), consistent=consistent)
         if item is None:
             raise NotFound(f"Project '{slug}' not found.")
         return item
@@ -878,8 +878,8 @@ class DynamoBackend:
         rows.sort(key=lambda r: r["slug"])
         return [self._project_dto(r) for r in rows]
 
-    def get_project(self, slug: str) -> ProjectDTO:
-        return self._project_dto(self._project_item(slug))
+    def get_project(self, slug: str, *, consistent: bool = False) -> ProjectDTO:
+        return self._project_dto(self._project_item(slug, consistent=consistent))
 
     def create_project(self, data: dict, *, creator_sub: str | None = None,
                        creator_name: str | None = None) -> ProjectDTO:
@@ -2635,8 +2635,8 @@ class DynamoBackend:
                                  updated_at=_dt(now_iso))
 
     # ----- epics ------------------------------------------------------- #
-    def _epic_item(self, slug: str, key: str):
-        item = self._get(K.pk(slug), K.epic_sk(key))
+    def _epic_item(self, slug: str, key: str, *, consistent: bool = False):
+        item = self._get(K.pk(slug), K.epic_sk(key), consistent=consistent)
         if item is None:
             raise NotFound(f"Epic '{key}' not found.")
         return item
@@ -2765,8 +2765,11 @@ class DynamoBackend:
                     f"Epic '{data['key']}' create did not commit; retry.") from exc
         raise AssertionError("unreachable")  # pragma: no cover
 
-    def get_epic(self, slug: str, key: str, *, client_scope: str | None = None) -> EpicDTO:
-        meta = self._project_item(slug)
+    def get_epic(self, slug: str, key: str, *, client_scope: str | None = None,
+                 consistent: bool = False) -> EpicDTO:
+        meta = self._project_item(slug, consistent=consistent)
+        if client_scope is None:
+            return self._epic_dto(self._epic_item(slug, key, consistent=consistent), meta)
         return self._epic_dto(self._scoped_epic_item(slug, key, meta, client_scope), meta)
 
     # ----- epics: sprint membership (SPRINT-6) -------------------------- #
@@ -5448,10 +5451,11 @@ class DynamoBackend:
                 _txn_backoff(attempt)
         return self._task_dto(item, effective=self._effective_for(slug, item))
 
-    def get_task(self, slug: str, ident: str, *, client_scope: str | None = None) -> TaskDTO:
+    def get_task(self, slug: str, ident: str, *, client_scope: str | None = None,
+                 consistent: bool = False) -> TaskDTO:
         meta = self._project_item(slug)
         if client_scope is None:
-            return self._dto_for(slug, self._get_task_base(slug, ident))
+            return self._dto_for(slug, self._get_task_base(slug, ident, consistent=consistent))
         # ACCESS-6: decide scope BEFORE hydrating notes/commits, so an
         # out-of-scope 404 does no more work than a missing one. PORTAL-2: the
         # task is read strongly and scope + since come from one read set.

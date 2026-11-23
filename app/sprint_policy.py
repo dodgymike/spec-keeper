@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import json
 import logging
+from types import SimpleNamespace
 
 from flask import current_app
 
@@ -243,13 +244,19 @@ def check_epic(slug: str, epic, *, new: bool = False, project=None) -> None:
 # DynamoDB ConditionCheck), so the item ends in an open sprint or the write
 # fails (404 unknown, 409 ``sprint_not_open``), exactly as without the policy.
 # So a 422 happens only to a request that omits or clears the sprint, or keeps
-# an item in a sprint that is closed or cancelled (re-sending the current
-# sprint is a no-op the write never refuses; §5.3's reopened task).
+# a task in a closed/cancelled sprint. Keeping it includes RE-SENDING that same
+# sprint: the write treats a re-send as a no-op and accepts it whatever the
+# sprint's state, so this check refuses it (§5.3's reopened task).
 #
-# This is policy, not an invariant: a PATCH reads the stored item before the
-# write, and only ``If-Match`` closes the gap to a concurrent write. Only the
-# four create/PATCH routes call in; lifecycle routes (claim, renew, release,
-# complete, ``/status``), imports and ``copy_backend`` never do (§7.3).
+# Every read here is STRONG on DynamoDB (``consistent=True``; Postgres is
+# always current), so both backends decide from the same facts. This is
+# policy, not an invariant: a PATCH decides from the item read before the
+# write, and only ``If-Match`` (checked here against that same read, then by
+# the write) closes the gap to a concurrent write. Without ``If-Match``, a
+# write racing a sprint close can still land unscheduled; the next PATCH of
+# that item is refused. Only the four create/PATCH routes call in; lifecycle
+# routes (claim, renew, release, complete, ``/status``), imports and
+# ``copy_backend`` never do (§7.3).
 # --------------------------------------------------------------------------- #
 REQUIRED = "sprint_required"
 _TASK_REQUIRED = ("This project requires a sprint on every open task. Send \"sprint\": "
@@ -272,9 +279,10 @@ def sprint_required(message: str):
 
 
 def _enforced_project(slug: str):
-    """``(project, enforced?)`` from the one project read of the request
+    """``(project, enforced?)`` from the one project read of the request: a
+    STRONG read on DynamoDB, so a write right after a policy switch sees it
     (404 for an unknown project, as the write would)."""
-    project = current_app.storage.get_project(slug)
+    project = current_app.storage.get_project(slug, consistent=True)
     return project, effective_policy(project) == ENFORCED
 
 
@@ -283,40 +291,54 @@ def _terminal(status) -> bool:
 
 
 def enforce_task_create(slug: str, data: dict):
-    """Before ``POST /tasks``. Returns the project read."""
+    """Before ``POST /tasks``. A named sprint is joined atomically by the
+    write or the write fails, so only an absent/null one is decided here.
+    Returns the project read."""
     project, enforced = _enforced_project(slug)
     if not enforced or _terminal(data.get("status") or "todo"):
         return project
     if data.get("sprint") is None:
         raise sprint_required(_TASK_REQUIRED)
-    return project  # a named sprint: the write joins it atomically, or fails
+    return project
 
 
-def enforce_task_patch(slug: str, ident: str, patch: dict):
-    """Before ``PATCH /tasks/{id}``: the task as it would be after the patch.
-    Returns the project read."""
+def _resends_current(slug: str, ref: str, current) -> bool:
+    """``ref`` names the sprint the task is already in (by key or public_id):
+    the write treats that as a no-op and never refuses it, whatever the
+    sprint's state, so the task stays where it is."""
+    if not current or ref == _BACKLOG:
+        return ref == current
+    return ref == current or current_app.storage.get_sprint(slug, ref).key == current
+
+
+def enforce_task_patch(slug: str, ident: str, patch: dict, expected_version=None):
+    """Before ``PATCH /tasks/{id}``: the shared rule (``task_lacks_sprint``,
+    strict) applied to the task as it would be after the patch, decided from
+    a STRONG read. A stale ``If-Match`` is the write's 412, raised here first
+    so the decision is never made on a version the caller did not send (and
+    412 keeps its precedence over 422). Returns the project read."""
     project, enforced = _enforced_project(slug)
     if not enforced:
         return project
-    task = current_app.storage.get_task(slug, ident)  # 404, as the write would
-    if _terminal(patch["status"] if "status" in patch else task.status):
-        return project
+    task = current_app.storage.get_task(slug, ident, consistent=True)  # 404 as the write
+    if expected_version is not None and str(task.version) != str(expected_version):
+        from .storage.errors import VersionConflict
+        raise VersionConflict(f"Version conflict: task is at v{task.version}, you sent "
+                              f"If-Match {expected_version!r}. Re-read and retry.")
     current = getattr(task, "sprint_key", None)
-    if "sprint" in patch:
-        ref = patch["sprint"]
-        if ref is None:
-            raise sprint_required(_TASK_REQUIRED)
-        if not current or ref == _BACKLOG or sprint_is_open(slug, current, strict=True):
-            return project
-        # The task sits in a closed/cancelled sprint. A move elsewhere is the
-        # write's to judge; re-sending that same sprint (by key or public_id)
-        # is a no-op the write would accept, leaving it there.
-        if ref != current and current_app.storage.get_sprint(slug, ref).key != current:
-            return project
+    if "sprint" not in patch:
+        sprint = current
+    elif patch["sprint"] is None:
+        sprint = None
+    elif _resends_current(slug, patch["sprint"], current):
+        sprint = current
+    else:
+        return project  # a move: the write joins atomically, or fails (404/409)
+    after = SimpleNamespace(status=patch["status"] if "status" in patch else task.status,
+                            sprint_key=sprint)
+    if task_lacks_sprint(slug, after, strict=True):
         raise sprint_required(_TASK_REQUIRED)
-    if sprint_is_open(slug, current, strict=True):
-        return project
-    raise sprint_required(_TASK_REQUIRED)
+    return project
 
 
 def enforce_epic_create(slug: str, data: dict):
@@ -330,17 +352,14 @@ def enforce_epic_create(slug: str, data: dict):
 
 
 def enforce_epic_patch(slug: str, key: str):
-    """Before ``PATCH /epics/{key}`` (which cannot change ``sprints``): refused
-    when the epic is open and in no open sprint. ``EpicStateUnknown`` (the
-    capped fallback read could not decide) propagates: a 503, never an allow.
-    Returns the project read."""
+    """Before ``PATCH /epics/{key}`` (which cannot change ``sprints``): the
+    shared rule (``epic_lacks_sprint``, strict) on the stored epic, read
+    strongly. ``EpicStateUnknown`` (the capped fallback read could not decide)
+    propagates: a 503, never an allow. Returns the project read."""
     project, enforced = _enforced_project(slug)
     if not enforced:
         return project
-    epic = current_app.storage.get_epic(slug, key)  # 404, as the write would
-    if has_open_sprint(slug, epic.sprints, strict=True):
-        return project
-    if missing_sprint(terminal=False, has_open_sprint=False,
-                      epic_state=epic_state(slug, epic.key)):
+    epic = current_app.storage.get_epic(slug, key, consistent=True)  # 404 as the write
+    if epic_lacks_sprint(slug, epic, strict=True):
         raise sprint_required(_EPIC_PATCH_REQUIRED)
     return project

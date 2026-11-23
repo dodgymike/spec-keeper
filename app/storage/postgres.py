@@ -642,7 +642,8 @@ class PostgresBackend:
         cmap = _client_pubids(p.client_id for p in rows)
         return [_project_dto(p, cmap) for p in rows]
 
-    def get_project(self, slug: str) -> ProjectDTO:
+    def get_project(self, slug: str, *, consistent: bool = False) -> ProjectDTO:
+        # ``consistent``: DynamoDB's strong read; a Postgres read is always current.
         return _project_dto(self._project(slug))
 
     def create_project(self, data: dict, *, creator_sub: str | None = None,
@@ -1520,8 +1521,9 @@ class PostgresBackend:
             db.session.commit()
         return dto
 
-    def get_epic(self, slug: str, key: str, *, client_scope: str | None = None) -> EpicDTO:
-        project = self._project(slug)
+    def get_epic(self, slug: str, key: str, *, client_scope: str | None = None,
+                 consistent: bool = False) -> EpicDTO:
+        project = self._project(slug)  # ``consistent``: always, on Postgres
         return _epic_dto(self._scoped_epic(project, key, client_scope))
 
     # ----- epics: sprint membership (SPRINT-6) -------------------------- #
@@ -2199,8 +2201,9 @@ class PostgresBackend:
             db.session.commit()
         return dto
 
-    def get_task(self, slug: str, ident: str, *, client_scope: str | None = None) -> TaskDTO:
-        project = self._project(slug)
+    def get_task(self, slug: str, ident: str, *, client_scope: str | None = None,
+                 consistent: bool = False) -> TaskDTO:
+        project = self._project(slug)  # ``consistent``: always, on Postgres
         task = self._task(project.id, ident)
         if client_scope is None:
             return _task_dto(task)

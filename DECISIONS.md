@@ -6247,3 +6247,18 @@ project. Existing settings migrate so nothing visible changes.
 - **Rejected.** Calling `set_client_portal_settings`: it writes a `client` audit entry under a verified actor sub,
   which the copy does not have, and the source's own audit entries are already copied verbatim; and it is not
   fill-only, so it would overwrite a destination opt-in.
+- **Gate round 2 (data-reviewer P1-A/P1-B, architecture-reviewer P1-1, reliability P3-1):** every enforced pre-write
+  read is STRONG on DynamoDB: `get_project`/`get_task`/`get_epic` gained `consistent: bool = False` on both adapters
+  (Postgres is always current and ignores it), and `enforce_*` pass `consistent=True`. Without it, a stale read could
+  skip `enforced` right after the switch, or refuse the re-send the 422 message itself prescribes (add the epic to a
+  sprint, then re-send). A stale `If-Match` on an enforced task PATCH is now the 412 raised from that same read, before
+  the 422, so the decision is never made on a version the caller did not send, and 412 keeps its precedence.
+  `enforce_task_patch`/`enforce_epic_patch` call the shared `task_lacks_sprint`/`epic_lacks_sprint` on the item as
+  it would be after the write (architecture P2-1/P2-2).
+- **Declined in round 2, with reasons:** (a) a post-write "enforced race" log line (architecture P2-3): it would put a
+  post-write read and the advisory's broad `except` back next to the enforced path, and an item that slipped through
+  is already counted live by the SPRINT-13 `unscheduled_open_count` and refused on its next PATCH. (b) A minimal task
+  read instead of `get_task` (data P2-1): `task_sprint_state` takes a public_id only, and a PATCH may name the key;
+  the cost applies only under the opt-in `enforced` policy. (c) One `list_sprints` instead of a read per epic sprint
+  (data P2-2): `has_open_sprint` short-circuits on the first open sprint and is shared with the advisory; changing
+  it is a separate performance task.

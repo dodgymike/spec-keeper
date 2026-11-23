@@ -11,6 +11,7 @@ from __future__ import annotations
 import pytest
 
 from app.storage.epic_markers import EpicStateUnknown
+from app.storage.errors import BackendUnavailable
 from tests.test_sprint_policy import _call, _plan  # noqa: F401
 
 SLUG = "demo"
@@ -92,6 +93,7 @@ class _Proxy:
 
     def __init__(self, be, raises=None):
         self._be, self._raises, self.calls = be, raises or {}, {}
+        self.kwargs = {}  # name -> [kwargs of each call]
 
     def __getattr__(self, name):
         attr = getattr(self._be, name)
@@ -100,6 +102,7 @@ class _Proxy:
 
         def call(*a, **kw):
             self.calls[name] = self.calls.get(name, 0) + 1
+            self.kwargs.setdefault(name, []).append(kw)
             if name in self._raises:
                 raise self._raises[name]
             return attr(*a, **kw)
@@ -259,6 +262,15 @@ def test_named_closed_sprint_on_create_is_the_writes_409(app, enforced):
     assert _task_count(enforced) == 0
 
 
+def test_epic_create_naming_closed_sprint_is_the_writes_409(app, enforced):
+    _close(app, "S1")
+    before = len(enforced.get(EPICS).get_json())
+    r = enforced.post(EPICS, json={"key": "E-C", "title": "e", "sprints": ["S1"]})
+    assert r.status_code == 409, r.get_json()
+    assert r.get_json()["code"] == "sprint_not_open"
+    assert len(enforced.get(EPICS).get_json()) == before
+
+
 def test_unknown_sprint_on_create_is_404(enforced):
     r = enforced.post(TASKS, json={"title": "t", "key": "T-1", "sprint": "NOPE"})
     assert r.status_code == 404, r.get_json()
@@ -290,7 +302,7 @@ def test_import_exempt(enforced):
     doc = enforced.get(f"{API}/export?format=json").get_json()
     doc["tasks"] = [{"title": "imported", "status": "todo", "key": "T-IMP"}]
     r = enforced.post(f"{API}/import", json=doc)
-    assert r.status_code in (200, 201, 207), r.get_json()
+    assert r.status_code in (200, 201), r.get_json()   # never a partial 207
     assert enforced.get(f"{TASKS}/T-IMP").status_code == 200
 
 
@@ -318,6 +330,73 @@ def test_epic_state_unknown_is_swallowed_under_advisory(app, client, project, pr
     assert "advisories" not in r.get_json() and HEADER not in r.headers
     app.storage = app.storage._be
     assert client.get(f"{EPICS}/E-1").get_json()["title"] == "new"
+
+
+# --------------------------------------------------------------------------- #
+# gate round 1: 412 before 422, 503 fail-closed, strong reads, epic recipe
+# --------------------------------------------------------------------------- #
+def _stale_task(client, key="T-1"):
+    """A task in S1 at v2 (so ``"v1"`` is stale) -> (current version int)."""
+    _task(client, key, sprint="S1")
+    assert client.patch(f"{TASKS}/{key}", json={"title": "bumped"}).status_code == 200
+    v = _get(client, key)["version"]
+    assert v >= 2
+    return v
+
+
+def test_stale_if_match_is_412_before_sprint_required(enforced):
+    v = _stale_task(enforced)
+    r = enforced.patch(f"{TASKS}/T-1", json={"sprint": None},
+                       headers={"If-Match": f'"v{v - 1}"'})
+    assert r.status_code == 412, (r.status_code, r.get_json())
+    after = _get(enforced, "T-1")
+    assert (after["sprint"], after["version"]) == ("S1", v)
+
+
+def test_current_if_match_with_sprint_required_case_is_422(enforced):
+    v = _stale_task(enforced)
+    r = enforced.patch(f"{TASKS}/T-1", json={"sprint": None},
+                       headers={"If-Match": f'"v{v}"'})
+    _required(r)
+    after = _get(enforced, "T-1")
+    assert (after["sprint"], after["version"]) == ("S1", v)
+
+
+def test_sprint_read_unavailable_is_503_and_nothing_written(app, enforced, proxy):
+    t = _task(enforced, "T-1", sprint="S1")
+    proxy(get_sprint=BackendUnavailable("secret-host boom"))
+    r = enforced.patch(f"{TASKS}/T-1", json={"title": "changed"})
+    assert r.status_code == 503, (r.status_code, r.get_json())
+    body = r.get_json()
+    assert body["message"] == "Backend temporarily unavailable."
+    assert "secret-host" not in r.get_data(as_text=True)
+    app.storage = app.storage._be  # real backend again for the read
+    after = _get(enforced, "T-1")
+    assert (after["title"], after["version"]) == ("T-1", t["version"])
+
+
+def test_enforced_pre_write_reads_are_consistent(enforced, proxy):
+    _task(enforced, "T-1", sprint="S1")
+    _epic(enforced, "E-1", sprints=["S1"])
+    p = proxy()
+    assert enforced.patch(f"{TASKS}/T-1", json={"title": "x"}).status_code == 200
+    for name in ("get_project", "get_task"):
+        assert p.kwargs[name] and p.kwargs[name][0].get("consistent") is True, name
+    p.kwargs.clear()
+    assert enforced.patch(f"{EPICS}/E-1", json={"title": "x"}).status_code == 200
+    for name in ("get_project", "get_epic"):
+        assert p.kwargs[name] and p.kwargs[name][0].get("consistent") is True, name
+
+
+def test_epic_patch_refused_then_add_to_sprint_then_resend_succeeds(enforced):
+    _epic(enforced, "E-1", sprints=["S1"])
+    assert enforced.delete(f"{EPICS}/E-1/sprints/S1").status_code == 200
+    _required(enforced.patch(f"{EPICS}/E-1", json={"title": "new"}))
+    r = enforced.post(f"{EPICS}/E-1/sprints", json={"sprint": "backlog"})
+    assert r.status_code in (200, 201), r.get_json()
+    r = enforced.patch(f"{EPICS}/E-1", json={"title": "new"})
+    assert r.status_code == 200, r.get_json()
+    assert r.get_json()["title"] == "new"
 
 
 # --------------------------------------------------------------------------- #

@@ -258,10 +258,9 @@ class TaskItem(MethodView):
         guard["client_change_allowed"] = client_change_allowed(
             slug, data, ("client_id", "epic_key"))
         # SPRINT-14: under ``enforced``, refused (422) before anything is written.
-        project = sprint_policy.enforce_task_patch(slug, ident, patch)
-        task = current_app.storage.update_task(
-            slug, ident, patch, expected_version_from_request(), **guard
-        )
+        expected = expected_version_from_request()
+        project = sprint_policy.enforce_task_patch(slug, ident, patch, expected)
+        task = current_app.storage.update_task(slug, ident, patch, expected, **guard)
         sprint_policy.check_task(slug, task, project=project)  # SPRINT-12: after the commit
         return task, 200, etag_headers(task)
 

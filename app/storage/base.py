@@ -305,7 +305,11 @@ class StorageBackend(Protocol):
 
     # --- projects -------------------------------------------------------
     def list_projects(self) -> list[ProjectDTO]: ...
-    def get_project(self, slug: str) -> ProjectDTO: ...                       # NotFound
+    # ``consistent`` (get_project/get_epic/get_task, unscoped): a STRONG read on
+    # DynamoDB (base-table GetItem; a task key's GSI3 hop stays eventual, as in
+    # every mutator); Postgres is always current. Used by the SPRINT-14
+    # enforced-policy pre-write check, where a stale read would refuse a write.
+    def get_project(self, slug: str, *, consistent: bool = False) -> ProjectDTO: ...  # NotFound
     def create_project(self, data: dict, *, creator_sub: str | None = None,
                        creator_name: str | None = None) -> ProjectDTO: ...     # Conflict; creator->admin member (atomic)
     def update_project(self, slug: str, patch: dict, *,
@@ -685,8 +689,8 @@ class StorageBackend(Protocol):
                    client_scope: str | None = None) -> list[EpicDTO]: ...
     def create_epic(self, slug: str, data: dict, *,
                     client_change_allowed: bool = True) -> EpicDTO: ...      # Conflict; NotPermitted
-    def get_epic(self, slug: str, key: str, *,
-                 client_scope: str | None = None) -> EpicDTO: ...            # NotFound
+    def get_epic(self, slug: str, key: str, *, client_scope: str | None = None,
+                 consistent: bool = False) -> EpicDTO: ...                   # NotFound
     def update_epic(self, slug: str, key: str, patch: dict, *,
                     client_change_allowed: bool = True) -> EpicDTO: ...      # NotFound; NotPermitted
     def list_epic_notes(self, slug: str, key: str, *,
@@ -733,8 +737,8 @@ class StorageBackend(Protocol):
     populated. Identical contract on both backends."""
     def create_task(self, slug: str, data: dict, *,
                     client_change_allowed: bool = True) -> TaskDTO: ...      # Conflict/NotFound; NotPermitted
-    def get_task(self, slug: str, ident: str, *,
-                 client_scope: str | None = None) -> TaskDTO: ...            # NotFound
+    def get_task(self, slug: str, ident: str, *, client_scope: str | None = None,
+                 consistent: bool = False) -> TaskDTO: ...                   # NotFound
     # 1db68968 / 5d0a60ff: with ``require_owner`` the write is refused with
     # LeaseNotHeld (409 ``lease_not_held``) when ``task_held_by_other`` is true
     # of the task as read (under the row lock / version-conditioned read), after
