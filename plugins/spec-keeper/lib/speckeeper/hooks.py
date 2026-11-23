@@ -5,7 +5,8 @@ Hard rules (CC_PLUGIN_DEEPDIVE §4.5); each one has a test in tests/plugin/test_
 * **H-1, always exit 0.** No config, no credentials, bad stdin, an exception, or the deadline: all exit 0. Trouble
   goes to the local log, never to the exit code. The ONE planned exception is the PreToolUse credential guard
   (CCPLUGIN-6): a deny exits 2 with its reason on stderr, as agent-bus ``store-guard.sh`` does. A parse error in
-  the guard still exits 0.
+  the guard still exits 0. The guard runs in every project, opted in or not (2cf2a6f2); every other handler runs
+  only in an opted-in project (H-P9).
 * **H-2, never write to stdout.** stdout and stderr are pointed at /dev/null before anything else runs, because
   hook stdout becomes model context.
 * **H-3, never read a TTY.** stdin is read only if it is not a terminal, with a size cap and a short wait.
@@ -270,31 +271,44 @@ def _plugin_data_path() -> str:
 
 def guard_reason(payload: dict, deadline: float = DEADLINE_SECONDS) -> str | None:
     """PreToolUse credential guard (CCPLUGIN-6): the reason to deny, or None to allow. Runs under the same watchdog
-    as ``run``; a deadline, an exception or a project that is not opted in all allow. Never raises."""
+    as ``run``; a deadline or an exception allows. Never raises.
+
+    It runs in EVERY project, opted in or not (human decision 2026-11-22, task 2cf2a6f2): a user-scope install is
+    present in every repository, and a hostile one is exactly the repository that will not opt in. It reads no
+    project config, so a repository cannot switch it off by omitting or breaking ``.claude/speckeeper.json``. Every
+    other hook stays opt-in (H-P9). It imports only ``guard`` and ``paths`` (``os``/``pwd``): never ``auth``,
+    ``config`` or the network stack, so the per-call cost stays inside the ~25 ms budget."""
     def _alarm(signum, frame):
         raise _Deadline()
 
     old = signal.signal(signal.SIGALRM, _alarm)
     signal.setitimer(signal.ITIMER_REAL, max(0.01, deadline))
     try:
-        from speckeeper.config import load_config
-        if load_config(os.environ.get("CLAUDE_PROJECT_DIR"),
-                       payload.get("cwd") if isinstance(payload.get("cwd"), str) else None) is None:
-            return None  # not opted in: nothing else is imported, so the call costs no network-stack import
         from speckeeper import guard, paths
-        found: list[str] = []
-        # Each source on its own: one that cannot be resolved drops only its own path, never the whole guard, and
-        # nothing here creates a file or directory (reliability gate, CCPLUGIN-6).
-        for source in (lambda: guard.guarded_paths(paths.token_dir_path(), "", ""),
-                       lambda: guard.guarded_paths(_plugin_data_path(), "", ""),
-                       lambda: guard.guarded_paths("", paths.default_credentials_file(), ""),
-                       lambda: guard.guarded_paths("", paths.trusted_credentials_file(), ""),
-                       lambda: guard.guarded_paths("", "", paths.default_approvals_file())):
-            try:
-                found += source()
-            except Exception:  # noqa: BLE001
-                continue
-        return guard.check(payload, found)
+
+        def _collect(sources) -> list[str]:
+            # Each source on its own: one that cannot be resolved drops only its own path, never the whole guard, and
+            # nothing here creates a file or directory (reliability gate, CCPLUGIN-6).
+            out: list[str] = []
+            for source in sources:
+                try:
+                    out += source()
+                except Exception:  # noqa: BLE001
+                    continue
+            return out
+
+        # The password-database paths FIRST, and checked on their own, before any path a repository can steer through
+        # the environment is resolved: a hung mount behind SPECKEEPER_CREDENTIALS_FILE / CLAUDE_PLUGIN_DATA can then
+        # only time out the env-derived half, never let a call naming the real token cache through (perf gate).
+        trusted = _collect((lambda: guard.guarded_paths(paths.token_dir_path(), "", ""),
+                            lambda: guard.guarded_paths("", paths.trusted_credentials_file(), ""),
+                            lambda: guard.guarded_paths("", "", paths.default_approvals_file())))
+        reason = guard.check(payload, trusted)
+        if reason:
+            return reason
+        return guard.check(payload, trusted + _collect((
+            lambda: guard.guarded_paths(_plugin_data_path(), "", ""),
+            lambda: guard.guarded_paths("", paths.default_credentials_file(), ""))))
     except BaseException:  # noqa: BLE001 - fail open, including the watchdog
         return None
     finally:

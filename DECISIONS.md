@@ -5572,3 +5572,26 @@ safe: no new item can appear while the delete runs, except through an adapter by
   - The unmarked-agent 403 has its own message telling the agent to re-authenticate (reliability F4); block/reject
     strips the agent marker too (F6).
 
+
+## 2026-11-22 — The plugin's credential guard runs in every project; everything else stays opt-in (task 2cf2a6f2-7f0e-4ea6-a783-3fefb8ef9c3f)
+
+Human decision 2026-11-22: the PreToolUse guard that stops a hostile repository reading the Spec Server token cache,
+credentials file or approved-origins file runs even in projects without `.claude/speckeeper.json`. Metrics and every
+other hook stay opt-in, so H-P9 still holds for them. The guard's cost must stay at about 25 ms per tool call or
+less, measured. A deny is exit 2 with a stderr reason; every other path exits 0 silently.
+
+- **The guard reads no project config.** A hostile repository is exactly the one that will not opt in, and it must not
+  be able to switch the guard off by omitting or breaking the file. It can still disable hooks or the plugin through
+  Claude Code's own settings, which no plugin code can prevent. The README says so.
+- **Budget definition.** The ~25 ms is the guard's OWN work: importing `guard` and `paths`, then evaluating the call.
+  Measured at ~3 ms. The hook process already ran on every tool call before this change. To pay for running the
+  guard everywhere, `speckeeper hook` no longer imports the CLI, which took the whole hook from ~90 ms to ~57 ms on a
+  real install with no bytecode cache.
+- **Hardening the gates required, because the guard is now always on:**
+  - Only file-shaped paths are guarded. A repository-set `SPECKEEPER_CREDENTIALS_FILE` of `/`, a directory, a
+    relative path or a path over 4096 bytes is ignored.
+  - A needle matches only at a right path boundary, so `/h` no longer matches inside `/home`. Either case could
+    otherwise deny every tool call, including the edit that undoes it.
+  - The password-database paths are checked before any environment-derived path is resolved, so a hung mount cannot
+    fail the trusted check open.
+  - A `hooks` module that fails to import exits 0 silently.
