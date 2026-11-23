@@ -15204,3 +15204,45 @@ default credentials were used, checked against `$AWS_ACCOUNT_ID` in `.env` befor
   copy_backend sentence now lists the settings with the attachments, not the client.
 - Code only: not merged to main, not deployed. The migration number was reserved earlier (24); nothing new was
   reserved.
+
+## 2026-11-23 — feature-runner: 7e71f6fa re-chain (t21modelpriceaudit onto v24portalpp, stacked on 18b3aaaf)
+
+- **Stacked, not rebased.** `agent/telem-model-prices-post-7e71f6fa` @ `35582ee` (based on `6a78951`) was stacked on
+  task 18b3aaaf by merges, in worktree `/mnt/sdb4/claude-tmp/worktrees/dec2-prices`:
+  - `f8902b8` merges `3597d14`.
+  - `f2bbe43` merges `0e4ae9a`.
+  - A last merge brings in 18b3aaaf @ `983ad81` (AGENT_LOG only since `0e4ae9a`).
+  - The ancestry is linear: main `d1ebf3a` → `3597d14` → `0e4ae9a` → this branch.
+- **Re-chain.** `t21modelpriceaudit` revises `v24portalpp` (it was `p12sprints`). Chain: `s18 → q19 → r20 → t22 →
+  u23 → v24 → t21`, single head `t21modelpriceaudit`. Updated to match: the `Revises:` line, a new CHAIN paragraph
+  and the rollback stamps (`alembic stamp v24portalpp` / `--purge v24portalpp`).
+- **CHECK lists.** `s18clientaudit` also rewrites `ck_audit_log_entity_type`. t21 now has:
+  - `_OLD = ("rate", "time_entry", "client")`, the list at the v24 head;
+  - `_NEW = _OLD + ("model_price",)`;
+  - and `models.AUDIT_ENTITY_TYPES` matches `_NEW`.
+  - `tests/test_migrations_single_head.py` and
+    `test_the_migration_that_last_rewrites_the_entity_check_matches_the_models` pass.
+- **Conflicts in `f8902b8`**, all unions hunk by hunk:
+  - `app/models.py`: the tuple and its comment.
+  - `app/schemas.py`: the ModelPrice* and Portal* blocks both kept.
+  - `tests/test_audit_log.py`.
+  - The `tests/test_money_isolation.py` allow-list.
+  - The `AGENTS_API.md` project-delete paragraph: main's agent-runs sentence plus the branch's `model_price`
+    paragraph.
+- **Silent-revert check.** `git diff 0e4ae9a f2bbe43 --name-only` and `git diff 6a78951 35582ee --name-only` list
+  the same 18 files. Both gates diffed them per file: the content is the same apart from the intended tuple, comment
+  and re-chain edits.
+- **Tests** (own Postgres 16 `rc3-pg` 127.0.0.1:55777 per-run DB, own DynamoDB Local `rc3-ddb-8777`
+  `-inMemory -sharedDb`, `TEST_BACKENDS=postgres,dynamodb`, unsharded):
+  - Full suite on `f2bbe43`: **7845 passed, 459 skipped, 0 failed** (64:30). Since then only AGENT_LOG.md changed.
+  - Before that, the targeted slice (migrations, audit, money isolation, model prices, portal migration, copy
+    audit, sprint parity): 350 passed, 35 skipped.
+- **Gates** (on `f2bbe43`, spawned concurrently):
+  - **data-reviewer: APPROVED.** CHECK lists compose (t21 down narrows to s18 up). Both adapters validate against the
+    merged tuple. P3 (pre-existing): copy_backend copies `model_price` audit entries but never the `model_prices`
+    table.
+  - **reviewer: APPROVED. security: APPROVED** (one agent, both lenses). P3s are cosmetic (blank-line placement in
+    schemas, a `merge=union` blank line).
+- **Consumer surface.** None new. The route, its 403 and the project-delete rule are already documented in
+  `AGENTS_API.md` by the original 7e71f6fa commit. This change is a migration re-chain only.
+- Code only: not merged to main, not deployed. Migration number 21 was reserved earlier; nothing new was reserved.
