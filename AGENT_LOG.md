@@ -13464,3 +13464,65 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
   - `README.md`, the existing section "Running the tests": the line "The Claude Code plugin library tests
     (`tests/plugin/`) need no database or network".
 - **Follow-ups filed:** see the completion note on the task: a non-finite-number crash (P1, blocks CCPLUGIN-9), a stat-only no-op fast path with a whole-call deadline (P1, blocks CCPLUGIN-9), a sharding DECISION (P2), and a test-failure flag (P2).
+
+## 2026-11-23 — Final gate verdicts for the ACCESS-7 / L8 / 257ba424 / 21c38083 commits under the portal stack (feature-runner)
+
+- **Why.** The integrator refused `agent/portal-3-billing` @ `81e8a7b` because this log held only round-1 verdicts
+  for four commits under the portal stack. Those rounds showed outstanding CHANGES-REQUESTED: architecture on L8, and
+  reviewer and reliability on 257ba424. 21c38083 had no verdicts at all. Every final verdict below comes from one of
+  two places: the task note journal on the deployed server, read by spec-keeper on 2026-11-23 (read-only), or a gate
+  re-run in this session.
+- **Provenance of task-note verdicts.** Each one is a `kind=response` note whose `author` is the gate's name and whose
+  `author_label` is null. These notes predate L8, and the entry above records that a read-only gate's note is posted
+  by its caller under the gate's name. So the author names the gate, not a verified principal. The commit row on each
+  task (its `test_summary`) agrees with the notes.
+- **Required gates per commit:** reviewer, security, data-reviewer, reliability-reviewer, architecture-reviewer.
+  ui-reviewer also ran on L8, which has UI.
+
+| Commit | Gate | Final verdict | On sha | Source |
+|---|---|---|---|---|
+| ACCESS-7 `4af2fef` | reviewer | PASS (r1 PASS, P3s) | `4af2fef` | 79d91fd4 note 2026-11-21T14:07:34Z, author `reviewer` |
+| | security | PASS (r1 PASS with P2-1/P2-2; r2 "both verified fixed on both backends") | `4af2fef` | 79d91fd4 note 2026-11-21T14:07:34Z, author `security` |
+| | data-reviewer | PASS | `4af2fef` | 79d91fd4 note 2026-11-21T14:07:34Z, author `data-reviewer` |
+| | reliability-reviewer | PASS | `4af2fef` | 79d91fd4 note 2026-11-21T14:07:34Z, author `reliability-reviewer` |
+| | architecture-reviewer | PASS (r1 P1 relations display id, deferred to 21c38083 and judged safe in r2) | `4af2fef` | 79d91fd4 note 2026-11-21T14:07:34Z, author `architecture-reviewer` |
+| ACCESS-7 L8 `6600b07` | reviewer | PASS | `6600b07` | 79d91fd4 note 2026-11-21T16:30:41Z, author `reviewer` |
+| | security | PASS (P3 residuals on e00190c7) | `6600b07` | 79d91fd4 note 2026-11-21T16:30:41Z, author `security` |
+| | data-reviewer | PASS (P2 test gaps on e00190c7) | `6600b07` | 79d91fd4 note 2026-11-21T16:30:42Z, author `data-reviewer` |
+| | reliability-reviewer | PASS (F1-F3 fixed) | `6600b07` | 79d91fd4 note 2026-11-21T16:30:42Z, author `reliability-reviewer` |
+| | architecture-reviewer | r1 **CHANGES-REQUESTED** (P1 verified username is the sub uuid) -> r2 PASS, "P1 resolved and recorded", re-verified by the same gate | `6600b07` | 79d91fd4 note 2026-11-21T16:30:42Z, author `architecture-reviewer` |
+| | ui-reviewer | PASS ("both fixed with the Actor component") | `6600b07` | 79d91fd4 note 2026-11-21T16:30:42Z, author `ui-reviewer` |
+| 257ba424 `d5f6733` | reviewer | r1 **CHANGES-REQUESTED** (backstop before CORS), r2 **CHANGES-REQUESTED** (client readyz 503) -> r3 PASS, re-verified by the same gate | `d5f6733` | 257ba424 note 2026-11-21T17:17:23Z, author `reviewer` |
+| | security | PASS (r1/r2 PASS with P2s; r3 "both closed") | `d5f6733` | 257ba424 note 2026-11-21T17:17:23Z, author `security` |
+| | data-reviewer | PASS | `d5f6733` | 257ba424 note 2026-11-21T17:17:24Z, author `data-reviewer` |
+| | reliability-reviewer | r1 **CHANGES-REQUESTED** minor, r2 **CHANGES-REQUESTED** (client readyz 503) -> r3 PASS "all fixed", re-verified by the same gate | `d5f6733` | 257ba424 note 2026-11-21T17:17:24Z, author `reliability-reviewer` |
+| | architecture-reviewer | PASS (r1 P1 preconditions, r2 P2s; r3 "all closed") | `d5f6733` | 257ba424 note 2026-11-21T17:17:24Z, author `architecture-reviewer` |
+| 21c38083 `c5e595c` | reviewer | PASS ("final sha c5e595c PASS") | `c5e595c` | 21c38083 note 2026-11-21T17:46:24Z, author `reviewer` |
+| | data-reviewer | r1 **CHANGES-REQUESTED** (list_relations docstring must name task_id) -> r2 PASS, re-verified by the same gate | `c5e595c` | 21c38083 note 2026-11-21T17:46:25Z, author `data-reviewer` |
+| | security | **APPROVE** (P3 only) | `c5e595c` | **re-run in this session, 2026-11-23** (its note says PASS but names no sha) |
+| | reliability-reviewer | **APPROVE** (P3 only) | `c5e595c` | **re-run in this session, 2026-11-23** (its note says PASS but names no sha) |
+| | architecture-reviewer | **APPROVE** (P3 only) | `c5e595c` | **re-run in this session, 2026-11-23** (its note says PASS but names no sha) |
+
+- **Re-runs in this session.** Security, reliability-reviewer and architecture-reviewer were spawned concurrently.
+  Each read `c5e595c` statically in `/mnt/sdb4/claude-tmp/worktrees/portal-21c`, and all three returned `VERDICT:
+  APPROVE on c5e595c` with no P0, P1 or P2. All three pointed out that the parent of `c5e595c` is `cc5dc79`, a merge
+  of main@dacaa52, not `d5f6733`; `d5f6733..cc5dc79` only adds SPRINTS_DEEPDIVE.md. So they reviewed the feature
+  diff `cc5dc79..c5e595c`. Their P3s:
+  - the relations route's OpenAPI declares only the staff `RelationOut` (tasks.py:656), which belongs on the PORTAL
+    checklist;
+  - two DynamoDB GetItems per edge on the client path, and no test for a dangling relation end, both already filed
+    as `20a8f7c0`;
+  - relation ordering differs between the backends, already filed as `302e0374`.
+  Nothing new was filed and no code changed.
+- **No unresolved CHANGES-REQUESTED** remains on any of the four commits. Every CHANGES-REQUESTED in the table was
+  closed by the gate that raised it, on the sha in the table.
+- **Branch work in this session** (on `agent/portal-3-billing`):
+  - `00f6c1e` merges main@d79823a (SPRINT-4, CCPLUGIN, 45429d8a, 9e76b046), with no rebase. Two conflicts were
+    resolved by keeping both sides: in `app/__init__.py` the portal blueprint and the SPRINT-4 milestones/sprints
+    blueprints, and in the `AGENTS_API.md` groups table the portal `spec-clients` row and the 9e76b046 `spec-agents`
+    row.
+  - `6492895` cherry-picks the CCPLUGIN-3 AGENT_LOG record (`02d00ae`, which never landed), appended at the end.
+  - After the merge alembic has one head, `s18clientaudit`, checked with `ScriptDirectory.get_heads()`.
+- **Tests:** full suite on `6492895` (tree identical to the merge `00f6c1e` plus AGENT_LOG), both backends (`TEST_BACKENDS=postgres,dynamodb`; own Postgres 16 `p3v-pg` 127.0.0.1:55631 with a per-run database, own DynamoDB Local `p3v-ddb` 127.0.0.1:8441 `-inMemory -sharedDb`): **7107 passed, 390 skipped, 0 failed** (57m07s).
+- **Consumer surface:** none. This entry records gate evidence for existing commits; no route, field, parameter,
+  header, env var or flag changed.
