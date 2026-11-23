@@ -15098,3 +15098,81 @@ credentials were used, checked against `$AWS_ACCOUNT_ID` in `.env` before any mu
   three alarm targets, then the `spec-clients` gate (absent today) and `-target='aws_cognito_user_group.clients'`.
 - `scripts/backfill_client_markers.py` (human): dry run, then `--apply`, against the DynamoDB table.
 - Carried over: the `spec-agents` rollout (9e76b046), SPRINT-9, the reaper decision, and the wave 24 items.
+
+## 2026-11-23 — deploy-coordinator: production wave 27 — `main` @ `0d91937` → API Lambda, client alarms v3, `spec-clients`
+
+**Authorisation.** The user's standing instruction ("deploy whenever a batch is ready"), relayed by the orchestrator.
+Pinned to `0d9193736b320c98ff0c1e2dc6ccb3b85c3f3469`. Order per `infra/README.md` → "Client group rollout and the
+client alarms". The reaper and `aws_cognito_user_group.agents` stay excluded. `scripts/backfill_client_markers.py` is
+the human's to run; `SPRINT_POLICY_DEFAULT` was not set; Cloudflare was not touched.
+
+**What shipped (`b3082f4..0d91937`).** client-alarms-v3 (242074e3: 5 space-delimited filters + 5 alarms, replacing the
+5 partial v2 regex filters from wave 26); client-data-v2 (CLIENT-6 client fields in import/export, an import applies the
+doc's `project` header; CLIENT-7 `copy_backend` copies clients; the copy trio and the 7fda45b6 id map; an import that
+changes a client moves the hand-over marker); f85121a6 integer `hours_hundredths` on the portal billing summary.
+`git diff b3082f4..0d91937 -- ui/` is empty, so **no SPA step**. OpenAPI stays at **97** paths. No DynamoDB step.
+
+**Pre-state.** api `tDdHdLMO/sNq0UBth0KPG8BBLdOCDYjmzTUltu8PGio=` (wave 26); 6 metric filters on the API log group
+(`lock-anomalies` + 5 v2 `%regex%` client filters); no `client-*` alarms; groups admins, writers, humans, readers.
+
+**Build.** `scripts/build_lambda.sh` gave `07aHwsbzl+nf6NjgSo/9w1V10Exdx1Yz428pQKA+DUI=` (32,652,368 bytes); a second
+build into a separate `BUILD_DIR` was byte-identical (`cmp`).
+
+**Terraform.**
+- **Full plan** (`-detailed-exitcode` 2): `12 to add, 2 to change, 5 to destroy`, exactly the expected set: the app
+  `source_code_hash` (`tDdHdLMO…` → `07aHwsbz…` + cosmetic `filename`, no env change); the alarm set (5 filters + 4
+  alarms + `client_scope_bypass` to add, the 5 v2 filters to destroy); the reaper `DISABLED -> ENABLED` (excluded);
+  `clients`; `agents` (excluded).
+- **API:** `-target=aws_lambda_function.app` `0/1/0`, applied about 07:56:52Z. Read back `07aHwsbz…`, `Active`/
+  `Successful`, equal to the local zip, so **no hash reconciliation was needed**.
+- **Alarms:** the three alarm targets `10/0/5`, applied 07:57:31Z (`10 added, 0 changed, 5 destroyed`). No
+  `LimitExceeded`; no planned pattern contains `%`.
+- **Alarm verification:** `describe-metric-filters` shows **6** filters (`lock-anomalies`, `client-audit-refused`,
+  `-billing-denied`, `-confined`, `-history-unknown`, `-scope-refusals`), **0** containing `%`. **5** client alarms
+  (`confined`, `scope-bypass`, `billing-denied`, `history-unknown`, `audit-refused`), actions enabled, 1 action each.
+- **Live forgery check:** the 5 LIVE patterns (read back from `describe-metric-filters`, not the .tf) through
+  `check.py`: **5/5 PASS**, every genuine line matched (scope_refusals 8/8 including the billing lines by design), **0/28
+  forgeries** matched any filter. Security's probe (`probe.py`) on the live patterns: the genuine odd variants match
+  (G1-G5, plus the leading-space genuine-prefix line on `confined`); no `||`-precedence, CR, NBSP, quote- or
+  bracket-span forgery matches. The documented raw-stdout residual (1/2 on `audit_refused`) is unchanged.
+- **`spec-clients`:** `list-users-in-group` before the apply gave `ResourceNotFoundException` (absent: pass).
+  `-target='aws_cognito_user_group.clients'` `1/0/0`, applied 07:58:37Z (precedence 110). It has **0** members.
+  `AUTH_GROUP_CLIENT` is unset on the Lambda, so the code default `spec-clients` (`app/config.py:400`) applies, which
+  matches the group.
+- **Post-apply full plan:** `-detailed-exitcode` 2, `1 to add, 1 to change, 0 to destroy`: only `agents` and the
+  reaper (both excluded). Every wave resource is clean.
+
+**SEC-DEPLOY-SMOKE (`https://api.spec.elasticninja.com`):** `/readyz` **200**; `/openapi.json` **200**, valid JSON,
+**97** paths; `/api/v1/projects` no token **401**; with an agent token **200**. No 5xx.
+
+**Wave checks** (as `aws-infra`). Throwaway project `deploy-smoke-w27-4204`:
+- `GET /api/v1/portal/projects` with a staff token **404**, byte-identical to `/portal/<unknown>` and `/<unknown>`;
+  `/portal/projects/<throwaway>/billing` **404**, byte-identical.
+- Project, epic, task, note **201** each (note `visibility: internal`, `author_label` from the body).
+- `GET /export?format=json` **200**: `client_id` present on the project (null), the 1 epic and the 1 task, and a
+  `clients` list (empty).
+- `DELETE` **204**, `GET` **404**; a consistent `Query` on `PK=P#deploy-smoke-w27-4204` found **0** items.
+- **CloudWatch** since 07:56Z: **0** `[ERROR]`, `Traceback`, `Task timed out` and `[WARNING]` lines; `AWS/Lambda Errors`
+  0. All 5 client alarms are `OK`; the account's only ALARMs are the two unrelated `birdup-*` ones.
+- **CORS:** a preflight on `/api/v1/portal/projects` from `https://spec.elasticninja.com` returned 204 with that origin.
+- `hours_hundredths` needs a client token to reach and no client user exists, so it was not exercised live.
+
+**Rollback, if needed:** API: `update-function-code` with a wave-26 build (`tDdHdLMO…`, `main` @ `b3082f4`). Alarms:
+they publish only when their line appears and cost about $0.10/month each, so leave them in place. `spec-clients`: empty
+and grants nothing, so it is safe to leave; never add a member without the portal runbook.
+
+**Data.** No production data was written outside the API. The direct AWS calls were read-only apart from the three
+targeted applies. Plan/apply outputs containing the account id were deleted after use.
+
+**Lease.** `deploy:prod` **fence 49** (`GET /locks` was empty; wave 26's fence 48 released). Acquired 07:53:09Z, TTL
+1800; heartbeat under `setsid`. Released after this record.
+
+**Credential deviation (as in previous waves):** no `spec-server-infra` profile on this box; the ambient default
+credentials were used, checked against `$AWS_ACCOUNT_ID` in `.env` before any mutation.
+
+**Still open:**
+- `scripts/backfill_client_markers.py` (human): dry run, then `--apply`, against the DynamoDB table.
+- The 242074e3 P2/P3 follow-ups (RESIDUAL comment naming stdout and stderr plus a print/sys.std* ban test; fold
+  `probe.py` into `check.py`; a client can hold `confined` in ALARM; cross-reference the Text log format from
+  `lambda.tf`).
+- Carried over: the `spec-agents` rollout (9e76b046), SPRINT-9, the reaper decision, and the wave 24 items.
