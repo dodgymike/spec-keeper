@@ -111,6 +111,19 @@ _CLIENT_NOTES_OUT = ClientNoteOut(many=True)
 _CLIENT_RELATIONS_OUT = ClientRelationOut(many=True)  # 21c38083
 
 
+#: SPRINT-14 (§7.2): the OpenAPI text of the enforced-policy refusals.
+_SPRINT_REQUIRED = (
+    "Validation error (integer `code` 422), or SPRINT-14 `code: sprint_required` "
+    "(a STRING code, with `field: sprint`): the project's effective `sprint_policy` "
+    "is `enforced` and this write would leave an open task or epic in no open sprint "
+    "(none sent, `sprint: null`, or kept in a closed/cancelled sprint). Nothing was "
+    "written. Add a sprint (a planned or active sprint key, or `backlog`) and retry once.")
+_SPRINT_POLICY_UNAVAILABLE = (
+    "The backend is unavailable, including (SPRINT-14) when an `enforced` sprint-policy "
+    "check could not read what it needs (e.g. an epic's open state). Nothing was "
+    "written; safe to retry.")
+
+
 @blp.route("")
 class TasksCollection(MethodView):
     @blp.arguments(TaskQuery, location="query")
@@ -143,9 +156,13 @@ class TasksCollection(MethodView):
 
     @blp.arguments(TaskIn)
     @blp.response(201, TaskOut)
+    @blp.alt_response(422, description=_SPRINT_REQUIRED)
+    @blp.alt_response(503, description=_SPRINT_POLICY_UNAVAILABLE)
     def post(self, data, slug):
         """Create a task."""
         require_project_perm(slug, "write")
+        # SPRINT-14: under ``enforced``, refused (422) before anything is written.
+        project = sprint_policy.enforce_task_create(slug, data)
         # 6f8752fc: an explicit client_id, or an epic whose effective client is
         # not the project's, needs billing; storage decides from one snapshot.
         task = current_app.storage.create_task(
@@ -159,7 +176,7 @@ class TasksCollection(MethodView):
         sync_task_created(slug, task)
         task = current_app.storage.get_task(slug, task.public_id)
         # SPRINT-12: after the commit, from what was written (§7.3).
-        sprint_policy.check_task(slug, task)
+        sprint_policy.check_task(slug, task, project=project)
         return task
 
 
@@ -210,6 +227,7 @@ class TaskItem(MethodView):
 
     @blp.arguments(TaskPatch)
     @blp.response(200, TaskOut)
+    @blp.alt_response(422, description=_SPRINT_REQUIRED)
     @blp.alt_response(409, description=(
         "code=lease_not_held — the task is held by another owner than the "
         "asserted 'agent' and you are not a project admin or manager "
@@ -222,7 +240,9 @@ class TaskItem(MethodView):
         "which bump no version (39d1ef7d), or to a transient backend conflict "
         "(c5fb5e4b); or the backend rejected it outright (e.g. an item-size "
         "limit), with or without If-Match (e0d057e8). Nothing was written; "
-        "safe to retry, but a rejection can recur: bound your retries."))
+        "safe to retry, but a rejection can recur: bound your retries. Also "
+        "(both backends, SPRINT-14): an `enforced` sprint-policy check could "
+        "not read what it needs."))
     def patch(self, data, slug, ident):
         """Update task fields. Honours ``If-Match`` (412 on version conflict).
 
@@ -237,10 +257,11 @@ class TaskItem(MethodView):
         # effective client; storage refuses that (403) without billing.
         guard["client_change_allowed"] = client_change_allowed(
             slug, data, ("client_id", "epic_key"))
-        task = current_app.storage.update_task(
-            slug, ident, patch, expected_version_from_request(), **guard
-        )
-        sprint_policy.check_task(slug, task)  # SPRINT-12: after the commit
+        # SPRINT-14: under ``enforced``, refused (422) before anything is written.
+        expected = expected_version_from_request()
+        project = sprint_policy.enforce_task_patch(slug, ident, patch, expected)
+        task = current_app.storage.update_task(slug, ident, patch, expected, **guard)
+        sprint_policy.check_task(slug, task, project=project)  # SPRINT-12: after the commit
         return task, 200, etag_headers(task)
 
     @blp.response(204)

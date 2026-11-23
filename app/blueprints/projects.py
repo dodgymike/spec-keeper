@@ -14,8 +14,11 @@ from ..helpers import (
     require_api_key,
     client_change_allowed,
     require_project_perm,
+    verified_actor,
 )
-from ..schemas import ProjectHeadsOut, ProjectIn, ProjectOut, ProjectPatch
+from ..schemas import (ProjectHeadsOut, ProjectIn, ProjectOut, ProjectPatch,
+                       SprintBackfillOut)
+from ..storage import sprint_backfill as SB
 from ..sprint_policy import POLICY_FIELDS
 
 blp = Blueprint(
@@ -101,6 +104,15 @@ class ProjectsHeads(MethodView):
         return {"heads": storage.changes_heads_for(slugs)}
 
 
+def _require_policy_perm(slug):
+    """SPRINT-12 (H-S6/§5.4): project admin or manager. Global admin, or a
+    member whose role is admin or manager (verified identity only; false in
+    API_KEYS and open modes), else project admin."""
+    require_project_perm(slug, "write")
+    if not caller_is_project_admin_or_manager(slug):
+        require_project_perm(slug, "admin")
+
+
 @blp.route("/<slug>")
 class ProjectItem(MethodView):
     @blp.response(200, ProjectOut)
@@ -111,6 +123,12 @@ class ProjectItem(MethodView):
 
     @blp.arguments(ProjectPatch)
     @blp.response(200, ProjectOut)
+    @blp.alt_response(409, description=(
+        "SPRINT-13, a switch of `sprint_policy` to `enforced` only (nothing written): "
+        "`code: sprint_backfill_required` with `unscheduled_open_count` while any open "
+        "task or epic has no open sprint (run `POST .../sprint-backfill` until "
+        "`has_more` is false, then retry); `code: epic_markers_not_ready` on a "
+        "DynamoDB project whose epic markers are not reconciled yet."))
     @blp.alt_response(503, description=(
         "DynamoDB only: the PATCH lost repeated races to other PATCHes of the "
         "same project (each attempt pins the change-feed snapshot it writes). "
@@ -122,11 +140,7 @@ class ProjectItem(MethodView):
         ``sprint_policy``/``sprint_enforce_after`` also accepts a project
         manager (H-S6/§5.4: "project admin or manager", like members)."""
         if data and set(data) <= POLICY_FIELDS:
-            require_project_perm(slug, "write")
-            # Global admin, or a member whose role is admin or manager
-            # (verified identity only; false in API_KEYS and open modes).
-            if not caller_is_project_admin_or_manager(slug):
-                require_project_perm(slug, "admin")
+            _require_policy_perm(slug)
         else:
             require_project_perm(slug, "admin")
         return current_app.storage.update_project(
@@ -167,3 +181,27 @@ class ProjectItem(MethodView):
             # 7e71f6fa: the audit of a GLOBAL price change needs the global price authority
             allow_price_audit_erasure=billing and caller_may_write_model_prices())
         return ""
+
+
+@blp.route("/<slug>/sprint-backfill")
+class ProjectSprintBackfill(MethodView):
+    @blp.response(200, SprintBackfillOut)
+    @blp.alt_response(409, description=(
+        "`code: epic_markers_not_ready` (DynamoDB only): run "
+        "`scripts/reconcile_epic_markers.py --apply` for the project first. "
+        "Nothing was moved."))
+    @blp.alt_response(503, description=(
+        "Retry-safe: what was moved so far is kept; re-send the same request."))
+    def post(self, slug):
+        """SPRINT-13: move every open task and epic without an open sprint into
+        `backlog`.
+
+        Project admin or manager. A task with no sprint, or in a closed or
+        cancelled one, moves into `backlog` (version bumped, one change entry;
+        leaving a closed sprint writes history with reason `backfill`); an open
+        epic in no open sprint is added to `backlog`. Idempotent, and
+        time-budgeted: re-send until `has_more` is false. Works under any
+        sprint policy; it is the precondition for switching to `enforced`."""
+        _require_policy_perm(slug)
+        sub, label = verified_actor()
+        return SB.run(current_app.storage, slug, actor_sub=sub, actor_label=label)

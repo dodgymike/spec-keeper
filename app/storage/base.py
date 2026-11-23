@@ -305,7 +305,11 @@ class StorageBackend(Protocol):
 
     # --- projects -------------------------------------------------------
     def list_projects(self) -> list[ProjectDTO]: ...
-    def get_project(self, slug: str) -> ProjectDTO: ...                       # NotFound
+    # ``consistent`` (get_project/get_epic/get_task, unscoped): a STRONG read on
+    # DynamoDB (base-table GetItem; a task key's GSI3 hop stays eventual, as in
+    # every mutator); Postgres is always current. Used by the SPRINT-14
+    # enforced-policy pre-write check, where a stale read would refuse a write.
+    def get_project(self, slug: str, *, consistent: bool = False) -> ProjectDTO: ...  # NotFound
     def create_project(self, data: dict, *, creator_sub: str | None = None,
                        creator_name: str | None = None) -> ProjectDTO: ...     # Conflict; creator->admin member (atomic)
     def update_project(self, slug: str, patch: dict, *,
@@ -685,8 +689,8 @@ class StorageBackend(Protocol):
                    client_scope: str | None = None) -> list[EpicDTO]: ...
     def create_epic(self, slug: str, data: dict, *,
                     client_change_allowed: bool = True) -> EpicDTO: ...      # Conflict; NotPermitted
-    def get_epic(self, slug: str, key: str, *,
-                 client_scope: str | None = None) -> EpicDTO: ...            # NotFound
+    def get_epic(self, slug: str, key: str, *, client_scope: str | None = None,
+                 consistent: bool = False) -> EpicDTO: ...                   # NotFound
     def update_epic(self, slug: str, key: str, patch: dict, *,
                     client_change_allowed: bool = True) -> EpicDTO: ...      # NotFound; NotPermitted
     def list_epic_notes(self, slug: str, key: str, *,
@@ -733,8 +737,8 @@ class StorageBackend(Protocol):
     populated. Identical contract on both backends."""
     def create_task(self, slug: str, data: dict, *,
                     client_change_allowed: bool = True) -> TaskDTO: ...      # Conflict/NotFound; NotPermitted
-    def get_task(self, slug: str, ident: str, *,
-                 client_scope: str | None = None) -> TaskDTO: ...            # NotFound
+    def get_task(self, slug: str, ident: str, *, client_scope: str | None = None,
+                 consistent: bool = False) -> TaskDTO: ...                   # NotFound
     # 1db68968 / 5d0a60ff: with ``require_owner`` the write is refused with
     # LeaseNotHeld (409 ``lease_not_held``) when ``task_held_by_other`` is true
     # of the task as read (under the row lock / version-conditioned read), after
@@ -743,7 +747,10 @@ class StorageBackend(Protocol):
     def update_task(self, slug: str, ident: str, patch: dict,
                     expected_version: str | None, *, agent: str | None = None,
                     require_owner: bool = False,
-                    client_change_allowed: bool = True) -> TaskDTO: ...      # VersionConflict; NotPermitted
+                    client_change_allowed: bool = True,
+                    sprint_reason: str | None = None) -> TaskDTO: ...      # VersionConflict; NotPermitted
+    # ``sprint_reason`` (SPRINT-13, internal): the ``left_reason`` of the
+    # history interval a sprint move writes (default ``moved``/``removed``).
     # delete_task (faffc225): in the SAME transaction as the delete, write the
     # task's deleted-task record (its epic key and RAW client override as read
     # under the row lock / version-pinned read; Postgres ``deleted_tasks``
@@ -1386,6 +1393,26 @@ class StorageBackend(Protocol):
     # SPRINT-12 subtree read, capped in pages and time (0c2f2109); over the cap
     # it raises ``epic_markers.EpicStateUnknown`` (a ``BackendUnavailable``).
     def epic_open_state(self, slug: str, key: str) -> str: ...
+    # SPRINT-13 (shared rules: ``app/storage/sprint_backfill.py``).
+    # ``sprint_enforce_state``: ``(stored sprint_policy, markers ready)`` from
+    # one STRONG read (Postgres always ready; DynamoDB META's ``eptask_ready``).
+    # ``task_sprint_state``: ``(status, sprint key, version)`` of a task by
+    # public_id, strong and minimal, or None when it is gone. Both 404 for an
+    # unknown project.
+    # ``unscheduled_open``: the open tasks and epics with no open sprint
+    # (``sprint_backfill.Unscheduled``, legacy non-uuid ids included; callers
+    # ``split()`` them off); Postgres two statements, DynamoDB the non-terminal
+    # GSI1 status partitions (eventually consistent) plus a strong ``EPIC#``
+    # read and one marker query per epic in no open sprint.
+    # ``update_project`` calls ``sprint_backfill.check_enforce_switch`` first
+    # (409 ``epic_markers_not_ready`` / ``sprint_backfill_required``).
+    def sprint_enforce_state(self, slug: str) -> tuple: ...
+    def task_sprint_state(self, slug: str, pubid: str): ...
+    # ``task_sprint_states``: the same for many tasks at once, ``{public_id:
+    # (status, sprint key, version)}`` (absent = gone); Postgres one IN query,
+    # DynamoDB a strong BatchGetItem per 100.
+    def task_sprint_states(self, slug: str, pubids) -> dict: ...
+    def unscheduled_open(self, slug: str): ...
 
     # --- sprint history reads (SPRINT-7) -------------------------------------
     # * ``sprint_history``: the closed intervals PLUS the open one(s) from the

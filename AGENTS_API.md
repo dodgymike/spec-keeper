@@ -1449,9 +1449,17 @@ curl -s -H 'Content-Type: application/json' \
     "component":"BE",             // FE/BE/ML/AWS/... free text
     "proof_cmd":"pytest -k preview_cache",
     "tags":["needs-approval"],
-    "client_id":"<uuid>"          // optional override; any value needs billing (see "Clients")
+    "client_id":"<uuid>",         // optional override; any value needs billing (see "Clients")
+    "sprint":"S12"                // the active sprint's key, or "backlog" (SPRINT-5)
   }'
 ```
+
+**Always send `sprint`** (the active iteration's key from `GET .../sprints?state=active&kind=iteration`, or
+`"backlog"` when that is empty; plain `?state=active` also lists the always-active backlog sprint, first)
+and read `advisories` in the response: `sprint_missing` means the task went in without one; a 422 with
+`code: "sprint_required"` means the project enforces it, so add the sprint and retry once (both below).
+The deployed server accepts `sprint` only after the sprint deploy, **wave 28**; an older server rejects
+the unknown field with a 422, so check the deployed state before sending it.
 
 The response carries `client_id` (the task's own override, `null` = inherit) and
 `effective_client_id` (task ?? epic ?? project). Any non-null `client_id` needs billing on the
@@ -1479,6 +1487,38 @@ and not yet backfilled by an operator (`scripts/reconcile_epic_markers.py`) is r
 to check within the read budget gets no epic advisory (the write still succeeds with 200/201; nothing is wrong with
 the request). The task case is decided from the task as written. Imports do not yet place unscheduled tasks in `backlog`
 (that arrives with sprint import/export).
+
+**`sprint_required` (SPRINT-14; a server deployed before it only warns under `enforced`).** When the project's
+`effective_sprint_policy` is `enforced`, the same writes
+(`POST /tasks`, `PATCH /tasks/{id}`, `POST /epics`, `PATCH /epics/{key}`) are refused instead of warned, with **422**
+`{"code": "sprint_required", "status": "Unprocessable Entity", "field": "sprint", "message": "..."}` and nothing
+written. `code` is a STRING here, unlike the integer `code` of a marshmallow 422: branch on `code == "sprint_required"`,
+add a sprint (the active sprint's key, or `"backlog"`) and retry once. It is returned when the write would leave an
+OPEN task (not `done`/`superseded`/`cancelled`) or open epic (one with a non-terminal task, or no tasks) in no open
+sprint, namely:
+- task create without `sprint`, or with `"sprint": null`; task PATCH with `"sprint": null`; a task PATCH that leaves the
+  task in a closed/cancelled sprint (it omits `sprint`, or re-sends that same sprint);
+- epic create without `sprints` (or `[]`); epic PATCH of an open epic that is in no open sprint (fix it first with
+  `POST /epics/{key}/sprints`).
+
+A request that NAMES a different sprint is decided exactly as without the policy (**404** unknown, **409**
+`sprint_not_open` if not `planned`/`active`), so `sprint_required` means the request omitted or cleared the sprint, or
+kept the item in a closed one. Terminal tasks are never refused (a PATCH to `done` that also clears `sprint` is fine).
+`claim-next`, `renew`, `release`, `complete`, `POST .../status`, imports and `copy_backend` are exempt. If the check
+cannot read what it needs (for example an epic's open state on a DynamoDB project) the write fails closed with a
+retry-safe **503** and nothing written; it never allows. Under `enforced` no `sprint_missing` advisory is emitted (the
+422 replaces it); `advisory` behaves as above.
+
+Order on a task PATCH under `enforced`: 404 unknown task, then **412** for a stale `If-Match`, then 404 for an unknown
+`sprint` named while the task is in a sprint, then `sprint_required`, then everything else the write checks (409
+`lease_not_held`, 409 `sprint_not_open`, the billing 403). (Under `off`/`advisory` an unknown `sprint` is the 404 before
+the 412.) So a 422 means your `If-Match` was current; fix the sprint and re-send with
+the same `If-Match`. On a create, `sprint_required` comes before the duplicate-key 409, an unknown `epic_key` 404 and
+the billing 403. A retry of a write that timed out can get `sprint_required` even though the first attempt landed
+(the policy may have been switched in between): GET the item before re-sending a create. The check covers only the
+four writes above. It does not refuse `DELETE /epics/{key}/sprints/{sprint}` taking an open epic out of its last open
+sprint (filed for a decision, `57b9c7f7`), or a task create/PATCH whose `epic_key` puts an open task into an epic that
+is in no open sprint (only the task is checked); the epic's next PATCH is refused until it is added to a sprint.
 
 ## Optimistic locking (avoid lost updates)
 
@@ -1531,7 +1571,7 @@ for adv in json.loads(body).get("advisories", []):   # absent when there is noth
   primary. The header is **not** in the CORS expose list; browser code reads the body.
 - **Codes today:** `reopen_without_flag` on `POST .../tasks/{id}/status` (see "Status keywords"); `sprint_missing` on
   `POST /tasks`, `PATCH /tasks/{id}`, `POST /epics` and `PATCH /epics/{key}` while the project's sprint policy is
-  `advisory` (see "Create a task"). New codes are added beside the endpoint that emits them; ignore a code you do not know, and any key inside an entry you do not know,
+  `advisory` (see "Create a task"; under `enforced` the same writes return 422 `sprint_required` instead, not an advisory). New codes are added beside the endpoint that emits them; ignore a code you do not know, and any key inside an entry you do not know,
   rather than fail.
 - A re-sent write whose first attempt already landed (a timeout retry, or an `Idempotency-Key` replay) normally comes back
   **without** the advisory, because this request changed nothing; the server log still recorded the first one. So an
@@ -1539,7 +1579,7 @@ for adv in json.loads(body).get("advisories", []):   # absent when there is noth
 
 ### Projects and epics — no version, `If-Match` ignored
 
-Projects and epics carry no `version`/ETag and ignore `If-Match` (never 412). `PATCH` on `/projects/{slug}` and `/projects/{slug}/epics/{key}` is field-level on both backends: concurrent PATCHes of different fields both persist. Concurrent PATCHes of the same field are last-writer-wins, so a read-modify-write of one field by several agents is not protected. Both accept `client_id`, the client override (on a project, a change of the effective client needs billing; on an epic, any non-null value needs billing, and `null` needs it when the epic has an override to clear; see "Clients and project attachments"); the project's and the epic's change-feed snapshots then carry that `client_id`. A project PATCH also accepts `sprint_policy` (`off` or `advisory`; `null` returns the project to the server default `SPRINT_POLICY_DEFAULT`, itself `off` unless configured; `enforced` is 422 until the sprint backfill exists) and `sprint_enforce_after` (an informational `YYYY-MM-DD` or `null`, copied into each `sprint_missing` advisory; nothing flips on it). Those two need project **admin or manager** (a PATCH that also sends any other field needs admin); every project read and the change-feed snapshot carry them plus `effective_sprint_policy`, the policy in force (SPRINT-12, see "Create a task"). In a snapshot, `effective_sprint_policy` is as of that write: a change of the server default writes no change row, so re-GET the project after a deploy. A project PATCH also accepts `claim_prefers_active_sprint` (JSON `true`/`false` only; SPRINT-11, see "Claim exactly one task"), returned on every project read and in the project's change-feed snapshot (`false` until set). Every project PATCH, even an empty one, bumps the project's `updated_at`. A PATCH racing a project DELETE returns 404 and never recreates the row (epics have no DELETE route; they go with their project). The change-log snapshot an epic PATCH writes to `GET .../changes` always includes a concurrent PATCH's committed fields. A project PATCH likewise writes one `entity_type: "project"` upsert to `GET .../changes` (keyed by the project's `public_id`, snapshot = the `GET /projects/{slug}` body), on both backends, so a delta-synced client sees project changes; a feed consumer should ignore entity types it does not know rather than fail. A 503 on an epic or project PATCH usually means it lost repeated races to other PATCHes of the same epic or project (DynamoDB only); it is safe to retry. On DynamoDB, those retries can leave gaps in the change `seq`; follow the cursor, never `seq + 1`.
+Projects and epics carry no `version`/ETag and ignore `If-Match` (never 412). `PATCH` on `/projects/{slug}` and `/projects/{slug}/epics/{key}` is field-level on both backends: concurrent PATCHes of different fields both persist. Concurrent PATCHes of the same field are last-writer-wins, so a read-modify-write of one field by several agents is not protected. Both accept `client_id`, the client override (on a project, a change of the effective client needs billing; on an epic, any non-null value needs billing, and `null` needs it when the epic has an override to clear; see "Clients and project attachments"); the project's and the epic's change-feed snapshots then carry that `client_id`. A project PATCH also accepts `sprint_policy` (`off`, `advisory` or `enforced`; `null` returns the project to the server default `SPRINT_POLICY_DEFAULT`, itself `off` unless configured, never `enforced`) and `sprint_enforce_after` (an informational `YYYY-MM-DD` or `null`, copied into each `sprint_missing` advisory; nothing flips on it). Those two need project **admin or manager** (a PATCH that also sends any other field needs admin); every project read and the change-feed snapshot carry them plus `effective_sprint_policy`, the policy in force (SPRINT-12, see "Create a task"). In a snapshot, `effective_sprint_policy` is as of that write: a change of the server default writes no change row, so re-GET the project after a deploy. **Switching to `enforced` (SPRINT-13)** is refused with **409** and nothing is written while the project is not ready: `code: "sprint_backfill_required"` with `unscheduled_open_count` while any open task has no sprint (or only a closed/cancelled one) or any open epic (one with a non-terminal task, or no tasks) is in no open sprint; on DynamoDB also `code: "epic_markers_not_ready"` until an operator has run `scripts/reconcile_epic_markers.py --apply` for the project (Postgres is always ready). Fix the first with `POST /projects/{slug}/sprint-backfill` (project admin or manager, no body): it moves every such task into `backlog` (version +1, one change entry; leaving a closed sprint writes a history interval with `left_reason: "backfill"`) and adds every such epic to `backlog`, and answers `{"tasks_moved", "epics_moved", "has_more", "untrackable", "failed"}`. It is idempotent and time-budgeted: re-send it until `has_more` is `false` (cap your loop: a task that keeps changing under it keeps `has_more` true), then send the PATCH again. `failed` lists items a write refused (`{"item", "error"}`, at most 50); they stay unscheduled, so the switch is still refused until you fix them, and re-sending does not help. `untrackable` counts items whose id is a legacy non-uuid (DynamoDB data imported before STATUSLOG-5): they cannot carry a sprint, so they are never moved and never counted against the switch (always 0 on Postgres). The count is live, not a "backfill ran" flag, so an import that brought unscheduled items back is caught. It is a read before the write, not a lock: an item created unscheduled between the count and the switch stays so, and on DynamoDB the task count reads an eventually consistent index, so a task written about a second earlier can be missed too (a candidate the index still shows unscheduled is confirmed with a strong read before the switch is refused); the backfill works under any policy, so run it once more after switching. Re-sending `enforced` to a project that already has it is not a switch and is never refused. **Under `enforced` (SPRINT-14), task and epic writes that leave an open item in no open sprint are refused with 422 `sprint_required` (see "Create a task"); a server deployed before SPRINT-14 only warns under `enforced`, exactly like `advisory`.** A project PATCH also accepts `claim_prefers_active_sprint` (JSON `true`/`false` only; SPRINT-11, see "Claim exactly one task"), returned on every project read and in the project's change-feed snapshot (`false` until set). Every project PATCH, even an empty one, bumps the project's `updated_at`. A PATCH racing a project DELETE returns 404 and never recreates the row (epics have no DELETE route; they go with their project). The change-log snapshot an epic PATCH writes to `GET .../changes` always includes a concurrent PATCH's committed fields. A project PATCH likewise writes one `entity_type: "project"` upsert to `GET .../changes` (keyed by the project's `public_id`, snapshot = the `GET /projects/{slug}` body), on both backends, so a delta-synced client sees project changes; a feed consumer should ignore entity types it does not know rather than fail. A 503 on an epic or project PATCH usually means it lost repeated races to other PATCHes of the same epic or project (DynamoDB only); it is safe to retry. On DynamoDB, those retries can leave gaps in the change `seq`; follow the cursor, never `seq + 1`.
 
 `POST /projects` requires `slug` to match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}` (1-64 chars, ASCII letter or digit first, then letters, digits, `.`, `_`, `-`; the same pattern `/me/project-folders` uses). Anything else (`#`, `/`, whitespace, non-ASCII, over 64 chars) is **422** with `{"code":422,"errors":{"json":{"slug":["Project slug must be 1-64 characters: ..."]}},"status":"Unprocessable Entity"}` and nothing is created, on both backends. (`#` is rejected because DynamoDB keys embed the slug.) The rule applies at creation only: there is no project rename, and an existing project whose slug predates the rule (or arrived via `scripts/copy_backend.py`) stays readable, patchable, deletable and mintable. `POST /projects/{slug}/import` loads into an existing project; the document's own `project.slug` does not create one.
 
@@ -2319,7 +2359,7 @@ curl -s -X POST $B/projects/corsearch/import \
   `sprints` keys. Membership history is not carried. The import, in order: applies a setting that is
   present and differs (`sprint_policy`/`sprint_enforce_after` need project admin or manager and
   `claim_prefers_active_sprint` admin, as on PATCH; otherwise **403** and nothing is written; an
-  unchanged setting needs only write; `enforced` is 422 as on PATCH); creates the milestones and
+  unchanged setting needs only write; a switch to `enforced` is held back and applied LAST, after the import's tasks and epic memberships are written, with the PATCH precondition: if it is refused, the policy is unchanged, the rest of the import is kept, and `plan_failed` gets `{"item": "project sprint_policy", "error": "sprint_backfill_required: ..."}` (or `epic_markers_not_ready`), so the response is **207**; a storage error at that last step (a 503 or 404) is reported the same way, because the import is already committed: retry the PATCH, never the import; an open task is placed in `backlog` as for any policy that is not `off`, but an epic is not, so an imported epic with no open sprint refuses the switch until you run the backfill); creates the milestones and
   sprints the project does not have, in the document's state (an existing one is never changed;
   an `active`/`closing` sprint while the project already has an active one, or a
   planned/active/closing sprint whose milestone is missing or closed, is not created and is listed

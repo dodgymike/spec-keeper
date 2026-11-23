@@ -67,6 +67,7 @@ from . import locks as L
 from . import milestones as MS
 from . import sprints as SP
 from . import sprint_close as SC_
+from . import sprint_backfill as SB
 from . import sprint_progress as SPG
 from . import sprint_membership as SM
 from . import sprint_port as SPP
@@ -848,8 +849,8 @@ class DynamoBackend:
                 raise NotFound(f"Project '{pk[len(_PROJECT_PK_PREFIX):]}' not found.")
 
     # ----- projects ---------------------------------------------------- #
-    def _project_item(self, slug: str):
-        item = self._get(K.pk(slug), K.project_sk())
+    def _project_item(self, slug: str, *, consistent: bool = False):
+        item = self._get(K.pk(slug), K.project_sk(), consistent=consistent)
         if item is None:
             raise NotFound(f"Project '{slug}' not found.")
         return item
@@ -877,8 +878,8 @@ class DynamoBackend:
         rows.sort(key=lambda r: r["slug"])
         return [self._project_dto(r) for r in rows]
 
-    def get_project(self, slug: str) -> ProjectDTO:
-        return self._project_dto(self._project_item(slug))
+    def get_project(self, slug: str, *, consistent: bool = False) -> ProjectDTO:
+        return self._project_dto(self._project_item(slug, consistent=consistent))
 
     def create_project(self, data: dict, *, creator_sub: str | None = None,
                        creator_name: str | None = None) -> ProjectDTO:
@@ -943,7 +944,11 @@ class DynamoBackend:
         PATCH in between cancels the transaction -> back off, re-read, retry with
         a fresh ``seq``. Only a failed pin (or a bare cancellation) or a
         transient is retried; anything else is a 503 at once. Out of attempts:
-        404 if the project is gone, else 503 (retry-safe: field SETs)."""
+        404 if the project is gone, else 503 (retry-safe: field SETs).
+
+        SPRINT-13: a switch to ``sprint_policy=enforced`` is refused first
+        (``sprint_backfill.check_enforce_switch``), before any write."""
+        SB.check_enforce_switch(self, slug, patch)
         sk = K.project_sk()
         # SPRINT-12: a date (``sprint_enforce_after``) is stored as ISO text.
         patch = {k: (v.isoformat() if isinstance(v, date) else v) for k, v in patch.items()}
@@ -2630,8 +2635,8 @@ class DynamoBackend:
                                  updated_at=_dt(now_iso))
 
     # ----- epics ------------------------------------------------------- #
-    def _epic_item(self, slug: str, key: str):
-        item = self._get(K.pk(slug), K.epic_sk(key))
+    def _epic_item(self, slug: str, key: str, *, consistent: bool = False):
+        item = self._get(K.pk(slug), K.epic_sk(key), consistent=consistent)
         if item is None:
             raise NotFound(f"Epic '{key}' not found.")
         return item
@@ -2760,8 +2765,11 @@ class DynamoBackend:
                     f"Epic '{data['key']}' create did not commit; retry.") from exc
         raise AssertionError("unreachable")  # pragma: no cover
 
-    def get_epic(self, slug: str, key: str, *, client_scope: str | None = None) -> EpicDTO:
-        meta = self._project_item(slug)
+    def get_epic(self, slug: str, key: str, *, client_scope: str | None = None,
+                 consistent: bool = False) -> EpicDTO:
+        meta = self._project_item(slug, consistent=consistent)
+        if client_scope is None:
+            return self._epic_dto(self._epic_item(slug, key, consistent=consistent), meta)
         return self._epic_dto(self._scoped_epic_item(slug, key, meta, client_scope), meta)
 
     # ----- epics: sprint membership (SPRINT-6) -------------------------- #
@@ -4681,6 +4689,104 @@ class DynamoBackend:
             return self._epic_open_state_scan(slug, key)
         return self._eptask_state(slug, key)
 
+    def sprint_enforce_state(self, slug: str) -> tuple:
+        """SPRINT-13: ``(stored sprint_policy, eptask_ready)`` from ONE strong
+        META read (data/reliability P2: an eventually consistent read could see
+        a stale ``enforced`` and skip the precondition). 404 for an unknown
+        project. The ready flag only goes from absent to set."""
+        meta = self._get(K.pk(slug), K.project_sk(), consistent=True)
+        if meta is None:
+            raise NotFound(f"Project '{slug}' not found.")
+        return (meta.get("sprint_policy"), bool(meta.get(EM.READY_ATTR)))
+
+    def task_sprint_state(self, slug: str, pubid: str):
+        """SPRINT-13: ``(status, sprint key, version)`` of task ``pubid`` from
+        one strong GetItem of the task item by public_id (no GSI3 lookup; notes
+        and commits are separate items, never read), or None when it is gone.
+        404 for an unknown project."""
+        it = self._get(K.pk(slug), K.task_sk(pubid), consistent=True)
+        if it is None or it.get("type") != "task":
+            self._project_item(slug)   # 404 when the project itself is gone
+            return None
+        return (it.get("status"), it.get("sprint_key") or None, int(_pyify(it["version"])))
+
+    def task_sprint_states(self, slug: str, pubids) -> dict:
+        """SPRINT-13 (performance r3): ``{public_id: (status, sprint key,
+        version)}`` for the tasks of ``pubids`` that exist, by STRONG
+        ``BatchGetItem`` in chunks of 100 (projected; ``UnprocessedKeys``
+        retried a bounded number of times, then 503). 404 for an unknown
+        project."""
+        self._project_item(slug)
+        keys = [{"PK": K.pk(slug), "SK": K.task_sk(p)} for p in dict.fromkeys(pubids)]
+        out: dict = {}
+        for i in range(0, len(keys), 100):
+            pending = keys[i:i + 100]
+            for attempt in range(self._RPT_BATCH_ATTEMPTS):
+                if attempt:  # UnprocessedKeys: back off (capped, jittered)
+                    time.sleep(random.uniform(0, min(1.0, 0.05 * 2 ** attempt)))
+                try:
+                    resp = self._resource.batch_get_item(RequestItems={
+                        self.table_name: {
+                            "Keys": pending, "ConsistentRead": True,
+                            "ProjectionExpression": "#t, public_id, #st, sprint_key, #v",
+                            "ExpressionAttributeNames": {"#t": "type", "#st": "status",
+                                                         "#v": "version"}}})
+                except (ClientError, BotoCoreError) as exc:
+                    raise BackendUnavailable(str(exc)) from exc
+                for r in resp.get("Responses", {}).get(self.table_name, []):
+                    if r.get("type") == "task":
+                        out[r["public_id"]] = (r.get("status"), r.get("sprint_key") or None,
+                                               int(_pyify(r["version"])))
+                pending = (resp.get("UnprocessedKeys", {})
+                           .get(self.table_name, {}).get("Keys", []))
+                if not pending:
+                    break
+            else:
+                raise BackendUnavailable("Task reads were throttled; retry.")
+        return out
+
+    def unscheduled_open(self, slug: str) -> SB.Unscheduled:
+        """SPRINT-13 (``sprint_backfill``). Tasks: the NON-terminal GSI1 status
+        partitions (task items only, projected; eventually consistent, so the
+        backfill's version-guarded move re-reads a stale row). Epics: one strong
+        read of the ``EPIC#`` items, then, only for an epic in no open sprint,
+        its open state (one marker query when the project is ready; the capped
+        fallback otherwise, which may raise ``EpicStateUnknown``). The GSI1 read
+        is eventually consistent: a task written within about a second may be
+        missed (or a stale row counted); DynamoDB Local is always consistent, so
+        no test sees it."""
+        meta = self._project_item(slug)
+        pid = meta["public_id"]
+        gone = {it["key"] for it in self._sprint_items(slug, pid)
+                if it.get("state") in SB.GONE}
+        terminal = {s.value for s in TERMINAL_STATUSES}
+        tasks = []
+        for st in TaskStatus:
+            if st.value in terminal:
+                continue
+            rows = self._query(
+                IndexName=K.GSI1,
+                KeyConditionExpression=Key("GSI1PK").eq(K.gsi1_status_pk(slug, st.value)),
+                ProjectionExpression="#t, public_id, #v, #st, sprint_key",
+                ExpressionAttributeNames={"#t": "type", "#v": "version", "#st": "status"})
+            for r in rows:
+                if (r.get("type") == "task" and r.get("status") == st.value
+                        and SB.task_unscheduled(st.value, r.get("sprint_key"), gone)):
+                    tasks.append((r["public_id"], int(_pyify(r["version"]))))
+        tasks.sort()
+        rows = self._query(
+            KeyConditionExpression=Key("PK").eq(K.pk(slug)) & Key("SK").begins_with("EPIC#"),
+            FilterExpression=Attr("type").eq("epic"), ConsistentRead=True)
+        ready = bool(meta.get(EM.READY_ATTR))
+        epics = []
+        for e in sorted(rows, key=lambda r: r["key"]):
+            k = e["key"]
+            state = ((lambda k=k: self._eptask_state(slug, k)) if ready
+                     else (lambda k=k: self._epic_open_state_scan(slug, k)))
+            if SB.epic_unscheduled(e.get(EPIC_SPRINTS_ATTR), gone, state):
+                epics.append((k, e.get("public_id")))
+        return SB.Unscheduled(tasks=tasks, epics=epics)
+
     def _eptask_state(self, slug: str, key: str) -> str:
         """a0611675 (performance P3-1): the epic's HIGHEST marker, one strong
         keys-only ``Limit 1`` query in descending order with no filter (so
@@ -5345,10 +5451,12 @@ class DynamoBackend:
                 _txn_backoff(attempt)
         return self._task_dto(item, effective=self._effective_for(slug, item))
 
-    def get_task(self, slug: str, ident: str, *, client_scope: str | None = None) -> TaskDTO:
+    def get_task(self, slug: str, ident: str, *, client_scope: str | None = None,
+                 consistent: bool = False) -> TaskDTO:
         meta = self._project_item(slug)
         if client_scope is None:
-            return self._dto_for(slug, self._get_task_base(slug, ident))
+            return self._dto_for(slug, self._get_task_base(slug, ident, consistent=consistent),
+                                 consistent=consistent)
         # ACCESS-6: decide scope BEFORE hydrating notes/commits, so an
         # out-of-scope 404 does no more work than a missing one. PORTAL-2: the
         # task is read strongly and scope + since come from one read set.
@@ -5368,7 +5476,8 @@ class DynamoBackend:
     def update_task(self, slug: str, ident: str, patch: dict,
                     expected_version: str | None, *, agent: str | None = None,
                     require_owner: bool = False,
-                    client_change_allowed: bool = True) -> TaskDTO:
+                    client_change_allowed: bool = True,
+                    sprint_reason: str | None = None) -> TaskDTO:
         meta = self._project_item(slug)
         # SPRINT-5: resolve the target sprint first (404 before 412, as on
         # Postgres, which locks it before the task); whether it may be joined
@@ -5471,8 +5580,9 @@ class DynamoBackend:
                 base[k] = v
             # SPRINT-5: from the item AS READ (its version is cur_v), before
             # the bump below.
+            # SPRINT-13: the backfill passes ``sprint_reason`` (``backfill``).
             sprint_actions = (self._sprint_move_plan(slug, meta["public_id"], base,
-                                                     sprint_target, now)
+                                                     sprint_target, now, sprint_reason)
                               if move_sprint else [])
             base["version"] = cur_v + 1
             base["updated_at"] = now.isoformat()
@@ -9638,7 +9748,7 @@ class DynamoBackend:
             "epics_created": created_epics, "epics_updated": updated_epics,
             "tasks_created": created_tasks, "tasks_updated": updated_tasks,
             "tasks_unchanged": unchanged_tasks, "failed": failed,
-        }, prepared)
+        }, prepared, self, slug)
 
     def _import_epic_updates(self, slug: str, epic_writes: list, existing: set,
                              fields: tuple) -> list:
@@ -11094,7 +11204,7 @@ class DynamoBackend:
             "tasks_created": created_tasks, "tasks_updated": updated_tasks,
             "tasks_unchanged": unchanged_tasks, "failed": failed_head + failed,
             "failed_other": failed_other,
-        }, prepared)
+        }, prepared, self, slug)
 
     def _import_project_head(self, slug: str, meta: dict, head: dict, *,
                              fields_allowed: bool, client_allowed: bool) -> list:

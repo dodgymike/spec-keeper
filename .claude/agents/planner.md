@@ -16,6 +16,8 @@ Rules:
 - Order tasks by dependency; call out what blocks what (these become `blocks`/`follow_up` relations).
 - For each task: state the goal, the files likely touched, and the narrowest check that proves it
   (this becomes the task's `proof_cmd`).
+- Name the target sprint for the plan's tasks (a sprint key, or `backlog` when unscheduled), so
+  spec-keeper can set `sprint` on every create.
 - Flag risks, unknowns, and decisions that belong in `DECISIONS.md`.
 - Flag any new migration/table/queue numbers needed — they must be RESERVED via spec-keeper, not
   chosen.

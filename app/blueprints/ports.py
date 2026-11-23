@@ -112,7 +112,7 @@ def _import_result(counts: dict) -> dict:
         f"; {n} {label}" for n, label in (
             (sprint_counts["milestones_created"], "milestone(s) created"),
             (sprint_counts["sprints_created"], "sprint(s) created"),
-            (len(plan_failed), "milestone(s)/sprint(s) failed"),
+            (len(plan_failed), "plan item(s) failed (see plan_failed)"),
             (sprint_counts["sprint_unknown_to_backlog"],
              "assignment(s) to unknown sprints placed in backlog"),
             (sprint_counts["tasks_placed_in_backlog"],

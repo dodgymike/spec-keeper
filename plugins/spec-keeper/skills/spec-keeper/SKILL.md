@@ -12,7 +12,12 @@ than work around. The server's own API reference is at `<api>/docs` (Swagger UI)
 ## Rules
 
 - **Claim with `claim-next`, never by choosing.** `POST /projects/{slug}/tasks/claim-next` hands each caller a
-  different task. Never list tasks and pick one yourself; two agents would race onto the same task.
+  different task. Never list tasks and pick one yourself; two agents would race onto the same task. To work the
+  current sprint, claim with `sprint: "active"` (`speckeeper claim-next --sprint active`).
+- **Always set a sprint when you create a task**: `"sprint": "<the active sprint's key>"` or `"backlog"`. Read
+  `advisories` in the response (`sprint_missing` means you forgot); a 422 with `code: "sprint_required"` means the
+  project enforces it, so add the sprint and retry once. Only a server deployed in wave 28 or later accepts
+  `sprint`; an older one rejects the field with a 422.
 - **Never choose a number.** Migration numbers, task keys and other sequence numbers come from
   `POST /projects/{slug}/reservations` with a `namespace`. Never read the highest number and add one.
 - **Always send your agent slug** as `agent` on every task mutation: `claim-next`, `renew`, `complete`, `release`

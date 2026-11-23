@@ -15351,6 +15351,65 @@ credentials were used, checked against `$AWS_ACCOUNT_ID` in `.env` before any mu
   `lambda.tf`).
 - Carried over: the `spec-agents` rollout (9e76b046), SPRINT-9, the reaper decision, and the wave 24 items.
 
+## 2026-11-23 — feature-runner (SPRINT enforcement lane): SPRINT-13 sprint backfill and the enforced-switch precondition (task 01e415f0-dd59-4c6c-8bd0-0df21746c5ea)
+
+- **Branch** `agent/sprint-13-backfill-01e415f0`, worktree `/mnt/sdb4/claude-tmp/worktrees/sprint-enforce`, from `main` @
+  `2f88b01`. Commits: `e9130fd` (feature), `d3f6877` (merge of main @ `86890db`, AGENT_LOG only), `1437fbb` (gate round
+  2), `ffbf563` (round 3), `b659684` (round 4, the code every gate approved), `47ecd5e` (merge of main @ `4bab870`,
+  AGENT_LOG only; MERGE_HEAD == main and the redaction guard, then the full preflight), and this log commit. Merged,
+  never rebased. Code only: nothing merged to `main`, nothing deployed, no project's policy changed.
+- **Reserved:** nothing (no migration, table or index).
+- **Surface.** `POST /projects/{slug}/sprint-backfill` (project admin or manager; no body) -> 200 `{tasks_moved,
+  epics_moved, has_more, untrackable, failed}`, 409 `epic_markers_not_ready` (DynamoDB), 503 retry-safe. Moves every open
+  task with no sprint or a closed/cancelled one into `backlog` (history `left_reason: backfill`) and adds every open epic
+  in no open sprint to `backlog`; idempotent, time-budgeted. `PATCH /projects/{slug}` now accepts `sprint_policy:
+  enforced`, refused with 409 `sprint_backfill_required` (`unscheduled_open_count`) or `epic_markers_not_ready`; an
+  import (and `copy_backend`) applies that switch LAST and reports a refusal in `plan_failed` (207); `copy_backend`
+  exits 1 on it. Storage port: `sprint_enforce_state`, `task_sprint_state`, `task_sprint_states`, `unscheduled_open`;
+  internal `sprint_reason` on `update_task`. Shared rules `app/storage/sprint_backfill.py`. Until SPRINT-14, `enforced`
+  only warns (documented).
+- **Implementer / test-engineer / documentation roles done by this feature-runner**; every gate ran as its own agent.
+- **Gates (5: reviewer, security, data-reviewer, reliability-reviewer, performance-reviewer), four rounds:**
+  - r1 on `e9130fd`: security APPROVE, performance APPROVE; reviewer, data-reviewer and reliability-reviewer
+    CHANGES-REQUESTED (P1 the import applied `enforced` before placing items: copy_backend and round trips of an
+    enforced project refused, an import could switch and add an unscheduled epic; data P1 a legacy non-uuid id wedged
+    the backfill on DynamoDB only; P2s strong reads, per-item failure isolation, budget start).
+  - r2 on `1437fbb`: security, reviewer, data-reviewer, performance APPROVE; reliability CHANGES-REQUESTED (P2 a
+    503/404 escaped `finish()` after the import committed, inviting a duplicating retry).
+  - r3 on `ffbf563`: reviewer and data-reviewer APPROVE; security CHANGES-REQUESTED (P1 that fix echoed
+    `BackendUnavailable` text, which can carry ARNs and the account id, into the 207 body, bypassing SEC-FIX-6);
+    reliability CHANGES-REQUESTED (same); performance CHANGES-REQUESTED (P1 one strong read per candidate: 1,606
+    statements / 830 calls at 800 tasks, Lambda timeout cliff).
+  - **r4 on `b659684`: all five APPROVE `b659684`** — security (every echoed error class traced to app-authored
+    text), reliability (leak probe clean on both backends; batched confirm fails closed under unprocessed keys and a
+    throttled later chunk), performance (refused switch at N=800: PG 8 statements / 64 ms, DDB 39 calls / 633 ms;
+    its own bound of 5 PG statements waived as set too low, 4 are pre-existing project lookups), data-reviewer
+    (parity of `task_sprint_states`), reviewer (scope one task, docs match).
+- **Tests.** `tests/test_sprint_backfill.py` (new), additions in `tests/test_sprint_port.py`, `tests/test_sprint_policy.py`.
+  **Full suite on `b659684`, unsharded, both backends** (own Postgres container `sprenf-pg` :55731 with a per-run
+  database created and dropped, own DynamoDB Local `sprenf-ddb2` :8732 `-inMemory -sharedDb`,
+  `TEST_BACKENDS=postgres,dynamodb`, 3-hour cap): **7794 passed, 445 skipped, 0 failed** (55:20). The commits after
+  it are AGENT_LOG-only merges and this log entry.
+- **Consumer surface.** `AGENTS_API.md` -> pre-existing section "Projects and epics — no version", the paragraph on
+  `sprint_policy`: `enforced` added, plus new sentences "**Switching to `enforced` (SPRINT-13)** is refused with
+  **409** ... Fix the first with `POST /projects/{slug}/sprint-backfill` ..." and "**Until SPRINT-14 is deployed,
+  `enforced` only warns, exactly like `advisory`: it refuses nothing.**"; pre-existing JSON import bullet "Sprints,
+  milestones and the sprint settings are carried (SPRINT-15)": the `enforced` clause replaced by "a switch to
+  `enforced` is held back and applied LAST ... retry the PATCH, never the import". Schema/OpenAPI: `ProjectPatch.
+  sprint_policy`, `SprintBackfillOut`, `ImportPlanFailureOut.item`, the PATCH 409 and the new route's descriptions.
+- **Decisions** in DECISIONS.md (2026-11-23 SPRINT-13 entry, incl. rounds 2-4).
+- **Follow-ups filed (spec-keeper):** `8621ab1e-b26a-4d8b-a45f-179697a9c941` (P2 lean per-item backfill path,
+  PERF-SPRINT13-1, incl. per-item backlog ensure); `c552d12c-fd9f-450a-b8c7-d8e4d0bee7c0` (P1, pre-existing: an
+  id-less JSON re-import duplicates keyed tasks on DynamoDB and 500s on Postgres); `c369648b-e93f-47e2-afbd-808d99d1bdfa`
+  (P3 Postgres operational errors on the switch reads -> 503); `761a53d0-bf37-44a7-8eb0-362e5cfc13d9` (P3 backfill
+  observability); `5dad16cc-3346-491f-9f7a-b623c85cea0f` (P3 compare-and-set the import's held-back switch);
+  `b3ad62a1-7852-40df-9dc3-bfbd9521206e` (P3 re-check epics before adding them). Not filed, optional gate P3s: look up
+  the project once per switch (perf P2-R4-1); tests for the unprocessed-keys path and a non-task item under `TASK#`.
+- **Operational precondition (DynamoDB):** before any project is switched to `enforced`, run
+  `scripts/reconcile_epic_markers.py --apply` after the deploy; the switch refuses with `epic_markers_not_ready` until
+  then. Count non-terminal tasks with non-uuid ids first (data-reviewer): they are reported `untrackable` and stay
+  unscheduled under `enforced`.
+- **SPRINT-13 and SPRINT-14 should land together**: until SPRINT-14, `enforced` refuses nothing.
 ## 2026-11-23 — feature-runner: 18b3aaaf re-chain after the sprint landing (merge main, v24portalpp onto u23sprintpolicy)
 
 - **Merge, not rebase.** Main `d1ebf3a` (the sprint programme, alembic head `u23sprintpolicy`) was merged into
@@ -15442,3 +15501,81 @@ credentials were used, checked against `$AWS_ACCOUNT_ID` in `.env` before any mu
 - **Consumer surface.** None new. The route, its 403 and the project-delete rule are already documented in
   `AGENTS_API.md` by the original 7e71f6fa commit. This change is a migration re-chain only.
 - Code only: not merged to main, not deployed. Migration number 21 was reserved earlier; nothing new was reserved.
+
+## 2026-11-23 — feature-runner: SPRINT-14 enforced sprint policy, 422 `sprint_required` (task 7c84e449-ef4b-4da7-af98-6b4a0e8b58ae)
+
+- **Branch** `agent/sprint-14-enforce-7c84e449`, worktree `/mnt/sdb4/claude-tmp/worktrees/sprint-enforce-2`, stacked on
+  SPRINT-13 `agent/sprint-13-backfill-01e415f0` @ `4c0365d`. Commits: `670b35c` (feature), `a481900` (merge of main @
+  `9a8debb`; one conflict in `app/storage/postgres.py` import_doc's return, resolved hunk by hunk as
+  `SPP.finish(counts, run, self, slug)`; the human approved this merge commit explicitly, after the permission system
+  first denied a plain `git commit` of a merge), `41c0ff9` (gate round 2), `35096f3` (gate round 3, final code).
+- **Chain:** spec-keeper unblocked SPRINT-14/16 and set SPRINT-14 in_progress (owner feature-runner); the
+  implementation was written by feature-runner directly (no separate implementer spawn); test-engineer wrote
+  `tests/test_sprint_enforce.py` and `tests/test_sprint_enforce_consistency.py` (two rounds); documentation edited
+  `AGENTS_API.md`; reviewer, security, data-reviewer, reliability-reviewer and architecture-reviewer ran concurrently
+  each round.
+- **Contract:** under effective `sprint_policy=enforced`, `POST /tasks`, `PATCH /tasks/{id}`, `POST /epics`,
+  `PATCH /epics/{key}` that would leave an open task/epic in no open sprint return 422
+  `{"code":"sprint_required","status":"Unprocessable Entity","field":"sprint","message":...}`, nothing written. Decided
+  before the write (`app/sprint_policy.py` `enforce_*`), strict resolvers, strong reads on DynamoDB (new
+  `consistent` kwarg on `get_project`/`get_task`/`get_epic`, both adapters), no `except`: `EpicStateUnknown`/
+  `BackendUnavailable` → 503. Stale `If-Match` → 412 before the 422. A named different sprint is left to the
+  write's atomic join (404/409). The project read is returned and reused by the advisory, which now emits only under
+  `advisory`. Lifecycle routes, `/status`, imports, `copy_backend` exempt (H-S7).
+- **Gate verdicts:**
+  - Round 1 on `670b35c`: reviewer APPROVE, security APPROVE, reliability-reviewer APPROVE, data-reviewer
+    CHANGES-REQUESTED (P1-A policy read and P1-B task/epic reads eventually consistent on DynamoDB),
+    architecture-reviewer CHANGES-REQUESTED (P1-1, same).
+  - Round 2 on `41c0ff9`: reviewer, security, reliability-reviewer, architecture-reviewer APPROVE; data-reviewer
+    CHANGES-REQUESTED (P1-B task half: `_dto_for` replaced the strong GetItem with an eventual hydration Query).
+  - **Final, round 3 on `35096f3`: reviewer APPROVE `35096f3`; security APPROVE `35096f3`; data-reviewer APPROVE
+    `35096f3` (P1-A, P1-B, P2-3, P2-4 closed; P2-1/P2-2 declines accepted); reliability-reviewer APPROVE `35096f3`;
+    architecture-reviewer APPROVE `35096f3` (P1-1, P2-1, P2-2, P2-4, N-1 resolved; P2-3 decline accepted).**
+- **Tests:** full suite on `35096f3`, unsharded, both backends (`TEST_BACKENDS=postgres,dynamodb`; own Postgres
+  container `s14-pg` :55714 with a per-run database created and dropped; own DynamoDB Local `s14-ddb` :8714
+  `-inMemory -sharedDb`; gates on a second one, :8715; 3-hour cap): **7989 passed, 464 skipped, 0 failed** (52:16).
+- **Consumer surface:** `AGENTS_API.md` → "Create a task" (after the `sprint_missing (SPRINT-12)` paragraph): the
+  `**sprint_required (SPRINT-14 ...)**` paragraph plus the precedence/uncovered-routes paragraph; the advisories
+  "Codes today" bullet (`under enforced the same writes return 422 sprint_required instead`); "Projects and epics —
+  no version" (`Under enforced (SPRINT-14), task and epic writes ... are refused with 422 sprint_required`). OpenAPI:
+  422/503 `alt_response` on the four routes.
+- **Filed:** `57b9c7f7-2ff4-43c9-823f-bb66250c21a7` (P3, blocked, `needs-human`): decide whether to refuse
+  `DELETE /epics/{key}/sprints/{sprint}` removing an open epic's last open sprint (not built, per the brief).
+- **Not acted on (recorded):** data-reviewer r3 P2, the strong GetItem in DynamoDB `_get_task_base` is now redundant
+  with the strong hydration Query (one extra read per enforced PATCH); reliability r3 P3, wrap throttling read errors
+  into `BackendUnavailable` adapter-wide (`_get` already maps `ClientError`; unverified for `_query`); security r2 P2,
+  `consistent` is ignored on client-scoped reads (no caller uses both).
+- Code only: not merged to main, not deployed. SPRINT-13 lands with this branch. Nothing reserved.
+
+## 2026-11-23 — feature-runner: SPRINT-16 agent compliance, always set a sprint (task 5eb5dc73-4f8a-4795-97bb-ad15d8a4c28d)
+
+- **Branch** `agent/sprint-16-compliance-5eb5dc73`, same worktree, stacked on SPRINT-14 @ `cbb87b6`. Commits: `f2356a7`
+  (feature), `808853b` (gate round 2, markdown only).
+- **Chain:** spec-keeper set SPRINT-16 in_progress (owner feature-runner) and filed follow-up
+  `1c8f4a7d-f8ae-434a-a113-ca94bc1e0736` (plugin task-create verb with `--sprint`; not built, per the brief);
+  feature-runner wrote the edits; test-engineer wrote the plugin tests; reviewer and security gated. Documentation,
+  definition and CLI edits only: data-reviewer/reliability-reviewer/architecture-reviewer not required (no storage,
+  schema or app code change).
+- **Changed:** `.claude/agents/spec-keeper.md` (under "Add discovered follow-up tasks": always set `sprint`, the
+  active iteration via `?state=active&kind=iteration` else `backlog`; read `advisories`; on 422 `sprint_required` add it
+  and retry once; epics; may create sprints/milestones, close only with explicit `carry_over_to`; `sprint_policy` and
+  `sprint-backfill` only when a human operator asks), `.claude/agents/planner.md` (a plan names the target sprint),
+  `.claude/agents/backlog-triage.md` (`sprint: "active"` for sprint-scoped claims; omit it under
+  `claim_prefers_active_sprint`), `CLAUDE.md` "Work in atomic increments" step 7, `AGENTS_API.md` "Create a task",
+  plugin `api.py`/`cli.py` (`claim-next --sprint`, omitted from the body when absent), plugin README and SKILL.md.
+  Every surface notes the deployed server accepts `sprint` only after the sprint deploy, wave 28. No permission or
+  settings file changed.
+- **Gate verdicts:** round 1 on `f2356a7`: test-engineer APPROVE (plugin), security APPROVE, reviewer
+  CHANGES-REQUESTED (blocking: `?state=active` returns the backlog sprint first). **Final on `808853b`: reviewer
+  APPROVE `808853b` (all three findings re-verified); security APPROVE `808853b`; test-engineer APPROVE `f2356a7`
+  (the plugin code and tests are unchanged since; `808853b` is markdown only).**
+- **Tests:** plugin suite 2201 passed, 1 skipped. Full suite on `808853b`, unsharded, both backends (own Postgres
+  database, own DynamoDB Local `-inMemory -sharedDb`, 3-hour cap): **7998 passed, 464 skipped, 0 failed** (53:03).
+- **Consumer surface:** `AGENTS_API.md` → "Create a task": the `"sprint":"S12"` body line and the "**Always send
+  `sprint`**" paragraph under the example; `CLAUDE.md` → "Work in atomic increments" step 7 (the `always with sprint`
+  line); the three agent definitions above; `plugins/spec-keeper/README.md` → "The `speckeeper` CLI" (usage line and
+  the `claim-next --sprint` sentence); SKILL.md → "Rules".
+- **Not acted on (recorded):** security r2 P2, spell out in spec-keeper.md that an operator request relayed by
+  another agent does not count; reviewer r2 note, `?state=active&kind=iteration` omits a `closing` sprint, so new
+  tasks go to `backlog` while one closes (matches the blueprint's own recommendation).
+- Code only: not merged to main, not deployed. Nothing reserved.

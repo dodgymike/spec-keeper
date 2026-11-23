@@ -29,6 +29,19 @@ _CLIENT_EPIC_OUT = ClientEpicOut()
 _CLIENT_NOTES_OUT = ClientNoteOut(many=True)
 
 
+#: SPRINT-14 (§7.2): the OpenAPI text of the enforced-policy refusals.
+_SPRINT_REQUIRED = (
+    "Validation error (integer `code` 422), or SPRINT-14 `code: sprint_required` "
+    "(a STRING code, with `field: sprint`): the project's effective `sprint_policy` "
+    "is `enforced` and this write would leave an open task or epic in no open sprint "
+    "(none sent, `sprint: null`, or kept in a closed/cancelled sprint). Nothing was "
+    "written. Add a sprint (a planned or active sprint key, or `backlog`) and retry once.")
+_SPRINT_POLICY_UNAVAILABLE = (
+    "The backend is unavailable, including (SPRINT-14) when an `enforced` sprint-policy "
+    "check could not read what it needs (e.g. an epic's open state). Nothing was "
+    "written; safe to retry.")
+
+
 @blp.route("")
 class EpicsCollection(MethodView):
     @blp.arguments(EpicListQuery, location="query")
@@ -46,12 +59,16 @@ class EpicsCollection(MethodView):
 
     @blp.arguments(EpicIn)
     @blp.response(201, EpicOut)
+    @blp.alt_response(422, description=_SPRINT_REQUIRED)
+    @blp.alt_response(503, description=_SPRINT_POLICY_UNAVAILABLE)
     def post(self, data, slug):
         """Create an epic."""
         require_project_perm(slug, "write")
+        # SPRINT-14: under ``enforced``, refused (422) before anything is written.
+        project = sprint_policy.enforce_epic_create(slug, data)
         epic = current_app.storage.create_epic(
             slug, data, client_change_allowed=client_change_allowed(slug, data))
-        sprint_policy.check_epic(slug, epic, new=True)  # SPRINT-12: after the commit
+        sprint_policy.check_epic(slug, epic, new=True, project=project)  # SPRINT-12
         return epic
 
 
@@ -65,12 +82,16 @@ class EpicItem(MethodView):
 
     @blp.arguments(EpicPatch)
     @blp.response(200, EpicOut)
+    @blp.alt_response(422, description=_SPRINT_REQUIRED)
+    @blp.alt_response(503, description=_SPRINT_POLICY_UNAVAILABLE)
     def patch(self, data, slug, key):
         """Update an epic (move section, reorder, retitle)."""
         require_project_perm(slug, "write")
+        # SPRINT-14: under ``enforced``, refused (422) before anything is written.
+        project = sprint_policy.enforce_epic_patch(slug, key)
         epic = current_app.storage.update_epic(
             slug, key, data, client_change_allowed=client_change_allowed(slug, data))
-        sprint_policy.check_epic(slug, epic)  # SPRINT-12: after the commit
+        sprint_policy.check_epic(slug, epic, project=project)  # SPRINT-12: after the commit
         return epic
 
 

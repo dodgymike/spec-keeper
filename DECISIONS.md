@@ -6166,6 +6166,72 @@ project. Existing settings migrate so nothing visible changes.
   a counter cannot be reconciled item by item); a sparse GSI (eventually consistent, so unusable for a pre-write check,
   and needs Terraform).
 
+## 2026-11-23 — SPRINT-13: the sprint backfill and the precondition for `enforced` (task 01e415f0-dd59-4c6c-8bd0-0df21746c5ea)
+
+- **The precondition is a live count, never a "backfill ran" flag.** Switching the STORED policy to `enforced` is
+  refused (409 `sprint_backfill_required`, `unscheduled_open_count`) while any open task has no open sprint or any open
+  epic is in no open sprint. A flag would be wrong after an import brings unscheduled items back (epics are never
+  placed by an import). No migration: nothing new is stored.
+- **It lives in storage, in both adapters' `update_project`** (`sprint_backfill.check_enforce_switch`), not in the
+  blueprint, so every caller meets it. It is a read before the write, not an invariant (the task notes: "policy, not
+  an invariant"). Re-sending `enforced` to an enforced project is not a switch and is never refused. The stored
+  policy and readiness are read in ONE strong read (`sprint_enforce_state`).
+- **An import applies a switch to `enforced` LAST** (round 2; reviewer, data-reviewer and reliability-reviewer P1).
+  Round 1 applied it in the import's settings step, so the count saw the destination before its tasks were placed:
+  `copy_backend` and an export/import round trip of an enforced project were refused, and an import into an empty
+  project could switch and then add an unscheduled epic. `sprint_port.prepare` now holds it back and
+  `sprint_port.finish` applies it through `update_project`; a refusal goes to `plan_failed` (207), and the rest of
+  the import is kept. The held-back switch counts as a policy that is on, so imported open tasks are placed.
+- **Legacy non-uuid ids (DynamoDB only) are reported as `untrackable`**, never moved and never counted against
+  `enforced` (data-reviewer P1): they cannot carry a membership, and counting them would block `enforced` for good
+  on DynamoDB only (a parity break). **One refused item does not block the rest**: it is listed in `failed`.
+- **DynamoDB readiness:** a project without `eptask_ready` on its META is refused with 409 `epic_markers_not_ready`,
+  for both the switch and the backfill, so no project is enforced while an epic check could still use the capped
+  fallback read. Postgres is always ready. Operational precondition: run `scripts/reconcile_epic_markers.py --apply`.
+- **The backfill reuses the ordinary writes** rather than a new bulk path: a task through `update_task` with a sprint
+  patch, guarded by the version it was read at (412 -> strong minimal re-read `task_sprint_state` -> decided again,
+  3 attempts, then left for the next request with `has_more`), with a new internal `sprint_reason` so the history
+  interval says `backfill`; an epic through the idempotent `add_epic_sprint`. Markers, pointers, history and change
+  entries are therefore exactly what a PATCH writes. One transaction per item, time-budgeted with
+  `sprint_close.TIME_BUDGET_S`, the clock started before the candidate read. performance-reviewer measured ~170 tasks
+  per request on DynamoDB Local and judged chunking unnecessary for a one-off admin operation; the per-item response
+  build and GSI3 miss are filed as a follow-up. The backlog is passed by key, not public_id (a public_id ref listed
+  every sprint per task on DynamoDB).
+- **Round 3 (reliability r2 P2-A, data r2 P2-A/P2-B):** a storage error from the held-back switch is a `plan_failed`
+  row, never a 503/404 after the import committed (a retried id-less import duplicates its tasks on DynamoDB);
+  `copy_backend` counts a refused switch as `project_settings` failed (exit 1); the switch confirms each index
+  candidate with a strong `task_sprint_state` before refusing (GSI lag after an import's own writes).
+- **Round 4 (security r3 P1, reliability r3 P2, performance r3, data r3 P2):** the held-back switch's failure row
+  echoes only app-authored domain text (`NotFound`/`Conflict`/`InvalidInput`/`NotPermitted`); any other error,
+  `BackendUnavailable` included (its text can be a botocore message naming an ARN and the account id), is logged and
+  replaced by fixed text, as SEC-FIX-6 does, and no exception escapes after the import committed. The strong confirm
+  is one batched read (`task_sprint_states`: Postgres one `IN` query, DynamoDB strong `BatchGetItem` x100), so the
+  count stays exact without a read per task.
+- **A sprint key the reader cannot place is treated as scheduled**, so a candidate read that raced a sprint create
+  never moves an item out of a sprint that exists. Only `closed`/`cancelled` count as gone (they never reopen).
+- **Accepted:** a task left open in a `cancelled` sprint whose carry-over was interrupted is moved to `backlog` by the
+  backfill rather than to the recorded carry-over target. Re-send the cancel first if the target matters.
+- **Accepted:** until SPRINT-14 lands, `enforced` behaves like `advisory`. SPRINT-14 is stacked on this branch and should land
+  with it.
+
+## 2026-11-23 — SPRINT-14 (7c84e449): enforced sprint policy, 422 `sprint_required`
+
+- **Decided before the write, in the blueprint, fail closed.** `app/sprint_policy.py` `enforce_*` read the project
+  once (returned, and reused by the post-write advisory via `project=`), then the stored task/epic, with the STRICT
+  resolvers. Any failed read propagates: `EpicStateUnknown` (a `BackendUnavailable`) is a 503 with nothing written,
+  never an allow. `check_epic`'s broad `except` is not on this path, and `check_task`/`check_epic` now emit only under
+  `advisory` (under `enforced` the pre-write check has decided, so there is nothing to warn about).
+- **A request that names a different sprint is left to the write.** Joining is atomic with the write on both
+  backends, so the item ends in an open sprint or the write fails exactly as without the policy (404 unknown, 409
+  `sprint_not_open`). So `422 sprint_required` happens only when a request omits or clears the sprint, keeps a task in
+  a closed/cancelled sprint (including re-sending that same sprint, a no-op the write accepts), creates an epic with no
+  `sprints`, or PATCHes an open epic that is in no open sprint. This keeps §7.4's promise that after the backfill a
+  422 only happens to a request that omits or clears a sprint, plus §5.3's reopened task.
+- **Policy, not an invariant:** the PATCH checks read the stored item before the write; only `If-Match` closes that
+  gap. A pre-write 422 can therefore precede a 412 for a stale `If-Match`; nothing is written either way.
+- **Not built (product decision for the human, filed as `57b9c7f7-2ff4-43c9-823f-bb66250c21a7`):** refusing
+  `DELETE /epics/{key}/sprints/{sprint}` when it would remove an open epic's last open sprint. H-S7 checks create and
+  PATCH only; the epic's next PATCH gets the 422.
 ## 2026-11-23 — copy_backend carries portal settings on the attachment (18b3aaaf x CLIENT-7)
 - **Context.** CLIENT-7 `copy_backend` (landed on `main` after task 18b3aaaf branched) copied `portal_settings` as a
   client field; 18b3aaaf moved them to the (client, project) attachment and made `validate_client_fields` refuse them,
@@ -6181,3 +6247,23 @@ project. Existing settings migrate so nothing visible changes.
 - **Rejected.** Calling `set_client_portal_settings`: it writes a `client` audit entry under a verified actor sub,
   which the copy does not have, and the source's own audit entries are already copied verbatim; and it is not
   fill-only, so it would overwrite a destination opt-in.
+- **Gate round 2 (data-reviewer P1-A/P1-B, architecture-reviewer P1-1, reliability P3-1):** every enforced pre-write
+  read is STRONG on DynamoDB: `get_project`/`get_task`/`get_epic` gained `consistent: bool = False` on both adapters
+  (Postgres is always current and ignores it), and `enforce_*` pass `consistent=True`. Without it, a stale read could
+  skip `enforced` right after the switch, or refuse the re-send the 422 message itself prescribes (add the epic to a
+  sprint, then re-send). A stale `If-Match` on an enforced task PATCH is now the 412 raised from that same read, before
+  the 422, so the decision is never made on a version the caller did not send, and 412 keeps its precedence.
+  `enforce_task_patch`/`enforce_epic_patch` call the shared `task_lacks_sprint`/`epic_lacks_sprint` on the item as
+  it would be after the write (architecture P2-1/P2-2).
+- **Declined in round 2, with reasons:** (a) a post-write "enforced race" log line (architecture P2-3): it would put a
+  post-write read and the advisory's broad `except` back next to the enforced path, and an item that slipped through
+  is already counted live by the SPRINT-13 `unscheduled_open_count` and refused on its next PATCH. (b) A minimal task
+  read instead of `get_task` (data P2-1): `task_sprint_state` takes a public_id only, and a PATCH may name the key;
+  the cost applies only under the opt-in `enforced` policy. (c) One `list_sprints` instead of a read per epic sprint
+  (data P2-2): `has_open_sprint` short-circuits on the first open sprint and is shared with the advisory; changing
+  it is a separate performance task.
+- **Gate round 3 (data-reviewer r2 P1-B, architecture-reviewer r2 N-1):** DynamoDB `get_task(consistent=True)` now
+  also hydrates strongly (`_dto_for(..., consistent=True)`): the strong GetItem was being replaced by the eventual
+  item-collection Query, so the enforce decision and its early 412 still read eventual data on AWS. A `before-call`
+  Query hook test pins it. AGENTS_API.md's PATCH precedence now matches the code: under `enforced` a stale `If-Match`
+  (412) precedes an unknown `sprint` (404); under `off`/`advisory` the 404 comes first.

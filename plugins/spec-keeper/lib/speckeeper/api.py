@@ -161,11 +161,14 @@ class Client:
             raise ValueError("invalid task reference")
         return urllib.parse.quote(task, safe="")
 
-    def claim_next(self, agent, epic=None, priority_max=None, lease_ttl=None, idempotency_key=None):
+    def claim_next(self, agent, epic=None, priority_max=None, lease_ttl=None, idempotency_key=None, sprint=None):
         """``idempotency_key``: send the SAME key when re-sending a claim that timed out or got 503, so a claim
-        that did land is returned instead of a second task being taken (AGENTS_API.md → claim-next)."""
+        that did land is returned instead of a second task being taken (AGENTS_API.md → claim-next).
+        ``sprint`` (SPRINT-11 filter): a sprint key or public_id, ``backlog``, ``active`` or ``none``; omitted
+        when None, so a server deployed before the sprint work never sees the field."""
         body = {"agent": agent}
-        for k, v in (("epic", epic), ("priority_max", priority_max), ("lease_ttl", lease_ttl)):
+        for k, v in (("epic", epic), ("priority_max", priority_max), ("lease_ttl", lease_ttl),
+                     ("sprint", sprint)):
             if v is not None:
                 body[k] = v
         hdr = {"Idempotency-Key": idempotency_key} if idempotency_key else None
