@@ -15021,3 +15021,186 @@ Nothing applied.
   merge is conflict-free, and every non-`ui/` file is byte-identical to the gated `agent/sprint-land`.
 - **Consumer surface.** None: a merge of already-documented work.
 - Code only: not merged to main, not deployed. Nothing reserved.
+
+## 2026-11-23 — deploy-coordinator: production wave 25 — `main` @ `d79823a` → PreSignUp, then API Lambda, then SPA
+
+**Authorisation.** The user's standing instruction ("deploy whenever a batch is ready"), relayed by the orchestrator.
+Pinned to `d79823a45be7820ef2ecbde38b00fffcccb09dbd`. Scope: `-target=aws_lambda_function.presignup`, then
+`-target=aws_lambda_function.app`, then the SPA. The reaper and `aws_cognito_user_group.agents` stay excluded.
+`aws_cognito_user_group.clients` was **skipped** (see below).
+
+**What shipped (`09d3ee4..d79823a`).**
+- ACCESS-8 and ACCESS-10: invites carry a role, projects and a client, plus the admin invite UI. The **PreSignUp**
+  Lambda now stamps `used_by` (an `r1:` HMAC of the Cognito userName) and moves a role row's TTL to `purge_at`.
+- SPRINT-1: `advisories` on write responses and the `X-Spec-Advisory` header.
+- SPRINT-2/3/4: milestone and sprint storage and HTTP routes. F6 is accepted (a started sprint cannot close until
+  SPRINT-9), so no sprint was started.
+- PORTAL-4: the `/portal` SPA route tree. It is dormant: there are no client users. The sign-off path is wrong
+  (`8875ee48`).
+- CCPLUGIN: the zip now carries `app/telemetry_redact.py` and `plugins/spec-keeper/lib/speckeeper/redact.py`.
+- 45429d8a: agent runs are deleted with their project.
+- 9e76b046: the `spec-agents` marker, with `AUTH_REQUIRE_AGENT_GROUP` explicitly `"false"`.
+- The wave 23 and 24 records.
+- OpenAPI went from **80 → 86 paths** (milestones ×2, sprints ×4).
+
+**Index, table and migration assessment: no production step.**
+- Milestones (`SK=MILESTONE#<key>`), sprints (`SPRINT#<key>`) and the active guard (`SPACTIVE`) are base-table items
+  under `P#<slug>`, with no GSI attribute.
+- The code references only GSI1..GSI7, and all 7 are provisioned and `ACTIVE`. The table is `PAY_PER_REQUEST`.
+  There is no new table.
+- `o11milestones` and `p12sprints` are Postgres alembic only. The DynamoDB item kinds are new, so there is nothing
+  to backfill.
+
+**Pre-state.**
+- api `Je3jpZHZPtwJ1Op7fvn76rnJpTzZg5m9fmBq0SEIzKc=` (wave 24)
+- presignup `1lmLEtD5+jVp5TywXDtl+Ei2aZdRqGgo6df+8OBjO0U=` (2026-11-15)
+- reaper `DISABLED`
+- groups: admins, writers, readers, humans (2 members). There is no `spec-clients` or `spec-agents`.
+- SPA `index-_AmtX7QO.js` + `index-B1mvjNfi.css`, `index.html` md5 `98416fcb…`
+
+**Build.** `scripts/build_lambda.sh` gave `GSZAZzeDNN1CUwBbaQ4XZUTUUWgXrzs91p4cFtW2KjM=` (32,595,196 bytes). A second
+build into a separate `BUILD_DIR` was byte-identical (`cmp`). The zip contains the advisories, milestones and sprints
+modules and both redaction files.
+
+**Terraform.**
+- **Full plan** (`-detailed-exitcode` 2): `2 to add, 3 to change, 0 to destroy`. That is exactly the expected set:
+  - the app `source_code_hash` `Je3jpZHZ…` → `GSZAZzeD…`, plus the cosmetic `filename` (w24 → w25). The env map also
+    gains `AUTH_REQUIRE_AGENT_GROUP = "false"`. That is 9e76b046's switch landing OFF, the same as the code default,
+    so it is a no-op.
+  - presignup `source_code_hash` `1lmLEtD5…` → `+gnMbwim…` (the archive's single `handler.py` is byte-identical to
+    the tree)
+  - the reaper drift `DISABLED -> ENABLED`, excluded
+  - `+ aws_cognito_user_group.clients`, skipped
+  - `+ aws_cognito_user_group.agents`, excluded
+  - `random_password.invite_pepper`: refresh only, **unchanged**
+- **1. PreSignUp:** `plan -target=aws_lambda_function.presignup` gave `0/1/0`. Applied at 00:46:50Z: `0 added, 1
+  changed`. It read back as `+gnMbwimgkvoV0/rQLZlEmodFgJvcJ+29LpISQzwFNQ=`, `Active`/`Successful`.
+- **2. API** (only after the PreSignUp, per ACCESS-8): `plan -target=aws_lambda_function.app` gave `0/1/0`. Applied
+  at 00:47:27Z: `0 added, 1 changed` (39 s). It read back as `GSZAZzeD…`, equal to the local zip, so **no hash
+  reconciliation was needed**. `AUTH_REQUIRE_AGENT_GROUP=false`.
+- **3. `spec-clients`: SKIPPED.** Pre-check `aece19bb` has two parts:
+  - "confirm absent or empty": satisfied. The group is absent.
+  - "alarm on client_confined" (a CloudWatch metric filter on the `client_confined` WARN line, plus a runbook line):
+    **not satisfiable**. Neither exists in the tree (only `app/helpers.py:545` emits the line). Writing them is new
+    Terraform plus docs, which needs its own aws-infra chain.
+- **Post-apply full plan:** `-detailed-exitcode` 2, `2 to add, 1 to change, 0 to destroy`. Those are exactly the three
+  excluded or skipped items (clients, agents, reaper). Both Lambdas are clean.
+
+**SEC-DEPLOY-SMOKE (`https://api.spec.elasticninja.com`):**
+- `/readyz` **200**
+- `/openapi.json` **200**, valid JSON, **86** paths
+- `/api/v1/projects` with no token **401**
+- with an agent token **200**
+
+There was no 5xx.
+
+**Wave-specific checks** (as `aws-infra`, admin). Throwaway project `deploy-smoke-w25-7914`, created 201:
+1. Milestone `M1` **201**. `{"kind":"backlog"}` **200**. Sprint `S1` targeting `M1` **201** `planned` (not started).
+2. `GET /sprints` gave `[backlog, S1]`, so the backlog is first.
+3. `POST /sprints/S1/cancel` with `If-Match` **200** `cancelled`.
+4. A task create **201** with **no** `advisories` key. The status change to `cancelled` **200** with none. The status
+   change back to `todo` without `reopen` **200** with `advisories:[reopen_without_flag]` (the positive case).
+5. `POST /admin/invites` `{role: staff, project_slugs:[<smoke>], email:@example.invalid, ttl_days:1}` gave **403**
+   "Only a person can send an invite that carries a role". Agents are not in `spec-humans`, so the refusal comes
+   before any table write. The successful mint path needs a human admin token, so it was not exercised. Minting sends
+   no e-mail, and there is no revoke route.
+6. `DELETE` the project **204**, then `GET` **404** (`/sprints`, `/milestones` and `/tasks` are also 404). A
+   read-only consistent `Query` found **0** items on `PK=P#deploy-smoke-w25-7914`.
+7. `GET /api/v1/portal/projects` with an agent token: **404**, byte-identical to `/portal/<unknown>` and `/<unknown>`.
+   No `/portal` API route exists yet. Not a 403.
+- **CloudWatch** since 00:46Z:
+  - api: **0** events for `ERROR`, `Traceback`, `Task timed out`, ` 500 `, ` 503 ` and `RuntimeError`. There was 1
+    `WARNING`, the deliberate smoke `reopen_without_flag`. `AWS/Lambda Errors` **0** of 41 invocations.
+  - presignup: **0** of every pattern, with no invocations (no signups).
+- **CORS and CSP.** A preflight (`POST` `/sprints/y/cancel` with `authorization,content-type,if-match`) from
+  `https://spec.elasticninja.com` returned 204 with that origin and `if-match` allowed. The CSP `connect-src` still
+  lists the API origin.
+
+**SPA (after the Lambda).**
+- **Install and test.** `.env.production` was copied from the main checkout, then `npm ci`. vitest passed **939/939**
+  (52 files), then `npm run build`.
+- **Output.**
+  - `index-STVIoZbK.js`: 526,902 bytes, md5 `14e01ba2…`
+  - `index-DmFp8ymM.css`: 119,841 bytes, md5 `ab2dee20…`
+  - `index.html`: md5 `82fa0572…`. Its diff against the live one is the two asset references only.
+- **Upload** to `spec-server-dev-ui-6yj1xt`: the JS and CSS first (immutable; S3 ETag = md5), then `index.html`
+  (`max-age=0,must-revalidate`; ETag = md5). There were no deletes.
+- **Invalidation.** CloudFront `E6FJO53ANOBX0` invalidation `I3U9OK8D283GO31IN3GKGVR8U9` (`/`, `/index.html`) is
+  **Completed**.
+- **Served.** Both the custom domain and the distribution hostname serve `index-STVIoZbK.js` on `/`, `/portal`,
+  `/boards`, `/projects/x`, `/time` and `/admin/invites` (all 200). The served JS is byte-identical to the build.
+- **Rollback, if needed:**
+  - SPA: put back an `index.html` referencing `index-_AmtX7QO.js` + `index-B1mvjNfi.css` (still 200), then
+    invalidate.
+  - API: `update-function-code` with a wave-24 build (`Je3jpZHZ…`, `main` @ `09d3ee4`).
+  - PreSignUp: re-apply its `-target` from `09d3ee4` (`1lmLEtD5…`). **Roll back the API first**, so the API is
+    never ahead of the PreSignUp.
+
+**Data.** No production data was written outside the API. The smoke project, milestone, sprints and task were created
+and deleted through the API. The direct AWS calls were read-only, apart from the two targeted applies, the S3 uploads
+and the invalidation. Cloudflare was not touched.
+
+**Lease.** `deploy:prod` **fence 47**. Wave 24's fence 46 had been released, and `GET /locks` was empty. Acquired at
+00:42:23Z, TTL 1800. The heartbeat ran under `setsid`; its first renew was 200 at 00:51:28Z. Released after this
+record.
+
+**Credential deviation (as in previous waves):** there is no `spec-server-infra` profile on this box, so the ambient
+default credentials were used, checked against `$AWS_ACCOUNT_ID` in `.env` before any mutation.
+
+**Still open:**
+- `spec-clients` is blocked on `aece19bb`'s `client_confined` metric filter and runbook line (aws-infra).
+- The `spec-agents` rollout (9e76b046 sequence).
+- PORTAL-4 sign-off path `8875ee48`.
+- SPRINT-9, before any real sprint is started.
+- Carried over from wave 24: model prices are not loaded in production, `flask reap-agent-runs` is unscheduled, the
+  reaper enable decision, `REPORT_RATELIMIT_*`, and `36240253`.
+
+## 2026-11-23 — feature-runner: 18b3aaaf re-chain after the sprint landing (merge main, v24portalpp onto u23sprintpolicy)
+
+- **Merge, not rebase.** Main `d1ebf3a` (the sprint programme, alembic head `u23sprintpolicy`) was merged into
+  `agent/18b3aaaf-portal-per-project` @ `1b765a0` as `3597d14`, in worktree `/mnt/sdb4/claude-tmp/worktrees/portal-pp`.
+  - Gate round-1 fix: `0e4ae9a`.
+  - Main @ `2f88b01` merged as `a7ded0b`. That change is an AGENT_LOG-only wave-25 record.
+- **Re-chain.** `v24portalpp` now has `down_revision = "u23sprintpolicy"`. Updated with it: the `Revises:` line, the
+  CHAIN paragraph, the rollback stamps (`alembic stamp u23sprintpolicy` / `--purge u23sprintpolicy`) and
+  `tests/test_portal_settings_migration.py`. There is a single head.
+- **Conflicts**, both resolved hunk by hunk as unions:
+  - AGENTS_API portal billing row: main's `hours_hundredths` plus this branch's per-project wording.
+  - `base.attach_client`: main's `allow_archived` plus this branch's comment.
+- **Semantic conflict.** Main's CLIENT-7 `scripts/copy_backend.py` copied `portal_settings` as a client field, which
+  this task forbids, and `test_copy_backend_clients` failed on the raw merge. It now copies them per attachment
+  (`_write_attachment_settings`): a conditional fill-only write on both backends, where a dest with nothing stored is
+  filled and any stored value is failed and never overwritten. See DECISIONS.md "copy_backend carries portal
+  settings on the attachment".
+- **Silent-revert check.** `git diff main 3597d14 --name-only` = the branch's files + `scripts/copy_backend.py` +
+  `tests/test_copy_backend_clients.py`. The reviewer also rebuilt the merge with `merge-tree` and found the
+  auto-merged files byte-identical.
+- **Tests** (own Postgres 16 `rc3-pg` 127.0.0.1:55777 per-run DB, own DynamoDB Local `-inMemory -sharedDb`,
+  `TEST_BACKENDS=postgres,dynamodb`, unsharded):
+  - Full suite on `3597d14`: **7764 passed, 457 skipped, 0 failed** (65:47).
+  - After the round-1 fix, on `0e4ae9a`: `tests/test_copy_backend_clients.py` **42 passed**. The gate test is
+    mutation-checked: the old gate fails 6.
+  - The task-7e71f6fa full suite on `f2bbe43`, which contains `0e4ae9a`: **7845 passed, 459 skipped, 0 failed**.
+- **Gates.**
+  - **data-reviewer:** CHANGES-REQUESTED on `3597d14`. P1: the fill gate treated an explicit all-false value as
+    hidden while the write conditions accept only NULL/`{}`/absent. That made the copy stuck on "re-run" and broke
+    parity on legacy DynamoDB data. → **APPROVED on `0e4ae9a`** (re-verified; ran 42 passed plus the mutation).
+  - **reviewer:** CHANGES-REQUESTED on `3597d14` (P2 the same gate bug; P2 stale README:128). → **APPROVED on
+    `0e4ae9a`**. It withdrew its own compare-and-set suggestion in favour of fail-closed, for parity.
+  - **reliability-reviewer** (spawned in addition to the brief, for the new conditional write): CHANGES-REQUESTED
+    on `3597d14` (P2 the same). → **APPROVED on `0e4ae9a`**. Its pin-the-read-state fix was NOT taken: data-reviewer
+    showed a DynamoDB-only `created_at` pin would diverge from Postgres, which matches by pair. The gate accepted
+    this.
+  - **security** (folded into the reliability-reviewer spawn): APPROVED on `3597d14` with a P3 (raw AWS error text
+    could reach the report). → fixed via `_client_unavailable`, **APPROVED on `0e4ae9a`**.
+  - Non-blocking P3s left open:
+    - O(N²) `list_project_clients` per attachment.
+    - A source all-false onto an empty dest is skipped, not stored.
+    - No positive legacy-DynamoDB-dest fill test.
+- **Consumer surface.** Under the CLIENT-7 bullet of the existing clients section, `AGENTS_API.md` (around line 464)
+  now has: "Portal settings travel with each attachment, per project (task 18b3aaaf): a destination attachment with
+  no settings stored is filled in; one that already stores different settings, an explicit all-false opt-out
+  included, is reported as failed and left unchanged." In `README.md` → "Pluggable storage backend", the
+  copy_backend sentence now lists the settings with the attachments, not the client.
+- Code only: not merged to main, not deployed. The migration number was reserved earlier (24); nothing new was
+  reserved.
