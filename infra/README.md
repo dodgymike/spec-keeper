@@ -151,6 +151,30 @@ Rollback: set `auth_require_agent_group = false` and plan/apply. The group and i
 grant nothing). Never destroy `aws_cognito_user_group.agents` while the switch is on: that drops every
 membership and every agent's telemetry then 403s. Reverting the code alone is safe.
 
+### Client group rollout and the client alarms (aece19bb, ae2e0b02)
+
+`aws_cognito_user_group.clients` (`spec-clients`) is created only after its alarms exist:
+
+1. Apply the alarms (aws-infra / deploy-coordinator): `terraform apply
+   -target='aws_cloudwatch_log_metric_filter.client_alarms' -target='aws_cloudwatch_metric_alarm.client_alarms'`
+   (`infra/terraform/client_alarms.tf`; every alarm goes to the cost-alerts topic, about $0.10/month each).
+2. Confirm the group is absent or empty in the live pool:
+   `aws cognito-idp list-users-in-group --user-pool-id "$COGNITO_USER_POOL_ID" --group-name spec-clients`
+   (`$COGNITO_USER_POOL_ID` from the gitignored `.env`). `ResourceNotFoundException` means the group is absent,
+   which passes; an empty `Users` list also passes. Any member gets 404 on every route, admins included.
+3. Only then `terraform apply -target='aws_cognito_user_group.clients'`.
+
+Runbook, one line per alarm (each alarm's description carries the same text):
+
+- **`spec-server-dev-client-confined`**: a `spec-clients` token hit a non-portal route (`client_confined endpoint=...
+  method=...` WARN line). A staff user is in `spec-clients` by mistake: remove them from the group and have them
+  sign in again (groups apply only at token refresh, within 1 h). A real client can trip it too: `endpoint=None` is
+  an unrouted URL (a typed or stale link), so one hit is not proof. Repeated hits on a portal page are a portal UI bug.
+
+Every pattern is a regex anchored to the Lambda TEXT log prefix (`[LEVEL]\t<ts>\t<request-id>\t`), never a JSON field
+pattern (a raw JSON object at the end of a caller-influenced text line forges those). If the function ever moves to
+JSON log format they stop matching, so redo them in the same change.
+
 ## Prod hardening (AUTH-8): Cognito MFA + advanced security
 
 The human sign-in path (native WebAuthn passkeys / email-OTP spoken straight to

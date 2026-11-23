@@ -13246,3 +13246,34 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
 - **Infra the deploy needs** (unchanged, aws-infra / deploy-coordinator, in order): deploy code (switch off) ->
   `terraform apply -target='aws_cognito_user_group.agents'` -> `scripts/backfill_agents.py` dry run then `--apply` ->
   the three-part gate in `infra/README.md` -> `auth_require_agent_group = true` reviewed apply. Terraform NOT applied.
+
+## 2026-11-23 — aws-infra (`infra/client-alarms-v2`, commit 1 of 3): client_confined alarm before `spec-clients` (aece19bb)
+
+**Why v2.** This redoes `infra/client-alarms@23199f7`, which is left unrewritten as the gated record. The reviewer
+asked for one commit per task (P1) and for audit-refused to move to its own task (P2). This branch is three commits:
+aece19bb (this one), ae2e0b02 and ccc4bf34.
+
+**Gates on 23199f7, recorded verbatim:**
+- security: APPROVE (no P0/P1). P2: JSON-pattern forgery untested for raw {...} on WARNING+ text lines; README says
+  pages but email-only; rate audit Put refused unalarmed. P3: client-triggerable confined noise; throttle before log;
+  clients group creatable by untargeted apply; 4/5 emitters not on main.
+- reviewer: CHANGES-REQUESTED on infra/client-alarms@23199f7. P1 two tasks in one commit. P2 audit_refused out of
+  scope. P3 README list-users-in-group missing --user-pool-id; stale logging claim; embedded-JSON forgery case;
+  re-verify on portal merge. Patterns, anchoring, disjointness, validate/fmt, no account id, reaper untouched: OK.
+
+**Change.** New `infra/terraform/client_alarms.tf` with the `confined` entry only: one anchored-regex filter on the
+`client_confined endpoint=` WARNING line (app/helpers.py `_confine_client`), metric `ClientConfined`, and one alarm
+(Sum >= 1 in 300 s, `notBreaching`, cost-alerts topic, about $0.10/month). It is built from two locals maps (alarms and
+filters) so that the next commits add entries. The logging note now says the root logger is at `LOG_LEVEL`
+(default INFO) with the runtime handler kept (reviewer P3). The P3-1 runbook note covers client-triggered hits and
+`endpoint=None`.
+
+**Consumer surface.** `infra/README.md`, the existing "Plan / apply (deploy-coordinator only)" section, gets a new
+sub-section "Client group rollout and the client alarms" beside "Agent marker rollout". It holds the apply order, the
+pre-check command (now with `--user-pool-id "$COGNITO_USER_POOL_ID"`; `ResourceNotFoundException` = absent = pass) and
+the confined runbook line. The existing comment on `aws_cognito_user_group.clients` in `cognito.tf` gains the pre-check.
+
+**Follow-ups filed (spec-keeper token):** `290b5215` (lock_alarms.tf: its JSON field pattern is forgeable by a
+lock_event object at the end of a WARNING text line; reproduced with test-metric-filter), `c908bf2d` (security P3-2:
+throttle runs before the client_confined log line), `18286afe` (security P3-3: gate the clients group behind a
+variable), `ccc4bf34` (audit-refused alarms, client and rate; commit 3).
