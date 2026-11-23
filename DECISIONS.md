@@ -5823,3 +5823,33 @@ Decided by: feature-runner (SPRINT lane), confirmed sound by the reviewer gate; 
   - The unmarked-agent 403 has its own message telling the agent to re-authenticate (reliability F4); block/reject
     strips the agent marker too (F6).
 
+
+## 2026-11-23 — SPRINT-12: project sprint policy and the `sprint_missing` advisory (task 92f5075f-1b2a-414b-8d48-9738927ad08d)
+
+Decided by: feature-runner (SPRINT lane), gates in AGENT_LOG.md. Implements SPRINTS_DEEPDIVE §7.1, §7.3, §7.4 under H-S6/H-S7 = A.
+
+- **Log key settled: `sprint_advisory`** (SPRINT-1 Decision 3 left it open). `app/sprint_policy.py` writes one INFO line
+  `{"sprint_advisory": "sprint_missing", "entity", "project", "entity_id", "phase", "policy", "actor"}` exactly as
+  §7.1 and SPRINT-21's metric filter specify, and passes `log=False` to `advisories.add`, so the event is counted once.
+  `actor` is the opaque verified `sub`. Rejected: re-keying SPRINT-21 on the generic `$.advisory` line, which carries no
+  entity and would make the readiness metric count every future advisory code.
+- **Code -> route -> schema guard (SPRINT-1's deferral):** `app/advisories.EMITTERS` registers every code and the
+  OpenAPI routes that emit it. `add()` drops (and logs at ERROR) an unregistered code; `tests/test_advisories.py`
+  asserts that every registered route documents `advisories` on each 2xx JSON response schema. `EpicOut` gains
+  `advisories`.
+- **Stored vs effective:** `sprint_policy` on `ProjectOut` is the stored value (`null` = never set) and
+  `effective_sprint_policy` is the policy in force (stored, else `SPRINT_POLICY_DEFAULT`), mirroring
+  `client_id`/`effective_client_id`. `SPRINT_POLICY_DEFAULT` is `off` or `advisory`; anything else refuses to boot.
+- **`enforced` is refused (422) by SPRINT-12.** It needs the backfill precondition (SPRINT-13) and the 422 itself
+  (SPRINT-14); accepting it now would store a policy that does nothing different.
+- **Permission:** a PATCH whose fields are only `sprint_policy`/`sprint_enforce_after` accepts a global admin or a
+  project member with role admin or manager (`caller_may_override_task_owner`, verified identity only); any other
+  project PATCH still needs `admin`. API_KEYS and open modes are unchanged (admin).
+- **Epics:** "without a sprint" also counts an epic whose only sprints are closed or cancelled (the task rule of §7.3,
+  applied to epics for consistency). "Open" = at least one non-terminal task, or no tasks; decided by at most five
+  one-row reads through the storage facade, only when the policy is on and the epic has no open sprint.
+- **Deferred to SPRINT-13 (recorded on that task):** placing unscheduled open tasks in `backlog` on import
+  (§7.3 last bullet). That is the backfill's move, and SPRINT-13 builds the resumable, time-budgeted primitive on both
+  backends; doing it here would build it twice. SPRINT-12 only guarantees imports never carry the advisory.
+- **Not checked:** `POST/DELETE /epics/{key}/sprints` (removing an epic's last sprint). H-S7 = A names create and PATCH
+  only; SPRINT-14 must decide whether the enforced phase refuses removing the last open sprint of an open epic.

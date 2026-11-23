@@ -8,12 +8,14 @@ from flask_smorest import Blueprint
 from ..helpers import (
     caller_has_project_billing,
     caller_is_global_admin,
+    caller_may_override_task_owner,
     current_identity,
     require_api_key,
     client_change_allowed,
     require_project_perm,
 )
 from ..schemas import ProjectHeadsOut, ProjectIn, ProjectOut, ProjectPatch
+from ..sprint_policy import POLICY_FIELDS
 
 blp = Blueprint(
     "projects", __name__, url_prefix="/api/v1/projects",
@@ -113,8 +115,19 @@ class ProjectItem(MethodView):
         "same project (each attempt pins the change-feed snapshot it writes). "
         "Nothing was written; safe to retry."))
     def patch(self, data, slug):
-        """Update a project."""
-        require_project_perm(slug, "admin")
+        """Update a project.
+
+        Needs project admin. SPRINT-12: a PATCH that sets ONLY
+        ``sprint_policy``/``sprint_enforce_after`` also accepts a project
+        manager (H-S6/§5.4: "project admin or manager", like members)."""
+        if data and set(data) <= POLICY_FIELDS:
+            require_project_perm(slug, "write")
+            # Global admin, or a member whose role is admin or manager
+            # (verified identity only; false in API_KEYS and open modes).
+            if not caller_may_override_task_owner(slug):
+                require_project_perm(slug, "admin")
+        else:
+            require_project_perm(slug, "admin")
         return current_app.storage.update_project(
             slug, data, client_change_allowed=client_change_allowed(slug, data))
 

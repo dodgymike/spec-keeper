@@ -295,6 +295,14 @@ def _validate_config(app: Flask) -> None:
     # list can never match anyone, and in the no-auth local mode every caller is
     # treated as a grantor anyway. A configured list therefore signals a deploy
     # that meant to have Cognito auth and does not. Refuse to boot.
+    # SPRINT-12: the server-wide sprint policy default is ``off`` or
+    # ``advisory``; ``enforced`` is only ever a per-project choice (§7.4).
+    from .sprint_policy import DEFAULT_POLICIES
+    if (app.config.get("SPRINT_POLICY_DEFAULT") or "off") not in DEFAULT_POLICIES:
+        raise RuntimeError(
+            "SPRINT_POLICY_DEFAULT must be 'off' or 'advisory' (enforced is a "
+            "per-project setting, never a server default).")
+
     if app.config.get("BILLING_GRANTOR_SUBS") and not app.config.get("COGNITO_ISSUER"):
         raise RuntimeError(
             "BILLING_GRANTOR_SUBS is set but COGNITO_ISSUER is unset: billing "

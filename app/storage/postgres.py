@@ -228,6 +228,7 @@ def _project_dto(p: Project, cmap=None) -> ProjectDTO:
         default_branch=p.default_branch, created_at=p.created_at, updated_at=p.updated_at,
         client_id=cmap.get(p.client_id) if p.client_id is not None else None,
         claim_prefers_active_sprint=bool(p.claim_prefers_active_sprint),
+        sprint_policy=p.sprint_policy, sprint_enforce_after=p.sprint_enforce_after,
     )
 
 

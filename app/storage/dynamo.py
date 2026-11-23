@@ -829,6 +829,10 @@ class DynamoBackend:
             client_id=it.get(CL.CLIENT_ATTR),
             # SPRINT-11: absent on older items = off (the Postgres default).
             claim_prefers_active_sprint=bool(it.get("claim_prefers_active_sprint", False)),
+            # SPRINT-12: absent = never set (NULL on Postgres).
+            sprint_policy=it.get("sprint_policy"),
+            sprint_enforce_after=(date.fromisoformat(it["sprint_enforce_after"])
+                                  if it.get("sprint_enforce_after") else None),
         )
 
     def list_projects(self) -> list[ProjectDTO]:
@@ -905,6 +909,8 @@ class DynamoBackend:
         transient is retried; anything else is a 503 at once. Out of attempts:
         404 if the project is gone, else 503 (retry-safe: field SETs)."""
         sk = K.project_sk()
+        # SPRINT-12: a date (``sprint_enforce_after``) is stored as ISO text.
+        patch = {k: (v.isoformat() if isinstance(v, date) else v) for k, v in patch.items()}
         for attempt in range(_PROJECT_PATCH_ATTEMPTS):
             item = self._get(K.pk(slug), sk, consistent=True)
             if item is None:

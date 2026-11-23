@@ -107,4 +107,18 @@ def project_snapshot(dto) -> dict:
         "updated_at": _iso(dto.updated_at),
         "client_id": dto.client_id,  # CLIENT-4 (BOARDS-PRE-5: = ProjectOut)
         "claim_prefers_active_sprint": dto.claim_prefers_active_sprint,  # SPRINT-11
+        # SPRINT-12 (= ProjectOut): the stored policy, the date, and the policy
+        # in force when this change was written.
+        "sprint_policy": dto.sprint_policy,
+        "sprint_enforce_after": _date_iso(dto.sprint_enforce_after),
+        "effective_sprint_policy": _effective_sprint_policy(dto),
     }
+
+
+def _date_iso(d):
+    return d.isoformat() if d is not None else None
+
+
+def _effective_sprint_policy(dto):
+    from ..sprint_policy import effective_policy
+    return effective_policy(dto)

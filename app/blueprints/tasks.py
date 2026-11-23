@@ -26,6 +26,7 @@ from ..helpers import (
     require_project_perm,
 )
 from ..scoped_reads import scoped_reads
+from .. import sprint_policy
 from ..idempotency import idempotency_key_from_request, withhold_money
 from ..jira_sync import sync_task_completed, sync_task_created
 from ..schemas import (
@@ -156,7 +157,10 @@ class TasksCollection(MethodView):
         # jira_issue_key / jira_sync_error the sync wrote (record_jira_sync does
         # not bump version, so the ETag is unchanged).
         sync_task_created(slug, task)
-        return current_app.storage.get_task(slug, task.public_id)
+        task = current_app.storage.get_task(slug, task.public_id)
+        # SPRINT-12: after the commit, from what was written (§7.3).
+        sprint_policy.check_task(slug, task)
+        return task
 
 
 @blp.route("/claim-next")
@@ -236,6 +240,7 @@ class TaskItem(MethodView):
         task = current_app.storage.update_task(
             slug, ident, patch, expected_version_from_request(), **guard
         )
+        sprint_policy.check_task(slug, task)  # SPRINT-12: after the commit
         return task, 200, etag_headers(task)
 
     @blp.response(204)
