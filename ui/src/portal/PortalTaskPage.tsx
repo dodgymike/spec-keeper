@@ -368,9 +368,11 @@ function thankYou(a: PortalApproval): string {
 
 /**
  * Sign-off is offered on every task the client can see except cancelled or
- * replaced work (the server accepts it in any status and never changes the status). The latest decision is read back
- * (`GET .../approvals`, newest first), so it is still shown after a reload, with
- * "Sign off again" to record a new one. `initial` skips that read (tests, SSR).
+ * replaced work (the server accepts it in any status and never changes the
+ * status). The latest decision is read back (`GET .../approvals`, newest
+ * first), so it is still shown after a reload, with "Sign off again" (or "Add
+ * your sign-off" after a colleague's) to record a new one. `initial` skips
+ * that read (tests, SSR).
  */
 export function ApprovalSection({
   slug,
@@ -444,7 +446,8 @@ export function ApprovalSection({
   }
 
   const known = latest.phase === "ready" ? latest.approval : null;
-  const closed = status !== null ? CLOSED_SIGN_OFF[status] ?? null : null;
+  // Own keys only: a status such as "constructor" must not match an inherited Object member.
+  const closed = status !== null && Object.prototype.hasOwnProperty.call(CLOSED_SIGN_OFF, status) ? CLOSED_SIGN_OFF[status] : null;
   const showForm = !closed && (latest.phase === "error" || (latest.phase === "ready" && (known === null || editing)));
   const fresh = latest.phase === "ready" && latest.fresh;
 

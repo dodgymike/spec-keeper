@@ -235,7 +235,7 @@ describe("sign-off", () => {
     const replaced = r(<ApprovalSection slug="acme" publicId={ID} status="superseded" initial={{ phase: "ready", approval: null, fresh: false }} />);
     expect(replaced).toContain("This work was replaced. You can sign off on the work that replaced it.");
     expect(replaced).not.toMatch(/<textarea|Approve<\/button>/);
-    for (const status of ["todo", "deferred", "done", "mystery"]) {
+    for (const status of ["todo", "deferred", "done", "mystery", "constructor", "toString", "__proto__", "hasOwnProperty"]) {
       expect(r(<ApprovalSection slug="acme" publicId={ID} status={status} initial={{ phase: "ready", approval: null, fresh: false }} />)).toContain("<textarea");
     }
   });
