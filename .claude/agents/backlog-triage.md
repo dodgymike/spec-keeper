@@ -281,9 +281,10 @@ Fold these into how you dispatch and how you read reports.
   with it, no TTL, no release.
 - **Dispatching a task by id is not claiming it.** Work has been done on tasks still sitting
   `todo, owner: null`, in a project whose entire premise is that you never hand-pick work. Have
-  `spec-keeper` claim it before the worker starts. When the project prefers its active sprint
-  (`claim_prefers_active_sprint`, or the work is sprint-scoped), claim with `sprint: "active"`
-  (`speckeeper claim-next --sprint active`); a 204 then says nothing about other sprints. Any task you
+  `spec-keeper` claim it before the worker starts. For sprint-scoped work, claim with
+  `sprint: "active"` (`speckeeper claim-next --sprint active`); a 204 then says nothing about other
+  sprints, so it is not "the backlog is dry". A project with `claim_prefers_active_sprint` already tries
+  its active sprint first when you send no `sprint`, and falls back to the rest, so omit it there. Any task you
   have spec-keeper file carries a `sprint` (the active sprint's key or `backlog`). The deployed server
   accepts `sprint` only after the sprint deploy (wave 28).
 - **A long-running task can lose its lease mid-flight.** `LEASE_DEFAULT_TTL` is 1800s. A heartbeat

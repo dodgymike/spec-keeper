@@ -1454,7 +1454,8 @@ curl -s -H 'Content-Type: application/json' \
   }'
 ```
 
-**Always send `sprint`** (the active sprint's key from `GET .../sprints?state=active`, or `"backlog"`)
+**Always send `sprint`** (the active iteration's key from `GET .../sprints?state=active&kind=iteration`, or
+`"backlog"` when that is empty; plain `?state=active` also lists the always-active backlog sprint, first)
 and read `advisories` in the response: `sprint_missing` means the task went in without one; a 422 with
 `code: "sprint_required"` means the project enforces it, so add the sprint and retry once (both below).
 The deployed server accepts `sprint` only after the sprint deploy, **wave 28**; an older server rejects

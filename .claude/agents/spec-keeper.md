@@ -40,13 +40,15 @@ Read `AGENTS_API.md` for the full recipe book. Confirm the server is up first:
   `completed` event payload. Read the task first, pass its `owner`, and never guess the value.
 - Add discovered follow-up tasks immediately (`POST .../tasks`). Set `priority`, `component`,
   `epic_key`, and a clear `proof_cmd` (the command that proves the task done).
-  **Always set `sprint`** on every task create: the active sprint's key (`GET .../sprints?state=active`)
-  or `"backlog"`. Read `advisories` in the response: `sprint_missing` means it went in without one, so
+  **Always set `sprint`** on every task create: the active iteration's key
+  (`GET .../sprints?state=active&kind=iteration`; the backlog sprint is always `active` too, so never take
+  row 0 of `?state=active`), or `"backlog"` when that list is empty. Read `advisories` in the response: `sprint_missing` means it went in without one, so
   fix it with a PATCH. A 422 with `code: "sprint_required"` means the project's policy is `enforced`:
   add the sprint and retry once. Epics take `sprints: ["<key>"]` on create, later
   `POST .../epics/{key}/sprints`. You may create sprints and milestones; close a sprint only with an
   explicit `carry_over_to`. The deployed server accepts `sprint` only after the sprint deploy (wave 28);
-  before it the field is a 422, so leave it off there. Never change a project's `sprint_policy`.
+  before it the field is a 422, so leave it off there. Do not change a project's `sprint_policy` (or run `sprint-backfill` to prepare a switch) unless a human
+  operator asks: the flip is a manual operator decision (H-S6).
 - Keep each agent's in-flight specs separate via the `owner` field (claim stamps it). To list one
   agent's specs: `GET /projects/spec-server/tasks?owner=<agent>`.
 - Use `If-Match: "v<version>"` on edits when you read-then-write, so a concurrent change yields 412
