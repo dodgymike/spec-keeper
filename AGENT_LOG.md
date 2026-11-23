@@ -14078,3 +14078,50 @@ the completion).
   for "`/portal/projects/:slug/tasks/:public_id`" now names `GET /approvals?limit=1` and `POST /approvals`. Its text
   is rewritten to describe the sign-off section: statuses, the latest decision after a reload, "Sign off again" /
   "Add your sign-off", the thank-you, and the check's live region.
+## 2026-11-23 — feature-runner (SPRINT migration-path lane): SPRINT-15 sprints and milestones in the change feed, export/import, copy_backend and pointer reconcile (task 346e4615-fae2-421f-9ba9-99a5db49e1d5; covers d5adf1d9)
+
+- **Branch** `agent/sprint-15-port-346e4615`, in worktree `/mnt/sdb4/claude-tmp/worktrees/sprint-12`, stacked on SPRINT-12
+  `37423b6`. Commits: `7e38952` (merge of main @ `796b99d`, plugin only; MERGE_HEAD == main + redaction guard, then the
+  full preflight), `6d706eb` (feature), `fa1cf31` (gate round 2 fixes), `b7695cf` (round 3 fixes). Merged, never
+  rebased. Code only: nothing merged to `main`, nothing deployed, no project policy changed.
+- **Reserved:** nothing (no migration, no table, no GSI).
+- **Surface.** Change feed `entity_type` `milestone` and `sprint` (upserts on create, update, start, cancel and each close
+  step; snapshot = the GET body). JSON export adds `milestones`, `sprints`, `project.claim_prefers_active_sprint` /
+  `sprint_policy` / `sprint_enforce_after`, task `sprint`, epic `sprints`. Import creates missing milestones and sprints in
+  their state (active slot guarded: Postgres partial index via ON CONFLICT, DynamoDB `SPACTIVE`), syncs task sprints
+  (absent = keep), adds epic memberships, places open unscheduled tasks in `backlog` while the effective policy is not
+  `off` (also the SPEC.md import), applies settings with the PATCH permissions (403; 409 if they changed after the
+  check). Result adds `milestones_created`, `sprints_created`, `sprint_unknown_to_backlog`, `tasks_placed_in_backlog`,
+  `project_settings_updated`, `plan_failed` (207). Lists capped at 1000. `scripts/copy_backend.py` `copy_sprint_plan`
+  (through the destination's import; warns with the count of history intervals not copied). New
+  `scripts/reconcile_sprint_pointers.py` (DynamoDB only). Shared rules `app/storage/sprint_port.py`.
+- **Implementer / test-engineer / documentation roles done by this feature-runner** (every gate ran as its own agent),
+  as in SPRINT-11/12.
+- **Gates round 1 on `6d706eb`:** security APPROVE (P2s: epic >~98 sprints overflows a DynamoDB transaction; uncapped
+  plan lists; settings check-then-use race); reviewer CHANGES-REQUESTED (epic duplicate-row parity and re-count,
+  reconcile cannot repair a task without `sprint_entered_at`, incomplete settings round-trip test); data-reviewer
+  CHANGES-REQUESTED (P1 the same transaction overflow; P2 the reconcile marker; ruled history: accepted gap with a copy
+  warning and a follow-up); reliability-reviewer CHANGES-REQUESTED (P1 epic >100 sprints breaks export->import; P1
+  placement on stale sprint state, no DynamoDB sprint-state condition; P2 reconcile; P2 Postgres locked every sprint).
+- **Round 2 on `fa1cf31`:** security APPROVE; reviewer APPROVE; reliability-reviewer APPROVE (P3s); data-reviewer
+  CHANGES-REQUESTED (P2: the DynamoDB move-path refresh was dead, so the race gave 503 instead of re-deciding).
+- **Round 3 on `b7695cf`:** **all four APPROVE `b7695cf`** — data-reviewer (r2 P2 fixed, proven by a negative control: without the fix the new move-race test 503s on DynamoDB), reliability-reviewer (forced-failing sprint check: exactly 10 bounded attempts then a retry-safe 503, no partial write), reviewer (diff scope = the r2 follow-ups only), security (no new issue; redaction guard clean). Round 2 also: security APPROVE and reviewer APPROVE on `fa1cf31`.
+- **Tests.** `tests/test_sprint_port.py` (new, 27 tests x 2 backends: 54 passed, 4 skipped as DynamoDB-only). **Full suite on `b7695cf`, both backends** (own Postgres container `spr15-pg` :55615 with a per-run database created and dropped, own DynamoDB Local `spr15-ddb` :8415 `-inMemory -sharedDb`, `TEST_BACKENDS=postgres,dynamodb`, 3-hour cap): **7559 passed, 423 skipped, 0 failed** (51:38). The SPRINT-15 slice ran 3x clean on `6d706eb` (flake check).
+- **Consumer surface.** `AGENTS_API.md` -> pre-existing JSON import recipe ("Full-fidelity JSON export ... use the
+  **JSON** transport"): new bullet "**Sprints, milestones and the sprint settings are carried (SPRINT-15).** ..." beside
+  "Client overrides are not carried yet"; pre-existing "Milestones — versioned" section: the "Not yet in GET .../changes"
+  line replaced by "**Change feed, export/import, copy (SPRINT-15):** every create and update writes one
+  `entity_type: "milestone"` upsert ..."; pre-existing "Sprints — versioned" section: "**SPRINT-15:** every create ...
+  writes one `entity_type: "sprint"` upsert ..."; project-delete paragraph: "On Postgres the epics and tasks of an import
+  are one transaction; since SPRINT-15 ...". `scripts/README-copy-backend.md` -> pre-existing "Guarantees & limits": new
+  bullet "**Sprints (SPRINT-15)** ... run `scripts/reconcile_sprint_pointers.py` ...". `ChangeOut.entity_type` and the
+  import 207/409 route descriptions.
+- **Decisions** in DECISIONS.md (2026-11-23 SPRINT-15 entry, incl. round 2).
+- **Follow-ups filed (spec-keeper):** `06dc4126-0fcf-4b95-b5b8-d86fdb34d71e` (copy history with remapped ids, data F3);
+  `2e254f21-248e-459c-a973-2d61b29cb81d` (imports write no task change entries); `5bba5a75-0aca-4455-9694-2a9e88cd15c8`
+  (epic membership `updated_at` DynamoDB-only, pre-existing); `1f85e52f-0599-4ae1-8aa5-66cb614ec9ea` (report legacy ids;
+  leave timestamp); `6ac74c96-b939-47d3-8358-a91a707b0f2f` (log import 503 reasons, REL-5);
+  `541a9998-4e71-49fc-ba67-ca5cb1fb845f` (pin the settings update; copy_backend prints exception type only).
+- **main merged again** (`bd2bfdd`, main @ `b3082f4`, the portal stack), merged, never rebased: one conflict in
+  `app/__init__.py` (blueprint import/registration order only, took main's), no storage/import/script file changed, so
+  no gate re-run. The full suite is re-run on the close-out commit; the result is in the task's completion note.
