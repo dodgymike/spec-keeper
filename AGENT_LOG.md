@@ -15079,3 +15079,53 @@ default credentials were used, checked against `$AWS_ACCOUNT_ID` in `.env` befor
 - SPRINT-9, before any real sprint is started.
 - Carried over from wave 24: model prices are not loaded in production, `flask reap-agent-runs` is unscheduled, the
   reaper enable decision, `REPORT_RATELIMIT_*`, and `36240253`.
+
+## 2026-11-23 — feature-runner: 18b3aaaf re-chain after the sprint landing (merge main, v24portalpp onto u23sprintpolicy)
+
+- **Merge, not rebase.** Main `d1ebf3a` (the sprint programme, alembic head `u23sprintpolicy`) was merged into
+  `agent/18b3aaaf-portal-per-project` @ `1b765a0` as `3597d14`, in worktree `/mnt/sdb4/claude-tmp/worktrees/portal-pp`.
+  - Gate round-1 fix: `0e4ae9a`.
+  - Main @ `2f88b01` merged as `a7ded0b`. That change is an AGENT_LOG-only wave-25 record.
+- **Re-chain.** `v24portalpp` now has `down_revision = "u23sprintpolicy"`. Updated with it: the `Revises:` line, the
+  CHAIN paragraph, the rollback stamps (`alembic stamp u23sprintpolicy` / `--purge u23sprintpolicy`) and
+  `tests/test_portal_settings_migration.py`. There is a single head.
+- **Conflicts**, both resolved hunk by hunk as unions:
+  - AGENTS_API portal billing row: main's `hours_hundredths` plus this branch's per-project wording.
+  - `base.attach_client`: main's `allow_archived` plus this branch's comment.
+- **Semantic conflict.** Main's CLIENT-7 `scripts/copy_backend.py` copied `portal_settings` as a client field, which
+  this task forbids, and `test_copy_backend_clients` failed on the raw merge. It now copies them per attachment
+  (`_write_attachment_settings`): a conditional fill-only write on both backends, where a dest with nothing stored is
+  filled and any stored value is failed and never overwritten. See DECISIONS.md "copy_backend carries portal
+  settings on the attachment".
+- **Silent-revert check.** `git diff main 3597d14 --name-only` = the branch's files + `scripts/copy_backend.py` +
+  `tests/test_copy_backend_clients.py`. The reviewer also rebuilt the merge with `merge-tree` and found the
+  auto-merged files byte-identical.
+- **Tests** (own Postgres 16 `rc3-pg` 127.0.0.1:55777 per-run DB, own DynamoDB Local `-inMemory -sharedDb`,
+  `TEST_BACKENDS=postgres,dynamodb`, unsharded):
+  - Full suite on `3597d14`: **7764 passed, 457 skipped, 0 failed** (65:47).
+  - After the round-1 fix, on `0e4ae9a`: `tests/test_copy_backend_clients.py` **42 passed**. The gate test is
+    mutation-checked: the old gate fails 6.
+  - The task-7e71f6fa full suite on `f2bbe43`, which contains `0e4ae9a`: **7845 passed, 459 skipped, 0 failed**.
+- **Gates.**
+  - **data-reviewer:** CHANGES-REQUESTED on `3597d14`. P1: the fill gate treated an explicit all-false value as
+    hidden while the write conditions accept only NULL/`{}`/absent. That made the copy stuck on "re-run" and broke
+    parity on legacy DynamoDB data. → **APPROVED on `0e4ae9a`** (re-verified; ran 42 passed plus the mutation).
+  - **reviewer:** CHANGES-REQUESTED on `3597d14` (P2 the same gate bug; P2 stale README:128). → **APPROVED on
+    `0e4ae9a`**. It withdrew its own compare-and-set suggestion in favour of fail-closed, for parity.
+  - **reliability-reviewer** (spawned in addition to the brief, for the new conditional write): CHANGES-REQUESTED
+    on `3597d14` (P2 the same). → **APPROVED on `0e4ae9a`**. Its pin-the-read-state fix was NOT taken: data-reviewer
+    showed a DynamoDB-only `created_at` pin would diverge from Postgres, which matches by pair. The gate accepted
+    this.
+  - **security** (folded into the reliability-reviewer spawn): APPROVED on `3597d14` with a P3 (raw AWS error text
+    could reach the report). → fixed via `_client_unavailable`, **APPROVED on `0e4ae9a`**.
+  - Non-blocking P3s left open:
+    - O(N²) `list_project_clients` per attachment.
+    - A source all-false onto an empty dest is skipped, not stored.
+    - No positive legacy-DynamoDB-dest fill test.
+- **Consumer surface.** Under the CLIENT-7 bullet of the existing clients section, `AGENTS_API.md` (around line 464)
+  now has: "Portal settings travel with each attachment, per project (task 18b3aaaf): a destination attachment with
+  no settings stored is filled in; one that already stores different settings, an explicit all-false opt-out
+  included, is reported as failed and left unchanged." In `README.md` → "Pluggable storage backend", the
+  copy_backend sentence now lists the settings with the attachments, not the client.
+- Code only: not merged to main, not deployed. The migration number was reserved earlier (24); nothing new was
+  reserved.
