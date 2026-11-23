@@ -733,7 +733,14 @@ class StorageBackend(Protocol):
     def claim_next(self, slug: str, agent: str, *, epic: str | None = None,
                    priority_max: str | None = None, component: str | None = None,
                    lease_ttl: int | None = None, idempotency_key: str | None = None,
-                   serialize=None) -> IdempotentOutcome: ...
+                   serialize=None, sprint: str | None = None) -> IdempotentOutcome: ...
+    # SPRINT-11 (``SPRINTS_DEEPDIVE.md`` §5.5, H-S9): ``sprint`` is a filter
+    # exactly like ``epic`` (the ``?sprint=`` vocabulary: a key/public_id or
+    # ``backlog``, ``active``, ``none``); an unknown sprint is 404, ``active``
+    # with none is "nothing claimable". Omitted, a project with
+    # ``claim_prefers_active_sprint`` tries its active sprint first and then
+    # claims unfiltered. Every attempt is one ordinary atomic claim, so the
+    # exactly-one-winner guarantee is unchanged on both backends.
     # Guarded like ``renew_task_lease`` below: ONE conditional write on both
     # backends (Postgres ``UPDATE ... WHERE ... RETURNING``, DynamoDB a
     # ``ConditionExpression`` on the base item's ``Put`` inside the same
@@ -1338,6 +1345,14 @@ class StorageBackend(Protocol):
     # ``list_sprint_epics``: the epics in that sprint now, strongly consistent,
     # ``list_epics`` order.
     def list_sprint_epics(self, slug: str, ref: str) -> list[EpicDTO]: ...
+    # SPRINT-12: whether epic ``key`` has open work, for the sprint policy
+    # (``app/sprint_policy.py``): ``"open"`` (at least one non-terminal task),
+    # ``"closed"`` (tasks, all terminal) or ``"empty"`` (no tasks). 404 for an
+    # unknown epic. Strongly consistent on both backends. Postgres: one EXISTS
+    # pair. DynamoDB: ONE paginated base-partition read of the project's task
+    # items (no epic index exists), status projected, stopping at the first
+    # open task -- O(project tasks) at worst, never repeated per status.
+    def epic_open_state(self, slug: str, key: str) -> str: ...
 
     # --- sprint history reads (SPRINT-7) -------------------------------------
     # * ``sprint_history``: the closed intervals PLUS the open one(s) from the

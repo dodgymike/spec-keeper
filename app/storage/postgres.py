@@ -227,6 +227,8 @@ def _project_dto(p: Project, cmap=None) -> ProjectDTO:
         public_id=p.public_id, slug=p.slug, name=p.name, description=p.description,
         default_branch=p.default_branch, created_at=p.created_at, updated_at=p.updated_at,
         client_id=cmap.get(p.client_id) if p.client_id is not None else None,
+        claim_prefers_active_sprint=bool(p.claim_prefers_active_sprint),
+        sprint_policy=p.sprint_policy, sprint_enforce_after=p.sprint_enforce_after,
     )
 
 
@@ -1887,6 +1889,16 @@ class PostgresBackend:
         db.session.commit()
         return SM.sort_history([_membership_dto(r, pub) for r, pub in rows])
 
+    def epic_open_state(self, slug: str, key: str) -> str:
+        """SPRINT-12 (``StorageBackend.epic_open_state``)."""
+        project = self._project(slug)
+        epic = self._epic(project.id, key)
+        tasks = sa.select(Task.id).where(Task.epic_id == epic.id)
+        any_task, any_open = db.session.execute(sa.select(
+            sa.exists(tasks),
+            sa.exists(tasks.where(Task.status.not_in(TERMINAL_STATUSES))))).one()
+        return "open" if any_open else ("closed" if any_task else "empty")
+
     def list_sprint_epics(self, slug: str, ref: str) -> list[EpicDTO]:
         """SPRINT-8: the epics in sprint ``ref`` now (``parse_filter``)."""
         project = self._project(slug)
@@ -2230,7 +2242,7 @@ class PostgresBackend:
     # ----- tasks: atomic guarantees + lifecycle ------------------------
     def claim_next(self, slug: str, agent: str, *, epic=None, priority_max=None,
                    component=None, lease_ttl=None, idempotency_key=None,
-                   serialize=None) -> IdempotentOutcome:
+                   serialize=None, sprint=None) -> IdempotentOutcome:
         project = self._project(slug)
         if idempotency_key:
             existing = lookup_idempotent(project.id, "claim-next", idempotency_key)
@@ -2241,11 +2253,18 @@ class PostgresBackend:
         if epic:
             epic_id = self._epic(project.id, epic).id
         pmax = Priority(priority_max) if priority_max else None
-        task = claim_next_task(
-            project_id=project.id, agent=agent, epic_id=epic_id,
-            priority_max=pmax, component=component, lease_ttl=lease_ttl,
-            project_slug=slug,
-        )
+        # SPRINT-11: the filters to try, in order. Each is one ordinary
+        # SKIP LOCKED claim; the preference adds a second only on a miss.
+        attempts = self._claim_sprint_attempts(project, sprint)
+        task = None
+        for sprint_id, sprint_none in attempts:
+            task = claim_next_task(
+                project_id=project.id, agent=agent, epic_id=epic_id,
+                priority_max=pmax, component=component, lease_ttl=lease_ttl,
+                project_slug=slug, sprint_id=sprint_id, sprint_none=sprint_none,
+            )
+            if task is not None:
+                break
         if task is None:
             db.session.commit()
             return IdempotentOutcome()
@@ -2263,6 +2282,32 @@ class PostgresBackend:
                 return _replay(stored)
         db.session.commit()
         return IdempotentOutcome(result=dto)
+
+    def _claim_sprint_attempts(self, project: Project, sprint) -> list[tuple]:
+        """SPRINT-11: ``SM.claim_attempts`` (the shared decision table) as
+        ``[(sprint_id, sprint_none), ...]`` for ``claim_next_task``."""
+        steps = SM.claim_attempts(
+            sprint, bool(project.claim_prefers_active_sprint),
+            lambda: self._active_sprint_key(project.id))
+        out = []
+        for step in steps:
+            if step == SM.CLAIM_ANY:
+                out.append((None, False))
+            elif step == SM.CLAIM_NONE:
+                out.append((None, True))
+            else:  # ("key", ref): 404 for an unknown sprint, before any write
+                out.append((self._sprint_row(project.id, step[1]).id, False))
+        return out
+
+    @staticmethod
+    def _active_sprint_key(project_id: int) -> str | None:
+        """The project's active-or-closing iteration (H-S4: at most one; the
+        partial unique index ``uq_sprints_one_active`` has this predicate)."""
+        return db.session.execute(
+            sa.select(Sprint.key).where(
+                Sprint.project_id == project_id,
+                Sprint.kind == SP.KIND_ITERATION,
+                Sprint.state.in_(SP.ACTIVE_SLOT_STATES))).scalar_one_or_none()
 
     def complete_task(self, slug: str, ident: str, data: dict,
                       expected_version: str | None, *,

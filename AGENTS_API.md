@@ -766,7 +766,9 @@ the same order, plus a 0600 `~/.config/speckeeper/credentials.json`, and caches 
 (including the local `http://localhost:8080` stack) must be added by you to `~/.config/speckeeper/origins.json`.
 It also refuses to send the password to a Cognito region or app client that came from the environment (or from a
 credentials file the environment named) unless that file pins the same value, because a repository can set both the
-API base and the session environment. See
+API base and the session environment. Its `PreToolUse` credential guard, which denies a tool call naming the token
+cache, the credentials file or the approved-origins file (exit 2), runs in **every** project, opted in or not
+(2cf2a6f2); every other hook stays opt-in. See
 `plugins/spec-keeper/README.md` → "`auth.py` and the credential guard". Its task verbs (`speckeeper claim-next`,
 `renew`, `complete`, `release`, `block`, `note`, `bind`, `reserve`, `lock acquire|renew|release`; CCPLUGIN-7)
 always send `agent`, send and print an `Idempotency-Key` on `claim-next` and `reserve` (exit 7 means "may have been
@@ -858,7 +860,24 @@ curl -s -H 'Content-Type: application/json' \
   ends in 204, as on Postgres.
 - Optional body filters: `epic`, `component`, `priority_max` (only tasks at/above this priority),
   `lease_ttl` (seconds).
-- Ordering: priority `P0→P3` (then unprioritized), then `position`, then age.
+- **`sprint` (SPRINT-11)** filters exactly like `epic`, with the `GET /tasks?sprint=` vocabulary: a sprint
+  key (or `public_id`) or `backlog`; `active` for the project's active (or closing) sprint; `none` for tasks
+  in no sprint. Nothing matching is **204**, `active` when no sprint is active is **204**, an unknown sprint
+  is **404**, a malformed value **422**. The filter also applies to reclaiming expired leases. Example:
+  `{"agent":"alice","sprint":"active"}`.
+- **Project preference `claim_prefers_active_sprint`** (default `false`; set with `PATCH /projects/{slug}`,
+  project admin): when `true` and the body sends no `sprint` (or `null`), the claim first tries the active
+  sprint and, only if that finds nothing, claims as if unfiltered, so backlog and unscheduled tasks are still
+  handed out. A `sprint` in the body always wins (no fallback). The other filters (`epic`, `component`,
+  `priority_max`) apply to both attempts. With the preference off, claims ignore sprints entirely, as before.
+  Either way each attempt is one ordinary atomic claim, so N racers still get N distinct tasks on both
+  backends, and an `Idempotency-Key` replays whichever attempt won. **With the preference on, the sprint outranks
+  priority**: a P3 in the active sprint is handed out before a P0 outside it, and there is no per-call opt-out (send
+  an explicit `sprint`, e.g. `"none"`, to narrow instead, or ask a project admin to turn the preference off). A 204
+  for `sprint: "active"` does not say whether a sprint is active: `GET .../sprints?state=active` does. On DynamoDB a
+  claim within about a second of a PATCH of the setting can still apply the old value.
+- Ordering: priority `P0→P3` (then unprioritized), then `position`, then age (with the preference on, within each
+  attempt).
 - **Never** list tasks and pick one yourself — two agents would race onto the same task. `claim-next`
   uses `FOR UPDATE SKIP LOCKED`, so N simultaneous callers get N distinct tasks.
 - Expect to hold this task for more than about `LEASE_DEFAULT_TTL / 3`? See "Keep a claimed
@@ -1393,6 +1412,18 @@ attachments".
 Add `"sprint": "<sprint key>"` (or `"backlog"`) to put the new task in a sprint; the response carries `sprint` and
 `sprint_entered_at`. See "Put a task in a sprint (SPRINT-5)" under Sprints.
 
+**`sprint_missing` (SPRINT-12).** When the project's `effective_sprint_policy` is `advisory`, a create (or a later
+`PATCH`) that leaves an open task without a sprint still succeeds (201/200) but carries
+`"advisories": [{"code": "sprint_missing", "field": "sprint", "phase": "advisory", "enforce_after": "<date>|null", ...}]`
+and `X-Spec-Advisory: sprint_missing`. Fix it by sending `"sprint"` (the active sprint's key, or `"backlog"` for
+"nobody has scheduled this"). A task whose sprint is closed or cancelled counts as having none, so its next PATCH is
+told to move it. Terminal tasks, claim-next, renew, release, complete, `/status` and imports never carry it. The same
+code is on `POST /epics` and `PATCH /epics/{key}` for an epic that is in no open sprint and still has open work (or no
+tasks yet); add it with `POST .../epics/{key}/sprints`. With the policy `off` (the default) nothing is checked. On
+DynamoDB the epic case is best-effort for about a second after a task write or a policy PATCH (eventually consistent
+reads); the task case is decided from the task as written. Imports do not yet place unscheduled tasks in `backlog`
+(that arrives with sprint import/export).
+
 ## Optimistic locking (avoid lost updates)
 
 1. `GET .../tasks/{id}` → read `version` (also returned as `ETag: "v3"`).
@@ -1442,8 +1473,9 @@ for adv in json.loads(body).get("advisories", []):   # absent when there is noth
   It is the only channel when the response body is not a JSON object (a list or an empty `204`). The house client
   `scripts/agent_token.authorized_request` returns `(status, body)` and drops headers, which is why the body is
   primary. The header is **not** in the CORS expose list; browser code reads the body.
-- **Codes today:** `reopen_without_flag` on `POST .../tasks/{id}/status` (see "Status keywords"). New codes are added
-  beside the endpoint that emits them; ignore a code you do not know, and any key inside an entry you do not know,
+- **Codes today:** `reopen_without_flag` on `POST .../tasks/{id}/status` (see "Status keywords"); `sprint_missing` on
+  `POST /tasks`, `PATCH /tasks/{id}`, `POST /epics` and `PATCH /epics/{key}` while the project's sprint policy is
+  `advisory` (see "Create a task"). New codes are added beside the endpoint that emits them; ignore a code you do not know, and any key inside an entry you do not know,
   rather than fail.
 - A re-sent write whose first attempt already landed (a timeout retry, or an `Idempotency-Key` replay) normally comes back
   **without** the advisory, because this request changed nothing; the server log still recorded the first one. So an
@@ -1451,7 +1483,7 @@ for adv in json.loads(body).get("advisories", []):   # absent when there is noth
 
 ### Projects and epics — no version, `If-Match` ignored
 
-Projects and epics carry no `version`/ETag and ignore `If-Match` (never 412). `PATCH` on `/projects/{slug}` and `/projects/{slug}/epics/{key}` is field-level on both backends: concurrent PATCHes of different fields both persist. Concurrent PATCHes of the same field are last-writer-wins, so a read-modify-write of one field by several agents is not protected. Both accept `client_id`, the client override (on a project, a change of the effective client needs billing; on an epic, any non-null value needs billing, and `null` needs it when the epic has an override to clear; see "Clients and project attachments"); the project's and the epic's change-feed snapshots then carry that `client_id`. Every project PATCH, even an empty one, bumps the project's `updated_at`. A PATCH racing a project DELETE returns 404 and never recreates the row (epics have no DELETE route; they go with their project). The change-log snapshot an epic PATCH writes to `GET .../changes` always includes a concurrent PATCH's committed fields. A project PATCH likewise writes one `entity_type: "project"` upsert to `GET .../changes` (keyed by the project's `public_id`, snapshot = the `GET /projects/{slug}` body), on both backends, so a delta-synced client sees project changes; a feed consumer should ignore entity types it does not know rather than fail. A 503 on an epic or project PATCH usually means it lost repeated races to other PATCHes of the same epic or project (DynamoDB only); it is safe to retry. On DynamoDB, those retries can leave gaps in the change `seq`; follow the cursor, never `seq + 1`.
+Projects and epics carry no `version`/ETag and ignore `If-Match` (never 412). `PATCH` on `/projects/{slug}` and `/projects/{slug}/epics/{key}` is field-level on both backends: concurrent PATCHes of different fields both persist. Concurrent PATCHes of the same field are last-writer-wins, so a read-modify-write of one field by several agents is not protected. Both accept `client_id`, the client override (on a project, a change of the effective client needs billing; on an epic, any non-null value needs billing, and `null` needs it when the epic has an override to clear; see "Clients and project attachments"); the project's and the epic's change-feed snapshots then carry that `client_id`. A project PATCH also accepts `sprint_policy` (`off` or `advisory`; `null` returns the project to the server default `SPRINT_POLICY_DEFAULT`, itself `off` unless configured; `enforced` is 422 until the sprint backfill exists) and `sprint_enforce_after` (an informational `YYYY-MM-DD` or `null`, copied into each `sprint_missing` advisory; nothing flips on it). Those two need project **admin or manager** (a PATCH that also sends any other field needs admin); every project read and the change-feed snapshot carry them plus `effective_sprint_policy`, the policy in force (SPRINT-12, see "Create a task"). In a snapshot, `effective_sprint_policy` is as of that write: a change of the server default writes no change row, so re-GET the project after a deploy. A project PATCH also accepts `claim_prefers_active_sprint` (JSON `true`/`false` only; SPRINT-11, see "Claim exactly one task"), returned on every project read and in the project's change-feed snapshot (`false` until set). Every project PATCH, even an empty one, bumps the project's `updated_at`. A PATCH racing a project DELETE returns 404 and never recreates the row (epics have no DELETE route; they go with their project). The change-log snapshot an epic PATCH writes to `GET .../changes` always includes a concurrent PATCH's committed fields. A project PATCH likewise writes one `entity_type: "project"` upsert to `GET .../changes` (keyed by the project's `public_id`, snapshot = the `GET /projects/{slug}` body), on both backends, so a delta-synced client sees project changes; a feed consumer should ignore entity types it does not know rather than fail. A 503 on an epic or project PATCH usually means it lost repeated races to other PATCHes of the same epic or project (DynamoDB only); it is safe to retry. On DynamoDB, those retries can leave gaps in the change `seq`; follow the cursor, never `seq + 1`.
 
 `POST /projects` requires `slug` to match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}` (1-64 chars, ASCII letter or digit first, then letters, digits, `.`, `_`, `-`; the same pattern `/me/project-folders` uses). Anything else (`#`, `/`, whitespace, non-ASCII, over 64 chars) is **422** with `{"code":422,"errors":{"json":{"slug":["Project slug must be 1-64 characters: ..."]}},"status":"Unprocessable Entity"}` and nothing is created, on both backends. (`#` is rejected because DynamoDB keys embed the slug.) The rule applies at creation only: there is no project rename, and an existing project whose slug predates the rule (or arrived via `scripts/copy_backend.py`) stays readable, patchable, deletable and mintable. `POST /projects/{slug}/import` loads into an existing project; the document's own `project.slug` does not create one.
 

@@ -827,6 +827,12 @@ class DynamoBackend:
             default_branch=it.get("default_branch", "main"),
             created_at=_dt(it["created_at"]), updated_at=_dt(it["updated_at"]),
             client_id=it.get(CL.CLIENT_ATTR),
+            # SPRINT-11: absent on older items = off (the Postgres default).
+            claim_prefers_active_sprint=bool(it.get("claim_prefers_active_sprint", False)),
+            # SPRINT-12: absent = never set (NULL on Postgres).
+            sprint_policy=it.get("sprint_policy"),
+            sprint_enforce_after=_iso_date_or_none(it.get("sprint_enforce_after"),
+                                                   it.get("slug")),
         )
 
     def list_projects(self) -> list[ProjectDTO]:
@@ -903,6 +909,8 @@ class DynamoBackend:
         transient is retried; anything else is a 503 at once. Out of attempts:
         404 if the project is gone, else 503 (retry-safe: field SETs)."""
         sk = K.project_sk()
+        # SPRINT-12: a date (``sprint_enforce_after``) is stored as ISO text.
+        patch = {k: (v.isoformat() if isinstance(v, date) else v) for k, v in patch.items()}
         for attempt in range(_PROJECT_PATCH_ATTEMPTS):
             item = self._get(K.pk(slug), sk, consistent=True)
             if item is None:
@@ -4506,6 +4514,36 @@ class DynamoBackend:
             return None
         return g.get("sprint_key")
 
+    def epic_open_state(self, slug: str, key: str) -> str:
+        """SPRINT-12 (``StorageBackend.epic_open_state``): one strong,
+        paginated read of the project's ``TASK#`` items (filtered to this
+        epic's task items, ``status`` projected), stopping at the first
+        non-terminal task."""
+        self._epic_item(slug, key)  # 404 for an unknown epic
+        kwargs = {
+            "KeyConditionExpression": Key("PK").eq(K.pk(slug))
+            & Key("SK").begins_with("TASK#"),
+            "FilterExpression": Attr("type").eq("task") & Attr("epic_key").eq(key),
+            "ProjectionExpression": "#st",
+            "ExpressionAttributeNames": {"#st": "status"},
+            "ConsistentRead": True,
+        }
+        terminal = {s.value for s in TERMINAL_STATUSES}
+        seen = False
+        while True:
+            try:
+                resp = self.table.query(**kwargs)
+            except (ClientError, BotoCoreError) as exc:
+                raise BackendUnavailable(str(exc)) from exc
+            for it in resp.get("Items", []):
+                seen = True
+                if it.get("status") not in terminal:
+                    return "open"
+            lek = resp.get("LastEvaluatedKey")
+            if not lek:
+                return "closed" if seen else "empty"
+            kwargs["ExclusiveStartKey"] = lek
+
     def list_sprint_epics(self, slug: str, ref: str) -> list[EpicDTO]:
         """SPRINT-8: the epics in sprint ``ref`` now (``parse_filter``: a key or
         public_id, ``none`` = in no sprint, ``active`` = the active iteration's,
@@ -5541,7 +5579,7 @@ class DynamoBackend:
     # ----- tasks: atomic guarantees + lifecycle ------------------------ #
     def claim_next(self, slug: str, agent: str, *, epic=None, priority_max=None,
                    component=None, lease_ttl=None, idempotency_key=None,
-                   serialize=None) -> IdempotentOutcome:
+                   serialize=None, sprint=None) -> IdempotentOutcome:
         meta = self._project_item(slug)
         if idempotency_key:
             # Strong read (reliability P3): a fast retry inside replication lag
@@ -5554,6 +5592,9 @@ class DynamoBackend:
                                          replay_status=int(stored["status_code"]))
         if epic:
             self._epic_item(slug, epic)
+        # SPRINT-11: the sprint filters to try, in order (Postgres
+        # ``_claim_sprint_attempts``). A key 404s here, before any write.
+        attempts = self._claim_sprint_attempts(slug, meta, sprint)
         ttl = _DEFAULT_LEASE_TTL if lease_ttl is None else lease_ttl
         expires = _now() + timedelta(seconds=ttl)
 
@@ -5563,11 +5604,16 @@ class DynamoBackend:
         # retry replays instead of claiming a SECOND task.
         idem = ((idempotency_key, serialize)
                 if idempotency_key and serialize is not None else None)
+        won = None
         try:
-            won = self._claim_candidate(slug, agent, expires, epic=epic,
-                                        component=component,
-                                        priority_max=priority_max, idem=idem,
-                                        project_pubid=meta.get("public_id"))
+            for sprint_want in attempts:
+                won = self._claim_candidate(slug, agent, expires, epic=epic,
+                                            component=component,
+                                            priority_max=priority_max, idem=idem,
+                                            project_pubid=meta.get("public_id"),
+                                            sprint_want=sprint_want)
+                if won is not None:
+                    break
         except _IdemReplay as replay:
             return replay.outcome
         if won is None:
@@ -5586,10 +5632,54 @@ class DynamoBackend:
         _base, dto = won
         return IdempotentOutcome(result=dto)
 
+    #: SPRINT-11: a ``sprint_want`` meaning "no sprint filter".
+    _ANY_SPRINT = ("any", None)
+
+    def _claim_sprint_attempts(self, slug: str, meta: dict, sprint) -> list[tuple]:
+        """SPRINT-11: ``SM.claim_attempts`` (the shared decision table) as the
+        ``sprint_want`` values ``_claim_candidate`` tries: ``("any", None)``,
+        ``("none", None)`` or ``("key", <key>)``. The active sprint is ONE
+        strong GetItem of the ``SPACTIVE`` guard, only when needed.
+
+        The preference is read from META as ``claim_next`` read it (eventually
+        consistent): a claim within about a second of a PATCH of the setting
+        can still see the old value (``AGENTS_API.md``)."""
+        pid = meta.get("public_id")
+        out = []
+        for step in SM.claim_attempts(
+                sprint, bool(meta.get("claim_prefers_active_sprint")),
+                lambda: self._active_sprint_key(slug, pid)):
+            if step == SM.CLAIM_ANY:
+                out.append(self._ANY_SPRINT)
+            elif step == SM.CLAIM_NONE:
+                out.append(("none", None))
+            else:  # ("key", ref): 404 for an unknown sprint, before any write
+                out.append(("key", self._sprint_item(slug, pid, step[1])["key"]))
+        return out
+
     def _claim_candidate(self, slug, agent, expires, *, epic, component,
-                         priority_max, idem=None, project_pubid=None):
+                         priority_max, idem=None, project_pubid=None,
+                         sprint_want=_ANY_SPRINT):
         exp_iso = expires.isoformat()
         now_iso = _now_iso()
+
+        # SPRINT-11: the sprint filter is a FilterExpression on the GSI1 status
+        # query (like ``epic``) PLUS the same predicate as one more conjunct of
+        # the claim's ConditionExpression. A conjunct can only make a claim
+        # fail, never add a winner, and it makes a stale GSI candidate (moved
+        # out of the sprint since the index read) lose instead of being claimed.
+        mode, want_key = sprint_want
+        sprint_filter, sprint_cond = None, ""
+        sprint_names, sprint_values = {}, {}
+        if mode == "key":
+            sprint_filter = Attr("sprint_key").eq(want_key)
+            sprint_cond = " AND #sprk = :sprk"
+            sprint_names = {"#sprk": "sprint_key"}
+            sprint_values = {":sprk": want_key}
+        elif mode == "none":
+            sprint_filter = Attr("sprint_key").not_exists()
+            sprint_cond = " AND attribute_not_exists(#sprk)"
+            sprint_names = {"#sprk": "sprint_key"}
 
         # --- 1) fresh todo tasks (priority/position order via GSI1) ---
         todo_filter = None
@@ -5602,6 +5692,9 @@ class DynamoBackend:
             cutoff = K.PRIORITY_RANK[priority_max]
             f = Attr("priority_rank").lte(cutoff)
             todo_filter = f if todo_filter is None else todo_filter & f
+        if sprint_filter is not None:
+            todo_filter = (sprint_filter if todo_filter is None
+                           else todo_filter & sprint_filter)
 
         # Candidates left UNRESOLVED by transient cancellations, across both
         # partitions; decided only after both have run (reliability re-review:
@@ -5611,10 +5704,11 @@ class DynamoBackend:
             slug, status="todo", agent=agent, exp_iso=exp_iso,
             extra_filter=todo_filter,
             condition="(attribute_not_exists(#owner) OR #owner = :agent) "
-                      "AND #status = :cur",
-            values={":cur": "todo"},
+                      "AND #status = :cur" + sprint_cond,
+            values={":cur": "todo", **sprint_values},
             forward=True, idem=idem, transient=transient,
-            project_pubid=project_pubid,
+            project_pubid=project_pubid, extra_names=sprint_names,
+            sprint_want=sprint_want,
         )
         if won is not None:
             return won
@@ -5628,13 +5722,16 @@ class DynamoBackend:
         if priority_max:
             reclaim_filter = reclaim_filter & Attr("priority_rank").lte(
                 K.PRIORITY_RANK[priority_max])
+        if sprint_filter is not None:
+            reclaim_filter = reclaim_filter & sprint_filter
         won = self._try_claim_partition(
             slug, status="in_progress", agent=agent, exp_iso=exp_iso,
             extra_filter=reclaim_filter,
-            condition="#status = :cur AND lease_expires_at < :now",
-            values={":cur": "in_progress", ":now": now_iso},
+            condition="#status = :cur AND lease_expires_at < :now" + sprint_cond,
+            values={":cur": "in_progress", ":now": now_iso, **sprint_values},
             forward=True, idem=idem, transient=transient,
-            project_pubid=project_pubid,
+            project_pubid=project_pubid, extra_names=sprint_names,
+            sprint_want=sprint_want,
         )
         if won is None and transient:
             # Reliability P2: at least one candidate was left unresolved by
@@ -5647,9 +5744,24 @@ class DynamoBackend:
                 f"claim-next cancelled for a transient reason ({transient[-1]!r})")
         return won
 
+    @staticmethod
+    def _sprint_matches(item: dict, sprint_want) -> bool:
+        """SPRINT-11: ``item`` (a strong read) satisfies ``sprint_want``. ``none``
+        means NO ``sprint_key`` attribute: every writer removes it rather than
+        storing an empty value (``_sprint_move_plan``), so absence is the only
+        "no sprint" form (the list read's falsy test agrees on every stored
+        item)."""
+        mode, key = sprint_want
+        if mode == "key":
+            return item.get("sprint_key") == key
+        if mode == "none":
+            return "sprint_key" not in item
+        return True
+
     def _try_claim_partition(self, slug, *, status, agent, exp_iso, extra_filter,
                              condition, values, forward, idem=None,
-                             transient=None, project_pubid=None):
+                             transient=None, project_pubid=None,
+                             extra_names=None, sprint_want=_ANY_SPRINT):
         """Claim the first winnable candidate of one GSI1 status partition.
 
         Returns ``(won_base, dto)`` or ``None``; raises ``_IdemReplay`` when
@@ -5680,7 +5792,8 @@ class DynamoBackend:
         if extra_filter is not None:
             kwargs["FilterExpression"] = extra_filter
         candidates = self._query(**kwargs)
-        names = {"#owner": "owner", "#status": "status", "#v": "version"}
+        names = {"#owner": "owner", "#status": "status", "#v": "version",
+                 **(extra_names or {})}
         base_values = {":agent": agent, ":inprog": "in_progress",
                        ":exp": exp_iso, ":now2": _now_iso(), ":one": 1}
         base_values.update(values)
@@ -5719,6 +5832,11 @@ class DynamoBackend:
                         break  # deleted since the GSI read
                     commits = notes = None
                 cur_v = int(_pyify(fresh["version"]))
+                if not self._sprint_matches(fresh, sprint_want):
+                    # SPRINT-11: left the wanted sprint since the index read. The
+                    # ConditionExpression conjunct stays the authority; this
+                    # only spares a doomed transaction (and a change seq).
+                    break
                 if fresh.get("status") != values[":cur"] or cur_v == failed_at_version:
                     # Left this partition, or its condition already failed at
                     # this very version: genuinely not winnable -> next candidate.
@@ -10352,6 +10470,19 @@ def _with_client_marker(patch: dict, item: dict, now_iso: str) -> dict:
             and (patch["client_id"] or None) != (item.get(CL.CLIENT_ATTR) or None)):
         return {**patch, CL.CHANGED_ATTR: now_iso}
     return patch
+
+
+def _iso_date_or_none(value, slug=None):
+    """SPRINT-12: a stored ISO date, or ``None``. A malformed value (only a hand
+    edit can write one; Postgres's ``date`` column refuses it) reads as ``None``
+    and is logged, so it can never make every read of the project a 500."""
+    if not value:
+        return None
+    try:
+        return date.fromisoformat(str(value))
+    except ValueError:
+        _log.warning("project %s: malformed sprint_enforce_after ignored", slug)
+        return None
 
 
 def _patch_update_expr(patch: dict, now_iso: str):

@@ -23,8 +23,10 @@ Contract (``AGENTS_API.md`` → "Advisories on successful writes"):
   ``{"advisory": "<code>", ...}``, unless the caller already emits its own
   structured line (``reopen_without_flag`` keeps its WARNING).
 
-Codes emitted today: ``reopen_without_flag`` (BOARDUI-5 step 1, from
-``app/storage/reopen.py``). ``sprint_missing`` arrives with SPRINT-12.
+Codes emitted today (the registry is :data:`EMITTERS`): ``reopen_without_flag``
+(BOARDUI-5 step 1, from ``app/storage/reopen.py``) and ``sprint_missing``
+(SPRINT-12, from ``app/sprint_policy.py``, which logs its own
+``{"sprint_advisory": ...}`` line and so passes ``log=False``).
 
 Rules for producers (read before adding a code):
 
@@ -68,6 +70,21 @@ HEADER = "X-Spec-Advisory"
 _CODE_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 #: The phases a staged rollout moves through. ``advisory`` = accepted, warned.
 PHASES = frozenset({"advisory"})
+#: Every code a producer may emit, and the routes (OpenAPI method + path) that
+#: emit it. :func:`add` refuses (drops and logs at ERROR) a code that is not
+#: here, and ``tests/test_advisories.py`` checks that each listed route
+#: documents ``advisories`` on its 2xx response schema (SPRINT-12: the guard
+#: test SPRINT-1 deferred). Adding a code means adding its routes here.
+EMITTERS: dict[str, tuple[tuple[str, str], ...]] = {
+    "reopen_without_flag": (
+        ("post", "/api/v1/projects/{slug}/tasks/{ident}/status"),),
+    "sprint_missing": (
+        ("post", "/api/v1/projects/{slug}/tasks"),
+        ("patch", "/api/v1/projects/{slug}/tasks/{ident}"),
+        ("post", "/api/v1/projects/{slug}/epics"),
+        ("patch", "/api/v1/projects/{slug}/epics/{key}"),
+    ),
+}
 _WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 
@@ -106,10 +123,13 @@ def add(code: str, *, message: str, field: str | None = None,
     try:
         if not _CODE_RE.fullmatch(code or ""):
             raise ValueError(f"invalid advisory code {code!r}")
+        if code not in EMITTERS:
+            raise ValueError(f"unregistered advisory code {code!r} (add it to EMITTERS)")
         if phase not in PHASES:
             raise ValueError(f"invalid advisory phase {phase!r}")
         if field is not None and not _CODE_RE.fullmatch(field):
             raise ValueError(f"invalid advisory field {field!r}")
+        _check_route(code)
         entry = {"code": code, "field": field, "phase": phase,
                  "enforce_after": enforce_after, "message": str(message)}
         bucket = _bucket()
@@ -129,6 +149,25 @@ def add(code: str, *, message: str, field: str | None = None,
             _log.exception("advisory emission failed")
         except Exception:  # noqa: BLE001
             pass
+
+
+_RULE_ARG = re.compile(r"<(?:[^:<>]+:)?([^<>]+)>")
+
+
+def _check_route(code: str) -> None:
+    """SPRINT-12 (architecture-reviewer P2-4): log ERROR (never drop: the write
+    committed) when ``code`` is emitted from a route that ``EMITTERS`` does not
+    list for it, so its response schema may not document ``advisories``."""
+    try:
+        from flask import has_request_context, request
+        if not has_request_context() or request.url_rule is None:
+            return
+        path = _RULE_ARG.sub(r"{\1}", request.url_rule.rule)
+        if (request.method.lower(), path) not in EMITTERS.get(code, ()):
+            _log.error("advisory %s emitted from an unregistered route %s %s "
+                       "(add it to app.advisories.EMITTERS)", code, request.method, path)
+    except Exception:  # noqa: BLE001 - diagnostics only
+        pass
 
 
 def current() -> list[dict]:

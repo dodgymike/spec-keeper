@@ -411,6 +411,10 @@ resource "aws_cognito_user_group" "humans" {
 # sorts it after every other group; no IAM role, so it never influences
 # cognito:preferred_role. The name must match AUTH_GROUP_CLIENT (default
 # spec-clients; the Lambda sets no override).
+# Pre-check (aece19bb): apply the client_confined alarm in client_alarms.tf
+# FIRST and confirm the group is absent or empty in the live pool; a staff user
+# in it by mistake gets 404 everywhere. Runbook: infra/README.md "Client group
+# rollout and the client alarms".
 resource "aws_cognito_user_group" "clients" {
   name         = "spec-clients"
   user_pool_id = aws_cognito_user_pool.this.id

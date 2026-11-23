@@ -5823,3 +5823,99 @@ Decided by: feature-runner (SPRINT lane), confirmed sound by the reviewer gate; 
   - The unmarked-agent 403 has its own message telling the agent to re-authenticate (reliability F4); block/reject
     strips the agent marker too (F6).
 
+
+## 2026-11-23 — SPRINT-12: project sprint policy and the `sprint_missing` advisory (task 92f5075f-1b2a-414b-8d48-9738927ad08d)
+
+Decided by: feature-runner (SPRINT lane), gates in AGENT_LOG.md. Implements SPRINTS_DEEPDIVE §7.1, §7.3, §7.4 under H-S6/H-S7 = A.
+
+- **Log key settled: `sprint_advisory`** (SPRINT-1 Decision 3 left it open). `app/sprint_policy.py` writes one INFO line
+  `{"sprint_advisory": "sprint_missing", "entity", "project", "entity_id", "phase", "policy", "actor"}` exactly as
+  §7.1 and SPRINT-21's metric filter specify, and passes `log=False` to `advisories.add`, so the event is counted once.
+  `actor` is the opaque verified `sub`. Rejected: re-keying SPRINT-21 on the generic `$.advisory` line, which carries no
+  entity and would make the readiness metric count every future advisory code.
+- **Code -> route -> schema guard (SPRINT-1's deferral):** `app/advisories.EMITTERS` registers every code and the
+  OpenAPI routes that emit it. `add()` drops (and logs at ERROR) an unregistered code; `tests/test_advisories.py`
+  asserts that every registered route documents `advisories` on each 2xx JSON response schema. `EpicOut` gains
+  `advisories`.
+- **Stored vs effective:** `sprint_policy` on `ProjectOut` is the stored value (`null` = never set) and
+  `effective_sprint_policy` is the policy in force (stored, else `SPRINT_POLICY_DEFAULT`), mirroring
+  `client_id`/`effective_client_id`. `SPRINT_POLICY_DEFAULT` is `off` or `advisory`; anything else refuses to boot.
+- **`enforced` is refused (422) by SPRINT-12.** It needs the backfill precondition (SPRINT-13) and the 422 itself
+  (SPRINT-14); accepting it now would store a policy that does nothing different.
+- **Permission:** a PATCH whose fields are only `sprint_policy`/`sprint_enforce_after` accepts a global admin or a
+  project member with role admin or manager (`caller_may_override_task_owner`, verified identity only); any other
+  project PATCH still needs `admin`. API_KEYS and open modes are unchanged (admin).
+- **Epics:** "without a sprint" also counts an epic whose only sprints are closed or cancelled (the task rule of §7.3,
+  applied to epics for consistency). "Open" = at least one non-terminal task, or no tasks: one storage read,
+  `StorageBackend.epic_open_state` (gate round 1, architecture-reviewer P1-1: the first cut made up to five
+  `list_tasks` calls, each a full partition read on DynamoDB). Postgres: one EXISTS pair. DynamoDB: ONE strong,
+  paginated base-partition read with the status projected, stopping at the first open task (there is no epic index,
+  so it is O(project tasks) at worst). Only on an epic PATCH while the policy is on and the epic has no open sprint
+  (an epic create is "empty" without a read).
+- **The rule is pure and the facts are separate (architecture-reviewer P2-3, the SPRINT-14 seam):**
+  `sprint_policy.missing_sprint(terminal=, has_open_sprint=, epic_state=)` has no I/O; the resolvers
+  (`sprint_is_open`, `has_open_sprint`, `epic_state`) take `strict=`. The advisory uses `strict=False` (a failed read
+  says nothing). SPRINT-14 MUST use `strict=True` and build the facts BEFORE the write (request body merged with a
+  pre-read for PATCH), so an enforced check fails closed (503), never open. That pre-write PATCH check is a
+  read-then-check: only `If-Match` closes the gap, so the 422 is policy, not an invariant.
+- **Deferred to SPRINT-15 (recorded on SPRINT-15, SPRINT-13 and SPRINT-14):** placing unscheduled open tasks in
+  `backlog` on import (§7.3 last bullet). `import_doc` carries no sprint membership at all yet; SPRINTS_DEEPDIVE §6
+  and the plan table give import/export of sprints to SPRINT-15, and landing tasks in `backlog` needs that same
+  plumbing on both adapters (DynamoDB `SPITEM#` pointers included). SPRINT-12 only guarantees imports never carry the
+  advisory. Consequence for SPRINT-13/14: until SPRINT-15 lands, an import can bring unscheduled open tasks back after
+  the backfill, so `enforced` must not assume the backfill invariant survives imports. Export/import and
+  `copy_backend` also drop `sprint_policy`/`sprint_enforce_after` (and SPRINT-11's setting); safe today (a dropped
+  policy falls back to the default, never `enforced`) but a blocker of SPRINT-14 (data-reviewer P2-4).
+- **The snapshot's `effective_sprint_policy` is as-of-write** (data-reviewer P2-3 accepted it; architecture-reviewer
+  P2-2 preferred dropping it). Kept so the snapshot still equals `ProjectOut` (BOARDS-PRE-5); a change of
+  `SPRINT_POLICY_DEFAULT` writes no change row, so a delta client re-GETs the project after a deploy. `server_default`
+  answers `off` outside an app context, so a caller with no app (a script) never crashes building a snapshot.
+- **`EMITTERS` also checks the emitting route** (architecture-reviewer P2-4): `add()` logs ERROR (and keeps the
+  advisory) when a code is emitted from a route not listed for it.
+- **Manager permission** goes through a named `helpers.caller_is_project_admin_or_manager` (architecture-reviewer
+  P2-5); `caller_may_override_task_owner` delegates to it.
+- **Not checked:** `POST/DELETE /epics/{key}/sprints` (removing an epic's last sprint). H-S7 = A names create and PATCH
+  only; SPRINT-14 must decide whether the enforced phase refuses removing the last open sprint of an open epic.
+## 2026-11-23 — SPRINT-11: claim-next `sprint` filter and `claim_prefers_active_sprint` (task f272cf13-1291-407d-8ab1-0ccdd52aec07)
+
+Decided by: feature-runner (SPRINT lane), gates in AGENT_LOG.md. Implements SPRINTS_DEEPDIVE §5.5 under H-S9 = A.
+
+- **Vocabulary = `GET /tasks?sprint=`** (key/public_id/`backlog`, `active`, `none`), one validator; `active` with no
+  active sprint is 204 (a filter matching nothing), an unknown key 404 (like `epic`). reviewer and architecture-reviewer
+  agreed `none` is consistency, not scope creep.
+- **One decision table** (`app/storage/sprint_membership.claim_attempts`, architecture-reviewer P2-1): both adapters map
+  its steps to their own filter and loop inside their own idempotency/transaction scope (never in the blueprint).
+- **The sprint is a DynamoDB ConditionExpression conjunct, not only a FilterExpression**, so a stale GSI1 candidate
+  loses; the strong re-read also skips a moved candidate cheaply.
+- **No per-call opt-out of the preference** (architecture-reviewer P3-3). Adding an `any` keyword would shadow a sprint
+  keyed `any` in the shared vocabulary (keywords win over keys). A caller narrows with an explicit `sprint`; a project
+  admin turns the preference off.
+- **A transient failure in the active-sprint pass is a 503, never a silent fallback** (reliability-reviewer): falling
+  back would hand out a non-sprint task while sprint tasks may still be claimable.
+- **Deferred:** the setting is not carried by export/import or `copy_backend` (SPRINT-15 must name it; data-reviewer
+  P2-A); DynamoDB preference miss reads the todo partition twice (performance-reviewer P2-1, ~2x RCU on a miss, opt-in);
+  Postgres answers 204 to a same-`Idempotency-Key` racer that found every task locked before the winner committed,
+  where DynamoDB replays (pre-existing, found by the SPRINT-11 race test).
+
+## 2026-11-22 — The plugin's credential guard runs in every project; everything else stays opt-in (task 2cf2a6f2-7f0e-4ea6-a783-3fefb8ef9c3f)
+
+Human decision 2026-11-22: the PreToolUse guard that stops a hostile repository reading the Spec Server token cache,
+credentials file or approved-origins file runs even in projects without `.claude/speckeeper.json`. Metrics and every
+other hook stay opt-in, so H-P9 still holds for them. The guard's cost must stay at about 25 ms per tool call or
+less, measured. A deny is exit 2 with a stderr reason; every other path exits 0 silently.
+
+- **The guard reads no project config.** A hostile repository is exactly the one that will not opt in, and it must not
+  be able to switch the guard off by omitting or breaking the file. It can still disable hooks or the plugin through
+  Claude Code's own settings, which no plugin code can prevent. The README says so.
+- **Budget definition.** The ~25 ms is the guard's OWN work: importing `guard` and `paths`, then evaluating the call.
+  Measured at ~3 ms. The hook process already ran on every tool call before this change. To pay for running the
+  guard everywhere, `speckeeper hook` no longer imports the CLI, which took the whole hook from ~90 ms to ~57 ms on a
+  real install with no bytecode cache.
+- **Hardening the gates required, because the guard is now always on:**
+  - Only file-shaped paths are guarded. A repository-set `SPECKEEPER_CREDENTIALS_FILE` of `/`, a directory, a
+    relative path or a path over 4096 bytes is ignored.
+  - A needle matches only at a right path boundary, so `/h` no longer matches inside `/home`. Either case could
+    otherwise deny every tool call, including the edit that undoes it.
+  - The password-database paths are checked before any environment-derived path is resolved, so a hung mount cannot
+    fail the trusted check open.
+  - A `hooks` module that fails to import exits 0 silently.

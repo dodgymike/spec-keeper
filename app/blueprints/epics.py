@@ -10,6 +10,7 @@ from ..helpers import (
     require_client_note_writer, require_project_perm,
 )
 from ..scoped_reads import scoped_reads
+from .. import sprint_policy
 from ..schemas import (
     ClientEpicOut, ClientNoteOut, EpicIn, EpicListQuery, EpicOut, EpicPatch, EpicSprintIn,
     NoteIn, NoteOut, SprintHistoryOut, SprintHistoryQuery,
@@ -48,8 +49,10 @@ class EpicsCollection(MethodView):
     def post(self, data, slug):
         """Create an epic."""
         require_project_perm(slug, "write")
-        return current_app.storage.create_epic(
+        epic = current_app.storage.create_epic(
             slug, data, client_change_allowed=client_change_allowed(slug, data))
+        sprint_policy.check_epic(slug, epic, new=True)  # SPRINT-12: after the commit
+        return epic
 
 
 @blp.route("/<key>")
@@ -65,8 +68,10 @@ class EpicItem(MethodView):
     def patch(self, data, slug, key):
         """Update an epic (move section, reorder, retitle)."""
         require_project_perm(slug, "write")
-        return current_app.storage.update_epic(
+        epic = current_app.storage.update_epic(
             slug, key, data, client_change_allowed=client_change_allowed(slug, data))
+        sprint_policy.check_epic(slug, epic)  # SPRINT-12: after the commit
+        return epic
 
 
 _NOT_OPEN = ("code=sprint_not_open — the sprint is closing, closed or cancelled; only a "

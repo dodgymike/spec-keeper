@@ -29,7 +29,9 @@ than work around. The server's own API reference is at `<api>/docs` (Swagger UI)
 ## The plugin
 
 This plugin is installed for the project when it has a tracked `.claude/speckeeper.json`
-(`{"project": "<slug>", "api": "<base url>"}`); in any other project it does nothing. Its hooks never write into
+(`{"project": "<slug>", "api": "<base url>"}`); in any other project it does nothing, except its credential
+guard, which denies a tool call naming the plugin's token cache, credentials file or approved-origins file in
+every project (2cf2a6f2). Its hooks never write into
 your context. The `speckeeper` command's task verbs (claim, renew, complete, release, block, note, reserve) are
 not built yet: until `speckeeper --help` lists them, make the calls with an authenticated client (the Spec Server
 repository's `scripts/agent_token.py`), never with an unauthenticated `curl`.

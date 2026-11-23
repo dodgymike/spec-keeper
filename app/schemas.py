@@ -149,6 +149,25 @@ def _effective_client_out(chain: str):
                        "never stored; null when no level names one."})
 
 
+def _sprint_policy_value(value):
+    """SPRINT-12: ``off`` or ``advisory``. ``enforced`` needs the backfill
+    precondition (SPRINT-13) and the 422 (SPRINT-14), so it is refused here."""
+    if value == "enforced":
+        raise ValidationError("'enforced' is not available yet: it needs the sprint "
+                              "backfill, which this server does not have.")
+    if value not in ("off", "advisory"):
+        raise ValidationError("Must be one of: off, advisory.")
+
+
+#: SPRINT-11 (H-S9). One text for ProjectOut and ProjectPatch.
+_CLAIM_PREFERS_ACTIVE_SPRINT_DOC = (
+    "SPRINT-11: when true, `claim-next` WITHOUT a `sprint` filter first tries the "
+    "project's active sprint (active or closing), then, when that finds nothing, "
+    "claims as if unfiltered (so backlog and unscheduled tasks are still handed "
+    "out). A `sprint` sent in the claim body always wins. Default false: claims "
+    "ignore sprints. Set with PATCH (project admin).")
+
+
 class ProjectIn(Schema):
     slug = fields.Str(
         required=True,
@@ -173,6 +192,25 @@ class ProjectOut(Schema):
     updated_at = fields.DateTime(dump_only=True)
     # CLIENT-4: also the project's effective client (the top of the cascade).
     client_id = _client_override_out()
+    claim_prefers_active_sprint = fields.Bool(dump_default=False, metadata={
+        "description": _CLAIM_PREFERS_ACTIVE_SPRINT_DOC})
+    sprint_policy = fields.Str(allow_none=True, metadata={"description": (
+        "SPRINT-12: the project's own sprint policy (`off`, `advisory`, `enforced`), "
+        "or null when never set (then `effective_sprint_policy` is the server "
+        "default). See `effective_sprint_policy`.")})
+    effective_sprint_policy = fields.Method("_effective_sprint_policy", dump_only=True, metadata={
+        "description": (
+            "SPRINT-12: the policy in force: `sprint_policy`, else the server default "
+            "(`SPRINT_POLICY_DEFAULT`, `off` or `advisory`). `advisory`: a task or epic "
+            "create or PATCH that leaves an open item without a sprint succeeds and "
+            "carries the `sprint_missing` advisory. `off`: nothing is checked.")})
+    sprint_enforce_after = fields.Date(allow_none=True, metadata={"description": (
+        "SPRINT-12: informational date from which the project may require a sprint. "
+        "Nothing flips on it; it is copied into each `sprint_missing` advisory.")})
+
+    def _effective_sprint_policy(self, obj):
+        from .sprint_policy import effective_policy
+        return effective_policy(obj)
 
 
 class ProjectPatch(Schema):
@@ -182,6 +220,18 @@ class ProjectPatch(Schema):
     # CLIENT-4: not on ProjectIn: a new project has no attachments yet, so attach
     # the client (POST /projects/{slug}/clients/{id}), then PATCH this.
     client_id = _client_override_field()
+    # JSON true/false only (no "yes"/1 coercion), like the portal settings.
+    claim_prefers_active_sprint = fields.Bool(truthy={True}, falsy={False}, metadata={
+        "description": _CLAIM_PREFERS_ACTIVE_SPRINT_DOC})
+    # SPRINT-12 (H-S6). These two need project admin OR manager (the rest of a
+    # project PATCH needs admin); see ``blueprints/projects.py``.
+    sprint_policy = fields.Str(allow_none=True, validate=lambda v: _sprint_policy_value(v),
+                               metadata={"description": (
+        "SPRINT-12: `off` or `advisory`; null returns the project to the server "
+        "default. `enforced` is refused (422) until the sprint backfill exists. "
+        "Project admin or manager.")})
+    sprint_enforce_after = fields.Date(allow_none=True, metadata={"description": (
+        "SPRINT-12: informational date (`YYYY-MM-DD`) or null. Project admin or manager.")})
 
 
 # --------------------------------------------------------------------------- #
@@ -711,6 +761,18 @@ class EpicIn(Schema):
                            ".../epics/{key}/sprints."})
 
 
+#: SPRINT-1: the ``advisories`` key documented on write-response schemas. It is
+#: filled by the app-level ``after_request`` hook (``app/advisories.py``), never
+#: by the DTO, so marshmallow never emits it itself. ``AdvisoryOut`` is named,
+#: not referenced, so schemas defined before it (``EpicOut``) can use this.
+def _advisories_out():
+    return fields.List(fields.Nested("AdvisoryOut"), dump_only=True, metadata={
+        "description": "Present ONLY on a successful write (POST/PUT/PATCH/DELETE) "
+                       "that has something to warn about; absent otherwise, and never "
+                       "on GET or list rows. Mirrored by the X-Spec-Advisory header "
+                       "(comma-separated codes)."})
+
+
 class EpicOut(Schema):
     public_id = fields.Str(dump_only=True)
     key = fields.Str()
@@ -724,6 +786,8 @@ class EpicOut(Schema):
         "description": "SPRINT-6: keys of the sprints the epic is in now, sorted (an epic "
                        "may be in several). Change with POST/DELETE .../epics/{key}/sprints; "
                        "PATCH does not accept it."})
+    # SPRINT-12: ``sprint_missing`` on POST /epics and PATCH /epics/{key}.
+    advisories = _advisories_out()
 
 
 class ClientEpicOut(Schema):
@@ -846,8 +910,11 @@ class SprintPastMembersQuery(SprintHistoryQuery):
 
 
 def _sprint_filter(value):
-    if value not in ("none", "active"):
-        _sprint_ref(value)
+    if value in ("none", "active"):
+        return
+    if value is not None and not (_MS.key_ok(value) or _MS.public_id_ok(value)):
+        raise ValidationError("Must be a sprint key or public_id, 'backlog', "
+                              "'active' or 'none'.")
 
 
 class EpicListQuery(Schema):
@@ -1232,17 +1299,6 @@ class AdvisoryOut(Schema):
         "description": "Informational ISO date after which enforcement is planned, or "
                        "null. Nothing flips automatically on it."})
     message = fields.Str(metadata={"description": "Human-readable prose; may change."})
-
-
-#: SPRINT-1: the ``advisories`` key documented on write-response schemas. It is
-#: filled by the app-level ``after_request`` hook (``app/advisories.py``), never
-#: by the DTO, so marshmallow never emits it itself.
-def _advisories_out():
-    return fields.List(fields.Nested(AdvisoryOut), dump_only=True, metadata={
-        "description": "Present ONLY on a successful write (POST/PUT/PATCH/DELETE) "
-                       "that has something to warn about; absent otherwise, and never "
-                       "on GET or list rows. Mirrored by the X-Spec-Advisory header "
-                       "(comma-separated codes)."})
 
 
 class TaskOut(Schema):
@@ -1680,6 +1736,16 @@ class ClaimNextIn(Schema):
     )
     component = fields.Str(allow_none=True)
     lease_ttl = fields.Int(allow_none=True, metadata={"description": "Lease seconds; defaults to server config."})
+    # SPRINT-11 (SPRINTS_DEEPDIVE.md §5.5, H-S9): a filter exactly like ``epic``.
+    sprint = fields.Str(allow_none=True, validate=lambda v: _sprint_filter(v), metadata={
+        "description": (
+            "SPRINT-11: only claim a task in this sprint, with the vocabulary of "
+            "`GET /tasks?sprint=`: a sprint key (or public_id) or `backlog`; `active` "
+            "for the project's active (or closing) sprint; `none` for tasks in no "
+            "sprint. A filter like `epic`: nothing matching is 204, `active` with no "
+            "active sprint is 204, an unknown sprint is 404. Omitted or null: the "
+            "project's `claim_prefers_active_sprint` setting decides (off: any "
+            "task).")})
 
 
 class CompleteIn(Schema):

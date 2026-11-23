@@ -18,6 +18,7 @@ import {
   listPortalStatusHistory,
   listPortalTasks,
   nextOffsetFromLink,
+  getLatestPortalApproval,
   postPortalApproval,
   postPortalComment,
   toTask,
@@ -222,17 +223,47 @@ describe("portal calls", () => {
     expect(JSON.parse(init.body)).toEqual({ body: "Looks great" });
   });
 
-  it("POSTs an approval, omitting an empty comment", async () => {
-    const fn = stubFetch(201, { decision: "request_changes", created_at: "2026-11-21T00:00:00Z" });
+  it("POSTs an approval to /approvals, omitting an empty comment; the result is the client's", async () => {
+    const fn = stubFetch(201, {
+      id: "ap1",
+      task_id: ID,
+      decision: "request_changes",
+      comment: "x",
+      created_at: "2026-11-21T00:00:00Z",
+      from_you: false,
+      agent_sub: "secret",
+    });
     await expect(postPortalApproval("acme", ID, "request_changes", "   ")).resolves.toEqual({
       decision: "request_changes",
       created_at: "2026-11-21T00:00:00Z",
+      from_you: true,
     });
-    expect(pathOf(fn)).toBe(`/api/v1/portal/projects/acme/tasks/${ID}/approval`);
+    expect(pathOf(fn)).toBe(`/api/v1/portal/projects/acme/tasks/${ID}/approvals`);
     expect(JSON.parse((fn.mock.calls[0][1] as { body: string }).body)).toEqual({ decision: "request_changes" });
     const fn2 = stubFetch(201, {});
     await postPortalApproval("acme", ID, "approve", " ok ");
     expect(JSON.parse((fn2.mock.calls[0][1] as { body: string }).body)).toEqual({ decision: "approve", comment: "ok" });
+  });
+
+  it("GETs the latest sign-off (limit 1, newest first), keeping only decision, time and from_you", async () => {
+    const fn = stubFetch(200, [
+      { id: "ap2", task_id: ID, decision: "approve", comment: "Lovely", created_at: "2026-11-22T00:00:00Z", from_you: false, user: "Jane" },
+      { id: "ap1", task_id: ID, decision: "request_changes", created_at: "2026-11-21T00:00:00Z", from_you: true },
+    ]);
+    await expect(getLatestPortalApproval("acme", ID)).resolves.toEqual({ decision: "approve", created_at: "2026-11-22T00:00:00Z", from_you: false });
+    expect(pathOf(fn)).toBe(`/api/v1/portal/projects/acme/tasks/${ID}/approvals`);
+    expect(new URL(String(fn.mock.calls[0][0])).searchParams.get("limit")).toBe("1");
+    expect((fn.mock.calls[0][1] as { method: string }).method).toBe("GET");
+    stubFetch(200, []);
+    await expect(getLatestPortalApproval("acme", ID)).resolves.toBeNull();
+    stubFetch(200, [{ decision: "maybe" }]);
+    await expect(getLatestPortalApproval("acme", ID)).resolves.toBeNull();
+  });
+
+  it("refuses a malformed task id before reading sign-offs", async () => {
+    const fn = stubFetch(200, []);
+    await expect(getLatestPortalApproval("acme", "LH-4")).rejects.toMatchObject({ status: 404 });
+    expect(fn).not.toHaveBeenCalled();
   });
 });
 

@@ -21,6 +21,14 @@ from app import advisories as A
 SLUG = "demo"
 BASE = f"/api/v1/projects/{SLUG}/tasks"
 HEADER = "X-Spec-Advisory"
+#: Made-up codes the hook tests below emit. SPRINT-12: ``add`` refuses a code
+#: that is not in ``A.EMITTERS``, so they are registered (with no route) here.
+_TEST_CODES = ("demo_code", "one", "two", "three", "five", "cli_code")
+
+
+@pytest.fixture(autouse=True)
+def _test_codes(monkeypatch):
+    monkeypatch.setattr(A, "EMITTERS", {**A.EMITTERS, **{c: () for c in _TEST_CODES}})
 
 
 def _mk(client, key):
@@ -199,8 +207,10 @@ def test_info_line_names_the_routes_project(app, project, caplog):
             from flask import request
             request.view_args = {"slug": project}
             A.add("one", message="m")
+    # INFO only: "one" is a test code with no registered route, so the
+    # SPRINT-12 route check also logs an ERROR here.
     (line,) = [json.loads(r.getMessage()) for r in caplog.records
-               if r.name == "app.advisories"]
+               if r.name == "app.advisories" and r.levelno == logging.INFO]
     assert line == {"advisory": "one", "field": None, "phase": "advisory",
                     "project": project}
 
@@ -209,3 +219,44 @@ def test_add_outside_a_request_only_logs(app):
     with app.app_context():
         A.add("cli_code", message="m", log=False)   # must not raise
         assert A.current() == []
+
+
+# --------------------------------------------------------------------------- #
+# SPRINT-12: the code -> route -> schema guard SPRINT-1 deferred
+# --------------------------------------------------------------------------- #
+def _schema_props(spec, ref_or_schema):
+    s = ref_or_schema
+    if "$ref" in s:
+        s = spec["components"]["schemas"][s["$ref"].rsplit("/", 1)[-1]]
+    if s.get("type") == "array":
+        return _schema_props(spec, s["items"])
+    return s.get("properties", {})
+
+
+def test_every_emitting_route_documents_advisories(app, client):
+    """Each route a registered code is emitted from documents ``advisories`` on
+    every 2xx JSON response schema it declares."""
+    spec = client.get("/openapi.json").get_json()
+    real = {c: r for c, r in A.EMITTERS.items() if c not in _TEST_CODES}
+    assert {"reopen_without_flag", "sprint_missing"} <= set(real)
+    for code, routes in real.items():
+        assert routes, f"{code} has no emitting route"
+        for method, path in routes:
+            op = spec["paths"][path][method]
+            ok = [s for st, r in op["responses"].items() if st.startswith("2")
+                  for s in [r.get("content", {}).get("application/json", {}).get("schema")]
+                  if s]
+            assert ok, (code, method, path)
+            for schema in ok:
+                assert "advisories" in _schema_props(spec, schema), (code, method, path)
+
+
+def test_an_unregistered_code_is_dropped(app, caplog, monkeypatch):
+    monkeypatch.setattr(A, "EMITTERS", {k: v for k, v in A.EMITTERS.items()
+                                        if k not in _TEST_CODES})
+    with caplog.at_level(logging.INFO, logger="app.advisories"):
+        with app.test_request_context("/x", method="POST"):
+            A.add("not_registered", message="m")
+            assert A.current() == []
+    assert any(r.levelno == logging.ERROR for r in caplog.records
+               if r.name == "app.advisories")

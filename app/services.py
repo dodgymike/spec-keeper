@@ -458,10 +458,20 @@ def claim_next_task(project_id: int, agent: str, epic_id=None,
                     priority_max: Priority | None = None,
                     component: str | None = None,
                     lease_ttl: int | None = None,
-                    project_slug: str | None = None) -> Task | None:
+                    project_slug: str | None = None,
+                    sprint_id: int | None = None,
+                    sprint_none: bool = False) -> Task | None:
     """Atomically claim the next claimable (todo) task. Returns the task, or
     None if none are available. The row is locked with FOR UPDATE SKIP LOCKED
-    so concurrent callers never collide."""
+    so concurrent callers never collide.
+
+    SPRINT-11: ``sprint_id`` keeps only tasks currently in that sprint and
+    ``sprint_none`` only tasks in no sprint. They are plain ``WHERE`` filters,
+    exactly like ``epic_id``. A row locked by another transaction is skipped
+    (SKIP LOCKED, never waited for); a row changed by a transaction that
+    committed after this query's snapshot is re-checked against the WHERE when
+    it is locked (READ COMMITTED), so a task moved out of the sprint meanwhile
+    is skipped, never claimed."""
     now = utcnow()
     claimable = [s for s in CLAIMABLE_STATUSES]
     # A task is claimable if it is todo and unowned (or owned by us), OR it is
@@ -488,6 +498,10 @@ def claim_next_task(project_id: int, agent: str, epic_id=None,
         query = query.where(Task.epic_id == epic_id)
     if component is not None:
         query = query.where(Task.component == component)
+    if sprint_id is not None:
+        query = query.where(Task.sprint_id == sprint_id)
+    elif sprint_none:
+        query = query.where(Task.sprint_id.is_(None))
     if priority_max is not None:
         cutoff = _PRIORITY_ORDER[priority_max]
         allowed = [p for p, idx in _PRIORITY_ORDER.items() if idx <= cutoff]

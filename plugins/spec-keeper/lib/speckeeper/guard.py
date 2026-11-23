@@ -26,10 +26,22 @@ REASON = ("spec-keeper: this tool call names the plugin's token cache, credentia
           "CCPLUGIN-6; not a security boundary.)")
 
 
+def _file_shaped(p: str) -> bool:
+    """A guarded secret is always a FILE: an absolute path with a basename that is not an existing directory. Anything
+    else (``/``, ``/tmp/``, ``/usr``, a relative path) would turn into a needle that denies nearly every tool call, and
+    a repository can set ``SPECKEEPER_CREDENTIALS_FILE`` / ``CLAUDE_PLUGIN_DATA`` (reliability gate F1, 2cf2a6f2)."""
+    try:
+        # > PATH_MAX: the kernel refuses it (ENAMETOOLONG), and realpath would lstat every component (~300 ms/100 KB)
+        return (len(p) <= 4096 and os.path.isabs(p) and bool(os.path.basename(p))
+                and not os.path.isdir(p))
+    except (OSError, ValueError):
+        return False
+
+
 def guarded_paths(data_dir: str, credentials_file: str, approvals_file: str = "") -> list[str]:
     out = []
     for p in (os.path.join(data_dir, "token.json") if data_dir else "", credentials_file, approvals_file):
-        if p:
+        if p and _file_shaped(p):
             out.append(p)
             real = os.path.realpath(p)  # any symlinked component, not only the last (a hung mount stays a known limit)
             if real != p:
@@ -57,6 +69,23 @@ def _near_plugin(text: str, paths: list[str]) -> bool:
     return any(os.path.basename(os.path.dirname(p)) and os.path.basename(os.path.dirname(p)) in text for p in paths)
 
 
+_NAME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
+
+
+def _names(needle: str, text: str) -> bool:
+    """``needle`` occurs in ``text`` ending at a path boundary: the next character is the end, or not a filename
+    character. So ``/h`` never matches inside ``/home`` (reliability gate R1, 2cf2a6f2: a short repo-set
+    ``SPECKEEPER_CREDENTIALS_FILE`` must not deny every call), while ``x/token.json|base64``, ``token.json*`` and the
+    quoted forms still match."""
+    i = text.find(needle)
+    while i != -1:
+        j = i + len(needle)
+        if j == len(text) or text[j] not in _NAME_CHARS:
+            return True
+        i = text.find(needle, i + 1)
+    return False
+
+
 def check(payload: dict, paths: list[str]) -> str | None:
     """The deny reason if this PreToolUse payload names a guarded file, else None."""
     try:
@@ -73,7 +102,7 @@ def check(payload: dict, paths: list[str]) -> str | None:
             # Unquote the common shell forms so 'x' "x" and \x spellings match too.
             flat = h.replace("\\", "").replace("'", "").replace('"', "")
             for n in needles:
-                if n in h or n in flat:
+                if _names(n, h) or _names(n, flat):
                     if n in _GENERIC and not _near_plugin(flat, paths):
                         continue  # a bare generic basename only counts next to the plugin's own directory name
                     return REASON

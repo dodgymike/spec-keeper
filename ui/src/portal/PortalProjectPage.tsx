@@ -21,6 +21,7 @@ import {
 } from "./api";
 import { Crumbs, LoadError, Loading, NotFound, PageHeading, StatusPill, useDocumentTitle, useLoad } from "./common";
 import { formatDate, statusLabel } from "./format";
+import { billingLinkLabel, todayUtc, useBillingSource } from "./billing";
 
 interface ProjectData {
   project: PortalProject;
@@ -65,6 +66,7 @@ function readQuery(params: URLSearchParams): PortalTaskQuery {
 
 export function ProjectView({ project, epics }: ProjectData) {
   const [params, setParams] = useSearchParams();
+  const billingShared = useBillingShared(project.slug);
   const query = readQuery(params);
   const queryKey = JSON.stringify(query);
   const [list, setList] = useState<ListState>({ phase: "loading" });
@@ -141,6 +143,11 @@ export function ProjectView({ project, epics }: ProjectData) {
       <Crumbs items={[{ label: "Your projects", to: "/portal" }, { label: project.name }]} />
       <PageHeading id="portal-project-title">{project.name}</PageHeading>
       {project.description ? <p className="portal__lede">{project.description}</p> : null}
+      {billingShared ? (
+        <p className="portal__subnav">
+          <Link to={`/portal/projects/${encodeURIComponent(project.slug)}/billing`}>{billingShared}</Link>
+        </p>
+      ) : null}
 
       <h2 className="portal__section-title" tabIndex={-1} ref={workHeadingRef}>
         Work on this project
@@ -208,6 +215,31 @@ export function ProjectView({ project, epics }: ProjectData) {
       ) : null}
     </section>
   );
+}
+
+/**
+ * PORTAL-5: the link to hours and costs appears only when the billing source
+ * says something is shared (H3: nothing of hours or money shows by default).
+ * Returns the link text, or null. A failure hides the link; it never shows an error here.
+ * It asks for today only: the shared flags do not depend on the range, and a
+ * one-day summary is the cheapest read (it still counts against the report budget).
+ */
+function useBillingShared(slug: string): string | null {
+  const source = useBillingSource();
+  const [label, setLabel] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    setLabel(null);
+    const today = todayUtc();
+    source.summary(slug, { from: today, to: today }).then(
+      (s) => live && setLabel(billingLinkLabel(s)),
+      () => undefined,
+    );
+    return () => {
+      live = false;
+    };
+  }, [source, slug]);
+  return label;
 }
 
 export function TaskList({

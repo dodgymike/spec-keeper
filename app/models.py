@@ -104,6 +104,10 @@ class Project(Base):
             name="fk_projects_client_attached", use_alter=True,
             ondelete="RESTRICT",
         ),
+        # SPRINT-12 (u23sprintpolicy): NULL = never set = SPRINT_POLICY_DEFAULT.
+        CheckConstraint(
+            "sprint_policy IS NULL OR sprint_policy IN ('off', 'advisory', 'enforced')",
+            name="ck_projects_sprint_policy"),
     )
 
     # ``autoincrement=True`` must be explicit: ``id`` is part of the composite
@@ -121,6 +125,15 @@ class Project(Base):
     # PORTAL-2: when the stored ``client_id`` last changed (see ``_stamp_client_changed``);
     # NULL on rows written before q16clientsince = unknown (client history fails closed).
     client_changed_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
+    # SPRINT-11 (H-S9): claim-next with no ``sprint`` tries the active sprint
+    # first, then the unfiltered claim. Off by default (t22claimsprint).
+    claim_prefers_active_sprint: Mapped[bool] = mapped_column(
+        sa.Boolean, default=False, server_default=sa.false(), nullable=False)
+    # SPRINT-12 (H-S6): off | advisory | enforced; NULL follows the server
+    # default ``SPRINT_POLICY_DEFAULT``. ``sprint_enforce_after`` is
+    # informational only: nothing flips on it (u23sprintpolicy).
+    sprint_policy: Mapped[str | None] = mapped_column(sa.Text)
+    sprint_enforce_after: Mapped[date | None] = mapped_column(sa.Date)
     created_at: Mapped[datetime] = mapped_column(default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         default=utcnow, onupdate=utcnow, nullable=False
