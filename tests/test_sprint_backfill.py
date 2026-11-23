@@ -75,7 +75,7 @@ def _unscheduled(app):
     with app.app_context():
         u = app.storage.unscheduled_open(SLUG)
         keys = {app.storage.get_task(SLUG, p).key for p, _ in u.tasks}
-    return keys, set(u.epics)
+    return keys, {k for k, _ in u.epics}
 
 
 def test_unscheduled_open_parity(app, client, project):
@@ -88,7 +88,8 @@ def test_backfill_moves_exactly_the_unscheduled(app, client, project):
     before = {k: _get(client, k) for k in tasks | {"T-DONE", "T-PLANNED", "T-BACKLOG"}}
     r = client.post(BACKFILL)
     assert r.status_code == 200, r.get_json()
-    assert r.get_json() == {"tasks_moved": 3, "epics_moved": 2, "has_more": False}
+    assert r.get_json() == {"tasks_moved": 3, "epics_moved": 2, "has_more": False,
+                            "untrackable": 0, "failed": []}
     for k in tasks:
         after = _get(client, k)
         assert after["sprint"] == "backlog"
@@ -102,7 +103,8 @@ def test_backfill_moves_exactly_the_unscheduled(app, client, project):
     assert _unscheduled(app) == (set(), set())
     # Idempotent.
     r = client.post(BACKFILL)
-    assert r.get_json() == {"tasks_moved": 0, "epics_moved": 0, "has_more": False}
+    assert r.get_json() == {"tasks_moved": 0, "epics_moved": 0, "has_more": False,
+                            "untrackable": 0, "failed": []}
 
 
 def test_backfill_history_reason(app, client, project):
@@ -150,18 +152,71 @@ def test_a_task_that_changed_is_decided_again(app, client, project):
     t = _task(client, "T-1")
     _task(client, "T-2")
     with app.app_context():
-        backlog = app.storage.ensure_backlog_sprint(SLUG)
+        app.storage.ensure_backlog_sprint(SLUG)
         # Stale version, still unscheduled: re-read and moved.
         client.patch(f"{TASKS}/T-1", json={"title": "edited"})
-        assert SB._move_task(app.storage, SLUG, t["public_id"], t["version"],
-                             backlog.public_id, set()) is True
+        assert SB._move_task(app.storage, SLUG, t["public_id"], t["version"], set()) is True
         # Scheduled meanwhile: left alone.
         t2 = _get(client, "T-2")
         client.patch(f"{TASKS}/T-2", json={"sprint": "S1"})
-        assert SB._move_task(app.storage, SLUG, t2["public_id"], t2["version"],
-                             backlog.public_id, set()) is False
+        assert SB._move_task(app.storage, SLUG, t2["public_id"], t2["version"], set()) is False
+        # Deleted meanwhile: left alone.
+        t3 = _task(client, "T-3")
+        client.delete(f"{TASKS}/T-3")
+        assert SB._move_task(app.storage, SLUG, t3["public_id"], t3["version"], set()) is False
     assert _get(client, "T-1")["sprint"] == "backlog"
     assert _get(client, "T-2")["sprint"] == "S1"
+
+
+def test_task_sprint_state_parity(app, client, project):
+    _plan(app, "S1")
+    t = _task(client, "T-1", sprint="S1", status="blocked")
+    with app.app_context():
+        assert app.storage.task_sprint_state(SLUG, t["public_id"]) == ("blocked", "S1",
+                                                                        t["version"])
+        assert app.storage.task_sprint_state(SLUG, "0" * 8 + "-0000-4000-8000-" + "0" * 12) is None
+        from app.storage.errors import NotFound
+        with pytest.raises(NotFound):
+            app.storage.task_sprint_state("no-such-project", t["public_id"])
+
+
+class _Refusing:
+    """A wrapper (never a patch of the shared backend): ``update_task`` of one
+    task and ``add_epic_sprint`` of one epic refuse, as a write might."""
+
+    def __init__(self, be, task_pubid, epic_key):
+        self.be, self.task_pubid, self.epic_key = be, task_pubid, epic_key
+
+    def update_task(self, slug, ident, *a, **kw):
+        if ident == self.task_pubid:
+            from app.storage.errors import InvalidInput
+            raise InvalidInput("refused")
+        return self.be.update_task(slug, ident, *a, **kw)
+
+    def add_epic_sprint(self, slug, key, *a, **kw):
+        if key == self.epic_key:
+            from app.storage.errors import Conflict
+            raise Conflict("refused")
+        return self.be.add_epic_sprint(slug, key, *a, **kw)
+
+    def __getattr__(self, name):
+        return getattr(self.be, name)
+
+
+def test_one_refused_item_does_not_block_the_rest(app, client, project):
+    bad = _task(client, "T-BAD")
+    _task(client, "T-OK")
+    _epic(client, "E-BAD")
+    _epic(client, "E-OK")
+    with app.app_context():
+        r = SB.run(_Refusing(app.storage, bad["public_id"], "E-BAD"), SLUG)
+    assert (r.tasks_moved, r.epics_moved, r.has_more) == (1, 1, False)
+    assert sorted(f["item"] for f in r.failed) == ["epic E-BAD", f"task {bad['public_id']}"]
+    assert _get(client, "T-OK")["sprint"] == "backlog"
+    assert _get(client, "T-BAD")["sprint"] is None
+    # Still unscheduled, so the switch is refused.
+    r = client.patch(API, json={"sprint_policy": "enforced"})
+    assert r.status_code == 409 and r.get_json()["unscheduled_open_count"] == 2
 
 
 def test_enforced_needs_the_backfill(app, client, project):
@@ -192,16 +247,40 @@ def test_enforced_on_an_empty_project(client, project):
     assert r.status_code == 200, r.get_json()
 
 
-def test_import_cannot_switch_past_the_precondition(client, project):
-    _task(client, "T-1")
+def test_an_import_switches_only_after_its_writes(client, project):
+    """The switch an import carries is applied LAST (reviewer/data/reliability
+    P1): refused when the import leaves something unscheduled, reported in
+    ``plan_failed`` (207); the rest of the import is kept."""
     doc = client.get(f"{API}/export?format=json").get_json()
     doc["project"]["sprint_policy"] = "enforced"
+    doc["epics"] = [{"key": "E-IMP", "title": "imported epic"}]
+    doc["tasks"] = [{"title": "imported", "status": "todo", "key": "T-IMP",
+                     "epic_key": "E-IMP"}]
+    r = client.post(f"{API}/import", json=doc)
+    assert r.status_code == 207, r.get_json()
+    body = r.get_json()
+    assert [f["item"] for f in body["plan_failed"]] == ["project sprint_policy"]
+    assert body["plan_failed"][0]["error"].startswith("sprint_backfill_required")
+    assert "sprint_policy" not in body["project_settings_updated"]
+    assert client.get(API).get_json()["sprint_policy"] is None
+    # The task was placed (the held-back switch counts as a policy that is on).
+    assert _get(client, "T-IMP")["sprint"] == "backlog"
+    # Once the epic is scheduled, the same switch goes through.
+    assert client.post(BACKFILL).get_json()["epics_moved"] == 1
+    r = client.post(f"{API}/import", json={**doc, "epics": [], "tasks": []})
+    assert r.status_code in (200, 201), r.get_json()
+    assert client.get(API).get_json()["sprint_policy"] == "enforced"
+
+
+def test_an_import_with_everything_scheduled_switches(client, project):
+    doc = client.get(f"{API}/export?format=json").get_json()
+    doc["project"]["sprint_policy"] = "enforced"
+    doc["epics"] = [{"key": "E-IMP", "title": "e", "sprints": ["backlog"]}]
     doc["tasks"] = [{"title": "imported", "status": "todo", "key": "T-IMP"}]
     r = client.post(f"{API}/import", json=doc)
-    assert r.status_code == 409, r.get_json()
-    assert r.get_json()["code"] == "sprint_backfill_required"
-    assert client.get(API).get_json()["sprint_policy"] is None
-    assert client.get(f"{TASKS}/T-IMP").status_code == 404
+    assert r.status_code in (200, 201), r.get_json()
+    assert client.get(API).get_json()["sprint_policy"] == "enforced"
+    assert _get(client, "T-IMP")["sprint"] == "backlog"
 
 
 def _not_ready(app):
@@ -224,12 +303,36 @@ def test_markers_not_ready_refuses_enforced_and_backfill(app, client, project):
     assert client.patch(API, json={"sprint_policy": "advisory"}).status_code == 200
 
 
-def test_ready_flag_parity(app, client, project):
+def test_enforce_state_parity(app, client, project):
     with app.app_context():
-        assert app.storage.epic_markers_ready(SLUG) is True
+        assert app.storage.sprint_enforce_state(SLUG) == (None, True)
+    client.patch(API, json={"sprint_policy": "advisory"})
+    with app.app_context():
+        assert app.storage.sprint_enforce_state(SLUG) == ("advisory", True)
         from app.storage.errors import NotFound
         with pytest.raises(NotFound):
-            app.storage.epic_markers_ready("no-such-project")
+            app.storage.sprint_enforce_state("no-such-project")
+
+
+def test_legacy_ids_are_reported_not_moved(app, client, project):
+    """data P1-1: a task with a legacy non-uuid id (DynamoDB only) can carry no
+    sprint: never moved, never counted against ``enforced``, reported."""
+    if app._backend != "dynamodb":
+        pytest.skip("only DynamoDB can hold a legacy non-uuid id")
+    t = _task(client, "T-L")
+    tbl = app._dynamo_table
+    key = {"PK": K.pk(SLUG), "SK": K.task_sk(t["public_id"])}
+    it = tbl.get_item(Key=key)["Item"]
+    tbl.delete_item(Key=key)
+    it.update(SK=K.task_sk("LEGACY-1"), public_id="LEGACY-1")
+    for k in [k for k in it if k.startswith(("GSI2", "GSI3"))]:
+        it.pop(k)
+    tbl.put_item(Item=it)
+    _task(client, "T-OK")
+    r = client.post(BACKFILL).get_json()
+    assert (r["tasks_moved"], r["untrackable"], r["failed"], r["has_more"]) == (1, 1, [], False)
+    assert _get(client, "T-OK")["sprint"] == "backlog"
+    assert client.patch(API, json={"sprint_policy": "enforced"}).status_code == 200
 
 
 def test_unknown_project_404(client, project):

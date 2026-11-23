@@ -56,6 +56,7 @@ from .errors import Conflict, InvalidInput, NotFound
 #: The project settings an export carries and an import may apply.
 SETTINGS = ("claim_prefers_active_sprint", "sprint_policy", "sprint_enforce_after")
 _POLICIES = ("off", "advisory", "enforced")
+ENFORCED = "enforced"
 _GONE = (SP.CLOSED, SP.CANCELLED)
 
 #: Why an import put an item in ``backlog``.
@@ -248,6 +249,9 @@ class Prepared:
     plan: Plan
     counts: dict
     failed: list
+    #: SPRINT-13: a switch to ``enforced`` held back from step 1 and applied
+    #: by ``finish`` after the import's writes (``None`` = nothing held).
+    deferred_policy: str | None = None
 
 
 def settings_moved() -> Conflict:
@@ -269,16 +273,22 @@ def prepare(be, slug: str, doc: dict, allowed_settings=None) -> Prepared:
     patch = settings_patch(project, doc.get("project"))
     if allowed_settings is not None and not set(patch) <= set(allowed_settings):
         raise settings_moved()
+    # SPRINT-13: a switch to ``enforced`` is held back and applied by
+    # ``finish``, AFTER the import has placed its tasks and epic memberships,
+    # so the precondition's live count sees the imported state (a copy of an
+    # enforced project, or a round trip of its export, then switches; an
+    # import that leaves something unscheduled is refused for that setting).
+    deferred = patch.pop("sprint_policy") if patch.get("sprint_policy") == ENFORCED else None
     if patch:
         project = be.update_project(slug, patch, client_change_allowed=False)
-    policy_on = effective_policy(project) != OFF
+    policy_on = effective_policy(project) != OFF or deferred is not None
     counts = {"project_settings_updated": sorted(patch), "milestones_created": 0,
               "sprints_created": 0}
     failed: list = []
     rows_m = [r for r in doc.get("milestones") or () if isinstance(r, dict)]
     rows_s = [r for r in doc.get("sprints") or () if isinstance(r, dict)]
     if not (rows_m or rows_s or policy_on or _refs_sprints(doc)):
-        return Prepared(Plan(), counts, failed)
+        return Prepared(Plan(), counts, failed, deferred)
 
     milestones = {m.key: m for m in be.list_milestones(slug)}
     for row in rows_m:
@@ -334,7 +344,7 @@ def prepare(be, slug: str, doc: dict, allowed_settings=None) -> Prepared:
     if SP.BACKLOG_KEY in sprints:
         targets.add(SP.BACKLOG_KEY)
     return Prepared(Plan(sprints=sprints, policy_on=policy_on, targets=targets),
-                    counts, failed)
+                    counts, failed, deferred)
 
 
 def prepare_spec(be, slug: str) -> Prepared:
@@ -342,10 +352,25 @@ def prepare_spec(be, slug: str) -> Prepared:
     return prepare(be, slug, {})
 
 
-def finish(counts: dict, prepared: Prepared) -> dict:
-    """Merge the plan's counts into an adapter's import counts."""
+def finish(counts: dict, prepared: Prepared, be=None, slug: str | None = None) -> dict:
+    """Merge the plan's counts into an adapter's import counts, after applying
+    a held-back switch to ``enforced`` (SPRINT-13) through ``update_project``.
+    Its precondition refusing (409 ``sprint_backfill_required`` /
+    ``epic_markers_not_ready``) leaves the policy as it was and is reported in
+    ``plan_failed`` (so the import answers 207); everything else the import
+    wrote is kept."""
     out = dict(counts)
     out.update(prepared.counts)
     out.update(prepared.plan.counts())
     out["plan_failed"] = list(prepared.failed)
+    if prepared.deferred_policy is not None and be is not None:
+        try:
+            be.update_project(slug, {"sprint_policy": prepared.deferred_policy},
+                              client_change_allowed=False)
+        except SP.SprintConflict as exc:
+            out["plan_failed"].append({"item": "project sprint_policy",
+                                       "error": f"{exc.code}: {exc}"})
+        else:
+            out["project_settings_updated"] = sorted(
+                {*out.get("project_settings_updated", ()), "sprint_policy"})
     return out

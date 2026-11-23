@@ -24,12 +24,20 @@ manager)
     whose version moved under the backfill is re-read and decided again; one
     that is no longer unscheduled is left alone. Idempotent: a second run finds
     nothing and moves nothing. Time-budgeted like a sprint close
-    (``sprint_close.TIME_BUDGET_S``): ``has_more`` true = re-send it.
+    (``sprint_close.TIME_BUDGET_S``, the clock started before the candidate
+    read): ``has_more`` true = re-send it. An item a write refuses is listed
+    in ``failed`` and the run goes on; an item with a legacy non-uuid id
+    (DynamoDB data imported before STATUSLOG-5) can carry no membership, so it
+    is never moved and never counted against ``enforced``; it is reported as
+    ``untrackable``.
 
 The precondition for ``enforced`` (``check_enforce_switch``)
     Any write that would turn a project's STORED policy into ``enforced`` from
-    anything else (``PATCH /projects/{slug}``, an import or ``copy_backend``
-    carrying the setting) is refused with 409 and nothing is written:
+    anything else is refused with 409 and nothing is written. ``PATCH
+    /projects/{slug}`` meets it directly. An import (and so ``copy_backend``)
+    applies that one setting LAST, after its tasks and epic memberships are
+    written (``sprint_port.finish``), so the count sees the imported state; a
+    refusal there is reported in ``plan_failed`` and the policy is unchanged:
     * ``epic_markers_not_ready`` (DynamoDB only): the project's META does not
       carry ``eptask_ready`` (``epic_markers.READY_ATTR``) yet, so an epic
       check could still fall back to the capped subtree read; run
@@ -40,9 +48,11 @@ The precondition for ``enforced`` (``check_enforce_switch``)
       false, then switch.
     The count is LIVE, never a "backfill ran" flag: an import can bring
     unscheduled items back after a backfill (epics are never placed by an
-    import), and a re-count sees them. The check is a read before the write,
-    not an invariant: an unscheduled item created between the count and the
-    switch stays unscheduled (re-run the backfill; it works under any policy).
+    import), and a later switch re-counts them. The check is a read before the
+    write, not an invariant: an unscheduled item created between the count and
+    the switch stays unscheduled (re-run the backfill; it works under any
+    policy). On DynamoDB the task count reads a GSI, so an item written about a
+    second before can be missed the same way.
 """
 from __future__ import annotations
 
@@ -51,7 +61,8 @@ from dataclasses import dataclass, field
 from . import sprint_close as SC_
 from . import sprint_membership as SM
 from . import sprints as SP
-from .errors import NotFound, VersionConflict
+from .errors import BackendUnavailable, Conflict, InvalidInput, NotFound, VersionConflict
+from .status_clock import is_trackable
 
 ENFORCED = "enforced"
 #: Sprint states that no longer schedule anything (§5.3).
@@ -59,6 +70,8 @@ GONE = (SP.CLOSED, SP.CANCELLED)
 #: Re-reads of one task whose version keeps moving under the backfill before
 #: it is left for the next request (``has_more``).
 TASK_ATTEMPTS = 3
+#: Most per-item failures one response lists (the count is always exact).
+FAILED_MAX = 50
 
 
 def _terminal() -> frozenset:
@@ -73,9 +86,19 @@ def _value(v):
 @dataclass(frozen=True)
 class Unscheduled:
     """The unscheduled open items of a project: ``tasks`` as ``(public_id,
-    version)`` pairs (the version the read saw), ``epics`` as keys."""
+    version)`` pairs (the version the read saw), ``epics`` as ``(key,
+    public_id)`` pairs."""
     tasks: list = field(default_factory=list)
     epics: list = field(default_factory=list)
+
+    def split(self):
+        """``(trackable, untrackable)``: a task or epic whose public id is not a
+        canonical uuid (DynamoDB data imported before STATUSLOG-5; never on
+        Postgres) can carry no sprint membership, so it is neither moved nor
+        counted against ``enforced``; it is reported instead (data P1-1)."""
+        ok = Unscheduled(tasks=[t for t in self.tasks if is_trackable(t[0])],
+                         epics=[e for e in self.epics if is_trackable(e[1])])
+        return ok, (len(self.tasks) - len(ok.tasks)) + (len(self.epics) - len(ok.epics))
 
     @property
     def count(self) -> int:
@@ -86,10 +109,15 @@ class Unscheduled:
 class BackfillResult:
     """``tasks_moved``/``epics_moved``: what THIS request moved into
     ``backlog``. ``has_more`` true: the time budget ran out (or a task kept
-    changing); re-send the same request."""
+    changing); re-send the same request. ``untrackable``: items with a legacy
+    non-uuid id, never moved and never counted. ``failed``: items a write
+    refused (``{"item", "error"}``, at most ``FAILED_MAX``); they stay
+    unscheduled, so a switch to ``enforced`` is still refused until fixed."""
     tasks_moved: int
     epics_moved: int
     has_more: bool
+    untrackable: int = 0
+    failed: list = field(default_factory=list)
 
 
 def task_unscheduled(status, sprint_key, gone) -> bool:
@@ -125,77 +153,107 @@ def backfill_required(n: int) -> SP.SprintConflict:
         unscheduled_open_count=n)
 
 
-def require_ready(be, slug: str) -> None:
-    if not be.epic_markers_ready(slug):
-        raise markers_not_ready()
-
-
 def check_enforce_switch(be, slug: str, patch: dict) -> None:
     """Called by both adapters' ``update_project`` BEFORE any write: refuse a
     patch that turns the stored policy into ``enforced`` while the project is
     not ready or has unscheduled open items. Re-sending ``enforced`` to a
-    project that already has it is not a switch and is never refused."""
+    project that already has it is not a switch and is never refused. The
+    stored policy and readiness come from ONE strong read
+    (``sprint_enforce_state``)."""
     if (patch or {}).get("sprint_policy") != ENFORCED:
         return
-    if getattr(be.get_project(slug), "sprint_policy", None) == ENFORCED:
+    stored, ready = be.sprint_enforce_state(slug)
+    if stored == ENFORCED:
         return
-    require_ready(be, slug)
-    n = be.unscheduled_open(slug).count
+    if not ready:
+        raise markers_not_ready()
+    n = be.unscheduled_open(slug).split()[0].count
     if n:
         raise backfill_required(n)
 
 
-def _move_task(be, slug: str, pubid: str, version: int, backlog_ref: str,
-               gone) -> bool | None:
-    """True: moved. False: no longer unscheduled (or gone). None: its version
-    kept moving; leave it for the next request."""
+def _failure(item: str, exc) -> dict:
+    return {"item": item, "error": f"{type(exc).__name__}: {exc}"[:300]}
+
+
+def _move_task(be, slug: str, pubid: str, version: int, gone) -> bool | None:
+    """True: moved. False: no longer unscheduled (or deleted). None: its
+    version kept moving; leave it for the next request. A domain refusal
+    (``InvalidInput``/``Conflict``) propagates to ``run``, which records it."""
     for _ in range(TASK_ATTEMPTS):
         try:
-            be.update_task(slug, pubid, {"sprint": backlog_ref}, str(version),
+            # The literal key: ``ensure_backlog_sprint`` is one strong GetItem
+            # once the backlog exists, flat in the project's sprint count
+            # (performance P2-2: a public_id ref listed every sprint per task).
+            be.update_task(slug, pubid, {"sprint": SP.BACKLOG_KEY}, str(version),
                            sprint_reason=SM.BACKFILL)
             return True
         except VersionConflict:
             pass
         except NotFound:
-            return False   # deleted meanwhile
-        try:
-            cur = be.get_task(slug, pubid)
-        except NotFound:
+            pass   # the task (or the project: the re-read below says which)
+        # A strong, minimal re-read (data P2-2); 404 if the project is gone.
+        cur = be.task_sprint_state(slug, pubid)
+        if cur is None or not task_unscheduled(cur[0], cur[1], gone):
             return False
-        if not task_unscheduled(cur.status, cur.sprint_key, gone):
-            return False
-        version = cur.version
+        version = cur[2]
     return None
 
 
 def run(be, slug: str, *, actor_sub: str | None = None, actor_label: str | None = None,
         budget: SC_.Budget | None = None) -> BackfillResult:
     """The backfill (module docstring). ``budget`` (tests) bounds the items one
-    request moves; by default it is ``sprint_close.TIME_BUDGET_S`` of
-    wall-clock, started after the candidate read."""
-    require_ready(be, slug)
-    found = be.unscheduled_open(slug)
-    if not found.count:
-        return BackfillResult(0, 0, False)
-    backlog = be.ensure_backlog_sprint(slug, actor_sub=actor_sub, actor_label=actor_label)
-    gone = {s.key for s in be.list_sprints(slug) if s.state in GONE}
+    request moves; by default ``sprint_close.TIME_BUDGET_S`` of wall-clock,
+    started BEFORE the candidate read (reliability P2-1), so the read counts
+    against it (the read itself always completes)."""
     budget = budget if budget is not None else SC_.Budget()
+    _, ready = be.sprint_enforce_state(slug)
+    if not ready:
+        raise markers_not_ready()
+    found, untrackable = be.unscheduled_open(slug).split()
+    if not found.count:
+        return BackfillResult(0, 0, False, untrackable)
+    be.ensure_backlog_sprint(slug, actor_sub=actor_sub, actor_label=actor_label)
+    gone = {s.key for s in be.list_sprints(slug) if s.state in GONE}
     tasks = epics = 0
     left = False
+    failed: list = []
+    nfailed = 0
+
+    def fail(item, exc):
+        nonlocal nfailed
+        nfailed += 1
+        if len(failed) < FAILED_MAX:
+            failed.append(_failure(item, exc))
+
     for pubid, version in found.tasks:
         if not budget.take():
-            return BackfillResult(tasks, epics, True)
-        moved = _move_task(be, slug, pubid, version, backlog.public_id, gone)
+            return BackfillResult(tasks, epics, True, untrackable, failed)
+        try:
+            moved = _move_task(be, slug, pubid, version, gone)
+        except BackendUnavailable:
+            raise
+        except (InvalidInput, Conflict) as exc:
+            # One item a write refuses must not block every re-send
+            # (reliability P2-2): record it and go on.
+            fail(f"task {pubid}", exc)
+            continue
         if moved:
             tasks += 1
         elif moved is None:
             left = True
-    for key in found.epics:
+    for key, pubid in found.epics:
         if not budget.take():
-            return BackfillResult(tasks, epics, True)
+            return BackfillResult(tasks, epics, True, untrackable, failed)
         try:
-            be.add_epic_sprint(slug, key, backlog.public_id)
+            be.add_epic_sprint(slug, key, SP.BACKLOG_KEY)
         except NotFound:
-            continue   # deleted meanwhile
+            be.sprint_enforce_state(slug)   # 404 when the project itself is gone
+            continue                        # the epic was deleted meanwhile
+        except BackendUnavailable:
+            raise
+        except (InvalidInput, Conflict) as exc:
+            fail(f"epic {key}", exc)
+            continue
         epics += 1
-    return BackfillResult(tasks, epics, left)
+    return BackfillResult(tasks, epics, left, untrackable, failed)

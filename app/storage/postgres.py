@@ -1909,12 +1909,31 @@ class PostgresBackend:
         db.session.commit()
         return SM.sort_history([_membership_dto(r, pub) for r, pub in rows])
 
-    def epic_markers_ready(self, slug: str) -> bool:
-        """SPRINT-13: always (the EXISTS pair needs no markers); 404 for an
-        unknown project."""
-        self._project(slug)
+    def sprint_enforce_state(self, slug: str) -> tuple:
+        """SPRINT-13: ``(stored sprint_policy, epic markers ready)``; always
+        ready (the EXISTS pair needs no markers). 404 for an unknown project."""
+        project = self._project(slug)
+        out = (project.sprint_policy, True)
         db.session.commit()
-        return True
+        return out
+
+    def task_sprint_state(self, slug: str, pubid: str):
+        """SPRINT-13: ``(status, sprint key, version)`` of task ``pubid`` as
+        committed now, or None when it is gone (404 for an unknown project)."""
+        project = self._project(slug)
+        try:
+            uid = str(_uuid.UUID(str(pubid)))
+        except ValueError:
+            db.session.commit()
+            return None
+        row = db.session.execute(
+            sa.select(Task.status, Sprint.key, Task.version)
+            .outerjoin(Sprint, Sprint.id == Task.sprint_id)
+            .where(Task.project_id == project.id, Task.public_id == uid)).first()
+        db.session.commit()
+        if row is None:
+            return None
+        return (row[0].value, row[1], int(row[2]))
 
     def unscheduled_open(self, slug: str) -> SB.Unscheduled:
         """SPRINT-13 (``sprint_backfill``): two statements, the rule in SQL."""
@@ -1931,18 +1950,20 @@ class PostgresBackend:
                    .join(Sprint, Sprint.id == EpicSprint.sprint_id)
                    .where(EpicSprint.epic_id == Epic.id, Sprint.state.not_in(SB.GONE))
                    .exists())
-        any_task = sa.select(Task.id).where(Task.epic_id == Epic.id).exists()
+        # Scoped to the project (performance P3-1: there is no epic_id index).
+        any_task = sa.select(Task.id).where(Task.project_id == project.id,
+                                            Task.epic_id == Epic.id).exists()
         open_task = (sa.select(Task.id)
-                     .where(Task.epic_id == Epic.id,
+                     .where(Task.project_id == project.id, Task.epic_id == Epic.id,
                             Task.status.not_in(TERMINAL_STATUSES)).exists())
         epics = db.session.execute(
-            sa.select(Epic.key)
+            sa.select(Epic.key, Epic.public_id)
             .where(Epic.project_id == project.id, ~in_open,
                    sa.or_(open_task, ~any_task))
-            .order_by(Epic.id)).scalars().all()
+            .order_by(Epic.id)).all()
         db.session.commit()
         return SB.Unscheduled(tasks=[(str(p), int(v)) for p, v in tasks],
-                              epics=list(epics))
+                              epics=[(k, str(p)) for k, p in epics])
 
     def epic_open_state(self, slug: str, key: str) -> str:
         """SPRINT-12 (``StorageBackend.epic_open_state``)."""
@@ -4960,7 +4981,7 @@ class PostgresBackend:
         except Exception:
             db.session.rollback()
             raise
-        return SPP.finish(counts, prepared)
+        return SPP.finish(counts, prepared, self, slug)
 
     def render_spec_text(self, slug: str) -> str:
         project = self._project(slug)
@@ -5274,7 +5295,7 @@ class PostgresBackend:
             except _ImportFkTrip:  # only the FK trip, raised after a rollback
                 if attempt:
                     raise
-        return SPP.finish(counts, prepared)
+        return SPP.finish(counts, prepared, self, slug)
 
     def _import_doc_once(self, slug: str, doc: dict, *, prepared,
                          client_change_allowed: bool,

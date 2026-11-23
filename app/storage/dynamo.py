@@ -4595,13 +4595,25 @@ class DynamoBackend:
             return self._epic_open_state_scan(slug, key)
         return self._eptask_state(slug, key)
 
-    def epic_markers_ready(self, slug: str) -> bool:
-        """SPRINT-13: the project's META carries ``eptask_ready`` (strong read;
-        404 for an unknown project). The flag only goes from absent to set."""
+    def sprint_enforce_state(self, slug: str) -> tuple:
+        """SPRINT-13: ``(stored sprint_policy, eptask_ready)`` from ONE strong
+        META read (data/reliability P2: an eventually consistent read could see
+        a stale ``enforced`` and skip the precondition). 404 for an unknown
+        project. The ready flag only goes from absent to set."""
         meta = self._get(K.pk(slug), K.project_sk(), consistent=True)
         if meta is None:
             raise NotFound(f"Project '{slug}' not found.")
-        return bool(meta.get(EM.READY_ATTR))
+        return (meta.get("sprint_policy"), bool(meta.get(EM.READY_ATTR)))
+
+    def task_sprint_state(self, slug: str, pubid: str):
+        """SPRINT-13: ``(status, sprint key, version)`` of task ``pubid`` from
+        one strong, projected GetItem by public_id (no GSI3 lookup, no notes or
+        commits), or None when it is gone. 404 for an unknown project."""
+        it = self._get(K.pk(slug), K.task_sk(pubid), consistent=True)
+        if it is None or it.get("type") != "task":
+            self._project_item(slug)   # 404 when the project itself is gone
+            return None
+        return (it.get("status"), it.get("sprint_key") or None, int(_pyify(it["version"])))
 
     def unscheduled_open(self, slug: str) -> SB.Unscheduled:
         """SPRINT-13 (``sprint_backfill``). Tasks: the NON-terminal GSI1 status
@@ -4609,7 +4621,10 @@ class DynamoBackend:
         backfill's version-guarded move re-reads a stale row). Epics: one strong
         read of the ``EPIC#`` items, then, only for an epic in no open sprint,
         its open state (one marker query when the project is ready; the capped
-        fallback otherwise, which may raise ``EpicStateUnknown``)."""
+        fallback otherwise, which may raise ``EpicStateUnknown``). The GSI1 read
+        is eventually consistent: a task written within about a second may be
+        missed (or a stale row counted); DynamoDB Local is always consistent, so
+        no test sees it."""
         meta = self._project_item(slug)
         pid = meta["public_id"]
         gone = {it["key"] for it in self._sprint_items(slug, pid)
@@ -4639,7 +4654,7 @@ class DynamoBackend:
             state = ((lambda k=k: self._eptask_state(slug, k)) if ready
                      else (lambda k=k: self._epic_open_state_scan(slug, k)))
             if SB.epic_unscheduled(e.get(EPIC_SPRINTS_ATTR), gone, state):
-                epics.append(k)
+                epics.append((k, e.get("public_id")))
         return SB.Unscheduled(tasks=tasks, epics=epics)
 
     def _eptask_state(self, slug: str, key: str) -> str:
@@ -9601,7 +9616,7 @@ class DynamoBackend:
             "epics_created": created_epics, "epics_updated": updated_epics,
             "tasks_created": created_tasks, "tasks_updated": updated_tasks,
             "tasks_unchanged": unchanged_tasks, "failed": failed,
-        }, prepared)
+        }, prepared, self, slug)
 
     def _import_epic_updates(self, slug: str, epic_writes: list, existing: set,
                              fields: tuple) -> list:
@@ -10971,7 +10986,7 @@ class DynamoBackend:
             "tasks_created": created_tasks, "tasks_updated": updated_tasks,
             "tasks_unchanged": unchanged_tasks, "failed": failed_head + failed,
             "failed_other": failed_other,
-        }, prepared)
+        }, prepared, self, slug)
 
     def _import_project_head(self, slug: str, meta: dict, head: dict, *,
                              fields_allowed: bool, client_allowed: bool) -> list:

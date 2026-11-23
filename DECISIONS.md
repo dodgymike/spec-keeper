@@ -6107,17 +6107,30 @@ placement (moved here from SPRINT-12). Shared rules: `app/storage/sprint_port.py
   epic is in no open sprint. A flag would be wrong after an import brings unscheduled items back (epics are never
   placed by an import). No migration: nothing new is stored.
 - **It lives in storage, in both adapters' `update_project`** (`sprint_backfill.check_enforce_switch`), not in the
-  blueprint, so the project PATCH, the JSON import's settings step and `copy_backend` (through the destination's
-  import) all meet it. It is a read before the write, not an invariant (the task notes: "policy, not an invariant").
-  Re-sending `enforced` to an enforced project is not a switch and is never refused.
+  blueprint, so every caller meets it. It is a read before the write, not an invariant (the task notes: "policy, not
+  an invariant"). Re-sending `enforced` to an enforced project is not a switch and is never refused. The stored
+  policy and readiness are read in ONE strong read (`sprint_enforce_state`).
+- **An import applies a switch to `enforced` LAST** (round 2; reviewer, data-reviewer and reliability-reviewer P1).
+  Round 1 applied it in the import's settings step, so the count saw the destination before its tasks were placed:
+  `copy_backend` and an export/import round trip of an enforced project were refused, and an import into an empty
+  project could switch and then add an unscheduled epic. `sprint_port.prepare` now holds it back and
+  `sprint_port.finish` applies it through `update_project`; a refusal goes to `plan_failed` (207), and the rest of
+  the import is kept. The held-back switch counts as a policy that is on, so imported open tasks are placed.
+- **Legacy non-uuid ids (DynamoDB only) are reported as `untrackable`**, never moved and never counted against
+  `enforced` (data-reviewer P1): they cannot carry a membership, and counting them would block `enforced` for good
+  on DynamoDB only (a parity break). **One refused item does not block the rest**: it is listed in `failed`.
 - **DynamoDB readiness:** a project without `eptask_ready` on its META is refused with 409 `epic_markers_not_ready`,
   for both the switch and the backfill, so no project is enforced while an epic check could still use the capped
   fallback read. Postgres is always ready. Operational precondition: run `scripts/reconcile_epic_markers.py --apply`.
 - **The backfill reuses the ordinary writes** rather than a new bulk path: a task through `update_task` with a sprint
-  patch, guarded by the version it was read at (412 -> strong re-read -> decided again, 3 attempts, then left for the
-  next request with `has_more`), with a new internal `sprint_reason` so the history interval says `backfill`; an epic
-  through the idempotent `add_epic_sprint`. Markers, pointers, history and change entries are therefore exactly what a
-  PATCH writes. One transaction per item, time-budgeted with `sprint_close.TIME_BUDGET_S`; a one-off admin operation.
+  patch, guarded by the version it was read at (412 -> strong minimal re-read `task_sprint_state` -> decided again,
+  3 attempts, then left for the next request with `has_more`), with a new internal `sprint_reason` so the history
+  interval says `backfill`; an epic through the idempotent `add_epic_sprint`. Markers, pointers, history and change
+  entries are therefore exactly what a PATCH writes. One transaction per item, time-budgeted with
+  `sprint_close.TIME_BUDGET_S`, the clock started before the candidate read. performance-reviewer measured ~170 tasks
+  per request on DynamoDB Local and judged chunking unnecessary for a one-off admin operation; the per-item response
+  build and GSI3 miss are filed as a follow-up. The backlog is passed by key, not public_id (a public_id ref listed
+  every sprint per task on DynamoDB).
 - **A sprint key the reader cannot place is treated as scheduled**, so a candidate read that raced a sprint create
   never moves an item out of a sprint that exists. Only `closed`/`cancelled` count as gone (they never reopen).
 - **Accepted:** a task left open in a `cancelled` sprint whose carry-over was interrupted is moved to `backlog` by the

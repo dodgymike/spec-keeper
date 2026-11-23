@@ -220,7 +220,16 @@ class SprintBackfillOut(Schema):
         "Open epics in no open sprint that this request added to `backlog`.")})
     has_more = fields.Bool(metadata={"description": (
         "True: the time budget ran out (or a task kept changing); re-send the same "
-        "request until false. False: nothing unscheduled was left when it read.")})
+        "request until false. False: nothing unscheduled was left when it read "
+        "(apart from `failed` and `untrackable`).")})
+    untrackable = fields.Int(metadata={"description": (
+        "Open unscheduled items whose id is a legacy non-uuid (DynamoDB data imported "
+        "before STATUSLOG-5). They cannot carry a sprint, so they are never moved and "
+        "never counted against `enforced`. Always 0 on Postgres.")})
+    failed = fields.List(fields.Dict(), metadata={"description": (
+        "Items a write refused, as `{\"item\": \"task <public_id>\" | \"epic <key>\", "
+        "\"error\"}` (at most 50). They stay unscheduled, so the switch to `enforced` "
+        "is still refused until they are fixed by hand; re-sending does not help.")})
 
 
 class ProjectPatch(Schema):
@@ -2284,8 +2293,14 @@ class ImportResultOut(Schema):
 
 
 class ImportPlanFailureOut(Schema):
-    """SPRINT-15: one milestone or sprint an import did not create."""
-    item = fields.Str(metadata={"description": "`milestone <key>` or `sprint <key>`."})
+    """SPRINT-15: one milestone or sprint an import did not create. SPRINT-13:
+    or the project's switch to `enforced`, refused by its precondition after
+    the import's writes (item `project sprint_policy`)."""
+    item = fields.Str(metadata={"description": (
+        "`milestone <key>`, `sprint <key>`, or `project sprint_policy` (SPRINT-13: the "
+        "switch to `enforced` was refused; `error` starts with its code, "
+        "`sprint_backfill_required` or `epic_markers_not_ready`; the policy is unchanged "
+        "and everything else the import wrote is kept).")})
     error = fields.Str()
 
 

@@ -1365,15 +1365,20 @@ class StorageBackend(Protocol):
     # it raises ``epic_markers.EpicStateUnknown`` (a ``BackendUnavailable``).
     def epic_open_state(self, slug: str, key: str) -> str: ...
     # SPRINT-13 (shared rules: ``app/storage/sprint_backfill.py``).
-    # ``epic_markers_ready``: Postgres always True; DynamoDB the strong META
-    # read of ``eptask_ready``. 404 for an unknown project.
+    # ``sprint_enforce_state``: ``(stored sprint_policy, markers ready)`` from
+    # one STRONG read (Postgres always ready; DynamoDB META's ``eptask_ready``).
+    # ``task_sprint_state``: ``(status, sprint key, version)`` of a task by
+    # public_id, strong and minimal, or None when it is gone. Both 404 for an
+    # unknown project.
     # ``unscheduled_open``: the open tasks and epics with no open sprint
-    # (``sprint_backfill.Unscheduled``); Postgres two statements, DynamoDB the
-    # non-terminal GSI1 status partitions (eventually consistent) plus a strong
-    # ``EPIC#`` read and one marker query per epic in no open sprint.
+    # (``sprint_backfill.Unscheduled``, legacy non-uuid ids included; callers
+    # ``split()`` them off); Postgres two statements, DynamoDB the non-terminal
+    # GSI1 status partitions (eventually consistent) plus a strong ``EPIC#``
+    # read and one marker query per epic in no open sprint.
     # ``update_project`` calls ``sprint_backfill.check_enforce_switch`` first
     # (409 ``epic_markers_not_ready`` / ``sprint_backfill_required``).
-    def epic_markers_ready(self, slug: str) -> bool: ...
+    def sprint_enforce_state(self, slug: str) -> tuple: ...
+    def task_sprint_state(self, slug: str, pubid: str): ...
     def unscheduled_open(self, slug: str): ...
 
     # --- sprint history reads (SPRINT-7) -------------------------------------

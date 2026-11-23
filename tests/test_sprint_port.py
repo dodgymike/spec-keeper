@@ -408,6 +408,47 @@ def test_copy_backend_copies_the_plan_and_assignments(app, client, project):
     assert report2.stats["milestones"].copied == 0 and report2.stats["sprints"].copied == 0
 
 
+def test_copy_backend_copies_an_enforced_project(app, client, project):
+    """SPRINT-13 (reviewer/data/reliability P1): the destination's switch to
+    ``enforced`` is applied after the copied assignments, so it passes."""
+    _seed(app)
+    assert client.post(f"{API}/sprint-backfill").get_json()["has_more"] is False
+    assert client.patch(API, json={"sprint_policy": "enforced"}).status_code == 200
+    cb = _load("copy_backend")
+    with app.app_context():
+        src = cb.Backend(role="source", kind=app._backend, impl=app.storage)
+        dest = cb.Backend(role="dest", kind=app._backend,
+                          impl=_Shift(app.storage, SLUG, "copy"))
+        report = cb.Report(dry_run=False)
+        copier = cb.Copier(src, dest, report)
+        copier.copy_project(SLUG)
+        copier.copy_epics(SLUG)
+        copier.copy_tasks(SLUG, copier._all_tasks(app.storage, SLUG))
+        copier.copy_sprint_plan(SLUG)
+    assert report.stats["sprint_assignments"].failed == 0
+    dst = "/api/v1/projects/copy"
+    assert client.get(dst).get_json()["sprint_policy"] == "enforced"
+    got = {t["key"]: t["sprint"] for t in client.get(f"{dst}/tasks").get_json()}
+    assert got == {"T-0": "S0", "T-1": "S1", "T-2": "backlog", "T-3": "backlog"}
+    with app.app_context():
+        assert app.storage.unscheduled_open("copy").count == 0
+
+
+def test_round_trip_of_an_enforced_project(app, client, project):
+    _seed(app)
+    client.post(f"{API}/sprint-backfill")
+    assert client.patch(API, json={"sprint_policy": "enforced"}).status_code == 200
+    doc = _export(client)
+    assert client.post("/api/v1/projects", json={"slug": "rt", "name": "RT"}).status_code == 201
+    doc["project"]["slug"] = "rt"
+    for row in (*doc["tasks"], *doc["epics"], *doc["milestones"], *doc["sprints"]):
+        row.pop("public_id", None)   # one database: a new project gets new ids
+    r = client.post("/api/v1/projects/rt/import", json=doc)
+    assert r.status_code in (200, 201), r.get_json()
+    assert "sprint_policy" in r.get_json()["project_settings_updated"]
+    assert client.get("/api/v1/projects/rt").get_json()["sprint_policy"] == "enforced"
+
+
 def test_copy_backend_dry_run_counts_only(app, client, project):
     _seed(app)
     cb = _load("copy_backend")
