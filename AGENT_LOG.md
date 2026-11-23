@@ -13854,3 +13854,27 @@ Logs allows at most 5 regex metric filters per log group**".
 
 **Gates.** reviewer and security are NOT yet run (aws-infra cannot spawn them); the orchestrator must invoke them.
 Nothing applied.
+
+## 2026-11-23 — gate verdicts for `infra/client-alarms-v3` @ `eed9f3b` (242074e3)
+
+- **reviewer: APPROVE**, with no P0/P1/P2.
+  - It re-rendered the locals independently and got the same patterns, then re-ran `check.py`: 5/5 pass, 0/28
+    forgeries.
+  - It confirmed each emitter on `main`, that billing ⊂ refusals, the README order, and that the targeted apply is
+    quota-safe.
+  - P3s:
+    - `lock_alarms.tf:112` already fails `terraform fmt` on `main`.
+    - README:162 should also say that an untargeted apply re-enables the reaper and re-points the Lambda zip.
+- **security: APPROVE**, with no P0/P1.
+  - No WARNING/ERROR message in `app/` opens with caller text, so fields 1-4 and the wildcards cannot be forged
+    through `logging`.
+  - Extra probes covered `||` precedence, CR/U+2028/quote-span/bracket-span newlines and quoted lead tokens. None
+    forged a match, and genuine odd variants still match.
+  - Follow-ups:
+    - (P2) The RESIDUAL comment should name stdout AND stderr, and a test should ban print, sys.std*,
+      traceback.print*, warnings.warn and threads in `app/`.
+    - (P2) Fold its probe (`/mnt/sdb4/claude-tmp/sec-alarms-v3/probe.py`) into `check.py`.
+    - (P3) A client can hold `confined` in ALARM.
+    - (P3) Delete the plan files that contain the account id.
+    - (P3) Cross-reference the Text log format from `lambda.tf`.
+- The P2/P3 items are filed as one follow-up task (see the notes on 242074e3).
