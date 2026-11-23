@@ -1427,6 +1427,14 @@ class PostgresBackend:
 
     def create_epic(self, slug: str, data: dict, *,
                     client_change_allowed: bool = True) -> EpicDTO:
+        # SPRINT-9 (data P1 / reliability NEW-1): an initial ``sprints`` list
+        # joins under the bounded lock wait, so a timeout or deadlock is a
+        # retry-safe 503 here too, never a 500.
+        return self._sprint_join_txn(self._create_epic, slug, data,
+                                     client_change_allowed=client_change_allowed)
+
+    def _create_epic(self, slug: str, data: dict, *,
+                     client_change_allowed: bool = True) -> EpicDTO:
         project = self._project(slug)
         existing = db.session.execute(
             sa.select(Epic).where(
@@ -1966,8 +1974,8 @@ class PostgresBackend:
 
     @staticmethod
     def _sprint_join_txn(fn, *args, **kwargs):
-        """SPRINT-9 (SPRINT-5 reliability note): a task create or PATCH that
-        joins a sprint holds it FOR SHARE, so a deadlock or lock timeout against
+        """SPRINT-9 (SPRINT-5 reliability note): a task create/PATCH or epic
+        create that joins a sprint holds it FOR SHARE, so a deadlock or lock timeout against
         a concurrent close or delete is a retry-safe 503 (rolled back, nothing
         written), as for the epic add/remove paths."""
         try:
@@ -1977,7 +1985,7 @@ class PostgresBackend:
             code = getattr(exc.orig, "sqlstate", None) or getattr(exc.orig, "pgcode", None)
             if code in ("40P01", "40001", "55P03"):
                 raise BackendUnavailable(
-                    "The task write was blocked by concurrent writes; nothing was "
+                    "The write was blocked by concurrent writes; nothing was "
                     "written, retry.") from None
             raise
 
