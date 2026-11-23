@@ -14852,3 +14852,26 @@ Nothing applied.
 - **Consumer surface.** None: a registration order and tests, with no new route, field or behaviour. The interaction
   is documented by sprint-final's import recipe in `AGENTS_API.md`.
 - Code only: not merged, not deployed. Nothing reserved.
+
+## 2026-11-23 — feature-runner: sprint-ui-land (SPRINT-19 UI on the consolidated sprint stack)
+
+- **Branch.** `agent/sprint-ui-land` was created from `agent/sprint-19-ui-647d6335` @ `f7d65fe`. Merged
+  `agent/sprint-land` @ `e0ee05e` into it as `e0a2cf5`, with no conflicts. Worktree:
+  `/mnt/sdb4/claude-tmp/worktrees/sprint-ui-land`.
+- **Non-`ui/` files.** Every one equals `agent/sprint-land`'s (`git diff agent/sprint-land -- . ':!ui'
+  ':!AGENT_LOG.md'` is empty).
+  - `DECISIONS.md`: one blank line the UI side carried was removed, so it matches exactly.
+  - `AGENT_LOG.md` is the deliberate exception. It keeps this branch's own SPRINT-17/18/19 gate records on top of
+    sprint-land's. Every line of both sides is present (checked line by line). Making it byte-equal would have
+    deleted those gate records.
+  - The superseded SPRINT-12 merge `6e955ae` contributes no non-`ui/` content.
+- **UI checks** (`node:20-slim`, whole repo mounted, because `ui/src/lib/taskForm.test.ts` imports
+  `app/storage/clients.py`): vitest 64 files / 1192 tests passed, `tsc --noEmit` 0, `npm run build` 0.
+- **Full Python suite** (both backends): own Postgres database and own DynamoDB Local `-inMemory -sharedDb` per
+  shard, 4 file-balanced shards covering all test files. Result: **5535 passed, 442 skipped, 0 failed**. The tree
+  tested is identical to `e0a2cf5` apart from `AGENT_LOG.md`.
+- **ui-reviewer** not run: the merge changed no file under `ui/` (`git diff f7d65fe e0a2cf5 -- ui` is empty), as the
+  brief allows. reviewer, data-reviewer, reliability-reviewer and security were not re-run either. Justification: the
+  merge is conflict-free, and every non-`ui/` file is byte-identical to the gated `agent/sprint-land`.
+- **Consumer surface.** None: a merge of already-documented work.
+- Code only: not merged to main, not deployed. Nothing reserved.
