@@ -81,6 +81,12 @@ interface RequestOptions {
    * it holds any credential. Keeps a stray token from leaking onto a public call.
    */
   noAuth?: boolean;
+  /**
+   * Fetch cache mode. The client portal's billing summary sends `no-store` so
+   * the browser never keeps client money in its HTTP cache, whatever headers
+   * an intermediary adds (PORTAL-5). Defaults to the browser's own behaviour.
+   */
+  cache?: RequestCache;
 }
 
 function buildUrl(path: string, params?: object): string {
@@ -117,7 +123,7 @@ export async function requestWithHeaders<T>(
   options: RequestOptions = {},
   _retried = false,
 ): Promise<{ data: T; headers: Headers | undefined }> {
-  const { method = "GET", params, body, headers = {}, noAuth = false } = options;
+  const { method = "GET", params, body, headers = {}, noAuth = false, cache } = options;
 
   const finalHeaders: Record<string, string> = {
     Accept: "application/json",
@@ -139,6 +145,7 @@ export async function requestWithHeaders<T>(
       method,
       headers: finalHeaders,
       body: body !== undefined ? JSON.stringify(body) : undefined,
+      ...(cache ? { cache } : {}),
     });
   } catch (cause) {
     throw new ApiError(0, "Network error contacting the Spec Server API.", cause);

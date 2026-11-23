@@ -492,3 +492,122 @@
     padding-right: var(--space-3);
   }
 }
+
+/* PORTAL-5: hours and costs */
+.portal__subnav {
+  margin: 0 0 var(--space-4);
+}
+
+.portal__billing-totals {
+  margin-bottom: var(--space-2);
+}
+
+.portal__table-wrap {
+  overflow-x: auto;
+  border-radius: var(--radius-lg);
+}
+
+.portal__table {
+  width: 100%;
+  /* separate + no spacing, so the rounded corners show (they do not under collapse). */
+  border-collapse: separate;
+  border-spacing: 0;
+  background: var(--color-bg-raised);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg);
+  font-size: var(--font-size-sm);
+}
+
+.portal__table th,
+.portal__table td {
+  padding: var(--space-2) var(--space-3);
+  text-align: left;
+  vertical-align: top;
+  border-top: 1px solid var(--color-border);
+  overflow-wrap: anywhere;
+}
+
+.portal__table thead th {
+  border-top: 0;
+  color: var(--color-text-muted);
+  font-size: var(--font-size-xs);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.portal__table tbody th {
+  font-weight: 600;
+}
+
+.portal__table .portal__num {
+  text-align: right;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.portal__range {
+  margin: 0 0 var(--space-4);
+}
+
+.portal__range .portal__section-title {
+  margin-top: 0;
+}
+
+.portal__range .portal__filters {
+  margin-bottom: var(--space-2);
+}
+
+.portal__range-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+/* "Excludes time with no rate" sits under the amount, on its own line, in words (not colour alone). */
+.portal__partial {
+  display: block;
+  color: var(--color-text-muted);
+  font-size: var(--font-size-xs);
+  font-weight: 400;
+}
+
+.portal__note-partial {
+  margin: 0 0 var(--space-4);
+  padding: var(--space-2) var(--space-3);
+  border-left: 3px solid var(--color-border-strong);
+  background: var(--color-bg-sunken);
+  border-radius: var(--radius-md);
+}
+
+.portal__range > .portal__quiet {
+  margin: 0 0 var(--space-2);
+}
+
+@media (max-width: 480px) {
+  /* The buttons get their own row, so From and To are the same width. */
+  .portal__range-actions {
+    flex-basis: 100%;
+  }
+}
+
+/* Wraps under the amount; the cell's nowrap is for the figure only (else the marker squeezes the label column at 375px). */
+.portal__table .portal__partial {
+  white-space: normal;
+  max-width: 9em;
+  margin-inline-start: auto;
+}
+
+/* Column headers are single short words: never break one mid-word ("WORKSTRE / AM"). */
+.portal__table thead th {
+  overflow-wrap: normal;
+}
+
+/* 8875ee48: the sign-off check's live region stays in the page (so it is announced) but takes no space when empty. */
+.portal__approval-check:empty {
+  margin: 0;
+}
+
+/* Cancel lines up with the buttons above it (the link button's own padding indents it). */
+.portal__approval .portal__link-button {
+  margin-left: calc(-1 * var(--space-1));
+}

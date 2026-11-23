@@ -13140,6 +13140,94 @@ preflight required it; merge, not rebase). Code only: not merged, not deployed. 
   "**Clients sign in to the portal (PORTAL-4).**". Added a "### Client portal (PORTAL-4)" section before the existing
   "### Coordination view (LOCK-9)". Also `ui/.env.example` (the two knobs).
 
+## 2026-11-21 — feature-runner: PORTAL-5 client portal hours-and-costs shell (b7dd07f1), NOT completed
+
+- **Task:** PORTAL-5 (`b7dd07f1-879e-4e27-a42a-5908329f5359`), the portal UI billing view. Branch
+  `agent/portal-5-billing-view-b7dd07f1`, worktree `/mnt/sdb4/claude-tmp/worktrees/portal-ui-5`, stacked on PORTAL-4
+  (merged in at `de1521c`). Commits `7c620d1` (shell) and `0550301` (gate fixes). UI only. Not merged, not deployed.
+- **Status: left `blocked`, deliberately.** Its server dependency PORTAL-3 (portal billing summary,
+  `c63761a0-deb1-4d9c-9b44-bd4a9fb95881`) is blocked with no owner, so under the lane rule ("flip to todo only once its
+  server dependency is on its way") it was not flipped. The acceptance ("the client sees enabled hours and amounts")
+  cannot be met without PORTAL-3, so the task is not completed. spec-keeper updated its status_note and noted the
+  shell on the task.
+- **What it does:** `/portal/projects/:slug/billing` reads through one seam, `BillingSource` (`ui/src/portal/billing.ts`).
+  The default `unboundBillingSource` answers "not shared" with no request, so today nothing of hours or money renders,
+  and the project page has no billing link. `toBillingSummary` is an allow-list for an ASSUMED PORTAL-3 shape: not
+  shared unless `hours_enabled` is true; amounts only with `amounts_enabled` and a valid ISO currency; rates, people
+  and `epic_key` dropped; task ids normalised then checked as UUIDs; repeats deduped; amounts at most 12+3 digits. The
+  project loads first, so an unknown project is the usual not-found.
+- **Tests:** in `ui/`, `npx vitest run` passes 51 files and **928 tests**. `npx tsc --noEmit` is clean and
+  `npm run build` is OK. Browser: `PORTAL5=1` runs of the PORTAL-4 harness (`/mnt/sdb4/claude-tmp/portal-ui-browser`,
+  now per-run build dir and ports, with path-targeted fault injection) gave **89/89**. Only the not-shared state can
+  render in a browser today; the shared states are covered by SSR tests.
+- **Gates** (each re-verified `0550301`): **reviewer** APPROVE (`7c620d1`, `0550301`); **security** APPROVE (`7c620d1`,
+  `0550301`); **ui-reviewer** CHANGES-REQUESTED on `7c620d1` (three copy P1s: a promise to turn billing on, the lede
+  naming rates, an empty-table message contradicting a non-zero total), fixed in `0550301`, then **APPROVE**.
+  Implementer, test-engineer and documentation were done by feature-runner; no storage change, so no data-reviewer or
+  reliability-reviewer.
+- **Follow-ups:** ui-reviewer nits (accent focus ring on the table wrapper; drop the table's `aria-labelledby`; format
+  the "0.1" by locale); a `Set` for the task-id dedupe; and the PORTAL-3 contract asks in `ui/README.md` (round on the
+  server, totals equal the sum of rows, every task row has a public id, the same answer for "off" and "no permission",
+  a 404 resolves to not-shared).
+- **Consumer surface:** `ui/README.md`, in the existing "### Client portal (PORTAL-4)" section: added the route-table row
+  "`/portal/projects/:slug/billing`" and the paragraph "**Hours and costs (PORTAL-5).**" with the binding recipe.
+
+## 2026-11-22 — feature-runner: PORTAL-5 billing view bound to PORTAL-3 (b7dd07f1)
+
+- **Task:** PORTAL-5 (`b7dd07f1-879e-4e27-a42a-5908329f5359`): bind the client-portal hours-and-costs shell to the
+  final PORTAL-3 contract, `GET /api/v1/portal/projects/{slug}/billing?from=&to=` (81e8a7b). spec-keeper moved it
+  `blocked` → `in_progress` (v5 → v6). Branch `agent/portal-5-billing-view-b7dd07f1`, worktree
+  `/mnt/sdb4/claude-tmp/worktrees/portal-ui-5`. `main` merged in (never rebased) at `e18e194`, which brought PORTAL-4
+  (0b4ef5e). Commits: `572185a` (binding), `c658f4c` (gate round 1), `cb7f5e1` (gate round 2). UI only. Not merged,
+  not deployed.
+- **What changed:** `portalBillingSource` is now the default `BillingSource`. The allow-list follows the final wire:
+  - `amount_minor` must be a safe integer.
+  - `currency` and `currency_exponent` (0-4) must both be valid, or no money is shown at all.
+  - `fully_priced` is read; `hours_hundredths` is preferred over `hours`.
+
+  Other changes:
+  - `formatMoney` is integer-safe: a BigInt split, with `Intl` laying out the digits. The fraction is written in the
+    formatter's own numerals.
+  - Partial-pricing copy is in plain words, and each such cost is marked "Excludes time with no rate".
+  - A Period picker, kept in the URL and validated like the server. 422 and 429 states.
+  - `cache: "no-store"`, via a new optional `cache` field on `requestWithHeaders`.
+  - The project-page link probe asks for today only.
+  - A billing 404 shows the shared not-found page.
+  - `from_you` on notes was already wired by PORTAL-4 and is unchanged.
+- **Tests:** in `ui/`, `npx vitest run` passes 53 files and **969 tests**, `npx tsc --noEmit` is clean, and `vite build`
+  is OK. A new test pins `formatMoney` to Intl's exact decimal-string formatting in 14 locales, including ar-EG,
+  fa-IR and th-u-nu-thai. The browser harness (`/mnt/sdb4/claude-tmp/portal-ui-browser`, outside the repo, per-run
+  port) gives **122/122 with `PORTAL5=1`**. Without `PORTAL5=1` it runs only 81 checks and does NOT cover billing. The
+  harness mock now implements the PORTAL-3 billing route (modes off/hours/amounts/partial/empty, a 422 range check, a
+  held response). The useSummary race and the slug keying are tested ONLY there: harness checks "billing race" and
+  "billing slug switch". The repo's vitest suite is SSR-only and covers neither (follow-up filed).
+- **Gates** (each re-verified the final commit `cb7f5e1`):
+  - **security:** APPROVED on `572185a`, `c658f4c` and `cb7f5e1`. Its P2 about keying `last` by slug is fixed. Its
+    P2 about the probe spending the report budget is filed as a follow-up.
+  - **reviewer:** CHANGES-REQUESTED on `572185a`. The P1 was the fraction written in Latin digits under non-Latin
+    numerals. It was fixed in `c658f4c`, then **APPROVED**. Two P2s on `c658f4c`:
+    - My claim that "the harness covers the race" was false. Corrected by adding the race and slug-switch harness
+      checks.
+    - Refused-submit announcement. Fixed in `cb7f5e1`.
+
+    **APPROVED** `cb7f5e1`.
+  - **ui-reviewer:** CHANGES-REQUESTED on `572185a`, with two P1s: focus lost on "Last 90 days", and partial copy
+    that implied a charge was coming. Fixed in `c658f4c`. Then CHANGES-REQUESTED again on `c658f4c` for B1: the
+    marker squeezed the label column at 375px. Fixed in `cb7f5e1`, then **APPROVED**.
+
+  Implementer, test-engineer and documentation work was done by feature-runner. No storage change, so no
+  data-reviewer or reliability-reviewer.
+- **Follow-ups filed via spec-keeper:**
+  - PORTAL-4's sign-off POSTs to `/approval`, but the server serves `/approvals`. This is on `main` and breaks
+    client sign-off.
+  - The link probe spends the report budget.
+  - A DOM test environment for the portal hooks.
+  - Picker a11y polish: iOS rAF re-focus, and the error's position.
+- **Consumer surface:** `ui/README.md`, in the existing "### Client portal (PORTAL-4)" section.
+  - The route-table row "`/portal/projects/:slug/billing`" now names `GET /projects/{slug}/billing?from=&to=`.
+  - The paragraph "**Hours and costs (PORTAL-5).**" is rewritten for the bound endpoint, with bullets Request,
+    project page link, allow-list, Numbers, Partial pricing, Date range, What renders and Failures.
+  - The existing "**Notes.**" bullet now gives `from_you`'s PORTAL-3 meaning.
 ## 2026-11-21 — feature-runner: CCPLUGIN-8 the binder (0cdf378f)
 
 - **Agent:** feature-runner (CCPLUGIN lane, second runner). Branch `agent/ccplugin-8-binder-0cdf378f`, stacked on
@@ -13682,3 +13770,45 @@ the completion).
 - **Tests:** full suite on `6492895` (tree identical to the merge `00f6c1e` plus AGENT_LOG), both backends (`TEST_BACKENDS=postgres,dynamodb`; own Postgres 16 `p3v-pg` 127.0.0.1:55631 with a per-run database, own DynamoDB Local `p3v-ddb` 127.0.0.1:8441 `-inMemory -sharedDb`): **7107 passed, 390 skipped, 0 failed** (57m07s).
 - **Consumer surface:** none. This entry records gate evidence for existing commits; no route, field, parameter,
   header, env var or flag changed.
+
+## 2026-11-23 — feature-runner: 8875ee48 portal sign-off on /approvals, latest sign-off survives a reload
+
+- **Task:** `8875ee48-8fb3-4b05-836d-3b9b0d16d73f` (P1). PORTAL-4's sign-off POSTed to `/approval`, but PORTAL-3
+  (81e8a7b) serves `POST`/`GET /api/v1/portal/projects/{slug}/tasks/{public_id}/approvals`. Every client sign-off
+  404'd and read as "page gone". spec-keeper moved the task todo → in_progress (v2).
+  - Branch `agent/8875ee48-portal-approvals-path`, stacked on PORTAL-5's `d7559cd`, worktree
+    `/mnt/sdb4/claude-tmp/worktrees/portal-ui-5`.
+  - Commits: `e87a088` (fix), `caab274` (ui-reviewer round 1), `3fb79a2` (merge main@d79823a, no ui/ changes),
+    `76c0778` (gate nits).
+  - UI only. Not merged, not deployed. PORTAL-3 was still not on `main` at `d79823a`, so merge this after PORTAL-3,
+    the same as PORTAL-5.
+- **What changed:**
+  - `postPortalApproval` now posts to `/approvals`.
+  - New `getLatestPortalApproval` sends `GET .../approvals?limit=1` and keeps only decision, created_at and from_you.
+    It never says who, and never shows the note.
+  - `ApprovalSection` reads it on load. "You approved this work on <date>." / "A colleague ..." now survives a
+    reload, with "Sign off again" (your own) or "Add your sign-off" (a colleague's). This closes PORTAL-4's
+    past-sign-offs gap.
+  - Sign-off is offered in every status except cancelled and superseded. On those, the latest sign-off is shown but
+    no new one is offered. That was ui-reviewer's decision: a change request there would reach no one.
+  - One persistent live region carries the check and its failure.
+  - The status lookup uses own keys only.
+- **Tests:** in `ui/`, vitest passes 53 files and **978 tests**; `tsc --noEmit` is clean and `vite build` is OK.
+  - Harness `/mnt/sdb4/claude-tmp/portal-ui-browser` with `PORTAL5=1`: **132/132**.
+  - The mock now serves the PORTAL-3 approvals contract: plural route only, newest first, paged, a seeded colleague
+    row with a name/sub/note that must never render, and `POST /__status`.
+  - New checks: the POST path, GET `limit=1` and no singular path, text after a reload, Sign off again / Cancel focus,
+    the newest decision winning, the colleague wording and button, cancelled/superseded, and a failed read still
+    offering the form.
+- **Gates** (each re-verified the final `76c0778`):
+  - **reviewer:** APPROVED `e87a088`, `caab274` and `76c0778`.
+  - **security:** APPROVED `e87a088`, `caab274` and `76c0778`.
+  - **ui-reviewer:** CHANGES-REQUESTED on `e87a088`: "Sign off again" was wrong after a colleague's sign-off, plus
+    the status decision, heading and error copy. Fixed in `caab274`, then **APPROVED**. Its nits were fixed in
+    `76c0778`, then **APPROVED**.
+- **Follow-up filed:** `c2b791b2-3b4e-4d08-a2f0-fb9a413bc6fc` (P2, server). GET approvals returns a colleague's
+  `comment`, which shows in the network tab, and lacks `no-store`. The UI drops the comment.
+- **Consumer surface:** `ui/README.md`, in the existing "### Client portal (PORTAL-4)" section. The route-table row
+  for "`/portal/projects/:slug/tasks/:public_id`" now names `GET /approvals?limit=1` and `POST /approvals`. Its text
+  is rewritten to describe the sign-off section: statuses, the latest decision after a reload, "Sign off again" /
+  "Add your sign-off", the thank-you, and the check's live region.
