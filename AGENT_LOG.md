@@ -14191,3 +14191,13 @@ Nothing applied.
     - (P3) Delete the plan files that contain the account id.
     - (P3) Cross-reference the Text log format from `lambda.tf`.
 - The P2/P3 items are filed as one follow-up task (see the notes on 242074e3).
+- **Merge slip, caught and repaired (own error).** The merge of main @ `b3082f4` (`bd2bfdd`, before
+  `c6a3f46`) resolved its `app/__init__.py` conflict with a whole-file `git checkout --theirs`, which dropped this
+  branch's own NON-conflicting changes in that file (the SPRINT-9 422 `code` handling and the SPRINT-12
+  `SPRINT_POLICY_DEFAULT` boot check). The full suite on `c6a3f46` caught it: 13 failed (12 in
+  `test_sprint_close_api.py`, 1 in `test_sprint_policy.py`). Repaired in `1327e32` by restoring `b7695cf`'s file (main's
+  changes to it were already in this branch's base); app/, tests/ and scripts/ are byte-identical to the gate-approved
+  `b7695cf`. Lesson: resolve a conflict hunk by hunk (`git merge-file`), never `checkout --theirs` on a file both sides
+  changed. **Full suite on `1327e32`, both backends** (same setup): **7559 passed, 423 skipped, 0 failed** (1:00:21).
+- **main merged once more** (main @ `dd2ae54`, infra client alarms v3: infra/terraform, infra/README and logs only, no
+  conflict); app/, tests/ and scripts/ remain byte-identical to `b7695cf` and `1327e32`, whose full suite is above.
