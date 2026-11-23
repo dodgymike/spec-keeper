@@ -5738,3 +5738,28 @@ Decided by: the coordinator (rounding, money shape, setter placement) and featur
   A client-scoped entry (`client_id=`, already allowed by `ck_audit_log_one_scope`) is a filed follow-up.
 - **The class-level storage calls** in `app/storage/client_billing.py` (the one composite client read) are the only
   ones allowed outside the guard itself; `tests/test_client_confinement_backstop.py` fails on any other.
+## 45429d8a — agent runs are deleted with their project (human decision 2026-11-21)
+
+- **Decision.** Agent-run telemetry is deleted together with its project. It never blocks a project delete and needs
+  no billing gate.
+- **Why.** Runs are not money: no priced value is stored on a run. Cost is computed at read time from `usage` and the
+  global `model_prices` table, and the stored `producer_cost` is informational reconciliation data that never drives
+  billing (security P2-1). That is unlike audit entries (c3cd9384), which are the money history and need a human
+  with billing to erase.
+- **Implementation.**
+  - Postgres deletes runs through the `agent_runs` FK cascade. A run write whose project was deleted after it was
+    looked up (FK violation 23503) is 404, not 500.
+  - DynamoDB deletes them in the partition sweep (`RUN#` and `RUNIDX#` items; the GSI2 open-run marker is an
+    attribute of `RUNIDX#` and goes with it). `agent_run_scope` does one consistent META read and answers 404
+    `Project '<slug>' not found.` when the project is gone or carries the `deleting` marker (f59957e9). `reap_agent_runs`
+    uses the same check, and `flask reap-agent-runs` reports such a project as skipped, not failed.
+  - The steady-state open post stays a plain `UpdateItem` that requires its item to exist. It is not converted to a
+    transaction, which would double the write cost of the most frequent telemetry write; the `agent_run_scope` check
+    sits in front of it. It can never recreate a swept run.
+  - A run CREATE carries a META `ConditionCheck` pinned to the `public_id` its scope read (reviewer P1): a scope read
+    before a delete (a batch keeps one for up to 10 s) can never create a run in a project re-created on the slug.
+    That is a 404, as on Postgres, where the re-created project's new id fails the FK. The update paths need no such
+    check: their `RUN#` condition already pins `project_public_id`, and a miss there routes to the create.
+- **Residual window.** A post that read META before the marker was written can rewrite a run the sweep has not removed
+  yet. The next sweep removes it. It can never recreate one. A batch that a DELETE starts during is not refused
+  whole: its later runs come back as per-run 404s (or, on DynamoDB, as applied updates of runs the DELETE then removes).

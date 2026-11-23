@@ -745,6 +745,12 @@ def _register_cli(app: Flask) -> None:
         for one in slugs:
             try:
                 n = store.reap_agent_runs(one, cutoff=cutoff, limit=limit)
+            except NotFound:
+                # 45429d8a: deleted (or being deleted) since the list was read;
+                # its runs go with the delete, so there is nothing to sweep.
+                db.session.rollback()
+                click.echo(f"{one}: skipped (project deleted or being deleted)")
+                continue
             except Exception as exc:  # noqa: BLE001 -- report, carry on
                 db.session.rollback()
                 failed.append(one)
