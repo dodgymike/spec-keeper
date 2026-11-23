@@ -15501,3 +15501,48 @@ credentials were used, checked against `$AWS_ACCOUNT_ID` in `.env` before any mu
 - **Consumer surface.** None new. The route, its 403 and the project-delete rule are already documented in
   `AGENTS_API.md` by the original 7e71f6fa commit. This change is a migration re-chain only.
 - Code only: not merged to main, not deployed. Migration number 21 was reserved earlier; nothing new was reserved.
+
+## 2026-11-23 — feature-runner: SPRINT-14 enforced sprint policy, 422 `sprint_required` (task 7c84e449-ef4b-4da7-af98-6b4a0e8b58ae)
+
+- **Branch** `agent/sprint-14-enforce-7c84e449`, worktree `/mnt/sdb4/claude-tmp/worktrees/sprint-enforce-2`, stacked on
+  SPRINT-13 `agent/sprint-13-backfill-01e415f0` @ `4c0365d`. Commits: `670b35c` (feature), `a481900` (merge of main @
+  `9a8debb`; one conflict in `app/storage/postgres.py` import_doc's return, resolved hunk by hunk as
+  `SPP.finish(counts, run, self, slug)`; the human approved this merge commit explicitly, after the permission system
+  first denied a plain `git commit` of a merge), `41c0ff9` (gate round 2), `35096f3` (gate round 3, final code).
+- **Chain:** spec-keeper unblocked SPRINT-14/16 and set SPRINT-14 in_progress (owner feature-runner); the
+  implementation was written by feature-runner directly (no separate implementer spawn); test-engineer wrote
+  `tests/test_sprint_enforce.py` and `tests/test_sprint_enforce_consistency.py` (two rounds); documentation edited
+  `AGENTS_API.md`; reviewer, security, data-reviewer, reliability-reviewer and architecture-reviewer ran concurrently
+  each round.
+- **Contract:** under effective `sprint_policy=enforced`, `POST /tasks`, `PATCH /tasks/{id}`, `POST /epics`,
+  `PATCH /epics/{key}` that would leave an open task/epic in no open sprint return 422
+  `{"code":"sprint_required","status":"Unprocessable Entity","field":"sprint","message":...}`, nothing written. Decided
+  before the write (`app/sprint_policy.py` `enforce_*`), strict resolvers, strong reads on DynamoDB (new
+  `consistent` kwarg on `get_project`/`get_task`/`get_epic`, both adapters), no `except`: `EpicStateUnknown`/
+  `BackendUnavailable` → 503. Stale `If-Match` → 412 before the 422. A named different sprint is left to the
+  write's atomic join (404/409). The project read is returned and reused by the advisory, which now emits only under
+  `advisory`. Lifecycle routes, `/status`, imports, `copy_backend` exempt (H-S7).
+- **Gate verdicts:**
+  - Round 1 on `670b35c`: reviewer APPROVE, security APPROVE, reliability-reviewer APPROVE, data-reviewer
+    CHANGES-REQUESTED (P1-A policy read and P1-B task/epic reads eventually consistent on DynamoDB),
+    architecture-reviewer CHANGES-REQUESTED (P1-1, same).
+  - Round 2 on `41c0ff9`: reviewer, security, reliability-reviewer, architecture-reviewer APPROVE; data-reviewer
+    CHANGES-REQUESTED (P1-B task half: `_dto_for` replaced the strong GetItem with an eventual hydration Query).
+  - **Final, round 3 on `35096f3`: reviewer APPROVE `35096f3`; security APPROVE `35096f3`; data-reviewer APPROVE
+    `35096f3` (P1-A, P1-B, P2-3, P2-4 closed; P2-1/P2-2 declines accepted); reliability-reviewer APPROVE `35096f3`;
+    architecture-reviewer APPROVE `35096f3` (P1-1, P2-1, P2-2, P2-4, N-1 resolved; P2-3 decline accepted).**
+- **Tests:** full suite on `35096f3`, unsharded, both backends (`TEST_BACKENDS=postgres,dynamodb`; own Postgres
+  container `s14-pg` :55714 with a per-run database created and dropped; own DynamoDB Local `s14-ddb` :8714
+  `-inMemory -sharedDb`; gates on a second one, :8715; 3-hour cap): **7989 passed, 464 skipped, 0 failed** (52:16).
+- **Consumer surface:** `AGENTS_API.md` → "Create a task" (after the `sprint_missing (SPRINT-12)` paragraph): the
+  `**sprint_required (SPRINT-14 ...)**` paragraph plus the precedence/uncovered-routes paragraph; the advisories
+  "Codes today" bullet (`under enforced the same writes return 422 sprint_required instead`); "Projects and epics —
+  no version" (`Under enforced (SPRINT-14), task and epic writes ... are refused with 422 sprint_required`). OpenAPI:
+  422/503 `alt_response` on the four routes.
+- **Filed:** `57b9c7f7-2ff4-43c9-823f-bb66250c21a7` (P3, blocked, `needs-human`): decide whether to refuse
+  `DELETE /epics/{key}/sprints/{sprint}` removing an open epic's last open sprint (not built, per the brief).
+- **Not acted on (recorded):** data-reviewer r3 P2, the strong GetItem in DynamoDB `_get_task_base` is now redundant
+  with the strong hydration Query (one extra read per enforced PATCH); reliability r3 P3, wrap throttling read errors
+  into `BackendUnavailable` adapter-wide (`_get` already maps `ClientError`; unverified for `_query`); security r2 P2,
+  `consistent` is ignored on client-scoped reads (no caller uses both).
+- Code only: not merged to main, not deployed. SPRINT-13 lands with this branch. Nothing reserved.
