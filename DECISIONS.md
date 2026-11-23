@@ -5846,10 +5846,33 @@ Decided by: feature-runner (SPRINT lane), gates in AGENT_LOG.md. Implements SPRI
   project member with role admin or manager (`caller_may_override_task_owner`, verified identity only); any other
   project PATCH still needs `admin`. API_KEYS and open modes are unchanged (admin).
 - **Epics:** "without a sprint" also counts an epic whose only sprints are closed or cancelled (the task rule of §7.3,
-  applied to epics for consistency). "Open" = at least one non-terminal task, or no tasks; decided by at most five
-  one-row reads through the storage facade, only when the policy is on and the epic has no open sprint.
-- **Deferred to SPRINT-13 (recorded on that task):** placing unscheduled open tasks in `backlog` on import
-  (§7.3 last bullet). That is the backfill's move, and SPRINT-13 builds the resumable, time-budgeted primitive on both
-  backends; doing it here would build it twice. SPRINT-12 only guarantees imports never carry the advisory.
+  applied to epics for consistency). "Open" = at least one non-terminal task, or no tasks: one storage read,
+  `StorageBackend.epic_open_state` (gate round 1, architecture-reviewer P1-1: the first cut made up to five
+  `list_tasks` calls, each a full partition read on DynamoDB). Postgres: one EXISTS pair. DynamoDB: ONE strong,
+  paginated base-partition read with the status projected, stopping at the first open task (there is no epic index,
+  so it is O(project tasks) at worst). Only on an epic PATCH while the policy is on and the epic has no open sprint
+  (an epic create is "empty" without a read).
+- **The rule is pure and the facts are separate (architecture-reviewer P2-3, the SPRINT-14 seam):**
+  `sprint_policy.missing_sprint(terminal=, has_open_sprint=, epic_state=)` has no I/O; the resolvers
+  (`sprint_is_open`, `has_open_sprint`, `epic_state`) take `strict=`. The advisory uses `strict=False` (a failed read
+  says nothing). SPRINT-14 MUST use `strict=True` and build the facts BEFORE the write (request body merged with a
+  pre-read for PATCH), so an enforced check fails closed (503), never open. That pre-write PATCH check is a
+  read-then-check: only `If-Match` closes the gap, so the 422 is policy, not an invariant.
+- **Deferred to SPRINT-15 (recorded on SPRINT-15, SPRINT-13 and SPRINT-14):** placing unscheduled open tasks in
+  `backlog` on import (§7.3 last bullet). `import_doc` carries no sprint membership at all yet; SPRINTS_DEEPDIVE §6
+  and the plan table give import/export of sprints to SPRINT-15, and landing tasks in `backlog` needs that same
+  plumbing on both adapters (DynamoDB `SPITEM#` pointers included). SPRINT-12 only guarantees imports never carry the
+  advisory. Consequence for SPRINT-13/14: until SPRINT-15 lands, an import can bring unscheduled open tasks back after
+  the backfill, so `enforced` must not assume the backfill invariant survives imports. Export/import and
+  `copy_backend` also drop `sprint_policy`/`sprint_enforce_after` (and SPRINT-11's setting); safe today (a dropped
+  policy falls back to the default, never `enforced`) but a blocker of SPRINT-14 (data-reviewer P2-4).
+- **The snapshot's `effective_sprint_policy` is as-of-write** (data-reviewer P2-3 accepted it; architecture-reviewer
+  P2-2 preferred dropping it). Kept so the snapshot still equals `ProjectOut` (BOARDS-PRE-5); a change of
+  `SPRINT_POLICY_DEFAULT` writes no change row, so a delta client re-GETs the project after a deploy. `server_default`
+  answers `off` outside an app context, so a caller with no app (a script) never crashes building a snapshot.
+- **`EMITTERS` also checks the emitting route** (architecture-reviewer P2-4): `add()` logs ERROR (and keeps the
+  advisory) when a code is emitted from a route not listed for it.
+- **Manager permission** goes through a named `helpers.caller_is_project_admin_or_manager` (architecture-reviewer
+  P2-5); `caller_may_override_task_owner` delegates to it.
 - **Not checked:** `POST/DELETE /epics/{key}/sprints` (removing an epic's last sprint). H-S7 = A names create and PATCH
   only; SPRINT-14 must decide whether the enforced phase refuses removing the last open sprint of an open epic.

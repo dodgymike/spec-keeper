@@ -242,16 +242,54 @@ def test_epic_in_only_closed_sprints_counts_as_none(app, client, advisory):
     assert _missing(client.patch(f"{EPICS}/E1", json={"title": "x"}))
 
 
+def test_epic_open_state_parity(app, client, project):
+    """The storage fact behind the epic rule, identical on both backends."""
+    client.post(EPICS, json={"key": "E1", "title": "E"})
+    assert _call(app, "epic_open_state", SLUG, "E1") == "empty"
+    client.post(TASKS, json={"title": "t", "key": "T-1", "epic_key": "E1", "status": "done"})
+    client.post(TASKS, json={"title": "t", "key": "T-X"})                   # another epic's
+    assert _call(app, "epic_open_state", SLUG, "E1") == "closed"
+    client.post(TASKS, json={"title": "t", "key": "T-2", "epic_key": "E1", "status": "deferred"})
+    assert _call(app, "epic_open_state", SLUG, "E1") == "open"
+    from app.storage.errors import NotFound
+    with pytest.raises(NotFound):
+        _call(app, "epic_open_state", SLUG, "NOPE")
+
+
+def test_missing_sprint_rule_is_pure():
+    from app.sprint_policy import missing_sprint
+    assert missing_sprint(terminal=False, has_open_sprint=False)
+    assert not missing_sprint(terminal=True, has_open_sprint=False)
+    assert not missing_sprint(terminal=False, has_open_sprint=True)
+    assert missing_sprint(terminal=False, has_open_sprint=False, epic_state="open")
+    assert missing_sprint(terminal=False, has_open_sprint=False, epic_state="empty")
+    assert not missing_sprint(terminal=False, has_open_sprint=False, epic_state="closed")
+
+
+def test_emitting_from_an_unregistered_route_is_logged(app, caplog):
+    from app import advisories as A
+    with caplog.at_level(logging.ERROR, logger="app.advisories"):
+        with app.test_request_context(f"{API}/tasks/T-1", method="DELETE"):
+            from flask import request
+            request.url_rule = app.url_map.bind("").match(
+                f"{API}/tasks/T-1", method="DELETE", return_rule=True)[0]
+            A.add("sprint_missing", field="sprint", message="m", log=False)
+            assert [e["code"] for e in A.current()] == ["sprint_missing"]   # kept
+    assert any("unregistered route" in r.getMessage() for r in caplog.records)
+
+
 # --------------------------------------------------------------------------- #
 # who may set the policy (admin or manager; the rest of a PATCH stays admin)
 # --------------------------------------------------------------------------- #
-@pytest.fixture(params=["postgres", "dynamodb"])
+@pytest.fixture(params=[("postgres", True), ("dynamodb", True), ("postgres", False),
+                        ("dynamodb", False)], ids=lambda p: f"{p[0]}-iso{int(p[1])}")
 def cog(request, rsa_key):
     import os
-    if request.param not in [b.strip() for b in
-                             os.environ.get("TEST_BACKENDS", "postgres").split(",")]:
-        pytest.skip(f"{request.param} not in TEST_BACKENDS")
-    app = _build(request.param, enforced=True)
+    backend, enforced = request.param
+    if backend not in [b.strip() for b in
+                       os.environ.get("TEST_BACKENDS", "postgres").split(",")]:
+        pytest.skip(f"{backend} not in TEST_BACKENDS")
+    app = _build(backend, enforced=enforced)
     c = app.test_client()
     h = {"grantor": _tok(rsa_key, GRANTOR, [G_ADMIN]),
          "manager": _tok(rsa_key, "manager-sub", [G_WRITE]),
@@ -293,3 +331,26 @@ def test_a_manager_cannot_patch_other_project_fields(cog):
     for body in ({"name": "x"}, {"name": "x", "sprint_policy": "advisory"}):
         assert c.patch(api, json=body, headers=h["manager"]).status_code == 403
     assert c.get(api, headers=h["grantor"]).get_json()["sprint_policy"] is None
+
+
+def test_a_manager_empty_patch_needs_admin(cog):
+    c, h, api = cog
+    assert c.patch(api, json={}, headers=h["manager"]).status_code == 403
+
+
+@pytest.mark.parametrize("backend", ["postgres", "dynamodb"])
+def test_api_keys_mode_needs_the_admin_key(backend):
+    import os
+    if backend not in [b.strip() for b in os.environ.get("TEST_BACKENDS", "postgres").split(",")]:
+        pytest.skip(f"{backend} not in TEST_BACKENDS")
+    app = _build(backend, enforced=False, cognito=False, api_keys=["k1"])
+    try:
+        c = app.test_client()
+        h = {"Authorization": "Bearer k1"}
+        assert c.post("/api/v1/projects", json={"slug": "ak", "name": "P"},
+                      headers=h).status_code == 201
+        assert c.patch("/api/v1/projects/ak", json={"sprint_policy": "advisory"}).status_code in (401, 403)
+        r = c.patch("/api/v1/projects/ak", json={"sprint_policy": "advisory"}, headers=h)
+        assert r.status_code == 200 and r.get_json()["sprint_policy"] == "advisory"
+    finally:
+        app._teardown()

@@ -1345,6 +1345,14 @@ class StorageBackend(Protocol):
     # ``list_sprint_epics``: the epics in that sprint now, strongly consistent,
     # ``list_epics`` order.
     def list_sprint_epics(self, slug: str, ref: str) -> list[EpicDTO]: ...
+    # SPRINT-12: whether epic ``key`` has open work, for the sprint policy
+    # (``app/sprint_policy.py``): ``"open"`` (at least one non-terminal task),
+    # ``"closed"`` (tasks, all terminal) or ``"empty"`` (no tasks). 404 for an
+    # unknown epic. Strongly consistent on both backends. Postgres: one EXISTS
+    # pair. DynamoDB: ONE paginated base-partition read of the project's task
+    # items (no epic index exists), status projected, stopping at the first
+    # open task -- O(project tasks) at worst, never repeated per status.
+    def epic_open_state(self, slug: str, key: str) -> str: ...
 
     # --- sprint history reads (SPRINT-7) -------------------------------------
     # * ``sprint_history``: the closed intervals PLUS the open one(s) from the

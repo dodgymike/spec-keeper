@@ -1298,8 +1298,6 @@ class AdvisoryOut(Schema):
     message = fields.Str(metadata={"description": "Human-readable prose; may change."})
 
 
-
-
 class TaskOut(Schema):
     public_id = fields.Str(dump_only=True)
     display_id = fields.Str(dump_only=True)

@@ -1524,6 +1524,23 @@ def is_own_time_guarded(app, rule) -> bool:
 _OWNER_OVERRIDE_ROLES = frozenset({"admin", ROLE_MANAGER})
 
 
+def caller_is_project_admin_or_manager(slug: str) -> bool:
+    """True iff the VERIFIED caller is a global ``spec-admins`` caller or a
+    member of ``slug`` with role ``admin`` or ``manager``. False with no
+    verified identity (API_KEYS and the open local mode). The route's
+    ``require_project_perm(slug, "write")`` must already have run. May raise
+    ``BackendUnavailable`` (503) on the membership read: never a grant.
+
+    Used for task-owner override (below) and for setting a project's sprint
+    policy (SPRINT-12, H-S6 "project admin or manager")."""
+    if not current_app.config.get("COGNITO_ISSUER"):
+        return False
+    if caller_is_global_admin():
+        return True
+    membership = _caller_membership(slug)
+    return membership is not None and membership.role in _OWNER_OVERRIDE_ROLES
+
+
 def caller_may_override_task_owner(slug: str) -> bool:
     """True iff the VERIFIED caller may release / set the status of / PATCH a
     task held by another owner without being that owner (1db68968 / 5d0a60ff).
@@ -1540,12 +1557,7 @@ def caller_may_override_task_owner(slug: str) -> bool:
     ``require_project_perm(slug, "write")`` must already have run. May raise
     ``BackendUnavailable`` (503) on the membership read: never swallow it into a
     grant."""
-    if not current_app.config.get("COGNITO_ISSUER"):
-        return False
-    if caller_is_global_admin():
-        return True
-    membership = _caller_membership(slug)
-    return membership is not None and membership.role in _OWNER_OVERRIDE_ROLES
+    return caller_is_project_admin_or_manager(slug)
 
 
 def caller_is_billing_grantor() -> bool:

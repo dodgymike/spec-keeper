@@ -1889,6 +1889,16 @@ class PostgresBackend:
         db.session.commit()
         return SM.sort_history([_membership_dto(r, pub) for r, pub in rows])
 
+    def epic_open_state(self, slug: str, key: str) -> str:
+        """SPRINT-12 (``StorageBackend.epic_open_state``)."""
+        project = self._project(slug)
+        epic = self._epic(project.id, key)
+        tasks = sa.select(Task.id).where(Task.epic_id == epic.id)
+        any_task, any_open = db.session.execute(sa.select(
+            sa.exists(tasks),
+            sa.exists(tasks.where(Task.status.not_in(TERMINAL_STATUSES))))).one()
+        return "open" if any_open else ("closed" if any_task else "empty")
+
     def list_sprint_epics(self, slug: str, ref: str) -> list[EpicDTO]:
         """SPRINT-8: the epics in sprint ``ref`` now (``parse_filter``)."""
         project = self._project(slug)

@@ -8,7 +8,7 @@ from flask_smorest import Blueprint
 from ..helpers import (
     caller_has_project_billing,
     caller_is_global_admin,
-    caller_may_override_task_owner,
+    caller_is_project_admin_or_manager,
     current_identity,
     require_api_key,
     client_change_allowed,
@@ -124,7 +124,7 @@ class ProjectItem(MethodView):
             require_project_perm(slug, "write")
             # Global admin, or a member whose role is admin or manager
             # (verified identity only; false in API_KEYS and open modes).
-            if not caller_may_override_task_owner(slug):
+            if not caller_is_project_admin_or_manager(slug):
                 require_project_perm(slug, "admin")
         else:
             require_project_perm(slug, "admin")

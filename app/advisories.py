@@ -129,6 +129,7 @@ def add(code: str, *, message: str, field: str | None = None,
             raise ValueError(f"invalid advisory phase {phase!r}")
         if field is not None and not _CODE_RE.fullmatch(field):
             raise ValueError(f"invalid advisory field {field!r}")
+        _check_route(code)
         entry = {"code": code, "field": field, "phase": phase,
                  "enforce_after": enforce_after, "message": str(message)}
         bucket = _bucket()
@@ -148,6 +149,25 @@ def add(code: str, *, message: str, field: str | None = None,
             _log.exception("advisory emission failed")
         except Exception:  # noqa: BLE001
             pass
+
+
+_RULE_ARG = re.compile(r"<(?:[^:<>]+:)?([^<>]+)>")
+
+
+def _check_route(code: str) -> None:
+    """SPRINT-12 (architecture-reviewer P2-4): log ERROR (never drop: the write
+    committed) when ``code`` is emitted from a route that ``EMITTERS`` does not
+    list for it, so its response schema may not document ``advisories``."""
+    try:
+        from flask import has_request_context, request
+        if not has_request_context() or request.url_rule is None:
+            return
+        path = _RULE_ARG.sub(r"{\1}", request.url_rule.rule)
+        if (request.method.lower(), path) not in EMITTERS.get(code, ()):
+            _log.error("advisory %s emitted from an unregistered route %s %s "
+                       "(add it to app.advisories.EMITTERS)", code, request.method, path)
+    except Exception:  # noqa: BLE001 - diagnostics only
+        pass
 
 
 def current() -> list[dict]:

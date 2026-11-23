@@ -57,8 +57,6 @@ POLICY_FIELDS = frozenset({"sprint_policy", "sprint_enforce_after"})
 
 CODE = "sprint_missing"
 FIELD = "sprint"
-_TERMINAL = frozenset({"done", "superseded", "cancelled"})
-_OPEN_STATUSES = ("todo", "in_progress", "blocked", "deferred")
 #: A sprint in one of these states no longer schedules anything (§5.3).
 _GONE_STATES = frozenset({"closed", "cancelled"})
 _BACKLOG = "backlog"
@@ -70,9 +68,21 @@ _EPIC_MESSAGE = ("This epic is in no sprint. Add it to one with POST .../epics/{
                  "sprint policy is enforced.")
 
 
+def _terminal_values() -> frozenset:
+    """Derived from the model, never restated (architecture-reviewer P2-1)."""
+    from .models import TERMINAL_STATUSES
+    return frozenset(s.value for s in TERMINAL_STATUSES)
+
+
 def server_default(config=None) -> str:
-    cfg = config if config is not None else current_app.config
-    value = cfg.get("SPRINT_POLICY_DEFAULT") or OFF
+    """``SPRINT_POLICY_DEFAULT`` (``off`` outside an app context, so a caller
+    with no app -- a script building a change snapshot -- never crashes)."""
+    if config is None:
+        from flask import has_app_context
+        if not has_app_context():
+            return OFF
+        config = current_app.config
+    value = config.get("SPRINT_POLICY_DEFAULT") or OFF
     return value if value in DEFAULT_POLICIES else OFF
 
 
@@ -86,40 +96,71 @@ def _value(v):
     return getattr(v, "value", v)
 
 
-def _sprint_gone(slug: str, key) -> bool:
-    """True when ``key`` is a sprint that is closed or cancelled."""
-    if not key or key == _BACKLOG:
+# --------------------------------------------------------------------------- #
+# The rule, pure (no I/O). SPRINT-14 builds the same facts BEFORE the write
+# and raises instead of warning, so advisory and enforced are one rule.
+# --------------------------------------------------------------------------- #
+def missing_sprint(*, terminal: bool, has_open_sprint: bool,
+                   epic_state: str | None = None) -> bool:
+    """True when the item, as it is (or would be) after the write, is open and
+    in no open sprint (§7.3, H-S7 = A).
+
+    * ``terminal``: a task in ``done``/``superseded``/``cancelled`` (always
+      False for an epic).
+    * ``has_open_sprint``: it is in a sprint that is not closed or cancelled
+      (the backlog counts as open).
+    * ``epic_state`` (epics only): ``StorageBackend.epic_open_state``,
+      ``"open"``/``"closed"``/``"empty"``; an epic is open unless ``closed``.
+    """
+    if terminal or has_open_sprint:
         return False
+    return epic_state != "closed"
+
+
+# --------------------------------------------------------------------------- #
+# Fact resolvers. ``strict=False`` (the advisory) turns a failed read into "no
+# advisory"; ``strict=True`` (SPRINT-14's 422) re-raises, so an enforced check
+# fails CLOSED (a 503), never open.
+# --------------------------------------------------------------------------- #
+def sprint_is_open(slug: str, key, *, strict: bool = False) -> bool:
+    """``key`` names a sprint that still schedules work (not closed/cancelled)."""
+    if not key:
+        return False
+    if key == _BACKLOG:
+        return True
     try:
-        return _value(current_app.storage.get_sprint(slug, key).state) in _GONE_STATES
-    except Exception:  # noqa: BLE001 - a racing delete: the next write re-checks
+        return _value(current_app.storage.get_sprint(slug, key).state) not in _GONE_STATES
+    except Exception:  # noqa: BLE001
+        if strict:
+            raise
+        return True  # unknown: say nothing
+
+
+def has_open_sprint(slug: str, keys, *, strict: bool = False) -> bool:
+    return any(sprint_is_open(slug, k, strict=strict) for k in keys or ())
+
+
+def epic_state(slug: str, key: str, *, new: bool = False) -> str:
+    """``"empty"`` for an epic just created (no tasks yet), else one storage
+    read (``epic_open_state``)."""
+    if new:
+        return "empty"
+    return current_app.storage.epic_open_state(slug, key)
+
+
+def task_lacks_sprint(slug: str, task, *, strict: bool = False) -> bool:
+    terminal = _value(task.status) in _terminal_values()
+    if terminal:
         return False
+    return missing_sprint(terminal=False, has_open_sprint=sprint_is_open(
+        slug, getattr(task, "sprint_key", None), strict=strict))
 
 
-def task_lacks_sprint(slug: str, task) -> bool:
-    if _value(task.status) in _TERMINAL:
+def epic_lacks_sprint(slug: str, epic, *, new: bool = False, strict: bool = False) -> bool:
+    if has_open_sprint(slug, getattr(epic, "sprints", None), strict=strict):
         return False
-    key = getattr(task, "sprint_key", None)
-    return not key or _sprint_gone(slug, key)
-
-
-def epic_lacks_sprint(slug: str, epic, *, new: bool = False) -> bool:
-    keys = list(getattr(epic, "sprints", None) or [])
-    if any(not _sprint_gone(slug, k) for k in keys):
-        return False
-    return new or epic_is_open(slug, epic.key)
-
-
-def epic_is_open(slug: str, key: str) -> bool:
-    """At least one non-terminal task, or no tasks at all. One status-filtered
-    read of at most one row per open status (GSI1 on DynamoDB), then one
-    unfiltered read of one row; stops at the first hit."""
-    storage = current_app.storage
-    base = {"epic": key, "limit": 1, "offset": 0}
-    for status in _OPEN_STATUSES:
-        if storage.list_tasks(slug, {**base, "status": status}):
-            return True
-    return not storage.list_tasks(slug, base)
+    return missing_sprint(terminal=False, has_open_sprint=False,
+                          epic_state=epic_state(slug, epic.key, new=new))
 
 
 def _emit(slug: str, entity: str, pubid: str, project, policy: str) -> None:

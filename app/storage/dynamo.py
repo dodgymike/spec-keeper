@@ -831,8 +831,8 @@ class DynamoBackend:
             claim_prefers_active_sprint=bool(it.get("claim_prefers_active_sprint", False)),
             # SPRINT-12: absent = never set (NULL on Postgres).
             sprint_policy=it.get("sprint_policy"),
-            sprint_enforce_after=(date.fromisoformat(it["sprint_enforce_after"])
-                                  if it.get("sprint_enforce_after") else None),
+            sprint_enforce_after=_iso_date_or_none(it.get("sprint_enforce_after"),
+                                                   it.get("slug")),
         )
 
     def list_projects(self) -> list[ProjectDTO]:
@@ -4513,6 +4513,36 @@ class DynamoBackend:
         if not g or g.get("project_public_id") != pid:
             return None
         return g.get("sprint_key")
+
+    def epic_open_state(self, slug: str, key: str) -> str:
+        """SPRINT-12 (``StorageBackend.epic_open_state``): one strong,
+        paginated read of the project's ``TASK#`` items (filtered to this
+        epic's task items, ``status`` projected), stopping at the first
+        non-terminal task."""
+        self._epic_item(slug, key)  # 404 for an unknown epic
+        kwargs = {
+            "KeyConditionExpression": Key("PK").eq(K.pk(slug))
+            & Key("SK").begins_with("TASK#"),
+            "FilterExpression": Attr("type").eq("task") & Attr("epic_key").eq(key),
+            "ProjectionExpression": "#st",
+            "ExpressionAttributeNames": {"#st": "status"},
+            "ConsistentRead": True,
+        }
+        terminal = {s.value for s in TERMINAL_STATUSES}
+        seen = False
+        while True:
+            try:
+                resp = self.table.query(**kwargs)
+            except (ClientError, BotoCoreError) as exc:
+                raise BackendUnavailable(str(exc)) from exc
+            for it in resp.get("Items", []):
+                seen = True
+                if it.get("status") not in terminal:
+                    return "open"
+            lek = resp.get("LastEvaluatedKey")
+            if not lek:
+                return "closed" if seen else "empty"
+            kwargs["ExclusiveStartKey"] = lek
 
     def list_sprint_epics(self, slug: str, ref: str) -> list[EpicDTO]:
         """SPRINT-8: the epics in sprint ``ref`` now (``parse_filter``: a key or
@@ -10421,6 +10451,19 @@ def _with_client_marker(patch: dict, item: dict, now_iso: str) -> dict:
             and (patch["client_id"] or None) != (item.get(CL.CLIENT_ATTR) or None)):
         return {**patch, CL.CHANGED_ATTR: now_iso}
     return patch
+
+
+def _iso_date_or_none(value, slug=None):
+    """SPRINT-12: a stored ISO date, or ``None``. A malformed value (only a hand
+    edit can write one; Postgres's ``date`` column refuses it) reads as ``None``
+    and is logged, so it can never make every read of the project a 500."""
+    if not value:
+        return None
+    try:
+        return date.fromisoformat(str(value))
+    except ValueError:
+        _log.warning("project %s: malformed sprint_enforce_after ignored", slug)
+        return None
 
 
 def _patch_update_expr(patch: dict, now_iso: str):

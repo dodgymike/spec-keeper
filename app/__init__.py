@@ -291,10 +291,6 @@ def _validate_config(app: Flask) -> None:
                 "AUTH_GROUP_CLIENT; the agent marker must be its own group. Set "
                 "AUTH_GROUP_AGENT to a distinct group.")
 
-    # ACCESS-4: billing grantors are verified Cognito subs. Without Cognito the
-    # list can never match anyone, and in the no-auth local mode every caller is
-    # treated as a grantor anyway. A configured list therefore signals a deploy
-    # that meant to have Cognito auth and does not. Refuse to boot.
     # SPRINT-12: the server-wide sprint policy default is ``off`` or
     # ``advisory``; ``enforced`` is only ever a per-project choice (§7.4).
     from .sprint_policy import DEFAULT_POLICIES
@@ -303,6 +299,10 @@ def _validate_config(app: Flask) -> None:
             "SPRINT_POLICY_DEFAULT must be 'off' or 'advisory' (enforced is a "
             "per-project setting, never a server default).")
 
+    # ACCESS-4: billing grantors are verified Cognito subs. Without Cognito the
+    # list can never match anyone, and in the no-auth local mode every caller is
+    # treated as a grantor anyway. A configured list therefore signals a deploy
+    # that meant to have Cognito auth and does not. Refuse to boot.
     if app.config.get("BILLING_GRANTOR_SUBS") and not app.config.get("COGNITO_ISSUER"):
         raise RuntimeError(
             "BILLING_GRANTOR_SUBS is set but COGNITO_ISSUER is unset: billing "

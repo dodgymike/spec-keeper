@@ -207,8 +207,10 @@ def test_info_line_names_the_routes_project(app, project, caplog):
             from flask import request
             request.view_args = {"slug": project}
             A.add("one", message="m")
+    # INFO only: "one" is a test code with no registered route, so the
+    # SPRINT-12 route check also logs an ERROR here.
     (line,) = [json.loads(r.getMessage()) for r in caplog.records
-               if r.name == "app.advisories"]
+               if r.name == "app.advisories" and r.levelno == logging.INFO]
     assert line == {"advisory": "one", "field": None, "phase": "advisory",
                     "project": project}
 
