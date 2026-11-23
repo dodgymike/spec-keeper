@@ -5284,17 +5284,23 @@ class PostgresBackend:
         # attachment check fails only that write). A second trip is the override
         # 422 (retryable). SPRINT-15's steps 1-3 (``prepared``) are not re-run:
         # they committed in their own transactions and are idempotent.
+        # Each attempt decides on a FRESH copy of the plan's counters (task
+        # 7710bb3e): the rolled-back attempt's ``causes``/``unknown_epics`` must
+        # not be counted again by the re-run; ``lock()`` also rebinds ``sprints``
+        # on the copy, never on ``prepared``.
         for attempt in range(2):
+            run = dataclasses.replace(prepared, plan=dataclasses.replace(
+                prepared.plan, causes={}, unknown_epics=0, epic_unknown={}))
             try:
                 counts = self._import_doc_once(
-                    slug, doc, prepared=prepared,
+                    slug, doc, prepared=run,
                     client_change_allowed=client_change_allowed,
                     project_fields_allowed=project_fields_allowed)
                 break
             except _ImportFkTrip:  # only the FK trip, raised after a rollback
                 if attempt:
                     raise
-        return SPP.finish(counts, prepared)
+        return SPP.finish(counts, run)
 
     def _import_doc_once(self, slug: str, doc: dict, *, prepared,
                          client_change_allowed: bool,
