@@ -332,3 +332,42 @@ def test_import_setting_an_epic_override_and_back_moves_no_marker(japp):
         full = s.list_task_status_intervals(slug, pubid)
         assert len(full) == 3
         assert s.list_task_status_intervals(slug, pubid, client_scope=a) == full
+
+
+def test_dynamo_import_rebuild_stamps_the_marker_after_a_racing_transition(japp):
+    """reliability-reviewer / data-reviewer P1 on dcbb99b: an import's task
+    update built from a STALE read (a status change committed since the bulk
+    read) loses its version pin and is rebuilt; the marker must come from the
+    rebuild's own clock, never the import's start ``now``, or the interval that
+    racing change closed (the OLD client's) shows to the new client. Driven
+    through ``_import_put_updates`` with a stale read: no monkeypatching."""
+    s = japp.storage
+    if type(s).__name__ != "DynamoBackend":
+        pytest.skip("DynamoDB rebuild path (Postgres stamps at flush, under the "
+                    "row lock _lock_changed takes)")
+    from app.storage import keys as K
+
+    slug, a, b = _world(japp)
+    with japp.app_context():
+        pubid = s.create_task(slug, {"key": "T-1", "title": "t", "client_id": b}).public_id
+        _flip(s, slug, pubid, 1)
+        import_start = _now()                      # the import's ``now``
+        stale = s._get(K.pk(slug), K.task_sk(pubid), consistent=True)
+        time.sleep(PAUSE)                          # races the import:
+        s.update_task(slug, pubid, {"status": "todo"}, None)  # closes in_progress
+        raced = max(s.list_task_status_intervals(slug, pubid), key=lambda iv: iv.left_at)
+        pid = s.get_project(slug).public_id
+
+        def build(read):
+            return s._import_updated_item(read, {CL.CLIENT_ATTR: a}, import_start)
+        moved, refused = s._import_put_updates(
+            [(stale, build, "T-1")], slug=slug, project_public_id=pid)
+        assert (moved, refused) == (0, [])
+        item = s._get(K.pk(slug), K.task_sk(pubid), consistent=True)
+        assert item[CL.CLIENT_ATTR] == a
+        marker = datetime.fromisoformat(item[CL.CHANGED_ATTR])
+        assert marker >= raced.left_at > import_start
+        # The racing transition's interval belonged to B: A never sees it.
+        seen = s.list_task_status_intervals(slug, pubid, client_scope=a)
+        assert all(iv.left_at > marker for iv in seen)
+        assert raced.entered_at not in [iv.entered_at for iv in seen]

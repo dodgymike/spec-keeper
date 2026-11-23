@@ -8573,10 +8573,15 @@ class DynamoBackend:
         # PORTAL-2 (as the task PATCH): the marker moves in this same
         # version-pinned write when the epic OR the task's own client_id changes
         # (CLIENT-6: a JSON import may change the override). Absent == null.
+        # Stamped with a FRESH clock at each build, never the import's start
+        # ``now``: a status change committed since then would otherwise end
+        # before the marker and show to the new client. A change after this
+        # build breaks the version pin, so the rebuild stamps later still (as
+        # update_task's per-attempt ``now``; Postgres stamps at flush).
         if ((read.get("epic_key") or None) != (item.get("epic_key") or None)
                 or (read.get(CL.CLIENT_ATTR) or None)
                 != (item.get(CL.CLIENT_ATTR) or None)):
-            item[CL.CHANGED_ATTR] = now.isoformat()
+            item[CL.CHANGED_ATTR] = _now().isoformat()
         if read.get("status") != item.get("status"):
             item.update(self._clock_attrs(SC.reset(item["status"], now)))
         self._apply_task_gsi(item)
