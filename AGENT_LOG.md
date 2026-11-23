@@ -13373,3 +13373,44 @@ id and exception type only, never an amount.
 - `app/storage/base.py` → "rates (BILLING-2)": "`scripts/copy_backend.py` copies them store to store (28988752)".
 
 **Not done:** time entries are still not copied (noted on `c225ccd8`).
+
+## 2026-11-23 — CLIENT data stack re-applied on main d79823a: CLIENT-6, CLIENT-7, copy_backend trio (feature-runner)
+
+- **Why:** the integrator refused `agent/copy-backend-audit-rates-members-76f47ac6` @ `0951094`: trial merge onto
+  `main@d79823a` gave 5 content conflicts in `app/storage/dynamo.py`'s two import paths against f59957e9's fenced
+  import. Re-applied as new commits (no rebase) on `agent/client-data-v2`, worktree
+  `/mnt/sdb4/claude-tmp/worktrees/client-data-v2`, base `d79823a`:
+  - `f0d6ba5` CLIENT-6 (64bdbfc9) = `git diff 082c22f c500751` + conflict resolution + 2 tests;
+  - `1e42433` CLIENT-7 (ee5956b9) = `git diff c500751 ffe6388` (applied cleanly);
+  - `20b0e6e` copy_backend trio (76f47ac6, 28988752, 77281f44) = `git diff ffe6388 0951094` (applied cleanly).
+- **Port decisions** (`DynamoBackend.import_doc` / `import_spec`): new epics and client-less tasks go through
+  `_import_put_new` (META-guarded 99-item chunks); no `batch_writer` in either import. Client-naming task creates and
+  epic override writes stay per-item `_import_task_txn` / `_import_epic_client` transactions via `_transact_raw`, whose
+  `_guard_actions` ANDs `attribute_not_exists(deleting)` into the override's META ConditionCheck (appended for an epic
+  REMOVE). Deliberately NOT put into the chunks: a chunk's Puts are unconditional, and one lost conditional create or
+  attachment check would cancel 98 neighbours and break the create->Conflict->pinned-update fallback. All four gates
+  agreed this meets "every client-gated create goes through the META-guarded path". `created_here` kept;
+  `epic_clients` is now a dict (last row wins) judged in the repeat branch too, matching Postgres's in-memory epic.
+  Billing gate (`client_change_allowed`) unchanged in place.
+- **Gates on `20b0e6e` (covers f0d6ba5, 1e42433, 20b0e6e), run concurrently, one round:**
+  - data-reviewer **APPROVE @20b0e6e**: no P0-P2. P3: epic override set-then-reset still written; `assert` as a runtime
+    guard (`dynamo.py` `_import_put_updates`); header applied before tasks on DynamoDB (pre-existing).
+  - reliability-reviewer **APPROVE @20b0e6e**: no P0/P1. P2-1 no deadline on the per-item client-write loop vs the
+    15 s Lambda; P2-2 the endpoint 404 in the new META test short-circuits at `_require_not_deleting` (helper-level
+    asserts cover the txns; an after-chunks race test is missing); P3s pre-existing (chunk guard not pinned to
+    `public_id`; import resets a claimed task's status keeping owner).
+  - reviewer **APPROVE @20b0e6e**: fidelity line-for-line, no silent revert of main. P3: the
+    `_require_not_deleting  # before any write` comment is no longer literal (header goes first, still guarded); P3
+    `tests/test_client_cascade.py::test_postgres_detach_committed_after_resolution_is_the_same_422` fails 4 cases in a
+    mixed-file run on main AND the branch (test-order isolation, pre-existing).
+  - security **APPROVE @20b0e6e** (run because the billing gate now also covers the repeated-epic branch): no P0-P2;
+    `allow_archived` reachable from `scripts/copy_backend.py` only. P3: same `assert`.
+  - No CHANGES-REQUESTED, so no re-verify round; P2/P3s filed as follow-ups, not fixed here (scope).
+- **Tests:** own Postgres :55851 + DynamoDB Local `-inMemory -sharedDb` :8851. CLIENT-6 slice (client import/export,
+  schema, delete fence, import public_id, ports) 139 passed / 26 skipped; `-k "copy_backend or client"` 726 passed / 85
+  skipped; copy tests after the trio 64 passed / 2 skipped. Full suite both backends: see the next entry / task
+  completion. One alembic head (`p12sprints`); no migration added, nothing reserved.
+- **Consumer surface:** unchanged from the originals, carried verbatim: `AGENTS_API.md` (JSON export/import recipe,
+  client overrides), `README.md` (Pluggable storage backend → copy_backend bullets), `app/storage/base.py` protocol
+  comments. The port adds no route, field, flag or status code.
+- Not merged, not deployed.
