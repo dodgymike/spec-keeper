@@ -42,23 +42,27 @@ def _require_import_client_billing(slug: str) -> None:
         abort(403, message=CL.CLIENT_CHANGE_NEEDS_BILLING)
 
 
-def _require_import_settings_perm(slug: str, doc: dict) -> None:
+def _require_import_settings_perm(slug: str, doc: dict) -> frozenset:
     """SPRINT-15: an import that CHANGES project settings needs what the
     project PATCH of those settings needs: ``sprint_policy`` and
     ``sprint_enforce_after`` project admin or manager, anything else (here
     ``claim_prefers_active_sprint``) project admin. A document whose settings
     equal the project's (a re-import) needs only write. Checked before any
-    write, so a refused import writes nothing."""
+    write, so a refused import writes nothing. Returns the settings the caller
+    may change; the import re-checks its own change set against them (security
+    P2-3), so a setting someone changed in between is never undone under a
+    weaker permission (409, nothing written)."""
     try:
         changed = set(SPP.settings_patch(current_app.storage.get_project(slug),
                                          (doc or {}).get("project")))
     except InvalidInput as exc:
         abort(422, message=f"Invalid export document: {exc}")
     if not changed:
-        return
+        return frozenset()
     if changed <= POLICY_FIELDS and caller_is_project_admin_or_manager(slug):
-        return
+        return frozenset(POLICY_FIELDS)
     require_project_perm(slug, "admin")
+    return frozenset(SPP.SETTINGS)
 
 
 def _import_result(counts: dict) -> dict:
@@ -112,8 +116,8 @@ def _import_json(slug: str) -> dict:
         doc = ExportDocOut().load(raw)
     except ValidationError as exc:
         abort(422, message=f"Invalid export document: {exc.messages}")
-    _require_import_settings_perm(slug, doc)
-    return current_app.storage.import_doc(slug, doc)
+    allowed = _require_import_settings_perm(slug, doc)
+    return current_app.storage.import_doc(slug, doc, allowed_settings=allowed)
 
 
 @blp.route("/import")
@@ -121,7 +125,11 @@ class ImportSpec(MethodView):
     @blp.response(200, ImportResultOut)
     @blp.alt_response(207, schema=ImportResultOut, description=(
         "Multi-Status: some tasks failed validation and were skipped (see "
-        "``failed``); the rest were imported."))
+        "``failed``), or (SPRINT-15) some milestones or sprints were not created "
+        "(see ``plan_failed``); the rest were imported."))
+    @blp.alt_response(409, schema=MessageOut, description=(
+        "SPRINT-15: the project's sprint settings changed after the import's "
+        "permission check; nothing was written. Re-send it."))
     @blp.alt_response(413, schema=MessageOut, description=(
         "Payload too large (over ``MAX_CONTENT_LENGTH``). The limit and its "
         "approximate task capacity are stated in the message."))

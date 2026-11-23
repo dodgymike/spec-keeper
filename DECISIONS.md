@@ -5948,3 +5948,11 @@ placement (moved here from SPRINT-12). Shared rules: `app/storage/sprint_port.py
 - **The pointer reconcile is DynamoDB-only** (`scripts/reconcile_sprint_pointers.py`): Postgres keeps no second copy of
   the membership. Each repair is one transaction conditioned on what was read; an unknown sprint is reported, never
   repaired.
+- **Round 2 (gates on `6d706eb`):** an epic's import memberships go in transactions of at most 90 pointers (a new epic's
+  first 90 with its item, the rest after the puts) and the import caps lists at 1000, so no DynamoDB transaction passes
+  100 actions (security P2-1, reliability P1-1, data F1). Placement is decided on sprint states read at write time:
+  Postgres rebuilds the plan from the rows it locks; DynamoDB checks each target sprint's state in the same
+  transaction and answers a retry-safe 503 when it changed (reliability P1-2; data-reviewer had accepted the race, the
+  stricter reading wins). Postgres locks only the sprints the import may join (reliability P2-2). The import re-checks its
+  settings change set against what the caller was allowed (409, security P2-3). History stays uncopied, accepted by
+  data-reviewer as a documented gap; copy_backend now warns with the count of intervals it did not copy (data F3).

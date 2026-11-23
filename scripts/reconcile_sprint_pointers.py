@@ -43,9 +43,10 @@ default every project, one ``Scan``), with WHOLE items, it classifies:
 * ``missing_epic`` / ``stale_epic`` -- the same for epics (``sprint_keys``;
   a missing pointer gets the epic's ``created_at`` as ``joined_at``, the
   fallback the readers already use).
-* ``unknown_sprint`` -- an entity or pointer naming a sprint with no
-  ``SPRINT#`` item of this project: REPORTED ONLY, never changed (moving the
-  task is a decision, not a repair).
+* ``unknown_sprint`` -- a task or epic naming a sprint with no ``SPRINT#``
+  item of this project: REPORTED ONLY, never changed (moving the task is a
+  decision, not a repair). A POINTER is judged only against its entity (stale
+  or fine), whatever its sprint.
 
 Only items of the live project incarnation are considered (``project_public_id``
 equal to ``META.public_id`` for pointers); others are reported as
@@ -57,7 +58,8 @@ is an index, not part of the task.
 Exit codes
 ----------
 ``0`` clean, or ``--apply`` repaired everything it found · ``1`` a dry run found
-something to repair, or an ``--apply`` repaired nothing while repairs were due ·
+something to repair, or an ``--apply`` skipped any repair (its item changed
+after the read: re-run the dry run) ·
 ``2`` REFUSED, nothing written (unknown ``--project``, PITR not verified, a
 non-local ``DYNAMODB_ENDPOINT_URL``, ``--max-writes`` exceeded, nothing scanned)
 · ``3`` ``--apply`` failed part-way (some repairs landed; re-run it).
@@ -91,7 +93,9 @@ class Finding:
     pubid: str
     entity_sk: str | None      # TASK#/EPIC# SK, or None when the entity is absent
     pointer_joined_at: str | None = None
-    entity_marker: str | None = None   # sprint_entered_at (task) / created_at (epic)
+    entity_marker: str | None = None   # the CONDITION value: sprint_entered_at (task,
+                                       # may be absent) / created_at (epic)
+    joined_fallback: str | None = None  # joined_at when the marker is absent
 
 
 @dataclass
@@ -156,8 +160,8 @@ def classify(items: list) -> tuple[list, dict]:
             continue
         if (s, "task", pub) not in pointers:
             out.append(Finding("missing_task", pk, s, pub, t["SK"],
-                               entity_marker=t.get("sprint_entered_at")
-                               or t.get("created_at")))
+                               entity_marker=t.get("sprint_entered_at"),
+                               joined_fallback=t.get("created_at")))
     for pub, e in epics.items():
         for s in sorted(e.get("sprint_keys") or ()):
             if s not in sprints:
@@ -234,7 +238,8 @@ def actions_for(f: Finding, pid: str, table_name: str) -> list:
         pointer = {"PK": f.pk, "SK": psk, "type": "sprint_item",
                    "project_public_id": pid, "sprint_key": f.sprint,
                    "entity_type": "task" if _code(f) == "T" else "epic",
-                   "entity_pubid": f.pubid, "joined_at": _joined(f.entity_marker)}
+                   "entity_pubid": f.pubid,
+                   "joined_at": _joined(f.entity_marker or f.joined_fallback)}
         write = {"Put": {"TableName": table_name, "Item": _vals(pointer),
                          "ConditionExpression": "attribute_not_exists(PK)"}}
     else:
@@ -372,11 +377,15 @@ def main(argv=None) -> int:
               "does not have; reported only (move them by PATCH).", file=sys.stderr)
     if not apply:
         return 1 if summary.total_found else 0
+    if summary.skipped_changed:
+        print(f"NOTE: {summary.skipped_changed} repair(s) lost their condition (the item "
+              "changed after the read); re-run the dry run.", file=sys.stderr)
     if summary.total_found and summary.total_repaired == 0:
         print("FATAL: --apply repaired NOTHING despite findings (every repair lost its "
               "condition); investigate before re-running.", file=sys.stderr)
         return 1
-    return 0
+    # data-reviewer F2: 0 means everything found was repaired.
+    return 1 if summary.skipped_changed else 0
 
 
 if __name__ == "__main__":

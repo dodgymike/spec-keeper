@@ -2302,6 +2302,10 @@ class ExportProjectOut(Schema):
     sprint_enforce_after = fields.Date(allow_none=True)
 
 
+#: SPRINT-15 (security P2-2): each imported milestone/sprint is its own write.
+_IMPORT_PLAN_MAX = 1000
+
+
 class ExportMilestoneOut(Schema):
     """SPRINT-15: one milestone. Import creates it when the key is new."""
     class Meta:
@@ -2347,7 +2351,7 @@ class ExportEpicOut(Schema):
     section = fields.Str()
     position = fields.Float()
     sprints = fields.List(fields.Str(validate=validate.Length(max=64)),
-                          validate=validate.Length(max=100), metadata={
+                          validate=validate.Length(max=_IMPORT_PLAN_MAX), metadata={
         "description": "SPRINT-15: the epic's current sprint keys. Import ADDS these "
                        "memberships (never removes one); an unknown key lands in "
                        "`backlog`."})
@@ -2399,10 +2403,13 @@ class ExportDocOut(Schema):
 
     format = fields.Str(metadata={"description": "Format marker, e.g. 'spec-server-full/v1'."})
     project = fields.Nested(ExportProjectOut)
-    milestones = fields.List(fields.Nested(ExportMilestoneOut), metadata={
-        "description": "SPRINT-15: every milestone of the project."})
-    sprints = fields.List(fields.Nested(ExportSprintOut), metadata={
-        "description": "SPRINT-15: every sprint of the project, any state."})
+    milestones = fields.List(fields.Nested(ExportMilestoneOut),
+                             validate=validate.Length(max=_IMPORT_PLAN_MAX), metadata={
+        "description": f"SPRINT-15: every milestone of the project (at most {_IMPORT_PLAN_MAX})."})
+    sprints = fields.List(fields.Nested(ExportSprintOut),
+                          validate=validate.Length(max=_IMPORT_PLAN_MAX), metadata={
+        "description": f"SPRINT-15: every sprint of the project, any state (at most "
+                       f"{_IMPORT_PLAN_MAX})."})
     epics = fields.List(fields.Nested(ExportEpicOut))
     tasks = fields.List(fields.Nested(ExportTaskOut))
 

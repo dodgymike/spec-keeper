@@ -137,6 +137,9 @@ def test_round_trip_into_a_fresh_project(app, client, project):
     _seed(app)
     assert client.patch(API, json={"claim_prefers_active_sprint": True}).status_code == 200
     doc = _export(client)
+    # The source's policy stays off (so nothing is placed); the destination
+    # gets all three settings from the document (reviewer P2-3).
+    doc["project"].update(sprint_policy="off", sprint_enforce_after="2027-02-01")
     # Postgres task public_ids are global: the source must go first (as in
     # test_ports' lossless round trip).
     assert client.delete(API).status_code in (200, 204)
@@ -145,7 +148,8 @@ def test_round_trip_into_a_fresh_project(app, client, project):
     assert r.status_code == 200, r.get_json()
     body = r.get_json()
     assert body["milestones_created"] == 2 and body["sprints_created"] == 3
-    assert body["project_settings_updated"] == ["claim_prefers_active_sprint"]
+    assert body["project_settings_updated"] == ["claim_prefers_active_sprint",
+                                                "sprint_enforce_after", "sprint_policy"]
     assert body["sprint_unknown_to_backlog"] == 0 and body["tasks_placed_in_backlog"] == 0
     assert body["plan_failed"] == [] and body["created"] == 4
     again = _export(client, dst)
@@ -158,6 +162,10 @@ def test_round_trip_into_a_fresh_project(app, client, project):
         t["key"]: t["sprint"] for t in doc["tasks"]}
     assert [e["sprints"] for e in again["epics"]] == [["S1", "S2"]]
     assert again["project"]["claim_prefers_active_sprint"] is True
+    assert again["project"]["sprint_policy"] == "off"
+    assert again["project"]["sprint_enforce_after"] == "2027-02-01"
+    s0 = {r["key"]: r for r in again["sprints"]}["S0"]
+    assert s0["closed_at"] is not None and s0["carry_over_to"] == "backlog"
     # The imported active sprint holds the single active slot (SPACTIVE).
     _sprint(app, "dest", "S9", "M1")
     r = client.post(f"{dst}/sprints/S9/start")
@@ -480,3 +488,113 @@ def test_reconcile_refuses_an_unknown_project(app, monkeypatch):
     rc = _load("reconcile_sprint_pointers")
     monkeypatch.setenv("DYNAMODB_TABLE", app._dynamo_table.name)
     assert rc.main(["--project", "no-such-project"]) == 2
+
+
+# --------------------------------------------------------------------------- #
+# round-2 fixes (security P2-1, P2-2, P2-3)
+# --------------------------------------------------------------------------- #
+def test_an_epic_in_a_hundred_sprints_imports_on_both_backends(app, client, project):
+    """P2-1: a group bigger than one transaction is split, never a 503."""
+    _call(app, "create_milestone", SLUG, {"key": "M1", "title": "M1"})
+    keys = [f"S{i:03d}" for i in range(100)]
+    for k in keys:
+        _sprint(app, SLUG, k, "M1")
+    _call(app, "create_epic", SLUG, {"key": "OLD", "title": "existing"})
+    doc = {"format": "spec-server-full/v1", "project": {"slug": SLUG, "name": "Demo"},
+           "epics": [{"key": "OLD", "title": "existing", "sprints": keys},
+                     {"key": "NEW", "title": "new", "sprints": keys}],
+           "tasks": []}
+    r = client.post(f"{API}/import", json=doc)
+    assert r.status_code == 200, r.get_json()
+    for e in ("OLD", "NEW"):
+        assert client.get(f"{API}/epics/{e}").get_json()["sprints"] == keys
+    items = client.get(f"{API}/sprints/S099/items?kind=epic").get_json()
+    assert sorted(x["key"] for x in items) == ["NEW", "OLD"]
+
+
+def test_plan_lists_are_capped(client, project):
+    doc = {"format": "spec-server-full/v1", "project": {"slug": SLUG, "name": "Demo"},
+           "milestones": [{"key": f"M{i}", "title": "m"} for i in range(1001)],
+           "epics": [], "tasks": []}
+    assert client.post(f"{API}/import", json=doc).status_code == 422
+
+
+def test_settings_changed_after_the_check_are_refused(app, project):
+    """P2-3: the import re-checks its change set against what the caller was
+    allowed; a setting changed in between is a 409 and nothing is written."""
+    from app.storage.errors import Conflict
+    doc = {"project": {"sprint_policy": "advisory"}, "epics": [],
+           "tasks": [{"public_id": str(uuid.uuid4()), "key": "X-1", "title": "x"}]}
+    with pytest.raises(Conflict):
+        _call(app, "import_doc", SLUG, doc, allowed_settings=frozenset())
+    assert _call(app, "get_project", SLUG).sprint_policy is None
+    with app.app_context():
+        assert app.storage.list_tasks(SLUG, {"offset": 0, "limit": 100}) == []
+    out = _call(app, "import_doc", SLUG, doc, allowed_settings=frozenset({"sprint_policy"}))
+    assert out["project_settings_updated"] == ["sprint_policy"]
+
+
+def test_duplicate_epic_rows_last_wins_and_recount_is_zero(app, client, project):
+    """reviewer P2-1 / data F5, F6: the last row of a repeated epic key wins on
+    both backends, and an unknown sprint is counted only when the backlog
+    membership is actually added."""
+    doc = {"format": "spec-server-full/v1", "project": {"slug": SLUG, "name": "Demo"},
+           "epics": [{"key": "E", "title": "E", "sprints": ["NOPE"]},
+                     {"key": "E", "title": "E", "sprints": ["NOPE2"]}], "tasks": []}
+    body = client.post(f"{API}/import", json=doc).get_json()
+    assert body["sprint_unknown_to_backlog"] == 1, body
+    assert client.get(f"{API}/epics/E").get_json()["sprints"] == ["backlog"]
+    assert client.post(f"{API}/import", json=doc).get_json()["sprint_unknown_to_backlog"] == 0
+
+
+def test_placement_uses_the_sprint_state_at_write_time(app, client, project, monkeypatch):
+    """reliability P1-2: a sprint that closes after the import read it never
+    receives an open task (Postgres decides on the locked rows; DynamoDB's
+    state check refuses the write with a retry-safe 503 and the re-send
+    decides again)."""
+    from app.storage import sprint_port
+    assert client.patch(API, json={"sprint_policy": "advisory"}).status_code == 200
+    _call(app, "create_milestone", SLUG, {"key": "M1", "title": "M1"})
+    _sprint(app, SLUG, "S1", "M1")
+    _call(app, "start_sprint", SLUG, "S1")
+    real = sprint_port.prepare
+    fired = []
+
+    def racing(be, slug, doc, allowed=None):
+        out = real(be, slug, doc, allowed)
+        if not fired:
+            fired.append(1)
+            be.close_sprint(slug, "S1", "backlog")
+        return out
+    monkeypatch.setattr(sprint_port, "prepare", racing)
+    doc = {"format": "spec-server-full/v1", "project": {"slug": SLUG, "name": "Demo"},
+           "epics": [], "tasks": [{"public_id": str(uuid.uuid4()), "key": "X-1",
+                                   "title": "x", "status": "todo", "sprint": "S1"}]}
+    r = client.post(f"{API}/import", json=doc)
+    if r.status_code == 503:   # DynamoDB: the write saw the change
+        r = client.post(f"{API}/import", json=doc)
+    assert r.status_code == 200, r.get_json()
+    assert client.get(f"{API}/sprints/S1").get_json()["state"] == "closed"
+    assert client.get(f"{API}/tasks/X-1").get_json()["sprint"] == "backlog"
+
+
+def test_reconcile_repairs_a_task_without_sprint_entered_at(app, client, project,
+                                                            monkeypatch, capsys):
+    """reviewer P2-2 / data F2: the hand-repaired shape; afterwards the close
+    sweep carries the task (the close needs the pointer)."""
+    if app._backend != "dynamodb":
+        pytest.skip("DynamoDB only")
+    from app.storage import keys as K
+    _call(app, "create_milestone", SLUG, {"key": "M1", "title": "M1"})
+    _sprint(app, SLUG, "S1", "M1")
+    _call(app, "start_sprint", SLUG, "S1")
+    t = _call(app, "create_task", SLUG, {"key": "R-1", "title": "r", "sprint": "S1"})
+    table = app._dynamo_table
+    pk = K.pk(SLUG)
+    table.delete_item(Key={"PK": pk, "SK": K.sprint_item_sk("S1", "task", t.public_id)})
+    table.update_item(Key={"PK": pk, "SK": K.task_sk(t.public_id)},
+                      UpdateExpression="REMOVE sprint_entered_at")
+    assert _reconcile(app, monkeypatch, "--apply") == 0
+    assert "missing_task=1/1" in capsys.readouterr().out
+    _call(app, "close_sprint", SLUG, "S1", "backlog")
+    assert client.get(f"{API}/tasks/R-1").get_json()["sprint"] == "backlog"

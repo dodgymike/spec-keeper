@@ -627,7 +627,12 @@ class Copier:
         not copied (the history rows name the source's task public_ids).
         Run ``scripts/reconcile_sprint_pointers.py`` against a DynamoDB
         destination afterwards (see its docstring)."""
-        src_doc = self.src.impl.export_doc(slug)
+        try:
+            src_doc = self.src.impl.export_doc(slug)
+        except Exception as exc:  # noqa: BLE001 — reliability P3-B: one failed step
+            self.report.add("sprint_assignments", failed=1)
+            self.report.warn(f"sprint_plan: source export: {type(exc).__name__}: {exc}")
+            return
         settings = {k: src_doc["project"].get(k) for k in
                     ("claim_prefers_active_sprint", "sprint_policy", "sprint_enforce_after")}
         src_tasks = src_doc.get("tasks") or []
@@ -678,7 +683,17 @@ class Copier:
         self.report.add("sprints", copied=counts.get("sprints_created", 0),
                         failed=len(failed_s),
                         skipped=n_s - counts.get("sprints_created", 0) - len(failed_s))
-        self.report.add("sprint_assignments", copied=n_assign, failed=len(keyless))
+        # data F4 / reviewer P3-4: an assignment redirected to backlog (its
+        # sprint missing or refused on the destination) was NOT copied.
+        redirected = counts.get("sprint_unknown_to_backlog", 0)
+        self.report.add("sprint_assignments", copied=max(n_assign - redirected, 0),
+                        failed=len(keyless) + redirected)
+        # data F3: membership history is not copied; say how much.
+        n_hist = self._count_history(slug, src_tasks, src_doc.get("epics") or [])
+        if n_hist:
+            self.report.warn(f"sprint_history: {n_hist} closed membership interval(s) "
+                             "were NOT copied (history is not carried; see "
+                             "README-copy-backend.md)")
         for t in keyless:
             self.report.warn(f"sprint_assignments: keyless task '{t['title'][:40]}' in "
                              f"sprint {t['sprint']!r} cannot be matched — not copied")
@@ -688,6 +703,20 @@ class Copier:
                 "assignment(s) to a sprint the destination lacks and "
                 f"{counts.get('tasks_placed_in_backlog', 0)} unscheduled open task(s) "
                 "were placed in 'backlog'")
+
+    def _count_history(self, slug: str, tasks: list, epics: list) -> int:
+        """The source's closed sprint intervals (one strong read per task and
+        epic that has an id). Best effort: a read failure counts as 0."""
+        n = 0
+        for etype, rows in (("task", tasks), ("epic", epics)):
+            for r in rows:
+                if not r.get("public_id"):
+                    continue
+                try:
+                    n += len(self.src.impl.list_sprint_memberships(slug, etype, r["public_id"]))
+                except Exception:  # noqa: BLE001
+                    continue
+        return n
 
     # ---- per-project driver ------------------------------------------- #
     def copy_project_all(self, slug: str):

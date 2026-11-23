@@ -5177,7 +5177,7 @@ class PostgresBackend:
             } for t in tasks],
         }
 
-    def import_doc(self, slug: str, doc: dict) -> dict:
+    def import_doc(self, slug: str, doc: dict, *, allowed_settings=None) -> dict:
         """Idempotent full-fidelity JSON import (PORT-8): upsert each task by its
         stable ``public_id`` (create-with-public_id or update-existing) so KEYLESS
         tasks round-trip losslessly and re-import is a genuine no-op.
@@ -5187,7 +5187,7 @@ class PostgresBackend:
         epic memberships in ONE transaction."""
         self._project(slug)
         db.session.commit()
-        prepared = SPP.prepare(self, slug, doc)
+        prepared = SPP.prepare(self, slug, doc, allowed_settings)
         try:
             project = self._project(slug)
             sprints = _PgImportSprints(self, project, prepared.plan)
@@ -5348,17 +5348,34 @@ class _PgImportSprints:
         if self._locked:
             return
         self._locked = True
+        base = sa.select(Sprint).where(Sprint.project_id == self.project.id).order_by(Sprint.id)
+        targets = sorted(self.plan.targets)
+        if targets:
+            # Only the sprints the import may JOIN are held FOR SHARE (in id
+            # order, before any other row lock): a close of one waits, and an
+            # unrelated sprint's PATCH/start does not (reliability P2-2). A
+            # no-op plan joins nothing and locks nothing (reviewer P3-7).
+            db.session.execute(base.where(Sprint.key.in_(targets))
+                               .with_for_update(read=True, of=Sprint)
+                               .execution_options(populate_existing=True)).all()
         rows = db.session.execute(
-            sa.select(Sprint).where(Sprint.project_id == self.project.id)
-            .order_by(Sprint.id).with_for_update(read=True, of=Sprint)
-            .execution_options(populate_existing=True)).scalars().all()
+            base.execution_options(populate_existing=True)).scalars().all()
         self.by_key = {r.key: r for r in rows}
         self.by_id = {r.id: r for r in rows}
+        # Reliability P1-2: decide placement on the states read NOW (the
+        # targets' under the lock), never on prepare's earlier read.
+        self.plan.sprints = dict(self.by_key)
 
     def want(self, pubid, row, task, status):
         """The Sprint row the task should end in (or None)."""
-        current = (self.by_id[task.sprint_id].key
-                   if task is not None and task.sprint_id in self.by_id else None)
+        if task is not None and task.sprint_id is not None \
+                and task.sprint_id not in self.by_id:
+            # Joined a sprint created after ``lock`` (it is not FOR SHARE
+            # here): leave the task where it is rather than guess.
+            self.plan.forget(pubid)
+            return db.session.get(Sprint, task.sprint_id)
+        current = self.by_id[task.sprint_id].key if task is not None and \
+            task.sprint_id is not None else None
         has_field = isinstance(row, dict) and "sprint" in row
         key = self.plan.task_target(pubid, has_field=has_field,
                                     wanted=row.get("sprint") if has_field else None,
@@ -5385,8 +5402,10 @@ class _PgImportSprints:
     def epic_memberships(self, doc) -> None:
         """Each epic row's ``sprints`` (unknown -> backlog), added, never
         removed. No history row: nothing is left."""
-        rows = [e for e in (doc or {}).get("epics") or ()
-                if isinstance(e, dict) and e.get("key") and e.get("sprints")]
+        # Last row per key wins, as for the epic's fields (and on DynamoDB).
+        last = {e["key"]: e for e in (doc or {}).get("epics") or ()
+                if isinstance(e, dict) and e.get("key")}
+        rows = [e for e in last.values() if e.get("sprints")]
         if not rows:
             return
         db.session.flush()
@@ -5398,13 +5417,16 @@ class _PgImportSprints:
             epic = epics.get(r["key"])
             if epic is None:
                 continue
-            for k in self.plan.epic_targets(r["sprints"]):
+            for k in self.plan.epic_targets(r["key"], r["sprints"]):
                 sprint = self.by_key.get(k)
                 if sprint is None:
                     continue
-                db.session.execute(
+                added = db.session.execute(
                     pg_insert(EpicSprint).values(epic_id=epic.id, sprint_id=sprint.id,
-                                                 joined_at=now).on_conflict_do_nothing())
+                                                 joined_at=now).on_conflict_do_nothing()
+                    .returning(EpicSprint.epic_id)).scalar_one_or_none()
+                if added is not None and k == SP.BACKLOG_KEY:
+                    self.plan.epic_backlog_added(r["key"])
 
 
 class _RenderTask:

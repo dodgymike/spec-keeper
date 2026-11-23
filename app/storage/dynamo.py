@@ -266,6 +266,9 @@ _COUNTER_CREATE_ATTEMPTS = 4
 # f59957e9: an import's new items go in guarded transactions; one action is
 # left for the META guard (100-action cap) and the bytes stay under the 4 MB cap.
 _IMPORT_TXN_ITEMS = 99
+#: SPRINT-15: epic sprint pointers per import transaction (under the 100 cap
+#: with the epic's own action and the META guard).
+_EPIC_POINTERS_PER_TXN = 90
 _IMPORT_TXN_BYTES = 3_500_000
 _IMPORT_CHUNK_ATTEMPTS = 4
 #: The close of a running time entry (``_te_close_action``). ``_cannot_create``
@@ -9413,7 +9416,7 @@ class DynamoBackend:
         self._require_not_deleting(slug)  # f59957e9: before any write
         epic_writes = self._import_epic_updates(  # CLIENT-4
             slug, epic_writes, set(existing_epics), ("title", "section", "position"))
-        self._import_put_new([*epic_writes, *task_writes])
+        self._import_put_new([*epic_writes, *task_writes], plan=plan)
         moved = self._import_put_updates(task_updates)
         updated_tasks -= moved
         unchanged_tasks += moved
@@ -9471,7 +9474,7 @@ class DynamoBackend:
         self._apply_task_gsi(item)
         return item
 
-    def _import_put_new(self, items: list) -> None:
+    def _import_put_new(self, items: list, plan=None) -> None:
         """f59957e9 (data-reviewer F3): write an import's new epics and tasks as
         TransactWriteItems chunks (at most 99 Puts, about 3.5 MB), not
         BatchWriteItem, so each chunk carries the META guard and an import
@@ -9486,22 +9489,53 @@ class DynamoBackend:
         # never leaves a task with a sprint key but no pointer (L7).
         groups = [g if isinstance(g, list) else [g] for g in items]
         groups = list({(g[0]["PK"], g[0]["SK"]): g for g in groups}.values())
+        # Reliability P1-2: a chunk that puts tasks INTO sprints also checks
+        # each such sprint still has the state the import decided on (one
+        # ConditionCheck per sprint per chunk, counted in the chunk's size).
         chunk: list = []
+        joined: dict = {}
         size = 0
+
+        def flush():
+            checks = [self._import_sprint_check(it["PK"], it["project_public_id"],
+                                                plan.sprint(key))
+                      for key, it in sorted(joined.items())] if plan is not None else []
+            self._send_import_chunk(chunk + checks, checked=len(checks))
+
         for group in groups:
             puts = [{"Put": {"TableName": self.table_name,
                              "Item": _serialize_for_txn(item)}} for item in group]
             n = sum(len(json.dumps(p["Put"]["Item"], default=str)) for p in puts)
-            if chunk and (len(chunk) + len(puts) > _IMPORT_TXN_ITEMS
-                          or size + n > _IMPORT_TXN_BYTES):
-                self._send_import_chunk(chunk)
-                chunk, size = [], 0
+            new_joins = {it["sprint_key"]: it for it in group
+                         if it.get("type") == "sprint_item" and it.get("entity_type") == "task"
+                         and it["sprint_key"] not in joined}
+            if chunk and (len(chunk) + len(joined) + len(puts) + len(new_joins)
+                          > _IMPORT_TXN_ITEMS or size + n > _IMPORT_TXN_BYTES):
+                flush()
+                chunk, joined, size = [], {}, 0
+                new_joins = {it["sprint_key"]: it for it in group
+                             if it.get("type") == "sprint_item"
+                             and it.get("entity_type") == "task"}
             chunk.extend(puts)
+            joined.update(new_joins)
             size += n
         if chunk:
-            self._send_import_chunk(chunk)
+            flush()
 
-    def _send_import_chunk(self, chunk: list) -> None:
+    def _import_sprint_check(self, pk: str, pid: str, sprint) -> dict:
+        """ConditionCheck: the sprint an import puts a task in still has the
+        state (and incarnation) the import decided on."""
+        return {"ConditionCheck": {
+            "TableName": self.table_name,
+            "Key": {"PK": _ser.serialize(pk), "SK": _ser.serialize(K.sprint_sk(sprint.key))},
+            "ConditionExpression": "#st = :st AND #pub = :pub AND #pid = :pid",
+            "ExpressionAttributeNames": {"#st": "state", "#pub": "public_id",
+                                         "#pid": "project_public_id"},
+            "ExpressionAttributeValues": {":st": _ser.serialize(sprint.state),
+                                          ":pub": _ser.serialize(sprint.public_id),
+                                          ":pid": _ser.serialize(pid)}}}
+
+    def _send_import_chunk(self, chunk: list, checked: int = 0) -> None:
         """One import chunk. Its Puts are unconditional, so a cancellation is
         never a lost condition: throttling or a conflict on an item in another
         transaction. Resent with backoff (bounded), then the retry-safe 503,
@@ -9512,6 +9546,14 @@ class DynamoBackend:
                 self._send_txn(chunk)
                 return
             except Conflict as exc:
+                codes = self._txn_codes(exc)
+                if checked and _CCF in codes[len(chunk) - checked:len(chunk)]:
+                    # A sprint changed state under the import: its decision is
+                    # stale, so stop; a re-send decides again (what committed
+                    # reads back unchanged).
+                    raise BackendUnavailable(
+                        "A sprint changed while this import ran; repeat it "
+                        "(what was written is kept).") from exc
                 if attempt + 1 >= _IMPORT_CHUNK_ATTEMPTS:
                     raise BackendUnavailable(
                         "Import was interrupted by backend contention; repeat it "
@@ -9538,10 +9580,14 @@ class DynamoBackend:
                 if isinstance(item, tuple):
                     # SPRINT-15: a sprint move rides the same write: ONE
                     # transaction [the guarded task Put, pointer Put, old pointer
-                    # Delete, history Put]. A lost guard re-reads, as below.
-                    item, extra = item
+                    # Delete, history Put, the target sprint's state check]. A
+                    # lost guard re-reads, as below; a lost sprint check also
+                    # re-reads the sprint first.
+                    item, extra, refresh = item
                     if self._import_put_moved(read, item, extra):
                         break
+                    if refresh is not None:
+                        refresh()
                     read = self._get(read["PK"], read["SK"], consistent=True)
                     if read is None:
                         became_unchanged += 1
@@ -9653,6 +9699,7 @@ class DynamoBackend:
             return item
         at = SM.move_time(now, _dt(read.get("sprint_entered_at")) if old else None)
         acts = []
+        target = None
         if key is not None:
             target = plan.sprint(key)
             acts.append(self._sprint_pointer_put(slug, pid, key, SM.ENTITY_TASK,
@@ -9663,30 +9710,54 @@ class DynamoBackend:
             for a in ("sprint_key", "sprint_pubid", "sprint_entered_at"):
                 item.pop(a, None)
         acts += self._sprint_leave_actions(slug, pid, read, key, SM.left_reason_for(key), at)
-        return item, acts
+        if target is None:
+            return item, acts, None
+
+        def refresh():
+            # Reliability P1-2: the sprint's state is re-read, so the rebuild
+            # decides placement on it.
+            try:
+                plan.sprints[key] = self._sprint_dto(self._sprint_item(slug, pid, key))
+            except NotFound:   # pragma: no cover - sprints are never deleted
+                plan.sprints.pop(key, None)
+        # LAST, so the task's guard stays index 0.
+        return item, [*acts, self._import_sprint_check(K.pk(slug), pid, target)], refresh
 
     def _import_epic_sprints(self, slug: str, pid: str, plan, rows: dict,
-                             new_items: list, existing: dict, now: datetime) -> list:
+                             new_items: list, now: datetime):
         """SPRINT-15: epic memberships from the document's epic rows (unknown
-        sprints -> backlog), added, never removed. A NEW epic gets them on its
-        item, its pointers in its group (returned, replacing ``new_items``);
-        an EXISTING epic gets ONE transaction each [ADD to ``sprint_keys``
-        guarded on the epic's public_id, the pointer Puts]."""
-        targets = {k: plan.epic_targets(r["sprints"]) for k, r in rows.items()
+        sprints -> backlog), added, never removed. Returns ``(groups, targets)``:
+        a NEW epic's item carries at most ``_EPIC_POINTERS_PER_TXN`` of them,
+        its pointers in its own group (one transaction, so never drift); every
+        remaining membership, and every EXISTING epic's, is then added by
+        ``_import_add_epic_sprints`` after the puts (security P2-1, reliability
+        P1-1, data F1: no transaction over the 100-action cap)."""
+        targets = {k: plan.epic_targets(k, r["sprints"]) for k, r in rows.items()
                    if r.get("sprints")}
         out = []
+        n = _EPIC_POINTERS_PER_TXN
         for item in new_items:
             keys = targets.get(item.get("key")) if item.get("type") == "epic" else None
             if not keys:
                 out.append(item)
                 continue
-            item[EPIC_SPRINTS_ATTR] = set(keys)
+            first = keys[:n]
+            item[EPIC_SPRINTS_ATTR] = set(first)
+            if SP.BACKLOG_KEY in first:
+                plan.epic_backlog_added(item["key"])
             out.append([item, *[self._sprint_pointer_item(
-                slug, pid, k, SM.ENTITY_EPIC, item["public_id"], now) for k in keys]])
+                slug, pid, k, SM.ENTITY_EPIC, item["public_id"], now) for k in first]])
+        return out, targets
+
+    def _import_add_epic_sprints(self, slug: str, pid: str, plan, targets: dict,
+                                 now: datetime) -> None:
+        """The epic memberships still missing: per epic, transactions of
+        [ADD at most ``_EPIC_POINTERS_PER_TXN`` keys to ``sprint_keys``,
+        guarded on the epic's public_id, their pointer Puts], until none is
+        missing. Bounded on lost races; idempotent on a re-run."""
         for ekey, keys in sorted(targets.items()):
-            if ekey not in existing:
-                continue
-            for attempt in range(self._SPRINT_ATTEMPTS):
+            fails = 0   # lost races only: a committed chunk resets nothing
+            while True:
                 epic = self._get(K.pk(slug), K.epic_sk(ekey), consistent=True)
                 if not epic or epic.get("type") != "epic" \
                         or not SC.is_trackable(epic.get("public_id")):
@@ -9694,6 +9765,9 @@ class DynamoBackend:
                 missing = sorted(set(keys) - set(epic.get(EPIC_SPRINTS_ATTR) or ()))
                 if not missing:
                     break
+                # Security P2-1: at most _EPIC_POINTERS_PER_TXN per transaction
+                # (the loop re-reads and sends the rest).
+                missing = missing[:_EPIC_POINTERS_PER_TXN]
                 acts = [{"Update": {
                     "TableName": self.table_name,
                     "Key": {"PK": _ser.serialize(K.pk(slug)),
@@ -9710,17 +9784,19 @@ class DynamoBackend:
                                                epic["public_id"], now) for k in missing]]
                 try:
                     self._transact_raw(acts)
-                    break
+                    if SP.BACKLOG_KEY in missing:
+                        plan.epic_backlog_added(ekey)
+                    continue   # re-read: the rest, if any, goes next
                 except Conflict as exc:
                     codes = self._txn_codes(exc)
                     if not (codes[:1] == [_CCF] or self._transient(codes)):
                         raise BackendUnavailable("Import of epic sprints was rejected; "
                                                  "repeat the import.") from exc
-                    if attempt + 1 >= self._SPRINT_ATTEMPTS:
+                    fails += 1
+                    if fails >= self._SPRINT_ATTEMPTS:
                         raise BackendUnavailable("Import of epic sprints kept meeting "
                                                  "concurrent writes; repeat the import.") from exc
-                    _txn_backoff(attempt)
-        return out
+                    _txn_backoff(fails - 1)
 
     @staticmethod
     def _task_item_unchanged(existing: dict, pt) -> bool:
@@ -10281,7 +10357,7 @@ class DynamoBackend:
             } for t in tasks],
         }
 
-    def import_doc(self, slug: str, doc: dict) -> dict:
+    def import_doc(self, slug: str, doc: dict, *, allowed_settings=None) -> dict:
         """Idempotent full-fidelity JSON import (PORT-8): upsert each task by its
         stable ``public_id`` (create-with-public_id or update-existing) so KEYLESS
         tasks round-trip losslessly and re-import is a genuine no-op.
@@ -10295,7 +10371,7 @@ class DynamoBackend:
 
         self._project_item(slug)
         # SPRINT-15: settings, milestones, sprints (``sprint_port`` steps 1-3).
-        prepared = SPP.prepare(self, slug, doc)
+        prepared = SPP.prepare(self, slug, doc, allowed_settings)
         plan = prepared.plan
         pid = self._milestone_meta_pid(slug)
         epic_rows: dict = {}
@@ -10471,10 +10547,13 @@ class DynamoBackend:
         epic_writes = self._import_epic_updates(  # CLIENT-4
             slug, epic_writes, set(existing_epics),
             ("title", "description", "section", "position"))
+        epic_targets = {}
         if not plan.noop:
-            epic_writes = self._import_epic_sprints(slug, pid, plan, epic_rows, epic_writes,
-                                                    existing_epics, now_dt)
-        self._import_put_new([*epic_writes, *task_writes])
+            epic_writes, epic_targets = self._import_epic_sprints(
+                slug, pid, plan, epic_rows, epic_writes, now_dt)
+        self._import_put_new([*epic_writes, *task_writes], plan=plan)
+        if epic_targets:
+            self._import_add_epic_sprints(slug, pid, plan, epic_targets, now_dt)
         moved = self._import_put_updates(task_updates)
         updated_tasks -= moved
         unchanged_tasks += moved

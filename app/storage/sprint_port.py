@@ -179,6 +179,9 @@ class Plan:
     policy_on: bool = False
     causes: dict = field(default_factory=dict)
     unknown_epics: int = 0
+    epic_unknown: dict = field(default_factory=dict)
+
+    targets: set = field(default_factory=set)
 
     @property
     def noop(self) -> bool:
@@ -210,17 +213,24 @@ class Plan:
         """The task was not written after all (deleted, or became unchanged)."""
         self.causes.pop(pubid, None)
 
-    def epic_targets(self, wanted) -> list:
-        """The sprint keys an epic row asks for, unknown ones as ``backlog``
-        (counted), de-duplicated, sorted."""
+    def epic_targets(self, epic_key: str, wanted) -> list:
+        """The sprint keys an epic row asks for, unknown ones as ``backlog``,
+        de-duplicated, sorted. Whether an unknown one was asked for is kept per
+        epic: it is COUNTED only when the backlog membership is actually added
+        (``epic_backlog_added``), so a re-import counts nothing."""
         out = set()
+        self.epic_unknown.pop(epic_key, None)
         for k in wanted or ():
             if isinstance(k, str) and k in self.sprints:
                 out.add(k)
             else:
                 out.add(SP.BACKLOG_KEY)
-                self.unknown_epics += 1
+                self.epic_unknown[epic_key] = True
         return sorted(out)
+
+    def epic_backlog_added(self, epic_key: str) -> None:
+        if self.epic_unknown.pop(epic_key, False):
+            self.unknown_epics += 1
 
     def counts(self) -> dict:
         causes = list(self.causes.values())
@@ -240,15 +250,25 @@ class Prepared:
     failed: list
 
 
-def prepare(be, slug: str, doc: dict) -> Prepared:
+def settings_moved() -> Conflict:
+    return Conflict("The project's sprint settings changed while this import was "
+                    "checked; nothing was written. Re-send it.")
+
+
+def prepare(be, slug: str, doc: dict, allowed_settings=None) -> Prepared:
     """Steps 1-3 of the module docstring (each its own write) and the
     ``Plan`` for steps 4-5. ``be._import_sprint(slug, clean)`` is the
-    adapter's raw sprint create."""
+    adapter's raw sprint create. ``allowed_settings`` (the HTTP import: the
+    settings the caller may change, decided on an earlier read) refuses a
+    change set that grew since then with ``settings_moved`` (409), before any
+    write; ``None`` (an operator script) allows every setting."""
     from ..sprint_policy import OFF, effective_policy
 
     doc = doc or {}
     project = be.get_project(slug)
     patch = settings_patch(project, doc.get("project"))
+    if allowed_settings is not None and not set(patch) <= set(allowed_settings):
+        raise settings_moved()
     if patch:
         project = be.update_project(slug, patch, client_change_allowed=False)
     policy_on = effective_policy(project) != OFF
@@ -305,7 +325,16 @@ def prepare(be, slug: str, doc: dict) -> Prepared:
     if policy_on or _refs_sprints(doc):
         b = be.ensure_backlog_sprint(slug)
         sprints[b.key] = b
-    return Prepared(Plan(sprints=sprints, policy_on=policy_on), counts, failed)
+    # The sprints this import may JOIN: those its rows name, and the backlog.
+    wanted = {t.get("sprint") for t in doc.get("tasks") or () if isinstance(t, dict)}
+    for e in doc.get("epics") or ():
+        if isinstance(e, dict):
+            wanted.update(k for k in e.get("sprints") or () if isinstance(k, str))
+    targets = {k for k in wanted if k in sprints}
+    if SP.BACKLOG_KEY in sprints:
+        targets.add(SP.BACKLOG_KEY)
+    return Prepared(Plan(sprints=sprints, policy_on=policy_on, targets=targets),
+                    counts, failed)
 
 
 def prepare_spec(be, slug: str) -> Prepared:
