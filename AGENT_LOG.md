@@ -13599,3 +13599,143 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
 - **Infra the deploy needs** (unchanged, aws-infra / deploy-coordinator, in order): deploy code (switch off) ->
   `terraform apply -target='aws_cognito_user_group.agents'` -> `scripts/backfill_agents.py` dry run then `--apply` ->
   the three-part gate in `infra/README.md` -> `auth_require_agent_group = true` reviewed apply. Terraform NOT applied.
+
+## 2026-11-23 — aws-infra (`infra/client-alarms-v2`, commit 1 of 3): client_confined alarm before `spec-clients` (aece19bb)
+
+**Why v2.** This redoes `infra/client-alarms@23199f7`, which is left unrewritten as the gated record. The reviewer
+asked for one commit per task (P1) and for audit-refused to move to its own task (P2). This branch is three commits:
+aece19bb (this one), ae2e0b02 and ccc4bf34.
+
+**Gates on 23199f7, recorded verbatim:**
+- security: APPROVE (no P0/P1). P2: JSON-pattern forgery untested for raw {...} on WARNING+ text lines; README says
+  pages but email-only; rate audit Put refused unalarmed. P3: client-triggerable confined noise; throttle before log;
+  clients group creatable by untargeted apply; 4/5 emitters not on main.
+- reviewer: CHANGES-REQUESTED on infra/client-alarms@23199f7. P1 two tasks in one commit. P2 audit_refused out of
+  scope. P3 README list-users-in-group missing --user-pool-id; stale logging claim; embedded-JSON forgery case;
+  re-verify on portal merge. Patterns, anchoring, disjointness, validate/fmt, no account id, reaper untouched: OK.
+
+**Change.** New `infra/terraform/client_alarms.tf` with the `confined` entry only: one anchored-regex filter on the
+`client_confined endpoint=` WARNING line (app/helpers.py `_confine_client`), metric `ClientConfined`, and one alarm
+(Sum >= 1 in 300 s, `notBreaching`, cost-alerts topic, about $0.10/month). It is built from two locals maps (alarms and
+filters) so that the next commits add entries. The logging note now says the root logger is at `LOG_LEVEL`
+(default INFO) with the runtime handler kept (reviewer P3). The P3-1 runbook note covers client-triggered hits and
+`endpoint=None`.
+
+**Consumer surface.** `infra/README.md`, the existing "Plan / apply (deploy-coordinator only)" section, gets a new
+sub-section "Client group rollout and the client alarms" beside "Agent marker rollout". It holds the apply order, the
+pre-check command (now with `--user-pool-id "$COGNITO_USER_POOL_ID"`; `ResourceNotFoundException` = absent = pass) and
+the confined runbook line. The existing comment on `aws_cognito_user_group.clients` in `cognito.tf` gains the pre-check.
+
+**Follow-ups filed (spec-keeper token):** `290b5215` (lock_alarms.tf: its JSON field pattern is forgeable by a
+lock_event object at the end of a WARNING text line; reproduced with test-metric-filter), `c908bf2d` (security P3-2:
+throttle runs before the client_confined log line), `18286afe` (security P3-3: gate the clients group behind a
+variable), `ccc4bf34` (audit-refused alarms, client and rate; commit 3).
+
+## 2026-11-23 — aws-infra (`infra/client-alarms-v2`, commit 2 of 3): client_event alarms (ae2e0b02)
+
+**Change.** `infra/terraform/client_alarms.tf` gains:
+- Five anchored-regex filters on the API log group: `unscoped_read`, `storage_denied` and `scope_unused` feed metric
+  `ClientScopeRefusals`, `billing_inputs` feeds `ClientBillingDenied`, and `history_unknown` feeds
+  `ClientHistoryUnknown`.
+- Alarms `billing_denied` and `history_unknown`.
+- A metric-math alarm `client_scope_bypass` = `FILL(refusals,0) - FILL(billing,0)`.
+
+CloudWatch regex rejects `"`, `(...)` groups and lookahead (an `InvalidParameterException` from test-metric-filter).
+So `.` stands in for each quote, alternation became several filters on one metric, and the billing exclusion is
+metric math. That keeps bypass and billing disjoint, which the reviewer gate approved. `get-metric-data` (read-only)
+accepted the expression. Log formats were read from `agent/portal-3-billing@81e8a7b`.
+
+**Security P2-1 (forgery), measured, not argued.** `aws logs test-metric-filter`, read-only, 2026-11-23. The 23199f7
+JSON field patterns (`{ $.client_event = ... }`) DID match a raw client_event object at the END of a WARNING/ERROR text
+line: the dynamo `acquire_lock ... resource=` line with an object tail, and a Flask `Exception on ...` line that ends
+in one. A mid-line object did not match. So every client pattern is now a regex anchored at `^` to
+`[LEVEL]\t<ts>\t<request-id>\t` plus the message's opening characters. The test set matched every genuine line and no
+forgery. The forgeries were: those end-of-line objects, the same objects mid-line, a `jira_sync` WARNING line ending
+in an object (reviewer P3), the phrase at INFO, in a traceback, in another field, and mid-line. The same hole in
+`lock_alarms.tf` was reproduced and filed as `290b5215`.
+
+**Consumer surface.** The `infra/README.md` sub-section "Client group rollout and the client alarms" (added in commit 1)
+gains one runbook line per new alarm, the `client_scope_bypass` apply target, a note that these three alarms watch
+lines nothing on `main` emits until PORTAL-2/3 merges (security P3-4), and the step to re-run test-metric-filter when
+`agent/portal-3-billing` merges (reviewer P3).
+
+## 2026-11-23 — aws-infra (`infra/client-alarms-v2`, commit 3 of 3): audit Put refused alarm, client and rate (ccc4bf34)
+
+**Change.** `infra/terraform/client_alarms.tf` gains two anchored-regex filters, `client_audit_refused` and
+`rate_audit_refused`, on the ERROR lines `client audit Put refused` and `rate audit Put refused` from
+app/storage/dynamo.py (portal-settings write at line 1617 and rate write at line 7739, both at `81e8a7b`; the rate
+line is already on `main`). Both feed one metric, `AuditPutRefused`, behind one alarm, `audit_refused`. Moved out of
+ae2e0b02 into its own task (reviewer P2) and widened to the rate line (security P2-3). Wording (security P2-2): "highest
+priority, email only, shared cost-alerts inbox"; there is no pager.
+test-metric-filter: each pattern matches its own genuine line only, never the other line, the WARNING form, a
+traceback, or the phrase mid-line.
+
+**Consumer surface.** The `infra/README.md` sub-section "Client group rollout and the client alarms" gains the
+audit-refused runbook line.
+
+**Read-only plan of the branch tip** (commits 1 to 3; `-lock=false -detailed-exitcode`, against a zip whose SHA-256
+equals the deployed `CodeSha256`): exit 2, `15 to add, 2 to change, 0 to destroy`.
+- New (13):
+  - `aws_cloudwatch_log_metric_filter.client_alarms` (8 filters): `confined`, `unscoped_read`, `storage_denied`,
+    `scope_unused`, `billing_inputs`, `history_unknown`, `client_audit_refused`, `rate_audit_refused`.
+  - `aws_cloudwatch_metric_alarm.client_alarms` (4 alarms): `confined`, `billing_denied`, `history_unknown`,
+    `audit_refused`.
+  - `aws_cloudwatch_metric_alarm.client_scope_bypass`.
+- Known excluded (4), all untouched:
+  - `aws_cognito_user_group.agents` + create;
+  - `aws_cognito_user_group.clients` + create (apply it only after the alarms and the pre-check);
+  - `aws_lambda_function.app` (the cosmetic `filename` path only);
+  - `aws_scheduler_schedule.reaper` `DISABLED -> ENABLED` (open decision).
+
+**Cost.** About $0.60/month: 4 single-metric alarms plus one 2-metric math alarm, at about $0.10 per alarm metric.
+Filters are free.
+
+**Credential deviation (previously authorised, see 2026-08-15):** there is no `spec-server-infra` profile on this
+box. Ambient default credentials were checked against `$AWS_ACCOUNT_ID` in `.env` and used read-only:
+`plan -lock=false`, `test-metric-filter`, `get-metric-data`, `get-function`.
+
+**Gates for v2:** reviewer and security re-verification PENDING (run by the orchestrator).
+
+**Gates for v2 (re-verified at `6dd31ff`):**
+- security (re-verify, v2 @ 6dd31ff): APPROVE. P2-1 fixed: every pattern is a ^-anchored regex on the runtime prefix plus the message start, and caller text never starts a message. The confirmed forgeries no longer match. Scope-bypass math: billing is a subset of refusals, so the result is always >=0 and each event is counted once. P2-2 (email only) and P2-3 (rate audit) are fixed. No leaks. P3: split the billing filter so the subset holds by construction; guard against a switch to JSON log format.
+- reviewer (re-verify, v2 @ 6dd31ff): APPROVE. P1: one commit per task (6eaf56a aece19bb, d9d919f ae2e0b02, 6dd31ff ccc4bf34). P2: audit-refused moved to ccc4bf34. P3s fixed. Regexes checked against every emitter. Bypass/billing disjointness holds. fmt/validate OK on each commit, no account id, reaper untouched. Non-blocking P3s: possible publish skew in the subtraction; the billing pattern is broader than the refusal events; the 'client-client-audit-refused' filter name.
+## 2026-11-23 — feature-runner (SPRINT migration-path lane): SPRINT-11 claim-next sprint filter (task f272cf13-1291-407d-8ab1-0ccdd52aec07)
+
+- **Branch** `agent/sprint-11-claim-filter-f272cf13`, worktree `/mnt/sdb4/claude-tmp/worktrees/sprint-11`, stacked on
+  SPRINT-10 (`2ccb42e`). Commits: `bfb8dfc` (merge of `main` @ `d79823a`; one AGENTS_API.md conflict resolved by keeping
+  this stack's `spec-clients` row and adding main's `spec-agents` row), `8d774c8` (feature), `4112a7d` (gate fixes).
+  Then merge of `main` @ `83fac0b` (infra alarms + AGENT_LOG only, no test reads those files, no overlap).
+  Merged, never rebased. Code only: nothing merged to `main`, nothing deployed, no project policy switched.
+- **Reserved:** namespace `migration`, value **22** -> `t22claimsprint` (chains on the single head `r20epicsprints`).
+- **Surface.** `POST .../tasks/claim-next` body `sprint` (the `?sprint=` vocabulary: key/public_id/`backlog`, `active`,
+  `none`; 204 when nothing matches or no sprint is active, 404 unknown, 422 malformed). Project setting
+  `claim_prefers_active_sprint` (default false; `ProjectOut`, `ProjectPatch` admin, change-feed snapshot): with no
+  `sprint`, try the active (or closing) sprint, then the unfiltered claim. Column `projects.claim_prefers_active_sprint`
+  boolean NOT NULL DEFAULT false; DynamoDB META attribute (absent = false). Shared decision table
+  `app/storage/sprint_membership.claim_attempts`; Postgres WHERE under SKIP LOCKED; DynamoDB GSI1 FilterExpression plus
+  a ConditionExpression conjunct (`#sprk`), plus a strong-re-read pre-check `_sprint_matches`.
+- **Implementer / test-engineer / documentation roles done by this feature-runner** (every gate ran as its own agent).
+- **Gates, round 1 on `8d774c8`: all six APPROVE** — reviewer, security, data-reviewer, reliability-reviewer,
+  performance-reviewer (measured: default-off path byte-identical, DynamoDB 30 RCU / Postgres 13 statements; preference
+  miss ~2x todo-partition RCU), architecture-reviewer (P2-1 duplicated attempt policy). P2/P3s applied in `4112a7d`.
+- **Gates, round 2 (re-verification of `4112a7d`): all six APPROVE `4112a7d`** — reviewer, security, data-reviewer,
+  reliability-reviewer (mutation check: removing the sprint conjunct fails exactly
+  `test_dynamo_claim_condition_carries_the_sprint`), performance-reviewer, architecture-reviewer.
+- **Tests.** `tests/test_claim_sprint.py` (new; threaded no-collision tests for filtered and preferred claims, same-key
+  racers, claims racing sprint moves; closing/closed sprint; the DynamoDB conjunct on a private backend instance).
+  Narrow on `4112a7d`: 144 passed, 4 skipped (both backends). **Full suite on `4112a7d`** (own Postgres :55941, own
+  DynamoDB Local `-inMemory -sharedDb` :8941, `TEST_BACKENDS=postgres,dynamodb`): **7384 passed, 419 skipped, 0 failed**
+  (58:10). Migration verified on postgres:16: upgrade head -> downgrade r20epicsprints -> upgrade head.
+- **Consumer surface.** `AGENTS_API.md` -> pre-existing section "Claim exactly one task (collision-proof)": new bullets
+  "**`sprint` (SPRINT-11)** filters exactly like `epic`, ..." and "**Project preference `claim_prefers_active_sprint`**
+  ...", and the Ordering bullet gained "(with the preference on, within each attempt)". Pre-existing section "Projects
+  and epics — no version, `If-Match` ignored": the sentence "A project PATCH also accepts `claim_prefers_active_sprint`
+  ...". Also `ClaimNextIn.sprint` and `ProjectOut/ProjectPatch.claim_prefers_active_sprint` schema descriptions.
+- **Decision** recorded in DECISIONS.md (2026-11-23 SPRINT-11 entry).
+- **Follow-ups filed (spec-keeper):** `10beeab4-ffa4-4b71-8c2b-15d3b2da0361` (P2, Postgres same-key racer 204 vs DynamoDB
+  replay, pre-existing); `170f2ef4-7b4c-4425-b483-5ebe49cae013` (P2, preference miss reads todo twice);
+  `04028ae5-f7df-4041-9778-fb8398a19ea5` (P2, unfiltered claim reads whole todo partition, pre-existing);
+  `b57009a8-466a-4b06-a091-255069d4d54a` (P3, re-resolve of the active sprint key);
+  `3cd1ac9b-ed96-46cd-ab33-bed2c598c3ae` (P3, t22/u23 migration skip-shape and downgrade);
+  `c964572a-09a3-449b-8f2f-4655093febb2` (P3, claim cost alarm). SPRINT-15 `346e4615` now owns carrying the setting
+  through export/import/copy (note posted).
