@@ -28,7 +28,14 @@ const STEP_HEADINGS: Record<Mode, string> = {
  * would already have unmounted before any post-sign-in UI of its own could
  * paint.
  */
-export function LoginPage() {
+interface LoginPageProps {
+  /** Card title. The client portal (PORTAL-4) passes its own brand. */
+  title?: string;
+  /** One line under the step heading. */
+  subtitle?: string;
+}
+
+export function LoginPage({ title = "Spec Server", subtitle = "Sign in to view the dashboard." }: LoginPageProps = {}) {
   const [mode, setMode] = useState<Mode>("passkey");
   // `remembered` is the email persisted from a prior opt-in sign-in (null when
   // none). When set, the passkey step is shown alone for that address; the
@@ -139,11 +146,11 @@ export function LoginPage() {
   return (
     <div className="login">
       <div className="login__card">
-        <h1 className="login__title">Spec Server</h1>
+        <h1 className="login__title">{title}</h1>
         <h2 className="login__step-heading" tabIndex={-1} ref={headingRef}>
           {STEP_HEADINGS[mode]}
         </h2>
-        <p className="login__subtitle">Sign in to view the dashboard.</p>
+        <p className="login__subtitle">{subtitle}</p>
         {!cognito.webAuthnSupported() ? (
           <p className="login__notice" role="status">
             This browser doesn&apos;t support passkeys. Use email sign-in below.

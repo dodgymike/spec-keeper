@@ -68,3 +68,13 @@ variable "enable_cost_anomaly" {
   type        = bool
   default     = false
 }
+
+# 9e76b046 — require the spec-agents marker for agent-run telemetry writes. Keep
+# false until scripts/backfill_agents.py --apply has run AND the gate in
+# infra/README.md ("Agent marker rollout") passes; access tokens carry the old
+# groups for up to an hour.
+variable "auth_require_agent_group" {
+  description = "Require the spec-agents Cognito group for agent-run telemetry writes (AUTH_REQUIRE_AGENT_GROUP)."
+  type        = bool
+  default     = false
+}

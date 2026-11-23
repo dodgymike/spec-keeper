@@ -12013,6 +12013,55 @@ per-project probe), 5c4f7871-8f96-4768-ad6f-6346e176d88d (P3: UI polish from the
   first bullet lists the fields. (A storage task: no route, so the section says plainly nothing is callable yet.)
 - **Notes posted** on SPRINT-4 (actors from identity, auth, unknown=RAISE, bounded If-Match, paging) and SPRINT-15
   (export/copy omit milestones until then).
+## 2026-11-21 — CCPLUGIN-2: Claude Code hook payload and transcript spike (task 8b2c43f0-8037-47ee-bc53-f799761c6049)
+
+- **Agent:** feature-runner (CCPLUGIN foundations lane). Branch `agent/ccplugin-2-spike-8b2c43f0`. Gated code commit
+  **`d6a0973`**, on `main@56671cf`.
+- **Task:** confirm the hook payloads and the transcript format on the current Claude Code (2.1.329). Commit only
+  synthetic fixtures.
+- **What landed:**
+  - `DECISIONS.md`: a dated entry with a 15-row table of observations, a "Not exercised" list, and the design
+    consequences for CCPLUGIN-3, 8, 9 and 10.
+  - `tests/plugin/fixtures/`: 25 hook stdin payloads, 6 hook sequences (one marked synthetic) and a synthetic
+    session (main, subagent plus meta, fork replay, torn last line), all with their own README.
+  - `tests/plugin/test_fixtures.py`: pins the fixtures to the observed key sets. Its privacy scan is default-deny.
+- **The three unknowns:**
+  - **`agent_id` in subagent hooks: yes.** Subagent hooks carry `agent_id` and `agent_type`; main-context hooks
+    carry neither.
+  - **`SubagentStop` transcript path: yes.** It carries `agent_transcript_path` =
+    `<session>/subagents/agent-<agent_id>.jsonl`. The exception is the compaction `SubagentStop`, which has an empty
+    `agent_type` and a path that does not exist.
+  - **`SessionEnd`:** it fires with `reason: "other"` under `-p`, on a normal exit, on resume, fork and compact, on
+    an argument error, and on SIGTERM and SIGHUP sent after `Stop`. It does **not** fire on SIGKILL. `prompt_id` is
+    optional.
+- **Method:**
+  - eleven headless runs of a stub `--plugin-dir` logger;
+  - a read-only scan of real transcripts that printed counts and key names only.
+  - Nothing real is committed. The spike harness and its evidence live outside the repo.
+- **Implementer role:** feature-runner implemented this itself. test-engineer ran as a gate.
+- **Gates** (spawned concurrently; every CHANGES-REQUESTED was re-verified by the same gate, ending on `d6a0973`):
+  - **reviewer:** CHANGES-REQUESTED on `2923025`. The biggest finding: stderr is merged into `tool_response.stdout`.
+    My logger had checked the whole object, so the row was wrong. The other findings were a task-notification
+    `prompt_id` subtlety, an optional `SessionEnd.prompt_id`, and n=1 markers. CHANGES-REQUESTED again on `8314f88`:
+    the flush-race row, the signal timing, and `Stop` not being terminal. **APPROVE on `07b6dcf` and on `d6a0973`.**
+  - **security:** CHANGES-REQUESTED on `2923025`, because the leak test could not catch a real transcript. It is now
+    default-deny, with exact allowlists for placeholders, keys, paths, ids, hook names and notification tags.
+    **APPROVE on `8314f88`, `07b6dcf` and `d6a0973`**, with P2s filed as follow-ups. No fixture leaks private data;
+    every value was audited, printing counts only, and `redaction_guard` was CLEAN.
+  - **reliability-reviewer** (the task's extra gate): CHANGES-REQUESTED on `2923025` with findings F1–F10. A second
+    spike resolved them: `PostToolUseFailure`, hook concurrency, a timed-out hook being killed, `setsid` survival,
+    SIGTERM/SIGHUP behaviour, and fork rows keeping their timestamps. It requested changes again (R1–R3) on
+    `8314f88`. **APPROVE on `07b6dcf` and on `d6a0973`.**
+  - **test-engineer:** APPROVE on `2923025` with an edit (id-hygiene tests, folded in). CHANGES-REQUESTED on
+    `07b6dcf`, because several allowlist patterns admitted free text. **APPROVE on `d6a0973`.**
+- **Tests:** `tests/plugin`: **187 passed** in `spec-keeper-test-git:latest`. It needs no database. The suite is
+  test- and doc-only; the full suite runs once on the lane's final commit.
+- **Consumer surface:**
+  - `tests/plugin/fixtures/README.md` is new and is the fixtures' consumer surface.
+  - The DECISIONS entry is the spike's acceptance artefact.
+  - This task adds no route, field, flag or env var.
+- **Follow-ups filed:** listed in the task's completion note: a repo-wide privacy guard, a spike for the
+  unexercised cases, and a torn-line digit cap.
 ## 2026-11-21 — feature-runner: BOARDUI-9 client override editor and `?client=` board filter (c3e06650)
 
 - **Task:** BOARDUI-9 (`c3e06650-1f04-4ebc-9013-6dcf8972fb6d`): a billing holder sets, changes or clears `client_id`
@@ -12098,6 +12147,70 @@ per-project probe), 5c4f7871-8f96-4768-ad6f-6346e176d88d (P3: UI polish from the
   client principal can read (ACCESS-6).**", the client allow-list list gained "task relations: `direction`, `kind`,
   `task_id` (the OTHER task's `public_id`, never its key) and `created_at` (21c38083) ...", and the relations caveat
   was removed from the paragraph "The redacted serializers have landed ...". Schema docstring on `ClientRelationOut`.
+## 2026-11-21 — CCPLUGIN-4: shared redaction, hashing and blob-encoding library (task 31eda3fc-caa6-429f-8fea-e68325942c89)
+
+- **Agent:** feature-runner (CCPLUGIN foundations lane). Branch `agent/ccplugin-4-redact-31eda3fc`, stacked on
+  CCPLUGIN-3 (`fa6fca2`). Gated code commit **`115c23b`**.
+- **What landed:**
+  - `plugins/spec-keeper/lib/speckeeper/redact.py`: one versioned rule set (`RULESET_VERSION`).
+  - `app/telemetry_redact.py`: the server loads that exact file by path, so there is no copy to drift.
+  - `scripts/build_lambda.sh`: ships that one file into the zip at the same path. A real build was verified: the
+    zip holds both files.
+  - Tests in `tests/plugin/test_redact.py`.
+  - A DECISIONS entry: in body mode the prompt hash covers the redacted text.
+- **Acceptance:** each rule has a positive and a negative test; the fail-closed path (missing file, key or
+  denylist leads to hash only) is tested; the server import is tested in-process and in a fresh interpreter.
+- **Gates:**
+  - **reviewer:** CHANGES-REQUESTED on `fbaa9a3`.
+    - P1: a secret containing a denylisted literal leaked the rest of the secret.
+    - P2: a literal could match inside a placeholder; `tokens: 5000` was over-redacted; surrogate handling
+      differed between the hash and the blob.
+    - CHANGES-REQUESTED on `ccf56eb`: my own P2 fix regressed. A letter lookbehind dropped camelCase and compound keys (accessToken, clientSecret, dbpassword), and the digit exemption let numeric passwords through. **APPROVE on `115c23b`.**
+  - **security** (also the task's extra gate): CHANGES-REQUESTED on `fbaa9a3`.
+    - P0: quadratic ReDoS in `aws-account-id` (8.8 s on 20 KB) and in `jwt`.
+    - P1: the original-text hash next to the redacted body was a brute-force oracle; dashed, spaced and JSON
+      account ids were missed.
+    - P2: various.
+    - **H-P6 encoding signed off.** CHANGES-REQUESTED on `ccf56eb`, for the same credential-assignment regression. **APPROVE on `115c23b`**: leaks closed, still linear, H-P6 still holds. Its P2 (compound keys such as `secret_token` keep digits) is filed as CCPLUGIN-32.
+  - **test-engineer:** CHANGES-REQUESTED on `fbaa9a3`. 41 of 105 mutants survived, and the linear test could not catch the historic regression. Its diff was applied: the linear test is now compared against benign text, plus cap, boundary and Lambda-layout tests. **APPROVE on `ccf56eb`**, with an optional diff that killed 54 of 58 survivors; applied. **APPROVE on `115c23b`**: 105 of 110 mutants killed; the survivors are equivalent or safe-direction.
+- **Tests:** `tests/plugin`: 648 passed (`spec-keeper-test-git`, no DB). A real `scripts/build_lambda.sh` build: the zip contains `app/telemetry_redact.py` and `plugins/spec-keeper/lib/speckeeper/redact.py`.
+- **Consumer surface:**
+  - `plugins/spec-keeper/README.md`, section "`redact.py` — redaction, hashing and blob encoding (CCPLUGIN-4)",
+    with its rules, limits, `hash_of` and the oracle risk.
+  - `README.md`, the existing section "What's included": the plugin bullet now names `redact.py`.
+  - `scripts/README-lambda.md`, the existing section "Pieces": the `build_lambda.sh` bullet now names the shipped
+    file.
+
+## 2026-11-21 — CCPLUGIN-5: plugin skeleton, marketplace, config discovery, SessionStart export (task 63f661f7-9386-411f-ab7f-c99da58a1d48)
+
+- **Agent:** feature-runner (CCPLUGIN foundations lane). Branch `agent/ccplugin-5-skeleton-63f661f7`, stacked on
+  CCPLUGIN-4. Gated code commit **`cbcea0f`**: the reworked `4bfabe3`, cherry-picked onto the amended CCPLUGIN-4 with an identical patch-id.
+- **What landed:**
+  - `.claude-plugin/marketplace.json`.
+  - `plugins/spec-keeper/`: manifest, `sh` shim (`python3 -I -B`), `hooks.json`, protocol skill, and the
+    `config`/`hooks`/`fsutil`/`cli` modules.
+  - `scripts/plugin_release.py`.
+  - `tests/plugin/test_hooks_contract.py`: a test per hook rule, H-1 to H-6.
+- **Proven end to end** with a real `claude -p --plugin-dir` (2.1.329) run: Bash printed the session id from
+  `SPECKEEPER_SESSION_ID`.
+  - That run found two defects the unit tests had missed. **The env file does not exist at SessionStart, and
+    each hook gets its own one** (DECISIONS.md entry). The first commit therefore silently never exported.
+  - It also confirmed that `args` in `hooks.json` is honoured.
+- **Gates** on `f602bb6`:
+  - **reviewer:** APPROVE, with 7 P2s folded in (idempotency on the last session-id line, a bounded config walk,
+    test hygiene, README and skill wording, `O_NOFOLLOW`, closed handles).
+  - **security:** APPROVE.
+    - P1 for CCPLUGIN-6/7, recorded on CCPLUGIN-6 and in `config.py`: the repo chooses the API, so tokens must
+      be pinned to user-approved origins.
+    - P2s folded in: fd-based env-file write, capped config read, symlinked shim, data-dir mode.
+  - **reliability-reviewer:** APPROVE, with folded in: a short-write truncate-back, one process-wide deadline,
+    and `mkstemp` inside the `try`. F1/F7 (cross-plugin append races) are moot, because the env file is per hook.
+  - **test-engineer:** CHANGES-REQUESTED on `f602bb6`. 9 of 28 mutants survived: the outer main() net, `_silence`, the TTY guard, and the log carrying private data. Its diff was applied. The first instance on `4bfabe3` stalled on its own background job, so a fresh instance was spawned. **APPROVE on `cbcea0f`**: 7 of 10 targeted mutants killed; 2 survivors are equivalent or over-protective; 1, an A-B-A re-fire ordering case, is noted on CCPLUGIN-30.
+  - **Re-verification on `4bfabe3`:** reviewer APPROVE, security APPROVE (CCPLUGIN-6 must not ship without the origin allowlist), reliability-reviewer APPROVE. Their P3s are filed as CCPLUGIN-30 and 31.
+- **Tests:** `tests/plugin` (container) and the full two-backend suite: 4508 passed, 333 skipped, on `4bfabe3` plus the CCPLUGIN-4 fix.
+- **Consumer surface:**
+  - `plugins/spec-keeper/README.md`, section "The plugin skeleton (CCPLUGIN-5)".
+  - `README.md`, the existing section "What's included": the bullet "**Claude Code plugin**".
 ## 2026-11-21 — deep-diver: CC_PLUGIN_DEEPDIVE (Claude Code plugin + per-task agent metrics), epic CCPLUGIN filed
 
 **What.** A design-only deep-dive, `CC_PLUGIN_DEEPDIVE.md`, for a Claude Code plugin that does three things:
@@ -12369,6 +12482,130 @@ recipes.
   - The HTTP surface ships in TELEM-2, and its `AGENTS_API.md` recipe is recorded there.
 - **Verify.** Docs only, no test run. `scripts/worktree_preflight.sh` exits 0 and the redaction guard is CLEAN.
 
+## 2026-11-21 — feature-runner: CCPLUGIN-26 a non-finite or huge number can never crash or poison the transcript parser (d658fae6)
+
+- **Agent:** feature-runner (CCPLUGIN lane, second runner). Branch `agent/ccplugin-26-nonfinite-d658fae6`, stacked on
+  `agent/ccplugin-5-skeleton-63f661f7` (`9f770d6`) with ONE merge of `main` (`5c29bcc`, main@`2ab52bc`; never a rebase).
+  Gated code commit **`046eb4f`**; the final commit adds only this entry (`git diff 046eb4f <final> --stat` is
+  `AGENT_LOG.md` alone).
+- **What landed:** the line decoder refuses `NaN`/`Infinity`/`-Infinity` and overflow literals such as `1e999`
+  (bad line, offset moves on); `_int` returns 0 for a non-finite float and clamps usage counts to
+  `MAX_TOKEN_COUNT` (2^53 - 1); a saved state whose usage counts, counters, version counts or byte-offset maps are
+  not ints in `0..MAX_TOKEN_COUNT` restores fresh. `from_json` keeps `parse_constant` but has no `parse_float` hook:
+  it doubled the decode of a 15 MB state, and validation already rejects inf (shown equivalent by mutation).
+  Narrowed from the gate-round draft `fix3h.py`: its fd-leak and skipped-row hunks are filed as `59fcdd5d`.
+- **Also in this commit, on the coordinator's instruction (the human's licence decision):** `plugins/spec-keeper/LICENSE`
+  (MIT, "Copyright (c) 2026 Mike Davis", no e-mail) and `"license": "MIT"` in `plugin.json`. `claude plugin validate
+  plugins/spec-keeper` passes and no longer reports LICENSE_MISSING.
+- **Gates** (each re-verified every CHANGES-REQUESTED, including the final edit):
+  - **security:** CHANGES-REQUESTED on `5d0304e` (P1: finite 4,300-digit usage values persisted and made the summary
+    unserialisable; 1e300 became a 301-digit int). APPROVE on `1007522` with a P2 (counters/versions unbounded).
+    CHANGES-REQUESTED on `5c3a21a` (P2: the offset-family maps, `behind` being summed, still unbounded).
+    **APPROVE on `046eb4f`** (all 34 saved-state probe positions bounded).
+  - **reviewer:** APPROVE on `5d0304e`, `1007522`, `5c3a21a` and **`046eb4f`**. Noted for the integrator: the licence
+    rides in this commit by instruction, and the branch carries the unmerged CCPLUGIN-2..5 stack.
+  - **test-engineer:** APPROVE on `5d0304e` (8 mutants, 2 equivalent). CHANGES-REQUESTED on `1007522` (cap value,
+    bool and negative survivors); its test diff applied verbatim. APPROVE on `5c3a21a` and **`046eb4f`** (every
+    killable mutant killed; each offset map independently pinned).
+  - **reliability-reviewer:** APPROVE on `5d0304e`, `1007522`, `5c3a21a` and **`046eb4f`** (budget sweep, 40-subagent
+    shared budget, save/restore every call, overflow sweep of 133 and 7,438 saved-state positions: 0 non-fresh;
+    a scan of 7,899 real transcripts found 0 newly rejected lines). Its P2 (any exception from a row handler can
+    stall an offset) is `5ae5a526`; its P3s are `3b6959ef`.
+  - **documentation:** done inline by the runner (README bullets under the existing robustness list), checked by the
+    reviewer gate on every round.
+- **Tests:** `tests/plugin` 785 passed (container). Full two-backend suite on `046eb4f` (own Postgres database + own DynamoDB Local): **4681 passed, 333 skipped, 0 failed** in 2 h 50 min under heavy machine load (the harness exit code was 124 from its own 7000 s timeout wrapper; the pytest summary line is the result). `tests/plugin` on the final commit: 785 passed (container).
+- **Consumer surface:** `plugins/spec-keeper/README.md`, existing section "`transcript.py` — incremental transcript
+  parser (CCPLUGIN-3)", list "Bounded per call": added "A line holding a non-finite number (`NaN`, `Infinity`,
+  `-Infinity`, or an overflow literal such as `1e999`) also counts as a bad line…" and "Each usage count is clamped
+  to `MAX_TOKEN_COUNT` (2^53 - 1)…". Existing section "The plugin skeleton (CCPLUGIN-5)": added the bullet
+  "**Licence.** MIT…" and dropped LICENSE_MISSING from the validator list.
+- **Follow-ups filed (keys not assigned by the server; public ids):** `5ae5a526` (P2), `59fcdd5d` (P3), `3b6959ef` (P3).
+
+## 2026-11-21 — feature-runner: CCPLUGIN-27 stat-only no-op fast path and a hook-relative deadline for the transcript state (ce6f9919)
+
+- **Agent:** feature-runner (CCPLUGIN lane, second runner). Branch `agent/ccplugin-27-fastpath-ce6f9919`, stacked on
+  CCPLUGIN-26. Gated code commit **`3524b85`** (on `d609c67` = CCPLUGIN-26's `046eb4f` + main@`e880c82`); the
+  landed commit carries the identical patch (same stable patch-id) onto the final CCPLUGIN-26 commit `3defdc2`, plus
+  this entry.
+- **What landed:** `transcript.update_state(state_path, main_transcript_path, deadline_at=None)` and
+  `mark_reported(state_path, state)`, the hook entry points. A `<state>.stat` sidecar of `[size, mtime_ns, inode,
+  ctime_ns]` per transcript plus the state file's own makes a no-op call return `None` without restore, parse,
+  summarize or write. The sidecar is armed only by `mark_reported` after the caller spools, only when the parse
+  reached every file's end with no read error, and only if no other call replaced the state. A state that exists
+  but cannot be read raises and is never overwritten. The deadline starts before the restore, or ends
+  `TAIL_RESERVE_SECONDS` before the hook watchdog. Slow-path speed-ups: `_valid_state` 0.55 s to about 0.15 s,
+  `summarize` 0.5-0.9 s to 0.23-0.36 s (golden-tested against the old form).
+- **Measured** on a local snapshot of a real session (3,505 subagent transcripts, 112k messages, 14.8 MB state;
+  private, never copied into the repo): no-op **0.04 s** median against 1.8-2.4 s before (acceptance < 0.5 s);
+  worst whole call after one appended line, including restore, persist and summarize, **1.65 s** at load 12
+  (2.21 s at load 68-73, performance gate) against the 3 s acceptance.
+- **Gates** (each re-verified every CHANGES-REQUESTED, including the final edit):
+  - **reviewer:** APPROVE on `ce05424`; CHANGES-REQUESTED on `b35a1e7` (docs overstated the parse floor under
+    `deadline_at`; stale comments); **APPROVE on `2644cdf`**.
+  - **security:** APPROVE on `ce05424` (P2s: state cap, symlinked subagents dir, sidecar types — fixed; the
+    pre-existing `fsutil.locked` symlink and `subagent_transcripts` items noted on CCPLUGIN-31); APPROVE on `b35a1e7`
+    (accepted fail-closed `_read_state`); **APPROVE on `2644cdf`** (confirmed docs/tests-only delta by AST).
+  - **reliability-reviewer:** CHANGES-REQUESTED on `ce05424` (P1: an OSError counted as "done" cemented a skip; P1:
+    the sidecar was armed before the caller spooled; P2: livelock in persist; P2: a failed state read overwrote the
+    state). APPROVE on `b35a1e7` (4-worker stress and 615 random SIGKILLs: zero loss, zero bad sidecars) with
+    conditions filed as follow-ups; **APPROVE on `2644cdf`**.
+  - **performance-reviewer:** CHANGES-REQUESTED on `ce05424` (thin margin; `_valid_state` and `summarize` cost; a
+    hook-relative deadline). APPROVE on `b35a1e7` (speed-ups measured, output byte-identical); **APPROVE on
+    `2644cdf`**.
+  - **test-engineer:** CHANGES-REQUESTED on `ce05424` (33 of 53 mutants survived); its 37 cases were adapted to
+    `mark_reported` and applied. CHANGES-REQUESTED on `2644cdf` (one vacuous test; ctime masked the other stat fields); its diff applied verbatim. **APPROVE on `3524b85`** (291 tests; every observable mutant killed). Reviewer, security, reliability and performance each confirmed the `2644cdf..3524b85` delta is tests only.
+  - **documentation:** done inline by the runner in the existing `transcript.py` section; checked by the reviewer.
+- **Tests:** `tests/plugin` on the final commit: 904 passed (container). The full two-backend suite runs on this commit after it is made; its result is in the task's completion note.
+- **Consumer surface:** `plugins/spec-keeper/README.md`, existing section "`transcript.py` — incremental transcript
+  parser (CCPLUGIN-3)": the code block gained the hook usage (`update_state` / `mark_reported`), a new bullet
+  "**`update_state(...)`** is what a hook calls (CCPLUGIN-27)…" with its sub-bullets, and the measurement bullet
+  "The `Budget` deadline bounds PARSING only…" was replaced by "**With `update_state` (CCPLUGIN-27)**…".
+- **Follow-ups:** notes on CCPLUGIN-9 (the hook contract: `deadline_at`, mark only after the spool, catch
+  OSError/TimeoutError, spool must keep the newest state per run id), CCPLUGIN-28 (persist under the watchdog at gate
+  load and an oversize-state policy, blocking Stop/SubagentStop wiring) and CCPLUGIN-31 (fsutil lock symlink).
+
+## 2026-11-21 — feature-runner: CCPLUGIN-6 plugin auth with origin pinning, a 0600 token cache and a best-effort credential guard (f443f91c)
+
+- **Agent:** feature-runner (CCPLUGIN lane, second runner). Branch `agent/ccplugin-6-auth-f443f91c`, stacked on
+  CCPLUGIN-27. Moved out of `blocked` by spec-keeper. Gated code commit **`b108783`**; the landed commit carries the identical patch (same stable patch-id) onto the
+  final CCPLUGIN-27 commit, plus this entry. Started from the tested draft
+  `handoff6`; origin pinning, the Cognito-target rule and the hardening below are new.
+- **What landed:** `speckeeper.auth` (credential resolution with `agent_token.py` parity on the env and secret paths,
+  unsigned `USER_PASSWORD_AUTH`, a 0600 cache in the password-database home's `~/.local/state/speckeeper/`, keyed by
+  origin, user and client); `speckeeper.paths` (stdlib-light secret paths); `speckeeper.guard` and its `PreToolUse`
+  registration (deny exits 2 with the reason on the original stderr).
+- **Origin pinning (the carried CCPLUGIN-5 security P1)**, plus what the gates found beyond it:
+  - a token goes only to the built-in deployed origin or one the user added to `~/.config/speckeeper/origins.json`
+    (path from the password database, never `$HOME`); plain http only for a user-added loopback host;
+  - before the password is sent, the Cognito region and app client must be pinned, or come from the default
+    credentials file at the password-database path, or from the same secret as the password. A repo can set the
+    session env, so env values, and a file named by `SPECKEEPER_CREDENTIALS_FILE` (a checkout under `umask 077` is
+    0600: permissions are not provenance), count only when pinned. Security reproduced that bypass on the first
+    commit; it is closed;
+  - the minted token's claims are checked, on every cache hit too, against the region, the pinned issuer or the
+    secret's `pool_id`, the client and `token_use`;
+  - documented as defence in depth, not a boundary: a repo that sets env also sets `PATH`.
+- **Human decision kept:** the guard runs only in opted-in projects (H-P9). Security argued it should run everywhere,
+  because the token cache is global and a hostile repo is the one that has not opted in. That would override H-P9,
+  so it is left for the human (see the report).
+- **Gates** (each re-verified every CHANGES-REQUESTED, including the final edit):
+  - **security** (the task's extra gate): CHANGES-REQUESTED on `e1fc0f0` (P1, reproduced end to end: a repo could
+    plant a 0600 credentials file through `SPECKEEPER_CREDENTIALS_FILE` or `HOME` and steer the password to its own
+    app client; P2s: cache location, cache-hit re-check, password in plain objects, guard scope, PATH and trust-root
+    documentation). **APPROVE on `16f3caf`**; its new P2s are follow-up `e63097ff`. Confirmed the `b108783` delta is
+    tests only.
+  - **reviewer:** APPROVE on `e1fc0f0` with P2s (all applied); **APPROVE on `16f3caf`**; confirmed `b108783`.
+  - **reliability-reviewer:** CHANGES-REQUESTED on `e1fc0f0` (F1: the guard imported auth and the network stack
+    before the opt-in check, +80 ms on every tool call in every project; F2-F9 lower). **APPROVE on `16f3caf`** (the
+    guard now loads 21-24 modules in about 25 ms, against 86 and 74-403 ms); confirmed `b108783`.
+  - **test-engineer:** CHANGES-REQUESTED on `e1fc0f0` (83 of 187 mutants survived) and on `16f3caf` (33 real
+    survivors in the new code); both diffs applied. **APPROVE on `b108783`** (388 passed).
+  - **documentation:** done inline by the runner, checked by the reviewer.
+- **Tests:** `tests/plugin` on the final commit: 1292 passed, 1 skipped (container; the skip is a read-only-directory case that cannot apply as root). The full two-backend suite runs on this commit after it is made; its result is in the task's completion note.
+- **Consumer surface:** `plugins/spec-keeper/README.md`, existing library list under "`lib/speckeeper/` — the
+  library": new subsection "`auth.py` and the credential guard (CCPLUGIN-6)", and the existing Status line.
+  `AGENTS_API.md`, existing section "Authenticating to the deployed server": the paragraph "**From the Claude Code
+  plugin**…" after the `authorized_request` paragraph. `README.md`, existing "What's included" plugin bullet.
 ## 2026-11-21 — feature-runner — TELEM-2: agent-run v1 ingestion endpoint and storage on both backends (98603ad7)
 
 - **Task.** TELEM-2 `98603ad7-ea73-4340-a357-e26f5b39bb06`: build the write half of the agent-run v1 contract
@@ -12485,6 +12722,45 @@ recipes.
     reaper.** …".
   - `README.md`, the pre-existing "## What's included": added the bullet "**Agent-run reaper and model prices**
     (TELEM-3)". The CLI is also listed in the table row "App factory + CLI".
+
+## 2026-11-21 — feature-runner: CCPLUGIN-7 the speckeeper CLI task and lease verbs (104c57ac)
+
+- **Agent:** feature-runner (CCPLUGIN lane, second runner). Branch `agent/ccplugin-7-cli-104c57ac`, stacked on
+  CCPLUGIN-6. Moved out of `blocked` by spec-keeper. Gated code commit **`a4ed4f6`** (reviewer, security and reliability approved it); the landed
+  commit carries that patch plus test-engineer's two added test files, onto the final CCPLUGIN-6 commit and one merge of
+  main. Started from the tested draft
+  `draft7`, which found that `release` and `status` also need `agent`.
+- **What landed:** `speckeeper` claim-next, renew, complete, release, block, note, bind, reserve,
+  `lock acquire|renew|release`, whoami, version (`cli.py`, `api.py`; `gate` is CCPLUGIN-17). It always sends `agent`;
+  free text comes from a regular UTF-8 file or stdin, never the plugin's secret files; one JSON line out, plus a
+  line-anchored `speckeeper-event: <nonce>` on stderr then stdout, and a 0600 intent for the binder. Exit codes 0-7,
+  including 5 for a Cloudflare HTML 403 (task 5582e608) and 7 "check before re-running".
+- **Retry safety (reliability gate):** an `Idempotency-Key` on claim-next and reserve, printed so a re-send can reuse
+  it; `release --if-match`; a re-run `complete` that already landed is success; a 20 s client timeout, longer than the
+  Lambda's 15 s; post-send failures are "maybe applied", never "could not reach".
+- **Auth:** a token only for an approved origin, cached in `auth.token_dir()`; every token-bearing URL is checked
+  against that origin, and redirects are never followed (urllib would re-send `Authorization`).
+- **Gates** (each re-verified every CHANGES-REQUESTED, including the final edit):
+  - **reviewer:** CHANGES-REQUESTED on `7c87416` (the deep-dive's lock verbs missing, a wrong test command), on
+    `08247ca` (a replay accepted any done task; exit 7 undocumented) and on `962030f` (an uncommitted file); **APPROVE on
+    `a4ed4f6`**.
+  - **security** (the task's extra gate): APPROVE on `7c87416` with P2s (anchor the nonce, cap echoed server text,
+    harden text-file reads); CHANGES-REQUESTED on `08247ca` (dot segments in a lock resource reached the URL, hard
+    links to secret files, replay ownership); **APPROVE on `962030f` and `a4ed4f6`**. Server-side follow-up `db596278`.
+  - **reliability-reviewer:** CHANGES-REQUESTED on `7c87416` (a server-applied claim lost on a local failure, the
+    client timeout under the Lambda's, a re-run complete reported as a conflict) and on `08247ca` (exit 7
+    undocumented, a write's 500, a 412 replay); **APPROVE on `962030f` and `a4ed4f6`**.
+  - **test-engineer:** three runs. `7c87416` gave the wire file `test_cli_wire.py`; `08247ca` gave `test_cli_gate.py`
+    (it also showed the old redirect test could not fail, a 307 on POST being one urllib never follows); `a4ed4f6`
+    approved on condition of 206 more wire tests. All three are applied, with the expectations the rework changed
+    updated; the final confirmation is in the task's completion note.
+  - **documentation:** done inline by the runner, checked by the reviewer.
+- **Tests:** whole `tests/plugin` on both backends on the final commit: 1931 passed, 1 skipped. The full two-backend
+  suite runs on this commit after it is made; its result is in the task's completion note.
+- **Consumer surface:** `plugins/spec-keeper/README.md`, existing library list: new subsection "The `speckeeper` CLI
+  (`cli.py`, `api.py`; CCPLUGIN-7)", and the existing "## Tests" section now says `test_cli.py` needs real Postgres
+  and DynamoDB Local. `AGENTS_API.md`, existing section "Authenticating to the deployed server": the sentence
+  "Its task verbs (`speckeeper claim-next`, …)" in the plugin paragraph. `README.md`, existing plugin bullet.
 ## 2026-11-21 — feature-runner (CLIENT reliability lane): f59957e9 (+9b93739f, 6c656fed, 6454bb46), b55d1498, 8c8c563d, a42fe447
 
 Four stacked branches, one task each, base `main` @ `6ff4a9f` (main @ `56671cf` merged into the first branch when the
@@ -12549,6 +12825,46 @@ preflight required it; merge, not rebase). Code only: not merged, not deployed. 
   The reviewer re-checked the merges: APPROVE.
 - The Python full suite for this tree is ACCESS-8's run on `f11d499` (this branch adds no Python): **4028 passed, 333 skipped, 0 failed**. main later moved to `e83930d` (BOARDUI-9, UI-only) and reached this branch through the ACCESS-8 branch; on that merged tree: tsc 0, vitest 796/796, build OK, headless under the production CSP 18/18 with zero violations.
 
+## 2026-11-22 — feature-runner (SPRINT lane): SPRINT-4 milestone and sprint HTTP routes (task 8f8ef113-9ddc-45bd-a982-c1a0c7366221)
+
+- **Branch** `agent/sprint-4-routes-8f8ef113`, worktree `/mnt/sdb4/claude-tmp/worktrees/sprint-4`, STACKED on
+  `agent/sprint-3-sprints-7a83b52d` @ `5302e21` (SPRINT-2 + SPRINT-3), with `main@277d295` merged in (`6467758`,
+  merged, never rebased). Land SPRINT-3 first. Code only. Nothing reserved (no migration, no storage change).
+- **Surface.** New blueprints `milestones` and `sprints` (`app/blueprints/milestones.py`, `app/blueprints/sprints.py`):
+  `GET|POST /projects/{slug}/milestones`, `GET|PATCH .../milestones/{key}`, `GET|POST .../sprints`,
+  `GET|PATCH .../sprints/{key}`, `POST .../sprints/{key}/start`, `POST .../sprints/{key}/cancel`. Schemas
+  `MilestoneIn/Patch/Out/Query`, `SprintIn/Patch/Out/Query` (unknown fields RAISE; keys via `key_ok` fullmatch; no
+  control characters in titles/names). Helpers `parsed_version_from_request` (If-Match → bounded canonical version, junk
+  → 412) and `verified_actor` (created_by_* from the verified token only). `SprintConflict` handler → 409 with a string
+  `code` plus its details (`active_sprint`). `?kind=` filter on the sprint list (current sprint =
+  `?state=active&kind=iteration`). `POST /sprints {"kind":"backlog"}` → 200, the backlog sprint (ensure). Permission
+  H-S8 A: `read` for GETs, `write` for every write, agents included; off the client allow-list. Both blueprints
+  classified non-money in `tests/test_money_isolation.py`.
+- **Implementer and test-engineer roles were done by this feature-runner itself** (justification: the change is a thin
+  HTTP skin over gated storage, and the independent value of the chain is in the gates, which were all spawned as
+  separate agents below).
+- **Consumer surface.** `AGENTS_API.md` → the pre-existing "Milestones — versioned, unlike epics" and "Sprints —
+  versioned, one active per project" subsections (headings lose "storage only; routes arrive with SPRINT-4"); under each
+  a new paragraph "**HTTP recipe (SPRINT-4).**" with curl lines, the 409 codes, the If-Match rule, paging, the current
+  sprint query and the retried-start/create guidance.
+- **Gate round 1 on `26f2589`.** reviewer APPROVE (5 P2s); data-reviewer CHANGES-REQUESTED (P1 parity: NUL or a lone
+  surrogate in milestone/sprint text was a Postgres 500 and a DynamoDB 201); security CHANGES-REQUESTED (the same P1;
+  P2 bidi/zero-width in names). Fix commit: `milestones.require_storable` in the shared storage rules (title,
+  description, name, goal → `InvalidInput` 422 on both adapters) plus schema validators; names/titles use the
+  folder-name character rule; `SprintActionIn` (start/cancel refuse any body field); ETag/404 OpenAPI declarations;
+  retry wording (always send If-Match; null `created_by_sub` without per-principal auth); `created_by_label` pinned.
+  Storage helper change → data-reviewer and reliability-reviewer re-verify.
+- **Gate round 2 on `e7dd834`.** reviewer APPROVE (P3s: base.py contract line, storage update_sprint test);
+  data-reviewer APPROVE (P2s: SprintActionIn is JSON-only, null body 422 undocumented, storage update tests);
+  reliability-reviewer (first pass, on `26f2589` + `e7dd834`) CHANGES-REQUESTED: F1 `created_by_sub` is per Cognito
+  user, shared by parallel agent instances, so a retried create must compare the fields it sent; F2 a compressing proxy
+  (Cloudflare) can weaken the ETag, and the strict parser 412'd `W/"v3"` forever; F3 start-retry rule should be by
+  outcome; F4 the racing tests pass against a check-then-write mutant; F5 BotoCoreError in `_send_txn` is a raw 500
+  (pre-existing, filed); F6 a start cannot be undone until SPRINT-9 (documented; deploy-gating). Fix commit: weak
+  `W/"v<n>"` accepted, malformed-If-Match 412 says "do not retry"; outcome-based retry docs; "compare every field you
+  sent"; "a start cannot be undone yet"; deterministic one-active tests (Postgres index refuses a direct second
+  active row; DynamoDB `SPACTIVE` item is what refuses); base.py contract bullet; storage update tests; JSON-only body
+  wording. Follow-ups filed: `d3ff2c8c` (paging in storage), `bccf33f6` (NUL in all free text).
 ## 2026-11-21 — feature-runner: SPRINT-1 generic `advisories` on write responses (task 0da523bd-9ca6-4f88-ab97-cdd3cf4b3195)
 
 - **Branch** `agent/sprint-1-advisories-0da523bd`, worktree `/mnt/sdb4/claude-tmp/worktrees/sprint-1`. Commits eb308a1
@@ -12576,6 +12892,107 @@ preflight required it; merge, not rebase). Code only: not merged, not deployed. 
 - **Follow-ups filed / noted.** SPRINT-12 note (log key `advisory` vs `sprint_advisory`, `EpicOut.advisories`, the
   deferred code→route→schema guard test); 7ce15985 (audit `re.match` + `$` validators); e7505206 (triage a
   `completed_at` without timezone seen by the reviewer on Postgres).
+- **Gate round 3 on `f6dc38d` (final code): all four APPROVE**, each re-verifying the final edit. reviewer APPROVE
+  (P3: docs could also list `W/"3"`); security APPROVE (probes 174/174 both backends; weak tag bounded, never echoed);
+  data-reviewer APPROVE (P2: add a stale weak-tag 412 test); reliability-reviewer APPROVE (mutants: the Postgres
+  index-removal and DynamoDB scan-then-write mutants now fail the new deterministic tests; a GetItem-then-put guard
+  mutant is caught only by the racing test, 8/8; P3 nits N1 that mutant, N2 "whether your first call landed or not"
+  overstates (an unlanded first call just starts on retry), N3 the OpenAPI 412 descriptions still merge the two 412s).
+  P3/P2 nits left unfixed to avoid an unverified edit; recorded here and on the task.
+- **Tests.** Full suite on `f6dc38d`, both backends (`TEST_BACKENDS=postgres,dynamodb`, own `spr3-pg` :55613 database
+  `specserver_test_sprint4_full3_<pid>` created and dropped, `spr3-ddb` :8413 `-inMemory -sharedDb`, 3-hour cap):
+  **4563 passed, 375 skipped, 0 failed** (42m28s).
+- **Deploy note (reliability F6).** Until SPRINT-9 (close) ships, a started sprint cannot be undone and holds the
+  project's single active slot; deploy-coordinator should decide whether SPRINT-4 deploys alone.
+- **Follow-ups filed:** `d3ff2c8c` (storage paging), `bccf33f6` (NUL in all free text), `dd181bfb` (bounded
+  unknown-field 422 echo; one visible character in names), `d25e86e2` (DynamoDB BotoCoreError → 503),
+  `0a52ad6b` (Idempotency-Key on sprint/milestone create and start).
+- **main merged again** (`40cce80`, main@109f344: SPRINT-1 advisories), merged, never rebased; clean, no overlap with
+  the sprint/milestone code (an app-level after_request hook). The full suite is re-run on the merged tree; the
+  result is in the task's completion note.
+- **Close-out (resumed runner after a reboot).** All four gates' APPROVE on `f6dc38d` (final SPRINT-4 code) confirmed
+  from this entry and the task notes; no CHANGES-REQUESTED left unverified. `main@aa41d3a` (the SPRINT-2/3 landing
+  merge) merged in as `7327306`, merged, never rebased: AGENT_LOG.md only (union reorder, no line lost). The app/tests
+  hunks since `f6dc38d` are byte-for-byte SPRINT-1's own diff (`109f344^1..109f344`), no conflict resolution, so no
+  gate re-run. Full suite on `7327306`, both backends (`TEST_BACKENDS=postgres,dynamodb`, own `spr3-pg` :55613
+  database `specserver_test_sprint4_full5_<pid>` created and dropped, `spr3-ddb` :8413 `-inMemory -sharedDb`, 3-hour
+  cap): **4605 passed, 375 skipped, 0 failed** (29m57s). Process note: the preflight cannot pass mid-merge (HEAD is
+  still the pre-merge commit), so the merge commit was gated on `MERGE_HEAD == main` + `scripts/redaction_guard.sh`,
+  and the full preflight then passed on `7327306`.
+## 2026-11-22 — decisions lane: 45429d8a agent runs are deleted with their project (feature-runner)
+
+- **Human decision 2026-11-21** (noted on the task): agent-run telemetry is deleted with its project, never blocks the
+  delete, no billing gate (no priced value is stored on a run; cost is computed at read time).
+- **Branch** `agent/45429d8a-runs-deleted-with-project`, worktree `/mnt/sdb4/claude-tmp/worktrees/dl-45429d8a`, base
+  `main` @ `277d295` (built on `09d3ee4`: TELEM-2 `255350f`, TELEM-3 `d0e4bf4`, delete fence `09d3ee4`; main then
+  fast-forwarded to `109f344` (ACCESS-8/10, SPRINT-1), which touches none of the logic files). One commit.
+- **Change.** DynamoDB `agent_run_scope` is one consistent META read, 404 when the project is gone or carries the
+  f59957e9 `deleting` marker (reaper uses it too). The run CREATE transaction carries a META `ConditionCheck` pinned to
+  the scope's `public_id` (reviewer + data-reviewer P1: a stale scope, e.g. a batch, could create or clobber a run in a
+  project re-created on the slug); its CCF maps to the project 404 in `_run_txn`. The steady-state open post stays a
+  plain UpdateItem (requires its item and `project_public_id`), documented in the fence's exception list. Postgres
+  `agent_run_scope` returns `(slug, id)`; FK 23503 on the run insert is the same `Project '<slug>' not found.`, any
+  other IntegrityError a 500 without driver text. `flask reap-agent-runs` reports a deleted or being-deleted project
+  as skipped, not failed.
+- **Gates** (run concurrently, two rounds): reviewer CHANGES-REQUESTED (P1 stale scope) -> APPROVE on the final edit;
+  data-reviewer CHANGES-REQUESTED (same P1, plus P2s) -> APPROVE; security APPROVE (P2s) -> APPROVE on the final edit;
+  reliability-reviewer APPROVE (P3s) -> APPROVE on the final edit. ui-reviewer not needed: no UI change.
+- **Tests** (own Postgres `dl-pg` 127.0.0.1:55461 + DynamoDB Local `-inMemory -sharedDb` 127.0.0.1:8461, per-run
+  `TEST_DATABASE_URL`, `/tmp` exec tmpfs, `.git` read-only, `--rm`, TEST_BACKENDS=postgres,dynamodb): narrow
+  test_agent_runs + test_delete_project_fence + test_run_pricing 161 passed / 17 skipped. Mutations: dropping the
+  scope fence fails 3 fence tests on DynamoDB; dropping the META public_id pin fails
+  `test_run_write_with_a_stale_project_scope_is_404[dynamodb-True]`. Full suite on the `09d3ee4` base: **4076 passed, 364 skipped, 0 failed** (1:09:32, both backends); on
+  the final `109f344` base: in the AGENT_LOG addendum commit that follows.
+- **Consumer surface.** `AGENTS_API.md` → existing paragraph "`DELETE /projects/{slug}` removes the project and
+  everything it owns": added "agent runs (telemetry)" to the removed list and the agent-run write to the 404 list (with
+  the mid-batch per-run 404 rule); the existing c3cd9384 audit paragraph: "Agent runs do not count ... no billing
+  check"; section "Report agent-run telemetry (agent-run v1)": bullet "**Runs are deleted with their project, on both
+  backends** (45429d8a) ...". `README.md` → existing bullet "Agent-run reaper and model prices (TELEM-3)": "A project
+  deleted (or being deleted) mid-sweep is printed as `<slug>: skipped (project deleted or being deleted)`".
+  `DECISIONS.md` entry "45429d8a — agent runs are deleted with their project".
+- **Follow-ups filed:** 86654e60 (nested guard retry vs deadline), 271a5233 (tests: mid-sweep reaper NotFound,
+  re-created-slug leftovers, batch 404 in OpenAPI), e2262478 (stop a batch after project-gone; delete-outcome alarm).
+- Not merged, not deployed. No reservation taken (no migration).
+
+## 2026-11-22 — decisions lane: 9e76b046 positive agent marker (feature-runner)
+
+- **Human decision 2026-11-21** (noted on the task): a `spec-agents` Cognito group marks agents; the telemetry writer
+  gate requires it; rollout-safe while the group is missing or empty.
+- **Branch** `agent/9e76b046-agent-marker`, worktree `/mnt/sdb4/claude-tmp/worktrees/dl-9e76b046`, base `main` @
+  `109f344` (gated on `09d3ee4`; main fast-forwarded in, the one conflict a table row in AGENTS_API.md, reviewer
+  re-verified the merge). One commit. Independent of 45429d8a (no shared hunks).
+- **Change.** `AUTH_GROUP_AGENT` (default `spec-agents`; boot refuses a collision with a permission, human or client
+  group, and the gate 403s on one) and `AUTH_REQUIRE_AGENT_GROUP` (default off). `helpers.require_agent_writer`:
+  marked -> agent; unmarked + switch off -> the TELEM-2 negative rule plus a JSON WARNING (`agent_marker: fallback`,
+  sub prefix only); unmarked + switch on -> 403 `AGENT_MARKER_MISSING_MSG` (re-authenticate). The design choice
+  "missing or empty" = switch off, not a runtime Cognito lookup, is recorded in DECISIONS.md and was accepted by the
+  reviewer. New agents join the group in `scripts/enrol_agents.py` and the enrolment redeem (best-effort there: the
+  token is already burned). Block/reject strips the marker. `scripts/backfill_agents.py`: dry run by default; roster
+  + enrolment aliases, plus a pool sweep of agent-domain users (enrolment rows are TTL-removed) that are REVIEW until
+  confirmed (`--confirm-swept`) or rejected (`--reject-swept`), because an open-invite self-signup is auto-verified and
+  may pick an agent-domain address; `--apply` refuses on REVIEW/UNRESOLVED or a missing group; idempotent. Terraform
+  (code only, NOT applied): `aws_cognito_user_group.agents` and `variable "auth_require_agent_group"` wired to the
+  Lambda env.
+- **Scope note (reviewer-accepted):** `app/blueprints/enroll.py` and `app/blueprints/admin.py` changed too: the redeem is
+  the second way agents are provisioned, and block/reject must strip the new marker.
+- **Gates** (concurrent, five rounds on the backfill): reviewer, security, data-reviewer, reliability-reviewer; every
+  CHANGES-REQUESTED (reliability F1 Terraform switch + F2 gate, data P1 TTL-swept rows, security + data P1 domain sweep
+  marking a self-signup, reviewer P2 dead-end REVIEW, security P1 reject hiding a marked user, data P2 per-run reject,
+  reviewer docstring) was re-verified by the gate that raised it; all four APPROVE on the final edit.
+- **Tests**: narrow test_agent_marker + test_human_marker + test_enroll_redeem + test_enrol_agents 132 passed (both
+  backends; own Postgres + DynamoDB Local 127.0.0.1:8462). Full suite (DynamoDB Local 127.0.0.1:8463): in the AGENT_LOG addendum commit that follows.
+- **Consumer surface.** `AGENTS_API.md` → existing marker-group table (rows `spec-humans`, `spec-clients`): added the
+  `spec-agents` (`AUTH_GROUP_AGENT`) row; section "Report agent-run telemetry (agent-run v1)", after the existing
+  "**Who may call.**" paragraph: "*The agent marker (9e76b046).* ...". `README.md` → env table next to the existing
+  `AUTH_GROUP_HUMAN` row: rows `AUTH_GROUP_AGENT` and `AUTH_REQUIRE_AGENT_GROUP`. `infra/README.md` → existing
+  "## Plan / apply (deploy-coordinator only)": sub-section "Agent marker rollout (9e76b046)" (deploy order, the
+  three-part gate, Terraform-only flip, rollback). `DECISIONS.md` entry "9e76b046 — positive agent marker".
+- **Infra the deploy needs (aws-infra / deploy-coordinator, in order):** deploy code (switch off) -> targeted apply of
+  `aws_cognito_user_group.agents` -> backfill dry run then `--apply` -> gate -> `auth_require_agent_group = true` apply.
+- **Follow-ups filed:** dc59a31a (P1 PreSignUp rejects agent domain; redeem existing-user guard), 9d52eb47 (approve
+  human:true 409 on a marked user), 58656434 (membership-row evidence; bulk confirm), ce8f8319 (one Terraform variable
+  for the group name), c939f287 (fallback log volume + alarms), 543ae28e (docs/test nits).
+- Not merged, not deployed, Terraform not applied. No reservation taken.
 
 ## 2026-11-22 — feature-runner (SPRINT lane): re-chain SPRINT-2/3 migrations onto main's head `o15modelprices`
 
@@ -12672,3 +13089,333 @@ preflight required it; merge, not rebase). Code only: not merged, not deployed. 
   P3 bb6c423b, b3cc1335, fed5701c, a43621d2, e260cfdc, 83723a89, 29f4ab6c, 663c9a33.
 - **Consumer surface.** No new surface in this entry: the PORTAL-2 and PORTAL-3 entries above record the AGENTS_API.md
   sections and lines; the one docs drift found (comment POST now also returns `from_you`) is follow-up 83723a89.
+## 2026-11-21 — feature-runner: PORTAL-4 client portal route tree (b457415a)
+
+- **Task:** PORTAL-4 (`b457415a-2c6f-40eb-ab61-262862264bfa`): a separate portal layout and routes that call only portal
+  endpoints, usable by a non-technical external client, CSP-clean. Branch `agent/portal-4-ui-route-tree-b457415a`,
+  worktree `/mnt/sdb4/claude-tmp/worktrees/portal-ui`. Commits `604674f` (feature), `77a11a7` (gate fixes), `60acc49`
+  (ui-reviewer round-3 P2s), `4d0a5fa` (merge of `main`). UI only, no server change. Not merged, not deployed.
+- **Unblocking:** spec-keeper flipped PORTAL-4 from blocked to todo (v4), then owner `feature-runner` and `in_progress`
+  (v5). Its dependency PORTAL-2 (portal API) is in progress in the portal API lane. A note on the task records that
+  the UI is built against the PROPOSED PORTAL-2 contract and must be re-checked against the real API before deploy.
+- **What it does:** a `spec-clients` user gets `/portal/*` (`ui/src/portal/`): its own layout, none of the staff shell.
+  `chooseShell` sends a client to `/portal` from any staff URL, even with staff groups (same rule as the server's
+  `caller_is_client`), and a staff session away from `/portal`. `portal/api.ts` can only reach `/api/v1/portal`,
+  accepts only lowercase-UUID task ids, normalises every response to an allow-list, and reads only the `offset` from
+  the `Link` header. Pages: your projects, a project's work (URL filters, Show more), and one piece of work (history,
+  linked work, conversation, sign-off). There is one not-found state for every 404/403 or refused id; it echoes
+  nothing, and server error text is never shown.
+- **Contract assumptions** (sent to the portal API lane by the coordinator): `/relations` lists only tasks shared with
+  the client; relation rows should gain `title`; there is no way to read past sign-offs; every refusal must be a
+  byte-identical 404, never 403. Also: list rows are a subset of the detail fields; status history is shaped like
+  `StatusIntervalClientOut`; sign-off is offered only for `in_progress`/`blocked`/`done` (the UI's guess).
+- **Tests:** in `ui/`, `npx vitest run` passes 50 files and **914 tests**. `npx tsc --noEmit` is clean and `npm run
+  build` is OK. Browser: headless Chromium against a same-origin mock of the proposed contract, served with the
+  production CSP, **81/81 pass**. The harness is outside the repo in `/mnt/sdb4/claude-tmp/portal-ui-browser`, and
+  each run gets its own build dir and ports. It covers 375/768/1280 light and dark, only portal requests, leaky mock
+  fields never reaching the page, an identical not-found page for six cases plus 403, filter focus, a stale Show-more
+  dropped after a filter change, navigation to linked work, POST bodies, and the send-error and sign-off rules.
+- **Implementer, test-engineer and documentation roles:** done by feature-runner. It is a UI-only change, and every
+  gate reviewed the code, the tests and the README. reviewer, security and ui-reviewer ran concurrently. There is no
+  storage change, so no data-reviewer or reliability-reviewer.
+- **Gates** (each re-verified the final state, `4d0a5fa`):
+  - **ui-reviewer:** CHANGES-REQUESTED on `604674f` with three P1s: filter changes dropped focus, linked work used raw
+    UUIDs as link text, and sign-off had no guard. Fixed in `77a11a7`; APPROVE on `77a11a7` with three P2s (a 403 on a
+    send read as "page gone", a repeated empty change request, Show-more focus on duplicates). Fixed in `60acc49`;
+    **APPROVE on `60acc49`/`4d0a5fa`** with no findings.
+  - **reviewer:** APPROVE on `604674f`, `77a11a7` and **`4d0a5fa`**.
+  - **security:** APPROVE on `604674f`, `77a11a7` and **`4d0a5fa`** (the 403/404 split on sends was judged safe: a send
+    only exists on a page that loaded).
+- **Process breach, recorded for the integrator:** `60acc49` was committed while `scripts/worktree_preflight.sh`
+  returned 1. `main` had gained `a0035d2`/`e880c82` (`AGENT_LOG.md` and `DECISIONS.md` only), and my command did not
+  chain the commit on the preflight. Fixed by merging `main` in (`4d0a5fa`); reviewer confirmed the merge is clean and
+  that `git diff main...HEAD` is `ui/` only, so nothing on `main` is reverted. Every later commit runs as
+  `scripts/worktree_preflight.sh && git commit`.
+- **Follow-ups:** the `buildUrl` origin check (`ui/src/api/client.ts`, predates this work); a deploy checklist line
+  saying `VITE_CLIENT_GROUP` must equal `AUTH_GROUP_CLIENT`; unit tests for the send-error split and the focus fixes
+  (no jsdom in the repo, so these are browser-only today); "No new work to show." when Show more adds nothing; ACCESS-8
+  invite links should point at `/portal`; server portal POSTs should 404, not 403, once access is withdrawn.
+- **Consumer surface:** `ui/README.md`. Under the existing "## Configuration" table, added the rows `VITE_CLIENT_GROUP`
+  and `VITE_PORTAL_BRAND`. Under the existing "### Human sign-in (UI-7 / AUTH-5 / HA-4)", added the paragraph
+  "**Clients sign in to the portal (PORTAL-4).**". Added a "### Client portal (PORTAL-4)" section before the existing
+  "### Coordination view (LOCK-9)". Also `ui/.env.example` (the two knobs).
+
+## 2026-11-21 — feature-runner: CCPLUGIN-8 the binder (0cdf378f)
+
+- **Agent:** feature-runner (CCPLUGIN lane, second runner). Branch `agent/ccplugin-8-binder-0cdf378f`, stacked on
+  CCPLUGIN-7. Moved out of `blocked` by spec-keeper. Gated code commit **`5b031e7`** (reviewer, security and reliability approved it); the landed
+  commit carries that patch plus test-engineer's added tests, onto the final CCPLUGIN-7 commit and one merge of main. Started from the draft `draft8`,
+  with agent-bus's review (the notes on CCPLUGIN-8) applied.
+- **What landed:** `binding.py` (claim once by atomic rename, a per-session store under `flock`, deterministic
+  `uuid5` run ids, the orphan sweep) and the `PostToolUse`/`PostToolUseFailure`/`SubagentStart`/`Stop`/`SessionEnd`
+  hooks, a `bind` skill, and `SPECKEEPER_TASK` for headless runs.
+- **agent-bus review, item by item:**
+  - bind to the worker by the `agent` named in the API call: a context binds itself only if it is that agent (a
+    subagent by `agent_type`, main by `$SPECKEEPER_AGENT` else `$AGENT_USERNAME`); otherwise the binding waits, and a
+    context of that type adopts it at its FIRST sighting, only when exactly one such binding is waiting (parallel
+    spawns fire hooks unordered, so with several each worker runs `speckeeper bind`, which takes any waiting or
+    adopted binding of that task over);
+  - `completed` or `released` closes every open or waiting binding of the task, and never opens one;
+  - the nonce is on stderr as well as stdout (CCPLUGIN-7), on a line of its own;
+  - orphaned intents are swept (10 min at Stop, 60 s at SessionEnd) into `source: "orphaned"` session bindings, and
+    unadopted waiting bindings are closed at SessionEnd;
+  - `secrets.token_hex(16)`, claimed exactly once, and the context check: a claiming context binds itself only when
+    it is the named agent; another session's intent is never consumed.
+- **Also from the task text:** `Bindings.run_for(context)` gives own, child (`parent_run_id`) or unattributed runs.
+- **Gates** (each re-verified every CHANGES-REQUESTED, including the final edit):
+  - **reviewer:** CHANGES-REQUESTED on `bda0407` (four P1s: adoption could cross bindings for parallel spawns,
+    adoption on every hook, main bound itself for others' claims, the child/unattributed rule missing); **APPROVE on
+    `0268c27` and `5b031e7`**.
+  - **reliability-reviewer** (the task's extra gate): CHANGES-REQUESTED on `bda0407` (F1-F9: crossed and lost
+    bindings, run-id reuse, silent wipes, a lost intent after a deadline) and on `0268c27` (a live claim recoverable
+    because rename keeps the write time); **APPROVE on `5b031e7`**.
+  - **security:** APPROVE on `bda0407` (P2s applied), `0268c27` and **`5b031e7`**.
+  - **test-engineer:** CHANGES-REQUESTED on `bda0407` (81 of 168 mutants survived) and on `eb047ea` (about 100 of 279
+    in the rework); both sets applied (218 tests, 9 equivalent survivors). Its run on `bda0407` killed two other
+    containers whose command line matched its pattern; reported to the operator.
+  - **documentation:** done inline by the runner, checked by the reviewer.
+- **Tests:** whole `tests/plugin` on both backends on the final commit: 2149 passed, 1 skipped. The full two-backend suite
+  runs on this commit after it is made; its result is in the task's completion note.
+- **Consumer surface:** `plugins/spec-keeper/README.md`, existing library list: new subsection "The binder
+  (`binding.py`, …; CCPLUGIN-8)", and the Status line. `AGENTS_API.md`, the plugin paragraph in "Authenticating to the
+  deployed server": "Its hooks bind the session or subagent to the task by the `agent` the API call names…".
+  `README.md`, the existing plugin bullet.
+
+## 2026-11-21 — deploy-coordinator: production wave 23 (Boards wave 16) — `main` @ `6ff4a9f` → SPA only
+
+**Authorisation.** Explicit user instruction (a deploy at the end of each Boards wave), relayed by the
+orchestrator. Scope: the SPA only. No `terraform apply` was run.
+
+**What shipped (`a3b0b89..6ff4a9f3457e3df0ffbdc949549ca2dbeb05f155`).**
+- BILLING-6 (`f4b2a957`), in the SPA: the reports page at `/reports` and `/projects/:slug/reports`, a "Reports" nav
+  entry for every signed-in user, and a "Reports" link on the project page.
+- The wave 22 record.
+
+**Scope check.** `git diff a3b0b89..6ff4a9f -- app/ infra/ migrations/ requirements*` is **empty**. The diff touches
+only `ui/`, `AGENT_LOG.md` and `DECISIONS.md`. There is no Lambda, Terraform, table, GSI or migration action.
+
+**Pre-state.** api `tY6uAq0xcQh4/Jh49LvUVcGyaekcPmMlHn3SPlW+xfo=` (wave 22, 11:26:12Z); live SPA `index-B0c10mfx.js` +
+`index-BZO5hGdT.css`, live `index.html` ETag `9a3b99b2…`.
+
+**Terraform (read-only).** `scripts/build_lambda.sh` built a zip locally (not uploaded) whose SHA-256 is
+`tY6uAq0x…`, equal to the deployed `CodeSha256`. `terraform plan -detailed-exitcode` (full, against that zip) returned
+2 with `1 to add, 2 to change, 0 to destroy`:
+- the app Lambda shows **only** the cosmetic `filename` path (deploy-w22 → deploy-w23); `source_code_hash` is
+  unchanged, so there is **no drift on the app Lambda**;
+- the known reaper drift `DISABLED -> ENABLED` and `aws_cognito_user_group.clients` `+ create`, both excluded as before.
+No apply was run, so the plan is unchanged after the deploy.
+
+**SPA.**
+- `.env.production` (gitignored) copied from the main checkout, `npm ci`, vitest **683/683** (34 files), `npm run build`.
+- Output: `index-4S7iJfNr.js` (416,143 bytes, md5 `40a309f7…`) and `index-BXAriEJw.css` (95,054 bytes, md5
+  `a4bb47de…`). The `index.html` diff against the live one is the two asset references only (md5 `f9bc1624…`).
+- Upload to `spec-server-dev-ui-6yj1xt`: JS and CSS first (`public,max-age=31536000,immutable`; S3 ETags equal the
+  local md5), then `index.html` (`public,max-age=0,must-revalidate`, `text/html;charset=utf-8`). No deletes; the
+  previous `index-B0c10mfx.js` still returns 200.
+- CloudFront `E6FJO53ANOBX0` invalidation `IC8ESULOZ8OYWO0SRVBFIYQLH1` (`/`, `/index.html`): **Completed**.
+- Served: `spec.elasticninja.com` and the raw distribution hostname both serve `index-4S7iJfNr.js` on `/`, `/reports`,
+  `/projects/x/reports`, `/projects/x/rates`, `/time` and `/boards` (all 200). The served JS is byte-identical to the
+  build on both hosts and contains `"/reports"` and `"/projects/:slug/reports"`. CSP and HSTS are unchanged from
+  before the deploy and identical on both hosts.
+- **Rollback, if needed:** put back an `index.html` referencing `index-B0c10mfx.js` + `index-BZO5hGdT.css` (both still
+  in the bucket), then invalidate `/` and `/index.html`.
+
+**SEC-DEPLOY-SMOKE (`https://api.spec.elasticninja.com`):** `/readyz` **200**; `/openapi.json` **200**, valid JSON, 77
+paths; `/api/v1/projects` with no token **401**; with an agent token **200**. No 5xx.
+
+**CloudWatch** on `spec-server-dev-api` since 12:18Z: **0** events matching each of `ERROR`, `Traceback`,
+`Task timed out`, ` 500 `, ` 503 `, `WARNING`, `RuntimeError`; `AWS/Lambda Errors` sum **0**. The api is still
+`tY6uAq0x…` (LastModified 11:26:12Z).
+
+**Data.** No production data was written. The direct AWS calls were read-only apart from the S3 uploads and the
+invalidation. Cloudflare was not touched.
+
+**Lease.** `deploy:prod` **fence 45**. Wave 22's fence 44 was already `released` beforehand. Acquired at 12:18:19Z as
+`deploy-coordinator`, TTL 1800 granted. The heartbeat (renew every 540 s) ran under `setsid`. Released after this
+record.
+
+**Credential deviation (previously authorised, see 2026-08-15):** there is no `spec-server-infra` profile on this box,
+so the ambient default credentials were used, checked against `$AWS_ACCOUNT_ID` in `.env` before any mutation.
+
+**Still open (unchanged from wave 22):** `REPORT_RATELIMIT_*` Terraform wiring; `scripts/backfill_humans.py --apply`
+(while `spec-humans` has 0 members, staff report views, which this page now surfaces, are unreachable in production);
+the reaper enable decision; `spec-clients` (`aece19bb`); scheduling `flask reap-timers` (`36240253`); the
+`deleted_tasks` / `TGONE#` backfill.
+
+**Branch.** `deploy/wave-23-6ff4a9f`, worktree `/mnt/sdb4/mike/mike/source/deploy-w23/wt`, base `main` @ `6ff4a9f`.
+
+## 2026-11-21 — deploy-coordinator: production wave 24 — `main` @ `09d3ee4` → API Lambda, then SPA
+
+**Authorisation.** The user's standing instruction ("merge and deploy when ready"), relayed by the orchestrator.
+Scope: the app Lambda only (`-target=aws_lambda_function.app`), then the SPA. The reaper and
+`aws_cognito_user_group.clients` stay excluded. Pinned to `09d3ee4802c72652169fd460b00dd70908406e93` while the
+integrator kept merging.
+
+**What shipped (`6ff4a9f..09d3ee4`).**
+- TELEM-1/2/3: `POST /projects/{slug}/agent-runs` and `/agent-runs/batch` (agents only), the billing-only
+  `GET /projects/{slug}/model-prices`, and the CLIs `flask model-prices-add` and `flask reap-agent-runs`. New DynamoDB
+  item kinds `RUN#`, `RUNIDX#` and `PRICES`/`MPRICE#`. **New routes.**
+- ACCESS-6: client-scoped reads in storage. `CLIENT_ALLOWED_ENDPOINTS` is unchanged, so client principals still get
+  404 on every data route.
+- Delete hardening: the DynamoDB `delete_project` fence and guarded writes, streamed deletes, and botocore timeouts
+  and retries (2 s connect, 5 s read, 3 attempts in total). These are code constants (`app/storage/dynamo.py`
+  `_BOTO_*`), not env, and they satisfy TELEM-2's deploy prerequisite `380c033c` (via `8c8c563d`).
+- In the SPA: CLIENT-8 (effective client), BOARDUI-9 (client override editor and the `?client=` board filter), and
+  BOARDUI-11..14 (create and edit tasks and epics, move between epics, reorder).
+- The SPRINTS and CC_PLUGIN design docs.
+- OpenAPI went from **77 → 80 paths**.
+- The wave 23 record (`0ec4edf`, branch `deploy/wave-23-6ff4a9f`) is **not** in `09d3ee4`. It is still waiting for
+  the integrator.
+
+**Index, table and migration assessment: no production step.**
+- `git diff 6ff4a9f..09d3ee4 -- infra/` is empty.
+- TELEM uses only the existing GSIs. The `RUNIDX#` pointer carries GSI1 (`P#<slug>#RUNTASK#<task|none>`), GSI4
+  (`P#<slug>#FEED#RUN`) and the sparse GSI2 (`P#<slug>#RUNOPEN`). The `RUN#` item carries no GSI attribute.
+  `PRICES`/`MPRICE#` is a base-table partition. There is no new table.
+- The two new migrations, `o13agentruns` and `o15modelprices`, are Postgres alembic only. Production runs on
+  DynamoDB and needs no backfill: the item kinds are new.
+- `requirements*`, `scripts/build_lambda.sh` and `ui/package*.json` are unchanged.
+
+**Pre-state.**
+- api `tY6uAq0xcQh4/Jh49LvUVcGyaekcPmMlHn3SPlW+xfo=` (wave 22, 11:26:12Z)
+- presignup `1lmLEtD5+jVp5TywXDtl+Ei2aZdRqGgo6df+8OBjO0U=` (LastModified 2026-11-15)
+- reaper schedule `DISABLED`
+- the groups `spec-admins`, `spec-writers`, `spec-readers` and `spec-humans` (precedence 100, no role, **2
+  members**; wave 22 recorded 0). There is no `spec-clients`.
+- live SPA `index-4S7iJfNr.js` + `index-BXAriEJw.css`, `index.html` ETag `f9bc1624…`
+
+**Build.** `scripts/build_lambda.sh` gave `Je3jpZHZPtwJ1Op7fvn76rnJpTzZg5m9fmBq0SEIzKc=` (32,544,973 bytes). A second
+build into a separate `BUILD_DIR` was byte-identical (`cmp`), and the duplicate was deleted. The zip contains
+`app/blueprints/telemetry.py`, `app/blueprints/model_prices.py`, `app/storage/agent_runs.py` and
+`app/storage/model_prices.py`.
+
+**Terraform.**
+- **Full plan** (`-var lambda_zip_path=<this worktree>/build/lambda.zip`, `-detailed-exitcode` 2):
+  `1 to add, 2 to change, 0 to destroy`. That is exactly the allowed set:
+  - the app `source_code_hash` `tY6uAq0x…` → `Je3jpZHZ…`, plus the cosmetic `filename` (deploy-w22 → deploy-w24).
+    **No env change**, so no botocore config lives in env, as expected.
+  - the known reaper drift `DISABLED -> ENABLED`, **excluded**
+  - `aws_cognito_user_group.clients` `+ create`, **excluded, not applied**
+- Presignup (`archive_file` id `f3e84ec8…`, unchanged), `invite_pepper` and `aws_cognito_user_group.humans` showed
+  refresh/read lines only.
+- `terraform plan -target=aws_lambda_function.app -out=wave24.tfplan`: `0 to add, 1 to change, 0 to destroy`.
+- `terraform apply wave24.tfplan` at 23:24:33Z: `Apply complete! Resources: 0 added, 1 changed, 0 destroyed` (35 s,
+  `LastModified` 23:25:12Z).
+- **Hash reconciliation: none needed.** The api read back as `Je3jpZHZ…` (`Active`/`Successful`), equal to the local
+  zip.
+- **Unchanged after the apply:**
+  - presignup is still `1lmLEtD5…`
+  - the reaper is still `DISABLED`
+  - `spec-clients` still does not exist
+  - `spec-humans` is unchanged (precedence 100, no role, 2 members, same LastModifiedDate)
+- **Post-apply plan:** `-detailed-exitcode` 2, `1 to add, 1 to change, 0 to destroy`. Those are exactly the two
+  excluded items. The app Lambda is clean.
+
+**SEC-DEPLOY-SMOKE (`https://api.spec.elasticninja.com`), run after the apply:**
+- `/readyz` **200**
+- `/openapi.json` **200**, valid JSON, **80** paths. The new paths `/projects/{slug}/agent-runs`,
+  `/projects/{slug}/agent-runs/batch` and `/projects/{slug}/model-prices` are present.
+- `/api/v1/projects` with no token **401**
+- `/api/v1/projects` with an agent token **200**
+
+There was no 5xx.
+
+**Wave-specific checks** (as `aws-infra`: admin, an agent principal, no billing). Throwaway project
+`deploy-smoke-w24-1969`, created 201:
+1. Epic `SMK` **201**. Task **201**. `PATCH` `{"epic_key":"SMK","position":5}` **200**, and a re-`GET` shows both.
+   `DELETE` the task **204**, then `GET` **404**.
+2. `POST /projects/<p>/agent-runs` (minimal `agent-run/1`, `seq` 1, `running`, `task_id` null): **201**,
+   `applied:true`, `prompt_stored:false`.
+3. The same `seq` reposted: **200** `applied:false`, with the stored `seq` 1 and `running`.
+4. `GET /projects/<p>/model-prices` with no billing: **404**, the missing-project body, the same shape as a
+   nonexistent slug.
+5. `DELETE` the project **204**, then `GET` **404** (and `/tasks` **404**).
+- A **read-only** consistent `Query` found **0** items on `PK=P#deploy-smoke-w24-1969`. It also found 0 on GSI1
+  `P#…#RUNTASK#none`, 0 on GSI2 `P#…#RUNOPEN` and 0 on GSI4 `P#…#FEED#RUN`. The run and its pointer went with the
+  partition.
+- **CloudWatch** on `spec-server-dev-api` since 23:24Z:
+  - **0** events matching each of `ERROR`, `Traceback`, `Task timed out`, ` 500 `, ` 503 `, `WARNING` and
+    `RuntimeError`
+  - an `AWS/Lambda Errors` sum of **0**
+- A CORS preflight (`PATCH` `/projects/x/tasks/y` with `authorization,content-type,if-match`) from
+  `https://spec.elasticninja.com` returned 204 with that origin, `PATCH` and `if-match` allowed. The CSP
+  `connect-src` still lists the API origin.
+- Not exercised: the client-principal 404 under ACCESS-6. There is no `spec-clients` group and no client token in
+  production.
+
+**SPA (after the Lambda).**
+- **Install and test.** `.env.production` (gitignored) was copied from the main checkout, then `npm ci` (the
+  `@rolldown/binding-linux-x64-gnu` binding was present). vitest passed **860/860** (46 files), then `npm run build`.
+- **Output.**
+  - `index-_AmtX7QO.js`: 492,510 bytes, md5 `e5669672…`
+  - `index-B1mvjNfi.css`: 109,704 bytes, md5 `7c36b509…`
+  - `index.html`: md5 `98416fcb…`. Its diff against the live one is the two asset references only.
+  - The bundle contains the board-editing UI: "New task" (3), "New epic" (4), "Move to epic" (2).
+- **Upload** to `spec-server-dev-ui-6yj1xt`:
+  - The JS and CSS went first (`public,max-age=31536000,immutable`, `text/javascript`/`text/css`). Their S3 ETags
+    equal the local md5.
+  - Then `index.html` (`public,max-age=0,must-revalidate`, `text/html;charset=utf-8`; ETag = md5).
+  - There were no deletes, so the previous `index-4S7iJfNr.js` still returns 200.
+- **Invalidation.** CloudFront `E6FJO53ANOBX0` invalidation `I9OQEDQZ55NCBC6CAIVMHJ3XB0` (`/`, `/index.html`) is
+  **Completed**.
+- **Served.** Both `spec.elasticninja.com` and the raw distribution hostname serve `index-_AmtX7QO.js` on `/`,
+  `/boards`, `/projects/x`, `/projects/x/reports` and `/time` (all 200). The served JS is byte-identical to the build
+  on both hosts.
+- **Rollback, if needed:** put back an `index.html` referencing `index-4S7iJfNr.js` + `index-BXAriEJw.css` (both
+  still in the bucket), then invalidate `/` and `/index.html`. Lambda rollback: `update-function-code` with a wave-22
+  build (`tY6uAq0x…`, i.e. `main` @ `a3b0b89`/`6ff4a9f`).
+
+**Data.** No production data was written outside the API. The smoke project, epic, task and agent run were created
+and deleted through the API. The direct AWS calls were read-only (Lambda/scheduler config, Cognito
+`list-groups`/`list-users-in-group`, DynamoDB `Query` COUNT, CloudWatch), apart from the S3 uploads and the
+invalidation. Cloudflare was not touched.
+
+**Lease.** `deploy:prod` **fence 46**. `GET /locks` was empty beforehand. Acquired at 23:20:10Z, TTL 1800 granted;
+the holder is the token's `sub`. The heartbeat (renew every 540 s) ran under `setsid`. Its first renew was 200 at
+23:29:19Z. Released after this record.
+
+**Credential deviation (previously authorised, see 2026-08-15):** there is no `spec-server-infra` profile on this
+box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT_ID` in `.env` before any mutation.
+
+**Still open:**
+- The production model-price table is empty: `flask model-prices-add` has not been run against production. Until it
+  is, runs cannot be costed.
+- `flask reap-agent-runs` is not scheduled.
+- `REPORT_RATELIMIT_*` Terraform wiring.
+- The reaper enable decision.
+- `spec-clients` (`aece19bb`). Opening `CLIENT_ALLOWED_ENDPOINTS` for ACCESS-6 reads is a separate change.
+- Scheduling `flask reap-timers` (`36240253`).
+- The `deleted_tasks` / `TGONE#` backfill.
+- Integrating the wave 23 record branch.
+
+**Branch.** `deploy/wave-24-09d3ee4`, worktree `/mnt/sdb4/claude-tmp/worktrees/deploy-w24_wt`, base `main` @
+`09d3ee4`.
+
+### 2026-11-22 addendum — 45429d8a resumed after the machine reboot (feature-runner)
+
+- The previous runner's gate verdicts (all four APPROVE on `57c9fd6`) are recorded above; its full-suite run on the final
+  base never completed (cut off by the reboot at ~37%).
+- `main` @ `aa41d3a` (SPRINT-2 milestones + SPRINT-3 sprints) merged in (merge `cb8ffb8`, automatic, no conflicts;
+  `main` touched `app/storage/dynamo.py`, `postgres.py`, `models.py` in disjoint hunks). Merge re-gated: **reviewer
+  APPROVE** (feature diff vs main byte-identical to `109f344..57c9fd6`, no semantic interaction) and **data-reviewer
+  APPROVE** (no duplicate defs, seam helpers untouched, MILESTONE#/SPRINT#/SPACTIVE swept by the partition delete,
+  Postgres CASCADE for milestones/sprints/agent_runs, single alembic head `p12sprints`). security and
+  reliability-reviewer not re-run for the merge: it brings in no change to this feature's code (byte-identical delta)
+  and both approved the feature itself.
+- **Full suite on the merge** (both backends, own Postgres 127.0.0.1:55471 db `specserver_test_dlr_t1_*`, DynamoDB Local
+  `-inMemory -sharedDb` 127.0.0.1:8471, `-x`): **4436 passed, 374 skipped, 0 failed** (46:26).
+
+### 2026-11-22 addendum — 9e76b046 resumed after the machine reboot (feature-runner)
+
+- The previous runner's gate verdicts (all four APPROVE on `6abd469`) are recorded above; its full-suite run never
+  completed (cut off by the reboot).
+- `main` @ `aa41d3a` (SPRINT-2/3) merged in (merge `26e4b65`, automatic; `main` overlapped only on AGENTS_API.md,
+  DECISIONS.md, AGENT_LOG.md). Merge re-gated by **reviewer: APPROVE** (every code/config/script/test/Terraform line
+  identical to `6abd469`; no new caller of `require_agent_writer`, no colliding group names). The only nit (a blank
+  line the union merge dropped before the SPRINT entry) is fixed in this commit. security, data-reviewer and
+  reliability-reviewer not re-run for the merge: it changes no line of this feature.
+- **Full suite on the merge** (both backends, own Postgres 127.0.0.1:55471, DynamoDB Local `-inMemory -sharedDb`
+  127.0.0.1:8472): **4467 passed, 373 skipped, 0 failed** (46:58).
+- **Infra the deploy needs** (unchanged, aws-infra / deploy-coordinator, in order): deploy code (switch off) ->
+  `terraform apply -target='aws_cognito_user_group.agents'` -> `scripts/backfill_agents.py` dry run then `--apply` ->
+  the three-part gate in `infra/README.md` -> `auth_require_agent_group = true` reviewed apply. Terraform NOT applied.

@@ -1,0 +1,13 @@
+{
+  "agentType": "general-purpose",
+  "description": "<synthetic>",
+  "finished": true,
+  "isBuiltIn": true,
+  "launchedWithDefaults": true,
+  "model": "claude-haiku-5-5",
+  "pickedEffortModel": "claude-haiku-5-5",
+  "requestNonInteractive": true,
+  "requestShape": "<synthetic>",
+  "spawnDepth": 1,
+  "toolUseId": "toolu_fixture_0004"
+}

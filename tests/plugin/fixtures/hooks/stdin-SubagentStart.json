@@ -1,0 +1,9 @@
+{
+  "agent_id": "a0f0f0f0f0f0f0f01",
+  "agent_type": "general-purpose",
+  "cwd": "/fixture/project",
+  "hook_event_name": "SubagentStart",
+  "prompt_id": "00000000-0000-4000-8000-0000000000b1",
+  "session_id": "00000000-0000-4000-8000-00000000a001",
+  "transcript_path": "/fixture/.claude/projects/-fixture-project/00000000-0000-4000-8000-00000000a001.jsonl"
+}

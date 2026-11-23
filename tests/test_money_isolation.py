@@ -550,6 +550,10 @@ _NON_MONEY_BLUEPRINTS = frozenset({
     # amount, token count or duration is ever dumped. The read routes that will
     # serve tokens and cost (CCPLUGIN-12/13) must mark them money_field.
     "telemetry",
+    # "milestones", "sprints" (SPRINT-4): plan entities (keys, names, dates, state).
+    # No amount, rate or per-person time; progress counts (SPRINT-10) are task
+    # counts, and billing by sprint (SPRINT-20) lives in the reports blueprint.
+    "milestones", "sprints",
 })
 
 

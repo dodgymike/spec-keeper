@@ -11,7 +11,9 @@ USER_PASSWORD_AUTH returns tokens directly.
 
 Idempotent: agents already present in the credentials secret are left untouched.
 New agents are created, set to a strong permanent password, added to exactly one
-group, and merged into the secret.
+capability group plus the ``spec-agents`` marker (9e76b046; grants nothing), and
+merged into the secret. Agents already in the secret are NOT touched, so they are
+marked by ``scripts/backfill_agents.py`` instead.
 
 Group assignment (the pool has exactly these three: spec-admins/writers/readers):
   ADMINS   -> spec-admins   read+write+admin
@@ -110,6 +112,11 @@ ADMINS = _names("ADMINS", "spec-keeper,aws-infra")
 READERS = _names("READERS", "")
 
 GROUP_ADMIN, GROUP_WRITE, GROUP_READ = "spec-admins", "spec-writers", "spec-readers"
+# 9e76b046: the positive AGENT marker (app/config.py AUTH_GROUP_AGENT). Grants
+# no permission; agent-run telemetry writes require it once
+# AUTH_REQUIRE_AGENT_GROUP is on. Every NEW agent joins it next to its single
+# capability group. Agents enrolled before it existed: scripts/backfill_agents.py.
+GROUP_AGENT = (os.environ.get("AUTH_GROUP_AGENT") or "").strip() or "spec-agents"
 
 
 def aws(*args: str) -> subprocess.CompletedProcess:
@@ -157,6 +164,12 @@ def group_for(name: str) -> str:
 def main() -> int:
     # Fail before touching Cognito: a name in both sets has no safe reading, and
     # silently picking either the higher or the lower privilege would be wrong.
+    markers = {(os.environ.get("AUTH_GROUP_HUMAN") or "").strip() or "spec-humans",
+               (os.environ.get("AUTH_GROUP_CLIENT") or "").strip() or "spec-clients"}
+    if GROUP_AGENT in {GROUP_ADMIN, GROUP_WRITE, GROUP_READ} | markers:
+        print(f"config error: AUTH_GROUP_AGENT={GROUP_AGENT!r} names a permission, human or "
+              "client group; the agent marker must be its own group", file=sys.stderr)
+        return 2
     both = ADMINS & READERS
     if both:
         print(f"config error: {sorted(both)} listed in BOTH ADMINS and READERS", file=sys.stderr)
@@ -198,7 +211,7 @@ def main() -> int:
             "--region", REGION, "--query", "SecretString", "--output", "text").stdout
     )
     users = sec.setdefault("users", {})
-    created, skipped, failed, defaulted = [], [], [], []
+    created, skipped, failed, defaulted, unmarked = [], [], [], [], []
     for name in names:
         if name in users:
             skipped.append(name)
@@ -229,6 +242,18 @@ def main() -> int:
         if r.returncode != 0:
             failed.append((name, _safe_err(r, pw, f"add-to-group {group}: ")))
             continue
+        # The agent marker. A missing group (its Terraform not applied yet) is
+        # not a failed enrolment: the agent works, unmarked, and the backfill
+        # marks it later. Any other error is a failure, as above.
+        marked = True
+        r = aws("cognito-idp", "admin-add-user-to-group", "--user-pool-id", POOL_ID,
+                "--region", REGION, "--username", username, "--group-name", GROUP_AGENT)
+        if r.returncode != 0:
+            if "ResourceNotFoundException" not in r.stderr:
+                failed.append((name, _safe_err(r, pw, f"add-to-group {GROUP_AGENT}: ")))
+                continue
+            marked = False
+            unmarked.append(name)
         # VERIFY the resulting membership rather than assuming the add produced it.
         # AdminAddUserToGroup is ADDITIVE, and our idempotency key is the SECRET, not
         # Cognito — so a user that already exists in the pool in another group (an
@@ -241,8 +266,9 @@ def main() -> int:
                 "--region", REGION, "--username", username,
                 "--query", "Groups[].GroupName", "--output", "json")
         actual = sorted(json.loads(r.stdout or "[]")) if r.returncode == 0 else None
-        if actual != [group]:
-            failed.append((name, f"group mismatch: wanted [{group}], user has {actual} — NOT "
+        wanted = sorted([group, GROUP_AGENT] if marked else [group])
+        if actual != wanted:
+            failed.append((name, f"group mismatch: wanted {wanted}, user has {actual} — NOT "
                                  "written to the secret; fix the membership by hand"))
             continue
         users[name] = {"username": username, "password": pw, "groups": [group]}
@@ -266,6 +292,11 @@ def main() -> int:
         print("  +", c)
     for n, e in failed:
         print("  ! FAIL", n, e)
+    if unmarked:
+        print(f"  ! {len(unmarked)} agent(s) NOT in {GROUP_AGENT} (the group does not exist "
+              "yet): apply its Terraform, then run scripts/backfill_agents.py --apply:")
+        for n in unmarked:
+            print("      ", n)
     if defaulted:
         print(f"  ! {len(defaulted)} agent(s) got WRITE access by DEFAULT, not by explicit choice:")
         for n in defaulted:

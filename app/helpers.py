@@ -932,6 +932,29 @@ def caller_has_project_billing(slug: str, perm: str = _PERM_READ) -> bool:
     return member_has_billing(membership)
 
 
+#: Default Cognito group of the positive AGENT marker (9e76b046), overridable
+#: with ``AUTH_GROUP_AGENT``. Grants no permission.
+AGENT_GROUP = "spec-agents"
+#: The 403 for a verified writer whose token lacks the agent marker while
+#: ``AUTH_REQUIRE_AGENT_GROUP`` is on. Groups are read from the access token, so
+#: a token minted before the caller was added carries none until it is renewed.
+AGENT_MARKER_MISSING_MSG = (
+    "This token does not carry the agent marker group. If you are an agent, "
+    "re-authenticate: a new token carries your current groups.")
+
+
+def agent_group(cfg) -> str:
+    """The configured agent-marker group name (``AUTH_GROUP_AGENT``)."""
+    return (cfg.get("AUTH_GROUP_AGENT") or "").strip() or AGENT_GROUP
+
+
+def _agent_marker_collides(cfg) -> bool:
+    """The agent marker names a permission, human or client group: it would
+    mark every such caller an agent, so it is ignored (fail closed)."""
+    return agent_group(cfg) in (set(_group_permissions(cfg))
+                                | {human_group(cfg), client_group(cfg)})
+
+
 def require_agent_writer(slug: str) -> str:
     """TELEM-2: the ONE writer gate of agent-run telemetry (``caller_is_agent``;
     DECISIONS.md, TELEM-1 "Who writes"). Returns the run owner: the VERIFIED
@@ -943,10 +966,17 @@ def require_agent_writer(slug: str) -> str:
     3. shared ``API_KEYS`` mode (issuer unset, keys set): 403 even with a valid
        key -- no per-principal identity to own a run;
     4. a ``spec-humans`` caller: 403;
-    5. anything else verified is an agent (neither human nor client).
+    5. 9e76b046 (decision 2026-11-21), the POSITIVE marker: a caller whose
+       verified groups carry ``AUTH_GROUP_AGENT`` (default ``spec-agents``) is
+       an agent. One that does not is refused (403) when
+       ``AUTH_REQUIRE_AGENT_GROUP`` is on. While it is off (the rollout window:
+       the group may not exist yet, or not be backfilled), the TELEM-2 negative
+       rule still applies -- neither human nor client is an agent -- and a
+       WARNING is logged for each such write, so the operator can see who is
+       still unmarked before switching it on. A misconfigured marker (it names
+       a permission, human or client group) is a 403 whatever the switch.
 
-    The rule is NEGATIVE (a recorded deviation from BOARDS_DEEPDIVE §9 item 10;
-    positive marker: follow-up 9e76b046). Keep it in this one function."""
+    Keep the rule in this one function."""
     from .storage.agent_runs import LOCAL_OWNER
     cfg = current_app.config
     if _auth_is_open(cfg):
@@ -961,6 +991,22 @@ def require_agent_writer(slug: str) -> str:
     sub = (current_identity() or {}).get("sub")
     if not sub:
         abort(401, message="Missing verified identity.")
+    marker = agent_group(cfg)
+    if _agent_marker_collides(cfg):
+        current_app.logger.error(
+            "AUTH_GROUP_AGENT=%r collides with a permission, human or client group; "
+            "agent-run writes fail closed", marker)
+        abort(403, message="Only agents write agent-run telemetry.")
+    claims = getattr(g, "cognito_claims", None) or {}
+    if marker not in _token_groups(claims, cfg):
+        if cfg.get("AUTH_REQUIRE_AGENT_GROUP"):
+            # Its own message (reliability F4): an agent whose token predates
+            # the backfill can tell "re-authenticate" from "not an agent".
+            abort(403, message=AGENT_MARKER_MISSING_MSG)
+        # The sub is truncated: enough to find the identity, not the whole id.
+        current_app.logger.warning(json.dumps({
+            "agent_marker": "fallback", "group": marker,
+            "sub_prefix": str(sub)[:8], "project": slug}, sort_keys=True))
     return str(sub)
 
 
@@ -1615,6 +1661,49 @@ def expected_version_from_request() -> str | None:
     if if_match is None:
         return None
     return if_match.strip().strip('"').lstrip("v")
+
+
+#: SPRINT-4: the shape of a version ``If-Match`` (``"v3"``, ``v3``, ``"3"`` or
+#: ``3``, optionally weak ``W/"v3"``) and its upper bound (a Postgres INTEGER
+#: column; DynamoDB stores a Number). The weak form is accepted because a proxy
+#: that compresses the body (Cloudflare does) may weaken the ETag it forwards; the
+#: tag is a version number, so weak and strong mean the same thing here.
+_IF_MATCH_VERSION_RE = re.compile(r'(?:W/)?"v?([0-9]{1,10})"|v?([0-9]{1,10})')
+_IF_MATCH_VERSION_MAX = 2**31 - 1
+
+
+def parsed_version_from_request() -> str | None:
+    """Parse ``If-Match`` into a canonical decimal version string, or ``None``
+    when the header is absent (milestones and sprints, SPRINT-4).
+
+    Stricter than :func:`expected_version_from_request`: the header must be one
+    version (``"v<n>"``, ``v<n>``, ``"<n>"``, ``<n>`` or a weak ``W/"v<n>"``, at
+    most 10 digits and at most 2**31-1). Anything else (a list, ``*``, junk) can
+    never match a stored version, so it is a 412 here, before storage sees it,
+    with a message that says not to retry the same header (a stale version's 412
+    says "Version conflict"). The header is never echoed back. Leading zeros are
+    normalised (``v03`` is 3)."""
+    raw = request.headers.get("If-Match")
+    if raw is None:
+        return None
+    m = _IF_MATCH_VERSION_RE.fullmatch(raw.strip())
+    digits = m and (m.group(1) or m.group(2))
+    if not digits or int(digits) > _IF_MATCH_VERSION_MAX:
+        abort(412, message='If-Match must be one version, e.g. If-Match: "v3". This '
+                           "header can never match: do not retry it; send the ETag "
+                           "of a fresh GET.")
+    return str(int(digits))
+
+
+def verified_actor() -> tuple[str | None, str | None]:
+    """``(sub, label)`` of the verified caller, for ``created_by_*`` stamps.
+
+    Read from the verified token only (``current_identity()``), never from a
+    request body or header: ``(None, None)`` when auth is off or in shared
+    ``API_KEYS`` mode, where there is no per-principal identity."""
+    identity = current_identity() or {}
+    sub, label = identity.get("sub"), identity.get("username")
+    return (str(sub) if sub else None), (str(label) if label else None)
 
 
 # --------------------------------------------------------------------------- #

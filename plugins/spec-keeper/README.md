@@ -1,0 +1,446 @@
+# spec-keeper Claude Code plugin (epic CCPLUGIN)
+
+A Claude Code plugin that drives Spec Server interactions and reports per-task agent metrics (tokens per model,
+duration, prompt hash, errors, human prompts). The design is `CC_PLUGIN_DEEPDIVE.md`. The decisions H-P1 … H-P11
+were confirmed on 2026-11-21. The runtime is Python standard library only (H-P7), and this repository is the
+marketplace (H-P8).
+
+**Status: skeleton, auth, CLI and binder.** The plugin installs and loads. Its hooks export the session id
+(CCPLUGIN-5), guard the token cache, the credentials file and the approved-origins file (CCPLUGIN-6), and bind a
+session or subagent to the task a `speckeeper` verb named (CCPLUGIN-8); `speckeeper` has the task verbs (CCPLUGIN-7).
+The metrics hooks arrive in CCPLUGIN-9 onwards. In a project without
+`.claude/speckeeper.json` it does nothing at all.
+
+The observed hook and transcript behaviour these libraries rely on is recorded in `DECISIONS.md`, in the entry
+"2026-11-21 — CCPLUGIN-2". The synthetic fixtures that pin it are in `tests/plugin/fixtures/`.
+
+## The plugin skeleton (CCPLUGIN-5)
+
+```
+.claude-plugin/marketplace.json            # this repo is the marketplace "spec-server" (H-P8)
+plugins/spec-keeper/
+  .claude-plugin/plugin.json               # name "spec-keeper", semver; bump with scripts/plugin_release.py
+  bin/speckeeper                           # sh shim: python3 -I lib/speckeeper/__main__.py "$@"
+  hooks/hooks.json                         # SessionStart -> speckeeper hook SessionStart (timeout 5)
+  skills/spec-keeper/SKILL.md              # the claim / renew / complete / reserve protocol
+  lib/speckeeper/                          # the stdlib package
+```
+
+- **Opt-in per project.** A project opts in with a tracked `.claude/speckeeper.json`:
+  `{"project": "<slug>", "api": "https://…"}`. Plain `http` is accepted for loopback hosts only, and the file
+  holds no ids and no secrets. The file is looked up in `$CLAUDE_PROJECT_DIR`, then in the hook's `cwd` and its
+  parents, stopping at the project dir, a git root or `$HOME`. It and its `.claude` directory must be owned by you
+  and not group- or world-writable. An invalid file stops the search. Without a valid file every hook is a silent no-op, which matters
+  because a user-scope install runs in every project.
+- **Hooks** are thin: each one runs `speckeeper hook <Event>`, and the logic is in `lib/speckeeper/hooks.py`.
+  The hard rules from CC_PLUGIN_DEEPDIVE §4.5 are enforced and tested in `tests/plugin/test_hooks_contract.py`:
+  - **H-1:** exit 0 on every path, including no `python3`, bad stdin, an exception or the deadline. The planned
+    exception is the CCPLUGIN-6 credential guard, whose deny exits 2.
+  - **H-2:** stdout and stderr are pointed at `/dev/null` first.
+  - **H-3:** a TTY stdin is never read; stdin is capped at 1 MiB and waited on for at most 1 s.
+  - **H-4:** one process-wide 3.5 s budget, armed first in `main`, covers the stdin read, dispatch and logging
+    inside the 5 s hook timeout.
+  - **H-5:** `fsutil.atomic_write` writes 0600 files by temp file and rename, and `fsutil.locked` takes a `flock`.
+  - **H-6:** nothing is sent yet. The local log (`$CLAUDE_PLUGIN_DATA/log`) records only the time, the event name
+    and a short code.
+- **SessionStart** writes `export SPECKEEPER_SESSION_ID='<id>'` to `$CLAUDE_ENV_FILE`.
+  - On Claude Code 2.1.329 each SessionStart hook gets its OWN env file (`…/sessionstart-hook-<n>.sh`), and the
+    file does not exist when the hook runs. The hook creates it (`O_EXCL|O_NOFOLLOW`, 0600), or appends only to a
+    regular, single-link file it owns.
+  - It skips the write when the last `SPECKEEPER_SESSION_ID` line already names this session.
+  - A short write is truncated back, so the sourced file never holds a torn line.
+  - A fork appends its new id, and the last export wins.
+  - It does nothing if the env file is a symlink, a hard link or not a regular file, or if the session id is
+    not id-shaped.
+- **Data directory.** The plugin keeps its data in `$CLAUDE_PLUGIN_DATA` (Claude Code sets it for every hook),
+  falling back to `$XDG_STATE_HOME/speckeeper` or `~/.local/state/speckeeper` (0700).
+- **Releases.** `scripts/plugin_release.py patch|minor|major` bumps the plugin version in `plugin.json`, in the
+  marketplace entry and in `speckeeper.__version__` together. `--check` verifies that the three agree.
+  `claude plugin update` keys on that version, so bump it on every release.
+- **Licence.** MIT (`LICENSE`, and `"license": "MIT"` in `plugin.json`), chosen by the human owner.
+- **Validation.** `claude plugin validate plugins/spec-keeper` and `claude plugin validate .` both pass.
+  - The validator also reports:
+    - no icon;
+    - undeclared `network.hosts`, since the plugin makes no network calls yet;
+    - no install line, which comes with CCPLUGIN-22.
+  - `hooks.json` uses the exec form (`command` plus `args`). A real `claude -p --plugin-dir` run on 2.1.329
+    confirmed that Claude Code passes `args`, and that `SPECKEEPER_SESSION_ID` then reaches Bash.
+
+## `lib/speckeeper/` — the library
+
+Import it with `plugins/spec-keeper/lib` on `sys.path` (`import speckeeper.transcript`). It is stdlib only and makes
+no network calls. **It never prints or logs** transcript content, ids or values.
+
+### `transcript.py` — incremental transcript parser (CCPLUGIN-3)
+
+```python
+from speckeeper.transcript import Budget, TranscriptState, parse_timestamp, subagent_transcripts
+
+state = TranscriptState.from_json(saved) if saved else TranscriptState()
+done = state.consume_many([transcript_path, *subagent_transcripts(transcript_path)], Budget())
+#      ^ reads new COMPLETE lines from each saved offset, under ONE shared budget (16 MiB, 1.5 s)
+summary = state.summarize(since=parse_timestamp(bound_at))   # counts for one run's time window
+saved = state.to_json()                       # persist between hook calls
+
+# In a hook, use the persisted-state entry point instead (CCPLUGIN-27):
+from speckeeper.transcript import mark_reported, update_state
+state = update_state(state_path, transcript_path, deadline_at=watchdog_at)  # None: nothing new, skip it all
+if state is not None:
+    spool(state.summarize(since=parse_timestamp(bound_at)))
+    mark_reported(state_path, state)          # only now does a call with nothing new become the fast path
+```
+
+- **`update_state(state_path, main_transcript_path, budget=None, seconds=1.5, force=False, deadline_at=None)`**
+  is what a hook calls (CCPLUGIN-27). It returns `None` on the **stat-only fast path**: the `<state_path>.stat`
+  sidecar holds `[size, mtime_ns, inode, ctime_ns]` for the main transcript and every `subagents/agent-*.jsonl`,
+  plus the state file's own, and when every one matches nothing is restored, parsed, summarised or written.
+  Otherwise it restores the state, parses, writes the state, and returns it.
+  - **`mark_reported(state_path, state)` arms the fast path.** Call it after summarising and spooling the result.
+    Until then, the next call does the full work again and returns the state, so a hook killed between the parse
+    and its spool loses nothing. It writes nothing (and returns `False`) when the parse did not reach every file's
+    end, when a file could not be read (`state.io_errors`, not persisted: a transient error never turns into a
+    permanent skip), or when another call has replaced the state since.
+  - **The deadline starts before the restore.** Without `deadline_at`, restore plus parse fit `seconds`
+    (`UPDATE_DEADLINE_SECONDS`, 1.5 s). With `deadline_at` (a `time.monotonic()` value: when the hook watchdog
+    fires), the parse ends `TAIL_RESERVE_SECONDS` (1.2 s) before it, leaving time to persist and summarise; if
+    less than that plus `MIN_PARSE_SECONDS` is left after the restore, it raises `TimeoutError` and writes nothing.
+    Without `deadline_at` the parse gets at least `MIN_PARSE_SECONDS` (0.2 s), so a slow restore never starves
+    every call. With `deadline_at`, a restore that always overruns raises `TimeoutError` on every call and the state
+    stops advancing (nothing is corrupted); the way out is sharding the state (CCPLUGIN-28) or a call without it.
+  - **Crash-safe.** The work runs under `fsutil.locked(state_path)`, and both files are written with
+    `fsutil.atomic_write`. The sidecar is removed before the state is replaced and rewritten only by
+    `mark_reported`, so a crash or the hook watchdog at any point leaves either no sidecar (the next call does
+    the full work) or a matching pair.
+  - **A saved state that cannot be read is never overwritten.** A missing state starts fresh; any other failure (an
+    I/O error, a non-regular file, a state over `MAX_STATE_BYTES`, 64 MiB) raises `OSError` and writes nothing.
+    Recovery is by hand: delete the state file (and its `.stat`), and the next call re-reads from offset 0.
+  - The stats are taken once, before the parse, so a file that grows during it does not match on the next call. A
+    file that is added, removed, touched, chmod-ed or replaced also fails to match, and so does a missing, corrupt,
+    mistyped or old-version sidecar. Any doubt costs one full call, never a missed line.
+  - `force=True` skips the fast path, for a terminal event that must summarise anyway. `unchanged(state_path,
+    main_transcript_path)` is the check on its own, and `transcript_files(main_transcript_path)` returns the paths
+    (main first) and their stats. A symlinked `subagents` directory is not followed.
+
+- **`consume_many(paths, Budget(max_bytes=16 MiB, seconds=1.5))`** and **`consume(path, budget=…)`** read
+  from each file's saved byte offset, sharing one `Budget` across every file in the hook call. The deadline is
+  checked between lines and between files. It returns `False` when the budget ran out, so call it again on the
+  next hook. `summarize()` reports `behind_bytes` and `complete`, so a partial catch-up is never mistaken for a
+  final count. It never consumes a trailing line that has no newline. A
+  file that shrank is re-read from 0, and the `message.id` dedupe makes that safe. A missing file is a no-op.
+  Bulky rows (`api-request`, `api-request-blob`, `queue-operation`, …) are skipped by a prefix check without
+  being decoded. Measured on real local transcripts (printing numbers only, with the host's load average near 60, so
+  times are pessimistic):
+  - **Largest single file (547 MB):** 33 calls, the worst 0.26 s. The state is 0.7 MB. A call with nothing new
+    to read (restore, consume, summarize, persist) takes 0.10 s.
+  - **Session with 3,505 subagent files (112k messages, 15.5 MB state):**
+    - The worst `consume_many` call is 0.73 s.
+    - **The worst WHOLE call is 3.6 s.** That is restore, consume, summarize and persist, as measured by the
+      performance gate at load average 69–157.
+    - A call with nothing new to read takes 1.8–2.3 s. Most of that is `from_json` (about 0.9 s), `summarize`
+      (0.5–0.7 s) and `to_json` (about 0.45 s), and it grows with the session, not with the new data.
+  - **With `update_state` (CCPLUGIN-27)**, on a snapshot of the same session (3,505 files, 112k messages, 14.8 MB
+    state) at load average about 12 on 8 cores:
+    - a call with nothing new to read takes **0.04 s** median (worst of 10: 0.05 s), against 1.8–2.4 s for the
+      same no-op through restore, consume, summarize and persist before CCPLUGIN-27;
+    - a call after one appended line, including restore, parse, persist, `summarize` and `mark_reported`, takes
+      1.4 s median and **1.65 s** worst. Restore is 0.6 s (the `_valid_state` loop went from 0.55 s to about
+      0.15 s), `to_json` 0.3–0.36 s, the fsync'd write 0.05–0.1 s and `summarize` 0.23–0.36 s (it was 0.5–0.9 s).
+      It still grows with the session; sharding the state per transcript is CCPLUGIN-28.
+  - `_time` is linear; the old version was quadratic and took 61 s at 20k segments.
+- **`summarize(since=None, until=None)`** returns:
+  - `usage` per model, deduped by `message.id` with the last row winning, so a message split across rows
+    counts once (a naive sum over-counts by about 63–74 %). The fields are `input`, `output`, `thinking`
+    (a subset of `output`), `cache_write_5m`, `cache_write_1h`, `cache_read`, `web_search_requests`,
+    `web_fetch_requests`, `api_calls`, `tiers` and `speeds`.
+  - `human`:
+    - `prompt_count` and `prompt_ids` (at most 200). These count only rows with `origin.kind == "human"` that
+      are not meta. A headless `-p` prompt, task notifications, peer, coordinator and meta rows, and compact
+      summaries are excluded.
+    - `interrupts`.
+    - `tool_denials` and `tool_denials_by_kind`.
+  - `errors`:
+    - `tool_errors` by tool name. A denied call's `is_error` result is not counted.
+    - `api_errors` and `api_errors_by_code`. An API error's `usage` is never counted.
+    - `refusals`.
+  - `started_at` and `last_activity_at` (ISO, `Z`), plus `wall_seconds`, `active_seconds`, `human_wait_seconds`
+    and `idle_seconds`. The integer values satisfy active = wall − human wait − idle exactly. Idle is any gap over
+    5 min that does not precede a human prompt. Time covered by any file counts once.
+  - Human prompts are counted strictly after `since`, and usage from `since` inclusive, as in
+    CC_PLUGIN_DEEPDIVE §6.2 and §5.1.
+  - `cc_version`, `parser_version`, `unknown_usage_keys` (names only) and `counters` (rows, skipped rows,
+    bad lines, resets).
+- **One state can hold several files.** Feed it the main transcript and `subagent_transcripts(main_path)`
+  (`<session>/subagents/agent-*.jsonl`, newest first). A message id seen in two files, as after a fork, counts
+  once. `read_subagent_meta(path)` returns only `agentType`, `toolUseId`, `spawnDepth` and `finished`.
+- **A parse is never final.** Claude Code writes rows asynchronously and can start more turns after `Stop`.
+- The summary and the saved state hold counts, ids, model names and timestamps. They never hold text.
+  - Every label taken from a transcript has a strict ASCII shape for its field, or it is reported as `"other"`:
+    - a model is `[a-z0-9.-]`; a Bedrock ARN is cut to its last segment;
+    - a tool name is `[A-Za-z0-9_]`, and every MCP tool reports as `"mcp"` (server names can be private, and the
+      model chooses tool names);
+    - tier, speed, denial kind and error code are `[a-z0-9_-]`;
+    - any label holding a 12-digit run is `"other"`.
+  - Every summary map holds at most 32 keys; the rest fold into `"other"`.
+  - `prompt_ids` lists only uuid-shaped ids. An odd id is still counted. Versions must look like versions.
+  - Subagent meta values are shape-checked as well. A model-chosen `agentType` that does not look like an agent
+    type becomes `"other"`.
+- **Bounded per call.**
+  - Memory per call is bounded by `max_bytes`.
+  - A line over `MAX_LINE_BYTES` (32 MiB), or a bulky row longer than the budget, is skipped by a resumable scan
+    and counted in `oversize_lines`. It is never loaded.
+  - A row nested too deeply to decode counts as a bad line.
+  - A line holding a non-finite number (`NaN`, `Infinity`, `-Infinity`, or an overflow literal such as `1e999`)
+    also counts as a bad line, and the next line is still parsed (CCPLUGIN-26). Claude Code never writes one, but
+    a gateway or a hand-edited file can.
+  - Each usage count is clamped to `MAX_TOKEN_COUNT` (2^53 - 1), so a huge integer cannot make the summary
+    unserialisable; a saved state holding a usage count, counter, version count or byte offset outside
+    `0..MAX_TOKEN_COUNT` restores fresh (CCPLUGIN-26).
+  - Unreadable, non-regular and symlinked files are skipped, and the parser never raises on file errors.
+  - Tracked tool calls are capped at 10,000.
+  - The saved state also holds the transcript file paths, as offset keys. It is local only and never sent.
+- A saved state that is corrupt (including one holding a non-finite number), or from another `PARSER_VERSION`,
+  restores as a fresh state. The next `consume` re-reads from 0, which is safe because of the dedupe.
+- **Cross-check against `cost-state` (informational only).** On one real session with 408 subagents, the parser's
+  output tokens matched that session's last `cost-state.modelUsage` to within 0.004 % for one model and exactly for
+  the other. On two other sessions they disagreed in both directions, and the cause is not known. `cost-state` is
+  undocumented and also counts internal models that never appear on an assistant row (CC_PLUGIN_DEEPDIVE L5).
+  Treat it as a reconciliation hint, never as ground truth.
+
+### `redact.py` — redaction, hashing and blob encoding (CCPLUGIN-4)
+
+The plugin and the server share one versioned rule set (`RULESET_VERSION`). The server loads this exact file
+through `app/telemetry_redact.py`, and `scripts/build_lambda.sh` ships the file into the Lambda zip at the same
+relative path. The module never logs or prints, and a test checks that structurally. Results carry rule names and
+counts only.
+
+```python
+from speckeeper.redact import Denylist, load_denylist, resolve_env_file, prepare_prompt, decode_blob
+
+deny = load_denylist(resolve_env_file(project_dir))   # plugin side: the gitignored .env
+deny = Denylist.from_mapping(os.environ)              # server side: the process environment
+prompt = prepare_prompt(text, deny, store_body=opted_in)
+# -> {"sha256", "length"}                                   by default (H-P1 a)
+# -> {..., "redactions", "body_gz_b64", "truncated", "ruleset"}   when the project opted in (H-P1 b)
+# -> {..., "redaction_unavailable": true}                   opted in but no denylist: FAIL CLOSED, no body
+```
+
+- **Literal denylist.** It generalises `scripts/redaction_guard.sh`.
+  - `AWS_ACCOUNT_ID`.
+  - `POOL_ID` and/or `COGNITO_USER_POOL_ID`, plus the bare suffix after `_`.
+  - `COGNITO_UI_CLIENT_ID`, plus `COGNITO_CLIENT_ID` and `ENROLL_COGNITO_CLIENT_ID` when set.
+  - Every non-empty `SPECKEEPER_REDACT_*` value.
+  - The required keys are the guard's three. A missing file or key, a value that is not a bare identifier, or a
+    value under 6 characters raises `RedactionUnavailable`: fail closed.
+  - `resolve_env_file` returns `$SPECKEEPER_ENV_FILE`, else `<project>/.env`.
+- **Patterns:**
+  - `pem` (an unterminated block is redacted to the end);
+  - `jwt`;
+  - `bearer` and `basic` (HTTP authorization values);
+  - `credential-flag` (`--password X`, `-token=X`);
+  - `url-userinfo`;
+  - `credential-assignment` (`…password|secret|token|api_key|access_key… = value`);
+  - `aws-access-key-id`;
+  - `aws-account-id` (12 digits after `arn:…:` or `account`, plain, dashed `1111-2222-3333`, spaced, or quoted JSON);
+  - `email`.
+
+  Each match becomes `[REDACTED:<rule>]` and is counted.
+  - Literals are matched case-insensitively, in one longest-first pass, so a literal can never match inside a
+    placeholder.
+  - A secret that contains a literal is redacted WHOLE.
+  - A placeholder is never redacted twice.
+  - Every rule is linear-time. A test pins this on adversarial single long runs.
+  - **Known limits:** base64- or unicode-escaped secrets, zero-width or fullwidth characters inside a literal, a
+    raw unlabelled AWS secret key, and non-ASCII e-mail domains.
+  - `SPECKEEPER_REDACT_*` values must be bare identifiers.
+  - A cloned repo's own dummy `.env` would make body mode look available, so set `SPECKEEPER_ENV_FILE` explicitly
+    in projects that store prompt text.
+- **Hash and length.** `prepare_prompt` reports `hash_of`.
+  - By default it is `"original"`: the SHA-256 and character length of the original text, with no body (H-P1 a).
+  - With a stored body it is `"redacted"`: the hash of the REDACTED text that is stored. The original's hash next
+    to its redacted body would let anyone holding both brute-force a low-entropy redacted value back. See
+    DECISIONS.md, "CCPLUGIN-4".
+  - Any unsalted hash still lets someone holding it confirm or brute-force a short or common prompt ("yes",
+    "commit", a pasted password on its own). Only high-entropy prompts are safe.
+- **Blob.** `encode_blob` caps the text at 16 KiB of UTF-8 on a code-point boundary, gzips it (mtime 0, so the
+  output is deterministic) and base64url-encodes it without padding. The alphabet is only `A–Z a–z 0–9 - _`
+  (CC_PLUGIN_DEEPDIVE §6.4, H-P6).
+- **Decoding.** `decode_blob` applies, in order:
+  - a cap on the encoded size;
+  - a strict alphabet check;
+  - gzip only;
+  - a hard 64 KiB cap on decompressed output (zip-bomb defence);
+  - rejection of truncated streams and trailing data;
+  - UTF-8 only.
+
+  Error messages never include content. Redact first: `encode_blob` does not redact.
+
+### `auth.py` and the credential guard (CCPLUGIN-6)
+
+- **Credentials** resolve as in `scripts/agent_token.py`, and a parity test pins that:
+  1. the `agent-credentials` Secrets Manager secret (`AGENT_CREDENTIALS_SECRET_ARN`), used only when `boto3` is
+     importable; `AGENT_USERNAME` selects the user;
+  2. otherwise a credentials file outside the repo: `$SPECKEEPER_CREDENTIALS_FILE`, or
+     `~/.config/speckeeper/credentials.json`, holding `{"username", "password", "client_id", "region"}`. It is used
+     only if it is a regular file owned by you with no group or other permission bits. Only the default file (in your
+     home as the password database records it, not `$HOME`) is a **trusted** source for the region and client id:
+     a file named by the variable works, but counts as environment-supplied (a checkout under `umask 077` is 0600
+     too, so permissions are not provenance);
+  3. `AGENT_PASSWORD`, `COGNITO_CLIENT_ID` and `COGNITO_REGION` override single fields from either source.
+- **Approved API origins (origin pinning).** The repo's `.claude/speckeeper.json` chooses `api`, and a repo can also
+  set the session's environment (a tracked `.claude/settings.json`). Neither decides where a token or a password
+  goes:
+  - A token is handed out only for an approved origin: the built-in `https://api.spec.elasticninja.com`, or one you
+    add to `~/.config/speckeeper/origins.json` (owned by you, no group or other bits; its location comes from the
+    password database, so neither `$HOME` nor any other variable moves it):
+    `{"origins": {"https://spec.example.test": {}, "http://localhost:8080": {"region": "eu-west-1"}}}`.
+    Plain `http` is accepted only for `localhost`, `127.0.0.1` or `[::1]`, and only when you added it.
+  - A record may pin `region`, `client_id` and `issuer` (`https://cognito-idp.<region>.amazonaws.com/<pool id>`).
+    The built-in origin pins `region` `eu-west-1`; a record of yours can add pins to it but never move its region.
+  - **Before the password is sent**, the Cognito region and app client must be trusted for that origin: a pinned
+    value must match, and an unpinned one counts only if it came from the credentials file, or from the same secret
+    as the password. A region or client id from the environment, or from a credentials file the environment named,
+    is used only when your record pins the same value.
+    Anything else is an `AuthError` and nothing leaves the machine. This is a deliberate step beyond
+    `agent_token.py`, whose resolution order is otherwise unchanged.
+  - After minting, and again on every cache hit, the token's `iss` must be that region's Cognito issuer (exactly the
+    pinned `issuer`, or the secret's `pool_id` when the password came from that secret), its `client_id` claim the
+    client that minted it, and `token_use` `access`, or it is refused and not cached.
+  - **Not a boundary against a hostile repository that can run code.** A repo that can set the session environment
+    can also set `PATH`, and the shim takes `python3` from `PATH`. The pinning stops a repo's *configuration* from
+    redirecting a token or a password; it is defence in depth, not a sandbox. The approved-origins file is the trust
+    root, and the model runs as you: the guard below is the only thing between a prompt-injected model and an indirect
+    write to it.
+- **Minting.** `USER_PASSWORD_AUTH` is an unsigned HTTPS POST to Cognito with a 2 s socket timeout (per operation,
+  not a wall-clock bound) that never follows a redirect. It needs no AWS credentials and no boto3; the secret is read
+  with 2 s connect/read timeouts and one attempt. **Never mint inside a hook**: only the CLI calls `token()`.
+- **Token cache.** `TokenProvider(auth.token_dir(), api)` keeps the token in `~/.local/state/speckeeper/token.json`
+  (your home from the password database; never `$CLAUDE_PLUGIN_DATA`, `$XDG_STATE_HOME` or `$HOME`, which a repo
+  could point into its own tree), mode 0600, written atomically and keyed by (origin, user, client), so a token
+  minted for one origin is never reused for another. It lasts at most 40 minutes, never past the token's own expiry
+  minus 60 s, and never longer than it has existed (a clock set back does not extend it). A cache with a looser mode,
+  or for another key, is ignored; one that cannot be written does not stop the minted token being used. The CLI
+  re-mints once on a 401 (`invalidate()`, then `token()`).
+- **Secret safety.** The password and token never appear in a log, an exception (there is no chained cause),
+  `repr` or stdout. Tests check this.
+- **Guard (`guard.py`, the `PreToolUse` hook).** In an opted-in project (H-P9; a project without
+  `.claude/speckeeper.json` loads neither `auth` nor the network stack, so the hook stays cheap) it denies a model's Bash, Read, Edit,
+  MultiEdit, Write, NotebookEdit, Grep or Glob call that names the token cache, the credentials file or the
+  approved-origins file (editing that file is how a prompt-injected model would add an attacker's API). Both the
+  credentials file the environment names and the default one are guarded. It matches the direct, quoted, escaped,
+  `~` and `$HOME` forms. In a repo whose own files mention these names next to the plugin's name (this one does), a
+  tool call on such a file can be denied too; that fails safe.
+  - A deny exits 2 with the reason on stderr. This is the one exception to hook rule H-1.
+  - Everything else, including parse trouble and the hook deadline, allows the call silently.
+  - **It is best-effort, not a security boundary**, as agent-bus `store-guard.sh` is: an indirection such as a
+    variable, an encoded path or a script gets past it.
+
+### The `speckeeper` CLI (`cli.py`, `api.py`; CCPLUGIN-7)
+
+```
+speckeeper [--agent SLUG] claim-next [--epic E] [--priority-max P1] [--lease-ttl S]
+speckeeper [--agent SLUG] renew <task> [--lease-ttl S]
+speckeeper [--agent SLUG] complete <task> --commit SHA [--tests-file F] [--proof-file F] [--repo R] [--if-match '"vN"']
+speckeeper [--agent SLUG] release <task> [--to todo]
+speckeeper [--agent SLUG] block <task> --note-file F
+speckeeper [--agent SLUG] note <task> --body-file F        # F may be "-" for stdin
+speckeeper [--agent SLUG] bind <task>                      # bind THIS context to a task claimed elsewhere
+speckeeper [--agent SLUG] reserve <namespace>
+speckeeper [--agent SLUG] lock acquire <resource> [--ttl S] [--note-file F]
+speckeeper [--agent SLUG] lock renew <resource> --fence N [--ttl S]
+speckeeper [--agent SLUG] lock release <resource> --fence N
+speckeeper whoami | version
+```
+
+`reserve` also takes `--idempotency-key`, and `release` takes `--if-match '"vN"'` (re-send a release that got 503 with the SAME `If-Match`, AGENTS_API.md
+→ "Optimistic locking"). `claim-next` sends a fresh `Idempotency-Key` and prints it as `idempotency_key`, on
+success and on an error line: after a timeout or a 503, re-send with `--idempotency-key <it>` so a claim that did
+land is returned instead of a second task. The `lock` verbs wrap "Take a resource lease" in AGENTS_API.md: a live
+lease held by someone else, or a stale fence, is a 409 (exit 4), and `gate` arrives with CCPLUGIN-17.
+
+- **The agent slug is always sent** on every task mutation, `release` and `block` (a status change) included: an
+  owned task refuses a change that names no agent (409 `lease_not_held`), and on the deployed server the verified
+  identity is a namespaced alias, never the slug (AGENTS_API.md → "Complete a task"). It comes from `--agent`, else
+  `$SPECKEEPER_AGENT`, else `$AGENT_USERNAME`.
+- **Free text is read from a file or stdin, never from an argument.** It is capped at 16 KiB, the server's limit,
+  must be UTF-8 and a regular file (a FIFO never blocks), and the plugin's own token cache, credentials and
+  approved-origins files are refused, even through a symlink. JSON is built in-process, so no free text is ever
+  shell-quoted.
+- **Output.** Stdout gets one JSON object (a task is shown by id, key, title, status, owner, version, priority, lease
+  and epic only). A task verb also prints `speckeeper-event: <nonce>` on its own line, on stdout AND stderr, for the
+  binder; the intent it names (0600, under the plugin data dir) carries the event, the task, the agent slug and the
+  session id. If the mutation succeeded but the intent could not be written, the JSON says so (`intent_error`) and
+  no nonce is printed. Only a code-shaped server `code` and a numeric or HTTP-date `Retry-After` are passed on, and
+  a server or response failure, a bad task reference included, is one JSON `error` line rather than a traceback; a
+  usage error (no agent, an unreadable or refused text file, an unapproved origin) is one plain line on stderr, exit
+  2.
+- **Exit codes:** 0 OK; 1 any other error (including an auth error, whose message never carries a secret); 2 usage
+  (including an API origin that is not approved); 3 nothing to claim (204); 4 conflict, a 409 (`lease_not_held`,
+  `already_complete`) or a 412 (stale `If-Match`): re-read the task, never retry blindly; **5 a possible Cloudflare
+  WAF block** (task 5582e608): the edge returned an HTML 403, not the server's JSON (a JSON 403 is never one); it is
+  not an auth failure,
+  remove shell-shaped text from the body; 6 a 503: honour `retry_after`; **7 check before re-running**: the
+  request was sent but no complete answer came back, or the server answered a 5xx other than 503 to a write
+  (`code: "maybe_applied"`), or it was applied but its intent could not be written (`intent_error`). Re-send
+  `claim-next` or `reserve` only with the `--idempotency-key` they printed, and re-read the task before re-running
+  anything else. A re-run `complete` that already landed with the same `--commit` (409 `already_complete`, or 412
+  when it carried `--if-match`) is exit 0 with `replayed: true`.
+- **Auth and origin.** A token is used only for an approved API origin (CCPLUGIN-6), and every request URL that
+  carries it must have exactly that origin. An unapproved loopback `http` API is the auth-off local stack and is
+  used without a token; an unapproved `https` API is refused before anything is sent. **Redirects are never
+  followed**, because the standard library would re-send `Authorization` to the redirect target. A 401 re-mints once.
+
+### The binder (`binding.py`, the `PostToolUse`/`SubagentStart`/`Stop` hooks; CCPLUGIN-8)
+
+- **The CLI is the actor and the hook is the binder.** A task verb writes an intent to
+  `$CLAUDE_PLUGIN_DATA/pending/<nonce>.json` (the event, the task, the agent slug the API call named, and the session
+  from `SPECKEEPER_SESSION_ID`) and prints `speckeeper-event: <nonce>` on stdout and stderr. The nonce is
+  `secrets.token_hex(16)`.
+- **Claiming.** The `PostToolUse`/`PostToolUseFailure` hook (matcher `Bash`) reads the nonce from the tool response's
+  stdout, stderr or error, and claims the intent **exactly once** (an atomic rename: of racing hooks one wins). An
+  intent from another session is never bound, and a malformed one is consumed and ignored.
+- **Bound to the agent the API call named, not to whoever ran it** (agent-bus review). In the orchestrator pattern a
+  spec-keeper subagent claims a task for `feature-runner` before the worker exists, so:
+  - a context binds its own run only if it is the named agent: a subagent whose `agent_type` is that agent, or the
+    main context when `$SPECKEEPER_AGENT` (else `$AGENT_USERNAME`, the CLI's own fallback) names it (a headless
+    `claude -p` run); `--agent` must therefore equal the
+    subagent type for a subagent claiming for itself;
+  - any other claiming context never binds itself: the binding **waits** for that agent. A context of that type
+    adopts it at its **first sighting** (its `SubagentStart`, or its first hook if that was missed), and only when
+    exactly **one** binding for that agent type is waiting and was made before it was first seen. Hooks of parallel
+    spawns fire concurrently and unordered, so with several waiting claims nobody adopts: each worker runs
+    `speckeeper bind <task>` as its first step (or the `/spec-keeper:bind` skill), which binds it and takes over any
+    waiting or wrongly adopted binding of that task. `SPECKEEPER_TASK=<public_id>` in a headless run's environment
+    binds the main context once, at the first `SessionStart`. Explicit bindings are `source: "explicit"`;
+  - **which run usage goes to** (`Bindings.run_for(context)`, for the metrics hooks): the context's own binding; with
+    none, a **child** run of its parent's single binding (`parent_run_id` set); bound, or with a parent bound, to
+    more than one task, an **unattributed** run (`task: None`), never a guess.
+- **Events.** `completed` and `released` close **every** open or waiting binding of the task in the session, and
+  never open one. `blocked`, `unblocked` and `note` keep the binding. At `SessionEnd` a binding no worker adopted
+  is closed as `source: "unadopted"`.
+- **Orphans.** An intent nobody claimed (output discarded, a background Bash, a script that captured the output) is
+  swept into a session-level binding with `source: "orphaned"`, counted in reports: after 10 minutes at `Stop`
+  (subagents may still be running a long script) and after 60 s at `SessionEnd`. Only this session's intents are
+  swept; one written outside a Claude Code session (no `SPECKEEPER_SESSION_ID`) never is. Another session that sees
+  a nonce (for example in a shared log) never consumes the intent.
+- **Bindings are attribution hints, never authorization.** The model runs as you and can write the plugin's data
+  directory, so nothing here is ever sent to the server as an ownership or lease claim. Timing and the adoption
+  order use the claim time, never a time written into the intent.
+- **Storage and run ids.** Bindings live in `$CLAUDE_PLUGIN_DATA/bindings/<session>.json` (0600), read-modified-written
+  under `flock`. `run_id = uuid5(NS, "<session>|<context>|<task>|<nth binding>")` is deterministic, so a re-fired hook
+  reproduces it. The binder never touches the network and never writes to stdout.
+
+## Tests
+
+`tests/plugin/` needs no network. Everything except `test_cli.py` also needs no database:
+
+```bash
+docker run --rm -e PYTHONDONTWRITEBYTECODE=1 -v "$PWD":/w -w /w \
+  -e TEST_DATABASE_URL=postgresql+psycopg://x:x@127.0.0.1:1/none \
+  --entrypoint python3 spec-keeper-test-git:latest -m pytest -q -p no:cacheprovider tests/plugin \
+  --ignore=tests/plugin/test_cli.py
+```
+
+The dummy `TEST_DATABASE_URL` is never connected to; `tests/conftest.py` builds an app only for tests that ask for
+one. `test_cli.py` (CCPLUGIN-7) drives each CLI verb against the real app on BOTH backends, so it needs a real
+Postgres database of its own and DynamoDB Local, set up exactly as in `CLAUDE.md` → "Commands" (a per-run
+`TEST_DATABASE_URL`, `TEST_BACKENDS=postgres,dynamodb`, `DYNAMODB_ENDPOINT_URL`).

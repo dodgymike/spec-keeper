@@ -1,0 +1,7 @@
+{
+  "cwd": "/fixture/project",
+  "hook_event_name": "SessionEnd",
+  "reason": "other",
+  "session_id": "00000000-0000-4000-8000-00000000a004",
+  "transcript_path": "/fixture/.claude/projects/-fixture-project/00000000-0000-4000-8000-00000000a004.jsonl"
+}

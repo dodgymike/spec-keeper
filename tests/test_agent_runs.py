@@ -382,13 +382,135 @@ def test_pointer_item_carries_the_index_keys_dynamodb(app, client, project):
     assert ptr["GSI1PK"] == "P#demo#RUNTASK#none" and "GSI2PK" not in ptr
 
 
+def _run_items(app, slug="demo"):
+    """DynamoDB: the RUN#/RUNIDX# items of ``slug`` and its RUNOPEN partition."""
+    from boto3.dynamodb.conditions import Key
+    t = app._dynamo_table
+    base = t.query(KeyConditionExpression=Key("PK").eq(K.pk(slug)),
+                   ConsistentRead=True)["Items"]
+    runs = sorted(it["SK"] for it in base
+                  if it["SK"].startswith(("RUN#", "RUNIDX#")))
+    open_ = t.query(IndexName=K.GSI2, KeyConditionExpression=Key("GSI2PK").eq(
+        K.gsi2_open_runs_pk(slug)))["Items"]
+    return runs, open_
+
+
 def test_project_delete_erases_runs(app, client, project):
-    body = _run()
-    _ok(client.post(RUNS, json=body), 201)
+    """45429d8a (human decision 2026-11-21): a project's runs are deleted with
+    it on both backends -- open and closed, task-bound and unattributed, and on
+    DynamoDB the RUN#/RUNIDX# items and the GSI2 open-run marker -- and a
+    re-created slug starts with none of them."""
+    tid = _ok(client.post("/api/v1/projects/demo/tasks", json={"title": "T"}), 201)["public_id"]
+    open_run = _run(task_id=tid)
+    closed = _run(status="completed", ended_at=_now().isoformat())
+    for body in (open_run, closed):
+        _ok(client.post(RUNS, json=body), 201)
+    if app._backend == "dynamodb":
+        runs, marked = _run_items(app)
+        assert len(runs) == 4 and len(marked) == 1
     assert client.delete("/api/v1/projects/demo").status_code in (200, 204)
     _ok(client.post("/api/v1/projects", json={"slug": "demo", "name": "Again"}), 201)
-    assert _stored(app, body["run_id"]) is None
-    assert _ok(client.post(RUNS, json=dict(body, seq=1)), 201)["seq"] == 1
+    for body in (open_run, closed):
+        assert _stored(app, body["run_id"]) is None
+    if app._backend == "dynamodb":
+        assert _run_items(app) == ([], [])
+    else:
+        from app.extensions import db
+        with app.app_context():
+            assert db.session.execute(sa.text("SELECT count(*) FROM agent_runs")).scalar() == 0
+            db.session.rollback()
+    with app.app_context():  # nothing left for the reaper to find
+        assert app.storage.reap_agent_runs("demo", cutoff=_now() + timedelta(days=1)) == 0
+    # The same run id starts again from scratch, a closed one included.
+    assert _ok(client.post(RUNS, json=dict(open_run, seq=1, task_id=None)), 201)["seq"] == 1
+    assert _ok(client.post(RUNS, json=dict(closed, seq=1)), 201)["status"] == "completed"
+
+
+def test_runs_never_gate_a_project_delete(app, client, project):
+    """45429d8a: runs are not money (cost is computed at read time), so unlike
+    audit entries (c3cd9384) they never refuse a delete: the storage call with
+    ``allow_audit_erasure=False`` (what a caller without billing gets) deletes
+    a project that has runs."""
+    _ok(client.post(RUNS, json=_run()), 201)
+    with app.app_context():
+        app.storage.delete_project("demo", allow_audit_erasure=False)
+        from app.storage.errors import NotFound
+        with pytest.raises(NotFound):
+            app.storage.get_project("demo")
+
+
+@pytest.mark.parametrize("recreated", [False, True])
+def test_run_write_with_a_stale_project_scope_is_404(app, client, project, recreated):
+    """45429d8a: a run write whose project was deleted after its scope was read
+    is the project's 404 on both backends, never a 500 and never a run written
+    anywhere -- also when the slug was RE-CREATED meanwhile (reviewer P1: a
+    batch reuses one scope for up to 10 s). On Postgres the insert's FK check
+    fails (sqlstate 23503: the new project has a new id); on DynamoDB the
+    create's META check pinned to the scope's ``public_id`` fails. Covers a
+    create, an open post and a terminal post on a run that existed before the
+    delete."""
+    from app.schemas import AgentRunIn
+    from app.storage.errors import NotFound
+    existing = _run()
+    _ok(client.post(RUNS, json=existing), 201)
+    with app.app_context():
+        scope = app.storage.agent_run_scope("demo")
+    assert client.delete("/api/v1/projects/demo").status_code in (200, 204)
+    if recreated:
+        _ok(client.post("/api/v1/projects", json={"slug": "demo", "name": "Again"}), 201)
+    posts = (_run(), _run(status="completed", ended_at=_now().isoformat()),
+             dict(existing, seq=11),
+             dict(existing, seq=12, status="completed", ended_at=_now().isoformat()))
+    for body in posts:
+        data = AgentRunIn().load(body)
+        record = AR.normalise(data, now=_now())
+        record["run_id"] = data["run_id"]
+        with app.app_context():
+            with pytest.raises(NotFound, match="Project 'demo' not found."):
+                app.storage.upsert_agent_run(scope, record, agent_sub=AR.LOCAL_OWNER,
+                                             now=_now())
+    if not recreated:
+        _ok(client.post("/api/v1/projects", json={"slug": "demo", "name": "Again"}), 201)
+    for body in posts:
+        assert _stored(app, body["run_id"]) is None
+    if recreated:
+        # data-reviewer: the stale scope must not clobber a run the NEW project
+        # owns under the same id either.
+        _ok(client.post(RUNS, json=dict(existing, seq=5)), 201)
+        data = AgentRunIn().load(dict(existing, seq=50))
+        record = AR.normalise(data, now=_now())
+        record["run_id"] = data["run_id"]
+        with app.app_context():
+            with pytest.raises(NotFound, match="Project 'demo' not found."):
+                app.storage.upsert_agent_run(scope, record, agent_sub=AR.LOCAL_OWNER,
+                                             now=_now())
+        assert _stored(app, existing["run_id"])["seq"] == 5
+        return
+    if app._backend == "dynamodb":
+        assert _run_items(app) == ([], [])
+    else:
+        from app.extensions import db
+        with app.app_context():
+            assert db.session.execute(sa.text("SELECT count(*) FROM agent_runs")).scalar() == 0
+            db.session.rollback()
+
+
+def test_cli_reaper_skips_a_project_being_deleted_dynamodb(app, client, project, monkeypatch):
+    """45429d8a: a DELETE that stopped part-way leaves the project marked; the
+    reaper writes nothing there and the CLI reports it skipped, not failed."""
+    if app._backend != "dynamodb":
+        pytest.skip("Postgres never leaves a part-deleted project")
+    import app.storage.dynamo as dyn
+    for _ in range(3):
+        _ok(client.post(RUNS, json=_run()), 201)
+    monkeypatch.setattr(dyn, "_DELETE_PROJECT_CHUNK", 1)
+    monkeypatch.setattr(dyn, "_DELETE_PROJECT_BUDGET_S", -1.0)  # stop after a chunk
+    assert client.delete("/api/v1/projects/demo").status_code == 503
+    monkeypatch.undo()
+    assert client.get("/api/v1/projects/demo").status_code == 200
+    res = app.test_cli_runner().invoke(args=["reap-agent-runs", "--ttl-hours", "0.0001"])
+    assert res.exit_code == 0, res.output
+    assert "demo: skipped (project deleted or being deleted)" in res.output
 
 
 # --------------------------------------------------------------------------- #

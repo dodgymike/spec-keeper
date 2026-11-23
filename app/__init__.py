@@ -98,6 +98,8 @@ def create_app(config_object: type = Config) -> Flask:
     from .blueprints.telemetry import blp as telemetry_blp  # TELEM-2
     from .blueprints.model_prices import blp as model_prices_blp  # TELEM-3
     from .blueprints.portal import blp as portal_blp  # PORTAL-2 client portal
+    from .blueprints.milestones import blp as milestones_blp  # SPRINT-4
+    from .blueprints.sprints import blp as sprints_blp  # SPRINT-4
 
     api.register_blueprint(projects_blp)
     api.register_blueprint(agents_blp)
@@ -122,6 +124,8 @@ def create_app(config_object: type = Config) -> Flask:
     api.register_blueprint(telemetry_blp)  # TELEM-2 agent-run ingestion (agents only, no money)
     api.register_blueprint(model_prices_blp)  # TELEM-3 model prices (money guard, billing only)
     api.register_blueprint(portal_blp)  # PORTAL-2 (client-portal guard: client tokens only)
+    api.register_blueprint(milestones_blp)  # SPRINT-4 milestones (write role, If-Match)
+    api.register_blueprint(sprints_blp)  # SPRINT-4 sprints (write role, If-Match)
 
     _register_cli(app)
     return app
@@ -276,6 +280,16 @@ def _validate_config(app: Flask) -> None:
                 "AUTH_GROUP_CLIENT names a permission group or AUTH_GROUP_HUMAN; "
                 "the client group must be its own group (it confines every token "
                 "that carries it). Set AUTH_GROUP_CLIENT to a distinct group.")
+        # 9e76b046: the agent marker lets its holder write agent-run telemetry.
+        # Naming a permission, human or client group would mark every such
+        # caller an agent. Refuse to boot (require_agent_writer also fails
+        # closed on it, for a config changed after boot).
+        from .helpers import agent_group
+        if agent_group(cfg) in clash | {client_group(cfg)}:
+            raise RuntimeError(
+                "AUTH_GROUP_AGENT names a permission group, AUTH_GROUP_HUMAN or "
+                "AUTH_GROUP_CLIENT; the agent marker must be its own group. Set "
+                "AUTH_GROUP_AGENT to a distinct group.")
 
     # ACCESS-4: billing grantors are verified Cognito subs. Without Cognito the
     # list can never match anyone, and in the no-auth local mode every caller is
@@ -442,6 +456,7 @@ def _register_error_handlers(app: Flask) -> None:
     so API consumers see byte-identical error responses."""
     from flask import jsonify
     from werkzeug.exceptions import RequestEntityTooLarge
+    from .storage.sprints import SprintConflict
     from werkzeug.http import HTTP_STATUS_CODES
 
     def _handler(status: int):
@@ -560,6 +575,22 @@ def _register_error_handlers(app: Flask) -> None:
                        message=str(err)), 409
 
     app.register_error_handler(RunFrozen, _run_frozen)
+
+    def _sprint_conflict(err):
+        """SPRINT-4: a sprint/milestone 409 with its STRING ``code``
+        (``sprint_active_exists``, ``sprint_not_planned``, ``sprint_not_open``,
+        ``sprint_is_backlog``, ``milestone_closed``,
+        ``milestone_has_open_sprints``), as ``lock_held``. The subclass handler
+        (most specific on the MRO) keeps the discriminator the generic
+        ``Conflict`` handler would replace with 409. ``details`` are
+        server-built (``active_sprint``: a stored sprint key), never input."""
+        body = {"code": err.code, "status": HTTP_STATUS_CODES.get(409, "Conflict"),
+                "message": str(err)}
+        for k, v in (err.details or {}).items():
+            body.setdefault(k, v)
+        return jsonify(body), 409
+
+    app.register_error_handler(SprintConflict, _sprint_conflict)
 
     def _too_large(err):  # PORT-6: oversize import body -> a useful 413, not 500.
         limit = app.config.get("MAX_CONTENT_LENGTH")
@@ -724,6 +755,12 @@ def _register_cli(app: Flask) -> None:
         for one in slugs:
             try:
                 n = store.reap_agent_runs(one, cutoff=cutoff, limit=limit)
+            except NotFound:
+                # 45429d8a: deleted (or being deleted) since the list was read;
+                # its runs go with the delete, so there is nothing to sweep.
+                db.session.rollback()
+                click.echo(f"{one}: skipped (project deleted or being deleted)")
+                continue
             except Exception as exc:  # noqa: BLE001 -- report, carry on
                 db.session.rollback()
                 failed.append(one)

@@ -116,6 +116,11 @@ cp "$REPO_ROOT/wsgi.py" "$PKG_DIR/"
 # Copy the app package WITHOUT bytecode/caches.
 ( cd "$REPO_ROOT" && find app -name '__pycache__' -prune -o -type f -print \
     | while read -r f; do mkdir -p "$PKG_DIR/$(dirname "$f")"; cp "$f" "$PKG_DIR/$f"; done )
+# The shared telemetry redaction rule set (CCPLUGIN-4) lives with the Claude Code plugin; app/telemetry_redact.py
+# loads it by this exact relative path, so ship that ONE file (not the rest of the plugin).
+SHARED_REDACT="plugins/spec-keeper/lib/speckeeper/redact.py"
+mkdir -p "$PKG_DIR/$(dirname "$SHARED_REDACT")"
+cp "$REPO_ROOT/$SHARED_REDACT" "$PKG_DIR/$SHARED_REDACT"
 
 # --- 3. Zip (best-effort deterministic) ------------------------------------ #
 # Fixed mtimes + sorted entries => stable source_code_hash across identical
@@ -131,4 +136,6 @@ echo "[build_lambda] wrote $OUTPUT_ZIP ($SIZE)"
 echo "[build_lambda] sanity: wsgi_lambda.py present at zip root:"
 unzip -l "$OUTPUT_ZIP" | grep -E ' wsgi_lambda\.py$' || {
   echo "[build_lambda] ERROR: wsgi_lambda.py missing from zip root" >&2; exit 1; }
+unzip -l "$OUTPUT_ZIP" | grep -E " plugins/spec-keeper/lib/speckeeper/redact\.py$" >/dev/null || {
+  echo "[build_lambda] ERROR: shared redaction module missing from zip" >&2; exit 1; }
 echo "[build_lambda] done."
