@@ -11,7 +11,8 @@ Routes:
   * ``PUT    /api/v1/projects/<slug>/clients/<client_id>``   attach (idempotent) -> 204
   * ``DELETE /api/v1/projects/<slug>/clients/<client_id>``   detach -> 204
   * ``PUT    /api/v1/projects/<slug>/clients/<client_id>/portal-settings``  the H3 opt-in
-    (PORTAL-3): billing on this project and on every project the client is on; audited
+    (PORTAL-3), per (client, project) pair (task 18b3aaaf): billing on THIS project; audited
+    on it
 
 Who may call what (task f19561be, decision recorded in DECISIONS.md):
 
@@ -313,32 +314,33 @@ class ProjectClientPortalSettings(MethodView):
     @blp.arguments(ClientPortalSettingsIn)
     @blp.response(200, ProjectClientOut)
     @blp.alt_response(404, description=(
-        "No billing on this project (the missing-project 404), or the client is unknown, "
-        "not attached here, or attached to a project where you lack billing "
-        "(Client not found.)."))
+        "No billing on this project (the missing-project 404), or the client is unknown "
+        "or not attached here (Client not found.)."))
     @blp.alt_response(409, description=(
-        "Retryable (Retry-After): the client was attached to another project meanwhile."))
+        "Retryable (Retry-After): the attachment kept changing under concurrent writes."))
     @blp.alt_response(422, description="show_amounts without show_hours, or a non-boolean.")
     def put(self, data, slug, client_id):
-        """Set what this client sees of time and money on its portal (H3):
-        ``{"show_hours": bool, "show_amounts": bool}``; amounts need hours.
+        """Set what this client sees of time and money on ITS PORTAL FOR THIS
+        PROJECT (H3): ``{"show_hours": bool, "show_amounts": bool}``; amounts
+        need hours.
 
-        Needs billing (``write``) on this project (a human manager, or a member
-        granted billing; a global admin without billing cannot) AND, as a
-        currency change does, on EVERY project the client is attached to: the
-        setting is the client's, so it shows on all its portals. Anyone else
-        gets the missing-project 404 (or, for the other projects, the unknown
-        client 404). Audited (``audit_log``, entity ``client``, the two flags
+        Per (client, project) pair (human decision 2026-11-22, task 18b3aaaf):
+        it writes only this project's setting; the client's other projects are
+        untouched, and a project attached later starts hidden. Needs billing
+        (``write``) on this project (a human manager, or a member granted
+        billing; a global admin without billing cannot); billing elsewhere is
+        neither needed nor enough. Anyone else gets the missing-project 404.
+        Audited on this project (``audit_log``, entity ``client``, the two flags
         before and after, the verified sub). A same-value write is a no-op. 409
-        with ``Retry-After`` when the client was attached elsewhere meanwhile."""
+        with ``Retry-After`` when the attachment kept changing under concurrent
+        writes."""
         cid = CL.parse_client_id(client_id)
-        within = _require_currency_billing(cid)
         sub = (current_identity() or {}).get("sub")
         if not sub:  # billing implies a verified human; belt and braces
             raise NotFound(CL.CLIENT_NOT_FOUND)
         c = _call_422(_call_409, current_app.storage.set_client_portal_settings,
                       slug, cid, {"show_hours": data["show_hours"],
                                   "show_amounts": data["show_amounts"]},
-                      actor_sub=sub, attached_within=within)
+                      actor_sub=sub)
         return _project_row(c)
 

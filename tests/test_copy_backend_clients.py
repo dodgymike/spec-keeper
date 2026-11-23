@@ -6,8 +6,9 @@ The source is the session backend (``app``) or a fresh DynamoDB table, the
 destination the other one, so every run covers a Postgres and a DynamoDB reader
 and writer: postgres->dynamodb and dynamodb->postgres under the postgres param,
 dynamodb->dynamodb under the dynamodb param. Pins: clients keep their
-``public_id``, name, currency, portal_settings and archived_at; the attachment
-lands before any override; on DynamoDB it carries the dest project's
+``public_id``, name, currency and archived_at; the attachment lands before any
+override, WITH that project's portal settings (task 18b3aaaf: they live on the
+attachment); on DynamoDB it carries the dest project's
 public_id, the GSI5 reverse keys and an ``attach_seq`` bump (8f18886d), so a
 fenced currency PATCH still works; a re-run is idempotent; a dropped client row
 counts in the exit code.
@@ -36,6 +37,7 @@ if copy_backend is None:
     _SPEC.loader.exec_module(copy_backend)
 
 SLUG = "demo"
+ACTOR = "00000000-0000-4000-8000-0000000000a1"
 
 
 @pytest.fixture
@@ -67,12 +69,14 @@ def _seed(st) -> dict:
     T-1 under E pinned to A, T-2 inheriting; B archived after use and linked to
     one client user; Z attached nowhere."""
     st.create_project({"slug": SLUG, "name": "Demo"})
-    a = st.create_client({"name": "A", "currency": "GBP",
-                          "portal_settings": {"show_hours": True, "show_amounts": False}})
+    a = st.create_client({"name": "A", "currency": "GBP"})
     b = st.create_client({"name": "B", "currency": "EUR"})
     z = st.create_client({"name": "Z", "currency": "USD"})
     st.attach_client(SLUG, a.public_id)
     st.attach_client(SLUG, b.public_id)
+    st.set_client_portal_settings(SLUG, a.public_id,
+                                  {"show_hours": True, "show_amounts": False},
+                                  actor_sub=ACTOR)
     st.update_project(SLUG, {"client_id": a.public_id})
     st.create_epic(SLUG, {"key": "E", "title": "E", "client_id": b.public_id})
     st.create_task(SLUG, {"key": "T-1", "title": "T1", "epic_key": "E",
@@ -401,3 +405,106 @@ def test_a_rerun_clears_a_stale_detaching_mark(app, fresh_ddb):
         report = _copy(app.storage, fresh_ddb, app._backend, "dynamodb")
     assert _failed(report) == {}, report.render()
     assert "detaching" not in fresh_ddb._raw.get_item(Key=key, ConsistentRead=True)["Item"]
+
+
+@pytest.mark.parametrize("direction", ["from_app", "into_app"])
+def test_attachment_portal_settings_fill_hidden_and_refuse_divergent(app, fresh_ddb, direction):
+    """Task 18b3aaaf x CLIENT-7: portal settings are copied with the
+    ATTACHMENT. A dest attachment reset to hidden is filled again on a re-run
+    (counted ``copied``); one sharing something DIFFERENT is ``failed`` and
+    left as it is. Both destination backends."""
+    app_impl = app.storage
+    src, dest = (app_impl, fresh_ddb) if direction == "from_app" else (fresh_ddb, app_impl)
+    kind = {id(app_impl): app._backend, id(fresh_ddb): "dynamodb"}
+
+    def copy():
+        with _ctx(app, app_impl):
+            return _copy(src, dest, kind[id(src)], kind[id(dest)])
+
+    def settings(st, cid):
+        return {c.public_id: c.portal_settings for c in st.list_project_clients(SLUG)}[cid]
+
+    with _ctx(app, src):
+        ids = _seed(src)
+    assert _failed(copy()) == {}
+    want = {"show_hours": True, "show_amounts": False}
+    with _ctx(app, dest):
+        assert settings(dest, ids["a"]) == want
+        assert settings(dest, ids["b"]) is None
+        dest.set_client_portal_settings(SLUG, ids["a"], None, actor_sub=ACTOR)
+    report = copy()
+    assert _failed(report) == {}, report.render()
+    assert report.stats["client_attachments"].copied == 1, report.render()
+    with _ctx(app, dest):
+        assert settings(dest, ids["a"]) == want
+        dest.set_client_portal_settings(SLUG, ids["a"],
+                                        {"show_hours": True, "show_amounts": True},
+                                        actor_sub=ACTOR)
+    report = copy()
+    assert _failed(report) == {"client_attachments": 1}, report.render()
+    with _ctx(app, dest):
+        assert settings(dest, ids["a"]) == {"show_hours": True, "show_amounts": True}
+
+
+def _legacy(ddb, cid, client_value):
+    """Make ``cid``'s attachment on ``ddb`` a pre-18b3aaaf item: no
+    ``portal_settings`` attribute, so it inherits the client item's value."""
+    raw = ddb._raw
+    raw.update_item(Key={"PK": K.pk(SLUG), "SK": K.project_client_sk(cid)},
+                    UpdateExpression="REMOVE portal_settings")
+    raw.update_item(Key={"PK": K.client_pk(cid), "SK": K.client_sk()},
+                    UpdateExpression="SET portal_settings = :v",
+                    ExpressionAttributeValues={":v": client_value})
+
+
+@pytest.mark.parametrize("direction", ["from_app", "into_app"])
+def test_an_explicit_all_false_destination_is_failed_not_overwritten(app, fresh_ddb, direction):
+    """Gate round 1 (data-reviewer P1 / reliability P2 / reviewer P2-1): an
+    explicit opt-out stored on the dest is a decision, not "nothing stored": the
+    copy fails it (same on both backends, every run) and never overwrites it."""
+    app_impl = app.storage
+    src, dest = (app_impl, fresh_ddb) if direction == "from_app" else (fresh_ddb, app_impl)
+    kind = {id(app_impl): app._backend, id(fresh_ddb): "dynamodb"}
+    off = {"show_hours": False, "show_amounts": False}
+    with _ctx(app, src):
+        ids = _seed(src)
+    with _ctx(app, app_impl):
+        _copy(src, dest, kind[id(src)], kind[id(dest)])
+    with _ctx(app, dest):
+        dest.set_client_portal_settings(SLUG, ids["a"], off, actor_sub=ACTOR)
+    for _ in range(2):
+        with _ctx(app, app_impl):
+            report = _copy(src, dest, kind[id(src)], kind[id(dest)])
+        assert _failed(report) == {"client_attachments": 1}, report.render()
+        assert "differ" in report.render()
+    with _ctx(app, dest):
+        got = {c.public_id: c.portal_settings for c in dest.list_project_clients(SLUG)}
+        assert got[ids["a"]] == off
+
+
+def test_a_legacy_dynamodb_source_attachment_copies_its_inherited_settings(app, fresh_ddb):
+    """A source attachment written before 18b3aaaf inherits the client item's
+    value; the copy carries that value onto the dest attachment."""
+    want = {"show_hours": True, "show_amounts": True}
+    ids = _seed(fresh_ddb)
+    _legacy(fresh_ddb, ids["a"], want)
+    with _ctx(app, app.storage):
+        report = _copy(fresh_ddb, app.storage, "dynamodb", app._backend)
+        assert _failed(report) == {}, report.render()
+        got = {c.public_id: c.portal_settings for c in app.storage.list_project_clients(SLUG)}
+    assert got[ids["a"]] == want
+
+
+def test_a_legacy_dynamodb_destination_inheriting_all_false_is_failed(app, fresh_ddb):
+    """The DynamoDB twin of the explicit all-false case: a legacy dest
+    attachment inheriting an all-false client value (what ``v24portalpp`` puts
+    in the Postgres column) is failed, as Postgres fails it, never filled."""
+    with _ctx(app, app.storage):
+        ids = _seed(app.storage)
+        _copy(app.storage, fresh_ddb, app._backend, "dynamodb")
+    _legacy(fresh_ddb, ids["a"], {"show_hours": False, "show_amounts": False})
+    with _ctx(app, app.storage):
+        report = _copy(app.storage, fresh_ddb, app._backend, "dynamodb")
+    assert _failed(report) == {"client_attachments": 1}, report.render()
+    raw = fresh_ddb._raw.get_item(Key={"PK": K.pk(SLUG), "SK": K.project_client_sk(ids["a"])})
+    assert "portal_settings" not in raw["Item"]

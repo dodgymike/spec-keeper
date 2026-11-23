@@ -1154,10 +1154,12 @@ class Client(Base):
     ``project_id``; a project uses a client through ``ProjectClient``.
 
     ``currency`` is the client's single ISO 4217 code (H6): every rate and
-    amount for the client is in it. ``portal_settings`` holds what the client
-    may see (H3); NULL -- an absent attribute on DynamoDB -- means the defaults,
-    which show NOTHING of time or money. Readers must fail closed PER KEY too: a
-    missing key, or a value that is not the expected boolean, means hidden. ``archived_at`` set = archived. Clients
+    amount for the client is in it. ``portal_settings`` is LEGACY (task
+    18b3aaaf): what the client may see is now per (client, project) pair, on
+    ``ProjectClient.portal_settings``. Migration ``v24portalpp`` copied this value
+    onto every attachment; since then nothing reads or writes it here (the
+    DynamoDB twin still reads it, frozen, for an attachment item written before
+    the change). Kept for the rollback image, which reads it. ``archived_at`` set = archived. Clients
     are archived, never hard-deleted: ``project_clients.client_id`` is
     ``ON DELETE RESTRICT``.
 
@@ -1221,6 +1223,11 @@ class ProjectClient(Base):
     __tablename__ = "project_clients"
     __table_args__ = (
         Index("ix_project_clients_client", "client_id"),
+        # Backstop only: the storage layer validates (DynamoDB has no CHECK).
+        CheckConstraint(
+            "portal_settings IS NULL OR jsonb_typeof(portal_settings) = 'object'",
+            name="ck_project_clients_portal_settings_object",
+        ),
     )
 
     project_id: Mapped[int] = mapped_column(
@@ -1232,6 +1239,14 @@ class ProjectClient(Base):
     created_at: Mapped[datetime] = mapped_column(
         sa.DateTime(timezone=True), default=utcnow, nullable=False
     )
+    #: What the client may see of THIS project (H3, task 18b3aaaf): per (client,
+    #: project) pair. NULL means the defaults, which show NOTHING of time or
+    #: money, so a new attachment starts hidden. Readers must fail closed PER
+    #: KEY too: a missing key, or a value that is not exactly ``true``, means
+    #: hidden. Written only by ``set_client_portal_settings``, audited on this
+    #: project. DynamoDB twin: the ``portal_settings`` map on the ``PCLIENT#``
+    #: item (``clients.PCLIENT_SETTINGS_ATTR``).
+    portal_settings: Mapped[dict | None] = mapped_column(JSONB)
 
 
 class ClientMember(Base):
@@ -1370,9 +1385,11 @@ class TimeEntry(Base):
 
 #: What an audit entry can be about (ACCESS-2). BILLING-2 writes ``rate``;
 #: time-entry edits write ``time_entry``; PORTAL-3 (migration 18) adds ``client``:
-#: a change of a client's portal settings (the H3 opt-in), project-scoped. Extend this tuple (and the CHECK, by a
+#: a change of a client's portal settings (the H3 opt-in), project-scoped; TELEM
+#: (migration 21, task 7e71f6fa) adds ``model_price``: a global model price added
+#: through a project. Extend this tuple (and the CHECK, by a
 #: migration) for a new audited entity.
-AUDIT_ENTITY_TYPES = ("rate", "time_entry", "client")
+AUDIT_ENTITY_TYPES = ("rate", "time_entry", "client", "model_price")
 #: What happened to the entity. ``create`` carries only ``after``, ``delete``
 #: only ``before``, ``update`` both (``ck_audit_log_snapshots``).
 AUDIT_ACTIONS = ("create", "update", "delete")

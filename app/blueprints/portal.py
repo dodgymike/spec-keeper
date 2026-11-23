@@ -261,8 +261,8 @@ class PortalBilling(MethodView):
         reads = portal_reads(slug)
         project = reads.get_project()  # the facade read (and the project public id)
         frm, to, start, end = _billing_range(args)
-        client = current_app.storage.get_client(reads.scope)  # own link only (guard)
-        ps = client.portal_settings if isinstance(client.portal_settings, dict) else {}
+        # Task 18b3aaaf: THIS project's opt-in (own link + verified slug only, guard).
+        ps = current_app.storage.client_portal_settings(slug, reads.scope) or {}
         if ps.get("show_hours") is not True:  # cheap path: no throttle, no report read
             return {**B.client_summary_disabled(), "from_": frm, "to": to}, 200, _NO_STORE
         from .reports import _throttle

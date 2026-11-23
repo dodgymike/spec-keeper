@@ -338,19 +338,26 @@ again.
 - **`portal_settings`** appears on `GET /projects/{slug}/clients` rows only when the caller holds
   billing on THAT project (absent, not null, otherwise, global admins included). It is always
   exactly `{"show_hours": bool, "show_amounts": bool}`. Readers must test each flag for exactly
-  `true`. `show_amounts` is only true together with `show_hours`. Both default to false (H3).
+  `true`. `show_amounts` is only true together with `show_hours`. Both default to false (H3). The
+  value is that project's own: the setting is per (client, project) pair and lives on the attachment,
+  not on the client, so the same client can show hours on one project and nothing on another
+  (decision 2026-11-22).
 - **Opting a client in (PORTAL-3, H3).** `PUT /projects/{slug}/clients/{client_id}/portal-settings` with
   `{"show_hours": bool, "show_amounts": bool}` (`show_amounts` defaults false and needs `show_hours`,
-  else 422). It needs **billing (write) on this project** (a human manager, or a member granted
-  billing; a global admin or an admin agent without billing cannot), and, like a currency change,
-  billing on **every** project the client is attached to, because the setting is the client's and shows
-  on all its portals. Anyone else gets the missing-project 404 (another project lacking billing: `404
-  Client not found.`); an unattached client is `404 Client not found.`. Answers `200` with the
-  `ProjectClientOut` row (portal_settings included). Every change writes one audit entry (entity
-  `client`, action `update`, `before`/`after` the two flags only, the verified sub); a same-value write
-  is a no-op with no entry. `409` with `Retry-After` when the client was attached to another project
-  meanwhile; retry re-runs the billing check. The client then sees `GET /portal/projects/{slug}/billing`
-  (see "The client portal").
+  else 422). It writes ONLY this project's setting and needs **billing (write) on this project** (a
+  human manager, or a member granted billing; a global admin or an admin agent without billing cannot).
+  Billing on the client's other projects is not needed (unlike a currency change). A newly attached
+  project starts hidden (both false) until a manager or billing holder on that project opts in.
+  Re-attaching an already-attached client changes nothing; detach then attach starts hidden again.
+  Attachments that existed before this change kept what the client had set (migration `v24portalpp`
+  copied it onto each; a DynamoDB attachment written earlier inherits that frozen value until its
+  first opt-in). A caller without billing on this project gets the missing-project 404; an unknown,
+  unattached or malformed client is `404 Client not found.`. Answers `200` with the `ProjectClientOut`
+  row (portal_settings included). Every change is audited on this project (entity `client`, action
+  `update`, `before`/`after` the two flags only, the verified sub); a same-value write is a no-op with
+  no entry. `409` with `Retry-After` ("Client attachments changed during the update; retry.") when
+  the attachment kept changing under concurrent writes; retry. The client then sees
+  `GET /portal/projects/{slug}/billing` (see "The client portal").
 - **Detach and attach errors.**
   - 409 "Client is still set on this project, one of its epics or one of its tasks; clear those
     first." is NOT retryable until those references are cleared.
@@ -453,7 +460,10 @@ again.
   - The JSON export/import carries `client_id` at all three levels (CLIENT-6, see "Lossless
     full-fidelity JSON transport" below). `scripts/copy_backend.py` copies clients, attachments,
     client users and the overrides between backends, keeping each client's `public_id` (CLIENT-7,
-    README → "Pluggable storage backend").
+    README → "Pluggable storage backend"). Portal settings travel with each attachment, per project
+    (task 18b3aaaf): a destination attachment with no settings stored is filled in; one that
+    already stores different settings, an explicit all-false opt-out included, is reported as failed
+    and left unchanged.
 - No client principals exist yet (ACCESS-5). `GET /projects/{slug}/clients` lists every client on
   the project and must never be opened to them.
 - **What a client principal can read (ACCESS-6).** A client-role caller (`spec-clients`) is confined to the work of
@@ -522,7 +532,7 @@ again.
   | `POST /portal/projects/{slug}/tasks/{task}/comments` | Body `{"body": "..."}` and nothing else (any other key is `422`). `201 {body, created_at}`. |
   | `POST /portal/projects/{slug}/tasks/{task}/approvals` | Body `{"decision": "approve" \| "request_changes", "comment"?: "..."}`. `201 {id, task_id, decision, comment, created_at, from_you}`. Accepted on a task in any status the client can see; the server does not restrict sign-off by status. |
   | `GET /portal/projects/{slug}/tasks/{task}/approvals` | Sign-offs on the task made as YOUR client, newest first: `[{id, task_id, decision, comment, created_at, from_you}]`; query `limit` (default 50, max 200) and `offset`, paged with `X-Has-More`/`Link`. The first row is the latest decision. `from_you` is true for your own, false for a colleague's (never who). A task handed over from another client shows none of that client's sign-offs. Read from the sign-off store by task and client (strongly consistent), never the event feed. |
-  | `GET /portal/projects/{slug}/billing` | PORTAL-3 (H3). Your client's booked hours, and the amounts if your studio shares them, per task and per epic. Query `from`, `to` (UTC dates in the years 2000-2999, `to` inclusive; default `to` today and `from` 89 days before it, i.e. 90 days; at most 366 days after the defaults are applied, else `422`). Not shared: `{"hours_enabled": false, "amounts_enabled": false, "currency": null, "currency_exponent": null, "totals": null, "epics": [], "tasks": [], "from", "to"}`, identical whatever time exists and never throttled. Shared: `{hours_enabled: true, amounts_enabled, currency, currency_exponent, from, to, totals: {hours, hours_hundredths, amount_minor, fully_priced}, epics: [{epic_key, title, hours, hours_hundredths, amount_minor, fully_priced}], tasks: [{public_id, title, epic_key, hours, hours_hundredths, amount_minor, fully_priced}]}`. `hours` is a number with two decimals; `hours_hundredths` is the same value as an integer (`hours = hours_hundredths / 100`), and epic rows and `totals` carry the integer sum of the task rows' `hours_hundredths`. Read `hours_hundredths` rather than re-summing or formatting the float `hours` (kept for compatibility); `amount_minor` an integer in the currency's minor units (amount = `amount_minor / 10**currency_exponent`; negative for a credit); `fully_priced` is `false` when some of those hours had no rate your studio set (they count in `hours` but add nothing to `amount_minor`); `amount_minor` and `fully_priced` are null when only hours are shared. Only your client's closed, booked (tracked) time since each task became yours; running timers, other clients, deleted tasks, rates and per-person time never appear. Each task row is rounded once (hours to hundredths, money half-even); every epic row and the totals are the SUM OF THE ROUNDED TASK ROWS, so the page always adds up. The studio's own reports round totals from exact sums instead, so they can differ by a few minor units. `epic_key` null groups tasks in no epic you can see. Always `Cache-Control: private, no-store`. `422` "This summary is too large to build. Choose a shorter date range." when the project's time in the range exceeds the read budget; `429` when called too often (the per-person report budget). |
+  | `GET /portal/projects/{slug}/billing` | PORTAL-3 (H3). Your client's booked hours, and the amounts if your studio shares them, per task and per epic. Query `from`, `to` (UTC dates in the years 2000-2999, `to` inclusive; default `to` today and `from` 89 days before it, i.e. 90 days; at most 366 days after the defaults are applied, else `422`). Not shared (a manager has not opted your client in on THIS project; the setting is per project): `{"hours_enabled": false, "amounts_enabled": false, "currency": null, "currency_exponent": null, "totals": null, "epics": [], "tasks": [], "from", "to"}`, identical whatever time exists and never throttled. Shared: `{hours_enabled: true, amounts_enabled, currency, currency_exponent, from, to, totals: {hours, hours_hundredths, amount_minor, fully_priced}, epics: [{epic_key, title, hours, hours_hundredths, amount_minor, fully_priced}], tasks: [{public_id, title, epic_key, hours, hours_hundredths, amount_minor, fully_priced}]}`. `hours` is a number with two decimals; `hours_hundredths` is the same value as an integer (`hours = hours_hundredths / 100`), and epic rows and `totals` carry the integer sum of the task rows' `hours_hundredths`. Read `hours_hundredths` rather than re-summing or formatting the float `hours` (kept for compatibility); `amount_minor` an integer in the currency's minor units (amount = `amount_minor / 10**currency_exponent`; negative for a credit); `fully_priced` is `false` when some of those hours had no rate your studio set (they count in `hours` but add nothing to `amount_minor`); `amount_minor` and `fully_priced` are null when only hours are shared. Only your client's closed, booked (tracked) time since each task became yours; running timers, other clients, deleted tasks, rates and per-person time never appear. Each task row is rounded once (hours to hundredths, money half-even); every epic row and the totals are the SUM OF THE ROUNDED TASK ROWS, so the page always adds up. The studio's own reports round totals from exact sums instead, so they can differ by a few minor units. `epic_key` null groups tasks in no epic you can see. Always `Cache-Control: private, no-store`. `422` "This summary is too large to build. Choose a shorter date range." when the project's time in the range exceeds the read budget; `429` when called too often (the per-person report budget). |
 
   Status history shows ONLY the time since the task became the client's (human decision 2a1e9051): earlier
   intervals are not listed, an interval that began earlier is shown starting at that moment, and a task whose
@@ -599,7 +609,10 @@ curl -s -X PATCH $B/clients/<uuid> -H 'Content-Type: application/json' -d '{"cur
 # Attach (admin AND billing on lookhere) -> 204; detach -> 204
 curl -s -X PUT    $B/projects/lookhere/clients/<uuid>
 curl -s -X DELETE $B/projects/lookhere/clients/<uuid>
-# Project list (read); rows carry portal_settings only for a billing holder:
+# A new attachment starts hidden on this project; opt in per project (billing on lookhere only):
+curl -s -X PUT $B/projects/lookhere/clients/<uuid>/portal-settings \
+  -H 'Content-Type: application/json' -d '{"show_hours":true,"show_amounts":false}'
+# Project list (read); rows carry this project's portal_settings only for a billing holder:
 curl -s "$B/projects/lookhere/clients"
 # -> [{"public_id":"<uuid>","name":"Acme Ltd","currency":"GBP",...,
 #      "portal_settings":{"show_hours":false,"show_amounts":false}}]
@@ -690,7 +703,7 @@ curl -s "$B/projects/lookhere/clients/<client uuid>/rates"
 # Without billing (a global admin, any agent, staff): 404 {"message":"Project 'lookhere' not found."}
 ```
 
-#### Model prices (billing only, read-only)
+#### Model prices (billing only; audited writes by the global price authority)
 
 The price table agent runs are costed from (TELEM-3). It is vendor list pricing, global to the server,
 not per project.
@@ -709,8 +722,36 @@ not per project.
 - **Who.** Billing on the URL's project, exactly as for rates. Everyone else (agents, staff, a bare
   `spec-admins`, API_KEYS mode, clients) gets the same missing-project 404.
 - **Money fields.** The amounts and `currency` are `x-money` on `ModelPriceOut`.
-- **No write route.** Operators add rows with `flask model-prices-add FILE --by NAME` (a JSON list;
-  every row is validated before any is written, but rows are then written one at a time, not atomically:
+- **Write over HTTP (7e71f6fa).** `POST /projects/{slug}/model-prices` with `{"prices": [<row>, ...]}`, 1-25
+  rows, each `{price_class, currency, effective_from?, per_mtok_minor?, per_request_minor?}` (at least one
+  amount; `effective_from` needs an offset, default now) → **201** `{"prices": [ModelPriceOut, ...]}` in input
+  order. Insert-only and effective-dated exactly like the CLI.
+  - **Who.** Billing on the URL's project (`write`; else the missing-project 404, byte-identical) AND a global
+    admin (`spec-admins`) who is a billing grantor (`BILLING_GRANTOR_SUBS`); a billing holder without that gets
+    **403** `Model prices are global: adding one needs a global admin (spec-admins) who is a billing grantor,
+    with billing on this project.`, before the body is parsed. Prices are global, so one project's billing is
+    never enough to change everyone's. Agents, API_KEYS mode and open local mode cannot write (the audit
+    actor must be a verified user: open mode answers 422).
+  - **Why a project URL for a global table.** Every money route is project-scoped (the money guard fails closed
+    without a `<slug>`), and the URL's project is where the batch's audit entries and its Idempotency-Key record
+    live. The prices themselves stay global: the slug scopes nothing else.
+  - **All or nothing.** Every row is validated before any is written (a 422 names the row as `prices[<i>]`), and
+    the rows, one `audit_log` entry per row (entity `model_price`, action `create`, actor = your `sub`) and the
+    key record commit in one transaction. A 503 from a cancelled write means nothing was written, but a 5xx or
+    timeout can also follow a commit that landed. So after ANY 5xx or timeout, retry with the SAME
+    Idempotency-Key. Without a key, a retry may add a duplicate batch: harmless to pricing (an identical newer row
+    wins the tie), but it duplicates the history and the audit entries.
+  - **Idempotency-Key** (at most 255 bytes, scoped to you): a retry after a lost response replays **201** with
+    the stored body, which omits `currency`, `per_mtok_minor` and `per_request_minor` (b25d80dc): re-read `GET`
+    for those. The same key with a different body replays the first; it is not compared, and because the replay
+    omits the amounts it LOOKS like success. Never reuse a key for a different batch; after a replay, `GET` to
+    confirm the amounts.
+  - **Where the audit lives.** Under the URL's project. A project holding price audit entries can be deleted only by
+    the same global price authority: anyone else gets **403** `This project holds the audit log of global model price
+    changes. ...` and nothing is deleted. Post prices under one dedicated, long-lived ops project so the history is in
+    one place. Two rows with one `price_class` and `effective_from` in one batch are a 422.
+- **CLI.** Operators can still add rows with `flask model-prices-add FILE --by NAME` (a JSON list; every row is
+  validated before any is written, but rows are then written one at a time, not atomically, and NOT audited:
   after a failure, the rows echoed `added` were written, so re-run only the remainder).
 - **How a run is priced.** At read time, at the run's fixed `started_at`, so a back-dated correction
   reaches existing runs; nothing is stored on the run. A class with no price (or a nonzero count its
@@ -719,6 +760,12 @@ not per project.
 
 ```bash
 curl -s "$B/projects/lookhere/model-prices?price_class=<model>%7Cnormal%7C<tier>%7Cbase"
+K=$(uuidgen)   # mint ONCE; re-send the same $K on any retry
+curl -s -X POST "$B/projects/lookhere/model-prices" -H "Idempotency-Key: $K" \
+  -H 'Content-Type: application/json' -d '{"prices": [{"price_class": "<model>|normal|<tier>|base",
+  "currency": "USD", "effective_from": "2026-12-01T00:00:00Z", "per_mtok_minor": {"input": 1500, "output": 7500}}]}'
+# -> 201 {"prices": [{"public_id": "...", "price_class": "...", "currency": "USD", ...}]}
+# A manager who is not a global-admin billing grantor: 403. Without billing on lookhere: 404.
 ```
 
 ### Authenticating to the deployed server
@@ -1498,7 +1545,7 @@ Projects and epics carry no `version`/ETag and ignore `If-Match` (never 412). `P
 
 `DELETE /projects/{slug}` removes the project and everything it owns: members, client attachments, epics, tasks, agents, locks, reservations and counters, status intervals, agent runs (telemetry), idempotency records and the event/change log. A new project created later with the same slug starts empty and inherits none of it, on both backends. On Postgres the delete is one transaction. On DynamoDB it runs in batches, with a time budget, and removes the project itself last. So if a DELETE fails with any 5xx (503 included) or times out, the project usually still exists (`GET` returns 200, and re-creating the slug returns 409) with some of its contents gone. Repeat the DELETE until it returns 204 or 404. Both mean the project is gone; 404 means an earlier attempt finished it. Repeated attempts make progress: on DynamoDB each call reads the project's contents a page at a time and deletes each page before reading the next (b55d1498), so every call deletes something however large the project is, and a call slowed by DynamoDB throttling stops at its time budget with the same 503 instead of running into the server's timeout. Each call writes one `{"delete_project_event": ...}` JSON log line saying how it stopped (`done`, `gone`, `not_found`, `refused_audit`, or for a 503 `budget`, `throttled`, `storage_error`, `sweeps_exhausted`) with the counts of sweeps, items deleted, chunks and pages read, so an operator can follow a long delete. Do not reuse the slug before then, and do not repeat a DELETE once you know the slug may have been re-created: a DELETE that starts after the old project is gone deletes the new one, on both backends. **A write that races the DELETE leaves nothing behind, on both backends** (f59957e9). Once the delete has committed, every write gets 404 on both backends; on Postgres a write that was blocked behind the delete's lock may instead fail with a retryable error. On DynamoDB the DELETE first marks the project as being deleted. From then on every write that creates or rewrites something in it returns 404 `Project '<slug>' not found.`, the same answer Postgres gives once its delete has committed. That covers every task, epic, note, event, decision, reservation, lock acquire (fresh or re-acquire), agent, membership, client override (never the `422 Client not found.`), rate, audit, import and agent-run write (`POST .../agent-runs`; a `POST .../agent-runs/batch` that starts after the DELETE has begun is refused whole with 404, while one already running when it begins returns per-run `404 not_found` results for its later runs: drop them). So a project that a failed DELETE left half-deleted still answers `GET` with 200 and still holds its slug, but nothing can be added to it until a repeated DELETE finishes. A few small in-place updates of something that already exists still succeed until the DELETE removes that item, and never recreate it once it is gone: a task-lease renewal, a lock renew or release, a membership role change sent with `expected`, the Jira sync write-back. Stopping a timer that runs in the project also still works, and so does switching away from it (starting a timer in another project, or a move there that starts one automatically), so the person can always start one elsewhere. A re-created slug never continues the old project's counters: reservations, lock fences and the change feed start again at 1. Two DELETEs of the same project can run at once; if one finishes and the slug is re-created while the other is still working, the other stops without touching the new project. On DynamoDB an import writes in chunks of up to 99 items, so one that the DELETE interrupts can have written some of its new tasks before it gets 404: if the DELETE finishes they go with the project; if the project still exists afterwards (the DELETE was refused), repeat the import. An import can also stop part-way with a 503 when the table is busy (throttling); what it wrote is kept, and repeating the same import finishes it (already-imported tasks read back as unchanged). On Postgres the epics and tasks of an import are one transaction; since SPRINT-15 its project settings, milestones and sprints are written first, each in its own transaction (see the JSON import recipe). On both backends, an unredeemed agent-enrollment token minted for the old project is not revoked, but it is bound to that project and is refused against a new project with the same slug (`e11815c0`, see "Redeem failure modes").
 
-**A project with audit-log entries needs a human with billing to delete it (c3cd9384, decided 2026-11-20).** A project's audit log is its money history (decision H6: every rate change and time-entry edit is recorded), and deleting the project erases it on both backends. So when the project has at least one audit entry, `DELETE /projects/{slug}` additionally requires the caller to hold **billing on that project** as a **human**: a `spec-humans` token whose membership of the project has role `manager` or `billing: true` and whose role and groups grant write (the same test as every other money write, see "Project membership roles and the billing permission"). Everyone else who passes the admin gate, including admin agents (even with a billing membership: agents never hold billing) and global or project admins without billing, gets **403** `{"code":403,"status":"Forbidden","message":"This project has audit-log entries. Deleting it erases them, which needs a human caller (spec-humans) with billing on this project."}` and nothing is deleted. Do not retry a 403: the repeat-until-204-or-404 rule above is for 5xx only. A project without audit entries is deleted exactly as before. Agent runs do not count: a project with runs but no audit entries is deleted as before, with no billing check, because runs are not money (decision 2026-11-21, 45429d8a). In `API_KEYS` mode nobody holds billing, so a project with audit entries cannot be deleted through the API; in the open local mode it can. On DynamoDB, an audited write (a rate change, a time-entry edit) cannot land once a DELETE has started: it gets 404 like every other write (see above), so it cannot stop the DELETE part-way. If one committed just before the DELETE marked the project, the DELETE refuses with the same 403 before deleting anything, and the project takes writes again. Memberships are still deleted last, after a final audit re-check, so if an audit entry ever does turn up part-way, the DELETE stops with the 403 and the project, its memberships and all its audit entries remain. Some other contents such as tasks may be gone, the project takes no writes, and only a human with billing can finish the delete. If nobody holds billing on the project any more, a billing grantor (`BILLING_GRANTOR_SUBS`) must grant it first. On Postgres the delete is atomic; if it is blocked by concurrent writes (a deadlock or a lock wait over 5 s) it answers a retry-safe 503 with nothing deleted, so repeat it.
+**A project with audit-log entries needs a human with billing to delete it (c3cd9384, decided 2026-11-20).** A project's audit log is its money history (decision H6: every rate change and time-entry edit is recorded), and deleting the project erases it on both backends. So when the project has at least one audit entry, `DELETE /projects/{slug}` additionally requires the caller to hold **billing on that project** as a **human**: a `spec-humans` token whose membership of the project has role `manager` or `billing: true` and whose role and groups grant write (the same test as every other money write, see "Project membership roles and the billing permission"). Everyone else who passes the admin gate, including admin agents (even with a billing membership: agents never hold billing) and global or project admins without billing, gets **403** `{"code":403,"status":"Forbidden","message":"This project has audit-log entries. Deleting it erases them, which needs a human caller (spec-humans) with billing on this project."}` and nothing is deleted. Do not retry a 403: the repeat-until-204-or-404 rule above is for 5xx only. A project without audit entries is deleted exactly as before. Agent runs do not count: a project with runs but no audit entries is deleted as before, with no billing check, because runs are not money (decision 2026-11-21, 45429d8a). In `API_KEYS` mode nobody holds billing, so a project with audit entries cannot be deleted through the API; in the open local mode it can. On DynamoDB, an audited write (a rate change, a time-entry edit) cannot land once a DELETE has started: it gets 404 like every other write (see above), so it cannot stop the DELETE part-way. If one committed just before the DELETE marked the project, the DELETE refuses with the same 403 before deleting anything, and the project takes writes again. Memberships are still deleted last, after a final audit re-check, so if an audit entry ever does turn up part-way, the DELETE stops with the 403 and the project, its memberships and all its audit entries remain. Some other contents such as tasks may be gone, the project takes no writes, and only a human with billing can finish the delete. If nobody holds billing on the project any more, a billing grantor (`BILLING_GRANTOR_SUBS`) must grant it first. On Postgres the delete is atomic; if it is blocked by concurrent writes (a deadlock or a lock wait over 5 s) it answers a retry-safe 503 with nothing deleted, so repeat it. **A project holding the audit of a global model price change (7e71f6fa)** — any `model_price` entry, written by `POST /projects/{slug}/model-prices` — additionally needs the global price authority: a global admin (`spec-admins`) who is a billing grantor, with billing on the project. A billing holder without that gets **403** `This project holds the audit log of global model price changes. Deleting it erases them, which needs a global admin (spec-admins) who is a billing grantor, with billing on this project.` and nothing is deleted. It is checked at the same points as the rule above: on DynamoDB, before every sweep until deleting has begun, and on every page of audit entries.
 
 ### Milestones — versioned, unlike epics
 

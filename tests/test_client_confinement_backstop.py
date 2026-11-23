@@ -82,6 +82,9 @@ def japp(request):
             return jsonify(bool(st.get_client_member(arg)))
         if what == "client_attached":
             return jsonify(st.client_attached(slug, arg))
+        if what == "client_portal_settings":  # task 18b3aaaf: (slug, client) pair
+            return jsonify(st.client_portal_settings(
+                request.args.get("sl", slug), request.args["arg"]) or {})
         return jsonify(st.get_project(slug).slug)  # own project: allowed
 
     def wrongscope(slug):  # a raw read of the nine with ANOTHER client's scope
@@ -328,6 +331,36 @@ def test_client_safe_methods_take_only_the_callers_own_arguments(world, toks, al
     ok = c.get(f"/api/v1/projects/{slug}/probe-safe",
                query_string={"what": "own", "arg": "-"}, headers=toks["a"])
     assert ok.status_code == 200 and ok.get_json() == slug
+
+
+@pytest.mark.parametrize("which", ["other_client", "unverified_slug"])
+def test_client_portal_settings_takes_only_the_callers_own_pair(world, toks, allow, caplog,
+                                                                 japp, which):
+    """Task 18b3aaaf: ``client_portal_settings`` is client-safe ONLY for the
+    caller's own client id (arg 1) AND a slug the gate verified (arg 0)."""
+    c, slug, a, b, _ = world
+    q = {"what": "client_portal_settings", "arg": a}
+    if which == "other_client":
+        q["arg"] = b
+    else:
+        other = f"unattached-{uuid.uuid4().hex[:6]}"
+        assert c.post("/api/v1/projects", json={"slug": other, "name": "U"},
+                      headers=toks["grantor"]).status_code == 201
+        with japp.app_context():
+            japp.storage.attach_client(other, a)  # attached, but never verified here
+        q["sl"] = other
+    with caplog.at_level(logging.ERROR, logger="app.scoped_reads"):
+        r = c.get(f"/api/v1/projects/{slug}/probe-safe", query_string=q,
+                  headers=toks["a"])
+    assert r.status_code == 404, r.get_data(as_text=True)
+    assert _events(caplog, "client_storage_denied") == [
+        '{"client_event":"client_storage_denied","read":"client_portal_settings",'
+        '"endpoint":"probe_safe","method":"GET"}']
+    # The caller's own client and verified project is fine.
+    ok = c.get(f"/api/v1/projects/{slug}/probe-safe",
+               query_string={"what": "client_portal_settings", "arg": a},
+               headers=toks["a"])
+    assert ok.status_code == 200 and ok.get_json() == {}
 
 
 def test_a_refusal_has_its_own_type_and_the_routes_slug():

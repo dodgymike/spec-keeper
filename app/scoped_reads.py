@@ -97,7 +97,8 @@ SCOPED_CALLS = SCOPED_READS + CLIENT_SCOPED_WRITES
 #: gate's lookups (``helpers._client_project_scope``), the project itself, and
 #: the readiness ping (``/readyz`` is client allow-listed).
 CLIENT_SAFE_STORAGE = frozenset({"get_client_member", "get_client", "client_attached",
-                                 "get_project", "ping", "list_client_projects"})
+                                 "get_project", "ping", "list_client_projects",
+                                 "client_portal_settings"})
 
 #: The event type a client approval is ALSO recorded as on the staff event
 #: feed (H11: no new task status). Reserved: ``POST /events`` refuses
@@ -211,6 +212,9 @@ def _safe_call_allowed(name: str, args, kwargs) -> bool:
         return _arg(args, kwargs, 0, "slug") in helpers.verified_client_scopes()
     if name == "list_client_projects":
         return bool(own) and _arg(args, kwargs, 0, "client_id") == own
+    if name == "client_portal_settings":  # task 18b3aaaf: own client, own project
+        return (bool(own) and _arg(args, kwargs, 1, "client_id") == own
+                and _arg(args, kwargs, 0, "slug") in helpers.verified_client_scopes())
     return False
 
 

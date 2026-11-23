@@ -41,10 +41,11 @@ task without a sprint lands in ``backlog`` on the destination. Against a
 DynamoDB destination, run ``scripts/reconcile_sprint_pointers.py`` afterwards.
 
 Clients (CLIENT-7): each client WITH its ``public_id`` (overrides, rates and
-client users point at it), name, currency, portal_settings, archived_at and
-timestamps; each project's attachments (through ``attach_client``, so the
-DynamoDB attachment names the DEST project and bumps the 8f18886d
-``attach_seq``); the client users linked to those clients (ACCESS-5); and the
+client users point at it), name, currency, archived_at and timestamps; each
+project's attachments (through ``attach_client``, so the DynamoDB attachment
+names the DEST project and bumps the 8f18886d ``attach_seq``) WITH that
+project's portal settings (task 18b3aaaf: per (client, project) pair, so they
+travel with the attachment, never the client); the client users linked to those clients (ACCESS-5); and the
 project / epic / task ``client_id`` overrides, written after the attachments.
 ``--all`` copies every client first (attached or not); ``--project`` copies the
 clients that project uses. A source ``detaching`` mark and stranded attachments
@@ -563,7 +564,7 @@ class Copier:
     def copy_clients(self, clients: list):
         """CLIENT-7: write each source client to the dest under its OWN public_id
         (so every override, rate and client user keeps pointing at it), with its
-        name, currency, portal_settings, archived_at and timestamps, BEFORE any
+        name, currency, archived_at and timestamps, BEFORE any
         project names it. Validated with the shared CLIENT-2 rules first. Then
         link its client users (ACCESS-5) once. A client already on the dest is
         ``skipped``; a refused or failed one is ``failed`` (exit 1)."""
@@ -654,7 +655,10 @@ class Copier:
         bumps ``attach_seq``/``attached_slugs`` in the same transaction: the
         8f18886d currency fence), BEFORE any override names one. Stranded source
         attachments are not listed by ``list_project_clients``, and a source
-        ``detaching`` mark is never copied (attach writes a clean item)."""
+        ``detaching`` mark is never copied (attach writes a clean item).
+        Then that attachment's portal settings (task 18b3aaaf), written only
+        while the dest attachment is still hidden: a dest that already shares
+        something different is ``failed``, never overwritten."""
         clients = self.src.impl.list_project_clients(slug)
         self.copy_clients(clients)
 
@@ -672,7 +676,9 @@ class Copier:
                 # be gone a moment later, so never call it done (reviewer P3).
                 raise RuntimeError("attachment busy (concurrent detach), "
                                    "not written; re-run") from None
-            return "skipped" if was else "copied"
+            wrote = _write_attachment_settings(self.dest, slug, c.public_id,
+                                               c.portal_settings)
+            return "skipped" if was and not wrote else "copied"
 
         self._write_each("client_attachments", clients, write)
 
@@ -1402,21 +1408,20 @@ def _write_client(dest: Backend, c) -> str:
     from app.storage import clients as CL
 
     cid = CL.parse_client_id(c.public_id)
+    # ``portal_settings`` is not a client field (task 18b3aaaf): it is copied
+    # with each attachment (``_write_attachment_settings``).
     clean = CL.validate_client_fields(
-        {"name": c.name, "currency": c.currency,
-         "portal_settings": c.portal_settings}, partial=False)
+        {"name": c.name, "currency": c.currency}, partial=False)
     if dest.is_pg:
         import sqlalchemy as sa
         from sqlalchemy.dialects.postgresql import insert as pg_insert
         from app.extensions import db
         from app.models import Client
 
-        ps = clean.get("portal_settings")
         try:
             res = db.session.execute(
                 pg_insert(Client).values(
                     public_id=cid, name=clean["name"], currency=clean["currency"],
-                    portal_settings=ps if ps is not None else sa.null(),
                     archived_at=c.archived_at, created_at=c.created_at,
                     updated_at=c.updated_at)
                 .on_conflict_do_nothing(index_elements=["public_id"])
@@ -1434,7 +1439,6 @@ def _write_client(dest: Backend, c) -> str:
     item = {
         "PK": K.client_pk(cid), "SK": K.client_sk(), "type": "client",
         "public_id": cid, "name": clean["name"], "currency": clean["currency"],
-        "portal_settings": clean.get("portal_settings"),
         "archived_at": c.archived_at.isoformat() if c.archived_at else None,
         "created_at": c.created_at.isoformat(), "updated_at": c.updated_at.isoformat(),
         "GSI5PK": K.gsi5_clients_pk(), "GSI5SK": K.gsi5_client_sk(cid),
@@ -1712,6 +1716,99 @@ def _write_audit(dest: Backend, e, *, slug=None, client_id=None) -> str:
     return "copied"
 
 
+def _write_attachment_settings(dest: Backend, slug: str, client_id: str, want) -> bool:
+    """Task 18b3aaaf: copy ONE attachment's portal settings onto the dest
+    attachment (which must exist). Not through ``set_client_portal_settings``:
+    that writes a ``client`` audit entry under a verified actor, and the
+    source's own audit entries are copied verbatim by ``copy_rates_and_audit``.
+    Validated with the shared rule first. Fill-only and idempotent: ``False``
+    when the dest already holds the same (normalised) settings, ``True`` after
+    writing them onto an attachment with NO settings stored (NULL / ``{}`` /
+    absent; on DynamoDB an absent attribute inheriting a hidden legacy client
+    value); any other dest value, including an explicit all-false opt-out,
+    raises (failed, never overwritten). The gate and both write conditions mean
+    the same "nothing stored", so the outcome is identical on both backends and
+    a concurrent setter write makes the condition fail rather than be
+    overwritten. Not pinned on the attachment's ``created_at``: a detach and
+    re-attach between the read and the write is filled on both backends alike
+    (Postgres matches the pair, not the row's history)."""
+    from app.storage import client_billing as CBL
+    from app.storage import clients as CL
+
+    clean = CL.validate_portal_settings(want)
+    have = None
+    for d in dest.impl.list_project_clients(slug):
+        if d.public_id == client_id:
+            have = d
+            break
+    if have is None:
+        raise RuntimeError("attachment missing on the destination; settings not written")
+    snap = CBL.settings_snapshot
+    if snap(have.portal_settings) == snap(clean):
+        return False
+    if have.portal_settings is not None:   # something stored: fail closed
+        raise RuntimeError(f"client {client_id} portal settings differ on the "
+                           "destination; not overwritten")
+    stored = CL.portal_settings_out(clean)
+    if dest.is_pg:
+        import sqlalchemy as sa
+        from app.extensions import db
+        from app.models import Client, Project, ProjectClient
+
+        try:
+            pid = sa.select(Project.id).where(Project.slug == slug).scalar_subquery()
+            cpk = sa.select(Client.id).where(
+                Client.public_id == CL.parse_client_id(client_id)).scalar_subquery()
+            hidden = sa.or_(ProjectClient.portal_settings.is_(None),
+                            ProjectClient.portal_settings == sa.cast({}, ProjectClient.portal_settings.type))
+            n = db.session.execute(
+                sa.update(ProjectClient)
+                .where(ProjectClient.project_id == pid, ProjectClient.client_id == cpk, hidden)
+                .values(portal_settings=stored)).rowcount
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+            raise
+    else:
+        from botocore.exceptions import BotoCoreError, ClientError
+        from boto3.dynamodb.types import TypeSerializer
+        from app.storage import keys as K
+
+        ser = TypeSerializer()
+        cid = CL.parse_client_id(client_id)
+        try:
+            meta = dest.impl._get(K.pk(slug), K.project_sk(), consistent=True)
+            if meta is None:
+                raise RuntimeError("destination project missing; settings not written")
+            # ``portal_seq`` bumps as the setter's does, so a setter that read
+            # before this write cannot land its stale ``before`` over it.
+            dest.impl._client.update_item(
+                TableName=dest.impl.table_name,
+                Key={"PK": ser.serialize(K.pk(slug)),
+                     "SK": ser.serialize(K.project_client_sk(cid))},
+                UpdateExpression="SET #ps = :ps ADD #seq :one",
+                ConditionExpression=("attribute_exists(PK) AND #ppid = :ppid AND "
+                                     "(#ps = :empty OR attribute_not_exists(#ps))"),
+                ExpressionAttributeNames={"#ps": CL.PCLIENT_SETTINGS_ATTR,
+                                          "#seq": "portal_seq",
+                                          "#ppid": "project_public_id"},
+                ExpressionAttributeValues={
+                    ":ps": ser.serialize(stored), ":empty": ser.serialize({}),
+                    ":one": ser.serialize(1), ":ppid": ser.serialize(meta["public_id"])})
+            n = 1
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                # Never the AWS error text (it can carry ARNs): the adapter's sanitiser.
+                raise dest.impl._client_unavailable(exc) from None
+            n = 0
+        except BotoCoreError as exc:
+            raise dest.impl._client_unavailable(exc) from None
+    if not n:
+        raise RuntimeError(f"client {client_id} attachment changed or was removed on the "
+                           "destination while its portal settings were copied; re-run")
+    return True
+
+
 def _same_client(dest: Backend, c, clean: dict) -> str:
     """A client already on the dest: ``skipped`` when it matches the source,
     else ``failed`` naming the differing FIELDS (never their values, never
@@ -1719,7 +1816,6 @@ def _same_client(dest: Backend, c, clean: dict) -> str:
     have = dest.impl.get_client(c.public_id)
     diff = [f for f, a, b in (
         ("name", have.name, clean["name"]), ("currency", have.currency, clean["currency"]),
-        ("portal_settings", have.portal_settings, clean.get("portal_settings")),
         ("archived", have.archived_at is not None, c.archived_at is not None)) if a != b]
     if diff:
         raise RuntimeError(f"client {c.public_id} differs on the destination "

@@ -441,6 +441,8 @@ class ClientPortalSettingsOut(BillingGatedSchema):
 class ProjectClientOut(ClientOut, BillingGatedSchema):
     portal_settings = money_field(fields.Nested(ClientPortalSettingsOut, dump_only=True, metadata={
         "description": (
+            "THIS project's settings for the client (per client and project; a newly "
+            "attached project starts with both false). "
             "Present ONLY when the caller holds billing on THIS project (role manager, or "
             "billing: true). Absent, not null, for everyone else, including global admins "
             "(decision H1). Test each flag for exactly true."
@@ -3789,6 +3791,53 @@ class ModelPriceOut(BillingGatedSchema):
     created_at = fields.DateTime(dump_only=True)
 
 
+#: Mirrors ``app.storage.model_prices`` (TOKEN_KEYS, REQUEST_KEYS, MAX_PRICE_MINOR,
+#: MAX_BATCH); ``tests/test_model_prices_post.py`` pins that they agree.
+_PRICE_TOKEN_KEYS = ("input", "output", "cache_write_5m", "cache_write_1h", "cache_read")
+_PRICE_REQUEST_KEYS = ("web_search", "web_fetch")
+_MAX_PRICE_MINOR = 10 ** 9
+MODEL_PRICES_MAX_BATCH = 25
+
+
+def _price_amounts(keys, unit):
+    return fields.Dict(
+        keys=fields.Str(validate=validate.OneOf(keys)),
+        values=fields.Int(strict=True, validate=validate.Range(min=0, max=_MAX_PRICE_MINOR)),
+        metadata={"description": f"Integer minor units of `currency` {unit}, keyed "
+                                 + ", ".join(keys) + "."})
+
+
+class ModelPriceIn(Schema):
+    """One new model price row (task 7e71f6fa): the row ``flask model-prices-add``
+    takes. At least one amount is required. Input only: ``x-money`` marks the
+    RESPONSE fields (``ModelPriceOut``), where the per-caller strip acts; a
+    marker on a loadable field would strip nothing (tests/test_money_isolation.py
+    refuses it). The route itself is billing-gated."""
+    price_class = fields.Str(required=True, validate=_PRICE_CLASS, metadata={
+        "description": "'<model>|<normal|fast>|<tier>|<base|long>', as in agent-run usage."})
+    currency = fields.Str(required=True, validate=validate.Regexp(r"^[A-Z]{3}$"),
+                          metadata={"description": "ISO 4217."})
+    effective_from = fields.AwareDateTime(metadata={
+        "description": "When the price takes effect (an offset is required). Default: now. "
+                       "An earlier value is a back-dated correction; nothing is ever updated."})
+    per_mtok_minor = _price_amounts(_PRICE_TOKEN_KEYS, "per million tokens")
+    per_request_minor = _price_amounts(_PRICE_REQUEST_KEYS, "per request")
+
+
+class ModelPriceBatchIn(Schema):
+    """``POST /projects/{slug}/model-prices`` (task 7e71f6fa): 1-25 rows, validated
+    together before any is written, then written with their audit entries in one
+    all-or-nothing transaction."""
+    prices = fields.List(fields.Nested(ModelPriceIn), required=True,
+                         validate=validate.Length(min=1, max=MODEL_PRICES_MAX_BATCH),
+                         metadata={"description": "The rows to add, 1-25."})
+
+
+class ModelPriceBatchOut(Schema):
+    """The rows a ``POST /projects/{slug}/model-prices`` added, in input order."""
+    prices = fields.List(fields.Nested(ModelPriceOut), dump_only=True)
+
+
 # --------------------------------------------------------------------------- #
 # PORTAL-2: the client portal (``/api/v1/portal``, app/blueprints/portal.py).
 # Every response schema is a client ALLOW-LIST; the task, epic, note, relation
@@ -3881,7 +3930,8 @@ class PortalRelationOut(ClientRelationOut):
 # --------------------------------------------------------------------------- #
 # PORTAL-3: the client billing summary (H3) and the manager opt-in setter.
 # Every money/time field below is a CLIENT field shown only when a manager opted
-# that client in (``clients.portal_settings``): a client never holds billing, so
+# that client in ON THAT PROJECT (the attachment's ``portal_settings``, task
+# 18b3aaaf): a client never holds billing, so
 # these are NOT ``money_field``s (which strip for non-billing callers); they are
 # on the tripwire allow-list in tests/test_money_isolation.py with this reason.
 # --------------------------------------------------------------------------- #
@@ -3972,8 +4022,8 @@ class PortalBillingOut(Schema):
 
 
 class ClientPortalSettingsIn(Schema):
-    """The manager opt-in (H3). Both default false; ``show_amounts`` needs
-    ``show_hours``."""
+    """The manager opt-in (H3), for ONE (client, project) pair. Both default
+    false; ``show_amounts`` needs ``show_hours``."""
     # Strict booleans (security P3): JSON true/false only, never "yes"/"1".
     show_hours = fields.Bool(required=True, truthy={True}, falsy={False})
     show_amounts = fields.Bool(load_default=False, truthy={True}, falsy={False})

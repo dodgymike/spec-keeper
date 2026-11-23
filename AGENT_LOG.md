@@ -13594,6 +13594,81 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
 **Branch.** `deploy/wave-24-09d3ee4`, worktree `/mnt/sdb4/claude-tmp/worktrees/deploy-w24_wt`, base `main` @
 `09d3ee4`.
 
+## 2026-11-22 — feature-runner: 7e71f6fa, an audited, billing-only API route to load model prices (decisions-2 lane)
+
+**Task.** Human decision 2026-11-22. spec-keeper filed task 7e71f6fa in TELEM with the decision note. Add an audited,
+billing-only HTTP write of the model price table, insert-only and effective-dated like `flask model-prices-add`. Every
+write is audited, Idempotency-Key bodies never store money, money fields carry `x-money`, and every row is validated
+before any is written. Branch `agent/telem-model-prices-post-7e71f6fa`, worktree
+`/mnt/sdb4/claude-tmp/worktrees/dec2-prices`, base `main` @ `6a78951`. Migration number **21** was reserved through
+spec-keeper (`POST /reservations`, namespace `migration`).
+
+**Decisions** (DECISIONS.md 2026-11-22).
+- **Route.** `POST /api/v1/projects/{slug}/model-prices`, not a global route. Every money route must be
+  project-scoped, and the audit and idempotency stores are project-scoped.
+- **Gate.** Billing on the URL project, AND a global admin who is a billing grantor. Otherwise 404 or 403.
+- **Atomicity.** A batch is 1-25 rows, all-or-nothing, with one `model_price` audit entry per row.
+- **`x-money`** is on the response rows. The lint forbids it on loadable fields.
+- **Delete fence.** A project holding price audit entries is deleted only by the price authority. This was added on
+  the data, reliability and security gates' findings.
+- The CLI is unchanged and unaudited.
+
+**Surface.**
+- `POST /api/v1/projects/{slug}/model-prices`: 201, 403, 404, 422, 503.
+- Schemas `ModelPriceIn`, `ModelPriceBatchIn`, `ModelPriceBatchOut`.
+- Helper `helpers.caller_may_write_model_prices`.
+- Storage `create_model_prices` on base and both adapters.
+- `delete_project(..., allow_price_audit_erasure=False)` on base and both adapters.
+- Audit entity type `model_price`.
+- Migration `t21modelpriceaudit`, a CHECK change chained on `p12sprints`.
+
+**Gates.** All spawned, all returned, and every CHANGES-REQUESTED was re-verified by its gate.
+- **reviewer:** APPROVED. Then APPROVED on the delete fence and tidy-ups. Then a procedural CR for a stale base
+  (`main` gained the wave-24 AGENT_LOG), closed by fast-forward and a preflight exit 0, its stated condition.
+- **security:** APPROVED, with P2-1 to P2-4. P2-1 and P2-2 were fixed and P2-3 documented. Then APPROVED again.
+- **data-reviewer:** CR. The P1 audit erasure is fixed, the duplicate row is refused and the comments are fixed.
+  Then APPROVED on the final tree.
+- **reliability-reviewer:** CR on the "503 means nothing written" doc and the `$(uuidgen)` recipe. Fixed.
+  - Then CR on a P1 parity race in the DynamoDB delete fence. Fixed: the re-check runs until deleting has begun,
+    plus an audit-page backstop.
+  - Then APPROVED.
+- **test-engineer:** APPROVED. Its mutation table covers the gate, the grantor and admin halves, `withhold_money`,
+  commit order in both adapters, validation, key scoping, the delete fence in both adapters and the route, the
+  duplicate rule, and the idempotency index. It added 7 tests.
+
+**Tests.** `tests/test_model_prices_post.py`, `test_audit_log.py` and `test_project_delete_audited.py` on both
+backends: **198 passed, 14 skipped**. The full suite runs on the commit and is recorded in the completion.
+
+**Consumer surface.**
+- `AGENTS_API.md`, the pre-existing "#### Model prices" section, retitled "(billing only; audited writes by the
+  global price authority)". The bullet "**No write route.**" is replaced by "**Write over HTTP (7e71f6fa).**
+  `POST /projects/{slug}/model-prices` …", with Who / Why a project URL / All or nothing / Idempotency-Key / Where
+  the audit lives, and a curl recipe with `K=$(uuidgen)` minted once.
+- The same file's pre-existing c3cd9384 paragraph ("**A project with audit-log entries needs a human with billing to
+  delete it**"). Appended "**A project holding the audit of a global model price change (7e71f6fa)** … additionally
+  needs the global price authority".
+- `README.md`, the pre-existing "**Agent-run reaper and model prices** (TELEM-3)" bullet. Added "add them over HTTP,
+  audited and all-or-nothing, with `POST /projects/{slug}/model-prices`".
+
+**Integrator: migration collision with the portal and sprint stack.**
+- `s18clientaudit` (on `agent/portal-3-billing` and the `agent/sprint-5..8` branches) rewrites the same
+  `ck_audit_log_entity_type` with a hardcoded `('rate','time_entry','client')`. It also descends from `p12sprints`.
+- **If t21 lands first:** re-chain `o10notevisibility` onto `t21modelpriceaudit`. Widen s18 to
+  `_NEW=('rate','time_entry','model_price','client')` and `_OLD=('rate','time_entry','model_price')`, and make
+  `models.AUDIT_ENTITY_TYPES` match. Do NOT use a merge migration.
+- **If the stack lands first:** re-chain t21 onto the live head. Set `_NEW` to that head's list plus `model_price`,
+  in `AUDIT_ENTITY_TYPES` order, and set `_OLD` to that head's full list.
+- `tests/test_migrations_single_head.py` and the new
+  `test_the_migration_that_last_rewrites_the_entity_check_matches_the_models` are the mechanical backstops.
+
+**Follow-ups (to file).**
+- Route `flask model-prices-add` through `create_model_prices`, so it is audited.
+- Fingerprint Idempotency-Key bodies.
+- `GET` pages in storage.
+- Alarm on "audit Put refused".
+- DynamoDB `_begin_deleting` pinned to the sweep's marker token (reliability P3).
+- Tests for the t21 downgrade refusal and the DynamoDB audit-refused 503.
+- An `audit_entity_types` lookup table to replace the CHECK.
 ## 2026-11-22 — feature-runner — SPRINT-17 (`b0f014c8`): sprint on tasks and epics, advisories and sprint errors in the dashboard
 
 **Task.** Show and edit the sprint on tasks and epics, surface `advisories` inline, and turn the sprint refusals
@@ -14653,6 +14728,77 @@ Nothing applied.
     - (P3) Delete the plan files that contain the account id.
     - (P3) Cross-reference the Text log format from `lambda.tf`.
 - The P2/P3 items are filed as one follow-up task (see the notes on 242074e3).
+## 2026-11-23 — feature-runner: the portal opt-in becomes per (client, project) (task 18b3aaaf)
+
+- **Task:** `18b3aaaf-6f5c-41a4-9b2a-10c19112c703` (P2, PORTAL). spec-keeper moved it blocked → todo (v3) →
+  in_progress, owner feature-runner (v4); nothing refused. Human decision 2026-11-22 (on the task): the
+  `show_hours`/`show_amounts` opt-in applies per (client, project) pair; a newly attached project starts hidden until
+  a manager or billing holder on THAT project opts in, audited on that project; existing settings migrate unchanged.
+  Branch `agent/18b3aaaf-portal-per-project`, worktree `/mnt/sdb4/claude-tmp/worktrees/portal-pp`, base
+  `main@b3082f4`, fast-forwarded to `main@dd2ae54` before commit (main had gained only infra/ and log commits; no
+  overlap with this change, no test references them). Code only: not merged, not deployed.
+- **Reserved:** namespace `migration`, value **24** (`POST /reservations` by spec-keeper) → revision `v24portalpp`,
+  `down_revision = "s18clientaudit"` (main's single head). **Re-chain warning:** the unmerged sprint stacks add
+  `q19`, `r20`, `t22`, `u23` on top of `s18` too, so whichever lands second must re-chain its first revision onto
+  the other's head (`tests/test_migrations_single_head.py` fails until it does).
+- **What changed (both adapters):**
+  - Postgres `project_clients.portal_settings` JSONB (NULL = hidden) + `ck_project_clients_portal_settings_object`;
+    DynamoDB a `portal_settings` map + `portal_seq` counter on the `PCLIENT#` item. The client-level value is no
+    longer read or written (`clients.portal_settings` kept for the rollback image); `create_client`/`update_client`
+    refuse it; global client reads return `portal_settings=None`.
+  - `v24portalpp` copies each client's value onto every attachment (re-run with the column present: narrows, fail
+    closed). DynamoDB has no backfill: an item without the attribute inherits the client item's frozen legacy value;
+    every attach writes `{}` explicitly; the setter never REMOVEs it.
+  - `PUT /projects/{slug}/clients/{client_id}/portal-settings` writes only that project's attachment (Postgres FOR
+    UPDATE on the row; DynamoDB one TransactWriteItems pinned on `portal_seq`, `created_at`, `project_public_id`,
+    audit Put last). New storage method `client_portal_settings(slug, client_id)` (on `CLIENT_SAFE_STORAGE`, own
+    client + verified slug only), used by the portal billing cheap path; `client_billing.build` reads the per-project
+    row; `list_project_clients` rows carry that project's settings.
+  - **Deliberate departure from the brief** (recorded in `DECISIONS.md`): the brief said the setter's 404/409/422
+    semantics stay as they are. The setter no longer needs billing on every OTHER attached project (that check
+    existed only because the setting was client-wide), so the "attached to a project where you lack billing" 404 is
+    gone and 409 now means DynamoDB contention only. reviewer and architecture-reviewer agreed the decision wins.
+- **Tests:** new `tests/test_portal_settings_migration.py`; per-project isolation, new-attach-hidden,
+  re-attach-keeps, detach-resets, audit-on-the-right-project, DynamoDB legacy inheritance, the scope guard, and two
+  stale-read race tests (`test_an_attach_clearing_a_mark_never_reverts_a_settings_write`,
+  `test_a_setter_racing_a_detach_and_reattach_never_lands_on_the_new_attachment`; both mutation-checked).
+  - Full suite, both backends (`TEST_BACKENDS=postgres,dynamodb`, own Postgres database, own DynamoDB Local
+    `-inMemory -sharedDb`, 3 h cap): **7181 passed, 404 skipped** in 56:24. That run began on the round-2 state
+    (app code identical to the final one); the two files changed after it started were re-run on the final state on
+    both backends: `tests/test_client_billing_storage.py tests/test_portal_settings_migration.py` → **70 passed,
+    15 skipped** (skips are single-backend tests).
+- **Gates** (spawned concurrently each round; final verdicts all on the uncommitted diff sha256
+  `3e55f93465ff72bf6a45b90b27b112b3d2887d9ce4d787242a5e6b1051a7a96d`; the commit is that diff plus this entry):
+  - **reviewer:** CHANGES-REQUESTED on `93cb890d` (P1 DynamoDB attach mark-clear lost update; P2 rollback note;
+    DECISIONS entry) → APPROVED `b4f348dd` → **APPROVED `3e55f934`**.
+  - **security:** APPROVED `93cb890d` (P2 rollback note) → APPROVED `b4f348dd` → **APPROVED `3e55f934`**.
+  - **data-reviewer:** CHANGES-REQUESTED `93cb890d` (P1: attach clearing a `detaching` mark re-Put stale settings
+    over an audited write; Postgres immune) → APPROVED `b4f348dd` with a test-only P2 (no `portal_seq`-present
+    case) → **APPROVED `3e55f934`**.
+  - **reliability-reviewer:** CHANGES-REQUESTED `93cb890d` (DynamoDB rollback can fail open; F3 ABA) →
+    CHANGES-REQUESTED `b4f348dd` (roll-forward selector missed an old-image mark-clear) → **APPROVED `3e55f934`**.
+  - **architecture-reviewer:** APPROVED `93cb890d` → APPROVED `b4f348dd` (P2: test the `created_at` pin) →
+    **APPROVED `3e55f934`**.
+- **Consumer surface:** `AGENTS_API.md`, section "Clients and project attachments":
+  - existing bullet "**`portal_settings`**": added "The value is that project's own: the setting is per (client,
+    project) pair and lives on the attachment, not on the client, so the same client can show hours on one project
+    and nothing on another (decision 2026-11-22)."
+  - existing bullet "**Opting a client in (PORTAL-3, H3).**": rewritten to "It writes ONLY this project's setting
+    and needs **billing (write) on this project** ... Billing on the client's other projects is not needed (unlike a
+    currency change)", plus "A newly attached project starts hidden (both false) until a manager or billing holder
+    on that project opts in. Re-attaching an already-attached client changes nothing; detach then attach starts
+    hidden again.", the `v24portalpp` inheritance note, "audited on this project", and the new 409 meaning.
+  - the client portal route table row `GET /portal/projects/{slug}/billing`: "Not shared (a manager has not opted
+    your client in on THIS project; the setting is per project):".
+- **Follow-ups for spec-keeper to file** (gate findings, none blocking): DynamoDB backfill of `portal_settings` onto
+  legacy `PCLIENT#` items, then drop the inheritance branch and the legacy column/attribute (migration number via
+  `/reservations`); a tripwire test that no client-item write touches `portal_settings`; `ProjectClientDTO` split;
+  a `PortalReads.portal_settings()` facade method (take it off `CLIENT_SAFE_STORAGE`); one read instead of two in
+  `client_billing.build`; an alembic round-trip test of both `upgrade()` branches and `downgrade()`; script the
+  DynamoDB fail-closed roll-forward step and put it in a deploy/rollback runbook; legacy same-value write leaves the
+  item inheriting (reliability F2); test the audit-index CCF → 503 branch (F4); a metric filter on "client audit Put
+  refused"; note in `scripts/README-copy-backend.md` that clients/attachments (and so per-pair settings) are not
+  copied; `CLIENT_DETACH_BUSY` names the wrong cause when attach exhausts retries on settings writes.
 
 ## 2026-11-23 — feature-runner: SPRINT-19 UI stack re-based by merge onto the SPRINT-12 tip and main @ dd2ae54
 
@@ -15176,3 +15322,95 @@ credentials were used, checked against `$AWS_ACCOUNT_ID` in `.env` before any mu
   `probe.py` into `check.py`; a client can hold `confined` in ALARM; cross-reference the Text log format from
   `lambda.tf`).
 - Carried over: the `spec-agents` rollout (9e76b046), SPRINT-9, the reaper decision, and the wave 24 items.
+
+## 2026-11-23 — feature-runner: 18b3aaaf re-chain after the sprint landing (merge main, v24portalpp onto u23sprintpolicy)
+
+- **Merge, not rebase.** Main `d1ebf3a` (the sprint programme, alembic head `u23sprintpolicy`) was merged into
+  `agent/18b3aaaf-portal-per-project` @ `1b765a0` as `3597d14`, in worktree `/mnt/sdb4/claude-tmp/worktrees/portal-pp`.
+  - Gate round-1 fix: `0e4ae9a`.
+  - Main @ `2f88b01` merged as `a7ded0b`. That change is an AGENT_LOG-only wave-25 record.
+- **Re-chain.** `v24portalpp` now has `down_revision = "u23sprintpolicy"`. Updated with it: the `Revises:` line, the
+  CHAIN paragraph, the rollback stamps (`alembic stamp u23sprintpolicy` / `--purge u23sprintpolicy`) and
+  `tests/test_portal_settings_migration.py`. There is a single head.
+- **Conflicts**, both resolved hunk by hunk as unions:
+  - AGENTS_API portal billing row: main's `hours_hundredths` plus this branch's per-project wording.
+  - `base.attach_client`: main's `allow_archived` plus this branch's comment.
+- **Semantic conflict.** Main's CLIENT-7 `scripts/copy_backend.py` copied `portal_settings` as a client field, which
+  this task forbids, and `test_copy_backend_clients` failed on the raw merge. It now copies them per attachment
+  (`_write_attachment_settings`): a conditional fill-only write on both backends, where a dest with nothing stored is
+  filled and any stored value is failed and never overwritten. See DECISIONS.md "copy_backend carries portal
+  settings on the attachment".
+- **Silent-revert check.** `git diff main 3597d14 --name-only` = the branch's files + `scripts/copy_backend.py` +
+  `tests/test_copy_backend_clients.py`. The reviewer also rebuilt the merge with `merge-tree` and found the
+  auto-merged files byte-identical.
+- **Tests** (own Postgres 16 `rc3-pg` 127.0.0.1:55777 per-run DB, own DynamoDB Local `-inMemory -sharedDb`,
+  `TEST_BACKENDS=postgres,dynamodb`, unsharded):
+  - Full suite on `3597d14`: **7764 passed, 457 skipped, 0 failed** (65:47).
+  - After the round-1 fix, on `0e4ae9a`: `tests/test_copy_backend_clients.py` **42 passed**. The gate test is
+    mutation-checked: the old gate fails 6.
+  - The task-7e71f6fa full suite on `f2bbe43`, which contains `0e4ae9a`: **7845 passed, 459 skipped, 0 failed**.
+- **Gates.**
+  - **data-reviewer:** CHANGES-REQUESTED on `3597d14`. P1: the fill gate treated an explicit all-false value as
+    hidden while the write conditions accept only NULL/`{}`/absent. That made the copy stuck on "re-run" and broke
+    parity on legacy DynamoDB data. → **APPROVED on `0e4ae9a`** (re-verified; ran 42 passed plus the mutation).
+  - **reviewer:** CHANGES-REQUESTED on `3597d14` (P2 the same gate bug; P2 stale README:128). → **APPROVED on
+    `0e4ae9a`**. It withdrew its own compare-and-set suggestion in favour of fail-closed, for parity.
+  - **reliability-reviewer** (spawned in addition to the brief, for the new conditional write): CHANGES-REQUESTED
+    on `3597d14` (P2 the same). → **APPROVED on `0e4ae9a`**. Its pin-the-read-state fix was NOT taken: data-reviewer
+    showed a DynamoDB-only `created_at` pin would diverge from Postgres, which matches by pair. The gate accepted
+    this.
+  - **security** (folded into the reliability-reviewer spawn): APPROVED on `3597d14` with a P3 (raw AWS error text
+    could reach the report). → fixed via `_client_unavailable`, **APPROVED on `0e4ae9a`**.
+  - Non-blocking P3s left open:
+    - O(N²) `list_project_clients` per attachment.
+    - A source all-false onto an empty dest is skipped, not stored.
+    - No positive legacy-DynamoDB-dest fill test.
+- **Consumer surface.** Under the CLIENT-7 bullet of the existing clients section, `AGENTS_API.md` (around line 464)
+  now has: "Portal settings travel with each attachment, per project (task 18b3aaaf): a destination attachment with
+  no settings stored is filled in; one that already stores different settings, an explicit all-false opt-out
+  included, is reported as failed and left unchanged." In `README.md` → "Pluggable storage backend", the
+  copy_backend sentence now lists the settings with the attachments, not the client.
+- Code only: not merged to main, not deployed. The migration number was reserved earlier (24); nothing new was
+  reserved.
+
+## 2026-11-23 — feature-runner: 7e71f6fa re-chain (t21modelpriceaudit onto v24portalpp, stacked on 18b3aaaf)
+
+- **Stacked, not rebased.** `agent/telem-model-prices-post-7e71f6fa` @ `35582ee` (based on `6a78951`) was stacked on
+  task 18b3aaaf by merges, in worktree `/mnt/sdb4/claude-tmp/worktrees/dec2-prices`:
+  - `f8902b8` merges `3597d14`.
+  - `f2bbe43` merges `0e4ae9a`.
+  - A last merge brings in 18b3aaaf @ `983ad81` (AGENT_LOG only since `0e4ae9a`).
+  - The ancestry is linear: main `d1ebf3a` → `3597d14` → `0e4ae9a` → this branch.
+- **Re-chain.** `t21modelpriceaudit` revises `v24portalpp` (it was `p12sprints`). Chain: `s18 → q19 → r20 → t22 →
+  u23 → v24 → t21`, single head `t21modelpriceaudit`. Updated to match: the `Revises:` line, a new CHAIN paragraph
+  and the rollback stamps (`alembic stamp v24portalpp` / `--purge v24portalpp`).
+- **CHECK lists.** `s18clientaudit` also rewrites `ck_audit_log_entity_type`. t21 now has:
+  - `_OLD = ("rate", "time_entry", "client")`, the list at the v24 head;
+  - `_NEW = _OLD + ("model_price",)`;
+  - and `models.AUDIT_ENTITY_TYPES` matches `_NEW`.
+  - `tests/test_migrations_single_head.py` and
+    `test_the_migration_that_last_rewrites_the_entity_check_matches_the_models` pass.
+- **Conflicts in `f8902b8`**, all unions hunk by hunk:
+  - `app/models.py`: the tuple and its comment.
+  - `app/schemas.py`: the ModelPrice* and Portal* blocks both kept.
+  - `tests/test_audit_log.py`.
+  - The `tests/test_money_isolation.py` allow-list.
+  - The `AGENTS_API.md` project-delete paragraph: main's agent-runs sentence plus the branch's `model_price`
+    paragraph.
+- **Silent-revert check.** `git diff 0e4ae9a f2bbe43 --name-only` and `git diff 6a78951 35582ee --name-only` list
+  the same 18 files. Both gates diffed them per file: the content is the same apart from the intended tuple, comment
+  and re-chain edits.
+- **Tests** (own Postgres 16 `rc3-pg` 127.0.0.1:55777 per-run DB, own DynamoDB Local `rc3-ddb-8777`
+  `-inMemory -sharedDb`, `TEST_BACKENDS=postgres,dynamodb`, unsharded):
+  - Full suite on `f2bbe43`: **7845 passed, 459 skipped, 0 failed** (64:30). Since then only AGENT_LOG.md changed.
+  - Before that, the targeted slice (migrations, audit, money isolation, model prices, portal migration, copy
+    audit, sprint parity): 350 passed, 35 skipped.
+- **Gates** (on `f2bbe43`, spawned concurrently):
+  - **data-reviewer: APPROVED.** CHECK lists compose (t21 down narrows to s18 up). Both adapters validate against the
+    merged tuple. P3 (pre-existing): copy_backend copies `model_price` audit entries but never the `model_prices`
+    table.
+  - **reviewer: APPROVED. security: APPROVED** (one agent, both lenses). P3s are cosmetic (blank-line placement in
+    schemas, a `merge=union` blank line).
+- **Consumer surface.** None new. The route, its 403 and the project-delete rule are already documented in
+  `AGENTS_API.md` by the original 7e71f6fa commit. This change is a migration re-chain only.
+- Code only: not merged to main, not deployed. Migration number 21 was reserved earlier; nothing new was reserved.
