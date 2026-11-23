@@ -12,11 +12,17 @@
  */
 import { ApiError } from "../api/client";
 import { BACKLOG_SPRINT, type Sprint } from "../api/sprints";
+import { BACKLOG_LABEL } from "./sprintChoice";
 import { TaskConflictError, TaskForbiddenError, TaskNetworkError, TaskNotFoundError, TaskVersionConflictError } from "../api/tasksWrite";
 
 export const SPRINT_PARAM = "sprint";
 
 const KEY = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+/** A plain sprint key (the server's `KEY_RE`), safe to echo in copy or re-send as a target. */
+export function isSprintKey(value: unknown): value is string {
+  return typeof value === "string" && KEY.test(value);
+}
 
 /** Keywords the task filter takes that name no sprint the board can head (`active`, `none`). */
 const FILTER_KEYWORDS = new Set(["active", "none"]);
@@ -154,4 +160,163 @@ export function startOutcomeAfterReread(fresh: Sprint, lost: boolean): StartOutc
     };
   }
   return { kind: "refused", message: `Not started: ${name} is now ${stateLabel(fresh.state).toLowerCase()}.`, reread: false };
+}
+
+// --- close (SPRINT-9 server; SPRINT-18 board) --------------------------------
+
+/** Close is offered on an iteration that is active, or stuck in `closing` (a resumable close). */
+export function canClose(sprint: Pick<Sprint, "kind" | "state">): boolean {
+  return sprint.kind !== "backlog" && (sprint.state === "active" || sprint.state === "closing");
+}
+
+export interface CloseTarget {
+  /** A sprint key or `backlog`. */
+  value: string;
+  label: string;
+}
+
+/**
+ * Where a close can send unfinished work: the other PLANNED sprints (the
+ * closing sprint's milestone first), then the backlog. `preselect` is the
+ * server's own default when it has one (the ONE other planned sprint of the
+ * same milestone), else "" (the user must choose).
+ */
+export function closeTargets(sprint: Pick<Sprint, "key" | "milestone">, sprints: ReadonlyArray<Sprint>): { targets: CloseTarget[]; preselect: string } {
+  const planned = sprints.filter((s) => s.kind !== "backlog" && s.state === "planned" && s.key !== sprint.key);
+  const same = planned.filter((s) => s.milestone !== null && s.milestone === sprint.milestone);
+  const other = planned.filter((s) => !same.includes(s));
+  const targets: CloseTarget[] = [
+    ...[...same, ...other].map((s) => ({ value: s.key, label: `${s.key} – ${s.name} (planned${s.milestone ? `, milestone ${s.milestone}` : ""})` })),
+    { value: BACKLOG_SPRINT, label: BACKLOG_LABEL },
+  ];
+  return { targets, preselect: same.length === 1 ? same[0].key : "" };
+}
+
+/** Plain-word count: "1 task", "7 tasks". */
+export function tasks(n: number): string {
+  return `${n} ${n === 1 ? "task" : "tasks"}`;
+}
+
+export interface CloseOutcome {
+  kind: "closed" | "need_target" | "refused" | "read_only" | "gone" | "unknown";
+  message: string;
+  /** The target a close already in progress is using (`close_in_progress`): offer to finish with it. */
+  recordedTarget?: string;
+  /** Re-read the sprint and decide by its state. */
+  reread: boolean;
+  /** Reload the sprint list (a target closed meanwhile, or another refusal about the list). */
+  reloadList?: boolean;
+}
+
+function bodyCode(err: ApiError): string | null {
+  const c = typeof err.body === "object" && err.body !== null ? (err.body as Record<string, unknown>).code : null;
+  return typeof c === "string" ? c : null;
+}
+
+/** A target in copy: "Backlog" for the backlog, else the key; "That sprint" when there is none. */
+function targetName(target: string | null | undefined): string {
+  return !isSprintKey(target) ? "That sprint" : target === BACKLOG_SPRINT ? "Backlog" : target;
+}
+
+/**
+ * A failed close request, before any re-read. Transient failures (5xx,
+ * network) are re-sent by the caller first. `target` is what was sent.
+ */
+export function closeFailure(err: unknown, key: string, target?: string): CloseOutcome {
+  if (err instanceof TaskConflictError) {
+    if (err.code === "close_in_progress") {
+      const body = err.body as Record<string, unknown> | null;
+      const recorded = typeof body?.carry_over_to === "string" && KEY.test(body.carry_over_to) ? body.carry_over_to : undefined;
+      return {
+        kind: "refused",
+        message: recorded
+          ? `${key} is already closing into ${recorded}. Select Finish closing ${key}.`
+          : `${key} is already closing into another sprint. Reload and finish that close.`,
+        recordedTarget: recorded,
+        reread: !recorded,
+      };
+    }
+    if (err.code === "sprint_not_open") {
+      return {
+        kind: "need_target",
+        message: `${targetName(target)} is no longer open. The sprint list has been reloaded: choose another target.`,
+        reread: false,
+        reloadList: true,
+      };
+    }
+    // sprint_not_active (closed meanwhile, or never started), sprint_is_backlog: decide by the sprint's state.
+    return { kind: "refused", message: "", reread: true };
+  }
+  if (err instanceof TaskVersionConflictError) return { kind: "refused", message: "", reread: true };
+  if (err instanceof TaskForbiddenError && !err.blockedByEdge) {
+    return { kind: "read_only", message: "Not closed: you don't have write access to this project.", reread: false };
+  }
+  if (err instanceof TaskNotFoundError) {
+    return { kind: "gone", message: `Not closed: sprint ${key} no longer exists, or you can't see it.`, reread: false, reloadList: true };
+  }
+  if (err instanceof ApiError && err.status === 422) {
+    const code = bodyCode(err);
+    // A 422 whose body says the sprint DID change (`state: closing`, the race the contract describes): reload the list.
+    const st = typeof err.body === "object" && err.body !== null ? (err.body as Record<string, unknown>).state : undefined;
+    const changed = st === "closing" || st === "cancelled";
+    if (code === "carry_over_target_required") {
+      return { kind: "need_target", message: `${key} has unfinished tasks. Choose where they go, then close it.`, reread: false, reloadList: changed || undefined };
+    }
+    if (code === "carry_over_target_invalid") {
+      return { kind: "need_target", message: `${targetName(target)} can't take these tasks. Choose another target.`, reread: false, reloadList: true };
+    }
+  }
+  if (err instanceof TaskNetworkError || (err instanceof ApiError && err.status >= 500)) return { kind: "unknown", message: "", reread: true };
+  if (err instanceof ApiError && err.status === 401) return { kind: "refused", message: "Not closed: your session ended. Sign in again.", reread: false };
+  if (err instanceof ApiError && err.status === 0) return { kind: "refused", message: "Not closed: no response from the server.", reread: false };
+  return { kind: "refused", message: `Not closed: the server refused this (HTTP ${err instanceof ApiError ? err.status : "?"}).`, reread: false };
+}
+
+/** After a re-read: decide by the sprint's state now. `lost` = the close's answer never arrived. */
+export function closeOutcomeAfterReread(fresh: Sprint, lost: boolean): CloseOutcome {
+  const name = fresh.key;
+  if (fresh.state === "closed") return { kind: "closed", message: `${name} is closed.`, reread: false };
+  if (fresh.state === "closing") {
+    const rec = isSprintKey(fresh.carry_over_to) ? fresh.carry_over_to : undefined;
+    return {
+      kind: "refused",
+      message: `${name} is still closing${rec ? `, moving its tasks to ${rec}` : ""}. Select Finish closing ${name}.`,
+      recordedTarget: rec,
+      reread: false,
+    };
+  }
+  if (fresh.state === "active") {
+    return {
+      kind: "refused",
+      message: lost
+        ? `No response from the Spec Server. ${name} is still active: close it again.`
+        : `Not closed: ${name} changed since you loaded it. It has been reloaded: check it and close again.`,
+      reread: false,
+    };
+  }
+  return { kind: "refused", message: `Not closed: ${name} is now ${stateLabel(fresh.state).toLowerCase()}.`, reread: false };
+}
+
+/** The success line: what moved, what stayed. `target` null when nothing had to move. */
+export function closedMessage(key: string, carried: number, stayedDone: number, target: string | null): string {
+  const moved = carried === 0 ? "No unfinished tasks had to move." : isSprintKey(target) ? `${tasks(carried)} moved to ${targetName(target)}.` : `${tasks(carried)} moved.`;
+  const stayed = stayedDone > 0 ? ` ${tasks(stayedDone)} finished stay in ${key}.` : "";
+  return `${key} closed. ${moved}${stayed}`;
+}
+
+/**
+ * The target a close left `closing` resumes with: its recorded `carry_over_to`
+ * when that is a plain key and can still take tasks (the backlog, or a
+ * planned/active sprint in `sprints`). `stale` names a recorded target that
+ * can't (closed or cancelled meanwhile): the user must choose another, and
+ * the server then lets the new one replace it.
+ */
+export function resumeTarget(
+  sprint: Pick<Sprint, "state" | "carry_over_to">,
+  sprints: ReadonlyArray<Pick<Sprint, "key" | "state">>,
+): { recorded: string | null; stale: string | null } {
+  const raw = sprint.state === "closing" && isSprintKey(sprint.carry_over_to) ? sprint.carry_over_to : null;
+  if (raw === null) return { recorded: null, stale: null };
+  const open = raw === BACKLOG_SPRINT || sprints.some((s) => s.key === raw && (s.state === "planned" || s.state === "active"));
+  return open ? { recorded: raw, stale: null } : { recorded: null, stale: raw };
 }

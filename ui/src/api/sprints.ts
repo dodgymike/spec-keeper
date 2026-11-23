@@ -162,9 +162,39 @@ export async function startSprint(slug: string, sprint: Pick<Sprint, "key" | "ve
   return writeJson<Sprint>("POST", path, undefined, ifMatchFor(sprint.version));
 }
 
-/*
- * Close (SPRINT-9, `POST .../sprints/{key}/close {"carry_over_to"}`) is not
- * built on the server yet, so there is deliberately no `closeSprint` here: the
- * board's `SprintHeader` takes an optional `onClose` and shows no Close control
- * until a caller passes one.
+/** `POST .../sprints/{key}/close` answer: the sprint plus this request's sweep counts. */
+export interface SprintCloseResult extends Sprint {
+  /** Tasks THIS request moved to `carry_over_to`. */
+  carried: number;
+  stayed_done: number;
+  stayed_excluded: number;
+  /** false (HTTP 202): out of time, re-send the SAME request. */
+  complete: boolean;
+}
+
+/**
+ * `POST .../sprints/{key}/close` (SPRINT-9): `active → closing → closed`,
+ * moving every unfinished task to `carryOverTo` (a sprint key or `backlog`).
+ * Omitted: the server picks the milestone's ONE other planned sprint, or
+ * answers 422 `carry_over_target_required` when there is unfinished work and
+ * no such sprint. Resumable: `complete: false` (202), a 503 or a timeout means
+ * re-send the SAME request (same target, same `If-Match`; a resume does not
+ * check it). Refusals are typed like task writes: 409 `TaskConflictError`
+ * (`sprint_not_active`, `close_in_progress` with `carry_over_to`,
+ * `sprint_not_open`, `sprint_is_backlog`), 422 `ApiError` with a string
+ * `code` (`carry_over_target_required`, `carry_over_target_invalid`), 412.
  */
+export async function closeSprint(
+  slug: string,
+  sprint: Pick<Sprint, "key" | "version">,
+  carryOverTo?: string,
+): Promise<SprintCloseResult> {
+  const path = `/api/v1/projects/${segment(slug)}/sprints/${segment(sprint.key)}/close`;
+  return writeJson<SprintCloseResult>("POST", path, carryOverTo === undefined ? undefined : { carry_over_to: carryOverTo }, ifMatchFor(sprint.version));
+}
+
+/** The sprint fields of a close answer, without this request's counts (to store in the sprint list). */
+export function sprintOf(result: SprintCloseResult): Sprint {
+  const { carried: _c, stayed_done: _d, stayed_excluded: _e, complete: _x, ...sprint } = result;
+  return sprint;
+}

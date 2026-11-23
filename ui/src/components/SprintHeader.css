@@ -161,6 +161,10 @@
     background: var(--color-accent-strong);
   }
 
+  .sprint-header__button[aria-disabled="true"]:hover {
+    border-color: var(--color-border-strong);
+  }
+
   /* "Starting…" must not look clickable. */
   .sprint-header__button--primary[aria-disabled="true"]:hover {
     border-color: var(--color-accent);

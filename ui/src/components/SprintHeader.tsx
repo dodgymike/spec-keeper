@@ -2,7 +2,18 @@ import { useEffect, useId, useRef, useState } from "react";
 
 import type { Sprint } from "../api/sprints";
 import { BACKLOG_LABEL } from "../lib/sprintChoice";
-import { canStart, pickerGroups, sprintDates, stateLabel, type StartOutcome } from "../lib/sprintBoard";
+import {
+  canClose,
+  canStart,
+  closeTargets,
+  pickerGroups,
+  resumeTarget,
+  sprintDates,
+  stateLabel,
+  tasks,
+  type CloseOutcome,
+  type StartOutcome,
+} from "../lib/sprintBoard";
 import "./SprintHeader.css";
 
 export interface SprintHeaderProps {
@@ -18,12 +29,14 @@ export interface SprintHeaderProps {
    */
   onStart?: (sprint: Sprint) => Promise<StartOutcome>;
   /**
-   * SPRINT-9 hook: Close (with a carry-over target) is not built on the
-   * server yet. When a caller passes this, an active iteration offers
-   * "Close sprint…" which hands over to the caller's close dialog. Until then
-   * nothing is shown: no faked control.
+   * A writer's Close (SPRINT-9): `target` is a sprint key, `backlog`, or
+   * undefined when nothing has to move. The caller re-sends while the server
+   * reports "out of time" and calls `progress` with a line to show meanwhile.
+   * Absent for a reader: no Close control.
    */
-  onClose?: (sprint: Sprint) => void;
+  onClose?: (sprint: Sprint, target: string | undefined, progress: (text: string) => void) => Promise<CloseOutcome>;
+  /** Unfinished tasks of the chosen sprint on this board (they would move), or null when unknown. */
+  unfinished?: number | null;
 }
 
 /**
@@ -33,9 +46,16 @@ export interface SprintHeaderProps {
  * announced in an always-mounted status line; refusals in an always-mounted
  * alert, both inside this component.
  */
-export function SprintHeader({ sprints, sprintsFailed, selected, onSelect, onStart, onClose }: SprintHeaderProps) {
+export function SprintHeader({ sprints, sprintsFailed, selected, onSelect, onStart, onClose, unfinished = null }: SprintHeaderProps) {
   const id = useId();
-  const [phase, setPhase] = useState<"idle" | "confirm" | "starting">("idle");
+  const [phase, setPhase] = useState<"idle" | "confirm" | "starting" | "close" | "closing">("idle");
+  const [target, setTarget] = useState("");
+  const [targetError, setTargetError] = useState("");
+  const [overrideRecorded, setOverrideRecorded] = useState(false);
+  const closeRef = useRef<HTMLButtonElement>(null);
+  const closePanelRef = useRef<HTMLDivElement>(null);
+  const targetRef = useRef<HTMLSelectElement>(null);
+  const closingButtonRef = useRef<HTMLButtonElement>(null);
   const [note, setNote] = useState<{ text: string; error: boolean; activeSprint?: string }>({ text: "", error: false });
   const startRef = useRef<HTMLButtonElement>(null);
   const selectedRef = useRef(selected);
@@ -55,16 +75,24 @@ export function SprintHeader({ sprints, sprintsFailed, selected, onSelect, onSta
   useEffect(() => {
     setPhase("idle");
     setNote({ text: "", error: false });
+    setTargetError("");
+    setOverrideRecorded(false);
     startingFor.current = null;
     if (focusHeadingNext.current) {
       focusHeadingNext.current = false;
       headingRef.current?.focus();
     }
   }, [selected]);
+  // Where focus goes once the next phase has rendered (never a timeout racing the commit).
+  const focusNext = useRef<"target" | "close" | null>(null);
   useEffect(() => {
     if (phase === "confirm") confirmRef.current?.focus();
     // The confirm group (and its focused button) unmounts while starting: hold focus on "Starting…".
     if (phase === "starting") startRef.current?.focus();
+    if (phase === "close") (focusNext.current === "target" ? targetRef.current ?? closePanelRef.current : closePanelRef.current)?.focus();
+    if (phase === "closing") closingButtonRef.current?.focus();
+    if (phase === "idle" && focusNext.current === "close") (closeRef.current ?? headingRef.current)?.focus();
+    focusNext.current = null;
   }, [phase]);
 
   const sprint = selected !== null && sprints ? sprints.find((s) => s.key === selected) ?? null : null;
@@ -93,6 +121,67 @@ export function SprintHeader({ sprints, sprintsFailed, selected, onSelect, onSta
       setNote({ text: outcome.message, error: true, activeSprint: outcome.activeSprint });
       (startRef.current ?? headingRef.current)?.focus();
     }
+  };
+
+  const closable = sprint !== null && onClose !== undefined && canClose(sprint);
+  // A close left `closing` resumes with its recorded target, but only one that can still take tasks (the backlog,
+  // or a planned/active sprint in the list): a target closed meanwhile, a non-plain value, or a refusal of the
+  // recorded one (`overrideRecorded`) brings back the target select.
+  const resume = sprint ? resumeTarget(sprint, sprints ?? []) : { recorded: null, stale: null };
+  const recorded = overrideRecorded ? null : resume.recorded;
+  const recordedRaw = resume.recorded ?? resume.stale;
+  const recordedClosed = recordedRaw !== null && recorded === null;
+  const { targets, preselect } = sprint ? closeTargets(sprint, sprints ?? []) : { targets: [], preselect: "" };
+  const openClose = () => {
+    if (!sprint) return;
+    setNote({ text: "", error: false });
+    setTargetError("");
+    setTarget(recorded ?? (recordedClosed ? "" : preselect));
+    setPhase("close");
+  };
+  const backOut = () => {
+    focusNext.current = "close";
+    setPhase("idle");
+    setTargetError("");
+  };
+  const confirmClose = async () => {
+    if (!sprint || !onClose || phase === "closing") return;
+    const chosen = recorded ?? (target === "" ? undefined : target);
+    if (chosen === undefined && unfinished !== 0) {
+      setTargetError("Choose where the unfinished tasks go.");
+      targetRef.current?.focus();
+      return;
+    }
+    setTargetError("");
+    setPhase("closing");
+    startingFor.current = sprint.key;
+    setNote({ text: `Closing ${sprint.key}…`, error: false });
+    const outcome = await onClose(sprint, chosen, (text) => {
+      if (mounted.current && startingFor.current === sprint.key) setNote({ text, error: false });
+    });
+    if (!mounted.current || startingFor.current !== sprint.key || selectedRef.current !== sprint.key) return;
+    if (outcome.kind === "closed") {
+      setPhase("idle");
+      setNote({ text: outcome.message, error: false });
+      headingRef.current?.focus();
+      return;
+    }
+    if (outcome.kind === "need_target" || outcome.recordedTarget) {
+      if (outcome.recordedTarget) setTarget(outcome.recordedTarget);
+      setNote({ text: outcome.message, error: true });
+      if (outcome.kind === "need_target") {
+        // The recorded target (if any) was refused: let the user choose another.
+        setOverrideRecorded(true);
+        setTarget("");
+        setTargetError("Choose where the unfinished tasks go.");
+        focusNext.current = "target";
+      }
+      setPhase("close");
+      return;
+    }
+    setNote({ text: outcome.message, error: true });
+    focusNext.current = "close";
+    setPhase("idle");
   };
 
   const option = (s: Sprint, suffix: string) => (
@@ -198,11 +287,87 @@ export function SprintHeader({ sprints, sprintsFailed, selected, onSelect, onSta
               </div>
             </div>
           )}
-          {sprint && onClose && sprint.kind !== "backlog" && (sprint.state === "active" || sprint.state === "closing") && (
+          {sprint && closable && (phase === "idle" || phase === "closing") && (
             <div className="sprint-header__actions">
-              <button type="button" className="sprint-header__button" onClick={() => onClose(sprint)}>
-                Close sprint…
+              <button
+                ref={phase === "closing" ? closingButtonRef : closeRef}
+                type="button"
+                className="sprint-header__button"
+                aria-disabled={phase === "closing" || undefined}
+                onClick={() => {
+                  if (phase === "idle") openClose();
+                }}
+              >
+                {phase === "closing" ? "Closing…" : sprint.state === "closing" ? "Finish closing…" : "Close sprint…"}
               </button>
+            </div>
+          )}
+          {sprint && closable && phase === "close" && (
+            <div
+              ref={closePanelRef}
+              className="sprint-header__confirm"
+              role="group"
+              aria-labelledby={`${id}-close-q`}
+              aria-describedby={`${id}-close-d`}
+              tabIndex={-1}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  backOut();
+                }
+              }}
+            >
+              <p className="sprint-header__question" id={`${id}-close-q`}>
+                {sprint.state === "closing" ? `Finish closing ${sprint.key}?` : `Close ${sprint.key}?`}
+              </p>
+              <p className="sprint-header__muted" id={`${id}-close-d`}>
+                {sprint.state === "closing"
+                  ? `A close started and did not finish.${
+                      recorded
+                        ? ` Unfinished tasks are moving to ${recorded}.`
+                        : recordedClosed
+                          ? ` ${recordedRaw} can't take its tasks any more: choose another target.`
+                          : ""
+                    }`
+                  : `Finished tasks stay in ${sprint.key}. Unfinished tasks move to the target below. A closed sprint can't be reopened, and no sprint is active until you start another.`}
+                {unfinished === null ? "" : unfinished === 0 ? " No unfinished tasks." : ` ${tasks(unfinished)} on this board will move.`}
+              </p>
+              {!recorded && (
+                <div className="sprint-header__picker">
+                  <label htmlFor={`${id}-target`}>Move unfinished tasks to</label>
+                  <select
+                    ref={targetRef}
+                    id={`${id}-target`}
+                    value={target}
+                    onChange={(e) => {
+                      setTarget(e.currentTarget.value);
+                      setTargetError("");
+                    }}
+                    aria-invalid={targetError ? true : undefined}
+                    aria-describedby={targetError ? `${id}-target-error` : undefined}
+                  >
+                    <option value="">{unfinished === 0 ? "Nothing to move" : "Choose a sprint…"}</option>
+                    {targets.map((t) => (
+                      <option key={t.value} value={t.value}>
+                        {t.label}
+                      </option>
+                    ))}
+                  </select>
+                  {targetError && (
+                    <p className="sprint-header__error" id={`${id}-target-error`}>
+                      {targetError}
+                    </p>
+                  )}
+                </div>
+              )}
+              <div className="sprint-header__actions">
+                <button type="button" className="sprint-header__button sprint-header__button--primary" onClick={() => void confirmClose()}>
+                  {sprint.state === "closing" ? `Finish closing ${sprint.key}` : `Close ${sprint.key}`}
+                </button>
+                <button type="button" className="sprint-header__button" onClick={backOut}>
+                  Keep it open
+                </button>
+              </div>
             </div>
           )}
           <div className="sprint-header__live">

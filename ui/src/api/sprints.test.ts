@@ -207,3 +207,67 @@ describe("getSprint / startSprint (SPRINT-18)", () => {
     expect(err.code).toBe("sprint_active_exists");
   });
 });
+
+describe("closeSprint / sprintOf (SPRINT-18 close)", () => {
+  const initOf = (fn: ReturnType<typeof stub>, i: number) => fn.mock.calls[i][1] as RequestInit & { headers: Record<string, string> };
+  const reply = (status: number, body: unknown) =>
+    ({ status, ok: status < 300, text: () => Promise.resolve(JSON.stringify(body)), headers: { get: () => null } }) as unknown as Response;
+
+  it("POSTs to an encoded path with If-Match and a carry_over_to body", async () => {
+    const fn = stub(reply(200, { key: "S 1", carried: 2, complete: true }));
+    const { closeSprint } = await import("./sprints");
+    const r = await closeSprint("p q", { key: "S 1", version: 4 }, "S2");
+    expect(r.carried).toBe(2);
+    expect(urlOf(fn, 0)).toBe(`${BASE}/api/v1/projects/p%20q/sprints/S%201/close`);
+    const init = initOf(fn, 0);
+    expect(init.method).toBe("POST");
+    expect(init.headers["If-Match"]).toBe('"v4"');
+    expect(JSON.parse(String(init.body))).toEqual({ carry_over_to: "S2" });
+  });
+
+  it("sends no body and no Content-Type when the target is omitted", async () => {
+    const fn = stub(reply(200, { key: "S1", complete: true }));
+    const { closeSprint } = await import("./sprints");
+    await closeSprint("p", { key: "S1", version: 1 });
+    const init = initOf(fn, 0);
+    expect(init.body).toBeUndefined();
+    expect(Object.keys(init.headers).map((k) => k.toLowerCase())).not.toContain("content-type");
+  });
+
+  it("refuses an invalid version before fetch", async () => {
+    const fn = stub(reply(200, {}));
+    const { closeSprint } = await import("./sprints");
+    for (const version of [0, -1, 1.5, NaN, undefined as unknown as number]) {
+      await expect((async () => closeSprint("p", { key: "S1", version }, "S2"))()).rejects.toBeInstanceOf(ApiError);
+    }
+    expect(fn).not.toHaveBeenCalled();
+  });
+
+  it("passes a 202 body through with complete:false", async () => {
+    stub(reply(202, { key: "S1", state: "closing", carried: 5, stayed_done: 1, stayed_excluded: 0, complete: false }));
+    const { closeSprint } = await import("./sprints");
+    const r = await closeSprint("p", { key: "S1", version: 1 }, "backlog");
+    expect(r.complete).toBe(false);
+    expect(r.carried).toBe(5);
+  });
+
+  it("types 409 and 422 refusals with their codes", async () => {
+    const { closeSprint } = await import("./sprints");
+    const { TaskConflictError } = await import("./tasksWrite");
+    stub(reply(409, { code: "close_in_progress", carry_over_to: "S2" }));
+    const c = await closeSprint("p", { key: "S1", version: 1 }).catch((e) => e);
+    expect(c).toBeInstanceOf(TaskConflictError);
+    expect(c.code).toBe("close_in_progress");
+    stub(reply(422, { code: "carry_over_target_required" }));
+    const u = await closeSprint("p", { key: "S1", version: 1 }).catch((e) => e);
+    expect(u).toBeInstanceOf(ApiError);
+    expect(u.status).toBe(422);
+    expect((u.body as { code: string }).code).toBe("carry_over_target_required");
+  });
+
+  it("sprintOf strips the counts and keeps the sprint", async () => {
+    const { sprintOf } = await import("./sprints");
+    const out = sprintOf({ key: "S1", state: "closed", version: 3, carried: 1, stayed_done: 2, stayed_excluded: 3, complete: true } as never) as unknown as Record<string, unknown>;
+    expect(out).toEqual({ key: "S1", state: "closed", version: 3 });
+  });
+});

@@ -13706,3 +13706,48 @@ SPRINT-17 `0731048`, with `main` @ `a2c34ed` merged in (merge commit, no rebase;
 - **Infra the deploy needs** (unchanged, aws-infra / deploy-coordinator, in order): deploy code (switch off) ->
   `terraform apply -target='aws_cognito_user_group.agents'` -> `scripts/backfill_agents.py` dry run then `--apply` ->
   the three-part gate in `infra/README.md` -> `auth_require_agent_group = true` reviewed apply. Terraform NOT applied.
+
+## 2026-11-23 — feature-runner — SPRINT-18 (`f3656967`) follow-up: Close wired into the sprint board
+
+**Why.** The coordinator asked for it once SPRINT-9 (close) and SPRINT-10 (progress) were done
+(`agent/sprint-9-close-1d02d939` @ `2c1c755`, `agent/sprint-10-progress-35fd8dcd` @ `2ccb42e`, stacked on SPRINT-8).
+The SPRINT-18 commit `8801cb6` had left Close as an unused `onClose` hook. A second commit on the same branch carries
+it; SPRINT-18 itself stays `done` on the server, with notes.
+
+**Base.** Merged `2ccb42e` (no `ui/` change) and then `main` @ `d79823a` into the branch, both as merge commits, no
+rebase. The `main` merge had ONE conflict, in `AGENTS_API.md`'s role table (~line 50). It was resolved as the union:
+the stack's `spec-clients` line (in the merged tree the portal routes are on the client allow-list) plus `main`'s new
+`spec-agents` row. The reviewer confirmed it (`git diff d79823a HEAD -- AGENTS_API.md`). Pre-flight exit 0.
+
+**What changed (UI only).**
+- `api/sprints.ts`: `closeSprint(slug, sprint, carryOverTo?)` (`If-Match`; body only with a target) and `sprintOf`.
+- `lib/sprintBoard.ts`: `canClose`, `closeTargets` (other planned sprints, same milestone first, then the backlog;
+  preselected only when the server's default exists), `resumeTarget` (a recorded target is used only while it can
+  still take tasks), `closeFailure` / `closeOutcomeAfterReread` / `closedMessage`, `isSprintKey`.
+- `SprintHeader`: "Close sprint…" / "Finish closing…" → an inline, focused confirm that says a closed sprint can't be
+  reopened, how many unfinished tasks will move, and asks for the target. Focus is driven by the phase effect.
+- `BoardsPage.onCloseSprint`: re-sends the SAME request while the answer is `complete: false` (202), up to 30 rounds;
+  a 5xx or lost answer is re-sent up to twice after a 1 s / 2 s pause, then the sprint is re-read. `unfinished` is
+  unknown (so a target is required) on a capped or `?client=`-filtered board.
+
+**Proof.** `cd ui && npx vitest run`: **1088 passed**. `tsc --noEmit` clean. Headless Chromium vs the mock (now with a
+resumable close route that mirrors the server's target rules) under the production CSP: flow18 **64/64**, re-run
+several times (the gates found a focus race on a 61/62 run; it is fixed and has been stable since).
+
+**Gates.**
+- test-engineer: +28 close tests (more were added during the fix rounds), no defects.
+- security: APPROVE with 2 P2: `carry_over_to` echoes not gated, and `?client=` letting the server pick a target
+  silently → fixed → re-verify APPROVE with 2 more P2 (the success line's echo; a stray `tsconfig.tsbuildinfo` was
+  staged) → fixed.
+- reviewer: APPROVE with 3 P3 → fixed → re-verify CHANGES-REQUESTED (the `tsbuildinfo` artifact; a stale recorded
+  target left the user stuck) → fixed → re-verify **APPROVE** (optional P3 about an active recorded target is
+  unreachable: the closing sprint holds the only active slot).
+- ui-reviewer: CHANGES-REQUESTED (P1 focus race, P1 no irreversibility statement, copy table) → fixed → re-verify
+  CHANGES-REQUESTED (the artifact; README drift) → fixed → re-verify **APPROVE** (optional copy tweak for the
+  stale-target line, "<S> is no longer open: choose another target.", not applied: recorded as a follow-up).
+
+**Consumer surface.** `ui/README.md`:
+- "### Boards view": replaced the "Close (SPRINT-9) is not built…" sentences with the paragraph "Close (SPRINT-9
+  server, SPRINT-18 board). A writer gets "Close sprint…" …".
+- "## API client", "Sprint calls (SPRINT-17)": replaced "There is deliberately no `closeSprint` yet" with
+  "`closeSprint(slug, sprint, carryOverTo?)` posts …".

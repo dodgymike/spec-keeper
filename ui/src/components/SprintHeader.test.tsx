@@ -100,6 +100,19 @@ describe("SprintHeader actions", () => {
     expect(render({ selected: "S2", onClose: vi.fn() })).toContain("Close sprint…");
     expect(render({ selected: "S3", onClose: vi.fn() })).not.toContain("Close sprint");
     expect(render({ selected: "backlog", onClose: vi.fn() })).not.toContain("Close sprint");
+    expect(render({ selected: "S1", onClose: vi.fn() })).not.toContain("Close sprint");
+  });
+  it("labels a closing sprint's control 'Finish closing…'", () => {
+    const list = [sp("S2", "closing", { carry_over_to: "S3" }), sp("S3", "planned")];
+    const h = render({ sprints: list, selected: "S2", onClose: vi.fn() });
+    expect(h).toContain("Finish closing…");
+    expect(h).not.toContain("Close sprint…");
+  });
+  it("does not render the close panel up front, nor Close without onClose", () => {
+    const h = render({ selected: "S2", onClose: vi.fn() });
+    expect(h).not.toContain("Move unfinished tasks to");
+    expect(h).not.toContain("Keep it open");
+    expect(render({ sprints: [sp("S2", "closing")], selected: "S2" })).not.toContain("Finish closing");
   });
 });
 

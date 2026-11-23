@@ -65,8 +65,20 @@ import { NewTaskDialog } from "../components/NewTaskDialog";
 import { AdvisoryNotice, advisorySpeech } from "../components/AdvisoryNotice";
 import { useSprintList, useSprints } from "../hooks/useSprints";
 import { SprintHeader } from "../components/SprintHeader";
-import { getSprint, startSprint, type Sprint } from "../api/sprints";
-import { SPRINT_PARAM, parseSprintParam, startFailure, startOutcomeAfterReread, type StartOutcome } from "../lib/sprintBoard";
+import { closeSprint, getSprint, sprintOf, startSprint, type Sprint } from "../api/sprints";
+import {
+  SPRINT_PARAM,
+  closeFailure,
+  closeOutcomeAfterReread,
+  closedMessage,
+  isSprintKey,
+  parseSprintParam,
+  startFailure,
+  startOutcomeAfterReread,
+  tasks as taskCount,
+  type CloseOutcome,
+  type StartOutcome,
+} from "../lib/sprintBoard";
 import { SPRINT_NOT_FOUND } from "../lib/sprintChoice";
 import { advisoriesOf, type Advisory } from "../lib/advisories";
 import { MoveToEpicDialog } from "../components/MoveToEpicDialog";
@@ -102,6 +114,13 @@ import "./BoardsPage.css";
 
 /** Same fetch cap as the project page; the API paginates by default. */
 const TASK_FETCH_LIMIT = 1000;
+
+/** A close re-sends while the server reports "out of time" (~8 s per request): at most this many rounds per click. */
+const CLOSE_MAX_ROUNDS = 30;
+/** Consecutive 5xx / lost answers re-sent before re-reading the sprint instead. */
+const CLOSE_MAX_TRANSIENT = 2;
+/** Pause before re-sending after a 5xx or lost answer (doubled on the second). */
+const CLOSE_RETRY_PAUSE_MS = 1000;
 
 /** Same background-refresh cadence as the project page. */
 const AUTO_REFRESH_MS = 30_000;
@@ -990,6 +1009,70 @@ export function BoardsPage() {
     [slug, replaceSprint, reloadSprints, reloadSprintList],
   );
 
+  // --- sprint close (SPRINT-9 server) -----------------------------------------
+  const onCloseSprint = useCallback(
+    async (sprint: Sprint, target: string | undefined, progress: (text: string) => void): Promise<CloseOutcome> => {
+      let carried = 0;
+      let transient = 0;
+      // Each request sweeps for ~8 s; `complete: false` (202), a 5xx or a lost answer means re-send the SAME request.
+      // The loop deliberately keeps going if the user picks another sprint meanwhile: finishing a close that has
+      // started is what they asked for (the header just stops reporting it).
+      for (let round = 0; round < CLOSE_MAX_ROUNDS; round++) {
+        try {
+          const r = await closeSprint(slug, sprint, target);
+          transient = 0;
+          carried += Number.isFinite(r.carried) ? r.carried : 0;
+          replaceSprint(sprintOf(r));
+          if (r.complete) {
+            reloadSprints();
+            refresh();
+            // The server's recorded target only when it is a plain key; else the one we sent.
+            const where = isSprintKey(r.carry_over_to) ? r.carry_over_to : target ?? null;
+            return { kind: "closed", message: closedMessage(sprint.key, carried, r.stayed_done ?? 0, where), reread: false };
+          }
+          progress(`Moving unfinished tasks to ${target === undefined ? "the next sprint" : target === "backlog" ? "Backlog" : target}… ${taskCount(carried)} moved so far.`);
+        } catch (err) {
+          const f = closeFailure(err, sprint.key, target);
+          if (f.kind === "unknown" && transient < CLOSE_MAX_TRANSIENT) {
+            transient++;
+            progress(`No response. Retrying… ${taskCount(carried)} moved so far.`);
+            // A short pause before re-sending, longer each time.
+            await new Promise((resolve) => setTimeout(resolve, CLOSE_RETRY_PAUSE_MS * transient));
+            continue;
+          }
+          if (f.kind === "read_only") setForcedReadOnly(true);
+          if (f.reloadList) reloadSprintList();
+          // A lost answer may have moved tasks too.
+          if (carried > 0 || f.kind === "unknown") refresh();
+          if (!f.reread) return f;
+          try {
+            const fresh = await getSprint(slug, sprint.key);
+            replaceSprint(fresh);
+            reloadSprints();
+            const after = closeOutcomeAfterReread(fresh, f.kind === "unknown");
+            if (after.kind === "closed") refresh();
+            return after;
+          } catch {
+            reloadSprintList();
+            return { kind: "unknown", message: `${sprint.key} couldn't be reloaded. Refresh the board before closing again.`, reread: false };
+          }
+        }
+      }
+      refresh();
+      return {
+        kind: "refused",
+        message: `${sprint.key} is still closing: ${taskCount(carried)} moved so far. Select Finish closing ${sprint.key} to continue.`,
+        recordedTarget: target,
+        reread: false,
+      };
+    },
+    [slug, replaceSprint, reloadSprints, reloadSprintList, refresh],
+  );
+  const unfinishedHere =
+    state.status === "ready" && sprintParam !== null && state.sprint === sprintParam
+      ? state.tasks.filter((t) => t.status !== "done" && t.status !== "cancelled" && t.status !== "superseded").length
+      : null;
+
   return (
     <section className="boards-page">
       <p className="boards-page__back">
@@ -1042,7 +1125,10 @@ export function BoardsPage() {
         selected={sprintParam}
         onSelect={(key) => updateParams((p) => (key ? p.set(SPRINT_PARAM, key) : p.delete(SPRINT_PARAM)))}
         onStart={canWrite ? onStartSprint : undefined}
-        // SPRINT-9: pass `onClose` here (opening a carry-over dialog) once POST .../sprints/{key}/close exists.
+        onClose={canWrite ? onCloseSprint : undefined}
+        // Unknown (null: a target is then always required) when the board is capped at TASK_FETCH_LIMIT rows, or
+        // filtered by `?client=` (it lists only that client's tasks, so "none unfinished here" proves nothing).
+        unfinished={(state.status === "ready" && state.tasks.length >= TASK_FETCH_LIMIT) || clientParam !== null ? null : unfinishedHere}
       />
 
       {state.status === "loading" && <p className="boards-page__muted">Loading the board…</p>}
@@ -1096,7 +1182,9 @@ export function BoardsPage() {
           {sprintParam && state.tasks.length === 0 && (
             <p className="boards-page__hint">
               {sprintParam === "backlog" ? "No tasks in the backlog." : `No tasks in ${sprintParam}.`}
-              {canWrite ? " Set a task's sprint in its Edit form, or use New task." : ""}
+              {canWrite && !(boardSprint && (boardSprint.state === "closed" || boardSprint.state === "cancelled"))
+                ? " Set a task's sprint in its Edit form, or use New task."
+                : ""}
             </p>
           )}
           <p className="boards-page__hint">

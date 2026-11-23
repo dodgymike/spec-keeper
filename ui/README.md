@@ -347,9 +347,34 @@ planned sprint. It asks first ("Start <key>? It becomes the active sprint. …";
 `sprint_active_exists` names the sprint that is already active and offers a
 "View <key>" button. A 412, a `sprint_not_planned` or a lost answer re-reads
 the sprint, and the message follows its state now. A reader gets the picker and
-header but no Start. Close (SPRINT-9) is not built on the server yet:
-`SprintHeader` takes an `onClose` hook that `BoardsPage` does not pass, so
-there is no Close control. "New task" on a sprint board preselects that sprint
+header but no Start or Close.
+
+Close (SPRINT-9 server, SPRINT-18 board). A writer gets "Close sprint…" on an
+active sprint, and "Finish closing…" on one left `closing`. It asks first
+("Close <key>?", and says a closed sprint can't be reopened; "Keep it open" or
+Escape backs out). The question says how many unfinished tasks on this board
+will move; nothing is said, and a target is always required, when the board is
+capped at its fetch limit or filtered by `?client=` (the count would be wrong).
+It asks where they go: the other planned sprints (the same milestone first) or
+the backlog. A target is preselected only when there is exactly one other
+planned sprint of the same milestone (the server's own default); when nothing
+is unfinished no target is needed. It sends
+`POST /projects/{slug}/sprints/{key}/close` with `If-Match` and
+`{"carry_over_to"}`. While the server answers 202 ("out of time") the board
+re-sends the SAME request, showing "Moving unfinished tasks to <target>… N
+moved so far", up to 30 rounds (`CLOSE_MAX_ROUNDS`); a 5xx or a lost answer is
+re-sent up to twice (`CLOSE_MAX_TRANSIENT`), after a 1 s then 2 s pause, then
+the sprint is re-read and the board refreshed. "Finish closing…" resumes with
+the recorded target while it can still take tasks; if it has closed meanwhile
+the target select comes back and the new choice replaces it. Refusals: a 422
+`carry_over_target_required` or `carry_over_target_invalid`, and a 409
+`sprint_not_open` (the target closed meanwhile; the sprint list is reloaded),
+return to the target select; a 409 `close_in_progress` offers to finish with
+the recorded target; `sprint_not_active`, a 412 and a lost answer re-read the
+sprint and report its state now. On success it says what moved and what
+stayed, and the board reloads (the moved tasks leave it).
+
+"New task" on a sprint board preselects that sprint
 when it is planned, active or the backlog. A task moved to another sprint
 in its Edit form leaves the sprint board as soon as the save lands (the board
 reloads).
@@ -1204,8 +1229,11 @@ pages (then `truncated`); `listOpenSprints(slug)` reads `state=active` (the
 backlog included) and `state=planned`; `addEpicSprint(slug, key, sprint)` and
 `removeEpicSprint(slug, key, sprint)` write the epic's sprint set. `getSprint(slug, key)` reads one sprint, and
 `startSprint(slug, sprint)` posts `.../sprints/{key}/start` with `If-Match`
-from the sprint's `version` and no body (SPRINT-18). There is deliberately no
-`closeSprint` yet: Close (SPRINT-9) is not on the server. `writeJson`
+from the sprint's `version` and no body (SPRINT-18). `closeSprint(slug,
+sprint, carryOverTo?)` posts `.../sprints/{key}/close` with `If-Match` and
+`{"carry_over_to"}` (no body when `carryOverTo` is omitted); `sprintOf(result)`
+strips a close answer's per-request counts to leave the `Sprint` to store.
+`writeJson`
 in `tasksWrite.ts` now supports `DELETE` with no body, and strips a 2xx
 response's `advisories` from the record (see `src/lib/advisories.ts`).
 
