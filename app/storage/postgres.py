@@ -2284,32 +2284,27 @@ class PostgresBackend:
         return IdempotentOutcome(result=dto)
 
     def _claim_sprint_attempts(self, project: Project, sprint) -> list[tuple]:
-        """SPRINT-11: ``[(sprint_id, sprint_none), ...]`` for ``claim_next_task``.
-
-        An explicit ``sprint`` is one filtered attempt (404 for an unknown key;
-        ``active`` with no active sprint is NO attempt, i.e. 204). Without one,
-        a project with ``claim_prefers_active_sprint`` tries its active sprint
-        first and then the unfiltered claim; any other project makes the single
-        unfiltered claim it always made."""
-        if sprint is not None:
-            mode = SM.parse_filter(sprint)
-            if mode == SM.FILTER_NONE:
-                return [(None, True)]
-            if mode == SM.FILTER_ACTIVE:
-                active = self._active_sprint_id(project.id)
-                return [(active, False)] if active is not None else []
-            return [(self._sprint_row(project.id, mode).id, False)]
-        if project.claim_prefers_active_sprint:
-            active = self._active_sprint_id(project.id)
-            if active is not None:
-                return [(active, False), (None, False)]
-        return [(None, False)]
+        """SPRINT-11: ``SM.claim_attempts`` (the shared decision table) as
+        ``[(sprint_id, sprint_none), ...]`` for ``claim_next_task``."""
+        steps = SM.claim_attempts(
+            sprint, bool(project.claim_prefers_active_sprint),
+            lambda: self._active_sprint_key(project.id))
+        out = []
+        for step in steps:
+            if step == SM.CLAIM_ANY:
+                out.append((None, False))
+            elif step == SM.CLAIM_NONE:
+                out.append((None, True))
+            else:  # ("key", ref): 404 for an unknown sprint, before any write
+                out.append((self._sprint_row(project.id, step[1]).id, False))
+        return out
 
     @staticmethod
-    def _active_sprint_id(project_id: int) -> int | None:
-        """The project's active-or-closing iteration (H-S4: at most one)."""
+    def _active_sprint_key(project_id: int) -> str | None:
+        """The project's active-or-closing iteration (H-S4: at most one; the
+        partial unique index ``uq_sprints_one_active`` has this predicate)."""
         return db.session.execute(
-            sa.select(Sprint.id).where(
+            sa.select(Sprint.key).where(
                 Sprint.project_id == project_id,
                 Sprint.kind == SP.KIND_ITERATION,
                 Sprint.state.in_(SP.ACTIVE_SLOT_STATES))).scalar_one_or_none()

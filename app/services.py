@@ -467,10 +467,11 @@ def claim_next_task(project_id: int, agent: str, epic_id=None,
 
     SPRINT-11: ``sprint_id`` keeps only tasks currently in that sprint and
     ``sprint_none`` only tasks in no sprint. They are plain ``WHERE`` filters,
-    exactly like ``epic_id``: the predicate is re-checked on the locked row
-    (READ COMMITTED re-evaluates it on the newest version of a row it waited
-    for), so a task moved out of the sprint meanwhile is skipped, never
-    claimed."""
+    exactly like ``epic_id``. A row locked by another transaction is skipped
+    (SKIP LOCKED, never waited for); a row changed by a transaction that
+    committed after this query's snapshot is re-checked against the WHERE when
+    it is locked (READ COMMITTED), so a task moved out of the sprint meanwhile
+    is skipped, never claimed."""
     now = utcnow()
     claimable = [s for s in CLAIMABLE_STATUSES]
     # A task is claimable if it is todo and unowned (or owned by us), OR it is

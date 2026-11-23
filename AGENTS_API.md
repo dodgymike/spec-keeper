@@ -869,8 +869,13 @@ curl -s -H 'Content-Type: application/json' \
   handed out. A `sprint` in the body always wins (no fallback). The other filters (`epic`, `component`,
   `priority_max`) apply to both attempts. With the preference off, claims ignore sprints entirely, as before.
   Either way each attempt is one ordinary atomic claim, so N racers still get N distinct tasks on both
-  backends, and an `Idempotency-Key` replays whichever attempt won.
-- Ordering: priority `P0→P3` (then unprioritized), then `position`, then age.
+  backends, and an `Idempotency-Key` replays whichever attempt won. **With the preference on, the sprint outranks
+  priority**: a P3 in the active sprint is handed out before a P0 outside it, and there is no per-call opt-out (send
+  an explicit `sprint`, e.g. `"none"`, to narrow instead, or ask a project admin to turn the preference off). A 204
+  for `sprint: "active"` does not say whether a sprint is active: `GET .../sprints?state=active` does. On DynamoDB a
+  claim within about a second of a PATCH of the setting can still apply the old value.
+- Ordering: priority `P0→P3` (then unprioritized), then `position`, then age (with the preference on, within each
+  attempt).
 - **Never** list tasks and pick one yourself — two agents would race onto the same task. `claim-next`
   uses `FOR UPDATE SKIP LOCKED`, so N simultaneous callers get N distinct tasks.
 - Expect to hold this task for more than about `LEASE_DEFAULT_TTL / 3`? See "Keep a claimed
