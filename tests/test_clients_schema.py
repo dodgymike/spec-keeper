@@ -203,8 +203,8 @@ def test_dormant_client_data_is_invisible_and_cascades_with_project(app, client,
     assert _client_rows(app, cid) == (1, 1)
 
     # Since CLIENT-4 the reads SHOW the overrides (client_id, and on epics/tasks
-    # effective_client_id) and are otherwise unchanged; export still omits them
-    # until CLIENT-6.
+    # effective_client_id) and are otherwise unchanged; since CLIENT-6 the JSON
+    # export carries the overrides too (checked below).
     def _strip(rows):
         rows = rows if isinstance(rows, list) else [rows]
         return [{k: v for k, v in r.items() if k not in ("client_id", "effective_client_id")}
@@ -221,7 +221,9 @@ def test_dormant_client_data_is_invisible_and_cascades_with_project(app, client,
                 assert row["effective_client_id"] == cid, key
     export_after = client.get(f"/api/v1/projects/{project}/export?format=json")
     assert export_after.status_code == 200
-    assert cid not in export_after.get_data(as_text=True)
+    doc = export_after.get_json()
+    assert doc["project"]["client_id"] == cid
+    assert all(row["client_id"] == cid for row in doc["epics"] + doc["tasks"])
 
     # Today's writes on every level succeed and leave the stored override alone
     # (the read-modify-put paths on DynamoDB must carry the attribute through).
@@ -320,6 +322,19 @@ def test_postgres_currency_check_and_attachment_keys(app):
         pid, kid = _project(db, "c1"), _client(db)
         _attach(db, pid, kid)
         db.session.commit()
+        # Task 18b3aaaf: the per-pair settings obey the same object-or-NULL CHECK.
+        for ok in ("{}", '{"show_hours": true}'):
+            db.session.execute(sa.text(
+                "UPDATE project_clients SET portal_settings = CAST(:v AS JSONB) "
+                "WHERE project_id = :p AND client_id = :c"), {"v": ok, "p": pid, "c": kid})
+        db.session.commit()
+        for bad in ("[]", '"x"', "true", "null"):
+            with pytest.raises(sa.exc.IntegrityError):
+                db.session.execute(sa.text(
+                    "UPDATE project_clients SET portal_settings = CAST(:v AS JSONB) "
+                    "WHERE project_id = :p AND client_id = :c"),
+                    {"v": bad, "p": pid, "c": kid})
+            db.session.rollback()
         with pytest.raises(sa.exc.IntegrityError):      # PK(project_id, client_id)
             _attach(db, pid, kid)
         db.session.rollback()

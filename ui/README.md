@@ -165,6 +165,28 @@ URL so it survives reload and can be shared:
   `/projects/:slug/reports` for every signed-in person, with or without billing
   (without it the report is your own tracked time), and none with sign-in off.
   See "Reports" below.
+- **Milestones** (SPRINT-19): the header's "Milestones" link opens
+  `/projects/:slug/milestones[?milestone=<key>]` (`src/pages/MilestonesPage.tsx`,
+  counting in `src/lib/milestoneProgress.ts`). One card per milestone, open ones
+  first by due date, then closed: title, key, Open/Closed, the due date
+  ("Overdue 8d · due <date>" for an open milestone past due, "Was due <date>" for a
+  closed one), a native
+  `<progress>` bar (none when nothing is countable) with "P% · N/M done" (M excludes cancelled and superseded
+  tasks), the open work by status, and a "Sprints" table of every sprint that
+  targets it, each linking to its sprint board. `?milestone=<key>` highlights
+  that card and opens its sprints. The counts are made in the browser, with the
+  server's rules (scope is the tasks whose current sprint targets the milestone),
+  from the delta-synced task list (the same cheap head-cursor polling as the
+  Progress page) plus the milestone and sprint lists, which load once and on
+  Refresh. `GET .../milestones/{key}/progress` is costly and rate-limited, so it
+  is called only when the loaded task list may be incomplete (at the 1000-task
+  hydrate cap, or an older server that returns no `sprint` on tasks), for ONE
+  milestone (the chosen one, else the first open one; the note names it), at
+  most once per milestone per page load, never on a timer and not on Refresh.
+  A 429 says the count is rate-limited and to reload the page in a minute (no
+  retry button); a 503 offers "Try again"; a malformed answer is never shown.
+  If the tasks fail to load, the cards show no counts (never a false "No
+  tasks") and an alert offers "Try again". Read access is enough.
 - **Client** (CLIENT-8, read-only): when the project has a client, the header
   shows "Client: <name>" under the slug. An epic card whose epic has a client
   shows it under the title with where it comes from: "Set on this epic" (the
@@ -227,6 +249,16 @@ URL so it survives reload and can be shared:
   retry"; a permission 403 makes the page read-only). Focus starts in Key (new)
   or Title (edit), and returns to the epic's Edit button, else "New epic", after
   the dialog closes.
+  Sprints (SPRINT-17): the epic card shows a "Sprint(s):" line, and the dialog
+  has a Sprints chip field (`src/components/EpicSprintsField.tsx`). On create
+  the chips are the starting set, sent as `sprints` in `POST .../epics`. On
+  edit (legend "Sprints (saved on change)") each add or remove writes at once (`POST` / `DELETE
+  .../epics/{key}/sprints`, idempotent; `addEpicSprint` / `removeEpicSprint` in
+  `src/api/sprints.ts`), separate from "Review changes" and "Save changes";
+  after one lands, "Review changes" with nothing else edited says "Sprint
+  changes are already saved", and Discard says it keeps them. A
+  reader sees the line but no chips. Sprint refusals and advisories show as
+  described under "New task" in "Boards view".
 - **Move to epic** (BOARDUI-14): with an epic selected, a writer can drag a
   task card from the status board onto any epic card (or "No epic") in the
   panel above; while a card is dragged every other epic card is outlined as a
@@ -321,6 +353,54 @@ modal. URL params:
   including those inheriting it from their epic or the project." A value that
   is not a lower-case uuid is dropped from the URL and never sent; one the list
   does not have shows as "Unknown client".
+- `sprint=<key>` or `sprint=backlog` (SPRINT-18) shows only that sprint's
+  tasks. The server filters (`GET /projects/{slug}/tasks?sprint=`), so `epic`
+  and `q` apply on top. A value that is not a plain sprint key, or the filter
+  keywords `active`/`none`, is dropped from the URL and never sent. A key the project has no sprint for says "This
+  project has no sprint <key>. Pick another sprint, or All tasks." instead of
+  loading.
+
+Sprint picker and header (SPRINT-18). The "Sprint" select above the board
+offers "All tasks", "Backlog (unscheduled)", then the project's sprints in
+groups: Active, Planned and Past. With a sprint chosen, its header shows the
+name, state, dates, milestone and goal; the "Milestone <key>" in it links to that
+milestone on the Milestones page (`?milestone=<key>`). A writer also gets "Start sprint" on a
+planned sprint. It asks first ("Start <key>? It becomes the active sprint. …"; Escape or "Keep it planned" backs out), then sends
+`POST /projects/{slug}/sprints/{key}/start` with `If-Match`. A 409
+`sprint_active_exists` names the sprint that is already active and offers a
+"View <key>" button. A 412, a `sprint_not_planned` or a lost answer re-reads
+the sprint, and the message follows its state now. A reader gets the picker and
+header but no Start or Close.
+
+Close (SPRINT-9 server, SPRINT-18 board). A writer gets "Close sprint…" on an
+active sprint, and "Finish closing…" on one left `closing`. It asks first
+("Close <key>?", and says a closed sprint can't be reopened; "Keep it open" or
+Escape backs out). The question says how many unfinished tasks on this board
+will move; nothing is said, and a target is always required, when the board is
+capped at its fetch limit or filtered by `?client=` (the count would be wrong).
+It asks where they go: the other planned sprints (the same milestone first) or
+the backlog. A target is preselected only when there is exactly one other
+planned sprint of the same milestone (the server's own default); when nothing
+is unfinished no target is needed. It sends
+`POST /projects/{slug}/sprints/{key}/close` with `If-Match` and
+`{"carry_over_to"}`. While the server answers 202 ("out of time") the board
+re-sends the SAME request, showing "Moving unfinished tasks to <target>… N
+moved so far", up to 30 rounds (`CLOSE_MAX_ROUNDS`); a 5xx or a lost answer is
+re-sent up to twice (`CLOSE_MAX_TRANSIENT`), after a 1 s then 2 s pause, then
+the sprint is re-read and the board refreshed. "Finish closing…" resumes with
+the recorded target while it can still take tasks; if it has closed meanwhile
+the target select comes back and the new choice replaces it. Refusals: a 422
+`carry_over_target_required` or `carry_over_target_invalid`, and a 409
+`sprint_not_open` (the target closed meanwhile; the sprint list is reloaded),
+return to the target select; a 409 `close_in_progress` offers to finish with
+the recorded target; `sprint_not_active`, a 412 and a lost answer re-read the
+sprint and report its state now. On success it says what moved and what
+stayed, and the board reloads (the moved tasks leave it).
+
+"New task" on a sprint board preselects that sprint
+when it is planned, active or the backlog. A task moved to another sprint
+in its Edit form leaves the sprint board as soon as the save lands (the board
+reloads).
 
 A writer (`spec-writers` or `spec-admins`, or anyone when auth is off) moves a
 card with its "Move to…" button or by dragging it to another column (native
@@ -419,9 +499,31 @@ Created column), in the server's default `backlog` section, with no owner.
   "<display id> created in epic <KEY>: <title>.". The Epic select spans the
   form's width. Below 600px the form is full screen, with 16px inputs (so iOS
   does not zoom), one field per line, and the buttons pinned at the bottom.
-- Sprints are not built yet. When the server takes a task's `sprint_key`
-  (SPRINT-5), it joins `TaskDraft`, `validateTaskDraft` and `buildCreateBody` in
-  `src/lib/taskForm.ts`, and a select after Epic in `TaskFormFields`.
+- Sprint (SPRINT-17). `TaskFormFields` has a Sprint select after Epic (choice
+  logic in `src/lib/sprintChoice.ts`, list from `useSprints`
+  in `src/hooks/useSprints.ts`): "No sprint", "Backlog (unscheduled)", then the
+  project's open sprints, active before planned. A task whose current sprint is closed
+  keeps it in the list, marked "(not open)", so the form never silently moves
+  it. Create sends it as `sprint` in `POST .../tasks`; Edit sends `sprint` in
+  the PATCH only when it changed (with the same `If-Match`). The task modal
+  shows a Sprint row. A reader sees the Sprint row and the epic's sprint line
+  but no controls; writers (agents included) get the controls, and the server
+  enforces.
+- Sprint refusals and advisories (SPRINT-17). A 409 `sprint_not_open` and a 404
+  "Sprint not found." become an error on the Sprint field and reload the sprint
+  list; a 422 `sprint_required` (the project enforces a sprint on every task,
+  SPRINT-12) becomes an actionable error on the Sprint field. A 2xx write's
+  `advisories` are stripped from the record by the write transport
+  (`src/api/tasksWrite.ts`, parsed in `src/lib/advisories.ts`) and shown as a
+  calm note by `AdvisoryNotice`: in the task modal after a save, and as a
+  dismissable page note after a create. The note is not a live region (one
+  inserted already filled is often not read out); its text is appended to the
+  status region the surface keeps mounted ("Changes saved. …", the created
+  line, the epic Sprints field's status line), so a screen reader hears it with
+  the write. Known codes (`sprint_missing`,
+  `reopen_without_flag`) get UI copy; an unknown code gets one generic line
+  naming the code ("Saved, with a server note (<code>)."). The server's
+  `message` is never shown.
 
 Edit a task (BOARDUI-12). The same writer gets "Edit" beside Close in the task
 modal, here and on the project page, once the full record has loaded (never from
@@ -834,7 +936,84 @@ path:
 | --- | --- | --- |
 | `/portal` | `GET /projects` | Your projects. Empty: "No projects yet". |
 | `/portal/projects/:slug` | `GET /projects/{slug}`, `/epics`, `/tasks` | The project's work, with search (`?q=`), status (`?status=`) and workstream (`?epic=`) filters kept in the URL, "Showing N of M" from `X-Total-Count`, and "Show more" from the `Link: rel="next"` header. Only the header's `offset` is read; its URL is never followed. `X-Has-More: false` ends paging. Empty: "Nothing to show yet", or "Nothing matches these filters" with a clear. |
-| `/portal/projects/:slug/tasks/:public_id` | `GET /tasks/{id}`, `/relations`, `/status-history`; `POST /comments`, `POST /approval` | One piece of work: status, workstream, dates, its reference (the lowercase `public_id`), description, progress history, linked work ("View" links, with the other task's reference beside them), the conversation with a message box, and a sign-off ("Approve" / "Request changes"). Sign-off is offered only on work in progress, on hold or done (`SIGN_OFF_STATUSES`, the UI's assumption until PORTAL-2 says which statuses accept it). "Request changes" needs a note and sends nothing without one. The thank-you after a sign-off is not kept across a reload: the contract has no way to read past sign-offs. |
+| `/portal/projects/:slug/tasks/:public_id` | `GET /tasks/{id}`, `/relations`, `/status-history`; `POST /comments`, `GET /approvals?limit=1`, `POST /approvals` | One piece of work: status, workstream, dates, its reference (the lowercase `public_id`), description, progress history, linked work ("View" links, with the other task's reference beside them), the conversation with a message box, and a sign-off (section "Sign-off": "Approve" / "Request changes"). Sign-off is offered on work in every status the client can see, except Cancelled and Replaced work, where only the latest sign-off is shown (a change request there would reach no one): "This work was cancelled, so there's nothing to sign off." / "This work was replaced. You can sign off on the work that replaced it." The server (PORTAL-3) accepts sign-off in any status and never changes the status. "Request changes" needs a note and sends nothing without one. The latest sign-off made as the client's company is read back (`GET .../approvals?limit=1`, newest first), so after a reload the page says "You approved this work on <date>." (or "You asked for changes", or "A colleague ..." when `from_you` is false; never who, and never the note). Under it, "Sign off again" (your own) or "Add your sign-off" (a colleague's) opens the form, with the earlier decision kept in view and "Cancel" back; each sign-off is a new record. Straight after sending: "Thank you. You approved this work on <date>." or "Thank you. You asked for changes on <date>. We'll be in touch." One live region says "Checking for an earlier sign-off…", or "We couldn't check whether this has already been signed off." (the form is offered anyway); the earlier sign-off itself is page content, not an announcement. (8875ee48: the UI first posted to a singular `/approval`, which the server does not serve.) |
+| `/portal/projects/:slug/billing` | `GET /projects/{slug}`, then `GET /projects/{slug}/billing?from=&to=` (see "Hours and costs" below) | PORTAL-5: hours, and money only if shared, for a date range kept in the URL (`?from=&to=`). Not shared: "We haven't shared hours or costs for this project." |
+
+**Hours and costs (PORTAL-5).** A manager decides per client whether the client
+sees nothing (the default), hours, or hours and amounts (H3). The client sees
+totals for the project, per workstream and per piece of work, never rates and
+never who did the work. The data comes from PORTAL-3,
+`GET /api/v1/portal/projects/{slug}/billing` (`AGENTS_API.md` → "The client
+portal"), through ONE seam: `BillingSource` in `src/portal/billing.ts`, read with
+`useBillingSource()`. The default is `portalBillingSource`; tests swap it with
+`BillingSourceProvider`.
+
+- **Request.** Built by `getPortalBilling` in `src/portal/api.ts`, so it cannot
+  leave `/api/v1/portal`. Only well-formed `YYYY-MM-DD` dates are sent; a
+  malformed date in a link is dropped and the server's default (the last 90
+  days, to today UTC) applies. It is fetched with `cache: "no-store"` (the
+  server also sends `Cache-Control: private, no-store`), and the summary lives
+  only in the state of the page that asked for it: nothing is memoised.
+- **The project page link** ("Hours and costs on this project", or "Hours on this
+  project") appears only when the summary says something is shared. To find out,
+  the page asks for today only (`from` = `to` = today UTC): the cheapest read.
+  Each summary call counts against the per-person report budget (`429`), so the
+  page asks once per project view. A failure hides the link and shows no error.
+- **`toBillingSummary` is an allow-list.** Anything but `hours_enabled: true` is
+  "not shared", including PORTAL-3's fixed disabled body. Amounts and
+  `fully_priced` are dropped unless `amounts_enabled` is true and the currency
+  is a three-letter code `Intl` accepts and `currency_exponent` is an integer
+  0-4, so money cannot appear by accident. Rates, people and every other field
+  are dropped. A task id is normalised to lowercase and must then be a UUID, or
+  the row is dropped; a repeated id keeps its first row.
+- **Numbers.** Hours are kept as integer hundredths: `hours_hundredths` when the
+  server sends it (follow-up `f85121a6`), else `hours` rounded to hundredths.
+  They read "12.25 hours", "1 hour", "0 hours". Money is `amount_minor` (an
+  integer) and `currency_exponent`: `formatMoney` splits it with BigInt and
+  lets `Intl` lay out the digits, sign and symbol, so `amount_minor` never
+  passes through a float ("£1,250.00", "-£30.00" for a credit). The fraction is
+  written in the formatter's own numerals, so locales with non-Latin digits
+  (ar-EG, fa-IR, ...) never mix scripts; a test pins it against Intl's exact
+  decimal-string formatting in 14 locales. Table cells show hours to two places
+  ("10.50 hours") so the decimal points line up; the totals do not. A value that is
+  not a safe integer reads "Not available". The UI sums nothing: PORTAL-3 rounds
+  each task row once and makes epic rows and totals the sums of those, so the
+  page adds up.
+- **Partial pricing.** When any figure has `fully_priced: false` (some, possibly
+  all, of its hours had no rate), the page says "Some of this time has no rate,
+  so it isn't counted in the costs. It is still counted in the hours. Costs
+  marked "Excludes time with no rate" cover only the time that has a rate. If
+  you have questions, ask your project contact.", and each such cost has
+  "Excludes time with no rate" under it, in words. Not "partly priced": the
+  wire cannot tell some from none, and nothing implies a charge to come.
+- **Date range.** A "Period" form with labelled From and To date inputs (min
+  2000-01-01, max 2999-12-31) and "Show". It checks the range the way the
+  server does (both dates, To on or after From, at most 366 days) and sends
+  nothing until it passes ("Enter a start date and an end date.", "The end date
+  must be on or after the start date.", "Choose dates no more than 366 days
+  apart."). A problem is said in words, tied to the inputs with `aria-invalid`
+  and `aria-describedby`, and focus moves to From. A good range goes into the
+  URL, so Back and Forward work. "Last 90 days" clears it and leaves focus on
+  "Show". Above the inputs: "Showing <from> to <to>. Each day runs midnight to
+  midnight UTC (Greenwich Mean Time).", from the range the server used (read as
+  UTC days, never shifted by the local zone; blank while the default range
+  loads). At 375px the buttons take their own row.
+- **What renders:** the heading is "Hours" when only hours are shared and "Hours
+  and costs" otherwise. Not shared shows one state with no figures and no date
+  picker (the server's answer is the same for any range). Shared shows the
+  totals, then "By workstream" (work in no epic the client can see reads "Other
+  work") and "By piece of work" (titles link to the work). There is a cost
+  column only when amounts are shared. The totals sit under a visually hidden
+  "Totals" heading. Opted in with no time: zero totals and "No time recorded in
+  this period.", said once, with no empty tables. Each table sits in a keyboard-scrollable
+  region so a wide row never widens the page. An unknown or unshared project
+  is the usual not-found, and so is a billing 404, never "not shared"; the
+  project is loaded before the summary is asked for.
+- **Failures.** A `422` (a refused or too-large range): "We can't show those
+  dates. Choose an end date on or after the start date, no more than 366 days
+  later.", with the picker kept. A `429`: "This page has been refreshed a lot
+  in a short time. Wait a minute, then try again." with "Try again". Anything else: "We couldn't load hours and costs." The server's text
+  is never shown.
 
 Rules the portal keeps:
 
@@ -859,8 +1038,9 @@ Rules the portal keeps:
   such as owner, keys, commits, note authors or money, is dropped before it
   reaches a component. Every field is optional; a row without a usable
   `public_id` is dropped.
-- **Notes.** `from_you` (optional in the contract) labels a note "You" or
-  "The team"; without it the note has no label. A comment the client just
+- **Notes.** `from_you` (PORTAL-3: true only for a comment you wrote through
+  the portal) labels a note "You" or "The team"; without it the note has no
+  label. A comment the client just
   sent is shown as theirs.
 - **Statuses in client words:** Not started, In progress, On hold, Postponed,
   Done, Replaced, Cancelled. Epics are called workstreams.
@@ -1126,6 +1306,11 @@ All go through a shared `request()` helper (`src/api/client.ts`) that:
   responses, so callers can render a graceful error state instead of a blank
   screen.
 
+Milestones (SPRINT-19) live in `src/api/milestones.ts`: `listMilestones(slug)`
+(follows the `Link` header like `listSprints`) and `getMilestoneProgress(slug, key)`
+(the server's count: costly and rate-limited, so the Milestones page calls it
+at most once per milestone per page load; a body of the wrong shape is refused).
+
 Task writes (BOARDUI-1) live in their own module, `src/api/tasksWrite.ts`:
 `setTaskStatus(slug, task, status, note?, { reopen? })`, `releaseTask(slug, task, resetTo?)`,
 `completeTask(slug, task, body?)` and `patchTask(slug, task, patch)`. Each takes
@@ -1142,6 +1327,21 @@ rather than denying permission), `TaskNotFoundError` (404) and
 outcome is unknown, so re-read the task before rolling back. `message` is
 diagnostic: map the error class and `code` to UI copy. It uses the same base
 URL, auth header and single 401 refresh-and-retry as `request()`.
+
+Sprint calls (SPRINT-17) live in `src/api/sprints.ts`: `listSprints(slug,
+{state, kind, milestone})` follows `Link: rel="next"` while `X-Has-More` is
+true, only to the same origin and the same project's `/sprints` path, at most 10
+pages (then `truncated`); `listOpenSprints(slug)` reads `state=active` (the
+backlog included) and `state=planned`; `addEpicSprint(slug, key, sprint)` and
+`removeEpicSprint(slug, key, sprint)` write the epic's sprint set. `getSprint(slug, key)` reads one sprint, and
+`startSprint(slug, sprint)` posts `.../sprints/{key}/start` with `If-Match`
+from the sprint's `version` and no body (SPRINT-18). `closeSprint(slug,
+sprint, carryOverTo?)` posts `.../sprints/{key}/close` with `If-Match` and
+`{"carry_over_to"}` (no body when `carryOverTo` is omitted); `sprintOf(result)`
+strips a close answer's per-request counts to leave the `Sprint` to store.
+`writeJson`
+in `tasksWrite.ts` now supports `DELETE` with no body, and strips a 2xx
+response's `advisories` from the record (see `src/lib/advisories.ts`).
 
 Timer and time-entry calls (TIME-7) live in `src/api/timers.ts`: `getMyTimer()`,
 `stopMyTimer()`, `startTimer(slug, taskId, switchTimer)` (a fresh

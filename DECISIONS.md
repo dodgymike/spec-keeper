@@ -4902,6 +4902,116 @@ Decided by: feature-runner, gates in AGENT_LOG.md. Implements BOARDS_DEEPDIVE §
   display ids are shown as they are, even when a key prefix names another client's epic; ACCESS-7 owns field
   redaction.
 
+## 2026-11-21 — ACCESS-7: client allow-list serializers and note visibility; the verified note author (L8) waits for a human (task 79d91fd4-f6b6-4c63-a64c-e698784f8a6a)
+
+Decided by: feature-runner, gates in AGENT_LOG.md. Implements BOARDS_DEEPDIVE §6.3 (redaction, note visibility) under H2/H3.
+Migration `o10notevisibility` (reservation `migration` = 10).
+
+- **Serializers are allow-lists, never derived from the staff schemas.** `ClientTaskOut`, `ClientTaskListOut` (the same
+  without `notes`), `ClientEpicOut`, `ClientNoteOut` (`app/schemas.py`), the `StatusIntervalClientOut` pattern. The
+  task, task-list, task-notes, epic, epic-list and epic-notes reads use them whenever the caller has a
+  `client_read_scope` (the server's own value, so one decision covers confinement and redaction); the OpenAPI document
+  keeps the staff shape, as for status history. No route joins `CLIENT_ALLOWED_ENDPOINTS` (PORTAL-2 does).
+- **What a client sees of a task:** `public_id`, `epic_key` (null unless the epic is visible, ACCESS-6), `title`,
+  `description`, `status`, `status_entered_at`, `created_at`, `updated_at`, `completed_at`, and on the detail `notes`
+  (`body`, `created_at` only). Of an epic: `public_id`, `key`, `title`, `description`. Everything else is off, by
+  allow-list: owner, lease, commits, `proof_cmd`, Jira, `status_note`, `component`, `tags`, `priority`, `section`,
+  `version` (and no ETag on the client detail: clients do not write tasks), `status_seconds` (H3: no time by default),
+  the client fields (always the caller's own), note authors (H8) and money. Adding one is a product decision, cheap
+  later; removing one after a client has seen it is not.
+- **Keys, display ids and positions are NOT shown to clients** (the ACCESS-6 security checklist). A task key's number
+  is project-wide, so its gaps count other clients' tasks, and its prefix can name another client's epic; `display_id`
+  is the key or the public id; `position` gaps hint at hidden rows. A client names a task by `public_id` and lists are
+  already in board order, so nothing is lost. A key is therefore NOT a client ident either (security P2-1): accepting
+  it would let a client probe `PREFIX-1..N`, see which of its own keys answer 200, and count the gaps. For a client
+  scope every per-task read (detail, notes, relations, status history) takes a canonical lowercase public id only;
+  anything else is the same missing-task 404 a missing key gets (`helpers.require_client_task_ident`, decided before
+  storage, so identical on both backends). A legacy DynamoDB task with a non-uuid public id is unreachable by a
+  client (fail closed). An epic's own `key` IS shown (it is the visible epic's name and its URL ident).
+- **No filter on a redacted field (security P2-2).** `?owner=`, `?priority=` and `?tag=` on the task list would let a
+  client recover what the serializer hides (guess an agent slug, watch the count). For a client scope they are the
+  unknown-parameter 422 (`{"errors": {"query": {"owner": ["Unknown field."]}}}`), whatever the value
+  (`helpers.CLIENT_DENIED_TASK_FILTERS`); `status`, `epic`, `q`, `client`, `limit` and `offset` stay. If the studio wants client-facing reference numbers, that is a new per-client numbering, not
+  the internal key.
+- **Relations are not covered yet.** `RelationOut.task` is the other end's display id (a key), so the relations read
+  must stay off the client allow-list until it has a client serializer naming the other end by public id (follow-up
+  21c38083-7104-43e1-a135-2faa280017dc; it needs the public id from both adapters).
+- **Note visibility is filtered IN STORAGE, both adapters** (`clients.scoped_notes`): `list_task_notes`,
+  `list_epic_notes` and `get_task`'s notes hydration return client notes only when `client_scope` is set. Postgres
+  `task_notes`/`epic_notes.visibility` NOT NULL, server default `internal`, CHECK (`internal`,`client`); DynamoDB the
+  note item's `visibility` attribute, always written, and ABSENT (every older note) reads as internal, no backfill.
+  On read only the exact value `client` is client-visible (anything else fails closed). Staff choose on
+  `POST .../notes` (`visibility`, default internal; any other value 422). Clients cannot write notes at all: every
+  write gate is the missing-project 404 for a client (ACCESS-5); PORTAL-3's comment route must force `client`.
+- **Unfiltered note reads stay closed to clients.** The project notes feed, `/events` (each `note` event's message
+  embeds the note body's first 120 characters, whatever its visibility) and `/changes` are not visibility-filtered;
+  `tests/test_client_redaction.py::test_unfiltered_note_reads_are_never_client_allow_listed` keeps them off
+  `CLIENT_ALLOWED_ENDPOINTS`. A portal feed needs its own scoped, filtered read, never the event stream. The client
+  routes must be opened only in code (the allow-list), never by configuration, so a rollback to a pre-ACCESS-7 image
+  can never put unfiltered note reads in front of a client.
+- **Accepted, recorded:** any writer token may post a `client` note, and neither the `note` event nor the change
+  records the visibility (security P3-2; decide with L8 before PORTAL-2 opens the routes). `updated_at` and
+  `status_entered_at` move on internal edits, and the client status history still carries `task_version` (a
+  mutation count, pre-existing `StatusIntervalClientOut`): low-grade, left as is. The DTO `visibility` default
+  `"internal"` stays (a constructor that forgets it hides a client note rather than leaking an internal one).
+- **Export/import do not carry notes at all** (`ExportTaskOut` has no notes), so they need no change. `copy_backend`
+  now passes `visibility` on both note copies (two lines), so a copied client note stays client.
+- **L8 (note and event author from the verified token) is NOT implemented: it needs a human decision.** The read-only
+  gate agents hold no write credentials by design and their verdict notes are posted by their caller with the gate's
+  name in `author` (`.claude/agents/*-reviewer.md`, `deep-diver.md`, `report-writer.md`, and the AGENT_LOG
+  convention). A token-derived author would relabel every such note as the poster (usually `spec-keeper` or
+  `feature-runner`), which breaks the journal attribution `report-writer` assembles from. The options (author =
+  verified username and the body value kept as an unverified label; or verified only for humans and clients; or
+  reject a mismatching body author) are filed as human-decision task
+  b139a8f3-ac89-4491-861b-5f57fd2eacf1 (client-own-note attribution: 46be3e06-dd75-474e-9b92-dc72bab96002). Until then `author` and event `agent` stay
+  the asserted body values exactly as before, on every auth mode.
+
+## 2026-11-21 — ACCESS-7 L8: verified note authorship, verified event sub (masked as per-person time); client notes are human-only; note events record visibility (task 79d91fd4-f6b6-4c63-a64c-e698784f8a6a)
+
+Decided by: human (b139a8f3, option (a), 2026-11-21, relayed by the coordinator) for notes; feature-runner for the
+rest, gates in AGENT_LOG.md. Supersedes the "L8 is NOT implemented" and the "any writer token may post a `client`
+note" points of the ACCESS-7 entry above. Migration `p14authorlabel` (reservation `migration` = 14).
+
+- **Notes, as decided (`app/storage/authorship.py`, one helper for both adapters).** Under Cognito a note's
+  `author` is the VERIFIED caller (the token's `username`, else its `sub`); the `author` the request sent is kept as
+  `author_label`, unverified. Without a verified token (auth off, static `API_KEYS`, CLI) `author` is the asserted
+  value and the label equals it: those modes behave as before.
+- **On the deployed pool the verified username IS the `sub` (an opaque uuid),** confirmed on a minted agent token
+  (booleans only; nothing printed). So `author` is a uuid in production, never an e-mail address, and the display
+  leads with the label. Readers of project notes see staff and agent subs, which are in every token anyway. A
+  readable name for a sub is not resolvable by ordinary readers (project members are admin-only): follow-up filed;
+  the human's choice assumed a readable username, which is reported to the coordinator.
+- **Events take the `actor_sub` / `actor_label` shape, not a verified `agent`.** `agent` stays the asserted value
+  exactly as before L8, and the verified caller's sub is the new `agent_sub`, at the one chokepoint per adapter
+  (`services.log_event`, DynamoDB `_event_item`), on every event type. The reason (reviewer P2): a `claimed` or
+  `completed` event starts or stops the actor's automatic timer (TIME-5), so a verified actor with its timestamp is
+  per-person time, and TIME-4 shows that only to billing holders or the person themselves. `GET .../events`
+  therefore returns `agent_sub` only when the caller holds billing on the project or it is the caller's own sub
+  (`log._redact_event_subs`, the `tasks._redact_actors` rule); `?agent=` filters the asserted value only, so a sub
+  cannot be probed through it. This also keeps a `claimed` event's `agent` equal to the task `owner`. A verified
+  `agent` that every reader could see would have widened exposure beyond status history's rule.
+- **Gate notes keep the gate's name.** The read-only gates post nothing themselves; their caller posts
+  `"author":"<gate>"`, which is now the label. `?author=` on the notes feed matches the verified `author` OR the
+  label (a filter is not authorization); agent stats attribute a note to `author_label or author`; the dashboard
+  renders `<label> (via <verified, shortened if a uuid>)` with the verified part bidi-isolated and styled apart
+  (`ui/src/components/Actor.tsx`), so a label that merely looks like "x (via y)" cannot hide the real poster;
+  `report-writer` is told to attribute by label. The agent definitions need no change. A label (and so a stat)
+  can be forged by any writer, exactly as `author` could before.
+- **Verified values are never request fields.** `NoteIn`/`EventIn` reject `author_label`/`agent_sub` (422);
+  `author` and `agent` are capped at 256 characters (they are stored twice on a note). The trusted offline copier
+  (`scripts/copy_backend.py`, no request) passes the source row's label / sub through the keyword-only
+  `author_label=` / `agent_sub=` of `append_*_note` / `create_event` (default `authorship.DERIVE`), so a copy does
+  not re-derive them.
+- **Only a human may write a `client` note** (BOARDS_DEEPDIVE §6.5: agents comment `internal`). `caller_is_human()`
+  (verified `spec-humans`; true in open local mode; false with `API_KEYS`); otherwise 403
+  `helpers.CLIENT_NOTE_NEEDS_HUMAN`, after the project write gate, before storage. For the studio routes only: the
+  PORTAL-3 comment route needs its own client-principal gate that forces `client` and takes no author text.
+- **The note event records the note's visibility** in its `payload` (`{"visibility": ...}`), and on DynamoDB it now
+  commits in the SAME `TransactWriteItems` as the note and its change entry (reliability F1), as Postgres always
+  did, so a client-visible note can never exist without its audit event.
+- **No backfill.** Older notes have `author_label` NULL / absent and older events `agent_sub` NULL / absent, read as
+  "no label" / "no verified actor". `p14authorlabel.upgrade()` skips existing columns, so a forgotten re-stamp
+  cannot crash-loop the entrypoint.
 ## 2026-11-21 — CCPLUGIN-4: what the prompt hash covers when a redacted body is stored (task 31eda3fc-caa6-429f-8fea-e68325942c89)
 
 - **Context.** H-P1 (b): runs send a prompt hash and length by default, and a project may opt in to a redacted
@@ -5009,6 +5119,71 @@ safe: no new item can appear while the delete runs, except through an adapter by
   task's client from the CURRENT cascade at read time and snapshot nothing per time entry (`app/storage/report.py`).
   Gates: reviewer and security APPROVE on `b053484`; ui-reviewer asked for the time-moves copy (P1).
 
+## 2026-11-21 — 257ba424: client confinement through one facade, a per-read guard, a response backstop and a registry (task 257ba424-6a30-4a9e-86fe-23c828329c32)
+
+Decided by: feature-runner, gates in AGENT_LOG.md. From the ACCESS-6 gates (architecture P1-2, reliability F1,
+security P2-2) and the ACCESS-7 architecture gate (one shared client-read helper).
+
+- **A facade, not a required storage keyword.** The task offered making `client_scope` a required keyword on the
+  nine scoped reads (both adapters and the Protocol, every internal caller passing `None`) or a facade with a
+  required scope. The keyword would touch about 85 call sites (tests, CLI, services) that are never
+  client-reachable. `app/scoped_reads.py`: `scoped_reads(slug)` runs `require_project_perm(slug, "read")`, takes
+  `client_read_scope(slug)` and returns a `_ScopedReads` whose methods always pass that scope (the nine reads and
+  `get_project`), apply the ACCESS-7 client rules and choose the client serializer (`serialize(..., staff=...)`).
+  Every scoped read route uses it; a static test forbids `client_read_scope(` / `client_scope=` in those blueprints.
+- **Deny-by-default storage guard (architecture P1-A; security P2-1, P2-2).** A per-request "some scoped read
+  happened" mark cannot catch a composite route (one facade read, then a raw one), which is the shape a board or task
+  detail takes. So `install_scope_guard` wraps every public storage method ON THE STORAGE INSTANCE (instance
+  attributes: `type(storage)`, private helpers and test monkeypatching are untouched). Inside a request whose
+  VERIFIED token carries the client group: the nine scoped reads must carry exactly the scope the gate verified for
+  that project (`None` or another client's id is `client_event=client_unscoped_read`); every other method is refused
+  (`client_storage_denied`) except `CLIENT_SAFE_STORAGE`, each only with the caller's OWN arguments (security round 2
+  P2-B): `get_client_member(own sub)`, `get_client` / `client_attached` for the client that link returned,
+  `get_project` for a project the gate verified, and `ping` (`/readyz` is client allow-listed; refusing it made a
+  client's `/readyz` a false 503). Refusals raise `ClientScopeRefused` (a `NotFound`, own type so a swallowing
+  `except NotFound` can be found) with the ROUTE's slug in the body, or the unknown-URL 404 on a slugless route. The
+  method run is looked up on the class at call time, so class-level test patches apply and stay guarded. A test
+  pins that the public methods taking `client_scope` are exactly the nine, identically on both adapters. Out-of-request
+  callers and every non-client request are unaffected. This makes the storage default `None` fail closed for clients,
+  and a new client-reachable read must be added to the facade (and, if it is not one of the nine, given a
+  `client_scope` in both adapters first).
+- **Response backstop, keyed on the client token (architecture P1-B), registered LAST (reliability F1, reviewer
+  P2).** A client 2xx from any endpoint outside `CLIENT_UNSCOPED_ENDPOINTS` (health, `/openapi.json`) whose facade
+  reads did not cover every project the gate verified (per-slug set) becomes the unknown-URL 404 and logs
+  `client_event=client_scope_unused`. It needs no slug gate, so a slugless route is covered; the token is read from
+  the route's verification or, for a route that never authenticates, the confinement hook's verified result. It is
+  the last-registered `after_request`, so it runs first and its 404 gets the CORS headers like every other 404
+  (pinned with CORS on and an `Origin` header). The discarded response is closed. Safe methods only: it runs after
+  the handler, so a client write would already be committed (none exists).
+- **Registry.** Every `CLIENT_ALLOWED_ENDPOINTS` entry, whatever its URL, must be in `SCOPE_TESTED_ENDPOINTS` or
+  `CLIENT_UNSCOPED_ENDPOINTS`, and all are GET. `SCOPE_TESTED_ENDPOINTS` excludes `tasks.TaskRelations` (21c38083:
+  relation rows name the other task by key); a separate test keeps relations off the allow-list until then.
+- **Logs.** The two guard lines are single JSON objects (`client_event` first, the `log_lock_event` convention, so a
+  value cannot forge a field), at ERROR, endpoint and method (and read) only. A client refused by the project gate
+  logs `client_scope_denied endpoint=... method=...` at INFO. Never the sub, the client or the project. A CloudWatch
+  metric filter and alarm on `client_event` is infra work, filed before PORTAL-2 deploys.
+- **The denied-filter 422 is a denial, not an unknown parameter** (ACCESS-7 security round 2 P3). Unknown query
+  parameters are ignored and a value failing validation gets the schema's own message, so the 422 does reveal that
+  `owner`/`priority`/`tag` are known fields; they are in the public OpenAPI document already. The ACCESS-7 entry's
+  "indistinguishable" is superseded.
+- **For PORTAL-2, not here (architecture P2s):** a slugless client projects list needs its own facade entry; client
+  writes (comments, approvals) belong on the facade and resolve their target through the scoped `get_task`; the
+  status-history clip (2a1e9051) is a storage change in both adapters; portal routes declare their `Client*Out`
+  schemas in `@blp.response` so the OpenAPI document describes them.
+
+## 2026-11-21 — 21c38083: a client's relation rows name the other task by public id (task 21c38083-7104-43e1-a135-2faa280017dc)
+
+Decided by: feature-runner, gates in AGENT_LOG.md. Follows the ACCESS-7 rule that clients never see task keys.
+
+- **Both adapters add `task_id` (the other end's public id) to every relation row** (`list_relations`), beside the
+  existing `task` (display id). Both already held it (Postgres `dst_task`/`src_task`, DynamoDB `dst`/`src`), so no
+  extra read. Staff `RelationOut` is unchanged (`task` only; the new key is not declared, so not serialized).
+- **`ClientRelationOut`** (`app/schemas.py`): an allow-list, not derived from `RelationOut`: `direction`, `kind`,
+  `task_id`, `created_at`. `GET .../tasks/{id}/relations` uses it for a caller with a client scope (through the
+  `scoped_reads` facade's `serialize`). The edge-visibility rule is ACCESS-6's (only edges whose other end is in
+  scope, decided in storage).
+- **Relations join `SCOPE_TESTED_ENDPOINTS`**, and the 257ba424 tripwire that kept them off is deleted, as that
+  test said to. They are still not on `CLIENT_ALLOWED_ENDPOINTS` (PORTAL-2 opens routes).
 ## 2026-11-21 — BOARDUI-11: the dashboard never re-sends a task create whose answer was lost (task 59fdb1ec-7e6f-4f74-8c92-4a1b26ba6ba5)
 
 - **Context.** `POST /projects/{slug}/tasks` has no `Idempotency-Key` (only claim-next, reservations and the lock
@@ -5547,3 +5722,457 @@ effective-dated like `flask model-prices-add`. The human left the URL shape to t
   so a uuid would pick the row in force.
 - **The CLI is unchanged and unaudited.** It is the operator's path, with no verified actor and no project. "Every
   write audited" is read as every HTTP write. Routing the CLI through `create_model_prices` is a follow-up.
+## 2026-11-22 — PORTAL-2: the client portal API (task 068ce08e-79e4-479c-9c81-deec8cd26763)
+
+Decided by: feature-runner with five gates over four rounds (AGENT_LOG.md), plus the human decisions named below.
+
+- **A separate `portal` blueprint, client tokens only.** `/api/v1/portal/...` is the only project data a client
+  reaches; the staff routes stay off `CLIENT_ALLOWED_ENDPOINTS`. `portal` is a money word, so the blueprint is a
+  third audited money-isolation category (`helpers.guard_client_portal_blueprint`, first hook; every non-client
+  verified token, and no Cognito, is the unknown-URL 404; `tests/test_money_isolation.py` walks every rule).
+- **Hand-over clip (human decision 2a1e9051).** A per-level `client_changed_at` marker (projects, epics, tasks;
+  migration 16 `q16clientsince`, reserved) moves with every change of the stored override (a task also on an epic
+  change), atomically with it (Postgres mapper events; DynamoDB the same item write). `clients.client_since` takes
+  the max over the levels on the task's CURRENT effective path; any change of the effective client moves a marker
+  on that path, so it never under-clips. Unknown (a missing marker) fails closed. It clips status history, notes
+  (plus a note stamped with another client), and clamps created/updated/completed/status-entered times and
+  relation times; `status_seconds` is never on a client view (human decision 2026-11-21 "clip both").
+- **Existing data (human decision 2026-11-21):** the hand-over time is the backfill time,
+  `scripts/backfill_client_markers.py` (conditional where missing; all mode forward-only for the roll-forward
+  re-stamp; dry run unless applied). On DynamoDB `client_changed_at` joins `_UNVERSIONED_TASK_ATTRS` (also pinned
+  in the supersedes flip), or a live full-item Put would put an old marker back (reliability R3-1).
+- **Client writes are client-scoped storage methods** (`append_client_note`, `record_client_approval`), not the
+  staff writes: the effective client is re-checked INSIDE the write (Postgres FOR SHARE task -> epic -> project,
+  the order `delete_project` takes; DynamoDB ConditionChecks with a bounded retry, then 503). The guard admits
+  them only with the exact verified scope and only on `CLIENT_WRITE_ENDPOINTS`. Comments are stamped with the
+  client they were made as, authored by the verified caller (L8).
+- **Sign-offs are their own entity** (migration 17 `r17clientapprovals`, reserved; DynamoDB
+  `APPROVAL#<task>#<client>#...` items), also echoed to the staff event feed as `client_approval`; `POST /events`
+  refuses `client_*` types so a writer cannot forge one. No task status changes (H11); any status accepted.
+- **Rejected, with reasons:** the top-down client lock order (architecture round 2 N4; it would cycle with
+  `delete_project`, which deletes the children before locking the project; the gate withdrew it). An environ
+  "sanction" letting exactly-shaped raw writes through the guard (round 1; replaced by scoped storage methods).
+- **Recorded:** the Postgres `q` filter now escapes LIKE wildcards (security P3, parity with DynamoDB
+  `contains`); staff `q` on Postgres treats `%`/`_` literally from now on.
+
+## 2026-11-22 — PORTAL-3: the client billing summary and the H3 opt-in (task c63761a0-deb1-4d9c-9b44-bd4a9fb95881)
+
+Decided by: the coordinator (rounding, money shape, setter placement) and feature-runner with the five gates.
+
+- **Client-view rounding differs from the staff report, on purpose.** Each task row is rounded once (hours to
+  hundredths, money half-even to minor units); epic rows and totals are the sums of the rounded task rows, so the
+  client's page always adds up. Staff reports keep rounding totals once from the exact sum. `billing.client_summary`
+  is a separate function from the staff `aggregate`; both price through the same `price()`.
+- **Money shape:** integer `amount_minor` plus `currency` and `currency_exponent` (ISO 4217; the UI formats it),
+  never a float or a preformatted string. `fully_priced: false` marks rows whose hours include time with no usable
+  rate (the staff report's `no_rate`), rather than silently showing a smaller amount (architecture P1-3).
+- **What a client is shown:** closed tracked time only (no running timers: they reveal who works now), its own
+  effective-client existing tasks only, clipped at the hand-over (2a1e9051). Never rates or per-person time.
+  Default range 90 days (cheaper per page view; reliability F2); at most 366.
+- **The opt-in is the client's `portal_settings`** (one setting per client, shown on all its portals), set by
+  `PUT /projects/{slug}/clients/{id}/portal-settings`: billing on the URL project AND on every project the client
+  is attached to (the currency-change rule, fenced with `attached_within`), exempt from the global client-manager
+  gate (a project manager sets it, not a global admin). Audited as entity `client` (migration 18 `s18clientaudit`,
+  reserved), project-scoped to the URL project (managers there can read it; managers of the client's other
+  projects do not see it there: accepted, architecture P2-6). Consequence on both backends (data-reviewer
+  P2-4): those entries go with that project (Postgres `ON DELETE CASCADE`; DynamoDB swept with
+  `allow_audit_erasure`), and their presence makes that project's delete need the c3cd9384 audit-erasure flag.
+  A client-scoped entry (`client_id=`, already allowed by `ck_audit_log_one_scope`) is a filed follow-up.
+- **The class-level storage calls** in `app/storage/client_billing.py` (the one composite client read) are the only
+  ones allowed outside the guard itself; `tests/test_client_confinement_backstop.py` fails on any other.
+
+## 2026-11-22 — SPRINT-9: how a sprint close behaves beyond the design doc (task 1d02d939-01d2-43e6-a9e8-5d26821171ca)
+
+Decided by: feature-runner (SPRINT lane), confirmed sound by the reviewer gate; H-S10 A itself was decided by the human.
+
+- **No target is needed when nothing is unfinished.** H-S10's 422 `carry_over_target_required` applies only when
+  there is unfinished work, so closing a finished sprint with no next sprint just works (`carry_over_to: null`).
+- **Chunked on BOTH backends.** §5.3 said Postgres would close in one transaction; it is chunked like DynamoDB
+  (10 tasks per transaction, about 8 s per request, then 202 `complete: false`), so `closing` is observable on both,
+  lock holds stay short, and the resume contract is identical.
+- **A resume does not check `If-Match`.** The close was decided under the starting request's `If-Match`; a re-send
+  only finishes it with the RECORDED target. A different target is 409 `close_in_progress`, unless the recorded one
+  is no longer open, in which case the sent one (or the default) replaces it (a version bump).
+- **A re-send after the work is done is 409** (`sprint_not_active` for close; cancel keeps its `sprint_not_planned`),
+  not an idempotent 200: it matches start/cancel and the existing "GET and decide by the outcome" guidance.
+- **Cancel reuses the sweep** (`left_reason: sprint_cancelled`); a task reopened in a cancelled sprint is swept by a
+  re-sent cancel, while one reopened in a closed sprint stays there.
+- **Budget 8 s, not 15 s**: the Lambda timeout is 15 s (reliability P1-1).
+## 45429d8a — agent runs are deleted with their project (human decision 2026-11-21)
+
+- **Decision.** Agent-run telemetry is deleted together with its project. It never blocks a project delete and needs
+  no billing gate.
+- **Why.** Runs are not money: no priced value is stored on a run. Cost is computed at read time from `usage` and the
+  global `model_prices` table, and the stored `producer_cost` is informational reconciliation data that never drives
+  billing (security P2-1). That is unlike audit entries (c3cd9384), which are the money history and need a human
+  with billing to erase.
+- **Implementation.**
+  - Postgres deletes runs through the `agent_runs` FK cascade. A run write whose project was deleted after it was
+    looked up (FK violation 23503) is 404, not 500.
+  - DynamoDB deletes them in the partition sweep (`RUN#` and `RUNIDX#` items; the GSI2 open-run marker is an
+    attribute of `RUNIDX#` and goes with it). `agent_run_scope` does one consistent META read and answers 404
+    `Project '<slug>' not found.` when the project is gone or carries the `deleting` marker (f59957e9). `reap_agent_runs`
+    uses the same check, and `flask reap-agent-runs` reports such a project as skipped, not failed.
+  - The steady-state open post stays a plain `UpdateItem` that requires its item to exist. It is not converted to a
+    transaction, which would double the write cost of the most frequent telemetry write; the `agent_run_scope` check
+    sits in front of it. It can never recreate a swept run.
+  - A run CREATE carries a META `ConditionCheck` pinned to the `public_id` its scope read (reviewer P1): a scope read
+    before a delete (a batch keeps one for up to 10 s) can never create a run in a project re-created on the slug.
+    That is a 404, as on Postgres, where the re-created project's new id fails the FK. The update paths need no such
+    check: their `RUN#` condition already pins `project_public_id`, and a miss there routes to the create.
+- **Residual window.** A post that read META before the marker was written can rewrite a run the sweep has not removed
+  yet. The next sweep removes it. It can never recreate one. A batch that a DELETE starts during is not refused
+  whole: its later runs come back as per-run 404s (or, on DynamoDB, as applied updates of runs the DELETE then removes).
+
+## 9e76b046 — positive agent marker for telemetry writes (human decision 2026-11-21)
+
+- **Decision.** The human chose a positive marker, answering the follow-up TELEM-1 recorded. Agent-run telemetry
+  writers should carry the Cognito group `spec-agents` (`AUTH_GROUP_AGENT`). It grants no permission, and the server
+  refuses to boot if it names a permission group, `AUTH_GROUP_HUMAN` or `AUTH_GROUP_CLIENT`; `require_agent_writer`
+  also returns 403 for every caller if that happens after boot. A `spec-humans` caller is 403 whether or not it
+  carries the marker.
+- **Why.** The negative rule (neither human nor client) has residual risk: a human not yet marked `spec-humans`, a
+  human using an agent credential, or a misconfigured `AUTH_GROUP_HUMAN` reads as an agent and can create runs, which
+  are billing input.
+- **Rollout design.** The switch `AUTH_REQUIRE_AGENT_GROUP` (default false) separates the code from the enforcement.
+  - Off: an unmarked verified writer still writes, as under the negative rule, and a WARNING
+    `{"agent_marker": "fallback", "group", "project", "sub_prefix"}` is logged each time. The WARNING is the signal.
+  - On: that caller gets 403 `This token does not carry the agent marker group...` (re-authenticate); a human keeps `Only agents write agent-run telemetry.`
+  - New agents join `spec-agents` at enrolment (`scripts/enrol_agents.py`, and the redeem endpoint; a missing group
+    does not fail either). Existing agents are marked by `scripts/backfill_agents.py`, a dry run by default, which
+    refuses `--apply` (exit 2) on an UNRESOLVED or REVIEW verdict or while the group is missing.
+  - Order: deploy the code (switch off), `terraform apply -target='aws_cognito_user_group.agents'`, backfill (dry
+    run, then `--apply`), watch the WARNING lines, pass the three-part gate, then set `auth_require_agent_group =
+    true` and run the reviewed plan/apply. Rollback is setting it back to false. See `infra/README.md`.
+- **Implementation choice: the switch, not a runtime lookup.** "While the group is missing or empty" is realised as
+  the switch being off, NOT as a Cognito lookup of the group's membership at request time. The server validates JWTs
+  offline, and a per-request `GetGroup`/`ListUsersInGroup` call would add latency, an IAM dependency and a
+  fail-open/fail-closed question on every telemetry write. The operator flips the switch after the backfill.
+- **Gate rounds (9e76b046).**
+  - The enrolment redeem's marker add is best-effort on ANY Cognito error, logged (ERROR once the switch is on or for
+    an error other than a missing group), because the single-use token is already burned and the marker grants
+    nothing; the backfill closes the gap (reliability F3, reviewer P2-5).
+  - The backfill also sweeps the pool for agent-domain users, because the agent-enrollments table's TTL on
+    `expires_at` (kept on redeem) removes redeemed rows within hours, so the table alone under-marks enrolled agents
+    (data-reviewer P1). The domain never decides "agent": an open-invite self-signup is auto-verified by PreSignUp and
+    may pick an agent-domain address (data-reviewer re-verify), so every swept candidate is REVIEW until the operator
+    names it with `--confirm-swept` after checking it by hand, or SKIPs it with `--reject-swept` (not an agent); a
+    swept person who carries only the human or client marker is SKIP, so marking a person `spec-humans` settles it;
+    a name that is not a candidate, or given to both flags, refuses (reviewer, data-reviewer re-verify).
+  - The switch is a Terraform variable (`auth_require_agent_group` -> `AUTH_REQUIRE_AGENT_GROUP`), flipped only by a
+    reviewed apply after a three-part gate (dry run all zero, 60 min after the last apply for token renewal, no
+    fallback line for an hour) (reliability F1/F2).
+  - The unmarked-agent 403 has its own message telling the agent to re-authenticate (reliability F4); block/reject
+    strips the agent marker too (F6).
+
+## 2026-11-21 — CLIENT-6: the JSON import carries client overrides and the project header (task 64bdbfc9-b094-4d26-b35a-fa20855df658)
+
+- **Export emits the override, never the effective client**, at all three levels, plus an informational `clients`
+  list (`public_id`, `name`, `currency`: what `GET /projects/{slug}/clients` already shows a reader; no
+  `portal_settings`). Import ignores the list: it never creates or attaches a client (BOARDS_DEEPDIVE §5), because
+  attach needs a global admin with billing and an import needs only write.
+- **An absent `client_id` key means "leave it alone", `null` means "clear".** A document exported before CLIENT-6
+  carries no key at all; treating absent as null would silently strip every override on re-import.
+- **A refused client reference skips a TASK but not an epic or the project header.** A task is a row, and `failed`
+  already means "this row was skipped". Skipping a whole epic would move every task of the document out of it (they
+  would import with no epic), a much larger silent change than keeping the epic's stored override; so the epic and
+  the header apply their other fields and the refusal is a `failed` row (`epic <KEY>` / `project`).
+- **The project header (L9) needs admin, reported rather than refused.** `PATCH /projects/{slug}` needs admin and an
+  import needs write, so applying `name` / `description` / `default_branch` / `client_id` for any writer would be an
+  escalation. A whole-import 403 would break every writer who imports a backlog exported from a differently named
+  project (it applied nothing of the header before CLIENT-6), so a change they may not make is a `project` failed
+  row (207) and the tasks still import. The admin probe runs only when the header differs from the stored project.
+- **Billing: a document naming any client is a 403; a null-clear without billing is a per-row refusal.** 6f8752fc
+  makes ANY explicit non-null override need billing; the document is static, so the route decides that before any
+  write (fail closed, as `_require_import_client_billing`). A `null` over a stored override (90788b5e) depends on
+  the stored state, so it is judged in the adapter on the row it would write (the Postgres row lock / the DynamoDB
+  version-pinned read) and is a `failed` row; without billing the override column is never written at all, so a
+  billing holder's concurrent set cannot be undone. The per-task effect gate for epic MOVES (8a73fa64) is unchanged.
+- **Postgres re-runs the import once when a detach trips the composite FK.** DynamoDB fails only the one write whose
+  attachment check lost (that row goes to `failed`); without the re-run Postgres would fail the whole import with
+  422. One re-run resolves the clients afresh, so the detached client becomes a `failed` row there too. A second
+  trip is the 422 (retry-safe: the transaction rolled back).
+- **8f18886d obligation: nothing to bump.** The import never writes a `PCLIENT#` item, so it cannot bypass the
+  currency fence; `test_import_then_fenced_currency_patch` pins that on both backends. CLIENT-7 (`copy_backend`),
+  which does write attachments, still owes the `attach_seq` / `attached_slugs` bump.
+- **DynamoDB import epic read is now strong** (security P2 on 90788b5e), as the Postgres read it parities.
+- **Gate follow-ups (round 1, reliability-reviewer and data-reviewer P1, reproduced by both).** Postgres applies the
+  header AFTER the tasks, so the import takes task locks, then the project row, then the change-seq counter: the
+  order of every task writer and of `delete_project`. Taking the counter first deadlocked a header-changing import
+  against a task PATCH. The project row is locked only when the plan on the unlocked read would write something, so
+  a round-trip re-import never serialises with a project PATCH. The re-run catches only `_ImportFkTrip` (raised by
+  `_override_write` after its rollback). On DynamoDB a create that names a client is conditioned
+  `attribute_not_exists(PK)`. If the task appeared since the bulk read (an overlapping retry of the same import, then a
+  claim), the import updates it under the version pin instead of wiping its lease and resetting its version. The
+  plain batch-put creates keep their old unconditional shape (a follow-up). The order of `failed` rows is unspecified.
+- **Round 2 (reviewer P2).** `total` stays a TASK count: the adapters report `failed_other`, the number of `project`
+  / `epic <KEY>` rows in `failed`, and the route leaves them out of `total`. The OpenAPI 207 and `total` text say so.
+
+## 2026-11-21 — copy_backend copies the audit log, rates and memberships (tasks 76f47ac6, 28988752, 77281f44)
+
+- **Through the physical store, not a public append method.** The audit log has no public append (ACCESS-2) and no
+  scope-wide reader, and a rate create mints a new id and entry. `copy_backend` already keeps its backend-specific
+  writes in `_pg_*` / `_ddb_*`-style helpers (counters, reservations), so these join them. They mirror the
+  adapters' own item shapes (`_audit_put` is reused on DynamoDB).
+- **A rate rides with its own audit entries in ONE transaction**, as `create_rate` writes them, so the destination
+  never holds a rate without its history or the reverse. Idempotent on the rate's `public_id` (looked up on the
+  destination first): the DynamoDB key embeds the scope id, which a re-run can re-point.
+- **Rate scopes are re-pointed; audit snapshots are not.** Copy mints new project, epic and task ids, so a rate left
+  on the source's ids would price nothing on the destination. The rate's `scope_id` is re-pointed at the
+  destination entity (epic by key, task by the copy's own id map). The audit log is a record of what happened, so
+  its snapshots are copied byte-for-byte and still name the source's ids. A scope the source no longer has (a
+  deleted task) keeps its id.
+- **Money stays out of the operator's console.** A failed rate or entry is reported by id and exception type only,
+  never by the message, because a database error can echo the row.
+- **Memberships** are copied with role, `billing` and name through `add_member` (full replace). They stay out of the
+  export document (77281f44).
+- **Not done here: time entries.** They drive billing and are still not copied, so a time entry's audit entry arrives
+  alone. Filed as a follow-up; until then exit 0 does not cover time entries.
+## 2026-11-21 — CLIENT-7: copy_backend clients, and what a re-run does with an existing row (task ee5956b9-d277-4080-a865-69f67cc2afaf)
+
+- **Clients are copied under their own `public_id`, through a backend-specific write.** No neutral method keeps the
+  id, and every override, rate and client user points at it. Attachments and client users go through the dest
+  adapter's own `attach_client` / `add_client_member`, so DynamoDB builds the attachment (dest `project_public_id`,
+  GSI5 reverse keys, the 8f18886d `attach_seq` / `attached_slugs` bump) and the two-item link transaction itself.
+- **`allow_archived` is an internal keyword, copy only, and only for a client archived on the SOURCE.** An archived
+  client stays attached and keeps its client users, so the copy must be able to land them; no route passes it.
+- **One rule for an existing destination row (gate round 1).** Equal is skipped. If the destination's override is
+  unset, the copy sets it: every destination copied before CLIENT-7 is in this state, and skipping it would lose the
+  billing attribution with exit 0. A DIFFERENT value, on an override or on the client itself (name, currency, portal
+  settings, archived), is a divergence and fails the run, naming only the fields. It is never overwritten, because
+  the destination may have been edited on purpose. The project override follows the same rule: before this
+  round it was overwritten, while epic and task overrides were skipped.
+- **A `Conflict` is not "already there" for an attachment or a client user.** `CLIENT_DETACH_BUSY` and
+  `CLIENT_MEMBER_BUSY` mean nothing was written, and `CLIENT_MEMBER_TAKEN` means the principal is linked elsewhere. All
+  three are failures. An attachment counts as skipped only if a re-check finds it is attached. `attach_client` is
+  always called (it is idempotent) so that it also clears a stale DynamoDB `detaching` mark.
+- **`--all` with no projects** still reports and exits 1 when the client pass failed or aborted.
+- **Round 2 (reliability-reviewer P2 on 0ecf062).** An override the destination has but the source does not is a
+  divergence too: failed, never cleared. A Conflict or VersionConflict from the reconcile write fails the row,
+  and the task reconcile is pinned to the version it read. An attach `CLIENT_DETACH_BUSY` always fails. A client
+  whose write failed gets no links or attachments (counted failed). A keyless-task Conflict fails rather than
+  skipping. Epic and project overrides have no version, so the destination must be quiet during a copy (epilog).
+- **Round 1 (reviewer and reliability-reviewer P1, security and data-reviewer P2).** A rate whose epic or task
+  exists on the source but did not reach the destination fails. It is never written under the source's id, which
+  would price nothing and which a re-run would then skip forever. Only a scope the source no longer has keeps its
+  id. A destination rate already there but naming such a dead scope fails too. Memberships follow CLIENT-7's rule:
+  insert-only (`expected=None`); a member that differs on the destination fails, naming fields only, and is never
+  overwritten, because billing is the most sensitive grant there is. A member removed on the source is not removed
+  on the destination. Each source audit row is re-validated through `audit.new_entry`'s rules and, if invalid,
+  fails alone. A missing destination project, or one client's rate pass, counts its rows failed rather than
+  aborting. A rate key already occupied but not listed (stranded) fails rather than skipping.
+- **Left for a human (data-reviewer P2-4):** a copied rate's `create` entry still names the SOURCE scope id while
+  the rate is re-pointed. Kept on purpose, as history as recorded. Whether to also emit a source-to-destination id
+  map is an owner decision, filed as a follow-up.
+- **Round 2 (security / data / reliability P3s on a2699d7).** A DynamoDB source audit row is parsed inside the per-row
+  guard, so a malformed timestamp or JSON fails that row alone. A row with no `at` fails rather than being
+  re-stamped at copy time (that would rewrite history). A forged source id is never printed. A rate's entry newer
+  than the rate list is held back (failed, re-run), because written alone it would make that rate fail for good on
+  DynamoDB. A failed client pass counts that client's real rate and entry totals.
+
+## 7fda45b6 — copy keeps audit as recorded and writes an id map (human decision 2026-11-21)
+
+- **Decision.** `scripts/copy_backend.py` keeps every audit entry exactly as recorded (snapshots still name the
+  source's ids) and, with `--id-map PATH`, writes a JSON map of source -> destination ids for projects, epics, tasks
+  and rates. Ids only, never money.
+- **Rules chosen by the gates.** A non-null value is the counterpart that exists on the destination (even for an entity
+  reported failed: that is the row a snapshot id translates to); null = none, or in an aborted project "not known to
+  have landed". `complete` is true only on the final write of a run that exits 0. An existing PATH is refused without
+  `--id-map-overwrite`, because a keyless task's destination id exists only in the map of the run that created it.
+  Without the flag the copier does no map work at all.
+- **Rejected:** rewriting audit snapshots to destination ids (history must stay as recorded); a map with names/slugs
+  (ids only, enforced by a canonical-UUID check on every key and value).
+
+## 2026-11-23 — SPRINT-12: project sprint policy and the `sprint_missing` advisory (task 92f5075f-1b2a-414b-8d48-9738927ad08d)
+
+Decided by: feature-runner (SPRINT lane), gates in AGENT_LOG.md. Implements SPRINTS_DEEPDIVE §7.1, §7.3, §7.4 under H-S6/H-S7 = A.
+
+- **Log key settled: `sprint_advisory`** (SPRINT-1 Decision 3 left it open). `app/sprint_policy.py` writes one INFO line
+  `{"sprint_advisory": "sprint_missing", "entity", "project", "entity_id", "phase", "policy", "actor"}` exactly as
+  §7.1 and SPRINT-21's metric filter specify, and passes `log=False` to `advisories.add`, so the event is counted once.
+  `actor` is the opaque verified `sub`. Rejected: re-keying SPRINT-21 on the generic `$.advisory` line, which carries no
+  entity and would make the readiness metric count every future advisory code.
+- **Code -> route -> schema guard (SPRINT-1's deferral):** `app/advisories.EMITTERS` registers every code and the
+  OpenAPI routes that emit it. `add()` drops (and logs at ERROR) an unregistered code; `tests/test_advisories.py`
+  asserts that every registered route documents `advisories` on each 2xx JSON response schema. `EpicOut` gains
+  `advisories`.
+- **Stored vs effective:** `sprint_policy` on `ProjectOut` is the stored value (`null` = never set) and
+  `effective_sprint_policy` is the policy in force (stored, else `SPRINT_POLICY_DEFAULT`), mirroring
+  `client_id`/`effective_client_id`. `SPRINT_POLICY_DEFAULT` is `off` or `advisory`; anything else refuses to boot.
+- **`enforced` is refused (422) by SPRINT-12.** It needs the backfill precondition (SPRINT-13) and the 422 itself
+  (SPRINT-14); accepting it now would store a policy that does nothing different.
+- **Permission:** a PATCH whose fields are only `sprint_policy`/`sprint_enforce_after` accepts a global admin or a
+  project member with role admin or manager (`caller_may_override_task_owner`, verified identity only); any other
+  project PATCH still needs `admin`. API_KEYS and open modes are unchanged (admin).
+- **Epics:** "without a sprint" also counts an epic whose only sprints are closed or cancelled (the task rule of §7.3,
+  applied to epics for consistency). "Open" = at least one non-terminal task, or no tasks: one storage read,
+  `StorageBackend.epic_open_state` (gate round 1, architecture-reviewer P1-1: the first cut made up to five
+  `list_tasks` calls, each a full partition read on DynamoDB). Postgres: one EXISTS pair. DynamoDB: ONE strong,
+  paginated base-partition read with the status projected, stopping at the first open task (there is no epic index,
+  so it is O(project tasks) at worst). Only on an epic PATCH while the policy is on and the epic has no open sprint
+  (an epic create is "empty" without a read).
+- **The rule is pure and the facts are separate (architecture-reviewer P2-3, the SPRINT-14 seam):**
+  `sprint_policy.missing_sprint(terminal=, has_open_sprint=, epic_state=)` has no I/O; the resolvers
+  (`sprint_is_open`, `has_open_sprint`, `epic_state`) take `strict=`. The advisory uses `strict=False` (a failed read
+  says nothing). SPRINT-14 MUST use `strict=True` and build the facts BEFORE the write (request body merged with a
+  pre-read for PATCH), so an enforced check fails closed (503), never open. That pre-write PATCH check is a
+  read-then-check: only `If-Match` closes the gap, so the 422 is policy, not an invariant.
+- **Deferred to SPRINT-15 (recorded on SPRINT-15, SPRINT-13 and SPRINT-14):** placing unscheduled open tasks in
+  `backlog` on import (§7.3 last bullet). `import_doc` carries no sprint membership at all yet; SPRINTS_DEEPDIVE §6
+  and the plan table give import/export of sprints to SPRINT-15, and landing tasks in `backlog` needs that same
+  plumbing on both adapters (DynamoDB `SPITEM#` pointers included). SPRINT-12 only guarantees imports never carry the
+  advisory. Consequence for SPRINT-13/14: until SPRINT-15 lands, an import can bring unscheduled open tasks back after
+  the backfill, so `enforced` must not assume the backfill invariant survives imports. Export/import and
+  `copy_backend` also drop `sprint_policy`/`sprint_enforce_after` (and SPRINT-11's setting); safe today (a dropped
+  policy falls back to the default, never `enforced`) but a blocker of SPRINT-14 (data-reviewer P2-4).
+- **The snapshot's `effective_sprint_policy` is as-of-write** (data-reviewer P2-3 accepted it; architecture-reviewer
+  P2-2 preferred dropping it). Kept so the snapshot still equals `ProjectOut` (BOARDS-PRE-5); a change of
+  `SPRINT_POLICY_DEFAULT` writes no change row, so a delta client re-GETs the project after a deploy. `server_default`
+  answers `off` outside an app context, so a caller with no app (a script) never crashes building a snapshot.
+- **`EMITTERS` also checks the emitting route** (architecture-reviewer P2-4): `add()` logs ERROR (and keeps the
+  advisory) when a code is emitted from a route not listed for it.
+- **Manager permission** goes through a named `helpers.caller_is_project_admin_or_manager` (architecture-reviewer
+  P2-5); `caller_may_override_task_owner` delegates to it.
+- **Not checked:** `POST/DELETE /epics/{key}/sprints` (removing an epic's last sprint). H-S7 = A names create and PATCH
+  only; SPRINT-14 must decide whether the enforced phase refuses removing the last open sprint of an open epic.
+## 2026-11-23 — SPRINT-11: claim-next `sprint` filter and `claim_prefers_active_sprint` (task f272cf13-1291-407d-8ab1-0ccdd52aec07)
+
+Decided by: feature-runner (SPRINT lane), gates in AGENT_LOG.md. Implements SPRINTS_DEEPDIVE §5.5 under H-S9 = A.
+
+- **Vocabulary = `GET /tasks?sprint=`** (key/public_id/`backlog`, `active`, `none`), one validator; `active` with no
+  active sprint is 204 (a filter matching nothing), an unknown key 404 (like `epic`). reviewer and architecture-reviewer
+  agreed `none` is consistency, not scope creep.
+- **One decision table** (`app/storage/sprint_membership.claim_attempts`, architecture-reviewer P2-1): both adapters map
+  its steps to their own filter and loop inside their own idempotency/transaction scope (never in the blueprint).
+- **The sprint is a DynamoDB ConditionExpression conjunct, not only a FilterExpression**, so a stale GSI1 candidate
+  loses; the strong re-read also skips a moved candidate cheaply.
+- **No per-call opt-out of the preference** (architecture-reviewer P3-3). Adding an `any` keyword would shadow a sprint
+  keyed `any` in the shared vocabulary (keywords win over keys). A caller narrows with an explicit `sprint`; a project
+  admin turns the preference off.
+- **A transient failure in the active-sprint pass is a 503, never a silent fallback** (reliability-reviewer): falling
+  back would hand out a non-sprint task while sprint tasks may still be claimable.
+- **Deferred:** the setting is not carried by export/import or `copy_backend` (SPRINT-15 must name it; data-reviewer
+  P2-A); DynamoDB preference miss reads the todo partition twice (performance-reviewer P2-1, ~2x RCU on a miss, opt-in);
+  Postgres answers 204 to a same-`Idempotency-Key` racer that found every task locked before the winner committed,
+  where DynamoDB replays (pre-existing, found by the SPRINT-11 race test).
+## 2026-11-22 — The plugin's credential guard runs in every project; everything else stays opt-in (task 2cf2a6f2-7f0e-4ea6-a783-3fefb8ef9c3f)
+
+Human decision 2026-11-22: the PreToolUse guard that stops a hostile repository reading the Spec Server token cache,
+credentials file or approved-origins file runs even in projects without `.claude/speckeeper.json`. Metrics and every
+other hook stay opt-in, so H-P9 still holds for them. The guard's cost must stay at about 25 ms per tool call or
+less, measured. A deny is exit 2 with a stderr reason; every other path exits 0 silently.
+
+- **The guard reads no project config.** A hostile repository is exactly the one that will not opt in, and it must not
+  be able to switch the guard off by omitting or breaking the file. It can still disable hooks or the plugin through
+  Claude Code's own settings, which no plugin code can prevent. The README says so.
+- **Budget definition.** The ~25 ms is the guard's OWN work: importing `guard` and `paths`, then evaluating the call.
+  Measured at ~3 ms. The hook process already ran on every tool call before this change. To pay for running the
+  guard everywhere, `speckeeper hook` no longer imports the CLI, which took the whole hook from ~90 ms to ~57 ms on a
+  real install with no bytecode cache.
+- **Hardening the gates required, because the guard is now always on:**
+  - Only file-shaped paths are guarded. A repository-set `SPECKEEPER_CREDENTIALS_FILE` of `/`, a directory, a
+    relative path or a path over 4096 bytes is ignored.
+  - A needle matches only at a right path boundary, so `/h` no longer matches inside `/home`. Either case could
+    otherwise deny every tool call, including the edit that undoes it.
+  - The password-database paths are checked before any environment-derived path is resolved, so a hung mount cannot
+    fail the trusted check open.
+  - A `hooks` module that fails to import exits 0 silently.
+## 2026-11-23 — SPRINT-15: sprints and milestones in the change feed, export/import, copy_backend and reconcile (task 346e4615-fae2-421f-9ba9-99a5db49e1d5)
+
+Decided by: feature-runner (SPRINT lane), gates in AGENT_LOG.md. Implements SPRINTS_DEEPDIVE §6 and the §7.3 import
+placement (moved here from SPRINT-12). Shared rules: `app/storage/sprint_port.py`.
+
+- **Change feed:** `milestone` and `sprint` join `ENTITY_TYPES`; every create (the backlog's only on the call that creates
+  it), update, start, cancel and close step writes one upsert in the SAME transaction as the write (snapshot = the GET
+  body). No tombstones: neither entity is ever deleted.
+- **Import never changes an existing milestone or sprint**; it creates the missing ones in the document's state. Their
+  lifecycle is runtime state, and overwriting it could break the one-active rule or close a milestone under an open
+  sprint. An active/closing sprint while the slot is held, or a planned/active/closing sprint whose milestone is
+  missing or closed, is not created (`plan_failed`, 207); its assignments land in `backlog`.
+- **Task `sprint` is sync, epic `sprints` is add-only.** Present = the task ends there (null = none), absent = keep it
+  (an old document changes nothing). Epics have no version (L1), so an import only adds memberships. A sprint change
+  is a task update: one version bump and the normal history interval, in the same write.
+- **Placement uses the policy predicate**, not just null: an open task with no sprint or a closed/cancelled one lands
+  in `backlog` while the effective policy is not `off`, for every task the document lists (both import paths), and the
+  count only includes tasks that actually move. Epics are not placed (their open state needs the subtree, a0611675).
+- **Settings on import need the PATCH permissions** and are checked before any write; a document whose settings equal
+  the project's needs only write, so a writer's re-import of an export still works.
+- **Steps 1-3 are not atomic with the task import** on either backend (each its own write, then the tasks). Every step
+  is idempotent, so a re-sent import converges. The Postgres import takes every sprint of the project FOR SHARE before
+  any epic or task write (a join's lock order), so it serialises with a close sweep instead of deadlocking with it.
+- **History is not exported or copied.** The history rows name the source's task public_ids, which `copy_backend`
+  regenerates; carrying them would need a remap and a raw history writer on both adapters. Left for data-reviewer.
+- **copy_backend uses the destination's `import_doc`** (its own task rows sent back with only `sprint` changed), so the
+  copy and the import share one implementation of the rules. Keyless tasks' sprints cannot be matched: `failed`.
+- **The pointer reconcile is DynamoDB-only** (`scripts/reconcile_sprint_pointers.py`): Postgres keeps no second copy of
+  the membership. Each repair is one transaction conditioned on what was read; an unknown sprint is reported, never
+  repaired.
+- **Round 2 (gates on `6d706eb`):** an epic's import memberships go in transactions of at most 90 pointers (a new epic's
+  first 90 with its item, the rest after the puts) and the import caps lists at 1000, so no DynamoDB transaction passes
+  100 actions (security P2-1, reliability P1-1, data F1). Placement is decided on sprint states read at write time:
+  Postgres rebuilds the plan from the rows it locks; DynamoDB checks each target sprint's state in the same
+  transaction and answers a retry-safe 503 when it changed (reliability P1-2; data-reviewer had accepted the race, the
+  stricter reading wins). Postgres locks only the sprints the import may join (reliability P2-2). The import re-checks its
+  settings change set against what the caller was allowed (409, security P2-3). History stays uncopied, accepted by
+  data-reviewer as a documented gap; copy_backend now warns with the count of intervals it did not copy (data F3).
+
+## 2026-11-23 — Client alarm filters are space-delimited positional patterns, never regex (task 242074e3)
+
+- **Decision.** Metric filters on the API log group that must resist forgery use a space-delimited, positional
+  pattern: level, `ts="20*Z"`, `rid="*-*-*-*-*"`, then the message's first token. They do not use `%regex%`.
+- **Why.** CloudWatch Logs caps regex filters at 5 per log group, and wave 26 hit it. A positional pattern anchors
+  just as hard: it gave the same `test-metric-filter` results as the anchored regexes and costs no slot. A JSON field
+  pattern stays forbidden, because it is forgeable by an object at the end of a text line.
+- **Rejected.** One alternation regex per metric would fill all 5 slots and block every later alarm on the group.
+  App-emitted EMF needs an app change and has its own raw-stdout surface.
+## 2026-11-23 — The portal opt-in is per (client, project); its setter needs billing on that project only (task 18b3aaaf-6f5c-41a4-9b2a-10c19112c703)
+
+Human decision 2026-11-22 (recorded on the task): `show_hours` and `show_amounts` apply per (client, project) pair. A
+newly attached project starts hidden until a manager or billing holder on THAT project opts in, audited on that
+project. Existing settings migrate so nothing visible changes.
+
+- **Storage.** The settings live on the attachment: Postgres `project_clients.portal_settings` (NULL = hidden,
+  CHECK object), DynamoDB a `portal_settings` map plus a `portal_seq` counter on the `PCLIENT#` item. The
+  client-level value is no longer read or written (`clients.portal_settings` is kept only for the rollback image).
+  `create_client`/`update_client` refuse the field; a global client read returns it as `None`.
+- **Migration.** `v24portalpp` (number 24 reserved via `POST /reservations`) copies each client's value onto every
+  attachment; DynamoDB needs no backfill: an attachment item without the attribute inherits the client item's
+  frozen legacy value, and every attach writes the attribute explicitly. A backfill that retires that read-path
+  dependency is a follow-up.
+- **Setter authz changed, deliberately departing from the brief.** The orchestrator's brief said the setter's
+  404/409/422 semantics stay as they are. The old setter ALSO required billing on every other project the client is
+  attached to, and fenced a concurrent attach elsewhere with a retryable 409, because "the setting is the client's,
+  so it shows on all its portals". Under per-pair settings that reason is gone, and keeping the check would stop a
+  billing holder on project A opting in on A whenever the client is also on B, which contradicts the human decision.
+  So the setter now needs billing (write) on THIS project only. The response kinds are unchanged (404 missing
+  project / `Client not found.`, 409 retryable, 422 validation), but the "attached to a project where you lack
+  billing" 404 can no longer occur, and the 409 now means DynamoDB contention on the attachment (Postgres blocks on
+  FOR UPDATE and never returns it). reviewer and architecture-reviewer both agreed the decision overrides the brief.
+- **Currency is unchanged:** changing a client's currency still needs billing on every attached project.
+
+## 2026-11-23 — DynamoDB epic open-work markers (a0611675, 0c2f2109)
+
+- **Decision.** On DynamoDB, "does epic E have open work" is read from one base-table marker item per task with an
+  epic, `EPTASK#<sha256(epic key)>#<o|c>#<task pubid>`, moved in the same transaction as the task write; the read is
+  one strong descending `Limit 1` query (`o` sorts after `c`). Option (a) of the previous runner, chosen by the
+  coordinator. Postgres keeps its indexed EXISTS pair.
+- **The epic segment is a hash**, not the escaped key: epic keys are unbounded free text, and an escaped key could push
+  the sort key past DynamoDB's 1024 bytes where `EPIC#<key>` still fits (data/reliability P1, a parity break). The
+  marker keeps the key itself in an attribute.
+- **Readiness is a per-project META flag** (`eptask_ready`), set at create and by `scripts/reconcile_epic_markers.py`,
+  never cleared by code. Until set, the old subtree read runs capped (2 pages / 1 s); over the cap the advisory says
+  nothing (0c2f2109). Rollback safety is a runbook step (reconcile after any rollback past this change), not code.
+- **Rejected.** An open-task counter on the epic item (one hot item per epic, contended by every task write in it, and
+  a counter cannot be reconciled item by item); a sparse GSI (eventually consistent, so unusable for a pre-write check,
+  and needs Terraform).
+
+## 2026-11-23 — copy_backend carries portal settings on the attachment (18b3aaaf x CLIENT-7)
+- **Context.** CLIENT-7 `copy_backend` (landed on `main` after task 18b3aaaf branched) copied `portal_settings` as a
+  client field; 18b3aaaf moved them to the (client, project) attachment and made `validate_client_fields` refuse them,
+  so the merge broke the copy (`test_copy_backend_clients` failed) and would otherwise have dropped every opt-in.
+- **Decision.** The client row is copied without settings; each attachment's settings are written right after its
+  `attach_client`, by a direct conditional write (Postgres `UPDATE ... WHERE` still hidden; DynamoDB `UpdateItem`
+  conditioned on `#ps = {}` or absent, bumping `portal_seq` like the setter). Fill-only: equal is skipped, a hidden
+  destination is filled, a destination sharing something different is `failed`, never overwritten.
+- **Rejected.** Calling `set_client_portal_settings`: it writes a `client` audit entry under a verified actor sub,
+  which the copy does not have, and the source's own audit entries are already copied verbatim.

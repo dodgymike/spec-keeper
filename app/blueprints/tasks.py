@@ -16,20 +16,25 @@ from flask_smorest import Blueprint, abort
 
 from ..helpers import (
     caller_has_project_billing,
-    caller_is_client,
     caller_may_override_task_owner,
-    client_read_scope,
     current_identity,
     etag_headers,
     expected_version_from_request,
     list_page_response,
     client_change_allowed,
+    require_client_note_writer,
     require_project_perm,
 )
+from ..scoped_reads import scoped_reads
+from .. import sprint_policy
 from ..idempotency import idempotency_key_from_request, withhold_money
 from ..jira_sync import sync_task_completed, sync_task_created
 from ..schemas import (
     ClaimNextIn,
+    ClientNoteOut,
+    ClientRelationOut,
+    ClientTaskListOut,
+    ClientTaskOut,
     CommitIn,
     CompleteIn,
     MessageOut,
@@ -38,6 +43,8 @@ from ..schemas import (
     RelationIn,
     RelationOut,
     ReleaseIn,
+    SprintHistoryOut,
+    SprintHistoryQuery,
     StatusHistoryQuery,
     StatusIn,
     StatusIntervalClientOut,
@@ -95,6 +102,13 @@ _LIST_TRUNCATION_HEADERS = {
 #: ``@blp.response`` schema on ``TasksCollection.get`` below or the OpenAPI
 #: doc (driven by the decorator) would lie about what's actually serialized.
 _TASK_LIST_OUT_MANY = TaskListOut(many=True)
+#: ACCESS-7: the client allow-lists. A client-role caller (one with a
+#: ``client_read_scope``) is serialized with these instead of the route's
+#: staff schema. The OpenAPI document describes the staff shape only.
+_CLIENT_TASK_LIST_OUT_MANY = ClientTaskListOut(many=True)
+_CLIENT_TASK_OUT = ClientTaskOut()
+_CLIENT_NOTES_OUT = ClientNoteOut(many=True)
+_CLIENT_RELATIONS_OUT = ClientRelationOut(many=True)  # 21c38083
 
 
 @blp.route("")
@@ -117,15 +131,15 @@ class TasksCollection(MethodView):
         A client-role caller (ACCESS-6) sees only tasks whose effective client
         is its own, filtered before pagination; ``client`` narrows within that
         and never widens it."""
-        require_project_perm(slug, "read")
+        reads = scoped_reads(slug)  # 257ba424: the gate + the scope, together
         # Over-fetch by one so has_more is derived from whether the extra row
         # came back, never a second count/scan. A NEW dict — args is not
         # mutated in place (list_page_response below re-reads its own limit).
         over_fetch = dict(args)
         over_fetch["limit"] = args["limit"] + 1
-        page = current_app.storage.list_tasks_page(
-            slug, over_fetch, client_scope=client_read_scope(slug))
-        return list_page_response(_TASK_LIST_OUT_MANY, page.items, args, total=page.total)
+        page = reads.list_tasks_page(over_fetch)
+        schema = _CLIENT_TASK_LIST_OUT_MANY if reads.is_client else _TASK_LIST_OUT_MANY
+        return list_page_response(schema, page.items, args, total=page.total)
 
     @blp.arguments(TaskIn)
     @blp.response(201, TaskOut)
@@ -143,7 +157,10 @@ class TasksCollection(MethodView):
         # jira_issue_key / jira_sync_error the sync wrote (record_jira_sync does
         # not bump version, so the ETag is unchanged).
         sync_task_created(slug, task)
-        return current_app.storage.get_task(slug, task.public_id)
+        task = current_app.storage.get_task(slug, task.public_id)
+        # SPRINT-12: after the commit, from what was written (§7.3).
+        sprint_policy.check_task(slug, task)
+        return task
 
 
 @blp.route("/claim-next")
@@ -155,7 +172,9 @@ class ClaimNext(MethodView):
         """Atomically claim the next todo task (FOR UPDATE SKIP LOCKED).
 
         Two agents calling at the same time never receive the same task.
-        Returns 204 when nothing is claimable."""
+        Returns 204 when nothing is claimable. SPRINT-11: ``sprint`` filters
+        like ``epic``; without it, a project with
+        ``claim_prefers_active_sprint`` tries its active sprint first."""
         require_project_perm(slug, "write")
         result = current_app.storage.claim_next(
             slug,
@@ -164,6 +183,7 @@ class ClaimNext(MethodView):
             priority_max=data.get("priority_max"),
             component=data.get("component"),
             lease_ttl=data.get("lease_ttl"),
+            sprint=data.get("sprint"),
             idempotency_key=idempotency_key_from_request(),
             serialize=withhold_money(lambda task: TaskOut().dump(task)),
         )
@@ -180,9 +200,12 @@ class TaskItem(MethodView):
     @blp.response(200, TaskOut)
     def get(self, slug, ident):
         """Get a task by key or public_id. Returns an ETag for optimistic locking."""
-        require_project_perm(slug, "read")
-        task = current_app.storage.get_task(
-            slug, ident, client_scope=client_read_scope(slug))
+        reads = scoped_reads(slug)
+        task = reads.get_task(ident)
+        # ACCESS-7: a client gets the allow-list and no ETag (clients do not
+        # write tasks, and ``version`` is not on the allow-list).
+        if reads.is_client:
+            return reads.serialize(task, _CLIENT_TASK_OUT)
         return task, 200, etag_headers(task)
 
     @blp.arguments(TaskPatch)
@@ -217,6 +240,7 @@ class TaskItem(MethodView):
         task = current_app.storage.update_task(
             slug, ident, patch, expected_version_from_request(), **guard
         )
+        sprint_policy.check_task(slug, task)  # SPRINT-12: after the commit
         return task, 200, etag_headers(task)
 
     @blp.response(204)
@@ -551,15 +575,19 @@ class TaskNotes(MethodView):
     @blp.response(200, NoteOut(many=True))
     def get(self, slug, ident):
         """List a task's notes, oldest first."""
-        require_project_perm(slug, "read")
-        return current_app.storage.list_task_notes(
-            slug, ident, client_scope=client_read_scope(slug))
+        reads = scoped_reads(slug)
+        return reads.serialize(reads.list_task_notes(ident), _CLIENT_NOTES_OUT)
 
     @blp.arguments(NoteIn)
     @blp.response(201, NoteOut)
     def post(self, data, slug, ident):
-        """Add a timestamped note (comment) to a task."""
+        """Add a timestamped note (comment) to a task.
+
+        Under Cognito the stored ``author`` is the verified caller and the body
+        ``author`` is kept as ``author_label`` (L8). ``visibility: client`` needs
+        a human caller (403 otherwise)."""
         require_project_perm(slug, "write")
+        require_client_note_writer(data)
         return current_app.storage.append_task_note(slug, ident, data)
 
 
@@ -611,23 +639,21 @@ class TaskStatusHistory(MethodView):
         made a moment ago can be missing for a short while (Postgres is
         immediate). History recorded before status history began (STATUSLOG-2),
         and status changes made by an import, are not in it."""
-        require_project_perm(slug, "read")
+        reads = scoped_reads(slug)  # 257ba424
         # The existence check IS the task read (the same call as task detail),
         # so a task the caller cannot see -- including a deleted one whose
         # intervals survive, keyed on its public id -- is the same 404 as a
         # task that never existed: no existence oracle. History is always read
         # by the RESOLVED public id, never by ``ident``, so a key reused by a
         # new task cannot surface the old task's history.
-        scope = client_read_scope(slug)  # ACCESS-6: confined inside get_task
-        task = current_app.storage.get_task(slug, ident, client_scope=scope)
+        task = reads.get_task(ident)  # ACCESS-6: confined inside get_task
         start, end = flt.get("start"), flt.get("end")
-        rows = [iv for iv in current_app.storage.list_task_status_intervals(
-                    slug, task.public_id, client_scope=scope)
+        rows = [iv for iv in reads.list_task_status_intervals(task.public_id)
                 if (start is None or iv.left_at >= start)
                 and (end is None or iv.entered_at <= end)]
         offset, limit = flt["offset"], flt["limit"]
         page = rows[offset:offset + limit + 1]
-        if caller_is_client():
+        if reads.is_client:  # == caller_is_client() here (ACCESS-7: one rule)
             schema = _INTERVALS_CLIENT_OUT
         else:
             schema = _INTERVALS_OUT
@@ -637,14 +663,49 @@ class TaskStatusHistory(MethodView):
         return list_page_response(schema, page, link, total=len(rows))
 
 
+_SPRINT_HISTORY_OUT = SprintHistoryOut(many=True)
+
+
+def sprint_history_page(slug, rows, flt, *, total=None, sliced=False):
+    """SPRINT-7: a page of sprint-history rows with the ``Link`` /
+    ``X-Has-More`` / ``X-Total-Count`` contract. ``actor_sub``/``actor_label``
+    follow status-history's rule (``_redact_actors``: billing, or your own
+    move): a sprint move can ride in the same PATCH as a status change, at the
+    same version and instant, so an unredacted mover would reveal the status
+    change's actor (security + reviewer P1). ``sliced``: ``rows`` is already
+    the over-fetched page (storage paged it) and ``total`` its count."""
+    offset, limit = flt["offset"], flt["limit"]
+    page = rows if sliced else rows[offset:offset + limit + 1]
+    link = {k: (v.isoformat() if hasattr(v, "isoformat") else v) for k, v in flt.items()}
+    return list_page_response(_SPRINT_HISTORY_OUT, _redact_actors(slug, page), link,
+                              total=len(rows) if total is None else total)
+
+
+@blp.route("/<ident>/sprint-history")
+class TaskSprintHistory(MethodView):
+    @blp.arguments(SprintHistoryQuery, location="query")
+    @blp.response(200, SprintHistoryOut(many=True), headers=_LIST_TRUNCATION_HEADERS)
+    @blp.alt_response(404, description="No such task (a deleted task's history is kept "
+                                        "but answers like a task that never existed).")
+    def get(self, flt, slug, ident):
+        """The task's sprint membership history (SPRINT-7), oldest first: one
+        CLOSED interval per sprint it left, then the OPEN interval (``left_at``
+        null) for the sprint it is in now. Strongly consistent on both
+        backends. Paginated: ``X-Has-More``, ``Link``, ``X-Total-Count``."""
+        reads = scoped_reads(slug)
+        task = reads.get_task(ident)
+        rows = current_app.storage.sprint_history(slug, "task", task.public_id)
+        return sprint_history_page(slug, rows, flt)
+
+
 @blp.route("/<ident>/relations")
 class TaskRelations(MethodView):
     @blp.response(200, RelationOut(many=True))
     def get(self, slug, ident):
         """List every edge touching this task (outgoing + incoming)."""
-        require_project_perm(slug, "read")
-        return current_app.storage.list_relations(
-            slug, ident, client_scope=client_read_scope(slug))
+        reads = scoped_reads(slug)
+        # 21c38083: a client gets the other end by public id, never its key.
+        return reads.serialize(reads.list_relations(ident), _CLIENT_RELATIONS_OUT)
 
     @blp.arguments(RelationIn)
     @blp.response(201, MessageOut)

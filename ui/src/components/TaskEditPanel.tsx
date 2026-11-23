@@ -4,6 +4,7 @@ import type { FormEvent, KeyboardEvent } from "react";
 import type { TaskPatchBody } from "../api/tasksWrite";
 import type { Epic, Project, Task } from "../api/types";
 import type { ClientNames } from "../lib/clientCascade";
+import type { SprintChoices } from "../lib/sprintChoice";
 import {
   OWNER_MAX,
   buildPatch,
@@ -32,6 +33,8 @@ export interface TaskEditPanelProps {
   clientNames: ClientNames;
   billing: boolean | null;
   components: ReadonlyArray<string>;
+  /** SPRINT-17: the project's joinable sprints (`useSprints`). */
+  sprints: SprintChoices;
   /** `PATCH .../tasks/{id}` with `If-Match` from `task.version`; rejects with the write's typed error. */
   save: (task: Task, patch: TaskPatchBody) => Promise<Task>;
   /** Re-read the task (after a 412); resolves to the fresh record. */
@@ -61,6 +64,7 @@ const LABELS: Record<EditField, string> = {
   epicKey: "Epic",
   priority: "Priority",
   component: "Component",
+  sprint: "Sprint",
   owner: "Owner",
 };
 
@@ -88,6 +92,7 @@ export function TaskEditPanel({
   clientNames,
   billing,
   components,
+  sprints,
   save,
   reload,
   onSaved,
@@ -264,7 +269,7 @@ export function TaskEditPanel({
     } else requestCancel();
   };
 
-  const lines = describeChanges(base, patch, epics);
+  const lines = describeChanges(base, patch, epics, sprints.status === "ready" ? sprints.sprints : []);
   const consequences = editConsequences(base, patch, epics, project, clientNames, billing, owners);
   const ownerId = `${formId}-owner`;
 
@@ -351,8 +356,13 @@ export function TaskEditPanel({
               clientNames={clientNames}
               billing={billing}
               components={components}
+              sprints={sprints}
               readOnly={phase === "read_only"}
-              edit={{ epicKey: base.epic_key ?? "", ownClient: typeof base.client_id === "string" && base.client_id !== "" ? base.client_id : null }}
+              edit={{
+                epicKey: base.epic_key ?? "",
+                ownClient: typeof base.client_id === "string" && base.client_id !== "" ? base.client_id : null,
+                sprint: base.sprint ?? "",
+              }}
             />
             <div className="task-form__field task-edit__owner">
               <label className="task-form__label" htmlFor={ownerId}>

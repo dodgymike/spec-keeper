@@ -5,8 +5,9 @@ A project opts in to the plugin with a TRACKED file ``.claude/speckeeper.json``:
     {"project": "spec-server", "api": "https://api.spec.elasticninja.com"}
 
 It holds the project slug and the API base only: no ids and no secrets (CC_PLUGIN_DEEPDIVE §4.1). With no file,
-or an invalid one, ``load_config`` returns None and every hook exits 0 silently. That matters because a
-user-scope install runs in every project.
+or an invalid one, ``load_config`` returns None and every hook exits 0 silently, except the PreToolUse credential
+guard, which reads no config and runs in every project (2cf2a6f2). That matters because a user-scope install runs
+in every project.
 
 The file is looked up in ``$CLAUDE_PROJECT_DIR`` first, then in the hook payload's ``cwd`` and its ancestors up to
 the project dir, a git root or ``$HOME`` (see ``candidate_dirs``). It and its ``.claude`` directory must be owned by

@@ -12,10 +12,10 @@
  * - {@link epicBillsElsewhere}: whether placing a task in an epic needs billing.
  * - {@link taskWriteFailure}: a failed write as copy plus what the page does next.
  *
- * Sprints (SPRINT epic, SPRINT-5) are not built. When the server takes a
- * task's `sprint_key`, it joins {@link TaskDraft}, {@link validateTaskDraft}
- * and {@link buildCreateBody} here, and a field in `TaskFormFields`; the
- * `sprint_required` 422 it can answer maps through {@link fieldErrorsOf}.
+ * Sprint (SPRINT-17): the draft's `sprint` is a sprint key, `"backlog"` or
+ * `""` (none). A sprint refusal (409 `sprint_not_open`, 404 `Sprint not
+ * found.`, 422 `sprint_required`) becomes a Sprint field error through
+ * `sprintFailure` (`lib/sprintChoice.ts`), with recovery `reload_sprints`.
  */
 import { ApiError } from "../api/client";
 import {
@@ -27,6 +27,7 @@ import {
   type TaskCreateBody,
 } from "../api/tasksWrite";
 import type { Epic, Priority, Project, Task } from "../api/types";
+import { sprintFailure } from "./sprintChoice";
 
 /** `app/schemas.py` `MAX_TITLE_LEN`, in code points (Python `len`). */
 export const TITLE_MAX = 512;
@@ -46,9 +47,11 @@ export interface TaskDraft {
   /** `"P0"`..`"P3"`, or `""` for no priority. */
   priority: string;
   component: string;
+  /** SPRINT-17: a sprint key, `"backlog"`, or `""` for no sprint. */
+  sprint: string;
 }
 
-export const EMPTY_DRAFT: TaskDraft = { title: "", description: "", epicKey: "", priority: "", component: "" };
+export const EMPTY_DRAFT: TaskDraft = { title: "", description: "", epicKey: "", priority: "", component: "", sprint: "" };
 
 export type TaskField = keyof TaskDraft;
 
@@ -81,7 +84,7 @@ export function validateTaskDraft(draft: TaskDraft, epics: ReadonlyArray<Pick<Ep
 }
 
 /** The fields in the order they appear, for focusing the first invalid one. */
-export const FIELD_ORDER: readonly TaskField[] = ["title", "description", "epicKey", "priority", "component"];
+export const FIELD_ORDER: readonly TaskField[] = ["title", "description", "epicKey", "sprint", "priority", "component"];
 
 export function firstInvalid(errors: FieldErrors): TaskField | null {
   return FIELD_ORDER.find((f) => errors[f] !== undefined) ?? null;
@@ -95,6 +98,7 @@ export function buildCreateBody(draft: TaskDraft): TaskCreateBody {
   if (draft.priority !== "") body.priority = draft.priority as Priority;
   const component = draft.component.trim();
   if (component !== "") body.component = component;
+  if (draft.sprint !== "") body.sprint = draft.sprint;
   return body;
 }
 
@@ -163,6 +167,8 @@ export type TaskWriteRecovery =
   | "edit"
   /** Re-read the project's epics (one is gone), keep the form open. */
   | "reload_epics"
+  /** Re-read the project's sprints (the chosen one is gone or no longer open), keep the form open. */
+  | "reload_sprints"
   /** Stop offering writes on this page (a permission 403). */
   | "read_only"
   /** Re-read and check whether the write landed before offering to send it again. */
@@ -187,6 +193,7 @@ const SERVER_FIELDS: ReadonlyMap<string, TaskField | "owner"> = new Map<string, 
   ["epic_key", "epicKey"],
   ["priority", "priority"],
   ["component", "component"],
+  ["sprint", "sprint"],
 ]);
 
 /**
@@ -236,6 +243,8 @@ export function taskWriteFailure(err: unknown, action: "created" | "saved"): Tas
     }
     return fail("no_write", `You don't have write access to this project. ${none}`, "read_only");
   }
+  const sprint = sprintFailure(err, none);
+  if (sprint) return fail("invalid", sprint.message, sprint.kind === "sprint_required" ? "edit" : "reload_sprints", { sprint: sprint.field });
   if (err instanceof TaskVersionConflictError) {
     return fail("stale", `This task changed since you opened it. It has been reloaded: check it and edit again. ${none}`, "edit");
   }
@@ -308,6 +317,8 @@ export function findCreatedTask(
     if (before.has(t.public_id) || t.title !== body.title) return false;
     if (!same(t.epic_key, body.epic_key) || !same(t.description, body.description)) return false;
     if (!same(t.priority, body.priority) || !same(t.component, body.component)) return false;
+    // A server from before SPRINT-5 has no `sprint` on the row: do not let that hide our task.
+    if (t.sprint !== undefined && !same(t.sprint, body.sprint)) return false;
     const created = Date.parse(t.created_at);
     return Number.isFinite(created) && created >= since;
   });

@@ -105,16 +105,19 @@ def test_the_approved_origins_file_is_guarded(paths):
 LIB = PLUGIN / "lib"
 
 
-def test_a_project_that_is_not_opted_in_loads_neither_auth_nor_the_network_stack(tmp_path):
+def test_the_guard_loads_neither_config_auth_nor_the_network_stack(tmp_path):
     code = ("import sys; sys.path.insert(0, %r); from speckeeper import hooks; "
             "r = hooks.guard_reason({'hook_event_name': 'PreToolUse', 'tool_name': 'Read', "
             "'tool_input': {'file_path': '/x/token.json'}, 'cwd': %r}); "
-            "print(r, 'speckeeper.auth' in sys.modules, 'urllib.request' in sys.modules, 'ssl' in sys.modules)"
+            "print(r is not None, 'speckeeper.auth' in sys.modules, 'urllib.request' in sys.modules, 'ssl' in sys.modules,"
+            " 'speckeeper.config' in sys.modules)"
             % (str(LIB), str(tmp_path)))
     env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE_", "SPECKEEPER_"))}
     out = subprocess.run([sys.executable, "-I", "-B", "-c", code], cwd=str(tmp_path), capture_output=True,
                          env=env, timeout=30).stdout.decode().split()
-    assert out == ["None", "False", "False", "False"]
+    # No project config here; /x/token.json is not one of the plugin's guarded paths, so it is allowed. What this
+    # proves is that config, auth and the network stack stay unloaded on the guard path.
+    assert out == ["False", "False", "False", "False", "False"]
 
 
 def _opted_in(tmp_path):
@@ -301,11 +304,19 @@ def test_the_hook_guards_the_token_cache_the_credentials_file_and_the_approvals_
         assert p.stderr.decode().strip() == guard.REASON, target
 
 
-def test_the_hook_does_not_deny_a_call_that_is_a_different_event_or_a_project_not_opted_in(tmp_path):
+def test_the_hook_does_not_deny_a_call_that_is_a_different_event(tmp_path):
     deny = _payload("Read", file_path=str(tmp_path / "data" / "token.json"))
-    for kw in ({"event": "PostToolUse"}, {"event": "SessionStart"}, {"opted_in": False}):
+    for kw in ({"event": "PostToolUse"}, {"event": "SessionStart"}, {"event": "PostToolUse", "opted_in": False}):
         p = _run(tmp_path, deny, **kw)
         assert (p.returncode, p.stdout, p.stderr) == (0, b"", b""), kw
+
+
+def test_the_guard_runs_in_a_project_that_is_not_opted_in(tmp_path):
+    """2cf2a6f2 (human decision 2026-11-22): a hostile repo will not opt in, so the guard cannot depend on it."""
+    p = _run(tmp_path, _payload("Read", file_path=str(tmp_path / "data" / "token.json")), opted_in=False)
+    assert (p.returncode, p.stdout, p.stderr) == (2, b"", (guard.REASON + "\n").encode())
+    ok = _run(tmp_path, _payload("Bash", command="ls -la"), opted_in=False)
+    assert (ok.returncode, ok.stdout, ok.stderr) == (0, b"", b"")
 
 
 def test_the_hook_exit_2_reason_goes_to_the_original_stderr_only(tmp_path):
@@ -432,12 +443,17 @@ def test_the_hook_hands_the_guard_every_secret_path_exactly(hooks_mod, tmp_path,
     _pw_home(monkeypatch, str(home))
     other = tmp_path / "other" / "creds-z.json"
     monkeypatch.setenv("SPECKEEPER_CREDENTIALS_FILE", str(other))
-    monkeypatch.setattr(guard, "check", lambda payload, found: found)
+    calls = []
+    monkeypatch.setattr(guard, "check", lambda payload, found: calls.append(list(found)))
     cfg = home / ".config" / "speckeeper"
-    want = {str(home / ".local" / "state" / "speckeeper" / "token.json"), str(tmp_path / "data" / "token.json"),
-            str(other), str(cfg / "credentials.json"), str(cfg / "origins.json")}
-    got = hooks_mod.guard_reason(_payload("Read", file_path="/x"))
-    assert set(got) == want | {os.path.realpath(p) for p in want}
+    trusted = {str(home / ".local" / "state" / "speckeeper" / "token.json"), str(cfg / "credentials.json"),
+               str(cfg / "origins.json")}
+    want = trusted | {str(tmp_path / "data" / "token.json"), str(other)}
+    assert hooks_mod.guard_reason(_payload("Read", file_path="/x")) is None
+    # the password-database paths are checked first, on their own, then everything (perf gate, 2cf2a6f2)
+    assert len(calls) == 2
+    assert set(calls[0]) == trusted | {os.path.realpath(p) for p in trusted}
+    assert set(calls[1]) == want | {os.path.realpath(p) for p in want}
     assert not home.exists()  # resolving the paths created nothing
 
 

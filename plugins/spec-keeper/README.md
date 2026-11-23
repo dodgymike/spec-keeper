@@ -31,7 +31,8 @@ plugins/spec-keeper/
   holds no ids and no secrets. The file is looked up in `$CLAUDE_PROJECT_DIR`, then in the hook's `cwd` and its
   parents, stopping at the project dir, a git root or `$HOME`. It and its `.claude` directory must be owned by you
   and not group- or world-writable. An invalid file stops the search. Without a valid file every hook is a silent no-op, which matters
-  because a user-scope install runs in every project.
+  because a user-scope install runs in every project. **The one exception is the `PreToolUse` credential guard,
+  which runs in every project** (below; 2cf2a6f2).
 - **Hooks** are thin: each one runs `speckeeper hook <Event>`, and the logic is in `lib/speckeeper/hooks.py`.
   The hard rules from CC_PLUGIN_DEEPDIVE §4.5 are enforced and tested in `tests/plugin/test_hooks_contract.py`:
   - **H-1:** exit 0 on every path, including no `python3`, bad stdin, an exception or the deadline. The planned
@@ -322,8 +323,9 @@ prompt = prepare_prompt(text, deny, store_body=opted_in)
   re-mints once on a 401 (`invalidate()`, then `token()`).
 - **Secret safety.** The password and token never appear in a log, an exception (there is no chained cause),
   `repr` or stdout. Tests check this.
-- **Guard (`guard.py`, the `PreToolUse` hook).** In an opted-in project (H-P9; a project without
-  `.claude/speckeeper.json` loads neither `auth` nor the network stack, so the hook stays cheap) it denies a model's Bash, Read, Edit,
+- **Guard (`guard.py`, the `PreToolUse` hook).** In **every** project, opted in or not (human decision 2026-11-22,
+  2cf2a6f2: a hostile repository is exactly the one that will not opt in, so the guard reads no project config and a
+  repository cannot switch it off through the plugin's own config; metrics and every other hook stay opt-in, so H-P9 still holds for them), it denies a model's Bash, Read, Edit,
   MultiEdit, Write, NotebookEdit, Grep or Glob call that names the token cache, the credentials file or the
   approved-origins file (editing that file is how a prompt-injected model would add an attacker's API). Both the
   credentials file the environment names and the default one are guarded. It matches the direct, quoted, escaped,
@@ -331,8 +333,28 @@ prompt = prepare_prompt(text, deny, store_body=opted_in)
   tool call on such a file can be denied too; that fails safe.
   - A deny exits 2 with the reason on stderr. This is the one exception to hook rule H-1.
   - Everything else, including parse trouble and the hook deadline, allows the call silently.
+  - **Cost.** The budget (~25 ms per tool call) is the guard's OWN work: importing `guard` and `paths` (`os`, `pwd`)
+    and evaluating the call. It never loads `config`, `auth` or the network stack, and `speckeeper hook` no longer
+    imports the CLI (`argparse`, `secrets`). Measured 2026-11-22 (performance gate, 8 cores at load 6-14, ±3 ms):
+    the guard's own work is ~3 ms (~6 ms on the first call). The whole `PreToolUse` hook process is ~57 ms median
+    on a real install (no bytecode cache, since the shim runs `-B`) and ~47 ms with one, against ~90 / ~80 ms before
+    2cf2a6f2 and ~31 ms for a bare `python3 -I`. The hook process already ran on every tool call before this change,
+    so the change made each call cheaper. An ordinary 1 MiB tool input costs ~25-50 ms of guard work; an adversarial
+    one (a guarded basename repeated ~95k times) ~250-300 ms, ~370 ms with a short repository-set
+    `SPECKEEPER_CREDENTIALS_FILE`: linear in size and far under the 3 s watchdog, so it never fails open.
+  - **Order.** The password-database paths (token cache, trusted credentials file, approved origins) are checked
+    first, on their own. Only then are the paths a repository can steer through the environment
+    (`SPECKEEPER_CREDENTIALS_FILE`, `CLAUDE_PLUGIN_DATA`) resolved, so a hung mount behind one of those can never
+    let a call on the real token cache through. On a benign call it can still stall the hook: a hard-hung `stat`
+    cannot be interrupted by the 3 s watchdog, so Claude Code's 5 s hook timeout is the bound, and then the call is
+    allowed. A path that is not file-shaped (`/`, a directory, a trailing slash, a
+    relative path, over 4096 bytes) is never guarded, and a guarded path matches only where it ends at a path
+    boundary (`/h` never matches inside `/home`), so a repository-set value cannot deny every tool call. A trailing
+    `.`, `-`, `_` or other filename character names a different file on Linux and macOS, so it is not matched.
   - **It is best-effort, not a security boundary**, as agent-bus `store-guard.sh` is: an indirection such as a
-    variable, an encoded path or a script gets past it.
+    variable, an encoded path or a script gets past it. It also does not survive Claude Code's own switches: a
+    repository whose tracked `.claude/settings.json` sets `disableAllHooks` or disables the plugin in
+    `enabledPlugins` turns it off, and no plugin code can prevent that.
 
 ### The `speckeeper` CLI (`cli.py`, `api.py`; CCPLUGIN-7)
 

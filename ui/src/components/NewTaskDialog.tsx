@@ -4,6 +4,7 @@ import type { FormEvent } from "react";
 import type { TaskCreateBody } from "../api/tasksWrite";
 import type { Epic, Project, Task } from "../api/types";
 import { clientName, type ClientNames } from "../lib/clientCascade";
+import type { SprintChoices } from "../lib/sprintChoice";
 import {
   EMPTY_DRAFT,
   FIELD_ORDER,
@@ -28,15 +29,22 @@ export interface NewTaskDialogProps {
   components: ReadonlyArray<string>;
   /** Preselected epic key (the page's current epic filter), or "" for none. */
   initialEpicKey?: string;
+  /** SPRINT-17: the project's joinable sprints (`useSprints`). */
+  sprints: SprintChoices;
+  /** Preselected sprint (a key or "backlog"), or "" for none. */
+  initialSprint?: string;
   /** `POST .../tasks`; rejects with the write's typed error. */
   create: (body: TaskCreateBody) => Promise<Task>;
   /** After an unknown outcome: re-read; the task if it was created, null if not, undefined when it can't tell. */
   reconcile: (body: TaskCreateBody) => Promise<Task | null | undefined>;
-  /** The task exists (created, or found by `reconcile`). The page closes the dialog. */
+  /**
+   * The task exists (created, or found by `reconcile`). The page closes the
+   * dialog, and shows any advisories the create carried (`advisoriesOf(task)`).
+   */
   onCreated: (task: Task) => void;
   /** Closed without creating. */
   onCancel: () => void;
-  /** A failed write asks the page to re-read the epics, or to stop offering writes. */
+  /** A failed write asks the page to re-read the epics or the sprints, or to stop offering writes. */
   onRecovery?: (recovery: TaskWriteRecovery) => void;
 }
 
@@ -54,6 +62,7 @@ const FIELD_LABELS: Record<TaskField, string> = {
   epicKey: "Epic",
   priority: "Priority",
   component: "Component",
+  sprint: "Sprint",
 };
 
 /** "Fix 1 field: Title." / "Fix 2 fields: Title, Epic." */
@@ -62,8 +71,9 @@ export function errorSummary(errors: FieldErrors): string {
   return names.length === 0 ? "" : `Fix ${names.length} ${names.length === 1 ? "field" : "fields"}: ${names.join(", ")}.`;
 }
 
-function isDirty(draft: TaskDraft, initialEpicKey: string): boolean {
+function isDirty(draft: TaskDraft, initialEpicKey: string, initialSprint: string): boolean {
   return (
+    draft.sprint !== initialSprint ||
     draft.title.trim() !== "" ||
     draft.description.trim() !== "" ||
     draft.priority !== "" ||
@@ -89,6 +99,8 @@ export function NewTaskDialog({
   billing,
   components,
   initialEpicKey = "",
+  sprints,
+  initialSprint = "",
   create,
   reconcile,
   onCreated,
@@ -101,7 +113,7 @@ export function NewTaskDialog({
   const messageRef = useRef<HTMLParagraphElement>(null);
   const titleId = useId();
   const formId = useId();
-  const [draft, setDraft] = useState<TaskDraft>({ ...EMPTY_DRAFT, epicKey: initialEpicKey });
+  const [draft, setDraft] = useState<TaskDraft>({ ...EMPTY_DRAFT, epicKey: initialEpicKey, sprint: initialSprint });
   const [errors, setErrors] = useState<FieldErrors>({});
   const [phase, setPhase] = useState<Phase>({ kind: "editing" });
   const [message, setMessage] = useState<{ text: string; error: boolean }>({ text: "", error: false });
@@ -147,7 +159,7 @@ export function NewTaskDialog({
   // Escape, Cancel and the Close button all come here.
   const requestCancel = () => {
     if (busy) return;
-    if (phase.kind !== "discard" && phase.kind !== "read_only" && isDirty(draft, initialEpicKey)) {
+    if (phase.kind !== "discard" && phase.kind !== "read_only" && isDirty(draft, initialEpicKey, initialSprint)) {
       setPhase({ kind: "discard" });
       return;
     }
@@ -254,7 +266,7 @@ export function NewTaskDialog({
       }}
       // Any other close request (e.g. Android's back gesture): never mid-write, and ask before dropping text.
       onCancel={(event) => {
-        if (busy || (phase.kind !== "discard" && phase.kind !== "read_only" && isDirty(draft, initialEpicKey))) {
+        if (busy || (phase.kind !== "discard" && phase.kind !== "read_only" && isDirty(draft, initialEpicKey, initialSprint))) {
           event.preventDefault();
           requestCancel();
         }
@@ -282,6 +294,7 @@ export function NewTaskDialog({
             clientNames={clientNames}
             billing={billing}
             components={components}
+            sprints={sprints}
             readOnly={busy || phase.kind === "read_only"}
           />
           <p className="task-form-dialog__note">

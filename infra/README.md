@@ -100,6 +100,106 @@ Never auto-apply changes that destroy or replace durable resources — the
 DynamoDB data tables carry `prevent_destroy` + PITR and must never be dropped
 silently.
 
+### Agent marker rollout (9e76b046)
+
+The `spec-agents` marker group (`aws_cognito_user_group.agents`, precedence 120) is code only until
+applied. Order matters:
+
+1. Deploy the code with `AUTH_REQUIRE_AGENT_GROUP` off (the default). That is safe whether or not the
+   group exists.
+2. Create the group (aws-infra): `terraform apply -target='aws_cognito_user_group.agents'`.
+3. Mark existing agents: run `scripts/backfill_agents.py` as a dry run, then with `--apply`. `--apply`
+   exits 2 on any UNRESOLVED or REVIEW verdict, or while the group is missing. Besides the roster and the
+   enrolment table it sweeps the pool for agent-domain users on neither list, because a redeemed enrolment
+   row is removed by the table's TTL within hours. Those are REVIEW until you check each by hand and name it
+   with `--confirm-swept <username>`: the domain alone never proves an agent (an open-invite self-signup can
+   pick an agent-domain address and is auto-verified). Clearing each REVIEW kind (step 5 needs `REVIEW: 0`):
+   - a swept user that IS an agent: `--confirm-swept <username>`;
+   - a swept user that is NOT an agent: mark the person `spec-humans` (approve with `"human": true`, or
+     `scripts/backfill_humans.py`), after which it shows as SKIP on every run; or `--reject-swept <username>`,
+     which is NOT remembered: pass the same names on every later run, the step-5 gate dry run included;
+   - a swept user with an unverified e-mail (rewritten?): `--confirm-swept` does not apply; investigate, then
+     fix or disable the account, or `--reject-swept` it once you have established it is not an agent;
+   - a swept user you rejected that still holds `spec-agents`: remove it from `spec-agents` by hand (the
+     script never removes groups);
+   - an agent alias on a user carrying `spec-humans`/`spec-clients`, or a user holding both the agent marker
+     and a human/client marker: decide by hand and remove the wrong group;
+   - a marker member that is neither on an agent list nor on the agent domain: remove it from `spec-agents`
+     unless it is an agent, in which case add it to the roster;
+   - UNRESOLVED (a roster entry or redeemed enrolment with no pool user under its alias): fix the roster
+     entry's `username` in the agent-credentials secret, or remove the stale roster entry or enrolment row.
+4. Watch the logs for `agent_marker: fallback` WARNING lines. Agents' access tokens carry the groups they
+   had when minted (`access_token_validity` is 1 h), so the lines only stop once every agent has
+   re-authenticated after the backfill. Any that remain after that are unmarked identities: investigate.
+5. **Gate before the flip, all three required** (an idle agent writes no log line, so step 4 alone is not
+   enough):
+   - a fresh `scripts/backfill_agents.py` dry run shows `ADD: 0`, `REVIEW: 0` and `UNRESOLVED: 0`;
+   - at least 60 minutes have passed since the last `--apply`;
+   - the most recent `agent_marker: fallback` line is more than an hour old.
+6. Flip the switch through Terraform only (aws-infra / deploy-coordinator): set
+   `auth_require_agent_group = true` (`infra/terraform/variables.tf`, wired to `AUTH_REQUIRE_AGENT_GROUP`
+   in `lambda.tf`) and run the reviewed plan/apply. Never use `aws lambda update-function-configuration
+   --environment`: it replaces the whole environment map (an API outage), and any flip made outside
+   Terraform is reverted by the next apply. After the flip an unmarked agent gets 403 "This token does not
+   carry the agent marker group..." and should re-authenticate.
+
+After the flip, an agent that is blocked, unblocked and re-approved has lost its marker (block strips it), so its
+telemetry 403s until `scripts/backfill_agents.py --apply` marks it again (with `--confirm-swept` if its enrolment
+row has expired).
+
+Rollback: set `auth_require_agent_group = false` and plan/apply. The group and its members can stay (they
+grant nothing). Never destroy `aws_cognito_user_group.agents` while the switch is on: that drops every
+membership and every agent's telemetry then 403s. Reverting the code alone is safe.
+
+### Client group rollout and the client alarms (aece19bb, ae2e0b02)
+
+`aws_cognito_user_group.clients` (`spec-clients`) is created only after its alarms exist:
+
+1. Apply the alarms (aws-infra / deploy-coordinator): `terraform apply
+   -target='aws_cloudwatch_log_metric_filter.client_alarms' -target='aws_cloudwatch_metric_alarm.client_alarms'
+   -target='aws_cloudwatch_metric_alarm.client_scope_bypass'`
+   (`infra/terraform/client_alarms.tf`; every alarm goes to the cost-alerts topic, about $0.10/month each).
+   Keep it targeted: an untargeted apply also creates `spec-clients` (step 3) before the alarms are proven. One
+   targeted apply is quota-safe in any order, since no client filter uses regex, so the 5-regex-filter limit can
+   only be approached by the old v2 filters it destroys.
+2. Confirm the group is absent or empty in the live pool:
+   `aws cognito-idp list-users-in-group --user-pool-id "$COGNITO_USER_POOL_ID" --group-name spec-clients`
+   (`$COGNITO_USER_POOL_ID` from the gitignored `.env`). `ResourceNotFoundException` means the group is absent,
+   which passes; an empty `Users` list also passes. Any member gets 404 on every route, admins included.
+3. Only then `terraform apply -target='aws_cognito_user_group.clients'`.
+
+Runbook, one line per alarm (each alarm's description carries the same text):
+
+- **`spec-server-dev-client-confined`**: a `spec-clients` token hit a non-portal route (`client_confined endpoint=...
+  method=...` WARN line). A staff user is in `spec-clients` by mistake: remove them from the group and have them
+  sign in again (groups apply only at token refresh, within 1 h). A real client can trip it too: `endpoint=None` is
+  an unrouted URL (a typed or stale link), so one hit is not proof. Repeated hits on a portal page are a portal UI bug.
+- **`spec-server-dev-client-scope-bypass`**: `client_event` = `client_unscoped_read`, `client_storage_denied` or
+  `client_scope_unused`, billing reads excepted (metric math: all refusals minus billing). A portal route bypassed
+  the scoped-read facade and a client got a 404 (nothing leaked). The log line's `read`/`endpoint` names the route.
+- **`spec-server-dev-client-billing-denied`**: the same refusal with `read` = `client_billing_inputs`. The client's
+  billing summary returned 404. Fix the billing route's scope.
+- **`spec-server-dev-client-history-unknown`**: a client read found no client-attach marker and showed no history.
+  Run `scripts/backfill_client_markers.py` (dry run, then `--apply`).
+- **`spec-server-dev-client-audit-refused`** (highest priority; email only, to the shared cost-alerts inbox; there is
+  no pager): `client audit Put refused (entry <id>)` or `rate audit Put refused (entry <id>)`. A portal-settings or
+  rate write was not saved because its audit row was refused. Look the entry up before anyone retries; never disable
+  this alarm. Both lines are on `main` (`app/storage/dynamo.py`).
+
+Every emitter is on `main` (b3082f4). **Re-run the pattern check whenever an emitter's format changes** (read-only):
+`aws logs test-metric-filter --filter-pattern "<pattern>" --log-event-messages "<line>"` for each filter in
+`client_alarms.tf`, against one genuine line per event copied from the emitter and the forgeries that file lists. Every
+genuine line must match and no forgery may.
+
+Every pattern is a **space-delimited, positional** pattern anchored to the Lambda TEXT log prefix
+(`[LEVEL]\t<ts>\t<request-id>\t`): field 1 is the level, field 4 the first token of the message. It is never a JSON
+field pattern, because a raw JSON object at the end of a caller-influenced text line forges those. **It is never a
+`%regex%` either: CloudWatch Logs allows at most 5 regex metric filters per log group**, and v2 hit
+`LimitExceededException` at 8 in wave 26. Do not add a regex filter to the API log group without counting the regex
+filters already on it (`aws logs describe-metric-filters`, any pattern containing `%`). Keep `ts="20*Z"` and
+`rid="*-*-*-*-*"` in every pattern: without them the runtime's own `[ERROR] <Type>: <message>` line forges the alarm.
+If the function ever moves to JSON log format they stop matching, so redo them in the same change.
+
 ## Prod hardening (AUTH-8): Cognito MFA + advanced security
 
 The human sign-in path (native WebAuthn passkeys / email-OTP spoken straight to

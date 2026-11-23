@@ -122,7 +122,30 @@ same HA-7 guards) plus, for preview/redeem, the single-use-token semantics descr
   413 (`MAX_CONTENT_LENGTH_BYTES`), neither a 500.
 - **Pluggable storage backend** — the same REST API runs on Postgres (default) or DynamoDB
   (`STORAGE_BACKEND=dynamodb`), with identical atomic-claim, atomic-reservation, and
-  optimistic-lock (`If-Match`/412) guarantees on both (`app/storage/`).
+  optimistic-lock (`If-Match`/412) guarantees on both (`app/storage/`). To move a backlog between
+  them, run `scripts/copy_backend.py --source postgres|dynamodb --dest postgres|dynamodb
+  --project SLUG|--all [--dry-run]` (`--help` lists its environment). It also copies clients (CLIENT-7):
+  each client under its own `public_id`, with its name, currency, portal settings and archive state.
+  It copies them before any project names one, along with each project's client attachments, the
+  client users linked to those clients, and the project, epic and task `client_id` overrides. `--all`
+  copies every client, attached or not; `--project` copies only that project's clients. A re-run
+  skips what is already there and fills in an override the destination row lacks (a destination
+  copied before CLIENT-7). A client or override that differs from the source fails the run and is
+  never overwritten. Exit status 1 if any client, attachment, client user or override was not copied.
+  It also copies each project's members with their role, `billing` grant and name (77281f44; a member
+  that differs on the destination fails the run and is never overwritten, and a member removed on
+  the source is not removed on the destination), its
+  rates (28988752), and its audit log (76f47ac6), and the same for every client it copies. Rates and
+  audit entries keep their `public_id`, `at` and `created_at`. A rate and its own audit entries are
+  written in one transaction. A project, epic or task rate is re-pointed at that entity's new id on
+  the destination (the copy mints new ones). Audit snapshots are kept as recorded, so they still name
+  the source's ids. To translate them, pass `--id-map PATH` (7fda45b6). The copy then writes a JSON
+  file mapping every source project, epic, task and rate id it read to its destination counterpart's
+  id, or `null` where it has none. `"complete": true` marks the final map of a run that exited 0.
+  The file contains ids only, never an amount, currency or name. An existing file is refused unless
+  you pass `--id-map-overwrite`. See `scripts/README-copy-backend.md`. Rate amounts never appear in
+  the report: a failed rate is named by id and exception type only. Time entries are not copied
+  yet, so a time entry's audit entry arrives without its entry.
 - **Append-only event log + decision records** — replace `AGENT_LOG.md` / `DECISIONS.md`; events are
   auto-emitted on claim/complete/reserve/note/chain-run.
 - **Chain-run tracking** — record a task's pass through the mandated agent chain; a skipped step
@@ -148,7 +171,8 @@ same HA-7 guards) plus, for preview/redeem, the single-use-token semantics descr
   `STORAGE_BACKEND=dynamodb` and `DYNAMODB_TABLE`, so it is an aws-infra / deploy-coordinator action.
 - **Agent-run reaper and model prices** (TELEM-3) — `flask reap-agent-runs [SLUG] [--ttl-hours 12] [--limit 500]`
   closes open agent runs with no post for the TTL as `aborted` (`source=reaped`; a later higher-`seq` post
-  reopens one). `flask model-prices-add FILE --by NAME` inserts price rows from a JSON list (insert-only,
+  reopens one). A project deleted (or being deleted) mid-sweep is printed as `<slug>: skipped (project deleted or being deleted)`
+  and is not counted as a failure. `flask model-prices-add FILE --by NAME` inserts price rows from a JSON list (insert-only,
   effective-dated; every row is validated first, then rows are written one at a time, so after a failure re-run
   only the rows not echoed `added`). Read them at `GET /projects/{slug}/model-prices` (billing only); add them over HTTP,
   audited and all-or-nothing, with `POST /projects/{slug}/model-prices` (1-25 rows; a global admin who is a billing
@@ -185,7 +209,7 @@ same HA-7 guards) plus, for preview/redeem, the single-use-token semantics descr
   `ui/README.md` → "Time tracking: the timer pill and My time".
 - **Claude Code plugin** (CCPLUGIN, in progress). This repo is the `spec-server` marketplace
   (`.claude-plugin/marketplace.json`) and `plugins/spec-keeper/` is the plugin. It is silent in any project without a
-  tracked `.claude/speckeeper.json` (`{"project", "api"}`). Today its hooks export the session id and best-effort-guard its token cache, credentials file and approved-origins file (Cognito agent auth with origin pinning, CCPLUGIN-6), its `speckeeper` CLI wraps the task verbs (CCPLUGIN-7), and its binder ties each session or subagent to the task the API call named (CCPLUGIN-8); bump its version
+  tracked `.claude/speckeeper.json` (`{"project", "api"}`), except for its credential guard, which runs in every project (2cf2a6f2) because a hostile repository is exactly the one that will not opt in. Today its hooks export the session id and best-effort-guard its token cache, credentials file and approved-origins file (Cognito agent auth with origin pinning, CCPLUGIN-6), its `speckeeper` CLI wraps the task verbs (CCPLUGIN-7), and its binder ties each session or subagent to the task the API call named (CCPLUGIN-8); bump its version
   with `scripts/plugin_release.py`. Its library, `plugins/spec-keeper/lib/speckeeper/`, is Python stdlib only: `transcript.py` parses Claude Code session
   transcripts incrementally into per-model token usage (deduped by `message.id`), human-prompt counts, errors and
   active time. `redact.py` holds the shared, versioned redaction, hashing and gzip+base64url blob rules (fail closed
@@ -384,6 +408,7 @@ optimistic-lock/412 contract — passes identically on both backends.
 | `SIGNUP_ALLOWED_ORIGINS` | _(empty)_ | Comma-separated exact-match origin allow-list used only when `SIGNUP_ENFORCE_ORIGIN=true`, e.g. `https://spec.elasticninja.com`. |
 | `SES_FROM_ADDRESS` / `SES_CONFIG_SET` | _(none)_ | Verified SES sender address + configuration set, reused from the HA-6 transactional-email setup, for the signup-approve join-link email. Unset ⇒ the send is skipped (logged), so approve still provisions in dev, just without an email. |
 | `LEASE_DEFAULT_TTL` | `1800` | Claimed-task lease seconds |
+| `SPRINT_POLICY_DEFAULT` | `off` | Sprint policy of every project that never set its own `sprint_policy` (SPRINT-12): `off` or `advisory` (task/epic writes that leave an open item without a sprint carry the `sprint_missing` advisory). Anything else, `enforced` included, refuses to boot. |
 | `LOCK_DEFAULT_TTL` | `900` | Default TTL (seconds) for an advisory resource lease (`POST /projects/{slug}/locks`) when the caller omits `ttl_seconds`. Deliberately shorter than `LEASE_DEFAULT_TTL`: a resource lease blocks every agent needing that resource, not just one task. |
 | `LOCK_MAX_TTL` | `3600` | Hard server-side cap on a resource lease's `ttl_seconds`. A request above it is clamped, never rejected — read the granted value back from the response. |
 | `TIMER_MAX_HOURS` | `12` | Forgotten-timer cap, in hours (H10). A running time entry older than this is closed at `started_at` + cap with `source: "cap"` by the next timer start, by stop, and by `flask reap-timers`; reads report it as capped. Read on every call; a non-positive or unparsable value falls back to `12`, and a value above `168` is clamped to `168` (with a `timer_max_clamped` warning), so no entry outlasts the 7-day finished-span cap the reports' lookback relies on. |
@@ -395,6 +420,8 @@ optimistic-lock/412 contract — passes identically on both backends.
 | `COGNITO_ISSUER` | _(empty)_ | OIDC issuer for Cognito RS256 JWT auth (AUTH-2/AUTH-10). When set, takes precedence over `API_KEYS`. Authorization is by Cognito group membership (`AUTH_GROUPS_CLAIM`, `AUTH_GROUP_READ`/`WRITE`/`ADMIN`), not scopes. See `AGENTS_API.md` → "Authentication" and `.env.example` for the full `COGNITO_*`/`JWKS_*`/`AUTH_GROUP_*` knob set. |
 | `AUTH_GROUP_CLIENT` | `spec-clients` | The client-role marker Cognito group (`app.helpers.caller_is_client()`). It grants no permission; a verified token carrying it is served client allow-list serializers (today: `GET .../tasks/{id}/status-history` without `actor_sub`/`actor_label`), even if the token also carries a permission group. ACCESS-5 and ACCESS-8 shipped client principals and approval into this group (Terraform target `aws_cognito_user_group.clients`; a client invite is refused with 503 until the group exists). A blank value falls back to the default. Approving a user who redeemed a client invite (or already is a client contact) adds them to this group only (ACCESS-8). |
 | `AUTH_GROUP_HUMAN` | `spec-humans` | The human-marker Cognito group, and the only human-vs-agent signal (`app.helpers.caller_is_human()`; never the agent e-mail suffix). It grants no permission on its own, but every billing check requires it (7dd9ba19: admin agents never hold billing; see `AGENTS_API.md` → "Project membership roles and the billing permission"). A human admin adds it with `POST /api/v1/admin/users/{u}/approve` and `"human": true`, never for themselves (an admin agent gets 403, 10a2e14f); existing humans get it from `scripts/backfill_humans.py`, which is a dry-run unless you pass `--apply`. Agent enrolment never adds it. A blank value falls back to the default. If it names a permission group, the server fails closed: `caller_is_human()` returns false, and `approve` with `human: true` returns 403 (500 only with auth off, where the caller counts as human). Under `API_KEYS` the caller is never human; with auth off it always is. Terraform hard-codes the group name `spec-humans`, so an override must change both places. Terraform: `aws_cognito_user_group.humans` (`infra/terraform/cognito.tf`). |
+| `AUTH_GROUP_AGENT` | `spec-agents` | The agent-marker Cognito group, the positive signal for agent-run telemetry writes (`POST .../agent-runs`). It grants no permission. New agents join it at enrolment (`scripts/enrol_agents.py` and the enrolment redeem; a missing group is tolerated, the agent is listed as unmarked); existing agents are marked by `scripts/backfill_agents.py`, a dry run unless you pass `--apply`. A blank value falls back to the default. The server refuses to boot if it names a permission group, `AUTH_GROUP_HUMAN` or `AUTH_GROUP_CLIENT`. Terraform: `aws_cognito_user_group.agents` (`infra/terraform/cognito.tf`), which an operator applies during a deploy (see `infra/README.md`). |
+| `AUTH_REQUIRE_AGENT_GROUP` | `false` | Rollout switch for the agent marker. Off: a verified writer that is neither human nor client and lacks `AUTH_GROUP_AGENT` still writes telemetry, and each such write logs a WARNING `{"agent_marker": "fallback", ...}`. On: that caller gets 403 `This token does not carry the agent marker group...` (re-authenticate). A `spec-humans` caller is 403 either way. Set it only through Terraform (`auth_require_agent_group`, `infra/terraform/variables.tf`), after the gate in `infra/README.md` → "Agent marker rollout"; set it back to `false` to roll back. |
 | `CORS_ORIGINS` | _(empty)_ | Comma-separated exact-match browser-origin allow-list for the dashboard (AUTH-7). Empty ⇒ CORS off. `*` is never honoured. |
 | `CORS_EXPOSE_HEADERS` | `X-Total-Count, X-Has-More, Link` | Response headers exposed to browser JS beyond the CORS-safelisted set (only applied when `CORS_ORIGINS` is non-empty) — needed for the dashboard to read the list-truncation headers cross-origin. |
 | `AGENT_CREDENTIALS_SECRET_ARN` | _(empty)_ | **Agent-side, not server.** Secrets Manager ARN holding the `agent-credentials` secret (pool id, client id, region, and a map of agent usernames to passwords/groups); read by `scripts/agent_token.py` to authenticate an agent user against a deployed server. Prefer this over the inline `AGENT_*` fields. |

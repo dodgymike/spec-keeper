@@ -424,3 +424,122 @@ def price_agent_run(storage, run: dict) -> dict:
         return cache[cls]
 
     return MP.price_usage(run.get("usage") or {}, price_at)
+
+
+# --------------------------------------------------------------------------- #
+# PORTAL-3: the client portal billing summary (H3).
+#
+# What a client sees when a manager opted it in on THIS project (the (client,
+# project) pair's ``portal_settings``, task 18b3aaaf):
+# hours, or hours and amounts, per task and per epic of ITS OWN effective-client
+# work, after the hand-over (2a1e9051), closed slices only, tracked time only.
+# Never rates, never per-person time (no principal is ever grouped or shown).
+#
+# CLIENT-VIEW ROUNDING (decided for PORTAL-3; DIFFERENT from the staff report,
+# which rounds every total once from the exact sum): each TASK row is rounded
+# once (hours to hundredths, money to integer minor units, both half-even from
+# its exact sum), and every epic row and the totals are the SUMS OF THOSE ROUNDED
+# TASK ROWS, so what a client sees always adds up. Staff reports stay exact.
+# --------------------------------------------------------------------------- #
+#: ISO 4217 minor-unit exponents that are not 2 (everything else is 2).
+_CURRENCY_EXPONENTS = {
+    **{c: 0 for c in ("BIF", "CLP", "DJF", "GNF", "ISK", "JPY", "KMF", "KRW", "PYG",
+                      "RWF", "UGX", "UYI", "VND", "VUV", "XAF", "XOF", "XPF")},
+    **{c: 3 for c in ("BHD", "IQD", "JOD", "KWD", "LYD", "OMR", "TND")},
+    **{c: 4 for c in ("CLF", "UYW")},
+}
+
+
+def currency_exponent(code: str) -> int:
+    """Digits after the decimal point of ``code``'s minor unit (ISO 4217)."""
+    return _CURRENCY_EXPONENTS.get(code, 2)
+
+
+def _hundredths_of_hour(seconds: int) -> int:
+    return round_half_even(Fraction(seconds, 36))
+
+
+def client_summary(*, slug: str, project_public_id: str, client, tuples, tasks: dict,
+                   epics: dict, rates, show_amounts: bool, epic_ids: dict | None = None) -> dict:
+    """The opted-in client summary body (see the block comment above).
+
+    ``tuples``: the client's closed, clipped tracked slices; ``tasks``:
+    ``{public_id: (title, visible epic_key or None)}``; ``epics``: ``{key:
+    (epic public_id, title)}`` for the VISIBLE epics (titles); ``epic_ids``:
+    ``{key: epic public_id}`` for every epic on the tuples, hidden ones too
+    (pricing only: a hidden key never reaches the body); ``rates``: the project's and client's rate rows
+    (used only when ``show_amounts``). Hours are a number with two decimals,
+    and ``hours_hundredths`` the same value as an exact integer (f85121a6);
+    money is integer ``amount_minor`` in ``currency`` with ``currency_exponent``
+    digits (the UI formats it); ``amount_minor`` is null unless amounts are on.
+    ``fully_priced`` (null unless amounts are on) is False on a row, and on its
+    epic and the totals, when some of its seconds had no usable rate (the
+    staff report's ``no_rate``): those seconds count in ``hours`` but add 0 to
+    ``amount_minor``, so the client is told rather than shown a silently
+    smaller amount (architecture P1-3)."""
+    ctx = ProjectContext(slug=slug, name=slug, public_id=project_public_id,
+                         clients={client.public_id: client},
+                         epic_ids=(dict(epic_ids) if epic_ids is not None
+                                   else {k: v[0] for k, v in epics.items()}),
+                         rates=RateIndex(rates) if show_amounts else None)
+    secs: dict[str, int] = {}
+    money: dict[str, int] = {}
+    unpriced: set[str] = set()  # tasks with seconds no usable rate covered
+    for t in tuples:
+        if t.kind != KIND_TRACKED or t.open or t.task_pubid not in tasks:
+            continue  # belt and braces: the storage read already filtered
+        secs[t.task_pubid] = secs.get(t.task_pubid, 0) + t.seconds
+        if show_amounts:
+            amount, no_rate = price(ctx, t, client.public_id)
+            money[t.task_pubid] = money.get(t.task_pubid, 0) + amount
+            if no_rate:
+                unpriced.add(t.task_pubid)
+    task_rows = []
+    for pubid in secs:
+        title, epic_key = tasks[pubid]
+        task_rows.append({
+            "public_id": pubid, "title": title, "epic_key": epic_key,
+            "_h": _hundredths_of_hour(secs[pubid]),
+            "_m": round_half_even(Fraction(money.get(pubid, 0), 3600)) if show_amounts else None,
+            "_p": (pubid not in unpriced) if show_amounts else None,
+        })
+    task_rows.sort(key=lambda r: (r["title"] or "", r["public_id"]))
+    by_epic: dict = {}
+    for r in task_rows:
+        e = by_epic.setdefault(r["epic_key"], {"_h": 0, "_m": 0, "_p": True})
+        e["_h"] += r["_h"]
+        if show_amounts:
+            e["_m"] += r["_m"]
+            e["_p"] = e["_p"] and r["_p"]
+    epic_rows = [{"epic_key": k, "title": epics[k][1] if k in epics else None,
+                  "_h": v["_h"], "_m": v["_m"] if show_amounts else None,
+                  "_p": v["_p"] if show_amounts else None}
+                 for k, v in sorted(by_epic.items(), key=lambda kv: (kv[0] is None, kv[0] or ""))]
+
+    def out(r):
+        r = dict(r)
+        h = r.pop("_h")
+        r["hours"] = h / 100
+        r["hours_hundredths"] = h  # f85121a6: the exact integer, never re-summed as floats
+        r["amount_minor"] = r.pop("_m")
+        r["fully_priced"] = r.pop("_p")
+        return r
+    total_h = sum(r["_h"] for r in task_rows)
+    total_m = sum(r["_m"] for r in task_rows) if show_amounts else None
+    return {
+        "hours_enabled": True, "amounts_enabled": bool(show_amounts),
+        "currency": client.currency if show_amounts else None,
+        "currency_exponent": currency_exponent(client.currency) if show_amounts else None,
+        "totals": {"hours": total_h / 100, "hours_hundredths": total_h,
+                   "amount_minor": total_m,
+                   "fully_priced": (all(r["_p"] for r in task_rows) if show_amounts else None)},
+        "epics": [out(r) for r in epic_rows],
+        "tasks": [out(r) for r in task_rows],
+    }
+
+
+def client_summary_disabled() -> dict:
+    """The body when the client is not opted in: identical for every client and
+    project the caller can see (no oracle on whether time exists)."""
+    return {"hours_enabled": False, "amounts_enabled": False, "currency": None,
+            "currency_exponent": None, "totals": None, "epics": [], "tasks": []}

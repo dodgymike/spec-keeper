@@ -1171,11 +1171,16 @@ def _admin_usernames(client, pool_id, admin_group) -> set[str]:
 def _disable_and_strip(client, pool_id, username, cfg) -> None:
     """Disable the Cognito user and remove every spec-* group it holds.
 
-    That includes the human marker (``AUTH_GROUP_HUMAN``): it grants nothing,
-    but stripping it means a wrongly-marked account is corrected by block ->
-    unblock -> re-approve (``human`` true or false) with no console access."""
+    That includes the human marker (``AUTH_GROUP_HUMAN``) and the agent
+    marker (``AUTH_GROUP_AGENT``, 9e76b046): neither grants anything, but
+    stripping them means a wrongly-marked account is corrected by block ->
+    unblock -> re-approve (``human`` true or false) with no console access. A
+    real agent that is blocked and unblocked is re-marked by
+    scripts/backfill_agents.py (an enrolled one whose enrolment row has expired
+    needs ``--confirm-swept <username>`` there)."""
+    from ..helpers import agent_group
     client.admin_disable_user(UserPoolId=pool_id, Username=username)
-    spec = _spec_groups(cfg) | {human_group(cfg)}
+    spec = _spec_groups(cfg) | {human_group(cfg), agent_group(cfg)}
     for g in _user_groups(client, pool_id, username):
         if g in spec:
             client.admin_remove_user_from_group(
@@ -1804,7 +1809,11 @@ class AgentsStats(MethodView):
             for n in storage.iter_project_notes(pslug, "all"):
                 if n is None:
                     continue
-                author = (getattr(n, "author", None) or "").lower()
+                # L8 (ACCESS-7): attribute to the LABEL when there is one: a
+                # read-only gate's notes are posted by its caller under the
+                # gate's name, and the stats are per role, not per poster.
+                author = (getattr(n, "author_label", None)
+                          or getattr(n, "author", None) or "").lower()
                 if author not in agent_slugs:
                     continue
                 s = per_slug[author]

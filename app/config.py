@@ -398,6 +398,28 @@ class Config:
     # (app.helpers.caller_is_client). Must differ from the permission groups and
     # AUTH_GROUP_HUMAN (boot refuses otherwise). Blank -> the default.
     AUTH_GROUP_CLIENT = (os.environ.get("AUTH_GROUP_CLIENT") or "").strip() or "spec-clients"
+    # The positive AGENT marker (9e76b046, decision 2026-11-21). Grants NO
+    # permission (not in the group->permission map); it only answers "is the
+    # verified caller an agent?" for agent-run telemetry writes
+    # (app.helpers.require_agent_writer). Joined by scripts/enrol_agents.py, the
+    # enrolment redeem, and scripts/backfill_agents.py for existing agents. Must
+    # differ from the permission groups, AUTH_GROUP_HUMAN and AUTH_GROUP_CLIENT
+    # (boot refuses otherwise). Blank -> the default.
+    AUTH_GROUP_AGENT = (os.environ.get("AUTH_GROUP_AGENT") or "").strip() or "spec-agents"
+    # Rollout switch for the agent marker. OFF (the default) while the group may
+    # not exist yet or is not yet backfilled: a verified writer that is neither
+    # human nor client and does NOT carry AUTH_GROUP_AGENT still writes telemetry
+    # (the TELEM-2 negative rule) and a WARNING is logged. ON once
+    # scripts/backfill_agents.py --apply has run: such a caller gets 403.
+    AUTH_REQUIRE_AGENT_GROUP = _bool("AUTH_REQUIRE_AGENT_GROUP", False)
+
+    # --- Sprint policy (SPRINT-12, SPRINTS_DEEPDIVE.md §7.4, H-S6) -------
+    # The sprint policy of every project that has never set its own
+    # ``sprint_policy``: ``off`` (default; nothing is checked) or ``advisory``
+    # (task/epic writes that leave an open item without a sprint carry the
+    # ``sprint_missing`` advisory). Never ``enforced``: that is a per-project
+    # decision. Anything else refuses to boot.
+    SPRINT_POLICY_DEFAULT = (os.environ.get("SPRINT_POLICY_DEFAULT") or "off").strip().lower()
 
     # --- Admin user-lifecycle API (HA-5) --------------------------------
     # Cognito user pool the admin endpoints (GET/POST /api/v1/admin/users...)
@@ -480,6 +502,8 @@ class TestConfig(Config):
     API_KEYS = []
     # No billing grantors unless a test opts in (ACCESS-4), same rationale.
     BILLING_GRANTOR_SUBS = frozenset()
+    # SPRINT-12: pinned so a stray SPRINT_POLICY_DEFAULT can't flip the baseline.
+    SPRINT_POLICY_DEFAULT = "off"
     # Per-project isolation OFF by default so a stray PROJECT_ISOLATION_ENFORCED
     # env var can't flip the baseline; the ISO-4 tests set it on a subclass.
     PROJECT_ISOLATION_ENFORCED = False

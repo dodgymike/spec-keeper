@@ -34,6 +34,13 @@
  * (`MoveToEpicDialog`, `PATCH {epic_key}`); a card dragged onto another card of
  * its own column is placed before it.
  *
+ * Sprints (SPRINT-18): `?sprint=<key>` (or `backlog`) shows only that
+ * sprint's tasks, filtered by the server (`GET .../tasks?sprint=`). A sprint
+ * picker and the sprint header (`SprintHeader`: state, dates, milestone, goal)
+ * sit above the filters; a writer gets Start on a planned iteration
+ * (`POST .../sprints/{key}/start` with `If-Match`). Close is SPRINT-9: the
+ * header takes an `onClose` hook, not passed until that route exists.
+ *
  * `isWriterUser` only hides the controls; the server enforces every write.
  * Everything from the server renders as React text nodes: no inline styles,
  * no `dangerouslySetInnerHTML` (CSP).
@@ -55,6 +62,25 @@ import { useClientNames } from "../hooks/useClientNames";
 import { useRateAccess } from "../hooks/useRateAccess";
 import { ClientOverrideEditor } from "../components/ClientOverrideEditor";
 import { NewTaskDialog } from "../components/NewTaskDialog";
+import { AdvisoryNotice, advisorySpeech } from "../components/AdvisoryNotice";
+import { useSprintList, useSprints } from "../hooks/useSprints";
+import { SprintHeader } from "../components/SprintHeader";
+import { closeSprint, getSprint, sprintOf, startSprint, type Sprint } from "../api/sprints";
+import {
+  SPRINT_PARAM,
+  closeFailure,
+  closeOutcomeAfterReread,
+  closedMessage,
+  isSprintKey,
+  parseSprintParam,
+  startFailure,
+  startOutcomeAfterReread,
+  tasks as taskCount,
+  type CloseOutcome,
+  type StartOutcome,
+} from "../lib/sprintBoard";
+import { SPRINT_NOT_FOUND } from "../lib/sprintChoice";
+import { advisoriesOf, type Advisory } from "../lib/advisories";
 import { MoveToEpicDialog } from "../components/MoveToEpicDialog";
 import { planReorder } from "../lib/boardOrder";
 import {
@@ -89,6 +115,13 @@ import "./BoardsPage.css";
 /** Same fetch cap as the project page; the API paginates by default. */
 const TASK_FETCH_LIMIT = 1000;
 
+/** A close re-sends while the server reports "out of time" (~8 s per request): at most this many rounds per click. */
+const CLOSE_MAX_ROUNDS = 30;
+/** Consecutive 5xx / lost answers re-sent before re-reading the sprint instead. */
+const CLOSE_MAX_TRANSIENT = 2;
+/** Pause before re-sending after a 5xx or lost answer (doubled on the second). */
+const CLOSE_RETRY_PAUSE_MS = 1000;
+
 /** Same background-refresh cadence as the project page. */
 const AUTO_REFRESH_MS = 30_000;
 
@@ -105,11 +138,12 @@ export const CLIENT_PARAM = "client";
  * or the other way round.
  */
 export function sameBoard(
-  prev: { status: string; project?: { slug: string }; client?: string | null },
+  prev: { status: string; project?: { slug: string }; client?: string | null; sprint?: string | null },
   slug: string,
   client: string | null,
+  sprint: string | null = null,
 ): boolean {
-  return prev.status === "ready" && prev.project?.slug === slug && prev.client === client;
+  return prev.status === "ready" && prev.project?.slug === slug && prev.client === client && (prev.sprint ?? null) === sprint;
 }
 
 /** The drag payload type: the task's public_id, never shown or pasted anywhere. */
@@ -253,7 +287,7 @@ export function BoardsProjectList({ projects }: { projects: ReadonlyArray<Projec
 
 type BoardState =
   | { status: "loading" }
-  | { status: "error"; notFound: boolean }
+  | { status: "error"; notFound: boolean; sprintNotFound?: boolean }
   | {
       status: "ready";
       project: Project;
@@ -262,6 +296,8 @@ type BoardState =
       refreshFailed: boolean;
       /** The `?client=` the tasks were loaded for (null: all tasks). */
       client: string | null;
+      /** SPRINT-18: the `?sprint=` the tasks were loaded for (null: all tasks). */
+      sprint: string | null;
     };
 
 interface PendingMove {
@@ -311,6 +347,12 @@ export function BoardsPage() {
     setFocusToggle(null);
   });
   const timerState = useMyTimer();
+  // SPRINT-17: the joinable sprints (the Sprint pickers), and a create's advisories shown on the page.
+  const { choices: sprints, reloadSprints } = useSprints(slug, reload);
+  // SPRINT-18: every sprint (the picker and the header).
+  const sprintList = useSprintList(slug, reload);
+  const [createdNote, setCreatedNote] = useState<{ subject: string; advisories: ReadonlyArray<Advisory> } | null>(null);
+  useEffect(() => setCreatedNote(null), [slug]);
   // BOARDUI-11: the open "New task" form; `before`/`since` let a lost answer be checked (findCreatedTask).
   const [newTask, setNewTask] = useState<{ before: ReadonlySet<string>; since: number } | null>(null);
   const newTaskButtonRef = useRef<HTMLButtonElement>(null);
@@ -335,8 +377,11 @@ export function BoardsPage() {
   // `?client=`: only a canonical (lower-case uuid) id is sent; anything else is dropped from the URL.
   const rawClientParam = searchParams.get(CLIENT_PARAM);
   const clientParam = isClientId(rawClientParam) ? rawClientParam : null;
+  // SPRINT-18: `?sprint=`: only a plain key is sent; anything else is dropped from the URL.
+  const rawSprintParam = searchParams.get(SPRINT_PARAM);
+  const sprintParam = parseSprintParam(rawSprintParam);
   // Another project or another `?client=` is another board: the open form (and its `before`) does not carry over.
-  useEffect(() => setNewTask(null), [slug, clientParam]);
+  useEffect(() => setNewTask(null), [slug, clientParam, sprintParam]);
   // BOARDUI-9: client overrides are offered only to a billing holder who may write.
   // Readers who could never edit are not probed at all.
   const rateAccess = useRateAccess(slug, canWrite);
@@ -365,16 +410,28 @@ export function BoardsPage() {
   useEffect(() => {
     if (rawClientParam !== null && clientParam === null) updateParams((p) => p.delete(CLIENT_PARAM));
   }, [rawClientParam, clientParam, updateParams]);
+  useEffect(() => {
+    if (rawSprintParam !== null && sprintParam === null) updateParams((p) => p.delete(SPRINT_PARAM));
+  }, [rawSprintParam, sprintParam, updateParams]);
 
   // Load and background-refresh. A card with a write in flight, or with a
   // newer local version, keeps its local copy (`mergeLoadedTasks`).
   useEffect(() => {
     let cancelled = false;
     // A different project, or a different `?client=`, is a new board: never show the old tasks under the new filter.
-    const same = (prev: BoardState) => sameBoard(prev, slug, clientParam);
+    const same = (prev: BoardState) => sameBoard(prev, slug, clientParam, sprintParam);
     setState((prev) => (same(prev) ? prev : { status: "loading" }));
-    const taskQuery = clientParam ? { limit: TASK_FETCH_LIMIT, client: clientParam } : { limit: TASK_FETCH_LIMIT };
-    Promise.all([getProject(slug), listEpics(slug), listTasks(slug, taskQuery)]).then(
+    const taskQuery = {
+      limit: TASK_FETCH_LIMIT,
+      ...(clientParam ? { client: clientParam } : {}),
+      ...(sprintParam ? { sprint: sprintParam } : {}),
+    };
+    // The backlog sprint is created on first use: a project without one has an EMPTY backlog, not a missing sprint.
+    const tasksLoad = listTasks(slug, taskQuery).catch((error: unknown) => {
+      if (sprintParam === "backlog" && error instanceof ApiError && error.status === 404 && error.message === SPRINT_NOT_FOUND) return [];
+      throw error;
+    });
+    Promise.all([getProject(slug), listEpics(slug), tasksLoad]).then(
       ([project, epics, tasks]) => {
         if (cancelled) return;
         setState((prev) => ({
@@ -384,6 +441,7 @@ export function BoardsPage() {
           tasks: same(prev) && prev.status === "ready" ? mergeLoadedTasks(prev.tasks, tasks, busyRef.current) : tasks,
           refreshFailed: false,
           client: clientParam,
+          sprint: sprintParam,
         }));
         markUpdated();
         refreshMyTimer();
@@ -393,7 +451,9 @@ export function BoardsPage() {
         setState((prev) =>
           same(prev)
             ? { ...prev, refreshFailed: true }
-            : { status: "error", notFound: error instanceof ApiError && error.status === 404 },
+            : sprintParam !== null && error instanceof ApiError && error.status === 404 && error.message === SPRINT_NOT_FOUND
+              ? { status: "error", notFound: false, sprintNotFound: true }
+              : { status: "error", notFound: error instanceof ApiError && error.status === 404 },
         );
       },
     );
@@ -401,7 +461,7 @@ export function BoardsPage() {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [slug, reload, clientParam]);
+  }, [slug, reload, clientParam, sprintParam]);
 
   // Return focus to a card after it moved (it remounts in its new column) or
   // after a dialog closed.
@@ -845,9 +905,12 @@ export function BoardsPage() {
   const onTaskCreated = useCallback(
     (task: Task) => {
       setNewTask(null);
+      const advisories = advisoriesOf(task);
+      setCreatedNote(advisories.length > 0 ? { subject: task.display_id, advisories } : null);
       createdHere.current.add(task.public_id);
       // Under `?client=` the server decides membership: show the task only when it bills to that client.
-      const inFilter = clientParam === null || task.effective_client_id === clientParam;
+      const inFilter =
+        (clientParam === null || task.effective_client_id === clientParam) && (sprintParam === null || task.sprint === sprintParam);
       if (inFilter) {
         setState((prev) =>
           prev.status === "ready" && prev.project.slug === slug && !prev.tasks.some((t) => t.public_id === task.public_id)
@@ -856,20 +919,22 @@ export function BoardsPage() {
         );
       }
       const shown = inFilter && filterBoardTasks([task], epicParam, query).length === 1;
-      announce(`${task.display_id} created in the Created column: ${task.title}.${shown ? "" : " Hidden by the board's filters."}`);
+      const note = advisorySpeech(advisories, "task");
+      announce(`${task.display_id} created in the Created column: ${task.title}.${shown ? "" : " Hidden by the board's filters."}${note ? ` ${note}` : ""}`);
       // Focus moves once the dialog has unmounted (inside an open modal the page is inert):
       // to the new card when it is shown, else back to "New task".
       if (shown) setFocusCard(task.public_id);
       else setFocusNewTask(true);
     },
-    [slug, clientParam, epicParam, query, announce],
+    [slug, clientParam, sprintParam, epicParam, query, announce],
   );
   const onNewTaskRecovery = useCallback(
     (recovery: TaskWriteRecovery) => {
       if (recovery === "read_only") setForcedReadOnly(true);
       if (recovery === "reload_epics") refresh();
+      if (recovery === "reload_sprints") reloadSprints();
     },
-    [refresh],
+    [refresh, reloadSprints],
   );
   // --- edit (BOARDUI-12) -----------------------------------------------------
   const components = useMemo(() => knownComponents(tasks), [tasks]);
@@ -881,8 +946,8 @@ export function BoardsPage() {
             save: async (task: Task, patch: TaskPatchBody) => {
               const updated = await patchTask(slug, task, patch);
               replaceTask(updated);
-              // A new epic can move it out of the `?client=` filter.
-              if (clientParam && patch.epic_key !== undefined) refresh();
+              // A new epic can move it out of the `?client=` filter; a new sprint out of `?sprint=`.
+              if ((clientParam && patch.epic_key !== undefined) || (sprintParam && patch.sprint !== undefined)) refresh();
               return updated;
             },
             onRecovery: onNewTaskRecovery,
@@ -893,13 +958,120 @@ export function BoardsPage() {
             // A re-read or a recovered save: the card follows (and may have left the `?client=` filter).
             onFresh: (task: Task) => {
               replaceTask(task);
-              if (clientParam) refresh();
+              if (clientParam || sprintParam) refresh();
             },
           }
         : undefined,
-    [canWrite, slug, replaceTask, clientParam, refresh, onNewTaskRecovery, rateAccess, components, owners],
+    [canWrite, slug, replaceTask, clientParam, sprintParam, refresh, onNewTaskRecovery, rateAccess, components, owners],
   );
   const boardEpicKey = epicParam !== null && epics.some((e) => e.key === epicParam) ? epicParam : "";
+  // A new task on a sprint board starts in that sprint when it can still take work.
+  const boardSprint = sprintParam !== null ? sprintList.sprints?.find((x) => x.key === sprintParam) : undefined;
+  const boardSprintKey =
+    sprintParam === "backlog" || (boardSprint && (boardSprint.state === "planned" || boardSprint.state === "active")) ? (sprintParam ?? "") : "";
+
+  // --- sprint start (SPRINT-18) ---------------------------------------------
+  const { replace: replaceSprint, reloadList: reloadSprintList } = sprintList;
+  const onStartSprint = useCallback(
+    async (sprint: Sprint): Promise<StartOutcome> => {
+      const settle = (fresh: Sprint) => {
+        replaceSprint(fresh);
+        // The pickers' open list changes too (planned -> active).
+        reloadSprints();
+      };
+      try {
+        const started = await startSprint(slug, sprint);
+        settle(started);
+        return { kind: "started", message: `${started.key} started. It is the active sprint.`, reread: false };
+      } catch (err) {
+        const first = startFailure(err, sprint.key);
+        if (first.kind === "read_only") setForcedReadOnly(true);
+        // Gone, or another sprint is active (perhaps started after this page loaded): refresh the picker.
+        if (first.kind === "gone" || first.activeSprint !== undefined) reloadSprintList();
+        if (!first.reread) return first;
+        try {
+          const fresh = await getSprint(slug, sprint.key);
+          settle(fresh);
+          return startOutcomeAfterReread(fresh, first.kind === "unknown");
+        } catch {
+          reloadSprintList();
+          return {
+            kind: "unknown",
+            message:
+              first.kind === "unknown"
+                ? `No response from the Spec Server, and ${sprint.key} couldn't be reloaded. Refresh before starting it again.`
+                : `Not started, and ${sprint.key} couldn't be reloaded. Refresh and check it.`,
+            reread: false,
+          };
+        }
+      }
+    },
+    [slug, replaceSprint, reloadSprints, reloadSprintList],
+  );
+
+  // --- sprint close (SPRINT-9 server) -----------------------------------------
+  const onCloseSprint = useCallback(
+    async (sprint: Sprint, target: string | undefined, progress: (text: string) => void): Promise<CloseOutcome> => {
+      let carried = 0;
+      let transient = 0;
+      // Each request sweeps for ~8 s; `complete: false` (202), a 5xx or a lost answer means re-send the SAME request.
+      // The loop deliberately keeps going if the user picks another sprint meanwhile: finishing a close that has
+      // started is what they asked for (the header just stops reporting it).
+      for (let round = 0; round < CLOSE_MAX_ROUNDS; round++) {
+        try {
+          const r = await closeSprint(slug, sprint, target);
+          transient = 0;
+          carried += Number.isFinite(r.carried) ? r.carried : 0;
+          replaceSprint(sprintOf(r));
+          if (r.complete) {
+            reloadSprints();
+            refresh();
+            // The server's recorded target only when it is a plain key; else the one we sent.
+            const where = isSprintKey(r.carry_over_to) ? r.carry_over_to : target ?? null;
+            return { kind: "closed", message: closedMessage(sprint.key, carried, r.stayed_done ?? 0, where), reread: false };
+          }
+          progress(`Moving unfinished tasks to ${target === undefined ? "the next sprint" : target === "backlog" ? "Backlog" : target}… ${taskCount(carried)} moved so far.`);
+        } catch (err) {
+          const f = closeFailure(err, sprint.key, target);
+          if (f.kind === "unknown" && transient < CLOSE_MAX_TRANSIENT) {
+            transient++;
+            progress(`No response. Retrying… ${taskCount(carried)} moved so far.`);
+            // A short pause before re-sending, longer each time.
+            await new Promise((resolve) => setTimeout(resolve, CLOSE_RETRY_PAUSE_MS * transient));
+            continue;
+          }
+          if (f.kind === "read_only") setForcedReadOnly(true);
+          if (f.reloadList) reloadSprintList();
+          // A lost answer may have moved tasks too.
+          if (carried > 0 || f.kind === "unknown") refresh();
+          if (!f.reread) return f;
+          try {
+            const fresh = await getSprint(slug, sprint.key);
+            replaceSprint(fresh);
+            reloadSprints();
+            const after = closeOutcomeAfterReread(fresh, f.kind === "unknown");
+            if (after.kind === "closed") refresh();
+            return after;
+          } catch {
+            reloadSprintList();
+            return { kind: "unknown", message: `${sprint.key} couldn't be reloaded. Refresh the board before closing again.`, reread: false };
+          }
+        }
+      }
+      refresh();
+      return {
+        kind: "refused",
+        message: `${sprint.key} is still closing: ${taskCount(carried)} moved so far. Select Finish closing ${sprint.key} to continue.`,
+        recordedTarget: target,
+        reread: false,
+      };
+    },
+    [slug, replaceSprint, reloadSprints, reloadSprintList, refresh],
+  );
+  const unfinishedHere =
+    state.status === "ready" && sprintParam !== null && state.sprint === sprintParam
+      ? state.tasks.filter((t) => t.status !== "done" && t.status !== "cancelled" && t.status !== "superseded").length
+      : null;
 
   return (
     <section className="boards-page">
@@ -940,15 +1112,37 @@ export function BoardsPage() {
       >
         {shown.text}
       </p>
+      {createdNote && (
+        <AdvisoryNotice advisories={createdNote.advisories} entity="task" subject={createdNote.subject} onDismiss={() => setCreatedNote(null)} />
+      )}
       <p className="boards-page__refresh-error" role="status">
         {state.status === "ready" && state.refreshFailed ? "Couldn't refresh the board. Showing what was loaded last." : ""}
       </p>
 
+      <SprintHeader
+        sprints={sprintList.sprints}
+        sprintsFailed={sprintList.failed}
+        selected={sprintParam}
+        onSelect={(key) => updateParams((p) => (key ? p.set(SPRINT_PARAM, key) : p.delete(SPRINT_PARAM)))}
+        onStart={canWrite ? onStartSprint : undefined}
+        onClose={canWrite ? onCloseSprint : undefined}
+        milestoneHref={(key) => `/projects/${encodeURIComponent(slug)}/milestones?milestone=${encodeURIComponent(key)}`}
+        // Unknown (null: a target is then always required) when the board is capped at TASK_FETCH_LIMIT rows, or
+        // filtered by `?client=` (it lists only that client's tasks, so "none unfinished here" proves nothing).
+        unfinished={(state.status === "ready" && state.tasks.length >= TASK_FETCH_LIMIT) || clientParam !== null ? null : unfinishedHere}
+      />
+
       {state.status === "loading" && <p className="boards-page__muted">Loading the board…</p>}
       {state.status === "error" && (
         <Card className="boards-page__error">
-          <p>{state.notFound ? "This project doesn't exist or you can't see it." : "Couldn't load this board."}</p>
-          {!state.notFound && (
+          <p>
+            {state.sprintNotFound
+              ? `This project has no sprint ${sprintParam}. Pick another sprint, or All tasks.`
+              : state.notFound
+                ? "This project doesn't exist or you can't see it."
+                : "Couldn't load this board."}
+          </p>
+          {!state.notFound && !state.sprintNotFound && (
             <button type="button" className="boards-page__button" onClick={refresh}>
               Try again
             </button>
@@ -986,6 +1180,14 @@ export function BoardsPage() {
               locked={clientsLocked}
             />
           )}
+          {sprintParam && state.tasks.length === 0 && (
+            <p className="boards-page__hint">
+              {sprintParam === "backlog" ? "No tasks in the backlog." : `No tasks in ${sprintParam}.`}
+              {canWrite && !(boardSprint && (boardSprint.state === "closed" || boardSprint.state === "cancelled"))
+                ? " Set a task's sprint in its Edit form, or use New task."
+                : ""}
+            </p>
+          )}
           <p className="boards-page__hint">
             {canWrite
               ? "Move to… on a card changes its column, its place in the column, or its epic. Or drag it: onto a column, or onto a card in its column to place it above."
@@ -1012,6 +1214,8 @@ export function BoardsPage() {
           billing={rateAccess === "billing" ? true : rateAccess === "denied" ? false : null}
           components={components}
           initialEpicKey={boardEpicKey}
+          initialSprint={boardSprintKey}
+          sprints={sprints}
           create={createOnBoard}
           reconcile={reconcileOnBoard}
           onCreated={onTaskCreated}
@@ -1075,6 +1279,7 @@ export function BoardsPage() {
           clientEdit={taskClientEdit}
           clientEditLocked={clientsLocked}
           edit={taskEdit}
+          sprints={sprints}
           onClose={closeTask}
           actions={(() => {
             const task = tasks.find((t) => t.public_id === openTaskId);

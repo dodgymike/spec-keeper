@@ -10,6 +10,9 @@ Routes:
   * ``GET    /api/v1/projects/<slug>/clients``               the project's attached clients
   * ``PUT    /api/v1/projects/<slug>/clients/<client_id>``   attach (idempotent) -> 204
   * ``DELETE /api/v1/projects/<slug>/clients/<client_id>``   detach -> 204
+  * ``PUT    /api/v1/projects/<slug>/clients/<client_id>/portal-settings``  the H3 opt-in
+    (PORTAL-3), per (client, project) pair (task 18b3aaaf): billing on THIS project; audited
+    on it
 
 Who may call what (task f19561be, decision recorded in DECISIONS.md):
 
@@ -65,12 +68,15 @@ from flask_smorest import Blueprint, abort
 from ..helpers import (
     _verify_cognito_caller,
     caller_has_project_billing,
+    current_identity,
+    money_route,
     list_page_response,
     require_api_key,
     require_project_perm,
 )
 from ..schemas import (
     ClientIn,
+    ClientPortalSettingsIn,
     ClientOut,
     ClientPatch,
     ClientQuery,
@@ -123,6 +129,11 @@ def caller_is_client_manager() -> bool:
 #: The ONLY endpoints the gate lets through to their own project-read check. An
 #: explicit list, so a route added later is gated by default.
 _PROJECT_READ_ENDPOINTS = frozenset({"clients.ProjectClients"})
+#: PORTAL-3: the ONE endpoint gated by project BILLING instead of the global
+#: client manager (H3: a project manager opts a client in, not a global admin;
+#: a global admin without billing cannot). Its own ``money_route("write")`` is
+#: the first thing that runs on it; the gate below stays out of its way.
+_PROJECT_BILLING_ENDPOINTS = frozenset({"clients.ProjectClientPortalSettings"})
 
 
 @blp.before_request
@@ -136,6 +147,8 @@ def _client_manager_gate():
             and getattr(rule, "provide_automatic_options", False)):
         return None
     if request.method in ("GET", "HEAD") and request.endpoint in _PROJECT_READ_ENDPOINTS:
+        return None
+    if request.method == "PUT" and request.endpoint in _PROJECT_BILLING_ENDPOINTS:
         return None
     if not caller_is_client_manager():
         raise NotFound(CL.CLIENT_NOT_FOUND)
@@ -161,7 +174,8 @@ def _call_422(fn, *a, **kw):
 
 
 #: The 409s a caller may simply retry; only these carry ``Retry-After``.
-_RETRYABLE_409 = frozenset({CL.CLIENT_DETACH_BUSY, CL.CLIENT_ATTACH_CHANGED})
+_RETRYABLE_409 = frozenset({CL.CLIENT_DETACH_BUSY, CL.CLIENT_ATTACH_CHANGED,
+                            CL.CLIENT_SETTINGS_CHANGED})
 
 
 def _call_409(fn, *a, **kw):
@@ -292,3 +306,41 @@ class ProjectClientItem(MethodView):
         a detach that cannot finish within its deadline is a retryable 503."""
         _call_409(current_app.storage.detach_client, slug, client_id)
         return ""
+
+
+@blp.route("/projects/<slug>/clients/<client_id>/portal-settings")
+class ProjectClientPortalSettings(MethodView):
+    @money_route("write")
+    @blp.arguments(ClientPortalSettingsIn)
+    @blp.response(200, ProjectClientOut)
+    @blp.alt_response(404, description=(
+        "No billing on this project (the missing-project 404), or the client is unknown "
+        "or not attached here (Client not found.)."))
+    @blp.alt_response(409, description=(
+        "Retryable (Retry-After): the attachment kept changing under concurrent writes."))
+    @blp.alt_response(422, description="show_amounts without show_hours, or a non-boolean.")
+    def put(self, data, slug, client_id):
+        """Set what this client sees of time and money on ITS PORTAL FOR THIS
+        PROJECT (H3): ``{"show_hours": bool, "show_amounts": bool}``; amounts
+        need hours.
+
+        Per (client, project) pair (human decision 2026-11-22, task 18b3aaaf):
+        it writes only this project's setting; the client's other projects are
+        untouched, and a project attached later starts hidden. Needs billing
+        (``write``) on this project (a human manager, or a member granted
+        billing; a global admin without billing cannot); billing elsewhere is
+        neither needed nor enough. Anyone else gets the missing-project 404.
+        Audited on this project (``audit_log``, entity ``client``, the two flags
+        before and after, the verified sub). A same-value write is a no-op. 409
+        with ``Retry-After`` when the attachment kept changing under concurrent
+        writes."""
+        cid = CL.parse_client_id(client_id)
+        sub = (current_identity() or {}).get("sub")
+        if not sub:  # billing implies a verified human; belt and braces
+            raise NotFound(CL.CLIENT_NOT_FOUND)
+        c = _call_422(_call_409, current_app.storage.set_client_portal_settings,
+                      slug, cid, {"show_hours": data["show_hours"],
+                                  "show_amounts": data["show_amounts"]},
+                      actor_sub=sub)
+        return _project_row(c)
+

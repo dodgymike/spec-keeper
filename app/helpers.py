@@ -35,6 +35,7 @@ import logging
 import re
 import threading
 import time
+import uuid
 from contextlib import contextmanager
 from typing import NoReturn
 from urllib.parse import quote, urlencode
@@ -46,6 +47,7 @@ from flask_smorest import abort
 from .extensions import db
 from .models import Epic, Project, Task
 from .storage.errors import NotFound as _StorageNotFound
+from .storage.errors import NotPermitted as _StorageNotPermitted
 
 #: Blueprints whose *mutations* are administrative (project/agent management).
 _ADMIN_BLUEPRINTS = frozenset({"projects", "agents"})
@@ -484,8 +486,10 @@ def caller_is_client() -> bool:
 
     ACCESS-5 keeps the test on the group (not on ``client_members``): the group
     is what confines the token (``_confine_client``), so a client with no link
-    yet is still a client. Every client-facing redaction calls this one
-    predicate."""
+    yet is still a client. Every client-facing redaction rests on this one
+    predicate: directly (status history) or through ``client_read_scope``,
+    which is non-None only when this is true (ACCESS-7 keys the client
+    serializers on the scope)."""
     cfg = current_app.config
     if cfg.get("COGNITO_ISSUER"):
         claims = getattr(g, "cognito_claims", None)
@@ -506,11 +510,29 @@ def caller_is_client() -> bool:
 #: client allow-list (ACCESS-7) and its reads are client-scoped (ACCESS-6).
 #: Deliberately NOT here: ``clients.ProjectClients`` (``GET
 #: /projects/{slug}/clients`` lists every client on a project: CLIENT-3).
+#: PORTAL-2: the client portal (``app/blueprints/portal.py``, ``/api/v1/portal``)
+#: is the ONLY project data a client reaches. Each entry is pinned by
+#: ``scoped_reads.SCOPE_TESTED_ENDPOINTS`` (reads) or
+#: ``scoped_reads.CLIENT_WRITE_ENDPOINTS`` (the two writes).
+PORTAL_CLIENT_ENDPOINTS = frozenset({
+    ("portal.PortalProjects", "GET"),
+    ("portal.PortalProject", "GET"),
+    ("portal.PortalTasks", "GET"),
+    ("portal.PortalEpics", "GET"),
+    ("portal.PortalTask", "GET"),
+    ("portal.PortalTaskRelations", "GET"),
+    ("portal.PortalTaskStatusHistory", "GET"),
+    ("portal.PortalTaskComments", "POST"),
+    ("portal.PortalTaskApprovals", "POST"),
+    ("portal.PortalTaskApprovals", "GET"),
+    ("portal.PortalBilling", "GET"),  # PORTAL-3
+})
+
 CLIENT_ALLOWED_ENDPOINTS = frozenset({
     ("health.healthz", "GET"),
     ("health.readyz", "GET"),
     ("api-docs.openapi_json", "GET"),
-})
+}) | PORTAL_CLIENT_ENDPOINTS
 
 
 def _client_not_found() -> NoReturn:
@@ -658,8 +680,17 @@ def _require_client_project(slug: str, perm: str) -> None:
     scopes.pop(slug, None)
     scope = _client_project_scope(slug) if perm == _PERM_READ else None
     if scope is None:
+        # 257ba424: endpoint only -- never the sub, the client or the slug.
+        logging.getLogger(__name__).info(
+            "client_scope_denied endpoint=%s method=%s", request.endpoint, request.method)
         raise _StorageNotFound(f"Project '{slug}' not found.")
     scopes[slug] = scope
+
+
+def verified_client_scopes() -> dict:
+    """257ba424: ``{slug: client public id}`` the client project gate verified in
+    THIS request (empty for every non-client caller)."""
+    return dict(request.environ.get(_CLIENT_SCOPE_ENV) or {})
 
 
 def client_read_scope(slug: str) -> str | None:
@@ -667,8 +698,9 @@ def client_read_scope(slug: str) -> str | None:
     or None for a caller who is not a client (staff, agents, static keys, open
     local mode: unconfined, exactly as before).
 
-    Call it AFTER ``require_project_perm(slug, "read")`` and pass the result as
-    ``client_scope=`` to the storage read. A client caller gets the client id
+    Routes do not call this themselves: they use
+    ``app.scoped_reads.scoped_reads(slug)``, which runs the gate, calls this and
+    passes the result as ``client_scope=`` to every read (257ba424). A client caller gets the client id
     that gate verified (link + live, unarchived client + current attachment);
     the storage layer then returns only rows whose EFFECTIVE client equals it.
     It is the server's own value, never a request parameter: ``?client=`` is a
@@ -681,6 +713,63 @@ def client_read_scope(slug: str) -> str | None:
     if not held:
         raise _StorageNotFound(f"Project '{slug}' not found.")
     return held
+
+
+def require_client_task_ident(scope: str | None, ident: str) -> None:
+    """ACCESS-7 (security P2-1): a client names a task by its ``public_id``
+    only. Task keys are never shown to a client (``ClientTaskOut``), and a key
+    accepted as an ident would let a client probe ``PREFIX-1..N`` and count the
+    gaps between its own keys (other clients' tasks). So for a client scope any
+    ident that is not a canonical lowercase uuid is the SAME missing-task
+    NotFound the storage read raises for that ident, on both backends. No-op
+    for every non-client caller (``scope`` None)."""
+    if scope is None:
+        return
+    try:
+        canonical = str(uuid.UUID(ident)) == ident
+    except (ValueError, AttributeError, TypeError):
+        canonical = False
+    if not canonical:
+        raise _StorageNotFound(f"Task '{ident}' not found.")
+
+
+#: ACCESS-7: the one refusal for a non-human writing a client-visible note.
+CLIENT_NOTE_NEEDS_HUMAN = ("Only a human may write a note clients can see "
+                           "(visibility 'client').")
+
+
+def require_client_note_writer(data) -> None:
+    """ACCESS-7 (BOARDS_DEEPDIVE §6.5: agents comment ``internal`` only): a
+    note with ``visibility: client`` needs ``caller_is_human()`` (the verified
+    ``spec-humans`` marker under Cognito; true in open local mode; false with
+    static ``API_KEYS``, which carry no identity). Anyone else gets 403 with
+    ``CLIENT_NOTE_NEEDS_HUMAN``. Internal notes are unaffected. Clients never
+    reach a note write at all (every write gate is their missing-project 404).
+
+    For the STUDIO note routes only. A portal comment route (PORTAL-3) must not
+    reuse it: it needs its own verified-client-principal gate that forces
+    ``visibility: client`` and never takes ``author``/label text from the body."""
+    if data.get("visibility") == "client" and not caller_is_human():
+        raise _StorageNotPermitted(CLIENT_NOTE_NEEDS_HUMAN)
+
+
+#: ACCESS-7 (security P2-2): task-list filters on a field a client is never
+#: shown. A client sending one gets a 422 shaped like marshmallow's unknown-field
+#: error, whatever the value, so it cannot use the filter as an oracle. It is a
+#: DENIAL, not indistinguishable from an unknown parameter (those are ignored,
+#: and a value failing validation gets the schema's own message): it reveals
+#: only field names the public OpenAPI document already lists (257ba424 note).
+CLIENT_DENIED_TASK_FILTERS = ("owner", "priority", "tag", "sprint")  # SPRINT-8: redacted
+
+
+def reject_client_task_filters(scope: str | None, args) -> None:
+    """422 ``Unknown field.`` for each ``CLIENT_DENIED_TASK_FILTERS`` key in
+    ``args`` when the caller has a client ``scope``; no-op otherwise."""
+    if scope is None:
+        return
+    bad = sorted(k for k in CLIENT_DENIED_TASK_FILTERS if k in args)
+    if bad:
+        abort(422, errors={"query": {k: ["Unknown field."] for k in bad}})
 
 
 def require_project_perm(slug: str, perm: str) -> None:
@@ -843,6 +932,29 @@ def caller_has_project_billing(slug: str, perm: str = _PERM_READ) -> bool:
     return member_has_billing(membership)
 
 
+#: Default Cognito group of the positive AGENT marker (9e76b046), overridable
+#: with ``AUTH_GROUP_AGENT``. Grants no permission.
+AGENT_GROUP = "spec-agents"
+#: The 403 for a verified writer whose token lacks the agent marker while
+#: ``AUTH_REQUIRE_AGENT_GROUP`` is on. Groups are read from the access token, so
+#: a token minted before the caller was added carries none until it is renewed.
+AGENT_MARKER_MISSING_MSG = (
+    "This token does not carry the agent marker group. If you are an agent, "
+    "re-authenticate: a new token carries your current groups.")
+
+
+def agent_group(cfg) -> str:
+    """The configured agent-marker group name (``AUTH_GROUP_AGENT``)."""
+    return (cfg.get("AUTH_GROUP_AGENT") or "").strip() or AGENT_GROUP
+
+
+def _agent_marker_collides(cfg) -> bool:
+    """The agent marker names a permission, human or client group: it would
+    mark every such caller an agent, so it is ignored (fail closed)."""
+    return agent_group(cfg) in (set(_group_permissions(cfg))
+                                | {human_group(cfg), client_group(cfg)})
+
+
 def require_agent_writer(slug: str) -> str:
     """TELEM-2: the ONE writer gate of agent-run telemetry (``caller_is_agent``;
     DECISIONS.md, TELEM-1 "Who writes"). Returns the run owner: the VERIFIED
@@ -854,10 +966,17 @@ def require_agent_writer(slug: str) -> str:
     3. shared ``API_KEYS`` mode (issuer unset, keys set): 403 even with a valid
        key -- no per-principal identity to own a run;
     4. a ``spec-humans`` caller: 403;
-    5. anything else verified is an agent (neither human nor client).
+    5. 9e76b046 (decision 2026-11-21), the POSITIVE marker: a caller whose
+       verified groups carry ``AUTH_GROUP_AGENT`` (default ``spec-agents``) is
+       an agent. One that does not is refused (403) when
+       ``AUTH_REQUIRE_AGENT_GROUP`` is on. While it is off (the rollout window:
+       the group may not exist yet, or not be backfilled), the TELEM-2 negative
+       rule still applies -- neither human nor client is an agent -- and a
+       WARNING is logged for each such write, so the operator can see who is
+       still unmarked before switching it on. A misconfigured marker (it names
+       a permission, human or client group) is a 403 whatever the switch.
 
-    The rule is NEGATIVE (a recorded deviation from BOARDS_DEEPDIVE §9 item 10;
-    positive marker: follow-up 9e76b046). Keep it in this one function."""
+    Keep the rule in this one function."""
     from .storage.agent_runs import LOCAL_OWNER
     cfg = current_app.config
     if _auth_is_open(cfg):
@@ -872,6 +991,22 @@ def require_agent_writer(slug: str) -> str:
     sub = (current_identity() or {}).get("sub")
     if not sub:
         abort(401, message="Missing verified identity.")
+    marker = agent_group(cfg)
+    if _agent_marker_collides(cfg):
+        current_app.logger.error(
+            "AUTH_GROUP_AGENT=%r collides with a permission, human or client group; "
+            "agent-run writes fail closed", marker)
+        abort(403, message="Only agents write agent-run telemetry.")
+    claims = getattr(g, "cognito_claims", None) or {}
+    if marker not in _token_groups(claims, cfg):
+        if cfg.get("AUTH_REQUIRE_AGENT_GROUP"):
+            # Its own message (reliability F4): an agent whose token predates
+            # the backfill can tell "re-authenticate" from "not an agent".
+            abort(403, message=AGENT_MARKER_MISSING_MSG)
+        # The sub is truncated: enough to find the identity, not the whole id.
+        current_app.logger.warning(json.dumps({
+            "agent_marker": "fallback", "group": marker,
+            "sub_prefix": str(sub)[:8], "project": slug}, sort_keys=True))
     return str(sub)
 
 
@@ -1133,6 +1268,60 @@ def guard_money_blueprint(blp, perm: str | None = None):
     return blp
 
 
+#: PORTAL-2: the CLIENT-PORTAL guard, the second audited alternative to the
+#: money guard. ``portal`` is a money word (``MONEY_PATH_SEGMENTS``), so every
+#: ``/api/v1/portal`` route is a money rule; it cannot sit behind
+#: ``guard_money_blueprint`` because a client never holds billing. Instead its
+#: blueprint is registered through ``guard_client_portal_blueprint``, whose
+#: hook (the blueprint's FIRST ``before_request``) admits a VERIFIED
+#: client-group token only: no Cognito (open mode, static ``API_KEYS``: no
+#: client principals exist) and every non-client token (global admins, admin
+#: agents, billing holders, managers) get the unknown-URL 404, byte-identical,
+#: before any body is parsed. ``tests/test_money_isolation.py`` accepts this
+#: guard only on the blueprints it lists by name and walks every rule.
+_PORTAL_GUARD_ATTR = "__client_portal_guarded__"
+_PORTAL_GUARD_HOOK_ATTR = "__client_portal_guard_hook__"
+
+
+def guard_client_portal_blueprint(blp):
+    """Admit a verified client token only on every route of ``blp``. Returns ``blp``.
+
+    Call before registration and before any other hook. A missing or invalid
+    token is the usual 401 (``_verify_cognito_caller``), which says nothing a
+    public OpenAPI document does not; a verified NON-client token is
+    ``_client_not_found`` (the unknown-URL 404). Only Flask's automatic
+    ``OPTIONS`` passes through. Money in a portal response is still each
+    route's own decision (H3: only a manager's per-client opt-in)."""
+    def _guard():
+        rule = request.url_rule
+        if (request.method == "OPTIONS" and rule is not None
+                and getattr(rule, "provide_automatic_options", False)):
+            return None
+        cfg = current_app.config
+        issuer = cfg.get("COGNITO_ISSUER")
+        if not issuer:
+            _client_not_found()
+        _verify_cognito_caller(cfg, issuer)
+        if not _token_is_client(g.cognito_claims, cfg):
+            _client_not_found()
+        return None
+    blp.before_request(_guard)
+    setattr(blp, _PORTAL_GUARD_ATTR, True)
+    setattr(blp, _PORTAL_GUARD_HOOK_ATTR, _guard)
+    return blp
+
+
+def is_client_portal_guarded(app, rule) -> bool:
+    """True iff ``rule``'s blueprint was registered through
+    ``guard_client_portal_blueprint`` and that guard is its FIRST hook."""
+    bp_name = rule.endpoint.rpartition(".")[0]
+    bp = app.blueprints.get(bp_name) if bp_name else None
+    if bp is None or not getattr(bp, _PORTAL_GUARD_ATTR, False):
+        return False
+    hooks = app.before_request_funcs.get(bp_name) or []
+    return bool(hooks) and hooks[0] is getattr(bp, _PORTAL_GUARD_HOOK_ATTR, None)
+
+
 _CAMEL_RE = re.compile(r"([a-z0-9])([A-Z])")
 _TOKEN_SPLIT_RE = re.compile(r"[-_.]+")
 _ANY_CONVERTER_RE = re.compile(r"^<any\((.*)\)(?::[^>]*)?>$")
@@ -1335,6 +1524,23 @@ def is_own_time_guarded(app, rule) -> bool:
 _OWNER_OVERRIDE_ROLES = frozenset({"admin", ROLE_MANAGER})
 
 
+def caller_is_project_admin_or_manager(slug: str) -> bool:
+    """True iff the VERIFIED caller is a global ``spec-admins`` caller or a
+    member of ``slug`` with role ``admin`` or ``manager``. False with no
+    verified identity (API_KEYS and the open local mode). The route's
+    ``require_project_perm(slug, "write")`` must already have run. May raise
+    ``BackendUnavailable`` (503) on the membership read: never a grant.
+
+    Used for task-owner override (below) and for setting a project's sprint
+    policy (SPRINT-12, H-S6 "project admin or manager")."""
+    if not current_app.config.get("COGNITO_ISSUER"):
+        return False
+    if caller_is_global_admin():
+        return True
+    membership = _caller_membership(slug)
+    return membership is not None and membership.role in _OWNER_OVERRIDE_ROLES
+
+
 def caller_may_override_task_owner(slug: str) -> bool:
     """True iff the VERIFIED caller may release / set the status of / PATCH a
     task held by another owner without being that owner (1db68968 / 5d0a60ff).
@@ -1351,12 +1557,7 @@ def caller_may_override_task_owner(slug: str) -> bool:
     ``require_project_perm(slug, "write")`` must already have run. May raise
     ``BackendUnavailable`` (503) on the membership read: never swallow it into a
     grant."""
-    if not current_app.config.get("COGNITO_ISSUER"):
-        return False
-    if caller_is_global_admin():
-        return True
-    membership = _caller_membership(slug)
-    return membership is not None and membership.role in _OWNER_OVERRIDE_ROLES
+    return caller_is_project_admin_or_manager(slug)
 
 
 def caller_is_billing_grantor() -> bool:

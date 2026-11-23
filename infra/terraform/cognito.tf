@@ -411,11 +411,32 @@ resource "aws_cognito_user_group" "humans" {
 # sorts it after every other group; no IAM role, so it never influences
 # cognito:preferred_role. The name must match AUTH_GROUP_CLIENT (default
 # spec-clients; the Lambda sets no override).
+# Pre-check (aece19bb): apply the client_confined alarm in client_alarms.tf
+# FIRST and confirm the group is absent or empty in the live pool; a staff user
+# in it by mistake gets 404 everywhere. Runbook: infra/README.md "Client group
+# rollout and the client alarms".
 resource "aws_cognito_user_group" "clients" {
   name         = "spec-clients"
   user_pool_id = aws_cognito_user_pool.this.id
   precedence   = 110
   description  = "Client principals (lookhere portal). Grants no permission; confined to the client route allow-list."
+}
+
+# The positive AGENT marker (9e76b046, decision 2026-11-21). Like `humans` and
+# `clients`, a SEPARATE resource that grants NO permission (app/config.py
+# AUTH_GROUP_AGENT is not in the group->permission map), creatable on its own:
+#   terraform apply -target='aws_cognito_user_group.agents'   # aws-infra only
+# Agent-run telemetry writes (app.helpers.require_agent_writer) require it once
+# AUTH_REQUIRE_AGENT_GROUP is on. Members: every roster and enrolled agent
+# (scripts/backfill_agents.py for existing ones; scripts/enrol_agents.py and the
+# enrolment redeem add new ones). Never a human or a client. Precedence 120 sorts
+# it after every other group; no IAM role. The name must match AUTH_GROUP_AGENT
+# (default spec-agents; the Lambda sets no override).
+resource "aws_cognito_user_group" "agents" {
+  name         = "spec-agents"
+  user_pool_id = aws_cognito_user_pool.this.id
+  precedence   = 120
+  description  = "Agent marker (roster and enrolled agents). Grants no permission; read by require_agent_writer()."
 }
 
 # ---------------------------------------------------------------------------

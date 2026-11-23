@@ -29,14 +29,27 @@ class ProjectDTO:
     #: CLIENT-1: the project's own client override (the client's ``public_id``),
     #: or ``None``. A project's effective client IS this value (CLIENT-4).
     client_id: str | None = None
+    #: SPRINT-11 (H-S9): claim-next with no ``sprint`` filter tries the project's
+    #: active sprint first, then falls back to the unfiltered claim. Default off.
+    claim_prefers_active_sprint: bool = False
+    #: SPRINT-12 (H-S6): the STORED policy (``off``/``advisory``/``enforced``),
+    #: ``None`` = never set (the server default applies; ``app/sprint_policy.py``).
+    sprint_policy: str | None = None
+    #: SPRINT-12: informational date agents are told enforcement may start.
+    sprint_enforce_after: date | None = None
 
 
 @dataclass(frozen=True)
 class ClientDTO:
     """A client of the studio (CLIENT-1). ``public_id`` is the cross-backend id
     (a canonical uuid). ``currency`` is one ISO 4217 code. ``portal_settings`` is
-    ``None`` for the defaults, which show the client nothing of time or money
-    (H3). ``archived_at`` is set once archived; clients are never hard-deleted.
+    PER PROJECT (task 18b3aaaf): the settings of the (client, project) pair when
+    the DTO was read THROUGH a project (``list_project_clients``,
+    ``set_client_portal_settings``, ``client_billing_inputs``), and always
+    ``None`` from a global client read (``get_client``, ``list_clients``,
+    create/update/archive), which has no project. ``None`` is the defaults,
+    which show the client nothing of time or money (H3). ``archived_at`` is set
+    once archived; clients are never hard-deleted.
     Built by both adapters from CLIENT-2."""
     public_id: str
     name: str
@@ -80,6 +93,8 @@ class EpicDTO:
     #: CLIENT-4: ``client_id ?? project.client_id``, computed on read, never
     #: stored and never in a change snapshot.
     effective_client_id: str | None = None
+    #: SPRINT-6: the KEYS of the epic's current sprints, sorted (a set; H-S3).
+    sprints: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -95,6 +110,26 @@ class NoteDTO:
     author: str | None
     body: str
     created_at: datetime
+    #: ACCESS-7: ``internal`` (default) or ``client`` (``storage.clients``).
+    visibility: str = "internal"
+    #: L8 (ACCESS-7): the ASSERTED author, unverified (``storage.authorship``);
+    #: ``author`` is the verified caller when a token was present.
+    author_label: str | None = None
+    #: PORTAL-2: the client a note was made AS (a portal comment), else ``None``
+    #: (staff notes). Never on a schema.
+    client_id: str | None = None
+
+
+@dataclass(frozen=True)
+class ClientApprovalDTO:
+    """PORTAL-2: one client sign-off on a task (``record_client_approval``)."""
+    public_id: str
+    task_pubid: str
+    client_id: str
+    decision: str  # "approve" | "request_changes"
+    comment: str | None
+    agent_sub: str | None
+    created_at: datetime
 
 
 @dataclass(frozen=True)
@@ -106,6 +141,8 @@ class ProjectNoteDTO:
     author: str | None
     body: str
     created_at: datetime
+    visibility: str = "internal"  # ACCESS-7
+    author_label: str | None = None  # L8 (ACCESS-7), see NoteDTO
 
 
 @dataclass(frozen=True)
@@ -148,6 +185,11 @@ class TaskDTO:
     #: on read, never stored and never in a change snapshot. ``iter_tasks``
     #: (export / SPEC render) leaves it ``None``.
     effective_client_id: str | None = None
+    #: SPRINT-5: the KEY of the task's current sprint (``None`` = no sprint) and
+    #: when it joined it (the open membership interval). Sprint keys are
+    #: immutable, so the key is a stable pointer.
+    sprint_key: str | None = None
+    sprint_entered_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -253,6 +295,10 @@ class EventDTO:
     message: str | None
     payload: dict
     created_at: datetime
+    #: L8 (ACCESS-7): the VERIFIED caller's Cognito sub (``storage.authorship``);
+    #: ``agent`` stays the asserted value. Per-person time: the events read
+    #: shows it only to billing holders or the caller themselves.
+    agent_sub: str | None = None
 
 
 @dataclass(frozen=True)
@@ -329,8 +375,8 @@ class ReportTupleDTO:
     Serve tuples only behind ``require_project_billing``, or for staff with
     ``principal_sub`` forced to their own verified sub and ``include=
     {"tracked"}``. A client (portal) surface may only show totals grouped by
-    client/project/epic/task, never by principal, and only when the client's
-    ``show_hours`` is set. Status tuples carry no person, but an
+    client/project/epic/task, never by principal, and only when the (client,
+    project) ``show_hours`` is set. Status tuples carry no person, but an
     ``in_progress`` slice equals the mover's TIME-5 auto-timer on a task one
     person works alone (the STATUSLOG-3 single-person collapse): serve status
     slices to a non-billing caller only at the level STATUSLOG-3 allows."""
@@ -354,6 +400,33 @@ class ReportTupleDTO:
         """CLIENT-4's cascade, through its ONE implementation (9be0e876)."""
         return _effective_client_id(self.task_client_id, self.epic_client_id,
                                    self.project_client_id)
+
+
+@dataclass(frozen=True)
+class ClientBillingInputsDTO:
+    """PORTAL-3: everything one client's billing summary needs for one project,
+    built by ``app/storage/client_billing.py`` (one implementation for both
+    adapters). H3: only the client's OWN effective work, only AFTER the
+    hand-over, only closed tracked time, never a person.
+
+    ``client``: the client (its currency). ``tasks``: ``{task public_id: (title,
+    epic_key or None)}`` for every existing task whose effective client is the
+    client (``epic_key`` None when its epic is not visible to the client);
+    ``sinces``: ``{task public_id: hand-over time or None}`` for the same keys.
+    ``epics``: ``{epic_key: (epic public_id, title)}`` for the epics visible to
+    the client. ``epic_ids``: ``{epic_key: epic public_id}`` for every epic key on
+    ``tuples`` (visible or not; PRICING only, the key of an invisible epic must
+    never reach a response). ``tuples``: closed tracked slices of those tasks,
+    clipped at each task's ``since``, with ``principal_sub`` removed.
+    ``rates``: the project's rates plus the client's own (``RateDTO``; pricing
+    input only, never serialised to a client)."""
+    client: ClientDTO
+    tasks: dict
+    sinces: dict
+    epics: dict
+    epic_ids: dict
+    tuples: list
+    rates: list
 
 
 @dataclass(frozen=True)
@@ -423,6 +496,35 @@ class SprintDTO:
     updated_at: datetime
     created_by_sub: str | None
     created_by_label: str | None
+
+
+@dataclass(frozen=True)
+class SprintMembershipDTO:
+    """One CLOSED sprint-membership interval (SPRINT-5; ``SPRINTS_DEEPDIVE.md``
+    §4.4): ``entity_type`` (``task``/``epic``) ``entity_pubid`` was in
+    ``sprint_key`` from ``joined_at`` until ``left_at``, then left for
+    ``left_reason`` (to ``to_sprint_key``, ``None`` when removed or deleted).
+    ``entity_pubid`` is the stable pointer and outlives the entity;
+    ``entity_key`` is display only, as of the move. ``actor_sub`` is the verified
+    caller or ``None``; ``actor_label`` is display only. ``entity_version`` is
+    the task's version BEFORE the move (``None`` for epics). Append-only; built
+    identically by both adapters.
+
+    SPRINT-7: a history READ also returns the OPEN interval(s) synthesized from
+    the current membership: ``left_at``, ``left_reason``, ``to_sprint_key``,
+    the actor fields and ``entity_version`` are then all ``None``."""
+    entity_type: str
+    entity_pubid: str
+    entity_key: str | None
+    sprint_key: str
+    sprint_pubid: str | None
+    joined_at: datetime
+    left_at: datetime | None
+    left_reason: str | None
+    to_sprint_key: str | None
+    actor_sub: str | None
+    actor_label: str | None
+    entity_version: int | None
 
 
 @dataclass(frozen=True)

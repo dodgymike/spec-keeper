@@ -40,6 +40,12 @@ export interface Epic {
   client_id?: string | null;
   /** The client this epic's work bills to (its own override, else the project's). */
   effective_client_id?: string | null;
+  /**
+   * SPRINT-6: keys of the sprints the epic is in now, sorted (`[]` for none; an
+   * epic may be in several). Never PATCHed: change it with
+   * `addEpicSprint`/`removeEpicSprint` (`api/sprints.ts`). Absent on old payloads.
+   */
+  sprints?: string[];
 }
 
 export interface CommitRef {
@@ -50,9 +56,14 @@ export interface CommitRef {
 }
 
 export interface Note {
+  /** Under Cognito the VERIFIED caller; otherwise the name sent (L8). */
   author: string | null;
+  /** The name the request sent, unverified (L8). Absent from older servers. */
+  author_label?: string | null;
   body: string;
   created_at: string;
+  /** "internal" | "client" (ACCESS-7). Absent from older servers. */
+  visibility?: "internal" | "client";
 }
 
 export interface Task {
@@ -90,6 +101,13 @@ export interface Task {
   jira_issue_key?: string | null;
   /** Last Jira sync error message, if any. */
   jira_sync_error?: string | null;
+  /**
+   * SPRINT-5: the KEY of the sprint the task is in (`"backlog"` for the backlog
+   * sprint), or null for none. Absent on payloads from before SPRINT-5.
+   */
+  sprint?: string | null;
+  /** When the task joined its current sprint; null without a sprint. */
+  sprint_entered_at?: string | null;
 }
 
 /** app.schemas.RelationOut - one edge from a task's perspective (`GET .../tasks/{ident}/relations`). */
@@ -160,6 +178,8 @@ export interface TaskListParams {
   q?: string;
   /** CLIENT-5: only tasks whose EFFECTIVE client is this `public_id` (lower-case uuid). Read permission is enough. */
   client?: string;
+  /** SPRINT-8: a sprint key (or `backlog`), `none` or `active`. An unknown sprint is 404 `Sprint not found.` */
+  sprint?: string;
   limit?: number;
   offset?: number;
 }
@@ -170,8 +190,10 @@ export interface ProjectNote {
   task: string | null;
   epic: string | null;
   author: string | null;
+  author_label?: string | null;
   body: string;
   created_at: string;
+  visibility?: "internal" | "client";
 }
 
 export interface ProjectNoteListParams {
@@ -187,7 +209,11 @@ export interface ProjectNoteListParams {
 // app.schemas.EventOut - the append-only event log.
 export interface ProjectEvent {
   event_type: string;
+  /** The name the request sent, unverified (unchanged by L8). */
   agent: string | null;
+  /** The VERIFIED caller's sub (L8): only for billing holders or your own
+   *  events, else null. Absent from older servers. */
+  agent_sub?: string | null;
   // Stable, cross-backend pointer to the related task (its public_id), or null.
   task_pubid: string | null;
   message: string | null;

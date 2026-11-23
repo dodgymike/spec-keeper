@@ -149,6 +149,25 @@ def _effective_client_out(chain: str):
                        "never stored; null when no level names one."})
 
 
+def _sprint_policy_value(value):
+    """SPRINT-12: ``off`` or ``advisory``. ``enforced`` needs the backfill
+    precondition (SPRINT-13) and the 422 (SPRINT-14), so it is refused here."""
+    if value == "enforced":
+        raise ValidationError("'enforced' is not available yet: it needs the sprint "
+                              "backfill, which this server does not have.")
+    if value not in ("off", "advisory"):
+        raise ValidationError("Must be one of: off, advisory.")
+
+
+#: SPRINT-11 (H-S9). One text for ProjectOut and ProjectPatch.
+_CLAIM_PREFERS_ACTIVE_SPRINT_DOC = (
+    "SPRINT-11: when true, `claim-next` WITHOUT a `sprint` filter first tries the "
+    "project's active sprint (active or closing), then, when that finds nothing, "
+    "claims as if unfiltered (so backlog and unscheduled tasks are still handed "
+    "out). A `sprint` sent in the claim body always wins. Default false: claims "
+    "ignore sprints. Set with PATCH (project admin).")
+
+
 class ProjectIn(Schema):
     slug = fields.Str(
         required=True,
@@ -173,6 +192,25 @@ class ProjectOut(Schema):
     updated_at = fields.DateTime(dump_only=True)
     # CLIENT-4: also the project's effective client (the top of the cascade).
     client_id = _client_override_out()
+    claim_prefers_active_sprint = fields.Bool(dump_default=False, metadata={
+        "description": _CLAIM_PREFERS_ACTIVE_SPRINT_DOC})
+    sprint_policy = fields.Str(allow_none=True, metadata={"description": (
+        "SPRINT-12: the project's own sprint policy (`off`, `advisory`, `enforced`), "
+        "or null when never set (then `effective_sprint_policy` is the server "
+        "default). See `effective_sprint_policy`.")})
+    effective_sprint_policy = fields.Method("_effective_sprint_policy", dump_only=True, metadata={
+        "description": (
+            "SPRINT-12: the policy in force: `sprint_policy`, else the server default "
+            "(`SPRINT_POLICY_DEFAULT`, `off` or `advisory`). `advisory`: a task or epic "
+            "create or PATCH that leaves an open item without a sprint succeeds and "
+            "carries the `sprint_missing` advisory. `off`: nothing is checked.")})
+    sprint_enforce_after = fields.Date(allow_none=True, metadata={"description": (
+        "SPRINT-12: informational date from which the project may require a sprint. "
+        "Nothing flips on it; it is copied into each `sprint_missing` advisory.")})
+
+    def _effective_sprint_policy(self, obj):
+        from .sprint_policy import effective_policy
+        return effective_policy(obj)
 
 
 class ProjectPatch(Schema):
@@ -182,6 +220,18 @@ class ProjectPatch(Schema):
     # CLIENT-4: not on ProjectIn: a new project has no attachments yet, so attach
     # the client (POST /projects/{slug}/clients/{id}), then PATCH this.
     client_id = _client_override_field()
+    # JSON true/false only (no "yes"/1 coercion), like the portal settings.
+    claim_prefers_active_sprint = fields.Bool(truthy={True}, falsy={False}, metadata={
+        "description": _CLAIM_PREFERS_ACTIVE_SPRINT_DOC})
+    # SPRINT-12 (H-S6). These two need project admin OR manager (the rest of a
+    # project PATCH needs admin); see ``blueprints/projects.py``.
+    sprint_policy = fields.Str(allow_none=True, validate=lambda v: _sprint_policy_value(v),
+                               metadata={"description": (
+        "SPRINT-12: `off` or `advisory`; null returns the project to the server "
+        "default. `enforced` is refused (422) until the sprint backfill exists. "
+        "Project admin or manager.")})
+    sprint_enforce_after = fields.Date(allow_none=True, metadata={"description": (
+        "SPRINT-12: informational date (`YYYY-MM-DD`) or null. Project admin or manager.")})
 
 
 # --------------------------------------------------------------------------- #
@@ -391,6 +441,8 @@ class ClientPortalSettingsOut(BillingGatedSchema):
 class ProjectClientOut(ClientOut, BillingGatedSchema):
     portal_settings = money_field(fields.Nested(ClientPortalSettingsOut, dump_only=True, metadata={
         "description": (
+            "THIS project's settings for the client (per client and project; a newly "
+            "attached project starts with both false). "
             "Present ONLY when the caller holds billing on THIS project (role manager, or "
             "billing: true). Absent, not null, for everyone else, including global admins "
             "(decision H1). Test each flag for exactly true."
@@ -686,6 +738,9 @@ class ProjectFoldersOut(Schema):
 # --------------------------------------------------------------------------- #
 # Epics
 # --------------------------------------------------------------------------- #
+from .storage.sprint_membership import EPIC_CREATE_SPRINTS_MAX as _EPIC_CREATE_SPRINTS_MAX  # noqa: E402,E501
+
+
 class EpicIn(Schema):
     key = fields.Str(required=True, metadata={"description": "ID prefix, e.g. 'RULEPERF'"})
     title = fields.Str(required=True)
@@ -696,6 +751,28 @@ class EpicIn(Schema):
     )
     position = fields.Float(load_default=1000.0)
     client_id = _client_override_field()
+    # SPRINT-6: the sprints the epic starts in. ``_sprint_ref`` is defined in the
+    # sprints section below; the lambda looks it up when a value is validated.
+    sprints = fields.List(
+        fields.Str(validate=lambda v: _sprint_ref(v)),
+        validate=validate.Length(max=_EPIC_CREATE_SPRINTS_MAX), metadata={
+            "description": "SPRINT-6: sprints the new epic starts in (keys, public_ids or "
+                           f"`backlog`; at most {_EPIC_CREATE_SPRINTS_MAX}). Each must be "
+                           "planned or active (or the backlog): 409 `sprint_not_open` "
+                           "otherwise, 404 for an unknown one. Afterwards use POST/DELETE "
+                           ".../epics/{key}/sprints."})
+
+
+#: SPRINT-1: the ``advisories`` key documented on write-response schemas. It is
+#: filled by the app-level ``after_request`` hook (``app/advisories.py``), never
+#: by the DTO, so marshmallow never emits it itself. ``AdvisoryOut`` is named,
+#: not referenced, so schemas defined before it (``EpicOut``) can use this.
+def _advisories_out():
+    return fields.List(fields.Nested("AdvisoryOut"), dump_only=True, metadata={
+        "description": "Present ONLY on a successful write (POST/PUT/PATCH/DELETE) "
+                       "that has something to warn about; absent otherwise, and never "
+                       "on GET or list rows. Mirrored by the X-Spec-Advisory header "
+                       "(comma-separated codes)."})
 
 
 class EpicOut(Schema):
@@ -707,6 +784,23 @@ class EpicOut(Schema):
     position = fields.Float()
     client_id = _client_override_out()
     effective_client_id = _effective_client_out("epic ?? project")
+    sprints = fields.List(fields.Str(), dump_only=True, metadata={
+        "description": "SPRINT-6: keys of the sprints the epic is in now, sorted (an epic "
+                       "may be in several). Change with POST/DELETE .../epics/{key}/sprints; "
+                       "PATCH does not accept it."})
+    # SPRINT-12: ``sprint_missing`` on POST /epics and PATCH /epics/{key}.
+    advisories = _advisories_out()
+
+
+class ClientEpicOut(Schema):
+    """An epic as a CLIENT-role caller sees it (ACCESS-7). An explicit
+    ALLOW-LIST, deliberately NOT derived from ``EpicOut``. Never ``position``
+    (gaps hint at hidden epics; the list is already in board order), ``section``,
+    or the client fields (the effective client is always the caller's own)."""
+    public_id = fields.Str(dump_only=True)
+    key = fields.Str()
+    title = fields.Str()
+    description = fields.Str(allow_none=True)
 
 
 class EpicPatch(Schema):
@@ -738,6 +832,113 @@ _PLAN_KEY_DOC = ("1-64 characters: letters, digits, '.', '_' or '-', starting wi
 def _plan_key(value):
     if not _MS.key_ok(value):
         raise ValidationError(_MS.KEY_MESSAGE)
+
+
+def _sprint_ref(value):
+    if value is not None and not (_MS.key_ok(value) or _MS.public_id_ok(value)):
+        raise ValidationError("Must be a sprint key, 'backlog' or null.")
+
+
+_SPRINT_REF_DOC = (
+    "SPRINT-5: the sprint this task is in (one at a time): a sprint key (or its "
+    "public_id), `backlog` (the project's backlog sprint, created on first use) or "
+    "null (no sprint). Only a planned or active sprint (or the backlog) can be "
+    "joined: 409 `sprint_not_open` otherwise; an unknown sprint is 404. Sending the "
+    "sprint the task is already in changes nothing. Leaving a sprint records a "
+    "closed interval in the task's sprint history.")
+
+
+def _sprint_ref_field():
+    return fields.Str(allow_none=True, validate=_sprint_ref,
+                      metadata={"description": _SPRINT_REF_DOC})
+
+
+class EpicSprintIn(Schema):
+    """Add an epic to one sprint (SPRINT-6). Idempotent."""
+    sprint = fields.Str(required=True, validate=_sprint_ref, metadata={
+        "description": "A sprint key (or public_id) or `backlog`. Already a member: 200, "
+                       "nothing changes (never refused). Otherwise the sprint must be "
+                       "planned or active (or the backlog): 409 `sprint_not_open`; unknown: "
+                       "404."})
+
+
+class SprintHistoryOut(Schema):
+    """One interval of sprint membership (SPRINT-7). A row with ``left_at`` null
+    is the OPEN interval: the entity is in that sprint now."""
+    entity_type = fields.Str(metadata={"description": "task or epic."})
+    entity_id = fields.Str(attribute="entity_pubid", metadata={
+        "description": "The task's or epic's public_id (outlives the entity)."})
+    entity_key = fields.Str(allow_none=True, metadata={
+        "description": "Display only, as of the move."})
+    sprint = fields.Str(attribute="sprint_key")
+    sprint_id = fields.Str(attribute="sprint_pubid", allow_none=True)
+    joined_at = fields.AwareDateTime()
+    left_at = fields.AwareDateTime(allow_none=True, metadata={
+        "description": "Null for the open interval (a current membership)."})
+    left_reason = fields.Str(allow_none=True, metadata={
+        "description": "moved, removed, deleted (later also carried_over, "
+                       "sprint_cancelled, backfill); null when open."})
+    to_sprint = fields.Str(attribute="to_sprint_key", allow_none=True, metadata={
+        "description": "The sprint it moved to (tasks); null when removed, deleted or open."})
+    actor_sub = fields.Str(allow_none=True, metadata={
+        "description": "The VERIFIED caller who made the move. Null without a verified token, "
+                       "on open rows, AND unless you hold billing on the project or it is "
+                       "your own move (the status-history rule: a move can share a PATCH "
+                       "with a status change)."})
+    actor_label = fields.Str(allow_none=True, metadata={
+        "description": "Display label only, never an identity (can be an e-mail address). "
+                       "Null under the same rule as actor_sub."})
+    entity_version = fields.Int(allow_none=True, metadata={
+        "description": "Tasks: the version BEFORE the move. Null for epics and open rows."})
+
+
+class SprintHistoryQuery(Schema):
+    limit = fields.Int(load_default=200, validate=validate.Range(min=1, max=1000))
+    offset = fields.Int(load_default=0, validate=validate.Range(min=0))
+
+
+class SprintPastMembersQuery(SprintHistoryQuery):
+    kind = fields.Str(validate=validate.OneOf(("task", "epic")), metadata={
+        "description": "Only tasks or only epics."})
+    start = fields.AwareDateTime(metadata={"description": "Only rows that LEFT at or after "
+                                                          "this time (with a zone)."})
+    end = fields.AwareDateTime(metadata={"description": "Only rows that LEFT at or before "
+                                                        "this time (with a zone)."})
+
+    @validates_schema
+    def _order(self, data, **kwargs):
+        if data.get("start") and data.get("end") and data["end"] < data["start"]:
+            raise ValidationError("end must not be before start.", "end")
+
+
+def _sprint_filter(value):
+    if value in ("none", "active"):
+        return
+    if value is not None and not (_MS.key_ok(value) or _MS.public_id_ok(value)):
+        raise ValidationError("Must be a sprint key or public_id, 'backlog', "
+                              "'active' or 'none'.")
+
+
+class EpicListQuery(Schema):
+    sprint = fields.Str(validate=lambda v: _sprint_filter(v), metadata={"description": (
+        "SPRINT-8: only epics in this sprint now (a key, public_id or `backlog`); `none` "
+        "for epics in no sprint; `active` for the active iteration's (empty when none). "
+        "An unknown sprint is 404. Strongly consistent on both backends.")})
+
+
+class SprintItemsQuery(Schema):
+    kind = fields.Str(load_default="task", validate=validate.OneOf(("task", "epic")), metadata={
+        "description": "`task` (default): the sprint's current tasks as task-list rows; "
+                       "`epic`: its current epics as epic rows."})
+    status = fields.Str(validate=validate.OneOf(STATUS_VALUES), metadata={
+        "description": "Tasks only: one status."})
+    limit = fields.Int(load_default=200, validate=validate.Range(min=1, max=1000))
+    offset = fields.Int(load_default=0, validate=validate.Range(min=0))
+
+    @validates_schema
+    def _status_is_for_tasks(self, data, **kwargs):
+        if data.get("status") and data.get("kind") == "epic":
+            raise ValidationError("status applies to kind=task only.", "status")
 
 
 def _no_control_chars(value):
@@ -874,6 +1075,97 @@ class SprintActionIn(Schema):
     for an If-Match. A non-JSON body is not parsed at all (ignored)."""
 
 
+class SprintCloseIn(Schema):
+    """SPRINT-9: the optional body of ``close`` and ``cancel``. Any other field
+    (or a JSON ``null`` body) is a 422, as for start."""
+    carry_over_to = fields.Str(validate=_sprint_ref, metadata={
+        "description": "Where unfinished tasks go: a sprint key (or public_id) or "
+                       "`backlog`. Omitted: the ONE other planned sprint of the same "
+                       "milestone, if there is exactly one; otherwise 422 "
+                       "`carry_over_target_required` when there is unfinished work. "
+                       "Ignored-equal on a resume; a different one while the recorded "
+                       "target is open is 409 `close_in_progress`."})
+
+
+class SprintCloseOut(SprintOut):
+    """SPRINT-9: the sprint after this request plus what the sweep did."""
+    carried = fields.Int(metadata={"description": "Tasks THIS request moved to the target."})
+    stayed_done = fields.Int(metadata={
+        "description": "Tasks of the sprint that are done (they stay in it)."})
+    stayed_excluded = fields.Int(metadata={
+        "description": "Tasks of the sprint that are cancelled or superseded (they stay)."})
+    complete = fields.Bool(metadata={
+        "description": "False (with HTTP 202): the sweep ran out of time; re-send the "
+                       "same request to finish."})
+
+
+class ProgressByStatusOut(Schema):
+    todo = fields.Int()
+    in_progress = fields.Int()
+    blocked = fields.Int()
+    deferred = fields.Int()
+    other = fields.Int(metadata={
+        "description": "A stored status outside the enum (DynamoDB imports only); "
+                       "usually 0. The five keys always sum to `open`."})
+
+
+class _ProgressCountsMixin(Schema):
+    """SPRINT-10 counts (H-S1 A / H-S2 A: tasks, counted)."""
+    total = fields.Int(attribute="counts.total", metadata={
+        "description": "Tasks in scope (currently in the sprint / in a sprint targeting "
+                       "the milestone)."})
+    done = fields.Int(attribute="counts.done")
+    excluded = fields.Int(attribute="counts.excluded", metadata={
+        "description": "cancelled + superseded: out of the denominator."})
+    open = fields.Int(attribute="counts.open", metadata={
+        "description": "Everything else (total - done - excluded)."})
+    by_status = fields.Nested(ProgressByStatusOut, attribute="counts.by_status", metadata={
+        "description": "`open` split by status; every key always present, summing "
+                       "to `open`."})
+    percent_done = fields.Float(attribute="counts.percent_done", allow_none=True, metadata={
+        "description": "100 * done / (total - excluded), one decimal; null when that is 0."})
+
+
+class SprintProgressRowOut(_ProgressCountsMixin):
+    sprint = fields.Str(attribute="sprint.key")
+    sprint_id = fields.Str(attribute="sprint.public_id")
+    name = fields.Str(attribute="sprint.name")
+    state = fields.Str(attribute="sprint.state")
+    start_date = fields.Date(attribute="sprint.start_date", allow_none=True)
+    end_date = fields.Date(attribute="sprint.end_date", allow_none=True)
+
+
+class MilestoneProgressOut(_ProgressCountsMixin):
+    """SPRINT-10: a milestone's progress over every sprint that targets it."""
+    milestone = fields.Str(attribute="milestone.key")
+    milestone_id = fields.Str(attribute="milestone.public_id")
+    title = fields.Str(attribute="milestone.title")
+    state = fields.Str(attribute="milestone.state", metadata={
+        "description": "The MILESTONE's state: open or closed."})
+    due_date = fields.Date(attribute="milestone.due_date", allow_none=True)
+    by_sprint = fields.List(fields.Nested(SprintProgressRowOut), metadata={
+        "description": "Every sprint targeting the milestone (any state), ordered by "
+                       "(start_date, key) as GET /sprints; zero rows included. `state` "
+                       "here is the SPRINT's state."})
+
+
+class SprintProgressOut(_ProgressCountsMixin):
+    """SPRINT-10: a sprint's own counts plus its milestone's progress."""
+    sprint = fields.Str(attribute="sprint.key")
+    sprint_id = fields.Str(attribute="sprint.public_id")
+    name = fields.Str(attribute="sprint.name")
+    state = fields.Str(attribute="sprint.state")
+    kind = fields.Str(attribute="sprint.kind")
+    start_date = fields.Date(attribute="sprint.start_date", allow_none=True)
+    end_date = fields.Date(attribute="sprint.end_date", allow_none=True)
+    milestone = fields.Str(attribute="sprint.milestone_key", allow_none=True)
+    milestone_progress = fields.Nested(MilestoneProgressOut, attribute="milestone",
+                                       allow_none=True, metadata={
+        "description": "The milestone's progress (as GET /milestones/{key}/progress); null "
+                       "for the backlog sprint (and, on DynamoDB only, if the milestone "
+                       "item is missing after a bad import)."})
+
+
 class SprintQuery(Schema):
     state = fields.Str(validate=validate.OneOf(_SP.STATES), metadata={
         "description": "`active` also matches the backlog sprint; add `kind=iteration` "
@@ -895,16 +1187,67 @@ class CommitRefOut(Schema):
     created_at = fields.DateTime(dump_only=True)
 
 
+#: ACCESS-7: who may read a note. ``internal`` (the default) is staff and
+#: agents only; ``client`` is also shown to a client who can see the task or
+#: epic. Values mirror ``app.storage.clients.NOTE_VISIBILITIES``.
+NOTE_VISIBILITY_VALUES = ["internal", "client"]
+
+
 class NoteIn(Schema):
     body = fields.Str(required=True, validate=validate.Length(max=MAX_TEXT_LEN),
                       metadata={"description": "The note text."})
-    author = fields.Str(allow_none=True, metadata={"description": "Agent slug who wrote it."})
+    author = fields.Str(allow_none=True, validate=validate.Length(max=256), metadata={
+        "description": "Who is writing it (an agent slug, or a gate's name when posting "
+                       "on its behalf). Stored as 'author_label', unverified. Under "
+                       "Cognito the stored 'author' is the verified caller instead (L8)."})
+    visibility = fields.Str(
+        load_default="internal", validate=validate.OneOf(NOTE_VISIBILITY_VALUES),
+        metadata={"description": (
+            "Who may read the note: 'internal' (default; staff and agents only) or "
+            "'client' (also shown to a client who can see the task or epic). Only a "
+            "HUMAN caller may write 'client' (403 otherwise).")})
 
 
 class NoteOut(Schema):
-    author = fields.Str(allow_none=True)
+    author = fields.Str(allow_none=True, metadata={"description": (
+        "Who wrote it. Under Cognito: the VERIFIED caller's username, whatever "
+        "the body said (on the deployed pool the username is the caller's sub, "
+        "an opaque id). With auth off or static API keys: the 'author' the "
+        "request sent, unverified, as before.")})
+    author_label = fields.Str(allow_none=True, metadata={"description": (
+        "The 'author' the request SENT, unverified: a display label, never an "
+        "identity. A read-only gate's note posted by its caller keeps the gate's "
+        "name here while 'author' names the poster. Null when none was sent.")})
     body = fields.Str()
     created_at = fields.DateTime(dump_only=True)
+    visibility = fields.Str(metadata={"description": "'internal' or 'client'."})
+
+
+class ClientNoteOut(Schema):
+    """A note as a CLIENT-role caller sees it (ACCESS-7). An explicit
+    ALLOW-LIST, deliberately NOT derived from ``NoteOut``: a field added to the
+    internal schema must never reach a client by inheritance. No ``author``
+    (staff and agent identities are never shown to clients, H8) and no
+    ``visibility`` (a client is only ever given client-visible notes: the
+    storage read filters them, this schema does not)."""
+    body = fields.Str()
+    created_at = fields.DateTime(dump_only=True)
+    from_you = fields.Method("_from_you", dump_only=True, metadata={
+        "description": "True when you wrote it through the portal (it carries your "
+                       "client's stamp and your verified identity as its author); "
+                       "false for everything else. Never who wrote it."})
+
+    @staticmethod
+    def _from_you(note) -> bool:
+        """46be3e06 (folded into PORTAL-3): the stored author is the VERIFIED
+        caller (L8: username, else sub) and a portal comment is stamped with the
+        client it was made as, so a staff note can never match: compare both."""
+        from .helpers import verified_client_scopes
+        from .storage.authorship import verified_caller
+        me = verified_caller()
+        mine = set(verified_client_scopes().values())  # this request's verified client
+        return bool(me) and getattr(note, "client_id", None) in mine \
+            and getattr(note, "author", None) == me
 
 
 class ProjectNoteOut(Schema):
@@ -913,9 +1256,18 @@ class ProjectNoteOut(Schema):
     scope = fields.Str()  # "task" | "epic"
     task = fields.Str(allow_none=True)
     epic = fields.Str(allow_none=True)
-    author = fields.Str(allow_none=True)
+    author = fields.Str(allow_none=True, metadata={"description": (
+        "Who wrote it. Under Cognito: the VERIFIED caller's username, whatever "
+        "the body said (on the deployed pool the username is the caller's sub, "
+        "an opaque id). With auth off or static API keys: the 'author' the "
+        "request sent, unverified, as before.")})
+    author_label = fields.Str(allow_none=True, metadata={"description": (
+        "The 'author' the request SENT, unverified: a display label, never an "
+        "identity. A read-only gate's note posted by its caller keeps the gate's "
+        "name here while 'author' names the poster. Null when none was sent.")})
     body = fields.Str()
     created_at = fields.DateTime(dump_only=True)
+    visibility = fields.Str(metadata={"description": "'internal' or 'client'."})
 
 
 class NoteQuery(Schema):
@@ -924,7 +1276,9 @@ class NoteQuery(Schema):
         validate=validate.OneOf(["task", "epic", "all"]),
         metadata={"description": "Which notes to include (default all)."},
     )
-    author = fields.Str(metadata={"description": "Filter to one author/agent."})
+    author = fields.Str(metadata={"description": (
+        "Filter to one author/agent: matches the verified 'author' OR the "
+        "'author_label' (so a gate's notes posted by its caller are found).")})
     task = fields.Str(metadata={"description": "Filter to one task (key or public_id)."})
     epic = fields.Str(metadata={"description": "Filter to one epic (key)."})
     since = fields.DateTime(metadata={"description": "Only notes at/after this time (ISO 8601)."})
@@ -947,17 +1301,6 @@ class AdvisoryOut(Schema):
         "description": "Informational ISO date after which enforcement is planned, or "
                        "null. Nothing flips automatically on it."})
     message = fields.Str(metadata={"description": "Human-readable prose; may change."})
-
-
-#: SPRINT-1: the ``advisories`` key documented on write-response schemas. It is
-#: filled by the app-level ``after_request`` hook (``app/advisories.py``), never
-#: by the DTO, so marshmallow never emits it itself.
-def _advisories_out():
-    return fields.List(fields.Nested(AdvisoryOut), dump_only=True, metadata={
-        "description": "Present ONLY on a successful write (POST/PUT/PATCH/DELETE) "
-                       "that has something to warn about; absent otherwise, and never "
-                       "on GET or list rows. Mirrored by the X-Spec-Advisory header "
-                       "(comma-separated codes)."})
 
 
 class TaskOut(Schema):
@@ -1011,6 +1354,12 @@ class TaskOut(Schema):
                            "for an older task that has not changed status since."})
     client_id = _client_override_out()
     effective_client_id = _effective_client_out("task ?? epic ?? project")
+    # SPRINT-5: the current sprint (one at a time, H-S3).
+    sprint = fields.Str(attribute="sprint_key", allow_none=True, dump_only=True, metadata={
+        "description": "Key of the sprint the task is in now (`backlog` for the backlog "
+                       "sprint), or null. Set it with `sprint` on create or PATCH."})
+    sprint_entered_at = fields.AwareDateTime(allow_none=True, dump_only=True, metadata={
+        "description": "When the task joined its current sprint; null without one."})
     advisories = _advisories_out()
 
     class Meta:
@@ -1037,6 +1386,44 @@ class TaskListOut(TaskOut):
         # comment on TaskOut.Meta above — while still adding the list-only
         # exclusion below.
         exclude = ("commits", "notes", "advisories")
+
+
+class ClientTaskOut(Schema):
+    """A task as a CLIENT-role caller sees it (ACCESS-7, BOARDS_DEEPDIVE §6.3).
+
+    An explicit ALLOW-LIST, deliberately NOT derived from ``TaskOut``: a field
+    added to the internal schema must never reach a client by inheritance.
+    Never: ``owner``, ``lease_expires_at``, ``commits``, ``proof_cmd``, the Jira
+    fields, ``status_note``, ``component``, ``tags``, ``priority``, ``section``,
+    ``version``, ``status_seconds``, the client fields, and no time or money.
+    Never the task's ``key`` or ``display_id`` either (project-wide key numbers
+    and prefixes can reveal hidden tasks and other clients' epics) nor
+    ``position`` (gaps hint at hidden tasks): a client names a task by
+    ``public_id``, and the list is already in board order. ``notes`` are the
+    client-visible notes only, filtered by the storage read."""
+    public_id = fields.Str(dump_only=True)
+    epic_key = fields.Str(allow_none=True, dump_only=True, metadata={
+        "description": "The task's epic, or null when it has none the client can see."})
+    title = fields.Str()
+    description = fields.Str(allow_none=True)
+    status = fields.Enum(TaskStatus, by_value=True)
+    status_entered_at = fields.AwareDateTime(allow_none=True, dump_only=True, metadata={
+        "description": "When the task entered its current status (server clock)."})
+    notes = fields.List(fields.Nested(ClientNoteOut), dump_only=True)
+    created_at = fields.DateTime(allow_none=True, dump_only=True, metadata={
+        "description": "When the task was created, or when it became your client's if "
+                       "that was later (never earlier than the hand-over); null when the "
+                       "hand-over time is not recorded."})
+    updated_at = fields.DateTime(allow_none=True, dump_only=True, metadata={
+        "description": "Never earlier than the hand-over; null when it is not recorded."})
+    completed_at = fields.DateTime(allow_none=True, dump_only=True)
+
+
+class ClientTaskListOut(ClientTaskOut):
+    """The client LIST projection: ``ClientTaskOut`` without ``notes`` (the
+    same rule as ``TaskListOut``). Derived from the CLIENT allow-list only."""
+    class Meta:
+        exclude = ("notes",)
 
 
 # --------------------------------------------------------------------------- #
@@ -1138,6 +1525,7 @@ class TaskIn(Schema):
     created_by = fields.Str(allow_none=True)
     tags = fields.List(fields.Str(), load_default=list)
     client_id = _client_override_field()
+    sprint = _sprint_ref_field()
 
 
 #: Cap on a task's ``owner``/``agent`` — the agent slug the task-identity surface
@@ -1303,6 +1691,7 @@ class TaskPatch(Schema):
         "Move the task to this epic (null = none). A move that changes the task's "
         "effective client needs billing on the project, else 403 (decision cb325a28).")})
     client_id = _client_override_field()
+    sprint = _sprint_ref_field()
     agent = _acting_agent_field()   # not a task field: popped by the route
 
 
@@ -1316,6 +1705,11 @@ class TaskQuery(Schema):
     priority = fields.Str(validate=validate.OneOf(PRIORITY_VALUES))
     tag = fields.Str()
     q = fields.Str(metadata={"description": "Free-text match on title/description."})
+    sprint = fields.Str(validate=lambda v: _sprint_filter(v), metadata={"description": (
+        "SPRINT-8: a sprint key (or public_id; `backlog` included) for the tasks in it now; "
+        "`none` for tasks in no sprint; `active` for the tasks of the project's active "
+        "iteration (an empty page when none is active). An unknown sprint is 404. ANDed "
+        "with every other filter, before limit/offset.")})
     client = fields.Str(
         validate=validate.Regexp(
             r"\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z",
@@ -1344,6 +1738,16 @@ class ClaimNextIn(Schema):
     )
     component = fields.Str(allow_none=True)
     lease_ttl = fields.Int(allow_none=True, metadata={"description": "Lease seconds; defaults to server config."})
+    # SPRINT-11 (SPRINTS_DEEPDIVE.md §5.5, H-S9): a filter exactly like ``epic``.
+    sprint = fields.Str(allow_none=True, validate=lambda v: _sprint_filter(v), metadata={
+        "description": (
+            "SPRINT-11: only claim a task in this sprint, with the vocabulary of "
+            "`GET /tasks?sprint=`: a sprint key (or public_id) or `backlog`; `active` "
+            "for the project's active (or closing) sprint; `none` for tasks in no "
+            "sprint. A filter like `epic`: nothing matching is 204, `active` with no "
+            "active sprint is 204, an unknown sprint is 404. Omitted or null: the "
+            "project's `claim_prefers_active_sprint` setting decides (off: any "
+            "task).")})
 
 
 class CompleteIn(Schema):
@@ -1823,7 +2227,10 @@ class ImportFailureOut(Schema):
     """One task that could not be imported (validation error). The rest of the
     import still succeeds — this is reported, not fatal."""
     task_key_or_line = fields.Str(metadata={
-        "description": "The offending task's key (or its title/line when keyless)."})
+        "description": (
+            "The offending task's key (or its title/line when keyless). For a JSON "
+            "import (CLIENT-6), 'project' or 'epic <KEY>' when a project or epic "
+            "field could not be applied; the rest of that row is still imported.")})
     error = fields.Str(metadata={"description": "Why the task was skipped."})
 
 
@@ -1832,7 +2239,9 @@ class ImportResultOut(Schema):
     = created + updated + unchanged + failed. HTTP 200 when ``failed`` is empty,
     207 (Multi-Status) when some tasks were skipped but others imported."""
     message = fields.Str()
-    total = fields.Int(metadata={"description": "Tasks processed (created+updated+unchanged+failed)."})
+    total = fields.Int(metadata={"description": (
+        "Tasks processed (created+updated+unchanged+failed TASK rows). A JSON "
+        "import's 'project' / 'epic <KEY>' rows in failed are not counted.")})
     created = fields.Int()
     updated = fields.Int()
     unchanged = fields.Int(metadata={
@@ -1840,6 +2249,33 @@ class ImportResultOut(Schema):
     failed = fields.List(fields.Nested(ImportFailureOut))
     epics_created = fields.Int()
     epics_updated = fields.Int()
+    # SPRINT-15 (``app/storage/sprint_port.py``).
+    milestones_created = fields.Int(metadata={
+        "description": "SPRINT-15: milestones the project did not have, created in the "
+                       "document's state. An existing milestone is never changed."})
+    sprints_created = fields.Int(metadata={
+        "description": "SPRINT-15: sprints the project did not have, created in the "
+                       "document's state. An existing sprint is never changed."})
+    sprint_unknown_to_backlog = fields.Int(metadata={
+        "description": "SPRINT-15: task and epic assignments to a sprint this project "
+                       "does not have, placed in `backlog` instead."})
+    tasks_placed_in_backlog = fields.Int(metadata={
+        "description": "SPRINT-15: open tasks that would have ended without an open "
+                       "sprint, placed in `backlog` because the project's effective "
+                       "sprint policy is not `off`."})
+    project_settings_updated = fields.List(fields.Str(), metadata={
+        "description": "SPRINT-15: the project settings (`claim_prefers_active_sprint`, "
+                       "`sprint_policy`, `sprint_enforce_after`) this import changed."})
+    plan_failed = fields.List(fields.Nested(lambda: ImportPlanFailureOut()), metadata={
+        "description": "SPRINT-15: milestones and sprints that could not be imported "
+                       "(e.g. an active sprint while the project already has one); "
+                       "their assignments land in `backlog`. Makes the response 207."})
+
+
+class ImportPlanFailureOut(Schema):
+    """SPRINT-15: one milestone or sprint an import did not create."""
+    item = fields.Str(metadata={"description": "`milestone <key>` or `sprint <key>`."})
+    error = fields.Str()
 
 
 # --------------------------------------------------------------------------- #
@@ -1851,6 +2287,14 @@ class ImportResultOut(Schema):
 # deliberately EXCLUDED — they are per-deployment runtime state, not migration
 # content, and a fresh import starts each task unowned at ``version`` 1.
 # --------------------------------------------------------------------------- #
+#: CLIENT-6: the ``client_id`` of a project, epic or task in the export document.
+_EXPORT_CLIENT_ID_DOC = (
+    "The client OVERRIDE at this level (a client public_id), or null; never the "
+    "effective client. On import: absent leaves the stored override alone, null "
+    "clears it, an id must name a client attached to the destination project "
+    "(else that row is reported in failed). Setting or clearing needs billing.")
+
+
 class ExportProjectOut(Schema):
     """Project header of the export document (identity/config, not runtime)."""
     class Meta:
@@ -1860,6 +2304,68 @@ class ExportProjectOut(Schema):
     name = fields.Str()
     description = fields.Str(allow_none=True)
     default_branch = fields.Str()
+    # SPRINT-15: the stored settings. On import, a key that is present and
+    # differs from the project's is applied (`claim_prefers_active_sprint` needs
+    # project admin; the other two admin or manager, as on PATCH); absent keys
+    # change nothing.
+    claim_prefers_active_sprint = fields.Bool(truthy={True}, falsy={False}, metadata={
+        "description": "SPRINT-15: the project's `claim_prefers_active_sprint`."})
+    sprint_policy = fields.Str(allow_none=True, validate=lambda v: _sprint_policy_value(v),
+                               metadata={"description": (
+        "SPRINT-15: the project's STORED `sprint_policy` (null = the server default). "
+        "Import accepts the same values as PATCH.")})
+    sprint_enforce_after = fields.Date(allow_none=True)
+    client_id = fields.Str(allow_none=True, metadata={"description": _EXPORT_CLIENT_ID_DOC})
+
+
+#: SPRINT-15 (security P2-2): each imported milestone/sprint is its own write.
+_IMPORT_PLAN_MAX = 1000
+
+
+class ExportMilestoneOut(Schema):
+    """SPRINT-15: one milestone. Import creates it when the key is new."""
+    class Meta:
+        unknown = EXCLUDE
+
+    public_id = fields.Str(allow_none=True, metadata={
+        "description": "Informational: an import mints its own (milestones dedup on key)."})
+    key = fields.Str(required=True, validate=validate.Length(max=64))
+    title = fields.Str(validate=validate.Length(max=MAX_TITLE_LEN))
+    description = fields.Str(allow_none=True, validate=validate.Length(max=MAX_TEXT_LEN))
+    due_date = fields.Date(allow_none=True)
+    state = fields.Str(validate=validate.OneOf(_MS.STATES))
+
+
+class ExportSprintOut(Schema):
+    """SPRINT-15: one sprint, in any state. Import creates it when the key is
+    new; the backlog row is informational (the backlog is created on use)."""
+    class Meta:
+        unknown = EXCLUDE
+
+    public_id = fields.Str(allow_none=True, metadata={
+        "description": "Informational: an import mints its own (sprints dedup on key)."})
+    key = fields.Str(required=True, validate=validate.Length(max=64))
+    name = fields.Str(validate=validate.Length(max=_SP.NAME_MAX))
+    goal = fields.Str(allow_none=True, validate=validate.Length(max=_SP.GOAL_MAX))
+    start_date = fields.Date(allow_none=True)
+    end_date = fields.Date(allow_none=True)
+    state = fields.Str(validate=validate.OneOf(_SP.STATES))
+    kind = fields.Str(validate=validate.OneOf(_SP.KINDS))
+    milestone_key = fields.Str(allow_none=True)
+    carry_over_to = fields.Str(allow_none=True)
+    closed_at = fields.DateTime(allow_none=True)
+
+
+class ExportClientOut(Schema):
+    """A client attached to the exported project (CLIENT-6). Informational on
+    import: an import never creates or attaches a client, it only references
+    clients already attached to the destination project."""
+    class Meta:
+        unknown = EXCLUDE
+
+    public_id = fields.Str()
+    name = fields.Str()
+    currency = fields.Str()
 
 
 class ExportEpicOut(Schema):
@@ -1872,6 +2378,12 @@ class ExportEpicOut(Schema):
     description = fields.Str(allow_none=True)
     section = fields.Str()
     position = fields.Float()
+    sprints = fields.List(fields.Str(validate=validate.Length(max=64)),
+                          validate=validate.Length(max=_IMPORT_PLAN_MAX), metadata={
+        "description": "SPRINT-15: the epic's current sprint keys. Import ADDS these "
+                       "memberships (never removes one); an unknown key lands in "
+                       "`backlog`."})
+    client_id = fields.Str(allow_none=True, metadata={"description": _EXPORT_CLIENT_ID_DOC})
 
 
 class ExportTaskOut(Schema):
@@ -1902,6 +2414,14 @@ class ExportTaskOut(Schema):
     created_at = fields.DateTime(allow_none=True)
     updated_at = fields.DateTime(allow_none=True)
     completed_at = fields.DateTime(allow_none=True)
+    sprint = fields.Str(allow_none=True, validate=validate.Length(max=64), metadata={
+        "description": (
+            "SPRINT-15: the task's current sprint key, or null. On import: present = "
+            "the task ends in that sprint (null = in none), absent = it keeps its "
+            "sprint; a key the project does not have lands in `backlog`. While the "
+            "project's effective sprint policy is not `off`, an open task left "
+            "without an open sprint is placed in `backlog`.")})
+    client_id = fields.Str(allow_none=True, metadata={"description": _EXPORT_CLIENT_ID_DOC})
 
 
 class ExportDocOut(Schema):
@@ -1913,16 +2433,41 @@ class ExportDocOut(Schema):
 
     format = fields.Str(metadata={"description": "Format marker, e.g. 'spec-server-full/v1'."})
     project = fields.Nested(ExportProjectOut)
+    milestones = fields.List(fields.Nested(ExportMilestoneOut),
+                             validate=validate.Length(max=_IMPORT_PLAN_MAX), metadata={
+        "description": f"SPRINT-15: every milestone of the project (at most {_IMPORT_PLAN_MAX})."})
+    sprints = fields.List(fields.Nested(ExportSprintOut),
+                          validate=validate.Length(max=_IMPORT_PLAN_MAX), metadata={
+        "description": f"SPRINT-15: every sprint of the project, any state (at most "
+                       f"{_IMPORT_PLAN_MAX})."})
     epics = fields.List(fields.Nested(ExportEpicOut))
     tasks = fields.List(fields.Nested(ExportTaskOut))
+    clients = fields.List(fields.Nested(ExportClientOut), dump_only=True, metadata={
+        "description": "The clients attached to the project (CLIENT-6). Ignored on import."})
 
 
 # --------------------------------------------------------------------------- #
 # Events (append-only log) and decisions
 # --------------------------------------------------------------------------- #
+#: PORTAL-2 (architecture P1-1): event types the server alone writes. A client
+#: approval is recorded by the portal with the verified client's sub; the
+#: generic events endpoint must not let a writer forge one.
+RESERVED_EVENT_PREFIX = "client_"
+
+
+def _not_reserved_event_type(v: str) -> None:
+    if v.strip().casefold().startswith(RESERVED_EVENT_PREFIX):
+        raise ValidationError("Event types starting with 'client_' are written by the "
+                              "server only.")
+
+
 class EventIn(Schema):
-    event_type = fields.Str(load_default="note")
-    agent = fields.Str(allow_none=True)
+    event_type = fields.Str(load_default="note", validate=_not_reserved_event_type,
+        metadata={"description": "Free text, except the reserved prefix 'client_' "
+                                 "(server-written, e.g. client_approval): 422."})
+    agent = fields.Str(allow_none=True, validate=validate.Length(max=256), metadata={
+        "description": "Who is acting (an agent slug). Stored as sent, unverified; the "
+                       "verified caller is recorded separately as 'agent_sub' (L8)."})
     task_key = fields.Str(allow_none=True)
     message = fields.Str(allow_none=True)
     payload = fields.Dict(load_default=dict)
@@ -1930,7 +2475,16 @@ class EventIn(Schema):
 
 class EventOut(Schema):
     event_type = fields.Str()
-    agent = fields.Str(allow_none=True)
+    agent = fields.Str(allow_none=True, metadata={"description": (
+        "Who acted, as the request SAID (body 'agent', a note's 'author', claim-next "
+        "'agent', ...): unverified, a display label, never an identity. Unchanged "
+        "by L8.")})
+    agent_sub = fields.Str(allow_none=True, metadata={"description": (
+        "The VERIFIED Cognito sub of the caller that caused the event (L8). Null "
+        "when there was no verified token (auth off, static API keys, CLI, or an "
+        "event from before L8), AND null unless you hold billing on the project "
+        "or it is your own sub: a claim or completion with its time is per-person "
+        "time (TIME-4/TIME-5), the rule status history follows.")})
     # Stable, cross-backend pointer to the related task (its ``public_id``), or
     # null for events with no task. Identical on both storage backends.
     task_pubid = fields.Str(allow_none=True,
@@ -1942,7 +2496,7 @@ class EventOut(Schema):
 
 class EventQuery(Schema):
     event_type = fields.Str()
-    agent = fields.Str()
+    agent = fields.Str(metadata={"description": "Filter on the asserted 'agent'."})
     task = fields.Str(metadata={"description": "Task key or public_id."})
     limit = fields.Int(load_default=200, validate=validate.Range(min=1, max=1000))
     offset = fields.Int(load_default=0, validate=validate.Range(min=0))
@@ -1988,7 +2542,9 @@ class ChangeOut(Schema):
     """One change-log entry. ``snapshot`` is the changed entity's current lean DTO
     for ``op=upsert`` and null for ``op=delete`` (a tombstone)."""
     seq = fields.Int()
-    entity_type = fields.Str()
+    entity_type = fields.Str(metadata={"description": (
+        "`task`, `epic`, `project`, and since SPRINT-15 `milestone` and `sprint` "
+        "(upserts only: neither is ever deleted). Ignore a type you do not know.")})
     entity_pubid = fields.Str()
     op = fields.Str(validate=validate.OneOf(CHANGE_OP_VALUES))
     version = fields.Int(allow_none=True)
@@ -2670,6 +3226,18 @@ class RelationOut(Schema):
     created_at = fields.DateTime(dump_only=True)
 
 
+class ClientRelationOut(Schema):
+    """One edge as a CLIENT-role caller sees it (21c38083). An explicit
+    ALLOW-LIST, deliberately NOT derived from ``RelationOut``: the other task is
+    named by its public id (``task_id``), never its key or display id, which
+    can reveal hidden tasks and other clients' epics (ACCESS-7). Only edges
+    whose other end the client can see are listed (ACCESS-6, in storage)."""
+    direction = fields.Str(metadata={"description": "'outgoing' or 'incoming'."})
+    kind = fields.Str()
+    task_id = fields.Str(metadata={"description": "Public id of the OTHER task in this edge."})
+    created_at = fields.DateTime(dump_only=True)
+
+
 class JiraConfigIn(Schema):
     base_url = fields.Str(required=True, metadata={"description": "Jira instance base URL, e.g. https://myco.atlassian.net"})
     email = fields.Str(required=True, metadata={"description": "Jira user email for API auth."})
@@ -3268,3 +3836,200 @@ class ModelPriceBatchIn(Schema):
 class ModelPriceBatchOut(Schema):
     """The rows a ``POST /projects/{slug}/model-prices`` added, in input order."""
     prices = fields.List(fields.Nested(ModelPriceOut), dump_only=True)
+
+
+# --------------------------------------------------------------------------- #
+# PORTAL-2: the client portal (``/api/v1/portal``, app/blueprints/portal.py).
+# Every response schema is a client ALLOW-LIST; the task, epic, note, relation
+# and status-history ones are the ACCESS-7 / 21c38083 / STATUSLOG-9 schemas
+# above. Input schemas keep marshmallow's default ``unknown=RAISE``.
+# --------------------------------------------------------------------------- #
+class ClientProjectOut(Schema):
+    """A project as a client sees it. An explicit ALLOW-LIST, deliberately NOT
+    derived from ``ProjectOut``: never ``public_id``, ``default_branch``, the
+    client override or the timestamps."""
+    slug = fields.Str(dump_only=True)
+    name = fields.Str(dump_only=True)
+    description = fields.Str(allow_none=True, dump_only=True)
+
+
+#: Largest ``offset`` a portal list accepts (security round 2 P3: an unbounded
+#: offset overflowed a Postgres bigint / a DynamoDB Limit).
+PORTAL_MAX_OFFSET = 100_000
+
+
+class PortalTaskQuery(Schema):
+    """The portal board's filters. ``owner``, ``priority`` and ``tag`` name
+    fields a client is never shown: sending one is a 422 (``Unknown field.``)
+    whatever its value. There is no ``client`` filter: the portal always shows
+    the caller's own client's work. Other unknown parameters are ignored."""
+    class Meta:
+        unknown = EXCLUDE
+
+    status = fields.Str(validate=validate.OneOf(STATUS_VALUES))
+    epic = fields.Str(metadata={"description": "Epic key (one the client can see; "
+                                               "any other is the missing-epic 404)."})
+    q = fields.Str(metadata={"description": "Free-text match on title/description."})
+    limit = fields.Int(load_default=200, validate=validate.Range(min=1, max=1000))
+    offset = fields.Int(load_default=0, validate=validate.Range(min=0, max=PORTAL_MAX_OFFSET))
+
+
+class PortalStatusHistoryQuery(StatusHistoryQuery):
+    """The portal's status-history query: the staff one with the portal
+    ``offset`` cap (architecture round 3 F1: one offset contract on every
+    portal list)."""
+    offset = fields.Int(load_default=0, validate=validate.Range(min=0, max=PORTAL_MAX_OFFSET))
+
+
+class PortalCommentIn(Schema):
+    """A client comment. ``body`` only: it is always client-visible and its
+    author is the verified caller, never anything the request says."""
+    body = fields.Str(required=True, validate=validate.Length(min=1, max=MAX_TEXT_LEN),
+                      metadata={"description": "The comment text."})
+
+
+#: H11: what a client may decide on a task (the storage rule's own tuple).
+from .storage.clients import APPROVAL_COMMENT_MAX as _APPROVAL_COMMENT_MAX  # noqa: E402
+from .storage.clients import APPROVAL_DECISIONS as PORTAL_APPROVAL_DECISIONS  # noqa: E402
+
+
+class PortalApprovalIn(Schema):
+    decision = fields.Str(required=True, validate=validate.OneOf(PORTAL_APPROVAL_DECISIONS),
+                          metadata={"description": "approve or request_changes."})
+    # One cap with storage (``clients.APPROVAL_COMMENT_MAX``), so the OpenAPI
+    # maxLength is the real limit (architecture N3, reliability P3-4).
+    comment = fields.Str(allow_none=True, load_default=None,
+                         validate=validate.Length(max=_APPROVAL_COMMENT_MAX), metadata={
+                             "description": "Optional reason. Kept with the approval for "
+                                            "the studio; it is not posted as a comment."})
+
+
+class PortalApprovalQuery(Schema):
+    limit = fields.Int(load_default=50, validate=validate.Range(min=1, max=200))
+    offset = fields.Int(load_default=0, validate=validate.Range(min=0, max=PORTAL_MAX_OFFSET))
+
+
+class PortalApprovalOut(Schema):
+    """One sign-off as recorded (H11: no task status changes)."""
+    id = fields.Str(dump_only=True, metadata={"description": "The sign-off's public id."})
+    task_id = fields.Str(dump_only=True, metadata={"description": "The task's public id."})
+    decision = fields.Str(dump_only=True)
+    comment = fields.Str(allow_none=True, dump_only=True)
+    created_at = fields.DateTime(dump_only=True)
+    from_you = fields.Bool(dump_only=True, metadata={
+        "description": "True when you made it; false for another user of your client. "
+                       "Never who that user is."})
+
+
+class PortalRelationOut(ClientRelationOut):
+    """A portal relation row: the client allow-list plus the other task's
+    ``title``. Only edges whose other end your client can see are listed."""
+    title = fields.Str(dump_only=True, metadata={"description": "The OTHER task's title."})
+
+
+# --------------------------------------------------------------------------- #
+# PORTAL-3: the client billing summary (H3) and the manager opt-in setter.
+# Every money/time field below is a CLIENT field shown only when a manager opted
+# that client in ON THAT PROJECT (the attachment's ``portal_settings``, task
+# 18b3aaaf): a client never holds billing, so
+# these are NOT ``money_field``s (which strip for non-billing callers); they are
+# on the tripwire allow-list in tests/test_money_isolation.py with this reason.
+# --------------------------------------------------------------------------- #
+#: PORTAL-3: the default portal billing window (reliability F2: a cheaper
+#: read on every page view than the full 366 days).
+PORTAL_BILLING_DEFAULT_DAYS = 90
+
+
+def _report_year(v) -> None:
+    from .storage.report import MAX_YEAR, MIN_YEAR
+    if not MIN_YEAR <= v.year <= MAX_YEAR:
+        raise ValidationError(f"Dates must fall in the years {MIN_YEAR} to {MAX_YEAR}.")
+
+
+class PortalBillingQuery(Schema):
+    """``from``/``to`` are UTC calendar dates in 2000-2999, ``to`` inclusive,
+    at most ``REPORT_MAX_DAYS`` apart AFTER the defaults are applied: ``to``
+    defaults to today, ``from`` to ``PORTAL_BILLING_DEFAULT_DAYS`` - 1 days
+    before ``to``. The filled-in range is put back on the loaded data
+    (``from_``/``to`` always present)."""
+    from_ = fields.Date(data_key="from", validate=_report_year,
+                        metadata={"description": "First day (UTC)."})
+    to = fields.Date(validate=_report_year, metadata={
+        "description": "Last day (UTC), inclusive. Default today."})
+
+    @post_load
+    def _fill_and_check(self, data, **_kw):
+        from datetime import datetime as _dt, timezone as _tz
+        to = data.get("to") or _dt.now(_tz.utc).date()
+        frm = data.get("from_") or (to - timedelta(days=PORTAL_BILLING_DEFAULT_DAYS - 1))
+        if to < frm:
+            raise ValidationError("to must not be before from.", "to")
+        if (to - frm).days + 1 > REPORT_MAX_DAYS:
+            raise ValidationError(f"The range may span at most {REPORT_MAX_DAYS} days.", "to")
+        return {"from_": frm, "to": to}
+
+
+class PortalBillingTotalsOut(Schema):
+    hours = fields.Float(dump_only=True, metadata={
+        "description": "Hours with two decimals: the sum of the task rows. Kept for "
+                       "compatibility; prefer hours_hundredths."})
+    hours_hundredths = fields.Int(dump_only=True, metadata={
+        "description": "The same hours as an exact integer number of hundredths of an hour "
+                       "(hours = hours_hundredths / 100); on a total or epic row, the integer "
+                       "sum of the task rows. Use this rather than re-summing or formatting "
+                       "the float."})
+    fully_priced = fields.Bool(allow_none=True, dump_only=True, metadata={
+        "description": "False when some of these hours have no rate your studio set, so "
+                       "amount_minor covers only the rest; null unless amounts are enabled."})
+    amount_minor = fields.Int(allow_none=True, dump_only=True, metadata={
+        "description": "Integer minor units of `currency` (the sum of the task rows); "
+                       "null unless amounts are enabled. Negative for a credit."})
+
+
+class PortalBillingEpicOut(PortalBillingTotalsOut):
+    epic_key = fields.Str(allow_none=True, dump_only=True, metadata={
+        "description": "The epic, or null for your tasks in no epic you can see."})
+    title = fields.Str(allow_none=True, dump_only=True)
+
+
+class PortalBillingTaskOut(PortalBillingTotalsOut):
+    public_id = fields.Str(dump_only=True)
+    title = fields.Str(dump_only=True)
+    epic_key = fields.Str(allow_none=True, dump_only=True)
+
+
+class PortalBillingOut(Schema):
+    """Your client's time (and money) on this project, as your studio chose to
+    share it. Not shared: ``hours_enabled`` false and everything else empty,
+    identical for every project. Hours are your tasks' closed, booked time since
+    each task became yours; never rates, never per-person time. Rows are rounded
+    once each (hours to hundredths, money half-even to minor units) and every
+    epic row and total is the sum of its task rows, so it always adds up (the
+    studio's own reports round totals from exact sums and may differ by a few
+    minor units)."""
+    hours_enabled = fields.Bool(dump_only=True)
+    amounts_enabled = fields.Bool(dump_only=True)
+    currency = fields.Str(allow_none=True, dump_only=True, metadata={
+        "description": "ISO 4217 code; null unless amounts are enabled."})
+    currency_exponent = fields.Int(allow_none=True, dump_only=True, metadata={
+        "description": "Digits after the decimal point of the currency's minor unit "
+                       "(2 for EUR/GBP, 0 for JPY); amount = amount_minor / 10**exponent."})
+    from_ = fields.Date(data_key="from", dump_only=True)
+    to = fields.Date(dump_only=True)
+    totals = fields.Nested(PortalBillingTotalsOut, allow_none=True, dump_only=True)
+    epics = fields.List(fields.Nested(PortalBillingEpicOut), dump_only=True)
+    tasks = fields.List(fields.Nested(PortalBillingTaskOut), dump_only=True)
+
+
+class ClientPortalSettingsIn(Schema):
+    """The manager opt-in (H3), for ONE (client, project) pair. Both default
+    false; ``show_amounts`` needs ``show_hours``."""
+    # Strict booleans (security P3): JSON true/false only, never "yes"/"1".
+    show_hours = fields.Bool(required=True, truthy={True}, falsy={False})
+    show_amounts = fields.Bool(load_default=False, truthy={True}, falsy={False})
+
+    @validates_schema
+    def _amounts_need_hours(self, data, **_kw):
+        if data.get("show_amounts") and not data.get("show_hours"):
+            raise ValidationError("show_amounts requires show_hours.", "show_amounts")
+

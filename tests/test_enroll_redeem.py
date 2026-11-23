@@ -221,10 +221,12 @@ def test_valid_token_burns_once_and_provisions(fakes):
 
     # Token burned exactly once (status flipped used).
     assert table.items[th]["status"] == "used"
-    # Cognito user created once, in spec-writers ONLY (capability tier).
+    # Cognito user created once, in spec-writers ONLY (capability tier), plus
+    # the spec-agents marker, which grants nothing (9e76b046).
     assert cog.create_calls == 1
     assert cog.setpw_calls == 1
-    assert cog.group_calls == [(expected_user, "spec-writers")]
+    assert cog.group_calls == [(expected_user, "spec-writers"),
+                               (expected_user, "spec-agents")]
     # Password on the created user matches the one returned (permanent set).
     assert cog.users[expected_user]["password"] == body["password"]
 
@@ -248,7 +250,8 @@ def test_role_is_carried_from_the_burned_token(fakes):
     assert r.get_json()["role"] == "admin"
     expected_user = _uname(app, "rolebot", slug)
     # Capability tier is STILL spec-writers only — never spec-admins.
-    assert cog.group_calls == [(expected_user, "spec-writers")]
+    assert cog.group_calls == [(expected_user, "spec-writers"),
+                               (expected_user, "spec-agents")]
     sub = cog.users[expected_user]["sub"]
     with app.app_context():
         assert app.storage.get_membership(slug, sub).role == "admin"
@@ -846,3 +849,38 @@ def test_rate_limited_discovery_carries_retry_after(fakes, monkeypatch):
     r = c.get("/api/v1/agent-enrollments")
     assert r.status_code == 429, r.get_json()
     assert r.headers.get("Retry-After") == "42"
+
+
+@pytest.mark.parametrize("code", ["ResourceNotFoundException", "TooManyRequestsException",
+                                  "ReadTimeoutError"])
+def test_redeem_succeeds_when_the_agent_marker_add_fails(fakes, caplog, code):
+    """9e76b046 rollout order: the code may ship before the spec-agents group's
+    Terraform is applied. The marker add is BEST-EFFORT on any Cognito error
+    (reliability F3: the token is already burned, and the marker grants
+    nothing): the redeem still provisions a working agent (its capability
+    group and membership); only the marker is missing, logged, and the next
+    backfill adds it."""
+    table, cog = fakes
+    real = cog.admin_add_user_to_group
+
+    def add(UserPoolId, Username, GroupName):
+        if GroupName == "spec-agents":
+            if code == "ReadTimeoutError":  # a network-level botocore error
+                from botocore.exceptions import ReadTimeoutError
+                raise ReadTimeoutError(endpoint_url="https://cognito-idp.test")
+            raise ClientError({"Error": {"Code": code}}, "AdminAddUserToGroup")
+        return real(UserPoolId=UserPoolId, Username=Username, GroupName=GroupName)
+    cog.admin_add_user_to_group = add
+    app = _app()
+    c = app.test_client()
+    slug = _mk_project(c, f"proj-{uuid.uuid4().hex[:8]}")
+    token = "tok-" + uuid.uuid4().hex
+    table.seed(token, project_slug=slug, role="writer", agent_name="early-bot")
+    with caplog.at_level("WARNING"):
+        r = c.post("/api/v1/agent-enrollments/redeem", json={"token": token})
+    assert r.status_code == 201, r.get_json()
+    user = _uname(app, "early-bot", slug)
+    assert cog.users[user]["groups"] == ["spec-writers"]
+    assert any("agent marker group" in m and code in m for m in caplog.messages)
+    with app.app_context():
+        assert app.storage.get_membership(slug, cog.users[user]["sub"]).role == "writer"
