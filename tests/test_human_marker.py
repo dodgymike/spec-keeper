@@ -356,7 +356,9 @@ def test_enrollment_never_adds_human_marker(fakes):
         table.seed(token, project_slug=slug, role="admin", agent_name="hbot")
         r = c.post("/api/v1/agent-enrollments/redeem", json={"token": token})
         assert r.status_code == 201, r.get_json()
-    assert cog.group_calls and all(gn == "spec-writers" for _, gn in cog.group_calls)
+    # spec-writers, plus the agent marker (9e76b046), which grants nothing.
+    assert cog.group_calls and all(gn in ("spec-writers", "spec-agents")
+                                   for _, gn in cog.group_calls)
     assert all("spec-humans" not in u["groups"] for u in cog.users.values())
 
 
@@ -550,6 +552,17 @@ def test_block_and_reject_strip_the_marker(fake_cognito, action):
     r = app.test_client().post(f"/api/v1/admin/users/h@x.io/{action}")
     assert r.status_code == 204
     assert fake_cognito.users["h@x.io"]["groups"] == set()
+
+
+@pytest.mark.parametrize("action", ["block", "reject"])
+def test_block_and_reject_strip_the_agent_marker(fake_cognito, action):
+    """9e76b046 (reliability F6): the agent marker goes too, so block ->
+    unblock -> re-approve corrects a wrongly marked account."""
+    _add_person(fake_cognito, "a@x.io", groups=["spec-writers", "spec-agents"])
+    app = tau._app(COGNITO_USER_POOL_ID=tau.POOL_ID)
+    r = app.test_client().post(f"/api/v1/admin/users/a@x.io/{action}")
+    assert r.status_code == 204
+    assert fake_cognito.users["a@x.io"]["groups"] == set()
 
 
 # --------------------------------------------------------------------------- #
