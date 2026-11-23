@@ -13785,3 +13785,59 @@ box. Ambient default credentials were checked against `$AWS_ACCOUNT_ID` in `.env
   timeout); `a0611675-3c0c-473b-b0f2-2d781cbc1634` (P2, O(1) epic open-work fact, blocker of SPRINT-14, prose note on
   SPRINT-14); `a6f3715b-277c-4a45-8fbc-7f39103464ae` (P3, strong existence read + accurate docs);
   `a0439494-78cd-45f4-8213-66e7a98ff93e` (P3, snapshot built without app context records `off`).
+
+## 2026-11-22 — feature-runner: 2cf2a6f2, the plugin's credential guard runs in every project (decisions-2 lane)
+
+**Task.** Human decision 2026-11-22 (spec-keeper posted the note on 2cf2a6f2): the PreToolUse credential guard runs in
+every project, not only opted-in ones. H-P9 holds for everything else. The cost limit is ~25 ms per tool call,
+measured. Exit 2 with a stderr reason on a deny, exit 0 silently otherwise. Branch
+`agent/decisions-2-guard-everywhere-2cf2a6f2`, worktree `/mnt/sdb4/claude-tmp/worktrees/dec2-guard`, base `main` @
+`02bffea`.
+
+**Change.**
+- `hooks.guard_reason` no longer calls `load_config`. It checks the pwd-derived paths first, then the
+  environment-derived ones.
+- `__main__.py` sends `hook` straight to `hooks.main`, with no CLI import. If `hooks` fails to import, it exits 0.
+- `guard.py`: `_file_shaped` (only file-shaped paths are guarded) and `_names` (right-boundary matching).
+- Plugin 0.1.0 → 0.2.0. Manifest descriptions, `hooks.json`, SKILL.md and the `config.py` docstring updated.
+
+**Measured.** All on 8 cores at load 6-20.
+- The guard's own cost is ~3 ms (0.4-0.8 ms warm, ~6 ms on first call).
+- The whole hook is ~57 ms with no bytecode cache and ~47 ms with one. Before, it was ~90 / ~80 ms. A bare
+  `python3 -I` is ~31 ms.
+- A 1 MiB tool input costs ~25-50 ms ordinarily and ~250-370 ms adversarially. That is linear and far under the 3 s
+  watchdog.
+
+**Gates.** All were spawned and all returned. Every CHANGES-REQUESTED was re-verified by the gate that raised it,
+including on the final edit.
+- reviewer: CR (stale base, 2 stale texts), then APPROVED, then APPROVED on the final edit.
+- security: APPROVED (P2 docs taken), APPROVED, APPROVED.
+- data-reviewer: APPROVED (no server or storage change).
+- reliability-reviewer: CR, CR, then APPROVED.
+  - F1: a short or degenerate `SPECKEEPER_CREDENTIALS_FILE` denied every call. Fixed.
+  - F3: a failing hooks import printed a traceback. Fixed.
+  - R1: `/h` matched inside `/home`. Fixed.
+  - R2: the hung-source test was vacuous. Fixed by test-engineer.
+  - R3: the README's hung-mount bound. Fixed.
+- performance-reviewer: APPROVED. Then CR (docs only: the 1 MiB claim). Then APPROVED.
+- test-engineer: APPROVED, APPROVED (mutation-checked, one test strengthened), APPROVED (all mutants red).
+
+**Tests.** `tests/plugin` on both backends: **2192 passed, 1 skipped**. The full suite runs on the commit (recorded in
+the completion).
+
+**Consumer surface.**
+- `plugins/spec-keeper/README.md`, the pre-existing "**Guard (`guard.py`, the `PreToolUse` hook).**" bullet. Added
+  "In **every** project, opted in or not (human decision 2026-11-22, 2cf2a6f2 …)", plus new **Cost.** and **Order.**
+  sub-bullets and the `disableAllHooks`/`enabledPlugins` limit.
+- The same README's pre-existing "**Opt-in per project.**" bullet. Added "The one exception is the `PreToolUse`
+  credential guard, which runs in every project".
+- `AGENTS_API.md`, the pre-existing "**From the Claude Code plugin**" paragraph. Added "Its `PreToolUse` credential
+  guard … runs in **every** project, opted in or not (2cf2a6f2); every other hook stays opt-in."
+- `README.md`, the pre-existing "**Claude Code plugin**" bullet. Added "except for its credential guard, which runs
+  in every project (2cf2a6f2)".
+
+**Follow-ups (to file).**
+- F2 (P3): `_near_plugin` should match the parent-dir basename only as a whole path component.
+- Perf P2: the second check should search only the environment-derived needles.
+- Perf: `-S` in the shim for `hook` invocations (−10 ms).
+- Write `content` is not scanned (pre-existing).
