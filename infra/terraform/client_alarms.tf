@@ -46,9 +46,8 @@
 #                        integrity is in question. Highest priority; email only.
 #
 # Not alarmed: `client_write_exhausted` (WARNING; a 503 the client may retry).
-# The scope_bypass/billing_denied/history_unknown emitters are on
-# agent/portal-3-billing (81e8a7b), not yet on main: until that merges, those
-# alarms watch lines nothing emits. Re-run the test-metric-filter check when it does.
+# Every emitter above is on main (b3082f4); the v3 pattern check used their
+# formats there. Re-run the test-metric-filter check whenever one changes.
 #
 # LEVELS: the root logger is set to LOG_LEVEL (default INFO; lambda.tf sets no
 # override) by app/__init__.py, which keeps the Lambda runtime's handler, so
@@ -62,8 +61,8 @@
 # =============================================================================
 
 # ---------------------------------------------------------------------------
-# Patterns: regexes ANCHORED to the start of the event, never a substring and
-# never a JSON field pattern.
+# Patterns: SPACE-DELIMITED and POSITIONAL, anchored to the start of the event.
+# Never a substring, never a JSON field pattern, and never a %regex%.
 # ---------------------------------------------------------------------------
 # SECURITY. Many WARNING/ERROR lines in this group carry caller-controlled text
 # (lease resources, project slugs, exception messages, a request path in Flask's
@@ -76,17 +75,44 @@
 # with `aws logs test-metric-filter` on 2026-11-23 (a lock_event field pattern has
 # the same hole: task 290b5215).
 #
-# So every pattern is a `%regex%` anchored at `^` to the runtime prefix and the
-# level, with the message's own first characters right after it. The phrase must
-# open the message, at the right level. CloudWatch regex rejects `"` and `(...)`
-# groups in a term, so `.` stands in for each double quote, and an alternation
-# is written as separate filters on one metric.
+# WHY NOT %regex% (v2): CloudWatch Logs allows at most 5 metric filters that use
+# regex per log group (LimitExceededException, wave 26). v2 needed 8. Space-
+# delimited patterns are not regex and use none of those 5 slots (this group's
+# only other filter, lock_alarms.tf, is a JSON pattern and uses none either).
+#
+# HOW IT ANCHORS. A space-delimited pattern splits the event on whitespace (tabs
+# included) and tests the fields BY POSITION; the brackets of `[LEVEL]` are
+# stripped. The runtime prefix is `[LEVEL]\t<timestamp>\t<request-id>\t`, so field
+# 1 is the level, 2 the timestamp, 3 the request id, and field 4 is the FIRST
+# token of the message. A caller's text never opens a message (every emitter
+# here starts with a literal), so the message's first tokens are compared at
+# position 4, at the right level: the phrase mid-line, in a traceback, or as a
+# JSON object at the end of a line sits at some later position and never matches.
+#
+# `ts="20*Z"` and `rid="*-*-*-*-*"` are load-bearing: the runtime's own uncaught-
+# exception line is `[ERROR] <Type>: <message>` (spaces, no timestamp or request
+# id), so without them `[ERROR] ValueError: x client audit Put refused` matches,
+# with `ValueError:` read as the timestamp.
+#
+# JSON lines are compact (`separators=(",", ":")`), so the whole object is field
+# 4, compared as a quoted value with `\"` for each JSON quote. `*` is allowed only
+# where it follows the event name's CLOSING quote, so `client_unscoped_reads` does
+# not match `client_unscoped_read`. `||` inside one field is the alternation (one
+# filter per metric). json.dumps escapes a quote inside a value as `\"`, so a value
+# cannot fake the `","read":"` that follows the first key.
 #
 # Verified with `aws logs test-metric-filter` (read-only, eu-west-1, 2026-11-23):
-# every genuine line matches, and none of the forgeries does. The forgeries
-# tested: the phrase in a JSON field, at INFO, in a traceback, mid-line, and as
-# an object mid-line or at the end of a WARNING/ERROR text line (the acquire_lock
-# `resource=%r` line, the Jira sync failure line, Flask's `Exception on`).
+# every genuine line matches its filter only (billing refusals ALSO count as scope
+# refusals, by design), and 28 forgeries match nothing: the v2 set (the phrase in
+# a JSON field, at INFO, in a traceback, mid-line, and as an object mid-line or at
+# the end of a WARNING/ERROR text line: the acquire_lock `resource=%r` line, the
+# Jira sync failure line, Flask's `Exception on`) plus the wrong level, near-miss
+# tokens (`clients`, `Client`, `refusedX`, `client_confinedX`), `client_event` not
+# the first key, the runtime's uncaught-exception line, and a newline plus a forged
+# prefix inside one event.
+# RESIDUAL (true of the v2 regexes too): a WHOLE event written raw to stdout with
+# a hand-built `[LEVEL] <ts> <uuid>` prefix would match. Only a print() or
+# sys.stdout write of caller text can produce one; app/ has none. Keep it so.
 # Re-run that check whenever an emitter's format changes (infra/README.md).
 # If the function ever moves to JSON log format these stop matching and must be
 # redone in the same change.
@@ -138,45 +164,47 @@ locals {
     }
   }
 
-  # Prefix shared by the JSON-line regexes: `[LEVEL]\t<ts>\t<request-id>\t{"client_event":"`
-  # with `.` for each double quote.
-  client_json_error = "%^\\[ERROR\\]\\t\\S+\\t\\S+\\t\\{.client_event.:."
+  # Space-delimited building blocks (rendered values in the trailing comments).
+  # q is one JSON double quote inside a quoted pattern value: `\"`.
+  q = "\\\""
+  # `level="ERROR", ts="20*Z", rid="*-*-*-*-*"`: fields 1-3, the runtime prefix.
+  client_prefix_error   = "level=\"ERROR\", ts=\"20*Z\", rid=\"*-*-*-*-*\""
+  client_prefix_warning = "level=\"WARNING\", ts=\"20*Z\", rid=\"*-*-*-*-*\""
+  # `event="{\"client_event\":\"<name>\"*"`: field 4 opens with that exact first
+  # key and value; `*` only after the value's closing quote.
+  client_json_event = "event=\"{${local.q}client_event${local.q}:${local.q}%s${local.q}*\""
+  # The same with `read` as the second key (scoped_reads._refuse emits
+  # client_event, read, endpoint, method in that order).
+  client_json_read = "event=\"{${local.q}client_event${local.q}:${local.q}%s${local.q},${local.q}read${local.q}:${local.q}%s${local.q}*\""
 
-  # Filter key => the metric it publishes to, and its anchored pattern. Several
-  # filters may feed one metric (CloudWatch regex has no alternation group).
-  # `.[,}]` closes a value, so a longer event name never matches a prefix.
+  # Filter key => the metric it publishes to, and its anchored pattern: ONE filter
+  # per metric, alternation as `||` within field 4. None of them is a regex.
   client_alarm_filters = {
     confined = {
       metric  = "ClientConfined"
-      pattern = "%^\\[WARNING\\]\\t\\S+\\t\\S+\\tclient_confined endpoint=%"
+      pattern = "[${local.client_prefix_warning}, event=\"client_confined\", endpoint=\"endpoint=*\", ...]"
     }
-    unscoped_read = {
-      metric  = "ClientScopeRefusals"
-      pattern = "${local.client_json_error}client_unscoped_read.[,}]%"
+    scope_refusals = {
+      metric = "ClientScopeRefusals"
+      pattern = "[${local.client_prefix_error}, ${join(" || ", [
+        for e in ["client_unscoped_read", "client_storage_denied", "client_scope_unused"] :
+        format(local.client_json_event, e)
+      ])}, ...]"
     }
-    storage_denied = {
-      metric  = "ClientScopeRefusals"
-      pattern = "${local.client_json_error}client_storage_denied.[,}]%"
+    billing_denied = {
+      metric = "ClientBillingDenied"
+      pattern = "[${local.client_prefix_error}, ${join(" || ", [
+        for e in ["client_storage_denied", "client_unscoped_read"] :
+        format(local.client_json_read, e, "client_billing_inputs")
+      ])}, ...]"
     }
-    scope_unused = {
-      metric  = "ClientScopeRefusals"
-      pattern = "${local.client_json_error}client_scope_unused.[,}]%"
-    }
-    billing_inputs = {
-      metric  = "ClientBillingDenied"
-      pattern = "${local.client_json_error}client_[a-z_]+.,.read.:.client_billing_inputs.[,}]%"
-    }
-    client_audit_refused = {
+    audit_refused = {
       metric  = "AuditPutRefused"
-      pattern = "%^\\[ERROR\\]\\t\\S+\\t\\S+\\tclient audit Put refused %"
-    }
-    rate_audit_refused = {
-      metric  = "AuditPutRefused"
-      pattern = "%^\\[ERROR\\]\\t\\S+\\t\\S+\\trate audit Put refused %"
+      pattern = "[${local.client_prefix_error}, table=\"client\" || table=\"rate\", w2=\"audit\", w3=\"Put\", w4=\"refused\", ...]"
     }
     history_unknown = {
       metric  = "ClientHistoryUnknown"
-      pattern = "%^\\[WARNING\\]\\t\\S+\\t\\S+\\t\\{.client_event.:.client_history_unknown.[,}]%"
+      pattern = "[${local.client_prefix_warning}, ${format(local.client_json_event, "client_history_unknown")}, ...]"
     }
   }
 }
@@ -230,8 +258,9 @@ resource "aws_cloudwatch_metric_alarm" "client_alarms" {
 # scope_bypass (ae2e0b02): every confinement refusal EXCEPT billing reads.
 # A billing refusal line is counted by BOTH ClientScopeRefusals (unscoped_read or
 # storage_denied) and ClientBillingDenied, so the difference is the non-billing
-# count and one event sends one email. (CloudWatch regex has no negation or
-# lookahead, so the exclusion cannot live in the pattern.) FILL makes "no data"
+# count and one event sends one email. (A space-delimited pattern cannot say
+# "read is anything but X" for a field inside the JSON token, so the exclusion
+# cannot live in the pattern.) FILL makes "no data"
 # a 0, never a missing point.
 resource "aws_cloudwatch_metric_alarm" "client_scope_bypass" {
   alarm_name = "${local.name_prefix}-client-scope-bypass"

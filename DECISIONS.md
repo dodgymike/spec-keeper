@@ -5828,3 +5828,13 @@ less, measured. A deny is exit 2 with a stderr reason; every other path exits 0 
   - The password-database paths are checked before any environment-derived path is resolved, so a hung mount cannot
     fail the trusted check open.
   - A `hooks` module that fails to import exits 0 silently.
+
+## 2026-11-23 — Client alarm filters are space-delimited positional patterns, never regex (task 242074e3)
+
+- **Decision.** Metric filters on the API log group that must resist forgery use a space-delimited, positional
+  pattern: level, `ts="20*Z"`, `rid="*-*-*-*-*"`, then the message's first token. They do not use `%regex%`.
+- **Why.** CloudWatch Logs caps regex filters at 5 per log group, and wave 26 hit it. A positional pattern anchors
+  just as hard: it gave the same `test-metric-filter` results as the anchored regexes and costs no slot. A JSON field
+  pattern stays forbidden, because it is forgeable by an object at the end of a text line.
+- **Rejected.** One alternation regex per metric would fill all 5 slots and block every later alarm on the group.
+  App-emitted EMF needs an app change and has its own raw-stdout surface.
