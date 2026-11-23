@@ -1584,7 +1584,9 @@ class AgentRun(Base):
     """One agent run's cumulative summary: one row per ``(project, run_id)``,
     REPLACED (never added to) by every applied post with a higher ``seq``.
 
-    A billing record with no TTL. It is the Postgres twin of the DynamoDB item
+    A record with no TTL; it carries no priced value (cost is computed at read
+    time), so it is deleted with its project without a billing gate (45429d8a).
+    It is the Postgres twin of the DynamoDB item
     ``PK=P#<slug>, SK=RUN#<run_id>``; the upsert is ONE
     ``INSERT ... ON CONFLICT (project_id, run_id) DO UPDATE ... WHERE`` whose SET
     list names only the replaceable fields, so the fields fixed at the first

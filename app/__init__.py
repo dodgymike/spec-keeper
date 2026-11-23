@@ -93,6 +93,8 @@ def create_app(config_object: type = Config) -> Flask:
     from .blueprints.reports import blp as reports_blp  # BILLING-5
     from .blueprints.telemetry import blp as telemetry_blp  # TELEM-2
     from .blueprints.model_prices import blp as model_prices_blp  # TELEM-3
+    from .blueprints.milestones import blp as milestones_blp  # SPRINT-4
+    from .blueprints.sprints import blp as sprints_blp  # SPRINT-4
 
     api.register_blueprint(projects_blp)
     api.register_blueprint(agents_blp)
@@ -116,6 +118,8 @@ def create_app(config_object: type = Config) -> Flask:
     api.register_blueprint(reports_blp)  # BILLING-5 reports (own-time guard; money by billing)
     api.register_blueprint(telemetry_blp)  # TELEM-2 agent-run ingestion (agents only, no money)
     api.register_blueprint(model_prices_blp)  # TELEM-3 model prices (money guard, billing only)
+    api.register_blueprint(milestones_blp)  # SPRINT-4 milestones (write role, If-Match)
+    api.register_blueprint(sprints_blp)  # SPRINT-4 sprints (write role, If-Match)
 
     _register_cli(app)
     return app
@@ -433,6 +437,7 @@ def _register_error_handlers(app: Flask) -> None:
     so API consumers see byte-identical error responses."""
     from flask import jsonify
     from werkzeug.exceptions import RequestEntityTooLarge
+    from .storage.sprints import SprintConflict
     from werkzeug.http import HTTP_STATUS_CODES
 
     def _handler(status: int):
@@ -551,6 +556,22 @@ def _register_error_handlers(app: Flask) -> None:
                        message=str(err)), 409
 
     app.register_error_handler(RunFrozen, _run_frozen)
+
+    def _sprint_conflict(err):
+        """SPRINT-4: a sprint/milestone 409 with its STRING ``code``
+        (``sprint_active_exists``, ``sprint_not_planned``, ``sprint_not_open``,
+        ``sprint_is_backlog``, ``milestone_closed``,
+        ``milestone_has_open_sprints``), as ``lock_held``. The subclass handler
+        (most specific on the MRO) keeps the discriminator the generic
+        ``Conflict`` handler would replace with 409. ``details`` are
+        server-built (``active_sprint``: a stored sprint key), never input."""
+        body = {"code": err.code, "status": HTTP_STATUS_CODES.get(409, "Conflict"),
+                "message": str(err)}
+        for k, v in (err.details or {}).items():
+            body.setdefault(k, v)
+        return jsonify(body), 409
+
+    app.register_error_handler(SprintConflict, _sprint_conflict)
 
     def _too_large(err):  # PORT-6: oversize import body -> a useful 413, not 500.
         limit = app.config.get("MAX_CONTENT_LENGTH")
@@ -715,6 +736,12 @@ def _register_cli(app: Flask) -> None:
         for one in slugs:
             try:
                 n = store.reap_agent_runs(one, cutoff=cutoff, limit=limit)
+            except NotFound:
+                # 45429d8a: deleted (or being deleted) since the list was read;
+                # its runs go with the delete, so there is nothing to sweep.
+                db.session.rollback()
+                click.echo(f"{one}: skipped (project deleted or being deleted)")
+                continue
             except Exception as exc:  # noqa: BLE001 -- report, carry on
                 db.session.rollback()
                 failed.append(one)

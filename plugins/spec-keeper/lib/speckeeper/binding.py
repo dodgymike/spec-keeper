@@ -1,0 +1,487 @@
+"""Binding a Claude Code session or subagent to a task (CCPLUGIN-8; intents from CCPLUGIN-7).
+
+The CLI is the actor and the hook is the binder (CC_PLUGIN_DEEPDIVE §4.3):
+
+1. After a successful task verb the CLI writes ``<data dir>/pending/<nonce>.json`` (0600, atomic) holding the event,
+   the task, the project, the ``agent`` slug the API call named and ``SPECKEEPER_SESSION_ID``, and prints
+   ``speckeeper-event: <nonce>`` on stdout AND stderr (stderr survives a stdout redirect). The nonce is
+   ``secrets.token_hex(16)``.
+2. The ``PostToolUse``/``PostToolUseFailure`` hook (matcher ``Bash``) finds the nonce in the tool response, claims the
+   intent EXACTLY ONCE (an atomic rename) and applies it to the session's binding store under ``fsutil.locked``.
+
+**Who gets bound (agent-bus review).** In the orchestrator pattern a spec-keeper subagent runs ``claim-next``
+naming the worker (``agent: feature-runner``) before the worker exists, so the context that ran the CLI is NOT the
+worker. The binder therefore binds by the agent the API call named:
+
+* if the claiming hook's own context has that ``agent_type`` (for the main context, which carries none, its own slug
+  is ``$SPECKEEPER_AGENT``), that context is bound;
+* otherwise the binding waits (``context: "awaiting"``, with ``agent``). A context of that agent type adopts it at
+  its FIRST sighting (its ``SubagentStart``, or its first hook if that was missed), and only when exactly ONE binding
+  for that agent type is waiting: hooks of parallel spawns fire concurrently and unordered, so with two waiting claims
+  "spawn order" could cross them. With more than one waiting, each worker binds explicitly.
+* ``speckeeper bind <task>`` in a context binds it explicitly and takes over any waiting or adopted binding of that
+  task elsewhere, so a worker's first step ``speckeeper bind <task>`` is always right.
+
+**Which run a context's usage goes to** (``run_for``): its own binding; with none, a CHILD run of its parent
+context's single binding (``parent_run_id`` set; the parent is recorded at first sighting, ``main`` unless known);
+bound, or with a parent bound, to more than one task: an UNATTRIBUTED run (``task: None``), never a guess.
+
+A claiming hook whose context does not match the named agent therefore never binds itself (context check).
+``completed`` and ``released`` close EVERY open or waiting binding of the task in the session, and never open one.
+``blocked``, ``unblocked`` and ``note`` keep the binding. An intent nobody claimed (output discarded, a background
+Bash, a captured script) is swept at ``Stop``/``SessionEnd`` after ``ORPHAN_AFTER_SECONDS`` into a session-level
+binding with ``source: "orphaned"``, counted in reports.
+
+``run_id = uuid5(NS_SPECKEEPER, "<session>|<context>|<task>|<nth binding of the task in the context>")`` is
+deterministic, so a re-fired hook reproduces it. Nothing here touches the network or prints.
+
+**Bindings are attribution hints, never authorization** (security gate). The model runs as the same user and can
+write ``pending/`` and ``bindings/`` itself, so nothing here may ever be sent to the server as an ownership or lease
+claim, or used to decide what an agent is allowed to do. The session always comes from the hook payload; an intent's
+own fields only label.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import secrets
+import time
+import uuid
+
+NS_SPECKEEPER = uuid.UUID("6f3c2a4e-5b1d-4c8e-9a7f-2d0e1b3c4a5f")
+#: Anchored to a whole line: a server-controlled field printed on the JSON line (a task title) cannot plant a decoy
+#: (json.dumps escapes newlines, so it can never start a line of its own; security gate, CCPLUGIN-7).
+NONCE_RX = re.compile(r"^speckeeper-event: ([0-9a-f]{32})$", re.MULTILINE)
+_NONCE = re.compile(r"[0-9a-f]{32}", re.ASCII)
+_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", re.ASCII)
+_AGENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@-]{0,199}", re.ASCII)
+OPENING = {"started", "bound"}
+CLOSING = {"completed", "released"}
+KEEPING = {"blocked", "unblocked", "note"}
+EVENTS = OPENING | CLOSING | KEEPING
+MAIN, AWAITING, SESSION = "main", "awaiting", "session"
+ORPHAN_AFTER_SECONDS = 60.0     # at SessionEnd
+STOP_ORPHAN_AFTER_SECONDS = 600.0  # at Stop: subagents may still be running a long script whose output is pending
+MAX_PENDING_BYTES = 64 * 1024
+MAX_STORE_BYTES = 4 * 1024 * 1024
+MAX_BINDINGS = 2000
+MAX_EVENTS_PER_BINDING = 200
+
+
+def new_nonce() -> str:
+    return secrets.token_hex(16)
+
+
+def run_id(session: str, context: str, task: str, nth: int) -> str:
+    return str(uuid.uuid5(NS_SPECKEEPER, f"{session}|{context}|{task}|{nth}"))
+
+
+def is_id(v) -> bool:
+    return isinstance(v, str) and bool(_ID.fullmatch(v))
+
+
+def is_agent(v) -> bool:
+    return isinstance(v, str) and bool(_AGENT.fullmatch(v))
+
+
+def context_of(payload: dict) -> str:
+    """The hook's agent context: its ``agent_id`` (subagent hooks carry it), else ``main``."""
+    aid = payload.get("agent_id")
+    return aid if isinstance(aid, str) and _ID.fullmatch(aid) else MAIN
+
+
+def agent_type_of(payload: dict) -> str | None:
+    t = payload.get("agent_type")
+    return t if isinstance(t, str) and _AGENT.fullmatch(t) else None
+
+
+def find_nonces(payload: dict) -> list[str]:
+    """Nonces in a PostToolUse response's stdout/stderr, or in a PostToolUseFailure's error string."""
+    texts = []
+    tr = payload.get("tool_response")
+    if isinstance(tr, dict):
+        texts += [tr.get(k) for k in ("stdout", "stderr") if isinstance(tr.get(k), str)]
+    if isinstance(payload.get("error"), str):
+        texts.append(payload["error"])
+    out: list[str] = []
+    for t in texts:
+        for n in NONCE_RX.findall(t[-65536:]):
+            if n not in out:
+                out.append(n)
+    return out[:16]
+
+
+# ----------------------------------------------------------------------------------- pending intents
+def write_intent(data_dir: str, event: str, task: str, project: str, extra: dict | None = None) -> str:
+    """Called by the CLI after a successful task verb. Returns the nonce to print."""
+    from speckeeper.fsutil import atomic_write
+    if event not in EVENTS or not _ID.fullmatch(task) or not _ID.fullmatch(project):
+        raise ValueError("bad intent")
+    nonce = new_nonce()
+    d = os.path.join(data_dir, "pending")
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    rec = {"event": event, "task": task, "project": project, "at": time.time(), **(extra or {})}
+    sid = os.environ.get("SPECKEEPER_SESSION_ID")  # exported to Bash by the SessionStart hook
+    if sid and _ID.fullmatch(sid):
+        rec["session"] = sid
+    atomic_write(os.path.join(d, nonce + ".json"), json.dumps(rec).encode())
+    return nonce
+
+
+def _read_json(path: str, cap: int):
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        return None
+    try:
+        import stat as _stat
+        st = os.fstat(fd)
+        if not _stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_size > cap:
+            return None
+        raw = os.read(fd, cap + 1)
+        return json.loads(raw.decode("utf-8")) if len(raw) <= cap else None
+    except (OSError, ValueError, UnicodeDecodeError, RecursionError):
+        return None
+    finally:
+        os.close(fd)
+
+
+def _valid_intent(rec) -> bool:
+    return (isinstance(rec, dict) and rec.get("event") in EVENTS and isinstance(rec.get("task"), str)
+            and bool(_ID.fullmatch(rec["task"])) and (rec.get("session") is None or (
+                isinstance(rec["session"], str) and bool(_ID.fullmatch(rec["session"]))))
+            and (rec.get("agent") is None or (isinstance(rec["agent"], str) and bool(_AGENT.fullmatch(rec["agent"]))))
+            and isinstance(rec.get("at", 0), (int, float)) and not isinstance(rec.get("at", 0), bool))
+
+
+def claim_intent(data_dir: str, nonce: str, session: str | None = None) -> dict | None:
+    """Claim a pending intent exactly once: an atomic rename into ``claimed/``, so of two racing hooks one wins and
+    the other gets None. A malformed record is consumed and ignored. With ``session``, an intent written in ANOTHER
+    session is left pending, untouched (a session that merely saw its nonce, e.g. by reading a shared log, must never
+    consume it; security gate). The pending file is write-once, so peeking first has no meaningful race."""
+    if not isinstance(nonce, str) or not _NONCE.fullmatch(nonce):
+        return None
+    src = os.path.join(data_dir, "pending", nonce + ".json")
+    if session is not None:
+        peek = _read_json(src, MAX_PENDING_BYTES)
+        if isinstance(peek, dict) and peek.get("session") not in (None, session):
+            return None
+    dst_dir = os.path.join(data_dir, "claimed")
+    try:
+        os.makedirs(dst_dir, mode=0o700, exist_ok=True)
+        dst = os.path.join(dst_dir, "%s.%d.json" % (nonce, os.getpid()))
+        os.rename(src, dst)
+    except OSError:
+        return None
+    try:
+        os.utime(dst)  # rename keeps the WRITE time: from now on the age means "time since claimed" (reliability gate)
+    except OSError:
+        pass
+    rec = _read_json(dst, MAX_PENDING_BYTES)
+    if not _valid_intent(rec):
+        done_intent(dst)
+        return None
+    rec["_claimed"] = dst  # delete it with done_intent() only AFTER the binding is saved (reliability gate)
+    return rec
+
+
+def done_intent(path) -> None:
+    """Remove a claimed intent once it has been applied (or found malformed)."""
+    if isinstance(path, str):
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def recover_claimed(data_dir: str, store: "Bindings", older_than: float = 10.0, now: float | None = None) -> int:
+    """A hook killed between claiming an intent and saving its binding leaves it in ``claimed/``: re-claim this
+    session's leftovers older than ``older_than`` (a rename to our own pid keeps the claim exclusive) and apply them
+    to the session context; re-applying is idempotent. Others' leftovers older than a day are deleted."""
+    now = time.time() if now is None else now
+    d = os.path.join(data_dir, "claimed")
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return 0
+    n = 0
+    for name in names:
+        parts = name.split(".")
+        if len(parts) != 3 or parts[2] != "json" or not _NONCE.fullmatch(parts[0]):
+            continue
+        path = os.path.join(d, name)
+        try:
+            age = now - os.lstat(path).st_mtime
+        except OSError:
+            continue
+        if age < older_than:
+            continue
+        rec = _read_json(path, MAX_PENDING_BYTES)
+        if not _valid_intent(rec) or rec.get("session") != store.session:
+            if age > 86400:
+                done_intent(path)
+            continue
+        mine = os.path.join(d, "%s.%d.json" % (parts[0], os.getpid()))
+        try:
+            os.rename(path, mine)
+            os.utime(mine)  # fresh mtime: a concurrent recoverer never takes it again while we apply it
+        except OSError:
+            continue
+        store.apply(SESSION, dict(rec, agent=None), at=now, source="recovered")
+        done_intent(mine)
+        n += 1
+    return n
+
+
+# --------------------------------------------------------------------------------- the binding store
+def _valid_binding(b) -> bool:
+    num = (int, float)
+    return (isinstance(b, dict) and isinstance(b.get("task"), str) and isinstance(b.get("context"), str)
+            and isinstance(b.get("nth"), int) and isinstance(b.get("events"), list)
+            and isinstance(b.get("bound_at"), num) and (b.get("unbound_at") is None or isinstance(b["unbound_at"], num))
+            and (b.get("agent") is None or isinstance(b["agent"], str)) and isinstance(b.get("source"), str)
+            and "unbound_at" in b and (b.get("run_id") is None or isinstance(b.get("run_id"), str)) and "run_id" in b
+            and all(isinstance(e, dict) for e in b["events"]))
+
+class Bindings:
+    """``{"bindings": [{context, agent, task, nth, run_id, bound_at, unbound_at, source, events: [...]}]}`` per
+    session, in ``<data dir>/bindings/<session>.json``, read-modified-written under ``fsutil.locked``."""
+
+    def __init__(self, data_dir: str, session: str):
+        if not isinstance(session, str) or not _ID.fullmatch(session):
+            raise ValueError("bad session id")
+        self.dir = os.path.join(data_dir, "bindings")
+        os.makedirs(self.dir, mode=0o700, exist_ok=True)
+        self.path = os.path.join(self.dir, session + ".json")
+        self.session = session
+
+    def _load(self, may_reset: bool = False) -> dict:
+        if not os.path.lexists(self.path):
+            return {"bindings": [], "seen": {}, "nth": {}}
+        d = _read_json(self.path, MAX_STORE_BYTES)
+        if isinstance(d, dict) and isinstance(d.get("bindings"), list) and all(_valid_binding(b) for b in d["bindings"]):
+            seen, nth = d.get("seen", {}), d.get("nth", {})
+            if isinstance(seen, dict) and all(isinstance(k, str) and isinstance(v, dict) for k, v in seen.items()) \
+                    and isinstance(nth, dict) and all(isinstance(v, int) for v in nth.values()):
+                d["seen"], d["nth"] = seen, nth
+                return d
+        # unreadable, oversize or corrupt: keep the evidence aside (never silently overwrite it) and log it, then
+        # restart empty rather than make every hook raise (reliability gate). Only a caller holding the lock may do
+        # that: a lock-free reader that merely hit EMFILE must never move a valid store aside (security gate).
+        if not may_reset:
+            return {"bindings": [], "seen": {}, "nth": {}}
+        try:
+            os.replace(self.path, "%s.corrupt-%d" % (self.path, int(time.time())))
+        except OSError:
+            pass
+        try:
+            from speckeeper.hooks import log
+            log("binder", "store-reset")
+        except Exception:  # noqa: BLE001
+            pass
+        return {"bindings": [], "seen": {}, "nth": {}}
+
+    def _save(self, d: dict) -> None:
+        from speckeeper.fsutil import atomic_write
+        open_ = [b for b in d["bindings"] if b["unbound_at"] is None]
+        closed = [b for b in d["bindings"] if b["unbound_at"] is not None]
+        # trim CLOSED bindings first, and every binding's event list, so the store stays under MAX_STORE_BYTES and
+        # an open binding is never dropped to make room (security and reliability gates)
+        keep_closed = max(0, MAX_BINDINGS - len(open_))
+        keep = set(map(id, open_ + (closed[-keep_closed:] if keep_closed else [])))
+        d["bindings"] = [b for b in d["bindings"] if id(b) in keep]
+        for b in d["bindings"]:
+            b["events"] = b["events"][-MAX_EVENTS_PER_BINDING:]
+        raw = json.dumps(d, separators=(",", ":")).encode()
+        while len(raw) > MAX_STORE_BYTES * 3 // 4:  # stay well under the read cap: drop the oldest CLOSED bindings
+            closed = [b for b in d["bindings"] if b["unbound_at"] is not None]
+            if not closed:
+                break
+            d["bindings"].remove(closed[0])
+            raw = json.dumps(d, separators=(",", ":")).encode()
+        atomic_write(self.path, raw)
+
+    def _open_binding(self, bs: list, context: str, task: str, at: float, source: str, agent: str | None,
+                      d: dict | None = None) -> dict:
+        # nth comes from a counter that trimming never touches, so a run id is never reused (reliability gate)
+        counts = d.setdefault("nth", {}) if d is not None else {}
+        key = f"{context}|{task}"
+        nth = max(counts.get(key, 0), sum(1 for b in bs if b["context"] == context and b["task"] == task)) + 1
+        counts[key] = nth
+        b = {"context": context, "agent": agent, "task": task, "nth": nth,
+             "run_id": run_id(self.session, context, task, nth) if context != AWAITING else None,
+             "bound_at": at, "unbound_at": None, "source": source, "events": []}
+        bs.append(b)
+        return b
+
+    def apply(self, context: str, rec: dict, at: float | None = None, source: str = "cli",
+              context_agent: str | None = None) -> list[dict]:
+        """Apply one claimed intent, under the session lock. ``context`` is the claiming hook's context and
+        ``context_agent`` its ``agent_type``. Returns the bindings it touched."""
+        from speckeeper.fsutil import locked
+        at = time.time() if at is None else float(at)
+        event, task, agent = rec.get("event"), rec.get("task"), rec.get("agent")
+        if event not in EVENTS or not isinstance(task, str) or not _ID.fullmatch(task):
+            return []
+        with locked(self.path):
+            d = self._load(may_reset=True)
+            bs = d["bindings"]
+            touched: list[dict] = []
+            if event in CLOSING:
+                for b in bs:  # EVERY open or waiting binding of the task in the session, any context
+                    if b["task"] == task and b["unbound_at"] is None:
+                        b["events"].append({"event": event, "at": at})
+                        b["unbound_at"] = at
+                        touched.append(b)
+            elif event in OPENING:
+                explicit = event == "bound"
+                # A context binds itself only if it is the agent the API call named (for main, the hook passes
+                # $SPECKEEPER_AGENT as its agent): a claim made on someone else's behalf waits for them.
+                mine = explicit or agent is None or agent == context_agent
+                target = context if mine else AWAITING
+                if explicit:  # an explicit bind takes over a waiting OR adopted binding of this task elsewhere
+                    for b in bs:
+                        if b["task"] == task and b["unbound_at"] is None and b["context"] != context and (
+                                b["context"] == AWAITING or b["source"] == "adopted"):
+                            b["unbound_at"] = at
+                            b["events"].append({"event": "taken-over-explicitly", "at": at, "by": context})
+                open_ = [b for b in bs if b["context"] == target and b["task"] == task and b["unbound_at"] is None
+                         and (target != AWAITING or b.get("agent") == agent)]
+                if not open_:
+                    open_ = [self._open_binding(bs, target, task, at, "explicit" if explicit else source,
+                                                agent if target == AWAITING else (agent or context_agent), d)]
+                for b in open_:
+                    b["events"].append({"event": event, "at": at})
+                    touched.append(b)
+            else:
+                for b in [b for b in bs if b["task"] == task and b["unbound_at"] is None]:
+                    b["events"].append({"event": event, "at": at})
+                    touched.append(b)
+            self._save(d)
+            return touched
+
+    def adopt(self, context: str, agent_type: str | None, at: float | None = None,
+              parent: str = MAIN) -> list[dict]:
+        """``context`` is seen. At its FIRST sighting only, a context of ``agent_type`` with no binding of its own
+        (open or closed) adopts the waiting binding for that agent, if exactly ONE is waiting and it was made
+        before this sighting. Later sightings never adopt (a worker that finished its task must not take a claim
+        meant for one not yet spawned). Records the context's parent. Returns the binding(s) created."""
+        from speckeeper.fsutil import locked
+        if context in (MAIN, AWAITING, SESSION):
+            return []
+        at = time.time() if at is None else float(at)
+        if context in self._load().get("seen", {}):  # lock-free fast path: atomic_write means a whole old or new file
+            return []
+        with locked(self.path):
+            d = self._load(may_reset=True)
+            bs, seen = d["bindings"], d.setdefault("seen", {})
+            if context in seen:
+                return []
+            seen[context] = {"at": at, "parent": parent, "agent": agent_type}
+            waiting = [b for b in bs if b["context"] == AWAITING and b["unbound_at"] is None
+                       and b.get("agent") == agent_type and b["bound_at"] <= at]
+            if agent_type is None or any(b["context"] == context for b in bs) or len(waiting) != 1:
+                self._save(d)  # ambiguous (two waiting claims for parallel workers): each binds explicitly
+                return []
+            w = waiting[0]
+            w["unbound_at"] = at
+            w["events"].append({"event": "adopted", "at": at, "by": context})
+            b = self._open_binding(bs, context, w["task"], w["bound_at"], "adopted", agent_type, d)
+            b["events"].append({"event": "started", "at": w["bound_at"]})
+            self._save(d)
+            return [b]
+
+    def run_for(self, context: str) -> dict | None:
+        """The run this context's usage belongs to: ``{run_id, task, parent_run_id, attribution}`` with attribution
+        ``own`` (its single open binding), ``child`` (no binding of its own: its parent's single open binding, with
+        ``parent_run_id``), or ``unattributed`` (itself or that parent bound to several tasks: ``task`` None, never a
+        guess). None when nothing applies."""
+        d = self._load()
+        def open_of(ctx):
+            return [b for b in d["bindings"] if b["context"] == ctx and b["unbound_at"] is None]
+        mine = open_of(context)
+        if len(mine) == 1:
+            return {"run_id": mine[0]["run_id"], "task": mine[0]["task"], "parent_run_id": None, "attribution": "own"}
+        if len(mine) > 1:
+            return {"run_id": str(uuid.uuid5(NS_SPECKEEPER, f"{self.session}|{context}|unattributed")), "task": None,
+                    "parent_run_id": None, "attribution": "unattributed"}
+        if context == MAIN:
+            return None
+        parent = d.get("seen", {}).get(context, {}).get("parent", MAIN)
+        theirs = open_of(parent) if isinstance(parent, str) else []
+        if len(theirs) == 1:
+            t = theirs[0]
+            return {"run_id": str(uuid.uuid5(NS_SPECKEEPER, f"{self.session}|{context}|{t['task']}|child")),
+                    "task": t["task"], "parent_run_id": t["run_id"], "attribution": "child"}
+        if len(theirs) > 1:
+            return {"run_id": str(uuid.uuid5(NS_SPECKEEPER, f"{self.session}|{context}|unattributed")), "task": None,
+                    "parent_run_id": None, "attribution": "unattributed"}
+        return None
+
+    def close_unadopted(self, at: float | None = None) -> int:
+        """At SessionEnd: waiting bindings no worker adopted are closed as ``unadopted`` (counted in reports)."""
+        from speckeeper.fsutil import locked
+        at = time.time() if at is None else float(at)
+        with locked(self.path):
+            d = self._load(may_reset=True)
+            n = 0
+            for b in d["bindings"]:
+                if b["context"] == AWAITING and b["unbound_at"] is None:
+                    b["unbound_at"] = at
+                    b["source"] = "unadopted"
+                    b["events"].append({"event": "unadopted", "at": at})
+                    n += 1
+            if n:
+                self._save(d)
+            return n
+
+    def counts(self) -> dict:
+        """The durable ``"<context>|<task>" -> bindings opened`` counter (never trimmed)."""
+        return dict(self._load().get("nth", {}))
+
+    def open_for(self, context: str) -> list[dict]:
+        return [b for b in self._load()["bindings"] if b["context"] == context and b["unbound_at"] is None]
+
+    def all(self) -> list[dict]:
+        return self._load()["bindings"]
+
+
+def sweep_orphans(data_dir: str, store: Bindings, older_than: float = ORPHAN_AFTER_SECONDS,
+                  now: float | None = None, budget_seconds: float = 0.5) -> int:
+    """This session's unclaimed intents older than ``older_than`` become session-level bindings marked
+    ``orphaned`` (counted in reports). Another live session's intents are never swept."""
+    now = time.time() if now is None else now
+    d = os.path.join(data_dir, "pending")
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return 0
+    n = 0
+    budget_end = time.monotonic() + budget_seconds  # the whole directory, bounded by time rather than a name cap
+    for name in names:
+        if time.monotonic() > budget_end:
+            break
+        if not (name.endswith(".json") and _NONCE.fullmatch(name[:-5])):
+            continue
+        path = os.path.join(d, name)
+        try:
+            age = now - os.lstat(path).st_mtime
+        except OSError:
+            continue
+        if age < older_than:
+            continue
+        peek = _read_json(path, MAX_PENDING_BYTES)
+        # only THIS session's intents: one with no session (a CLI run outside Claude Code) is never swept here, or
+        # every session's Stop would race to orphan it (security gate); another session's, or a session-less one,
+        # is garbage-collected after a day so the directory cannot grow without bound
+        if not isinstance(peek, dict) or peek.get("session") != store.session:
+            if age > 86400:
+                done_intent(path)
+            continue
+        rec = claim_intent(data_dir, name[:-5], store.session)
+        if rec:
+            store.apply(SESSION, dict(rec, agent=None), at=now, source="orphaned")
+            done_intent(rec.get("_claimed"))
+            n += 1
+    return n

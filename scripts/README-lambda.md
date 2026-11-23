@@ -15,6 +15,9 @@ terraform wiring lives in `infra/terraform/lambda.tf` (function
 - **`build_lambda.sh`** — produces `build/lambda.zip` with aarch64/py3.12 wheels
   (`--platform manylinux2014_aarch64 --only-binary=:all:`) plus the app source at
   the archive root. `build/` is gitignored.
+  It also ships ONE file from the Claude Code plugin: the shared telemetry redaction rule set,
+  `plugins/spec-keeper/lib/speckeeper/redact.py` (CCPLUGIN-4). It goes in at that same relative path, because
+  `app/telemetry_redact.py` loads it by that path. The build fails if the file is missing from the zip.
 - **`../requirements.lock`** — INFRA-7: the hash-pinned, full transitive-dependency
   closure of `requirements.txt`, generated with `pip-compile --generate-hashes`.
   This is the **source of truth for what actually gets built into the zip**;

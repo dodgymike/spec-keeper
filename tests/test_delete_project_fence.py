@@ -21,6 +21,9 @@ retry of the latter (``_GUARD_CONFLICT_ATTEMPTS``) is tested by injection.
 """
 from __future__ import annotations
 
+import uuid
+from datetime import datetime, timedelta, timezone
+
 import pytest
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
@@ -64,7 +67,28 @@ def _seed(app, client) -> dict:
     with app.app_context():
         cid = app.storage.create_client({"name": "Acme", "currency": "EUR"}).public_id
         app.storage.attach_client(SLUG, cid)
-    return {"task": task, "client": cid}
+    # 45429d8a: an open run and a closed one (the open one carries the DynamoDB
+    # GSI2 open-run marker), so every kind of run write can race the delete.
+    runs = {}
+    for name, extra in (("open", {"status": "running"}),
+                        ("closed", {"status": "completed", "ended_at": _iso(0)})):
+        body = _run_body(task=task, **extra)
+        r = client.post(f"{PROJ}/agent-runs", json=body)
+        assert r.status_code == 201, r.get_json()
+        runs[name] = body
+    return {"task": task, "client": cid, "runs": runs}
+
+
+def _iso(minutes_ago: int) -> str:
+    return (datetime.now(timezone.utc) - timedelta(minutes=minutes_ago)).isoformat()
+
+
+def _run_body(task=None, **kw) -> dict:
+    body = {"contract": "agent-run/1", "run_id": str(uuid.uuid4()), "seq": 10,
+            "status": "running", "started_at": _iso(30), "task_id": task,
+            "usage": {"claude-opus-5-5|normal|standard|base": {"input": 1, "output": 1}}}
+    body.update(kw)
+    return body
 
 
 def _late_writes(client, seeded) -> dict:
@@ -92,11 +116,25 @@ def _late_writes(client, seeded) -> dict:
                                   "key": None, "title": "imported", "status": "todo",
                                   "section": "backlog", "position": 1.0, "tags": []}]}),
         ("agent", "post", f"{PROJ}/agents", {"slug": "late-agent"}),
+        # 45429d8a: every kind of agent-run write. The open post is the plain
+        # (unguarded) UpdateItem on DynamoDB; the rest are guarded transactions.
+        ("agent run create", "post", f"{PROJ}/agent-runs", _run_body(task=task)),
+        ("agent run open post", "post", f"{PROJ}/agent-runs",
+         dict(seeded["runs"]["open"], seq=11)),
+        ("agent run terminal post", "post", f"{PROJ}/agent-runs",
+         dict(seeded["runs"]["open"], seq=12, status="completed", ended_at=_iso(0))),
+        ("agent run post on a closed run", "post", f"{PROJ}/agent-runs",
+         dict(seeded["runs"]["closed"], seq=11)),
     ]
     out = {}
     for label, method, path, body in writes:
         r = getattr(client, method)(path, json=body)
         out[label] = (r.status_code, (r.get_json(silent=True) or {}).get("message"))
+    # 45429d8a: a batch is refused whole (its project check runs before any
+    # run), never a 200 envelope of per-run results.
+    r = client.post(f"{PROJ}/agent-runs/batch", json={"runs": [
+        _run_body(task=task), dict(seeded["runs"]["open"], seq=13)]})
+    out["agent run batch"] = (r.status_code, (r.get_json(silent=True) or {}).get("message"))
     return out
 
 
@@ -213,6 +251,10 @@ def test_dynamo_part_deleted_project_reads_but_takes_no_writes(app, client, monk
         assert dyn._DELETING_ATTR in _raw(app)[K.project_sk()]
     statuses = _late_writes(client, seeded)
     assert all(code == 404 for code, _ in statuses.values()), statuses
+    # 45429d8a: the agent-run reaper writes nothing in a marked project either.
+    with app.app_context():
+        with pytest.raises(NotFound):
+            app.storage.reap_agent_runs(SLUG, cutoff=datetime.now(timezone.utc))
     assert client.post("/api/v1/projects",
                        json={"slug": SLUG, "name": "Thief"}).status_code == 409
     for _ in range(100):

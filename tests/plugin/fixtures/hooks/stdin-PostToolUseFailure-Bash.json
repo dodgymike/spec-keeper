@@ -1,0 +1,20 @@
+{
+  "cwd": "/fixture/project",
+  "duration_ms": 95,
+  "effort": {
+    "level": "medium"
+  },
+  "error": "Exit code 3\nSPKERR",
+  "hook_event_name": "PostToolUseFailure",
+  "is_interrupt": false,
+  "permission_mode": "default",
+  "prompt_id": "00000000-0000-4000-8000-0000000000b1",
+  "session_id": "00000000-0000-4000-8000-00000000a001",
+  "tool_input": {
+    "command": "<synthetic command>",
+    "description": "<synthetic>"
+  },
+  "tool_name": "Bash",
+  "tool_use_id": "toolu_fixture_0006",
+  "transcript_path": "/fixture/.claude/projects/-fixture-project/00000000-0000-4000-8000-00000000a001.jsonl"
+}

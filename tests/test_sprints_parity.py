@@ -525,3 +525,47 @@ def test_migration_upgrade_downgrade_and_matches_models(app, monkeypatch):
         with admin.connect() as c:
             c.execute(sa.text(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)'))
         admin.dispose()
+
+
+# --------------------------------------------------------------------------- #
+# SPRINT-4 reliability F4: the one-active guard itself, deterministically. The
+# racing tests above can pass against a check-then-write mutant (a race may not
+# interleave); these fail outright if the backstop is removed.
+# --------------------------------------------------------------------------- #
+def test_postgres_unique_index_refuses_a_second_active_iteration(app, project):
+    if app._backend != "postgres":
+        pytest.skip("Postgres partial unique index")
+    from sqlalchemy.exc import IntegrityError
+
+    from app.extensions import db
+    from app.models import Sprint
+    _ms(app)
+    _sp(app)
+    _sp(app, "S2")
+    _call(app, "start_sprint", SLUG, "S1")
+    with app.app_context():
+        row = db.session.query(Sprint).filter_by(key="S2").one()
+        row.state = SP.ACTIVE  # bypass the adapter: only the index may refuse this
+        with pytest.raises(IntegrityError) as ei:
+            db.session.commit()
+        db.session.rollback()
+    assert "uq_sprints_one_active" in str(ei.value)
+
+
+def test_dynamo_active_guard_item_holds_the_slot(app, project):
+    if app._backend != "dynamodb":
+        pytest.skip("DynamoDB item shape")
+    _ms(app)
+    _sp(app)
+    _sp(app, "S2")
+    _call(app, "start_sprint", SLUG, "S1")
+    item = app._dynamo_table.get_item(
+        Key={"PK": K.pk(SLUG), "SK": K.sprint_active_sk()}, ConsistentRead=True).get("Item")
+    assert item is not None and item["sprint_key"] == "S1"
+    # The guard item is what refuses (no racer at all): re-point it and the
+    # refusal names the guard's sprint, not whatever a scan would find (S1).
+    app._dynamo_table.put_item(Item={**item, "sprint_key": "GHOST"})
+    with pytest.raises(Conflict) as ei:
+        _call(app, "start_sprint", SLUG, "S2")
+    assert _code(ei) == "sprint_active_exists"
+    assert ei.value.details["active_sprint"] == "GHOST"

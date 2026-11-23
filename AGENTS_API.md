@@ -631,6 +631,24 @@ headers = {"Authorization": f"Bearer {get_token()}"}
 `authorized_request` retries once on a 401 after re-authenticating, which is exactly the
 token-expiry case.
 
+**From the Claude Code plugin** (`plugins/spec-keeper`, CCPLUGIN-6): `speckeeper` resolves the same credentials in
+the same order, plus a 0600 `~/.config/speckeeper/credentials.json`, and caches the token 0600 in
+`~/.local/state/speckeeper/`. It sends a token only to an **approved API origin**: the deployed API is built in, and any other
+(including the local `http://localhost:8080` stack) must be added by you to `~/.config/speckeeper/origins.json`.
+It also refuses to send the password to a Cognito region or app client that came from the environment (or from a
+credentials file the environment named) unless that file pins the same value, because a repository can set both the
+API base and the session environment. See
+`plugins/spec-keeper/README.md` → "`auth.py` and the credential guard". Its task verbs (`speckeeper claim-next`,
+`renew`, `complete`, `release`, `block`, `note`, `bind`, `reserve`, `lock acquire|renew|release`; CCPLUGIN-7)
+always send `agent`, send and print an `Idempotency-Key` on `claim-next` and `reserve` (exit 7 means "may have been
+applied": re-send only with that key, re-read before anything else), read free text
+from a file or stdin, never follow a redirect, and report a Cloudflare HTML 403 as a possible WAF block (exit 5), not
+as an auth failure: see `plugins/spec-keeper/README.md` → "The `speckeeper` CLI". Its hooks bind the session or
+subagent to the task by the `agent` the API call names (CCPLUGIN-8), so a spec-keeper subagent claiming on a worker's
+behalf binds the worker, not itself (adopted at the worker's first appearance when it is the only waiting claim of
+its type); a worker that should own a task claimed elsewhere runs `speckeeper bind <task>` first, which is always
+right (`plugins/spec-keeper/README.md` → "The binder").
+
 **If the helper fails or is blocked, STOP and report.** Do not fall back to the by-hand
 `aws cognito-idp initiate-auth` flow above — that block documents what the helper does, it is not a
 fallback, and it needs the `$AGENT_PASSWORD` you do not have. Do not read the credentials secret,
@@ -823,6 +841,11 @@ curl -s -X POST "$B/projects/$SLUG/agent-runs" -H "Authorization: Bearer $TOKEN"
 - **The reaper.** An open (`running`/`blocked`) run with no post for 12 h is closed as `aborted` with
   `source=reaped` by the operator command `flask reap-agent-runs [SLUG] [--ttl-hours 12] [--limit 500]`.
   It is a soft freeze: a later higher-`seq` post from the run's owner reopens it. It is not a 409.
+- **Runs are deleted with their project, on both backends** (45429d8a). A post or batch against a deleted or
+  being-deleted project is **404** `Project '<slug>' not found.`: do not retry, the project is gone. A batch that was
+  already running when the DELETE began returns per-run `404 not_found` for its later runs instead; drop those too.
+  A re-created slug starts with no runs, and a post made with a request that began before the delete never lands in
+  the re-created project.
 - **Fixed at the first write** (a later value is ignored, never an error): `task_id`, `parent_run_id`,
   `chain_run_id`, `chain_step`, `session_ref`, `started_at`, and the prompt hash/length/redactions.
   Timestamps and durations are clamped server-side (at most 120 s in the future; at most 72 h per run).
@@ -1285,16 +1308,14 @@ Projects and epics carry no `version`/ETag and ignore `If-Match` (never 412). `P
 
 `POST /projects` requires `slug` to match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}` (1-64 chars, ASCII letter or digit first, then letters, digits, `.`, `_`, `-`; the same pattern `/me/project-folders` uses). Anything else (`#`, `/`, whitespace, non-ASCII, over 64 chars) is **422** with `{"code":422,"errors":{"json":{"slug":["Project slug must be 1-64 characters: ..."]}},"status":"Unprocessable Entity"}` and nothing is created, on both backends. (`#` is rejected because DynamoDB keys embed the slug.) The rule applies at creation only: there is no project rename, and an existing project whose slug predates the rule (or arrived via `scripts/copy_backend.py`) stays readable, patchable, deletable and mintable. `POST /projects/{slug}/import` loads into an existing project; the document's own `project.slug` does not create one.
 
-`DELETE /projects/{slug}` removes the project and everything it owns: members, client attachments, epics, tasks, agents, locks, reservations and counters, status intervals, idempotency records and the event/change log. A new project created later with the same slug starts empty and inherits none of it, on both backends. On Postgres the delete is one transaction. On DynamoDB it runs in batches, with a time budget, and removes the project itself last. So if a DELETE fails with any 5xx (503 included) or times out, the project usually still exists (`GET` returns 200, and re-creating the slug returns 409) with some of its contents gone. Repeat the DELETE until it returns 204 or 404. Both mean the project is gone; 404 means an earlier attempt finished it. Repeated attempts make progress: on DynamoDB each call reads the project's contents a page at a time and deletes each page before reading the next (b55d1498), so every call deletes something however large the project is, and a call slowed by DynamoDB throttling stops at its time budget with the same 503 instead of running into the server's timeout. Each call writes one `{"delete_project_event": ...}` JSON log line saying how it stopped (`done`, `gone`, `not_found`, `refused_audit`, or for a 503 `budget`, `throttled`, `storage_error`, `sweeps_exhausted`) with the counts of sweeps, items deleted, chunks and pages read, so an operator can follow a long delete. Do not reuse the slug before then, and do not repeat a DELETE once you know the slug may have been re-created: a DELETE that starts after the old project is gone deletes the new one, on both backends. **A write that races the DELETE leaves nothing behind, on both backends** (f59957e9). Once the delete has committed, every write gets 404 on both backends; on Postgres a write that was blocked behind the delete's lock may instead fail with a retryable error. On DynamoDB the DELETE first marks the project as being deleted. From then on every write that creates or rewrites something in it returns 404 `Project '<slug>' not found.`, the same answer Postgres gives once its delete has committed. That covers every task, epic, note, event, decision, reservation, lock acquire (fresh or re-acquire), agent, membership, client override (never the `422 Client not found.`), rate, audit and import write. So a project that a failed DELETE left half-deleted still answers `GET` with 200 and still holds its slug, but nothing can be added to it until a repeated DELETE finishes. A few small in-place updates of something that already exists still succeed until the DELETE removes that item, and never recreate it once it is gone: a task-lease renewal, a lock renew or release, a membership role change sent with `expected`, the Jira sync write-back. Stopping a timer that runs in the project also still works, and so does switching away from it (starting a timer in another project, or a move there that starts one automatically), so the person can always start one elsewhere. A re-created slug never continues the old project's counters: reservations, lock fences and the change feed start again at 1. Two DELETEs of the same project can run at once; if one finishes and the slug is re-created while the other is still working, the other stops without touching the new project. On DynamoDB an import writes in chunks of up to 99 items, so one that the DELETE interrupts can have written some of its new tasks before it gets 404: if the DELETE finishes they go with the project; if the project still exists afterwards (the DELETE was refused), repeat the import. An import can also stop part-way with a 503 when the table is busy (throttling); what it wrote is kept, and repeating the same import finishes it (already-imported tasks read back as unchanged). On Postgres an import is one transaction. On both backends, an unredeemed agent-enrollment token minted for the old project is not revoked, but it is bound to that project and is refused against a new project with the same slug (`e11815c0`, see "Redeem failure modes").
+`DELETE /projects/{slug}` removes the project and everything it owns: members, client attachments, epics, tasks, agents, locks, reservations and counters, status intervals, agent runs (telemetry), idempotency records and the event/change log. A new project created later with the same slug starts empty and inherits none of it, on both backends. On Postgres the delete is one transaction. On DynamoDB it runs in batches, with a time budget, and removes the project itself last. So if a DELETE fails with any 5xx (503 included) or times out, the project usually still exists (`GET` returns 200, and re-creating the slug returns 409) with some of its contents gone. Repeat the DELETE until it returns 204 or 404. Both mean the project is gone; 404 means an earlier attempt finished it. Repeated attempts make progress: on DynamoDB each call reads the project's contents a page at a time and deletes each page before reading the next (b55d1498), so every call deletes something however large the project is, and a call slowed by DynamoDB throttling stops at its time budget with the same 503 instead of running into the server's timeout. Each call writes one `{"delete_project_event": ...}` JSON log line saying how it stopped (`done`, `gone`, `not_found`, `refused_audit`, or for a 503 `budget`, `throttled`, `storage_error`, `sweeps_exhausted`) with the counts of sweeps, items deleted, chunks and pages read, so an operator can follow a long delete. Do not reuse the slug before then, and do not repeat a DELETE once you know the slug may have been re-created: a DELETE that starts after the old project is gone deletes the new one, on both backends. **A write that races the DELETE leaves nothing behind, on both backends** (f59957e9). Once the delete has committed, every write gets 404 on both backends; on Postgres a write that was blocked behind the delete's lock may instead fail with a retryable error. On DynamoDB the DELETE first marks the project as being deleted. From then on every write that creates or rewrites something in it returns 404 `Project '<slug>' not found.`, the same answer Postgres gives once its delete has committed. That covers every task, epic, note, event, decision, reservation, lock acquire (fresh or re-acquire), agent, membership, client override (never the `422 Client not found.`), rate, audit, import and agent-run write (`POST .../agent-runs`; a `POST .../agent-runs/batch` that starts after the DELETE has begun is refused whole with 404, while one already running when it begins returns per-run `404 not_found` results for its later runs: drop them). So a project that a failed DELETE left half-deleted still answers `GET` with 200 and still holds its slug, but nothing can be added to it until a repeated DELETE finishes. A few small in-place updates of something that already exists still succeed until the DELETE removes that item, and never recreate it once it is gone: a task-lease renewal, a lock renew or release, a membership role change sent with `expected`, the Jira sync write-back. Stopping a timer that runs in the project also still works, and so does switching away from it (starting a timer in another project, or a move there that starts one automatically), so the person can always start one elsewhere. A re-created slug never continues the old project's counters: reservations, lock fences and the change feed start again at 1. Two DELETEs of the same project can run at once; if one finishes and the slug is re-created while the other is still working, the other stops without touching the new project. On DynamoDB an import writes in chunks of up to 99 items, so one that the DELETE interrupts can have written some of its new tasks before it gets 404: if the DELETE finishes they go with the project; if the project still exists afterwards (the DELETE was refused), repeat the import. An import can also stop part-way with a 503 when the table is busy (throttling); what it wrote is kept, and repeating the same import finishes it (already-imported tasks read back as unchanged). On Postgres an import is one transaction. On both backends, an unredeemed agent-enrollment token minted for the old project is not revoked, but it is bound to that project and is refused against a new project with the same slug (`e11815c0`, see "Redeem failure modes").
 
-**A project with audit-log entries needs a human with billing to delete it (c3cd9384, decided 2026-11-20).** A project's audit log is its money history (decision H6: every rate change and time-entry edit is recorded), and deleting the project erases it on both backends. So when the project has at least one audit entry, `DELETE /projects/{slug}` additionally requires the caller to hold **billing on that project** as a **human**: a `spec-humans` token whose membership of the project has role `manager` or `billing: true` and whose role and groups grant write (the same test as every other money write, see "Project membership roles and the billing permission"). Everyone else who passes the admin gate, including admin agents (even with a billing membership: agents never hold billing) and global or project admins without billing, gets **403** `{"code":403,"status":"Forbidden","message":"This project has audit-log entries. Deleting it erases them, which needs a human caller (spec-humans) with billing on this project."}` and nothing is deleted. Do not retry a 403: the repeat-until-204-or-404 rule above is for 5xx only. A project without audit entries is deleted exactly as before. In `API_KEYS` mode nobody holds billing, so a project with audit entries cannot be deleted through the API; in the open local mode it can. On DynamoDB, an audited write (a rate change, a time-entry edit) cannot land once a DELETE has started: it gets 404 like every other write (see above), so it cannot stop the DELETE part-way. If one committed just before the DELETE marked the project, the DELETE refuses with the same 403 before deleting anything, and the project takes writes again. Memberships are still deleted last, after a final audit re-check, so if an audit entry ever does turn up part-way, the DELETE stops with the 403 and the project, its memberships and all its audit entries remain. Some other contents such as tasks may be gone, the project takes no writes, and only a human with billing can finish the delete. If nobody holds billing on the project any more, a billing grantor (`BILLING_GRANTOR_SUBS`) must grant it first. On Postgres the delete is atomic; if it is blocked by concurrent writes (a deadlock or a lock wait over 5 s) it answers a retry-safe 503 with nothing deleted, so repeat it.
+**A project with audit-log entries needs a human with billing to delete it (c3cd9384, decided 2026-11-20).** A project's audit log is its money history (decision H6: every rate change and time-entry edit is recorded), and deleting the project erases it on both backends. So when the project has at least one audit entry, `DELETE /projects/{slug}` additionally requires the caller to hold **billing on that project** as a **human**: a `spec-humans` token whose membership of the project has role `manager` or `billing: true` and whose role and groups grant write (the same test as every other money write, see "Project membership roles and the billing permission"). Everyone else who passes the admin gate, including admin agents (even with a billing membership: agents never hold billing) and global or project admins without billing, gets **403** `{"code":403,"status":"Forbidden","message":"This project has audit-log entries. Deleting it erases them, which needs a human caller (spec-humans) with billing on this project."}` and nothing is deleted. Do not retry a 403: the repeat-until-204-or-404 rule above is for 5xx only. A project without audit entries is deleted exactly as before. Agent runs do not count: a project with runs but no audit entries is deleted as before, with no billing check, because runs are not money (decision 2026-11-21, 45429d8a). In `API_KEYS` mode nobody holds billing, so a project with audit entries cannot be deleted through the API; in the open local mode it can. On DynamoDB, an audited write (a rate change, a time-entry edit) cannot land once a DELETE has started: it gets 404 like every other write (see above), so it cannot stop the DELETE part-way. If one committed just before the DELETE marked the project, the DELETE refuses with the same 403 before deleting anything, and the project takes writes again. Memberships are still deleted last, after a final audit re-check, so if an audit entry ever does turn up part-way, the DELETE stops with the 403 and the project, its memberships and all its audit entries remain. Some other contents such as tasks may be gone, the project takes no writes, and only a human with billing can finish the delete. If nobody holds billing on the project any more, a billing grantor (`BILLING_GRANTOR_SUBS`) must grant it first. On Postgres the delete is atomic; if it is blocked by concurrent writes (a deadlock or a lock wait over 5 s) it answers a retry-safe 503 with nothing deleted, so repeat it.
 
-### Milestones — versioned, unlike epics (storage only; routes arrive with SPRINT-4)
+### Milestones — versioned, unlike epics
 
 A **milestone** is a per-project target that sprints aim at ("Client X brand refresh v1"; `SPRINTS_DEEPDIVE.md`
-§4.1). It is stored on both backends since SPRINT-2, but has **no HTTP route yet**: `/projects/{slug}/milestones`
-lands with SPRINT-4, so nothing below is callable over the API today. What is already fixed, and what the routes will
-expose:
+§4.1). Stored on both backends since SPRINT-2; routes since SPRINT-4.
 
 - Fields: `public_id`, `key`, `title`, `description` (or null), `due_date` (`YYYY-MM-DD` or null; informational, nothing
   flips on it), `state` (`open` | `closed`, default `open`), `version`, `created_at`, `updated_at`, `created_by_sub`,
@@ -1305,15 +1326,40 @@ expose:
 - **Unlike epics, milestones carry `version` and honour `If-Match`:** every update bumps `version` (even an empty one),
   and a stale `If-Match` is **412** with nothing written; of several concurrent updates sending the same `If-Match`
   exactly one wins. Without `If-Match` an update never 412s (on DynamoDB it can 503 after its retries; nothing written).
-- A **412 or 409 right after a timeout or 5xx may be your own write** that landed: re-read (and compare
-  `created_by_sub`) before retrying.
+- A **412 or 409 right after a timeout or 5xx may be your own write** that landed: re-read and compare the fields
+  you sent before retrying (`created_by_sub` names a Cognito user, which parallel agent instances share).
 - No delete: close it (`state: closed`). A project delete removes its milestones.
 - Not yet in `GET .../changes`, export/import or `copy_backend` (SPRINT-15).
 
-### Sprints — versioned, one active per project (storage only; routes arrive with SPRINT-4)
+**HTTP recipe (SPRINT-4).** Reads need `read` on the project; every write needs `write` (decision H-S8 A: agents in
+`spec-writers` plan milestones and sprints too). A client token gets 404 (off the client allow-list).
+
+```bash
+API=https://api.spec.elasticninja.com/api/v1/projects/$SLUG
+curl -s -X POST "$API/milestones" -H "$AUTH" -H 'Content-Type: application/json' \
+  -d '{"key":"v1","title":"Spec Server 1.0","due_date":"2027-03-31"}'      # 201, ETag: "v1"
+curl -s "$API/milestones?state=open&limit=200" -H "$AUTH"                   # paged list, by key
+curl -s -i "$API/milestones/v1" -H "$AUTH"                                  # one, with ETag
+curl -s -X PATCH "$API/milestones/v1" -H "$AUTH" -H 'If-Match: "v1"' \
+  -H 'Content-Type: application/json' -d '{"state":"closed"}'               # 200, ETag: "v2"
+```
+
+- `POST /milestones` takes `key`, `title` (required, no control characters, at most 500), `description`, `due_date`,
+  `state`. `PATCH /milestones/{key}` takes any of `title`, `description`, `due_date`, `state`. **Any other body field is
+  422**, including `created_by_sub`/`created_by_label`: the creator is always your verified token.
+- `If-Match` must be one version: `"v3"`, `v3`, `"3"`, `3`, or the weak `W/"v3"` a compressing proxy may hand you.
+  Anything else (`*`, a list, more than 10 digits) is **412** `If-Match must be one version, ...` with nothing
+  written: **do not retry that header**, it can never match. A stale version is a different 412, `Version conflict:
+  ...`: re-GET and retry. Send the `ETag` of an item response, or `"v<version>"` from its body.
+- `PATCH` to `state: closed` while a planned, active or closing sprint targets the milestone is **409**
+  `{"code": "milestone_has_open_sprints", ...}` (a string `code`, like `lock_held`). Cancel or close the sprint first.
+- `GET /milestones` is paged like `GET /tasks`: `limit` 1-1000 (default 200), `offset`; headers `X-Total-Count`,
+  `X-Has-More` and, when more remain, `Link: rel="next"`. Follow `Link` until `X-Has-More` is `false`.
+
+### Sprints — versioned, one active per project
 
 A **sprint** is a per-project iteration (`SPRINTS_DEEPDIVE.md` §4.2–§4.3, decisions H-S4/H-S5 accepted 2026-11-21).
-Stored on both backends since SPRINT-3; **no HTTP route yet** (SPRINT-4). What is fixed:
+Stored on both backends since SPRINT-3; routes since SPRINT-4. What is fixed:
 
 - Fields: `public_id`, `key` (same shape as a milestone key, immutable), `name`, `goal` (or null), `start_date`,
   `end_date`, `state`, `kind`, `milestone` (the target milestone's key), `carry_over_to`, `closed_at`, `version`,
@@ -1333,6 +1379,48 @@ Stored on both backends since SPRINT-3; **no HTTP route yet** (SPRINT-4). What i
   (**409** `milestone_has_open_sprints`); both checks are atomic with the write.
 - Like milestones: `version` + `If-Match` (412), resolution by `key` then `public_id`, no delete (cancel it), removed
   with the project, not yet in the change feed or export (SPRINT-15).
+
+**HTTP recipe (SPRINT-4).** Same permissions, `If-Match` rule, unknown-field 422 and paging as milestones above. Close,
+items, progress and history are later tasks (SPRINT-7 to SPRINT-10).
+
+```bash
+curl -s -X POST "$API/sprints" -H "$AUTH" -H 'Content-Type: application/json' \
+  -d '{"key":"S12","name":"Sprint 12","milestone":"v1","start_date":"2027-01-04","end_date":"2027-01-15"}'
+                                                                            # 201 planned, ETag: "v1"
+curl -s -X POST "$API/sprints/S12/start" -H "$AUTH" -H 'If-Match: "v1"'    # 200 active, ETag: "v2"
+curl -s "$API/sprints?state=active&kind=iteration" -H "$AUTH"               # the current sprint ([] if none)
+curl -s -X POST "$API/sprints" -H "$AUTH" -H 'Content-Type: application/json' \
+  -d '{"kind":"backlog"}'                                                   # 200, the backlog sprint
+```
+
+- `POST /sprints` with `kind` omitted (or `iteration`) needs `key`, `name` (no control characters, at most 200),
+  `milestone`, `start_date`, `end_date`; `goal` is optional. **404** `Milestone not found.` for an unknown milestone,
+  **409** `{"code": "milestone_closed"}` for a closed one, **409** `{"code": 409, "message": "Sprint 'S12' already
+  exists."}` for a duplicate key, **422** for `backlog` as a key. `{"kind": "backlog"}` alone (any other field is 422)
+  returns the project's backlog sprint with **200**, creating it on first use; every call returns the same one.
+- `PATCH /sprints/{key}` takes `name`, `goal`, `start_date`, `end_date`, `milestone`; `key`, `kind`, `state` and anything
+  else are 422. State changes only through `POST /sprints/{key}/start` and `POST /sprints/{key}/cancel` (no body; send
+  `If-Match`).
+- Every sprint 409 carries a **string** `code`: `sprint_active_exists` (with `active_sprint`, the active sprint's key),
+  `sprint_not_planned`, `sprint_not_open`, `sprint_is_backlog`, `milestone_closed`. A duplicate key is the plain
+  numeric-`code` 409.
+- `GET /sprints` is paged (as above) and filters on `state`, `kind` and `milestone`; order is the backlog first, then
+  `start_date`, then key. **The current sprint is `?state=active&kind=iteration`**: `?state=active` alone also returns
+  the backlog sprint, which is always active.
+- **Retrying a start (or a create) after a timeout or 5xx.** Your first call may have landed. **Always send `If-Match`
+  on start and cancel**: without it a retried start answers **409** `sprint_not_planned` whether your first call landed
+  or not. With it, a retry answers **412**. Then `GET /sprints/{key}` and decide by the OUTCOME, not by who did it
+  (there is no `started_by`): `state: "active"` means the start you wanted is done, so carry on (even if `version` is
+  higher: someone may have renamed it since); `state: "planned"` at a higher version means someone changed it, so
+  re-read and decide; `state: "cancelled"` means stop; **409** `sprint_active_exists` naming a different sprint is a
+  real loss. For a retried create that answers 409, GET the key and **compare every field you sent** (name,
+  milestone, dates, goal): `created_by_sub` identifies a Cognito user, not an agent instance, and parallel instances of
+  one role share a user (in open local or `API_KEYS` mode it is null).
+- **A start cannot be undone yet.** Cancel works only on a planned sprint, and close arrives with SPRINT-9, so until
+  then an active sprint holds the project's single active slot for good. Start deliberately, with `If-Match`.
+- Text fields refuse NUL and lone surrogates (422, on both backends); `title` and `name` also refuse control,
+  bidi-override, zero-width and line-separator characters. `start` and `cancel` take no body: an absent body or `{}` is fine,
+  any JSON field (such as `version`) or a JSON `null` is 422, and a non-JSON body is ignored. Use `If-Match`.
 
 ### Per-user project folders (`/me/project-folders`) — `If-Match` is REQUIRED here
 
