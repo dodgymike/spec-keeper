@@ -48,6 +48,7 @@ Auth is evaluated per request with a precedence ladder (`app/helpers.require_api
    |---|---|
    | `spec-humans` (`AUTH_GROUP_HUMAN`) | The caller is a **human** (staff, manager or client). Grants **no** permission on its own; read only by `app.helpers.caller_is_human()` for human-only behaviour (required for every timer and time-entry route, TIME-4), and **required by every billing check** (7dd9ba19; see "Project membership roles and the billing permission"). |
    | `spec-clients` (`AUTH_GROUP_CLIENT`) | The caller is a **client** principal (lookhere portal; ACCESS-5). Grants **no** permission and **confines** the token: it reaches only the client allow-list (`app.helpers.CLIENT_ALLOWED_ENDPOINTS`; today `GET /healthz`, `/readyz`, `/openapi.json` and the `/api/v1/portal` routes). Every other route, for every method, answers exactly like an unknown URL (`404 {"code": 404, "status": "Not Found"}`), before the body is parsed, **even if the token also carries a permission group or the user holds a project membership**. A client never holds billing, even with `spec-humans`. Where a portal route is allow-listed, a client reads a project only while the client it is linked to (`client_members`, one client per user) is attached to that project and not archived; anything else is the missing-project 404. Within such a project it reads only its own client's tasks and epics, and nothing else; see "Clients and project attachments" → "What a client principal can read" (ACCESS-6). The server refuses to boot if `AUTH_GROUP_CLIENT` names a permission group or `AUTH_GROUP_HUMAN`. A user joins `spec-clients` and is linked to a client only by redeeming a `client` invite and being approved (ACCESS-8; see "Admin: invite-only human signup" and "Approve a pending user"); `approve`'s `group` still accepts only `spec-readers`/`spec-writers`. |
+   | `spec-agents` (`AUTH_GROUP_AGENT`) | The caller is an **agent**: the positive marker that `POST .../agent-runs` (telemetry) looks for. Grants **no** permission (an agent still needs `spec-writers` or `spec-admins` to write). New agents get it from `scripts/enrol_agents.py` and the enrolment redeem; existing agents from `scripts/backfill_agents.py` (a dry run unless you pass `--apply`). The server refuses to boot if `AUTH_GROUP_AGENT` names a permission group, `AUTH_GROUP_HUMAN` or `AUTH_GROUP_CLIENT`. Whether a caller without it is refused is the `AUTH_REQUIRE_AGENT_GROUP` switch; see "Report agent-run telemetry" → "Who may call". |
 
    `spec-humans` is the **only** human-vs-agent signal. Never decide "human" from the
    `@agents.spec-server.internal` e-mail suffix: e-mail is user-writable, and the suffix does
@@ -940,6 +941,21 @@ routes (list, detail, summary) come with CCPLUGIN-12/13; today these routes only
 the owner `local`. The run's owner is the verified token's `sub`, never a body field; another
 principal's `run_id` is a 404. The gate and the size cap run before the body is parsed, so a caller
 who may not write learns nothing from a 422.
+
+*The agent marker (9e76b046).* An agent is a verified writer that is neither `spec-humans` nor
+`spec-clients`, and it should carry the positive marker group `spec-agents` (`AUTH_GROUP_AGENT`), which
+grants no permission. The switch `AUTH_REQUIRE_AGENT_GROUP` (default off) decides what happens to a
+writer without the marker:
+
+- **Off (rollout default):** it still writes telemetry, as under the earlier negative rule, and the
+  server logs a WARNING line `{"agent_marker": "fallback", "group", "project", "sub_prefix"}` (the first
+  8 characters of its `sub`) each time. Those lines are how an operator finds unmarked identities.
+- **On:** it gets **403** `This token does not carry the agent marker group. If you are an agent, re-authenticate: a new token carries your current groups.` Groups are read from the access token, so a token minted before you were added to `spec-agents` lacks it until it is renewed (access tokens last 1 h): mint a fresh one and retry. A human caller's 403 keeps its own text, `Only agents write agent-run telemetry.`
+
+A `spec-humans` caller is 403 whether or not it also carries the marker. If `AUTH_GROUP_AGENT` is
+misconfigured to name a permission group, `AUTH_GROUP_HUMAN` or `AUTH_GROUP_CLIENT`, the server refuses
+to boot, and if that happens after boot every caller gets 403. Rollout steps: `infra/README.md` →
+"Plan / apply" → "Agent marker rollout (9e76b046)".
 
 ```bash
 curl -s -X POST "$B/projects/$SLUG/agent-runs" -H "Authorization: Bearer $TOKEN" \

@@ -12954,6 +12954,46 @@ preflight required it; merge, not rebase). Code only: not merged, not deployed. 
   re-created-slug leftovers, batch 404 in OpenAPI), e2262478 (stop a batch after project-gone; delete-outcome alarm).
 - Not merged, not deployed. No reservation taken (no migration).
 
+## 2026-11-22 — decisions lane: 9e76b046 positive agent marker (feature-runner)
+
+- **Human decision 2026-11-21** (noted on the task): a `spec-agents` Cognito group marks agents; the telemetry writer
+  gate requires it; rollout-safe while the group is missing or empty.
+- **Branch** `agent/9e76b046-agent-marker`, worktree `/mnt/sdb4/claude-tmp/worktrees/dl-9e76b046`, base `main` @
+  `109f344` (gated on `09d3ee4`; main fast-forwarded in, the one conflict a table row in AGENTS_API.md, reviewer
+  re-verified the merge). One commit. Independent of 45429d8a (no shared hunks).
+- **Change.** `AUTH_GROUP_AGENT` (default `spec-agents`; boot refuses a collision with a permission, human or client
+  group, and the gate 403s on one) and `AUTH_REQUIRE_AGENT_GROUP` (default off). `helpers.require_agent_writer`:
+  marked -> agent; unmarked + switch off -> the TELEM-2 negative rule plus a JSON WARNING (`agent_marker: fallback`,
+  sub prefix only); unmarked + switch on -> 403 `AGENT_MARKER_MISSING_MSG` (re-authenticate). The design choice
+  "missing or empty" = switch off, not a runtime Cognito lookup, is recorded in DECISIONS.md and was accepted by the
+  reviewer. New agents join the group in `scripts/enrol_agents.py` and the enrolment redeem (best-effort there: the
+  token is already burned). Block/reject strips the marker. `scripts/backfill_agents.py`: dry run by default; roster
+  + enrolment aliases, plus a pool sweep of agent-domain users (enrolment rows are TTL-removed) that are REVIEW until
+  confirmed (`--confirm-swept`) or rejected (`--reject-swept`), because an open-invite self-signup is auto-verified and
+  may pick an agent-domain address; `--apply` refuses on REVIEW/UNRESOLVED or a missing group; idempotent. Terraform
+  (code only, NOT applied): `aws_cognito_user_group.agents` and `variable "auth_require_agent_group"` wired to the
+  Lambda env.
+- **Scope note (reviewer-accepted):** `app/blueprints/enroll.py` and `app/blueprints/admin.py` changed too: the redeem is
+  the second way agents are provisioned, and block/reject must strip the new marker.
+- **Gates** (concurrent, five rounds on the backfill): reviewer, security, data-reviewer, reliability-reviewer; every
+  CHANGES-REQUESTED (reliability F1 Terraform switch + F2 gate, data P1 TTL-swept rows, security + data P1 domain sweep
+  marking a self-signup, reviewer P2 dead-end REVIEW, security P1 reject hiding a marked user, data P2 per-run reject,
+  reviewer docstring) was re-verified by the gate that raised it; all four APPROVE on the final edit.
+- **Tests**: narrow test_agent_marker + test_human_marker + test_enroll_redeem + test_enrol_agents 132 passed (both
+  backends; own Postgres + DynamoDB Local 127.0.0.1:8462). Full suite (DynamoDB Local 127.0.0.1:8463): in the AGENT_LOG addendum commit that follows.
+- **Consumer surface.** `AGENTS_API.md` → existing marker-group table (rows `spec-humans`, `spec-clients`): added the
+  `spec-agents` (`AUTH_GROUP_AGENT`) row; section "Report agent-run telemetry (agent-run v1)", after the existing
+  "**Who may call.**" paragraph: "*The agent marker (9e76b046).* ...". `README.md` → env table next to the existing
+  `AUTH_GROUP_HUMAN` row: rows `AUTH_GROUP_AGENT` and `AUTH_REQUIRE_AGENT_GROUP`. `infra/README.md` → existing
+  "## Plan / apply (deploy-coordinator only)": sub-section "Agent marker rollout (9e76b046)" (deploy order, the
+  three-part gate, Terraform-only flip, rollback). `DECISIONS.md` entry "9e76b046 — positive agent marker".
+- **Infra the deploy needs (aws-infra / deploy-coordinator, in order):** deploy code (switch off) -> targeted apply of
+  `aws_cognito_user_group.agents` -> backfill dry run then `--apply` -> gate -> `auth_require_agent_group = true` apply.
+- **Follow-ups filed:** dc59a31a (P1 PreSignUp rejects agent domain; redeem existing-user guard), 9d52eb47 (approve
+  human:true 409 on a marked user), 58656434 (membership-row evidence; bulk confirm), ce8f8319 (one Terraform variable
+  for the group name), c939f287 (fallback log volume + alarms), 543ae28e (docs/test nits).
+- Not merged, not deployed, Terraform not applied. No reservation taken.
+
 ## 2026-11-22 — feature-runner (SPRINT lane): re-chain SPRINT-2/3 migrations onto main's head `o15modelprices`
 
 - **What.** Merged `main` (09d3ee4: TELEM-2 `o13agentruns`, TELEM-3 `o15modelprices`) into
@@ -13545,3 +13585,17 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
   the pre-existing Sprints recipe line now points to it.
 - **Tests.** `tests/test_sprint_progress_api.py` (new) and `tests/test_sprints_api.py::test_progress_routes_confinement`;
   narrow run on `26d29fa`: 221 passed, 4 skipped (both backends). Full suite: task completion note.
+### 2026-11-22 addendum — 9e76b046 resumed after the machine reboot (feature-runner)
+
+- The previous runner's gate verdicts (all four APPROVE on `6abd469`) are recorded above; its full-suite run never
+  completed (cut off by the reboot).
+- `main` @ `aa41d3a` (SPRINT-2/3) merged in (merge `26e4b65`, automatic; `main` overlapped only on AGENTS_API.md,
+  DECISIONS.md, AGENT_LOG.md). Merge re-gated by **reviewer: APPROVE** (every code/config/script/test/Terraform line
+  identical to `6abd469`; no new caller of `require_agent_writer`, no colliding group names). The only nit (a blank
+  line the union merge dropped before the SPRINT entry) is fixed in this commit. security, data-reviewer and
+  reliability-reviewer not re-run for the merge: it changes no line of this feature.
+- **Full suite on the merge** (both backends, own Postgres 127.0.0.1:55471, DynamoDB Local `-inMemory -sharedDb`
+  127.0.0.1:8472): **4467 passed, 373 skipped, 0 failed** (46:58).
+- **Infra the deploy needs** (unchanged, aws-infra / deploy-coordinator, in order): deploy code (switch off) ->
+  `terraform apply -target='aws_cognito_user_group.agents'` -> `scripts/backfill_agents.py` dry run then `--apply` ->
+  the three-part gate in `infra/README.md` -> `auth_require_agent_group = true` reviewed apply. Terraform NOT applied.

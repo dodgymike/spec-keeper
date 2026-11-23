@@ -5781,3 +5781,45 @@ Decided by: feature-runner (SPRINT lane), confirmed sound by the reviewer gate; 
 - **Residual window.** A post that read META before the marker was written can rewrite a run the sweep has not removed
   yet. The next sweep removes it. It can never recreate one. A batch that a DELETE starts during is not refused
   whole: its later runs come back as per-run 404s (or, on DynamoDB, as applied updates of runs the DELETE then removes).
+
+## 9e76b046 — positive agent marker for telemetry writes (human decision 2026-11-21)
+
+- **Decision.** The human chose a positive marker, answering the follow-up TELEM-1 recorded. Agent-run telemetry
+  writers should carry the Cognito group `spec-agents` (`AUTH_GROUP_AGENT`). It grants no permission, and the server
+  refuses to boot if it names a permission group, `AUTH_GROUP_HUMAN` or `AUTH_GROUP_CLIENT`; `require_agent_writer`
+  also returns 403 for every caller if that happens after boot. A `spec-humans` caller is 403 whether or not it
+  carries the marker.
+- **Why.** The negative rule (neither human nor client) has residual risk: a human not yet marked `spec-humans`, a
+  human using an agent credential, or a misconfigured `AUTH_GROUP_HUMAN` reads as an agent and can create runs, which
+  are billing input.
+- **Rollout design.** The switch `AUTH_REQUIRE_AGENT_GROUP` (default false) separates the code from the enforcement.
+  - Off: an unmarked verified writer still writes, as under the negative rule, and a WARNING
+    `{"agent_marker": "fallback", "group", "project", "sub_prefix"}` is logged each time. The WARNING is the signal.
+  - On: that caller gets 403 `This token does not carry the agent marker group...` (re-authenticate); a human keeps `Only agents write agent-run telemetry.`
+  - New agents join `spec-agents` at enrolment (`scripts/enrol_agents.py`, and the redeem endpoint; a missing group
+    does not fail either). Existing agents are marked by `scripts/backfill_agents.py`, a dry run by default, which
+    refuses `--apply` (exit 2) on an UNRESOLVED or REVIEW verdict or while the group is missing.
+  - Order: deploy the code (switch off), `terraform apply -target='aws_cognito_user_group.agents'`, backfill (dry
+    run, then `--apply`), watch the WARNING lines, pass the three-part gate, then set `auth_require_agent_group =
+    true` and run the reviewed plan/apply. Rollback is setting it back to false. See `infra/README.md`.
+- **Implementation choice: the switch, not a runtime lookup.** "While the group is missing or empty" is realised as
+  the switch being off, NOT as a Cognito lookup of the group's membership at request time. The server validates JWTs
+  offline, and a per-request `GetGroup`/`ListUsersInGroup` call would add latency, an IAM dependency and a
+  fail-open/fail-closed question on every telemetry write. The operator flips the switch after the backfill.
+- **Gate rounds (9e76b046).**
+  - The enrolment redeem's marker add is best-effort on ANY Cognito error, logged (ERROR once the switch is on or for
+    an error other than a missing group), because the single-use token is already burned and the marker grants
+    nothing; the backfill closes the gap (reliability F3, reviewer P2-5).
+  - The backfill also sweeps the pool for agent-domain users, because the agent-enrollments table's TTL on
+    `expires_at` (kept on redeem) removes redeemed rows within hours, so the table alone under-marks enrolled agents
+    (data-reviewer P1). The domain never decides "agent": an open-invite self-signup is auto-verified by PreSignUp and
+    may pick an agent-domain address (data-reviewer re-verify), so every swept candidate is REVIEW until the operator
+    names it with `--confirm-swept` after checking it by hand, or SKIPs it with `--reject-swept` (not an agent); a
+    swept person who carries only the human or client marker is SKIP, so marking a person `spec-humans` settles it;
+    a name that is not a candidate, or given to both flags, refuses (reviewer, data-reviewer re-verify).
+  - The switch is a Terraform variable (`auth_require_agent_group` -> `AUTH_REQUIRE_AGENT_GROUP`), flipped only by a
+    reviewed apply after a three-part gate (dry run all zero, 60 min after the last apply for token renewal, no
+    fallback line for an hour) (reliability F1/F2).
+  - The unmarked-agent 403 has its own message telling the agent to re-authenticate (reliability F4); block/reject
+    strips the agent marker too (F6).
+

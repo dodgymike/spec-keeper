@@ -100,6 +100,57 @@ Never auto-apply changes that destroy or replace durable resources — the
 DynamoDB data tables carry `prevent_destroy` + PITR and must never be dropped
 silently.
 
+### Agent marker rollout (9e76b046)
+
+The `spec-agents` marker group (`aws_cognito_user_group.agents`, precedence 120) is code only until
+applied. Order matters:
+
+1. Deploy the code with `AUTH_REQUIRE_AGENT_GROUP` off (the default). That is safe whether or not the
+   group exists.
+2. Create the group (aws-infra): `terraform apply -target='aws_cognito_user_group.agents'`.
+3. Mark existing agents: run `scripts/backfill_agents.py` as a dry run, then with `--apply`. `--apply`
+   exits 2 on any UNRESOLVED or REVIEW verdict, or while the group is missing. Besides the roster and the
+   enrolment table it sweeps the pool for agent-domain users on neither list, because a redeemed enrolment
+   row is removed by the table's TTL within hours. Those are REVIEW until you check each by hand and name it
+   with `--confirm-swept <username>`: the domain alone never proves an agent (an open-invite self-signup can
+   pick an agent-domain address and is auto-verified). Clearing each REVIEW kind (step 5 needs `REVIEW: 0`):
+   - a swept user that IS an agent: `--confirm-swept <username>`;
+   - a swept user that is NOT an agent: mark the person `spec-humans` (approve with `"human": true`, or
+     `scripts/backfill_humans.py`), after which it shows as SKIP on every run; or `--reject-swept <username>`,
+     which is NOT remembered: pass the same names on every later run, the step-5 gate dry run included;
+   - a swept user with an unverified e-mail (rewritten?): `--confirm-swept` does not apply; investigate, then
+     fix or disable the account, or `--reject-swept` it once you have established it is not an agent;
+   - a swept user you rejected that still holds `spec-agents`: remove it from `spec-agents` by hand (the
+     script never removes groups);
+   - an agent alias on a user carrying `spec-humans`/`spec-clients`, or a user holding both the agent marker
+     and a human/client marker: decide by hand and remove the wrong group;
+   - a marker member that is neither on an agent list nor on the agent domain: remove it from `spec-agents`
+     unless it is an agent, in which case add it to the roster;
+   - UNRESOLVED (a roster entry or redeemed enrolment with no pool user under its alias): fix the roster
+     entry's `username` in the agent-credentials secret, or remove the stale roster entry or enrolment row.
+4. Watch the logs for `agent_marker: fallback` WARNING lines. Agents' access tokens carry the groups they
+   had when minted (`access_token_validity` is 1 h), so the lines only stop once every agent has
+   re-authenticated after the backfill. Any that remain after that are unmarked identities: investigate.
+5. **Gate before the flip, all three required** (an idle agent writes no log line, so step 4 alone is not
+   enough):
+   - a fresh `scripts/backfill_agents.py` dry run shows `ADD: 0`, `REVIEW: 0` and `UNRESOLVED: 0`;
+   - at least 60 minutes have passed since the last `--apply`;
+   - the most recent `agent_marker: fallback` line is more than an hour old.
+6. Flip the switch through Terraform only (aws-infra / deploy-coordinator): set
+   `auth_require_agent_group = true` (`infra/terraform/variables.tf`, wired to `AUTH_REQUIRE_AGENT_GROUP`
+   in `lambda.tf`) and run the reviewed plan/apply. Never use `aws lambda update-function-configuration
+   --environment`: it replaces the whole environment map (an API outage), and any flip made outside
+   Terraform is reverted by the next apply. After the flip an unmarked agent gets 403 "This token does not
+   carry the agent marker group..." and should re-authenticate.
+
+After the flip, an agent that is blocked, unblocked and re-approved has lost its marker (block strips it), so its
+telemetry 403s until `scripts/backfill_agents.py --apply` marks it again (with `--confirm-swept` if its enrolment
+row has expired).
+
+Rollback: set `auth_require_agent_group = false` and plan/apply. The group and its members can stay (they
+grant nothing). Never destroy `aws_cognito_user_group.agents` while the switch is on: that drops every
+membership and every agent's telemetry then 403s. Reverting the code alone is safe.
+
 ## Prod hardening (AUTH-8): Cognito MFA + advanced security
 
 The human sign-in path (native WebAuthn passkeys / email-OTP spoken straight to
