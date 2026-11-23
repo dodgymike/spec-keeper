@@ -298,12 +298,23 @@ def test_an_active_sprint_is_refused_while_the_slot_is_held(app, client, project
     assert client.get(f"{API}/sprints/LIVE").get_json()["state"] == "active"
 
 
-def test_import_refuses_enforced_like_patch(client, project):
+def test_import_applies_enforced_like_patch(client, project):
+    """SPRINT-13: ``enforced`` has the PATCH precondition on an import too
+    (the refusal itself: ``test_sprint_backfill``); a project with nothing
+    unscheduled may switch."""
     doc = {"format": "spec-server-full/v1",
            "project": {"slug": SLUG, "name": "Demo", "sprint_policy": "enforced"},
            "epics": [], "tasks": []}
     r = client.post(f"{API}/import", json=doc)
-    assert r.status_code == 422
+    assert r.status_code in (200, 201), r.get_json()
+    assert client.get(API).get_json()["sprint_policy"] == "enforced"
+
+
+def test_import_refuses_a_bad_policy(client, project):
+    doc = {"format": "spec-server-full/v1",
+           "project": {"slug": SLUG, "name": "Demo", "sprint_policy": "on"},
+           "epics": [], "tasks": []}
+    assert client.post(f"{API}/import", json=doc).status_code == 422
     assert client.get(API).get_json()["sprint_policy"] is None
 
 

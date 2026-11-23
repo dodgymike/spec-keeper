@@ -67,6 +67,7 @@ from . import locks as L
 from . import milestones as MS
 from . import sprints as SP
 from . import sprint_close as SC_
+from . import sprint_backfill as SB
 from . import sprint_progress as SPG
 from . import sprint_membership as SM
 from . import sprint_port as SPP
@@ -941,7 +942,11 @@ class DynamoBackend:
         PATCH in between cancels the transaction -> back off, re-read, retry with
         a fresh ``seq``. Only a failed pin (or a bare cancellation) or a
         transient is retried; anything else is a 503 at once. Out of attempts:
-        404 if the project is gone, else 503 (retry-safe: field SETs)."""
+        404 if the project is gone, else 503 (retry-safe: field SETs).
+
+        SPRINT-13: a switch to ``sprint_policy=enforced`` is refused first
+        (``sprint_backfill.check_enforce_switch``), before any write."""
+        SB.check_enforce_switch(self, slug, patch)
         sk = K.project_sk()
         # SPRINT-12: a date (``sprint_enforce_after``) is stored as ISO text.
         patch = {k: (v.isoformat() if isinstance(v, date) else v) for k, v in patch.items()}
@@ -4590,6 +4595,53 @@ class DynamoBackend:
             return self._epic_open_state_scan(slug, key)
         return self._eptask_state(slug, key)
 
+    def epic_markers_ready(self, slug: str) -> bool:
+        """SPRINT-13: the project's META carries ``eptask_ready`` (strong read;
+        404 for an unknown project). The flag only goes from absent to set."""
+        meta = self._get(K.pk(slug), K.project_sk(), consistent=True)
+        if meta is None:
+            raise NotFound(f"Project '{slug}' not found.")
+        return bool(meta.get(EM.READY_ATTR))
+
+    def unscheduled_open(self, slug: str) -> SB.Unscheduled:
+        """SPRINT-13 (``sprint_backfill``). Tasks: the NON-terminal GSI1 status
+        partitions (task items only, projected; eventually consistent, so the
+        backfill's version-guarded move re-reads a stale row). Epics: one strong
+        read of the ``EPIC#`` items, then, only for an epic in no open sprint,
+        its open state (one marker query when the project is ready; the capped
+        fallback otherwise, which may raise ``EpicStateUnknown``)."""
+        meta = self._project_item(slug)
+        pid = meta["public_id"]
+        gone = {it["key"] for it in self._sprint_items(slug, pid)
+                if it.get("state") in SB.GONE}
+        terminal = {s.value for s in TERMINAL_STATUSES}
+        tasks = []
+        for st in TaskStatus:
+            if st.value in terminal:
+                continue
+            rows = self._query(
+                IndexName=K.GSI1,
+                KeyConditionExpression=Key("GSI1PK").eq(K.gsi1_status_pk(slug, st.value)),
+                ProjectionExpression="#t, public_id, #v, #st, sprint_key",
+                ExpressionAttributeNames={"#t": "type", "#v": "version", "#st": "status"})
+            for r in rows:
+                if (r.get("type") == "task" and r.get("status") == st.value
+                        and SB.task_unscheduled(st.value, r.get("sprint_key"), gone)):
+                    tasks.append((r["public_id"], int(_pyify(r["version"]))))
+        tasks.sort()
+        rows = self._query(
+            KeyConditionExpression=Key("PK").eq(K.pk(slug)) & Key("SK").begins_with("EPIC#"),
+            FilterExpression=Attr("type").eq("epic"), ConsistentRead=True)
+        ready = bool(meta.get(EM.READY_ATTR))
+        epics = []
+        for e in sorted(rows, key=lambda r: r["key"]):
+            k = e["key"]
+            state = ((lambda k=k: self._eptask_state(slug, k)) if ready
+                     else (lambda k=k: self._epic_open_state_scan(slug, k)))
+            if SB.epic_unscheduled(e.get(EPIC_SPRINTS_ATTR), gone, state):
+                epics.append(k)
+        return SB.Unscheduled(tasks=tasks, epics=epics)
+
     def _eptask_state(self, slug: str, key: str) -> str:
         """a0611675 (performance P3-1): the epic's HIGHEST marker, one strong
         keys-only ``Limit 1`` query in descending order with no filter (so
@@ -5277,7 +5329,8 @@ class DynamoBackend:
     def update_task(self, slug: str, ident: str, patch: dict,
                     expected_version: str | None, *, agent: str | None = None,
                     require_owner: bool = False,
-                    client_change_allowed: bool = True) -> TaskDTO:
+                    client_change_allowed: bool = True,
+                    sprint_reason: str | None = None) -> TaskDTO:
         meta = self._project_item(slug)
         # SPRINT-5: resolve the target sprint first (404 before 412, as on
         # Postgres, which locks it before the task); whether it may be joined
@@ -5380,8 +5433,9 @@ class DynamoBackend:
                 base[k] = v
             # SPRINT-5: from the item AS READ (its version is cur_v), before
             # the bump below.
+            # SPRINT-13: the backfill passes ``sprint_reason`` (``backfill``).
             sprint_actions = (self._sprint_move_plan(slug, meta["public_id"], base,
-                                                     sprint_target, now)
+                                                     sprint_target, now, sprint_reason)
                               if move_sprint else [])
             base["version"] = cur_v + 1
             base["updated_at"] = now.isoformat()

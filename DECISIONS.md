@@ -6099,3 +6099,28 @@ placement (moved here from SPRINT-12). Shared rules: `app/storage/sprint_port.py
 - **Rejected.** An open-task counter on the epic item (one hot item per epic, contended by every task write in it, and
   a counter cannot be reconciled item by item); a sparse GSI (eventually consistent, so unusable for a pre-write check,
   and needs Terraform).
+
+## 2026-11-23 — SPRINT-13: the sprint backfill and the precondition for `enforced` (task 01e415f0-dd59-4c6c-8bd0-0df21746c5ea)
+
+- **The precondition is a live count, never a "backfill ran" flag.** Switching the STORED policy to `enforced` is
+  refused (409 `sprint_backfill_required`, `unscheduled_open_count`) while any open task has no open sprint or any open
+  epic is in no open sprint. A flag would be wrong after an import brings unscheduled items back (epics are never
+  placed by an import). No migration: nothing new is stored.
+- **It lives in storage, in both adapters' `update_project`** (`sprint_backfill.check_enforce_switch`), not in the
+  blueprint, so the project PATCH, the JSON import's settings step and `copy_backend` (through the destination's
+  import) all meet it. It is a read before the write, not an invariant (the task notes: "policy, not an invariant").
+  Re-sending `enforced` to an enforced project is not a switch and is never refused.
+- **DynamoDB readiness:** a project without `eptask_ready` on its META is refused with 409 `epic_markers_not_ready`,
+  for both the switch and the backfill, so no project is enforced while an epic check could still use the capped
+  fallback read. Postgres is always ready. Operational precondition: run `scripts/reconcile_epic_markers.py --apply`.
+- **The backfill reuses the ordinary writes** rather than a new bulk path: a task through `update_task` with a sprint
+  patch, guarded by the version it was read at (412 -> strong re-read -> decided again, 3 attempts, then left for the
+  next request with `has_more`), with a new internal `sprint_reason` so the history interval says `backfill`; an epic
+  through the idempotent `add_epic_sprint`. Markers, pointers, history and change entries are therefore exactly what a
+  PATCH writes. One transaction per item, time-budgeted with `sprint_close.TIME_BUDGET_S`; a one-off admin operation.
+- **A sprint key the reader cannot place is treated as scheduled**, so a candidate read that raced a sprint create
+  never moves an item out of a sprint that exists. Only `closed`/`cancelled` count as gone (they never reopen).
+- **Accepted:** a task left open in a `cancelled` sprint whose carry-over was interrupted is moved to `backlog` by the
+  backfill rather than to the recorded carry-over target. Re-send the cancel first if the target matters.
+- **Accepted:** until SPRINT-14 lands, `enforced` behaves like `advisory`. SPRINT-14 is stacked on this branch and should land
+  with it.

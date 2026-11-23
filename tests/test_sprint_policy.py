@@ -86,7 +86,7 @@ def test_policy_defaults_and_round_trip(client, project):
         None, "off", None)
 
 
-@pytest.mark.parametrize("bad", ["enforced", "ADVISORY", "on", 1, True])
+@pytest.mark.parametrize("bad", ["ADVISORY", "on", 1, True, "Enforced"])
 def test_policy_values_refused(client, project, bad):
     r = client.patch(API, json={"sprint_policy": bad})
     assert r.status_code == 422, r.get_json()

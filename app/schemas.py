@@ -150,13 +150,11 @@ def _effective_client_out(chain: str):
 
 
 def _sprint_policy_value(value):
-    """SPRINT-12: ``off`` or ``advisory``. ``enforced`` needs the backfill
-    precondition (SPRINT-13) and the 422 (SPRINT-14), so it is refused here."""
-    if value == "enforced":
-        raise ValidationError("'enforced' is not available yet: it needs the sprint "
-                              "backfill, which this server does not have.")
-    if value not in ("off", "advisory"):
-        raise ValidationError("Must be one of: off, advisory.")
+    """SPRINT-12/13: ``off``, ``advisory`` or ``enforced``. The switch to
+    ``enforced`` has a storage precondition (``sprint_backfill``: 409
+    ``sprint_backfill_required`` / ``epic_markers_not_ready``)."""
+    if value not in ("off", "advisory", "enforced"):
+        raise ValidationError("Must be one of: off, advisory, enforced.")
 
 
 #: SPRINT-11 (H-S9). One text for ProjectOut and ProjectPatch.
@@ -213,6 +211,18 @@ class ProjectOut(Schema):
         return effective_policy(obj)
 
 
+class SprintBackfillOut(Schema):
+    """SPRINT-13: one ``POST /projects/{slug}/sprint-backfill`` request."""
+    tasks_moved = fields.Int(metadata={"description": (
+        "Open tasks this request moved into `backlog` (they had no sprint, or a "
+        "closed/cancelled one; leaving one writes history with reason `backfill`).")})
+    epics_moved = fields.Int(metadata={"description": (
+        "Open epics in no open sprint that this request added to `backlog`.")})
+    has_more = fields.Bool(metadata={"description": (
+        "True: the time budget ran out (or a task kept changing); re-send the same "
+        "request until false. False: nothing unscheduled was left when it read.")})
+
+
 class ProjectPatch(Schema):
     name = fields.Str()
     description = fields.Str(allow_none=True)
@@ -227,9 +237,12 @@ class ProjectPatch(Schema):
     # project PATCH needs admin); see ``blueprints/projects.py``.
     sprint_policy = fields.Str(allow_none=True, validate=lambda v: _sprint_policy_value(v),
                                metadata={"description": (
-        "SPRINT-12: `off` or `advisory`; null returns the project to the server "
-        "default. `enforced` is refused (422) until the sprint backfill exists. "
-        "Project admin or manager.")})
+        "SPRINT-12: `off`, `advisory` or `enforced`; null returns the project to the "
+        "server default. SPRINT-13: switching to `enforced` is refused with 409 "
+        "`sprint_backfill_required` (with `unscheduled_open_count`) while any open "
+        "task or epic has no open sprint (run `POST .../sprint-backfill` first), and "
+        "on DynamoDB with 409 `epic_markers_not_ready` until the project's epic "
+        "markers are reconciled. Project admin or manager.")})
     sprint_enforce_after = fields.Date(allow_none=True, metadata={"description": (
         "SPRINT-12: informational date (`YYYY-MM-DD`) or null. Project admin or manager.")})
 

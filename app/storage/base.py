@@ -719,7 +719,10 @@ class StorageBackend(Protocol):
     def update_task(self, slug: str, ident: str, patch: dict,
                     expected_version: str | None, *, agent: str | None = None,
                     require_owner: bool = False,
-                    client_change_allowed: bool = True) -> TaskDTO: ...      # VersionConflict; NotPermitted
+                    client_change_allowed: bool = True,
+                    sprint_reason: str | None = None) -> TaskDTO: ...      # VersionConflict; NotPermitted
+    # ``sprint_reason`` (SPRINT-13, internal): the ``left_reason`` of the
+    # history interval a sprint move writes (default ``moved``/``removed``).
     # delete_task (faffc225): in the SAME transaction as the delete, write the
     # task's deleted-task record (its epic key and RAW client override as read
     # under the row lock / version-pinned read; Postgres ``deleted_tasks``
@@ -1361,6 +1364,17 @@ class StorageBackend(Protocol):
     # SPRINT-12 subtree read, capped in pages and time (0c2f2109); over the cap
     # it raises ``epic_markers.EpicStateUnknown`` (a ``BackendUnavailable``).
     def epic_open_state(self, slug: str, key: str) -> str: ...
+    # SPRINT-13 (shared rules: ``app/storage/sprint_backfill.py``).
+    # ``epic_markers_ready``: Postgres always True; DynamoDB the strong META
+    # read of ``eptask_ready``. 404 for an unknown project.
+    # ``unscheduled_open``: the open tasks and epics with no open sprint
+    # (``sprint_backfill.Unscheduled``); Postgres two statements, DynamoDB the
+    # non-terminal GSI1 status partitions (eventually consistent) plus a strong
+    # ``EPIC#`` read and one marker query per epic in no open sprint.
+    # ``update_project`` calls ``sprint_backfill.check_enforce_switch`` first
+    # (409 ``epic_markers_not_ready`` / ``sprint_backfill_required``).
+    def epic_markers_ready(self, slug: str) -> bool: ...
+    def unscheduled_open(self, slug: str): ...
 
     # --- sprint history reads (SPRINT-7) -------------------------------------
     # * ``sprint_history``: the closed intervals PLUS the open one(s) from the

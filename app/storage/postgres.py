@@ -104,6 +104,7 @@ from . import locks as L
 from . import milestones as MS
 from . import sprints as SP
 from . import sprint_close as SC_
+from . import sprint_backfill as SB
 from . import sprint_progress as SPG
 from . import sprint_membership as SM
 from . import sprint_port as SPP
@@ -687,7 +688,11 @@ class PostgresBackend:
 
         BOARDS-PRE-5: records one ``project`` upsert in the change feed, in the
         same transaction, from the refreshed row (so the snapshot is what was
-        committed), so a delta-synced client sees project-level changes."""
+        committed), so a delta-synced client sees project-level changes.
+
+        SPRINT-13: a switch to ``sprint_policy=enforced`` is refused first
+        (``sprint_backfill.check_enforce_switch``), before any write."""
+        SB.check_enforce_switch(self, slug, patch)
         project = self._project(slug)
         patch = dict(patch)
         if "client_id" in patch:  # CLIENT-4: resolved through the attachment
@@ -1904,6 +1909,41 @@ class PostgresBackend:
         db.session.commit()
         return SM.sort_history([_membership_dto(r, pub) for r, pub in rows])
 
+    def epic_markers_ready(self, slug: str) -> bool:
+        """SPRINT-13: always (the EXISTS pair needs no markers); 404 for an
+        unknown project."""
+        self._project(slug)
+        db.session.commit()
+        return True
+
+    def unscheduled_open(self, slug: str) -> SB.Unscheduled:
+        """SPRINT-13 (``sprint_backfill``): two statements, the rule in SQL."""
+        project = self._project(slug)
+        gone = sa.select(Sprint.id).where(Sprint.project_id == project.id,
+                                          Sprint.state.in_(SB.GONE))
+        tasks = db.session.execute(
+            sa.select(Task.public_id, Task.version)
+            .where(Task.project_id == project.id,
+                   Task.status.not_in(TERMINAL_STATUSES),
+                   sa.or_(Task.sprint_id.is_(None), Task.sprint_id.in_(gone)))
+            .order_by(Task.id)).all()
+        in_open = (sa.select(EpicSprint.epic_id)
+                   .join(Sprint, Sprint.id == EpicSprint.sprint_id)
+                   .where(EpicSprint.epic_id == Epic.id, Sprint.state.not_in(SB.GONE))
+                   .exists())
+        any_task = sa.select(Task.id).where(Task.epic_id == Epic.id).exists()
+        open_task = (sa.select(Task.id)
+                     .where(Task.epic_id == Epic.id,
+                            Task.status.not_in(TERMINAL_STATUSES)).exists())
+        epics = db.session.execute(
+            sa.select(Epic.key)
+            .where(Epic.project_id == project.id, ~in_open,
+                   sa.or_(open_task, ~any_task))
+            .order_by(Epic.id)).scalars().all()
+        db.session.commit()
+        return SB.Unscheduled(tasks=[(str(p), int(v)) for p, v in tasks],
+                              epics=list(epics))
+
     def epic_open_state(self, slug: str, key: str) -> str:
         """SPRINT-12 (``StorageBackend.epic_open_state``)."""
         project = self._project(slug)
@@ -2123,15 +2163,18 @@ class PostgresBackend:
     def update_task(self, slug: str, ident: str, patch: dict,
                     expected_version: str | None, *, agent: str | None = None,
                     require_owner: bool = False,
-                    client_change_allowed: bool = True) -> TaskDTO:
+                    client_change_allowed: bool = True,
+                    sprint_reason: str | None = None) -> TaskDTO:
         return self._sprint_join_txn(
             self._update_task, slug, ident, patch, expected_version, agent=agent,
-            require_owner=require_owner, client_change_allowed=client_change_allowed)
+            require_owner=require_owner, client_change_allowed=client_change_allowed,
+            sprint_reason=sprint_reason)
 
     def _update_task(self, slug: str, ident: str, patch: dict,
                      expected_version: str | None, *, agent: str | None = None,
                      require_owner: bool = False,
-                     client_change_allowed: bool = True) -> TaskDTO:
+                     client_change_allowed: bool = True,
+                     sprint_reason: str | None = None) -> TaskDTO:
         project = self._project(slug)
         data = dict(patch)
         # SPRINT-5: the target sprint is resolved (404) and locked FOR SHARE
@@ -2191,7 +2234,8 @@ class PostgresBackend:
         if move_sprint:
             # Before the version bump: the interval records the version the
             # move was guarded by.
-            self._move_task_sprint(project, task, sprint_row, SM.left_reason_for(
+            # SPRINT-13: the backfill passes ``sprint_reason`` (``backfill``).
+            self._move_task_sprint(project, task, sprint_row, sprint_reason or SM.left_reason_for(
                 sprint_row.key if sprint_row is not None else None))
         for k, v in data.items():
             setattr(task, k, v)
