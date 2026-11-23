@@ -6267,3 +6267,46 @@ project. Existing settings migrate so nothing visible changes.
   item-collection Query, so the enforce decision and its early 412 still read eventual data on AWS. A `before-call`
   Query hook test pins it. AGENTS_API.md's PATCH precedence now matches the code: under `enforced` a stale `If-Match`
   (412) precedes an unknown `sprint` (404); under `off`/`advisory` the 404 comes first.
+
+## 2026-11-23 — CCPLUGIN-10: the telemetry spool sends only from a detached sender, never inline in a hook
+
+- **Context.** The CCPLUGIN-10 description allowed "a two second deadline inside hooks and a detached sender
+  otherwise". A hook has a 3 s watchdog (`hooks.DEADLINE_SECONDS`); a first send may have to mint a Cognito token
+  (`auth.NETWORK_TIMEOUT` 2 s) and then wait on the API (`api.DEFAULT_TIMEOUT` 20 s, longer than the Lambda's 15 s so a
+  slow write is not reported as failed while it lands).
+- **Decision.** Hooks only `spool.put` (fsynced, atomic rename, under a bounded `flock`) and `spool.kick`. Every post
+  is made by `speckeeper spool-send`, started with `setsid` (`start_new_session`), stdin/stdout/stderr on
+  `/dev/null`, every other descriptor closed and cwd `/`, so the hook returns at once. One sender at a time (a
+  non-blocking lock it holds for its life); `kick` starts none when the spool is empty, sending is paused, or a sender
+  runs. An inline 2 s send would either be cut by the watchdog mid-request (an "applied but not recorded" re-send) or
+  eat most of the hook budget; the detached sender has neither problem and is the only code path to test.
+  `Spool.send_due(deadline_at=...)` stays usable inline by a later caller that wants it.
+- **Coalescing and idempotency.** One file per run (`<run_id>.json`) holding only the newest state; a state is kept
+  only if its `seq` is above both the queued one and the highest the server acknowledged (`state.json` `acked`, the
+  last 1,024 runs), so seq only goes up across a drain. After a send a file is removed only if it still holds the sent
+  `seq`. Bodies are cumulative SETs, so a re-send after a crash is the server's 200 `applied:false`, never a
+  double count.
+- **Cap.** 512 runs. Past it the oldest NON-terminal run goes first; a terminal run is dropped only when every queued
+  run is terminal and the newcomer is terminal too (else the newcomer is dropped). Runs unsent for 7 days are dropped.
+  Every drop increments `dropped`, which the metric hooks (CCPLUGIN-9) report as `errors.spool_dropped`.
+- **Locks.** The sender runs outside the hook watchdog, so the spool uses its own bounded, symlink-refusing lock
+  (`spool.bounded_lock`). This overlaps CCPLUGIN-31 (b929a2d3), which may lift it into `fsutil`.
+- **Kick after every put (reliability gate).** Because nothing sends inline, every producer must call
+  `spool.put_and_kick` (put, then kick, in the same hook). Otherwise a terminal state queued at `Stop`/`SessionEnd`
+  waits for the next session, and is dropped after 7 days if none comes. This is a CCPLUGIN-9 acceptance criterion.
+- **Gate round 1 changes (reviewer P1, reliability P1, security P2).** (a) Batches are measured with the client's own
+  serialiser (default `json.dumps`, about 13 % larger than compact), and a whole-request 413 on several runs splits
+  the batch instead of dropping it. (b) Write-ahead: `state.json` (acked, dropped, backoff) is saved before any entry
+  file is removed, and `due()` removes an entry whose `seq` is already acknowledged. (c) A 401/403/AuthError pauses
+  only its own (API, project); a Cloudflare WAF page is a backoff, not a pause. (d) A whole-request 404 is retried
+  slowly, never dropped: a deleted project and a server that does not have the route yet look the same, and the
+  7-day expiry bounds it. This departs from the AGENTS_API spool table's "404: drop" for the whole-request case only.
+  (e) A backoff is tied to the `seq` it was for. (f) The directory is fsynced after a new entry. (g) The sender has a
+  hard `SIGALRM` cap at budget + 60 s and stops when a round attempts nothing. (h) It ignores environment proxies, the
+  spool root must be a real directory of this user, and `default_client` checks the loopback rule itself.
+- **Gate round 2 (reliability N1, N2).** `put` clears a backoff left by a lower `seq`, so a terminal state queued after
+  a failed post is due at once and the same hook's kick starts a sender. A whole-request 413 on ONE run is a slow
+  retry, not a drop: `put` caps a run at the server's own 64 KiB, so only an edge can refuse it. Accepted and left as
+  follow-ups: a server that accepts and never answers gets no backoff (the hard cap ends the sender before `settle`;
+  the post is an idempotent SET), and a crash between the state save and the file removal can over-count `dropped`
+  by one.

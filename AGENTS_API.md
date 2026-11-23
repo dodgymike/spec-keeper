@@ -1090,6 +1090,8 @@ curl -s -X POST "$B/projects/$SLUG/agent-runs" -H "Authorization: Bearer $TOKEN"
   | 404, 409, 413, 422, per-run 500 `internal` | Permanent: drop it and log locally. A 409 `run_frozen` means a producer bug. |
   | 401 or 403 on the whole request | Stop sending and keep the spool: the token expired (re-mint it) or the agent lost `write` on the project. |
 
+  The spec-keeper Claude Code plugin's sender implements this table (`plugins/spec-keeper/lib/speckeeper/spool.py`); a 401/403 pauses that project's sending for 10 minutes and keeps the spool, it retries a whole-request 404 slowly instead of dropping it, because a deleted project and a server without the route look the same, and a whole-request 413 is split and resent when it covers several runs, or retried slowly when it covers one, because only an edge in front of the server can refuse a run the plugin accepted (at most 64 KiB).
+
 ## Complete a task (definition-of-done)
 
 ```bash
