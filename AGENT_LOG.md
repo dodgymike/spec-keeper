@@ -15008,3 +15008,93 @@ default credentials were used, checked against `$AWS_ACCOUNT_ID` in `.env` befor
 - SPRINT-9, before any real sprint is started.
 - Carried over from wave 24: model prices are not loaded in production, `flask reap-agent-runs` is unscheduled, the
   reaper enable decision, `REPORT_RATELIMIT_*`, and `36240253`.
+
+## 2026-11-23 — deploy-coordinator: production wave 26 — `main` @ `b3082f4` → API Lambda, partial client alarms (STOPPED), SPA
+
+**Authorisation.** The user's standing instruction ("deploy whenever a batch is ready"), relayed by the orchestrator.
+Pinned to `b3082f44e4508cd6cf0b6905a24c8be5924cb36e`. Scope: `-target=aws_lambda_function.app`, then the client alarm
+targets, then (gated) `aws_cognito_user_group.clients`, then the SPA. The reaper and `aws_cognito_user_group.agents`
+stay excluded. `scripts/backfill_client_markers.py` is the human's to run; `SPRINT_POLICY_DEFAULT` was not set.
+
+**What shipped (`d79823a..b3082f4`).** The portal stack (ACCESS-7, L8, 257ba424, 21c38083, PORTAL-2, PORTAL-3) in
+the API Lambda; PORTAL-5 and the `/approvals` sign-off fix in the SPA. The plugin credential guard (2cf2a6f2) is plugin
+code only. OpenAPI went **86 → 97 paths** (10 under `/api/v1/portal`). Postgres migrations `o10`..`s18` are alembic
+only: the code references GSI1..GSI7, all provisioned, no new table, so there is no DynamoDB step.
+
+**Pre-state.** api `GSZAZzeDNN1CUwBbaQ4XZUTUUWgXrzs91p4cFtW2KjM=` (wave 25); groups admins, writers, readers,
+humans (no `spec-clients`, no `spec-agents`); one metric filter on the API log group (`lock-anomalies`, a JSON field
+pattern); no `client-*` alarms; SPA `index-STVIoZbK.js` + `index-DmFp8ymM.css`, `index.html` md5 `82fa0572…`.
+
+**Build.** `scripts/build_lambda.sh` gave `tDdHdLMO/sNq0UBth0KPG8BBLdOCDYjmzTUltu8PGio=` (32,642,134 bytes); a second
+build into a separate `BUILD_DIR` was byte-identical (`cmp`).
+
+**Terraform.**
+- **Full plan** (`-detailed-exitcode` 2): `15 to add, 2 to change, 0 to destroy`, exactly the expected set: the app
+  `source_code_hash` (`GSZAZzeD…` → `tDdHdLMO…`, plus the cosmetic `filename`; no env change), the 13 client alarm
+  resources (8 filters, 4 alarms, `client_scope_bypass`), the reaper `DISABLED -> ENABLED` (excluded), `clients` and
+  `agents` (agents excluded).
+- **API:** `plan -target=aws_lambda_function.app` `0/1/0`; applied 04:41:41Z. It read back as `tDdHdLMO…`,
+  `Active`/`Successful`, equal to the local zip, so **no hash reconciliation was needed**.
+- **Alarms: FAILED PART-WAY and STOPPED.** The targeted plan was `13/0/0`. At 04:42:51Z five filters were created
+  (`unscoped_read`, `storage_denied`, `scope_unused`, `billing_inputs`, `client_audit_refused`); `confined`,
+  `history_unknown` and `rate_audit_refused` got **`LimitExceededException: Resource limit exceeded`** from
+  `PutMetricFilter` (CloudTrail), which the provider retries silently ("Still creating…" for 7+ min). This is the
+  CloudWatch Logs quota of **5 regex filter patterns per log group**: `client_alarms.tf` declares 8 `%regex%` filters on
+  one log group, so it cannot apply as written. Terraform was stopped with SIGINT at about 04:51Z; state is consistent
+  (the 5 created filters are in state; no alarm was created, because every alarm `depends_on` all the filters). The 5
+  filters are free and publish only when their line appears; they were left in place for the fix to reshape.
+- **Pattern re-check (read-only, `aws logs test-metric-filter`, all 8 patterns):** no client user exists, so no real
+  portal line is in the log group (0 hits for `client_event`, `client_confined` and `audit Put refused` in 30 days).
+  Lines were built from the merged emitters' exact formats (`app/helpers.py` `_confine_client`, `app/scoped_reads.py`
+  `_client_event`, `app/storage/clients.py` `log_history_unknown`, both `audit Put refused` lines in
+  `app/storage/dynamo.py`) behind the Lambda text prefix, plus 12 forgeries (INFO level, an object at the end or middle
+  of a WARNING/ERROR text line, Flask `Exception on`, traceback text, a longer event name, `client_write_exhausted`,
+  no prefix). **8/8 PASS**: every genuine line matched its filter (billing lines also match `unscoped_read`/
+  `storage_denied`, by design) and no forgery matched any filter. The patterns are right; the quota is the problem.
+- **`spec-clients`: NOT created.** `list-users-in-group` gives `ResourceNotFoundException` (absent), but the
+  `confined` alarm (aece19bb's pre-condition) does not exist, so the group stays uncreated.
+- **Post-apply full plan:** `-detailed-exitcode` 2, `10 to add, 1 to change, 0 to destroy`: the 3 missing filters, the
+  5 alarms, clients, agents and the reaper. The app Lambda is clean.
+
+**SEC-DEPLOY-SMOKE (`https://api.spec.elasticninja.com`):** `/readyz` **200**; `/openapi.json` **200**, valid JSON,
+**97** paths; `/api/v1/projects` no token **401**; with an agent token **200**. No 5xx.
+
+**Wave checks** (as `aws-infra`, admin). Throwaway project `deploy-smoke-w26-9931`:
+- `GET /api/v1/portal/projects` with a staff token **404**, byte-identical to `/portal/<unknown>` and `/<unknown>`.
+- `GET /portal/projects/<throwaway>/billing` with a staff token **404**, byte-identical to the same body.
+- Project **201**, task **201**, note **201** with `author` = the caller's Cognito sub (verified) and
+  `author_label` = the body's `author`, `visibility: internal`.
+- `DELETE` **204**, `GET` **404**; a consistent `Query` on `PK=P#deploy-smoke-w26-9931` found **0** items.
+- **CloudWatch** since 04:42Z: **0** `[ERROR]`, `Traceback`, `Task timed out`, `[WARNING]`; `AWS/Lambda Errors` **0**
+  of 18 invocations. No `spec-server-dev-*` alarm is in ALARM (the account's only ALARMs are two unrelated
+  `birdup-*` ones); no client alarm exists to be in ALARM.
+- **CORS:** a preflight on `/api/v1/portal/projects` from `https://spec.elasticninja.com` returned 204 with that
+  origin; the built CSP `connect-src` still lists the API origin.
+
+**SPA.** `.env.production` copied from the main checkout, `npm ci`, vitest **982/982** (54 files), `npm run build`:
+`index-mx-mS4Rg.js` md5 `cad495b6…`, `index-B_CFGdbc.css` md5 `0a8e9bdc…`, `index.html` md5 `aa113345…` (diff against
+live: the two asset references only). Uploaded to `spec-server-dev-ui-6yj1xt`, assets first (immutable), then
+`index.html` (`public,max-age=0,must-revalidate`, `text/html;charset=utf-8`, matching the previous object). No deletes.
+CloudFront `E6FJO53ANOBX0` invalidation `I5WM399C1VISWNM6SCXPVVSW4C` (`/`, `/index.html`) **Completed**. `/`,
+`/portal`, `/approvals`, `/projects/x` and `/admin/invites` all serve `index-mx-mS4Rg.js` (200); the served JS is
+byte-identical to the build.
+
+**Rollback, if needed:** SPA: put back an `index.html` referencing `index-STVIoZbK.js` + `index-DmFp8ymM.css` (still
+present), then invalidate. API: `update-function-code` with a wave-25 build (`GSZAZzeD…`, `main` @ `d79823a`).
+
+**Data.** No production data was written outside the API. Direct AWS calls were read-only apart from the two targeted
+applies, the S3 uploads and the invalidation. Cloudflare was not touched.
+
+**Lease.** `deploy:prod` **fence 48** (`GET /locks` was empty; wave 25's fence 47 released). Acquired 04:37:43Z, TTL
+1800; heartbeat under `setsid`, first renew 200 at 04:46:50Z. Released after this record.
+
+**Credential deviation (as in previous waves):** no `spec-server-infra` profile on this box; the ambient default
+credentials were used, checked against `$AWS_ACCOUNT_ID` in `.env` before any mutation.
+
+**Still open:**
+- **`client_alarms.tf` exceeds the 5-regex-filter-per-log-group quota (8 declared, 5 applied).** aws-infra must fit
+  the alarms in at most 5 regex filters on that log group (for example one pattern per metric where an alternation is
+  expressible, or moving some to a non-regex pattern that is still anchored), then deploy-coordinator re-applies the
+  three alarm targets, then the `spec-clients` gate (absent today) and `-target='aws_cognito_user_group.clients'`.
+- `scripts/backfill_client_markers.py` (human): dry run, then `--apply`, against the DynamoDB table.
+- Carried over: the `spec-agents` rollout (9e76b046), SPRINT-9, the reaper decision, and the wave 24 items.
