@@ -18,7 +18,12 @@ What is checked (H-S7 = A)
     call into this module, which is what keeps the lifecycle endpoints (and so
     the concurrency invariants) out of the policy.
 
-Where it is decided
+Enforced (SPRINT-14, §7.2)
+    Under ``enforced`` the same rule is decided BEFORE the write
+    (``enforce_*`` below, strict reads, fail closed) and refused with 422
+    ``sprint_required`` (``field: sprint``); no advisory is emitted then.
+
+Where it is decided (advisory)
     In the blueprint, from the DTO the write returned, AFTER the write
     committed (``app/advisories.py``: a POLICY advisory is never decided in the
     adapters). Reads use the storage facade only, so both backends answer the
@@ -181,26 +186,34 @@ def _emit(slug: str, entity: str, pubid: str, project, policy: str) -> None:
         _log.exception("sprint advisory log failed")
 
 
-def check_task(slug: str, task) -> None:
+def check_task(slug: str, task, *, project=None) -> None:
     """After a committed task create/PATCH: warn when it ends open and without
-    a sprint while the policy is not ``off``. Never raises."""
+    a sprint while the policy is ``advisory``. ``project`` is the read the
+    pre-write ``enforce_*`` check already made (SPRINT-14), so it is not read
+    again. Under ``enforced`` the pre-write check has decided: nothing to say.
+    Never raises."""
     try:
-        project = current_app.storage.get_project(slug)
+        if project is None:
+            project = current_app.storage.get_project(slug)
         policy = effective_policy(project)
-        if policy == OFF or not task_lacks_sprint(slug, task):
+        if policy != ADVISORY or not task_lacks_sprint(slug, task):
             return
         _emit(slug, "task", task.public_id, project, policy)
     except Exception:  # noqa: BLE001 - lose an advisory, never a write
         _log.exception("sprint policy check failed (task)")
 
 
-def check_epic(slug: str, epic, *, new: bool = False) -> None:
+def check_epic(slug: str, epic, *, new: bool = False, project=None) -> None:
     """After a committed epic create/PATCH (``new`` = just created, so it has
-    no tasks and is open). Never raises."""
+    no tasks and is open). ``project``: as for :func:`check_task`; under
+    ``enforced`` this returns at once, so its broad ``except`` (which turns a
+    failed read into "no advisory") is never on the enforced path. Never
+    raises."""
     try:
-        project = current_app.storage.get_project(slug)
+        if project is None:
+            project = current_app.storage.get_project(slug)
         policy = effective_policy(project)
-        if policy == OFF or not epic_lacks_sprint(slug, epic, new=new):
+        if policy != ADVISORY or not epic_lacks_sprint(slug, epic, new=new):
             return
         _emit(slug, "epic", epic.public_id, project, policy)
     except EpicStateUnknown:
@@ -211,3 +224,123 @@ def check_epic(slug: str, epic, *, new: bool = False) -> None:
                      "project=%r epic=%r", slug, getattr(epic, "key", None))
     except Exception:  # noqa: BLE001
         _log.exception("sprint policy check failed (epic)")
+
+
+# --------------------------------------------------------------------------- #
+# SPRINT-14: the enforced phase (§7.2, H-S7 = A). The same rule, decided BEFORE
+# the write, from the request and the stored item, with the strict resolvers:
+# a failed read propagates (``EpicStateUnknown`` and every other
+# ``BackendUnavailable`` are a 503, nothing written), so an enforced check
+# fails CLOSED and never falls through to an allow. Deliberately NO
+# ``try``/``except`` on this path.
+#
+# Each ``enforce_*`` reads the project ONCE and returns it; the handler hands
+# it to ``check_task``/``check_epic`` (``project=``), which do not read it
+# again (and return at once under ``enforced``).
+#
+# A request that NAMES a sprint the item is not already in is left to the
+# write: joining is atomic with the write on both backends (Postgres FOR SHARE,
+# DynamoDB ConditionCheck), so the item ends in an open sprint or the write
+# fails (404 unknown, 409 ``sprint_not_open``), exactly as without the policy.
+# So a 422 happens only to a request that omits or clears the sprint, or keeps
+# an item in a sprint that is closed or cancelled (re-sending the current
+# sprint is a no-op the write never refuses; §5.3's reopened task).
+#
+# This is policy, not an invariant: a PATCH reads the stored item before the
+# write, and only ``If-Match`` closes the gap to a concurrent write. Only the
+# four create/PATCH routes call in; lifecycle routes (claim, renew, release,
+# complete, ``/status``), imports and ``copy_backend`` never do (§7.3).
+# --------------------------------------------------------------------------- #
+REQUIRED = "sprint_required"
+_TASK_REQUIRED = ("This project requires a sprint on every open task. Send \"sprint\": "
+                  "\"<key>\" (a planned or active sprint) or \"backlog\". Nothing was "
+                  "written.")
+_EPIC_CREATE_REQUIRED = ("This project requires every open epic to be in an open sprint. "
+                         "Create it with \"sprints\": [\"<key>\"] (a planned or active "
+                         "sprint) or [\"backlog\"]. Nothing was written.")
+_EPIC_PATCH_REQUIRED = ("This project requires every open epic to be in an open sprint, and "
+                        "this one is in none. Add it to one first with POST "
+                        ".../epics/{key}/sprints (a sprint key or \"backlog\"), then "
+                        "re-send. Nothing was written.")
+
+
+def sprint_required(message: str):
+    """422 ``{"code": "sprint_required", "field": "sprint", ...}``: a STRING
+    code, unlike marshmallow's integer 422 (§7.2)."""
+    from .storage.sprint_close import SprintUnprocessable
+    return SprintUnprocessable(REQUIRED, message, field=FIELD)
+
+
+def _enforced_project(slug: str):
+    """``(project, enforced?)`` from the one project read of the request
+    (404 for an unknown project, as the write would)."""
+    project = current_app.storage.get_project(slug)
+    return project, effective_policy(project) == ENFORCED
+
+
+def _terminal(status) -> bool:
+    return _value(status) in _terminal_values()
+
+
+def enforce_task_create(slug: str, data: dict):
+    """Before ``POST /tasks``. Returns the project read."""
+    project, enforced = _enforced_project(slug)
+    if not enforced or _terminal(data.get("status") or "todo"):
+        return project
+    if data.get("sprint") is None:
+        raise sprint_required(_TASK_REQUIRED)
+    return project  # a named sprint: the write joins it atomically, or fails
+
+
+def enforce_task_patch(slug: str, ident: str, patch: dict):
+    """Before ``PATCH /tasks/{id}``: the task as it would be after the patch.
+    Returns the project read."""
+    project, enforced = _enforced_project(slug)
+    if not enforced:
+        return project
+    task = current_app.storage.get_task(slug, ident)  # 404, as the write would
+    if _terminal(patch["status"] if "status" in patch else task.status):
+        return project
+    current = getattr(task, "sprint_key", None)
+    if "sprint" in patch:
+        ref = patch["sprint"]
+        if ref is None:
+            raise sprint_required(_TASK_REQUIRED)
+        if not current or ref == _BACKLOG or sprint_is_open(slug, current, strict=True):
+            return project
+        # The task sits in a closed/cancelled sprint. A move elsewhere is the
+        # write's to judge; re-sending that same sprint (by key or public_id)
+        # is a no-op the write would accept, leaving it there.
+        if ref != current and current_app.storage.get_sprint(slug, ref).key != current:
+            return project
+        raise sprint_required(_TASK_REQUIRED)
+    if sprint_is_open(slug, current, strict=True):
+        return project
+    raise sprint_required(_TASK_REQUIRED)
+
+
+def enforce_epic_create(slug: str, data: dict):
+    """Before ``POST /epics``: a new epic has no tasks, so it is open. Every
+    sprint named must be joinable or the create fails (409), so any non-empty
+    ``sprints`` leaves it in an open sprint. Returns the project read."""
+    project, enforced = _enforced_project(slug)
+    if enforced and not data.get("sprints"):
+        raise sprint_required(_EPIC_CREATE_REQUIRED)
+    return project
+
+
+def enforce_epic_patch(slug: str, key: str):
+    """Before ``PATCH /epics/{key}`` (which cannot change ``sprints``): refused
+    when the epic is open and in no open sprint. ``EpicStateUnknown`` (the
+    capped fallback read could not decide) propagates: a 503, never an allow.
+    Returns the project read."""
+    project, enforced = _enforced_project(slug)
+    if not enforced:
+        return project
+    epic = current_app.storage.get_epic(slug, key)  # 404, as the write would
+    if has_open_sprint(slug, epic.sprints, strict=True):
+        return project
+    if missing_sprint(terminal=False, has_open_sprint=False,
+                      epic_state=epic_state(slug, epic.key)):
+        raise sprint_required(_EPIC_PATCH_REQUIRED)
+    return project

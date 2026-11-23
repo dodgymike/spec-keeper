@@ -6147,3 +6147,22 @@ placement (moved here from SPRINT-12). Shared rules: `app/storage/sprint_port.py
   backfill rather than to the recorded carry-over target. Re-send the cancel first if the target matters.
 - **Accepted:** until SPRINT-14 lands, `enforced` behaves like `advisory`. SPRINT-14 is stacked on this branch and should land
   with it.
+
+## 2026-11-23 — SPRINT-14 (7c84e449): enforced sprint policy, 422 `sprint_required`
+
+- **Decided before the write, in the blueprint, fail closed.** `app/sprint_policy.py` `enforce_*` read the project
+  once (returned, and reused by the post-write advisory via `project=`), then the stored task/epic, with the STRICT
+  resolvers. Any failed read propagates: `EpicStateUnknown` (a `BackendUnavailable`) is a 503 with nothing written,
+  never an allow. `check_epic`'s broad `except` is not on this path, and `check_task`/`check_epic` now emit only under
+  `advisory` (under `enforced` the pre-write check has decided, so there is nothing to warn about).
+- **A request that names a different sprint is left to the write.** Joining is atomic with the write on both
+  backends, so the item ends in an open sprint or the write fails exactly as without the policy (404 unknown, 409
+  `sprint_not_open`). So `422 sprint_required` happens only when a request omits or clears the sprint, keeps a task in
+  a closed/cancelled sprint (including re-sending that same sprint, a no-op the write accepts), creates an epic with no
+  `sprints`, or PATCHes an open epic that is in no open sprint. This keeps §7.4's promise that after the backfill a
+  422 only happens to a request that omits or clears a sprint, plus §5.3's reopened task.
+- **Policy, not an invariant:** the PATCH checks read the stored item before the write; only `If-Match` closes that
+  gap. A pre-write 422 can therefore precede a 412 for a stale `If-Match`; nothing is written either way.
+- **Not built (product decision for the human, filed as `57b9c7f7-2ff4-43c9-823f-bb66250c21a7`):** refusing
+  `DELETE /epics/{key}/sprints/{sprint}` when it would remove an open epic's last open sprint. H-S7 checks create and
+  PATCH only; the epic's next PATCH gets the 422.
