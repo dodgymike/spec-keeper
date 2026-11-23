@@ -14041,3 +14041,47 @@ the completion).
   for "`/portal/projects/:slug/tasks/:public_id`" now names `GET /approvals?limit=1` and `POST /approvals`. Its text
   is rewritten to describe the sign-off section: statuses, the latest decision after a reload, "Sign off again" /
   "Add your sign-off", the thank-you, and the check's live region.
+
+## 2026-11-23 — client-data-v2 onto main b3082f4 (portal stack): merge + PORTAL-2 marker on import client changes (feature-runner)
+
+- **Why:** the integrator refused `a969c17` against `main@b3082f4`: a textual conflict at the DynamoDB import task
+  create (main's `CL.CHANGED_ATTR`, PORTAL-2 hand-over marker, vs CLIENT-6's `CL.CLIENT_ATTR`) and the semantic gap
+  behind it: an import that changed a task's or epic's client did not move `client_changed_at`, so the new client would
+  see history from before it took over (decision 2a1e9051).
+- **Commits** (on `agent/client-data-v2`, worktree `/mnt/sdb4/claude-tmp/worktrees/client-data-v2`):
+  - `f33ef87` merge of `main@b3082f4` (merge, not rebase); conflict resolved by keeping both attributes. Reviewer
+    confirmed `git diff b3082f4 f33ef87` == `git diff d79823a a969c17` (nothing reverted). Note: the preflight was
+    piped through `tail` for this one commit, so its STALE verdict (expected: the merge was not yet committed) did not
+    stop the commit; re-run on the committed merge: OK, redaction guard CLEAN.
+  - `dcbb99b` DynamoDB: `_import_updated_item` moves the task marker on an `epic_key` OR own `client_id` change (as
+    `update_task`); `_import_epic_client` SETs the marker in the same Update as the override (as `_with_client_marker`);
+    an epic override set and set back within one document is skipped (`epic_read`), as Postgres's ORM sees no change.
+    Postgres needed no code change: the import writes `client_id`/`epic_id` through the ORM and the PORTAL-2 mapper
+    event (`app/models.py` `_stamp_client_changed`) stamps the marker in the same flush. 6 parity tests in
+    `tests/test_client_history_clip.py` (both backends); all 5 DynamoDB import cases fail with the fix removed.
+  - `f41af04` (data-reviewer + reliability-reviewer P1 on dcbb99b): the task marker is stamped from `_now()` at each
+    build, never the import's start `now`; a status change committed during the import otherwise ended after the marker
+    and leaked to the new client. Test `test_dynamo_import_rebuild_stamps_the_marker_after_a_racing_transition` (stale
+    read through `_import_put_updates`, no monkeypatching) fails with the old stamp.
+  - `c61df29` (security P2-b, P2-c; reviewer P1 on dcbb99b): DynamoDB `import_doc` writes new epics, then their client
+    overrides, then new tasks (a new task was briefly visible to the epic's previous client); main's
+    `tests/test_client_portal_storage.py::test_import_doc_creates_with_markers_and_an_epic_move_moves_them` drops the
+    foreign export's `project` header (CLIENT-6's documented semantics; it failed symmetrically on both backends).
+- **Gates (every CHANGES-REQUESTED re-verified by the same gate):**
+  - data-reviewer: CHANGES-REQUESTED @dcbb99b (P1 marker stamp) -> APPROVE @f41af04 -> **APPROVE @c61df29**.
+  - reliability-reviewer: CHANGES-REQUESTED @dcbb99b (P1 marker stamp) -> APPROVE @f41af04 -> **APPROVE @c61df29**.
+  - security (history-leak angle): APPROVE @dcbb99b with P2-a (= the P1), P2-b, P2-c -> **APPROVE @c61df29** (all three
+    closed; new P2 pre-existing, filed).
+  - reviewer: CHANGES-REQUESTED @dcbb99b (main's PORTAL-2 test red) -> **APPROVE @c61df29**.
+- **Consumer surface:** `AGENTS_API.md` → existing "Client overrides and the project header round-trip (CLIENT-6)"
+  bullet list: added "**A client change by import is a hand-over, exactly as a PATCH is** (PORTAL-2, decision
+  2a1e9051) ...".
+- **Follow-ups filed** (not fixed here, scope): P2 `44724720-ff9f-44d5-8052-356030ea5d96` (new epic + override in one
+  conditional txn), P2 `fa543a50-fde2-4700-86e8-8dcbbff8abc8` (own-override task updates before the epic override
+  loop), P3 `0ee7e6c5-0d9d-497d-970f-b2a07bcc9dd0` (order regression test), P3 `641fee2f-0164-418e-bd68-59fba6f66e6e`
+  (status-clock reset vs fresh marker), P3 `8a43e341-5551-4687-a105-7b724bfbb909` (import result does not report the
+  header applied); notes added to `141c274d`, `0b2109ec`, `9eef6947` (the set-then-reset half fixed here, unmerged).
+- **Full suite, both backends** at `c61df29` (`TEST_BACKENDS=postgres,dynamodb`, own Postgres :55852, own DynamoDB
+  Local `-inMemory -sharedDb` :8854): **7275 passed, 399 skipped, 0 failed** (1:02:32). One alembic head (see report).
+- **Gate-to-sha summary for the integrator:** code tip `c61df29`: data-reviewer, reliability-reviewer, security,
+  reviewer all APPROVE @c61df29. This commit is AGENT_LOG-only. Not merged, not deployed.
