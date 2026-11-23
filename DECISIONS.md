@@ -5615,6 +5615,26 @@ safe: no new item can appear while the delete runs, except through an adapter by
 - **Round 2 (reviewer P2).** `total` stays a TASK count: the adapters report `failed_other`, the number of `project`
   / `epic <KEY>` rows in `failed`, and the route leaves them out of `total`. The OpenAPI 207 and `total` text say so.
 
+## 2026-11-21 — copy_backend copies the audit log, rates and memberships (tasks 76f47ac6, 28988752, 77281f44)
+
+- **Through the physical store, not a public append method.** The audit log has no public append (ACCESS-2) and no
+  scope-wide reader, and a rate create mints a new id and entry. `copy_backend` already keeps its backend-specific
+  writes in `_pg_*` / `_ddb_*`-style helpers (counters, reservations), so these join them. They mirror the
+  adapters' own item shapes (`_audit_put` is reused on DynamoDB).
+- **A rate rides with its own audit entries in ONE transaction**, as `create_rate` writes them, so the destination
+  never holds a rate without its history or the reverse. Idempotent on the rate's `public_id` (looked up on the
+  destination first): the DynamoDB key embeds the scope id, which a re-run can re-point.
+- **Rate scopes are re-pointed; audit snapshots are not.** Copy mints new project, epic and task ids, so a rate left
+  on the source's ids would price nothing on the destination. The rate's `scope_id` is re-pointed at the
+  destination entity (epic by key, task by the copy's own id map). The audit log is a record of what happened, so
+  its snapshots are copied byte-for-byte and still name the source's ids. A scope the source no longer has (a
+  deleted task) keeps its id.
+- **Money stays out of the operator's console.** A failed rate or entry is reported by id and exception type only,
+  never by the message, because a database error can echo the row.
+- **Memberships** are copied with role, `billing` and name through `add_member` (full replace). They stay out of the
+  export document (77281f44).
+- **Not done here: time entries.** They drive billing and are still not copied, so a time entry's audit entry arrives
+  alone. Filed as a follow-up; until then exit 0 does not cover time entries.
 ## 2026-11-21 — CLIENT-7: copy_backend clients, and what a re-run does with an existing row (task ee5956b9-d277-4080-a865-69f67cc2afaf)
 
 - **Clients are copied under their own `public_id`, through a backend-specific write.** No neutral method keeps the
@@ -5639,3 +5659,20 @@ safe: no new item can appear while the delete runs, except through an adapter by
   and the task reconcile is pinned to the version it read. An attach `CLIENT_DETACH_BUSY` always fails. A client
   whose write failed gets no links or attachments (counted failed). A keyless-task Conflict fails rather than
   skipping. Epic and project overrides have no version, so the destination must be quiet during a copy (epilog).
+- **Round 1 (reviewer and reliability-reviewer P1, security and data-reviewer P2).** A rate whose epic or task
+  exists on the source but did not reach the destination fails. It is never written under the source's id, which
+  would price nothing and which a re-run would then skip forever. Only a scope the source no longer has keeps its
+  id. A destination rate already there but naming such a dead scope fails too. Memberships follow CLIENT-7's rule:
+  insert-only (`expected=None`); a member that differs on the destination fails, naming fields only, and is never
+  overwritten, because billing is the most sensitive grant there is. A member removed on the source is not removed
+  on the destination. Each source audit row is re-validated through `audit.new_entry`'s rules and, if invalid,
+  fails alone. A missing destination project, or one client's rate pass, counts its rows failed rather than
+  aborting. A rate key already occupied but not listed (stranded) fails rather than skipping.
+- **Left for a human (data-reviewer P2-4):** a copied rate's `create` entry still names the SOURCE scope id while
+  the rate is re-pointed. Kept on purpose, as history as recorded. Whether to also emit a source-to-destination id
+  map is an owner decision, filed as a follow-up.
+- **Round 2 (security / data / reliability P3s on a2699d7).** A DynamoDB source audit row is parsed inside the per-row
+  guard, so a malformed timestamp or JSON fails that row alone. A row with no `at` fails rather than being
+  re-stamped at copy time (that would rewrite history). A forged source id is never printed. A rate's entry newer
+  than the rate list is held back (failed, re-run), because written alone it would make that rate fail for good on
+  DynamoDB. A failed client pass counts that client's real rate and entry totals.

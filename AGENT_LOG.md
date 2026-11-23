@@ -13332,3 +13332,44 @@ client or override that differs from the source fails and is never overwritten.
 
 **Follow-ups:** the reviewer's surviving test-strength mutants (m6, m14, m18, m19, m21), and the epic/project
 override having no version pin (documented: keep the destination quiet). Filed by spec-keeper.
+
+## 2026-11-21 — feature-runner: copy_backend copies the audit log, rates and memberships (76f47ac6, 28988752, 77281f44)
+
+**Tasks.** `76f47ac6-f596-450e-84ea-b2c95b32c984` (audit_log), `28988752-ac35-42fd-b373-fb8b57ed3915` (rates and their
+audit), `77281f44-00e3-4fe7-a3e8-1b61e894605f` (memberships with role and billing). They are done together because
+a rate and its audit entry must land in one transaction. Restated: a backend switch keeps rate history, the audit
+trail and the project roster, with exit 0 meaning everything was copied. spec-keeper took all three for
+feature-runner by PATCH.
+
+**Change** (branch `agent/copy-backend-audit-rates-members-76f47ac6`, worktree
+`/mnt/sdb4/claude-tmp/worktrees/client-lane-8`, stacked on CLIENT-7, never rebased). Commits: `923b427` (feature),
+`a2699d7` (gate round 1), `38a1608` (gate round 2), plus merges `eaf008d`, `d0f6e97` (conflict resolutions reviewed by
+the gates) and `e071f1d`. Files: `scripts/copy_backend.py`, `tests/test_copy_backend_audit_rates_members.py` (new),
+`app/storage/base.py` (the rates comment), `README.md`, `DECISIONS.md`.
+
+**Surface.** CLI only. New report entities `memberships`, `rates`, `audit_entries`. Rates and entries keep
+`public_id`, `at` and `created_at`, and each rate is written with its own entries in one transaction. Project, epic
+and task rates are re-pointed at the destination's ids. Every source audit row is re-validated through
+`audit.new_entry`. A member who differs on the destination fails and is never overwritten. A failure is reported by
+id and exception type only, never an amount.
+
+**Gates.** All four ran each round:
+- Round 1 (`d0f6e97`): CHANGES-REQUESTED from all four.
+  - reviewer and reliability-reviewer, independently: a P1. A rate whose task or epic failed to copy kept the
+    source's id and was skipped forever on a re-run, so it priced nothing and exited 0.
+  - security and data-reviewer: a P2. A re-run overwrote destination memberships, billing grants included, in both
+    directions.
+- Round 2 (`a2699d7`): all four APPROVE, with P3s.
+- Round 3 (`38a1608`, fixing those P3s): all four APPROVE. The reviewer's untested branches (its surviving mutants)
+  and the data-reviewer's open decision on the snapshot source ids are filed as follow-ups.
+
+**Tests.** Full suite on the final head, both backends (`TEST_BACKENDS=postgres,dynamodb`, DynamoDB Local `-inMemory
+-sharedDb` on 127.0.0.1, own Postgres 16, per-run database, `--rm`): see the completion note on each task.
+
+**Consumer docs** (DoD proof):
+- `README.md` → "Features" → "Pluggable storage backend": added "It also copies each project's members with their role,
+  `billing` grant and name (77281f44 ...), its rates (28988752), and its audit log (76f47ac6) ...".
+- The script's `--help` epilog "notes": the memberships, rates and audit log bullet.
+- `app/storage/base.py` → "rates (BILLING-2)": "`scripts/copy_backend.py` copies them store to store (28988752)".
+
+**Not done:** time entries are still not copied (noted on `c225ccd8`).

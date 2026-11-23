@@ -46,6 +46,17 @@ clients that project uses. A source ``detaching`` mark and stranded attachments
 are not copied. Any client, attachment, link or override that fails is
 ``failed`` (exit 1). Attachment and link ``created_at`` are copy-time.
 
+Memberships (77281f44): every project member with role, billing and name.
+Rates and the audit log (28988752, 76f47ac6), per project and per copied
+client: each rate keeps its public_id, effective_from, created_by_sub and
+created_at, re-validated with ``rates.validate_new``, and is written in ONE
+transaction with its own audit entries; a project/epic/task rate is re-pointed
+at the dest entity (copy mints new ids). Other audit entries (a time entry's)
+are copied alone. Every entry keeps its public_id, at and snapshots as recorded
+(history: snapshots still name source ids). Insert-only, idempotent on
+public_id. Failures name the id and exception type only, never an amount.
+NOT copied: time entries (a follow-up), so their audit entries arrive alone.
+
 Cannot be perfectly preserved (the destination generates them, or the neutral
 write API resets them) — reported honestly per run:
 
@@ -317,9 +328,10 @@ class Report:
 
 ENTITY_ORDER = [
     "clients", "projects", "client_attachments", "project_client", "client_members",
-    "agents", "epics", "epic_notes", "tasks",
+    "memberships", "agents", "epics", "epic_notes", "tasks",
     "commits", "task_notes", "relations",
     "reservations", "counters", "events", "decisions", "chain_runs",
+    "rates", "audit_entries",
 ]
 
 
@@ -345,6 +357,10 @@ class Copier:
         # CLIENT-7: clients are global (one row serves many projects), so each
         # is written, and its client users linked, once per run.
         self._clients_done: set = set()
+        # 76f47ac6 / 28988752: source task public_id -> dest task public_id, so
+        # a task-scope rate can be re-pointed at the task's NEW id on the dest
+        # (every create_* mints a fresh public_id).
+        self._task_ids: dict = {}
         self._clients_failed: set = set()
 
     # ---- small helpers ------------------------------------------------- #
@@ -482,6 +498,29 @@ class Copier:
             return "copied"
 
         self._write_each("client_members", links, write_link)
+        for c in todo:  # 28988752 / 76f47ac6: client-scope rates and audit
+            if c.public_id in self._clients_failed:
+                # No rates or entries under a client that did not land (or
+                # differs on the dest): counted failed, never written.
+                if not self.dry_run:
+                    n = len(self.src.impl.list_rates(client_id=c.public_id))
+                    good, bad = _read_audit(self.src, client_id=c.public_id)
+                    m = len(good) + len(bad)
+                    self.report.add("rates", failed=n)
+                    self.report.add("audit_entries", failed=m)
+                continue
+            try:
+                self.copy_rates_and_audit(client_id=c.public_id)
+            except Exception as exc:  # noqa: BLE001 — one client never stops the rest
+                try:  # best effort: count what that client has (data P3)
+                    n = len(self.src.impl.list_rates(client_id=c.public_id))
+                    good, bad = _read_audit(self.src, client_id=c.public_id)
+                    self.report.add("audit_entries", failed=len(good) + len(bad))
+                except Exception:  # noqa: BLE001
+                    n = 1
+                self.report.add("rates", failed=max(n, 1))
+                self.report.warn(f"rates: client {c.public_id} rates and audit not "
+                                 f"copied ({type(exc).__name__})")
 
     def copy_client_attachments(self, slug: str):
         """CLIENT-7: attach the project's clients on the dest through the
@@ -522,6 +561,187 @@ class Copier:
                 lambda: self.dest.impl.update_project(slug, {"client_id": p.client_id}))
 
         self._write_each("project_client", [p], write)
+
+    def copy_memberships(self, slug: str):
+        """77281f44: every member of the project with its role, billing grant
+        and display name (an idempotent full-replace upsert on the dest). Kept
+        out of the export document; copied store to store only."""
+        members = self.src.impl.list_members(slug)
+
+        def write(m):
+            cur = self.dest.impl.get_membership(slug, m.principal_sub)
+            if cur is not None:
+                # security P2: never raise or lower a grant the dest already has
+                # (billing is the most sensitive grant there is); same rule as
+                # CLIENT-7's existing rows. Field names only, never values.
+                diff = [f for f, a, b in (
+                    ("role", cur.role, m.role),
+                    ("billing", bool(getattr(cur, "billing", False)), bool(m.billing)),
+                    ("principal_name", cur.principal_name, m.principal_name)) if a != b]
+                if diff:
+                    raise RuntimeError(f"member differs on the destination "
+                                       f"({', '.join(diff)}); not overwritten")
+                return "skipped"
+            try:
+                # Insert-only (expected=None): a member added concurrently is
+                # MemberChanged, never overwritten.
+                self.dest.impl.add_member(slug, m.principal_sub, m.principal_name,
+                                          m.role, bool(m.billing), expected=None)
+            except (self._Conflict, self._VersionConflict):
+                raise RuntimeError("member added on the destination during the "
+                                   "copy; not overwritten, re-run") from None
+            return "copied"
+
+        self._write_each("memberships", members, write)
+
+    def copy_rates_and_audit(self, *, slug: str | None = None,
+                             client_id: str | None = None, epics: list = (),
+                             tasks: list = ()):
+        """76f47ac6 / 28988752: the rates and the audit log of ONE scope (a
+        project ``slug``, or a client), keeping every ``public_id`` and ``at``.
+
+        A rate is written TOGETHER with its own audit entries in one
+        transaction (insert-only, as ``create_rate`` writes them), re-pointed at
+        the dest's ids: a project rate at the dest project, an epic or task
+        rate at the dest epic (by key) or task (``_task_ids``); a scope that no
+        longer exists on the source keeps its id (a deleted task's rate still
+        prices its time). Audit snapshots are copied as recorded: they are
+        history and keep the source's ids. Every other entry (a time entry's)
+        is copied on its own. Money never reaches the report: a failure is
+        reported by id and exception type only. Insert-only and idempotent on
+        ``public_id``: a re-run skips what is there."""
+        if slug is not None:
+            rates = self.src.impl.list_rates(project=slug)
+            src_pid = self.src.impl.get_project(slug).public_id
+            src_epics = {e.public_id: e.key for e in epics}
+            try:
+                dest_pid = (None if self.dry_run
+                            else self.dest.impl.get_project(slug).public_id)
+                dest_epics = ({} if self.dry_run else
+                              {e.key: e.public_id for e in self.dest.impl.list_epics(slug)})
+            except self._NotFound:
+                # The project never reached the dest (already counted): its
+                # rates and entries are failed rows, not an abort (data P2).
+                good, bad = _read_audit(self.src, slug=slug)
+                self.report.add("rates", failed=len(rates))
+                self.report.add("audit_entries", failed=len(good) + len(bad))
+                return
+        else:
+            rates = self.src.impl.list_rates(client_id=client_id)
+        entries, bad = _read_audit(self.src, slug=slug, client_id=client_id)
+        if bad and not self.dry_run:
+            self.report.add("audit_entries", failed=len(bad))
+            for pid in bad[:10]:
+                self.report.warn(f"audit_entries: entry {pid} invalid on the source; "
+                                 "not copied")
+        by_rate: dict = {}
+        rest = []
+        rate_ids = {r.public_id for r in rates}
+        held = 0
+        for e in entries:
+            if e.entity_type == "rate" and e.entity_id in rate_ids:
+                by_rate.setdefault(e.entity_id, []).append(e)
+            elif e.entity_type == "rate":
+                # Its rate was created after the rate list was read: hold the
+                # entry back so it rides its rate's transaction on the next run
+                # (alone it would make that rate fail forever on DynamoDB).
+                held += 1
+            else:
+                rest.append(e)
+        if held and not self.dry_run:
+            self.report.add("audit_entries", failed=held)
+            self.report.warn(f"audit_entries: {held} rate entr(y/ies) newer than "
+                             "the rate list; held back, re-run")
+
+        src_tasks = {t.public_id for t in tasks}
+
+        def dead_scope(rate) -> bool:
+            """An EXISTING dest rate still naming a source entity's id (so it
+            prices nothing on the dest): the dest has no such epic/task. A
+            scope the source no longer has either is history, not dead."""
+            if slug is None or rate.scope_type in ("client", "project"):
+                return rate.scope_type == "project" and rate.scope_id != dest_pid
+            if rate.scope_type == "epic":
+                return (rate.scope_id in src_epics
+                        and rate.scope_id not in dest_epics.values())
+            return (rate.scope_id in src_tasks
+                    and rate.scope_id not in self._task_ids.values())
+
+        def remap(r):
+            """The rate's scope on the DEST. A scope the source still has but
+            the dest lacks (it failed to copy) is a failure, never the source's
+            id (reviewer P1: that rate would price nothing, and a re-run would
+            skip it for good). Only a scope the source no longer has (a deleted
+            task: its rate still prices its time) keeps its id."""
+            if slug is None or r.scope_type == "client":
+                return r.scope_id
+            if r.scope_type == "project":
+                return dest_pid if r.scope_id == src_pid else r.scope_id
+            if r.scope_type == "epic":
+                key = src_epics.get(r.scope_id)
+                if key is None:
+                    return r.scope_id
+                if key not in dest_epics:
+                    raise LookupError("rate epic not on the destination")
+                return dest_epics[key]
+            if r.scope_id in src_tasks:
+                if r.scope_id not in self._task_ids:
+                    raise LookupError("rate task not on the destination")
+                return self._task_ids[r.scope_id]
+            return r.scope_id
+
+        # Idempotent on the rate's public_id, NOT its DynamoDB key: the key
+        # embeds the (re-pointed) scope id, which differs on a re-run for a
+        # keyless task (re-created, see the module docstring).
+        present: dict = {}
+        if not self.dry_run:
+            try:
+                present = {x.public_id: x for x in (
+                    self.dest.impl.list_rates(project=slug) if slug is not None
+                    else self.dest.impl.list_rates(client_id=client_id))}
+            except self._NotFound:
+                # The owner never reached the dest (its write failed, already
+                # counted): every row below then fails on its own, counted.
+                pass
+
+        def write_rate(r):
+            own = by_rate.get(r.public_id, [])
+            if r.public_id in present:
+                if dead_scope(present[r.public_id]):
+                    # Already there but still naming a SOURCE entity's id (an
+                    # earlier run wrote it before the fix): never repaired
+                    # silently, never skipped. (A dest rate whose dest entity was
+                    # deleted on the dest is not detected here.)
+                    self.report.add("audit_entries", failed=len(own))
+                    raise RuntimeError(f"rate {r.public_id} on the destination names "
+                                       "a scope it does not have; not overwritten")
+                # Rates are create-only with exactly one entry, written in the
+                # rate's own transaction: a rate there means its entries are. If
+                # rates ever gain update/end entries, check each (reliability P3).
+                self.report.add("audit_entries", skipped=len(own))
+                return "skipped"
+            try:
+                outcome = _write_rate(self.dest, r, remap(r), own,
+                                      slug=slug, client_id=client_id)
+            except Exception as exc:  # noqa: BLE001 — never echo a value (money)
+                # The rate's own entries are lost with it: count them too.
+                self.report.add("audit_entries", failed=len(own))
+                raise RuntimeError(
+                    f"rate {r.public_id} not copied ({type(exc).__name__})") from None
+            self.report.add("audit_entries", **{outcome: len(own)})
+            return outcome
+
+        def write_entry(e):
+            try:
+                return _write_audit(self.dest, e, slug=slug, client_id=client_id)
+            except Exception as exc:  # noqa: BLE001 — snapshots may carry money
+                raise RuntimeError(
+                    f"audit entry {e.public_id} not copied ({type(exc).__name__})") from None
+
+        self._write_each("rates", rates, write_rate)
+        if self.dry_run:
+            self.report.add("audit_entries", would=sum(map(len, by_rate.values())))
+        self._write_each("audit_entries", rest, write_entry)
 
     def _reconcile_override(self, dest_cid, src_cid, what: str, write) -> str:
         """CLIENT-7: one rule for an override on a row that already exists on the
@@ -617,7 +837,7 @@ class Copier:
                 "client_id": t.client_id,  # CLIENT-7: the override, never effective
             }
             try:
-                self.dest.impl.create_task(slug, data)
+                created = self.dest.impl.create_task(slug, data)
             except self._Conflict:
                 if t.key is None:
                     # Nothing to reconcile against: never the idempotent skip.
@@ -629,6 +849,7 @@ class Copier:
                     have.client_id, t.client_id, f"task {t.key}",
                     lambda: self.dest.impl.update_task(
                         slug, t.key, {"client_id": t.client_id}, str(have.version)))
+            self._task_ids[t.public_id] = created.public_id
             if t.key is None:
                 # keyless tasks cannot be de-duplicated on a re-run
                 self.report.warn(
@@ -637,6 +858,15 @@ class Copier:
             return "copied"
 
         self._write_each("tasks", tasks, write)
+        if not self.dry_run:
+            # A keyed task already on the dest (a re-run) keeps its dest id.
+            for t in tasks:
+                if t.public_id not in self._task_ids and t.key:
+                    try:
+                        self._task_ids[t.public_id] = \
+                            self.dest.impl.get_task(slug, t.key).public_id
+                    except self._NotFound:
+                        pass
 
     def copy_commits(self, slug: str, tasks: list):
         commits = []
@@ -762,6 +992,7 @@ class Copier:
         # CLIENT-7: clients and their attachments land before any override.
         self.copy_client_attachments(slug)
         self.copy_project_client(slug)
+        self.copy_memberships(slug)  # 77281f44
         self.copy_agents(slug)
         epics = self.copy_epics(slug)
         self.copy_epic_notes(slug, epics)
@@ -775,6 +1006,8 @@ class Copier:
         self.copy_events(slug)
         self.copy_decisions(slug)
         self.copy_chain_runs(slug, tasks)
+        # After every epic and task, so their rates can be re-pointed.
+        self.copy_rates_and_audit(slug=slug, epics=epics, tasks=tasks)
 
 
 # --------------------------------------------------------------------------- #
@@ -958,6 +1191,270 @@ def _write_client(dest: Backend, c) -> str:
     return "copied"
 
 
+def _read_audit(src: Backend, *, slug=None, client_id=None) -> list:
+    """76f47ac6: every audit entry of ONE scope, as ``audit.AuditEntry`` (the
+    stored canonical JSON, ``public_id`` and ``at`` as recorded). No neutral
+    method lists a scope's whole log (``list_audit_entries`` is per entity), so
+    this reads the physical store. DynamoDB drops entries stranded under a
+    re-created slug (``project_public_id`` not META's), as its readers do."""
+    from app.storage import audit as AU
+
+    if src.is_pg:
+        import sqlalchemy as sa
+        from app.extensions import db
+        from app.models import AuditLog, Client, Project
+
+        if slug is not None:
+            pid = db.session.execute(
+                sa.select(Project.id).where(Project.slug == slug)).scalar_one()
+            where = AuditLog.project_id == pid
+        else:
+            cpk = db.session.execute(
+                sa.select(Client.id).where(Client.public_id == client_id)).scalar_one()
+            where = AuditLog.client_id == cpk
+        rows = db.session.execute(
+            sa.select(AuditLog).where(where).order_by(AuditLog.at, AuditLog.public_id)
+        ).scalars().all()
+        return _validated_entries(
+            (str(r.public_id), r.actor_sub, r.entity_type, r.entity_id, r.action,
+             r.before, r.after, r.at) for r in rows)
+
+    import json
+    from boto3.dynamodb.conditions import Key
+    from app.storage import keys as K
+    from app.storage.dynamo import _dt
+
+    if slug is not None:
+        meta = src.impl._get(K.pk(slug), K.project_sk(), consistent=True)
+        pk, pid, kind = K.pk(slug), (meta or {}).get("public_id"), AU.SCOPE_PROJECT
+    else:
+        pk, pid, kind = K.client_pk(client_id), None, AU.SCOPE_CLIENT
+    items = src.impl._query(
+        KeyConditionExpression=Key("PK").eq(pk) & Key("SK").begins_with(K.audit_prefix()),
+        ConsistentRead=True)
+    out = []
+    for it in items:
+        if it.get("type") != "audit" or it.get("scope") != kind:
+            continue
+        if kind == AU.SCOPE_PROJECT and it.get("project_public_id") != pid:
+            continue
+        # Raw values: parsed inside _validated_entries' per-row guard, so a
+        # malformed JSON or timestamp fails that row alone (security P3).
+        out.append((it.get("public_id"), it.get("actor_sub"), it.get("entity_type"),
+                    it.get("entity_id"), it.get("action"),
+                    _Raw(it.get("before"), json.loads), _Raw(it.get("after"), json.loads),
+                    _Raw(it.get("at"), _dt)))
+    return _validated_entries(out)
+
+
+class _Raw:
+    """A DynamoDB source value still to be parsed (see ``_validated_entries``)."""
+    __slots__ = ("value", "parse")
+
+    def __init__(self, value, parse):
+        self.value, self.parse = value, parse
+
+    def get(self):
+        return None if self.value is None else self.parse(self.value)
+
+
+def _validated_entries(rows):
+    """``(entries, bad)``: every source row re-validated through the SAME rules
+    a native entry passes (``audit.new_entry``: actor, entity type and id,
+    action, snapshot shape, forbidden keys, size), keeping its own
+    ``public_id`` and ``at``; sorted by ``(at, public_id)`` as the adapters
+    read. A row that fails is returned by id in ``bad`` (counted failed by the
+    caller, one row at a time, never its content) rather than aborting the
+    scope (security P3)."""
+    import dataclasses
+    from app.storage import audit as AU
+
+    good, bad = [], []
+    for pid, actor, etype, eid, action, before, after, at in rows:
+        try:
+            if not AU.entity_id_ok(pid):
+                raise ValueError("bad public_id")
+            before, after, at = (v.get() if isinstance(v, _Raw) else v
+                                 for v in (before, after, at))
+            if at is None:  # never re-stamped at copy time (security P3)
+                raise ValueError("no at")
+            e = AU.new_entry(actor_sub=actor, entity_type=etype, entity_id=eid,
+                             action=action, before=before, after=after, at=at)
+            good.append(dataclasses.replace(e, public_id=pid))
+        except Exception:  # noqa: BLE001 — content never echoed
+            # Only a well-formed id is ever printed (security P3: a forged one
+            # could carry terminal escapes).
+            bad.append(str(pid) if AU.entity_id_ok(pid) else "<invalid id>")
+    return sorted(good, key=lambda e: (e.at, e.public_id)), bad
+
+
+def _ddb_owner(dest: Backend, slug, client_id):
+    """``(owner ConditionCheck, owner attrs, audit scope kwargs, pk)`` for a
+    DynamoDB rate / audit write, pinned as ``create_rate`` pins it."""
+    from app.storage import keys as K
+    from app.storage.dynamo import _ser
+
+    if slug is not None:
+        meta = dest.impl._get(K.pk(slug), K.project_sk(), consistent=True)
+        if meta is None:
+            raise LookupError("dest project missing")
+        pid = meta["public_id"]
+        check = {"ConditionCheck": {
+            "TableName": dest.impl.table_name,
+            "Key": {"PK": _ser.serialize(K.pk(slug)), "SK": _ser.serialize(K.project_sk())},
+            "ConditionExpression": "attribute_exists(PK) AND public_id = :pid",
+            "ExpressionAttributeValues": {":pid": _ser.serialize(pid)}}}
+        return (check, {"rate_owner": "project", "project_public_id": pid},
+                {"slug": slug, "project_public_id": pid}, K.pk(slug))
+    check = {"ConditionCheck": {
+        "TableName": dest.impl.table_name,
+        "Key": {"PK": _ser.serialize(K.client_pk(client_id)),
+                "SK": _ser.serialize(K.client_sk())},
+        "ConditionExpression": "attribute_exists(PK)"}}
+    return (check, {"rate_owner": "client"}, {"client_id": client_id},
+            K.client_pk(client_id))
+
+
+def _write_rate(dest: Backend, r, scope_id: str, entries: list, *,
+                slug=None, client_id=None) -> str:
+    """28988752: insert rate ``r`` (its ``public_id``, ``effective_from``,
+    ``created_by_sub`` and ``created_at`` kept, ``scope_id`` re-pointed) and ITS
+    audit entries in ONE transaction, after re-validating it with the shared
+    BILLING-2 rules. Idempotent on the rate's ``public_id``."""
+    from app.storage import rates as RT
+
+    RT.validate_new({"scope_type": r.scope_type, "scope_id": scope_id,
+                     "rate_kind": r.rate_kind,
+                     "amount_minor_per_hour": r.amount_minor_per_hour,
+                     "currency": r.currency, "effective_from": r.effective_from})
+    if len(entries) > 95:
+        raise ValueError("too many audit entries for one transaction")
+    if dest.is_pg:
+        import sqlalchemy as sa
+        from sqlalchemy.dialects.postgresql import insert as pg_insert
+        from app.extensions import db
+        from app.models import Rate
+
+        owner = _pg_owner(slug, client_id)
+        try:
+            res = db.session.execute(
+                pg_insert(Rate).values(
+                    public_id=r.public_id, scope_type=r.scope_type, scope_id=scope_id,
+                    rate_kind=r.rate_kind, amount_minor_per_hour=r.amount_minor_per_hour,
+                    currency=r.currency, effective_from=r.effective_from,
+                    created_by_sub=r.created_by_sub, created_at=r.created_at, **owner)
+                .on_conflict_do_nothing(index_elements=["public_id"])
+                .returning(Rate.id))
+            if res.first() is None:
+                # public_id is global on Postgres: present on the dest but not in
+                # this owner's list_rates (looked up by the caller) means another
+                # owner has it. Not a copy: failed.
+                db.session.rollback()
+                raise LookupError("rate public_id taken on the destination")
+            for e in entries:
+                _pg_audit_insert(e, owner)
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+            raise
+        return "copied"
+
+    from app.storage import keys as K
+    from app.storage.dynamo import _serialize_for_txn
+    from app.storage.errors import Conflict
+
+    check, owner_attrs, audit_scope, pk = _ddb_owner(dest, slug, client_id)
+    item = {
+        "PK": pk,
+        "SK": K.rate_sk(r.scope_type, scope_id, r.rate_kind, r.effective_from,
+                        r.created_at, r.public_id),
+        "type": "rate", "public_id": r.public_id, "scope_type": r.scope_type,
+        "scope_id": scope_id, "rate_kind": r.rate_kind,
+        "amount_minor_per_hour": int(r.amount_minor_per_hour), "currency": r.currency,
+        "effective_from": K.interval_ts(r.effective_from),
+        "created_by_sub": r.created_by_sub, "created_at": K.interval_ts(r.created_at),
+        **owner_attrs,
+    }
+    actions = [check,
+               {"Put": {"TableName": dest.impl.table_name,
+                        "Item": _serialize_for_txn(item),
+                        "ConditionExpression": "attribute_not_exists(PK)"}},
+               *(dest.impl._audit_put(e, **audit_scope) for e in entries)]
+    try:
+        dest.impl._transact_raw(actions)
+    except Conflict as exc:
+        codes = [(x or {}).get("Code") for x in
+                 getattr(exc, "cancellation_reasons", None) or []]
+        if len(codes) > 1 and codes[1] == "ConditionalCheckFailed":
+            # The caller already looked it up by public_id: an item at this key
+            # that the dest's list_rates does not show is stranded (a deleted
+            # and re-created project). Not a copy: failed (data P3).
+            raise LookupError("rate key occupied on the destination") from None
+        raise
+    return "copied"
+
+
+def _pg_owner(slug, client_id) -> dict:
+    import sqlalchemy as sa
+    from app.extensions import db
+    from app.models import Client, Project
+
+    if slug is not None:
+        return {"project_id": db.session.execute(
+            sa.select(Project.id).where(Project.slug == slug)).scalar_one()}
+    return {"client_id": db.session.execute(
+        sa.select(Client.id).where(Client.public_id == client_id)).scalar_one()}
+
+
+def _pg_audit_insert(e, owner: dict):
+    """One audit row as recorded (``public_id``, ``at``, snapshots); returns
+    True when inserted, False when already there."""
+    import json
+    import sqlalchemy as sa
+    from sqlalchemy.dialects.postgresql import insert as pg_insert
+    from app.extensions import db
+    from app.models import AuditLog
+
+    res = db.session.execute(
+        pg_insert(AuditLog).values(
+            public_id=e.public_id, entity_type=e.entity_type, entity_id=e.entity_id,
+            action=e.action, actor_sub=e.actor_sub,
+            before=json.loads(e.before_json) if e.before_json is not None else sa.null(),
+            after=json.loads(e.after_json) if e.after_json is not None else sa.null(),
+            at=e.at, **owner)
+        .on_conflict_do_nothing(index_elements=["public_id"])
+        .returning(AuditLog.id))
+    return res.first() is not None
+
+
+def _write_audit(dest: Backend, e, *, slug=None, client_id=None) -> str:
+    """76f47ac6: one audit entry whose entity is not a copied rate (a time
+    entry's), as recorded. Idempotent on ``public_id``."""
+    if dest.is_pg:
+        from app.extensions import db
+
+        try:
+            wrote = _pg_audit_insert(e, _pg_owner(slug, client_id))
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+            raise
+        return "copied" if wrote else "skipped"
+
+    from app.storage.errors import Conflict
+
+    check, _, audit_scope, _ = _ddb_owner(dest, slug, client_id)
+    try:
+        dest.impl._transact_raw([check, dest.impl._audit_put(e, **audit_scope)])
+    except Conflict as exc:
+        codes = [(x or {}).get("Code") for x in
+                 getattr(exc, "cancellation_reasons", None) or []]
+        if len(codes) > 1 and codes[1] == "ConditionalCheckFailed":
+            return "skipped"
+        raise
+    return "copied"
+
+
 def _same_client(dest: Backend, c, clean: dict) -> str:
     """A client already on the dest: ``skipped`` when it matches the source,
     else ``failed`` naming the differing FIELDS (never their values, never
@@ -1115,6 +1612,10 @@ notes:
     during a copy: an epic or project override has no version to pin. On a
     DynamoDB source --all lists clients through an eventually consistent index,
     so a client created moments before the run can be missed.
+  * memberships, rates and the audit log are copied too (ids and times kept;
+    rates re-pointed at the dest's ids). A member already on the destination
+    with a different role, billing or name is a failure, never overwritten.
+    Time entries are NOT copied yet.
     Note --project with a slug that does not exist on the source is an abort, so
     it now exits 1 (it exited 0 before, with an empty table).
 """

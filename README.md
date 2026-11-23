@@ -132,6 +132,16 @@ same HA-7 guards) plus, for preview/redeem, the single-use-token semantics descr
   skips what is already there and fills in an override the destination row lacks (a destination
   copied before CLIENT-7). A client or override that differs from the source fails the run and is
   never overwritten. Exit status 1 if any client, attachment, client user or override was not copied.
+  It also copies each project's members with their role, `billing` grant and name (77281f44; a member
+  that differs on the destination fails the run and is never overwritten, and a member removed on
+  the source is not removed on the destination), its
+  rates (28988752), and its audit log (76f47ac6), and the same for every client it copies. Rates and
+  audit entries keep their `public_id`, `at` and `created_at`. A rate and its own audit entries are
+  written in one transaction. A project, epic or task rate is re-pointed at that entity's new id on
+  the destination (the copy mints new ones). Audit snapshots are kept as recorded, so they still name
+  the source's ids. Rate amounts never appear in the report: a failed rate is named by id and
+  exception type only. Time entries are not copied yet, so a time entry's audit entry arrives
+  without its entry.
 - **Append-only event log + decision records** — replace `AGENT_LOG.md` / `DECISIONS.md`; events are
   auto-emitted on claim/complete/reserve/note/chain-run.
 - **Chain-run tracking** — record a task's pass through the mandated agent chain; a skipped step

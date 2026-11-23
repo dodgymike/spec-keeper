@@ -1213,8 +1213,9 @@ class StorageBackend(Protocol):
     # * Rates of a deleted project go with it on both backends (Postgres
     #   CASCADE; DynamoDB ``RATE#`` in the partition sweep, before ``AUDIT#``).
     #   Their audit entries make the project's delete need a human with
-    #   billing (c3cd9384). Rates are NOT in ``export_doc``/import or
-    #   ``copy_backend`` (money must not go there, 4410e910).
+    #   billing (c3cd9384). Rates are NOT in ``export_doc``/import (money must
+    #   not go there, 4410e910). ``scripts/copy_backend.py`` copies them store
+    #   to store (28988752), with their audit entries, never into a document.
     # * MONEY (H1, ACCESS-11): every read and write here is billing data.
     #   Serve it only behind ``require_project_billing`` on the project (a
     #   client-scope rate: billing on EVERY project the client is attached
