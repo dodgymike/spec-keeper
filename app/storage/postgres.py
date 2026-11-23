@@ -1937,6 +1937,26 @@ class PostgresBackend:
             return None
         return (row[0].value, row[1], int(row[2]))
 
+    def task_sprint_states(self, slug: str, pubids) -> dict:
+        """SPRINT-13 (performance r3): ``{public_id: (status, sprint key,
+        version)}`` for the tasks of ``pubids`` that exist, ONE committed
+        ``IN`` query. Only canonical ids name a task (DynamoDB parity). 404 for
+        an unknown project."""
+        project = self._project(slug)
+        ids = []
+        for p in dict.fromkeys(pubids):
+            try:
+                if str(_uuid.UUID(str(p))) == p:
+                    ids.append(p)
+            except ValueError:
+                pass
+        rows = db.session.execute(
+            sa.select(Task.public_id, Task.status, Sprint.key, Task.version)
+            .outerjoin(Sprint, Sprint.id == Task.sprint_id)
+            .where(Task.project_id == project.id, Task.public_id.in_(ids))).all() if ids else []
+        db.session.commit()
+        return {str(p): (st.value, k, int(v)) for p, st, k, v in rows}
+
     def unscheduled_open(self, slug: str) -> SB.Unscheduled:
         """SPRINT-13 (``sprint_backfill``): two statements, the rule in SQL."""
         project = self._project(slug)

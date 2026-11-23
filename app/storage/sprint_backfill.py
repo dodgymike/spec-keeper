@@ -172,14 +172,14 @@ def check_enforce_switch(be, slug: str, patch: dict) -> None:
         return
     # data r2 P2-B: on DynamoDB the task candidates come from an eventually
     # consistent index, which lags a sprint just set (an import's own writes,
-    # a backfill just run). Confirm each with a strong read before refusing;
-    # this costs nothing when nothing is unscheduled. Epics are read strongly.
+    # a backfill just run). Confirm them with ONE batched strong read before
+    # refusing (performance r3: a read per task hit the Lambda timeout at a
+    # few thousand); this costs nothing when nothing is unscheduled. Epics are
+    # read strongly already.
     gone = {s.key for s in be.list_sprints(slug) if s.state in GONE}
-    tasks = 0
-    for pubid, _ in found.tasks:
-        cur = be.task_sprint_state(slug, pubid)
-        if cur is not None and task_unscheduled(cur[0], cur[1], gone):
-            tasks += 1
+    states = be.task_sprint_states(slug, [p for p, _ in found.tasks])
+    tasks = sum(1 for p, _ in found.tasks
+                if p in states and task_unscheduled(states[p][0], states[p][1], gone))
     n = tasks + len(found.epics)
     if n:
         raise backfill_required(n)

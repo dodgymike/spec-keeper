@@ -393,16 +393,49 @@ class _Failing:
         raise self.exc
 
 
-@pytest.mark.parametrize("make", ["unavailable", "gone"])
+@pytest.mark.parametrize("make", ["unavailable", "gone", "driver"])
 def test_a_storage_error_after_the_import_commits_is_reported(make):
     """The import's writes are committed when the held-back switch runs, so a
-    503/404 there would invite a retry of the whole import: it is a
-    ``plan_failed`` row instead (207)."""
+    503/404/500 there would invite a retry of the whole import: it is a
+    ``plan_failed`` row instead (207). Only an app-authored message is echoed;
+    backend text (which can name ARNs or hosts) is never (security r3 P1)."""
     from app.storage import sprint_port as SPP
     from app.storage.errors import BackendUnavailable, NotFound
-    exc = BackendUnavailable("slow down") if make == "unavailable" else NotFound("gone")
+    secret = "arn:aws:dynamodb:eu-west-1:000000000000:table/x host=db.internal"
+    exc = {"unavailable": BackendUnavailable(secret), "gone": NotFound("Project gone."),
+           "driver": RuntimeError(secret)}[make]
     prepared = SPP.Prepared(SPP.Plan(), {"project_settings_updated": []}, [], "enforced")
     out = SPP.finish({}, prepared, _Failing(exc), SLUG)
     assert [f["item"] for f in out["plan_failed"]] == ["project sprint_policy"]
-    assert "not the import" in out["plan_failed"][0]["error"]
+    err = out["plan_failed"][0]["error"]
+    assert "not the import" in err and f"/api/v1/projects/{SLUG}" in err
+    assert "arn:aws" not in err and "db.internal" not in err
+    if make == "gone":
+        assert "Project gone." in err
     assert out["project_settings_updated"] == []
+
+
+def test_task_sprint_states_parity(app, client, project):
+    _plan(app, "S1")
+    a = _task(client, "T-A", sprint="S1")
+    b = _task(client, "T-B", status="done")
+    missing = "0" * 8 + "-0000-4000-8000-" + "0" * 12
+    with app.app_context():
+        got = app.storage.task_sprint_states(
+            SLUG, [a["public_id"], b["public_id"], missing, "NOT-A-UUID", a["public_id"]])
+        assert got == {a["public_id"]: ("todo", "S1", a["version"]),
+                       b["public_id"]: ("done", None, b["version"])}
+        assert app.storage.task_sprint_states(SLUG, []) == {}
+        from app.storage.errors import NotFound
+        with pytest.raises(NotFound):
+            app.storage.task_sprint_states("no-such-project", [a["public_id"]])
+
+
+def test_the_switch_confirms_in_batches(app, client, project):
+    """More candidates than one DynamoDB batch (100): one refused switch, an
+    exact count."""
+    with app.app_context():
+        for i in range(105):
+            app.storage.create_task(SLUG, {"key": f"T-{i}", "title": "t"})
+    r = client.patch(API, json={"sprint_policy": "enforced"})
+    assert r.status_code == 409 and r.get_json()["unscheduled_open_count"] == 105

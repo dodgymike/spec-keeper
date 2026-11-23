@@ -6135,6 +6135,12 @@ placement (moved here from SPRINT-12). Shared rules: `app/storage/sprint_port.py
   row, never a 503/404 after the import committed (a retried id-less import duplicates its tasks on DynamoDB);
   `copy_backend` counts a refused switch as `project_settings` failed (exit 1); the switch confirms each index
   candidate with a strong `task_sprint_state` before refusing (GSI lag after an import's own writes).
+- **Round 4 (security r3 P1, reliability r3 P2, performance r3, data r3 P2):** the held-back switch's failure row
+  echoes only app-authored domain text (`NotFound`/`Conflict`/`InvalidInput`/`NotPermitted`); any other error,
+  `BackendUnavailable` included (its text can be a botocore message naming an ARN and the account id), is logged and
+  replaced by fixed text, as SEC-FIX-6 does, and no exception escapes after the import committed. The strong confirm
+  is one batched read (`task_sprint_states`: Postgres one `IN` query, DynamoDB strong `BatchGetItem` x100), so the
+  count stays exact without a read per task.
 - **A sprint key the reader cannot place is treated as scheduled**, so a candidate read that raced a sprint create
   never moves an item out of a sprint that exists. Only `closed`/`cancelled` count as gone (they never reopen).
 - **Accepted:** a task left open in a `cancelled` sprint whose carry-over was interrupted is moved to `backlog` by the

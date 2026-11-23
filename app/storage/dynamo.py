@@ -4616,6 +4616,41 @@ class DynamoBackend:
             return None
         return (it.get("status"), it.get("sprint_key") or None, int(_pyify(it["version"])))
 
+    def task_sprint_states(self, slug: str, pubids) -> dict:
+        """SPRINT-13 (performance r3): ``{public_id: (status, sprint key,
+        version)}`` for the tasks of ``pubids`` that exist, by STRONG
+        ``BatchGetItem`` in chunks of 100 (projected; ``UnprocessedKeys``
+        retried a bounded number of times, then 503). 404 for an unknown
+        project."""
+        self._project_item(slug)
+        keys = [{"PK": K.pk(slug), "SK": K.task_sk(p)} for p in dict.fromkeys(pubids)]
+        out: dict = {}
+        for i in range(0, len(keys), 100):
+            pending = keys[i:i + 100]
+            for attempt in range(self._RPT_BATCH_ATTEMPTS):
+                if attempt:  # UnprocessedKeys: back off (capped, jittered)
+                    time.sleep(random.uniform(0, min(1.0, 0.05 * 2 ** attempt)))
+                try:
+                    resp = self._resource.batch_get_item(RequestItems={
+                        self.table_name: {
+                            "Keys": pending, "ConsistentRead": True,
+                            "ProjectionExpression": "#t, public_id, #st, sprint_key, #v",
+                            "ExpressionAttributeNames": {"#t": "type", "#st": "status",
+                                                         "#v": "version"}}})
+                except (ClientError, BotoCoreError) as exc:
+                    raise BackendUnavailable(str(exc)) from exc
+                for r in resp.get("Responses", {}).get(self.table_name, []):
+                    if r.get("type") == "task":
+                        out[r["public_id"]] = (r.get("status"), r.get("sprint_key") or None,
+                                               int(_pyify(r["version"])))
+                pending = (resp.get("UnprocessedKeys", {})
+                           .get(self.table_name, {}).get("Keys", []))
+                if not pending:
+                    break
+            else:
+                raise BackendUnavailable("Task reads were throttled; retry.")
+        return out
+
     def unscheduled_open(self, slug: str) -> SB.Unscheduled:
         """SPRINT-13 (``sprint_backfill``). Tasks: the NON-terminal GSI1 status
         partitions (task items only, projected; eventually consistent, so the

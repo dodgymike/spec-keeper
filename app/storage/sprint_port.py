@@ -46,18 +46,24 @@ How an import applies it (``import_doc``), in this order
 """
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from datetime import date, datetime
 
 from . import milestones as MS
 from . import sprints as SP
-from .errors import Conflict, InvalidInput, NotFound, StorageError
+from .errors import Conflict, InvalidInput, NotFound, NotPermitted
 
 #: The project settings an export carries and an import may apply.
 SETTINGS = ("claim_prefers_active_sprint", "sprint_policy", "sprint_enforce_after")
 _POLICIES = ("off", "advisory", "enforced")
 ENFORCED = "enforced"
 _GONE = (SP.CLOSED, SP.CANCELLED)
+
+_log = logging.getLogger(__name__)
+#: Storage errors whose message is app-authored and safe to return verbatim
+#: (never ``BackendUnavailable``, whose text may be a driver's).
+_SAFE_TEXT = (NotFound, Conflict, InvalidInput, NotPermitted)
 
 #: Why an import put an item in ``backlog``.
 UNKNOWN, PLACED = "unknown", "placed"
@@ -370,15 +376,24 @@ def finish(counts: dict, prepared: Prepared, be=None, slug: str | None = None) -
         except SP.SprintConflict as exc:
             out["plan_failed"].append({"item": "project sprint_policy",
                                        "error": f"{exc.code}: {exc}"})
-        except StorageError as exc:
-            # reliability r2 P2-A: the import's writes have COMMITTED; a 503/404
-            # now would invite a retry of the whole import (which duplicates an
-            # id-less document). Report it and say what to retry instead.
+        except Exception as exc:  # noqa: BLE001 - the import is committed
+            # reliability r2 P2-A: the import's writes have COMMITTED; a 503/404/
+            # 500 now would invite a retry of the whole import (which duplicates
+            # an id-less document). Report it and say what to retry instead.
+            # security/reliability r3: only an app-authored domain message is
+            # echoed; a backend error (botocore/driver text can name ARNs, the
+            # account id, hosts) is logged and replaced, as SEC-FIX-6 does.
+            if isinstance(exc, _SAFE_TEXT):
+                why = f"{type(exc).__name__}: {exc}"
+            else:
+                _log.error("import %r: the held-back sprint_policy switch failed: %r",
+                           slug, exc)
+                why = "The backend is temporarily unavailable."
             out["plan_failed"].append({
                 "item": "project sprint_policy",
-                "error": (f"{type(exc).__name__}: {exc} The import is committed; retry "
-                          "PATCH /projects/{slug} with sprint_policy enforced, not the "
-                          "import.")[:500]})
+                "error": (f"{why} The import is committed; retry PATCH "
+                          f"/api/v1/projects/{slug} with sprint_policy enforced, not "
+                          "the import.")[:500]})
         else:
             out["project_settings_updated"] = sorted(
                 {*out.get("project_settings_updated", ()), "sprint_policy"})
