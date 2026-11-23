@@ -5956,3 +5956,13 @@ placement (moved here from SPRINT-12). Shared rules: `app/storage/sprint_port.py
   stricter reading wins). Postgres locks only the sprints the import may join (reliability P2-2). The import re-checks its
   settings change set against what the caller was allowed (409, security P2-3). History stays uncopied, accepted by
   data-reviewer as a documented gap; copy_backend now warns with the count of intervals it did not copy (data F3).
+
+## 2026-11-23 — Client alarm filters are space-delimited positional patterns, never regex (task 242074e3)
+
+- **Decision.** Metric filters on the API log group that must resist forgery use a space-delimited, positional
+  pattern: level, `ts="20*Z"`, `rid="*-*-*-*-*"`, then the message's first token. They do not use `%regex%`.
+- **Why.** CloudWatch Logs caps regex filters at 5 per log group, and wave 26 hit it. A positional pattern anchors
+  just as hard: it gave the same `test-metric-filter` results as the anchored regexes and costs no slot. A JSON field
+  pattern stays forbidden, because it is forgeable by an object at the end of a text line.
+- **Rejected.** One alternation regex per metric would fill all 5 slots and block every later alarm on the group.
+  App-emitted EMF needs an app change and has its own raw-stdout surface.
