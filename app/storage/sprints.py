@@ -108,8 +108,13 @@ def check_version(current: int, expected: str | None) -> None:
         raise version_conflict(current, expected)
 
 
+#: Keys an iteration may not take (any case): the backlog's, and the SPRINT-8
+#: ``?sprint=`` filter keywords, which would otherwise shadow a sprint's key.
+RESERVED_KEYS = (BACKLOG_KEY, "none", "active")
+
+
 def is_reserved(key) -> bool:
-    return isinstance(key, str) and key.lower() == BACKLOG_KEY
+    return isinstance(key, str) and key.lower() in RESERVED_KEYS
 
 
 def _name(v) -> str:
@@ -171,7 +176,7 @@ def validate_new(data: dict) -> dict:
         raise _unknown(unknown)
     key = MS.require_key(data.get("key"))
     if is_reserved(key):
-        raise InvalidInput("The key 'backlog' is reserved for the backlog sprint.")
+        raise InvalidInput("The keys 'backlog', 'none' and 'active' are reserved.")
     clean = {"key": key, "name": _name(data.get("name")),
              "goal": _goal(data.get("goal")),
              "start_date": _date("start_date", data.get("start_date")),

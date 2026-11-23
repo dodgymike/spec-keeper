@@ -9,6 +9,12 @@ import { StatusBoard, describeLease, type StatusCardExtras } from "../components
 import { TaskDetailModal, type TaskEdit } from "../components/TaskDetailModal";
 import { NewTaskDialog } from "../components/NewTaskDialog";
 import { EpicFormDialog } from "../components/EpicFormDialog";
+import { AdvisoryNotice, advisorySpeech } from "../components/AdvisoryNotice";
+import { addEpicSprint, removeEpicSprint } from "../api/sprints";
+import { useSprints } from "../hooks/useSprints";
+import { advisoriesOf, type Advisory } from "../lib/advisories";
+import { BACKLOG_LABEL, sprintLabel } from "../lib/sprintChoice";
+import { BACKLOG_SPRINT } from "../api/sprints";
 import { MoveToEpicDialog } from "../components/MoveToEpicDialog";
 import { createEpic, updateEpic } from "../api/epicsWrite";
 import { createTask, patchTask, type TaskCreateBody, type TaskPatchBody } from "../api/tasksWrite";
@@ -105,6 +111,10 @@ export function ProjectDetailPage() {
   }, [focusNewTask]);
   // Another project: the open form does not carry over.
   useEffect(() => setNewTask(null), [slug]);
+  // SPRINT-17: the joinable sprints (pickers and labels), and a create's advisories shown on the page.
+  const { choices: sprints, reloadSprints } = useSprints(slug, reload);
+  const [writeNote, setWriteNote] = useState<{ subject: string; entity: "task" | "epic"; advisories: ReadonlyArray<Advisory> } | null>(null);
+  useEffect(() => setWriteNote(null), [slug]);
   // BOARDUI-13: the open epic form ({} = New epic), and where focus goes once it has unmounted.
   const [epicForm, setEpicForm] = useState<{ epic?: Epic } | null>(null);
   useEffect(() => setEpicForm(null), [slug]);
@@ -339,13 +349,16 @@ export function ProjectDetailPage() {
   const onTaskCreated = useCallback(
     (task: Task) => {
       setNewTask(null);
+      const advisories = advisoriesOf(task);
+      setWriteNote(advisories.length > 0 ? { subject: task.display_id, entity: "task", advisories } : null);
       // The page holds every task (no filter), so the new one always joins the list.
       setState((prev) =>
         prev.status === "ready" && prev.project.slug === slug && !prev.tasks.some((t) => t.public_id === task.public_id)
           ? { ...prev, tasks: [...prev.tasks, task] }
           : prev,
       );
-      setAnnouncement(`${task.display_id} created${task.epic_key ? ` in epic ${task.epic_key}` : ", no epic"}: ${task.title}.`);
+      const note = advisorySpeech(advisories, "task");
+      setAnnouncement(`${task.display_id} created${task.epic_key ? ` in epic ${task.epic_key}` : ", no epic"}: ${task.title}.${note ? ` ${note}` : ""}`);
       // Once the dialog has unmounted (inside an open modal the page is inert).
       setFocusNewTask(true);
     },
@@ -355,8 +368,9 @@ export function ProjectDetailPage() {
     (recovery: TaskWriteRecovery) => {
       if (recovery === "read_only") setForcedReadOnly(true);
       if (recovery === "reload_epics") refresh();
+      if (recovery === "reload_sprints") reloadSprints();
     },
-    [refresh],
+    [refresh, reloadSprints],
   );
   // --- edit (BOARDUI-12) -----------------------------------------------------
   const replaceHere = useCallback(
@@ -394,6 +408,8 @@ export function ProjectDetailPage() {
   const onEpicDone = useCallback(
     (epic: Epic, created: boolean) => {
       setEpicForm(null);
+      const advisories = advisoriesOf(epic);
+      setWriteNote(advisories.length > 0 ? { subject: epic.key, entity: "epic", advisories } : null);
       setState((prev) =>
         prev.status === "ready" && prev.project.slug === slug
           ? {
@@ -404,7 +420,8 @@ export function ProjectDetailPage() {
             }
           : prev,
       );
-      setAnnouncement(created ? `Epic ${epic.key} created in Backlog: ${epic.title}.` : `Epic ${epic.key} saved.`);
+      const note = advisorySpeech(advisories, "epic");
+      setAnnouncement(`${created ? `Epic ${epic.key} created in Backlog: ${epic.title}.` : `Epic ${epic.key} saved.`}${note ? ` ${note}` : ""}`);
       setFocusEpic({ key: epic.key });
     },
     [slug],
@@ -413,8 +430,19 @@ export function ProjectDetailPage() {
     (recovery: TaskWriteRecovery | "reload_epic") => {
       if (recovery === "read_only") setForcedReadOnly(true);
       if (recovery === "reload_epics") refresh();
+      if (recovery === "reload_sprints") reloadSprints();
     },
-    [refresh],
+    [refresh, reloadSprints],
+  );
+  // SPRINT-17: an epic's sprint chips write at once; the page's copy follows each answer.
+  const onEpicSprintsChanged = useCallback(
+    (epic: Epic) =>
+      setState((prev) =>
+        prev.status === "ready" && prev.project.slug === slug
+          ? { ...prev, epics: prev.epics.map((e) => (e.key === epic.key ? { ...e, ...epic } : e)) }
+          : prev,
+      ),
+    [slug],
   );
   // --- move to epic (BOARDUI-14) --------------------------------------------
   const epicDrop = useMemo<EpicDrop | undefined>(
@@ -518,6 +546,12 @@ export function ProjectDetailPage() {
             Progress
           </Link>
           <Link
+            to={`/projects/${encodeURIComponent(slug)}/milestones`}
+            className="project-detail-page__activity-link"
+          >
+            Milestones
+          </Link>
+          <Link
             to={`/projects/${encodeURIComponent(slug)}/activity`}
             className="project-detail-page__activity-link"
           >
@@ -550,6 +584,10 @@ export function ProjectDetailPage() {
           </button>
         </div>
       </header>
+
+      {writeNote && (
+        <AdvisoryNotice advisories={writeNote.advisories} entity={writeNote.entity} subject={writeNote.subject} onDismiss={() => setWriteNote(null)} />
+      )}
 
       {state.status === "loading" && <DetailSkeleton />}
 
@@ -612,6 +650,7 @@ export function ProjectDetailPage() {
           billing={rateAccess === "billing" ? true : rateAccess === "denied" ? false : null}
           components={components}
           initialEpicKey={pageEpicKey}
+          sprints={sprints}
           create={createHere}
           reconcile={reconcileHere}
           onCreated={onTaskCreated}
@@ -632,6 +671,18 @@ export function ProjectDetailPage() {
           update={(seen, patch) => updateEpic(slug, seen, patch)}
           reload={(key) => getEpic(slug, key)}
           projectHasClient={typeof state.project.client_id === "string" && state.project.client_id !== ""}
+          sprints={sprints}
+          sprintWrites={
+            epicForm.epic
+              ? {
+                  add: (sprint) => addEpicSprint(slug, epicForm.epic!.key, sprint),
+                  remove: (sprint) => removeEpicSprint(slug, epicForm.epic!.key, sprint),
+                  reload: () => getEpic(slug, epicForm.epic!.key),
+                  onChanged: onEpicSprintsChanged,
+                  onRecovery: onEpicRecovery,
+                }
+              : undefined
+          }
           onDone={(epic) => onEpicDone(epic, epicForm.epic === undefined)}
           onCancel={() => {
             const key = epicForm.epic?.key ?? null;
@@ -681,6 +732,7 @@ export function ProjectDetailPage() {
           project={state.status === "ready" ? state.project : null}
           clientNames={clientNames}
           edit={taskEdit}
+          sprints={sprints}
           onClose={closeTask}
         />
       )}
@@ -1142,6 +1194,12 @@ export function EpicCard({
           Client: {clientName(client.id, clientNames)}
           <span className="sr-only">, </span>
           <span className="epic-card__client-source">{describeClientSource(client.source, "epic")}</span>
+        </p>
+      )}
+      {/* SPRINT-17: the sprints the epic is in now (absent from servers before SPRINT-6). */}
+      {epic.sprints && epic.sprints.length > 0 && (
+        <p className="epic-card__sprints">
+          {epic.sprints.length === 1 ? "Sprint" : "Sprints"}: {epic.sprints.map((k) => (k === BACKLOG_SPRINT ? BACKLOG_LABEL : sprintLabel(k))).join(", ")}
         </p>
       )}
       {tldr && <p className="epic-card__tldr">{tldr}</p>}

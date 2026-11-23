@@ -1,18 +1,19 @@
 """Portal settings per (client, project) pair (task 18b3aaaf)
 
 Revision ID: v24portalpp
-Revises: s18clientaudit
+Revises: u23sprintpolicy
 Create Date: 2026-11-23
 
 Migration number reserved via the Spec Server (``POST /reservations``, namespace
 ``migration``, value 24) for task 18b3aaaf-6f5c-41a4-9b2a-10c19112c703. The
 number came from the server, not from reading the max and adding one.
 
-CHAIN. This revises ``s18clientaudit``, ``main``'s single head when it was
-written. The unmerged sprint stacks add ``q19``, ``r20``, ``t22`` and ``u23`` on
-top of ``s18`` too, so WHICHEVER LANDS SECOND MUST RE-CHAIN its first revision
-onto the other's head (``tests/test_migrations_single_head.py`` fails until it
-does). The revision letters are not an order; ``down_revision`` is.
+CHAIN. This revises ``u23sprintpolicy``, ``main``'s single head once the
+sprint programme landed (``s18clientaudit`` -> ``q19tasksprints`` ->
+``r20epicsprints`` -> ``t22claimsprint`` -> ``u23sprintpolicy``). It was written
+on ``s18clientaudit`` and re-chained when it merged ``main`` after that landing
+(``tests/test_migrations_single_head.py``). The revision letters are not an
+order; ``down_revision`` is.
 
 Human decision 2026-11-22: the H3 opt-in (``show_hours``, ``show_amounts``)
 applies per (client, project) pair. A newly attached project starts hidden until
@@ -36,9 +37,9 @@ ROLLBACK is the previous image with the column left in place. It reads and
 writes the CLIENT-level value, so per-project settings changed after this
 migration are not seen by it (it shows the client-level value from migration
 time on every project, including projects attached since). Before rolling the
-Postgres server back run ``alembic stamp s18clientaudit`` FROM THE NEW IMAGE,
+Postgres server back run ``alembic stamp u23sprintpolicy`` FROM THE NEW IMAGE,
 before the swap (from the old image use ``alembic stamp --purge
-s18clientaudit``), and before rolling forward again let ``upgrade()`` run: on a
+u23sprintpolicy``), and before rolling forward again let ``upgrade()`` run: on a
 column that already exists it does NOT re-copy; it NARROWS, fail closed, each
 attachment's flags to those on in BOTH the attachment and the client (an opt-out
 the old image made while rolled back then holds on roll-forward; an opt-in it
@@ -79,7 +80,7 @@ import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import JSONB
 
 revision = "v24portalpp"
-down_revision = "s18clientaudit"
+down_revision = "u23sprintpolicy"
 branch_labels = None
 depends_on = None
 

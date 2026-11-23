@@ -597,6 +597,9 @@ def test_import_doc_creates_with_markers_and_an_epic_move_moves_them(japp):
         s.create_epic(src, {"key": "EA", "title": "a"})
         s.create_task(src, {"key": "D-1", "title": "d", "epic_key": "EB"})
         doc = s.export_doc(src)
+        # CLIENT-6: an export's ``project`` header (src's name, client_id null)
+        # would apply to ``slug`` and clear its client; import tasks/epics only.
+        doc.pop("project")
         for t in doc["tasks"]:  # public ids are global on Postgres
             t["public_id"] = str(uuid.uuid4())
         s.update_project(slug, {"client_id": a})

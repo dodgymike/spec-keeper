@@ -122,7 +122,30 @@ same HA-7 guards) plus, for preview/redeem, the single-use-token semantics descr
   413 (`MAX_CONTENT_LENGTH_BYTES`), neither a 500.
 - **Pluggable storage backend** — the same REST API runs on Postgres (default) or DynamoDB
   (`STORAGE_BACKEND=dynamodb`), with identical atomic-claim, atomic-reservation, and
-  optimistic-lock (`If-Match`/412) guarantees on both (`app/storage/`).
+  optimistic-lock (`If-Match`/412) guarantees on both (`app/storage/`). To move a backlog between
+  them, run `scripts/copy_backend.py --source postgres|dynamodb --dest postgres|dynamodb
+  --project SLUG|--all [--dry-run]` (`--help` lists its environment). It also copies clients (CLIENT-7):
+  each client under its own `public_id`, with its name, currency, portal settings and archive state.
+  It copies them before any project names one, along with each project's client attachments, the
+  client users linked to those clients, and the project, epic and task `client_id` overrides. `--all`
+  copies every client, attached or not; `--project` copies only that project's clients. A re-run
+  skips what is already there and fills in an override the destination row lacks (a destination
+  copied before CLIENT-7). A client or override that differs from the source fails the run and is
+  never overwritten. Exit status 1 if any client, attachment, client user or override was not copied.
+  It also copies each project's members with their role, `billing` grant and name (77281f44; a member
+  that differs on the destination fails the run and is never overwritten, and a member removed on
+  the source is not removed on the destination), its
+  rates (28988752), and its audit log (76f47ac6), and the same for every client it copies. Rates and
+  audit entries keep their `public_id`, `at` and `created_at`. A rate and its own audit entries are
+  written in one transaction. A project, epic or task rate is re-pointed at that entity's new id on
+  the destination (the copy mints new ones). Audit snapshots are kept as recorded, so they still name
+  the source's ids. To translate them, pass `--id-map PATH` (7fda45b6). The copy then writes a JSON
+  file mapping every source project, epic, task and rate id it read to its destination counterpart's
+  id, or `null` where it has none. `"complete": true` marks the final map of a run that exited 0.
+  The file contains ids only, never an amount, currency or name. An existing file is refused unless
+  you pass `--id-map-overwrite`. See `scripts/README-copy-backend.md`. Rate amounts never appear in
+  the report: a failed rate is named by id and exception type only. Time entries are not copied
+  yet, so a time entry's audit entry arrives without its entry.
 - **Append-only event log + decision records** — replace `AGENT_LOG.md` / `DECISIONS.md`; events are
   auto-emitted on claim/complete/reserve/note/chain-run.
 - **Chain-run tracking** — record a task's pass through the mandated agent chain; a skipped step
@@ -383,6 +406,7 @@ optimistic-lock/412 contract — passes identically on both backends.
 | `SIGNUP_ALLOWED_ORIGINS` | _(empty)_ | Comma-separated exact-match origin allow-list used only when `SIGNUP_ENFORCE_ORIGIN=true`, e.g. `https://spec.elasticninja.com`. |
 | `SES_FROM_ADDRESS` / `SES_CONFIG_SET` | _(none)_ | Verified SES sender address + configuration set, reused from the HA-6 transactional-email setup, for the signup-approve join-link email. Unset ⇒ the send is skipped (logged), so approve still provisions in dev, just without an email. |
 | `LEASE_DEFAULT_TTL` | `1800` | Claimed-task lease seconds |
+| `SPRINT_POLICY_DEFAULT` | `off` | Sprint policy of every project that never set its own `sprint_policy` (SPRINT-12): `off` or `advisory` (task/epic writes that leave an open item without a sprint carry the `sprint_missing` advisory). Anything else, `enforced` included, refuses to boot. |
 | `LOCK_DEFAULT_TTL` | `900` | Default TTL (seconds) for an advisory resource lease (`POST /projects/{slug}/locks`) when the caller omits `ttl_seconds`. Deliberately shorter than `LEASE_DEFAULT_TTL`: a resource lease blocks every agent needing that resource, not just one task. |
 | `LOCK_MAX_TTL` | `3600` | Hard server-side cap on a resource lease's `ttl_seconds`. A request above it is clamped, never rejected — read the granted value back from the response. |
 | `TIMER_MAX_HOURS` | `12` | Forgotten-timer cap, in hours (H10). A running time entry older than this is closed at `started_at` + cap with `source: "cap"` by the next timer start, by stop, and by `flask reap-timers`; reads report it as capped. Read on every call; a non-positive or unparsable value falls back to `12`, and a value above `168` is clamped to `168` (with a `timer_max_clamped` warning), so no entry outlasts the 7-day finished-span cap the reports' lookback relies on. |

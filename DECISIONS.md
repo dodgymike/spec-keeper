@@ -5738,6 +5738,24 @@ Decided by: the coordinator (rounding, money shape, setter placement) and featur
   A client-scoped entry (`client_id=`, already allowed by `ck_audit_log_one_scope`) is a filed follow-up.
 - **The class-level storage calls** in `app/storage/client_billing.py` (the one composite client read) are the only
   ones allowed outside the guard itself; `tests/test_client_confinement_backstop.py` fails on any other.
+
+## 2026-11-22 — SPRINT-9: how a sprint close behaves beyond the design doc (task 1d02d939-01d2-43e6-a9e8-5d26821171ca)
+
+Decided by: feature-runner (SPRINT lane), confirmed sound by the reviewer gate; H-S10 A itself was decided by the human.
+
+- **No target is needed when nothing is unfinished.** H-S10's 422 `carry_over_target_required` applies only when
+  there is unfinished work, so closing a finished sprint with no next sprint just works (`carry_over_to: null`).
+- **Chunked on BOTH backends.** §5.3 said Postgres would close in one transaction; it is chunked like DynamoDB
+  (10 tasks per transaction, about 8 s per request, then 202 `complete: false`), so `closing` is observable on both,
+  lock holds stay short, and the resume contract is identical.
+- **A resume does not check `If-Match`.** The close was decided under the starting request's `If-Match`; a re-send
+  only finishes it with the RECORDED target. A different target is 409 `close_in_progress`, unless the recorded one
+  is no longer open, in which case the sent one (or the default) replaces it (a version bump).
+- **A re-send after the work is done is 409** (`sprint_not_active` for close; cancel keeps its `sprint_not_planned`),
+  not an idempotent 200: it matches start/cancel and the existing "GET and decide by the outcome" guidance.
+- **Cancel reuses the sweep** (`left_reason: sprint_cancelled`); a task reopened in a cancelled sprint is swept by a
+  re-sent cancel, while one reopened in a closed sprint stays there.
+- **Budget 8 s, not 15 s**: the Lambda timeout is 15 s (reliability P1-1).
 ## 45429d8a — agent runs are deleted with their project (human decision 2026-11-21)
 
 - **Decision.** Agent-run telemetry is deleted together with its project. It never blocks a project delete and needs
@@ -5805,7 +5823,196 @@ Decided by: the coordinator (rounding, money shape, setter placement) and featur
   - The unmarked-agent 403 has its own message telling the agent to re-authenticate (reliability F4); block/reject
     strips the agent marker too (F6).
 
+## 2026-11-21 — CLIENT-6: the JSON import carries client overrides and the project header (task 64bdbfc9-b094-4d26-b35a-fa20855df658)
 
+- **Export emits the override, never the effective client**, at all three levels, plus an informational `clients`
+  list (`public_id`, `name`, `currency`: what `GET /projects/{slug}/clients` already shows a reader; no
+  `portal_settings`). Import ignores the list: it never creates or attaches a client (BOARDS_DEEPDIVE §5), because
+  attach needs a global admin with billing and an import needs only write.
+- **An absent `client_id` key means "leave it alone", `null` means "clear".** A document exported before CLIENT-6
+  carries no key at all; treating absent as null would silently strip every override on re-import.
+- **A refused client reference skips a TASK but not an epic or the project header.** A task is a row, and `failed`
+  already means "this row was skipped". Skipping a whole epic would move every task of the document out of it (they
+  would import with no epic), a much larger silent change than keeping the epic's stored override; so the epic and
+  the header apply their other fields and the refusal is a `failed` row (`epic <KEY>` / `project`).
+- **The project header (L9) needs admin, reported rather than refused.** `PATCH /projects/{slug}` needs admin and an
+  import needs write, so applying `name` / `description` / `default_branch` / `client_id` for any writer would be an
+  escalation. A whole-import 403 would break every writer who imports a backlog exported from a differently named
+  project (it applied nothing of the header before CLIENT-6), so a change they may not make is a `project` failed
+  row (207) and the tasks still import. The admin probe runs only when the header differs from the stored project.
+- **Billing: a document naming any client is a 403; a null-clear without billing is a per-row refusal.** 6f8752fc
+  makes ANY explicit non-null override need billing; the document is static, so the route decides that before any
+  write (fail closed, as `_require_import_client_billing`). A `null` over a stored override (90788b5e) depends on
+  the stored state, so it is judged in the adapter on the row it would write (the Postgres row lock / the DynamoDB
+  version-pinned read) and is a `failed` row; without billing the override column is never written at all, so a
+  billing holder's concurrent set cannot be undone. The per-task effect gate for epic MOVES (8a73fa64) is unchanged.
+- **Postgres re-runs the import once when a detach trips the composite FK.** DynamoDB fails only the one write whose
+  attachment check lost (that row goes to `failed`); without the re-run Postgres would fail the whole import with
+  422. One re-run resolves the clients afresh, so the detached client becomes a `failed` row there too. A second
+  trip is the 422 (retry-safe: the transaction rolled back).
+- **8f18886d obligation: nothing to bump.** The import never writes a `PCLIENT#` item, so it cannot bypass the
+  currency fence; `test_import_then_fenced_currency_patch` pins that on both backends. CLIENT-7 (`copy_backend`),
+  which does write attachments, still owes the `attach_seq` / `attached_slugs` bump.
+- **DynamoDB import epic read is now strong** (security P2 on 90788b5e), as the Postgres read it parities.
+- **Gate follow-ups (round 1, reliability-reviewer and data-reviewer P1, reproduced by both).** Postgres applies the
+  header AFTER the tasks, so the import takes task locks, then the project row, then the change-seq counter: the
+  order of every task writer and of `delete_project`. Taking the counter first deadlocked a header-changing import
+  against a task PATCH. The project row is locked only when the plan on the unlocked read would write something, so
+  a round-trip re-import never serialises with a project PATCH. The re-run catches only `_ImportFkTrip` (raised by
+  `_override_write` after its rollback). On DynamoDB a create that names a client is conditioned
+  `attribute_not_exists(PK)`. If the task appeared since the bulk read (an overlapping retry of the same import, then a
+  claim), the import updates it under the version pin instead of wiping its lease and resetting its version. The
+  plain batch-put creates keep their old unconditional shape (a follow-up). The order of `failed` rows is unspecified.
+- **Round 2 (reviewer P2).** `total` stays a TASK count: the adapters report `failed_other`, the number of `project`
+  / `epic <KEY>` rows in `failed`, and the route leaves them out of `total`. The OpenAPI 207 and `total` text say so.
+
+## 2026-11-21 — copy_backend copies the audit log, rates and memberships (tasks 76f47ac6, 28988752, 77281f44)
+
+- **Through the physical store, not a public append method.** The audit log has no public append (ACCESS-2) and no
+  scope-wide reader, and a rate create mints a new id and entry. `copy_backend` already keeps its backend-specific
+  writes in `_pg_*` / `_ddb_*`-style helpers (counters, reservations), so these join them. They mirror the
+  adapters' own item shapes (`_audit_put` is reused on DynamoDB).
+- **A rate rides with its own audit entries in ONE transaction**, as `create_rate` writes them, so the destination
+  never holds a rate without its history or the reverse. Idempotent on the rate's `public_id` (looked up on the
+  destination first): the DynamoDB key embeds the scope id, which a re-run can re-point.
+- **Rate scopes are re-pointed; audit snapshots are not.** Copy mints new project, epic and task ids, so a rate left
+  on the source's ids would price nothing on the destination. The rate's `scope_id` is re-pointed at the
+  destination entity (epic by key, task by the copy's own id map). The audit log is a record of what happened, so
+  its snapshots are copied byte-for-byte and still name the source's ids. A scope the source no longer has (a
+  deleted task) keeps its id.
+- **Money stays out of the operator's console.** A failed rate or entry is reported by id and exception type only,
+  never by the message, because a database error can echo the row.
+- **Memberships** are copied with role, `billing` and name through `add_member` (full replace). They stay out of the
+  export document (77281f44).
+- **Not done here: time entries.** They drive billing and are still not copied, so a time entry's audit entry arrives
+  alone. Filed as a follow-up; until then exit 0 does not cover time entries.
+## 2026-11-21 — CLIENT-7: copy_backend clients, and what a re-run does with an existing row (task ee5956b9-d277-4080-a865-69f67cc2afaf)
+
+- **Clients are copied under their own `public_id`, through a backend-specific write.** No neutral method keeps the
+  id, and every override, rate and client user points at it. Attachments and client users go through the dest
+  adapter's own `attach_client` / `add_client_member`, so DynamoDB builds the attachment (dest `project_public_id`,
+  GSI5 reverse keys, the 8f18886d `attach_seq` / `attached_slugs` bump) and the two-item link transaction itself.
+- **`allow_archived` is an internal keyword, copy only, and only for a client archived on the SOURCE.** An archived
+  client stays attached and keeps its client users, so the copy must be able to land them; no route passes it.
+- **One rule for an existing destination row (gate round 1).** Equal is skipped. If the destination's override is
+  unset, the copy sets it: every destination copied before CLIENT-7 is in this state, and skipping it would lose the
+  billing attribution with exit 0. A DIFFERENT value, on an override or on the client itself (name, currency, portal
+  settings, archived), is a divergence and fails the run, naming only the fields. It is never overwritten, because
+  the destination may have been edited on purpose. The project override follows the same rule: before this
+  round it was overwritten, while epic and task overrides were skipped.
+- **A `Conflict` is not "already there" for an attachment or a client user.** `CLIENT_DETACH_BUSY` and
+  `CLIENT_MEMBER_BUSY` mean nothing was written, and `CLIENT_MEMBER_TAKEN` means the principal is linked elsewhere. All
+  three are failures. An attachment counts as skipped only if a re-check finds it is attached. `attach_client` is
+  always called (it is idempotent) so that it also clears a stale DynamoDB `detaching` mark.
+- **`--all` with no projects** still reports and exits 1 when the client pass failed or aborted.
+- **Round 2 (reliability-reviewer P2 on 0ecf062).** An override the destination has but the source does not is a
+  divergence too: failed, never cleared. A Conflict or VersionConflict from the reconcile write fails the row,
+  and the task reconcile is pinned to the version it read. An attach `CLIENT_DETACH_BUSY` always fails. A client
+  whose write failed gets no links or attachments (counted failed). A keyless-task Conflict fails rather than
+  skipping. Epic and project overrides have no version, so the destination must be quiet during a copy (epilog).
+- **Round 1 (reviewer and reliability-reviewer P1, security and data-reviewer P2).** A rate whose epic or task
+  exists on the source but did not reach the destination fails. It is never written under the source's id, which
+  would price nothing and which a re-run would then skip forever. Only a scope the source no longer has keeps its
+  id. A destination rate already there but naming such a dead scope fails too. Memberships follow CLIENT-7's rule:
+  insert-only (`expected=None`); a member that differs on the destination fails, naming fields only, and is never
+  overwritten, because billing is the most sensitive grant there is. A member removed on the source is not removed
+  on the destination. Each source audit row is re-validated through `audit.new_entry`'s rules and, if invalid,
+  fails alone. A missing destination project, or one client's rate pass, counts its rows failed rather than
+  aborting. A rate key already occupied but not listed (stranded) fails rather than skipping.
+- **Left for a human (data-reviewer P2-4):** a copied rate's `create` entry still names the SOURCE scope id while
+  the rate is re-pointed. Kept on purpose, as history as recorded. Whether to also emit a source-to-destination id
+  map is an owner decision, filed as a follow-up.
+- **Round 2 (security / data / reliability P3s on a2699d7).** A DynamoDB source audit row is parsed inside the per-row
+  guard, so a malformed timestamp or JSON fails that row alone. A row with no `at` fails rather than being
+  re-stamped at copy time (that would rewrite history). A forged source id is never printed. A rate's entry newer
+  than the rate list is held back (failed, re-run), because written alone it would make that rate fail for good on
+  DynamoDB. A failed client pass counts that client's real rate and entry totals.
+
+## 7fda45b6 — copy keeps audit as recorded and writes an id map (human decision 2026-11-21)
+
+- **Decision.** `scripts/copy_backend.py` keeps every audit entry exactly as recorded (snapshots still name the
+  source's ids) and, with `--id-map PATH`, writes a JSON map of source -> destination ids for projects, epics, tasks
+  and rates. Ids only, never money.
+- **Rules chosen by the gates.** A non-null value is the counterpart that exists on the destination (even for an entity
+  reported failed: that is the row a snapshot id translates to); null = none, or in an aborted project "not known to
+  have landed". `complete` is true only on the final write of a run that exits 0. An existing PATH is refused without
+  `--id-map-overwrite`, because a keyless task's destination id exists only in the map of the run that created it.
+  Without the flag the copier does no map work at all.
+- **Rejected:** rewriting audit snapshots to destination ids (history must stay as recorded); a map with names/slugs
+  (ids only, enforced by a canonical-UUID check on every key and value).
+
+## 2026-11-23 — SPRINT-12: project sprint policy and the `sprint_missing` advisory (task 92f5075f-1b2a-414b-8d48-9738927ad08d)
+
+Decided by: feature-runner (SPRINT lane), gates in AGENT_LOG.md. Implements SPRINTS_DEEPDIVE §7.1, §7.3, §7.4 under H-S6/H-S7 = A.
+
+- **Log key settled: `sprint_advisory`** (SPRINT-1 Decision 3 left it open). `app/sprint_policy.py` writes one INFO line
+  `{"sprint_advisory": "sprint_missing", "entity", "project", "entity_id", "phase", "policy", "actor"}` exactly as
+  §7.1 and SPRINT-21's metric filter specify, and passes `log=False` to `advisories.add`, so the event is counted once.
+  `actor` is the opaque verified `sub`. Rejected: re-keying SPRINT-21 on the generic `$.advisory` line, which carries no
+  entity and would make the readiness metric count every future advisory code.
+- **Code -> route -> schema guard (SPRINT-1's deferral):** `app/advisories.EMITTERS` registers every code and the
+  OpenAPI routes that emit it. `add()` drops (and logs at ERROR) an unregistered code; `tests/test_advisories.py`
+  asserts that every registered route documents `advisories` on each 2xx JSON response schema. `EpicOut` gains
+  `advisories`.
+- **Stored vs effective:** `sprint_policy` on `ProjectOut` is the stored value (`null` = never set) and
+  `effective_sprint_policy` is the policy in force (stored, else `SPRINT_POLICY_DEFAULT`), mirroring
+  `client_id`/`effective_client_id`. `SPRINT_POLICY_DEFAULT` is `off` or `advisory`; anything else refuses to boot.
+- **`enforced` is refused (422) by SPRINT-12.** It needs the backfill precondition (SPRINT-13) and the 422 itself
+  (SPRINT-14); accepting it now would store a policy that does nothing different.
+- **Permission:** a PATCH whose fields are only `sprint_policy`/`sprint_enforce_after` accepts a global admin or a
+  project member with role admin or manager (`caller_may_override_task_owner`, verified identity only); any other
+  project PATCH still needs `admin`. API_KEYS and open modes are unchanged (admin).
+- **Epics:** "without a sprint" also counts an epic whose only sprints are closed or cancelled (the task rule of §7.3,
+  applied to epics for consistency). "Open" = at least one non-terminal task, or no tasks: one storage read,
+  `StorageBackend.epic_open_state` (gate round 1, architecture-reviewer P1-1: the first cut made up to five
+  `list_tasks` calls, each a full partition read on DynamoDB). Postgres: one EXISTS pair. DynamoDB: ONE strong,
+  paginated base-partition read with the status projected, stopping at the first open task (there is no epic index,
+  so it is O(project tasks) at worst). Only on an epic PATCH while the policy is on and the epic has no open sprint
+  (an epic create is "empty" without a read).
+- **The rule is pure and the facts are separate (architecture-reviewer P2-3, the SPRINT-14 seam):**
+  `sprint_policy.missing_sprint(terminal=, has_open_sprint=, epic_state=)` has no I/O; the resolvers
+  (`sprint_is_open`, `has_open_sprint`, `epic_state`) take `strict=`. The advisory uses `strict=False` (a failed read
+  says nothing). SPRINT-14 MUST use `strict=True` and build the facts BEFORE the write (request body merged with a
+  pre-read for PATCH), so an enforced check fails closed (503), never open. That pre-write PATCH check is a
+  read-then-check: only `If-Match` closes the gap, so the 422 is policy, not an invariant.
+- **Deferred to SPRINT-15 (recorded on SPRINT-15, SPRINT-13 and SPRINT-14):** placing unscheduled open tasks in
+  `backlog` on import (§7.3 last bullet). `import_doc` carries no sprint membership at all yet; SPRINTS_DEEPDIVE §6
+  and the plan table give import/export of sprints to SPRINT-15, and landing tasks in `backlog` needs that same
+  plumbing on both adapters (DynamoDB `SPITEM#` pointers included). SPRINT-12 only guarantees imports never carry the
+  advisory. Consequence for SPRINT-13/14: until SPRINT-15 lands, an import can bring unscheduled open tasks back after
+  the backfill, so `enforced` must not assume the backfill invariant survives imports. Export/import and
+  `copy_backend` also drop `sprint_policy`/`sprint_enforce_after` (and SPRINT-11's setting); safe today (a dropped
+  policy falls back to the default, never `enforced`) but a blocker of SPRINT-14 (data-reviewer P2-4).
+- **The snapshot's `effective_sprint_policy` is as-of-write** (data-reviewer P2-3 accepted it; architecture-reviewer
+  P2-2 preferred dropping it). Kept so the snapshot still equals `ProjectOut` (BOARDS-PRE-5); a change of
+  `SPRINT_POLICY_DEFAULT` writes no change row, so a delta client re-GETs the project after a deploy. `server_default`
+  answers `off` outside an app context, so a caller with no app (a script) never crashes building a snapshot.
+- **`EMITTERS` also checks the emitting route** (architecture-reviewer P2-4): `add()` logs ERROR (and keeps the
+  advisory) when a code is emitted from a route not listed for it.
+- **Manager permission** goes through a named `helpers.caller_is_project_admin_or_manager` (architecture-reviewer
+  P2-5); `caller_may_override_task_owner` delegates to it.
+- **Not checked:** `POST/DELETE /epics/{key}/sprints` (removing an epic's last sprint). H-S7 = A names create and PATCH
+  only; SPRINT-14 must decide whether the enforced phase refuses removing the last open sprint of an open epic.
+## 2026-11-23 — SPRINT-11: claim-next `sprint` filter and `claim_prefers_active_sprint` (task f272cf13-1291-407d-8ab1-0ccdd52aec07)
+
+Decided by: feature-runner (SPRINT lane), gates in AGENT_LOG.md. Implements SPRINTS_DEEPDIVE §5.5 under H-S9 = A.
+
+- **Vocabulary = `GET /tasks?sprint=`** (key/public_id/`backlog`, `active`, `none`), one validator; `active` with no
+  active sprint is 204 (a filter matching nothing), an unknown key 404 (like `epic`). reviewer and architecture-reviewer
+  agreed `none` is consistency, not scope creep.
+- **One decision table** (`app/storage/sprint_membership.claim_attempts`, architecture-reviewer P2-1): both adapters map
+  its steps to their own filter and loop inside their own idempotency/transaction scope (never in the blueprint).
+- **The sprint is a DynamoDB ConditionExpression conjunct, not only a FilterExpression**, so a stale GSI1 candidate
+  loses; the strong re-read also skips a moved candidate cheaply.
+- **No per-call opt-out of the preference** (architecture-reviewer P3-3). Adding an `any` keyword would shadow a sprint
+  keyed `any` in the shared vocabulary (keywords win over keys). A caller narrows with an explicit `sprint`; a project
+  admin turns the preference off.
+- **A transient failure in the active-sprint pass is a 503, never a silent fallback** (reliability-reviewer): falling
+  back would hand out a non-sprint task while sprint tasks may still be claimable.
+- **Deferred:** the setting is not carried by export/import or `copy_backend` (SPRINT-15 must name it; data-reviewer
+  P2-A); DynamoDB preference miss reads the todo partition twice (performance-reviewer P2-1, ~2x RCU on a miss, opt-in);
+  Postgres answers 204 to a same-`Idempotency-Key` racer that found every task locked before the winner committed,
+  where DynamoDB replays (pre-existing, found by the SPRINT-11 race test).
 ## 2026-11-22 — The plugin's credential guard runs in every project; everything else stays opt-in (task 2cf2a6f2-7f0e-4ea6-a783-3fefb8ef9c3f)
 
 Human decision 2026-11-22: the PreToolUse guard that stops a hostile repository reading the Spec Server token cache,
@@ -5828,6 +6035,44 @@ less, measured. A deny is exit 2 with a stderr reason; every other path exits 0 
   - The password-database paths are checked before any environment-derived path is resolved, so a hung mount cannot
     fail the trusted check open.
   - A `hooks` module that fails to import exits 0 silently.
+## 2026-11-23 — SPRINT-15: sprints and milestones in the change feed, export/import, copy_backend and reconcile (task 346e4615-fae2-421f-9ba9-99a5db49e1d5)
+
+Decided by: feature-runner (SPRINT lane), gates in AGENT_LOG.md. Implements SPRINTS_DEEPDIVE §6 and the §7.3 import
+placement (moved here from SPRINT-12). Shared rules: `app/storage/sprint_port.py`.
+
+- **Change feed:** `milestone` and `sprint` join `ENTITY_TYPES`; every create (the backlog's only on the call that creates
+  it), update, start, cancel and close step writes one upsert in the SAME transaction as the write (snapshot = the GET
+  body). No tombstones: neither entity is ever deleted.
+- **Import never changes an existing milestone or sprint**; it creates the missing ones in the document's state. Their
+  lifecycle is runtime state, and overwriting it could break the one-active rule or close a milestone under an open
+  sprint. An active/closing sprint while the slot is held, or a planned/active/closing sprint whose milestone is
+  missing or closed, is not created (`plan_failed`, 207); its assignments land in `backlog`.
+- **Task `sprint` is sync, epic `sprints` is add-only.** Present = the task ends there (null = none), absent = keep it
+  (an old document changes nothing). Epics have no version (L1), so an import only adds memberships. A sprint change
+  is a task update: one version bump and the normal history interval, in the same write.
+- **Placement uses the policy predicate**, not just null: an open task with no sprint or a closed/cancelled one lands
+  in `backlog` while the effective policy is not `off`, for every task the document lists (both import paths), and the
+  count only includes tasks that actually move. Epics are not placed (their open state needs the subtree, a0611675).
+- **Settings on import need the PATCH permissions** and are checked before any write; a document whose settings equal
+  the project's needs only write, so a writer's re-import of an export still works.
+- **Steps 1-3 are not atomic with the task import** on either backend (each its own write, then the tasks). Every step
+  is idempotent, so a re-sent import converges. The Postgres import takes every sprint of the project FOR SHARE before
+  any epic or task write (a join's lock order), so it serialises with a close sweep instead of deadlocking with it.
+- **History is not exported or copied.** The history rows name the source's task public_ids, which `copy_backend`
+  regenerates; carrying them would need a remap and a raw history writer on both adapters. Left for data-reviewer.
+- **copy_backend uses the destination's `import_doc`** (its own task rows sent back with only `sprint` changed), so the
+  copy and the import share one implementation of the rules. Keyless tasks' sprints cannot be matched: `failed`.
+- **The pointer reconcile is DynamoDB-only** (`scripts/reconcile_sprint_pointers.py`): Postgres keeps no second copy of
+  the membership. Each repair is one transaction conditioned on what was read; an unknown sprint is reported, never
+  repaired.
+- **Round 2 (gates on `6d706eb`):** an epic's import memberships go in transactions of at most 90 pointers (a new epic's
+  first 90 with its item, the rest after the puts) and the import caps lists at 1000, so no DynamoDB transaction passes
+  100 actions (security P2-1, reliability P1-1, data F1). Placement is decided on sprint states read at write time:
+  Postgres rebuilds the plan from the rows it locks; DynamoDB checks each target sprint's state in the same
+  transaction and answers a retry-safe 503 when it changed (reliability P1-2; data-reviewer had accepted the race, the
+  stricter reading wins). Postgres locks only the sprints the import may join (reliability P2-2). The import re-checks its
+  settings change set against what the caller was allowed (409, security P2-3). History stays uncopied, accepted by
+  data-reviewer as a documented gap; copy_backend now warns with the count of intervals it did not copy (data F3).
 
 ## 2026-11-23 — Client alarm filters are space-delimited positional patterns, never regex (task 242074e3)
 
@@ -5862,3 +6107,30 @@ project. Existing settings migrate so nothing visible changes.
   billing" 404 can no longer occur, and the 409 now means DynamoDB contention on the attachment (Postgres blocks on
   FOR UPDATE and never returns it). reviewer and architecture-reviewer both agreed the decision overrides the brief.
 - **Currency is unchanged:** changing a client's currency still needs billing on every attached project.
+
+## 2026-11-23 — DynamoDB epic open-work markers (a0611675, 0c2f2109)
+
+- **Decision.** On DynamoDB, "does epic E have open work" is read from one base-table marker item per task with an
+  epic, `EPTASK#<sha256(epic key)>#<o|c>#<task pubid>`, moved in the same transaction as the task write; the read is
+  one strong descending `Limit 1` query (`o` sorts after `c`). Option (a) of the previous runner, chosen by the
+  coordinator. Postgres keeps its indexed EXISTS pair.
+- **The epic segment is a hash**, not the escaped key: epic keys are unbounded free text, and an escaped key could push
+  the sort key past DynamoDB's 1024 bytes where `EPIC#<key>` still fits (data/reliability P1, a parity break). The
+  marker keeps the key itself in an attribute.
+- **Readiness is a per-project META flag** (`eptask_ready`), set at create and by `scripts/reconcile_epic_markers.py`,
+  never cleared by code. Until set, the old subtree read runs capped (2 pages / 1 s); over the cap the advisory says
+  nothing (0c2f2109). Rollback safety is a runbook step (reconcile after any rollback past this change), not code.
+- **Rejected.** An open-task counter on the epic item (one hot item per epic, contended by every task write in it, and
+  a counter cannot be reconciled item by item); a sparse GSI (eventually consistent, so unusable for a pre-write check,
+  and needs Terraform).
+
+## 2026-11-23 — copy_backend carries portal settings on the attachment (18b3aaaf x CLIENT-7)
+- **Context.** CLIENT-7 `copy_backend` (landed on `main` after task 18b3aaaf branched) copied `portal_settings` as a
+  client field; 18b3aaaf moved them to the (client, project) attachment and made `validate_client_fields` refuse them,
+  so the merge broke the copy (`test_copy_backend_clients` failed) and would otherwise have dropped every opt-in.
+- **Decision.** The client row is copied without settings; each attachment's settings are written right after its
+  `attach_client`, by a direct conditional write (Postgres `UPDATE ... WHERE` still hidden; DynamoDB `UpdateItem`
+  conditioned on `#ps = {}` or absent, bumping `portal_seq` like the setter). Fill-only: equal is skipped, a hidden
+  destination is filled, a destination sharing something different is `failed`, never overwritten.
+- **Rejected.** Calling `set_client_portal_settings`: it writes a `client` audit entry under a verified actor sub,
+  which the copy does not have, and the source's own audit entries are already copied verbatim.

@@ -134,5 +134,5 @@ def test_narrow_leaves_hidden_null_attachments_alone(app, mig):
 
 
 def test_migration_is_chained_and_names_its_constraint(mig):
-    assert mig.revision == "v24portalpp" and mig.down_revision == "s18clientaudit"
+    assert mig.revision == "v24portalpp" and mig.down_revision == "u23sprintpolicy"
     assert mig._CHECK == "ck_project_clients_portal_settings_object"

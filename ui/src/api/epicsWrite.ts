@@ -48,8 +48,11 @@ function segment(part: string): string {
   return encodeURIComponent(part);
 }
 
-/** `POST .../epics`. 409 when the key exists. */
-export async function createEpic(slug: string, body: { key: string; title: string; description?: string }): Promise<Epic> {
+/** `POST .../epics`. 409 when the key exists. `sprints` (SPRINT-6): the starting set; 409 `sprint_not_open`, 404 for an unknown one. */
+export async function createEpic(
+  slug: string,
+  body: { key: string; title: string; description?: string; sprints?: string[] },
+): Promise<Epic> {
   return writeJson<Epic>("POST", `/api/v1/projects/${segment(slug)}/epics`, body);
 }
 

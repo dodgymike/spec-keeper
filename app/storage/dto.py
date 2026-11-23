@@ -29,6 +29,14 @@ class ProjectDTO:
     #: CLIENT-1: the project's own client override (the client's ``public_id``),
     #: or ``None``. A project's effective client IS this value (CLIENT-4).
     client_id: str | None = None
+    #: SPRINT-11 (H-S9): claim-next with no ``sprint`` filter tries the project's
+    #: active sprint first, then falls back to the unfiltered claim. Default off.
+    claim_prefers_active_sprint: bool = False
+    #: SPRINT-12 (H-S6): the STORED policy (``off``/``advisory``/``enforced``),
+    #: ``None`` = never set (the server default applies; ``app/sprint_policy.py``).
+    sprint_policy: str | None = None
+    #: SPRINT-12: informational date agents are told enforcement may start.
+    sprint_enforce_after: date | None = None
 
 
 @dataclass(frozen=True)
@@ -85,6 +93,8 @@ class EpicDTO:
     #: CLIENT-4: ``client_id ?? project.client_id``, computed on read, never
     #: stored and never in a change snapshot.
     effective_client_id: str | None = None
+    #: SPRINT-6: the KEYS of the epic's current sprints, sorted (a set; H-S3).
+    sprints: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -175,6 +185,11 @@ class TaskDTO:
     #: on read, never stored and never in a change snapshot. ``iter_tasks``
     #: (export / SPEC render) leaves it ``None``.
     effective_client_id: str | None = None
+    #: SPRINT-5: the KEY of the task's current sprint (``None`` = no sprint) and
+    #: when it joined it (the open membership interval). Sprint keys are
+    #: immutable, so the key is a stable pointer.
+    sprint_key: str | None = None
+    sprint_entered_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -481,6 +496,35 @@ class SprintDTO:
     updated_at: datetime
     created_by_sub: str | None
     created_by_label: str | None
+
+
+@dataclass(frozen=True)
+class SprintMembershipDTO:
+    """One CLOSED sprint-membership interval (SPRINT-5; ``SPRINTS_DEEPDIVE.md``
+    §4.4): ``entity_type`` (``task``/``epic``) ``entity_pubid`` was in
+    ``sprint_key`` from ``joined_at`` until ``left_at``, then left for
+    ``left_reason`` (to ``to_sprint_key``, ``None`` when removed or deleted).
+    ``entity_pubid`` is the stable pointer and outlives the entity;
+    ``entity_key`` is display only, as of the move. ``actor_sub`` is the verified
+    caller or ``None``; ``actor_label`` is display only. ``entity_version`` is
+    the task's version BEFORE the move (``None`` for epics). Append-only; built
+    identically by both adapters.
+
+    SPRINT-7: a history READ also returns the OPEN interval(s) synthesized from
+    the current membership: ``left_at``, ``left_reason``, ``to_sprint_key``,
+    the actor fields and ``entity_version`` are then all ``None``."""
+    entity_type: str
+    entity_pubid: str
+    entity_key: str | None
+    sprint_key: str
+    sprint_pubid: str | None
+    joined_at: datetime
+    left_at: datetime | None
+    left_reason: str | None
+    to_sprint_key: str | None
+    actor_sub: str | None
+    actor_label: str | None
+    entity_version: int | None
 
 
 @dataclass(frozen=True)

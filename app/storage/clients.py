@@ -205,6 +205,62 @@ def effective_client_id(task_override: str | None, epic_override: str | None,
 
 
 # --------------------------------------------------------------------------- #
+# CLIENT-6: the JSON import's project header (L9). Pure: both adapters call it
+# on the project as they read it, then apply ``patch`` their own way.
+# --------------------------------------------------------------------------- #
+#: The project fields a JSON import applies besides ``client_id``.
+IMPORT_PROJECT_FIELDS = ("name", "description", "default_branch")
+#: ``failed[].task_key_or_line`` for a project header that was not applied.
+IMPORT_PROJECT_ROW = "project"
+#: A project PATCH needs admin; so does changing the same fields by import.
+PROJECT_FIELDS_NEED_ADMIN = (
+    "Changing the project's name, description, default_branch or client_id "
+    "needs admin on this project; those fields were not imported.")
+
+
+def project_import_plan(head: dict, stored: dict, *, fields_allowed: bool,
+                        client_allowed: bool) -> tuple[dict, list]:
+    """``(patch, failed)`` for a JSON import's ``project`` header.
+
+    ``stored`` is the project as read (``client_id`` as a public id or None).
+    ``patch`` holds only fields that CHANGE, so re-importing an unchanged
+    document writes nothing; ``patch["client_id"]`` is a parsed public id or
+    None, still to be resolved through the attachment by the adapter. An absent
+    key leaves the field alone. A change the caller may not make is reported in
+    ``failed`` and left out: admin first (as PATCH), then billing (cb325a28,
+    the project's client is effect-gated), then a malformed id."""
+    patch: dict = {}
+    failed: list[dict] = []
+    head = head or {}
+
+    def _fail(msg):
+        failed.append({"task_key_or_line": IMPORT_PROJECT_ROW, "error": msg})
+
+    changed = {k: head[k] for k in IMPORT_PROJECT_FIELDS
+               if k in head and head[k] != stored.get(k)}
+    if changed:
+        if fields_allowed:
+            patch.update(changed)
+        else:
+            _fail(PROJECT_FIELDS_NEED_ADMIN)
+    if "client_id" in head:
+        try:
+            cid = parse_override_client_id(head["client_id"])
+        except InvalidInput:
+            _fail(CLIENT_NOT_FOUND)
+        else:
+            if cid != stored.get("client_id"):
+                if not fields_allowed:
+                    if not changed:
+                        _fail(PROJECT_FIELDS_NEED_ADMIN)
+                elif not client_allowed:
+                    _fail(CLIENT_CHANGE_NEEDS_BILLING)
+                else:
+                    patch["client_id"] = cid
+    return patch, failed
+
+
+# --------------------------------------------------------------------------- #
 # ACCESS-6: client-scoped reads (BOARDS_DEEPDIVE §6.2-6.3, H2/H3).
 # --------------------------------------------------------------------------- #
 # A read with ``client_scope=<client public_id>`` (the server's own value,

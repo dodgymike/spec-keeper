@@ -44,6 +44,7 @@ from .dto import (
     ProjectNoteDTO,
     RateDTO,
     SprintDTO,
+    SprintMembershipDTO,
     ReportTupleDTO,
     ReservationDTO,
     StatusIntervalDTO,
@@ -411,7 +412,8 @@ class StorageBackend(Protocol):
     def archive_client(self, client_id: str) -> ClientDTO: ...                # NotFound; idempotent
     def list_project_clients(self, slug: str) -> list[ClientDTO]: ...         # NotFound (project)
     # Each DTO carries THAT project's ``portal_settings`` (task 18b3aaaf).
-    def attach_client(self, slug: str, client_id: str) -> None: ...           # NotFound; idempotent
+    def attach_client(self, slug: str, client_id: str, *,
+                      allow_archived: bool = False) -> None: ...  # NotFound; idempotent
     # A NEW attachment starts with the defaults (hidden). Re-attaching an
     # already attached client changes nothing, its settings included.
     def detach_client(self, slug: str, client_id: str) -> None: ...           # NotFound; Conflict
@@ -481,7 +483,8 @@ class StorageBackend(Protocol):
     #   (Postgres: one statement, the written row locked; DynamoDB:
     #   TransactGetItems, the written item pinned by version / updated_at), so a
     #   concurrent billing write serialises before or after it. Default True:
-    #   internal callers (import, copy) are not gated here.
+    #   internal callers (copy) are not gated here; import_doc takes the same
+    #   flag (CLIENT-6, see below).
     # * effective_client_id = task ?? epic ?? project is computed on read and
     #   never stored; change snapshots carry the override only. The epic hop on
     #   Postgres requires ``epic.project_id = task.project_id``.
@@ -512,7 +515,11 @@ class StorageBackend(Protocol):
     #   attachments excluded; a detaching-marked one still counts, as the row
     #   still exists on Postgres until the detach commits). False for an unknown
     #   project or a malformed id: no exception, so no oracle.
-    def add_client_member(self, client_id: str, principal_sub: str) -> ClientMemberDTO: ...
+    def add_client_member(self, client_id: str, principal_sub: str, *,
+                          allow_archived: bool = False) -> ClientMemberDTO: ...
+    # ``allow_archived`` (attach_client, add_client_member; CLIENT-7): skip the
+    # archived-client refusal. ONLY copy_backend passes it, to land an archived
+    # source client's attachments and links as they were; no route ever does.
     def remove_client_member(self, client_id: str, principal_sub: str) -> None: ...
     def get_client_member(self, principal_sub: str) -> ClientMemberDTO | None: ...
     def list_client_members(self, client_id: str) -> list[ClientMemberDTO]: ...  # NotFound (malformed)
@@ -749,7 +756,14 @@ class StorageBackend(Protocol):
     def claim_next(self, slug: str, agent: str, *, epic: str | None = None,
                    priority_max: str | None = None, component: str | None = None,
                    lease_ttl: int | None = None, idempotency_key: str | None = None,
-                   serialize=None) -> IdempotentOutcome: ...
+                   serialize=None, sprint: str | None = None) -> IdempotentOutcome: ...
+    # SPRINT-11 (``SPRINTS_DEEPDIVE.md`` §5.5, H-S9): ``sprint`` is a filter
+    # exactly like ``epic`` (the ``?sprint=`` vocabulary: a key/public_id or
+    # ``backlog``, ``active``, ``none``); an unknown sprint is 404, ``active``
+    # with none is "nothing claimable". Omitted, a project with
+    # ``claim_prefers_active_sprint`` tries its active sprint first and then
+    # claims unfiltered. Every attempt is one ordinary atomic claim, so the
+    # exactly-one-winner guarantee is unchanged on both backends.
     # Guarded like ``renew_task_lease`` below: ONE conditional write on both
     # backends (Postgres ``UPDATE ... WHERE ... RETURNING``, DynamoDB a
     # ``ConditionExpression`` on the base item's ``Put`` inside the same
@@ -1254,9 +1268,9 @@ class StorageBackend(Protocol):
     # * ``start_sprint``: ``planned -> active``. At most ONE active-or-closing
     #   iteration per project, also under a race: the loser gets
     #   ``sprint_active_exists`` naming the active sprint. ``cancel_sprint``:
-    #   ``planned -> cancelled`` (members move with SPRINT-5/9). Either on
-    #   another state: ``sprint_not_planned``; on the backlog:
-    #   ``sprint_is_backlog``.
+    #   ``planned -> cancelled`` (SPRINT-9: its unfinished tasks move like a
+    #   close). Either on another state: ``sprint_not_planned``; on the
+    #   backlog: ``sprint_is_backlog``.
     # * Every mutation bumps ``version``; a stale ``expected_version`` is
     #   ``VersionConflict``. Without it DynamoDB may 503 after its retries.
     # * ``update_milestone`` to ``closed`` is refused with
@@ -1279,8 +1293,112 @@ class StorageBackend(Protocol):
                       expected_version: str | None = None) -> SprintDTO: ...
     def start_sprint(self, slug: str, ident: str,
                      expected_version: str | None = None) -> SprintDTO: ...
+    # --- progress (SPRINT-10) -------------------------------------------------
+    # Shared rules: ``app/storage/sprint_progress.py`` (H-S1 A, H-S2 A).
+    # ``milestone_progress``: ``MilestoneProgressDTO`` over every sprint that
+    # targets the milestone (404 ``Milestone not found.``). ``sprint_progress``:
+    # ``SprintProgressDTO``, the sprint's own counts plus its milestone's
+    # progress (``None`` for the backlog); 404 ``Sprint not found.``. Computed
+    # on read, strongly consistent on both backends (never a GSI).
+    def milestone_progress(self, slug: str, ident: str): ...
+    def sprint_progress(self, slug: str, ident: str): ...
+
+    # --- close / cancel with carry-over (SPRINT-9) ---------------------------
+    # Shared rules (one decision path for both backends):
+    # ``app/storage/sprint_close.py``. ``close_sprint``: ``active -> closing ->
+    # closed``; ``cancel_sprint``: ``planned -> cancelled``; both then move every
+    # NON-terminal task to ``carry_over_to`` (or the H-S10 default) in chunks,
+    # each move guarded on the task still being in the sprint, bumping its
+    # version, writing its history interval (``carried_over`` /
+    # ``sprint_cancelled``) and change entry; an epic with a carried task joins
+    # the target. Returns ``sprint_close.CloseResult``; ``complete=False`` means
+    # the time budget ran out (or ``max_chunks``, for tests) and the same call
+    # resumes. A failed chunk is rolled back alone: what was carried is kept.
+    # DynamoDB deletes ``SPACTIVE`` in the transaction that sets ``closed``.
+    # Postgres maps a deadlock / lock timeout to ``BackendUnavailable``.
+    def close_sprint(self, slug: str, ident: str, carry_over_to=None,
+                     expected_version: str | None = None, *,
+                     max_chunks: int | None = None): ...
     def cancel_sprint(self, slug: str, ident: str,
-                      expected_version: str | None = None) -> SprintDTO: ...
+                      expected_version: str | None = None, *, carry_over_to=None,
+                      max_chunks: int | None = None): ...
+
+    # --- sprint membership of tasks (SPRINT-5) ------------------------------
+    # Shared rules: ``app/storage/sprint_membership.py``. ``create_task`` and
+    # ``update_task`` accept ``sprint`` (a sprint key or public_id, ``backlog``
+    # or ``None``) and every ``TaskDTO`` carries ``sprint_key`` and
+    # ``sprint_entered_at``.
+    # * Error order on PATCH: unknown sprint 404 (``sprints.not_found``) BEFORE
+    #   the 412 and ``lease_not_held`` checks; ``sprint_not_open``
+    #   (``SprintConflict``) AFTER them. On create: after the epic/key/client
+    #   checks. Sending the current sprint is a no-op, never refused.
+    # * A move writes, all-or-nothing with the version-bumping task write and
+    #   its change entry: the closed interval of the sprint left (``moved`` /
+    #   ``removed``, ``entity_version`` = the version before the move) and, on
+    #   DynamoDB, the old pointer Delete + new pointer Put + the join
+    #   ConditionCheck. Postgres holds the target sprint FOR SHARE (taken BEFORE
+    #   the task row) instead.
+    # * ``delete_task`` closes the open interval as ``deleted`` and (DynamoDB)
+    #   deletes the pointer, in the delete's transaction (L6).
+    # * Lifecycle writes (claim, complete, release, status, renew) and imports
+    #   never change a task's sprint.
+    # --- sprint membership of epics (SPRINT-6) ------------------------------
+    # An epic is in a SET of sprints (``EpicDTO.sprints``, sorted keys). It
+    # changes only through these two idempotent calls (and ``create_epic``'s
+    # optional ``sprints`` list), never through ``update_epic`` (epics have no
+    # version, L1). Errors: epic 404, then a malformed ref ``InvalidInput``,
+    # then sprint 404 (``sprints.not_found``); add of a non-member to a sprint
+    # that is not open is ``SprintConflict`` ``sprint_not_open``. Already a
+    # member (add) / not a member (remove) returns the epic unchanged, writing
+    # nothing. A real change writes the epic's change entry and, on remove,
+    # one closed ``sprint_memberships`` interval (``removed``, no version), in
+    # one transaction.
+    def add_epic_sprint(self, slug: str, key: str, sprint_ref: str) -> EpicDTO: ...
+    def remove_epic_sprint(self, slug: str, key: str, sprint_ref: str) -> EpicDTO: ...
+
+    def list_sprint_memberships(self, slug: str, entity_type: str,
+                                entity_pubid: str) -> list[SprintMembershipDTO]: ...
+    """The CLOSED intervals of one task/epic, ``sprint_membership.sort_history``
+    order; ``[]`` for an unknown or malformed id. Strongly consistent on both."""
+
+    # --- sprint filters (SPRINT-8) -------------------------------------------
+    # ``list_tasks``/``list_tasks_page`` take ``flt["sprint"]``
+    # (``sprint_membership.parse_filter``: key/public_id, ``none``, ``active``),
+    # applied before paging; unknown sprint 404. DynamoDB reads the sprint's
+    # SPITEM# pointers + BatchGetItem (strong) for a key or ``active``.
+    # ``list_sprint_epics``: the epics in that sprint now, strongly consistent,
+    # ``list_epics`` order.
+    def list_sprint_epics(self, slug: str, ref: str) -> list[EpicDTO]: ...
+    # SPRINT-12: whether epic ``key`` has open work, for the sprint policy
+    # (``app/sprint_policy.py``): ``"open"`` (at least one non-terminal task),
+    # ``"closed"`` (tasks, all terminal) or ``"empty"`` (no tasks). 404 for an
+    # unknown epic. Strongly consistent on both backends. Postgres: one EXISTS
+    # pair. DynamoDB (a0611675): one strong descending ``Limit 1`` query of the
+    # epic's ``EPTASK#`` marker items (``epic_markers``), constant cost. While a
+    # project's markers are not backfilled (no ``eptask_ready`` on META), the
+    # SPRINT-12 subtree read, capped in pages and time (0c2f2109); over the cap
+    # it raises ``epic_markers.EpicStateUnknown`` (a ``BackendUnavailable``).
+    def epic_open_state(self, slug: str, key: str) -> str: ...
+
+    # --- sprint history reads (SPRINT-7) -------------------------------------
+    # * ``sprint_history``: the closed intervals PLUS the open one(s) from the
+    #   current membership (``sprint_membership.open_row``: ``left_at`` None),
+    #   ``sort_history`` order. Strongly consistent on both backends. The caller
+    #   resolves the entity first (404 / client scope); history outlives it.
+    # * ``list_sprint_past_members``: closed intervals whose sprint is
+    #   ``sprint_ident`` (404 if no such sprint), optionally one ``entity_type``
+    #   and a ``left_at`` range, ``sort_past_members`` order. DynamoDB reads a
+    #   GSI (eventually consistent; Postgres is immediate): a history view only.
+    #   Both re-read the open state around the closed read and retry (bounded,
+    #   then 503) if it moved, so a response never tears across a concurrent
+    #   move. ``entity_key`` (the epic's key) lets DynamoDB GetItem the epic.
+    #   ``list_sprint_past_members`` is paged in storage: ``ListPage`` of
+    #   ``limit`` rows from ``offset`` in ``past_member_key`` order + a total.
+    def sprint_history(self, slug: str, entity_type: str, entity_pubid: str, *,
+                       entity_key: str | None = None) -> list[SprintMembershipDTO]: ...
+    def list_sprint_past_members(self, slug: str, sprint_ident: str, *,
+                                 entity_type: str | None = None, start=None, end=None,
+                                 limit: int = 200, offset: int = 0) -> ListPage: ...
 
     # --- rates (BILLING-2) -------------------------------------------------
     # Insert-only, effective-dated billing rates (decisions H6, H7, H8;
@@ -1353,8 +1471,9 @@ class StorageBackend(Protocol):
     # * Rates of a deleted project go with it on both backends (Postgres
     #   CASCADE; DynamoDB ``RATE#`` in the partition sweep, before ``AUDIT#``).
     #   Their audit entries make the project's delete need a human with
-    #   billing (c3cd9384). Rates are NOT in ``export_doc``/import or
-    #   ``copy_backend`` (money must not go there, 4410e910).
+    #   billing (c3cd9384). Rates are NOT in ``export_doc``/import (money must
+    #   not go there, 4410e910). ``scripts/copy_backend.py`` copies them store
+    #   to store (28988752), with their audit entries, never into a document.
     # * MONEY (H1, ACCESS-11): every read and write here is billing data.
     #   Serve it only behind ``require_project_billing`` on the project (a
     #   client-scope rate: billing on EVERY project the client is attached
@@ -1728,4 +1847,34 @@ class StorageBackend(Protocol):
     # Lossless: carries EVERY task (keyed AND keyless); import is idempotent on
     # each task's stable ``public_id`` (not its key), so keyless tasks round-trip.
     def export_doc(self, slug: str) -> dict: ...
-    def import_doc(self, slug: str, doc: dict) -> dict: ...
+    def import_doc(self, slug: str, doc: dict, *, allowed_settings=None,
+                   client_change_allowed: bool = True,
+                   project_fields_allowed: bool = True) -> dict: ...
+    # SPRINT-15: ``allowed_settings`` (sprint_port.prepare) = the project
+    # settings the caller may change; a larger change set is Conflict (409).
+    # CLIENT-6: export carries ``client_id`` (the OVERRIDE, a public id, never
+    # the effective client) on the project, every epic and every task, plus the
+    # attached ``clients`` (informational). Import, both backends identically:
+    # * absent ``client_id`` leaves the stored override alone; null clears it;
+    #   an id must name a client attached to THIS project (resolved through the
+    #   attachment, the detach protocol's checks in the same write), else the
+    #   row goes to ``failed`` with ``CL.CLIENT_NOT_FOUND``: a task is skipped,
+    #   an epic or the project header keeps its stored override, the rest of it
+    #   applies. Import never creates or attaches a client.
+    # * the project header (name, description, default_branch, client_id) is
+    #   applied per ``CL.project_import_plan`` (L9): only changed fields, only
+    #   with ``project_fields_allowed`` (admin), the client also needing
+    #   ``client_change_allowed`` (billing); otherwise a ``project`` failed row.
+    # * ``client_change_allowed=False``: no override is ever written; a row whose
+    #   override would change is a ``failed`` row with the billing message,
+    #   judged for a task on the locked (Postgres) / version-pinned (DynamoDB)
+    #   read its write uses. The route refuses (403) a document naming any
+    #   client before calling this, so in practice this decides null-clears.
+    # * the unchanged-row checks compare ``client_id`` when the key is present.
+    # * the ORDER of ``failed`` rows is unspecified (the set is the contract).
+    # * Postgres applies the header AFTER the tasks (task locks, then the
+    #   project row and the change-seq counter: the task writers' order), all in
+    #   one transaction, re-run once on a composite-FK trip (``_ImportFkTrip``).
+    #   DynamoDB is not all-or-nothing: the header is its own update_project
+    #   transaction, and a new epic's override is a second write after the epic
+    #   (a crash in between leaves it unset; re-sending the document heals it).

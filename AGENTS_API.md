@@ -396,7 +396,10 @@ again.
     (`epic_key`) when the epics resolve to different clients, a `client_id: null` that changes
     `task ?? epic ?? project`, the project's `client_id`, and a `POST .../import` into a project
     where the project or any epic names a client (an import can move tasks; it is not checked per
-    task).
+    task). A JSON import whose document names a client anywhere (a non-null `client_id` on the
+    project, an epic or a task) needs billing too (CLIENT-6, 403 before anything is written); a
+    `client_id: null` that would clear a stored override is reported in `failed` without billing,
+    see "Lossless full-fidelity JSON transport" below.
     **Tightened by decision 6f8752fc (2026-11-20):** setting ANY explicit `client_id` on a task or
     an epic (create or PATCH; any non-null value, even one equal to the inherited client or to
     the stored override, because it pins that level against a later project/epic change) needs
@@ -454,8 +457,12 @@ again.
     once, so a `Link` walk that spans such a change can skip or repeat many rows, not just one (the
     general "offset paging is not a snapshot" rule, at a larger scale). For an exact set, restart
     from `offset=0`, or follow `GET .../changes`.
-  - Not yet: carrying `client_id` through the JSON export/import and `copy_backend` (CLIENT-6,
-    CLIENT-7).
+  - The JSON export/import carries `client_id` at all three levels (CLIENT-6, see "Lossless
+    full-fidelity JSON transport" below). `scripts/copy_backend.py` copies clients, attachments,
+    client users and the overrides between backends, keeping each client's `public_id` (CLIENT-7,
+    README → "Pluggable storage backend"). Portal settings travel with each attachment, per project
+    (task 18b3aaaf): a hidden destination attachment is filled in, and one that already shares
+    something different is reported as failed and left unchanged.
 - No client principals exist yet (ACCESS-5). `GET /projects/{slug}/clients` lists every client on
   the project and must never be opened to them.
 - **What a client principal can read (ACCESS-6).** A client-role caller (`spec-clients`) is confined to the work of
@@ -524,7 +531,7 @@ again.
   | `POST /portal/projects/{slug}/tasks/{task}/comments` | Body `{"body": "..."}` and nothing else (any other key is `422`). `201 {body, created_at}`. |
   | `POST /portal/projects/{slug}/tasks/{task}/approvals` | Body `{"decision": "approve" \| "request_changes", "comment"?: "..."}`. `201 {id, task_id, decision, comment, created_at, from_you}`. Accepted on a task in any status the client can see; the server does not restrict sign-off by status. |
   | `GET /portal/projects/{slug}/tasks/{task}/approvals` | Sign-offs on the task made as YOUR client, newest first: `[{id, task_id, decision, comment, created_at, from_you}]`; query `limit` (default 50, max 200) and `offset`, paged with `X-Has-More`/`Link`. The first row is the latest decision. `from_you` is true for your own, false for a colleague's (never who). A task handed over from another client shows none of that client's sign-offs. Read from the sign-off store by task and client (strongly consistent), never the event feed. |
-  | `GET /portal/projects/{slug}/billing` | PORTAL-3 (H3). Your client's booked hours, and the amounts if your studio shares them, per task and per epic. Query `from`, `to` (UTC dates in the years 2000-2999, `to` inclusive; default `to` today and `from` 89 days before it, i.e. 90 days; at most 366 days after the defaults are applied, else `422`). Not shared (a manager has not opted your client in on THIS project; the setting is per project): `{"hours_enabled": false, "amounts_enabled": false, "currency": null, "currency_exponent": null, "totals": null, "epics": [], "tasks": [], "from", "to"}`, identical whatever time exists and never throttled. Shared: `{hours_enabled: true, amounts_enabled, currency, currency_exponent, from, to, totals: {hours, amount_minor, fully_priced}, epics: [{epic_key, title, hours, amount_minor, fully_priced}], tasks: [{public_id, title, epic_key, hours, amount_minor, fully_priced}]}`. `hours` is a number with two decimals; `amount_minor` an integer in the currency's minor units (amount = `amount_minor / 10**currency_exponent`; negative for a credit); `fully_priced` is `false` when some of those hours had no rate your studio set (they count in `hours` but add nothing to `amount_minor`); `amount_minor` and `fully_priced` are null when only hours are shared. Only your client's closed, booked (tracked) time since each task became yours; running timers, other clients, deleted tasks, rates and per-person time never appear. Each task row is rounded once (hours to hundredths, money half-even); every epic row and the totals are the SUM OF THE ROUNDED TASK ROWS, so the page always adds up. The studio's own reports round totals from exact sums instead, so they can differ by a few minor units. `epic_key` null groups tasks in no epic you can see. Always `Cache-Control: private, no-store`. `422` "This summary is too large to build. Choose a shorter date range." when the project's time in the range exceeds the read budget; `429` when called too often (the per-person report budget). |
+  | `GET /portal/projects/{slug}/billing` | PORTAL-3 (H3). Your client's booked hours, and the amounts if your studio shares them, per task and per epic. Query `from`, `to` (UTC dates in the years 2000-2999, `to` inclusive; default `to` today and `from` 89 days before it, i.e. 90 days; at most 366 days after the defaults are applied, else `422`). Not shared (a manager has not opted your client in on THIS project; the setting is per project): `{"hours_enabled": false, "amounts_enabled": false, "currency": null, "currency_exponent": null, "totals": null, "epics": [], "tasks": [], "from", "to"}`, identical whatever time exists and never throttled. Shared: `{hours_enabled: true, amounts_enabled, currency, currency_exponent, from, to, totals: {hours, hours_hundredths, amount_minor, fully_priced}, epics: [{epic_key, title, hours, hours_hundredths, amount_minor, fully_priced}], tasks: [{public_id, title, epic_key, hours, hours_hundredths, amount_minor, fully_priced}]}`. `hours` is a number with two decimals; `hours_hundredths` is the same value as an integer (`hours = hours_hundredths / 100`), and epic rows and `totals` carry the integer sum of the task rows' `hours_hundredths`. Read `hours_hundredths` rather than re-summing or formatting the float `hours` (kept for compatibility); `amount_minor` an integer in the currency's minor units (amount = `amount_minor / 10**currency_exponent`; negative for a credit); `fully_priced` is `false` when some of those hours had no rate your studio set (they count in `hours` but add nothing to `amount_minor`); `amount_minor` and `fully_priced` are null when only hours are shared. Only your client's closed, booked (tracked) time since each task became yours; running timers, other clients, deleted tasks, rates and per-person time never appear. Each task row is rounded once (hours to hundredths, money half-even); every epic row and the totals are the SUM OF THE ROUNDED TASK ROWS, so the page always adds up. The studio's own reports round totals from exact sums instead, so they can differ by a few minor units. `epic_key` null groups tasks in no epic you can see. Always `Cache-Control: private, no-store`. `422` "This summary is too large to build. Choose a shorter date range." when the project's time in the range exceeds the read budget; `429` when called too often (the per-person report budget). |
 
   Status history shows ONLY the time since the task became the client's (human decision 2a1e9051): earlier
   intervals are not listed, an interval that began earlier is shown starting at that moment, and a task whose
@@ -870,7 +877,24 @@ curl -s -H 'Content-Type: application/json' \
   ends in 204, as on Postgres.
 - Optional body filters: `epic`, `component`, `priority_max` (only tasks at/above this priority),
   `lease_ttl` (seconds).
-- Ordering: priority `P0→P3` (then unprioritized), then `position`, then age.
+- **`sprint` (SPRINT-11)** filters exactly like `epic`, with the `GET /tasks?sprint=` vocabulary: a sprint
+  key (or `public_id`) or `backlog`; `active` for the project's active (or closing) sprint; `none` for tasks
+  in no sprint. Nothing matching is **204**, `active` when no sprint is active is **204**, an unknown sprint
+  is **404**, a malformed value **422**. The filter also applies to reclaiming expired leases. Example:
+  `{"agent":"alice","sprint":"active"}`.
+- **Project preference `claim_prefers_active_sprint`** (default `false`; set with `PATCH /projects/{slug}`,
+  project admin): when `true` and the body sends no `sprint` (or `null`), the claim first tries the active
+  sprint and, only if that finds nothing, claims as if unfiltered, so backlog and unscheduled tasks are still
+  handed out. A `sprint` in the body always wins (no fallback). The other filters (`epic`, `component`,
+  `priority_max`) apply to both attempts. With the preference off, claims ignore sprints entirely, as before.
+  Either way each attempt is one ordinary atomic claim, so N racers still get N distinct tasks on both
+  backends, and an `Idempotency-Key` replays whichever attempt won. **With the preference on, the sprint outranks
+  priority**: a P3 in the active sprint is handed out before a P0 outside it, and there is no per-call opt-out (send
+  an explicit `sprint`, e.g. `"none"`, to narrow instead, or ask a project admin to turn the preference off). A 204
+  for `sprint: "active"` does not say whether a sprint is active: `GET .../sprints?state=active` does. On DynamoDB a
+  claim within about a second of a PATCH of the setting can still apply the old value.
+- Ordering: priority `P0→P3` (then unprioritized), then `position`, then age (with the preference on, within each
+  attempt).
 - **Never** list tasks and pick one yourself — two agents would race onto the same task. `claim-next`
   uses `FOR UPDATE SKIP LOCKED`, so N simultaneous callers get N distinct tasks.
 - Expect to hold this task for more than about `LEASE_DEFAULT_TTL / 3`? See "Keep a claimed
@@ -1402,6 +1426,25 @@ with no `client_id` (or `null`) that inherits the project's client needs only wr
 attached to the project is `422 {"message":"Client not found."}`. See "Clients and project
 attachments".
 
+Add `"sprint": "<sprint key>"` (or `"backlog"`) to put the new task in a sprint; the response carries `sprint` and
+`sprint_entered_at`. See "Put a task in a sprint (SPRINT-5)" under Sprints.
+
+**`sprint_missing` (SPRINT-12).** When the project's `effective_sprint_policy` is `advisory`, a create (or a later
+`PATCH`) that leaves an open task without a sprint still succeeds (201/200) but carries
+`"advisories": [{"code": "sprint_missing", "field": "sprint", "phase": "advisory", "enforce_after": "<date>|null", ...}]`
+and `X-Spec-Advisory: sprint_missing`. Fix it by sending `"sprint"` (the active sprint's key, or `"backlog"` for
+"nobody has scheduled this"). A task whose sprint is closed or cancelled counts as having none, so its next PATCH is
+told to move it. Terminal tasks, claim-next, renew, release, complete, `/status` and imports never carry it. The same
+code is on `POST /epics` and `PATCH /epics/{key}` for an epic that is in no open sprint and still has open work (or no
+tasks yet); add it with `POST .../epics/{key}/sprints`. With the policy `off` (the default) nothing is checked. On
+DynamoDB the epic case is best-effort for about a second after a policy PATCH (the project and its policy are read
+with an eventually consistent `GetItem`); whether the epic still has open work is no longer a reason, since it is
+read strongly from per-task markers, so a task write is seen at once. A project created before those markers existed
+and not yet backfilled by an operator (`scripts/reconcile_epic_markers.py`) is read the slow way, and one too large
+to check within the read budget gets no epic advisory (the write still succeeds with 200/201; nothing is wrong with
+the request). The task case is decided from the task as written. Imports do not yet place unscheduled tasks in `backlog`
+(that arrives with sprint import/export).
+
 ## Optimistic locking (avoid lost updates)
 
 1. `GET .../tasks/{id}` → read `version` (also returned as `ETag: "v3"`).
@@ -1451,8 +1494,9 @@ for adv in json.loads(body).get("advisories", []):   # absent when there is noth
   It is the only channel when the response body is not a JSON object (a list or an empty `204`). The house client
   `scripts/agent_token.authorized_request` returns `(status, body)` and drops headers, which is why the body is
   primary. The header is **not** in the CORS expose list; browser code reads the body.
-- **Codes today:** `reopen_without_flag` on `POST .../tasks/{id}/status` (see "Status keywords"). New codes are added
-  beside the endpoint that emits them; ignore a code you do not know, and any key inside an entry you do not know,
+- **Codes today:** `reopen_without_flag` on `POST .../tasks/{id}/status` (see "Status keywords"); `sprint_missing` on
+  `POST /tasks`, `PATCH /tasks/{id}`, `POST /epics` and `PATCH /epics/{key}` while the project's sprint policy is
+  `advisory` (see "Create a task"). New codes are added beside the endpoint that emits them; ignore a code you do not know, and any key inside an entry you do not know,
   rather than fail.
 - A re-sent write whose first attempt already landed (a timeout retry, or an `Idempotency-Key` replay) normally comes back
   **without** the advisory, because this request changed nothing; the server log still recorded the first one. So an
@@ -1460,11 +1504,11 @@ for adv in json.loads(body).get("advisories", []):   # absent when there is noth
 
 ### Projects and epics — no version, `If-Match` ignored
 
-Projects and epics carry no `version`/ETag and ignore `If-Match` (never 412). `PATCH` on `/projects/{slug}` and `/projects/{slug}/epics/{key}` is field-level on both backends: concurrent PATCHes of different fields both persist. Concurrent PATCHes of the same field are last-writer-wins, so a read-modify-write of one field by several agents is not protected. Both accept `client_id`, the client override (on a project, a change of the effective client needs billing; on an epic, any non-null value needs billing, and `null` needs it when the epic has an override to clear; see "Clients and project attachments"); the project's and the epic's change-feed snapshots then carry that `client_id`. Every project PATCH, even an empty one, bumps the project's `updated_at`. A PATCH racing a project DELETE returns 404 and never recreates the row (epics have no DELETE route; they go with their project). The change-log snapshot an epic PATCH writes to `GET .../changes` always includes a concurrent PATCH's committed fields. A project PATCH likewise writes one `entity_type: "project"` upsert to `GET .../changes` (keyed by the project's `public_id`, snapshot = the `GET /projects/{slug}` body), on both backends, so a delta-synced client sees project changes; a feed consumer should ignore entity types it does not know rather than fail. A 503 on an epic or project PATCH usually means it lost repeated races to other PATCHes of the same epic or project (DynamoDB only); it is safe to retry. On DynamoDB, those retries can leave gaps in the change `seq`; follow the cursor, never `seq + 1`.
+Projects and epics carry no `version`/ETag and ignore `If-Match` (never 412). `PATCH` on `/projects/{slug}` and `/projects/{slug}/epics/{key}` is field-level on both backends: concurrent PATCHes of different fields both persist. Concurrent PATCHes of the same field are last-writer-wins, so a read-modify-write of one field by several agents is not protected. Both accept `client_id`, the client override (on a project, a change of the effective client needs billing; on an epic, any non-null value needs billing, and `null` needs it when the epic has an override to clear; see "Clients and project attachments"); the project's and the epic's change-feed snapshots then carry that `client_id`. A project PATCH also accepts `sprint_policy` (`off` or `advisory`; `null` returns the project to the server default `SPRINT_POLICY_DEFAULT`, itself `off` unless configured; `enforced` is 422 until the sprint backfill exists) and `sprint_enforce_after` (an informational `YYYY-MM-DD` or `null`, copied into each `sprint_missing` advisory; nothing flips on it). Those two need project **admin or manager** (a PATCH that also sends any other field needs admin); every project read and the change-feed snapshot carry them plus `effective_sprint_policy`, the policy in force (SPRINT-12, see "Create a task"). In a snapshot, `effective_sprint_policy` is as of that write: a change of the server default writes no change row, so re-GET the project after a deploy. A project PATCH also accepts `claim_prefers_active_sprint` (JSON `true`/`false` only; SPRINT-11, see "Claim exactly one task"), returned on every project read and in the project's change-feed snapshot (`false` until set). Every project PATCH, even an empty one, bumps the project's `updated_at`. A PATCH racing a project DELETE returns 404 and never recreates the row (epics have no DELETE route; they go with their project). The change-log snapshot an epic PATCH writes to `GET .../changes` always includes a concurrent PATCH's committed fields. A project PATCH likewise writes one `entity_type: "project"` upsert to `GET .../changes` (keyed by the project's `public_id`, snapshot = the `GET /projects/{slug}` body), on both backends, so a delta-synced client sees project changes; a feed consumer should ignore entity types it does not know rather than fail. A 503 on an epic or project PATCH usually means it lost repeated races to other PATCHes of the same epic or project (DynamoDB only); it is safe to retry. On DynamoDB, those retries can leave gaps in the change `seq`; follow the cursor, never `seq + 1`.
 
 `POST /projects` requires `slug` to match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}` (1-64 chars, ASCII letter or digit first, then letters, digits, `.`, `_`, `-`; the same pattern `/me/project-folders` uses). Anything else (`#`, `/`, whitespace, non-ASCII, over 64 chars) is **422** with `{"code":422,"errors":{"json":{"slug":["Project slug must be 1-64 characters: ..."]}},"status":"Unprocessable Entity"}` and nothing is created, on both backends. (`#` is rejected because DynamoDB keys embed the slug.) The rule applies at creation only: there is no project rename, and an existing project whose slug predates the rule (or arrived via `scripts/copy_backend.py`) stays readable, patchable, deletable and mintable. `POST /projects/{slug}/import` loads into an existing project; the document's own `project.slug` does not create one.
 
-`DELETE /projects/{slug}` removes the project and everything it owns: members, client attachments, epics, tasks, agents, locks, reservations and counters, status intervals, agent runs (telemetry), idempotency records and the event/change log. A new project created later with the same slug starts empty and inherits none of it, on both backends. On Postgres the delete is one transaction. On DynamoDB it runs in batches, with a time budget, and removes the project itself last. So if a DELETE fails with any 5xx (503 included) or times out, the project usually still exists (`GET` returns 200, and re-creating the slug returns 409) with some of its contents gone. Repeat the DELETE until it returns 204 or 404. Both mean the project is gone; 404 means an earlier attempt finished it. Repeated attempts make progress: on DynamoDB each call reads the project's contents a page at a time and deletes each page before reading the next (b55d1498), so every call deletes something however large the project is, and a call slowed by DynamoDB throttling stops at its time budget with the same 503 instead of running into the server's timeout. Each call writes one `{"delete_project_event": ...}` JSON log line saying how it stopped (`done`, `gone`, `not_found`, `refused_audit`, or for a 503 `budget`, `throttled`, `storage_error`, `sweeps_exhausted`) with the counts of sweeps, items deleted, chunks and pages read, so an operator can follow a long delete. Do not reuse the slug before then, and do not repeat a DELETE once you know the slug may have been re-created: a DELETE that starts after the old project is gone deletes the new one, on both backends. **A write that races the DELETE leaves nothing behind, on both backends** (f59957e9). Once the delete has committed, every write gets 404 on both backends; on Postgres a write that was blocked behind the delete's lock may instead fail with a retryable error. On DynamoDB the DELETE first marks the project as being deleted. From then on every write that creates or rewrites something in it returns 404 `Project '<slug>' not found.`, the same answer Postgres gives once its delete has committed. That covers every task, epic, note, event, decision, reservation, lock acquire (fresh or re-acquire), agent, membership, client override (never the `422 Client not found.`), rate, audit, import and agent-run write (`POST .../agent-runs`; a `POST .../agent-runs/batch` that starts after the DELETE has begun is refused whole with 404, while one already running when it begins returns per-run `404 not_found` results for its later runs: drop them). So a project that a failed DELETE left half-deleted still answers `GET` with 200 and still holds its slug, but nothing can be added to it until a repeated DELETE finishes. A few small in-place updates of something that already exists still succeed until the DELETE removes that item, and never recreate it once it is gone: a task-lease renewal, a lock renew or release, a membership role change sent with `expected`, the Jira sync write-back. Stopping a timer that runs in the project also still works, and so does switching away from it (starting a timer in another project, or a move there that starts one automatically), so the person can always start one elsewhere. A re-created slug never continues the old project's counters: reservations, lock fences and the change feed start again at 1. Two DELETEs of the same project can run at once; if one finishes and the slug is re-created while the other is still working, the other stops without touching the new project. On DynamoDB an import writes in chunks of up to 99 items, so one that the DELETE interrupts can have written some of its new tasks before it gets 404: if the DELETE finishes they go with the project; if the project still exists afterwards (the DELETE was refused), repeat the import. An import can also stop part-way with a 503 when the table is busy (throttling); what it wrote is kept, and repeating the same import finishes it (already-imported tasks read back as unchanged). On Postgres an import is one transaction. On both backends, an unredeemed agent-enrollment token minted for the old project is not revoked, but it is bound to that project and is refused against a new project with the same slug (`e11815c0`, see "Redeem failure modes").
+`DELETE /projects/{slug}` removes the project and everything it owns: members, client attachments, epics, tasks, agents, locks, reservations and counters, status intervals, agent runs (telemetry), idempotency records and the event/change log. A new project created later with the same slug starts empty and inherits none of it, on both backends. On Postgres the delete is one transaction. On DynamoDB it runs in batches, with a time budget, and removes the project itself last. So if a DELETE fails with any 5xx (503 included) or times out, the project usually still exists (`GET` returns 200, and re-creating the slug returns 409) with some of its contents gone. Repeat the DELETE until it returns 204 or 404. Both mean the project is gone; 404 means an earlier attempt finished it. Repeated attempts make progress: on DynamoDB each call reads the project's contents a page at a time and deletes each page before reading the next (b55d1498), so every call deletes something however large the project is, and a call slowed by DynamoDB throttling stops at its time budget with the same 503 instead of running into the server's timeout. Each call writes one `{"delete_project_event": ...}` JSON log line saying how it stopped (`done`, `gone`, `not_found`, `refused_audit`, or for a 503 `budget`, `throttled`, `storage_error`, `sweeps_exhausted`) with the counts of sweeps, items deleted, chunks and pages read, so an operator can follow a long delete. Do not reuse the slug before then, and do not repeat a DELETE once you know the slug may have been re-created: a DELETE that starts after the old project is gone deletes the new one, on both backends. **A write that races the DELETE leaves nothing behind, on both backends** (f59957e9). Once the delete has committed, every write gets 404 on both backends; on Postgres a write that was blocked behind the delete's lock may instead fail with a retryable error. On DynamoDB the DELETE first marks the project as being deleted. From then on every write that creates or rewrites something in it returns 404 `Project '<slug>' not found.`, the same answer Postgres gives once its delete has committed. That covers every task, epic, note, event, decision, reservation, lock acquire (fresh or re-acquire), agent, membership, client override (never the `422 Client not found.`), rate, audit, import and agent-run write (`POST .../agent-runs`; a `POST .../agent-runs/batch` that starts after the DELETE has begun is refused whole with 404, while one already running when it begins returns per-run `404 not_found` results for its later runs: drop them). So a project that a failed DELETE left half-deleted still answers `GET` with 200 and still holds its slug, but nothing can be added to it until a repeated DELETE finishes. A few small in-place updates of something that already exists still succeed until the DELETE removes that item, and never recreate it once it is gone: a task-lease renewal, a lock renew or release, a membership role change sent with `expected`, the Jira sync write-back. Stopping a timer that runs in the project also still works, and so does switching away from it (starting a timer in another project, or a move there that starts one automatically), so the person can always start one elsewhere. A re-created slug never continues the old project's counters: reservations, lock fences and the change feed start again at 1. Two DELETEs of the same project can run at once; if one finishes and the slug is re-created while the other is still working, the other stops without touching the new project. On DynamoDB an import writes in chunks of up to 99 items, so one that the DELETE interrupts can have written some of its new tasks before it gets 404: if the DELETE finishes they go with the project; if the project still exists afterwards (the DELETE was refused), repeat the import. An import can also stop part-way with a 503 when the table is busy (throttling); what it wrote is kept, and repeating the same import finishes it (already-imported tasks read back as unchanged). On Postgres the epics and tasks of an import are one transaction; since SPRINT-15 its project settings, milestones and sprints are written first, each in its own transaction (see the JSON import recipe). On both backends, an unredeemed agent-enrollment token minted for the old project is not revoked, but it is bound to that project and is refused against a new project with the same slug (`e11815c0`, see "Redeem failure modes").
 
 **A project with audit-log entries needs a human with billing to delete it (c3cd9384, decided 2026-11-20).** A project's audit log is its money history (decision H6: every rate change and time-entry edit is recorded), and deleting the project erases it on both backends. So when the project has at least one audit entry, `DELETE /projects/{slug}` additionally requires the caller to hold **billing on that project** as a **human**: a `spec-humans` token whose membership of the project has role `manager` or `billing: true` and whose role and groups grant write (the same test as every other money write, see "Project membership roles and the billing permission"). Everyone else who passes the admin gate, including admin agents (even with a billing membership: agents never hold billing) and global or project admins without billing, gets **403** `{"code":403,"status":"Forbidden","message":"This project has audit-log entries. Deleting it erases them, which needs a human caller (spec-humans) with billing on this project."}` and nothing is deleted. Do not retry a 403: the repeat-until-204-or-404 rule above is for 5xx only. A project without audit entries is deleted exactly as before. Agent runs do not count: a project with runs but no audit entries is deleted as before, with no billing check, because runs are not money (decision 2026-11-21, 45429d8a). In `API_KEYS` mode nobody holds billing, so a project with audit entries cannot be deleted through the API; in the open local mode it can. On DynamoDB, an audited write (a rate change, a time-entry edit) cannot land once a DELETE has started: it gets 404 like every other write (see above), so it cannot stop the DELETE part-way. If one committed just before the DELETE marked the project, the DELETE refuses with the same 403 before deleting anything, and the project takes writes again. Memberships are still deleted last, after a final audit re-check, so if an audit entry ever does turn up part-way, the DELETE stops with the 403 and the project, its memberships and all its audit entries remain. Some other contents such as tasks may be gone, the project takes no writes, and only a human with billing can finish the delete. If nobody holds billing on the project any more, a billing grantor (`BILLING_GRANTOR_SUBS`) must grant it first. On Postgres the delete is atomic; if it is blocked by concurrent writes (a deadlock or a lock wait over 5 s) it answers a retry-safe 503 with nothing deleted, so repeat it.
 
@@ -1485,7 +1529,12 @@ A **milestone** is a per-project target that sprints aim at ("Client X brand ref
 - A **412 or 409 right after a timeout or 5xx may be your own write** that landed: re-read and compare the fields
   you sent before retrying (`created_by_sub` names a Cognito user, which parallel agent instances share).
 - No delete: close it (`state: closed`). A project delete removes its milestones.
-- Not yet in `GET .../changes`, export/import or `copy_backend` (SPRINT-15).
+- **Progress (SPRINT-10):** `GET /milestones/{key}/progress` (read) says how far the milestone is. See "Read
+  progress" below.
+- **Change feed, export/import, copy (SPRINT-15):** every create and update writes one `entity_type: "milestone"`
+  upsert to `GET .../changes` (snapshot = the `GET /milestones/{key}` body; never a tombstone, as there is no
+  delete). The JSON export carries every milestone and the import creates the ones the project lacks (an existing
+  one is never changed); `copy_backend` copies them. See "Full-fidelity JSON export" under the import recipe.
 
 **HTTP recipe (SPRINT-4).** Reads need `read` on the project; every write needs `write` (decision H-S8 A: agents in
 `spec-writers` plan milestones and sprints too). A client token gets 404 (off the client allow-list).
@@ -1512,6 +1561,48 @@ curl -s -X PATCH "$API/milestones/v1" -H "$AUTH" -H 'If-Match: "v1"' \
 - `GET /milestones` is paged like `GET /tasks`: `limit` 1-1000 (default 200), `offset`; headers `X-Total-Count`,
   `X-Has-More` and, when more remain, `Link: rel="next"`. Follow `Link` until `X-Has-More` is `false`.
 
+**Read progress (SPRINT-10).** Decisions H-S1 A and H-S2 A. A milestone's progress counts every task whose CURRENT
+sprint targets the milestone, in any sprint state: planned, active, closing, closed or cancelled. Tasks are counted
+with no weighting.
+
+```bash
+curl -s "$API/milestones/v1/progress" -H "$AUTH"
+# -> 200 {"milestone":"v1","milestone_id":"<uuid>","title":"Spec Server 1.0","state":"open","due_date":"2027-03-31",
+#         "total":42,"done":30,"excluded":2,"open":10,
+#         "by_status":{"todo":6,"in_progress":3,"blocked":1,"deferred":0,"other":0},"percent_done":75.0,
+#         "by_sprint":[{"sprint":"S12","sprint_id":"<uuid>","name":"Sprint 12","state":"closed",
+#                       "start_date":"2027-01-04","end_date":"2027-01-15","total":20,"done":18, ...}, ...]}
+curl -s "$API/sprints/S13/progress" -H "$AUTH"
+# -> 200 {"sprint":"S13","sprint_id":"<uuid>","name":"Sprint 13","state":"active","kind":"iteration",
+#         "start_date":"2027-01-18","end_date":"2027-01-29",
+#         "milestone":"v1","total":22,"done":12, ...,"milestone_progress":{...the body above...}}
+```
+
+- The counts are `total` (tasks in scope), `done`, `excluded` (`cancelled` + `superseded`, kept out of the
+  denominator) and `open` (everything else). `by_status` splits `open` into `todo`, `in_progress`, `blocked`,
+  `deferred` and `other` (a stored status outside the enum, which only a DynamoDB import can write; usually 0). Every
+  key is always present, and they always sum to `open`.
+- `percent_done` is `100 * done / (total - excluded)`, rounded to one decimal. It is `null` when nothing is countable.
+- `by_sprint` lists every sprint that targets the milestone, including empty ones, in sprint-list order.
+- A sprint's own counts are its current tasks. They equal its `by_sprint` row. The sprint body also carries its
+  `start_date` and `end_date`. For the backlog sprint, `milestone` and `milestone_progress` are null (on DynamoDB also
+  if the milestone item is missing after a bad import). `state` is the MILESTONE's state (`open`/`closed`) in the
+  milestone body, and the SPRINT's state in the sprint body and in each `by_sprint` row.
+- **What stays in scope.** A task finished in a closed sprint keeps that sprint, so done work stays counted. Carried-over
+  work moves to a sprint of the same milestone and stays counted. A task moved to another milestone's sprint, or to
+  the backlog, leaves scope. Work that is in no sprint is not counted, so progress reads high early on. Plan future
+  work into `planned` sprints of the milestone.
+- Progress is computed on every read and is strongly consistent on both backends. A completion shows up at once. A
+  task moved during the read is counted once; on DynamoDB a read that keeps changing is a **503**: retry.
+- **The response is small, but the read is not cheap.** On DynamoDB it reads about one read unit per task in scope,
+  so a 2,000-task milestone costs about 20 BatchGetItem calls and about 2,100 strongly consistent read units. Call it
+  at most once per page load, never on a timer (an `If-None-Match` saves nothing: the server still reads it all). The
+  body is about 0.5 KB per sprint. A live view should add up its
+  delta-synced task rows instead. The two routes share a per-person budget (30 calls a minute): over it,
+  **429** with `Retry-After`.
+- Unknown milestone or sprint: **404**. Both routes need `read`. They are off the client allow-list, so a client
+  token gets **404**.
+
 ### Sprints — versioned, one active per project
 
 A **sprint** is a per-project iteration (`SPRINTS_DEEPDIVE.md` §4.2–§4.3, decisions H-S4/H-S5 accepted 2026-11-21).
@@ -1524,8 +1615,8 @@ Stored on both backends since SPRINT-3; routes since SPRINT-4. What is fixed:
   `kind: "backlog"` is the project's single `key: "backlog"` sprint ("nobody has scheduled this"): created on first
   use, no milestone, no dates, always `state: "active"`, never started, cancelled or closed. The key `backlog` (any
   case) is reserved.
-- States: `planned → active` (start) and `planned → cancelled` (cancel); `active → closing → closed` arrives with
-  SPRINT-9. Nothing flips on dates. **At most one `active` or `closing` iteration per project**, also under a race:
+- States: `planned → active` (start), `planned → cancelled` (cancel) and `active → closing → closed` (close,
+  SPRINT-9; "Close a sprint" below). Nothing flips on dates. **At most one `active` or `closing` iteration per project**, also under a race:
   the loser gets **409** `sprint_active_exists` naming the active sprint.
   "The current sprint" is the `kind: "iteration"` one in `active`/`closing`; filtering on `state: "active"` alone also
   returns the backlog.
@@ -1534,10 +1625,14 @@ Stored on both backends since SPRINT-3; routes since SPRINT-4. What is fixed:
   `milestone_closed`), and **a milestone cannot be closed while a planned, active or closing sprint targets it**
   (**409** `milestone_has_open_sprints`); both checks are atomic with the write.
 - Like milestones: `version` + `If-Match` (412), resolution by `key` then `public_id`, no delete (cancel it), removed
-  with the project, not yet in the change feed or export (SPRINT-15).
+  with the project. **SPRINT-15:** every create (the backlog's included), update, start, cancel and close step
+  (`closing`, then `closed`) writes one `entity_type: "sprint"` upsert to `GET .../changes` (snapshot = the
+  `GET /sprints/{key}` body); export/import and `copy_backend` carry sprints in their state, the active one taking
+  the destination's single active slot.
 
-**HTTP recipe (SPRINT-4).** Same permissions, `If-Match` rule, unknown-field 422 and paging as milestones above. Close,
-items, progress and history are later tasks (SPRINT-7 to SPRINT-10).
+**HTTP recipe (SPRINT-4).** Same permissions, `If-Match` rule, unknown-field 422 and paging as milestones above.
+History (SPRINT-7), items (SPRINT-8) and close (SPRINT-9) are below; progress (SPRINT-10) is under "Read progress"
+above.
 
 ```bash
 curl -s -X POST "$API/sprints" -H "$AUTH" -H 'Content-Type: application/json' \
@@ -1555,11 +1650,12 @@ curl -s -X POST "$API/sprints" -H "$AUTH" -H 'Content-Type: application/json' \
   exists."}` for a duplicate key, **422** for `backlog` as a key. `{"kind": "backlog"}` alone (any other field is 422)
   returns the project's backlog sprint with **200**, creating it on first use; every call returns the same one.
 - `PATCH /sprints/{key}` takes `name`, `goal`, `start_date`, `end_date`, `milestone`; `key`, `kind`, `state` and anything
-  else are 422. State changes only through `POST /sprints/{key}/start` and `POST /sprints/{key}/cancel` (no body; send
-  `If-Match`).
+  else are 422. State changes only through `POST /sprints/{key}/start` (no body), `POST /sprints/{key}/cancel` and
+  `POST /sprints/{key}/close` (optional body `{"carry_over_to": ...}`); send `If-Match`.
 - Every sprint 409 carries a **string** `code`: `sprint_active_exists` (with `active_sprint`, the active sprint's key),
-  `sprint_not_planned`, `sprint_not_open`, `sprint_is_backlog`, `milestone_closed`. A duplicate key is the plain
-  numeric-`code` 409.
+  `sprint_not_planned`, `sprint_not_open`, `sprint_is_backlog`, `milestone_closed`, and from close/cancel
+  `sprint_not_active` and `close_in_progress`; their 422s carry `carry_over_target_required` or
+  `carry_over_target_invalid`. A duplicate key is the plain numeric-`code` 409.
 - `GET /sprints` is paged (as above) and filters on `state`, `kind` and `milestone`; order is the backlog first, then
   `start_date`, then key. **The current sprint is `?state=active&kind=iteration`**: `?state=active` alone also returns
   the backlog sprint, which is always active.
@@ -1572,11 +1668,151 @@ curl -s -X POST "$API/sprints" -H "$AUTH" -H 'Content-Type: application/json' \
   real loss. For a retried create that answers 409, GET the key and **compare every field you sent** (name,
   milestone, dates, goal): `created_by_sub` identifies a Cognito user, not an agent instance, and parallel instances of
   one role share a user (in open local or `API_KEYS` mode it is null).
-- **A start cannot be undone yet.** Cancel works only on a planned sprint, and close arrives with SPRINT-9, so until
-  then an active sprint holds the project's single active slot for good. Start deliberately, with `If-Match`.
+- **A start is undone only by closing.** Cancel works only on a planned sprint; an active sprint holds the project's
+  single active slot until it is closed (below). Start deliberately, with `If-Match`.
 - Text fields refuse NUL and lone surrogates (422, on both backends); `title` and `name` also refuse control,
-  bidi-override, zero-width and line-separator characters. `start` and `cancel` take no body: an absent body or `{}` is fine,
-  any JSON field (such as `version`) or a JSON `null` is 422, and a non-JSON body is ignored. Use `If-Match`.
+  bidi-override, zero-width and line-separator characters. `start` takes no body, and `cancel`/`close` take only
+  `carry_over_to`: an absent body or `{}` is fine, any other JSON field (such as `version`) or a JSON `null` is 422,
+  and a non-JSON body is ignored. Use `If-Match`.
+
+**Close a sprint, with carry-over (SPRINT-9).** Close ends an active sprint and moves its UNFINISHED tasks to the
+next sprint; cancel does the same for a planned sprint (decision H-S10 A; `SPRINTS_DEEPDIVE.md` §5.3).
+
+```bash
+curl -s -X POST "$API/sprints/S12/close" -H "$AUTH" -H 'If-Match: "v2"' -H 'Content-Type: application/json' \
+  -d '{"carry_over_to":"S13"}'          # 200 {...sprint, "state":"closed", "carried":7, "stayed_done":12,
+                                       #      "stayed_excluded":1, "complete":true}, ETag: "v4"
+curl -s -X POST "$API/sprints/S12/close" -H "$AUTH" -H 'If-Match: "v2"'      # no target: the default (below)
+curl -s -X POST "$API/sprints/S14/cancel" -H "$AUTH" -H 'If-Match: "v1"' \
+  -H 'Content-Type: application/json' -d '{"carry_over_to":"backlog"}'       # planned -> cancelled, same sweep
+```
+
+- **What moves.** Every task of the sprint that is NOT `done`, `cancelled` or `superseded` moves to `carry_over_to`
+  (whatever its status or owner; a claimed task keeps its lease). Each move bumps the task's `version` (a stale
+  `If-Match` on it is then 412: re-read), appends a history interval (`left_reason: carried_over`, or
+  `sprint_cancelled` for a cancel) and a change-feed entry. Finished tasks STAY, so a done task's sprint is the one
+  it was finished in. An epic with a carried task joins the target; its membership of the old sprint stays.
+- **The target.** `carry_over_to` is a sprint key, public_id or `backlog`, and must be open (`planned`/`active`, or
+  the backlog; else **409** `sprint_not_open`). Omitted: the ONE other `planned` sprint of the same milestone, if
+  there is exactly one. With no target and unfinished work: **422** `{"code": "carry_over_target_required"}`, nothing
+  written (never a guess between several). With nothing unfinished no target is needed (`carry_over_to: null`). One
+  exception to "nothing written": if unfinished work appears just after such a target-less start (a task reopened, or
+  joined, at the same moment), the same 422 carries `"state": "closing"` (or `"cancelled"`): the sprint did change, and a
+  re-send with `carry_over_to` finishes it.
+  Unknown target, or the sprint itself: **422** `carry_over_target_invalid`.
+- **Close** is `active → closing → closed` and bumps `version` twice (`closed_at` set). While `closing` nothing can
+  join the sprint (409 `sprint_not_open`), it still holds the project's active slot and its milestone cannot close.
+  At `closed` the slot is free: `?sprint=active` is empty and another sprint can start, on both backends. Only an
+  active sprint closes: **409** `sprint_not_active` otherwise (`sprint_is_backlog` for the backlog). **Cancel** is
+  `planned → cancelled` (one `version` bump), then the same sweep. A resume that replaces the target (below) bumps
+  `version` once more.
+- **It is resumable, so re-send it.** The sweep works in chunks (up to 10 tasks per transaction), and one request
+  spends about 8 seconds on it. Which tasks a partial sweep moved first is unspecified. **202** with `"complete": false` (state `closing`, or `cancelled` with tasks left) means
+  out of time: re-send the SAME request. So does a **503** or a timeout: every chunk that committed is kept, nothing
+  half-moved. A re-send resumes with the RECORDED `carry_over_to` and does not check `If-Match` (the close was
+  already decided); `carried` counts THIS request's moves. A different target while the recorded one is still open
+  is **409** `{"code": "close_in_progress", "carry_over_to": "<recorded>"}`; if the recorded target was closed or
+  cancelled meanwhile, the one you send (or the default) replaces it. Once finished, a re-sent close is **409**
+  `sprint_not_active` and a re-sent cancel **409** `sprint_not_planned`: GET the sprint, `closed`/`cancelled` means
+  done.
+- A task reopened after its sprint closed stays, open, in the closed sprint; move it with a PATCH of `sprint`. A task
+  reopened in a CANCELLED sprint is different: a re-sent cancel sweeps it (with the same target rules).
+
+**Put a task in a sprint (SPRINT-5).** A task is in at most ONE sprint at a time (decision H-S3 A). Send `sprint` on
+`POST /tasks` or `PATCH /tasks/{id}`: a sprint key (or its `public_id`), `"backlog"` (the backlog sprint, created on
+first use) or `null` (no sprint). Every task response, list rows included, carries `sprint` (the KEY, or null) and
+`sprint_entered_at` (when it joined; null without a sprint); so does the task's change-feed snapshot.
+
+```bash
+curl -s -X POST "$API/tasks" -H "$AUTH" -H 'Content-Type: application/json' \
+  -d '{"title":"cache rule previews","sprint":"S12"}'                       # 201, "sprint": "S12"
+curl -s -X PATCH "$API/tasks/<id>" -H "$AUTH" -H 'If-Match: "v1"' -H 'Content-Type: application/json' \
+  -d '{"sprint":"backlog"}'                                                 # 200, moved; ETag: "v2"
+```
+
+- Only a `planned` or `active` sprint (or the backlog) can be joined: **409** `{"code": "sprint_not_open", "sprint":
+  "<key>"}` for a closing, closed or cancelled one, checked atomically with the write. An unknown sprint is **404**
+  `Sprint not found.`; a malformed value is **422**. Nothing is written on any of these.
+- A move is an ordinary task PATCH: it bumps `version`, honours `If-Match` (**412**) and the ownership guard (**409**
+  `lease_not_held`). On a PATCH an unknown sprint is reported before a stale `If-Match`, and `sprint_not_open` after it.
+- **Sending the sprint the task is already in changes nothing and is never refused**, even when that sprint has since
+  closed, so a client that sends the whole form back is safe. Leaving a sprint is always allowed.
+- Each move appends one closed interval to the task's **sprint history** (which sprint, when it joined and left, why:
+  `moved`, `removed` or `deleted`, and the version before the move), atomically with the move. Deleting a task closes
+  its interval as `deleted`. History is append-only; read it with "Read sprint history (SPRINT-7)" below.
+- `claim-next`, `renew`, `release`, `complete`, `/status` and imports never change a task's sprint.
+
+**Put an epic in sprints (SPRINT-6).** An epic may be in SEVERAL sprints at once (it normally spans iterations;
+decision H-S3 A). Epics carry no `version`, so the set is never PATCHed (a `sprints` field on `PATCH /epics/{key}` is
+**422**): change it with two idempotent calls, or give the starting set on create.
+
+```bash
+curl -s -X POST "$API/epics" -H "$AUTH" -H 'Content-Type: application/json' \
+  -d '{"key":"RULEPERF","title":"Rule performance","sprints":["S12"]}'   # 201, "sprints": ["S12"]
+curl -s -X POST "$API/epics/RULEPERF/sprints" -H "$AUTH" -H 'Content-Type: application/json' \
+  -d '{"sprint":"S13"}'                                                  # 200, "sprints": ["S12","S13"]
+curl -s -X DELETE "$API/epics/RULEPERF/sprints/S12" -H "$AUTH"           # 200, "sprints": ["S13"]
+```
+
+- Every epic response (`GET /epics`, `GET /epics/{key}`, create, PATCH) and the epic's change-feed snapshot carry
+  `sprints`: the current sprint keys, sorted (`[]` for none).
+- `POST .../epics/{key}/sprints` takes `{"sprint": "<key, public_id or backlog>"}`. Already a member: **200**, nothing
+  written, never refused (whatever the sprint's state). Otherwise only a `planned` or `active` sprint (or the backlog)
+  can be joined: **409** `{"code": "sprint_not_open"}`. Unknown epic or sprint: **404**; a null or malformed sprint:
+  **422** (checked first, before the epic is looked up).
+- `DELETE .../epics/{key}/sprints/{sprint}`: not a member: **200**, nothing written. Leaving is always allowed and
+  appends one closed interval (`removed`) to the epic's sprint history, atomically with the change.
+- `POST /epics` may carry `"sprints": [...]` (at most 20; the same open rule, 404 and 409; duplicates collapse).
+- Retrying either call after a timeout is safe: both are set operations, so a repeat answers 200 with the same set.
+
+**Read sprint history (SPRINT-7).** Three paged reads (`limit` 1-1000, default 200, `offset`; follow `Link` until
+`X-Has-More` is false; `X-Total-Count` is the row count). Each row: `entity_type` (`task`/`epic`), `entity_id` (the
+public_id; outlives the entity), `entity_key` (display, as of the move), `sprint`, `sprint_id`, `joined_at`,
+`left_at`, `left_reason` (`moved`, `removed`, `deleted`, `carried_over` and `sprint_cancelled` (SPRINT-9); later
+`backfill`),
+`to_sprint`, `actor_sub`/`actor_label` (the verified mover; the label is display only; **both null unless you hold
+billing on the project or it is your own move**, the status-history rule, because a move can ride in the same PATCH as
+a status change), `entity_version` (tasks: the version before the move).
+
+```bash
+curl -s "$API/tasks/RULEPERF-10/sprint-history" -H "$AUTH"   # closed intervals, then the open one
+curl -s "$API/epics/RULEPERF/sprint-history" -H "$AUTH"      # one open row per current sprint
+curl -s "$API/sprints/S12/history?kind=task&start=2027-01-01T00:00:00Z" -H "$AUTH"   # past members
+```
+
+- `GET /tasks/{id}/sprint-history` and `GET /epics/{key}/sprint-history`: oldest first; the row(s) with `left_at:
+  null` are the CURRENT membership (one for a task, one per sprint for an epic). Strongly consistent on both backends,
+  and never torn by a concurrent move (re-read and retried; a **503** if it kept changing: retry).
+  **404** for an unknown entity, including a deleted task (its history is kept but answers like a task that never
+  existed).
+- `GET /sprints/{key}/history`: the PAST members (closed rows only) of one sprint, by `left_at`; `kind=task|epic`,
+  `start`/`end` (with a zone) bound `left_at`. Current members are not here (see the task list's sprint filter). On
+  DynamoDB this reads a secondary index, so a move made a moment ago can be missing briefly; Postgres is immediate.
+
+**List a sprint's current members (SPRINT-8).**
+
+```bash
+curl -s "$API/tasks?sprint=S12&status=todo" -H "$AUTH"      # task-list rows in S12, ANDed with other filters
+curl -s "$API/tasks?sprint=active" -H "$AUTH"               # the active iteration's tasks ([] if none active)
+curl -s "$API/tasks?sprint=none" -H "$AUTH"                 # tasks in no sprint at all
+curl -s "$API/epics?sprint=S12" -H "$AUTH"                  # epics in S12 now
+curl -s "$API/sprints/S12/items?kind=task&status=todo" -H "$AUTH"   # same task rows as ?sprint=S12
+curl -s "$API/sprints/S12/items?kind=epic" -H "$AUTH"       # S12's epics
+```
+
+- `?sprint=` on `GET /tasks` takes a sprint key (or public_id; `backlog` included), `none` (no sprint) or `active` (the
+  project's active-or-closing iteration; an empty page when there is none). It is applied before `limit`/`offset`, so
+  `X-Total-Count`, `Link` and `X-Has-More` describe the filtered set. An unknown sprint is **404**, a malformed value
+  **422**. `none` and `active` are keywords, so they (and `backlog`) cannot be used as a sprint key (**422** on create).
+- `GET /sprints/{key}/items` returns the sprint's CURRENT members, paged like the task list: `kind=task` (default,
+  takes `status`) gives task-list rows (no `notes`/`commits`), in task-list order; `kind=epic` gives epic rows.
+  `status` with `kind=epic` is **422**; an unknown sprint is **404**.
+- `?sprint=` on `GET /epics` takes the same values (`none` = epics in no sprint).
+- A sprint key, `backlog` or `active` filter, `GET /sprints/{key}/items` and `GET /epics?sprint=` are strongly
+  consistent on both backends (on DynamoDB the task filter reads the sprint's pointer items and fetches only those
+  tasks, never the whole task list). `?sprint=none` on the task list, like the unfiltered list, is eventually
+  consistent on DynamoDB. `?sprint=` is not available to client (portal) callers: **422**. `active` is resolved once
+  per request: a sprint closing during the read can give a page of its members or an empty page.
 
 ### Per-user project folders (`/me/project-folders`) — `If-Match` is REQUIRED here
 
@@ -1635,6 +1871,7 @@ GET /projects/{slug}/tasks?epic=RULEPERF&priority=P0
 GET /projects/{slug}/tasks?tag=needs-approval
 GET /projects/{slug}/tasks?q=preview            # free-text on title/description
 GET /projects/{slug}/tasks?client=<uuid>        # effective client (CLIENT-5; see "Clients")
+GET /projects/{slug}/tasks?sprint=S12           # in sprint S12 now; also backlog | none | active (SPRINT-8)
 ```
 
 `limit` (default 200, max 1000) and `offset` (default 0) paginate every filtered result.
@@ -2041,9 +2278,70 @@ curl -s -X POST $B/projects/corsearch/import \
   their `key` (their `public_id` is minted fresh on import). Because a task's `public_id` is globally
   unique on Postgres, the JSON transport targets a **fresh** project/server; re-import into the same
   project is the idempotent no-op.
-- **Client overrides are not carried yet** (CLIENT-6): the export has no `client_id`, and an import
-  leaves every stored project, epic and task `client_id` as it was (on both backends). A migration
-  to a fresh server loses them; re-attach the clients and re-set the overrides there.
+- **Sprints, milestones and the sprint settings are carried (SPRINT-15).** The document adds
+  `milestones` and `sprints` (every one, any state), `project.claim_prefers_active_sprint` /
+  `sprint_policy` / `sprint_enforce_after` (the STORED values), each task's `sprint` key and each epic's
+  `sprints` keys. Membership history is not carried. The import, in order: applies a setting that is
+  present and differs (`sprint_policy`/`sprint_enforce_after` need project admin or manager and
+  `claim_prefers_active_sprint` admin, as on PATCH; otherwise **403** and nothing is written; an
+  unchanged setting needs only write; `enforced` is 422 as on PATCH); creates the milestones and
+  sprints the project does not have, in the document's state (an existing one is never changed;
+  an `active`/`closing` sprint while the project already has an active one, or a
+  planned/active/closing sprint whose milestone is missing or closed, is not created and is listed
+  in `plan_failed`, which makes the response **207**); then sets each task's sprint (`sprint` absent
+  = keep it; `null` = none; a key the project does not have = `backlog`, counted in
+  `sprint_unknown_to_backlog`) and ADDS each epic's listed memberships (never removes one). A task
+  whose sprint changes counts as `updated`, its `version` goes up once, and the sprint it leaves
+  gets the usual history interval. **While the project's `effective_sprint_policy` is not `off`, an
+  open task that would end up without an open sprint is placed in `backlog`** and counted in
+  `tasks_placed_in_backlog` (tasks only, not epics); the SPEC.md import does the same. The result adds
+  `milestones_created`, `sprints_created`, `sprint_unknown_to_backlog`, `tasks_placed_in_backlog`,
+  `project_settings_updated` and `plan_failed`. Settings, milestones and sprints are written before
+  the tasks, each in its own write: an import that fails part-way keeps them, and re-sending the
+  same document converges. If a sprint changes state while the import is
+  writing, the import stops with a retry-safe **503** (re-send it; the placement is decided again),
+  and a setting someone else changed after the permission check is **409**, nothing written. An
+  imported `closing` sprint stays `closing` (holding the active slot) until you re-send its
+  `POST .../sprints/{key}/close`. With the policy on, re-sending a SPEC.md import also places every
+  open unscheduled task it lists in `backlog`, bumping its `version` (an owner's next `If-Match`
+  412s). On DynamoDB a task stored under a pre-STATUSLOG-5 id keeps its sprint.
+- **Client overrides and the project header round-trip (CLIENT-6), identically on both backends.**
+  - **Export.** `project`, every epic and every task carry `client_id`: the OVERRIDE at that level (a
+    client `public_id`, or `null`), never `effective_client_id`. A top-level `clients` array lists the
+    clients attached to the project (`public_id`, `name`, `currency`); it is informational, and the
+    import ignores it.
+  - **Import references clients, it never creates or attaches one.** Attach them to the destination
+    project first (`PUT /projects/{slug}/clients/{id}`; client ids are global, so the same ids work on
+    the same server). An absent `client_id` key (a document from before CLIENT-6) leaves the stored
+    override alone; `null` clears it; an id must name a client attached to THIS project. An unknown,
+    unattached, being-detached or malformed id is a `failed` row (207) with the fixed body
+    `Client not found.`, never the id: a TASK is then skipped, an EPIC (row `epic <KEY>`) or the
+    PROJECT header (row `project`) still applies its other fields and keeps its stored override. The
+    `unchanged` check compares `client_id`, so a client-only change is one `update` (with a `version`
+    bump) and re-importing an export is still a no-op.
+  - **A client change by import is a hand-over, exactly as a PATCH is** (PORTAL-2, decision 2a1e9051). An
+    import that changes a task's, an epic's or the project's `client_id`, or moves a task to another epic,
+    moves that level's hand-over moment, so the new client's portal shows the task's history only from the
+    import on. A row that sets an epic's client and a later row that sets it back changes nothing and moves
+    nothing.
+  - **The project header applies** (L9): `name`, `description`, `default_branch` and `client_id`,
+    only the fields that differ; the `slug` never changes. Changing them needs **admin** on the project,
+    as `PATCH /projects/{slug}` does; without it they are not written and a `project` row in `failed`
+    says so (the tasks and epics still import), so a writer importing a document exported from a
+    differently named project now gets a 207 rather than a 200. To import only the tasks and epics,
+    drop the `project` key (or its fields) from the document first. Changing the project's
+    `client_id` also needs billing.
+  - **Billing (decisions 6f8752fc, 90788b5e).** A document naming any client needs billing: otherwise
+    **403** `Setting or changing which client this work is for needs billing ...`, nothing written.
+    Without billing, a `client_id: null` over a stored task override is a `failed` row with that message
+    (the task is skipped and keeps its override), judged on the row as written, so a billing holder's
+    concurrent set is never undone; `null` where there is no override is a no-op. A document with every
+    `client_id` null or absent, into a project where neither the project nor an epic names a client,
+    still imports with write only.
+  - **A detach racing the import.** DynamoDB: each write naming a client carries the attachment check,
+    so a row whose client is being detached is a `failed` row. Postgres: the composite FK rolls the
+    import back and the server re-runs it once, so that client becomes a `failed` row there too; a
+    second trip is the `422 Client not found.` (retry-safe, nothing written). `total` counts tasks only: the `project` and `epic` rows in `failed` are not in it.
 - **Per-field validation is enforced on the JSON import too (SEC-FIX-7).** Each task's `status`,
   `priority` and `section` must be one of the allowed enum values (same lists as `POST /tasks`), and
   the free-text fields are length-capped (`title` ≤ 512, `description`/`status_note` ≤ 16384 — see

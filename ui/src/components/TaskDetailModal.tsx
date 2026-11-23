@@ -14,7 +14,10 @@ import {
   formatTimestamp,
   sortNotesChronologically,
 } from "../lib/taskDetail";
+import { advisoriesOf, type Advisory } from "../lib/advisories";
+import { sprintLabel, type SprintChoices } from "../lib/sprintChoice";
 import { Actor } from "./Actor";
+import { AdvisoryNotice, advisorySpeech } from "./AdvisoryNotice";
 import { Badge } from "./Badge";
 import "./TaskDetailModal.css";
 
@@ -69,6 +72,11 @@ export interface TaskDetailModalProps {
    * owner). Pass it only to a caller who may write; the server enforces it.
    */
   edit?: TaskEdit;
+  /**
+   * SPRINT-17: the project's joinable sprints (`useSprints`): the Sprint row's
+   * names, and the edit mode's Sprint select. Absent: the row shows the key.
+   */
+  sprints?: SprintChoices;
   /** Controls shown under the badges, e.g. the Boards page's timer (TIME-7). */
   actions?: ReactNode;
   /** Initial fetch states; for render tests only (effects do not run under SSR). */
@@ -95,6 +103,7 @@ export function TaskDetailModal({
   clientEdit,
   clientEditLocked = false,
   edit,
+  sprints = { status: "loading" },
   onClose,
   actions,
   initialDetail = { status: "loading" },
@@ -115,6 +124,8 @@ export function TaskDetailModal({
   const [editing, setEditing] = useState<Task | null>(null);
   const [cancelRequest, setCancelRequest] = useState(0);
   const [editStatus, setEditStatus] = useState("");
+  // SPRINT-17: what the last save's response advised (it saved; this is a note, not an error).
+  const [advisories, setAdvisories] = useState<ReadonlyArray<Advisory>>([]);
   // "Changes saved." describes one save: clear it once the record moves on (a refresh or another write).
   const savedVersion = useRef<number | null>(null);
   const editButtonRef = useRef<HTMLButtonElement>(null);
@@ -203,6 +214,7 @@ export function TaskDetailModal({
     if (savedVersion.current !== null && fullVersion !== undefined && fullVersion !== savedVersion.current) {
       savedVersion.current = null;
       setEditStatus("");
+      setAdvisories([]);
     }
   }, [fullVersion]);
   const notes = useMemo(() => (full ? sortNotesChronologically(full.notes ?? []) : []), [full]);
@@ -316,6 +328,7 @@ export function TaskDetailModal({
                 className="task-detail__close"
                 onClick={() => {
                   setEditStatus("");
+                  setAdvisories([]);
                   setEditing(full);
                 }}
               >
@@ -354,6 +367,10 @@ export function TaskDetailModal({
             </span>
           </div>
 
+          {!editing && advisories.length > 0 && (
+            <AdvisoryNotice advisories={advisories} entity="task" subject={task?.display_id} />
+          )}
+
           {detail.status === "error" && (
             <div className="task-detail__error" role="alert">
               <p>{detail.message}</p>
@@ -372,6 +389,7 @@ export function TaskDetailModal({
               clientNames={clientNames ?? { status: "idle" }}
               billing={activeEdit.billing}
               components={activeEdit.components}
+              sprints={sprints}
               save={activeEdit.save}
               reload={async () => {
                 const fresh = await getTask(slug, publicId);
@@ -384,12 +402,16 @@ export function TaskDetailModal({
               takeOverHint={activeEdit.takeOverHint}
               withdrawn={edit === undefined}
               onSaved={(updated) => {
+                // Read before the spread below: a copy carries none.
+                const advised = advisoriesOf(updated);
+                setAdvisories(advised);
                 // A PATCH response may omit the journal; keep the loaded one.
                 setDetail((prev) => ({ status: "ready", value: prev.status === "ready" ? { ...prev.value, ...updated } : updated }));
                 setLoadedAt(new Date().toISOString());
                 setEditing(null);
                 savedVersion.current = updated.version;
-                setEditStatus("Changes saved.");
+                // The advisory rides in this always-mounted status region, so it is announced with the save.
+                setEditStatus(advised.length > 0 ? `Changes saved. ${advisorySpeech(advised, "task")}` : "Changes saved.");
                 setFocusEdit(true);
               }}
               onExit={() => {
@@ -440,6 +462,14 @@ export function TaskDetailModal({
                         clientEdit.onRecovery?.(recovery);
                       }}
                     />
+                  )}
+                </Field>
+              )}
+              {task.sprint !== undefined && (
+                <Field label="Sprint">
+                  {sprintLabel(task.sprint, sprints.status === "ready" ? sprints.sprints : [])}
+                  {task.sprint && task.sprint_entered_at && formatTimestamp(task.sprint_entered_at) && (
+                    <span className="task-detail__muted-inline"> (since {formatTimestamp(task.sprint_entered_at)})</span>
                   )}
                 </Field>
               )}
