@@ -2,11 +2,15 @@
 (replaces DECISIONS.md)."""
 from __future__ import annotations
 
+import dataclasses
+
 from flask import current_app
 from flask.views import MethodView
 from flask_smorest import Blueprint
 
-from ..helpers import list_page_response, require_project_perm
+from ..helpers import (
+    caller_has_project_billing, current_identity, list_page_response, require_project_perm,
+)
 from ..schemas import (
     ChangesHeadOut,
     ChangesPageOut,
@@ -64,6 +68,20 @@ _EVENT_LIST_TRUNCATION_HEADERS = {
 _EVENT_OUT_MANY = EventOut(many=True)
 
 
+def _redact_event_subs(slug: str, rows: list) -> list:
+    """L8 (ACCESS-7): an event's verified ``agent_sub`` plus its timestamp is
+    per-person time (a ``claimed``/``completed`` starts and stops the actor's
+    automatic timer, TIME-5), so it is shown only to a caller holding billing on
+    the project, or on the caller's OWN events -- the TIME-4 rule status
+    history's ``actor_sub`` follows (``tasks._redact_actors``). The asserted
+    ``agent`` is shown to every reader, exactly as before L8."""
+    if caller_has_project_billing(slug):
+        return rows
+    me = (current_identity() or {}).get("sub")
+    return [e if (me and e.agent_sub == str(me)) else dataclasses.replace(e, agent_sub=None)
+            for e in rows]
+
+
 @blp.route("/events")
 class EventsCollection(MethodView):
     @blp.arguments(EventQuery, location="query")
@@ -91,7 +109,8 @@ class EventsCollection(MethodView):
         over_fetch = dict(args)
         over_fetch["limit"] = args["limit"] + 1
         rows = current_app.storage.list_events(slug, over_fetch)
-        return list_page_response(_EVENT_OUT_MANY, rows, args, total=None)
+        return list_page_response(_EVENT_OUT_MANY, _redact_event_subs(slug, rows),
+                                  args, total=None)
 
     @blp.arguments(EventIn)
     @blp.response(201, EventOut)

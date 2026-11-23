@@ -1809,7 +1809,11 @@ class AgentsStats(MethodView):
             for n in storage.iter_project_notes(pslug, "all"):
                 if n is None:
                     continue
-                author = (getattr(n, "author", None) or "").lower()
+                # L8 (ACCESS-7): attribute to the LABEL when there is one: a
+                # read-only gate's notes are posted by its caller under the
+                # gate's name, and the stats are per role, not per poster.
+                author = (getattr(n, "author_label", None)
+                          or getattr(n, "author", None) or "").lower()
                 if author not in agent_slugs:
                     continue
                 s = per_slug[author]

@@ -50,9 +50,14 @@ export interface CommitRef {
 }
 
 export interface Note {
+  /** Under Cognito the VERIFIED caller; otherwise the name sent (L8). */
   author: string | null;
+  /** The name the request sent, unverified (L8). Absent from older servers. */
+  author_label?: string | null;
   body: string;
   created_at: string;
+  /** "internal" | "client" (ACCESS-7). Absent from older servers. */
+  visibility?: "internal" | "client";
 }
 
 export interface Task {
@@ -170,8 +175,10 @@ export interface ProjectNote {
   task: string | null;
   epic: string | null;
   author: string | null;
+  author_label?: string | null;
   body: string;
   created_at: string;
+  visibility?: "internal" | "client";
 }
 
 export interface ProjectNoteListParams {
@@ -187,7 +194,11 @@ export interface ProjectNoteListParams {
 // app.schemas.EventOut - the append-only event log.
 export interface ProjectEvent {
   event_type: string;
+  /** The name the request sent, unverified (unchanged by L8). */
   agent: string | null;
+  /** The VERIFIED caller's sub (L8): only for billing holders or your own
+   *  events, else null. Absent from older servers. */
+  agent_sub?: string | null;
   // Stable, cross-backend pointer to the related task (its public_id), or null.
   task_pubid: string | null;
   message: string | null;

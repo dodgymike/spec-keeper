@@ -389,21 +389,32 @@ def test_client_role_never_receives_actor_fields(japp, jh, monkeypatch):
                         helpers.CLIENT_ALLOWED_ENDPOINTS
                         | {("tasks.TaskStatusHistory", "GET")})
     c = japp.test_client()
-    slug, _ = _jproject(c, jh)
+    slug, pubid = _jproject(c, jh)
     with japp.app_context():
         cid = japp.storage.create_client({"name": "Acme", "currency": "EUR"}).public_id
         japp.storage.attach_client(slug, cid)
         # ACCESS-6: a client reads only its own effective client's tasks.
         japp.storage.update_project(slug, {"client_id": cid})
         japp.storage.add_client_member(cid, CLIENTISH)
+    # PORTAL-2 (2a1e9051): the client sees history only from the moment the
+    # task became its own, so the interval to compare closes AFTER that.
+    assert _jhist(c, slug, pubid, jh["client"]).get_json() == []
+    r = c.post(f"/api/v1/projects/{slug}/tasks/J-1/status", json={"status": "in_progress"},
+               headers=jh["writer"])
+    assert r.status_code == 200, r.get_json()
     internal = _jhist(c, slug, "J-1", jh["reader"])
-    redacted = _jhist(c, slug, "J-1", jh["client"])
+    # ACCESS-7: a client names a task by public id only (a key is a 404).
+    assert _jhist(c, slug, "J-1", jh["client"]).status_code == 404
+    redacted = _jhist(c, slug, pubid, jh["client"])
     assert redacted.status_code == 200, redacted.get_json()
     (iv,) = redacted.get_json()
     assert "actor_sub" not in iv and "actor_label" not in iv
     assert WRITER not in redacted.get_data(as_text=True)
-    (full,) = internal.get_json()
-    assert iv == {k: v for k, v in full.items() if k not in ("actor_sub", "actor_label")}
+    _first, full = internal.get_json()
+    # Same row minus the actor, its start clipped to the hand-over.
+    assert iv["entered_at"] > full["entered_at"]
+    assert {k: v for k, v in iv.items() if k != "entered_at"} == {
+        k: v for k, v in full.items() if k not in ("actor_sub", "actor_label", "entered_at")}
     assert redacted.headers["X-Has-More"] == internal.headers["X-Has-More"]
 
 

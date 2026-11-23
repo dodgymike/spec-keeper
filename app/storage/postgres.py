@@ -43,6 +43,7 @@ from ..models import (
     ChainStep,
     Change,
     Client,
+    ClientApproval,
     ClientMember,
     CommitRef,
     Counter,
@@ -94,6 +95,7 @@ from ..services import (
 from ..specmd import render_spec
 from . import agent_runs as AR
 from . import audit as AU
+from . import client_billing as CBL
 from . import model_prices as MP
 from . import clients as CL
 from . import locks as L
@@ -115,6 +117,7 @@ from .base import (
     shaped_prefix_candidates,
     task_held_by_other,
 )
+from . import authorship as AUTH
 from .changelog import epic_snapshot, project_snapshot, task_snapshot
 from .dto import (
     ModelPriceDTO,
@@ -123,6 +126,7 @@ from .dto import (
     ChainRunDTO,
     ChainStepDTO,
     ChangeDTO,
+    ClientApprovalDTO,
     ClientDTO,
     ClientMemberDTO,
     CommitRefDTO,
@@ -253,8 +257,42 @@ def _commit_dto(c: CommitRef) -> CommitRefDTO:
                         created_at=c.created_at)
 
 
-def _note_dto(n) -> NoteDTO:
-    return NoteDTO(author=n.author, body=n.body, created_at=n.created_at)
+def _note_dto(n, cmap=None) -> NoteDTO:
+    """``cmap`` is the caller's ``_client_pubids`` of the notes' ``client_id``s
+    (PORTAL-2); epic notes have no such column."""
+    cid = getattr(n, "client_id", None)
+    if cid is not None:
+        cid = (cmap if cmap is not None else _client_pubids([cid])).get(cid)
+    return NoteDTO(author=n.author, body=n.body, created_at=n.created_at,
+                   visibility=CL.stored_note_visibility(n.visibility),
+                   author_label=n.author_label, client_id=cid)
+
+
+def _note_dtos(notes) -> list:
+    """``_note_dto`` for each note with ONE client lookup for the lot."""
+    notes = list(notes)
+    cmap = _client_pubids(getattr(n, "client_id", None) for n in notes)
+    return [_note_dto(n, cmap) for n in notes]
+
+
+def _approval_dto(r: ClientApproval, client_pubid: str) -> ClientApprovalDTO:
+    return ClientApprovalDTO(
+        public_id=str(r.public_id), task_pubid=str(r.task_public_id),
+        client_id=client_pubid, decision=r.decision, comment=r.comment,
+        agent_sub=r.agent_sub, created_at=_utc(r.created_at))
+
+
+def _task_since(t: Task):
+    """PORTAL-2: ``CL.client_since`` of a task from the rows ``_task_client_ids``
+    reads (the epic counts only in the task's own project)."""
+    epic = t.epic
+    if epic is not None and epic.project_id != t.project_id:
+        epic = None
+    return CL.client_since(
+        t.client_changed_at, t.client_id is not None, epic is not None,
+        epic.client_changed_at if epic is not None else None,
+        epic is not None and epic.client_id is not None,
+        t.project.client_changed_at)
 
 
 def _clock_fields(t: Task) -> dict:
@@ -277,7 +315,7 @@ def _task_dto(t: Task, cmap=None) -> TaskDTO:
         jira_issue_key=t.jira_issue_key, jira_sync_error=t.jira_sync_error,
         tags=[tag.key for tag in t.tags],
         commits=[_commit_dto(c) for c in t.commits],
-        notes=[_note_dto(n) for n in t.notes],
+        notes=_note_dtos(t.notes),
         created_at=t.created_at, updated_at=t.updated_at, completed_at=t.completed_at,
         **_clock_fields(t),
         client_id=client_id, effective_client_id=effective,
@@ -377,7 +415,8 @@ def _lock_dto(resource: str, src, *, now=None, is_new: bool = True) -> LockDTO:
 def _event_dto(e: Event) -> EventDTO:
     return EventDTO(event_type=e.event_type, agent=e.agent,
                     task_pubid=e.task.public_id if e.task else None,
-                    message=e.message, payload=e.payload, created_at=e.created_at)
+                    message=e.message, payload=e.payload, created_at=e.created_at,
+                    agent_sub=e.agent_sub)
 
 
 def _change_dto(c: Change) -> ChangeDTO:
@@ -469,7 +508,7 @@ class PostgresBackend:
         return epic
 
     def _task(self, project_id: int, ident: str, *, for_update: bool = False,
-              no_key: bool = False) -> Task:
+              no_key: bool = False, share: bool = False) -> Task:
         """Resolve a task by key or public_id.
 
         ``for_update=True`` takes a ``SELECT ... FOR UPDATE`` row lock (BOARDS-PRE-1)
@@ -492,6 +531,9 @@ class PostgresBackend:
             stmt = sa.select(Task).where(Task.project_id == project_id, *where)
             if for_update:
                 stmt = stmt.with_for_update(key_share=no_key).execution_options(
+                    populate_existing=True)
+            elif share:  # PORTAL-2: FOR SHARE, blocks every task writer
+                stmt = stmt.with_for_update(read=True).execution_options(
                     populate_existing=True)
             return db.session.execute(stmt).scalar_one_or_none()
 
@@ -648,6 +690,10 @@ class PostgresBackend:
             # never form a cycle with this delete. A bounded lock wait, and a
             # deadlock or lock timeout is a retry-safe 503 (rolled back).
             db.session.execute(sa.text("SET LOCAL lock_timeout = '5s'"))
+            # PORTAL-2: the unit of work deletes the tasks before the epics
+            # (tasks depend on epics), so the effective order is task -> epic
+            # -> project; ``_lock_client_task`` takes the SAME order (FOR
+            # SHARE) and must keep doing so, or the two can deadlock.
             for child in [*project.epics, *project.tasks]:
                 db.session.delete(child)
             db.session.flush()
@@ -775,6 +821,52 @@ class PostgresBackend:
             raise
         return dto
 
+    def set_client_portal_settings(self, slug: str, client_id: str, settings, *,
+                                   actor_sub: str,
+                                   attached_within: frozenset | None = None
+                                   ) -> ClientDTO:
+        """PORTAL-3, the H3 opt-in setter; contract on ``StorageBackend``. The
+        change and its ``client`` audit entry commit together; a write that
+        changes nothing (same normalised settings) writes neither."""
+        clean = CBL.validate_settings(settings)
+        AU.require_actor(actor_sub)
+        try:
+            project = self._project(slug)
+            self._attached_client_pk(project.id, client_id)  # NotFound(CLIENT_NOT_FOUND)
+            row = self._client_row(client_id, for_update=True)
+            # Re-check attachment after taking the client row lock, and apply
+            # the 8f18886d fence exactly as update_client (re-read under FOR
+            # UPDATE). This is a plain SELECT, not a lock on the attachment: a
+            # detach can still commit between it and our commit. That is fine:
+            # the result is serializable as "setter, then detach" (the write
+            # creates no reference that could block the detach, and the
+            # detached client's settings are simply no longer reachable).
+            self._attached_client_pk(project.id, client_id)
+            if (attached_within is not None
+                    and not self._client_projects(row.id) <= attached_within):
+                raise Conflict(CL.CLIENT_SETTINGS_CHANGED)
+            before = CBL.settings_snapshot(row.portal_settings)
+            after = CBL.settings_snapshot(clean)
+            if before == after:
+                dto = self._client_dto(row)
+                db.session.rollback()  # release the row lock; nothing written
+                return dto
+            now = AU.now()
+            row.portal_settings = clean if clean is not None else sa.null()
+            row.updated_at = now
+            db.session.flush()
+            db.session.refresh(row)
+            dto = self._client_dto(row)
+            entry = AU.new_entry(actor_sub=actor_sub, entity_type="client",
+                                 entity_id=str(row.public_id), action="update",
+                                 before=before, after=after, at=now)
+            self._audit_add(entry, project_id=project.id)  # LAST, then commit
+            db.session.commit()
+            return dto
+        except Exception:
+            db.session.rollback()
+            raise
+
     def archive_client(self, client_id: str) -> ClientDTO:
         try:
             row = self._client_row(client_id, for_update=True)
@@ -900,9 +992,11 @@ class PostgresBackend:
         except OperationalError as exc:
             db.session.rollback()
             code = getattr(exc.orig, "sqlstate", None) or getattr(exc.orig, "pgcode", None)
-            if code in ("40P01", "40001"):  # deadlock / serialization failure
+            # deadlock / serialization failure / lock timeout (PORTAL-2 sets
+            # ``lock_timeout`` on a client write): the transaction wrote nothing.
+            if code in ("40P01", "40001", "55P03"):
                 raise BackendUnavailable(
-                    "The write lost a deadlock with a concurrent write; retry.") from None
+                    "The write was blocked by a concurrent write; retry.") from None
             raise
 
     def detach_client(self, slug: str, client_id: str) -> None:
@@ -1378,15 +1472,29 @@ class PostgresBackend:
                         client_scope: str | None = None) -> list[NoteDTO]:
         project = self._project(slug)
         epic = self._scoped_epic(project, key, client_scope)
-        return [_note_dto(n) for n in epic.notes]
+        notes = _note_dtos(epic.notes)
+        if client_scope is None:
+            return notes
+        # ACCESS-7: a scoped (client) read gets client-visible notes only,
+        # PORTAL-2: clipped at the epic's hand-over (unknown: none).
+        since = CL.epic_since(epic.client_changed_at, epic.client_id is not None,
+                              project.client_changed_at)
+        if since is None:
+            CL.log_history_unknown("list_epic_notes")
+        return CL.clip_notes(notes, since, client_scope)
 
-    def append_epic_note(self, slug: str, key: str, data: dict) -> NoteDTO:
+    def append_epic_note(self, slug: str, key: str, data: dict, *,
+                         author_label=AUTH.DERIVE) -> NoteDTO:
         project = self._project(slug)
         epic = self._epic(project.id, key)
-        note = EpicNote(epic_id=epic.id, body=data["body"], author=data.get("author"))
+        author, label = AUTH.note_author(data.get("author"), author_label)
+        visibility = CL.note_visibility_for_write(data.get("visibility"))
+        note = EpicNote(epic_id=epic.id, body=data["body"], author=author,
+                        author_label=label, visibility=visibility)
         db.session.add(note)
         log_event(project.id, "note", agent=data.get("author"),
-                  message=f"note on epic {epic.key}: {data['body'][:120]}")
+                  message=f"note on epic {epic.key}: {data['body'][:120]}",
+                  payload={"visibility": visibility})
         db.session.flush()
         dto = _note_dto(note)
         record_change(project.id, "epic", epic.public_id, "upsert",
@@ -1439,9 +1547,11 @@ class PostgresBackend:
         if "tag" in flt:
             query = query.where(Task.tags.any(Tag.key == flt["tag"]))
         if "q" in flt:
-            like = f"%{flt['q']}%"
+            # LIKE wildcards in the needle are literal (DynamoDB's ``contains``).
+            like = f"%{self._escape_like(flt['q'])}%"
             query = query.where(
-                sa.or_(Task.title.ilike(like), Task.description.ilike(like))
+                sa.or_(Task.title.ilike(like, escape="\\"),
+                       Task.description.ilike(like, escape="\\"))
             )
         if "client" in flt:
             # CLIENT-5: effective client = task ?? epic ?? project, in SQL so the
@@ -1453,14 +1563,24 @@ class PostgresBackend:
             query = self._effective_client_is(query, project, client_scope)
         return query
 
-    def _scope_rows(self, project: Project, dtos: list, client_scope: str | None) -> list:
+    def _scope_rows(self, project: Project, dtos: list, client_scope: str | None, *,
+                    rows=None, read: str | None = None) -> list:
         """ACCESS-6: a scoped reader sees a task under an epic outside its scope
-        ungrouped (``epic_key`` None). Rows are already in scope (SQL)."""
+        ungrouped (``epic_key`` None). Rows are already in scope (SQL).
+        PORTAL-2: with ``rows`` (the Task rows behind ``dtos``) the timestamps
+        are also clamped to when each task became the client's (one log line
+        per call, ``read``, when any is unknown)."""
         if client_scope is None:
             return dtos
         visible = self._visible_epic_keys(project, client_scope)
-        return [d if CL.scoped_epic_key(d.epic_key, visible, client_scope) == d.epic_key
-                else dataclasses.replace(d, epic_key=None) for d in dtos]
+        out = [d if CL.scoped_epic_key(d.epic_key, visible, client_scope) == d.epic_key
+               else dataclasses.replace(d, epic_key=None) for d in dtos]
+        if rows is None:
+            return out
+        sinces = [_task_since(t) for t in rows]
+        if any(sn is None for sn in sinces):
+            CL.log_history_unknown(read)
+        return [CL.clamp_task_times(d, sn) for d, sn in zip(out, sinces)]
 
     def list_tasks(self, slug: str, flt: dict, *,
                    client_scope: str | None = None) -> list[TaskDTO]:
@@ -1474,7 +1594,7 @@ class PostgresBackend:
         rows = db.session.execute(query).scalars().all()
         cmap = _client_pubids(i for t in rows for i in _task_client_ids(t))
         return self._scope_rows(project, [_task_core_dto(t, cmap) for t in rows],
-                                client_scope)
+                                client_scope, rows=rows, read="list_tasks")
 
     def list_tasks_page(self, slug: str, flt: dict, *,
                         client_scope: str | None = None) -> ListPage:
@@ -1503,7 +1623,8 @@ class PostgresBackend:
         rows = db.session.execute(query).scalars().all()
         cmap = _client_pubids(i for t in rows for i in _task_client_ids(t))
         return ListPage(items=self._scope_rows(
-            project, [_task_core_dto(t, cmap) for t in rows], client_scope), total=total)
+            project, [_task_core_dto(t, cmap) for t in rows], client_scope,
+            rows=rows, read="list_tasks_page"), total=total)
 
     def iter_tasks(self, slug: str):
         """Single O(n) keyset pass over every task (``id > last``). Eager-loads
@@ -1596,7 +1717,12 @@ class PostgresBackend:
         if client_scope is None:
             return _task_dto(task)
         self._check_task_scope(task, ident, client_scope)
-        return self._scope_rows(project, [_task_dto(task)], client_scope)[0]
+        dto = self._scope_rows(project, [_task_dto(task)], client_scope,
+                               rows=[task], read="get_task")[0]
+        # ACCESS-7: the detail's notes hydration is confined like the notes read,
+        # PORTAL-2: and clipped at the hand-over (unknown: none; no second log).
+        return dataclasses.replace(
+            dto, notes=CL.clip_notes(dto.notes, _task_since(task), client_scope))
 
     @staticmethod
     def _check_task_scope(task: Task, ident: str, client_scope: str | None) -> None:
@@ -2059,22 +2185,158 @@ class PostgresBackend:
                         client_scope: str | None = None) -> list[NoteDTO]:
         project = self._project(slug)
         task = self._task(project.id, ident)
-        if client_scope is not None:
-            self._check_task_scope(task, ident, client_scope)
-        return [_note_dto(n) for n in task.notes]
+        if client_scope is None:
+            return _note_dtos(task.notes)
+        self._check_task_scope(task, ident, client_scope)
+        # ACCESS-7: a scoped (client) read gets client-visible notes only,
+        # PORTAL-2: clipped at the hand-over (unknown: none).
+        since = _task_since(task)
+        if since is None:
+            CL.log_history_unknown("list_task_notes")
+        return CL.clip_notes(_note_dtos(task.notes), since, client_scope)
 
-    def append_task_note(self, slug: str, ident: str, data: dict) -> NoteDTO:
+    def append_task_note(self, slug: str, ident: str, data: dict, *,
+                         author_label=AUTH.DERIVE) -> NoteDTO:
         project = self._project(slug)
         task = self._task(project.id, ident)
-        note = TaskNote(task_id=task.id, body=data["body"], author=data.get("author"))
+        author, label = AUTH.note_author(data.get("author"), author_label)
+        visibility = CL.note_visibility_for_write(data.get("visibility"))
+        note = TaskNote(task_id=task.id, body=data["body"], author=author,
+                        author_label=label, visibility=visibility)
         db.session.add(note)
         log_event(project.id, "note", agent=data.get("author"), task_id=task.id,
-                  message=f"note on {task.display_id}: {data['body'][:120]}")
+                  message=f"note on {task.display_id}: {data['body'][:120]}",
+                  payload={"visibility": visibility})
         db.session.flush()
         dto = _note_dto(note)
         # A note is part of the task aggregate: record it as a task upsert so the
         # delta client refetches the task detail (notes are omitted from the lean
         # snapshot). Same transaction -> atomic with the note write.
+        record_change(project.id, "task", task.public_id, "upsert",
+                      version=task.version, snapshot=task_snapshot(_task_dto(task)))
+        db.session.commit()
+        return dto
+
+    # ----- PORTAL-2: client-scoped writes ------------------------------
+    @staticmethod
+    def _client_lock_timeout():
+        """First statement of a client write's transaction: a long-held row
+        lock fails it with 55P03 (a retry-safe 503) instead of blocking it."""
+        db.session.execute(sa.text("SET LOCAL lock_timeout = '5s'"))
+
+    def _lock_client_task(self, project: Project, ident: str, scope: str):
+        """The task for a client-only write, with its EFFECTIVE client decided
+        INSIDE this transaction from rows it holds ``FOR SHARE`` (the task, its
+        epic, the project): a concurrent writer of any of the three (a hand-over)
+        waits for our commit, so the scope cannot change between this check and
+        the write. Returns ``(task, client row id)``. A task out of scope, a
+        missing one and an unknown client are the SAME missing-task NotFound,
+        raised after a rollback (the share locks are released)."""
+        def refuse():
+            db.session.rollback()
+            return NotFound(f"Task '{ident}' not found.")
+        # BOTTOM-UP (task, epic, project), the order every other writer here
+        # takes: ``delete_project`` deletes the children BEFORE it locks the
+        # project row (c3cd9384), and claim/complete/timer writes hold a task
+        # row and then take KEY SHARE on the project. Locking the project
+        # first would form a cycle with ``delete_project`` (architecture N4's
+        # premise that it is top-down is wrong: see its comment). A residual
+        # deadlock or a lock timeout is still a retry-safe 503 (the caller's
+        # OperationalError mapping).
+        try:
+            task = self._task(project.id, ident, share=True)
+        except NotFound:
+            raise refuse() from None
+        epic_cid = None
+        if task.epic_id is not None:
+            epic = db.session.execute(
+                sa.select(Epic).where(Epic.id == task.epic_id,
+                                      Epic.project_id == task.project_id)
+                .with_for_update(read=True).execution_options(populate_existing=True)
+            ).scalar_one_or_none()
+            epic_cid = epic.client_id if epic is not None else None
+        proj_cid = db.session.execute(
+            sa.select(Project.client_id).where(Project.id == project.id)
+            .with_for_update(read=True).execution_options(populate_existing=True)
+        ).scalar_one()
+        ids = (task.client_id, epic_cid, proj_cid)
+        pub = _client_pubids(ids)
+        own, ecid, pcid = (pub.get(i) if i is not None else None for i in ids)
+        if CL.effective_client_id(own, ecid, pcid) != scope:
+            raise refuse()
+        row_id = db.session.execute(
+            sa.select(Client.id).where(Client.public_id == scope)).scalar_one_or_none()
+        if row_id is None:  # pragma: no cover - the effective client exists
+            raise refuse()
+        return task, row_id
+
+    def record_client_approval(self, slug: str, ident: str, data: dict, *,
+                               client_scope: str | None = None) -> ClientApprovalDTO:
+        scope = CL.require_client_scope(client_scope)
+        decision, comment = CL.validate_approval(data)
+        with self._override_write():
+            return self._record_client_approval(slug, ident, scope, decision, comment)
+
+    def _record_client_approval(self, slug, ident, scope, decision, comment):
+        self._client_lock_timeout()
+        project = self._project(slug)
+        task, client_row = self._lock_client_task(project, ident, scope)
+        row = ClientApproval(
+            project_id=project.id, task_public_id=task.public_id,
+            client_id=client_row, decision=decision, comment=comment,
+            agent_sub=AUTH.verified_sub(), created_at=utcnow())
+        db.session.add(row)
+        # The staff event feed still shows it (H11), in the SAME transaction.
+        log_event(project.id, CL.APPROVAL_EVENT, agent=None, task_id=task.id,
+                  message=f"client {decision}",
+                  payload={"decision": decision, "comment": comment,
+                           "client_id": scope})
+        db.session.flush()
+        dto = _approval_dto(row, scope)
+        db.session.commit()
+        return dto
+
+    def list_client_approvals(self, slug: str, ident: str, *,
+                              client_scope: str | None = None, limit: int = 50,
+                              offset: int = 0) -> list[ClientApprovalDTO]:
+        scope = CL.require_client_scope(client_scope)
+        project = self._project(slug)
+        task = self._task(project.id, ident)
+        self._check_task_scope(task, ident, scope)
+        client_row = db.session.execute(
+            sa.select(Client.id).where(Client.public_id == scope)).scalar_one_or_none()
+        if client_row is None:  # pragma: no cover
+            raise NotFound(f"Task '{ident}' not found.")
+        rows = db.session.execute(
+            sa.select(ClientApproval).where(
+                ClientApproval.project_id == project.id,
+                ClientApproval.task_public_id == task.public_id,
+                ClientApproval.client_id == client_row,
+            ).order_by(ClientApproval.created_at.desc(), ClientApproval.public_id.desc())
+            .offset(max(int(offset), 0)).limit(max(int(limit), 0))
+        ).scalars().all()
+        return [_approval_dto(r, scope) for r in rows]
+
+    def append_client_note(self, slug: str, ident: str, body: str, *,
+                           client_scope: str | None = None) -> NoteDTO:
+        scope = CL.require_client_scope(client_scope)
+        body = CL.validate_client_note_body(body)
+        with self._override_write():
+            return self._append_client_note(slug, ident, scope, body)
+
+    def _append_client_note(self, slug, ident, scope, body):
+        self._client_lock_timeout()
+        project = self._project(slug)
+        task, client_row = self._lock_client_task(project, ident, scope)
+        note = TaskNote(task_id=task.id, body=body, author=AUTH.verified_caller(),
+                        author_label=None, visibility=CL.NOTE_CLIENT,
+                        client_id=client_row)
+        db.session.add(note)
+        log_event(project.id, "note", agent=None, task_id=task.id,
+                  message=f"note on {task.display_id}: {body[:120]}",
+                  payload={"visibility": CL.NOTE_CLIENT})
+        db.session.flush()
+        dto = _note_dto(note, {client_row: scope})
         record_change(project.id, "task", task.public_id, "upsert",
                       version=task.version, snapshot=task_snapshot(_task_dto(task)))
         db.session.commit()
@@ -2228,8 +2490,12 @@ class PostgresBackend:
                        client_scope: str | None = None) -> list[dict]:
         project = self._project(slug)
         task = self._task(project.id, ident)
+        since = None
         if client_scope is not None:
             self._check_task_scope(task, ident, client_scope)
+            since = _task_since(task)
+            if since is None:
+                CL.log_history_unknown("list_relations")
 
         def hidden(other: Task) -> bool:
             # ACCESS-6: an edge is listed only when its OTHER end is in scope.
@@ -2248,7 +2514,9 @@ class PostgresBackend:
                 "direction": "outgoing",
                 "kind": rel.kind.value,
                 "task": rel.dst_task.display_id,
-                "created_at": rel.created_at,
+                "task_id": rel.dst_task.public_id,  # 21c38083: the client ident
+                "created_at": (rel.created_at if client_scope is None else
+                               CL.clamp_relation_time(rel.created_at, since)),
             })
         # Incoming: this task is the destination; the OTHER task is the source.
         incoming = db.session.execute(
@@ -2262,7 +2530,9 @@ class PostgresBackend:
                 "direction": "incoming",
                 "kind": rel.kind.value,
                 "task": rel.src_task.display_id,
-                "created_at": rel.created_at,
+                "task_id": rel.src_task.public_id,  # 21c38083
+                "created_at": (rel.created_at if client_scope is None else
+                               CL.clamp_relation_time(rel.created_at, since)),
             })
         return out
 
@@ -2736,7 +3006,7 @@ class PostgresBackend:
         return len(stale)
 
     # ----- events / notes-feed / decisions -----------------------------
-    def create_event(self, slug: str, data: dict) -> EventDTO:
+    def create_event(self, slug: str, data: dict, *, agent_sub=AUTH.DERIVE) -> EventDTO:
         project = self._project(slug)
         task_id = None
         if data.get("task_key"):
@@ -2744,7 +3014,7 @@ class PostgresBackend:
         event = log_event(
             project.id, data["event_type"], agent=data.get("agent"),
             task_id=task_id, message=data.get("message"),
-            payload=data.get("payload") or {},
+            payload=data.get("payload") or {}, agent_sub=agent_sub,
         )
         db.session.flush()
         dto = _event_dto(event)
@@ -2784,7 +3054,8 @@ class PostgresBackend:
                 .where(Task.project_id == project.id)
             )
             if "author" in flt:
-                q = q.where(TaskNote.author == flt["author"])
+                q = q.where(sa.or_(TaskNote.author == flt["author"],
+                                   TaskNote.author_label == flt["author"]))
             if "task" in flt:
                 t = self._task(project.id, flt["task"])
                 q = q.where(TaskNote.task_id == t.id)
@@ -2795,6 +3066,8 @@ class PostgresBackend:
                 rows.append(ProjectNoteDTO(
                     scope="task", task=key or pub, epic=None,
                     author=n.author, body=n.body, created_at=n.created_at,
+                    visibility=CL.stored_note_visibility(n.visibility),
+                    author_label=n.author_label,
                 ))
 
         if want_epic:
@@ -2804,7 +3077,8 @@ class PostgresBackend:
                 .where(Epic.project_id == project.id)
             )
             if "author" in flt:
-                q = q.where(EpicNote.author == flt["author"])
+                q = q.where(sa.or_(EpicNote.author == flt["author"],
+                                   EpicNote.author_label == flt["author"]))
             if "epic" in flt:
                 q = q.where(Epic.key == flt["epic"])
             if "since" in flt:
@@ -2814,6 +3088,8 @@ class PostgresBackend:
                 rows.append(ProjectNoteDTO(
                     scope="epic", task=None, epic=key,
                     author=n.author, body=n.body, created_at=n.created_at,
+                    visibility=CL.stored_note_visibility(n.visibility),
+                    author_label=n.author_label,
                 ))
 
         rows.sort(key=lambda r: r.created_at, reverse=True)
@@ -2843,6 +3119,8 @@ class PostgresBackend:
                     yield ProjectNoteDTO(
                         scope="task", task=key or pub, epic=None,
                         author=n.author, body=n.body, created_at=n.created_at,
+                        visibility=CL.stored_note_visibility(n.visibility),
+                        author_label=n.author_label,
                     )
                 if len(batch) < _ITER_BATCH:
                     break
@@ -2864,6 +3142,8 @@ class PostgresBackend:
                     yield ProjectNoteDTO(
                         scope="epic", task=None, epic=key,
                         author=n.author, body=n.body, created_at=n.created_at,
+                        visibility=CL.stored_note_visibility(n.visibility),
+                        author_label=n.author_label,
                     )
                 if len(batch) < _ITER_BATCH:
                     break
@@ -2988,6 +3268,40 @@ class PostgresBackend:
                         entries=entries, intervals=intervals, gone=gone.values(),
                         start=start, end=end, now=at, include=inc)
 
+    # ----- PORTAL-3: client billing inputs (contract on StorageBackend) --
+    def client_billing_inputs(self, slug: str, *, client_scope, start, end):
+        return CBL.build(self, slug, client_scope=client_scope, start=start, end=end)
+
+    def _client_task_sinces(self, slug: str, client_scope: str,
+                            budget=None) -> tuple[dict, dict]:
+        """``({task public_id: (title, epic_key or None)}, {task public_id:
+        since or None})`` of every existing task whose effective client is
+        ``client_scope``, in one task query (the epic and project rows the
+        hand-over time needs are joined, not read per row). ``epic_key`` is None
+        for an epic the client cannot see (ACCESS-6)."""
+        project = self._project(slug)
+        stmt = (self._task_query(project, {}, client_scope)
+                .options(joinedload(Task.epic)).order_by(Task.id))
+        if budget is not None:
+            # Data-reviewer round 2 P1-A (parity): charge the PROJECT's task count,
+            # the quantity DynamoDB charges (every task item of the partition, read
+            # before the client filter), so the cap trips at the same project size
+            # on both backends. Bounded: at most one row past the cap is counted.
+            n = db.session.execute(sa.select(sa.func.count()).select_from(
+                sa.select(Task.id).where(Task.project_id == project.id)
+                .limit(budget.remaining + 1).subquery())).scalar_one()
+            budget.take(n, project=slug)
+        rows = db.session.execute(stmt).scalars().all()  # <= the count just charged
+        visible = self._visible_epic_keys(project, client_scope)
+        tasks, sinces = {}, {}
+        for t in rows:
+            pid = str(t.public_id)
+            ek = (t.epic.key if t.epic is not None and t.epic.project_id == t.project_id
+                  else None)
+            tasks[pid] = (t.title, CL.scoped_epic_key(ek, visible, client_scope))
+            sinces[pid] = _task_since(t)
+        return tasks, sinces
+
     # ----- status intervals (STATUSLOG-2; contract on StorageBackend) ----
     def list_status_intervals(self, slug: str, *, start, end) -> list[StatusIntervalDTO]:
         project = self._project(slug)
@@ -3022,8 +3336,14 @@ class PostgresBackend:
         # ACCESS-6 (architecture P1-1): confine by the task itself, so a caller
         # holding only a pubid never gets another client's timeline. A task
         # that is gone (deleted, history kept) is never shown to a client.
-        self._check_task_scope(self._task(project.id, task_pubid),
-                               task_pubid, client_scope)
+        task = self._task(project.id, task_pubid)
+        self._check_task_scope(task, task_pubid, client_scope)
+        # PORTAL-2: clip to when the task became this client's (fails closed on
+        # an unknown marker); the same rows ``_task_client_ids`` reads.
+        since = _task_since(task)
+        if since is None:
+            CL.log_history_unknown("list_task_status_intervals")
+        dtos = CL.clip_intervals(dtos, since)
         # ACCESS-6: the epic a task left a status under is shown to a scoped
         # reader only if that epic is in its scope now (the task-row rule).
         visible = self._visible_epic_keys(project, client_scope)
