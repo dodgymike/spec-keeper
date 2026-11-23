@@ -13514,3 +13514,34 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
 - **Tests.** `tests/test_sprint_close_api.py` (new, both backends) and `tests/test_sprints_api.py::
   test_close_and_cancel_permissions`; narrow sprint suites on `b08cb91`: 342 passed, 23 skipped. Full suite: task
   completion note.
+
+## 2026-11-23 — feature-runner (SPRINT lane): SPRINT-10 sprint and milestone progress (task 35fd8dcd-afba-450f-8396-b4e0d945d12a)
+
+- **Branch** `agent/sprint-10-progress-35fd8dcd`, worktree `/mnt/sdb4/claude-tmp/worktrees/sprint-10`, stacked on
+  SPRINT-9. Commits `23531d2` (feature), `26d29fa` (gate fixes), plus merges of the SPRINT-9 branch (`0704e52`, and
+  its final state with `main` @ `a2c34ed`). Merged, never rebased. Code only. No migration, nothing reserved.
+- **Surface.** `GET /milestones/{key}/progress` and `GET /sprints/{key}/progress` (read; off the client allow-list;
+  a shared per-person `progress#` budget of 30/min, 429 + Retry-After; 503 on a DynamoDB read that kept changing or
+  passed its 8 s deadline). Schemas `MilestoneProgressOut`, `SprintProgressOut`, `SprintProgressRowOut`,
+  `ProgressByStatusOut`. Counts `total, done, excluded, open, by_status{todo,in_progress,blocked,deferred,other}`,
+  `percent_done` (1 dp, null at 0), `by_sprint`. Storage `milestone_progress`/`sprint_progress`; shared arithmetic
+  `app/storage/sprint_progress.py`; DynamoDB `_sprint_task_pubids` + `_batch_get_tasks(projection, deadline)` split
+  out of `_sprint_task_items` (SPRINT-8 behaviour unchanged).
+- **Implementer/test-engineer/documentation roles done by this feature-runner** (the five gates ran as separate agents).
+- **Gates.** Round 1 on `23531d2`: security, reviewer, reliability and performance APPROVE (reviewer P2s on the
+  contract: sprint dates, an `other` bucket; reliability P2s: per-route throttle, read deadline); data-reviewer
+  CHANGES-REQUESTED (P1: DynamoDB missed a task moved into an earlier-read sprint mid-read; P2: own counts 0 for a
+  sprint retargeted mid-read). Round 2 on `26d29fa`: **all five APPROVE**. Close-out commit fixes two doc examples
+  (reviewer P3).
+- **Deferred (to file):** raise `af20e062` to P1 (measured ~2,244 RCU per call at 2,000 tasks / 20 sprints, ~1.06 per
+  task, 2x the design estimate, all on one partition; pointers-only would be ~17x cheaper); a read cap counted from
+  pointers (T2, both backends); `?milestone=false` opt-out on sprint progress (T3); the 30/min budget can still put
+  ~1,120 RCU/s per person on one project partition (lower it or add a per-project budget); wire
+  `PROGRESS_RATELIMIT_*` in `app/config.py`; one shared deadline for `sprint_progress` and `own()` plus a per-attempt
+  check; fetch leftover ids on the last pointer pass instead of 503 under steady writes; 503-path tests; drift tests
+  for a missing pointer.
+- **Consumer surface.** `AGENTS_API.md` → pre-existing "Milestones — versioned, unlike epics" section: new bullet
+  "**Progress (SPRINT-10):** `GET /milestones/{key}/progress` ..." and paragraph "**Read progress (SPRINT-10).**";
+  the pre-existing Sprints recipe line now points to it.
+- **Tests.** `tests/test_sprint_progress_api.py` (new) and `tests/test_sprints_api.py::test_progress_routes_confinement`;
+  narrow run on `26d29fa`: 221 passed, 4 skipped (both backends). Full suite: task completion note.

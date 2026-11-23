@@ -1497,11 +1497,12 @@ with no weighting.
 curl -s "$API/milestones/v1/progress" -H "$AUTH"
 # -> 200 {"milestone":"v1","milestone_id":"<uuid>","title":"Spec Server 1.0","state":"open","due_date":"2027-03-31",
 #         "total":42,"done":30,"excluded":2,"open":10,
-#         "by_status":{"todo":6,"in_progress":3,"blocked":1,"deferred":0},"percent_done":75.0,
+#         "by_status":{"todo":6,"in_progress":3,"blocked":1,"deferred":0,"other":0},"percent_done":75.0,
 #         "by_sprint":[{"sprint":"S12","sprint_id":"<uuid>","name":"Sprint 12","state":"closed",
 #                       "start_date":"2027-01-04","end_date":"2027-01-15","total":20,"done":18, ...}, ...]}
 curl -s "$API/sprints/S13/progress" -H "$AUTH"
 # -> 200 {"sprint":"S13","sprint_id":"<uuid>","name":"Sprint 13","state":"active","kind":"iteration",
+#         "start_date":"2027-01-18","end_date":"2027-01-29",
 #         "milestone":"v1","total":22,"done":12, ...,"milestone_progress":{...the body above...}}
 ```
 
@@ -1525,7 +1526,7 @@ curl -s "$API/sprints/S13/progress" -H "$AUTH"
   so a 2,000-task milestone costs about 20 BatchGetItem calls and about 2,100 strongly consistent read units. Call it
   at most once per page load, never on a timer (an `If-None-Match` saves nothing: the server still reads it all). The
   body is about 0.5 KB per sprint. A live view should add up its
-  delta-synced task rows instead. The two routes share a per-person budget (30 calls a minute by default): over it,
+  delta-synced task rows instead. The two routes share a per-person budget (30 calls a minute): over it,
   **429** with `Retry-After`.
 - Unknown milestone or sprint: **404**. Both routes need `read`. They are off the client allow-list, so a client
   token gets **404**.
