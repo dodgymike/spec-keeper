@@ -13,7 +13,7 @@
  * {@link SPRINT_PAGE_CAP} pages (then `truncated` is true).
  */
 import { ApiError, requestWithHeaders } from "./client";
-import { writeJson } from "./tasksWrite";
+import { ifMatchFor, writeJson } from "./tasksWrite";
 import type { Epic } from "./types";
 
 const API_BASE = import.meta.env.VITE_API_BASE ?? "http://localhost:8080";
@@ -142,3 +142,29 @@ export function addEpicSprint(slug: string, epicKey: string, sprint: string): Pr
 export function removeEpicSprint(slug: string, epicKey: string, sprint: string): Promise<Epic> {
   return writeJson<Epic>("DELETE", `/api/v1/projects/${segment(slug)}/epics/${segment(epicKey)}/sprints/${segment(sprint)}`, undefined);
 }
+
+/** `GET .../sprints/{key}`. */
+export async function getSprint(slug: string, key: string): Promise<Sprint> {
+  const { data } = await requestWithHeaders<Sprint>(`/api/v1/projects/${segment(slug)}/sprints/${segment(key)}`);
+  return data;
+}
+
+/**
+ * `POST .../sprints/{key}/start` (SPRINT-18): `planned → active`, with
+ * `If-Match` from the version read (always: without it a retried start is a
+ * 409 whether or not the first landed). No body. Refusals are typed like task
+ * writes: 409 `TaskConflictError` with `code` `sprint_active_exists` (body
+ * `active_sprint`), `sprint_not_planned` or `sprint_is_backlog`; 412 stale.
+ * A start cannot be undone until closing exists (SPRINT-9).
+ */
+export async function startSprint(slug: string, sprint: Pick<Sprint, "key" | "version">): Promise<Sprint> {
+  const path = `/api/v1/projects/${segment(slug)}/sprints/${segment(sprint.key)}/start`;
+  return writeJson<Sprint>("POST", path, undefined, ifMatchFor(sprint.version));
+}
+
+/*
+ * Close (SPRINT-9, `POST .../sprints/{key}/close {"carry_over_to"}`) is not
+ * built on the server yet, so there is deliberately no `closeSprint` here: the
+ * board's `SprintHeader` takes an optional `onClose` and shows no Close control
+ * until a caller passes one.
+ */

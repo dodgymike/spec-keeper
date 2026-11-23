@@ -6,6 +6,7 @@ vi.mock("../auth/session", () => ({
   recoverFromUnauthorized: vi.fn(() => Promise.resolve(undefined)),
 }));
 
+import { ApiError } from "./client";
 import { SPRINT_PAGE_CAP, addEpicSprint, listSprints, nextLink, removeEpicSprint, safeNextPath } from "./sprints";
 
 const sp = (key: string) => ({ key, name: key, state: "active", kind: "iteration" });
@@ -146,5 +147,63 @@ describe("listSprints re-applies the filter (security P2-2)", () => {
     (globalThis as unknown as { fetch: typeof fn }).fetch = fn;
     const out = await listSprints("p", { state: "planned" });
     expect(out.sprints.map((s) => s.key)).toEqual(["S1", "S2"]);
+  });
+});
+
+describe("getSprint / startSprint (SPRINT-18)", () => {
+  const sprintBody = { key: "S 1", version: 3, state: "active" };
+  const initOf = (fn: ReturnType<typeof stub>, i: number) => fn.mock.calls[i][1] as RequestInit & { headers: Record<string, string> };
+
+  it("getSprint encodes the key as one segment", async () => {
+    const fn = stub(page(sprintBody as unknown as object[]));
+    const { getSprint } = await import("./sprints");
+    await getSprint("p q", "S 1");
+    expect(urlOf(fn, 0)).toBe(`${BASE}/api/v1/projects/p%20q/sprints/S%201`);
+  });
+
+  it("getSprint refuses a traversal key before fetching", async () => {
+    const fn = stub(page([]));
+    const { getSprint } = await import("./sprints");
+    await expect(getSprint("p", "..")).rejects.toBeInstanceOf(ApiError);
+    await expect(getSprint("p", "a/b")).rejects.toBeInstanceOf(ApiError);
+    expect(fn).not.toHaveBeenCalled();
+  });
+
+  it("startSprint POSTs with If-Match and no body or Content-Type", async () => {
+    const fn = stub(page(sprintBody as unknown as object[]));
+    const { startSprint } = await import("./sprints");
+    const r = await startSprint("p", { key: "S 1", version: 3 });
+    expect(r).toMatchObject({ key: "S 1" });
+    expect(urlOf(fn, 0)).toBe(`${BASE}/api/v1/projects/p/sprints/S%201/start`);
+    const init = initOf(fn, 0);
+    expect(init.method).toBe("POST");
+    expect(init.headers["If-Match"]).toBe('"v3"');
+    expect(init.body).toBeUndefined();
+    expect(Object.keys(init.headers).map((k) => k.toLowerCase())).not.toContain("content-type");
+  });
+
+  it("startSprint refuses an invalid version before fetch", async () => {
+    const fn = stub(page([]));
+    const { startSprint } = await import("./sprints");
+    for (const version of [0, -1, 1.5, NaN, undefined as unknown as number]) {
+      // startSprint throws synchronously (not a rejected promise); wrapped so either shape passes.
+      await expect((async () => startSprint("p", { key: "S1", version }))()).rejects.toBeInstanceOf(ApiError);
+    }
+    expect(fn).not.toHaveBeenCalled();
+  });
+
+  it("startSprint surfaces a 409 code and body", async () => {
+    const r = {
+      status: 409,
+      ok: false,
+      text: () => Promise.resolve(JSON.stringify({ code: "sprint_active_exists", active_sprint: "S9" })),
+      headers: { get: () => null },
+    } as unknown as Response;
+    stub(r);
+    const { startSprint } = await import("./sprints");
+    const { TaskConflictError } = await import("./tasksWrite");
+    const err = await startSprint("p", { key: "S1", version: 1 }).catch((e) => e);
+    expect(err).toBeInstanceOf(TaskConflictError);
+    expect(err.code).toBe("sprint_active_exists");
   });
 });

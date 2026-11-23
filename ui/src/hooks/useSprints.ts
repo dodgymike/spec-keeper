@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import { listOpenSprints } from "../api/sprints";
+import { listOpenSprints, listSprints, type Sprint } from "../api/sprints";
 import type { SprintChoices } from "../lib/sprintChoice";
 
 /**
@@ -33,4 +33,42 @@ export function useSprints(slug: string, reload: number): { choices: SprintChoic
 
   const reloadSprints = useCallback(() => setOwn((n) => n + 1), []);
   return { choices: state.slug === slug ? state.choices : { status: "loading" }, reloadSprints };
+}
+
+/**
+ * Every sprint of the project, all states (SPRINT-18: the board's sprint
+ * picker and header). `null` while the first load runs or after it failed
+ * (`failed`); the last good list stays through a failed refetch. `replace`
+ * swaps in one sprint the page just wrote (a start).
+ */
+export function useSprintList(slug: string, reload: number): {
+  sprints: ReadonlyArray<Sprint> | null;
+  failed: boolean;
+  replace: (sprint: Sprint) => void;
+  reloadList: () => void;
+} {
+  const [state, setState] = useState<{ slug: string; sprints: ReadonlyArray<Sprint> | null; failed: boolean }>({ slug, sprints: null, failed: false });
+  const [own, setOwn] = useState(0);
+  const last = useRef(state);
+  last.current = state;
+  useEffect(() => {
+    let cancelled = false;
+    if (last.current.slug !== slug) setState({ slug, sprints: null, failed: false });
+    listSprints(slug).then(
+      (list) => !cancelled && setState({ slug, sprints: list.sprints, failed: false }),
+      () => !cancelled && setState((prev) => (prev.slug === slug && prev.sprints !== null ? prev : { slug, sprints: null, failed: true })),
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [slug, reload, own]);
+  const replace = useCallback(
+    (sprint: Sprint) =>
+      setState((prev) =>
+        prev.sprints === null ? prev : { ...prev, sprints: prev.sprints.map((s) => (s.key === sprint.key ? { ...s, ...sprint } : s)) },
+      ),
+    [],
+  );
+  const reloadList = useCallback(() => setOwn((n) => n + 1), []);
+  return { sprints: state.slug === slug ? state.sprints : null, failed: state.slug === slug && state.failed, replace, reloadList };
 }

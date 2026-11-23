@@ -331,6 +331,28 @@ modal. URL params:
   including those inheriting it from their epic or the project." A value that
   is not a lower-case uuid is dropped from the URL and never sent; one the list
   does not have shows as "Unknown client".
+- `sprint=<key>` or `sprint=backlog` (SPRINT-18) shows only that sprint's
+  tasks. The server filters (`GET /projects/{slug}/tasks?sprint=`), so `epic`
+  and `q` apply on top. A value that is not a plain sprint key, or the filter
+  keywords `active`/`none`, is dropped from the URL and never sent. A key the project has no sprint for says "This
+  project has no sprint <key>. Pick another sprint, or All tasks." instead of
+  loading.
+
+Sprint picker and header (SPRINT-18). The "Sprint" select above the board
+offers "All tasks", "Backlog (unscheduled)", then the project's sprints in
+groups: Active, Planned and Past. With a sprint chosen, its header shows the
+name, state, dates, milestone and goal. A writer also gets "Start sprint" on a
+planned sprint. It asks first ("Start <key>? It becomes the active sprint. …"; Escape or "Keep it planned" backs out), then sends
+`POST /projects/{slug}/sprints/{key}/start` with `If-Match`. A 409
+`sprint_active_exists` names the sprint that is already active and offers a
+"View <key>" button. A 412, a `sprint_not_planned` or a lost answer re-reads
+the sprint, and the message follows its state now. A reader gets the picker and
+header but no Start. Close (SPRINT-9) is not built on the server yet:
+`SprintHeader` takes an `onClose` hook that `BoardsPage` does not pass, so
+there is no Close control. "New task" on a sprint board preselects that sprint
+when it is planned, active or the backlog. A task moved to another sprint
+in its Edit form leaves the sprint board as soon as the save lands (the board
+reloads).
 
 A writer (`spec-writers` or `spec-admins`, or anyone when auth is off) moves a
 card with its "Move to…" button or by dragging it to another column (native
@@ -1180,7 +1202,10 @@ Sprint calls (SPRINT-17) live in `src/api/sprints.ts`: `listSprints(slug,
 true, only to the same origin and the same project's `/sprints` path, at most 10
 pages (then `truncated`); `listOpenSprints(slug)` reads `state=active` (the
 backlog included) and `state=planned`; `addEpicSprint(slug, key, sprint)` and
-`removeEpicSprint(slug, key, sprint)` write the epic's sprint set. `writeJson`
+`removeEpicSprint(slug, key, sprint)` write the epic's sprint set. `getSprint(slug, key)` reads one sprint, and
+`startSprint(slug, sprint)` posts `.../sprints/{key}/start` with `If-Match`
+from the sprint's `version` and no body (SPRINT-18). There is deliberately no
+`closeSprint` yet: Close (SPRINT-9) is not on the server. `writeJson`
 in `tasksWrite.ts` now supports `DELETE` with no body, and strips a 2xx
 response's `advisories` from the record (see `src/lib/advisories.ts`).
 

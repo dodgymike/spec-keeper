@@ -13533,3 +13533,56 @@ both against the documented shapes. No merge, no deploy.
   and both approved the feature itself.
 - **Full suite on the merge** (both backends, own Postgres 127.0.0.1:55471 db `specserver_test_dlr_t1_*`, DynamoDB Local
   `-inMemory -sharedDb` 127.0.0.1:8471, `-x`): **4436 passed, 374 skipped, 0 failed** (46:26).
+
+## 2026-11-22 — feature-runner — SPRINT-18 (`f3656967`): the sprint board with Start; Close left as a hook
+
+**Task.** A sprint view on the Boards page: the status board filtered to one sprint, a sprint picker, the sprint
+header (goal, dates, state) and Start; Close "once it exists" (`SPRINTS_DEEPDIVE.md` §8, second bullet). Close is
+SPRINT-9 and is not built on the server, so per the orchestrator it is a hook, not a control: nothing is faked. UI
+only. Branch `agent/sprint-18-ui-f3656967`, worktree `/mnt/sdb4/claude-tmp/worktrees/sprint-ui-18`, stacked on
+SPRINT-17 `0731048`, with `main` @ `a2c34ed` merged in (merge commit, no rebase; no `ui/` file changed; pre-flight exit 0).
+
+**What changed.**
+- `/boards/:slug?sprint=<key>|backlog`: server-filtered (`GET .../tasks?sprint=`); `sameBoard` includes the sprint,
+  so switching never merges boards; an invalid value or the filter keywords `active`/`none` are dropped from the
+  URL; an unknown sprint says so instead of loading.
+- `SprintHeader` (new): picker (All tasks, Backlog (unscheduled), Active, Planned, Past) and the header card (state
+  pill, dates, milestone, goal). Writers get Start on a planned iteration: inline confirm, then
+  `POST .../sprints/{key}/start` with `If-Match` and no body (`startSprint`, `getSprint` in `api/sprints.ts`).
+  Refusals and lost answers are decided by re-reading the sprint (`lib/sprintBoard.ts`), per AGENTS_API "Retrying a
+  start". `onClose?` is the SPRINT-9 hook: BoardsPage does not pass it, so there is no Close control and no
+  `closeSprint` call exists.
+- New task on a sprint board preselects that sprint (planned/active/backlog); a task moved to another sprint
+  leaves the board when the save lands. `useSprintList` hook (all states).
+
+**Proof.**
+- `cd ui && npx vitest run`: 60 files, **1051 passed** (SPRINT-17 base 1008; +43: `sprintBoard.test.ts`,
+  `SprintHeader.test.tsx`, `sprints.test.ts` start/get, `BoardsPage.test.tsx` sameBoard). `tsc --noEmit` clean.
+- Headless Chromium vs the contract mock under the production CSP (`/mnt/sdb4/claude-tmp/sprint-ui-browser`,
+  `WT=…/sprint-ui-18 FLOW=flow18.mjs ./run.sh`): **48/48** (flow17 still 58/58) — layout at 375/768/1280 light+dark, picker order,
+  server filter, header text-only rendering, Start confirm/Escape, POST with `If-Match` and no body, 409
+  `sprint_active_exists` copy + "View S1" + heading focus, success + focus, 412 and 502 re-read outcomes, focus held
+  on "Starting…", backlog (incl. not yet created)/unknown/invalid/keyword params, New task preselect, task leaving the board, 44px targets.
+
+**Gates (concurrent; each CHANGES-REQUESTED re-verified by the same gate).**
+- test-engineer: +42 tests, no defects (one note: `startSprint` made `async`).
+- security: APPROVE, no findings (P3 key-regex note is moot: the server's `KEY_RE` is identical).
+- reviewer: APPROVE with 4 P2 → fixed → re-verify APPROVE (3 optional P3: backlog not yet created, a test, README
+  copy) → fixed → final-edit check **APPROVE**.
+- ui-reviewer: CHANGES-REQUESTED (3 P1: focus lost while starting, focus lost after "View S1", false "(not
+  found)" while loading; copy table; UI P2s) → fixed → re-verify CHANGES-REQUESTED (P1: a project whose backlog
+  sprint was never created got an error card on Backlog; the mock always seeded one) → empty-backlog handling +
+  mock fixed to 404 like the server → round-2 re-verify **APPROVE**.
+- Follow-up (non-blocking, both UI tasks): the label "Backlog (unscheduled)" (`BACKLOG_LABEL`, SPRINT-17) reads as
+  "no sprint", but the backlog is a sprint; tasks with no sprint only appear under All tasks.
+
+**Consumer surface.** `ui/README.md`:
+- "### Boards view", URL parameter list: added "`sprint=<key>` or `sprint=backlog` (SPRINT-18) shows only that
+  sprint's tasks …" and, after it, "Sprint picker and header (SPRINT-18). …" (Start, the 409/412 behaviour, the
+  Close hook).
+- "## API client", in "Sprint calls (SPRINT-17)": added "`getSprint(slug, key)` reads one sprint, and
+  `startSprint(slug, sprint)` posts … There is deliberately no `closeSprint` yet".
+
+**Follow-up for SPRINT-9.** Pass `onClose` to `SprintHeader` from BoardsPage (a carry-over dialog calling
+`POST .../close {"carry_over_to"}` with `If-Match`), reuse `replace`/`reloadSprints`; the hook already shows on
+`active` and `closing`. No merge, no deploy.

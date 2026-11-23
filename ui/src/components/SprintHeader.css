@@ -1,0 +1,204 @@
+/* SPRINT-18: the board's sprint picker and header. No inline styles (CSP); fits 375px. */
+.sprint-header {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  margin-bottom: var(--space-3);
+  min-width: 0;
+}
+
+.sprint-header__picker {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  max-width: 24rem;
+  font-size: var(--font-size-sm);
+  min-width: 0;
+}
+
+.sprint-header__picker select {
+  min-height: 2.75rem;
+  width: 100%;
+  min-width: 0;
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-raised);
+  color: var(--color-text);
+  font: inherit;
+  /* 16px on phones: smaller text makes iOS zoom the page on focus. */
+  font-size: max(16px, var(--font-size-sm));
+}
+
+.sprint-header__card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-raised);
+  min-width: 0;
+}
+
+.sprint-header__top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.sprint-header__title {
+  font-size: var(--font-size-md);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.sprint-header__state {
+  padding: 2px var(--space-3);
+  border-radius: var(--radius-pill);
+  background: var(--color-bg-sunken);
+  color: var(--color-text-muted);
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+}
+
+.sprint-header__state[data-state="active"],
+.sprint-header__state[data-state="closing"] {
+  background: var(--color-status-in_progress-bg);
+  color: var(--color-status-in_progress);
+}
+
+.sprint-header__state[data-state="cancelled"] {
+  background: var(--color-status-blocked-bg);
+  color: var(--color-status-blocked);
+  text-decoration: line-through;
+}
+
+.sprint-header__state[data-state="closed"] {
+  background: var(--color-status-done-bg);
+  color: var(--color-status-done);
+}
+
+.sprint-header__meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-3);
+  font-size: var(--font-size-sm);
+  color: var(--color-text-muted);
+}
+
+.sprint-header__goal {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.sprint-header__muted {
+  font-size: var(--font-size-sm);
+  color: var(--color-text-muted);
+}
+
+.sprint-header__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.sprint-header__confirm {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-sunken);
+}
+
+.sprint-header__question {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.sprint-header__button,
+.sprint-header__link {
+  min-height: 2.75rem;
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-raised);
+  color: var(--color-text);
+  font: inherit;
+  font-size: var(--font-size-sm);
+  cursor: pointer;
+}
+
+.sprint-header__link {
+  align-self: flex-start;
+}
+
+.sprint-header__button--primary {
+  border-color: var(--color-accent);
+  background: var(--color-accent);
+  color: var(--color-text-inverse);
+  font-weight: 600;
+}
+
+.sprint-header__button[aria-disabled="true"] {
+  cursor: progress;
+  opacity: 0.7;
+}
+
+@media (hover: hover) {
+  .sprint-header__button:hover,
+  .sprint-header__link:hover {
+    border-color: var(--color-accent);
+  }
+
+  .sprint-header__button--primary:hover {
+    border-color: var(--color-accent-strong);
+    background: var(--color-accent-strong);
+  }
+
+  /* "Starting…" must not look clickable. */
+  .sprint-header__button--primary[aria-disabled="true"]:hover {
+    border-color: var(--color-accent);
+    background: var(--color-accent);
+  }
+}
+
+.sprint-header__picker select:focus-visible,
+.sprint-header__button:focus-visible,
+.sprint-header__link:focus-visible,
+.sprint-header__confirm:focus-visible,
+.sprint-header__title:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
+.sprint-header__error {
+  color: var(--color-status-blocked);
+  font-weight: 600;
+}
+
+/* The live regions stay in the accessibility tree (never display:none); empty, they take no space. */
+.sprint-header__live {
+  display: contents;
+}
+
+.sprint-header__live > :empty {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.sprint-header__live > p {
+  font-size: var(--font-size-sm);
+  overflow-wrap: anywhere;
+}

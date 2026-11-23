@@ -360,6 +360,17 @@ describe("sameBoard (BOARDUI-9)", () => {
     expect(sameBoard(ready("a", null), "b", null)).toBe(false);
     expect(sameBoard({ status: "loading" }, "a", null)).toBe(false);
   });
+  it("merges only into the same ?sprint= too (SPRINT-18)", () => {
+    const withSprint = (slug: string, client: string | null, sprint: string | null) => ({ status: "ready", project: { slug }, client, sprint });
+    expect(sameBoard(withSprint("a", null, "S1"), "a", null, "S1")).toBe(true);
+    expect(sameBoard(withSprint("a", null, "S1"), "a", null, "S2")).toBe(false);
+    expect(sameBoard(withSprint("a", null, "S1"), "a", null, null)).toBe(false);
+    expect(sameBoard(withSprint("a", null, null), "a", null, "S1")).toBe(false);
+    expect(sameBoard(withSprint("a", "c1", "S1"), "a", "c2", "S1")).toBe(false);
+    // A state without a sprint field is the "All tasks" board.
+    expect(sameBoard(ready("a", null), "a", null, null)).toBe(true);
+    expect(sameBoard(ready("a", null), "a", null, "S1")).toBe(false);
+  });
 });
 
 describe("BoardsProjectList", () => {

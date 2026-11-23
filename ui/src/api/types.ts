@@ -178,6 +178,8 @@ export interface TaskListParams {
   q?: string;
   /** CLIENT-5: only tasks whose EFFECTIVE client is this `public_id` (lower-case uuid). Read permission is enough. */
   client?: string;
+  /** SPRINT-8: a sprint key (or `backlog`), `none` or `active`. An unknown sprint is 404 `Sprint not found.` */
+  sprint?: string;
   limit?: number;
   offset?: number;
 }
