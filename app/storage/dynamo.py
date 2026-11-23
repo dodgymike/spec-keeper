@@ -9529,7 +9529,11 @@ class DynamoBackend:
         epic_writes = self._import_epic_updates(  # CLIENT-4
             slug, epic_writes, set(existing_epics),
             ("title", "description", "section", "position"))
-        self._import_put_new([*epic_writes, *task_writes])
+        # Order matters (security P2 on dcbb99b): new epics, THEN their client
+        # overrides, THEN the new tasks, so a new task is never visible, even
+        # briefly, to the client its epic had before this import (Postgres
+        # writes all of it in one transaction).
+        self._import_put_new(epic_writes)
         for ekey, want in epic_clients.items():  # CLIENT-6: after the epic exists
             if want == epic_read.get(ekey):
                 # Set and set back within the document: no change, so no write
@@ -9539,6 +9543,7 @@ class DynamoBackend:
                 failed.append({"task_key_or_line": f"epic {ekey}",
                                "error": CL.CLIENT_NOT_FOUND})
                 failed_other += 1
+        self._import_put_new(task_writes)
         for item, label, build in client_creates:
             try:
                 # Conditional (reliability P2): never overwrite a task created
