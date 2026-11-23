@@ -13739,3 +13739,49 @@ box. Ambient default credentials were checked against `$AWS_ACCOUNT_ID` in `.env
   `3cd1ac9b-ed96-46cd-ab33-bed2c598c3ae` (P3, t22/u23 migration skip-shape and downgrade);
   `c964572a-09a3-449b-8f2f-4655093febb2` (P3, claim cost alarm). SPRINT-15 `346e4615` now owns carrying the setting
   through export/import/copy (note posted).
+
+## 2026-11-23 — feature-runner (SPRINT migration-path lane): SPRINT-12 project sprint policy and `sprint_missing` (task 92f5075f-1b2a-414b-8d48-9738927ad08d)
+
+- **Branch** `agent/sprint-12-policy-92f5075f`, worktree `/mnt/sdb4/claude-tmp/worktrees/sprint-12`, stacked on SPRINT-11.
+  Commits: `ff0177c` (feature, on SPRINT-11 `8d774c8`), `cb14e09` (gate fixes), merges `5ab9c79` (SPRINT-11 final
+  `4112a7d`) and the merge of SPRINT-11 tip `a18545b` (its close-out + `main` @ `83fac0b`, infra/AGENT_LOG only).
+  Merged, never rebased. Code only: nothing merged to `main`, nothing deployed, no project policy switched.
+- **Reserved:** namespace `migration`, value **23** -> `u23sprintpolicy` (chains on `t22claimsprint`).
+- **Surface.** Project `sprint_policy` (`off`/`advisory`; `enforced` 422 until SPRINT-13/14; `null` = server default),
+  `sprint_enforce_after` (date), read-only `effective_sprint_policy`; PATCH of only those fields: project admin or
+  manager (`helpers.caller_is_project_admin_or_manager`), anything else admin. Env `SPRINT_POLICY_DEFAULT` (`off` |
+  `advisory`, else boot refuses). Advisory `sprint_missing` (field `sprint`, phase `advisory`, `enforce_after`) on
+  `POST/PATCH /tasks` and `POST/PATCH /epics` when the item ends open and in no open sprint; lifecycle routes, terminal
+  tasks and imports exempt. `app/sprint_policy.py` (pure `missing_sprint` + `strict=` resolvers, the SPRINT-14 seam);
+  storage `epic_open_state` on both adapters; `app/advisories.EMITTERS` registry (unregistered code dropped, wrong
+  route logged, OpenAPI guard test); `EpicOut.advisories`. Log key settled: `{"sprint_advisory": ...}` with the generic
+  line suppressed. Migration: nullable `sprint_policy` text + CHECK, nullable `sprint_enforce_after` date.
+- **Implementer / test-engineer / documentation roles done by this feature-runner** (every gate ran as its own agent).
+- **Gates, round 1 on `ff0177c`:** security APPROVE; data-reviewer APPROVE; reliability-reviewer APPROVE;
+  reviewer **CHANGES-REQUESTED** (P1: the import-placement deferral named SPRINT-13 and the task text still promised
+  it); architecture-reviewer **CHANGES-REQUESTED** (P1-1: `epic_is_open` made up to five whole-partition reads on
+  DynamoDB). All findings addressed in `cb14e09`; the task text was amended and notes posted on SPRINT-13/14/15/21.
+- **Gates, round 2 (re-verification of `cb14e09`): all five APPROVE `cb14e09`** — reviewer (P1 verified on the server
+  read-only), architecture-reviewer (all six findings resolved), security, data-reviewer (78 passed incl. its own
+  move/child/null-epic probe), reliability-reviewer (measured an all-done epic PATCH: 6 Query + 14 GetItem -> 1 Query
+  + 4 GetItem).
+- **Tests.** `tests/test_sprint_policy.py` (new), `tests/test_advisories.py` (guard tests; old hook tests register
+  their made-up codes). Combined SPRINT-11+12 slice on the merge: 204 passed, 1 skipped. **Full suite on `5ab9c79`**
+  (own Postgres :55941, own DynamoDB Local `-inMemory -sharedDb` :8942, `TEST_BACKENDS=postgres,dynamodb`): **7462
+  passed, 419 skipped, 0 failed** (56:11). The later merge of `a18545b` brings only AGENT_LOG and infra files.
+  Migration verified on postgres:16 (upgrade, downgrade to t22claimsprint, upgrade; CHECK validated and refusing).
+- **Consumer surface.** `AGENTS_API.md` -> pre-existing section "Create a task": new paragraph "**`sprint_missing`
+  (SPRINT-12).** When the project's `effective_sprint_policy` is `advisory`, ..."; pre-existing subsection "Advisories
+  on successful writes": the "Codes today" bullet gained "`sprint_missing` on `POST /tasks`, `PATCH /tasks/{id}`, `POST
+  /epics` and `PATCH /epics/{key}` ..."; pre-existing "Projects and epics — no version": "A project PATCH also accepts
+  `sprint_policy` ... and `sprint_enforce_after` ... Those two need project **admin or manager** ...". `README.md`
+  configuration table: new `SPRINT_POLICY_DEFAULT` row beside `LEASE_DEFAULT_TTL`; `.env.example` beside
+  `LEASE_DEFAULT_TTL`.
+- **Decisions** recorded in DECISIONS.md (2026-11-23 SPRINT-12 entry, incl. the SPRINT-14 seam contract).
+- **Deferred / follow-ups filed:** import placement into `backlog` and carrying project sprint settings through
+  export/import/copy -> SPRINT-15 `346e4615` (notes posted; the settings part blocks SPRINT-14);
+  `0c2f2109-0846-44b2-b097-9bb64a5fb5d8` (P2, cap the DynamoDB epic open-work read — **must land before any large
+  project is switched to `advisory`**: unbounded, and post-commit it can push an epic PATCH past the 15 s Lambda
+  timeout); `a0611675-3c0c-473b-b0f2-2d781cbc1634` (P2, O(1) epic open-work fact, blocker of SPRINT-14, prose note on
+  SPRINT-14); `a6f3715b-277c-4a45-8fbc-7f39103464ae` (P3, strong existence read + accurate docs);
+  `a0439494-78cd-45f4-8213-66e7a98ff93e` (P3, snapshot built without app context records `off`).
