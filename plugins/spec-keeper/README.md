@@ -359,7 +359,7 @@ prompt = prepare_prompt(text, deny, store_body=opted_in)
 ### The `speckeeper` CLI (`cli.py`, `api.py`; CCPLUGIN-7)
 
 ```
-speckeeper [--agent SLUG] claim-next [--epic E] [--priority-max P1] [--lease-ttl S]
+speckeeper [--agent SLUG] claim-next [--epic E] [--sprint active|backlog|none|KEY] [--priority-max P1] [--lease-ttl S]
 speckeeper [--agent SLUG] renew <task> [--lease-ttl S]
 speckeeper [--agent SLUG] complete <task> --commit SHA [--tests-file F] [--proof-file F] [--repo R] [--if-match '"vN"']
 speckeeper [--agent SLUG] release <task> [--to todo]
@@ -376,7 +376,10 @@ speckeeper whoami | version
 `reserve` also takes `--idempotency-key`, and `release` takes `--if-match '"vN"'` (re-send a release that got 503 with the SAME `If-Match`, AGENTS_API.md
 → "Optimistic locking"). `claim-next` sends a fresh `Idempotency-Key` and prints it as `idempotency_key`, on
 success and on an error line: after a timeout or a 503, re-send with `--idempotency-key <it>` so a claim that did
-land is returned instead of a second task. The `lock` verbs wrap "Take a resource lease" in AGENTS_API.md: a live
+land is returned instead of a second task. `claim-next --sprint` sends the SPRINT-11 `sprint` filter (a sprint key,
+`backlog`, `active` or `none`; AGENTS_API.md → "Claim exactly one task"); it is omitted when not given, and only a
+server deployed in wave 28 or later accepts it (an older one answers 422). The CLI has no task-create verb yet, so
+set `sprint` on a create with an authenticated client. The `lock` verbs wrap "Take a resource lease" in AGENTS_API.md: a live
 lease held by someone else, or a stale fence, is a 409 (exit 4), and `gate` arrives with CCPLUGIN-17.
 
 - **The agent slug is always sent** on every task mutation, `release` and `block` (a status change) included: an

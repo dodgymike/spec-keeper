@@ -3,7 +3,7 @@
     speckeeper hook <Event>                        (Claude Code hooks; never fails, never prints)
     speckeeper version
     speckeeper whoami
-    speckeeper claim-next [--epic E] [--priority-max P1] [--lease-ttl S]
+    speckeeper claim-next [--epic E] [--sprint active|backlog|none|KEY] [--priority-max P1] [--lease-ttl S]
     speckeeper renew <task> [--lease-ttl S]
     speckeeper complete <task> --commit SHA [--tests-file F] [--proof-file F] [--repo R]
     speckeeper release <task> [--to todo]
@@ -121,6 +121,8 @@ def _parser() -> argparse.ArgumentParser:
     sub.add_parser("version")
     sub.add_parser("whoami")
     c = sub.add_parser("claim-next"); c.add_argument("--epic"); c.add_argument("--priority-max")
+    c.add_argument("--sprint", help="only tasks in this sprint: a sprint key, backlog, active or none "
+                                    "(needs a server with sprints, deployed in wave 28 or later)")
     c.add_argument("--lease-ttl", type=int)
     c.add_argument("--idempotency-key", help="re-send a claim that timed out or got 503 with the key it printed")
     r = sub.add_parser("renew"); r.add_argument("task"); r.add_argument("--lease-ttl", type=int)
@@ -248,7 +250,8 @@ def run(argv: list[str]) -> int:
             if not _IDEM.fullmatch(key):
                 raise _Usage("speckeeper: --idempotency-key must be 8-128 letters, digits, - or _")
             try:
-                t = c.claim_next(agent, args.epic, args.priority_max, args.lease_ttl, idempotency_key=key)
+                t = c.claim_next(agent, args.epic, args.priority_max, args.lease_ttl, idempotency_key=key,
+                                 sprint=args.sprint)
             except api.ApiError as e:
                 e.idempotency_key = key  # printed with the error: re-send with it after a timeout or a 503
                 raise

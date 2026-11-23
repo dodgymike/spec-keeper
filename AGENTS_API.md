@@ -1449,9 +1449,16 @@ curl -s -H 'Content-Type: application/json' \
     "component":"BE",             // FE/BE/ML/AWS/... free text
     "proof_cmd":"pytest -k preview_cache",
     "tags":["needs-approval"],
-    "client_id":"<uuid>"          // optional override; any value needs billing (see "Clients")
+    "client_id":"<uuid>",         // optional override; any value needs billing (see "Clients")
+    "sprint":"S12"                // the active sprint's key, or "backlog" (SPRINT-5)
   }'
 ```
+
+**Always send `sprint`** (the active sprint's key from `GET .../sprints?state=active`, or `"backlog"`)
+and read `advisories` in the response: `sprint_missing` means the task went in without one; a 422 with
+`code: "sprint_required"` means the project enforces it, so add the sprint and retry once (both below).
+The deployed server accepts `sprint` only after the sprint deploy, **wave 28**; an older server rejects
+the unknown field with a 422, so check the deployed state before sending it.
 
 The response carries `client_id` (the task's own override, `null` = inherit) and
 `effective_client_id` (task ?? epic ?? project). Any non-null `client_id` needs billing on the

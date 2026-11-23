@@ -1319,3 +1319,47 @@ def test_nonce_rx_is_a_whole_lowercase_32_hex_line(text, found):
 
 def test_response_cap_holds_the_largest_lambda_response():
     assert api.MAX_RESPONSE_BYTES >= 6 * 1024 * 1024  # the API Gateway/Lambda response cap is 6 MB
+
+
+# ------------------------------------------------------------------------------------- SPRINT-16: --sprint
+def test_claim_next_sprint_is_sent_only_when_given():
+    f = Fake()
+    client(f).claim_next("ag", sprint="active")
+    assert f.last[3] == {"agent": "ag", "sprint": "active"}
+    client(f).claim_next("ag")  # an older server 422s on unknown fields: the key must be ABSENT, not null
+    assert f.last[3] == {"agent": "ag"} and "sprint" not in f.last[3]
+    client(f).claim_next("ag", epic="E", priority_max="P1", lease_ttl=90, sprint="S-1")
+    assert f.last[3] == {"agent": "ag", "epic": "E", "priority_max": "P1", "lease_ttl": 90, "sprint": "S-1"}
+
+
+@pytest.mark.parametrize("value", ["active", "backlog", "none", "SPRINT-16"])
+def test_cli_claim_next_sprint_reaches_the_body(env, value):
+    rc, _, _ = env.go("claim-next", "--sprint", value)
+    assert rc == 0 and env.fake.last[3] == {"agent": "envagent", "sprint": value}
+
+
+def test_cli_claim_next_without_sprint_omits_the_key(env):
+    assert env.go("claim-next")[0] == 0
+    assert "sprint" not in env.fake.last[3]
+
+
+def test_cli_claim_next_sprint_composes_with_epic_and_idempotency_key(env):
+    rc, out, _ = env.go("claim-next", "--epic", "E", "--sprint", "active", "--priority-max", "P2",
+                        "--lease-ttl", "55", "--idempotency-key", "key-12345678")
+    assert rc == 0
+    m, url, hdr, body = env.fake.last
+    assert body == {"agent": "envagent", "epic": "E", "priority_max": "P2", "lease_ttl": 55, "sprint": "active"}
+    assert hdr["idempotency-key"] == "key-12345678" and json.loads(out.splitlines()[0])["idempotency_key"] == "key-12345678"
+
+
+def test_cli_claim_next_sprint_requires_a_value(env):
+    assert env.go("claim-next", "--sprint")[0] == 2
+
+
+def test_usage_text_lists_sprint(capsys):
+    assert "--sprint" in cli.__doc__
+    try:
+        cli.main(["claim-next", "--help"])
+    except SystemExit:
+        pass
+    assert "--sprint" in capsys.readouterr().out
