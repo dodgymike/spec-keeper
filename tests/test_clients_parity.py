@@ -127,21 +127,20 @@ def _names(dtos):
 # 1. CRUD
 # --------------------------------------------------------------------------- #
 def test_create_get_roundtrip(app):
-    c = _new_client(app, name="  Acme Ltd  ", currency="EUR",
-                    portal_settings={"show_hours": True})
+    c = _new_client(app, name="  Acme Ltd  ", currency="EUR")
     assert c.name == "Acme Ltd" and c.currency == "EUR"
-    assert c.portal_settings == {"show_hours": True}
+    assert c.portal_settings is None  # per (client, project) now: never on the client
     assert c.archived_at is None and c.created_at and c.updated_at
     uuid.UUID(c.public_id)
     with app.app_context():
         got = app.storage.get_client(c.public_id)
     assert got.public_id == c.public_id and got.name == "Acme Ltd"
-    assert got.portal_settings == {"show_hours": True}
+    assert got.portal_settings is None
     plain = _new_client(app, name="Plain")
     assert plain.portal_settings is None
 
 
-def test_update_rename_currency_and_portal_settings(app):
+def test_update_rename_and_currency(app):
     c = _new_client(app)
     with app.app_context():
         s = app.storage
@@ -150,13 +149,11 @@ def test_update_rename_currency_and_portal_settings(app):
         assert u.updated_at >= c.updated_at and u.created_at == c.created_at
         u = s.update_client(c.public_id, {"currency": "USD"})
         assert u.currency == "USD" and u.name == "Renamed"
-        u = s.update_client(c.public_id, {"portal_settings": {"show_hours": True,
-                                                              "show_amounts": True}})
-        assert u.portal_settings == {"show_hours": True, "show_amounts": True}
-        u = s.update_client(c.public_id, {"portal_settings": {"show_hours": False}})
-        assert u.portal_settings == {"show_hours": False}
-        u = s.update_client(c.public_id, {"portal_settings": None})
         assert u.portal_settings is None
+        # portal_settings is per (client, project): the client routes refuse it.
+        for ps in ({"show_hours": True}, None, {}):
+            with pytest.raises(ValueError, match="unknown client field"):
+                s.update_client(c.public_id, {"portal_settings": ps})
         assert s.get_client(c.public_id).portal_settings is None
         assert s.get_client(c.public_id).name == "Renamed"
         # An empty patch is valid and changes no field.
@@ -242,7 +239,7 @@ _BAD_PATCH = [
 
 @pytest.mark.parametrize("bad", _BAD_PATCH, ids=range(len(_BAD_PATCH)))
 def test_update_validation_rejects_before_any_write(app, bad):
-    c = _new_client(app, portal_settings={"show_hours": True})
+    c = _new_client(app)
     with app.app_context():
         with pytest.raises(ValueError):
             app.storage.update_client(c.public_id, bad)
@@ -1158,23 +1155,22 @@ def test_postgres_detach_deadlock_maps_to_busy(app, world, monkeypatch, code):
     assert _att_count(app, world.cid) == 1
 
 
-# --- j. portal_settings {} vs None ------------------------------------------ #
-def test_portal_settings_empty_dict_and_none_roundtrip(app):
-    e = _new_client(app, name="Empty", portal_settings={})
-    n = _new_client(app, name="NoneC", portal_settings=None)
-    assert e.portal_settings == {} and n.portal_settings is None
+# --- j. portal_settings is not a client field (task 18b3aaaf) ---------------- #
+@pytest.mark.parametrize("ps", [{}, None, {"show_hours": True}])
+def test_create_and_update_refuse_portal_settings_alike(app, ps):
     with app.app_context():
         s = app.storage
-        assert s.get_client(e.public_id).portal_settings == {}
+        with pytest.raises(ValueError, match="unknown client field"):
+            s.create_client({"name": "X", "currency": "GBP", "portal_settings": ps})
+        assert s.list_clients(include_archived=True) == []
+    n = _new_client(app, name="NoneC")
+    with app.app_context():
+        s = app.storage
+        with pytest.raises(ValueError, match="unknown client field"):
+            s.update_client(n.public_id, {"portal_settings": ps})
         assert s.get_client(n.public_id).portal_settings is None
-        assert s.update_client(n.public_id, {"portal_settings": {}}).portal_settings == {}
-        assert s.get_client(n.public_id).portal_settings == {}
-        assert s.update_client(n.public_id, {"portal_settings": None}).portal_settings is None
-        assert s.get_client(n.public_id).portal_settings is None
-        assert s.update_client(e.public_id, {"portal_settings": None}).portal_settings is None
-        assert s.update_client(e.public_id, {"portal_settings": {}}).portal_settings == {}
-        by = {c.public_id: c for c in s.list_clients()}
-        assert by[e.public_id].portal_settings == {}
+        assert s.archive_client(n.public_id).portal_settings is None
+        assert all(c.portal_settings is None for c in s.list_clients())
 
 
 # --- k. detaching_at / created_at ------------------------------------------- #

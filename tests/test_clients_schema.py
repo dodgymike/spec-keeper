@@ -320,6 +320,19 @@ def test_postgres_currency_check_and_attachment_keys(app):
         pid, kid = _project(db, "c1"), _client(db)
         _attach(db, pid, kid)
         db.session.commit()
+        # Task 18b3aaaf: the per-pair settings obey the same object-or-NULL CHECK.
+        for ok in ("{}", '{"show_hours": true}'):
+            db.session.execute(sa.text(
+                "UPDATE project_clients SET portal_settings = CAST(:v AS JSONB) "
+                "WHERE project_id = :p AND client_id = :c"), {"v": ok, "p": pid, "c": kid})
+        db.session.commit()
+        for bad in ("[]", '"x"', "true", "null"):
+            with pytest.raises(sa.exc.IntegrityError):
+                db.session.execute(sa.text(
+                    "UPDATE project_clients SET portal_settings = CAST(:v AS JSONB) "
+                    "WHERE project_id = :p AND client_id = :c"),
+                    {"v": bad, "p": pid, "c": kid})
+            db.session.rollback()
         with pytest.raises(sa.exc.IntegrityError):      # PK(project_id, client_id)
             _attach(db, pid, kid)
         db.session.rollback()

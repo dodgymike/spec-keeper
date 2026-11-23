@@ -391,6 +391,8 @@ class ClientPortalSettingsOut(BillingGatedSchema):
 class ProjectClientOut(ClientOut, BillingGatedSchema):
     portal_settings = money_field(fields.Nested(ClientPortalSettingsOut, dump_only=True, metadata={
         "description": (
+            "THIS project's settings for the client (per client and project; a newly "
+            "attached project starts with both false). "
             "Present ONLY when the caller holds billing on THIS project (role manager, or "
             "billing: true). Absent, not null, for everyone else, including global admins "
             "(decision H1). Test each flag for exactly true."
@@ -3463,7 +3465,8 @@ class PortalRelationOut(ClientRelationOut):
 # --------------------------------------------------------------------------- #
 # PORTAL-3: the client billing summary (H3) and the manager opt-in setter.
 # Every money/time field below is a CLIENT field shown only when a manager opted
-# that client in (``clients.portal_settings``): a client never holds billing, so
+# that client in ON THAT PROJECT (the attachment's ``portal_settings``, task
+# 18b3aaaf): a client never holds billing, so
 # these are NOT ``money_field``s (which strip for non-billing callers); they are
 # on the tripwire allow-list in tests/test_money_isolation.py with this reason.
 # --------------------------------------------------------------------------- #
@@ -3548,8 +3551,8 @@ class PortalBillingOut(Schema):
 
 
 class ClientPortalSettingsIn(Schema):
-    """The manager opt-in (H3). Both default false; ``show_amounts`` needs
-    ``show_hours``."""
+    """The manager opt-in (H3), for ONE (client, project) pair. Both default
+    false; ``show_amounts`` needs ``show_hours``."""
     # Strict booleans (security P3): JSON true/false only, never "yes"/"1".
     show_hours = fields.Bool(required=True, truthy={True}, falsy={False})
     show_amounts = fields.Bool(load_default=False, truthy={True}, falsy={False})

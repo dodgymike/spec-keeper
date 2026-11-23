@@ -5838,3 +5838,27 @@ less, measured. A deny is exit 2 with a stderr reason; every other path exits 0 
   pattern stays forbidden, because it is forgeable by an object at the end of a text line.
 - **Rejected.** One alternation regex per metric would fill all 5 slots and block every later alarm on the group.
   App-emitted EMF needs an app change and has its own raw-stdout surface.
+## 2026-11-23 — The portal opt-in is per (client, project); its setter needs billing on that project only (task 18b3aaaf-6f5c-41a4-9b2a-10c19112c703)
+
+Human decision 2026-11-22 (recorded on the task): `show_hours` and `show_amounts` apply per (client, project) pair. A
+newly attached project starts hidden until a manager or billing holder on THAT project opts in, audited on that
+project. Existing settings migrate so nothing visible changes.
+
+- **Storage.** The settings live on the attachment: Postgres `project_clients.portal_settings` (NULL = hidden,
+  CHECK object), DynamoDB a `portal_settings` map plus a `portal_seq` counter on the `PCLIENT#` item. The
+  client-level value is no longer read or written (`clients.portal_settings` is kept only for the rollback image).
+  `create_client`/`update_client` refuse the field; a global client read returns it as `None`.
+- **Migration.** `v24portalpp` (number 24 reserved via `POST /reservations`) copies each client's value onto every
+  attachment; DynamoDB needs no backfill: an attachment item without the attribute inherits the client item's
+  frozen legacy value, and every attach writes the attribute explicitly. A backfill that retires that read-path
+  dependency is a follow-up.
+- **Setter authz changed, deliberately departing from the brief.** The orchestrator's brief said the setter's
+  404/409/422 semantics stay as they are. The old setter ALSO required billing on every other project the client is
+  attached to, and fenced a concurrent attach elsewhere with a retryable 409, because "the setting is the client's,
+  so it shows on all its portals". Under per-pair settings that reason is gone, and keeping the check would stop a
+  billing holder on project A opting in on A whenever the client is also on B, which contradicts the human decision.
+  So the setter now needs billing (write) on THIS project only. The response kinds are unchanged (404 missing
+  project / `Client not found.`, 409 retryable, 422 validation), but the "attached to a project where you lack
+  billing" 404 can no longer occur, and the 409 now means DynamoDB contention on the attachment (Postgres blocks on
+  FOR UPDATE and never returns it). reviewer and architecture-reviewer both agreed the decision overrides the brief.
+- **Currency is unchanged:** changing a client's currency still needs billing on every attached project.

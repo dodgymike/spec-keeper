@@ -13878,3 +13878,74 @@ Nothing applied.
     - (P3) Delete the plan files that contain the account id.
     - (P3) Cross-reference the Text log format from `lambda.tf`.
 - The P2/P3 items are filed as one follow-up task (see the notes on 242074e3).
+## 2026-11-23 — feature-runner: the portal opt-in becomes per (client, project) (task 18b3aaaf)
+
+- **Task:** `18b3aaaf-6f5c-41a4-9b2a-10c19112c703` (P2, PORTAL). spec-keeper moved it blocked → todo (v3) →
+  in_progress, owner feature-runner (v4); nothing refused. Human decision 2026-11-22 (on the task): the
+  `show_hours`/`show_amounts` opt-in applies per (client, project) pair; a newly attached project starts hidden until
+  a manager or billing holder on THAT project opts in, audited on that project; existing settings migrate unchanged.
+  Branch `agent/18b3aaaf-portal-per-project`, worktree `/mnt/sdb4/claude-tmp/worktrees/portal-pp`, base
+  `main@b3082f4`, fast-forwarded to `main@dd2ae54` before commit (main had gained only infra/ and log commits; no
+  overlap with this change, no test references them). Code only: not merged, not deployed.
+- **Reserved:** namespace `migration`, value **24** (`POST /reservations` by spec-keeper) → revision `v24portalpp`,
+  `down_revision = "s18clientaudit"` (main's single head). **Re-chain warning:** the unmerged sprint stacks add
+  `q19`, `r20`, `t22`, `u23` on top of `s18` too, so whichever lands second must re-chain its first revision onto
+  the other's head (`tests/test_migrations_single_head.py` fails until it does).
+- **What changed (both adapters):**
+  - Postgres `project_clients.portal_settings` JSONB (NULL = hidden) + `ck_project_clients_portal_settings_object`;
+    DynamoDB a `portal_settings` map + `portal_seq` counter on the `PCLIENT#` item. The client-level value is no
+    longer read or written (`clients.portal_settings` kept for the rollback image); `create_client`/`update_client`
+    refuse it; global client reads return `portal_settings=None`.
+  - `v24portalpp` copies each client's value onto every attachment (re-run with the column present: narrows, fail
+    closed). DynamoDB has no backfill: an item without the attribute inherits the client item's frozen legacy value;
+    every attach writes `{}` explicitly; the setter never REMOVEs it.
+  - `PUT /projects/{slug}/clients/{client_id}/portal-settings` writes only that project's attachment (Postgres FOR
+    UPDATE on the row; DynamoDB one TransactWriteItems pinned on `portal_seq`, `created_at`, `project_public_id`,
+    audit Put last). New storage method `client_portal_settings(slug, client_id)` (on `CLIENT_SAFE_STORAGE`, own
+    client + verified slug only), used by the portal billing cheap path; `client_billing.build` reads the per-project
+    row; `list_project_clients` rows carry that project's settings.
+  - **Deliberate departure from the brief** (recorded in `DECISIONS.md`): the brief said the setter's 404/409/422
+    semantics stay as they are. The setter no longer needs billing on every OTHER attached project (that check
+    existed only because the setting was client-wide), so the "attached to a project where you lack billing" 404 is
+    gone and 409 now means DynamoDB contention only. reviewer and architecture-reviewer agreed the decision wins.
+- **Tests:** new `tests/test_portal_settings_migration.py`; per-project isolation, new-attach-hidden,
+  re-attach-keeps, detach-resets, audit-on-the-right-project, DynamoDB legacy inheritance, the scope guard, and two
+  stale-read race tests (`test_an_attach_clearing_a_mark_never_reverts_a_settings_write`,
+  `test_a_setter_racing_a_detach_and_reattach_never_lands_on_the_new_attachment`; both mutation-checked).
+  - Full suite, both backends (`TEST_BACKENDS=postgres,dynamodb`, own Postgres database, own DynamoDB Local
+    `-inMemory -sharedDb`, 3 h cap): **7181 passed, 404 skipped** in 56:24. That run began on the round-2 state
+    (app code identical to the final one); the two files changed after it started were re-run on the final state on
+    both backends: `tests/test_client_billing_storage.py tests/test_portal_settings_migration.py` → **70 passed,
+    15 skipped** (skips are single-backend tests).
+- **Gates** (spawned concurrently each round; final verdicts all on the uncommitted diff sha256
+  `3e55f93465ff72bf6a45b90b27b112b3d2887d9ce4d787242a5e6b1051a7a96d`; the commit is that diff plus this entry):
+  - **reviewer:** CHANGES-REQUESTED on `93cb890d` (P1 DynamoDB attach mark-clear lost update; P2 rollback note;
+    DECISIONS entry) → APPROVED `b4f348dd` → **APPROVED `3e55f934`**.
+  - **security:** APPROVED `93cb890d` (P2 rollback note) → APPROVED `b4f348dd` → **APPROVED `3e55f934`**.
+  - **data-reviewer:** CHANGES-REQUESTED `93cb890d` (P1: attach clearing a `detaching` mark re-Put stale settings
+    over an audited write; Postgres immune) → APPROVED `b4f348dd` with a test-only P2 (no `portal_seq`-present
+    case) → **APPROVED `3e55f934`**.
+  - **reliability-reviewer:** CHANGES-REQUESTED `93cb890d` (DynamoDB rollback can fail open; F3 ABA) →
+    CHANGES-REQUESTED `b4f348dd` (roll-forward selector missed an old-image mark-clear) → **APPROVED `3e55f934`**.
+  - **architecture-reviewer:** APPROVED `93cb890d` → APPROVED `b4f348dd` (P2: test the `created_at` pin) →
+    **APPROVED `3e55f934`**.
+- **Consumer surface:** `AGENTS_API.md`, section "Clients and project attachments":
+  - existing bullet "**`portal_settings`**": added "The value is that project's own: the setting is per (client,
+    project) pair and lives on the attachment, not on the client, so the same client can show hours on one project
+    and nothing on another (decision 2026-11-22)."
+  - existing bullet "**Opting a client in (PORTAL-3, H3).**": rewritten to "It writes ONLY this project's setting
+    and needs **billing (write) on this project** ... Billing on the client's other projects is not needed (unlike a
+    currency change)", plus "A newly attached project starts hidden (both false) until a manager or billing holder
+    on that project opts in. Re-attaching an already-attached client changes nothing; detach then attach starts
+    hidden again.", the `v24portalpp` inheritance note, "audited on this project", and the new 409 meaning.
+  - the client portal route table row `GET /portal/projects/{slug}/billing`: "Not shared (a manager has not opted
+    your client in on THIS project; the setting is per project):".
+- **Follow-ups for spec-keeper to file** (gate findings, none blocking): DynamoDB backfill of `portal_settings` onto
+  legacy `PCLIENT#` items, then drop the inheritance branch and the legacy column/attribute (migration number via
+  `/reservations`); a tripwire test that no client-item write touches `portal_settings`; `ProjectClientDTO` split;
+  a `PortalReads.portal_settings()` facade method (take it off `CLIENT_SAFE_STORAGE`); one read instead of two in
+  `client_billing.build`; an alembic round-trip test of both `upgrade()` branches and `downgrade()`; script the
+  DynamoDB fail-closed roll-forward step and put it in a deploy/rollback runbook; legacy same-value write leaves the
+  item inheriting (reliability F2); test the audit-index CCF → 503 branch (F4); a metric filter on "client audit Put
+  refused"; note in `scripts/README-copy-backend.md` that clients/attachments (and so per-pair settings) are not
+  copied; `CLIENT_DETACH_BUSY` names the wrong cause when attach exhausts retries on settings writes.

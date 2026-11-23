@@ -1353,13 +1353,16 @@ class DynamoBackend:
     #               and the string set attached_slugs, both written only by
     #               attach_client, never shrunk: the currency fence, 8f18886d)
     #   attachment  PK=P#<slug>     SK=PCLIENT#<id>  (project_public_id, optional
-    #               ``detaching`` token, + GSI5PK=CLIENT#<id>#PROJECTS)
+    #               ``detaching`` token, + GSI5PK=CLIENT#<id>#PROJECTS; task
+    #               18b3aaaf: ``portal_settings`` map, the pair's H3 opt-in, and
+    #               ``portal_seq``, bumped by every settings write)
     @staticmethod
-    def _client_dto(it) -> ClientDTO:
-        ps = it.get("portal_settings")
+    def _client_dto(it, portal_settings=None) -> ClientDTO:
+        """``portal_settings`` is the ATTACHMENT's (task 18b3aaaf), passed by a
+        read made through a project; a global read leaves it ``None``."""
         return ClientDTO(
             public_id=it["public_id"], name=it["name"], currency=it["currency"],
-            portal_settings=dict(ps) if ps is not None else None,
+            portal_settings=CL.portal_settings_out(portal_settings),
             archived_at=_dt(it.get("archived_at")),
             created_at=_dt(it["created_at"]), updated_at=_dt(it["updated_at"]),
         )
@@ -1390,7 +1393,6 @@ class DynamoBackend:
         item = {
             "PK": K.client_pk(cid), "SK": K.client_sk(), "type": "client",
             "public_id": cid, "name": clean["name"], "currency": clean["currency"],
-            "portal_settings": clean.get("portal_settings"),
             "created_at": now, "updated_at": now,
             "GSI5PK": K.gsi5_clients_pk(), "GSI5SK": K.gsi5_client_sk(cid),
         }
@@ -1527,20 +1529,50 @@ class DynamoBackend:
                 raise self._client_unavailable(exc) from None
         raise Conflict(CL.CLIENT_ATTACH_CHANGED)
 
+    @staticmethod
+    def _pclient_settings(att, client_item):
+        """The stored settings of an attachment (task 18b3aaaf). An item without
+        the attribute predates the change and inherits the client item's legacy
+        ``portal_settings``, which nothing writes any more (so it is the value at
+        migration time; Postgres copied the same value in ``v24portalpp``)."""
+        if CL.PCLIENT_SETTINGS_ATTR in att:
+            return att[CL.PCLIENT_SETTINGS_ATTR]
+        return (client_item or {}).get("portal_settings")
+
+    def client_portal_settings(self, slug: str, client_id: str) -> dict | None:
+        """Task 18b3aaaf; contract on ``StorageBackend``. Consistent reads."""
+        try:
+            meta = self._get(K.pk(slug), K.project_sk(), consistent=True)
+            if meta is None:
+                raise NotFound(f"Project '{slug}' not found.")
+            cid = CL.parse_client_id(client_id)  # after the project lookup
+            att = self._attachment(slug, cid, meta["public_id"])
+            if att is None:
+                raise NotFound(CL.CLIENT_NOT_FOUND)
+            it = None
+            if CL.PCLIENT_SETTINGS_ATTR not in att:  # legacy: inherit
+                it = self._get(K.client_pk(cid), K.client_sk(), consistent=True)
+                if it is None:
+                    raise NotFound(CL.CLIENT_NOT_FOUND)
+        except (ClientError, BotoCoreError) as exc:
+            raise self._client_unavailable(exc) from None
+        return CL.portal_settings_out(self._pclient_settings(att, it))
+
     def set_client_portal_settings(self, slug: str, client_id: str, settings, *,
-                                   actor_sub: str,
-                                   attached_within: frozenset | None = None
-                                   ) -> ClientDTO:
-        """PORTAL-3, the H3 opt-in setter; contract on ``StorageBackend``. ONE
-        ``TransactWriteItems``: the client item's Update (fenced on
-        ``attach_seq`` as ``_update_client_fenced``, and pinned to the
-        ``updated_at`` this pass read so ``before`` is exactly what it
-        replaced), a ConditionCheck on the project META and a PLAIN one on the
-        attachment (present and this project's; deliberately NOT the
-        ``detaching`` clause of ``_override_checks``: this write creates no
-        reference a detach could orphan, and Postgres commits it too), and the
-        ``client`` audit Put LAST. A write that changes nothing (same
-        normalised settings) sends nothing."""
+                                   actor_sub: str) -> ClientDTO:
+        """PORTAL-3, the H3 opt-in setter, per (client, project) pair (task
+        18b3aaaf); contract on ``StorageBackend``. ONE ``TransactWriteItems``:
+        the ATTACHMENT's Update (present, this project's, and pinned on the
+        ``portal_seq`` this pass read so ``before`` is exactly what it
+        replaced; deliberately NOT the ``detaching`` clause of
+        ``_override_checks``: this write creates no reference a detach could
+        orphan, and Postgres commits it too), a ConditionCheck on the project
+        META, for an attachment still inheriting the legacy value a
+        ConditionCheck pinning the client item's ``updated_at`` (``before`` came
+        from it), and the ``client`` audit Put LAST. The client item is never
+        written. A write that changes nothing (same normalised settings) sends
+        nothing. Settings are always SET, never REMOVEd (``{}`` = hidden): an
+        absent attribute would inherit the legacy value."""
         clean = CBL.validate_settings(settings)
         AU.require_actor(actor_sub)
         last_ccf = True  # did the last cancellation carry a failed condition?
@@ -1553,61 +1585,65 @@ class DynamoBackend:
                     raise NotFound(f"Project '{slug}' not found.")
                 cid = CL.parse_client_id(client_id)  # after the project lookup
                 pid = meta["public_id"]
-                if self._attachment(slug, cid, pid) is None:
+                att = self._attachment(slug, cid, pid)
+                if att is None:
                     raise NotFound(CL.CLIENT_NOT_FOUND)
-                # attach_seq FIRST, then the attachments (the 8f18886d order).
                 it = self._get(K.client_pk(cid), K.client_sk(), consistent=True)
                 if it is None:
                     raise NotFound(CL.CLIENT_NOT_FOUND)
-                if attached_within is not None and not (
-                        self._client_attached_projects(cid, it) <= attached_within):
-                    raise Conflict(CL.CLIENT_SETTINGS_CHANGED)
             except (ClientError, BotoCoreError) as exc:
                 raise self._client_unavailable(exc) from None
-            before = CBL.settings_snapshot(it.get("portal_settings"))
+            legacy = CL.PCLIENT_SETTINGS_ATTR not in att
+            stored = self._pclient_settings(att, it)
+            before = CBL.settings_snapshot(stored)
             after = CBL.settings_snapshot(clean)
             if before == after:
-                return self._client_dto(it)
-            now = AU.now()  # ONE clock read: client updated_at == audit at
-            now_iso = now.isoformat()
+                return self._client_dto(it, stored)
+            now = AU.now()  # ONE clock read
             entry = AU.new_entry(actor_sub=actor_sub, entity_type="client",
                                  entity_id=cid, action="update", before=before,
                                  after=after, at=now)
-            names = {"#ps": "portal_settings", "#upd": "updated_at",
-                     "#seq": "attach_seq"}
-            values = {":upd": _ser.serialize(now_iso),
-                      ":oldupd": _ser.serialize(it["updated_at"])}
-            if clean is None:
-                expr = "SET #upd = :upd REMOVE #ps"
+            names = {"#ps": CL.PCLIENT_SETTINGS_ATTR, "#seq": "portal_seq",
+                     "#ppid": "project_public_id"}
+            values = {":ps": _ser.serialize(_ddbify(clean) if clean else {}),
+                      ":one": _ser.serialize(1), ":ppid": _ser.serialize(pid)}
+            # Pin ``created_at`` too (reliability F3): a detach + re-attach in
+            # between makes a new item that must start hidden, not take this write.
+            names["#cat"] = "created_at"
+            cond = "attribute_exists(PK) AND #ppid = :ppid"
+            if "created_at" in att:
+                cond += " AND #cat = :cat"
+                values[":cat"] = _ser.serialize(att["created_at"])
             else:
-                expr = "SET #upd = :upd, #ps = :ps"
-                values[":ps"] = _ser.serialize(_ddbify(clean))
-            cond = "attribute_exists(PK) AND #upd = :oldupd"
-            if "attach_seq" in it:
+                cond += " AND attribute_not_exists(#cat)"
+            if "portal_seq" in att:
                 cond += " AND #seq = :seq"
-                values[":seq"] = _ser.serialize(it["attach_seq"])
+                values[":seq"] = _ser.serialize(att["portal_seq"])
             else:
                 cond += " AND attribute_not_exists(#seq)"
+            if legacy:
+                cond += " AND attribute_not_exists(#ps)"
             actions = [
                 {"Update": {
                     "TableName": self.table_name,
-                    "Key": {"PK": _ser.serialize(K.client_pk(cid)),
-                            "SK": _ser.serialize(K.client_sk())},
-                    "UpdateExpression": expr, "ConditionExpression": cond,
+                    "Key": {"PK": _ser.serialize(K.pk(slug)),
+                            "SK": _ser.serialize(K.project_client_sk(cid))},
+                    "UpdateExpression": "SET #ps = :ps ADD #seq :one",
+                    "ConditionExpression": cond,
                     "ExpressionAttributeNames": names,
                     "ExpressionAttributeValues": values}},
                 self._override_checks(slug, cid, pid)[0],  # META is this project
-                {"ConditionCheck": {  # attached to it (no ``detaching`` clause)
-                    "TableName": self.table_name,
-                    "Key": {"PK": _ser.serialize(K.pk(slug)),
-                            "SK": _ser.serialize(K.project_client_sk(cid))},
-                    "ConditionExpression":
-                        "attribute_exists(PK) AND #ppid = :ppid",
-                    "ExpressionAttributeNames": {"#ppid": "project_public_id"},
-                    "ExpressionAttributeValues": {
-                        ":ppid": _ser.serialize(pid)}}},
-                self._audit_put(entry, slug=slug, project_public_id=pid),  # LAST
             ]
+            if legacy:  # ``before`` came from the client item: pin it
+                actions.append({"ConditionCheck": {
+                    "TableName": self.table_name,
+                    "Key": {"PK": _ser.serialize(K.client_pk(cid)),
+                            "SK": _ser.serialize(K.client_sk())},
+                    "ConditionExpression": "attribute_exists(PK) AND #upd = :oldupd",
+                    "ExpressionAttributeNames": {"#upd": "updated_at"},
+                    "ExpressionAttributeValues": {
+                        ":oldupd": _ser.serialize(it["updated_at"])}}})
+            actions.append(self._audit_put(entry, slug=slug, project_public_id=pid))  # LAST
             try:
                 self._transact_raw(actions)
             except Conflict as exc:
@@ -1621,14 +1657,12 @@ class DynamoBackend:
                     raise BackendUnavailable(
                         "Portal settings were not saved (audit entry refused); "
                         "retry.") from None
-                # Re-read and re-validate: a gone client/attachment (cancelled at
-                # the attachment index) is NotFound at the top, moved -> retry.
+                # Re-read and re-validate: a gone attachment / project is
+                # NotFound at the top, a moved pin -> retry.
                 continue
             except (ClientError, BotoCoreError) as exc:
                 raise self._client_unavailable(exc) from None
-            return self._client_dto(_strip_none(
-                {**it, "updated_at": now_iso,
-                 "portal_settings": _ddbify(clean) if clean is not None else None}))
+            return self._client_dto(it, clean)
         if not last_ccf:  # throttling / TransactionConflict / validation only
             raise BackendUnavailable("Storage backend unavailable.")
         raise Conflict(CL.CLIENT_SETTINGS_CHANGED)
@@ -1765,7 +1799,7 @@ class DynamoBackend:
                 continue  # stranded
             cl = self._get(K.client_pk(r["client_id"]), K.client_sk(), consistent=True)
             if cl is not None:
-                out.append(self._client_dto(cl))
+                out.append(self._client_dto(cl, self._pclient_settings(r, cl)))
         return CL.sort_clients(out)
 
     def attach_client(self, slug: str, client_id: str) -> None:
@@ -1792,6 +1826,15 @@ class DynamoBackend:
             names = {"#ppid": "project_public_id", "#det": "detaching"}
             values: dict = {}
             created_at = _now_iso()
+            # Task 18b3aaaf: a NEW attachment (or one replacing a stranded item)
+            # starts hidden, written EXPLICITLY ({}): an absent attribute would
+            # inherit the client's legacy value. Clearing a ``detaching`` mark on
+            # this project's own attachment keeps its settings as they are
+            # (Postgres: the row survives; absent stays absent = still inherits).
+            carry = {CL.PCLIENT_SETTINGS_ATTR: {}}
+            if att is not None and att.get("project_public_id") == pid:
+                carry = {k: att[k] for k in (CL.PCLIENT_SETTINGS_ATTR, "portal_seq")
+                         if k in att}
             if att is None:
                 cond = "attribute_not_exists(PK)"
                 names = {}
@@ -1808,13 +1851,27 @@ class DynamoBackend:
                     values[":old_tok"] = att["detaching"]
                 else:
                     cond += " AND attribute_not_exists(#det)"
+                # Task 18b3aaaf (data-reviewer P1): this whole-item Put carries
+                # the settings it READ, so pin them: a settings write committed
+                # since (allowed while the mark is held) bumps ``portal_seq`` or
+                # adds the attribute, fails this condition, and the re-read
+                # carries the new value instead of reverting an audited change.
+                names["#pseq"] = "portal_seq"
+                if "portal_seq" in att:
+                    cond += " AND #pseq = :old_pseq"
+                    values[":old_pseq"] = att["portal_seq"]
+                else:
+                    cond += " AND attribute_not_exists(#pseq)"
+                if CL.PCLIENT_SETTINGS_ATTR not in att:
+                    names["#ps"] = CL.PCLIENT_SETTINGS_ATTR
+                    cond += " AND attribute_not_exists(#ps)"
             put = {"TableName": self.table_name,
                    "Item": _serialize_for_txn({
                        "PK": K.pk(slug), "SK": K.project_client_sk(cid),
                        "type": "project_client", "client_id": cid,
                        "project_public_id": pid, "created_at": created_at,
                        "GSI5PK": K.gsi5_client_projects_pk(cid),
-                       "GSI5SK": K.gsi5_sk(slug)}),
+                       "GSI5SK": K.gsi5_sk(slug), **carry}),
                    "ConditionExpression": cond}
             if names:
                 put["ExpressionAttributeNames"] = names

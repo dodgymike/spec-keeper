@@ -133,11 +133,49 @@ def test_the_opt_in_needs_billing_and_is_audited(rapp, c, h, rsa_key):
     assert audit[0].after == {"show_hours": True, "show_amounts": False}
 
 
-def test_a_client_on_another_project_needs_billing_there_too(rapp, c, h, rsa_key):
-    slug, a, _b, _ids, _tok_a = _world(rapp, c, h, rsa_key)
+def test_billing_on_this_project_suffices_and_is_per_project(rapp, c, h, rsa_key):
+    """Task 18b3aaaf: the opt-in is per (client, project) pair. A manager with
+    billing only on `slug` opts the client in there although the client is also
+    on a project where the manager holds nothing; it does not show on `other`;
+    and on `other` the same caller still gets the missing-project 404."""
+    slug, a, _b, _ids, tok = _world(rapp, c, h, rsa_key)
     other = _project(c, h, members=())  # the manager holds nothing there
     _st(rapp, "attach_client", other, a)
-    assert _opt_in(c, h, slug, a).status_code == 404
+    assert _opt_in(c, h, slug, a).status_code == 200
+    assert _opt_in(c, h, other, a).status_code == 404  # no billing HERE
+    ghost = f"gh-{uuid.uuid4().hex[:8]}"
+    want = c.put(f"/api/v1/projects/{ghost}/clients/{a}/portal-settings",
+                 json={"show_hours": True}, headers=h["manager"])
+    got = _opt_in(c, h, other, a)
+    assert got.get_data(as_text=True).replace(other, "S") == \
+        want.get_data(as_text=True).replace(ghost, "S")
+    on = c.get(f"{P}/{slug}/billing", query_string=QS, headers=tok).get_json()
+    off = c.get(f"{P}/{other}/billing", query_string=QS, headers=tok).get_json()
+    assert on["hours_enabled"] is True
+    assert {k: v for k, v in off.items() if k not in ("from", "to")} == DISABLED
+    # Settings live on the attachment: list_project_clients and the pair read.
+    assert _st(rapp, "client_portal_settings", slug, a) == {
+        "show_hours": True, "show_amounts": False}
+    assert _st(rapp, "client_portal_settings", other, a) is None
+    assert _st(rapp, "list_project_clients", other)[0].portal_settings is None
+    by = {x.public_id: x.portal_settings for x in _st(rapp, "list_project_clients", slug)}
+    assert by[a] == {"show_hours": True, "show_amounts": False} and by[_b] is None
+    # The audit entry is on the project written, none on the other.
+    assert len(_st(rapp, "list_audit_entries", project=slug,
+                   entity_type="client", entity_id=a)) == 1
+    assert _st(rapp, "list_audit_entries", project=other,
+               entity_type="client", entity_id=a) == []
+
+
+def test_a_newly_attached_project_starts_hidden_in_the_portal(rapp, c, h, rsa_key):
+    slug, a, _b, _ids, tok = _world(rapp, c, h, rsa_key)
+    assert _opt_in(c, h, slug, a, hours=True, amounts=True).status_code == 200
+    other = _project(c, h)
+    _st(rapp, "attach_client", other, a)
+    off = c.get(f"{P}/{other}/billing", query_string=QS, headers=tok).get_json()
+    assert {k: v for k, v in off.items() if k not in ("from", "to")} == DISABLED
+    assert c.get(f"{P}/{slug}/billing", query_string=QS,
+                 headers=tok).get_json()["amounts_enabled"] is True
 
 
 def test_hours_then_amounts_for_the_clients_own_work(rapp, c, h, rsa_key):

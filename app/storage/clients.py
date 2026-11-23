@@ -49,10 +49,22 @@ CLIENT_MEMBER_BUSY = "Client membership was changed by a concurrent request; ret
 CLIENT_ATTR = "client_id"
 
 #: What a client may be shown (H3): hours, or hours + amounts. Default off.
+#: Per (client, project) pair (task 18b3aaaf, human decision 2026-11-22): the
+#: settings live on the ATTACHMENT (Postgres ``project_clients.portal_settings``,
+#: DynamoDB the ``PCLIENT#`` item), never on the client, and only
+#: ``set_client_portal_settings`` writes them.
 PORTAL_SETTINGS_KEYS = frozenset({"show_hours", "show_amounts"})
 
+#: The ``PCLIENT#`` attribute holding a DynamoDB attachment's settings. An
+#: attachment item WITHOUT it predates task 18b3aaaf and inherits the client
+#: item's legacy ``portal_settings`` (frozen: nothing writes that any more), so
+#: nothing visible changed at deploy. Every attach writes it explicitly (``{}``
+#: = hidden), so a newly attached project never inherits.
+PCLIENT_SETTINGS_ATTR = "portal_settings"
+
 _CURRENCY_RE = re.compile(r"\A[A-Z]{3}\Z")
-_FIELDS = frozenset({"name", "currency", "portal_settings"})
+#: ``portal_settings`` is NOT a client field (task 18b3aaaf): it is per project.
+_FIELDS = frozenset({"name", "currency"})
 _NAME_MAX = 255
 
 
@@ -80,6 +92,12 @@ def validate_portal_settings(v) -> dict | None:
     return dict(v)
 
 
+def portal_settings_out(v) -> dict | None:
+    """The DTO form of stored settings, the SAME on both backends: ``None`` for
+    absent, NULL or empty (the defaults, everything hidden), else a new dict."""
+    return dict(v) if v else None
+
+
 def validate_client_fields(data, *, partial: bool) -> dict:
     """Validate and clean a create (``partial=False``) or patch body."""
     if not isinstance(data, dict):
@@ -100,8 +118,6 @@ def validate_client_fields(data, *, partial: bool) -> dict:
         out["name"] = n.strip()
     if "currency" in data:
         out["currency"] = validate_currency(data["currency"])
-    if "portal_settings" in data:
-        out["portal_settings"] = validate_portal_settings(data["portal_settings"])
     return out
 
 

@@ -4,6 +4,8 @@ Storage is called directly, on every backend in ``TEST_BACKENDS``.
 """
 from __future__ import annotations
 
+import copy
+
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -204,6 +206,18 @@ def _audit(s, slug, cid):
     return s.list_audit_entries(project=slug, entity_type="client", entity_id=cid)
 
 
+def _ps(s, slug, cid):
+    """The pair's stored settings (task 18b3aaaf: per (client, project))."""
+    return s.client_portal_settings(slug, cid)
+
+
+def _second_project(s, cid):
+    other = f"cps2-{uuid.uuid4().hex[:8]}"
+    s.create_project({"slug": other, "name": "O"})
+    s.attach_client(other, cid)
+    return other
+
+
 def test_a_settings_write_makes_exactly_one_allow_listed_audit_entry(japp):
     s = japp.storage
     slug, a, _b = _world(japp)
@@ -211,7 +225,11 @@ def test_a_settings_write_makes_exactly_one_allow_listed_audit_entry(japp):
         got = s.set_client_portal_settings(slug, a, {"show_hours": True},
                                            actor_sub=SUB)
         assert got.portal_settings == {"show_hours": True}
-        assert s.get_client(a).portal_settings == {"show_hours": True}
+        assert _ps(s, slug, a) == {"show_hours": True}
+        # Per pair: the client itself never carries it.
+        assert s.get_client(a).portal_settings is None
+        assert {c.public_id: c.portal_settings
+                for c in s.list_project_clients(slug)}[a] == {"show_hours": True}
         (e,) = _audit(s, slug, a)
         assert (e.entity_type, e.entity_id, e.action, e.actor_sub, e.project) == (
             "client", a, "update", SUB, slug)
@@ -238,7 +256,7 @@ def test_a_same_value_write_writes_nothing(japp):
         for same in (None, {}, {"show_hours": False}):
             s.set_client_portal_settings(slug, a, same, actor_sub=SUB)
         assert len(_audit(s, slug, a)) == 2
-        assert s.get_client(a).portal_settings in (None, {})
+        assert _ps(s, slug, a) is None  # hidden reads None on both backends
         s.set_client_portal_settings(slug, a, {"show_hours": True, "show_amounts": True},
                                      actor_sub=SUB)
         last = _audit(s, slug, a)[-1]
@@ -254,7 +272,7 @@ def test_bad_settings_are_refused_alike_and_leave_nothing(japp, bad):
         with pytest.raises(ValueError):
             s.set_client_portal_settings(slug, a, bad, actor_sub=SUB)
         assert _audit(s, slug, a) == []
-        assert s.get_client(a).portal_settings is None
+        assert _ps(s, slug, a) is None
 
 
 def test_the_client_must_be_attached_to_the_project(japp):
@@ -269,11 +287,16 @@ def test_the_client_must_be_attached_to_the_project(japp):
                 s.set_client_portal_settings(slug, cid, {"show_hours": True},
                                              actor_sub=SUB)
             msgs.add(str(ei.value))
-        assert len(msgs) == 1                       # one body: no oracle
+            with pytest.raises(NotFound) as ei:  # the pair read: the same body
+                s.client_portal_settings(slug, cid)
+            msgs.add(str(ei.value))
+        assert msgs == {CL.CLIENT_NOT_FOUND}          # one body: no oracle
         assert s.get_client(loose).portal_settings is None
         with pytest.raises(NotFound):
             s.set_client_portal_settings("no-such-project", a, {"show_hours": True},
                                          actor_sub=SUB)
+        with pytest.raises(NotFound):
+            s.client_portal_settings("no-such-project", a)
 
 
 def test_the_actor_must_be_a_verified_sub(japp):
@@ -283,31 +306,92 @@ def test_the_actor_must_be_a_verified_sub(japp):
         with pytest.raises(InvalidInput):
             s.set_client_portal_settings(slug, a, {"show_hours": True},
                                          actor_sub="agent-name")
-        assert s.get_client(a).portal_settings is None
+        assert _ps(s, slug, a) is None
 
 
-def test_attached_within_fences_a_new_attachment(japp):
+def test_the_setter_takes_no_attached_within(japp):
+    """The cross-project fence is gone (task 18b3aaaf): the write is per pair."""
     s = japp.storage
     slug, a, _b = _world(japp)
     with japp.app_context():
-        within = frozenset(s.list_client_projects(a))
-        ok = s.set_client_portal_settings(slug, a, {"show_hours": True},
-                                          actor_sub=SUB, attached_within=within)
-        assert ok.portal_settings == {"show_hours": True}
-        # The client gains a project after the caller's billing check.
-        other = f"cps2-{uuid.uuid4().hex[:8]}"
-        s.create_project({"slug": other, "name": "O"})
+        with pytest.raises(TypeError):
+            s.set_client_portal_settings(slug, a, {"show_hours": True}, actor_sub=SUB,
+                                         attached_within=frozenset())
+        # A new attachment elsewhere meanwhile no longer conflicts.
+        _second_project(s, a)
+        s.set_client_portal_settings(slug, a, {"show_hours": True}, actor_sub=SUB)
+        assert len(_audit(s, slug, a)) == 1
+
+
+def test_opt_in_is_per_project_pair(japp):
+    """Opting in on A changes nothing on B: pair read, project client list,
+    the client row (even its updated_at), and the audit entry lands on A only."""
+    s = japp.storage
+    slug, a, _b = _world(japp)
+    with japp.app_context():
+        other = _second_project(s, a)
+        before_client = s.get_client(a)
+        s.set_client_portal_settings(slug, a, {"show_hours": True, "show_amounts": True},
+                                     actor_sub=SUB)
+        assert _ps(s, slug, a) == {"show_hours": True, "show_amounts": True}
+        assert _ps(s, other, a) is None
+        on = {c.public_id: c for c in s.list_project_clients(slug)}
+        off = {c.public_id: c for c in s.list_project_clients(other)}
+        assert on[a].portal_settings == {"show_hours": True, "show_amounts": True}
+        assert off[a].portal_settings is None
+        # (d) the client itself is not written.
+        after_client = s.get_client(a)
+        assert after_client == before_client
+        assert after_client.updated_at == before_client.updated_at
+        # (c) the audit entry is on the project written, none on the other.
+        assert len(_audit(s, slug, a)) == 1
+        assert _audit(s, other, a) == []
+        # And B can be set independently, with its own audit entry and before.
+        s.set_client_portal_settings(other, a, {"show_hours": True}, actor_sub=SUB)
+        assert _ps(s, other, a) == {"show_hours": True}
+        assert _ps(s, slug, a) == {"show_hours": True, "show_amounts": True}
+        (e,) = _audit(s, other, a)
+        assert e.before == OFF and e.after == {"show_amounts": False, "show_hours": True}
+        assert len(_audit(s, slug, a)) == 1
+
+
+def test_billing_inputs_carry_this_projects_settings(japp):
+    s = japp.storage
+    slug, a, _b = _world(japp)
+    now = _now()
+    with japp.app_context():
+        other = _second_project(s, a)
+        s.set_client_portal_settings(slug, a, {"show_hours": True}, actor_sub=SUB)
+        mine = s.client_billing_inputs(slug, client_scope=a, start=now - timedelta(days=1),
+                                       end=now + timedelta(hours=1))
+        theirs = s.client_billing_inputs(other, client_scope=a,
+                                         start=now - timedelta(days=1),
+                                         end=now + timedelta(hours=1))
+        assert mine.client.portal_settings == {"show_hours": True}
+        assert theirs.client.portal_settings is None
+
+
+def test_a_new_attachment_starts_hidden_reattach_keeps_detach_resets(japp):
+    s = japp.storage
+    slug, a, _b = _world(japp)
+    with japp.app_context():
+        s.set_client_portal_settings(slug, a, {"show_hours": True, "show_amounts": True},
+                                     actor_sub=SUB)
+        # (b) a project it is newly attached to starts hidden although opted in here.
+        other = _second_project(s, a)
+        assert _ps(s, other, a) is None
+        s.set_client_portal_settings(other, a, {"show_hours": True}, actor_sub=SUB)
+        # Re-attaching an attached client keeps its settings.
+        s.attach_client(slug, a)
         s.attach_client(other, a)
-        with pytest.raises(Conflict) as ei:
-            s.set_client_portal_settings(slug, a, {"show_hours": False},
-                                         actor_sub=SUB, attached_within=within)
-        assert "retry" in str(ei.value).lower()
-        assert s.get_client(a).portal_settings == {"show_hours": True}
-        assert len(_audit(s, slug, a)) == 1        # the refused write left no entry
-        # Re-checked against the new set, it lands.
-        s.set_client_portal_settings(slug, a, {"show_hours": False}, actor_sub=SUB,
-                                     attached_within=frozenset(s.list_client_projects(a)))
-        assert len(_audit(s, slug, a)) == 2
+        assert _ps(s, slug, a) == {"show_hours": True, "show_amounts": True}
+        assert _ps(s, other, a) == {"show_hours": True}
+        # Detach + re-attach starts hidden (on that project only).
+        s.detach_client(other, a)
+        s.attach_client(other, a)
+        assert _ps(s, other, a) is None
+        assert _ps(s, slug, a) == {"show_hours": True, "show_amounts": True}
+        assert [c.portal_settings for c in s.list_project_clients(other)] == [None]
 
 
 def test_a_detaching_marked_attachment_still_accepts_the_setter(japp):
@@ -329,6 +413,115 @@ def test_a_detaching_marked_attachment_still_accepts_the_setter(japp):
         assert len(_audit(s, slug, a)) == 1
 
 
+def test_an_attach_clearing_a_mark_never_reverts_a_settings_write(japp):
+    """Data-reviewer P1 (18b3aaaf): an attach that clears a ``detaching`` mark
+    re-Puts the whole attachment. If it read the item BEFORE a settings write
+    that landed while the mark was held, it must not write the stale settings
+    back (Postgres: ON CONFLICT DO NOTHING keeps the row; DynamoDB: the Put is
+    pinned on ``portal_seq`` / the attribute and re-reads). The stale read is
+    injected on a private COPY of the adapter, never the shared object."""
+    s = japp.storage
+    slug, a, _b = _world(japp)
+    with japp.app_context():
+        if not hasattr(s, "table"):
+            s.set_client_portal_settings(slug, a, {"show_hours": True}, actor_sub=SUB)
+            s.attach_client(slug, a)
+            assert _ps(s, slug, a) == {"show_hours": True}
+            assert len(_audit(s, slug, a)) == 1
+            return
+        from app.storage import keys as K
+        key = {"PK": K.pk(slug), "SK": K.project_client_sk(a)}
+        # fresh: {} and no portal_seq (never written); seq: written before (the
+        # reset at the end of each pass leaves portal_seq), the normal case, so
+        # the ``#pseq = :old_pseq`` equality pin is the one exercised;
+        # legacy: neither attribute (pre-change), inherits the client's.
+        for mode in ("fresh", "seq", "legacy"):
+            legacy = mode == "legacy"
+            if legacy:
+                s.table.update_item(Key=key,
+                                    UpdateExpression="REMOVE portal_settings, portal_seq")
+            s.table.update_item(Key=key, UpdateExpression="SET detaching = :t",
+                                ExpressionAttributeValues={":t": "tok"})
+            stale = s.table.get_item(Key=key, ConsistentRead=True)["Item"]
+            assert ("portal_seq" in stale) == (mode == "seq"), mode
+            want = ({"show_hours": True} if legacy
+                    else {"show_hours": True, "show_amounts": True})
+            s.set_client_portal_settings(slug, a, want, actor_sub=SUB)
+            fresh = copy.copy(s)
+            real_get, served = type(s)._get, []
+
+            def stale_get(pk, sk, consistent=False, _real=real_get, _f=fresh):
+                if sk == key["SK"] and not served:
+                    served.append(1)
+                    return dict(stale)
+                return _real(_f, pk, sk, consistent=consistent)
+
+            fresh._get = stale_get
+            type(s).attach_client(fresh, slug, a)
+            assert served == [1]  # the stale read was really used
+            item = s.table.get_item(Key=key, ConsistentRead=True)["Item"]
+            assert "detaching" not in item  # the attach still cleared the mark
+            assert _ps(s, slug, a) == want
+            assert CL.portal_settings_out(item.get("portal_settings")) == want
+            s.set_client_portal_settings(slug, a, None, actor_sub=SUB)  # reset
+
+
+def test_a_setter_racing_a_detach_and_reattach_never_lands_on_the_new_attachment(japp):
+    """Reliability F3 (18b3aaaf): a setter that read the attachment, then lost
+    it to a detach + re-attach, must not write onto the NEW attachment (which
+    starts hidden). Postgres serialises on the row lock; DynamoDB pins
+    ``created_at``. The stale read is injected on a private COPY of the
+    adapter, never the shared object."""
+    s = japp.storage
+    slug, a, _b = _world(japp)
+    with japp.app_context():
+        if not hasattr(s, "table"):
+            s.detach_client(slug, a)
+            s.attach_client(slug, a)
+            assert _ps(s, slug, a) is None and _audit(s, slug, a) == []
+            return
+        from app.storage import keys as K
+        key = {"PK": K.pk(slug), "SK": K.project_client_sk(a)}
+        stale = s.table.get_item(Key=key, ConsistentRead=True)["Item"]
+        time.sleep(0.002)  # the re-attach gets a later created_at
+        s.detach_client(slug, a)
+        s.attach_client(slug, a)
+        fresh_item = s.table.get_item(Key=key, ConsistentRead=True)["Item"]
+        assert fresh_item["created_at"] != stale["created_at"]
+        assert "portal_seq" not in fresh_item and "portal_seq" not in stale
+        fresh = copy.copy(s)
+        real_get, served = type(s)._get, []
+
+        def stale_get(pk, sk, consistent=False, _real=real_get, _f=fresh):
+            if sk == key["SK"] and not served:
+                served.append(1)
+                return dict(stale)
+            return _real(_f, pk, sk, consistent=consistent)
+
+        fresh._get = stale_get
+        sent = []
+
+        def counting(actions, _real=type(s)._transact_raw, _f=fresh, **kw):
+            sent.append(1)
+            return _real(_f, actions, **kw)
+
+        fresh._transact_raw = counting
+        got = type(s).set_client_portal_settings(fresh, slug, a, {"show_hours": True},
+                                                 actor_sub=SUB)
+        assert served == [1]
+        # The values match either way (both items read hidden), so the pin is
+        # observable only as the refused first transaction: the stale pass was
+        # cancelled on ``created_at`` and the retry re-read the NEW attachment
+        # and wrote it knowingly (one audit entry, ``before`` = hidden).
+        assert len(sent) == 2
+        assert got.portal_settings == {"show_hours": True}
+        entries = _audit(s, slug, a)
+        assert len(entries) == 1 and entries[0].before == OFF
+        item = s.table.get_item(Key=key, ConsistentRead=True)["Item"]
+        assert item["created_at"] == fresh_item["created_at"]
+        assert item.get("portal_seq") == 1
+
+
 def test_a_detached_client_is_not_found_by_the_setter(japp):
     s = japp.storage
     slug, a, _b = _world(japp)
@@ -341,19 +534,39 @@ def test_a_detached_client_is_not_found_by_the_setter(japp):
         assert _audit(s, slug, a) == []
 
 
-def test_the_settings_conflict_uses_the_neutral_message(japp):
+def test_exhausted_contention_is_a_retryable_conflict_with_the_neutral_message(
+        japp, monkeypatch):
+    """DynamoDB only: every attempt losing the ``portal_seq`` pin ends as
+    ``Conflict(CLIENT_SETTINGS_CHANGED)`` (the route's retryable 409), not a 503."""
     s = japp.storage
+    if not hasattr(s, "table"):
+        pytest.skip("DynamoDB transaction cancellation")
+    from app.storage import dynamo as D
     slug, a, _b = _world(japp)
+    calls = []
+
+    def lost(actions, **kw):
+        calls.append(1)
+        exc = Conflict("cancelled")
+        exc.cancellation_reasons = [{"Code": "ConditionalCheckFailed"}] + [
+            {"Code": "None"}] * (len(actions) - 1)
+        raise exc
+
+    # A private COPY of the adapter carries the patch: never the shared backend
+    # object, nor its class. Call through the class so the copy's own
+    # ``_transact_raw`` is the one used.
+    fresh = copy.copy(s)
+    monkeypatch.setattr(D, "_txn_backoff", lambda attempt: None)
+    monkeypatch.setattr(fresh, "_transact_raw", lost)
     with japp.app_context():
-        within = frozenset(s.list_client_projects(a))
-        other = f"cps2-{uuid.uuid4().hex[:8]}"
-        s.create_project({"slug": other, "name": "O"})
-        s.attach_client(other, a)
         with pytest.raises(Conflict) as ei:
-            s.set_client_portal_settings(slug, a, {"show_hours": True},
-                                         actor_sub=SUB, attached_within=within)
+            type(s).set_client_portal_settings(fresh, slug, a, {"show_hours": True},
+                                               actor_sub=SUB)
         assert str(ei.value) == CL.CLIENT_SETTINGS_CHANGED
         assert "currency" not in str(ei.value)
+        assert len(calls) > 1
+    with japp.app_context():
+        assert _ps(s, slug, a) is None and _audit(s, slug, a) == []
 
 
 def test_exhausted_retries_without_a_failed_condition_are_unavailable(japp, monkeypatch):
@@ -380,14 +593,109 @@ def test_exhausted_retries_without_a_failed_condition_are_unavailable(japp, monk
         assert s.get_client(a).portal_settings is None
 
 
-def test_the_client_audit_time_is_the_clients_updated_at(japp):
+def test_the_setter_never_moves_the_clients_updated_at(japp):
+    """Task 18b3aaaf: the client row/item is not written; the audit entry's
+    time is its own clock read."""
     s = japp.storage
     slug, a, _b = _world(japp)
     with japp.app_context():
-        dto = s.set_client_portal_settings(slug, a, {"show_hours": True},
-                                           actor_sub=SUB)
+        before = s.get_client(a)
+        s.set_client_portal_settings(slug, a, {"show_hours": True}, actor_sub=SUB)
+        assert s.get_client(a).updated_at == before.updated_at
         (entry,) = _audit(s, slug, a)
-        assert CL._aware(dto.updated_at) == CL._aware(entry.at)
+        assert entry.at is not None
+
+
+def _ddb_only(s):
+    if not hasattr(s, "table"):
+        pytest.skip("DynamoDB attachment item")
+    from app.storage import keys as K
+    return K
+
+
+def test_dynamodb_attachment_item_shape(japp):
+    """DynamoDB: a new attachment is written with ``portal_settings: {}``; each
+    setter write bumps ``portal_seq``; hidden is written as ``{}``, never REMOVEd."""
+    s = japp.storage
+    K = _ddb_only(s)
+    slug, a, _b = _world(japp)
+
+    def raw():
+        return s.table.get_item(Key={"PK": K.pk(slug), "SK": K.project_client_sk(a)},
+                                ConsistentRead=True)["Item"]
+
+    with japp.app_context():
+        assert raw()["portal_settings"] == {} and "portal_seq" not in raw()
+        s.set_client_portal_settings(slug, a, {"show_hours": True}, actor_sub=SUB)
+        assert raw()["portal_settings"] == {"show_hours": True, "show_amounts": False} \
+            or raw()["portal_settings"] == {"show_hours": True}
+        assert int(raw()["portal_seq"]) == 1
+        s.set_client_portal_settings(slug, a, None, actor_sub=SUB)
+        assert raw()["portal_settings"] == {} and int(raw()["portal_seq"]) == 2
+
+
+def test_dynamodb_legacy_attachment_inherits_then_writes_explicitly(japp):
+    """DynamoDB: a PCLIENT# item with no ``portal_settings`` attribute (pre
+    change) inherits the client item's legacy value; the setter then writes the
+    attachment explicitly, with the audit ``before`` = the inherited value, and
+    the client item is not touched."""
+    s = japp.storage
+    K = _ddb_only(s)
+    slug, a, _b = _world(japp)
+    att_key = {"PK": K.pk(slug), "SK": K.project_client_sk(a)}
+    cl_key = {"PK": K.client_pk(a), "SK": K.client_sk()}
+    with japp.app_context():
+        other = _second_project(s, a)  # a NEW attachment: never inherits
+        s.table.update_item(Key=cl_key, UpdateExpression="SET portal_settings = :v",
+                            ExpressionAttributeValues={":v": {"show_hours": True}})
+        s.table.update_item(Key=att_key, UpdateExpression="REMOVE portal_settings")
+        client_item = s.table.get_item(Key=cl_key, ConsistentRead=True)["Item"]
+
+        assert _ps(s, slug, a) == {"show_hours": True}            # inherited
+        assert _ps(s, other, a) is None                            # explicit {}
+        assert {c.public_id: c for c in s.list_project_clients(slug)}[
+            a].portal_settings == {"show_hours": True}
+        assert s.get_client(a).portal_settings is None
+        # Re-attach keeps (still inherits).
+        s.attach_client(slug, a)
+        assert _ps(s, slug, a) == {"show_hours": True}
+        # A same-value write is a no-op: nothing written, attribute still absent.
+        s.set_client_portal_settings(slug, a, {"show_hours": True}, actor_sub=SUB)
+        assert "portal_settings" not in s.table.get_item(
+            Key=att_key, ConsistentRead=True)["Item"]
+        assert _audit(s, slug, a) == []
+        # A change writes the attachment explicitly; before = the inherited value.
+        s.set_client_portal_settings(slug, a, {"show_hours": True, "show_amounts": True},
+                                     actor_sub=SUB)
+        (e,) = _audit(s, slug, a)
+        assert e.before == {"show_amounts": False, "show_hours": True}
+        assert e.after == {"show_amounts": True, "show_hours": True}
+        item = s.table.get_item(Key=att_key, ConsistentRead=True)["Item"]
+        assert item["portal_settings"] == {"show_hours": True, "show_amounts": True}
+        assert int(item["portal_seq"]) == 1
+        # The client item is untouched (frozen legacy value, same updated_at).
+        assert s.table.get_item(Key=cl_key, ConsistentRead=True)["Item"] == client_item
+        # Once explicit, hiding is {} and no longer falls back to the client's value.
+        s.set_client_portal_settings(slug, a, None, actor_sub=SUB)
+        assert _ps(s, slug, a) is None
+        assert s.table.get_item(Key=att_key, ConsistentRead=True)["Item"][
+            "portal_settings"] == {}
+
+
+def test_dynamodb_detach_reattach_of_a_legacy_attachment_starts_hidden(japp):
+    s = japp.storage
+    K = _ddb_only(s)
+    slug, a, _b = _world(japp)
+    with japp.app_context():
+        s.table.update_item(Key={"PK": K.client_pk(a), "SK": K.client_sk()},
+                            UpdateExpression="SET portal_settings = :v",
+                            ExpressionAttributeValues={":v": {"show_hours": True}})
+        s.table.update_item(Key={"PK": K.pk(slug), "SK": K.project_client_sk(a)},
+                            UpdateExpression="REMOVE portal_settings")
+        assert _ps(s, slug, a) == {"show_hours": True}
+        s.detach_client(slug, a)
+        s.attach_client(slug, a)
+        assert _ps(s, slug, a) is None
 
 
 def test_the_task_read_is_bounded_by_the_request_budget(japp, world):

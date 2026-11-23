@@ -15,8 +15,9 @@ admitted ``client_billing_inputs`` itself with exactly the verified scope, this
 method is the scoped entry point, and everything it composes is filtered here
 before anything is returned. Nothing else may use this trick.
 
-Also here: the audit snapshot of a client's portal settings (the H3 opt-in
-setter, ``set_client_portal_settings``).
+Also here: the audit snapshot of a (client, project) pair's portal settings
+(the H3 opt-in setter, ``set_client_portal_settings``; per project since task
+18b3aaaf).
 """
 from __future__ import annotations
 
@@ -67,6 +68,10 @@ def build(store, slug: str, *, client_scope, start, end) -> ClientBillingInputsD
     cls = type(store)  # class calls: bypass the instance guard on purpose
     budget = RP.Budget()
     client = cls.get_client(store, scope)  # NotFound(CLIENT_NOT_FOUND) if malformed
+    # Task 18b3aaaf: the opt-in is THIS project's, never the client's. NotFound
+    # when the client is no longer attached here (fail closed).
+    client = dataclasses.replace(
+        client, portal_settings=cls.client_portal_settings(store, slug, scope))
     # The (cheaper) task read goes first and charges the budget itself, so an
     # over-large project fails before the time-entry read.
     tasks, sinces = store._client_task_sinces(slug, scope, budget)

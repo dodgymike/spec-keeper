@@ -349,6 +349,10 @@ class StorageBackend(Protocol):
     #   of allow-listed keys) in ONE helper both adapters call, including import
     #   and copy_backend. The Postgres CHECKs are only a backstop: DynamoDB has
     #   none, so skipping the helper is a parity bug.
+    # * ``portal_settings`` is PER (client, project) pair (task 18b3aaaf): it
+    #   lives on the attachment, ``create_client``/``update_client`` refuse it
+    #   (``ValueError``), a global client read returns it as ``None``, and an
+    #   attach starts it hidden. Read it through a project only.
     # * ``list_project_clients`` returns every client on the project; a client
     #   principal must never receive it unfiltered.
     def list_clients(self, *, include_archived: bool = False) -> list[ClientDTO]: ...
@@ -369,18 +373,19 @@ class StorageBackend(Protocol):
     # transaction, ``ADD attach_seq :1, attached_slugs :{slug}`` on the client
     # item, or it silently bypasses this fence on DynamoDB only (a parity bug).
     def set_client_portal_settings(self, slug: str, client_id: str, settings, *,
-                                   actor_sub: str,
-                                   attached_within: frozenset | None = None
-                                   ) -> ClientDTO: ...  # NotFound; Conflict; ValueError; InvalidInput
+                                   actor_sub: str) -> ClientDTO: ...  # NotFound; Conflict; ValueError; InvalidInput
     # PORTAL-3, the H3 opt-in setter: what a client may be shown of time and
-    # money. ``settings`` is validated by ``clients.validate_portal_settings``
+    # money ON PROJECT ``slug`` ONLY (task 18b3aaaf: per (client, project) pair;
+    # it writes only that attachment, never the client or another project).
+    # ``settings`` is validated by ``clients.validate_portal_settings``
     # (``ValueError`` on an unknown key, a non-boolean, or ``show_amounts``
     # without ``show_hours``; ``None`` = the defaults, everything off). The
     # client must be attached to ``slug`` NOW (else ``NotFound(CLIENT_NOT_FOUND)``,
-    # the same body as an unknown client). ``attached_within`` is the
-    # ``update_client`` fence (8f18886d), same semantics: Postgres re-reads the
-    # attachments under the client row's FOR UPDATE; DynamoDB conditions the
-    # write on ``attach_seq`` and retries, then ``Conflict(CLIENT_ATTACH_CHANGED)``.
+    # the same body as an unknown client). Postgres locks the attachment row
+    # (FOR UPDATE), so a concurrent detach either waits or wins (then
+    # NotFound); DynamoDB conditions the attachment Update on its
+    # ``portal_seq`` and retries, then ``Conflict(CLIENT_SETTINGS_CHANGED)``
+    # (retryable). Returns the client with THIS project's settings.
     # AUDIT: in the SAME transaction exactly one entry, ``entity_type="client"``,
     # ``entity_id=<client public id>``, ``action="update"``, ``before``/``after``
     # = ``{"show_amounts": bool, "show_hours": bool}`` ONLY (an explicit
@@ -390,13 +395,25 @@ class StorageBackend(Protocol):
     # behind billing). A write that changes nothing (same normalised settings)
     # writes NO entry and no row, and returns the client. Staff only: a client
     # request never reaches it (the storage guard refuses it).
+    def client_portal_settings(self, slug: str, client_id: str) -> dict | None: ...  # NotFound
+    # Task 18b3aaaf: the stored settings of the (client, project) pair,
+    # consistently read (``clients.portal_settings_out`` form: ``None`` =
+    # hidden). ``NotFound`` for an unknown project, or a client that is
+    # unknown, malformed or not attached (one body, ``CLIENT_NOT_FOUND``). A
+    # client request may call it only with its own client and a project it is
+    # verified to see (``scoped_reads.CLIENT_SAFE_STORAGE``). DynamoDB: an
+    # attachment item without the attribute inherits the client item's frozen
+    # legacy value (``clients.PCLIENT_SETTINGS_ATTR``).
     def list_client_projects(self, client_id: str) -> list[tuple[str, str]]: ...  # NotFound (malformed)
     # Sorted ``(slug, project public_id)`` of the projects the client is attached to NOW, read
     # consistently (DynamoDB: never the eventually consistent GSI alone).
     # Stranded attachments are excluded; an unknown client is ``[]``.
     def archive_client(self, client_id: str) -> ClientDTO: ...                # NotFound; idempotent
     def list_project_clients(self, slug: str) -> list[ClientDTO]: ...         # NotFound (project)
+    # Each DTO carries THAT project's ``portal_settings`` (task 18b3aaaf).
     def attach_client(self, slug: str, client_id: str) -> None: ...           # NotFound; idempotent
+    # A NEW attachment starts with the defaults (hidden). Re-attaching an
+    # already attached client changes nothing, its settings included.
     def detach_client(self, slug: str, client_id: str) -> None: ...           # NotFound; Conflict
     # detach_client: refused with ``Conflict`` while the project, or any of its
     # epics or tasks, still names ``client_id`` as its override. Postgres: the
@@ -1068,7 +1085,7 @@ class StorageBackend(Protocol):
     # ``include={"tracked"}``; never to a bare global admin or an admin agent
     # (no billing bypass). A client (portal) surface may show only totals
     # grouped by client/project/epic/task, never by principal, and only when
-    # the client's ``show_hours`` is set. Status tuples carry no person, but
+    # the (client, project) ``show_hours`` is set. Status tuples carry no person, but
     # an ``in_progress`` slice equals the mover's auto-timer on a task one
     # person works alone (STATUSLOG-3's single-person collapse): serve status
     # slices to a non-billing caller only at the level STATUSLOG-3 allows.
@@ -1107,7 +1124,8 @@ class StorageBackend(Protocol):
     # the adapter's public reads on the CLASS, bypassing the request-scope guard
     # on purpose (it is itself the guarded, scoped entry point). Bounded by one
     # ``report.Budget`` (``ReportTooLarge`` -> 422). List it in
-    # ``scoped_reads.SCOPED_READS``.
+    # ``scoped_reads.SCOPED_READS``. ``client.portal_settings`` on the result
+    # is THIS project's (task 18b3aaaf), read in the same call.
     # --- audit log (ACCESS-2) ---------------------------------------------
     # Append-only. An entry is WRITTEN only inside the transaction of the change
     # it records, never through a public append method, so the change and its
