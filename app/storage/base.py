@@ -441,7 +441,8 @@ class StorageBackend(Protocol):
     #   (Postgres: one statement, the written row locked; DynamoDB:
     #   TransactGetItems, the written item pinned by version / updated_at), so a
     #   concurrent billing write serialises before or after it. Default True:
-    #   internal callers (import, copy) are not gated here.
+    #   internal callers (copy) are not gated here; import_doc takes the same
+    #   flag (CLIENT-6, see below).
     # * effective_client_id = task ?? epic ?? project is computed on read and
     #   never stored; change snapshots carry the override only. The epic hop on
     #   Postgres requires ``epic.project_id = task.project_id``.
@@ -1582,4 +1583,31 @@ class StorageBackend(Protocol):
     # Lossless: carries EVERY task (keyed AND keyless); import is idempotent on
     # each task's stable ``public_id`` (not its key), so keyless tasks round-trip.
     def export_doc(self, slug: str) -> dict: ...
-    def import_doc(self, slug: str, doc: dict) -> dict: ...
+    def import_doc(self, slug: str, doc: dict, *, client_change_allowed: bool = True,
+                   project_fields_allowed: bool = True) -> dict: ...
+    # CLIENT-6: export carries ``client_id`` (the OVERRIDE, a public id, never
+    # the effective client) on the project, every epic and every task, plus the
+    # attached ``clients`` (informational). Import, both backends identically:
+    # * absent ``client_id`` leaves the stored override alone; null clears it;
+    #   an id must name a client attached to THIS project (resolved through the
+    #   attachment, the detach protocol's checks in the same write), else the
+    #   row goes to ``failed`` with ``CL.CLIENT_NOT_FOUND``: a task is skipped,
+    #   an epic or the project header keeps its stored override, the rest of it
+    #   applies. Import never creates or attaches a client.
+    # * the project header (name, description, default_branch, client_id) is
+    #   applied per ``CL.project_import_plan`` (L9): only changed fields, only
+    #   with ``project_fields_allowed`` (admin), the client also needing
+    #   ``client_change_allowed`` (billing); otherwise a ``project`` failed row.
+    # * ``client_change_allowed=False``: no override is ever written; a row whose
+    #   override would change is a ``failed`` row with the billing message,
+    #   judged for a task on the locked (Postgres) / version-pinned (DynamoDB)
+    #   read its write uses. The route refuses (403) a document naming any
+    #   client before calling this, so in practice this decides null-clears.
+    # * the unchanged-row checks compare ``client_id`` when the key is present.
+    # * the ORDER of ``failed`` rows is unspecified (the set is the contract).
+    # * Postgres applies the header AFTER the tasks (task locks, then the
+    #   project row and the change-seq counter: the task writers' order), all in
+    #   one transaction, re-run once on a composite-FK trip (``_ImportFkTrip``).
+    #   DynamoDB is not all-or-nothing: the header is its own update_project
+    #   transaction, and a new epic's override is a second write after the epic
+    #   (a crash in between leaves it unset; re-sending the document heals it).

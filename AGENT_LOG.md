@@ -13246,3 +13246,45 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
 - **Infra the deploy needs** (unchanged, aws-infra / deploy-coordinator, in order): deploy code (switch off) ->
   `terraform apply -target='aws_cognito_user_group.agents'` -> `scripts/backfill_agents.py` dry run then `--apply` ->
   the three-part gate in `infra/README.md` -> `auth_require_agent_group = true` reviewed apply. Terraform NOT applied.
+## 2026-11-21 — feature-runner: CLIENT-6 JSON import/export carries client overrides and the project header (64bdbfc9)
+
+**Task.** `64bdbfc9-b094-4d26-b35a-fa20855df658` (CLIENT-6). Restated: the full-fidelity JSON export emits the
+`client_id` override at project, epic and task level plus the attached clients, and the import applies them (only
+attached clients, others to `failed`), compares them in the unchanged checks, and applies the project header (L9).
+spec-keeper flipped it from `blocked` to `todo` (CLIENT-1..5 done), then took it for feature-runner by PATCH.
+
+**Change** (branch `agent/client-6-import-export-64bdbfc9`, worktree `/mnt/sdb4/claude-tmp/worktrees/client-lane`, base
+`main` @ `6ff4a9f`, never rebased; `main` @ `56671cf` merged in). Commits: `f53d951` (feature), `28ae347` (gate round
+1), `79f3edd` (gate round 2). Files: `app/blueprints/ports.py`, `app/schemas.py`, `app/services.py`,
+`app/storage/{base,clients,postgres,dynamo}.py`, `tests/test_client_import_export.py` (new),
+`tests/test_clients_schema.py` (the superseded "export omits client_id" expectation), `AGENTS_API.md`, `DECISIONS.md`.
+
+**Surface.** No new route. `GET .../export?format=json`: `client_id` on `project`, every epic and every task, a
+`clients` array (dump-only). `POST .../import` (JSON): `client_id` absent/null/id semantics, `project` / `epic <KEY>`
+rows in `failed`, 403 for a document naming a client without billing, header changes need admin, `total` counts tasks
+only. Adapter `import_doc(slug, doc, *, client_change_allowed, project_fields_allowed)`; result key `failed_other`.
+
+**Gates.** All four ran on each round, concurrently:
+- Round 1 (`f53d951`): security APPROVE; reviewer, data-reviewer and reliability-reviewer CHANGES-REQUESTED on the
+  same P1, each reproduced it independently. Postgres applied the header (change-seq counter) before the task locks,
+  and that deadlocked against a task PATCH. Reliability also raised a P2 (a DynamoDB client-naming create overwrote a
+  concurrent create) and reviewer a P2 (`total` and the 207 text).
+- Round 2 (`28ae347`): security, data-reviewer and reliability-reviewer APPROVE.
+- Round 3 (`79f3edd`, fixing the reviewer P2 and the reliability P3s): reviewer, security, data-reviewer and
+  reliability-reviewer all APPROVE. Each re-verified by its own experiments: the deadlock probe, the clobber probe,
+  a 32-case parity matrix and mutants (all killed).
+
+**Tests.** Full suite on `79f3edd`, both backends (`TEST_BACKENDS=postgres,dynamodb`, DynamoDB Local `-inMemory
+-sharedDb` on 127.0.0.1, own Postgres 16 on tmpfs, per-run database, `--rm`, `/tmp` exec tmpfs, `.git` read-only):
+**3878 passed, 338 skipped, 0 failed** (54m50s). The later merge of `main` brings only CLIENT-8 `ui/**` files and
+an AGENT_LOG entry.
+
+**Consumer docs** (DoD proof):
+- `AGENTS_API.md` → "Lossless full-fidelity JSON transport (PORT-8)": the bullet "Client overrides and the project
+  header round-trip (CLIENT-6)" replaces the old "not carried yet" bullet.
+- `AGENTS_API.md` → "Clients and project attachments" → "Who": added "A JSON import whose document names a client
+  anywhere ... needs billing too (CLIENT-6, 403 before anything is written)".
+- OpenAPI: the `ExportDocOut` / `ImportResultOut` / 207 descriptions.
+
+**Follow-ups filed** (spec-keeper): `2bd3a2f0` (P1, cross-project public_id import parity), `141c274d` (P2, plain-create
+race), `8063d96d` (P3, import polish). A time-entries note was added to `c225ccd8`.

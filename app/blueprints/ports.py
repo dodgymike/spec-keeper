@@ -10,6 +10,7 @@ from flask import Response, current_app, jsonify, request
 from flask.views import MethodView
 from flask_smorest import Blueprint, abort
 from marshmallow import ValidationError
+from werkzeug.exceptions import HTTPException
 
 from ..helpers import caller_has_project_billing, require_project_perm
 from ..storage import clients as CL
@@ -38,10 +39,44 @@ def _require_import_client_billing(slug: str) -> None:
         abort(403, message=CL.CLIENT_CHANGE_NEEDS_BILLING)
 
 
+def _doc_names_a_client(doc: dict) -> bool:
+    """CLIENT-6: does the document set an explicit client anywhere? 6f8752fc:
+    setting any override (even one equal to what is stored or inherited) needs
+    billing, so such an import needs billing whatever the project holds."""
+    rows = [doc.get("project") or {}, *(doc.get("epics") or []),
+            *(doc.get("tasks") or [])]
+    return any(r.get("client_id") is not None for r in rows)
+
+
+def _project_fields_allowed(slug: str, doc: dict) -> bool:
+    """CLIENT-6 / L9: may this import change the project header? A project
+    PATCH needs admin, so the same fields by import do too. Probed only when
+    the header would change something as read here (the adapter re-judges on
+    the row it writes; a change it may not make is a ``failed`` row, never a
+    write), so an ordinary writer's import pays no extra check."""
+    head = doc.get("project") or {}
+    keys = [k for k in (*CL.IMPORT_PROJECT_FIELDS, "client_id") if k in head]
+    if not keys:
+        return False
+    project = current_app.storage.get_project(slug)
+    if all(head[k] == getattr(project, k, None) for k in keys):
+        return False
+    try:
+        require_project_perm(slug, "admin")
+    except HTTPException as exc:
+        if exc.code in (403, 404):
+            return False
+        raise  # a 401 / 429 stays itself (security P3), never a "needs admin" row
+    return True
+
+
 def _import_result(counts: dict) -> dict:
     """Shape the storage adapter's counts into the structured ``ImportResultOut``
     body (shared by the SPEC.md and full-fidelity JSON import paths)."""
     failed = counts.get("failed") or []
+    # CLIENT-6: ``failed`` may also hold ``project`` / ``epic <KEY>`` rows; they
+    # are reported but are not tasks, so ``total`` stays a task count.
+    task_failed = len(failed) - counts.get("failed_other", 0)
     created, updated = counts["tasks_created"], counts["tasks_updated"]
     unchanged = counts.get("tasks_unchanged", 0)
     return {
@@ -52,7 +87,7 @@ def _import_result(counts: dict) -> dict:
             + f"; {counts['epics_created']} epic(s) created, "
             f"{counts['epics_updated']} updated."
         ),
-        "total": created + updated + unchanged + len(failed),
+        "total": created + updated + unchanged + task_failed,
         "created": created, "updated": updated, "unchanged": unchanged,
         "failed": failed,
         "epics_created": counts["epics_created"],
@@ -63,7 +98,12 @@ def _import_result(counts: dict) -> dict:
 def _import_json(slug: str) -> dict:
     """Parse + validate a full-fidelity JSON document (PORT-8) and upsert it,
     idempotent on each task's ``public_id``. A non-object body or a body that
-    fails schema validation is a 400/422 (not a 500)."""
+    fails schema validation is a 400/422 (not a 500).
+
+    CLIENT-6: a document that names a client anywhere needs billing (403
+    otherwise, nothing written). The adapter gets ``client_change_allowed``
+    (billing) and ``project_fields_allowed`` (admin) and reports, rather than
+    writes, any override or project change the caller may not make."""
     raw = request.get_json(silent=True)
     if not isinstance(raw, dict):
         abort(400, message=(
@@ -73,15 +113,22 @@ def _import_json(slug: str) -> dict:
         doc = ExportDocOut().load(raw)
     except ValidationError as exc:
         abort(422, message=f"Invalid export document: {exc.messages}")
-    return current_app.storage.import_doc(slug, doc)
+    billing = caller_has_project_billing(slug, "write")
+    if _doc_names_a_client(doc) and not billing:
+        abort(403, message=CL.CLIENT_CHANGE_NEEDS_BILLING)
+    return current_app.storage.import_doc(
+        slug, doc, client_change_allowed=billing,
+        project_fields_allowed=_project_fields_allowed(slug, doc))
 
 
 @blp.route("/import")
 class ImportSpec(MethodView):
     @blp.response(200, ImportResultOut)
     @blp.alt_response(207, schema=ImportResultOut, description=(
-        "Multi-Status: some tasks failed validation and were skipped (see "
-        "``failed``); the rest were imported."))
+        "Multi-Status: some rows in ``failed`` were not applied (a task that "
+        "failed validation was skipped; a JSON import's ``project`` / "
+        "``epic <KEY>`` row names a field that was not written); the rest "
+        "were imported."))
     @blp.alt_response(413, schema=MessageOut, description=(
         "Payload too large (over ``MAX_CONTENT_LENGTH``). The limit and its "
         "approximate task capacity are stated in the message."))

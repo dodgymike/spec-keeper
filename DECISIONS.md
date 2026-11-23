@@ -5572,3 +5572,45 @@ safe: no new item can appear while the delete runs, except through an adapter by
   - The unmarked-agent 403 has its own message telling the agent to re-authenticate (reliability F4); block/reject
     strips the agent marker too (F6).
 
+## 2026-11-21 — CLIENT-6: the JSON import carries client overrides and the project header (task 64bdbfc9-b094-4d26-b35a-fa20855df658)
+
+- **Export emits the override, never the effective client**, at all three levels, plus an informational `clients`
+  list (`public_id`, `name`, `currency`: what `GET /projects/{slug}/clients` already shows a reader; no
+  `portal_settings`). Import ignores the list: it never creates or attaches a client (BOARDS_DEEPDIVE §5), because
+  attach needs a global admin with billing and an import needs only write.
+- **An absent `client_id` key means "leave it alone", `null` means "clear".** A document exported before CLIENT-6
+  carries no key at all; treating absent as null would silently strip every override on re-import.
+- **A refused client reference skips a TASK but not an epic or the project header.** A task is a row, and `failed`
+  already means "this row was skipped". Skipping a whole epic would move every task of the document out of it (they
+  would import with no epic), a much larger silent change than keeping the epic's stored override; so the epic and
+  the header apply their other fields and the refusal is a `failed` row (`epic <KEY>` / `project`).
+- **The project header (L9) needs admin, reported rather than refused.** `PATCH /projects/{slug}` needs admin and an
+  import needs write, so applying `name` / `description` / `default_branch` / `client_id` for any writer would be an
+  escalation. A whole-import 403 would break every writer who imports a backlog exported from a differently named
+  project (it applied nothing of the header before CLIENT-6), so a change they may not make is a `project` failed
+  row (207) and the tasks still import. The admin probe runs only when the header differs from the stored project.
+- **Billing: a document naming any client is a 403; a null-clear without billing is a per-row refusal.** 6f8752fc
+  makes ANY explicit non-null override need billing; the document is static, so the route decides that before any
+  write (fail closed, as `_require_import_client_billing`). A `null` over a stored override (90788b5e) depends on
+  the stored state, so it is judged in the adapter on the row it would write (the Postgres row lock / the DynamoDB
+  version-pinned read) and is a `failed` row; without billing the override column is never written at all, so a
+  billing holder's concurrent set cannot be undone. The per-task effect gate for epic MOVES (8a73fa64) is unchanged.
+- **Postgres re-runs the import once when a detach trips the composite FK.** DynamoDB fails only the one write whose
+  attachment check lost (that row goes to `failed`); without the re-run Postgres would fail the whole import with
+  422. One re-run resolves the clients afresh, so the detached client becomes a `failed` row there too. A second
+  trip is the 422 (retry-safe: the transaction rolled back).
+- **8f18886d obligation: nothing to bump.** The import never writes a `PCLIENT#` item, so it cannot bypass the
+  currency fence; `test_import_then_fenced_currency_patch` pins that on both backends. CLIENT-7 (`copy_backend`),
+  which does write attachments, still owes the `attach_seq` / `attached_slugs` bump.
+- **DynamoDB import epic read is now strong** (security P2 on 90788b5e), as the Postgres read it parities.
+- **Gate follow-ups (round 1, reliability-reviewer and data-reviewer P1, reproduced by both).** Postgres applies the
+  header AFTER the tasks, so the import takes task locks, then the project row, then the change-seq counter: the
+  order of every task writer and of `delete_project`. Taking the counter first deadlocked a header-changing import
+  against a task PATCH. The project row is locked only when the plan on the unlocked read would write something, so
+  a round-trip re-import never serialises with a project PATCH. The re-run catches only `_ImportFkTrip` (raised by
+  `_override_write` after its rollback). On DynamoDB a create that names a client is conditioned
+  `attribute_not_exists(PK)`. If the task appeared since the bulk read (an overlapping retry of the same import, then a
+  claim), the import updates it under the version pin instead of wiping its lease and resetting its version. The
+  plain batch-put creates keep their old unconditional shape (a follow-up). The order of `failed` rows is unspecified.
+- **Round 2 (reviewer P2).** `total` stays a TASK count: the adapters report `failed_other`, the number of `project`
+  / `epic <KEY>` rows in `failed`, and the route leaves them out of `total`. The OpenAPI 207 and `total` text say so.
