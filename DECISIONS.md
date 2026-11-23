@@ -6262,3 +6262,8 @@ project. Existing settings migrate so nothing visible changes.
   the cost applies only under the opt-in `enforced` policy. (c) One `list_sprints` instead of a read per epic sprint
   (data P2-2): `has_open_sprint` short-circuits on the first open sprint and is shared with the advisory; changing
   it is a separate performance task.
+- **Gate round 3 (data-reviewer r2 P1-B, architecture-reviewer r2 N-1):** DynamoDB `get_task(consistent=True)` now
+  also hydrates strongly (`_dto_for(..., consistent=True)`): the strong GetItem was being replaced by the eventual
+  item-collection Query, so the enforce decision and its early 412 still read eventual data on AWS. A `before-call`
+  Query hook test pins it. AGENTS_API.md's PATCH precedence now matches the code: under `enforced` a stale `If-Match`
+  (412) precedes an unknown `sprint` (404); under `off`/`advisory` the 404 comes first.

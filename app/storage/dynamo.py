@@ -5455,7 +5455,8 @@ class DynamoBackend:
                  consistent: bool = False) -> TaskDTO:
         meta = self._project_item(slug)
         if client_scope is None:
-            return self._dto_for(slug, self._get_task_base(slug, ident, consistent=consistent))
+            return self._dto_for(slug, self._get_task_base(slug, ident, consistent=consistent),
+                                 consistent=consistent)
         # ACCESS-6: decide scope BEFORE hydrating notes/commits, so an
         # out-of-scope 404 does no more work than a missing one. PORTAL-2: the
         # task is read strongly and scope + since come from one read set.

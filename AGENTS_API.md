@@ -1501,9 +1501,10 @@ cannot read what it needs (for example an epic's open state on a DynamoDB projec
 retry-safe **503** and nothing written; it never allows. Under `enforced` no `sprint_missing` advisory is emitted (the
 422 replaces it); `advisory` behaves as above.
 
-Order on a task PATCH under `enforced`: 404 (unknown task, or an unknown sprint named to resolve a re-send), then
-**412** for a stale `If-Match`, then `sprint_required`, then everything else the write checks (409 `lease_not_held`,
-409 `sprint_not_open`, the billing 403). So a 422 means your `If-Match` was current; fix the sprint and re-send with
+Order on a task PATCH under `enforced`: 404 unknown task, then **412** for a stale `If-Match`, then 404 for an unknown
+`sprint` named while the task is in a sprint, then `sprint_required`, then everything else the write checks (409
+`lease_not_held`, 409 `sprint_not_open`, the billing 403). (Under `off`/`advisory` an unknown `sprint` is the 404 before
+the 412.) So a 422 means your `If-Match` was current; fix the sprint and re-send with
 the same `If-Match`. On a create, `sprint_required` comes before the duplicate-key 409, an unknown `epic_key` 404 and
 the billing 403. A retry of a write that timed out can get `sprint_required` even though the first attempt landed
 (the policy may have been switched in between): GET the item before re-sending a create. The check covers only the
