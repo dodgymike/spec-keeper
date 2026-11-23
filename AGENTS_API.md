@@ -47,7 +47,7 @@ Auth is evaluated per request with a precedence ladder (`app/helpers.require_api
    | Marker group | Meaning |
    |---|---|
    | `spec-humans` (`AUTH_GROUP_HUMAN`) | The caller is a **human** (staff, manager or client). Grants **no** permission on its own; read only by `app.helpers.caller_is_human()` for human-only behaviour (required for every timer and time-entry route, TIME-4), and **required by every billing check** (7dd9ba19; see "Project membership roles and the billing permission"). |
-   | `spec-clients` (`AUTH_GROUP_CLIENT`) | The caller is a **client** principal (lookhere portal; ACCESS-5). Grants **no** permission and **confines** the token: it reaches only the client allow-list (`app.helpers.CLIENT_ALLOWED_ENDPOINTS`; today just `GET /healthz`, `/readyz` and `/openapi.json`, until the portal routes ship). Every other route, for every method, answers exactly like an unknown URL (`404 {"code": 404, "status": "Not Found"}`), before the body is parsed, **even if the token also carries a permission group or the user holds a project membership**. A client never holds billing, even with `spec-humans`. Where a portal route is allow-listed, a client reads a project only while the client it is linked to (`client_members`, one client per user) is attached to that project and not archived; anything else is the missing-project 404. Within such a project it reads only its own client's tasks and epics, and nothing else; see "Clients and project attachments" → "What a client principal can read" (ACCESS-6). The server refuses to boot if `AUTH_GROUP_CLIENT` names a permission group or `AUTH_GROUP_HUMAN`. A user joins `spec-clients` and is linked to a client only by redeeming a `client` invite and being approved (ACCESS-8; see "Admin: invite-only human signup" and "Approve a pending user"); `approve`'s `group` still accepts only `spec-readers`/`spec-writers`. |
+   | `spec-clients` (`AUTH_GROUP_CLIENT`) | The caller is a **client** principal (lookhere portal; ACCESS-5). Grants **no** permission and **confines** the token: it reaches only the client allow-list (`app.helpers.CLIENT_ALLOWED_ENDPOINTS`; today `GET /healthz`, `/readyz`, `/openapi.json` and the `/api/v1/portal` routes). Every other route, for every method, answers exactly like an unknown URL (`404 {"code": 404, "status": "Not Found"}`), before the body is parsed, **even if the token also carries a permission group or the user holds a project membership**. A client never holds billing, even with `spec-humans`. Where a portal route is allow-listed, a client reads a project only while the client it is linked to (`client_members`, one client per user) is attached to that project and not archived; anything else is the missing-project 404. Within such a project it reads only its own client's tasks and epics, and nothing else; see "Clients and project attachments" → "What a client principal can read" (ACCESS-6). The server refuses to boot if `AUTH_GROUP_CLIENT` names a permission group or `AUTH_GROUP_HUMAN`. A user joins `spec-clients` and is linked to a client only by redeeming a `client` invite and being approved (ACCESS-8; see "Admin: invite-only human signup" and "Approve a pending user"); `approve`'s `group` still accepts only `spec-readers`/`spec-writers`. |
    | `spec-agents` (`AUTH_GROUP_AGENT`) | The caller is an **agent**: the positive marker that `POST .../agent-runs` (telemetry) looks for. Grants **no** permission (an agent still needs `spec-writers` or `spec-admins` to write). New agents get it from `scripts/enrol_agents.py` and the enrolment redeem; existing agents from `scripts/backfill_agents.py` (a dry run unless you pass `--apply`). The server refuses to boot if `AUTH_GROUP_AGENT` names a permission group, `AUTH_GROUP_HUMAN` or `AUTH_GROUP_CLIENT`. Whether a caller without it is refused is the `AUTH_REQUIRE_AGENT_GROUP` switch; see "Report agent-run telemetry" → "Who may call". |
 
    `spec-humans` is the **only** human-vs-agent signal. Never decide "human" from the
@@ -254,6 +254,12 @@ route MUST be guarded, or `tests/test_money_isolation.py` fails:
   `payment`, `budget`, `estimate`, `pricing`, `worklog`, `money`) must be guarded and project-scoped,
   i.e. its path contains `/projects/<slug>`. So `time-entries`, `time_entry`, `billing.csv` and `rate-cards` all
   count. Add new money words to that set; do not remove any.
+- The client portal is the third audited category: `portal` is a money word, and the portal blueprint is guarded
+  with `helpers.guard_client_portal_blueprint(blp)` instead, which admits verified client tokens only (every other
+  caller gets the unknown-URL 404, no token is `401`). `tests/test_money_isolation.py` accepts that guard only on
+  the blueprints it lists (`_CLIENT_PORTAL_BLUEPRINTS`), pins the portal rules exactly (`_PORTAL_RULES`), allows
+  `GET /api/v1/portal/projects` as the one slugless portal rule, and walks every portal rule with every non-client
+  token.
 - Money can also arrive as a FIELD of an existing serializer (a task list row, the JSON export, a
   feed). The same test fails on any Marshmallow field in `app/` whose name has a money or
   per-person-time word (the set above plus `minutes`, `duration`, `seconds`, `elapsed`, `spent`),
@@ -284,7 +290,7 @@ route MUST be guarded, or `tests/test_money_isolation.py` fails:
   A storage failure during the check is a 503 (DynamoDB) or 500 (Postgres), never an allow.
 - The rate routes (`/projects/{slug}/rates` and `/projects/{slug}/clients/{client_id}/rates`,
   BILLING-3, blueprint `rates`) are money routes behind `guard_money_blueprint`; see "Rates (billing
-  only)" below. The time and report routes are described under "Status keywords" (Timers and time entries, Reports), and no portal route exists yet. (The `clients` blueprint is declared non-money, and its `portal_settings`, `show_hours` and `show_amounts` response fields carry the `money_field` marker, so they are absent from `GET /projects/{slug}/clients` for callers without billing.) The `SPEC.md` export (markdown and
+  only)" below. The time and report routes are described under "Status keywords" (Timers and time entries, Reports), and the client portal routes (`/api/v1/portal`) are the third audited category below. (The `clients` blueprint is declared non-money, and its `portal_settings`, `show_hours` and `show_amounts` response fields carry the `money_field` marker, so they are absent from `GET /projects/{slug}/clients` for callers without billing.) The `SPEC.md` export (markdown and
   `?format=json`), `/events`, `/changes`, `/changes/head` and `/notes` carry no membership or billing
   data, and a JSON import that carries rate or time-entry keys stores none of them. The `billing` flag in the members list is
   membership metadata, visible only to global admins and managers of that project, and is needed to
@@ -328,11 +334,23 @@ again.
   unknown or archived client is that same 404.
 - **Validation.** 422 with fixed messages: currency must match `^[A-Z]{3}$`; name is 1-255 chars as
   sent, trimmed, no control characters. `portal_settings` is NOT accepted on create or patch (422
-  unknown field); there is no write route for it yet.
+  unknown field); it has its own route (below).
 - **`portal_settings`** appears on `GET /projects/{slug}/clients` rows only when the caller holds
   billing on THAT project (absent, not null, otherwise, global admins included). It is always
   exactly `{"show_hours": bool, "show_amounts": bool}`. Readers must test each flag for exactly
   `true`. `show_amounts` is only true together with `show_hours`. Both default to false (H3).
+- **Opting a client in (PORTAL-3, H3).** `PUT /projects/{slug}/clients/{client_id}/portal-settings` with
+  `{"show_hours": bool, "show_amounts": bool}` (`show_amounts` defaults false and needs `show_hours`,
+  else 422). It needs **billing (write) on this project** (a human manager, or a member granted
+  billing; a global admin or an admin agent without billing cannot), and, like a currency change,
+  billing on **every** project the client is attached to, because the setting is the client's and shows
+  on all its portals. Anyone else gets the missing-project 404 (another project lacking billing: `404
+  Client not found.`); an unattached client is `404 Client not found.`. Answers `200` with the
+  `ProjectClientOut` row (portal_settings included). Every change writes one audit entry (entity
+  `client`, action `update`, `before`/`after` the two flags only, the verified sub); a same-value write
+  is a no-op with no entry. `409` with `Retry-After` when the client was attached to another project
+  meanwhile; retry re-runs the billing check. The client then sees `GET /portal/projects/{slug}/billing`
+  (see "The client portal").
 - **Detach and attach errors.**
   - 409 "Client is still set on this project, one of its epics or one of its tasks; clear those
     first." is NOT retryable until those references are cleared.
@@ -456,9 +474,119 @@ again.
   client B disappears for A, and appears for B, from the next read on. On DynamoDB the list reads the same
   eventually consistent effective-client map as `?client=`, so it can lag a client change for a moment.
 
-  These routes are **not yet on the client allow-list**: clients still get the unknown-URL 404 on all of them,
-  until the redacted client serializers (ACCESS-7) and the portal routes (PORTAL-2) ship. Staff, agents and local
-  auth-off mode are unaffected.
+  A client never gets the staff shape. It is serialized with explicit allow-lists (ACCESS-7):
+  - task list rows: `public_id`, `epic_key`, `title`, `description`, `status`, `status_entered_at`, `created_at`,
+    `updated_at`, `completed_at`;
+  - task detail: the same fields plus `notes`, where each note is only `body` and `created_at` (no author, no
+    `visibility`);
+  - epics (list and detail): `public_id`, `key`, `title`, `description`;
+  - task relations: `direction`, `kind`, `task_id` (the OTHER task's `public_id`, never its key) and
+    `created_at` (21c38083). Staff rows keep `task` (the other end's display id).
+
+  Never sent to a client: `owner`, lease, `commits`, `proof_cmd`, Jira fields, `status_note`, `component`, `tags`,
+  `priority`, `section`, `version` (and no `ETag` header on the client task detail), `status_seconds`, client
+  fields, the task key / `display_id` and `position`, and any time or money. Key numbers and prefixes, and position
+  gaps, could reveal hidden tasks or another client's epic, so a client names a task by `public_id` and lists are
+  already in board order. The OpenAPI document still describes only the staff shape for these routes.
+
+  A client names a task **only** by its canonical lowercase `public_id`: on task detail, notes, relations and
+  status history, a key (even one of its own tasks) answers exactly like a key that does not exist (`404
+  {"message": "Task '<ident>' not found."}`). On the task list, the `owner`, `priority` and `tag` filters are
+  refused for a client with the unknown-parameter `422` (`{"errors": {"query": {"owner": ["Unknown field."]}}, ...}`),
+  because each would reveal a field the client is never shown; `status`, `epic`, `q`, `client`, `limit` and
+  `offset` still work.
+
+  A client only ever sees notes written with `visibility: "client"`, on the task and epic notes reads and in the
+  task detail's `notes`. The filter is applied in the storage layer on both backends. The staff note routes
+  refuse a client with the missing-project 404 (every staff write gate does); a client comments only through the
+  portal (`POST /portal/.../comments`, below).
+
+  The staff routes above (`/projects/{slug}/tasks...`, `/epics...`) stay **off** the client allow-list: a client
+  still gets the unknown-URL 404 on them. A client uses the portal routes under `/api/v1/portal` instead (next
+  paragraph). Staff, agents and local auth-off mode are unaffected.
+
+  **The client portal (PORTAL-2).** `/api/v1/portal` is the client surface. It admits a VERIFIED `spec-clients`
+  token only. Every other caller (global admins, admin agents, managers, staff) gets the unknown-URL 404 before the
+  body is parsed; no token is `401`; with no Cognito configured, every portal route is that 404. `{task}` is the
+  task's `public_id`; a key never works.
+
+  | Route | What it does |
+  |---|---|
+  | `GET /portal/projects` | The projects your client is attached to now, each re-checked: `[{slug, name, description}]`. `[]` when your user is not linked to a client or the client is archived. |
+  | `GET /portal/projects/{slug}` | One of them: `{slug, name, description}`. |
+  | `GET /portal/projects/{slug}/tasks` | Your client's tasks in board order (list-row fields above, no `notes`). Filters `status`, `epic`, `q`, `limit` (default 200, max 1000), `offset`. `owner`, `priority` and `tag` are `422 Unknown field.`; there is no `client` filter. Truncation is in the headers `X-Has-More`, `X-Total-Count` and `Link`: follow `Link` until `X-Has-More` is false. |
+  | `GET /portal/projects/{slug}/epics` | `[{public_id, key, title, description}]` for the epics you can see. |
+  | `GET /portal/projects/{slug}/tasks/{task}` | One task with its client-visible `notes` (`body`, `created_at`, `from_you`: true only for a comment you wrote through the portal, never who wrote any other note; PORTAL-3). |
+  | `GET /portal/projects/{slug}/tasks/{task}/relations` | `[{direction, kind, task_id, title, created_at}]` (`title` is the OTHER task's), only edges whose other end you can see; edges to anything else are not listed at all. |
+  | `GET /portal/projects/{slug}/tasks/{task}/status-history` | Closed status intervals, oldest first; query `start`, `end` (both with a zone), `limit`, `offset`. |
+  | `POST /portal/projects/{slug}/tasks/{task}/comments` | Body `{"body": "..."}` and nothing else (any other key is `422`). `201 {body, created_at}`. |
+  | `POST /portal/projects/{slug}/tasks/{task}/approvals` | Body `{"decision": "approve" \| "request_changes", "comment"?: "..."}`. `201 {id, task_id, decision, comment, created_at, from_you}`. Accepted on a task in any status the client can see; the server does not restrict sign-off by status. |
+  | `GET /portal/projects/{slug}/tasks/{task}/approvals` | Sign-offs on the task made as YOUR client, newest first: `[{id, task_id, decision, comment, created_at, from_you}]`; query `limit` (default 50, max 200) and `offset`, paged with `X-Has-More`/`Link`. The first row is the latest decision. `from_you` is true for your own, false for a colleague's (never who). A task handed over from another client shows none of that client's sign-offs. Read from the sign-off store by task and client (strongly consistent), never the event feed. |
+  | `GET /portal/projects/{slug}/billing` | PORTAL-3 (H3). Your client's booked hours, and the amounts if your studio shares them, per task and per epic. Query `from`, `to` (UTC dates in the years 2000-2999, `to` inclusive; default `to` today and `from` 89 days before it, i.e. 90 days; at most 366 days after the defaults are applied, else `422`). Not shared: `{"hours_enabled": false, "amounts_enabled": false, "currency": null, "currency_exponent": null, "totals": null, "epics": [], "tasks": [], "from", "to"}`, identical whatever time exists and never throttled. Shared: `{hours_enabled: true, amounts_enabled, currency, currency_exponent, from, to, totals: {hours, amount_minor, fully_priced}, epics: [{epic_key, title, hours, amount_minor, fully_priced}], tasks: [{public_id, title, epic_key, hours, amount_minor, fully_priced}]}`. `hours` is a number with two decimals; `amount_minor` an integer in the currency's minor units (amount = `amount_minor / 10**currency_exponent`; negative for a credit); `fully_priced` is `false` when some of those hours had no rate your studio set (they count in `hours` but add nothing to `amount_minor`); `amount_minor` and `fully_priced` are null when only hours are shared. Only your client's closed, booked (tracked) time since each task became yours; running timers, other clients, deleted tasks, rates and per-person time never appear. Each task row is rounded once (hours to hundredths, money half-even); every epic row and the totals are the SUM OF THE ROUNDED TASK ROWS, so the page always adds up. The studio's own reports round totals from exact sums instead, so they can differ by a few minor units. `epic_key` null groups tasks in no epic you can see. Always `Cache-Control: private, no-store`. `422` "This summary is too large to build. Choose a shorter date range." when the project's time in the range exceeds the read budget; `429` when called too often (the per-person report budget). |
+
+  Status history shows ONLY the time since the task became the client's (human decision 2a1e9051): earlier
+  intervals are not listed, an interval that began earlier is shown starting at that moment, and a task whose
+  hand-over moment is not recorded (data written before this change) shows no history. An empty list therefore
+  means either no closed interval since the hand-over or an unknown hand-over moment; the server logs the second
+  as `{"client_event":"client_history_unknown",...}`. The same moment applies everywhere else a client sees the
+  task: notes written before it are not shown (nor notes stamped with another client), and `created_at`,
+  `status_entered_at`, `completed_at`, `updated_at` and a relation's `created_at` are never earlier than it
+  (all of them are `null` when it is unknown). Every portal list `offset` (board, status history, sign-offs) is at most 100000 (`422` beyond).
+  No client view carries per-status durations (`status_seconds`). Both are human decisions of 2026-11-21, as is
+  the hand-over time for data that existed before this change: the time `scripts/backfill_client_markers.py`
+  runs (see `scripts/README-backfill-client-markers.md`). A comment is always
+  `visibility: client`, stamped with your client; its stored author is the verified caller's username (else the
+  sub), never text from the body, and `author_label` is null. A sign-off is stored with your client and the
+  verified `agent_sub`, and also appears on the staff event feed as a `client_approval` event (`agent` null,
+  payload `{decision, comment, client_id}`); the task's status and version do not change, and each call is a new
+  record (a retry after a lost response records twice). Both writes re-check, inside the write, that the task is
+  still your client's. Anything outside your scope (another client's task, a key instead of a public id, a
+  project you are not attached to) answers exactly like something that does not exist: `404`. Errors: `401` no or
+  bad token, `404` not found / not yours / not a client token, `422` a bad filter or body, `429` throttled,
+  `503` (retry-safe; a write that kept losing to concurrent changes of the same task on DynamoDB, or a lock wait
+  that timed out on Postgres). A portal route never answers `403`: every refusal is the byte-identical `404`.
+  Lists page with `Link rel="next"` until `X-Has-More` is `false` (`X-Total-Count` is advisory); status history
+  pages the same way (default `limit` 200).
+
+  Local development: with auth off (the docker-compose default) every portal route is the `404`, because there
+  are no client principals without Cognito. To exercise the portal locally, run the server with
+  `COGNITO_ISSUER`, `COGNITO_JWKS_URI` and `COGNITO_AUDIENCE` pointed at a test issuer whose JWKS you serve, and
+  mint RS256 access tokens carrying `cognito:groups: ["spec-clients"]` and a `sub` linked to a client
+  (`client_members`); `tests/test_portal.py` (via `tests/test_membership_roles.py`) does exactly this with a
+  generated key.
+
+  ```bash
+  # Client token (spec-clients), not an admin's:
+  curl -s -H "Authorization: Bearer $CLIENT_TOKEN" $B/api/v1/portal/projects
+  # -> 200 [{"slug":"lookhere","name":"...","description":"..."}]
+  curl -s -X POST -H "Authorization: Bearer $CLIENT_TOKEN" -H 'Content-Type: application/json' \
+    -d '{"decision":"request_changes","comment":"Logo is the old one."}' \
+    $B/api/v1/portal/projects/lookhere/tasks/<task_public_id>/approvals
+  # -> 201 {"id":"...","task_id":"<task_public_id>","decision":"request_changes","comment":"Logo is the old one.","created_at":"...","from_you":true}
+  ```
+
+  For whoever adds a client-reachable route: a portal route calls `scoped_reads.portal_reads(slug)` (the blueprint
+  guard has already verified the client token, so there is no second verification) and the slugless project list
+  calls `scoped_reads.client_projects()`, whose empty `200 []` is accepted by the unused-scope backstop only for
+  endpoints in `CLIENT_PROJECT_LIST_ENDPOINTS`. The only two client writes are in `CLIENT_WRITE_ENDPOINTS` (comment
+  and approval). They use the client-scoped storage writes `append_client_note` and `record_client_approval`
+  (`scoped_reads.CLIENT_SCOPED_WRITES`; the sign-off read `list_client_approvals` is a scoped read), which the
+  guard admits only with exactly the verified scope AND only on an endpoint in `CLIENT_WRITE_ENDPOINTS`, and which
+  re-check the scope inside the write; any other storage write in a client request (`append_task_note`,
+  `create_event`, ...) is refused before it commits. The general rule, for every client-reachable route:
+  every client-scoped read goes through
+  `app.scoped_reads.scoped_reads(slug)`, which runs the project read gate and binds the nine scoped storage reads
+  (and `get_project`) to the scope it verified, plus the public-id-only and denied-filter rules and the client
+  serializer choice. Two server-side backstops fail closed if a route gets this wrong. Inside a request with a
+  verified client token the storage layer is deny-by-default: any of the nine reads made without exactly the scope
+  the gate verified is refused with the missing-project 404 (`{"client_event":"client_unscoped_read",...}` at
+  ERROR), and so is every other storage call (`client_storage_denied`) except the gate's own lookups, the project
+  the gate verified and the readiness ping, each only with the caller's own arguments. A client 2xx from an endpoint other than health
+  and `/openapi.json` that made no scoped read for every project its gate verified is replaced by the unknown-URL
+  404 (same body and headers) and logged as `{"client_event":"client_scope_unused",...}`. Only reads in
+  `scoped_reads.SCOPE_TESTED_ENDPOINTS` and writes in `scoped_reads.CLIENT_WRITE_ENDPOINTS` may join the client allow-list (a test enforces it). A client the project
+  gate refuses is logged as `client_scope_denied endpoint=...` at INFO. No log line carries the sub, client or
+  project.
 
 ```bash
 # Client manager (global admin) creates a client:
@@ -643,7 +771,9 @@ the same order, plus a 0600 `~/.config/speckeeper/credentials.json`, and caches 
 (including the local `http://localhost:8080` stack) must be added by you to `~/.config/speckeeper/origins.json`.
 It also refuses to send the password to a Cognito region or app client that came from the environment (or from a
 credentials file the environment named) unless that file pins the same value, because a repository can set both the
-API base and the session environment. See
+API base and the session environment. Its `PreToolUse` credential guard, which denies a tool call naming the token
+cache, the credentials file or the approved-origins file (exit 2), runs in **every** project, opted in or not
+(2cf2a6f2); every other hook stays opt-in. See
 `plugins/spec-keeper/README.md` → "`auth.py` and the credential guard". Its task verbs (`speckeeper claim-next`,
 `renew`, `complete`, `release`, `block`, `note`, `bind`, `reserve`, `lock acquire|renew|release`; CCPLUGIN-7)
 always send `agent`, send and print an `Idempotency-Key` on `claim-next` and `reserve` (exit 7 means "may have been
@@ -1643,7 +1773,28 @@ curl -s -X POST $B/projects/corsearch/tasks/RULEPERF-1/notes \
 curl -s $B/projects/corsearch/tasks/RULEPERF-1/notes     # one task's notes, oldest first
 ```
 
-Adding a note also emits a `note` event into the project's stream.
+Adding a note also emits a `note` event into the project's stream; its `payload` is `{"visibility": "<the
+note's visibility>"}`.
+
+Every note has a `visibility`: `internal` (the default when you omit it; staff and agents only) or `client`
+(also shown to a client principal who can see the task or epic). Send it on `POST .../tasks/<id>/notes` and
+`POST .../epics/<key>/notes`, for example `{"body":"...","author":"alice","visibility":"client"}`. Any other
+value, including `null` or an empty string, is a `422`. It cannot be changed after the note is written (notes are
+append-only). Existing notes are all `internal`. A client-role caller is only ever given `client` notes, and
+sees only `body` and `created_at` for each. Only a **human** caller may write a `client` note (the verified
+`spec-humans` marker; true in local auth-off mode, false with static `API_KEYS`); an agent gets `403 {"message":
+"Only a human may write a note clients can see (visibility 'client')."}` and should post `internal`.
+
+**Who wrote it (L8).** Each note returns `author` and `author_label`. Against the deployed (Cognito) server,
+`author` is your **verified** Cognito username, whatever the body said; on the deployed pool that username is your
+`sub`, an opaque id, not your agent name. The `author` you send is kept as `author_label`, an unverified display
+label. So keep sending `"author":"<role>"`: when a caller posts a read-only gate's verdict on its behalf
+(`"author":"reviewer"` with the caller's token), the note reads `author: "<the caller's sub>"`, `author_label:
+"reviewer"`, and the dashboard shows "reviewer (via 3f2a1b2c…)" with the full id in the tooltip. Read
+`author_label` (falling back to `author`) for "which role said this"; read `author` for "who actually posted
+it". With auth off or static `API_KEYS` nothing changes: `author` is the value you sent and `author_label` equals
+it. `author_label` is not a request field (sending it is a `422`); `author` is at most 256 characters. Notes
+written before this change have `author_label: null`.
 
 **Epic-level notes** (a journal about an epic, not just its tasks):
 
@@ -1667,7 +1818,9 @@ curl -s "$B/projects/corsearch/notes?epic=RULEPERF"         # one epic
 curl -s "$B/projects/corsearch/notes?since=2026-06-30T17:00:00&limit=50"
 ```
 
-Each row carries `scope`, `task`, `epic`, `author`, `body`, and `created_at`.
+Each row carries `scope`, `task`, `epic`, `author`, `author_label`, `body`, `visibility`, and `created_at`.
+`?author=` matches the verified `author` **or** the `author_label`, so `?author=reviewer` still finds a gate's
+notes posted by its caller.
 
 ## Status keywords
 
@@ -1945,6 +2098,18 @@ derives it from the task's `public_id` (not the internal integer surrogate), and
 the `task_pubid` stored on the event item. The old integer `task_id` field was removed: it was a
 Postgres-only surrogate that was always `null` on DynamoDB and was never a stable cross-backend
 pointer.
+
+**Reserved types.** `event_type` values starting with `client_` in any letter case, after trimming spaces (for example `client_approval`, written by the
+client portal's sign-offs) are server-written only: `POST .../events` with one is a `422`, so a writer cannot forge
+a client sign-off.
+
+**Who acted (L8).** Every event returns `agent` and `agent_sub`. `agent` is unchanged: the name the request sent
+(body `agent`, a note's `author`, claim-next's `agent`, ...), unverified, and `?agent=` filters on it. `agent_sub`
+is the **verified** Cognito `sub` of the caller that caused the event, on every event type, recorded server-side
+(sending it is a `422`). It is per-person time (a `claimed` or `completed` starts or stops a person's automatic
+timer), so `GET .../events` shows it only if you hold billing on the project, or on your own events; everyone
+else gets `null`, the same rule as `actor_sub` in status history. It is also `null` with no verified token
+(auth off, static `API_KEYS`) and on events from before this change. Body `agent` is at most 256 characters.
 
 The `claimed` event written by `claim-next` carries the claimed task's `public_id` on both backends, so
 `GET /events?task=<key or id>` returns it on DynamoDB as well as Postgres. On DynamoDB it is committed in

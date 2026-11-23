@@ -118,6 +118,9 @@ class Project(Base):
     default_branch: Mapped[str] = mapped_column(sa.Text, default="main", nullable=False)
     # CLIENT-1 override (NULL = no client). Never read or written until CLIENT-4.
     client_id: Mapped[int | None] = mapped_column(sa.Integer)
+    # PORTAL-2: when the stored ``client_id`` last changed (see ``_stamp_client_changed``);
+    # NULL on rows written before q16clientsince = unknown (client history fails closed).
+    client_changed_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         default=utcnow, onupdate=utcnow, nullable=False
@@ -223,6 +226,8 @@ class Epic(Base):
     position: Mapped[float] = mapped_column(sa.Float, default=1000.0, nullable=False)
     # CLIENT-1 override (NULL = inherit the project's). Unused until CLIENT-4.
     client_id: Mapped[int | None] = mapped_column(sa.Integer)
+    # PORTAL-2: when ``client_id`` last changed; NULL = unknown (see Project).
+    client_changed_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         default=utcnow, onupdate=utcnow, nullable=False
@@ -331,6 +336,8 @@ class Task(Base):
     # CLIENT-1 override (NULL = inherit the epic's, then the project's).
     # Unused until CLIENT-4. See ``ProjectClient`` for the cascade.
     client_id: Mapped[int | None] = mapped_column(sa.Integer)
+    # PORTAL-2: when ``client_id`` or ``epic_id`` last changed; NULL = unknown.
+    client_changed_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
 
     # Jira integration (JIRA-7): nullable columns for bi-directional sync
     jira_issue_key: Mapped[str | None] = mapped_column(sa.Text)  # e.g. "PROJ-123"
@@ -445,6 +452,10 @@ class TaskNote(Base):
     """A timestamped free-text note (comment) on a task. Append-only history."""
 
     __tablename__ = "task_notes"
+    __table_args__ = (
+        CheckConstraint("visibility IN ('internal', 'client')",
+                        name="ck_task_notes_visibility"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     task_id: Mapped[int] = mapped_column(
@@ -453,6 +464,18 @@ class TaskNote(Base):
     author: Mapped[str | None] = mapped_column(sa.Text)  # agent slug
     body: Mapped[str] = mapped_column(sa.Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(default=utcnow, nullable=False)
+    # ACCESS-7: 'internal' (staff and agents only) or 'client' (also shown to
+    # a client who can see the parent). Migration o10notevisibility.
+    visibility: Mapped[str] = mapped_column(
+        sa.Text, nullable=False, default="internal", server_default="internal")
+    # L8 (ACCESS-7): the ASSERTED author, unverified; ``author`` is the
+    # verified caller under Cognito (storage.authorship). Migration p14.
+    author_label: Mapped[str | None] = mapped_column(sa.Text)
+    # PORTAL-2: the client this note was made AS (a portal comment); NULL for
+    # staff notes. A client reader never sees a note stamped with ANOTHER
+    # client. Migration r17clientapprovals. Never on a schema.
+    client_id: Mapped[int | None] = mapped_column(
+        ForeignKey("clients.id", ondelete="RESTRICT"), nullable=True)
 
     task: Mapped[Task] = relationship(back_populates="notes")
 
@@ -461,6 +484,10 @@ class EpicNote(Base):
     """A timestamped free-text note on an epic (epic-level journal/reporting)."""
 
     __tablename__ = "epic_notes"
+    __table_args__ = (
+        CheckConstraint("visibility IN ('internal', 'client')",
+                        name="ck_epic_notes_visibility"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     epic_id: Mapped[int] = mapped_column(
@@ -469,6 +496,13 @@ class EpicNote(Base):
     author: Mapped[str | None] = mapped_column(sa.Text)  # agent slug
     body: Mapped[str] = mapped_column(sa.Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(default=utcnow, nullable=False)
+    # ACCESS-7: 'internal' (staff and agents only) or 'client' (also shown to
+    # a client who can see the parent). Migration o10notevisibility.
+    visibility: Mapped[str] = mapped_column(
+        sa.Text, nullable=False, default="internal", server_default="internal")
+    # L8 (ACCESS-7): the ASSERTED author, unverified; ``author`` is the
+    # verified caller under Cognito (storage.authorship). Migration p14.
+    author_label: Mapped[str | None] = mapped_column(sa.Text)
 
     epic: Mapped[Epic] = relationship(back_populates="notes")
 
@@ -699,6 +733,9 @@ class Event(Base):
         ForeignKey("tasks.id", ondelete="SET NULL")
     )
     agent: Mapped[str | None] = mapped_column(sa.Text)
+    # L8 (ACCESS-7): the VERIFIED caller's Cognito sub; ``agent`` stays the
+    # asserted value (storage.authorship). Migration p14.
+    agent_sub: Mapped[str | None] = mapped_column(sa.Text)
     event_type: Mapped[str] = mapped_column(sa.Text, nullable=False)
     message: Mapped[str | None] = mapped_column(sa.Text)
     payload: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
@@ -1223,9 +1260,10 @@ class TimeEntry(Base):
 
 
 #: What an audit entry can be about (ACCESS-2). BILLING-2 writes ``rate``;
-#: time-entry edits write ``time_entry``. Extend this tuple (and the CHECK, by a
+#: time-entry edits write ``time_entry``; PORTAL-3 (migration 18) adds ``client``:
+#: a change of a client's portal settings (the H3 opt-in), project-scoped. Extend this tuple (and the CHECK, by a
 #: migration) for a new audited entity.
-AUDIT_ENTITY_TYPES = ("rate", "time_entry")
+AUDIT_ENTITY_TYPES = ("rate", "time_entry", "client")
 #: What happened to the entity. ``create`` carries only ``after``, ``delete``
 #: only ``before``, ``update`` both (``ck_audit_log_snapshots``).
 AUDIT_ACTIONS = ("create", "update", "delete")
@@ -1689,3 +1727,75 @@ class ModelPrice(Base):
     per_request_minor: Mapped[dict] = mapped_column(JSONB, nullable=False)
     created_by: Mapped[str] = mapped_column(sa.Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True), nullable=False)
+
+
+# --------------------------------------------------------------------------- #
+# PORTAL-2: client_changed_at markers (human decision 2a1e9051).
+# --------------------------------------------------------------------------- #
+# A client sees a task's status history only from the moment the task became its
+# own. ``client_changed_at`` records when the value that decides that last
+# changed: ``client_id`` on a project/epic/task, plus ``epic_id`` on a task. The
+# stamp is set by a mapper event in the SAME flush (same UPDATE statement, same
+# transaction) as the change, so every ORM write path (create/update, import)
+# is covered and none can forget it. A same-value write has no attribute history
+# and does not move it. ``app/storage/clients.py::client_since`` reads them.
+def _stamp_client_changed(attrs):
+    def before_insert(_mapper, _conn, target):
+        if target.client_changed_at is None:
+            # A task's marker is its status clock's start (DynamoDB parity: one
+            # ``now`` for both), so its first interval is not clipped by the
+            # microseconds between the two reads of the clock.
+            target.client_changed_at = (getattr(target, "status_entered_at", None)
+                                        or utcnow())
+
+    def before_update(_mapper, _conn, target):
+        state = sa.inspect(target)
+        if any(state.attrs[a].history.has_changes() for a in attrs):
+            target.client_changed_at = utcnow()
+
+    return before_insert, before_update
+
+
+for _model, _attrs in ((Project, ("client_id",)), (Epic, ("client_id",)),
+                       (Task, ("client_id", "epic_id"))):
+    _bi, _bu = _stamp_client_changed(_attrs)
+    sa.event.listen(_model, "before_insert", _bi)
+    sa.event.listen(_model, "before_update", _bu)
+
+
+class ClientApproval(Base):
+    """PORTAL-2: one client sign-off on a task (H11: it changes no task field).
+
+    Its own entity, written only by ``record_client_approval`` (a client-scoped
+    write that re-checks the task's effective client in the same transaction),
+    so it cannot be forged through the generic events endpoint; the same
+    transaction also writes a ``client_approval`` Event for the staff feed.
+    ``task_public_id`` has no FK, so approvals SURVIVE a task delete (the
+    DynamoDB twin keeps them too); a project delete cascades them. ``client_id``
+    is the client it was made AS (``RESTRICT``: clients are archived, never
+    deleted). ``agent_sub`` is the verified caller's sub (L8), never a request
+    value. DynamoDB twin: ``PK=P#<slug>, SK=APPROVAL#<task>#<client>#<ts>#<id>``
+    (``keys.approval_sk``). Migration r17clientapprovals."""
+
+    __tablename__ = "client_approvals"
+    __table_args__ = (
+        CheckConstraint("decision IN ('approve', 'request_changes')",
+                        name="ck_client_approvals_decision"),
+        Index("ix_client_approvals_task_client",
+              "project_id", "task_public_id", "client_id", sa.text("created_at DESC")),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    public_id: Mapped[str] = mapped_column(
+        PGUUID(as_uuid=False), default=_uuid,
+        unique=True, nullable=False)
+    project_id: Mapped[int] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"), nullable=False)
+    task_public_id: Mapped[str] = mapped_column(PGUUID(as_uuid=False), nullable=False)
+    client_id: Mapped[int] = mapped_column(
+        ForeignKey("clients.id", ondelete="RESTRICT"), nullable=False)
+    decision: Mapped[str] = mapped_column(sa.Text, nullable=False)
+    comment: Mapped[str | None] = mapped_column(sa.Text)
+    agent_sub: Mapped[str | None] = mapped_column(sa.Text)
+    created_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), default=utcnow, nullable=False)

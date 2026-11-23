@@ -1,0 +1,17 @@
+.actor__via {
+  color: var(--color-text-muted);
+  font-weight: 400;
+}
+
+/* Screen-reader-only text (same technique as .reports__sr-only). */
+.actor__sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}

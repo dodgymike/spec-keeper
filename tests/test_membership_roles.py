@@ -108,7 +108,11 @@ def _register_probe(app):
         return jsonify({"ok": True})
 
     def predicate(slug):
-        helpers.require_project_perm(slug, "read")
+        # 257ba424: through the client-read facade (the read gate, plus the
+        # sanctioned project read), as any client-reachable route must; a
+        # client 2xx with no scoped read is otherwise the backstop's 404.
+        from app.scoped_reads import scoped_reads
+        scoped_reads(slug).get_project()
         return jsonify({"billing": helpers.caller_has_project_billing(slug)})
 
     app.add_url_rule("/_t/billing/<slug>", "t_billing", probe)

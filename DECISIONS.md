@@ -4902,6 +4902,116 @@ Decided by: feature-runner, gates in AGENT_LOG.md. Implements BOARDS_DEEPDIVE §
   display ids are shown as they are, even when a key prefix names another client's epic; ACCESS-7 owns field
   redaction.
 
+## 2026-11-21 — ACCESS-7: client allow-list serializers and note visibility; the verified note author (L8) waits for a human (task 79d91fd4-f6b6-4c63-a64c-e698784f8a6a)
+
+Decided by: feature-runner, gates in AGENT_LOG.md. Implements BOARDS_DEEPDIVE §6.3 (redaction, note visibility) under H2/H3.
+Migration `o10notevisibility` (reservation `migration` = 10).
+
+- **Serializers are allow-lists, never derived from the staff schemas.** `ClientTaskOut`, `ClientTaskListOut` (the same
+  without `notes`), `ClientEpicOut`, `ClientNoteOut` (`app/schemas.py`), the `StatusIntervalClientOut` pattern. The
+  task, task-list, task-notes, epic, epic-list and epic-notes reads use them whenever the caller has a
+  `client_read_scope` (the server's own value, so one decision covers confinement and redaction); the OpenAPI document
+  keeps the staff shape, as for status history. No route joins `CLIENT_ALLOWED_ENDPOINTS` (PORTAL-2 does).
+- **What a client sees of a task:** `public_id`, `epic_key` (null unless the epic is visible, ACCESS-6), `title`,
+  `description`, `status`, `status_entered_at`, `created_at`, `updated_at`, `completed_at`, and on the detail `notes`
+  (`body`, `created_at` only). Of an epic: `public_id`, `key`, `title`, `description`. Everything else is off, by
+  allow-list: owner, lease, commits, `proof_cmd`, Jira, `status_note`, `component`, `tags`, `priority`, `section`,
+  `version` (and no ETag on the client detail: clients do not write tasks), `status_seconds` (H3: no time by default),
+  the client fields (always the caller's own), note authors (H8) and money. Adding one is a product decision, cheap
+  later; removing one after a client has seen it is not.
+- **Keys, display ids and positions are NOT shown to clients** (the ACCESS-6 security checklist). A task key's number
+  is project-wide, so its gaps count other clients' tasks, and its prefix can name another client's epic; `display_id`
+  is the key or the public id; `position` gaps hint at hidden rows. A client names a task by `public_id` and lists are
+  already in board order, so nothing is lost. A key is therefore NOT a client ident either (security P2-1): accepting
+  it would let a client probe `PREFIX-1..N`, see which of its own keys answer 200, and count the gaps. For a client
+  scope every per-task read (detail, notes, relations, status history) takes a canonical lowercase public id only;
+  anything else is the same missing-task 404 a missing key gets (`helpers.require_client_task_ident`, decided before
+  storage, so identical on both backends). A legacy DynamoDB task with a non-uuid public id is unreachable by a
+  client (fail closed). An epic's own `key` IS shown (it is the visible epic's name and its URL ident).
+- **No filter on a redacted field (security P2-2).** `?owner=`, `?priority=` and `?tag=` on the task list would let a
+  client recover what the serializer hides (guess an agent slug, watch the count). For a client scope they are the
+  unknown-parameter 422 (`{"errors": {"query": {"owner": ["Unknown field."]}}}`), whatever the value
+  (`helpers.CLIENT_DENIED_TASK_FILTERS`); `status`, `epic`, `q`, `client`, `limit` and `offset` stay. If the studio wants client-facing reference numbers, that is a new per-client numbering, not
+  the internal key.
+- **Relations are not covered yet.** `RelationOut.task` is the other end's display id (a key), so the relations read
+  must stay off the client allow-list until it has a client serializer naming the other end by public id (follow-up
+  21c38083-7104-43e1-a135-2faa280017dc; it needs the public id from both adapters).
+- **Note visibility is filtered IN STORAGE, both adapters** (`clients.scoped_notes`): `list_task_notes`,
+  `list_epic_notes` and `get_task`'s notes hydration return client notes only when `client_scope` is set. Postgres
+  `task_notes`/`epic_notes.visibility` NOT NULL, server default `internal`, CHECK (`internal`,`client`); DynamoDB the
+  note item's `visibility` attribute, always written, and ABSENT (every older note) reads as internal, no backfill.
+  On read only the exact value `client` is client-visible (anything else fails closed). Staff choose on
+  `POST .../notes` (`visibility`, default internal; any other value 422). Clients cannot write notes at all: every
+  write gate is the missing-project 404 for a client (ACCESS-5); PORTAL-3's comment route must force `client`.
+- **Unfiltered note reads stay closed to clients.** The project notes feed, `/events` (each `note` event's message
+  embeds the note body's first 120 characters, whatever its visibility) and `/changes` are not visibility-filtered;
+  `tests/test_client_redaction.py::test_unfiltered_note_reads_are_never_client_allow_listed` keeps them off
+  `CLIENT_ALLOWED_ENDPOINTS`. A portal feed needs its own scoped, filtered read, never the event stream. The client
+  routes must be opened only in code (the allow-list), never by configuration, so a rollback to a pre-ACCESS-7 image
+  can never put unfiltered note reads in front of a client.
+- **Accepted, recorded:** any writer token may post a `client` note, and neither the `note` event nor the change
+  records the visibility (security P3-2; decide with L8 before PORTAL-2 opens the routes). `updated_at` and
+  `status_entered_at` move on internal edits, and the client status history still carries `task_version` (a
+  mutation count, pre-existing `StatusIntervalClientOut`): low-grade, left as is. The DTO `visibility` default
+  `"internal"` stays (a constructor that forgets it hides a client note rather than leaking an internal one).
+- **Export/import do not carry notes at all** (`ExportTaskOut` has no notes), so they need no change. `copy_backend`
+  now passes `visibility` on both note copies (two lines), so a copied client note stays client.
+- **L8 (note and event author from the verified token) is NOT implemented: it needs a human decision.** The read-only
+  gate agents hold no write credentials by design and their verdict notes are posted by their caller with the gate's
+  name in `author` (`.claude/agents/*-reviewer.md`, `deep-diver.md`, `report-writer.md`, and the AGENT_LOG
+  convention). A token-derived author would relabel every such note as the poster (usually `spec-keeper` or
+  `feature-runner`), which breaks the journal attribution `report-writer` assembles from. The options (author =
+  verified username and the body value kept as an unverified label; or verified only for humans and clients; or
+  reject a mismatching body author) are filed as human-decision task
+  b139a8f3-ac89-4491-861b-5f57fd2eacf1 (client-own-note attribution: 46be3e06-dd75-474e-9b92-dc72bab96002). Until then `author` and event `agent` stay
+  the asserted body values exactly as before, on every auth mode.
+
+## 2026-11-21 — ACCESS-7 L8: verified note authorship, verified event sub (masked as per-person time); client notes are human-only; note events record visibility (task 79d91fd4-f6b6-4c63-a64c-e698784f8a6a)
+
+Decided by: human (b139a8f3, option (a), 2026-11-21, relayed by the coordinator) for notes; feature-runner for the
+rest, gates in AGENT_LOG.md. Supersedes the "L8 is NOT implemented" and the "any writer token may post a `client`
+note" points of the ACCESS-7 entry above. Migration `p14authorlabel` (reservation `migration` = 14).
+
+- **Notes, as decided (`app/storage/authorship.py`, one helper for both adapters).** Under Cognito a note's
+  `author` is the VERIFIED caller (the token's `username`, else its `sub`); the `author` the request sent is kept as
+  `author_label`, unverified. Without a verified token (auth off, static `API_KEYS`, CLI) `author` is the asserted
+  value and the label equals it: those modes behave as before.
+- **On the deployed pool the verified username IS the `sub` (an opaque uuid),** confirmed on a minted agent token
+  (booleans only; nothing printed). So `author` is a uuid in production, never an e-mail address, and the display
+  leads with the label. Readers of project notes see staff and agent subs, which are in every token anyway. A
+  readable name for a sub is not resolvable by ordinary readers (project members are admin-only): follow-up filed;
+  the human's choice assumed a readable username, which is reported to the coordinator.
+- **Events take the `actor_sub` / `actor_label` shape, not a verified `agent`.** `agent` stays the asserted value
+  exactly as before L8, and the verified caller's sub is the new `agent_sub`, at the one chokepoint per adapter
+  (`services.log_event`, DynamoDB `_event_item`), on every event type. The reason (reviewer P2): a `claimed` or
+  `completed` event starts or stops the actor's automatic timer (TIME-5), so a verified actor with its timestamp is
+  per-person time, and TIME-4 shows that only to billing holders or the person themselves. `GET .../events`
+  therefore returns `agent_sub` only when the caller holds billing on the project or it is the caller's own sub
+  (`log._redact_event_subs`, the `tasks._redact_actors` rule); `?agent=` filters the asserted value only, so a sub
+  cannot be probed through it. This also keeps a `claimed` event's `agent` equal to the task `owner`. A verified
+  `agent` that every reader could see would have widened exposure beyond status history's rule.
+- **Gate notes keep the gate's name.** The read-only gates post nothing themselves; their caller posts
+  `"author":"<gate>"`, which is now the label. `?author=` on the notes feed matches the verified `author` OR the
+  label (a filter is not authorization); agent stats attribute a note to `author_label or author`; the dashboard
+  renders `<label> (via <verified, shortened if a uuid>)` with the verified part bidi-isolated and styled apart
+  (`ui/src/components/Actor.tsx`), so a label that merely looks like "x (via y)" cannot hide the real poster;
+  `report-writer` is told to attribute by label. The agent definitions need no change. A label (and so a stat)
+  can be forged by any writer, exactly as `author` could before.
+- **Verified values are never request fields.** `NoteIn`/`EventIn` reject `author_label`/`agent_sub` (422);
+  `author` and `agent` are capped at 256 characters (they are stored twice on a note). The trusted offline copier
+  (`scripts/copy_backend.py`, no request) passes the source row's label / sub through the keyword-only
+  `author_label=` / `agent_sub=` of `append_*_note` / `create_event` (default `authorship.DERIVE`), so a copy does
+  not re-derive them.
+- **Only a human may write a `client` note** (BOARDS_DEEPDIVE §6.5: agents comment `internal`). `caller_is_human()`
+  (verified `spec-humans`; true in open local mode; false with `API_KEYS`); otherwise 403
+  `helpers.CLIENT_NOTE_NEEDS_HUMAN`, after the project write gate, before storage. For the studio routes only: the
+  PORTAL-3 comment route needs its own client-principal gate that forces `client` and takes no author text.
+- **The note event records the note's visibility** in its `payload` (`{"visibility": ...}`), and on DynamoDB it now
+  commits in the SAME `TransactWriteItems` as the note and its change entry (reliability F1), as Postgres always
+  did, so a client-visible note can never exist without its audit event.
+- **No backfill.** Older notes have `author_label` NULL / absent and older events `agent_sub` NULL / absent, read as
+  "no label" / "no verified actor". `p14authorlabel.upgrade()` skips existing columns, so a forgotten re-stamp
+  cannot crash-loop the entrypoint.
 ## 2026-11-21 — CCPLUGIN-4: what the prompt hash covers when a redacted body is stored (task 31eda3fc-caa6-429f-8fea-e68325942c89)
 
 - **Context.** H-P1 (b): runs send a prompt hash and length by default, and a project may opt in to a redacted
@@ -5009,6 +5119,71 @@ safe: no new item can appear while the delete runs, except through an adapter by
   task's client from the CURRENT cascade at read time and snapshot nothing per time entry (`app/storage/report.py`).
   Gates: reviewer and security APPROVE on `b053484`; ui-reviewer asked for the time-moves copy (P1).
 
+## 2026-11-21 — 257ba424: client confinement through one facade, a per-read guard, a response backstop and a registry (task 257ba424-6a30-4a9e-86fe-23c828329c32)
+
+Decided by: feature-runner, gates in AGENT_LOG.md. From the ACCESS-6 gates (architecture P1-2, reliability F1,
+security P2-2) and the ACCESS-7 architecture gate (one shared client-read helper).
+
+- **A facade, not a required storage keyword.** The task offered making `client_scope` a required keyword on the
+  nine scoped reads (both adapters and the Protocol, every internal caller passing `None`) or a facade with a
+  required scope. The keyword would touch about 85 call sites (tests, CLI, services) that are never
+  client-reachable. `app/scoped_reads.py`: `scoped_reads(slug)` runs `require_project_perm(slug, "read")`, takes
+  `client_read_scope(slug)` and returns a `_ScopedReads` whose methods always pass that scope (the nine reads and
+  `get_project`), apply the ACCESS-7 client rules and choose the client serializer (`serialize(..., staff=...)`).
+  Every scoped read route uses it; a static test forbids `client_read_scope(` / `client_scope=` in those blueprints.
+- **Deny-by-default storage guard (architecture P1-A; security P2-1, P2-2).** A per-request "some scoped read
+  happened" mark cannot catch a composite route (one facade read, then a raw one), which is the shape a board or task
+  detail takes. So `install_scope_guard` wraps every public storage method ON THE STORAGE INSTANCE (instance
+  attributes: `type(storage)`, private helpers and test monkeypatching are untouched). Inside a request whose
+  VERIFIED token carries the client group: the nine scoped reads must carry exactly the scope the gate verified for
+  that project (`None` or another client's id is `client_event=client_unscoped_read`); every other method is refused
+  (`client_storage_denied`) except `CLIENT_SAFE_STORAGE`, each only with the caller's OWN arguments (security round 2
+  P2-B): `get_client_member(own sub)`, `get_client` / `client_attached` for the client that link returned,
+  `get_project` for a project the gate verified, and `ping` (`/readyz` is client allow-listed; refusing it made a
+  client's `/readyz` a false 503). Refusals raise `ClientScopeRefused` (a `NotFound`, own type so a swallowing
+  `except NotFound` can be found) with the ROUTE's slug in the body, or the unknown-URL 404 on a slugless route. The
+  method run is looked up on the class at call time, so class-level test patches apply and stay guarded. A test
+  pins that the public methods taking `client_scope` are exactly the nine, identically on both adapters. Out-of-request
+  callers and every non-client request are unaffected. This makes the storage default `None` fail closed for clients,
+  and a new client-reachable read must be added to the facade (and, if it is not one of the nine, given a
+  `client_scope` in both adapters first).
+- **Response backstop, keyed on the client token (architecture P1-B), registered LAST (reliability F1, reviewer
+  P2).** A client 2xx from any endpoint outside `CLIENT_UNSCOPED_ENDPOINTS` (health, `/openapi.json`) whose facade
+  reads did not cover every project the gate verified (per-slug set) becomes the unknown-URL 404 and logs
+  `client_event=client_scope_unused`. It needs no slug gate, so a slugless route is covered; the token is read from
+  the route's verification or, for a route that never authenticates, the confinement hook's verified result. It is
+  the last-registered `after_request`, so it runs first and its 404 gets the CORS headers like every other 404
+  (pinned with CORS on and an `Origin` header). The discarded response is closed. Safe methods only: it runs after
+  the handler, so a client write would already be committed (none exists).
+- **Registry.** Every `CLIENT_ALLOWED_ENDPOINTS` entry, whatever its URL, must be in `SCOPE_TESTED_ENDPOINTS` or
+  `CLIENT_UNSCOPED_ENDPOINTS`, and all are GET. `SCOPE_TESTED_ENDPOINTS` excludes `tasks.TaskRelations` (21c38083:
+  relation rows name the other task by key); a separate test keeps relations off the allow-list until then.
+- **Logs.** The two guard lines are single JSON objects (`client_event` first, the `log_lock_event` convention, so a
+  value cannot forge a field), at ERROR, endpoint and method (and read) only. A client refused by the project gate
+  logs `client_scope_denied endpoint=... method=...` at INFO. Never the sub, the client or the project. A CloudWatch
+  metric filter and alarm on `client_event` is infra work, filed before PORTAL-2 deploys.
+- **The denied-filter 422 is a denial, not an unknown parameter** (ACCESS-7 security round 2 P3). Unknown query
+  parameters are ignored and a value failing validation gets the schema's own message, so the 422 does reveal that
+  `owner`/`priority`/`tag` are known fields; they are in the public OpenAPI document already. The ACCESS-7 entry's
+  "indistinguishable" is superseded.
+- **For PORTAL-2, not here (architecture P2s):** a slugless client projects list needs its own facade entry; client
+  writes (comments, approvals) belong on the facade and resolve their target through the scoped `get_task`; the
+  status-history clip (2a1e9051) is a storage change in both adapters; portal routes declare their `Client*Out`
+  schemas in `@blp.response` so the OpenAPI document describes them.
+
+## 2026-11-21 — 21c38083: a client's relation rows name the other task by public id (task 21c38083-7104-43e1-a135-2faa280017dc)
+
+Decided by: feature-runner, gates in AGENT_LOG.md. Follows the ACCESS-7 rule that clients never see task keys.
+
+- **Both adapters add `task_id` (the other end's public id) to every relation row** (`list_relations`), beside the
+  existing `task` (display id). Both already held it (Postgres `dst_task`/`src_task`, DynamoDB `dst`/`src`), so no
+  extra read. Staff `RelationOut` is unchanged (`task` only; the new key is not declared, so not serialized).
+- **`ClientRelationOut`** (`app/schemas.py`): an allow-list, not derived from `RelationOut`: `direction`, `kind`,
+  `task_id`, `created_at`. `GET .../tasks/{id}/relations` uses it for a caller with a client scope (through the
+  `scoped_reads` facade's `serialize`). The edge-visibility rule is ACCESS-6's (only edges whose other end is in
+  scope, decided in storage).
+- **Relations join `SCOPE_TESTED_ENDPOINTS`**, and the 257ba424 tripwire that kept them off is deleted, as that
+  test said to. They are still not on `CLIENT_ALLOWED_ENDPOINTS` (PORTAL-2 opens routes).
 ## 2026-11-21 — BOARDUI-11: the dashboard never re-sends a task create whose answer was lost (task 59fdb1ec-7e6f-4f74-8c92-4a1b26ba6ba5)
 
 - **Context.** `POST /projects/{slug}/tasks` has no `Idempotency-Key` (only claim-next, reservations and the lock
@@ -5505,6 +5680,64 @@ safe: no new item can appear while the delete runs, except through an adapter by
   - A reaped run is always terminal: the Postgres CHECK `ck_agent_runs_reaped_closed`, and on DynamoDB the reaper's
     own write. Tested on both backends.
 
+## 2026-11-22 — PORTAL-2: the client portal API (task 068ce08e-79e4-479c-9c81-deec8cd26763)
+
+Decided by: feature-runner with five gates over four rounds (AGENT_LOG.md), plus the human decisions named below.
+
+- **A separate `portal` blueprint, client tokens only.** `/api/v1/portal/...` is the only project data a client
+  reaches; the staff routes stay off `CLIENT_ALLOWED_ENDPOINTS`. `portal` is a money word, so the blueprint is a
+  third audited money-isolation category (`helpers.guard_client_portal_blueprint`, first hook; every non-client
+  verified token, and no Cognito, is the unknown-URL 404; `tests/test_money_isolation.py` walks every rule).
+- **Hand-over clip (human decision 2a1e9051).** A per-level `client_changed_at` marker (projects, epics, tasks;
+  migration 16 `q16clientsince`, reserved) moves with every change of the stored override (a task also on an epic
+  change), atomically with it (Postgres mapper events; DynamoDB the same item write). `clients.client_since` takes
+  the max over the levels on the task's CURRENT effective path; any change of the effective client moves a marker
+  on that path, so it never under-clips. Unknown (a missing marker) fails closed. It clips status history, notes
+  (plus a note stamped with another client), and clamps created/updated/completed/status-entered times and
+  relation times; `status_seconds` is never on a client view (human decision 2026-11-21 "clip both").
+- **Existing data (human decision 2026-11-21):** the hand-over time is the backfill time,
+  `scripts/backfill_client_markers.py` (conditional where missing; all mode forward-only for the roll-forward
+  re-stamp; dry run unless applied). On DynamoDB `client_changed_at` joins `_UNVERSIONED_TASK_ATTRS` (also pinned
+  in the supersedes flip), or a live full-item Put would put an old marker back (reliability R3-1).
+- **Client writes are client-scoped storage methods** (`append_client_note`, `record_client_approval`), not the
+  staff writes: the effective client is re-checked INSIDE the write (Postgres FOR SHARE task -> epic -> project,
+  the order `delete_project` takes; DynamoDB ConditionChecks with a bounded retry, then 503). The guard admits
+  them only with the exact verified scope and only on `CLIENT_WRITE_ENDPOINTS`. Comments are stamped with the
+  client they were made as, authored by the verified caller (L8).
+- **Sign-offs are their own entity** (migration 17 `r17clientapprovals`, reserved; DynamoDB
+  `APPROVAL#<task>#<client>#...` items), also echoed to the staff event feed as `client_approval`; `POST /events`
+  refuses `client_*` types so a writer cannot forge one. No task status changes (H11); any status accepted.
+- **Rejected, with reasons:** the top-down client lock order (architecture round 2 N4; it would cycle with
+  `delete_project`, which deletes the children before locking the project; the gate withdrew it). An environ
+  "sanction" letting exactly-shaped raw writes through the guard (round 1; replaced by scoped storage methods).
+- **Recorded:** the Postgres `q` filter now escapes LIKE wildcards (security P3, parity with DynamoDB
+  `contains`); staff `q` on Postgres treats `%`/`_` literally from now on.
+
+## 2026-11-22 — PORTAL-3: the client billing summary and the H3 opt-in (task c63761a0-deb1-4d9c-9b44-bd4a9fb95881)
+
+Decided by: the coordinator (rounding, money shape, setter placement) and feature-runner with the five gates.
+
+- **Client-view rounding differs from the staff report, on purpose.** Each task row is rounded once (hours to
+  hundredths, money half-even to minor units); epic rows and totals are the sums of the rounded task rows, so the
+  client's page always adds up. Staff reports keep rounding totals once from the exact sum. `billing.client_summary`
+  is a separate function from the staff `aggregate`; both price through the same `price()`.
+- **Money shape:** integer `amount_minor` plus `currency` and `currency_exponent` (ISO 4217; the UI formats it),
+  never a float or a preformatted string. `fully_priced: false` marks rows whose hours include time with no usable
+  rate (the staff report's `no_rate`), rather than silently showing a smaller amount (architecture P1-3).
+- **What a client is shown:** closed tracked time only (no running timers: they reveal who works now), its own
+  effective-client existing tasks only, clipped at the hand-over (2a1e9051). Never rates or per-person time.
+  Default range 90 days (cheaper per page view; reliability F2); at most 366.
+- **The opt-in is the client's `portal_settings`** (one setting per client, shown on all its portals), set by
+  `PUT /projects/{slug}/clients/{id}/portal-settings`: billing on the URL project AND on every project the client
+  is attached to (the currency-change rule, fenced with `attached_within`), exempt from the global client-manager
+  gate (a project manager sets it, not a global admin). Audited as entity `client` (migration 18 `s18clientaudit`,
+  reserved), project-scoped to the URL project (managers there can read it; managers of the client's other
+  projects do not see it there: accepted, architecture P2-6). Consequence on both backends (data-reviewer
+  P2-4): those entries go with that project (Postgres `ON DELETE CASCADE`; DynamoDB swept with
+  `allow_audit_erasure`), and their presence makes that project's delete need the c3cd9384 audit-erasure flag.
+  A client-scoped entry (`client_id=`, already allowed by `ck_audit_log_one_scope`) is a filed follow-up.
+- **The class-level storage calls** in `app/storage/client_billing.py` (the one composite client read) are the only
+  ones allowed outside the guard itself; `tests/test_client_confinement_backstop.py` fails on any other.
 ## 45429d8a — agent runs are deleted with their project (human decision 2026-11-21)
 
 - **Decision.** Agent-run telemetry is deleted together with its project. It never blocks a project delete and needs
@@ -5689,3 +5922,26 @@ safe: no new item can appear while the delete runs, except through an adapter by
   Without the flag the copier does no map work at all.
 - **Rejected:** rewriting audit snapshots to destination ids (history must stay as recorded); a map with names/slugs
   (ids only, enforced by a canonical-UUID check on every key and value).
+
+## 2026-11-22 — The plugin's credential guard runs in every project; everything else stays opt-in (task 2cf2a6f2-7f0e-4ea6-a783-3fefb8ef9c3f)
+
+Human decision 2026-11-22: the PreToolUse guard that stops a hostile repository reading the Spec Server token cache,
+credentials file or approved-origins file runs even in projects without `.claude/speckeeper.json`. Metrics and every
+other hook stay opt-in, so H-P9 still holds for them. The guard's cost must stay at about 25 ms per tool call or
+less, measured. A deny is exit 2 with a stderr reason; every other path exits 0 silently.
+
+- **The guard reads no project config.** A hostile repository is exactly the one that will not opt in, and it must not
+  be able to switch the guard off by omitting or breaking the file. It can still disable hooks or the plugin through
+  Claude Code's own settings, which no plugin code can prevent. The README says so.
+- **Budget definition.** The ~25 ms is the guard's OWN work: importing `guard` and `paths`, then evaluating the call.
+  Measured at ~3 ms. The hook process already ran on every tool call before this change. To pay for running the
+  guard everywhere, `speckeeper hook` no longer imports the CLI, which took the whole hook from ~90 ms to ~57 ms on a
+  real install with no bytecode cache.
+- **Hardening the gates required, because the guard is now always on:**
+  - Only file-shaped paths are guarded. A repository-set `SPECKEEPER_CREDENTIALS_FILE` of `/`, a directory, a
+    relative path or a path over 4096 bytes is ignored.
+  - A needle matches only at a right path boundary, so `/h` no longer matches inside `/home`. Either case could
+    otherwise deny every tool call, including the edit that undoes it.
+  - The password-database paths are checked before any environment-derived path is resolved, so a hung mount cannot
+    fail the trusted check open.
+  - A `hooks` module that fails to import exits 0 silently.

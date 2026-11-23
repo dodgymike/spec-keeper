@@ -142,6 +142,22 @@ def task_gone_prefix() -> str:
     return "TGONE#"
 
 
+def approval_sk(task_pubid: str, client_id: str, created_at: datetime,
+                public_id: str) -> str:
+    """A client approval (PORTAL-2): ``PK=P#<slug>,
+    SK=APPROVAL#<task_pubid>#<client_id>#<fixed-width UTC created_at>#<public_id>``.
+    Outside ``TASK#<pubid>``, so a task delete's child sweep keeps it (the same
+    as Postgres, where the row has no FK to the task). The fixed-width timestamp
+    makes the SK order the creation order."""
+    return (f"APPROVAL#{_require_uuid(task_pubid)}#{_require_uuid(client_id)}"
+            f"#{interval_ts(created_at)}#{_require_uuid(public_id)}")
+
+
+def approval_prefix(task_pubid: str, client_id: str) -> str:
+    """begins_with prefix returning ONE client's approvals of ONE task."""
+    return f"APPROVAL#{_require_uuid(task_pubid)}#{_require_uuid(client_id)}#"
+
+
 def task_prefix(pubid: str) -> str:
     """begins_with prefix that returns the task item + all its children."""
     return f"TASK#{pubid}"

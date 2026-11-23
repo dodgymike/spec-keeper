@@ -709,6 +709,17 @@ class EpicOut(Schema):
     effective_client_id = _effective_client_out("epic ?? project")
 
 
+class ClientEpicOut(Schema):
+    """An epic as a CLIENT-role caller sees it (ACCESS-7). An explicit
+    ALLOW-LIST, deliberately NOT derived from ``EpicOut``. Never ``position``
+    (gaps hint at hidden epics; the list is already in board order), ``section``,
+    or the client fields (the effective client is always the caller's own)."""
+    public_id = fields.Str(dump_only=True)
+    key = fields.Str()
+    title = fields.Str()
+    description = fields.Str(allow_none=True)
+
+
 class EpicPatch(Schema):
     title = fields.Str()
     description = fields.Str(allow_none=True)
@@ -895,16 +906,67 @@ class CommitRefOut(Schema):
     created_at = fields.DateTime(dump_only=True)
 
 
+#: ACCESS-7: who may read a note. ``internal`` (the default) is staff and
+#: agents only; ``client`` is also shown to a client who can see the task or
+#: epic. Values mirror ``app.storage.clients.NOTE_VISIBILITIES``.
+NOTE_VISIBILITY_VALUES = ["internal", "client"]
+
+
 class NoteIn(Schema):
     body = fields.Str(required=True, validate=validate.Length(max=MAX_TEXT_LEN),
                       metadata={"description": "The note text."})
-    author = fields.Str(allow_none=True, metadata={"description": "Agent slug who wrote it."})
+    author = fields.Str(allow_none=True, validate=validate.Length(max=256), metadata={
+        "description": "Who is writing it (an agent slug, or a gate's name when posting "
+                       "on its behalf). Stored as 'author_label', unverified. Under "
+                       "Cognito the stored 'author' is the verified caller instead (L8)."})
+    visibility = fields.Str(
+        load_default="internal", validate=validate.OneOf(NOTE_VISIBILITY_VALUES),
+        metadata={"description": (
+            "Who may read the note: 'internal' (default; staff and agents only) or "
+            "'client' (also shown to a client who can see the task or epic). Only a "
+            "HUMAN caller may write 'client' (403 otherwise).")})
 
 
 class NoteOut(Schema):
-    author = fields.Str(allow_none=True)
+    author = fields.Str(allow_none=True, metadata={"description": (
+        "Who wrote it. Under Cognito: the VERIFIED caller's username, whatever "
+        "the body said (on the deployed pool the username is the caller's sub, "
+        "an opaque id). With auth off or static API keys: the 'author' the "
+        "request sent, unverified, as before.")})
+    author_label = fields.Str(allow_none=True, metadata={"description": (
+        "The 'author' the request SENT, unverified: a display label, never an "
+        "identity. A read-only gate's note posted by its caller keeps the gate's "
+        "name here while 'author' names the poster. Null when none was sent.")})
     body = fields.Str()
     created_at = fields.DateTime(dump_only=True)
+    visibility = fields.Str(metadata={"description": "'internal' or 'client'."})
+
+
+class ClientNoteOut(Schema):
+    """A note as a CLIENT-role caller sees it (ACCESS-7). An explicit
+    ALLOW-LIST, deliberately NOT derived from ``NoteOut``: a field added to the
+    internal schema must never reach a client by inheritance. No ``author``
+    (staff and agent identities are never shown to clients, H8) and no
+    ``visibility`` (a client is only ever given client-visible notes: the
+    storage read filters them, this schema does not)."""
+    body = fields.Str()
+    created_at = fields.DateTime(dump_only=True)
+    from_you = fields.Method("_from_you", dump_only=True, metadata={
+        "description": "True when you wrote it through the portal (it carries your "
+                       "client's stamp and your verified identity as its author); "
+                       "false for everything else. Never who wrote it."})
+
+    @staticmethod
+    def _from_you(note) -> bool:
+        """46be3e06 (folded into PORTAL-3): the stored author is the VERIFIED
+        caller (L8: username, else sub) and a portal comment is stamped with the
+        client it was made as, so a staff note can never match: compare both."""
+        from .helpers import verified_client_scopes
+        from .storage.authorship import verified_caller
+        me = verified_caller()
+        mine = set(verified_client_scopes().values())  # this request's verified client
+        return bool(me) and getattr(note, "client_id", None) in mine \
+            and getattr(note, "author", None) == me
 
 
 class ProjectNoteOut(Schema):
@@ -913,9 +975,18 @@ class ProjectNoteOut(Schema):
     scope = fields.Str()  # "task" | "epic"
     task = fields.Str(allow_none=True)
     epic = fields.Str(allow_none=True)
-    author = fields.Str(allow_none=True)
+    author = fields.Str(allow_none=True, metadata={"description": (
+        "Who wrote it. Under Cognito: the VERIFIED caller's username, whatever "
+        "the body said (on the deployed pool the username is the caller's sub, "
+        "an opaque id). With auth off or static API keys: the 'author' the "
+        "request sent, unverified, as before.")})
+    author_label = fields.Str(allow_none=True, metadata={"description": (
+        "The 'author' the request SENT, unverified: a display label, never an "
+        "identity. A read-only gate's note posted by its caller keeps the gate's "
+        "name here while 'author' names the poster. Null when none was sent.")})
     body = fields.Str()
     created_at = fields.DateTime(dump_only=True)
+    visibility = fields.Str(metadata={"description": "'internal' or 'client'."})
 
 
 class NoteQuery(Schema):
@@ -924,7 +995,9 @@ class NoteQuery(Schema):
         validate=validate.OneOf(["task", "epic", "all"]),
         metadata={"description": "Which notes to include (default all)."},
     )
-    author = fields.Str(metadata={"description": "Filter to one author/agent."})
+    author = fields.Str(metadata={"description": (
+        "Filter to one author/agent: matches the verified 'author' OR the "
+        "'author_label' (so a gate's notes posted by its caller are found).")})
     task = fields.Str(metadata={"description": "Filter to one task (key or public_id)."})
     epic = fields.Str(metadata={"description": "Filter to one epic (key)."})
     since = fields.DateTime(metadata={"description": "Only notes at/after this time (ISO 8601)."})
@@ -1037,6 +1110,44 @@ class TaskListOut(TaskOut):
         # comment on TaskOut.Meta above — while still adding the list-only
         # exclusion below.
         exclude = ("commits", "notes", "advisories")
+
+
+class ClientTaskOut(Schema):
+    """A task as a CLIENT-role caller sees it (ACCESS-7, BOARDS_DEEPDIVE §6.3).
+
+    An explicit ALLOW-LIST, deliberately NOT derived from ``TaskOut``: a field
+    added to the internal schema must never reach a client by inheritance.
+    Never: ``owner``, ``lease_expires_at``, ``commits``, ``proof_cmd``, the Jira
+    fields, ``status_note``, ``component``, ``tags``, ``priority``, ``section``,
+    ``version``, ``status_seconds``, the client fields, and no time or money.
+    Never the task's ``key`` or ``display_id`` either (project-wide key numbers
+    and prefixes can reveal hidden tasks and other clients' epics) nor
+    ``position`` (gaps hint at hidden tasks): a client names a task by
+    ``public_id``, and the list is already in board order. ``notes`` are the
+    client-visible notes only, filtered by the storage read."""
+    public_id = fields.Str(dump_only=True)
+    epic_key = fields.Str(allow_none=True, dump_only=True, metadata={
+        "description": "The task's epic, or null when it has none the client can see."})
+    title = fields.Str()
+    description = fields.Str(allow_none=True)
+    status = fields.Enum(TaskStatus, by_value=True)
+    status_entered_at = fields.AwareDateTime(allow_none=True, dump_only=True, metadata={
+        "description": "When the task entered its current status (server clock)."})
+    notes = fields.List(fields.Nested(ClientNoteOut), dump_only=True)
+    created_at = fields.DateTime(allow_none=True, dump_only=True, metadata={
+        "description": "When the task was created, or when it became your client's if "
+                       "that was later (never earlier than the hand-over); null when the "
+                       "hand-over time is not recorded."})
+    updated_at = fields.DateTime(allow_none=True, dump_only=True, metadata={
+        "description": "Never earlier than the hand-over; null when it is not recorded."})
+    completed_at = fields.DateTime(allow_none=True, dump_only=True)
+
+
+class ClientTaskListOut(ClientTaskOut):
+    """The client LIST projection: ``ClientTaskOut`` without ``notes`` (the
+    same rule as ``TaskListOut``). Derived from the CLIENT allow-list only."""
+    class Meta:
+        exclude = ("notes",)
 
 
 # --------------------------------------------------------------------------- #
@@ -1950,9 +2061,25 @@ class ExportDocOut(Schema):
 # --------------------------------------------------------------------------- #
 # Events (append-only log) and decisions
 # --------------------------------------------------------------------------- #
+#: PORTAL-2 (architecture P1-1): event types the server alone writes. A client
+#: approval is recorded by the portal with the verified client's sub; the
+#: generic events endpoint must not let a writer forge one.
+RESERVED_EVENT_PREFIX = "client_"
+
+
+def _not_reserved_event_type(v: str) -> None:
+    if v.strip().casefold().startswith(RESERVED_EVENT_PREFIX):
+        raise ValidationError("Event types starting with 'client_' are written by the "
+                              "server only.")
+
+
 class EventIn(Schema):
-    event_type = fields.Str(load_default="note")
-    agent = fields.Str(allow_none=True)
+    event_type = fields.Str(load_default="note", validate=_not_reserved_event_type,
+        metadata={"description": "Free text, except the reserved prefix 'client_' "
+                                 "(server-written, e.g. client_approval): 422."})
+    agent = fields.Str(allow_none=True, validate=validate.Length(max=256), metadata={
+        "description": "Who is acting (an agent slug). Stored as sent, unverified; the "
+                       "verified caller is recorded separately as 'agent_sub' (L8)."})
     task_key = fields.Str(allow_none=True)
     message = fields.Str(allow_none=True)
     payload = fields.Dict(load_default=dict)
@@ -1960,7 +2087,16 @@ class EventIn(Schema):
 
 class EventOut(Schema):
     event_type = fields.Str()
-    agent = fields.Str(allow_none=True)
+    agent = fields.Str(allow_none=True, metadata={"description": (
+        "Who acted, as the request SAID (body 'agent', a note's 'author', claim-next "
+        "'agent', ...): unverified, a display label, never an identity. Unchanged "
+        "by L8.")})
+    agent_sub = fields.Str(allow_none=True, metadata={"description": (
+        "The VERIFIED Cognito sub of the caller that caused the event (L8). Null "
+        "when there was no verified token (auth off, static API keys, CLI, or an "
+        "event from before L8), AND null unless you hold billing on the project "
+        "or it is your own sub: a claim or completion with its time is per-person "
+        "time (TIME-4/TIME-5), the rule status history follows.")})
     # Stable, cross-backend pointer to the related task (its ``public_id``), or
     # null for events with no task. Identical on both storage backends.
     task_pubid = fields.Str(allow_none=True,
@@ -1972,7 +2108,7 @@ class EventOut(Schema):
 
 class EventQuery(Schema):
     event_type = fields.Str()
-    agent = fields.Str()
+    agent = fields.Str(metadata={"description": "Filter on the asserted 'agent'."})
     task = fields.Str(metadata={"description": "Task key or public_id."})
     limit = fields.Int(load_default=200, validate=validate.Range(min=1, max=1000))
     offset = fields.Int(load_default=0, validate=validate.Range(min=0))
@@ -2700,6 +2836,18 @@ class RelationOut(Schema):
     created_at = fields.DateTime(dump_only=True)
 
 
+class ClientRelationOut(Schema):
+    """One edge as a CLIENT-role caller sees it (21c38083). An explicit
+    ALLOW-LIST, deliberately NOT derived from ``RelationOut``: the other task is
+    named by its public id (``task_id``), never its key or display id, which
+    can reveal hidden tasks and other clients' epics (ACCESS-7). Only edges
+    whose other end the client can see are listed (ACCESS-6, in storage)."""
+    direction = fields.Str(metadata={"description": "'outgoing' or 'incoming'."})
+    kind = fields.Str()
+    task_id = fields.Str(metadata={"description": "Public id of the OTHER task in this edge."})
+    created_at = fields.DateTime(dump_only=True)
+
+
 class JiraConfigIn(Schema):
     base_url = fields.Str(required=True, metadata={"description": "Jira instance base URL, e.g. https://myco.atlassian.net"})
     email = fields.Str(required=True, metadata={"description": "Jira user email for API auth."})
@@ -3251,3 +3399,193 @@ class ModelPriceOut(BillingGatedSchema):
         "description": "Integer minor units per request, keyed web_search, web_fetch."}))
     created_by = fields.Str(dump_only=True, metadata={"description": "The operator who added it."})
     created_at = fields.DateTime(dump_only=True)
+
+
+# --------------------------------------------------------------------------- #
+# PORTAL-2: the client portal (``/api/v1/portal``, app/blueprints/portal.py).
+# Every response schema is a client ALLOW-LIST; the task, epic, note, relation
+# and status-history ones are the ACCESS-7 / 21c38083 / STATUSLOG-9 schemas
+# above. Input schemas keep marshmallow's default ``unknown=RAISE``.
+# --------------------------------------------------------------------------- #
+class ClientProjectOut(Schema):
+    """A project as a client sees it. An explicit ALLOW-LIST, deliberately NOT
+    derived from ``ProjectOut``: never ``public_id``, ``default_branch``, the
+    client override or the timestamps."""
+    slug = fields.Str(dump_only=True)
+    name = fields.Str(dump_only=True)
+    description = fields.Str(allow_none=True, dump_only=True)
+
+
+#: Largest ``offset`` a portal list accepts (security round 2 P3: an unbounded
+#: offset overflowed a Postgres bigint / a DynamoDB Limit).
+PORTAL_MAX_OFFSET = 100_000
+
+
+class PortalTaskQuery(Schema):
+    """The portal board's filters. ``owner``, ``priority`` and ``tag`` name
+    fields a client is never shown: sending one is a 422 (``Unknown field.``)
+    whatever its value. There is no ``client`` filter: the portal always shows
+    the caller's own client's work. Other unknown parameters are ignored."""
+    class Meta:
+        unknown = EXCLUDE
+
+    status = fields.Str(validate=validate.OneOf(STATUS_VALUES))
+    epic = fields.Str(metadata={"description": "Epic key (one the client can see; "
+                                               "any other is the missing-epic 404)."})
+    q = fields.Str(metadata={"description": "Free-text match on title/description."})
+    limit = fields.Int(load_default=200, validate=validate.Range(min=1, max=1000))
+    offset = fields.Int(load_default=0, validate=validate.Range(min=0, max=PORTAL_MAX_OFFSET))
+
+
+class PortalStatusHistoryQuery(StatusHistoryQuery):
+    """The portal's status-history query: the staff one with the portal
+    ``offset`` cap (architecture round 3 F1: one offset contract on every
+    portal list)."""
+    offset = fields.Int(load_default=0, validate=validate.Range(min=0, max=PORTAL_MAX_OFFSET))
+
+
+class PortalCommentIn(Schema):
+    """A client comment. ``body`` only: it is always client-visible and its
+    author is the verified caller, never anything the request says."""
+    body = fields.Str(required=True, validate=validate.Length(min=1, max=MAX_TEXT_LEN),
+                      metadata={"description": "The comment text."})
+
+
+#: H11: what a client may decide on a task (the storage rule's own tuple).
+from .storage.clients import APPROVAL_COMMENT_MAX as _APPROVAL_COMMENT_MAX  # noqa: E402
+from .storage.clients import APPROVAL_DECISIONS as PORTAL_APPROVAL_DECISIONS  # noqa: E402
+
+
+class PortalApprovalIn(Schema):
+    decision = fields.Str(required=True, validate=validate.OneOf(PORTAL_APPROVAL_DECISIONS),
+                          metadata={"description": "approve or request_changes."})
+    # One cap with storage (``clients.APPROVAL_COMMENT_MAX``), so the OpenAPI
+    # maxLength is the real limit (architecture N3, reliability P3-4).
+    comment = fields.Str(allow_none=True, load_default=None,
+                         validate=validate.Length(max=_APPROVAL_COMMENT_MAX), metadata={
+                             "description": "Optional reason. Kept with the approval for "
+                                            "the studio; it is not posted as a comment."})
+
+
+class PortalApprovalQuery(Schema):
+    limit = fields.Int(load_default=50, validate=validate.Range(min=1, max=200))
+    offset = fields.Int(load_default=0, validate=validate.Range(min=0, max=PORTAL_MAX_OFFSET))
+
+
+class PortalApprovalOut(Schema):
+    """One sign-off as recorded (H11: no task status changes)."""
+    id = fields.Str(dump_only=True, metadata={"description": "The sign-off's public id."})
+    task_id = fields.Str(dump_only=True, metadata={"description": "The task's public id."})
+    decision = fields.Str(dump_only=True)
+    comment = fields.Str(allow_none=True, dump_only=True)
+    created_at = fields.DateTime(dump_only=True)
+    from_you = fields.Bool(dump_only=True, metadata={
+        "description": "True when you made it; false for another user of your client. "
+                       "Never who that user is."})
+
+
+class PortalRelationOut(ClientRelationOut):
+    """A portal relation row: the client allow-list plus the other task's
+    ``title``. Only edges whose other end your client can see are listed."""
+    title = fields.Str(dump_only=True, metadata={"description": "The OTHER task's title."})
+
+
+# --------------------------------------------------------------------------- #
+# PORTAL-3: the client billing summary (H3) and the manager opt-in setter.
+# Every money/time field below is a CLIENT field shown only when a manager opted
+# that client in (``clients.portal_settings``): a client never holds billing, so
+# these are NOT ``money_field``s (which strip for non-billing callers); they are
+# on the tripwire allow-list in tests/test_money_isolation.py with this reason.
+# --------------------------------------------------------------------------- #
+#: PORTAL-3: the default portal billing window (reliability F2: a cheaper
+#: read on every page view than the full 366 days).
+PORTAL_BILLING_DEFAULT_DAYS = 90
+
+
+def _report_year(v) -> None:
+    from .storage.report import MAX_YEAR, MIN_YEAR
+    if not MIN_YEAR <= v.year <= MAX_YEAR:
+        raise ValidationError(f"Dates must fall in the years {MIN_YEAR} to {MAX_YEAR}.")
+
+
+class PortalBillingQuery(Schema):
+    """``from``/``to`` are UTC calendar dates in 2000-2999, ``to`` inclusive,
+    at most ``REPORT_MAX_DAYS`` apart AFTER the defaults are applied: ``to``
+    defaults to today, ``from`` to ``PORTAL_BILLING_DEFAULT_DAYS`` - 1 days
+    before ``to``. The filled-in range is put back on the loaded data
+    (``from_``/``to`` always present)."""
+    from_ = fields.Date(data_key="from", validate=_report_year,
+                        metadata={"description": "First day (UTC)."})
+    to = fields.Date(validate=_report_year, metadata={
+        "description": "Last day (UTC), inclusive. Default today."})
+
+    @post_load
+    def _fill_and_check(self, data, **_kw):
+        from datetime import datetime as _dt, timezone as _tz
+        to = data.get("to") or _dt.now(_tz.utc).date()
+        frm = data.get("from_") or (to - timedelta(days=PORTAL_BILLING_DEFAULT_DAYS - 1))
+        if to < frm:
+            raise ValidationError("to must not be before from.", "to")
+        if (to - frm).days + 1 > REPORT_MAX_DAYS:
+            raise ValidationError(f"The range may span at most {REPORT_MAX_DAYS} days.", "to")
+        return {"from_": frm, "to": to}
+
+
+class PortalBillingTotalsOut(Schema):
+    hours = fields.Float(dump_only=True, metadata={
+        "description": "Hours with two decimals: the sum of the task rows."})
+    fully_priced = fields.Bool(allow_none=True, dump_only=True, metadata={
+        "description": "False when some of these hours have no rate your studio set, so "
+                       "amount_minor covers only the rest; null unless amounts are enabled."})
+    amount_minor = fields.Int(allow_none=True, dump_only=True, metadata={
+        "description": "Integer minor units of `currency` (the sum of the task rows); "
+                       "null unless amounts are enabled. Negative for a credit."})
+
+
+class PortalBillingEpicOut(PortalBillingTotalsOut):
+    epic_key = fields.Str(allow_none=True, dump_only=True, metadata={
+        "description": "The epic, or null for your tasks in no epic you can see."})
+    title = fields.Str(allow_none=True, dump_only=True)
+
+
+class PortalBillingTaskOut(PortalBillingTotalsOut):
+    public_id = fields.Str(dump_only=True)
+    title = fields.Str(dump_only=True)
+    epic_key = fields.Str(allow_none=True, dump_only=True)
+
+
+class PortalBillingOut(Schema):
+    """Your client's time (and money) on this project, as your studio chose to
+    share it. Not shared: ``hours_enabled`` false and everything else empty,
+    identical for every project. Hours are your tasks' closed, booked time since
+    each task became yours; never rates, never per-person time. Rows are rounded
+    once each (hours to hundredths, money half-even to minor units) and every
+    epic row and total is the sum of its task rows, so it always adds up (the
+    studio's own reports round totals from exact sums and may differ by a few
+    minor units)."""
+    hours_enabled = fields.Bool(dump_only=True)
+    amounts_enabled = fields.Bool(dump_only=True)
+    currency = fields.Str(allow_none=True, dump_only=True, metadata={
+        "description": "ISO 4217 code; null unless amounts are enabled."})
+    currency_exponent = fields.Int(allow_none=True, dump_only=True, metadata={
+        "description": "Digits after the decimal point of the currency's minor unit "
+                       "(2 for EUR/GBP, 0 for JPY); amount = amount_minor / 10**exponent."})
+    from_ = fields.Date(data_key="from", dump_only=True)
+    to = fields.Date(dump_only=True)
+    totals = fields.Nested(PortalBillingTotalsOut, allow_none=True, dump_only=True)
+    epics = fields.List(fields.Nested(PortalBillingEpicOut), dump_only=True)
+    tasks = fields.List(fields.Nested(PortalBillingTaskOut), dump_only=True)
+
+
+class ClientPortalSettingsIn(Schema):
+    """The manager opt-in (H3). Both default false; ``show_amounts`` needs
+    ``show_hours``."""
+    # Strict booleans (security P3): JSON true/false only, never "yes"/"1".
+    show_hours = fields.Bool(required=True, truthy={True}, falsy={False})
+    show_amounts = fields.Bool(load_default=False, truthy={True}, falsy={False})
+
+    @validates_schema
+    def _amounts_need_hours(self, data, **_kw):
+        if data.get("show_amounts") and not data.get("show_hours"):
+            raise ValidationError("show_amounts requires show_hours.", "show_amounts")
+

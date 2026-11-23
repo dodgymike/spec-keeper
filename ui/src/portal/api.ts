@@ -82,6 +82,8 @@ export type ApprovalDecision = "approve" | "request_changes";
 export interface PortalApproval {
   decision: ApprovalDecision;
   created_at: string | null;
+  /** True for a sign-off you made, false for another user of your client (never who); absent when unknown. */
+  from_you?: boolean;
 }
 
 export interface PortalTaskPage {
@@ -212,7 +214,9 @@ export function toApproval(raw: unknown): PortalApproval | null {
   const o = obj(raw);
   const decision = str(o?.decision);
   if (!o || (decision !== "approve" && decision !== "request_changes")) return null;
-  return { decision, created_at: str(o.created_at) };
+  const approval: PortalApproval = { decision, created_at: str(o.created_at) };
+  if (typeof o.from_you === "boolean") approval.from_you = o.from_you;
+  return approval;
 }
 
 function keep<T>(rows: unknown, fn: (raw: unknown) => T | null): T[] {
@@ -327,11 +331,38 @@ export async function postPortalApproval(
   const payload: { decision: ApprovalDecision; comment?: string } = { decision };
   const trimmed = comment?.trim();
   if (trimmed) payload.comment = trimmed;
-  const { data } = await requestWithHeaders<unknown>(`${taskPath(slug, publicId)}/approval`, {
+  const { data } = await requestWithHeaders<unknown>(`${taskPath(slug, publicId)}/approvals`, {
     method: "POST",
     body: payload,
   });
-  return toApproval(data) ?? { decision, created_at: null };
+  // The client made it, whatever the response says.
+  return { ...(toApproval(data) ?? { decision, created_at: null }), from_you: true };
+}
+
+/**
+ * The latest sign-off on a task made as your client (yours or a colleague's), or
+ * null when there is none. The server lists newest first, so one row is enough.
+ * Only the decision, its time and `from_you` are kept: never who, never the note.
+ */
+export async function getLatestPortalApproval(slug: string, publicId: string): Promise<PortalApproval | null> {
+  const { data } = await requestWithHeaders<unknown>(`${taskPath(slug, publicId)}/approvals`, { params: { limit: 1 } });
+  return keep(data, toApproval)[0] ?? null;
+}
+
+const DAY_PARAM_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * PORTAL-5: the raw billing summary (PORTAL-3), for `billing.ts` to normalise.
+ * Only well-formed `YYYY-MM-DD` dates are sent; anything else is left to the
+ * server's default. Fetched with `cache: "no-store"`: client money never goes
+ * into the browser's HTTP cache.
+ */
+export async function getPortalBilling(slug: string, range: { from?: string; to?: string } = {}): Promise<unknown> {
+  const params: { from?: string; to?: string } = {};
+  if (range.from && DAY_PARAM_RE.test(range.from)) params.from = range.from;
+  if (range.to && DAY_PARAM_RE.test(range.to)) params.to = range.to;
+  const { data } = await requestWithHeaders<unknown>(`${projectPath(slug)}/billing`, { params, cache: "no-store" });
+  return data;
 }
 
 /**
