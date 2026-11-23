@@ -3533,7 +3533,13 @@ class PortalBillingQuery(Schema):
 
 class PortalBillingTotalsOut(Schema):
     hours = fields.Float(dump_only=True, metadata={
-        "description": "Hours with two decimals: the sum of the task rows."})
+        "description": "Hours with two decimals: the sum of the task rows. Kept for "
+                       "compatibility; prefer hours_hundredths."})
+    hours_hundredths = fields.Int(dump_only=True, metadata={
+        "description": "The same hours as an exact integer number of hundredths of an hour "
+                       "(hours = hours_hundredths / 100); on a total or epic row, the integer "
+                       "sum of the task rows. Use this rather than re-summing or formatting "
+                       "the float."})
     fully_priced = fields.Bool(allow_none=True, dump_only=True, metadata={
         "description": "False when some of these hours have no rate your studio set, so "
                        "amount_minor covers only the rest; null unless amounts are enabled."})
