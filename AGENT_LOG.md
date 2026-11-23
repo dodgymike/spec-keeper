@@ -13334,3 +13334,45 @@ box, so the ambient default credentials were used, checked against `$AWS_ACCOUNT
 - **Infra the deploy needs** (unchanged, aws-infra / deploy-coordinator, in order): deploy code (switch off) ->
   `terraform apply -target='aws_cognito_user_group.agents'` -> `scripts/backfill_agents.py` dry run then `--apply` ->
   the three-part gate in `infra/README.md` -> `auth_require_agent_group = true` reviewed apply. Terraform NOT applied.
+
+## 2026-11-23 — feature-runner: 8875ee48 portal sign-off on /approvals, latest sign-off survives a reload
+
+- **Task:** `8875ee48-8fb3-4b05-836d-3b9b0d16d73f` (P1). PORTAL-4's sign-off POSTed to `/approval`, but PORTAL-3
+  (81e8a7b) serves `POST`/`GET /api/v1/portal/projects/{slug}/tasks/{public_id}/approvals`. Every client sign-off
+  404'd and read as "page gone". spec-keeper moved the task todo → in_progress (v2).
+  - Branch `agent/8875ee48-portal-approvals-path`, stacked on PORTAL-5's `d7559cd`, worktree
+    `/mnt/sdb4/claude-tmp/worktrees/portal-ui-5`.
+  - Commits: `e87a088` (fix), `caab274` (ui-reviewer round 1), `3fb79a2` (merge main@d79823a, no ui/ changes),
+    `76c0778` (gate nits).
+  - UI only. Not merged, not deployed. PORTAL-3 was still not on `main` at `d79823a`, so merge this after PORTAL-3,
+    the same as PORTAL-5.
+- **What changed:**
+  - `postPortalApproval` now posts to `/approvals`.
+  - New `getLatestPortalApproval` sends `GET .../approvals?limit=1` and keeps only decision, created_at and from_you.
+    It never says who, and never shows the note.
+  - `ApprovalSection` reads it on load. "You approved this work on <date>." / "A colleague ..." now survives a
+    reload, with "Sign off again" (your own) or "Add your sign-off" (a colleague's). This closes PORTAL-4's
+    past-sign-offs gap.
+  - Sign-off is offered in every status except cancelled and superseded. On those, the latest sign-off is shown but
+    no new one is offered. That was ui-reviewer's decision: a change request there would reach no one.
+  - One persistent live region carries the check and its failure.
+  - The status lookup uses own keys only.
+- **Tests:** in `ui/`, vitest passes 53 files and **978 tests**; `tsc --noEmit` is clean and `vite build` is OK.
+  - Harness `/mnt/sdb4/claude-tmp/portal-ui-browser` with `PORTAL5=1`: **132/132**.
+  - The mock now serves the PORTAL-3 approvals contract: plural route only, newest first, paged, a seeded colleague
+    row with a name/sub/note that must never render, and `POST /__status`.
+  - New checks: the POST path, GET `limit=1` and no singular path, text after a reload, Sign off again / Cancel focus,
+    the newest decision winning, the colleague wording and button, cancelled/superseded, and a failed read still
+    offering the form.
+- **Gates** (each re-verified the final `76c0778`):
+  - **reviewer:** APPROVED `e87a088`, `caab274` and `76c0778`.
+  - **security:** APPROVED `e87a088`, `caab274` and `76c0778`.
+  - **ui-reviewer:** CHANGES-REQUESTED on `e87a088`: "Sign off again" was wrong after a colleague's sign-off, plus
+    the status decision, heading and error copy. Fixed in `caab274`, then **APPROVED**. Its nits were fixed in
+    `76c0778`, then **APPROVED**.
+- **Follow-up filed:** `c2b791b2-3b4e-4d08-a2f0-fb9a413bc6fc` (P2, server). GET approvals returns a colleague's
+  `comment`, which shows in the network tab, and lacks `no-store`. The UI drops the comment.
+- **Consumer surface:** `ui/README.md`, in the existing "### Client portal (PORTAL-4)" section. The route-table row
+  for "`/portal/projects/:slug/tasks/:public_id`" now names `GET /approvals?limit=1` and `POST /approvals`. Its text
+  is rewritten to describe the sign-off section: statuses, the latest decision after a reload, "Sign off again" /
+  "Add your sign-off", the thank-you, and the check's live region.
