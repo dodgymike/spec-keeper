@@ -433,7 +433,9 @@ again.
     general "offset paging is not a snapshot" rule, at a larger scale). For an exact set, restart
     from `offset=0`, or follow `GET .../changes`.
   - The JSON export/import carries `client_id` at all three levels (CLIENT-6, see "Lossless
-    full-fidelity JSON transport" below). Not yet: `copy_backend` (CLIENT-7).
+    full-fidelity JSON transport" below). `scripts/copy_backend.py` copies clients, attachments,
+    client users and the overrides between backends, keeping each client's `public_id` (CLIENT-7,
+    README → "Pluggable storage backend").
 - No client principals exist yet (ACCESS-5). `GET /projects/{slug}/clients` lists every client on
   the project and must never be opened to them.
 - **What a client principal can read (ACCESS-6).** A client-role caller (`spec-clients`) is confined to the work of

@@ -373,7 +373,8 @@ class StorageBackend(Protocol):
     # Stranded attachments are excluded; an unknown client is ``[]``.
     def archive_client(self, client_id: str) -> ClientDTO: ...                # NotFound; idempotent
     def list_project_clients(self, slug: str) -> list[ClientDTO]: ...         # NotFound (project)
-    def attach_client(self, slug: str, client_id: str) -> None: ...           # NotFound; idempotent
+    def attach_client(self, slug: str, client_id: str, *,
+                      allow_archived: bool = False) -> None: ...  # NotFound; idempotent
     def detach_client(self, slug: str, client_id: str) -> None: ...           # NotFound; Conflict
     # detach_client: refused with ``Conflict`` while the project, or any of its
     # epics or tasks, still names ``client_id`` as its override. Postgres: the
@@ -473,7 +474,11 @@ class StorageBackend(Protocol):
     #   attachments excluded; a detaching-marked one still counts, as the row
     #   still exists on Postgres until the detach commits). False for an unknown
     #   project or a malformed id: no exception, so no oracle.
-    def add_client_member(self, client_id: str, principal_sub: str) -> ClientMemberDTO: ...
+    def add_client_member(self, client_id: str, principal_sub: str, *,
+                          allow_archived: bool = False) -> ClientMemberDTO: ...
+    # ``allow_archived`` (attach_client, add_client_member; CLIENT-7): skip the
+    # archived-client refusal. ONLY copy_backend passes it, to land an archived
+    # source client's attachments and links as they were; no route ever does.
     def remove_client_member(self, client_id: str, principal_sub: str) -> None: ...
     def get_client_member(self, principal_sub: str) -> ClientMemberDTO | None: ...
     def list_client_members(self, client_id: str) -> list[ClientMemberDTO]: ...  # NotFound (malformed)

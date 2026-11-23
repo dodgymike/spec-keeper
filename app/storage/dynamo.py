@@ -1651,9 +1651,12 @@ class DynamoBackend:
                 out.append(self._client_dto(cl))
         return CL.sort_clients(out)
 
-    def attach_client(self, slug: str, client_id: str) -> None:
+    def attach_client(self, slug: str, client_id: str, *,
+                      allow_archived: bool = False) -> None:
         """Idempotent, except an archived (or unknown) client -> NotFound. May
-        raise ``Conflict(CLIENT_DETACH_BUSY)`` (retryable 409) under contention."""
+        raise ``Conflict(CLIENT_DETACH_BUSY)`` (retryable 409) under contention.
+        ``allow_archived`` (CLIENT-7, copy_backend only, never a route) also
+        attaches an archived client, as the source backend had it."""
         for attempt in range(_CLIENT_ATTACH_ATTEMPTS):
             if attempt:
                 _txn_backoff(attempt)
@@ -1664,7 +1667,7 @@ class DynamoBackend:
                 cid = CL.parse_client_id(client_id)  # after the project lookup
                 pid = meta["public_id"]
                 cl = self._get(K.client_pk(cid), K.client_sk(), consistent=True)
-                if cl is None or cl.get("archived_at"):
+                if cl is None or (cl.get("archived_at") and not allow_archived):
                     raise NotFound(CL.CLIENT_NOT_FOUND)
                 att = self._get(K.pk(slug), K.project_client_sk(cid), consistent=True)
             except (ClientError, BotoCoreError) as exc:
@@ -1724,11 +1727,12 @@ class DynamoBackend:
                     "Key": {"PK": _ser.serialize(K.client_pk(cid)),
                             "SK": _ser.serialize(K.client_sk())},
                     "UpdateExpression": "ADD #seq :one, #slugs :slug",
-                    "ConditionExpression":
-                        "attribute_exists(PK) AND attribute_not_exists(#arc)",
-                    "ExpressionAttributeNames": {"#arc": "archived_at",
-                                                 "#seq": "attach_seq",
-                                                 "#slugs": "attached_slugs"},
+                    "ConditionExpression": (
+                        "attribute_exists(PK)" if allow_archived else
+                        "attribute_exists(PK) AND attribute_not_exists(#arc)"),
+                    "ExpressionAttributeNames": {
+                        "#seq": "attach_seq", "#slugs": "attached_slugs",
+                        **({} if allow_archived else {"#arc": "archived_at"})},
                     "ExpressionAttributeValues": {":one": _ser.serialize(1),
                                                   ":slug": _ser.serialize({slug})}}},
             ]
@@ -1945,7 +1949,8 @@ class DynamoBackend:
                                client_id=it["client_id"],
                                created_at=_dt(it["created_at"]))
 
-    def add_client_member(self, client_id: str, principal_sub: str) -> ClientMemberDTO:
+    def add_client_member(self, client_id: str, principal_sub: str, *,
+                          allow_archived: bool = False) -> ClientMemberDTO:
         sub = CL.parse_member_sub(principal_sub)
         cid = CL.parse_client_id(client_id)
         for attempt in range(_CLIENT_ATTACH_ATTEMPTS):
@@ -1954,7 +1959,7 @@ class DynamoBackend:
             # Same order as Postgres: an unknown/archived client is NotFound even
             # when the link already exists; then an existing link decides.
             cl = self._get(K.client_pk(cid), K.client_sk(), consistent=True)
-            if cl is None or cl.get("archived_at"):
+            if cl is None or (cl.get("archived_at") and not allow_archived):
                 raise NotFound(CL.CLIENT_NOT_FOUND)
             cur = self._get(K.principal_pk(sub), K.client_of_sk(), consistent=True)
             if cur is not None:
@@ -1979,9 +1984,11 @@ class DynamoBackend:
                     "TableName": self.table_name,
                     "Key": {"PK": _ser.serialize(K.client_pk(cid)),
                             "SK": _ser.serialize(K.client_sk())},
-                    "ConditionExpression":
-                        "attribute_exists(PK) AND attribute_not_exists(#arc)",
-                    "ExpressionAttributeNames": {"#arc": "archived_at"}}},
+                    **({"ConditionExpression": "attribute_exists(PK)"}
+                       if allow_archived else {
+                           "ConditionExpression":
+                               "attribute_exists(PK) AND attribute_not_exists(#arc)",
+                           "ExpressionAttributeNames": {"#arc": "archived_at"}})}},
             ]
             try:
                 self._transact_raw(actions)

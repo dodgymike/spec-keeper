@@ -122,7 +122,16 @@ same HA-7 guards) plus, for preview/redeem, the single-use-token semantics descr
   413 (`MAX_CONTENT_LENGTH_BYTES`), neither a 500.
 - **Pluggable storage backend** — the same REST API runs on Postgres (default) or DynamoDB
   (`STORAGE_BACKEND=dynamodb`), with identical atomic-claim, atomic-reservation, and
-  optimistic-lock (`If-Match`/412) guarantees on both (`app/storage/`).
+  optimistic-lock (`If-Match`/412) guarantees on both (`app/storage/`). To move a backlog between
+  them, run `scripts/copy_backend.py --source postgres|dynamodb --dest postgres|dynamodb
+  --project SLUG|--all [--dry-run]` (`--help` lists its environment). It also copies clients (CLIENT-7):
+  each client under its own `public_id`, with its name, currency, portal settings and archive state.
+  It copies them before any project names one, along with each project's client attachments, the
+  client users linked to those clients, and the project, epic and task `client_id` overrides. `--all`
+  copies every client, attached or not; `--project` copies only that project's clients. A re-run
+  skips what is already there and fills in an override the destination row lacks (a destination
+  copied before CLIENT-7). A client or override that differs from the source fails the run and is
+  never overwritten. Exit status 1 if any client, attachment, client user or override was not copied.
 - **Append-only event log + decision records** — replace `AGENT_LOG.md` / `DECISIONS.md`; events are
   auto-emitted on claim/complete/reserve/note/chain-run.
 - **Chain-run tracking** — record a task's pass through the mandated agent chain; a skipped step

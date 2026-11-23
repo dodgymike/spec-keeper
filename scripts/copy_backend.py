@@ -35,6 +35,17 @@ relations, reservation values + counter high-water marks (so numbering keeps
 climbing), agent roster, epic/task note *bodies*, commit SHAs, event/decision
 *content*.
 
+Clients (CLIENT-7): each client WITH its ``public_id`` (overrides, rates and
+client users point at it), name, currency, portal_settings, archived_at and
+timestamps; each project's attachments (through ``attach_client``, so the
+DynamoDB attachment names the DEST project and bumps the 8f18886d
+``attach_seq``); the client users linked to those clients (ACCESS-5); and the
+project / epic / task ``client_id`` overrides, written after the attachments.
+``--all`` copies every client first (attached or not); ``--project`` copies the
+clients that project uses. A source ``detaching`` mark and stranded attachments
+are not copied. Any client, attachment, link or override that fails is
+``failed`` (exit 1). Attachment and link ``created_at`` are copy-time.
+
 Cannot be perfectly preserved (the destination generates them, or the neutral
 write API resets them) — reported honestly per run:
 
@@ -305,7 +316,8 @@ class Report:
 
 
 ENTITY_ORDER = [
-    "projects", "agents", "epics", "epic_notes", "tasks",
+    "clients", "projects", "client_attachments", "project_client", "client_members",
+    "agents", "epics", "epic_notes", "tasks",
     "commits", "task_notes", "relations",
     "reservations", "counters", "events", "decisions", "chain_runs",
 ]
@@ -330,6 +342,10 @@ class Copier:
         self._NotFound = NotFound
         self._VersionConflict = VersionConflict
         self._BackendUnavailable = BackendUnavailable
+        # CLIENT-7: clients are global (one row serves many projects), so each
+        # is written, and its client users linked, once per run.
+        self._clients_done: set = set()
+        self._clients_failed: set = set()
 
     # ---- small helpers ------------------------------------------------- #
     def _log(self, msg: str):
@@ -415,6 +431,118 @@ class Copier:
             offset += limit
 
     # ---- entity copies ------------------------------------------------- #
+    def copy_clients(self, clients: list):
+        """CLIENT-7: write each source client to the dest under its OWN public_id
+        (so every override, rate and client user keeps pointing at it), with its
+        name, currency, portal_settings, archived_at and timestamps, BEFORE any
+        project names it. Validated with the shared CLIENT-2 rules first. Then
+        link its client users (ACCESS-5) once. A client already on the dest is
+        ``skipped``; a refused or failed one is ``failed`` (exit 1)."""
+        todo = [c for c in clients if c.public_id not in self._clients_done]
+        # Survey the links BEFORE marking the clients done, so an abort here
+        # leaves them to the next pass (reliability P3).
+        links = []
+        archived = {c.public_id for c in todo if c.archived_at is not None}
+        for c in todo:
+            for m in self.src.impl.list_client_members(c.public_id):
+                links.append(m)
+        self._clients_done.update(c.public_id for c in todo)
+
+        def write_client(c):
+            try:
+                return _write_client(self.dest, c)
+            except Exception:
+                # security P3: no further writes for a client that did not land
+                # (or differs on the dest): its links/attachments fail instead.
+                self._clients_failed.add(c.public_id)
+                raise
+
+        self._write_each("clients", todo, write_client)
+        dropped = [m for m in links if m.client_id in self._clients_failed]
+        links = [m for m in links if m.client_id not in self._clients_failed]
+        if dropped and not self.dry_run:  # counted, never silently dropped
+            self.report.add("client_members", failed=len(dropped))
+
+        def write_link(m):
+            cur = self.dest.impl.get_client_member(m.principal_sub)
+            if cur is not None and cur.client_id == m.client_id:
+                return "skipped"
+            # A Conflict is never "already there" here: another client's link
+            # (a real divergence) or a retryable busy. Both count failed.
+            from app.storage import clients as CL
+            try:
+                self.dest.impl.add_client_member(
+                    m.client_id, m.principal_sub,
+                    allow_archived=m.client_id in archived)
+            except self._Conflict as exc:
+                why = ("principal already linked to another client"
+                       if CL.CLIENT_MEMBER_TAKEN in str(exc)
+                       else "client membership busy, re-run")
+                raise RuntimeError(why) from None
+            return "copied"
+
+        self._write_each("client_members", links, write_link)
+
+    def copy_client_attachments(self, slug: str):
+        """CLIENT-7: attach the project's clients on the dest through the
+        adapter's own ``attach_client`` (so DynamoDB rewrites the attachment's
+        ``project_public_id`` to the DEST project, sets the GSI5 reverse keys and
+        bumps ``attach_seq``/``attached_slugs`` in the same transaction: the
+        8f18886d currency fence), BEFORE any override names one. Stranded source
+        attachments are not listed by ``list_project_clients``, and a source
+        ``detaching`` mark is never copied (attach writes a clean item)."""
+        clients = self.src.impl.list_project_clients(slug)
+        self.copy_clients(clients)
+
+        def write(c):
+            if c.public_id in self._clients_failed:
+                raise RuntimeError("client not copied; attachment not written")
+            was = self.dest.impl.client_attached(slug, c.public_id)
+            # Always attach (idempotent): it also clears a stale ``detaching``
+            # mark on a DynamoDB dest. Archived only if the SOURCE client is.
+            try:
+                self.dest.impl.attach_client(slug, c.public_id,
+                                             allow_archived=c.archived_at is not None)
+            except self._Conflict:
+                # CLIENT_DETACH_BUSY: a detach is in flight; "attached" now may
+                # be gone a moment later, so never call it done (reviewer P3).
+                raise RuntimeError("attachment busy (concurrent detach), "
+                                   "not written; re-run") from None
+            return "skipped" if was else "copied"
+
+        self._write_each("client_attachments", clients, write)
+
+    def copy_project_client(self, slug: str):
+        """CLIENT-7: the project's own override, once its client is attached."""
+        p = self.src.impl.get_project(slug)
+
+        def write(_):
+            return self._reconcile_override(
+                self.dest.impl.get_project(slug).client_id, p.client_id, "project",
+                lambda: self.dest.impl.update_project(slug, {"client_id": p.client_id}))
+
+        self._write_each("project_client", [p], write)
+
+    def _reconcile_override(self, dest_cid, src_cid, what: str, write) -> str:
+        """CLIENT-7: one rule for an override on a row that already exists on the
+        dest (project, epic or task): equal -> skipped; dest unset -> set it
+        (a destination copied before CLIENT-7 carries none); ANY other
+        difference, including an override the source no longer has, is a
+        divergence: ``failed``, never overwritten. A Conflict/VersionConflict
+        from the write (a concurrent dest edit) is ``failed`` too, never the
+        idempotent skip ``_write_each`` would make of it."""
+        if dest_cid == src_cid:
+            return "skipped"
+        if dest_cid is not None or src_cid is None:
+            raise RuntimeError(f"{what}: the destination names a different client "
+                               "than the source; not overwritten")
+        try:
+            write()
+        except (self._Conflict, self._VersionConflict):
+            raise RuntimeError(f"{what}: changed on the destination during the "
+                               "copy; override not written, re-run") from None
+        return "copied"
+
     def copy_project(self, slug: str):
         p = self.src.impl.get_project(slug)
 
@@ -443,10 +571,20 @@ class Copier:
         epics = self.src.impl.list_epics(slug)
 
         def write(e):
-            self.dest.impl.create_epic(slug, {
-                "key": e.key, "title": e.title, "description": e.description,
-                "section": e.section, "position": e.position,
-            })
+            try:
+                self.dest.impl.create_epic(slug, {
+                    "key": e.key, "title": e.title, "description": e.description,
+                    "section": e.section, "position": e.position,
+                    "client_id": e.client_id,  # CLIENT-7: the override, never effective
+                })
+            except self._Conflict:
+                # Already there (a re-run): its override is reconciled, not skipped.
+                outcome = self._reconcile_override(
+                    self.dest.impl.get_epic(slug, e.key).client_id, e.client_id,
+                    f"epic {e.key}",
+                    lambda: self.dest.impl.update_epic(slug, e.key,
+                                                       {"client_id": e.client_id}))
+                return "copied" if outcome == "copied" else "skipped"
             return "copied"
 
         self._write_each("epics", epics, write)
@@ -476,8 +614,21 @@ class Copier:
                 "component": t.component, "proof_cmd": t.proof_cmd,
                 "section": t.section, "position": t.position,
                 "epic_key": t.epic_key, "tags": list(t.tags),
+                "client_id": t.client_id,  # CLIENT-7: the override, never effective
             }
-            self.dest.impl.create_task(slug, data)
+            try:
+                self.dest.impl.create_task(slug, data)
+            except self._Conflict:
+                if t.key is None:
+                    # Nothing to reconcile against: never the idempotent skip.
+                    raise RuntimeError("keyless task not copied (conflict)") from None
+                # Already there (a re-run): reconcile its override (CLIENT-7),
+                # pinned to the version read, so a concurrent edit is a 412.
+                have = self.dest.impl.get_task(slug, t.key)
+                return self._reconcile_override(
+                    have.client_id, t.client_id, f"task {t.key}",
+                    lambda: self.dest.impl.update_task(
+                        slug, t.key, {"client_id": t.client_id}, str(have.version)))
             if t.key is None:
                 # keyless tasks cannot be de-duplicated on a re-run
                 self.report.warn(
@@ -608,6 +759,9 @@ class Copier:
     def copy_project_all(self, slug: str):
         self._log(f"== project {slug} ==")
         self.copy_project(slug)
+        # CLIENT-7: clients and their attachments land before any override.
+        self.copy_client_attachments(slug)
+        self.copy_project_client(slug)
         self.copy_agents(slug)
         epics = self.copy_epics(slug)
         self.copy_epic_notes(slug, epics)
@@ -748,6 +902,77 @@ def _read_chain_runs(src: Backend, slug: str, tasks: list) -> list:
     return out
 
 
+def _write_client(dest: Backend, c) -> str:
+    """CLIENT-7: land a source ``ClientDTO`` on the dest with its ORIGINAL
+    ``public_id`` and timestamps (no neutral method preserves them), after the
+    shared CLIENT-2 validation (``validate_client_fields`` + ``parse_client_id``).
+    Idempotent on ``public_id``: an existing client is ``skipped`` (never
+    overwritten). DynamoDB: the item with its GSI5 keys and NO ``attach_seq`` /
+    ``attached_slugs``; ``attach_client`` builds those as it attaches."""
+    from app.storage import clients as CL
+
+    cid = CL.parse_client_id(c.public_id)
+    clean = CL.validate_client_fields(
+        {"name": c.name, "currency": c.currency,
+         "portal_settings": c.portal_settings}, partial=False)
+    if dest.is_pg:
+        import sqlalchemy as sa
+        from sqlalchemy.dialects.postgresql import insert as pg_insert
+        from app.extensions import db
+        from app.models import Client
+
+        ps = clean.get("portal_settings")
+        try:
+            res = db.session.execute(
+                pg_insert(Client).values(
+                    public_id=cid, name=clean["name"], currency=clean["currency"],
+                    portal_settings=ps if ps is not None else sa.null(),
+                    archived_at=c.archived_at, created_at=c.created_at,
+                    updated_at=c.updated_at)
+                .on_conflict_do_nothing(index_elements=["public_id"])
+                .returning(Client.id))
+            wrote = res.first() is not None
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+            raise
+        return "copied" if wrote else _same_client(dest, c, clean)
+
+    from botocore.exceptions import ClientError
+    from app.storage import keys as K
+
+    item = {
+        "PK": K.client_pk(cid), "SK": K.client_sk(), "type": "client",
+        "public_id": cid, "name": clean["name"], "currency": clean["currency"],
+        "portal_settings": clean.get("portal_settings"),
+        "archived_at": c.archived_at.isoformat() if c.archived_at else None,
+        "created_at": c.created_at.isoformat(), "updated_at": c.updated_at.isoformat(),
+        "GSI5PK": K.gsi5_clients_pk(), "GSI5SK": K.gsi5_client_sk(cid),
+    }
+    try:
+        dest.impl._put(item, condition="attribute_not_exists(PK)")
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            return _same_client(dest, c, clean)
+        raise
+    return "copied"
+
+
+def _same_client(dest: Backend, c, clean: dict) -> str:
+    """A client already on the dest: ``skipped`` when it matches the source,
+    else ``failed`` naming the differing FIELDS (never their values, never
+    overwritten). Currency drives billing, so a silent mismatch is not a skip."""
+    have = dest.impl.get_client(c.public_id)
+    diff = [f for f, a, b in (
+        ("name", have.name, clean["name"]), ("currency", have.currency, clean["currency"]),
+        ("portal_settings", have.portal_settings, clean.get("portal_settings")),
+        ("archived", have.archived_at is not None, c.archived_at is not None)) if a != b]
+    if diff:
+        raise RuntimeError(f"client {c.public_id} differs on the destination "
+                           f"({', '.join(diff)}); not overwritten")
+    return "skipped"
+
+
 def _set_counter(dest: Backend, slug: str, namespace: str, value: int) -> None:
     """Set the dest counter to ``value`` (the source high-water mark), never
     lowering an existing one — so the dest's NEXT reserve_number continues past
@@ -881,6 +1106,15 @@ notes:
     the exit code -- but read the `skipped` column too: 0 does NOT mean "everything
     copied". `skipped` also counts keyless-task commits/notes/relations/chain_runs,
     which this tool CANNOT copy and will never copy on a re-run.
+  * clients (CLIENT-7): clients keep their public_id; --all copies every client,
+    --project only that project's. A client, attachment, client-user link or
+    client override that is not copied is a failure (exit 1). On a re-run an
+    existing client, or an existing row's override, that DIFFERS from the source
+    (including one the source no longer has) is a failure too, never
+    overwritten; an unset override is filled in. Keep the destination quiet
+    during a copy: an epic or project override has no version to pin. On a
+    DynamoDB source --all lists clients through an eventually consistent index,
+    so a client created moments before the run can be missed.
     Note --project with a slug that does not exist on the source is an abort, so
     it now exits 1 (it exited 0 before, with an empty table).
 """
@@ -913,10 +1147,26 @@ def main(argv=None) -> int:
             slugs = [args.project]
         else:
             slugs = [p.slug for p in src.impl.list_projects()]
+            # CLIENT-7: every client first, attached or not (archived included),
+            # so a client no project uses yet is not lost. A --project run copies
+            # only that project's clients.
+            try:
+                copier.copy_clients(src.impl.list_clients(include_archived=True))
+            except Exception as exc:  # noqa: BLE001 — counted, as a project abort is
+                report.abort(f"clients: aborted ({type(exc).__name__})",
+                             slug="all clients")
+                print(f"error: client copy aborted ({type(exc).__name__})",
+                      file=sys.stderr)
 
         if not slugs:
-            print("no projects found on the source; nothing to do.")
-            return 0
+            print("no projects found on the source.")
+            # The --all client pass may still have run (or failed): report it
+            # and let it decide the exit status (reliability P2).
+            if report.stats or report.aborted:
+                print()
+                print(report.render())
+            total = sum(s.failed for s in report.stats.values()) + report.aborted
+            return 1 if total else 0
 
         print(f"{'DRY-RUN: ' if args.dry_run else ''}"
               f"copying {len(slugs)} project(s) "

@@ -13288,3 +13288,47 @@ an AGENT_LOG entry.
 
 **Follow-ups filed** (spec-keeper): `2bd3a2f0` (P1, cross-project public_id import parity), `141c274d` (P2, plain-create
 race), `8063d96d` (P3, import polish). A time-entries note was added to `c225ccd8`.
+
+## 2026-11-21 — feature-runner: CLIENT-7 copy_backend copies clients, attachments, client users and overrides (ee5956b9)
+
+**Task.** `ee5956b9-d277-4080-a865-69f67cc2afaf` (CLIENT-7). Restated: `scripts/copy_backend.py` copies clients and
+their project attachments before projects, epics and tasks, keeps `client_id`, links ACCESS-5 client users, and
+counts any dropped client row in its exit code. spec-keeper flipped it from `blocked` to `todo`.
+
+**Change** (branch `agent/client-7-copy-backend-ee5956b9`, worktree `/mnt/sdb4/claude-tmp/worktrees/client-lane-7`,
+stacked on CLIENT-6, never rebased; CLIENT-6 and `main` @ `56671cf` merged in). Commits: `51449ee` (feature), `0ecf062`
+(gate round 1), `66094c8` (gate round 2), merge `c79b7fe`. Files: `scripts/copy_backend.py`, `app/storage/{base,postgres,dynamo}.py`
+(internal keyword `allow_archived` on `attach_client` / `add_client_member`, copy only), `tests/test_copy_backend_clients.py`
+(new), `README.md`, `AGENTS_API.md`, `DECISIONS.md`.
+
+**Surface.** CLI only. `copy_backend` writes each client under its own `public_id` (validated with
+`validate_client_fields` / `parse_client_id`) and attaches it through `attach_client`, so on DynamoDB the attachment
+carries the destination `project_public_id`, the GSI5 reverse keys and the 8f18886d `attach_seq` / `attached_slugs`
+bump. It also links client users and sets overrides. `--all` copies every client first. Report entities:
+`clients`, `client_attachments`, `project_client`, `client_members`. On a re-run an unset override is filled in; a
+client or override that differs from the source fails and is never overwritten.
+
+**Gates.** All four ran concurrently each round:
+- Round 1 (`51449ee`): security and data-reviewer APPROVE; reliability-reviewer and reviewer CHANGES-REQUESTED. The
+  findings: `--all` with no projects exited 0 on a client failure; overrides were not reconciled on existing
+  destination rows; an attach Conflict counted as skipped; and the "count dropped links" claim was untested (mutant m9
+  survived).
+- Round 2 (`0ecf062`): reviewer, security and data-reviewer APPROVE; reliability-reviewer CHANGES-REQUESTED (an
+  override only the destination has was skipped with exit 0).
+- Round 3 (`66094c8`): all four APPROVE.
+
+**Tests.** Full suite on `66094c8`, both backends (`TEST_BACKENDS=postgres,dynamodb`, DynamoDB Local `-inMemory
+-sharedDb` on 127.0.0.1, own Postgres 16, per-run database, `--rm`): **3908 passed, 338 skipped, 0 failed** (1h20m, a loaded box). The branch then merged CLIENT-6's
+`c500751` (current `main` @ `082c22f`, ACCESS-6) cleanly as `c79b7fe`.
+
+**Consumer docs** (DoD proof):
+- `README.md` → "Features" → "Pluggable storage backend": added "To move a backlog between them, run
+  scripts/copy_backend.py ... It also copies clients (CLIENT-7) ...".
+- `AGENTS_API.md` → "Clients and project attachments": the "Not yet: copy_backend (CLIENT-7)" line now says it copies
+  clients.
+- The script's own `--help` epilog "notes".
+
+**Cd876328 not made worse:** the new client entities never count a non-write as skipped.
+
+**Follow-ups:** the reviewer's surviving test-strength mutants (m6, m14, m18, m19, m21), and the epic/project
+override having no version pin (documented: keep the destination quiet). Filed by spec-keeper.

@@ -5614,3 +5614,28 @@ safe: no new item can appear while the delete runs, except through an adapter by
   plain batch-put creates keep their old unconditional shape (a follow-up). The order of `failed` rows is unspecified.
 - **Round 2 (reviewer P2).** `total` stays a TASK count: the adapters report `failed_other`, the number of `project`
   / `epic <KEY>` rows in `failed`, and the route leaves them out of `total`. The OpenAPI 207 and `total` text say so.
+
+## 2026-11-21 — CLIENT-7: copy_backend clients, and what a re-run does with an existing row (task ee5956b9-d277-4080-a865-69f67cc2afaf)
+
+- **Clients are copied under their own `public_id`, through a backend-specific write.** No neutral method keeps the
+  id, and every override, rate and client user points at it. Attachments and client users go through the dest
+  adapter's own `attach_client` / `add_client_member`, so DynamoDB builds the attachment (dest `project_public_id`,
+  GSI5 reverse keys, the 8f18886d `attach_seq` / `attached_slugs` bump) and the two-item link transaction itself.
+- **`allow_archived` is an internal keyword, copy only, and only for a client archived on the SOURCE.** An archived
+  client stays attached and keeps its client users, so the copy must be able to land them; no route passes it.
+- **One rule for an existing destination row (gate round 1).** Equal is skipped. If the destination's override is
+  unset, the copy sets it: every destination copied before CLIENT-7 is in this state, and skipping it would lose the
+  billing attribution with exit 0. A DIFFERENT value, on an override or on the client itself (name, currency, portal
+  settings, archived), is a divergence and fails the run, naming only the fields. It is never overwritten, because
+  the destination may have been edited on purpose. The project override follows the same rule: before this
+  round it was overwritten, while epic and task overrides were skipped.
+- **A `Conflict` is not "already there" for an attachment or a client user.** `CLIENT_DETACH_BUSY` and
+  `CLIENT_MEMBER_BUSY` mean nothing was written, and `CLIENT_MEMBER_TAKEN` means the principal is linked elsewhere. All
+  three are failures. An attachment counts as skipped only if a re-check finds it is attached. `attach_client` is
+  always called (it is idempotent) so that it also clears a stale DynamoDB `detaching` mark.
+- **`--all` with no projects** still reports and exits 1 when the client pass failed or aborted.
+- **Round 2 (reliability-reviewer P2 on 0ecf062).** An override the destination has but the source does not is a
+  divergence too: failed, never cleared. A Conflict or VersionConflict from the reconcile write fails the row,
+  and the task reconcile is pinned to the version it read. An attach `CLIENT_DETACH_BUSY` always fails. A client
+  whose write failed gets no links or attachments (counted failed). A keyless-task Conflict fails rather than
+  skipping. Epic and project overrides have no version, so the destination must be quiet during a copy (epilog).

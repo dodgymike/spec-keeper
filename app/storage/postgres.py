@@ -808,12 +808,13 @@ class PostgresBackend:
         ).scalars().all()
         return CL.sort_clients([self._client_dto(c) for c in rows])
 
-    def attach_client(self, slug: str, client_id: str) -> None:
+    def attach_client(self, slug: str, client_id: str, *,
+                      allow_archived: bool = False) -> None:
         project = self._project(slug)
         cid = CL.parse_client_id(client_id)
+        live = sa.true() if allow_archived else Client.archived_at.is_(None)
         pk = db.session.execute(
-            sa.select(Client.id).where(Client.public_id == cid,
-                                       Client.archived_at.is_(None))
+            sa.select(Client.id).where(Client.public_id == cid, live)
             # FOR SHARE: serialises with archive_client's FOR UPDATE, so an attach
             # cannot commit against a client that is being archived.
             .with_for_update(read=True)
@@ -963,13 +964,14 @@ class PostgresBackend:
         return ClientMemberDTO(principal_sub=row[0], client_id=str(row[1]),
                                created_at=row[2])
 
-    def add_client_member(self, client_id: str, principal_sub: str) -> ClientMemberDTO:
+    def add_client_member(self, client_id: str, principal_sub: str, *,
+                          allow_archived: bool = False) -> ClientMemberDTO:
         sub = CL.parse_member_sub(principal_sub)
         cid = CL.parse_client_id(client_id)
+        live = sa.true() if allow_archived else Client.archived_at.is_(None)
         try:
             pk = db.session.execute(
-                sa.select(Client.id).where(Client.public_id == cid,
-                                           Client.archived_at.is_(None))
+                sa.select(Client.id).where(Client.public_id == cid, live)
                 # FOR SHARE: serialises with archive_client's FOR UPDATE, so a
                 # link cannot commit against a client that is being archived.
                 .with_for_update(read=True)
