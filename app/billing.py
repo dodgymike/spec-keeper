@@ -467,7 +467,8 @@ def client_summary(*, slug: str, project_public_id: str, client, tuples, tasks: 
     (epic public_id, title)}`` for the VISIBLE epics (titles); ``epic_ids``:
     ``{key: epic public_id}`` for every epic on the tuples, hidden ones too
     (pricing only: a hidden key never reaches the body); ``rates``: the project's and client's rate rows
-    (used only when ``show_amounts``). Hours are a number with two decimals;
+    (used only when ``show_amounts``). Hours are a number with two decimals,
+    and ``hours_hundredths`` the same value as an exact integer (f85121a6);
     money is integer ``amount_minor`` in ``currency`` with ``currency_exponent``
     digits (the UI formats it); ``amount_minor`` is null unless amounts are on.
     ``fully_priced`` (null unless amounts are on) is False on a row, and on its
@@ -516,7 +517,9 @@ def client_summary(*, slug: str, project_public_id: str, client, tuples, tasks: 
 
     def out(r):
         r = dict(r)
-        r["hours"] = r.pop("_h") / 100
+        h = r.pop("_h")
+        r["hours"] = h / 100
+        r["hours_hundredths"] = h  # f85121a6: the exact integer, never re-summed as floats
         r["amount_minor"] = r.pop("_m")
         r["fully_priced"] = r.pop("_p")
         return r
@@ -526,7 +529,8 @@ def client_summary(*, slug: str, project_public_id: str, client, tuples, tasks: 
         "hours_enabled": True, "amounts_enabled": bool(show_amounts),
         "currency": client.currency if show_amounts else None,
         "currency_exponent": currency_exponent(client.currency) if show_amounts else None,
-        "totals": {"hours": total_h / 100, "amount_minor": total_m,
+        "totals": {"hours": total_h / 100, "hours_hundredths": total_h,
+                   "amount_minor": total_m,
                    "fully_priced": (all(r["_p"] for r in task_rows) if show_amounts else None)},
         "epics": [out(r) for r in epic_rows],
         "tasks": [out(r) for r in task_rows],

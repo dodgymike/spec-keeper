@@ -165,7 +165,8 @@ def test_hours_then_amounts_for_the_clients_own_work(rapp, c, h, rsa_key):
     assert body["currency_exponent"] == 2
     rows = {t["title"]: t for t in body["tasks"]}
     assert rows["alpha"]["amount_minor"] == 9000 and rows["beta"]["amount_minor"] == 2000
-    assert body["totals"] == {"hours": 1.83, "amount_minor": 11000, "fully_priced": True}
+    assert body["totals"] == {"hours": 1.83, "hours_hundredths": 183, "amount_minor": 11000,
+                              "fully_priced": True}
     assert sum(e["amount_minor"] for e in body["epics"]) == 11000
 
 
@@ -242,8 +243,10 @@ def test_totals_are_the_sum_of_the_rounded_rows():
                             rates=[rate], show_amounts=True)
     assert [t["hours"] for t in body["tasks"]] == [0.33, 0.33, 0.33]
     assert [t["amount_minor"] for t in body["tasks"]] == [33, 33, 33]
-    assert body["totals"] == {"hours": 0.99, "amount_minor": 99, "fully_priced": True}
+    assert body["totals"] == {"hours": 0.99, "hours_hundredths": 99, "amount_minor": 99,
+                              "fully_priced": True}
     assert body["epics"] == [{"epic_key": None, "title": None, "hours": 0.99,
+                              "hours_hundredths": 99,
                               "amount_minor": 99, "fully_priced": True}]
     # A task with no usable rate (another currency) is flagged, not silently 0.
     odd = ClientDTO(public_id="c", name="C", currency="GBP", archived_at=None,
@@ -256,8 +259,53 @@ def test_totals_are_the_sum_of_the_rounded_rows():
     hours_only = B.client_summary(slug="p", project_public_id="pp", client=cl, tuples=tuples,
                                   tasks={f"t{i}": (f"T{i}", None) for i in range(3)}, epics={},
                                   rates=[rate], show_amounts=False)
-    assert hours_only["totals"] == {"hours": 0.99, "amount_minor": None, "fully_priced": None}
+    assert hours_only["totals"] == {"hours": 0.99, "hours_hundredths": 99, "amount_minor": None,
+                                        "fully_priced": None}
     assert B.round_half_even(Fraction(3 * 1200 * 100, 3600)) == 100  # the staff total
+
+
+def _int_not_bool(x):
+    return type(x) is int
+
+
+def test_hours_hundredths_pure_exact_integers_no_float_drift():
+    """f85121a6: three 0.33 h tasks -> 33 each, total/epic 99 (integer sum)."""
+    cl = ClientDTO(public_id="c", name="C", currency="EUR", archived_at=None,
+                   created_at=DAY0, updated_at=DAY0, portal_settings=None)
+    tuples = [_t(f"t{i}", 1200, DAY0 + timedelta(hours=i)) for i in range(3)]
+    tuples.append(_t("t3", 5400, DAY0 + timedelta(hours=9)))  # 1.50 h
+    body = B.client_summary(slug="p", project_public_id="pp", client=cl, tuples=tuples,
+                            tasks={f"t{i}": (f"T{i}", None) for i in range(4)}, epics={},
+                            rates=[], show_amounts=False)
+    rows = body["tasks"]
+    assert sorted(t["hours_hundredths"] for t in rows) == [33, 33, 33, 150]
+    for r in rows + body["epics"] + [body["totals"]]:
+        assert _int_not_bool(r["hours_hundredths"])
+        assert r["hours_hundredths"] == round(r["hours"] * 100)
+        assert r["hours"] == r["hours_hundredths"] / 100
+    assert body["totals"]["hours_hundredths"] == sum(t["hours_hundredths"] for t in rows) == 249
+    assert sum(e["hours_hundredths"] for e in body["epics"]) == 249
+
+
+def test_hours_hundredths_over_http_and_disabled_and_openapi(rapp, c, h, rsa_key):
+    slug, a, _b, ids, tok = _world(rapp, c, h, rsa_key)
+    dis = c.get(f"{P}/{slug}/billing", query_string=QS, headers=tok).get_json()
+    assert dis["totals"] is None and dis["tasks"] == [] and dis["epics"] == []
+    assert "hours_hundredths" not in str(dis)
+    assert _opt_in(c, h, slug, a, hours=True).status_code == 200
+    body = c.get(f"{P}/{slug}/billing", query_string=QS, headers=tok).get_json()
+    rows = {t["title"]: t for t in body["tasks"]}
+    assert rows["alpha"]["hours_hundredths"] == 150 and rows["beta"]["hours_hundredths"] == 33
+    for r in body["tasks"] + body["epics"] + [body["totals"]]:
+        assert _int_not_bool(r["hours_hundredths"])
+        assert r["hours_hundredths"] == round(r["hours"] * 100)
+    assert body["totals"]["hours_hundredths"] == sum(t["hours_hundredths"] for t in body["tasks"])
+    assert sum(e["hours_hundredths"] for e in body["epics"]) == body["totals"]["hours_hundredths"]
+    schemas_ = c.get("/openapi.json").get_json()["components"]["schemas"]
+    for name in ("PortalBillingTotals", "PortalBillingEpic", "PortalBillingTask"):
+        got = [k for k in schemas_ if k.startswith(name)]
+        assert got, name
+        assert schemas_[got[0]]["properties"]["hours_hundredths"]["type"] == "integer"
 
 
 @pytest.mark.parametrize("code,exp", [("EUR", 2), ("GBP", 2), ("JPY", 0), ("KWD", 3)])
