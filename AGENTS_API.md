@@ -389,7 +389,10 @@ again.
     (`epic_key`) when the epics resolve to different clients, a `client_id: null` that changes
     `task ?? epic ?? project`, the project's `client_id`, and a `POST .../import` into a project
     where the project or any epic names a client (an import can move tasks; it is not checked per
-    task).
+    task). A JSON import whose document names a client anywhere (a non-null `client_id` on the
+    project, an epic or a task) needs billing too (CLIENT-6, 403 before anything is written); a
+    `client_id: null` that would clear a stored override is reported in `failed` without billing,
+    see "Lossless full-fidelity JSON transport" below.
     **Tightened by decision 6f8752fc (2026-11-20):** setting ANY explicit `client_id` on a task or
     an epic (create or PATCH; any non-null value, even one equal to the inherited client or to
     the stored override, because it pins that level against a later project/epic change) needs
@@ -447,8 +450,10 @@ again.
     once, so a `Link` walk that spans such a change can skip or repeat many rows, not just one (the
     general "offset paging is not a snapshot" rule, at a larger scale). For an exact set, restart
     from `offset=0`, or follow `GET .../changes`.
-  - Not yet: carrying `client_id` through the JSON export/import and `copy_backend` (CLIENT-6,
-    CLIENT-7).
+  - The JSON export/import carries `client_id` at all three levels (CLIENT-6, see "Lossless
+    full-fidelity JSON transport" below). `scripts/copy_backend.py` copies clients, attachments,
+    client users and the overrides between backends, keeping each client's `public_id` (CLIENT-7,
+    README → "Pluggable storage backend").
 - No client principals exist yet (ACCESS-5). `GET /projects/{slug}/clients` lists every client on
   the project and must never be opened to them.
 - **What a client principal can read (ACCESS-6).** A client-role caller (`spec-clients`) is confined to the work of
@@ -2031,9 +2036,43 @@ curl -s -X POST $B/projects/corsearch/import \
   their `key` (their `public_id` is minted fresh on import). Because a task's `public_id` is globally
   unique on Postgres, the JSON transport targets a **fresh** project/server; re-import into the same
   project is the idempotent no-op.
-- **Client overrides are not carried yet** (CLIENT-6): the export has no `client_id`, and an import
-  leaves every stored project, epic and task `client_id` as it was (on both backends). A migration
-  to a fresh server loses them; re-attach the clients and re-set the overrides there.
+- **Client overrides and the project header round-trip (CLIENT-6), identically on both backends.**
+  - **Export.** `project`, every epic and every task carry `client_id`: the OVERRIDE at that level (a
+    client `public_id`, or `null`), never `effective_client_id`. A top-level `clients` array lists the
+    clients attached to the project (`public_id`, `name`, `currency`); it is informational, and the
+    import ignores it.
+  - **Import references clients, it never creates or attaches one.** Attach them to the destination
+    project first (`PUT /projects/{slug}/clients/{id}`; client ids are global, so the same ids work on
+    the same server). An absent `client_id` key (a document from before CLIENT-6) leaves the stored
+    override alone; `null` clears it; an id must name a client attached to THIS project. An unknown,
+    unattached, being-detached or malformed id is a `failed` row (207) with the fixed body
+    `Client not found.`, never the id: a TASK is then skipped, an EPIC (row `epic <KEY>`) or the
+    PROJECT header (row `project`) still applies its other fields and keeps its stored override. The
+    `unchanged` check compares `client_id`, so a client-only change is one `update` (with a `version`
+    bump) and re-importing an export is still a no-op.
+  - **A client change by import is a hand-over, exactly as a PATCH is** (PORTAL-2, decision 2a1e9051). An
+    import that changes a task's, an epic's or the project's `client_id`, or moves a task to another epic,
+    moves that level's hand-over moment, so the new client's portal shows the task's history only from the
+    import on. A row that sets an epic's client and a later row that sets it back changes nothing and moves
+    nothing.
+  - **The project header applies** (L9): `name`, `description`, `default_branch` and `client_id`,
+    only the fields that differ; the `slug` never changes. Changing them needs **admin** on the project,
+    as `PATCH /projects/{slug}` does; without it they are not written and a `project` row in `failed`
+    says so (the tasks and epics still import), so a writer importing a document exported from a
+    differently named project now gets a 207 rather than a 200. To import only the tasks and epics,
+    drop the `project` key (or its fields) from the document first. Changing the project's
+    `client_id` also needs billing.
+  - **Billing (decisions 6f8752fc, 90788b5e).** A document naming any client needs billing: otherwise
+    **403** `Setting or changing which client this work is for needs billing ...`, nothing written.
+    Without billing, a `client_id: null` over a stored task override is a `failed` row with that message
+    (the task is skipped and keeps its override), judged on the row as written, so a billing holder's
+    concurrent set is never undone; `null` where there is no override is a no-op. A document with every
+    `client_id` null or absent, into a project where neither the project nor an epic names a client,
+    still imports with write only.
+  - **A detach racing the import.** DynamoDB: each write naming a client carries the attachment check,
+    so a row whose client is being detached is a `failed` row. Postgres: the composite FK rolls the
+    import back and the server re-runs it once, so that client becomes a `failed` row there too; a
+    second trip is the `422 Client not found.` (retry-safe, nothing written). `total` counts tasks only: the `project` and `epic` rows in `failed` are not in it.
 - **Per-field validation is enforced on the JSON import too (SEC-FIX-7).** Each task's `status`,
   `priority` and `section` must be one of the allowed enum values (same lists as `POST /tasks`), and
   the free-text fields are length-capped (`title` ≤ 512, `description`/`status_note` ≤ 16384 — see
