@@ -61,6 +61,7 @@ from . import client_billing as CBL
 from . import authorship as AUTH
 from . import model_prices as MP
 from . import clients as CL
+from . import epic_markers as EM
 from . import keys as K
 from . import locks as L
 from . import milestones as MS
@@ -68,6 +69,7 @@ from . import sprints as SP
 from . import sprint_close as SC_
 from . import sprint_progress as SPG
 from . import sprint_membership as SM
+from . import sprint_port as SPP
 from . import rates as RT
 from . import reopen as RO
 from . import report as RP
@@ -86,8 +88,8 @@ from .base import (
     shaped_prefix_candidates,
     task_held_by_other,
 )
-from .changelog import (CHANGELOG_NAMESPACE, epic_snapshot, project_snapshot,
-                        task_snapshot)
+from .changelog import (CHANGELOG_NAMESPACE, epic_snapshot, milestone_snapshot,
+                        project_snapshot, sprint_snapshot, task_snapshot)
 from .dto import (
     ModelPriceDTO,
     AgentDTO,
@@ -163,6 +165,15 @@ _CLIENT_ATTACH_ATTEMPTS = 4
 #: (infra/terraform/lambda.tf ``lambda_timeout_seconds`` = 15), leaving room for
 #: the mark release.
 _CLIENT_DETACH_BUDGET_S = 6.0
+
+
+#: 0c2f2109: the cap of the fallback epic open-state read (a project whose epic
+#: markers are not backfilled yet): pages of up to 1 MB each, and wall-clock
+#: seconds (performance P2-1: at most ~512 strong RCU into the project's
+#: partition). The time budget is checked BETWEEN pages, so one slow page can
+#: overrun it; the boto3 client's own timeouts bound that page.
+_EPIC_SCAN_MAX_PAGES = 2
+_EPIC_SCAN_BUDGET_S = 1.0
 
 
 class _RefBudgetExceeded(Exception):
@@ -265,6 +276,9 @@ _COUNTER_CREATE_ATTEMPTS = 4
 # f59957e9: an import's new items go in guarded transactions; one action is
 # left for the META guard (100-action cap) and the bytes stay under the 4 MB cap.
 _IMPORT_TXN_ITEMS = 99
+#: SPRINT-15: epic sprint pointers per import transaction (under the 100 cap
+#: with the epic's own action and the META guard).
+_EPIC_POINTERS_PER_TXN = 90
 _IMPORT_TXN_BYTES = 3_500_000
 _IMPORT_CHUNK_ATTEMPTS = 4
 #: The close of a running time entry (``_te_close_action``). ``_cannot_create``
@@ -413,7 +427,12 @@ class _DstFlipLost(Exception):
 #: which shows a client history from before a hand-over. A write that moves
 #: the marker itself still works: the pin is the value it READ.
 _UNVERSIONED_TASK_ATTRS = ("lease_expires_at", "jira_issue_key",
-                           "jira_sync_error", "superseded_by", "client_changed_at")
+                           "jira_sync_error", "superseded_by", "client_changed_at",
+                           # a0611675: the reconcile script stamps the epic
+                           # marker a legacy task owns without a version bump;
+                           # a full-item Put from an older read must cancel,
+                           # not put back "no marker" and strand the new one.
+                           EM.ATTR)
 
 
 class _GuardLost(VersionConflict):
@@ -506,6 +525,19 @@ def _serialize_for_txn(item: dict) -> dict:
 # --------------------------------------------------------------------------- #
 # Adapter
 # --------------------------------------------------------------------------- #
+
+#: CLIENT-6: a doc row with no ``client_id`` key leaves the stored override alone.
+_KEEP = object()
+#: CLIENT-6: an import ``build`` that refused an override change (no billing).
+_IMPORT_REFUSED = object()
+
+
+def _doc_task_label(t: dict) -> str:
+    """The ``failed[].task_key_or_line`` of a JSON import task (as Postgres)."""
+    return (t.get("key") or t.get("title")
+            or str(t.get("public_id") or "")[:64] or "<unknown>")
+
+
 class DynamoBackend:
     """``StorageBackend`` over a single DynamoDB table."""
 
@@ -858,6 +890,8 @@ class DynamoBackend:
             "created_at": now, "updated_at": now,
             CL.CHANGED_ATTR: now,  # PORTAL-2: client marker, set at create
             "GSI5PK": K.gsi5_pk(), "GSI5SK": K.gsi5_sk(slug),
+            # a0611675: a new project has no task without its epic marker.
+            EM.READY_ATTR: 1,
         }
         if not creator_sub:
             # No authenticated identity (local/auth-off): unchanged single-put
@@ -1783,9 +1817,12 @@ class DynamoBackend:
                 out.append(self._client_dto(cl))
         return CL.sort_clients(out)
 
-    def attach_client(self, slug: str, client_id: str) -> None:
+    def attach_client(self, slug: str, client_id: str, *,
+                      allow_archived: bool = False) -> None:
         """Idempotent, except an archived (or unknown) client -> NotFound. May
-        raise ``Conflict(CLIENT_DETACH_BUSY)`` (retryable 409) under contention."""
+        raise ``Conflict(CLIENT_DETACH_BUSY)`` (retryable 409) under contention.
+        ``allow_archived`` (CLIENT-7, copy_backend only, never a route) also
+        attaches an archived client, as the source backend had it."""
         for attempt in range(_CLIENT_ATTACH_ATTEMPTS):
             if attempt:
                 _txn_backoff(attempt)
@@ -1796,7 +1833,7 @@ class DynamoBackend:
                 cid = CL.parse_client_id(client_id)  # after the project lookup
                 pid = meta["public_id"]
                 cl = self._get(K.client_pk(cid), K.client_sk(), consistent=True)
-                if cl is None or cl.get("archived_at"):
+                if cl is None or (cl.get("archived_at") and not allow_archived):
                     raise NotFound(CL.CLIENT_NOT_FOUND)
                 att = self._get(K.pk(slug), K.project_client_sk(cid), consistent=True)
             except (ClientError, BotoCoreError) as exc:
@@ -1856,11 +1893,12 @@ class DynamoBackend:
                     "Key": {"PK": _ser.serialize(K.client_pk(cid)),
                             "SK": _ser.serialize(K.client_sk())},
                     "UpdateExpression": "ADD #seq :one, #slugs :slug",
-                    "ConditionExpression":
-                        "attribute_exists(PK) AND attribute_not_exists(#arc)",
-                    "ExpressionAttributeNames": {"#arc": "archived_at",
-                                                 "#seq": "attach_seq",
-                                                 "#slugs": "attached_slugs"},
+                    "ConditionExpression": (
+                        "attribute_exists(PK)" if allow_archived else
+                        "attribute_exists(PK) AND attribute_not_exists(#arc)"),
+                    "ExpressionAttributeNames": {
+                        "#seq": "attach_seq", "#slugs": "attached_slugs",
+                        **({} if allow_archived else {"#arc": "archived_at"})},
                     "ExpressionAttributeValues": {":one": _ser.serialize(1),
                                                   ":slug": _ser.serialize({slug})}}},
             ]
@@ -2077,7 +2115,8 @@ class DynamoBackend:
                                client_id=it["client_id"],
                                created_at=_dt(it["created_at"]))
 
-    def add_client_member(self, client_id: str, principal_sub: str) -> ClientMemberDTO:
+    def add_client_member(self, client_id: str, principal_sub: str, *,
+                          allow_archived: bool = False) -> ClientMemberDTO:
         sub = CL.parse_member_sub(principal_sub)
         cid = CL.parse_client_id(client_id)
         for attempt in range(_CLIENT_ATTACH_ATTEMPTS):
@@ -2086,7 +2125,7 @@ class DynamoBackend:
             # Same order as Postgres: an unknown/archived client is NotFound even
             # when the link already exists; then an existing link decides.
             cl = self._get(K.client_pk(cid), K.client_sk(), consistent=True)
-            if cl is None or cl.get("archived_at"):
+            if cl is None or (cl.get("archived_at") and not allow_archived):
                 raise NotFound(CL.CLIENT_NOT_FOUND)
             cur = self._get(K.principal_pk(sub), K.client_of_sk(), consistent=True)
             if cur is not None:
@@ -2111,9 +2150,11 @@ class DynamoBackend:
                     "TableName": self.table_name,
                     "Key": {"PK": _ser.serialize(K.client_pk(cid)),
                             "SK": _ser.serialize(K.client_sk())},
-                    "ConditionExpression":
-                        "attribute_exists(PK) AND attribute_not_exists(#arc)",
-                    "ExpressionAttributeNames": {"#arc": "archived_at"}}},
+                    **({"ConditionExpression": "attribute_exists(PK)"}
+                       if allow_archived else {
+                           "ConditionExpression":
+                               "attribute_exists(PK) AND attribute_not_exists(#arc)",
+                           "ExpressionAttributeNames": {"#arc": "archived_at"}})}},
             ]
             try:
                 self._transact_raw(actions)
@@ -2967,6 +3008,30 @@ class DynamoBackend:
             item.pop("GSI2SK", None)
             item.pop("owner", None)
         return item
+
+    def _eptask_actions(self, item: dict) -> list:
+        """a0611675: the epic task marker move for writing ``item`` as it is now
+        (``epic_markers.plan``: Delete the marker it names, Put the one its
+        epic and status need; sets ``EM.ATTR`` on ``item``). Raw actions to
+        append LAST to the transaction that writes ``item`` (no condition, so
+        they never change how a caller classifies a cancellation). Call after
+        every field of ``item`` is final and before it is serialised."""
+        old, new = EM.plan(item)
+        acts = []
+        if old:
+            acts.append({"Delete": {"TableName": self.table_name, "Key": {
+                "PK": _ser.serialize(item["PK"]), "SK": _ser.serialize(old)}}})
+        if new:
+            acts.append({"Put": {"TableName": self.table_name, "Item": _serialize_for_txn(
+                EM.marker_item(item["PK"], new, item))}})
+        return acts
+
+    def _eptask_delete_actions(self, item: dict) -> list:
+        """a0611675: a deleted task's markers: the one it names and the one its
+        state needs (the same key unless it drifted), unconditional Deletes."""
+        sks = dict.fromkeys(s for s in (item.get(EM.ATTR), EM.expected_sk(item)) if s)
+        return [{"Delete": {"TableName": self.table_name, "Key": {
+            "PK": _ser.serialize(item["PK"]), "SK": _ser.serialize(sk)}}} for sk in sks]
 
     def _load_task_full(self, slug: str, pubid: str, *, consistent: bool = False):
         rows = self._query(
@@ -4515,11 +4580,48 @@ class DynamoBackend:
         return g.get("sprint_key")
 
     def epic_open_state(self, slug: str, key: str) -> str:
-        """SPRINT-12 (``StorageBackend.epic_open_state``): one strong,
-        paginated read of the project's ``TASK#`` items (filtered to this
-        epic's task items, ``status`` projected), stopping at the first
-        non-terminal task."""
+        """SPRINT-12 (``StorageBackend.epic_open_state``). a0611675: once the
+        project's markers are complete (``EM.READY_ATTR`` on META), ONE strong
+        ``Limit 1`` query of the epic's ``EPTASK#`` markers, whatever the
+        project's size. Before that, the capped subtree read (0c2f2109)."""
+        meta = self._project_item(slug)
         self._epic_item(slug, key)  # 404 for an unknown epic
+        if not meta.get(EM.READY_ATTR):
+            return self._epic_open_state_scan(slug, key)
+        return self._eptask_state(slug, key)
+
+    def _eptask_state(self, slug: str, key: str) -> str:
+        """a0611675 (performance P3-1): the epic's HIGHEST marker, one strong
+        keys-only ``Limit 1`` query in descending order with no filter (so
+        ``Limit 1`` cannot stop on a non-match). ``o`` sorts after ``c``, so it
+        is an open marker whenever one exists: the Postgres EXISTS pair."""
+        try:
+            resp = self.table.query(
+                KeyConditionExpression=Key("PK").eq(K.pk(slug))
+                & Key("SK").begins_with(K.epic_task_prefix(key)),
+                ProjectionExpression="PK, SK", ConsistentRead=True,
+                ScanIndexForward=False, Limit=1)
+        except (ClientError, BotoCoreError) as exc:
+            raise BackendUnavailable(str(exc)) from exc
+        items = resp.get("Items") or []
+        if not items:
+            return "empty"
+        return ("open" if K.epic_task_state(items[0]["SK"], key) == K.EPIC_TASK_OPEN
+                else "closed")
+
+    def _epic_open_state_scan(self, slug: str, key: str, *, max_pages=None,
+                              budget_s=None, page_items=None) -> str:
+        """SPRINT-12's read, for a project whose markers are not backfilled yet:
+        a strong, paginated read of the project's ``TASK#`` items (filtered to
+        this epic's task items, ``status`` projected), stopping at the first
+        non-terminal task. 0c2f2109: capped at ``_EPIC_SCAN_MAX_PAGES`` pages
+        and ``_EPIC_SCAN_BUDGET_S`` seconds (DynamoDB bills the whole subtree,
+        notes and commits included, before the filter); over the cap it raises
+        ``EpicStateUnknown`` rather than run an epic PATCH into the Lambda
+        timeout. ``page_items`` (tests) sets the query ``Limit``."""
+        max_pages = _EPIC_SCAN_MAX_PAGES if max_pages is None else max_pages
+        budget_s = _EPIC_SCAN_BUDGET_S if budget_s is None else budget_s
+        deadline = time.monotonic() + budget_s
         kwargs = {
             "KeyConditionExpression": Key("PK").eq(K.pk(slug))
             & Key("SK").begins_with("TASK#"),
@@ -4528,13 +4630,26 @@ class DynamoBackend:
             "ExpressionAttributeNames": {"#st": "status"},
             "ConsistentRead": True,
         }
+        if page_items:
+            kwargs["Limit"] = page_items
         terminal = {s.value for s in TERMINAL_STATUSES}
         seen = False
+        pages = 0
         while True:
+            if pages >= max_pages or (pages and time.monotonic() > deadline):
+                # Log the server-resolved names only (slug and epic key are
+                # stored identifiers, not the caller's raw path).
+                _log.warning("epic open-state scan over its cap: project=%r epic=%r "
+                             "pages=%d (markers not backfilled: run "
+                             "scripts/reconcile_epic_markers.py)", slug, key, pages)
+                raise EM.EpicStateUnknown(
+                    "Could not decide whether the epic has open work within the "
+                    "read budget; retry.")
             try:
                 resp = self.table.query(**kwargs)
             except (ClientError, BotoCoreError) as exc:
                 raise BackendUnavailable(str(exc)) from exc
+            pages += 1
             for it in resp.get("Items", []):
                 seen = True
                 if it.get("status") not in terminal:
@@ -4772,13 +4887,19 @@ class DynamoBackend:
                 ":active": _ser.serialize(SP.ACTIVE),
                 ":backlog": _ser.serialize(SP.KIND_BACKLOG)}}}
 
+    @staticmethod
+    def _sprint_pointer_item(slug: str, pid: str, skey: str, entity_type: str,
+                             pubid: str, joined_at: datetime) -> dict:
+        """The ``SPITEM#`` membership pointer item of ``pubid`` in ``skey``."""
+        return {"PK": K.pk(slug), "SK": K.sprint_item_sk(skey, entity_type, pubid),
+                "type": "sprint_item", "project_public_id": pid, "sprint_key": skey,
+                "entity_type": entity_type, "entity_pubid": pubid,
+                "joined_at": K.interval_ts(joined_at)}
+
     def _sprint_pointer_put(self, slug: str, pid: str, skey: str, entity_type: str,
                             pubid: str, joined_at: datetime) -> dict:
         """Put: the ``SPITEM#`` membership pointer of ``pubid`` in ``skey``."""
-        pointer = {"PK": K.pk(slug), "SK": K.sprint_item_sk(skey, entity_type, pubid),
-                   "type": "sprint_item", "project_public_id": pid, "sprint_key": skey,
-                   "entity_type": entity_type, "entity_pubid": pubid,
-                   "joined_at": K.interval_ts(joined_at)}
+        pointer = self._sprint_pointer_item(slug, pid, skey, entity_type, pubid, joined_at)
         return {"Put": {"TableName": self.table_name, "Item": _serialize_for_txn(pointer)}}
 
     def _sprint_leave_actions(self, slug: str, pid: str, read: dict, to_key,
@@ -5088,6 +5209,8 @@ class DynamoBackend:
             sprint_actions = self._sprint_move_plan(slug, meta["public_id"], item,
                                                     sprint_target, now_dt)
         self._apply_task_gsi(item)
+        # a0611675: the task's epic marker, in the same transaction, LAST.
+        marks = self._eptask_actions(item)
         # Write the task and its change entry all-or-nothing (UI-DELTA). The
         # attribute_not_exists(PK) guard still trips on a (near-impossible) pubid
         # collision; duplicate human keys are already rejected above before any
@@ -5101,7 +5224,7 @@ class DynamoBackend:
                 self._transact([
                     (item, "attribute_not_exists(PK)", None, None),
                     (change, None, None, None),
-                ], raw=[*checks, *sprint_actions])
+                ], raw=[*checks, *sprint_actions, *marks])
                 break
             except Conflict as exc:
                 # Classified in the same order as a PATCH: the client override
@@ -5354,6 +5477,8 @@ class DynamoBackend:
                     *interval,
                     *timers,
                     *sprint,
+                    # a0611675: its epic marker(s), unconditional, LAST.
+                    *self._eptask_delete_actions(base),
                 ])
                 break
             except Conflict as exc:
@@ -5545,7 +5670,11 @@ class DynamoBackend:
 
         ``client_checks`` (CLIENT-4, ``_override_checks``) ride right after the
         Puts and BEFORE the timer actions; failing one is ``override_rejected()``
-        at once (never retried as a lost guard)."""
+        at once (never retried as a lost guard).
+
+        a0611675: the epic marker move (``_eptask_actions``) rides LAST, so it
+        commits with the guarded Put or not at all; it carries no condition."""
+        marks = self._eptask_actions(item)
         seq = self._next_change_seq(slug)
         change = self._change_item(
             slug, seq, "task", item["public_id"], "upsert",
@@ -5566,7 +5695,7 @@ class DynamoBackend:
                 # SPRINT-5: the sprint move (``_sprint_move_plan``), after all
                 # of the above so their indexes are unchanged; its join
                 # ConditionCheck is first, so a refused join is classified here.
-                raw=[*client_checks, *timers, *sprint_actions])
+                raw=[*client_checks, *timers, *sprint_actions, *marks])
         except Conflict as exc:
             if client_checks and self._override_lost(
                     exc, 2 + len(extra), len(client_checks)):
@@ -6067,6 +6196,8 @@ class DynamoBackend:
         base["version"] = cur_v + 1
         interval_puts = self._apply_clock(slug, meta, base, upd)
         self._apply_task_gsi(base)
+        # a0611675: open -> closed epic marker, in this transaction, LAST.
+        marks = self._eptask_actions(base)
 
         # THE guard, folded into the same conditional Put as the version
         # check (never a separate read-then-write): ``#status NOT IN
@@ -6146,7 +6277,7 @@ class DynamoBackend:
             # TIME-5: the timer actions go LAST; a cancellation at one of them
             # (a start moved TRUN#) is classified below like any other lost
             # condition the caller did not cause: re-read and retry.
-            self._transact(puts, raw=timers)
+            self._transact(puts, raw=[*timers, *marks])
         except Conflict as exc:
             # Classify from a FRESH re-read, in the same order the Postgres
             # adapter does, so both backends agree on the double-submit path:
@@ -6755,6 +6886,8 @@ class DynamoBackend:
         dst["lease_expires_at"] = None
         dst_interval = self._apply_clock(slug, {"public_id": project_pubid}, dst, clock)
         self._apply_task_gsi(dst)
+        # a0611675: the destination's epic marker moves to closed, LAST.
+        marks = self._eptask_actions(dst)
         dst_seq = self._next_change_seq(slug)
         dst_change = self._change_item(
             slug, dst_seq, "task", dst["public_id"], "upsert",
@@ -6770,7 +6903,7 @@ class DynamoBackend:
         dst_idx = next(i for i, p in enumerate(puts) if p[0] is dst)
         timer_from = len(puts)   # TIME-5: the timer actions start here
         try:
-            self._transact(puts, raw=timers)
+            self._transact(puts, raw=[*timers, *marks])
         except Conflict as exc:
             # Retry a lost version guard on the destination, or a transient
             # cancellation (TransactionConflict, throttling); anything else
@@ -7788,6 +7921,17 @@ class DynamoBackend:
             created_by_sub=it.get("created_by_sub"),
             created_by_label=it.get("created_by_label"))
 
+    def _plan_change_put(self, slug: str, entity_type: str, dto) -> dict:
+        """SPRINT-15: the txn Put of a milestone's or sprint's change-feed
+        upsert, appended LAST to the write's transaction (so every index a
+        caller classifies a cancellation by is unchanged). A seq burnt by a
+        cancelled attempt is a gap, as on every other txn writer."""
+        snap = (milestone_snapshot(dto) if entity_type == "milestone"
+                else sprint_snapshot(dto))
+        item = self._change_item(slug, self._next_change_seq(slug), entity_type,
+                                 dto.public_id, "upsert", dto.version, snap)
+        return {"Put": {"TableName": self.table_name, "Item": _serialize_for_txn(item)}}
+
     def _milestone_meta_pid(self, slug: str) -> str:
         """The live project's ``public_id`` (consistent read), else 404."""
         T.require_slug(slug)
@@ -7851,6 +7995,7 @@ class DynamoBackend:
                              "attribute_not_exists(PK) OR project_public_id <> :pid",
                          "ExpressionAttributeValues": {":pid": _ser.serialize(pid)}}},
             ]
+            actions.append(self._plan_change_put(slug, "milestone", self._milestone_dto(item)))
             try:
                 self._transact_raw(actions)
                 return self._milestone_dto(item)
@@ -7929,27 +8074,27 @@ class DynamoBackend:
             expr = "SET " + ", ".join(sets)
             if removes:
                 expr += " REMOVE " + ", ".join(removes)
+            dto = self._milestone_dto(new)
+            # SPRINT-15: the update and its change-feed entry are one
+            # transaction (index 0 is the milestone's own Update).
+            upd = {"Update": {
+                "TableName": self.table_name,
+                "Key": {"PK": _ser.serialize(it["PK"]), "SK": _ser.serialize(it["SK"])},
+                "UpdateExpression": expr, "ConditionExpression": cond,
+                "ExpressionAttributeNames": names,
+                "ExpressionAttributeValues": {k: _ser.serialize(_ddbify(v))
+                                              for k, v in vals.items()}}}
             try:
-                self.table.update_item(
-                    Key={"PK": it["PK"], "SK": it["SK"]},
-                    UpdateExpression=expr,
-                    ConditionExpression=cond,
-                    ExpressionAttributeNames=names,
-                    ExpressionAttributeValues=vals)
-                return self._milestone_dto(new)
-            except ClientError as exc:
-                code = exc.response.get("Error", {}).get("Code", "")
-                retryable = code in ("ConditionalCheckFailedException",
-                                     "TransactionConflictException") or "Throttl" in code \
-                    or code == "ProvisionedThroughputExceededException"
-                if not retryable:
-                    raise BackendUnavailable("Milestone update was rejected; retry.") from exc
+                self._transact_raw([upd, self._plan_change_put(slug, "milestone", dto)])
+                return dto
+            except Conflict as exc:
+                codes = self._txn_codes(exc)
+                if not (codes[:1] == [_CCF] or self._transient(codes)):
+                    raise BackendUnavailable("Milestone update was rejected; retry.") from None
                 # Lost a race: re-read. A stale If-Match then 412s, a vanished
                 # milestone 404s; an unconditional update tries again.
                 if attempt + 1 < self._MILESTONE_ATTEMPTS:
                     _txn_backoff(attempt)
-            except BotoCoreError as exc:  # pragma: no cover - infra
-                raise BackendUnavailable(str(exc)) from exc
         # Out of attempts: a stale If-Match (or a vanished milestone) must still
         # answer 412 (404), exactly as Postgres does, never 503.
         it = self._milestone_item(slug, self._milestone_meta_pid(slug), ident)
@@ -8071,7 +8216,9 @@ class DynamoBackend:
                                "attribute_not_exists(PK) OR project_public_id <> :pid",
                            "ExpressionAttributeValues": {":pid": _ser.serialize(pid)}}}
             try:
-                self._transact_raw([self._meta_check(slug, pid), m_action, put])
+                self._transact_raw([self._meta_check(slug, pid), m_action, put,
+                                    self._plan_change_put(slug, "sprint",
+                                                          self._sprint_dto(item))])
                 return self._sprint_dto(item)
             except Conflict as exc:
                 codes = self._txn_codes(exc)
@@ -8104,7 +8251,9 @@ class DynamoBackend:
                                "attribute_not_exists(PK) OR project_public_id <> :pid",
                            "ExpressionAttributeValues": {":pid": _ser.serialize(pid)}}}
             try:
-                self._transact_raw([self._meta_check(slug, pid), put])
+                self._transact_raw([self._meta_check(slug, pid), put,
+                                    self._plan_change_put(slug, "sprint",
+                                                          self._sprint_dto(item))])
                 return self._sprint_dto(item)
             except Conflict as exc:
                 codes = self._txn_codes(exc)
@@ -8117,6 +8266,75 @@ class DynamoBackend:
                     continue
                 raise BackendUnavailable("Backlog sprint was not saved; retry.") from None
         raise BackendUnavailable("Backlog sprint was not saved; retry.")
+
+    def _import_sprint(self, slug: str, clean: dict) -> SprintDTO:
+        """SPRINT-15: create an imported sprint in its document state: ONE
+        transaction [META check, the milestone (open + ``sprint_epoch`` bump
+        for a planned/active/closing sprint, else it exists), the sprint Put,
+        the ``SPACTIVE`` guard Put for an active/closing one, the change entry].
+        Index 2 failing is a duplicate key, index 3 the held active slot."""
+        for attempt in range(self._SPRINT_ATTEMPTS):
+            pid = self._milestone_meta_pid(slug)
+            mkey = clean["milestone"]
+            if clean["state"] in SP.MILESTONE_BLOCKING_STATES:
+                m_action = self._open_milestone_action(slug, pid, mkey)
+            else:
+                m = self._get(K.pk(slug), K.milestone_sk(mkey), consistent=True)
+                if not self._milestone_ok(m, pid):
+                    raise SP.milestone_not_found()
+                m_action = {"ConditionCheck": {
+                    "TableName": self.table_name,
+                    "Key": {"PK": _ser.serialize(K.pk(slug)),
+                            "SK": _ser.serialize(K.milestone_sk(mkey))},
+                    "ConditionExpression": "attribute_exists(PK) AND #pid = :pid",
+                    "ExpressionAttributeNames": {"#pid": "project_public_id"},
+                    "ExpressionAttributeValues": {":pid": _ser.serialize(pid)}}}
+            now = _now()
+            closed_at = clean["closed_at"] or (now if clean["state"] == SP.CLOSED else None)
+            item = self._new_sprint_item(
+                slug, pid, now, key=clean["key"], name=clean["name"], goal=clean["goal"],
+                start_date=clean["start_date"].isoformat(),
+                end_date=clean["end_date"].isoformat(), state=clean["state"],
+                kind=SP.KIND_ITERATION, milestone_key=mkey,
+                carry_over_to=clean["carry_over_to"],
+                closed_at=closed_at.isoformat() if closed_at is not None else None)
+            acts = [self._meta_check(slug, pid), m_action,
+                    {"Put": {"TableName": self.table_name, "Item": _serialize_for_txn(item),
+                             "ConditionExpression":
+                                 "attribute_not_exists(PK) OR project_public_id <> :pid",
+                             "ExpressionAttributeValues": {":pid": _ser.serialize(pid)}}}]
+            slot = clean["state"] in SP.ACTIVE_SLOT_STATES
+            if slot:
+                acts.append({"Put": {
+                    "TableName": self.table_name,
+                    "Item": _serialize_for_txn({
+                        "PK": K.pk(slug), "SK": K.sprint_active_sk(),
+                        "type": "sprint_active", "sprint_key": clean["key"],
+                        "project_public_id": pid}),
+                    "ConditionExpression":
+                        "attribute_not_exists(PK) OR project_public_id <> :pid",
+                    "ExpressionAttributeValues": {":pid": _ser.serialize(pid)}}})
+            dto = self._sprint_dto(item)
+            acts.append(self._plan_change_put(slug, "sprint", dto))
+            try:
+                self._transact_raw(acts)
+                return dto
+            except Conflict as exc:
+                codes = self._txn_codes(exc)
+                if codes[:1] == [_CCF]:
+                    raise NotFound(f"Project '{slug}' not found.") from None
+                if len(codes) > 1 and codes[1] == _CCF:
+                    continue   # the milestone moved: the re-read decides
+                if len(codes) > 2 and codes[2] == _CCF:
+                    raise SP.duplicate(clean["key"]) from None
+                if slot and len(codes) > 3 and codes[3] == _CCF:
+                    g = self._get(K.pk(slug), K.sprint_active_sk(), consistent=True)
+                    raise SP.active_exists((g or {}).get("sprint_key")) from None
+                if self._transient(codes) and attempt + 1 < self._SPRINT_ATTEMPTS:
+                    _txn_backoff(attempt)
+                    continue
+                raise BackendUnavailable("Sprint was not saved; retry.") from None
+        raise BackendUnavailable("Sprint was not saved; retry.")
 
     def get_sprint(self, slug: str, ident: str) -> SprintDTO:
         pid = self._milestone_meta_pid(slug)
@@ -8172,7 +8390,8 @@ class DynamoBackend:
                 "ExpressionAttributeValues": {k: _ser.serialize(_ddbify(v))
                                               for k, v in vals.items()}}}
             try:
-                self._transact_raw([upd, *extra])
+                self._transact_raw([upd, *extra, self._plan_change_put(
+                    slug, "sprint", self._sprint_dto(new))])
                 return self._sprint_dto(new)
             except Conflict as exc:
                 codes = self._txn_codes(exc)
@@ -9201,6 +9420,9 @@ class DynamoBackend:
         from ..specmd import validate_parsed_task
 
         self._project_item(slug)
+        prepared = SPP.prepare_spec(self, slug)   # SPRINT-15 placement
+        plan = prepared.plan
+        pid = self._milestone_meta_pid(slug)
         created_epics = updated_epics = 0
         created_tasks = updated_tasks = unchanged_tasks = 0
         failed: list[dict] = []
@@ -9282,39 +9504,50 @@ class DynamoBackend:
                     **self._clock_attrs(SC.opened(pt.status, now_dt)),
                 }
                 created_tasks += 1
-            elif self._task_item_unchanged(existing, pt):
+                skey = self._import_sprint_key(plan, None, {"public_id": pubid}, pt.status)
+            elif (self._task_item_unchanged(existing, pt)
+                  and self._import_sprint_key(plan, existing, None, pt.status)
+                  == existing.get("sprint_key")):
                 unchanged_tasks += 1  # no write, no version bump
                 continue
             else:
-                def _build(read, pt=pt, desired_tags=desired_tags):
-                    if self._task_item_unchanged(read, pt):
+                def _build(read, pt=pt, desired_tags=desired_tags,
+                           pub=existing["public_id"]):
+                    if read is None:   # deleted meanwhile
+                        plan.forget(pub)
                         return None
-                    return self._import_updated_item(read, {
+                    skey = self._import_sprint_key(plan, read, None, pt.status)
+                    if (self._task_item_unchanged(read, pt)
+                            and skey == read.get("sprint_key")):
+                        plan.forget(read["public_id"])
+                        return None
+                    return self._import_move_existing(slug, pid, plan, read,
+                                                      self._import_updated_item(read, {
                         "epic_key": pt.epic_key, "title": pt.title,
                         "description": pt.description, "status": pt.status,
                         "priority": pt.priority, "component": pt.component,
                         "proof_cmd": pt.proof_cmd, "section": pt.section,
                         "position": pt.position, "tags": desired_tags,
                         "updated_at": now,
-                    }, now_dt)
+                    }, now_dt), skey, now_dt)
                 task_updates.append((existing, _build))
                 updated_tasks += 1
                 continue
             self._apply_task_gsi(item)
-            task_writes.append(item)
+            task_writes.append(self._import_join_new(slug, pid, plan, item, skey, now_dt))
 
         self._require_not_deleting(slug)  # f59957e9: before any write
         epic_writes = self._import_epic_updates(  # CLIENT-4
             slug, epic_writes, set(existing_epics), ("title", "section", "position"))
-        self._import_put_new([*epic_writes, *task_writes])
-        moved = self._import_put_updates(task_updates)
+        self._import_put_new([*epic_writes, *task_writes], plan=plan)
+        moved, _ = self._import_put_updates(task_updates, slug=slug)
         updated_tasks -= moved
         unchanged_tasks += moved
-        return {
+        return SPP.finish({
             "epics_created": created_epics, "epics_updated": updated_epics,
             "tasks_created": created_tasks, "tasks_updated": updated_tasks,
             "tasks_unchanged": unchanged_tasks, "failed": failed,
-        }
+        }, prepared)
 
     def _import_epic_updates(self, slug: str, epic_writes: list, existing: set,
                              fields: tuple) -> list:
@@ -9357,14 +9590,24 @@ class DynamoBackend:
         item = dict(read)
         item.update(fields)
         item["version"] = int(_pyify(read.get("version", 1))) + 1
-        if (read.get("epic_key") or None) != (item.get("epic_key") or None):
-            item[CL.CHANGED_ATTR] = now.isoformat()  # PORTAL-2: epic move
+        # PORTAL-2 (as the task PATCH): the marker moves in this same
+        # version-pinned write when the epic OR the task's own client_id changes
+        # (CLIENT-6: a JSON import may change the override). Absent == null.
+        # Stamped with a FRESH clock at each build, never the import's start
+        # ``now``: a status change committed since then would otherwise end
+        # before the marker and show to the new client. A change after this
+        # build breaks the version pin, so the rebuild stamps later still (as
+        # update_task's per-attempt ``now``; Postgres stamps at flush).
+        if ((read.get("epic_key") or None) != (item.get("epic_key") or None)
+                or (read.get(CL.CLIENT_ATTR) or None)
+                != (item.get(CL.CLIENT_ATTR) or None)):
+            item[CL.CHANGED_ATTR] = _now().isoformat()
         if read.get("status") != item.get("status"):
             item.update(self._clock_attrs(SC.reset(item["status"], now)))
         self._apply_task_gsi(item)
         return item
 
-    def _import_put_new(self, items: list) -> None:
+    def _import_put_new(self, items: list, plan=None) -> None:
         """f59957e9 (data-reviewer F3): write an import's new epics and tasks as
         TransactWriteItems chunks (at most 99 Puts, about 3.5 MB), not
         BatchWriteItem, so each chunk carries the META guard and an import
@@ -9374,23 +9617,58 @@ class DynamoBackend:
         import reads back as unchanged."""
         # One action per item per transaction: a key repeated in the input
         # (e.g. an epic listed twice) keeps its last write, as a batch did.
-        items = list({(it["PK"], it["SK"]): it for it in items}.values())
+        # SPRINT-15: an element may be a GROUP (a list: an item and its
+        # ``SPITEM#`` pointers), which always lands in ONE chunk, so an import
+        # never leaves a task with a sprint key but no pointer (L7).
+        groups = [g if isinstance(g, list) else [g] for g in items]
+        groups = list({(g[0]["PK"], g[0]["SK"]): g for g in groups}.values())
+        # Reliability P1-2: a chunk that puts tasks INTO sprints also checks
+        # each such sprint still has the state the import decided on (one
+        # ConditionCheck per sprint per chunk, counted in the chunk's size).
         chunk: list = []
+        joined: dict = {}
         size = 0
-        for item in items:
-            put = {"Put": {"TableName": self.table_name,
-                           "Item": _serialize_for_txn(item)}}
-            n = len(json.dumps(put["Put"]["Item"], default=str))
-            if chunk and (len(chunk) >= _IMPORT_TXN_ITEMS
-                          or size + n > _IMPORT_TXN_BYTES):
-                self._send_import_chunk(chunk)
-                chunk, size = [], 0
-            chunk.append(put)
+
+        def flush():
+            checks = [self._import_sprint_check(it["PK"], it["project_public_id"],
+                                                plan.sprint(key))
+                      for key, it in sorted(joined.items())] if plan is not None else []
+            self._send_import_chunk(chunk + checks, checked=len(checks))
+
+        for group in groups:
+            puts = [{"Put": {"TableName": self.table_name,
+                             "Item": _serialize_for_txn(item)}} for item in group]
+            n = sum(len(json.dumps(p["Put"]["Item"], default=str)) for p in puts)
+            new_joins = {it["sprint_key"]: it for it in group
+                         if it.get("type") == "sprint_item" and it.get("entity_type") == "task"
+                         and it["sprint_key"] not in joined}
+            if chunk and (len(chunk) + len(joined) + len(puts) + len(new_joins)
+                          > _IMPORT_TXN_ITEMS or size + n > _IMPORT_TXN_BYTES):
+                flush()
+                chunk, joined, size = [], {}, 0
+                new_joins = {it["sprint_key"]: it for it in group
+                             if it.get("type") == "sprint_item"
+                             and it.get("entity_type") == "task"}
+            chunk.extend(puts)
+            joined.update(new_joins)
             size += n
         if chunk:
-            self._send_import_chunk(chunk)
+            flush()
 
-    def _send_import_chunk(self, chunk: list) -> None:
+    def _import_sprint_check(self, pk: str, pid: str, sprint) -> dict:
+        """ConditionCheck: the sprint an import puts a task in still has the
+        state (and incarnation) the import decided on."""
+        return {"ConditionCheck": {
+            "TableName": self.table_name,
+            "Key": {"PK": _ser.serialize(pk), "SK": _ser.serialize(K.sprint_sk(sprint.key))},
+            "ConditionExpression": "#st = :st AND #pub = :pub AND #pid = :pid",
+            "ExpressionAttributeNames": {"#st": "state", "#pub": "public_id",
+                                         "#pid": "project_public_id"},
+            "ExpressionAttributeValues": {":st": _ser.serialize(sprint.state),
+                                          ":pub": _ser.serialize(sprint.public_id),
+                                          ":pid": _ser.serialize(pid)}}}
+
+    def _send_import_chunk(self, chunk: list, checked: int = 0) -> None:
         """One import chunk. Its Puts are unconditional, so a cancellation is
         never a lost condition: throttling or a conflict on an item in another
         transaction. Resent with backoff (bounded), then the retry-safe 503,
@@ -9401,58 +9679,116 @@ class DynamoBackend:
                 self._send_txn(chunk)
                 return
             except Conflict as exc:
+                codes = self._txn_codes(exc)
+                if checked and _CCF in codes[len(chunk) - checked:len(chunk)]:
+                    # A sprint changed state under the import: its decision is
+                    # stale, so stop; a re-send decides again (what committed
+                    # reads back unchanged).
+                    raise BackendUnavailable(
+                        "A sprint changed while this import ran; repeat it "
+                        "(what was written is kept).") from exc
                 if attempt + 1 >= _IMPORT_CHUNK_ATTEMPTS:
                     raise BackendUnavailable(
                         "Import was interrupted by backend contention; repeat it "
                         "(what was written is kept).") from exc
                 _txn_backoff(attempt + 2)
 
-    def _import_put_updates(self, updates) -> int:
+    def _import_put_updates(self, updates, *, slug: str | None = None,
+                            project_public_id: str | None = None) -> tuple[int, list]:
         """Write import UPDATES of existing tasks, each a Put conditioned on the
         version it was built from (STATUSLOG-7 rider): an unconditioned
         read-then-+1 could move a task's version BACKWARDS past a transition
         committed since the import's read, so the next transition would record
         an interval at a version already used. A lost condition re-reads the
         item and rebuilds it (bounded, like BOARDS-PRE-8); a task deleted in the
-        meantime stays deleted. Created tasks stay batched. Returns how many
-        updates turned out unnecessary or impossible on a re-read (counted
-        unchanged, as Postgres counts them)."""
+        meantime stays deleted (``build(None)`` lets the builder forget its
+        sprint plan). Created tasks stay batched. Returns how many updates
+        turned out unnecessary or impossible on a re-read (counted unchanged, as
+        Postgres counts them), and the ``failed`` rows (CLIENT-6: ``build``
+        refused an override change without billing, or the write naming a new
+        client lost its attachment check). Each update is ``(read, build)`` or
+        ``(read, build, label)``.
+
+        A write that also moves the task's sprint (SPRINT-15), its epic marker
+        (a0611675) or names a client it did not already name (CLIENT-6) is ONE
+        transaction: [the guarded task Put, the client attachment checks, the
+        marker and sprint actions, the target sprint's state check LAST]
+        (``_import_put_moved``). Every other update is a plain guarded Put."""
         became_unchanged = 0
-        for read, build in updates:
+        refused: list[dict] = []
+        for read, build, *rest in updates:
+            label = rest[0] if rest else read.get("key") or read.get("public_id")
             for attempt in range(_UNGUARDED_ATTEMPTS):
                 item = build(read)
                 if item is None:
                     became_unchanged += 1
                     break
-                try:
-                    if "version" in read:
-                        # 39d1ef7d: also pin the attributes other writers change
-                        # without a version bump (a lease renewal, a Jira
-                        # write-back), so this full-item Put cannot undo them.
-                        cond, names, values = _pinned_condition(
-                            int(_pyify(read["version"])), _unversioned_pins(read))
-                        self.table.put_item(
-                            Item=_strip_none(_ddbify(item)),
-                            ConditionExpression=cond,
-                            ExpressionAttributeNames=names,
-                            ExpressionAttributeValues=_ddbify(values))
-                    else:
-                        self._put(item, Attr("version").not_exists())
+                if item is _IMPORT_REFUSED:
+                    refused.append({"task_key_or_line": label,
+                                    "error": CL.CLIENT_CHANGE_NEEDS_BILLING})
                     break
-                except ClientError as exc:
-                    code = exc.response.get("Error", {}).get("Code", "")
-                    # A lost condition, or a transaction (claim, complete,
-                    # PATCH) in flight on this item: both re-read and retry.
-                    if not (_is_conditional(exc)
-                            or code == "TransactionConflictException"):
+                if isinstance(item, tuple):
+                    item, extra, refresh = item
+                else:
+                    extra, refresh = [], None
+                # a0611675: an epic marker move rides the task's own write, so
+                # it takes the transactional path below; inserted before a
+                # trailing sprint check, which must stay the LAST action.
+                marks = self._eptask_actions(item)
+                if marks:
+                    extra = ([*extra[:-1], *marks, extra[-1]]
+                             if extra and "ConditionCheck" in extra[-1]
+                             else [*extra, *marks])
+                checks = []
+                new_cid = item.get(CL.CLIENT_ATTR)
+                if new_cid and new_cid != read.get(CL.CLIENT_ATTR):
+                    assert slug and project_public_id, "client write needs scope"
+                    # CLIENT-6: the write names a client it did not already
+                    # name: the attachment rides its transaction.
+                    checks = self._override_checks(slug, new_cid, project_public_id)
+                if extra or checks:
+                    outcome = self._import_put_moved(read, item, extra,
+                                                     client_checks=checks)
+                    if outcome is True:
+                        break
+                    if outcome == "client_lost":
+                        refused.append({"task_key_or_line": label,
+                                        "error": CL.CLIENT_NOT_FOUND})
+                        break
+                    if refresh is not None:
+                        refresh()
+                else:
+                    try:
+                        if "version" in read:
+                            # 39d1ef7d: also pin the attributes other writers
+                            # change without a version bump (a lease renewal, a
+                            # Jira write-back), so this full-item Put cannot
+                            # undo them.
+                            cond, names, values = _pinned_condition(
+                                int(_pyify(read["version"])), _unversioned_pins(read))
+                            self.table.put_item(
+                                Item=_strip_none(_ddbify(item)),
+                                ConditionExpression=cond,
+                                ExpressionAttributeNames=names,
+                                ExpressionAttributeValues=_ddbify(values))
+                        else:
+                            self._put(item, Attr("version").not_exists())
+                        break
+                    except ClientError as exc:
+                        code = exc.response.get("Error", {}).get("Code", "")
+                        # A lost condition, or a transaction (claim, complete,
+                        # PATCH) in flight on this item: both re-read and retry.
+                        if not (_is_conditional(exc)
+                                or code == "TransactionConflictException"):
+                            raise BackendUnavailable(str(exc)) from exc
+                    except BotoCoreError as exc:  # pragma: no cover - infra
                         raise BackendUnavailable(str(exc)) from exc
-                except BotoCoreError as exc:  # pragma: no cover - infra
-                    raise BackendUnavailable(str(exc)) from exc
                 read = self._get(read["PK"], read["SK"], consistent=True)
                 if read is None:
                     # Deleted since the import's read: it stays deleted and,
                     # as on Postgres, is counted unchanged (nothing written).
                     became_unchanged += 1
+                    build(None)   # SPRINT-15: lets the builder forget its plan
                     break
                 if attempt + 1 < _UNGUARDED_ATTEMPTS:
                     _txn_backoff(attempt)
@@ -9460,7 +9796,198 @@ class DynamoBackend:
                 raise BackendUnavailable(
                     f"Import of task {item.get('public_id')!r} did not commit after "
                     f"{_UNGUARDED_ATTEMPTS} attempts (concurrent updates); retry.")
-        return became_unchanged
+        return became_unchanged, refused
+
+    def _import_put_moved(self, read: dict, item: dict, extra: list, *,
+                          client_checks=()):
+        """SPRINT-15: the task Put of an import update that also moves its
+        sprint (or, a0611675, its epic marker), with those actions, in ONE
+        transaction: [the guarded Put, ``client_checks`` (CLIENT-6: the
+        attachment of a client the write newly names), ``extra`` (the target
+        sprint's state check LAST)]. Returns True when written, ``"client_lost"``
+        when an attachment check failed (detached meanwhile: a ``failed`` row),
+        and False when the task's guard, the sprint check or a transient
+        conflict lost: the caller re-reads and rebuilds."""
+        if "version" in read:
+            cond, names, values = _pinned_condition(
+                int(_pyify(read["version"])), _unversioned_pins(read))
+        else:
+            # Reliability P3 (a0611675): a legacy version-less item pins its
+            # unversioned attributes too (``eptask_sk`` among them).
+            parts, names, values = _pin_terms(_unversioned_pins(read))
+            cond = " AND ".join(["attribute_not_exists(#v)", *parts])
+            names = {"#v": "version", **names}
+        put = {"Put": {"TableName": self.table_name, "Item": _serialize_for_txn(item),
+                       "ConditionExpression": cond, "ExpressionAttributeNames": names}}
+        if values:
+            put["Put"]["ExpressionAttributeValues"] = {
+                k: _ser.serialize(_ddbify(v)) for k, v in values.items()}
+        checks = list(client_checks)
+        try:
+            self._transact_raw([put, *checks, *extra])
+            return True
+        except Conflict as exc:
+            codes = self._txn_codes(exc)
+            if checks and self._override_lost(exc, 1, len(checks)):
+                return "client_lost"
+            # Index 0 = the task's guard; the LAST caller action = the target
+            # sprint's state check (data-reviewer r2 P2): both re-read and
+            # rebuild, the latter after refreshing the sprint.
+            last = len(checks) + len(extra)
+            check_lost = bool(extra) and "ConditionCheck" in extra[-1] \
+                and len(codes) > last and codes[last] == _CCF
+            if codes[:1] == [_CCF] or check_lost or self._transient(codes):
+                return False
+            raise BackendUnavailable(
+                f"Import of task {item.get('public_id')!r} was rejected: {codes}") from exc
+
+    def _import_sprint_key(self, plan, read: dict | None, row, status) -> str | None:
+        """SPRINT-15: the sprint key the imported task ends in (``plan``
+        decides, ``sprint_port`` steps 4-5). A legacy id that cannot be
+        tracked keeps its sprint."""
+        pubid = (read or {}).get("public_id") or (row or {}).get("public_id")
+        current = (read or {}).get("sprint_key")
+        if not SC.is_trackable(pubid):
+            plan.forget(pubid)
+            return current
+        has = isinstance(row, dict) and "sprint" in row
+        key = plan.task_target(pubid, has_field=has,
+                               wanted=row.get("sprint") if has else None,
+                               current=current, status=status)
+        if key is not None and plan.sprint(key) is None:   # pragma: no cover - defensive
+            plan.forget(pubid)
+            return current
+        return key
+
+    def _import_join_new(self, slug: str, pid: str, plan, item: dict, key, now: datetime):
+        """A NEW imported task item joins sprint ``key``: attributes set in
+        place; returns the group to put (the item, its pointer and, a0611675,
+        its epic marker: one group always lands in ONE chunk)."""
+        _, new = EM.plan(item)
+        marks = [EM.marker_item(item["PK"], new, item)] if new else []
+        if key is None:
+            return [item, *marks] if marks else item
+        target = plan.sprint(key)
+        item.update({"sprint_key": key, "sprint_pubid": target.public_id,
+                     "sprint_entered_at": now.isoformat()})
+        return [item, self._sprint_pointer_item(slug, pid, key, SM.ENTITY_TASK,
+                                                item["public_id"], now), *marks]
+
+    def _import_move_existing(self, slug: str, pid: str, plan, read: dict, item: dict,
+                              key, now: datetime):
+        """An EXISTING task (``read`` as read, ``item`` as rebuilt) moves to
+        sprint ``key``: attributes set on ``item``; returns ``(item, actions)``
+        (the pointer Put, the old pointer Delete, the closed interval Put), or
+        ``item`` unchanged when the sprint stays."""
+        old = read.get("sprint_key")
+        if key == old:
+            return item
+        at = SM.move_time(now, _dt(read.get("sprint_entered_at")) if old else None)
+        acts = []
+        target = None
+        if key is not None:
+            target = plan.sprint(key)
+            acts.append(self._sprint_pointer_put(slug, pid, key, SM.ENTITY_TASK,
+                                                 read["public_id"], at))
+            item.update({"sprint_key": key, "sprint_pubid": target.public_id,
+                         "sprint_entered_at": at.isoformat()})
+        else:
+            for a in ("sprint_key", "sprint_pubid", "sprint_entered_at"):
+                item.pop(a, None)
+        acts += self._sprint_leave_actions(slug, pid, read, key, SM.left_reason_for(key), at)
+        if target is None:
+            return item, acts, None
+
+        def refresh():
+            # Reliability P1-2: the sprint's state is re-read, so the rebuild
+            # decides placement on it.
+            try:
+                plan.sprints[key] = self._sprint_dto(self._sprint_item(slug, pid, key))
+            except NotFound:   # pragma: no cover - sprints are never deleted
+                plan.sprints.pop(key, None)
+        # LAST, so the task's guard stays index 0.
+        return item, [*acts, self._import_sprint_check(K.pk(slug), pid, target)], refresh
+
+    def _import_epic_sprints(self, slug: str, pid: str, plan, rows: dict,
+                             new_items: list, now: datetime):
+        """SPRINT-15: epic memberships from the document's epic rows (unknown
+        sprints -> backlog), added, never removed. Returns ``(groups, targets)``:
+        a NEW epic's item carries at most ``_EPIC_POINTERS_PER_TXN`` of them,
+        its pointers in its own group (one transaction, so never drift); every
+        remaining membership, and every EXISTING epic's, is then added by
+        ``_import_add_epic_sprints`` after the puts (security P2-1, reliability
+        P1-1, data F1: no transaction over the 100-action cap)."""
+        targets = {k: plan.epic_targets(k, r["sprints"]) for k, r in rows.items()
+                   if r.get("sprints")}
+        out = []
+        n = _EPIC_POINTERS_PER_TXN
+        for item in new_items:
+            keys = targets.get(item.get("key")) if item.get("type") == "epic" else None
+            if not keys:
+                out.append(item)
+                continue
+            first = keys[:n]
+            item[EPIC_SPRINTS_ATTR] = set(first)
+            if SP.BACKLOG_KEY in first:
+                plan.epic_backlog_added(item["key"])
+            out.append([item, *[self._sprint_pointer_item(
+                slug, pid, k, SM.ENTITY_EPIC, item["public_id"], now) for k in first]])
+        return out, targets
+
+    def _import_add_epic_sprints(self, slug: str, pid: str, plan, targets: dict,
+                                 now: datetime) -> None:
+        """The epic memberships still missing: per epic, transactions of
+        [ADD at most ``_EPIC_POINTERS_PER_TXN`` keys to ``sprint_keys``,
+        guarded on the epic's public_id, their pointer Puts], until none is
+        missing. Bounded on lost races; idempotent on a re-run."""
+        for ekey, keys in sorted(targets.items()):
+            fails = 0   # lost races only: a committed chunk resets nothing
+            # Reliability r2 P3-3: the committed chunks are bounded too.
+            rounds = -(-len(keys) // _EPIC_POINTERS_PER_TXN) + self._SPRINT_ATTEMPTS
+            while True:
+                rounds -= 1
+                if rounds < 0:
+                    raise BackendUnavailable("Import of epic sprints kept meeting "
+                                             "concurrent writes; repeat the import.")
+                epic = self._get(K.pk(slug), K.epic_sk(ekey), consistent=True)
+                if not epic or epic.get("type") != "epic" \
+                        or not SC.is_trackable(epic.get("public_id")):
+                    break
+                missing = sorted(set(keys) - set(epic.get(EPIC_SPRINTS_ATTR) or ()))
+                if not missing:
+                    break
+                # Security P2-1: at most _EPIC_POINTERS_PER_TXN per transaction
+                # (the loop re-reads and sends the rest).
+                missing = missing[:_EPIC_POINTERS_PER_TXN]
+                acts = [{"Update": {
+                    "TableName": self.table_name,
+                    "Key": {"PK": _ser.serialize(K.pk(slug)),
+                            "SK": _ser.serialize(K.epic_sk(ekey))},
+                    "UpdateExpression": "ADD #sp :s SET #upd = :now",
+                    "ConditionExpression": "attribute_exists(PK) AND #pub = :pub",
+                    "ExpressionAttributeNames": {"#sp": EPIC_SPRINTS_ATTR,
+                                                 "#upd": "updated_at", "#pub": "public_id"},
+                    "ExpressionAttributeValues": {
+                        ":s": _ser.serialize(set(missing)),
+                        ":now": _ser.serialize(now.isoformat()),
+                        ":pub": _ser.serialize(epic["public_id"])}}},
+                    *[self._sprint_pointer_put(slug, pid, k, SM.ENTITY_EPIC,
+                                               epic["public_id"], now) for k in missing]]
+                try:
+                    self._transact_raw(acts)
+                    if SP.BACKLOG_KEY in missing:
+                        plan.epic_backlog_added(ekey)
+                    continue   # re-read: the rest, if any, goes next
+                except Conflict as exc:
+                    codes = self._txn_codes(exc)
+                    if not (codes[:1] == [_CCF] or self._transient(codes)):
+                        raise BackendUnavailable("Import of epic sprints was rejected; "
+                                                 "repeat the import.") from exc
+                    fails += 1
+                    if fails >= self._SPRINT_ATTEMPTS:
+                        raise BackendUnavailable("Import of epic sprints kept meeting "
+                                                 "concurrent writes; repeat the import.") from exc
+                    _txn_backoff(fails - 1)
 
     @staticmethod
     def _task_item_unchanged(existing: dict, pt) -> bool:
@@ -9986,18 +10513,29 @@ class DynamoBackend:
         epics.sort(key=lambda e: (_pyify(e.get("position", 1000.0)), e.get("key") or ""))
         tasks.sort(key=lambda t: (_pyify(t.get("position", 1000.0)),
                                   t.get("created_at", ""), t["public_id"]))
+        # SPRINT-15: milestones, sprints, settings and current assignments.
+        plan = SPP.export_plan(self, slug)
+        settings = SPP.project_settings(self.get_project(slug))
         return {
             "format": _EXPORT_FORMAT,
             "project": {
                 "slug": project["slug"], "name": project.get("name"),
                 "description": project.get("description"),
                 "default_branch": project.get("default_branch", "main"),
+                **settings,
+                "client_id": project.get(CL.CLIENT_ATTR),  # CLIENT-6: override only
             },
+            **plan,
+            "clients": [{"public_id": c.public_id, "name": c.name,
+                         "currency": c.currency}
+                        for c in self.list_project_clients(slug)],
             "epics": [{
                 "public_id": e.get("public_id"), "key": e["key"],
                 "title": e["title"], "description": e.get("description"),
                 "section": e.get("section", "backlog"),
                 "position": _pyify(e.get("position", 1000.0)),
+                "sprints": sorted(e.get(EPIC_SPRINTS_ATTR) or ()),
+                "client_id": e.get(CL.CLIENT_ATTR),
             } for e in epics],
             "tasks": [{
                 "public_id": t["public_id"], "key": t.get("key"),
@@ -10011,10 +10549,14 @@ class DynamoBackend:
                 "created_at": _dt(t.get("created_at")),
                 "updated_at": _dt(t.get("updated_at")),
                 "completed_at": _dt(t.get("completed_at")),
+                "sprint": t.get("sprint_key"),
+                "client_id": t.get(CL.CLIENT_ATTR),
             } for t in tasks],
         }
 
-    def import_doc(self, slug: str, doc: dict) -> dict:
+    def import_doc(self, slug: str, doc: dict, *, allowed_settings=None,
+                   client_change_allowed: bool = True,
+                   project_fields_allowed: bool = True) -> dict:
         """Idempotent full-fidelity JSON import (PORT-8): upsert each task by its
         stable ``public_id`` (create-with-public_id or update-existing) so KEYLESS
         tasks round-trip losslessly and re-import is a genuine no-op.
@@ -10023,10 +10565,57 @@ class DynamoBackend:
         same skip-on-unchanged (no write, no version bump), same tag/epic handling,
         new items in guarded 99-item transactions (``_import_put_new``). Runtime state (owner/lease/
         version) is NOT taken from the payload — a fresh import starts each task
-        unowned at version 1."""
+        unowned at version 1.
+
+        SPRINT-15: settings, milestones and sprints first (``sprint_port`` steps
+        1-3); each task's sprint and each epic's memberships ride the writes
+        below (a new task and its pointer in ONE chunk, an update's move in its
+        own transaction).
+
+        CLIENT-6 (parity with ``services.import_doc``): the ``project`` header
+        goes through ``update_project`` (its own transaction + change entry);
+        an epic override is a separate field-level write after the epic's own
+        (``_import_epic_client``); a task write that names a client it did not
+        already name carries ``_override_checks`` in a TransactWriteItems
+        (``_import_task_txn`` for a create, ``_import_put_moved`` for an
+        update), so a concurrent detach makes it a ``failed`` row.
+        Without ``client_change_allowed`` no override is ever written: a row
+        whose override would change is reported in ``failed`` instead, judged
+        for a task on the version-pinned read its write would use."""
         from ..specmd import canonical_public_id, validate_doc_task
 
         self._project_item(slug)
+        # SPRINT-15: settings, milestones, sprints (``sprint_port`` steps 1-3).
+        prepared = SPP.prepare(self, slug, doc, allowed_settings)
+        plan = prepared.plan
+        pid = self._milestone_meta_pid(slug)
+        # CLIENT-6: the header is judged on a strong META read taken AFTER the
+        # sprint settings were applied, so its pins see that write.
+        meta = self._get(K.pk(slug), K.project_sk(), consistent=True)
+        if meta is None:
+            raise NotFound(f"Project '{slug}' not found.")
+        failed_head = self._import_project_head(
+            slug, meta, doc.get("project") or {},
+            fields_allowed=project_fields_allowed, client_allowed=client_change_allowed)
+        attached: dict = {}
+        failed_other = len(failed_head)  # non-task failed rows (see _import_result)
+
+        def _doc_client(row):
+            """(want, error) for a row's client_id; ``_KEEP`` when absent."""
+            if "client_id" not in row:
+                return _KEEP, None
+            try:
+                cid = CL.parse_override_client_id(row["client_id"])
+            except InvalidInput:
+                return _KEEP, CL.CLIENT_NOT_FOUND
+            if cid is not None:
+                if cid not in attached:
+                    attached[cid] = self.client_attached(slug, cid)
+                if not attached[cid]:
+                    return _KEEP, CL.CLIENT_NOT_FOUND
+            return cid, None
+
+        epic_rows: dict = {}
         created_epics = updated_epics = 0
         created_tasks = updated_tasks = unchanged_tasks = 0
         failed: list[dict] = []
@@ -10041,16 +10630,38 @@ class DynamoBackend:
                 FilterExpression=Attr("type").eq("epic"),
                 # SPRINT-6 (reliability P3): strong, so an epic created a moment
                 # ago is updated SET-only, never re-put whole (which would drop
-                # its sprint_keys and orphan its SPITEM# pointers).
+                # its sprint_keys and orphan its SPITEM# pointers). CLIENT-6:
+                # strong, as Postgres reads the epics it judges the override
+                # change on (security P2 on 90788b5e).
                 ConsistentRead=True,
             ) if it.get("key")
         }
         epic_writes = []
         created_here: dict = {}
+        epic_clients: dict = {}
+        epic_read: dict = {}  # epic key -> the override as read (None: new)
+
+        def _epic_client(ekey, pe, stored):
+            """Judge an epic row's override against ``stored`` (the override the
+            epic will have before this row: an earlier row's, else the read)."""
+            nonlocal failed_other
+            want, err = _doc_client(pe)
+            epic_read.setdefault(ekey, stored)
+            stored = epic_clients.get(ekey, stored)
+            if err is None and want is not _KEEP and want != stored:
+                if client_change_allowed:
+                    epic_clients[ekey] = want
+                else:
+                    err = CL.CLIENT_CHANGE_NEEDS_BILLING
+            if err is not None:
+                failed.append({"task_key_or_line": f"epic {ekey}", "error": err})
+                failed_other += 1
+
         for pe in doc.get("epics", []) or []:
             ekey = pe.get("key")
             if not ekey:
                 continue
+            epic_rows[ekey] = pe   # SPRINT-15: last row wins, as for fields
             existing = existing_epics.get(ekey)
             again = created_here.get(ekey)
             if again is not None:
@@ -10065,6 +10676,7 @@ class DynamoBackend:
                        if pe.get("position") is not None else {}),
                 })
                 updated_epics += 1
+                _epic_client(ekey, pe, None)
                 continue
             # Epics dedup on key (not public_id), so a fresh public_id is minted
             # for parity with the Postgres adapter (see the note there).
@@ -10087,6 +10699,7 @@ class DynamoBackend:
             else:
                 created_epics += 1
                 created_here[ekey] = item
+            _epic_client(ekey, pe, (existing or {}).get(CL.CLIENT_ATTR))
 
         # --- tasks: bulk-load existing partition, dedup by public_id -------
         # STATUSLOG-5: keyed by the CANONICAL id, since the incoming ids are
@@ -10118,26 +10731,82 @@ class DynamoBackend:
                     "error": str(exc),
                 })
                 continue
+            want, err = _doc_client(t)
+            if err is not None:
+                failed.append({"task_key_or_line": _doc_task_label(t), "error": err})
+                continue
+            t = {**t, "_client": want}
             if t.get("public_id"):
                 deduped[t["public_id"]] = t
             else:
                 keyless_rows.append(t)
 
         task_writes = []
+        client_creates = []
         task_updates = []
+
+        def make_build(t, pubid, section, position, desired_tags, want, status):
+            """The update of an EXISTING task from doc row ``t``, rebuilt from
+            each (version-pinned) read by ``_import_put_updates``. STATUSLOG-5:
+            deliberately keeps a legacy item's own public_id spelling (its SK
+            and child rows are keyed on it). SPRINT-15: the sprint move rides
+            the write (``_import_move_existing``); ``read`` None = deleted
+            meanwhile, so the plan forgets the task."""
+            def _build(read):
+                if read is None:
+                    plan.forget(canonical_public_id(pubid))
+                    return None
+                key = self._import_sprint_key(plan, read, t, status)
+                if (self._doc_item_unchanged(read, t, section, position,
+                                             desired_tags, want)
+                        and key == read.get("sprint_key")):
+                    plan.forget(read["public_id"])
+                    return None
+                if (want is not _KEEP and not client_change_allowed
+                        and want != read.get(CL.CLIENT_ATTR)):
+                    plan.forget(read["public_id"])
+                    return _IMPORT_REFUSED
+                fields = {
+                    "key": t.get("key"), "epic_key": t.get("epic_key"),
+                    "title": t["title"], "description": t.get("description"),
+                    "status": t.get("status") or "todo",
+                    "priority": t.get("priority"),
+                    "component": t.get("component"),
+                    "proof_cmd": t.get("proof_cmd"),
+                    "status_note": t.get("status_note"), "section": section,
+                    "position": position, "tags": desired_tags,
+                    "updated_at": now,
+                }
+                if t.get("completed_at") is not None:
+                    fields["completed_at"] = _iso(t.get("completed_at"))
+                if want is not _KEEP:
+                    fields[CL.CLIENT_ATTR] = want
+                return self._import_move_existing(
+                    slug, pid, plan, read,
+                    self._import_updated_item(read, fields, now_dt), key, now_dt)
+            return _build
+
         for t in list(deduped.values()) + keyless_rows:
             pubid = t.get("public_id") or _uuid()
             section = t.get("section") or "backlog"
             position = t.get("position", 1000.0) if t.get("position") is not None else 1000.0
             desired_tags = list(dict.fromkeys(t.get("tags") or []))
+            want = t["_client"]
             existing = existing_tasks.get(pubid)
+            status = t.get("status") or "todo"
+            if (existing is None and want not in (_KEEP, None)
+                    and not client_change_allowed):
+                failed.append({"task_key_or_line": _doc_task_label(t),
+                               "error": CL.CLIENT_CHANGE_NEEDS_BILLING})
+                continue
+            build = make_build(t, pubid, section, position, desired_tags, want, status)
             if existing is None:
                 item = {
                     "PK": K.pk(slug), "SK": K.task_sk(pubid), "type": "task",
                     "project_slug": slug, "public_id": pubid, "key": t.get("key"),
                     "epic_key": t.get("epic_key"), "title": t["title"],
                     "description": t.get("description"),
-                    "status": t.get("status") or "todo",
+                    "status": status,
                     "priority": t.get("priority"), "component": t.get("component"),
                     "proof_cmd": t.get("proof_cmd"),
                     "status_note": t.get("status_note"), "section": section,
@@ -10146,59 +10815,236 @@ class DynamoBackend:
                     "created_at": _iso(t.get("created_at")) or now,
                     "updated_at": _iso(t.get("updated_at")) or now,
                     "completed_at": _iso(t.get("completed_at")),
+                    CL.CLIENT_ATTR: None if want is _KEEP else want,
                     CL.CHANGED_ATTR: now,  # PORTAL-2: client marker, set at create
-                    **self._clock_attrs(SC.opened(t.get("status") or "todo", now_dt)),
+                    **self._clock_attrs(SC.opened(status, now_dt)),
                 }
                 created_tasks += 1
-            elif self._doc_item_unchanged(existing, t, section, position, desired_tags):
+                key = self._import_sprint_key(plan, None, {**t, "public_id": pubid}, status)
+            elif (self._doc_item_unchanged(existing, t, section, position, desired_tags,
+                                           want)
+                  and self._import_sprint_key(plan, existing, t, status)
+                  == existing.get("sprint_key")):
                 unchanged_tasks += 1  # no write, no version bump
                 continue
             else:
-                # STATUSLOG-5: deliberately keeps a legacy item's own public_id
-                # spelling — its SK and its child rows (notes, commits, edges)
-                # are keyed on it; rewriting it would orphan them.
-                def _build(read, t=t, section=section, position=position,
-                           desired_tags=desired_tags):
-                    if self._doc_item_unchanged(read, t, section, position,
-                                                desired_tags):
-                        return None
-                    fields = {
-                        "key": t.get("key"), "epic_key": t.get("epic_key"),
-                        "title": t["title"], "description": t.get("description"),
-                        "status": t.get("status") or "todo",
-                        "priority": t.get("priority"),
-                        "component": t.get("component"),
-                        "proof_cmd": t.get("proof_cmd"),
-                        "status_note": t.get("status_note"), "section": section,
-                        "position": position, "tags": desired_tags,
-                        "updated_at": now,
-                    }
-                    if t.get("completed_at") is not None:
-                        fields["completed_at"] = _iso(t.get("completed_at"))
-                    return self._import_updated_item(read, fields, now_dt)
-                task_updates.append((existing, _build))
+                task_updates.append((existing, build, _doc_task_label(t)))
                 updated_tasks += 1
                 continue
             self._apply_task_gsi(item)
-            task_writes.append(item)
+            # SPRINT-15 + a0611675: the task, its sprint pointer and its epic
+            # marker, as one group.
+            group = self._import_join_new(slug, pid, plan, item, key, now_dt)
+            if item.get(CL.CLIENT_ATTR):
+                client_creates.append((group, _doc_task_label(t), build, key))
+            else:
+                task_writes.append(group)
 
         self._require_not_deleting(slug)  # f59957e9: before any write
         epic_writes = self._import_epic_updates(  # CLIENT-4
             slug, epic_writes, set(existing_epics),
             ("title", "description", "section", "position"))
-        self._import_put_new([*epic_writes, *task_writes])
-        moved = self._import_put_updates(task_updates)
-        updated_tasks -= moved
+        epic_targets = {}
+        if not plan.noop:
+            epic_writes, epic_targets = self._import_epic_sprints(
+                slug, pid, plan, epic_rows, epic_writes, now_dt)
+        # Order matters (security P2 on dcbb99b): new epics, THEN their client
+        # overrides, THEN the new tasks, so a new task is never visible, even
+        # briefly, to the client its epic had before this import (Postgres
+        # writes all of it in one transaction).
+        self._import_put_new(epic_writes, plan=plan)
+        for ekey, want in epic_clients.items():  # CLIENT-6: after the epic exists
+            if want == epic_read.get(ekey):
+                # Set and set back within the document: no change, so no write
+                # and no marker move (Postgres: no attribute history).
+                continue
+            if not self._import_epic_client(slug, ekey, want, meta["public_id"]):
+                failed.append({"task_key_or_line": f"epic {ekey}",
+                               "error": CL.CLIENT_NOT_FOUND})
+                failed_other += 1
+        self._import_put_new(task_writes, plan=plan)
+        for group, label, build, key in client_creates:
+            group = group if isinstance(group, list) else [group]
+            item = group[0]
+            # SPRINT-15 + a0611675: the pointer and the epic marker ride the
+            # create, and the target sprint's state check comes LAST (a lost one is the
+            # import's retry-safe 503, as for a chunk of new tasks).
+            extra = [{"Put": {"TableName": self.table_name,
+                              "Item": _serialize_for_txn(it)}} for it in group[1:]]
+            if key is not None and plan.sprint(key) is not None:
+                extra.append(self._import_sprint_check(K.pk(slug), pid, plan.sprint(key)))
+            created = None
+            for again in range(2):
+                try:
+                    # Conditional (reliability P2): never overwrite a task
+                    # created (and perhaps claimed) since the bulk read, e.g.
+                    # by an overlapping retry of this same import.
+                    created = self._import_task_txn(
+                        slug, item, ("attribute_not_exists(PK)", {}, {}),
+                        meta["public_id"], create=True, extra=extra)
+                    break
+                except Conflict:
+                    # It exists now: update it like any existing task,
+                    # version-pinned.
+                    read = self._get(item["PK"], item["SK"], consistent=True)
+                    if read is not None:
+                        created_tasks -= 1
+                        updated_tasks += 1
+                        task_updates.append((read, build, label))
+                        break
+                    if again:
+                        # Created and deleted meanwhile, twice: a retry-safe
+                        # 503 (nothing of this row written).
+                        raise BackendUnavailable(
+                            f"Import of task {item.get('public_id')!r} kept "
+                            "conflicting with concurrent writes; retry.") from None
+                    # Created and deleted meanwhile: create it once more, as
+                    # Postgres would have (reliability P3).
+            if created is False:
+                created_tasks -= 1
+                plan.forget(item["public_id"])
+                failed.append({"task_key_or_line": label,
+                               "error": CL.CLIENT_NOT_FOUND})
+        if epic_targets:
+            self._import_add_epic_sprints(slug, pid, plan, epic_targets, now_dt)
+        moved, refused = self._import_put_updates(
+            task_updates, slug=slug, project_public_id=meta["public_id"])
+        updated_tasks -= moved + len(refused)
         unchanged_tasks += moved
-        return {
+        failed.extend(refused)
+        return SPP.finish({
             "epics_created": created_epics, "epics_updated": updated_epics,
             "tasks_created": created_tasks, "tasks_updated": updated_tasks,
-            "tasks_unchanged": unchanged_tasks, "failed": failed,
-        }
+            "tasks_unchanged": unchanged_tasks, "failed": failed_head + failed,
+            "failed_other": failed_other,
+        }, prepared)
+
+    def _import_project_head(self, slug: str, meta: dict, head: dict, *,
+                             fields_allowed: bool, client_allowed: bool) -> list:
+        """CLIENT-6 / L9: the import's ``project`` header through
+        ``update_project`` (SET of the changed fields, ``public_id`` pinned, the
+        attachment checked when a client is named, one ``project`` change
+        entry). Judged on the strong META read; returns the header's ``failed``
+        rows. Same plan as Postgres (``CL.project_import_plan``)."""
+        if not any(k in head for k in (*CL.IMPORT_PROJECT_FIELDS, "client_id")):
+            return []
+        stored = {k: meta.get(k) for k in CL.IMPORT_PROJECT_FIELDS}
+        stored["default_branch"] = meta.get("default_branch", "main")
+        stored["client_id"] = meta.get(CL.CLIENT_ATTR)
+        patch, failed = CL.project_import_plan(
+            head, stored, fields_allowed=fields_allowed, client_allowed=client_allowed)
+        if patch.get("client_id") and not self.client_attached(slug, patch["client_id"]):
+            del patch["client_id"]
+            failed.append({"task_key_or_line": CL.IMPORT_PROJECT_ROW,
+                           "error": CL.CLIENT_NOT_FOUND})
+        if patch:
+            try:
+                self.update_project(slug, patch)
+            except InvalidInput as exc:  # detached meanwhile: the rest still applies
+                if "client_id" not in patch or exc.args[:1] != (CL.CLIENT_NOT_FOUND,):
+                    raise
+                patch.pop("client_id", None)
+                failed.append({"task_key_or_line": CL.IMPORT_PROJECT_ROW,
+                               "error": CL.CLIENT_NOT_FOUND})
+                if patch:
+                    self.update_project(slug, patch)
+        return failed
+
+    def _import_epic_client(self, slug: str, ekey: str, cid, project_public_id: str) -> bool:
+        """CLIENT-6: SET (or REMOVE, for None) an epic's override as its own
+        field-level write; a SET carries ``_override_checks``. False when the
+        attachment check failed (detached meanwhile). An epic deleted
+        meanwhile is skipped (True: nothing to report, as Postgres would 404 the
+        project instead). Bounded retry on a TransactionConflict."""
+        key = {"PK": _ser.serialize(K.pk(slug)), "SK": _ser.serialize(K.epic_sk(ekey))}
+        # PORTAL-2: the client marker moves in the same Update as the override
+        # (as an epic PATCH's _with_client_marker); the caller only sends an
+        # override that differs from the value it read.
+        names = {"#c": CL.CLIENT_ATTR, "#upd": "updated_at", "#m": CL.CHANGED_ATTR}
+        for attempt in range(_UNGUARDED_ATTEMPTS):
+            if attempt:
+                _txn_backoff(attempt)
+            vals = {":upd": _ser.serialize(_now_iso())}
+            if cid is None:
+                expr = "SET #upd = :upd, #m = :upd REMOVE #c"
+                checks = []
+            else:
+                expr = "SET #c = :c, #upd = :upd, #m = :upd"
+                vals[":c"] = _ser.serialize(cid)
+                checks = self._override_checks(slug, cid, project_public_id)
+            try:
+                self._transact_raw([{"Update": {
+                    "TableName": self.table_name, "Key": key,
+                    "UpdateExpression": expr,
+                    "ConditionExpression": "attribute_exists(PK)",
+                    "ExpressionAttributeNames": names,
+                    "ExpressionAttributeValues": vals}}, *checks])
+                return True
+            except Conflict as exc:
+                if checks and self._override_lost(exc, 1, 2):
+                    return False
+                codes = [(r or {}).get("Code") for r in
+                         getattr(exc, "cancellation_reasons", None) or []]
+                if codes and codes[0] == _CCF:
+                    return True  # the epic is gone
+                if codes and _TXN_CONFLICT not in codes:
+                    raise BackendUnavailable(
+                        f"Import of epic {ekey!r} client was rejected: {codes}") from exc
+        raise BackendUnavailable(
+            f"Import of epic {ekey!r} client did not commit after "
+            f"{_UNGUARDED_ATTEMPTS} attempts (concurrent updates); retry.")
+
+    def _import_task_txn(self, slug: str, item: dict, cond, project_public_id: str,
+                         *, create: bool = False, extra=()):
+        """CLIENT-6: write ONE import task item that names a client it did not
+        already name, in a TransactWriteItems with ``_override_checks``.
+        ``cond`` is ``(expr, names, values)`` for the Put: an update's version
+        pin, or ``attribute_not_exists(PK)`` for a ``create``. Returns True when
+        written, False when an override check failed (detached meanwhile), and
+        raises ``Conflict`` when the Put's own condition failed (the task exists
+        now / moved on: the caller re-reads), or, for an update, on a
+        TransactionConflict. A create retries a TransactionConflict here.
+
+        ``extra`` (SPRINT-15 / a0611675, creates): the new task's sprint pointer,
+        its epic marker and the target sprint's state check, AFTER the override
+        checks (so their indexes are unchanged). A lost sprint check is the
+        import's documented retry-safe 503, as for a chunk of new tasks."""
+        put = {"TableName": self.table_name,
+               "Item": _serialize_for_txn(item)}
+        if cond is not None:
+            expr, names, values = cond
+            put["ConditionExpression"] = expr
+            if names:
+                put["ExpressionAttributeNames"] = names
+            if values:
+                put["ExpressionAttributeValues"] = {
+                    k: _ser.serialize(v) for k, v in _ddbify(values).items()}
+        for attempt in range(_UNGUARDED_ATTEMPTS):
+            if attempt:
+                _txn_backoff(attempt)
+            try:
+                self._transact_raw([{"Put": put}, *self._override_checks(
+                    slug, item[CL.CLIENT_ATTR], project_public_id), *extra])
+                return True
+            except Conflict as exc:
+                if self._override_lost(exc, 1, 2):
+                    return False
+                codes = [(r or {}).get("Code") for r in
+                         getattr(exc, "cancellation_reasons", None) or []]
+                if cond is not None and (not codes or codes[0] == _CCF
+                                         or (_TXN_CONFLICT in codes and not create)):
+                    raise  # the caller re-reads and rebuilds
+                if codes and _TXN_CONFLICT not in codes:
+                    raise BackendUnavailable(
+                        f"Import of task {item.get('public_id')!r} was rejected: "
+                        f"{codes}") from exc
+        raise BackendUnavailable(
+            f"Import of task {item.get('public_id')!r} did not commit after "
+            f"{_UNGUARDED_ATTEMPTS} attempts (concurrent updates); retry.")
 
     @staticmethod
     def _doc_item_unchanged(existing: dict, t: dict, section: str, position,
-                            desired_tags: list) -> bool:
+                            desired_tags: list, want=_KEEP) -> bool:
         """True when every import-controlled field of the stored task already
         matches the JSON payload — mirrors the Postgres ``_doc_task_unchanged`` so
         a re-import is a genuine no-op on both backends. Timestamps/runtime state
@@ -10216,6 +11062,8 @@ class DynamoBackend:
             and existing.get("section", "backlog") == section
             and _pyify(existing.get("position", 1000.0)) == position
             and set(existing.get("tags") or []) == set(desired_tags)
+            # CLIENT-6: ``_KEEP`` (absent in the doc) is never a change.
+            and (want is _KEEP or existing.get(CL.CLIENT_ATTR) == want)
         )
 
     # ----- jira integration config (SLS-J3) ---------------------------- #
@@ -10680,9 +11528,14 @@ class _DynSweep:
             "ExpressionAttributeNames": names,
             "ExpressionAttributeValues": {k: _ser.serialize(_ddbify(v))
                                           for k, v in vals.items()}}}
+        fields = {k: v for k, v in changes.items() if k != "updated_at"}
+        if "closed_at" in fields:
+            fields["closed_at"] = _dt(fields["closed_at"])
+        after = dataclasses.replace(cur, **fields, updated_at=now)
         for attempt in range(be._SPRINT_ATTEMPTS):
             try:
-                be._transact_raw([upd, *extra])
+                # SPRINT-15: the transition's change-feed entry, LAST.
+                be._transact_raw([upd, *extra, be._plan_change_put(self.slug, "sprint", after)])
             except Conflict as exc:
                 codes = be._txn_codes(exc)
                 if _CCF in codes:
@@ -10693,10 +11546,7 @@ class _DynSweep:
                 if attempt + 1 < be._SPRINT_ATTEMPTS:
                     _txn_backoff(attempt)
                 continue
-            fields = {k: v for k, v in changes.items() if k != "updated_at"}
-            if "closed_at" in fields:
-                fields["closed_at"] = _dt(fields["closed_at"])
-            return dataclasses.replace(cur, **fields, updated_at=now)
+            return after
         raise BackendUnavailable("Sprint update did not commit (concurrent writes); retry.")
 
     def begin(self, cur, expected_version, target) -> SprintDTO:

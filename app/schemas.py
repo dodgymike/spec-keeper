@@ -2225,7 +2225,10 @@ class ImportFailureOut(Schema):
     """One task that could not be imported (validation error). The rest of the
     import still succeeds — this is reported, not fatal."""
     task_key_or_line = fields.Str(metadata={
-        "description": "The offending task's key (or its title/line when keyless)."})
+        "description": (
+            "The offending task's key (or its title/line when keyless). For a JSON "
+            "import (CLIENT-6), 'project' or 'epic <KEY>' when a project or epic "
+            "field could not be applied; the rest of that row is still imported.")})
     error = fields.Str(metadata={"description": "Why the task was skipped."})
 
 
@@ -2234,7 +2237,9 @@ class ImportResultOut(Schema):
     = created + updated + unchanged + failed. HTTP 200 when ``failed`` is empty,
     207 (Multi-Status) when some tasks were skipped but others imported."""
     message = fields.Str()
-    total = fields.Int(metadata={"description": "Tasks processed (created+updated+unchanged+failed)."})
+    total = fields.Int(metadata={"description": (
+        "Tasks processed (created+updated+unchanged+failed TASK rows). A JSON "
+        "import's 'project' / 'epic <KEY>' rows in failed are not counted.")})
     created = fields.Int()
     updated = fields.Int()
     unchanged = fields.Int(metadata={
@@ -2242,6 +2247,33 @@ class ImportResultOut(Schema):
     failed = fields.List(fields.Nested(ImportFailureOut))
     epics_created = fields.Int()
     epics_updated = fields.Int()
+    # SPRINT-15 (``app/storage/sprint_port.py``).
+    milestones_created = fields.Int(metadata={
+        "description": "SPRINT-15: milestones the project did not have, created in the "
+                       "document's state. An existing milestone is never changed."})
+    sprints_created = fields.Int(metadata={
+        "description": "SPRINT-15: sprints the project did not have, created in the "
+                       "document's state. An existing sprint is never changed."})
+    sprint_unknown_to_backlog = fields.Int(metadata={
+        "description": "SPRINT-15: task and epic assignments to a sprint this project "
+                       "does not have, placed in `backlog` instead."})
+    tasks_placed_in_backlog = fields.Int(metadata={
+        "description": "SPRINT-15: open tasks that would have ended without an open "
+                       "sprint, placed in `backlog` because the project's effective "
+                       "sprint policy is not `off`."})
+    project_settings_updated = fields.List(fields.Str(), metadata={
+        "description": "SPRINT-15: the project settings (`claim_prefers_active_sprint`, "
+                       "`sprint_policy`, `sprint_enforce_after`) this import changed."})
+    plan_failed = fields.List(fields.Nested(lambda: ImportPlanFailureOut()), metadata={
+        "description": "SPRINT-15: milestones and sprints that could not be imported "
+                       "(e.g. an active sprint while the project already has one); "
+                       "their assignments land in `backlog`. Makes the response 207."})
+
+
+class ImportPlanFailureOut(Schema):
+    """SPRINT-15: one milestone or sprint an import did not create."""
+    item = fields.Str(metadata={"description": "`milestone <key>` or `sprint <key>`."})
+    error = fields.Str()
 
 
 # --------------------------------------------------------------------------- #
@@ -2253,6 +2285,14 @@ class ImportResultOut(Schema):
 # deliberately EXCLUDED — they are per-deployment runtime state, not migration
 # content, and a fresh import starts each task unowned at ``version`` 1.
 # --------------------------------------------------------------------------- #
+#: CLIENT-6: the ``client_id`` of a project, epic or task in the export document.
+_EXPORT_CLIENT_ID_DOC = (
+    "The client OVERRIDE at this level (a client public_id), or null; never the "
+    "effective client. On import: absent leaves the stored override alone, null "
+    "clears it, an id must name a client attached to the destination project "
+    "(else that row is reported in failed). Setting or clearing needs billing.")
+
+
 class ExportProjectOut(Schema):
     """Project header of the export document (identity/config, not runtime)."""
     class Meta:
@@ -2262,6 +2302,68 @@ class ExportProjectOut(Schema):
     name = fields.Str()
     description = fields.Str(allow_none=True)
     default_branch = fields.Str()
+    # SPRINT-15: the stored settings. On import, a key that is present and
+    # differs from the project's is applied (`claim_prefers_active_sprint` needs
+    # project admin; the other two admin or manager, as on PATCH); absent keys
+    # change nothing.
+    claim_prefers_active_sprint = fields.Bool(truthy={True}, falsy={False}, metadata={
+        "description": "SPRINT-15: the project's `claim_prefers_active_sprint`."})
+    sprint_policy = fields.Str(allow_none=True, validate=lambda v: _sprint_policy_value(v),
+                               metadata={"description": (
+        "SPRINT-15: the project's STORED `sprint_policy` (null = the server default). "
+        "Import accepts the same values as PATCH.")})
+    sprint_enforce_after = fields.Date(allow_none=True)
+    client_id = fields.Str(allow_none=True, metadata={"description": _EXPORT_CLIENT_ID_DOC})
+
+
+#: SPRINT-15 (security P2-2): each imported milestone/sprint is its own write.
+_IMPORT_PLAN_MAX = 1000
+
+
+class ExportMilestoneOut(Schema):
+    """SPRINT-15: one milestone. Import creates it when the key is new."""
+    class Meta:
+        unknown = EXCLUDE
+
+    public_id = fields.Str(allow_none=True, metadata={
+        "description": "Informational: an import mints its own (milestones dedup on key)."})
+    key = fields.Str(required=True, validate=validate.Length(max=64))
+    title = fields.Str(validate=validate.Length(max=MAX_TITLE_LEN))
+    description = fields.Str(allow_none=True, validate=validate.Length(max=MAX_TEXT_LEN))
+    due_date = fields.Date(allow_none=True)
+    state = fields.Str(validate=validate.OneOf(_MS.STATES))
+
+
+class ExportSprintOut(Schema):
+    """SPRINT-15: one sprint, in any state. Import creates it when the key is
+    new; the backlog row is informational (the backlog is created on use)."""
+    class Meta:
+        unknown = EXCLUDE
+
+    public_id = fields.Str(allow_none=True, metadata={
+        "description": "Informational: an import mints its own (sprints dedup on key)."})
+    key = fields.Str(required=True, validate=validate.Length(max=64))
+    name = fields.Str(validate=validate.Length(max=_SP.NAME_MAX))
+    goal = fields.Str(allow_none=True, validate=validate.Length(max=_SP.GOAL_MAX))
+    start_date = fields.Date(allow_none=True)
+    end_date = fields.Date(allow_none=True)
+    state = fields.Str(validate=validate.OneOf(_SP.STATES))
+    kind = fields.Str(validate=validate.OneOf(_SP.KINDS))
+    milestone_key = fields.Str(allow_none=True)
+    carry_over_to = fields.Str(allow_none=True)
+    closed_at = fields.DateTime(allow_none=True)
+
+
+class ExportClientOut(Schema):
+    """A client attached to the exported project (CLIENT-6). Informational on
+    import: an import never creates or attaches a client, it only references
+    clients already attached to the destination project."""
+    class Meta:
+        unknown = EXCLUDE
+
+    public_id = fields.Str()
+    name = fields.Str()
+    currency = fields.Str()
 
 
 class ExportEpicOut(Schema):
@@ -2274,6 +2376,12 @@ class ExportEpicOut(Schema):
     description = fields.Str(allow_none=True)
     section = fields.Str()
     position = fields.Float()
+    sprints = fields.List(fields.Str(validate=validate.Length(max=64)),
+                          validate=validate.Length(max=_IMPORT_PLAN_MAX), metadata={
+        "description": "SPRINT-15: the epic's current sprint keys. Import ADDS these "
+                       "memberships (never removes one); an unknown key lands in "
+                       "`backlog`."})
+    client_id = fields.Str(allow_none=True, metadata={"description": _EXPORT_CLIENT_ID_DOC})
 
 
 class ExportTaskOut(Schema):
@@ -2304,6 +2412,14 @@ class ExportTaskOut(Schema):
     created_at = fields.DateTime(allow_none=True)
     updated_at = fields.DateTime(allow_none=True)
     completed_at = fields.DateTime(allow_none=True)
+    sprint = fields.Str(allow_none=True, validate=validate.Length(max=64), metadata={
+        "description": (
+            "SPRINT-15: the task's current sprint key, or null. On import: present = "
+            "the task ends in that sprint (null = in none), absent = it keeps its "
+            "sprint; a key the project does not have lands in `backlog`. While the "
+            "project's effective sprint policy is not `off`, an open task left "
+            "without an open sprint is placed in `backlog`.")})
+    client_id = fields.Str(allow_none=True, metadata={"description": _EXPORT_CLIENT_ID_DOC})
 
 
 class ExportDocOut(Schema):
@@ -2315,8 +2431,17 @@ class ExportDocOut(Schema):
 
     format = fields.Str(metadata={"description": "Format marker, e.g. 'spec-server-full/v1'."})
     project = fields.Nested(ExportProjectOut)
+    milestones = fields.List(fields.Nested(ExportMilestoneOut),
+                             validate=validate.Length(max=_IMPORT_PLAN_MAX), metadata={
+        "description": f"SPRINT-15: every milestone of the project (at most {_IMPORT_PLAN_MAX})."})
+    sprints = fields.List(fields.Nested(ExportSprintOut),
+                          validate=validate.Length(max=_IMPORT_PLAN_MAX), metadata={
+        "description": f"SPRINT-15: every sprint of the project, any state (at most "
+                       f"{_IMPORT_PLAN_MAX})."})
     epics = fields.List(fields.Nested(ExportEpicOut))
     tasks = fields.List(fields.Nested(ExportTaskOut))
+    clients = fields.List(fields.Nested(ExportClientOut), dump_only=True, metadata={
+        "description": "The clients attached to the project (CLIENT-6). Ignored on import."})
 
 
 # --------------------------------------------------------------------------- #
@@ -2415,7 +2540,9 @@ class ChangeOut(Schema):
     """One change-log entry. ``snapshot`` is the changed entity's current lean DTO
     for ``op=upsert`` and null for ``op=delete`` (a tombstone)."""
     seq = fields.Int()
-    entity_type = fields.Str()
+    entity_type = fields.Str(metadata={"description": (
+        "`task`, `epic`, `project`, and since SPRINT-15 `milestone` and `sprint` "
+        "(upserts only: neither is ever deleted). Ignore a type you do not know.")})
     entity_pubid = fields.Str()
     op = fields.Str(validate=validate.OneOf(CHANGE_OP_VALUES))
     version = fields.Int(allow_none=True)
@@ -3794,7 +3921,13 @@ class PortalBillingQuery(Schema):
 
 class PortalBillingTotalsOut(Schema):
     hours = fields.Float(dump_only=True, metadata={
-        "description": "Hours with two decimals: the sum of the task rows."})
+        "description": "Hours with two decimals: the sum of the task rows. Kept for "
+                       "compatibility; prefer hours_hundredths."})
+    hours_hundredths = fields.Int(dump_only=True, metadata={
+        "description": "The same hours as an exact integer number of hundredths of an hour "
+                       "(hours = hours_hundredths / 100); on a total or epic row, the integer "
+                       "sum of the task rows. Use this rather than re-summing or formatting "
+                       "the float."})
     fully_priced = fields.Bool(allow_none=True, dump_only=True, metadata={
         "description": "False when some of these hours have no rate your studio set, so "
                        "amount_minor covers only the rest; null unless amounts are enabled."})

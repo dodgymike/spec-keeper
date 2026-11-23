@@ -897,6 +897,9 @@ _FIELD_ALLOW_LIST = {
     "PortalBillingTotalsOut.hours", "PortalBillingTotalsOut.amount_minor",
     "PortalBillingEpicOut.hours", "PortalBillingEpicOut.amount_minor",
     "PortalBillingTaskOut.hours", "PortalBillingTaskOut.amount_minor",
+    # f85121a6: the same hours as an exact integer of hundredths (hours, not money).
+    "PortalBillingTotalsOut.hours_hundredths", "PortalBillingEpicOut.hours_hundredths",
+    "PortalBillingTaskOut.hours_hundredths",
     # PORTAL-3: the INPUT of the billing-guarded opt-in setter (money_route).
     "ClientPortalSettingsIn.show_hours", "ClientPortalSettingsIn.show_amounts",
 }

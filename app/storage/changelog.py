@@ -23,10 +23,14 @@ CHANGELOG_NAMESPACE = "changelog"
 
 # Vocabulary the ``changes.entity_type`` / ``op`` columns accept. The write path
 # emits ``task``/``epic`` (commits, relations and notes ride an upsert of their
-# parent task/epic — see the adapters) and, since BOARDS-PRE-5, ``project`` (one
-# upsert per project PATCH); the wider set is reserved for the delta endpoint
-# (UI-DELTA-5) and future first-class entries.
-ENTITY_TYPES = frozenset({"task", "epic", "note", "commit", "relation", "project"})
+# parent task/epic — see the adapters), since BOARDS-PRE-5 ``project`` (one
+# upsert per project PATCH) and, since SPRINT-15, ``milestone`` and ``sprint``
+# (one upsert per create, update and state change; neither is ever deleted, so
+# neither has a tombstone). The wider set is reserved for the delta endpoint
+# (UI-DELTA-5) and future first-class entries. Feed consumers ignore unknown
+# types, so the two new ones are additive.
+ENTITY_TYPES = frozenset({"task", "epic", "note", "commit", "relation", "project",
+                          "milestone", "sprint"})
 OPS = frozenset({"upsert", "delete"})
 
 
@@ -91,6 +95,47 @@ def epic_snapshot(dto) -> dict:
         "position": dto.position,
         "client_id": dto.client_id,  # CLIENT-4: the override only
         "sprints": list(getattr(dto, "sprints", None) or []),  # SPRINT-6
+    }
+
+
+def milestone_snapshot(dto) -> dict:
+    """Upsert snapshot of a milestone (SPRINT-15): exactly the ``MilestoneOut``
+    field set, so a delta client sees what ``GET /milestones/{key}`` returns."""
+    return {
+        "public_id": dto.public_id,
+        "key": dto.key,
+        "title": dto.title,
+        "description": dto.description,
+        "due_date": _date_iso(dto.due_date),
+        "state": dto.state,
+        "version": dto.version,
+        "created_at": _iso(dto.created_at),
+        "updated_at": _iso(dto.updated_at),
+        "created_by_sub": dto.created_by_sub,
+        "created_by_label": dto.created_by_label,
+    }
+
+
+def sprint_snapshot(dto) -> dict:
+    """Upsert snapshot of a sprint (SPRINT-15): exactly the ``SprintOut`` field
+    set (``milestone`` is the milestone key, as on ``GET /sprints/{key}``)."""
+    return {
+        "public_id": dto.public_id,
+        "key": dto.key,
+        "name": dto.name,
+        "goal": dto.goal,
+        "start_date": _date_iso(dto.start_date),
+        "end_date": _date_iso(dto.end_date),
+        "state": dto.state,
+        "kind": dto.kind,
+        "milestone": dto.milestone_key,
+        "carry_over_to": dto.carry_over_to,
+        "closed_at": _iso(dto.closed_at),
+        "version": dto.version,
+        "created_at": _iso(dto.created_at),
+        "updated_at": _iso(dto.updated_at),
+        "created_by_sub": dto.created_by_sub,
+        "created_by_label": dto.created_by_label,
     }
 
 
