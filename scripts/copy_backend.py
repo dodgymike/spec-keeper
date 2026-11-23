@@ -1723,9 +1723,15 @@ def _write_attachment_settings(dest: Backend, slug: str, client_id: str, want) -
     source's own audit entries are copied verbatim by ``copy_rates_and_audit``.
     Validated with the shared rule first. Fill-only and idempotent: ``False``
     when the dest already holds the same (normalised) settings, ``True`` after
-    writing them onto a still-hidden attachment; a dest that shares something
-    DIFFERENT raises (failed, never overwritten). The write is conditional on
-    the attachment still being hidden, so it cannot clobber a concurrent opt-in."""
+    writing them onto an attachment with NO settings stored (NULL / ``{}`` /
+    absent; on DynamoDB an absent attribute inheriting a hidden legacy client
+    value); any other dest value, including an explicit all-false opt-out,
+    raises (failed, never overwritten). The gate and both write conditions mean
+    the same "nothing stored", so the outcome is identical on both backends and
+    a concurrent setter write makes the condition fail rather than be
+    overwritten. Not pinned on the attachment's ``created_at``: a detach and
+    re-attach between the read and the write is filled on both backends alike
+    (Postgres matches the pair, not the row's history)."""
     from app.storage import client_billing as CBL
     from app.storage import clients as CL
 
@@ -1740,7 +1746,7 @@ def _write_attachment_settings(dest: Backend, slug: str, client_id: str, want) -
     snap = CBL.settings_snapshot
     if snap(have.portal_settings) == snap(clean):
         return False
-    if any(snap(have.portal_settings).values()):
+    if have.portal_settings is not None:   # something stored: fail closed
         raise RuntimeError(f"client {client_id} portal settings differ on the "
                            "destination; not overwritten")
     stored = CL.portal_settings_out(clean)
@@ -1764,16 +1770,16 @@ def _write_attachment_settings(dest: Backend, slug: str, client_id: str, want) -
             db.session.rollback()
             raise
     else:
-        from botocore.exceptions import ClientError
+        from botocore.exceptions import BotoCoreError, ClientError
         from boto3.dynamodb.types import TypeSerializer
         from app.storage import keys as K
 
         ser = TypeSerializer()
-        meta = dest.impl._get(K.pk(slug), K.project_sk(), consistent=True)
-        if meta is None:
-            raise RuntimeError("destination project missing; settings not written")
         cid = CL.parse_client_id(client_id)
         try:
+            meta = dest.impl._get(K.pk(slug), K.project_sk(), consistent=True)
+            if meta is None:
+                raise RuntimeError("destination project missing; settings not written")
             # ``portal_seq`` bumps as the setter's does, so a setter that read
             # before this write cannot land its stale ``before`` over it.
             dest.impl._client.update_item(
@@ -1792,11 +1798,14 @@ def _write_attachment_settings(dest: Backend, slug: str, client_id: str, want) -
             n = 1
         except ClientError as exc:
             if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
-                raise
+                # Never the AWS error text (it can carry ARNs): the adapter's sanitiser.
+                raise dest.impl._client_unavailable(exc) from None
             n = 0
+        except BotoCoreError as exc:
+            raise dest.impl._client_unavailable(exc) from None
     if not n:
-        raise RuntimeError(f"client {client_id} attachment changed on the destination "
-                           "while its portal settings were copied; re-run")
+        raise RuntimeError(f"client {client_id} attachment changed or was removed on the "
+                           "destination while its portal settings were copied; re-run")
     return True
 
 

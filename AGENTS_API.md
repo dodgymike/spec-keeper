@@ -461,8 +461,9 @@ again.
     full-fidelity JSON transport" below). `scripts/copy_backend.py` copies clients, attachments,
     client users and the overrides between backends, keeping each client's `public_id` (CLIENT-7,
     README → "Pluggable storage backend"). Portal settings travel with each attachment, per project
-    (task 18b3aaaf): a hidden destination attachment is filled in, and one that already shares
-    something different is reported as failed and left unchanged.
+    (task 18b3aaaf): a destination attachment with no settings stored is filled in; one that
+    already stores different settings, an explicit all-false opt-out included, is reported as failed
+    and left unchanged.
 - No client principals exist yet (ACCESS-5). `GET /projects/{slug}/clients` lists every client on
   the project and must never be opened to them.
 - **What a client principal can read (ACCESS-6).** A client-role caller (`spec-clients`) is confined to the work of
