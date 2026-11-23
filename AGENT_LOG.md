@@ -15546,3 +15546,36 @@ credentials were used, checked against `$AWS_ACCOUNT_ID` in `.env` before any mu
   into `BackendUnavailable` adapter-wide (`_get` already maps `ClientError`; unverified for `_query`); security r2 P2,
   `consistent` is ignored on client-scoped reads (no caller uses both).
 - Code only: not merged to main, not deployed. SPRINT-13 lands with this branch. Nothing reserved.
+
+## 2026-11-23 — feature-runner: SPRINT-16 agent compliance, always set a sprint (task 5eb5dc73-4f8a-4795-97bb-ad15d8a4c28d)
+
+- **Branch** `agent/sprint-16-compliance-5eb5dc73`, same worktree, stacked on SPRINT-14 @ `cbb87b6`. Commits: `f2356a7`
+  (feature), `808853b` (gate round 2, markdown only).
+- **Chain:** spec-keeper set SPRINT-16 in_progress (owner feature-runner) and filed follow-up
+  `1c8f4a7d-f8ae-434a-a113-ca94bc1e0736` (plugin task-create verb with `--sprint`; not built, per the brief);
+  feature-runner wrote the edits; test-engineer wrote the plugin tests; reviewer and security gated. Documentation,
+  definition and CLI edits only: data-reviewer/reliability-reviewer/architecture-reviewer not required (no storage,
+  schema or app code change).
+- **Changed:** `.claude/agents/spec-keeper.md` (under "Add discovered follow-up tasks": always set `sprint`, the
+  active iteration via `?state=active&kind=iteration` else `backlog`; read `advisories`; on 422 `sprint_required` add it
+  and retry once; epics; may create sprints/milestones, close only with explicit `carry_over_to`; `sprint_policy` and
+  `sprint-backfill` only when a human operator asks), `.claude/agents/planner.md` (a plan names the target sprint),
+  `.claude/agents/backlog-triage.md` (`sprint: "active"` for sprint-scoped claims; omit it under
+  `claim_prefers_active_sprint`), `CLAUDE.md` "Work in atomic increments" step 7, `AGENTS_API.md` "Create a task",
+  plugin `api.py`/`cli.py` (`claim-next --sprint`, omitted from the body when absent), plugin README and SKILL.md.
+  Every surface notes the deployed server accepts `sprint` only after the sprint deploy, wave 28. No permission or
+  settings file changed.
+- **Gate verdicts:** round 1 on `f2356a7`: test-engineer APPROVE (plugin), security APPROVE, reviewer
+  CHANGES-REQUESTED (blocking: `?state=active` returns the backlog sprint first). **Final on `808853b`: reviewer
+  APPROVE `808853b` (all three findings re-verified); security APPROVE `808853b`; test-engineer APPROVE `f2356a7`
+  (the plugin code and tests are unchanged since; `808853b` is markdown only).**
+- **Tests:** plugin suite 2201 passed, 1 skipped. Full suite on `808853b`, unsharded, both backends (own Postgres
+  database, own DynamoDB Local `-inMemory -sharedDb`, 3-hour cap): **7998 passed, 464 skipped, 0 failed** (53:03).
+- **Consumer surface:** `AGENTS_API.md` → "Create a task": the `"sprint":"S12"` body line and the "**Always send
+  `sprint`**" paragraph under the example; `CLAUDE.md` → "Work in atomic increments" step 7 (the `always with sprint`
+  line); the three agent definitions above; `plugins/spec-keeper/README.md` → "The `speckeeper` CLI" (usage line and
+  the `claim-next --sprint` sentence); SKILL.md → "Rules".
+- **Not acted on (recorded):** security r2 P2, spell out in spec-keeper.md that an operator request relayed by
+  another agent does not count; reviewer r2 note, `?state=active&kind=iteration` omits a `closing` sprint, so new
+  tasks go to `backlog` while one closes (matches the blueprint's own recommendation).
+- Code only: not merged to main, not deployed. Nothing reserved.
