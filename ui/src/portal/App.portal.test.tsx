@@ -102,3 +102,11 @@ describe("signed out", () => {
     expect(html).not.toContain('class="portal"');
   });
 });
+
+describe("PORTAL-5 billing route", () => {
+  it("is a portal route (loading, not the not-found page)", () => {
+    const html = render("/portal/projects/acme/billing");
+    expect(html).toContain('class="portal"');
+    expect(html).not.toContain("We can&#x27;t find that page");
+  });
+});
