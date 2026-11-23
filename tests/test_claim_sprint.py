@@ -46,6 +46,11 @@ def _claim(client, agent="a1", **body):
     return client.post(CLAIM, json={"agent": agent, **body})
 
 
+def _state(app, key):
+    st = _call(app, "get_sprint", SLUG, key).state
+    return getattr(st, "value", st)
+
+
 def _key(r):
     assert r.status_code == 200, (r.status_code, r.get_json())
     return r.get_json()["key"]
@@ -162,8 +167,8 @@ def test_explicit_sprint_beats_preference(app, client, board):
 
 
 def test_preference_respects_other_filters(app, client, board):
-    """The fallback keeps ``priority_max``/``component``: it drops only the
-    sprint."""
+    """The fallback keeps ``priority_max``: it drops only the sprint (the 204
+    proves it; ``component``/``epic`` are covered below)."""
     client.patch(API, json={"claim_prefers_active_sprint": True})
     _task(client, "HI", priority="P0", position=9)
     _call(app, "start_sprint", SLUG, "S2")
@@ -234,21 +239,137 @@ def test_concurrent_preferred_claims_never_collide(app, client, project):
     assert client.get(f"{TASKS}?status=todo").get_json() == []
 
 
-def test_dynamo_condition_rejects_a_candidate_outside_the_sprint(app, client, board):
-    """DynamoDB: a candidate the (stale) index still lists is NOT claimed once
-    the strong read shows it outside the wanted sprint, because the sprint is a
-    conjunct of the claim's ConditionExpression, not only a FilterExpression.
-    Driven through ``_try_claim_partition`` with NO filter, i.e. exactly what a
-    stale GSI1 read would hand it."""
+def test_dynamo_claim_condition_carries_the_sprint(app, client, board):
+    """DynamoDB: the sprint is a conjunct of the PRODUCTION claim condition,
+    not only a FilterExpression. A PRIVATE backend instance (never the shared
+    one) whose index reads ignore the FilterExpression -- what a stale GSI1
+    read hands the claim -- still claims only a task of the wanted sprint."""
     if app._backend != "dynamodb":
         pytest.skip("DynamoDB ConditionExpression conjunct")
-    exp = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()
+    from app.storage.dynamo import DynamoBackend
+    private = DynamoBackend(table=app.storage.table_name)
+    real_query = private._query
+
+    def stale_index(**kw):
+        kw.pop("FilterExpression", None)      # every todo task is a candidate
+        return real_query(**kw)
+
+    private._query = stale_index
+    exp = datetime.now(timezone.utc) + timedelta(minutes=5)
     with app.app_context():
-        won = app.storage._try_claim_partition(
-            SLUG, status="todo", agent="a1", exp_iso=exp, extra_filter=None,
-            condition="(attribute_not_exists(#owner) OR #owner = :agent) "
-                      "AND #status = :cur AND #sprk = :sprk",
-            values={":cur": "todo", ":sprk": "nope"}, forward=True,
-            extra_names={"#sprk": "sprint_key"})
-    assert won is None
-    assert client.get(f"{TASKS}?status=in_progress").get_json() == []
+        # The pre-check on the strong re-read must not be the only guard
+        # either: switch it off on the private instance.
+        private._sprint_matches = lambda item, want: True
+        won = private._claim_candidate(SLUG, "a1", exp, epic=None, component=None,
+                                       priority_max=None, sprint_want=("key", "S2"))
+    assert won is not None and won[0]["key"] == "S2A"
+    in_prog = {t["key"] for t in client.get(f"{TASKS}?status=in_progress").get_json()}
+    assert in_prog == {"S2A"}
+    with app.app_context():
+        assert private._claim_candidate(SLUG, "a1", exp, epic=None, component=None,
+                                        priority_max=None,
+                                        sprint_want=("key", "S2")) is None
+        won = private._claim_candidate(SLUG, "a2", exp, epic=None, component=None,
+                                       priority_max=None, sprint_want=("none", None))
+    assert won is not None and won[0]["key"] == "U0"
+
+
+def test_active_includes_a_closing_sprint_and_a_closed_key_is_204(app, client, board):
+    """``active`` (and the preference) cover the active OR CLOSING sprint, as
+    the list filter does; once closed, its key is still known (204, not 404)."""
+    _task(client, "S1B", "S1", position=5)
+    _call(app, "start_sprint", SLUG, "S1")
+    # Stop the close after its first step: the sprint is ``closing``, S1A/S1B
+    # still in it.
+    _call(app, "close_sprint", SLUG, "S1", carry_over_to="S2", max_chunks=0)
+    assert _state(app, "S1") == "closing"
+    assert _key(_claim(client, sprint="active")) == "S1A"
+    client.patch(API, json={"claim_prefers_active_sprint": True})
+    assert _key(_claim(client)) == "S1B"
+    assert _key(_claim(client)) == "U0"                          # then unfiltered
+    _call(app, "close_sprint", SLUG, "S1", carry_over_to="S2")
+    assert _state(app, "S1") == "closed"
+    assert _claim(client, sprint="S1").status_code == 204
+    assert _claim(client, sprint="active").status_code == 204
+
+
+@pytest.mark.parametrize("flt", ["component", "epic"])
+def test_preference_fallback_keeps_component_and_epic(app, client, project, flt):
+    """The fallback drops only the sprint: an active-sprint task outside the
+    component/epic is never handed out, and neither is an unscheduled one."""
+    _plan(app, "S1")
+    client.post(f"{API}/epics", json={"key": "E1", "title": "E1"})
+    _call(app, "start_sprint", SLUG, "S1")
+    client.patch(API, json={"claim_prefers_active_sprint": True})
+    _task(client, "IN-OTHER", "S1", position=0)                  # sprint, wrong group
+    _task(client, "OUT-OTHER", position=1)                       # no sprint, wrong group
+    match = {"component": "BE"} if flt == "component" else {"epic_key": "E1"}
+    _task(client, "OUT-MATCH", position=2, **match)              # no sprint, right group
+    body = {"component": "BE"} if flt == "component" else {"epic": "E1"}
+    assert _key(_claim(client, **body)) == "OUT-MATCH"           # via the fallback
+    assert _claim(client, **body).status_code == 204
+
+
+def test_concurrent_same_key_preferred_claims_claim_once(app, client, project):
+    """N racers sharing one Idempotency-Key with the preference on and ONE
+    active-sprint task (so losers fall through to the unfiltered pass): one
+    task claimed, every 200 carries it."""
+    _plan(app, "S1")
+    _call(app, "start_sprint", SLUG, "S1")
+    client.patch(API, json={"claim_prefers_active_sprint": True})
+    _task(client, "A-0", "S1", position=0)
+    for i in range(4):
+        _task(client, f"O-{i}", position=i)
+    got, lock = [], threading.Lock()
+
+    def worker(idx):
+        r = app.test_client().post(CLAIM, json={"agent": "a1"},
+                                   headers={"Idempotency-Key": "same-key-1"})
+        with lock:
+            got.append((r.status_code, (r.get_json() or {}).get("key")))
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    keys = {k for st, k in got if st == 200}
+    assert len(keys) == 1, got
+    # 503 is retry-safe. 204: a same-key loser that found every task locked
+    # by its racers before the winner committed (Postgres answers 204 there;
+    # that pre-dates SPRINT-11 and is filed as a follow-up). What must hold:
+    # ONE task claimed, and every 200 is it.
+    assert all(st in (200, 204, 503) for st, _ in got), got
+    assert len(client.get(f"{TASKS}?status=in_progress").get_json()) == 1
+
+
+def test_claims_racing_sprint_moves_never_double_claim(app, client, project):
+    """Preferred claimers race PATCHes moving the active sprint's tasks out:
+    every claimed task is claimed exactly once, and in_progress == claimed."""
+    _plan(app, "S1", "S2")
+    _call(app, "start_sprint", SLUG, "S1")
+    client.patch(API, json={"claim_prefers_active_sprint": True})
+    n = 6
+    for i in range(n):
+        _task(client, f"A-{i}", "S1", position=i)
+        _task(client, f"O-{i}", position=i)
+    claimed, lock = [], threading.Lock()
+
+    def claimer(idx):
+        r = app.test_client().post(CLAIM, json={"agent": f"c{idx}"})
+        if r.status_code == 200:
+            with lock:
+                claimed.append(r.get_json()["key"])
+
+    def mover(idx):
+        app.test_client().patch(f"{TASKS}/A-{idx}", json={"sprint": "S2"})
+
+    threads = ([threading.Thread(target=claimer, args=(i,)) for i in range(2 * n + 2)]
+               + [threading.Thread(target=mover, args=(i,)) for i in range(n)])
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(claimed) == len(set(claimed)) == 2 * n
+    in_prog = {t["key"] for t in client.get(f"{TASKS}?status=in_progress").get_json()}
+    assert in_prog == set(claimed)

@@ -5600,28 +5600,26 @@ class DynamoBackend:
     _ANY_SPRINT = ("any", None)
 
     def _claim_sprint_attempts(self, slug: str, meta: dict, sprint) -> list[tuple]:
-        """SPRINT-11: the ``sprint_want`` values ``_claim_candidate`` tries, in
-        order: ``("any", None)``, ``("none", None)`` or ``("key", <key>)``.
+        """SPRINT-11: ``SM.claim_attempts`` (the shared decision table) as the
+        ``sprint_want`` values ``_claim_candidate`` tries: ``("any", None)``,
+        ``("none", None)`` or ``("key", <key>)``. The active sprint is ONE
+        strong GetItem of the ``SPACTIVE`` guard, only when needed.
 
-        Same contract as the Postgres twin: an explicit ``sprint`` is one
-        filtered attempt (404 for an unknown key; ``active`` with no active
-        sprint is NO attempt, i.e. 204); without one, a project with
-        ``claim_prefers_active_sprint`` tries its active sprint (ONE strong
-        GetItem of the ``SPACTIVE`` guard) and then the unfiltered claim."""
+        The preference is read from META as ``claim_next`` read it (eventually
+        consistent): a claim within about a second of a PATCH of the setting
+        can still see the old value (``AGENTS_API.md``)."""
         pid = meta.get("public_id")
-        if sprint is not None:
-            mode = SM.parse_filter(sprint)
-            if mode == SM.FILTER_NONE:
-                return [("none", None)]
-            if mode == SM.FILTER_ACTIVE:
-                key = self._active_sprint_key(slug, pid)
-                return [("key", key)] if key else []
-            return [("key", self._sprint_item(slug, pid, mode)["key"])]
-        if meta.get("claim_prefers_active_sprint"):
-            key = self._active_sprint_key(slug, pid)
-            if key:
-                return [("key", key), self._ANY_SPRINT]
-        return [self._ANY_SPRINT]
+        out = []
+        for step in SM.claim_attempts(
+                sprint, bool(meta.get("claim_prefers_active_sprint")),
+                lambda: self._active_sprint_key(slug, pid)):
+            if step == SM.CLAIM_ANY:
+                out.append(self._ANY_SPRINT)
+            elif step == SM.CLAIM_NONE:
+                out.append(("none", None))
+            else:  # ("key", ref): 404 for an unknown sprint, before any write
+                out.append(("key", self._sprint_item(slug, pid, step[1])["key"]))
+        return out
 
     def _claim_candidate(self, slug, agent, expires, *, epic, component,
                          priority_max, idem=None, project_pubid=None,
@@ -5674,6 +5672,7 @@ class DynamoBackend:
             values={":cur": "todo", **sprint_values},
             forward=True, idem=idem, transient=transient,
             project_pubid=project_pubid, extra_names=sprint_names,
+            sprint_want=sprint_want,
         )
         if won is not None:
             return won
@@ -5696,6 +5695,7 @@ class DynamoBackend:
             values={":cur": "in_progress", ":now": now_iso, **sprint_values},
             forward=True, idem=idem, transient=transient,
             project_pubid=project_pubid, extra_names=sprint_names,
+            sprint_want=sprint_want,
         )
         if won is None and transient:
             # Reliability P2: at least one candidate was left unresolved by
@@ -5708,10 +5708,24 @@ class DynamoBackend:
                 f"claim-next cancelled for a transient reason ({transient[-1]!r})")
         return won
 
+    @staticmethod
+    def _sprint_matches(item: dict, sprint_want) -> bool:
+        """SPRINT-11: ``item`` (a strong read) satisfies ``sprint_want``. ``none``
+        means NO ``sprint_key`` attribute: every writer removes it rather than
+        storing an empty value (``_sprint_move_plan``), so absence is the only
+        "no sprint" form (the list read's falsy test agrees on every stored
+        item)."""
+        mode, key = sprint_want
+        if mode == "key":
+            return item.get("sprint_key") == key
+        if mode == "none":
+            return "sprint_key" not in item
+        return True
+
     def _try_claim_partition(self, slug, *, status, agent, exp_iso, extra_filter,
                              condition, values, forward, idem=None,
                              transient=None, project_pubid=None,
-                             extra_names=None):
+                             extra_names=None, sprint_want=_ANY_SPRINT):
         """Claim the first winnable candidate of one GSI1 status partition.
 
         Returns ``(won_base, dto)`` or ``None``; raises ``_IdemReplay`` when
@@ -5782,6 +5796,11 @@ class DynamoBackend:
                         break  # deleted since the GSI read
                     commits = notes = None
                 cur_v = int(_pyify(fresh["version"]))
+                if not self._sprint_matches(fresh, sprint_want):
+                    # SPRINT-11: left the wanted sprint since the index read. The
+                    # ConditionExpression conjunct stays the authority; this
+                    # only spares a doomed transaction (and a change seq).
+                    break
                 if fresh.get("status") != values[":cur"] or cur_v == failed_at_version:
                     # Left this partition, or its condition already failed at
                     # this very version: genuinely not winnable -> next candidate.

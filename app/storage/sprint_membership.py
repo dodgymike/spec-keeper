@@ -117,6 +117,44 @@ def parse_filter(value) -> str:
     return require_ref(value)
 
 
+#: SPRINT-11: the steps of ``claim_attempts``. ``("key", ref)`` = only tasks in
+#: that sprint (``ref`` as given, or the active sprint's key); ``("none",)`` =
+#: only tasks in no sprint; ``("any",)`` = no sprint filter.
+CLAIM_ANY = ("any",)
+CLAIM_NONE = ("none",)
+
+
+def claim_attempts(sprint, prefers_active: bool, active_key) -> list[tuple]:
+    """SPRINT-11 (``SPRINTS_DEEPDIVE.md`` §5.5, H-S9): the ordered sprint
+    filters one ``claim-next`` tries, the SAME decision table on both backends
+    (each adapter maps a step to its own filter and runs one ordinary atomic
+    claim per step, stopping at the first win).
+
+    * an explicit ``sprint``: one filtered step (``none``; ``active`` = the
+      active sprint, NO step when there is none, i.e. 204; else the key, which
+      the adapter resolves and 404s); no fallback;
+    * none sent and ``prefers_active``: the active sprint, then ``any``;
+    * otherwise one ``any`` step (today's claim).
+
+    ``active_key`` is a zero-argument callable returning the active (or
+    closing) iteration's key or ``None``; it is called at most once, and never
+    on the default path.
+    """
+    if sprint is not None:
+        mode = parse_filter(sprint)
+        if mode == FILTER_NONE:
+            return [CLAIM_NONE]
+        if mode == FILTER_ACTIVE:
+            key = active_key()
+            return [("key", key)] if key else []
+        return [("key", mode)]
+    if prefers_active:
+        key = active_key()
+        if key:
+            return [("key", key), CLAIM_ANY]
+    return [CLAIM_ANY]
+
+
 def left_reason_for(to_key) -> str:
     return MOVED if to_key is not None else REMOVED
 

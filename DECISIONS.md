@@ -5823,3 +5823,24 @@ Decided by: feature-runner (SPRINT lane), confirmed sound by the reviewer gate; 
   - The unmarked-agent 403 has its own message telling the agent to re-authenticate (reliability F4); block/reject
     strips the agent marker too (F6).
 
+
+## 2026-11-23 — SPRINT-11: claim-next `sprint` filter and `claim_prefers_active_sprint` (task f272cf13-1291-407d-8ab1-0ccdd52aec07)
+
+Decided by: feature-runner (SPRINT lane), gates in AGENT_LOG.md. Implements SPRINTS_DEEPDIVE §5.5 under H-S9 = A.
+
+- **Vocabulary = `GET /tasks?sprint=`** (key/public_id/`backlog`, `active`, `none`), one validator; `active` with no
+  active sprint is 204 (a filter matching nothing), an unknown key 404 (like `epic`). reviewer and architecture-reviewer
+  agreed `none` is consistency, not scope creep.
+- **One decision table** (`app/storage/sprint_membership.claim_attempts`, architecture-reviewer P2-1): both adapters map
+  its steps to their own filter and loop inside their own idempotency/transaction scope (never in the blueprint).
+- **The sprint is a DynamoDB ConditionExpression conjunct, not only a FilterExpression**, so a stale GSI1 candidate
+  loses; the strong re-read also skips a moved candidate cheaply.
+- **No per-call opt-out of the preference** (architecture-reviewer P3-3). Adding an `any` keyword would shadow a sprint
+  keyed `any` in the shared vocabulary (keywords win over keys). A caller narrows with an explicit `sprint`; a project
+  admin turns the preference off.
+- **A transient failure in the active-sprint pass is a 503, never a silent fallback** (reliability-reviewer): falling
+  back would hand out a non-sprint task while sprint tasks may still be claimable.
+- **Deferred:** the setting is not carried by export/import or `copy_backend` (SPRINT-15 must name it; data-reviewer
+  P2-A); DynamoDB preference miss reads the todo partition twice (performance-reviewer P2-1, ~2x RCU on a miss, opt-in);
+  Postgres answers 204 to a same-`Idempotency-Key` racer that found every task locked before the winner committed,
+  where DynamoDB replays (pre-existing, found by the SPRINT-11 race test).

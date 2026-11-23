@@ -860,8 +860,11 @@ class SprintPastMembersQuery(SprintHistoryQuery):
 
 
 def _sprint_filter(value):
-    if value not in ("none", "active"):
-        _sprint_ref(value)
+    if value in ("none", "active"):
+        return
+    if value is not None and not (_MS.key_ok(value) or _MS.public_id_ok(value)):
+        raise ValidationError("Must be a sprint key or public_id, 'backlog', "
+                              "'active' or 'none'.")
 
 
 class EpicListQuery(Schema):
