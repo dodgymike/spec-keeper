@@ -13453,3 +13453,25 @@ id and exception type only, never an amount.
   never read (reliability P3); copy_backend's `_write_each`, task-skip and project-abort messages still print
   `str(exc)` (security P2, pre-existing).
 - Not merged, not deployed. No reservation taken (no migration).
+
+## 2026-11-23 — 7fda45b6 re-applied as 68e5632 on agent/client-data-v2; full suites (feature-runner)
+
+- **Supersedes the provenance in the 2026-11-22 "decisions lane: 7fda45b6" entry above**: that entry says the change
+  was built on `0951094` and would merge with main once `0951094` landed. `0951094` was refused; the id-map patch
+  (`/mnt/sdb4/claude-tmp/dl-lane/7fda45b6-id-map.patch`) is now commit **`68e5632`** on `agent/client-data-v2`, over
+  `943986e` (the re-applied CLIENT stack, entry above). `scripts/copy_backend.py` is unchanged `0951094` -> `943986e`,
+  and the committed code is byte-identical to the gated lane.
+- **Re-verify gates on `68e5632`:** reviewer **APPROVE @68e5632** (commit = patch; storage calls the map uses unchanged
+  on both adapters; P3 log blank line / stale provenance, addressed by this entry). data-reviewer **APPROVE @68e5632**
+  (82 passed / 2 skipped on its own PG/DDB; P3-1 DynamoDB `get_project` ignores the deleting marker so `_map_project`
+  can map a mid-delete dest project, caught via `incomplete_projects`; P3-2 sprints/milestones not copied, pre-existing).
+  security and reliability-reviewer approved the original lane's final edit (entry above) and the code is unchanged.
+- **Full suite, both backends** (`TEST_BACKENDS=postgres,dynamodb`, own Postgres :55851, own DynamoDB Local
+  `-inMemory -sharedDb` :8851/:8852, `spec-keeper-test-git:latest`):
+  - at `20b0e6e`: **6875 passed, 385 skipped, 0 failed** (57:18);
+  - at `68e5632`: **6911 passed, 385 skipped, 0 failed** (53:54).
+  - `-k copy_backend` at `68e5632`: 100 passed, 2 skipped. One alembic head: `p12sprints`.
+- **Gate-to-sha summary for the integrator:** `20b0e6e` (covers f0d6ba5, 1e42433, 20b0e6e): data-reviewer, reliability-
+  reviewer, reviewer, security all APPROVE, no CHANGES-REQUESTED. `68e5632`: reviewer, data-reviewer APPROVE.
+  `943986e` and this commit are AGENT_LOG-only (no gate needed: no code).
+- Not merged, not deployed.
