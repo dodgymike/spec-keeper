@@ -139,9 +139,13 @@ same HA-7 guards) plus, for preview/redeem, the single-use-token semantics descr
   audit entries keep their `public_id`, `at` and `created_at`. A rate and its own audit entries are
   written in one transaction. A project, epic or task rate is re-pointed at that entity's new id on
   the destination (the copy mints new ones). Audit snapshots are kept as recorded, so they still name
-  the source's ids. Rate amounts never appear in the report: a failed rate is named by id and
-  exception type only. Time entries are not copied yet, so a time entry's audit entry arrives
-  without its entry.
+  the source's ids. To translate them, pass `--id-map PATH` (7fda45b6). The copy then writes a JSON
+  file mapping every source project, epic, task and rate id it read to its destination counterpart's
+  id, or `null` where it has none. `"complete": true` marks the final map of a run that exited 0.
+  The file contains ids only, never an amount, currency or name. An existing file is refused unless
+  you pass `--id-map-overwrite`. See `scripts/README-copy-backend.md`. Rate amounts never appear in
+  the report: a failed rate is named by id and exception type only. Time entries are not copied
+  yet, so a time entry's audit entry arrives without its entry.
 - **Append-only event log + decision records** — replace `AGENT_LOG.md` / `DECISIONS.md`; events are
   auto-emitted on claim/complete/reserve/note/chain-run.
 - **Chain-run tracking** — record a task's pass through the mandated agent chain; a skipped step

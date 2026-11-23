@@ -13414,3 +13414,42 @@ id and exception type only, never an amount.
   client overrides), `README.md` (Pluggable storage backend → copy_backend bullets), `app/storage/base.py` protocol
   comments. The port adds no route, field, flag or status code.
 - Not merged, not deployed.
+## 2026-11-22 — decisions lane: 7fda45b6 copy_backend keeps audit as recorded + writes an id map (feature-runner)
+
+- **Human decision 2026-11-21** (noted on the task): the copy tool keeps audit history exactly as recorded, and
+  additionally writes a source-to-destination id map (projects, epics, tasks, rates) as a JSON file at a path given by a
+  flag; it contains every id and never money.
+- **Branch** `agent/7fda45b6-copy-id-map`, worktree `/mnt/sdb4/claude-tmp/worktrees/dl-7fda45b6`, built on `0951094`
+  (the CLIENT data stack) and merged with `main` once `0951094` landed (merge, not rebase). One commit.
+- **Change** (`scripts/copy_backend.py` only, plus tests and docs). `--id-map PATH` (and `--id-map-overwrite`).
+  `Copier(map_ids=...)`: with the flag off (and on every dry run) no map work runs at all, so a plain run's exit code
+  cannot change (reviewer P2). Values: non-null = the id of the entity's counterpart on the destination (a rate maps to
+  itself, it keeps its `public_id`), even when the entity is reported failed; null = no counterpart. Keys: every source
+  id the run read (a task deleted mid-run is null). Task ids recorded as they land; a project that aborts is listed in
+  `incomplete_projects` and its source epics/tasks/rates filled best-effort (Postgres session rolled back first; no
+  reads on Ctrl-C). The map is rewritten after each project and in `finally` (`"complete": false`) and finally with
+  `"complete": true` only on exit 0. A map lookup failure never aborts a copy: null + an `id_map` report row (exit 1).
+  An existing PATH is refused unless `--id-map-overwrite` (a keyless task's dest id is only in its run's map). Every key
+  and value is checked to be a canonical UUID before writing; atomic write (mkstemp, fsync, rename, dir fsync), 0600;
+  errors name path, exception type and errno name only.
+- **Gates** (concurrent, three rounds): security APPROVE (P2 canonical-UUID check, applied) -> APPROVE -> APPROVE on the
+  final edit. reviewer CHANGES-REQUESTED (abort gap, no main() test, null wording) -> CHANGES-REQUESTED (P2 bookkeeping
+  without the flag, failed-client test, wrapping) -> APPROVE on the final edit. data-reviewer CHANGES-REQUESTED (dropped
+  task missing, inconsistent null rule) -> APPROVE (P2s: failed-client lookup counted + tested, null wording, PG
+  rollback; all applied) -> APPROVE on the final edit. reliability-reviewer CHANGES-REQUESTED (lookup can abort a
+  project; map lost on crash / overwritten) -> APPROVE (P3s applied) -> APPROVE on the final edit. ui-reviewer not
+  needed: no UI change.
+- **Tests**: `tests/test_copy_backend_id_map.py` (36, both backends; own Postgres 127.0.0.1:55471 + DynamoDB Local
+  `-inMemory -sharedDb` 127.0.0.1:8473); copy tests 94 passed / 2 skipped. Mutation: dropping the `finally` write fails
+  both KeyboardInterrupt cases. Full suite: recorded in the task's completion.
+- **Consumer surface.** `README.md` → existing bullet "**Pluggable storage backend**", after "Audit snapshots are kept
+  as recorded, so they still name the source's ids.": "To translate them, pass `--id-map PATH` (7fda45b6). ...".
+  `scripts/README-copy-backend.md` → existing "## Usage": synopsis gains `[--id-map PATH [--id-map-overwrite]]`, and a
+  paragraph "`--id-map PATH` (7fda45b6) writes a JSON map ..." with the shape and rules. `copy_backend.py` module
+  docstring (Rates and the audit log) and `--help` epilog. `DECISIONS.md` entry "7fda45b6 — copy keeps audit as recorded
+  and writes an id map".
+- **Follow-ups for spec-keeper:** roll back the Postgres session in main's per-project except regardless of
+  `--id-map` (pre-existing, data P2 / reliability P3); `_map_aborted` should return early when the source project was
+  never read (reliability P3); copy_backend's `_write_each`, task-skip and project-abort messages still print
+  `str(exc)` (security P2, pre-existing).
+- Not merged, not deployed. No reservation taken (no migration).

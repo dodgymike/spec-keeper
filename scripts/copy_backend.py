@@ -53,7 +53,9 @@ created_at, re-validated with ``rates.validate_new``, and is written in ONE
 transaction with its own audit entries; a project/epic/task rate is re-pointed
 at the dest entity (copy mints new ids). Other audit entries (a time entry's)
 are copied alone. Every entry keeps its public_id, at and snapshots as recorded
-(history: snapshots still name source ids). Insert-only, idempotent on
+(history: snapshots still name source ids; ``--id-map PATH`` writes the
+source -> dest id map for projects, epics, tasks and rates that translates
+them, 7fda45b6). Insert-only, idempotent on
 public_id. Failures name the id and exception type only, never an amount.
 NOT copied: time entries (a follow-up), so their audit entries arrive alone.
 
@@ -331,8 +333,12 @@ ENTITY_ORDER = [
     "memberships", "agents", "epics", "epic_notes", "tasks",
     "commits", "task_notes", "relations",
     "reservations", "counters", "events", "decisions", "chain_runs",
-    "rates", "audit_entries",
+    "rates", "audit_entries", "id_map",
 ]
+
+# 7fda45b6: the entity kinds in the ``--id-map`` file, in this order.
+ID_MAP_KINDS = ("projects", "epics", "tasks", "rates")
+ID_MAP_FORMAT = "spec-server.copy-backend.id-map/1"
 
 
 # --------------------------------------------------------------------------- #
@@ -340,7 +346,7 @@ ENTITY_ORDER = [
 # --------------------------------------------------------------------------- #
 class Copier:
     def __init__(self, src: Backend, dest: Backend, report: Report,
-                 verbose: bool = False):
+                 verbose: bool = False, map_ids: bool = False):
         self.src = src
         self.dest = dest
         self.report = report
@@ -362,11 +368,110 @@ class Copier:
         # (every create_* mints a fresh public_id).
         self._task_ids: dict = {}
         self._clients_failed: set = set()
+        # 7fda45b6: the source -> destination id map written by ``--id-map``.
+        # Ids only (never a name, amount or currency): every source id this run
+        # enumerated, mapped to its id on the dest, or None when it did not
+        # land. Audit snapshots keep the source's ids (history as recorded);
+        # this map is how an operator translates them.
+        self.id_map: dict = {k: {} for k in ID_MAP_KINDS}
+        # Source project ids whose copy aborted part-way: their map is
+        # best-effort (entities after the abort point may be absent).
+        self.id_map_incomplete: list = []
+        # Only when ``--id-map`` asked for it (and never on a dry run): a run
+        # without the flag does no map lookups and cannot fail on one.
+        self._mapping = bool(map_ids) and not self.dry_run
 
     # ---- small helpers ------------------------------------------------- #
     def _log(self, msg: str):
         if self.verbose:
             print(msg, file=sys.stderr)
+
+    def _map_rates(self, rates, *, landed: bool = False):
+        """7fda45b6: a rate keeps its ``public_id`` on the dest, so a landed
+        rate maps to itself; one that did not land maps to None."""
+        if not self._mapping:
+            return
+        for r in rates:
+            if landed or r.public_id not in self.id_map["rates"]:
+                self.id_map["rates"][r.public_id] = r.public_id if landed else None
+
+    def _map_failed(self, what: str, exc: Exception):
+        """7fda45b6: a map lookup failed. It never aborts the project's copy:
+        the value stays None, the failure is counted (exit 1) and warned by
+        exception type only."""
+        self.report.add("id_map", failed=1)
+        self.report.warn(f"id_map: {what} lookup failed ({type(exc).__name__}); "
+                         "mapped to null")
+
+    def _map_project(self, src_pid: str, slug: str):
+        """7fda45b6: the project's dest id, looked up by slug (a re-run's
+        existing project included); None when it is not on the dest."""
+        if not self._mapping:
+            return
+        try:
+            dest_pid = self.dest.impl.get_project(slug).public_id
+        except self._NotFound:
+            dest_pid = None
+        except Exception as exc:  # noqa: BLE001 — bookkeeping never aborts a copy
+            dest_pid = None
+            self._map_failed("project", exc)
+        self.id_map["projects"][src_pid] = dest_pid
+
+    def _map_epics(self, slug: str, epics: list):
+        """7fda45b6: each epic's dest id, by its key; None when not on the dest."""
+        if not self._mapping:
+            return
+        try:
+            dest = {e.key: e.public_id for e in self.dest.impl.list_epics(slug)}
+        except self._NotFound:
+            dest = {}
+        except Exception as exc:  # noqa: BLE001 — bookkeeping never aborts a copy
+            dest = {}
+            self._map_failed("epics", exc)
+        for e in epics:
+            self.id_map["epics"][e.public_id] = dest.get(e.key)
+
+    def _map_tasks(self, tasks: list):
+        """7fda45b6: each task's dest id (``_task_ids``, which also resolves a
+        keyed task already on the dest); None when it has none."""
+        if not self._mapping:
+            return
+        for t in tasks:
+            self.id_map["tasks"][t.public_id] = self._task_ids.get(t.public_id)
+
+    def _map_aborted(self, slug: str, src_pid, exc: BaseException):
+        """7fda45b6: a project's copy aborted. Record it as incomplete and, best
+        effort, put every source epic, task and rate id it has into the map
+        (None where not known to have landed), so an id is null rather than
+        absent. Ids that already landed are kept. On Ctrl-C only the record is
+        made: no reads stand between the operator and the exit."""
+        if not self._mapping:
+            return
+        if src_pid is not None:
+            self.id_map_incomplete.append(src_pid)
+        if not isinstance(exc, Exception):
+            return
+        try:
+            if self.src.is_pg or self.dest.is_pg:
+                # The abort may have left the one Postgres session in a failed
+                # transaction; every write before it is already committed.
+                from app.extensions import db
+                db.session.rollback()
+            for e in self.src.impl.list_epics(slug):
+                self.id_map["epics"].setdefault(e.public_id, None)
+            offset = 0
+            while True:
+                page = self.src.impl.list_tasks(slug, {"offset": offset, "limit": 500})
+                for t in page:
+                    self.id_map["tasks"].setdefault(
+                        t.public_id, self._task_ids.get(t.public_id))
+                if len(page) < 500:
+                    break
+                offset += 500
+            self._map_rates(self.src.impl.list_rates(project=slug))
+        except Exception as err:  # noqa: BLE001 — best effort; the abort is counted
+            self.report.warn(f"id_map: project {slug} not filled after its abort "
+                             f"({type(err).__name__}); some ids are absent")
 
     def _write_each(self, entity: str, items: list, write_fn):
         """Apply ``write_fn`` to each item, tallying copied/skipped/failed.
@@ -428,6 +533,8 @@ class Copier:
                     # the non-zero exit, because a warning alone is invisible
                     # to an automated caller.
                     self.report.add("tasks", failed=1)
+                    if self._mapping:  # 7fda45b6: read, so in the map
+                        self.id_map["tasks"].setdefault(t.public_id, None)
                     self.report.warn(
                         f"tasks: skipped {t.key or t.public_id} "
                         f"(deleted mid-run?): {type(exc).__name__}: {exc}"
@@ -503,7 +610,19 @@ class Copier:
                 # No rates or entries under a client that did not land (or
                 # differs on the dest): counted failed, never written.
                 if not self.dry_run:
-                    n = len(self.src.impl.list_rates(client_id=c.public_id))
+                    lost = self.src.impl.list_rates(client_id=c.public_id)
+                    self._map_rates(lost)
+                    if self._mapping:  # 7fda45b6: one already on the dest maps
+                        try:
+                            there = {x.public_id for x in
+                                     self.dest.impl.list_rates(client_id=c.public_id)}
+                            self._map_rates([x for x in lost if x.public_id in there],
+                                            landed=True)
+                        except self._NotFound:
+                            pass
+                        except Exception as exc:  # noqa: BLE001 — counted, never aborts
+                            self._map_failed("client rates", exc)
+                    n = len(lost)
                     good, bad = _read_audit(self.src, client_id=c.public_id)
                     m = len(good) + len(bad)
                     self.report.add("rates", failed=n)
@@ -623,11 +742,13 @@ class Copier:
                 # The project never reached the dest (already counted): its
                 # rates and entries are failed rows, not an abort (data P2).
                 good, bad = _read_audit(self.src, slug=slug)
+                self._map_rates(rates)
                 self.report.add("rates", failed=len(rates))
                 self.report.add("audit_entries", failed=len(good) + len(bad))
                 return
         else:
             rates = self.src.impl.list_rates(client_id=client_id)
+        self._map_rates(rates)
         entries, bad = _read_audit(self.src, slug=slug, client_id=client_id)
         if bad and not self.dry_run:
             self.report.add("audit_entries", failed=len(bad))
@@ -712,6 +833,8 @@ class Copier:
                     # earlier run wrote it before the fix): never repaired
                     # silently, never skipped. (A dest rate whose dest entity was
                     # deleted on the dest is not detected here.)
+                    # 7fda45b6: it IS on the dest under its id, so it maps.
+                    self._map_rates([r], landed=True)
                     self.report.add("audit_entries", failed=len(own))
                     raise RuntimeError(f"rate {r.public_id} on the destination names "
                                        "a scope it does not have; not overwritten")
@@ -719,6 +842,7 @@ class Copier:
                 # rate's own transaction: a rate there means its entries are. If
                 # rates ever gain update/end entries, check each (reliability P3).
                 self.report.add("audit_entries", skipped=len(own))
+                self._map_rates([r], landed=True)
                 return "skipped"
             try:
                 outcome = _write_rate(self.dest, r, remap(r), own,
@@ -729,6 +853,7 @@ class Copier:
                 raise RuntimeError(
                     f"rate {r.public_id} not copied ({type(exc).__name__})") from None
             self.report.add("audit_entries", **{outcome: len(own)})
+            self._map_rates([r], landed=True)  # a rate keeps its public_id
             return outcome
 
         def write_entry(e):
@@ -775,6 +900,7 @@ class Copier:
             return "copied"
 
         self._write_each("projects", [p], write)
+        return p
 
     def copy_agents(self, slug: str):
         agents = self.src.impl.list_agents(slug)
@@ -850,6 +976,10 @@ class Copier:
                     lambda: self.dest.impl.update_task(
                         slug, t.key, {"client_id": t.client_id}, str(have.version)))
             self._task_ids[t.public_id] = created.public_id
+            # 7fda45b6: recorded as it lands, so a later abort keeps it (a
+            # keyless task's dest id cannot be found again by key).
+            if self._mapping:
+                self.id_map["tasks"][t.public_id] = created.public_id
             if t.key is None:
                 # keyless tasks cannot be de-duplicated on a re-run
                 self.report.warn(
@@ -988,16 +1118,28 @@ class Copier:
     # ---- per-project driver ------------------------------------------- #
     def copy_project_all(self, slug: str):
         self._log(f"== project {slug} ==")
-        self.copy_project(slug)
+        src_pid = None
+        try:
+            p = self.copy_project(slug)
+            src_pid = p.public_id
+            self._map_project(src_pid, slug)  # 7fda45b6
+            self._copy_project_rest(slug)
+        except BaseException as exc:
+            self._map_aborted(slug, src_pid, exc)  # 7fda45b6
+            raise
+
+    def _copy_project_rest(self, slug: str):
         # CLIENT-7: clients and their attachments land before any override.
         self.copy_client_attachments(slug)
         self.copy_project_client(slug)
         self.copy_memberships(slug)  # 77281f44
         self.copy_agents(slug)
         epics = self.copy_epics(slug)
+        self._map_epics(slug, epics)  # 7fda45b6
         self.copy_epic_notes(slug, epics)
         tasks = self._all_tasks(self.src.impl, slug)
         self.copy_tasks(slug, tasks)
+        self._map_tasks(tasks)  # 7fda45b6
         self.copy_commits(slug, tasks)
         self.copy_task_notes(slug, tasks)
         self.copy_relations(slug, tasks)
@@ -1550,6 +1692,101 @@ def _write_reservation(dest: Backend, slug: str, namespace: str, value: int,
 # --------------------------------------------------------------------------- #
 # CLI
 # --------------------------------------------------------------------------- #
+def _check_id_map_path(path: str, overwrite: bool = False) -> str | None:
+    """7fda45b6: why ``path`` cannot take the id map, or None. Checked BEFORE
+    the copy, so a long run never ends unable to write it. An existing file is
+    refused unless ``overwrite``: a keyless task's dest id is only in the map
+    of the run that created it, so a later run must not replace that map."""
+    import tempfile
+
+    if os.path.isdir(path):
+        return "is a directory"
+    if os.path.lexists(path) and not overwrite:
+        return "already exists (pass --id-map-overwrite to replace it)"
+    parent = os.path.dirname(os.path.abspath(path))
+    if not os.path.isdir(parent):
+        return "its directory does not exist"
+    try:  # a real probe, not os.access
+        fd, probe = tempfile.mkstemp(prefix=".id-map-probe-", dir=parent)
+        os.close(fd)
+        os.unlink(probe)
+    except OSError as exc:
+        return f"its directory is not writable ({type(exc).__name__})"
+    return None
+
+
+def id_map_document(copier: "Copier", source: str, dest: str, *,
+                    complete: bool = False) -> dict:
+    """7fda45b6: the ``--id-map`` JSON document. Built from ids alone and
+    checked: every key is a source id and every value a dest id or None, each
+    a canonical UUID, so no amount, currency, name or other field can reach
+    the file. ``complete`` is true only on the final write of a run that exits
+    0; ``incomplete_projects`` lists the source ids of aborted projects."""
+    doc: dict = {"format": ID_MAP_FORMAT, "source": source, "dest": dest,
+                 "complete": bool(complete),
+                 "incomplete_projects": sorted(copier.id_map_incomplete)}
+    for pid in doc["incomplete_projects"]:
+        if not _is_id(pid):
+            raise TypeError("id map incomplete_projects: a non-id entry")
+    for kind in ID_MAP_KINDS:
+        m = copier.id_map[kind]
+        for k, v in m.items():
+            if not _is_id(k) or not (v is None or _is_id(v)):
+                raise TypeError(f"id map {kind}: a non-id entry")  # never the value
+        doc[kind] = dict(sorted(m.items()))
+    return doc
+
+
+def _is_id(x) -> bool:
+    """A canonical (lower-case, hyphenated) UUID string: every public_id the
+    copy maps is one, and nothing else, so no amount or name passes."""
+    import uuid
+
+    if not isinstance(x, str):
+        return False
+    try:
+        return str(uuid.UUID(x)) == x
+    except ValueError:
+        return False
+
+
+def write_id_map(path: str, doc: dict) -> None:
+    """7fda45b6: write ``doc`` to ``path`` atomically (a temp file in the same
+    directory, fsync, rename), owner read/write only. Ids are not secret, but a
+    project's shape is nobody else's business."""
+    import json
+    import tempfile
+
+    parent = os.path.dirname(os.path.abspath(path))
+    fd, tmp = tempfile.mkstemp(prefix=".id-map-", suffix=".tmp", dir=parent)
+    try:
+        try:
+            fh = os.fdopen(fd, "w", encoding="utf-8")
+        except BaseException:
+            os.close(fd)
+            raise
+        with fh:
+            json.dump(doc, fh, indent=2)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+        try:  # make the rename itself durable
+            dfd = os.open(parent, os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        except OSError:
+            pass
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def _parse_args(argv=None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="copy_backend.py",
@@ -1573,7 +1810,22 @@ def _parse_args(argv=None) -> argparse.Namespace:
                         help="read the source only and report what WOULD copy")
     parser.add_argument("-v", "--verbose", action="store_true",
                         help="log per-project progress to stderr")
-    return parser.parse_args(argv)
+    parser.add_argument("--id-map", metavar="PATH",
+                        help="write a JSON map of source -> destination ids "
+                             "(projects, epics, tasks, rates; ids only) to PATH")
+    parser.add_argument("--id-map-overwrite", action="store_true",
+                        help="let --id-map replace an existing file")
+    args = parser.parse_args(argv)
+    if args.id_map_overwrite and args.id_map is None:
+        parser.error("--id-map-overwrite needs --id-map")
+    if args.id_map is not None:
+        if args.dry_run:
+            parser.error("--id-map cannot be used with --dry-run: a dry run "
+                         "creates no destination ids")
+        why = _check_id_map_path(args.id_map, args.id_map_overwrite)
+        if why:
+            parser.error(f"--id-map {args.id_map}: {why}")
+    return args
 
 
 _EPILOG = """\
@@ -1615,10 +1867,42 @@ notes:
   * memberships, rates and the audit log are copied too (ids and times kept;
     rates re-pointed at the dest's ids). A member already on the destination
     with a different role, billing or name is a failure, never overwritten.
-    Time entries are NOT copied yet.
+    Time entries are NOT copied yet. Audit snapshots keep the source's ids;
+    --id-map PATH writes a JSON map of source -> dest ids (projects, epics,
+    tasks, rates; ids only, never money; null = no dest counterpart), after
+    each project and when interrupted ("complete": false), and at the end
+    ("complete": true only on exit 0). Refused with --dry-run, or when PATH
+    exists unless --id-map-overwrite. A final map not written exits 1.
     Note --project with a slug that does not exist on the source is an abort, so
     it now exits 1 (it exited 0 before, with an empty table).
 """
+
+
+def _emit_id_map(args, copier, *, complete: bool = False, final: bool = True) -> int:
+    """7fda45b6: write ``--id-map``. ``main`` writes it after EACH project
+    (``final=False``: a failure only warns), on the way out of an interrupted
+    run, and once at the end with ``complete`` true only when the run exits 0.
+    Returns 1 when a final write fails, which fails the run; the error names
+    the path, the exception type and errno name only."""
+    if copier is None or not getattr(args, "id_map", None):
+        return 0
+    try:
+        write_id_map(args.id_map, id_map_document(copier, args.source, args.dest,
+                                                  complete=complete))
+    except Exception as exc:  # noqa: BLE001 — reported, fails the run
+        import errno
+
+        code = getattr(exc, "errno", None)
+        why = type(exc).__name__ + (f", {errno.errorcode[code]}"
+                                    if code in errno.errorcode else "")
+        print(f"{'error' if final else 'warning'}: id map not written to "
+              f"{args.id_map} ({why})", file=sys.stderr)
+        return 1 if final else 0
+    if final:
+        n = sum(len(copier.id_map[k]) for k in ID_MAP_KINDS)
+        print(f"id map: {n} id(s) written to {args.id_map}"
+              f"{'' if complete else ' (INCOMPLETE: the run did not succeed)'}")
+    return 0
 
 
 def main(argv=None) -> int:
@@ -1636,13 +1920,16 @@ def main(argv=None) -> int:
     report = Report(dry_run=args.dry_run)
     src = None
     dest = None
+    copier = None
+    finished = False
     try:
         src = build_backend("source", args.source)
         # In --dry-run we never write, but we still build the dest so its config
         # is validated up front (cheap, and no writes are ever issued).
         dest = build_backend("dest", args.dest)
 
-        copier = Copier(src, dest, report, verbose=args.verbose)
+        copier = Copier(src, dest, report, verbose=args.verbose,
+                        map_ids=getattr(args, "id_map", None) is not None)
 
         if args.project:
             slugs = [args.project]
@@ -1667,6 +1954,8 @@ def main(argv=None) -> int:
                 print()
                 print(report.render())
             total = sum(s.failed for s in report.stats.values()) + report.aborted
+            finished = True
+            total += _emit_id_map(args, copier, complete=not total)
             return 1 if total else 0
 
         print(f"{'DRY-RUN: ' if args.dry_run else ''}"
@@ -1682,6 +1971,8 @@ def main(argv=None) -> int:
                     slug=slug,
                 )
                 print(f"error: project {slug} aborted: {exc}", file=sys.stderr)
+            # 7fda45b6: the map so far, after every project (never complete).
+            _emit_id_map(args, copier, final=False)
 
         print()
         print(report.render())
@@ -1694,8 +1985,14 @@ def main(argv=None) -> int:
         total_failed = (
             sum(s.failed for s in report.stats.values()) + report.aborted
         )
+        finished = True
+        total_failed += _emit_id_map(args, copier, complete=not total_failed)
         return 1 if total_failed else 0
     finally:
+        if not finished:
+            # 7fda45b6: interrupted (Ctrl-C, an uncaught error): what landed is
+            # still written, marked incomplete.
+            _emit_id_map(args, copier, final=False)
         # Pop any pushed Flask app context (postgres side).
         for b in (dest, src):
             if b is not None and b.ctx is not None:

@@ -5676,3 +5676,16 @@ safe: no new item can appear while the delete runs, except through an adapter by
   re-stamped at copy time (that would rewrite history). A forged source id is never printed. A rate's entry newer
   than the rate list is held back (failed, re-run), because written alone it would make that rate fail for good on
   DynamoDB. A failed client pass counts that client's real rate and entry totals.
+
+## 7fda45b6 — copy keeps audit as recorded and writes an id map (human decision 2026-11-21)
+
+- **Decision.** `scripts/copy_backend.py` keeps every audit entry exactly as recorded (snapshots still name the
+  source's ids) and, with `--id-map PATH`, writes a JSON map of source -> destination ids for projects, epics, tasks
+  and rates. Ids only, never money.
+- **Rules chosen by the gates.** A non-null value is the counterpart that exists on the destination (even for an entity
+  reported failed: that is the row a snapshot id translates to); null = none, or in an aborted project "not known to
+  have landed". `complete` is true only on the final write of a run that exits 0. An existing PATH is refused without
+  `--id-map-overwrite`, because a keyless task's destination id exists only in the map of the run that created it.
+  Without the flag the copier does no map work at all.
+- **Rejected:** rewriting audit snapshots to destination ids (history must stay as recorded); a map with names/slugs
+  (ids only, enforced by a canonical-UUID check on every key and value).
