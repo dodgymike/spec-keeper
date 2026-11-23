@@ -97,9 +97,9 @@ def create_app(config_object: type = Config) -> Flask:
     from .blueprints.reports import blp as reports_blp  # BILLING-5
     from .blueprints.telemetry import blp as telemetry_blp  # TELEM-2
     from .blueprints.model_prices import blp as model_prices_blp  # TELEM-3
-    from .blueprints.portal import blp as portal_blp  # PORTAL-2 client portal
     from .blueprints.milestones import blp as milestones_blp  # SPRINT-4
     from .blueprints.sprints import blp as sprints_blp  # SPRINT-4
+    from .blueprints.portal import blp as portal_blp  # PORTAL-2 client portal
 
     api.register_blueprint(projects_blp)
     api.register_blueprint(agents_blp)
@@ -123,9 +123,9 @@ def create_app(config_object: type = Config) -> Flask:
     api.register_blueprint(reports_blp)  # BILLING-5 reports (own-time guard; money by billing)
     api.register_blueprint(telemetry_blp)  # TELEM-2 agent-run ingestion (agents only, no money)
     api.register_blueprint(model_prices_blp)  # TELEM-3 model prices (money guard, billing only)
-    api.register_blueprint(portal_blp)  # PORTAL-2 (client-portal guard: client tokens only)
     api.register_blueprint(milestones_blp)  # SPRINT-4 milestones (write role, If-Match)
     api.register_blueprint(sprints_blp)  # SPRINT-4 sprints (write role, If-Match)
+    api.register_blueprint(portal_blp)  # PORTAL-2 (client-portal guard: client tokens only)
 
     _register_cli(app)
     return app
@@ -290,6 +290,14 @@ def _validate_config(app: Flask) -> None:
                 "AUTH_GROUP_AGENT names a permission group, AUTH_GROUP_HUMAN or "
                 "AUTH_GROUP_CLIENT; the agent marker must be its own group. Set "
                 "AUTH_GROUP_AGENT to a distinct group.")
+
+    # SPRINT-12: the server-wide sprint policy default is ``off`` or
+    # ``advisory``; ``enforced`` is only ever a per-project choice (§7.4).
+    from .sprint_policy import DEFAULT_POLICIES
+    if (app.config.get("SPRINT_POLICY_DEFAULT") or "off") not in DEFAULT_POLICIES:
+        raise RuntimeError(
+            "SPRINT_POLICY_DEFAULT must be 'off' or 'advisory' (enforced is a "
+            "per-project setting, never a server default).")
 
     # ACCESS-4: billing grantors are verified Cognito subs. Without Cognito the
     # list can never match anyone, and in the no-auth local mode every caller is
@@ -457,6 +465,7 @@ def _register_error_handlers(app: Flask) -> None:
     from flask import jsonify
     from werkzeug.exceptions import RequestEntityTooLarge
     from .storage.sprints import SprintConflict
+    from .storage.sprint_close import SprintUnprocessable
     from werkzeug.http import HTTP_STATUS_CODES
 
     def _handler(status: int):
@@ -591,6 +600,20 @@ def _register_error_handlers(app: Flask) -> None:
         return jsonify(body), 409
 
     app.register_error_handler(SprintConflict, _sprint_conflict)
+
+    def _sprint_unprocessable(err):
+        """SPRINT-9: a close/cancel 422 with its STRING ``code``
+        (``carry_over_target_required``, ``carry_over_target_invalid``); the
+        subclass handler keeps the discriminator the ``InvalidInput`` handler
+        would replace with 422."""
+        body = {"code": err.code,
+                "status": HTTP_STATUS_CODES.get(422, "Unprocessable Entity"),
+                "message": str(err)}
+        for k, v in (err.details or {}).items():
+            body.setdefault(k, v)
+        return jsonify(body), 422
+
+    app.register_error_handler(SprintUnprocessable, _sprint_unprocessable)
 
     def _too_large(err):  # PORT-6: oversize import body -> a useful 413, not 500.
         limit = app.config.get("MAX_CONTENT_LENGTH")
