@@ -4,9 +4,10 @@
 * ``GET /projects/{slug}/sprints`` (read; paged; ``?state=``, ``?kind=``,
   ``?milestone=``), ``GET .../sprints/{key}`` (read; ``ETag``),
   ``POST .../sprints`` (write), ``PATCH .../sprints/{key}`` (write),
-  ``POST .../sprints/{key}/start`` and ``.../cancel`` (write). ``{key}`` is
-  the sprint key or its ``public_id``. Close (SPRINT-9), items, progress and
-  history arrive with later tasks.
+  ``POST .../sprints/{key}/start``, ``.../cancel`` and (SPRINT-9) ``.../close``
+  (write; cancel and close sweep unfinished tasks to ``carry_over_to``,
+  ``app/storage/sprint_close.py``). ``{key}`` is the sprint key or its
+  ``public_id``.
 * Permission (H-S8 A): every write needs ``write`` on the project; agents create
   and start sprints (R5). Off the client allow-list (404).
 * Actors come from the verified token, never the body (unknown body fields are a
@@ -20,6 +21,8 @@
 """
 from __future__ import annotations
 
+import dataclasses
+
 from flask import current_app
 from flask.views import MethodView
 from flask_smorest import Blueprint
@@ -32,7 +35,8 @@ from ..helpers import (
     verified_actor,
 )
 from ..schemas import (
-    EpicOut, SprintActionIn, SprintHistoryOut, SprintIn, SprintItemsQuery, SprintOut,
+    EpicOut, SprintActionIn, SprintCloseIn, SprintCloseOut, SprintHistoryOut, SprintIn,
+    SprintItemsQuery, SprintOut, SprintProgressOut,
     SprintPastMembersQuery, SprintPatch, SprintQuery, TaskListOut,
 )
 from ..storage import sprints as SP
@@ -143,21 +147,81 @@ class SprintStart(MethodView):
         return sp, 200, etag_headers(sp)
 
 
-@blp.route("/<key>/cancel")
-class SprintCancel(MethodView):
-    @blp.arguments(SprintActionIn, required=False)
-    @blp.response(200, SprintOut, headers=ETAG_HEADER)
+def _close_response(res):
+    """200 when the sweep finished, 202 when it ran out of time (re-send)."""
+    body = {**dataclasses.asdict(res.sprint), "carried": res.carried,
+            "stayed_done": res.stayed_done, "stayed_excluded": res.stayed_excluded,
+            "complete": res.complete}
+    return body, 200 if res.complete else 202, etag_headers(res.sprint)
+
+
+_SWEEP_422 = (
+    "`code: carry_over_target_required`: unfinished work and no target (none sent, "
+    "and the milestone does not have exactly one other planned sprint). "
+    "`code: carry_over_target_invalid`: unknown sprint, or the sprint itself. "
+    "Nothing written. Also any body field but `carry_over_to`.")
+
+
+@blp.route("/<key>/close")
+class SprintClose(MethodView):
+    @blp.arguments(SprintCloseIn, required=False)
+    @blp.response(200, SprintCloseOut, headers=ETAG_HEADER)
+    @blp.alt_response(202, schema=SprintCloseOut, headers=ETAG_HEADER, description=(
+        "The sweep ran out of time: the sprint is `closing`. Re-send the same request."))
     @blp.alt_response(404, description=_NF)
     @blp.alt_response(409, description=(
-        "`code: sprint_not_planned` (only a planned sprint can be cancelled) or "
-        "`sprint_is_backlog`. " + _RETRY))
+        "`code: sprint_not_active` (only an active sprint closes; also a close re-sent "
+        "after it finished: GET it), `sprint_is_backlog`, `sprint_not_open` (the target "
+        "is closing, closed or cancelled), `close_in_progress` (a different target than "
+        "the recorded one, which is still open; with `carry_over_to`)."))
     @blp.alt_response(412, description=_STALE)
-    def post(self, _body, slug, key):
-        """`planned -> cancelled`. No body. Send `If-Match: "v<n>"`."""
+    @blp.alt_response(422, description=_SWEEP_422)
+    @blp.alt_response(503, description=(
+        "A transient conflict mid-sweep. What was carried is kept; re-send."))
+    def post(self, body, slug, key):
+        """`active -> closing -> closed` (SPRINT-9), releasing the project's active
+        slot. Send `If-Match: "v<n>"` and optionally `{"carry_over_to": "<key>"}`.
+        Unfinished tasks (not done, cancelled or superseded) move to the target,
+        chunk by chunk, each bumping its version and writing a history interval;
+        finished ones stay. An epic with a carried task joins the target. 202
+        (`complete: false`): out of time, re-send the SAME request to resume (also
+        after a 503 or a timeout); `If-Match` is not checked on a resume."""
         require_project_perm(slug, "write")
         expected = parsed_version_from_request()
-        sp = current_app.storage.cancel_sprint(slug, key, expected_version=expected)
-        return sp, 200, etag_headers(sp)
+        res = current_app.storage.close_sprint(
+            slug, key, (body or {}).get("carry_over_to"), expected_version=expected)
+        return _close_response(res)
+
+
+
+@blp.route("/<key>/cancel")
+class SprintCancel(MethodView):
+    @blp.arguments(SprintCloseIn, required=False)
+    @blp.response(200, SprintCloseOut, headers=ETAG_HEADER)
+    @blp.alt_response(202, schema=SprintCloseOut, headers=ETAG_HEADER, description=(
+        "The sweep ran out of time: the sprint is `cancelled` with unfinished tasks "
+        "left. Re-send the same request."))
+    @blp.alt_response(404, description=_NF)
+    @blp.alt_response(409, description=(
+        "`code: sprint_not_planned` (only a planned sprint can be cancelled; also a "
+        "cancel re-sent after it finished), `sprint_is_backlog`, `sprint_not_open` (the "
+        "target), `close_in_progress`. " + _RETRY))
+    @blp.alt_response(412, description=_STALE)
+    @blp.alt_response(422, description=_SWEEP_422)
+    @blp.alt_response(503, description=(
+        "A transient conflict mid-sweep. What was carried is kept; re-send."))
+    def post(self, body, slug, key):
+        """`planned -> cancelled`, then its unfinished tasks move to
+        `carry_over_to` like a close (`left_reason: sprint_cancelled`); finished
+        ones stay. Send `If-Match: "v<n>"`. 202 (`complete: false`): re-send the
+        SAME request to finish; `If-Match` is not checked on a resume."""
+        require_project_perm(slug, "write")
+        expected = parsed_version_from_request()
+        res = current_app.storage.cancel_sprint(
+            slug, key, expected_version=expected,
+            carry_over_to=(body or {}).get("carry_over_to"))
+        return _close_response(res)
+
 
 
 @blp.route("/<key>/history")
@@ -209,3 +273,23 @@ class SprintItems(MethodView):
             q["status"] = flt["status"]
         page = current_app.storage.list_tasks_page(slug, q)
         return list_page_response(TaskListOut(many=True), page.items, flt, total=page.total)
+
+
+@blp.route("/<key>/progress")
+class SprintProgress(MethodView):
+    @blp.response(200, SprintProgressOut)
+    @blp.alt_response(404, description=_NF)
+    @blp.alt_response(429, description="Progress rate limit (30 a minute per person by "
+                                       "default, shared with the milestone route); see "
+                                       "Retry-After.")
+    @blp.alt_response(503, description="Throttled or kept changing during the read; retry.")
+    def get(self, slug, key):
+        """The sprint's own counts (its CURRENT tasks) and, for an iteration, its
+        milestone's progress (SPRINT-10; the same body as
+        `GET /milestones/{key}/progress`, `milestone_progress`; null for the
+        backlog). The sprint's counts equal its `by_sprint` row. Strongly
+        consistent on both backends; do not poll it (see the milestone route)."""
+        require_project_perm(slug, "read")
+        from .milestones import progress_throttle
+        progress_throttle()
+        return current_app.storage.sprint_progress(slug, key)

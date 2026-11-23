@@ -1460,6 +1460,8 @@ A **milestone** is a per-project target that sprints aim at ("Client X brand ref
 - A **412 or 409 right after a timeout or 5xx may be your own write** that landed: re-read and compare the fields
   you sent before retrying (`created_by_sub` names a Cognito user, which parallel agent instances share).
 - No delete: close it (`state: closed`). A project delete removes its milestones.
+- **Progress (SPRINT-10):** `GET /milestones/{key}/progress` (read) says how far the milestone is. See "Read
+  progress" below.
 - Not yet in `GET .../changes`, export/import or `copy_backend` (SPRINT-15).
 
 **HTTP recipe (SPRINT-4).** Reads need `read` on the project; every write needs `write` (decision H-S8 A: agents in
@@ -1487,6 +1489,48 @@ curl -s -X PATCH "$API/milestones/v1" -H "$AUTH" -H 'If-Match: "v1"' \
 - `GET /milestones` is paged like `GET /tasks`: `limit` 1-1000 (default 200), `offset`; headers `X-Total-Count`,
   `X-Has-More` and, when more remain, `Link: rel="next"`. Follow `Link` until `X-Has-More` is `false`.
 
+**Read progress (SPRINT-10).** Decisions H-S1 A and H-S2 A. A milestone's progress counts every task whose CURRENT
+sprint targets the milestone, in any sprint state: planned, active, closing, closed or cancelled. Tasks are counted
+with no weighting.
+
+```bash
+curl -s "$API/milestones/v1/progress" -H "$AUTH"
+# -> 200 {"milestone":"v1","milestone_id":"<uuid>","title":"Spec Server 1.0","state":"open","due_date":"2027-03-31",
+#         "total":42,"done":30,"excluded":2,"open":10,
+#         "by_status":{"todo":6,"in_progress":3,"blocked":1,"deferred":0,"other":0},"percent_done":75.0,
+#         "by_sprint":[{"sprint":"S12","sprint_id":"<uuid>","name":"Sprint 12","state":"closed",
+#                       "start_date":"2027-01-04","end_date":"2027-01-15","total":20,"done":18, ...}, ...]}
+curl -s "$API/sprints/S13/progress" -H "$AUTH"
+# -> 200 {"sprint":"S13","sprint_id":"<uuid>","name":"Sprint 13","state":"active","kind":"iteration",
+#         "start_date":"2027-01-18","end_date":"2027-01-29",
+#         "milestone":"v1","total":22,"done":12, ...,"milestone_progress":{...the body above...}}
+```
+
+- The counts are `total` (tasks in scope), `done`, `excluded` (`cancelled` + `superseded`, kept out of the
+  denominator) and `open` (everything else). `by_status` splits `open` into `todo`, `in_progress`, `blocked`,
+  `deferred` and `other` (a stored status outside the enum, which only a DynamoDB import can write; usually 0). Every
+  key is always present, and they always sum to `open`.
+- `percent_done` is `100 * done / (total - excluded)`, rounded to one decimal. It is `null` when nothing is countable.
+- `by_sprint` lists every sprint that targets the milestone, including empty ones, in sprint-list order.
+- A sprint's own counts are its current tasks. They equal its `by_sprint` row. The sprint body also carries its
+  `start_date` and `end_date`. For the backlog sprint, `milestone` and `milestone_progress` are null (on DynamoDB also
+  if the milestone item is missing after a bad import). `state` is the MILESTONE's state (`open`/`closed`) in the
+  milestone body, and the SPRINT's state in the sprint body and in each `by_sprint` row.
+- **What stays in scope.** A task finished in a closed sprint keeps that sprint, so done work stays counted. Carried-over
+  work moves to a sprint of the same milestone and stays counted. A task moved to another milestone's sprint, or to
+  the backlog, leaves scope. Work that is in no sprint is not counted, so progress reads high early on. Plan future
+  work into `planned` sprints of the milestone.
+- Progress is computed on every read and is strongly consistent on both backends. A completion shows up at once. A
+  task moved during the read is counted once; on DynamoDB a read that keeps changing is a **503**: retry.
+- **The response is small, but the read is not cheap.** On DynamoDB it reads about one read unit per task in scope,
+  so a 2,000-task milestone costs about 20 BatchGetItem calls and about 2,100 strongly consistent read units. Call it
+  at most once per page load, never on a timer (an `If-None-Match` saves nothing: the server still reads it all). The
+  body is about 0.5 KB per sprint. A live view should add up its
+  delta-synced task rows instead. The two routes share a per-person budget (30 calls a minute): over it,
+  **429** with `Retry-After`.
+- Unknown milestone or sprint: **404**. Both routes need `read`. They are off the client allow-list, so a client
+  token gets **404**.
+
 ### Sprints — versioned, one active per project
 
 A **sprint** is a per-project iteration (`SPRINTS_DEEPDIVE.md` §4.2–§4.3, decisions H-S4/H-S5 accepted 2026-11-21).
@@ -1499,8 +1543,8 @@ Stored on both backends since SPRINT-3; routes since SPRINT-4. What is fixed:
   `kind: "backlog"` is the project's single `key: "backlog"` sprint ("nobody has scheduled this"): created on first
   use, no milestone, no dates, always `state: "active"`, never started, cancelled or closed. The key `backlog` (any
   case) is reserved.
-- States: `planned → active` (start) and `planned → cancelled` (cancel); `active → closing → closed` arrives with
-  SPRINT-9. Nothing flips on dates. **At most one `active` or `closing` iteration per project**, also under a race:
+- States: `planned → active` (start), `planned → cancelled` (cancel) and `active → closing → closed` (close,
+  SPRINT-9; "Close a sprint" below). Nothing flips on dates. **At most one `active` or `closing` iteration per project**, also under a race:
   the loser gets **409** `sprint_active_exists` naming the active sprint.
   "The current sprint" is the `kind: "iteration"` one in `active`/`closing`; filtering on `state: "active"` alone also
   returns the backlog.
@@ -1512,7 +1556,8 @@ Stored on both backends since SPRINT-3; routes since SPRINT-4. What is fixed:
   with the project, not yet in the change feed or export (SPRINT-15).
 
 **HTTP recipe (SPRINT-4).** Same permissions, `If-Match` rule, unknown-field 422 and paging as milestones above.
-History (SPRINT-7) and items (SPRINT-8) are below; close and progress are later tasks (SPRINT-9, SPRINT-10).
+History (SPRINT-7), items (SPRINT-8) and close (SPRINT-9) are below; progress (SPRINT-10) is under "Read progress"
+above.
 
 ```bash
 curl -s -X POST "$API/sprints" -H "$AUTH" -H 'Content-Type: application/json' \
@@ -1530,11 +1575,12 @@ curl -s -X POST "$API/sprints" -H "$AUTH" -H 'Content-Type: application/json' \
   exists."}` for a duplicate key, **422** for `backlog` as a key. `{"kind": "backlog"}` alone (any other field is 422)
   returns the project's backlog sprint with **200**, creating it on first use; every call returns the same one.
 - `PATCH /sprints/{key}` takes `name`, `goal`, `start_date`, `end_date`, `milestone`; `key`, `kind`, `state` and anything
-  else are 422. State changes only through `POST /sprints/{key}/start` and `POST /sprints/{key}/cancel` (no body; send
-  `If-Match`).
+  else are 422. State changes only through `POST /sprints/{key}/start` (no body), `POST /sprints/{key}/cancel` and
+  `POST /sprints/{key}/close` (optional body `{"carry_over_to": ...}`); send `If-Match`.
 - Every sprint 409 carries a **string** `code`: `sprint_active_exists` (with `active_sprint`, the active sprint's key),
-  `sprint_not_planned`, `sprint_not_open`, `sprint_is_backlog`, `milestone_closed`. A duplicate key is the plain
-  numeric-`code` 409.
+  `sprint_not_planned`, `sprint_not_open`, `sprint_is_backlog`, `milestone_closed`, and from close/cancel
+  `sprint_not_active` and `close_in_progress`; their 422s carry `carry_over_target_required` or
+  `carry_over_target_invalid`. A duplicate key is the plain numeric-`code` 409.
 - `GET /sprints` is paged (as above) and filters on `state`, `kind` and `milestone`; order is the backlog first, then
   `start_date`, then key. **The current sprint is `?state=active&kind=iteration`**: `?state=active` alone also returns
   the backlog sprint, which is always active.
@@ -1547,11 +1593,55 @@ curl -s -X POST "$API/sprints" -H "$AUTH" -H 'Content-Type: application/json' \
   real loss. For a retried create that answers 409, GET the key and **compare every field you sent** (name,
   milestone, dates, goal): `created_by_sub` identifies a Cognito user, not an agent instance, and parallel instances of
   one role share a user (in open local or `API_KEYS` mode it is null).
-- **A start cannot be undone yet.** Cancel works only on a planned sprint, and close arrives with SPRINT-9, so until
-  then an active sprint holds the project's single active slot for good. Start deliberately, with `If-Match`.
+- **A start is undone only by closing.** Cancel works only on a planned sprint; an active sprint holds the project's
+  single active slot until it is closed (below). Start deliberately, with `If-Match`.
 - Text fields refuse NUL and lone surrogates (422, on both backends); `title` and `name` also refuse control,
-  bidi-override, zero-width and line-separator characters. `start` and `cancel` take no body: an absent body or `{}` is fine,
-  any JSON field (such as `version`) or a JSON `null` is 422, and a non-JSON body is ignored. Use `If-Match`.
+  bidi-override, zero-width and line-separator characters. `start` takes no body, and `cancel`/`close` take only
+  `carry_over_to`: an absent body or `{}` is fine, any other JSON field (such as `version`) or a JSON `null` is 422,
+  and a non-JSON body is ignored. Use `If-Match`.
+
+**Close a sprint, with carry-over (SPRINT-9).** Close ends an active sprint and moves its UNFINISHED tasks to the
+next sprint; cancel does the same for a planned sprint (decision H-S10 A; `SPRINTS_DEEPDIVE.md` §5.3).
+
+```bash
+curl -s -X POST "$API/sprints/S12/close" -H "$AUTH" -H 'If-Match: "v2"' -H 'Content-Type: application/json' \
+  -d '{"carry_over_to":"S13"}'          # 200 {...sprint, "state":"closed", "carried":7, "stayed_done":12,
+                                       #      "stayed_excluded":1, "complete":true}, ETag: "v4"
+curl -s -X POST "$API/sprints/S12/close" -H "$AUTH" -H 'If-Match: "v2"'      # no target: the default (below)
+curl -s -X POST "$API/sprints/S14/cancel" -H "$AUTH" -H 'If-Match: "v1"' \
+  -H 'Content-Type: application/json' -d '{"carry_over_to":"backlog"}'       # planned -> cancelled, same sweep
+```
+
+- **What moves.** Every task of the sprint that is NOT `done`, `cancelled` or `superseded` moves to `carry_over_to`
+  (whatever its status or owner; a claimed task keeps its lease). Each move bumps the task's `version` (a stale
+  `If-Match` on it is then 412: re-read), appends a history interval (`left_reason: carried_over`, or
+  `sprint_cancelled` for a cancel) and a change-feed entry. Finished tasks STAY, so a done task's sprint is the one
+  it was finished in. An epic with a carried task joins the target; its membership of the old sprint stays.
+- **The target.** `carry_over_to` is a sprint key, public_id or `backlog`, and must be open (`planned`/`active`, or
+  the backlog; else **409** `sprint_not_open`). Omitted: the ONE other `planned` sprint of the same milestone, if
+  there is exactly one. With no target and unfinished work: **422** `{"code": "carry_over_target_required"}`, nothing
+  written (never a guess between several). With nothing unfinished no target is needed (`carry_over_to: null`). One
+  exception to "nothing written": if unfinished work appears just after such a target-less start (a task reopened, or
+  joined, at the same moment), the same 422 carries `"state": "closing"` (or `"cancelled"`): the sprint did change, and a
+  re-send with `carry_over_to` finishes it.
+  Unknown target, or the sprint itself: **422** `carry_over_target_invalid`.
+- **Close** is `active → closing → closed` and bumps `version` twice (`closed_at` set). While `closing` nothing can
+  join the sprint (409 `sprint_not_open`), it still holds the project's active slot and its milestone cannot close.
+  At `closed` the slot is free: `?sprint=active` is empty and another sprint can start, on both backends. Only an
+  active sprint closes: **409** `sprint_not_active` otherwise (`sprint_is_backlog` for the backlog). **Cancel** is
+  `planned → cancelled` (one `version` bump), then the same sweep. A resume that replaces the target (below) bumps
+  `version` once more.
+- **It is resumable, so re-send it.** The sweep works in chunks (up to 10 tasks per transaction), and one request
+  spends about 8 seconds on it. Which tasks a partial sweep moved first is unspecified. **202** with `"complete": false` (state `closing`, or `cancelled` with tasks left) means
+  out of time: re-send the SAME request. So does a **503** or a timeout: every chunk that committed is kept, nothing
+  half-moved. A re-send resumes with the RECORDED `carry_over_to` and does not check `If-Match` (the close was
+  already decided); `carried` counts THIS request's moves. A different target while the recorded one is still open
+  is **409** `{"code": "close_in_progress", "carry_over_to": "<recorded>"}`; if the recorded target was closed or
+  cancelled meanwhile, the one you send (or the default) replaces it. Once finished, a re-sent close is **409**
+  `sprint_not_active` and a re-sent cancel **409** `sprint_not_planned`: GET the sprint, `closed`/`cancelled` means
+  done.
+- A task reopened after its sprint closed stays, open, in the closed sprint; move it with a PATCH of `sprint`. A task
+  reopened in a CANCELLED sprint is different: a re-sent cancel sweeps it (with the same target rules).
 
 **Put a task in a sprint (SPRINT-5).** A task is in at most ONE sprint at a time (decision H-S3 A). Send `sprint` on
 `POST /tasks` or `PATCH /tasks/{id}`: a sprint key (or its `public_id`), `"backlog"` (the backlog sprint, created on
@@ -1603,7 +1693,8 @@ curl -s -X DELETE "$API/epics/RULEPERF/sprints/S12" -H "$AUTH"           # 200, 
 **Read sprint history (SPRINT-7).** Three paged reads (`limit` 1-1000, default 200, `offset`; follow `Link` until
 `X-Has-More` is false; `X-Total-Count` is the row count). Each row: `entity_type` (`task`/`epic`), `entity_id` (the
 public_id; outlives the entity), `entity_key` (display, as of the move), `sprint`, `sprint_id`, `joined_at`,
-`left_at`, `left_reason` (`moved`, `removed`, `deleted`; later `carried_over`, `sprint_cancelled`, `backfill`),
+`left_at`, `left_reason` (`moved`, `removed`, `deleted`, `carried_over` and `sprint_cancelled` (SPRINT-9); later
+`backfill`),
 `to_sprint`, `actor_sub`/`actor_label` (the verified mover; the label is display only; **both null unless you hold
 billing on the project or it is your own move**, the status-history rule, because a move can ride in the same PATCH as
 a status change), `entity_version` (tasks: the version before the move).

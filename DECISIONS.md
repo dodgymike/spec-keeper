@@ -5738,6 +5738,24 @@ Decided by: the coordinator (rounding, money shape, setter placement) and featur
   A client-scoped entry (`client_id=`, already allowed by `ck_audit_log_one_scope`) is a filed follow-up.
 - **The class-level storage calls** in `app/storage/client_billing.py` (the one composite client read) are the only
   ones allowed outside the guard itself; `tests/test_client_confinement_backstop.py` fails on any other.
+
+## 2026-11-22 — SPRINT-9: how a sprint close behaves beyond the design doc (task 1d02d939-01d2-43e6-a9e8-5d26821171ca)
+
+Decided by: feature-runner (SPRINT lane), confirmed sound by the reviewer gate; H-S10 A itself was decided by the human.
+
+- **No target is needed when nothing is unfinished.** H-S10's 422 `carry_over_target_required` applies only when
+  there is unfinished work, so closing a finished sprint with no next sprint just works (`carry_over_to: null`).
+- **Chunked on BOTH backends.** §5.3 said Postgres would close in one transaction; it is chunked like DynamoDB
+  (10 tasks per transaction, about 8 s per request, then 202 `complete: false`), so `closing` is observable on both,
+  lock holds stay short, and the resume contract is identical.
+- **A resume does not check `If-Match`.** The close was decided under the starting request's `If-Match`; a re-send
+  only finishes it with the RECORDED target. A different target is 409 `close_in_progress`, unless the recorded one
+  is no longer open, in which case the sent one (or the default) replaces it (a version bump).
+- **A re-send after the work is done is 409** (`sprint_not_active` for close; cancel keeps its `sprint_not_planned`),
+  not an idempotent 200: it matches start/cancel and the existing "GET and decide by the outcome" guidance.
+- **Cancel reuses the sweep** (`left_reason: sprint_cancelled`); a task reopened in a cancelled sprint is swept by a
+  re-sent cancel, while one reopened in a closed sprint stays there.
+- **Budget 8 s, not 15 s**: the Lambda timeout is 15 s (reliability P1-1).
 ## 45429d8a — agent runs are deleted with their project (human decision 2026-11-21)
 
 - **Decision.** Agent-run telemetry is deleted together with its project. It never blocks a project delete and needs

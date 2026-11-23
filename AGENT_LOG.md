@@ -13586,3 +13586,69 @@ SPRINT-17 `0731048`, with `main` @ `a2c34ed` merged in (merge commit, no rebase;
 **Follow-up for SPRINT-9.** Pass `onClose` to `SprintHeader` from BoardsPage (a carry-over dialog calling
 `POST .../close {"carry_over_to"}` with `If-Match`), reuse `replace`/`reloadSprints`; the hook already shows on
 `active` and `closing`. No merge, no deploy.
+## 2026-11-23 — feature-runner (SPRINT lane): SPRINT-9 sprint close and carry-over (task 1d02d939-01d2-43e6-a9e8-5d26821171ca)
+
+- **Branch** `agent/sprint-9-close-1d02d939`, worktree `/mnt/sdb4/claude-tmp/worktrees/sprint-9`, stacked on SPRINT-8
+  (`e2eb319`). Commits: `bc05f32` (feature), `8379606` (gate fixes, round 1), `b08cb91` (round 2), plus merges of
+  `main` (`81fe947`, `9cd5ff9`, `329593e` at `a2c34ed`). Merged, never rebased. Code only. No migration and nothing
+  reserved (`carry_over_to`, `closed_at` and the `carried_over`/`sprint_cancelled` left reasons already existed).
+- **Surface.** `POST /sprints/{key}/close` (new) and `POST /sprints/{key}/cancel` (now sweeps), optional body
+  `{"carry_over_to": "<key|public_id|backlog>"}`; response = SprintOut fields + `carried`, `stayed_done`,
+  `stayed_excluded`, `complete`; 200 done, 202 out of time (re-send). Codes: 422 `carry_over_target_required` (with
+  `state` when a target-less start already committed), 422 `carry_over_target_invalid`, 409 `sprint_not_active`,
+  `close_in_progress` (with `carry_over_to`), `sprint_not_open` (target). Storage `close_sprint`/`cancel_sprint` ->
+  `sprint_close.CloseResult`; shared decisions in `app/storage/sprint_close.py` (`run`, `_decide`), ops `_PgSweep` /
+  `_DynSweep`. Chunks of 10 tasks per transaction (DynamoDB also byte-bounded, at most 83 items), 8 s per request.
+  DynamoDB deletes `SPACTIVE` in the transaction that sets `closed`. Postgres: swept sprint FOR NO KEY UPDATE (also
+  `_sprint_row(for_update=True)` for every caller), target FOR SHARE, tasks by id, epics, then the change counter;
+  `SET LOCAL lock_timeout 5s`; 40P01/40001/55P03 -> 503 on the sweep and on every sprint join (task create/PATCH,
+  epic create with sprints).
+- **Implementer/test-engineer/documentation roles done by this feature-runner** (the four gates ran as separate agents).
+- **Gates.** Round 1 on `bc05f32`: security APPROVE (P3s); reviewer CHANGES-REQUESTED (P1: a Postgres resume with a
+  dead recorded target and nothing unfinished looped to 503); data-reviewer CHANGES-REQUESTED (P1: last-chunk budget
+  gave 202 on Postgres, 200 on DynamoDB; P2: 4 MB txn bound, 100-item test, "nothing written" 422); reliability
+  CHANGES-REQUESTED (P1: 15 s budget = Lambda timeout; P2: injected cancellation hit the META guard; no
+  lock_timeout; stateful 422; non-transient rejections). Round 2 on `8379606`: reviewer, security, reliability
+  APPROVE; data-reviewer CHANGES-REQUESTED (P1, introduced by the round-1 lock_timeout: epic create with sprints
+  escaped 55P03 as a 500). Round 3 on `b08cb91`: **all four APPROVE**.
+- **Deferred (to file):** BotoCoreError mid-sweep -> 500 not 503; Lambda Duration/Errors alarms and a
+  `sprint_close_incomplete` log metric; the first `_members()` read outside the time budget; SPRINT-15 acceptance:
+  reconcile pointer drift so the close sweep sees pointer-less members; an epic-create-with-backlog test case.
+- **Consumer surface.** `AGENTS_API.md` → pre-existing "Sprints — versioned, one active per project" subsection: new
+  paragraph "**Close a sprint, with carry-over (SPRINT-9).**" plus edited bullets (states, the start bullet, body
+  rules, string codes, history `left_reason`). `DECISIONS.md`: "SPRINT-9: how a sprint close behaves beyond the
+  design doc".
+- **Tests.** `tests/test_sprint_close_api.py` (new, both backends) and `tests/test_sprints_api.py::
+  test_close_and_cancel_permissions`; narrow sprint suites on `b08cb91`: 342 passed, 23 skipped. Full suite: task
+  completion note.
+
+## 2026-11-23 — feature-runner (SPRINT lane): SPRINT-10 sprint and milestone progress (task 35fd8dcd-afba-450f-8396-b4e0d945d12a)
+
+- **Branch** `agent/sprint-10-progress-35fd8dcd`, worktree `/mnt/sdb4/claude-tmp/worktrees/sprint-10`, stacked on
+  SPRINT-9. Commits `23531d2` (feature), `26d29fa` (gate fixes), plus merges of the SPRINT-9 branch (`0704e52`, and
+  its final state with `main` @ `a2c34ed`). Merged, never rebased. Code only. No migration, nothing reserved.
+- **Surface.** `GET /milestones/{key}/progress` and `GET /sprints/{key}/progress` (read; off the client allow-list;
+  a shared per-person `progress#` budget of 30/min, 429 + Retry-After; 503 on a DynamoDB read that kept changing or
+  passed its 8 s deadline). Schemas `MilestoneProgressOut`, `SprintProgressOut`, `SprintProgressRowOut`,
+  `ProgressByStatusOut`. Counts `total, done, excluded, open, by_status{todo,in_progress,blocked,deferred,other}`,
+  `percent_done` (1 dp, null at 0), `by_sprint`. Storage `milestone_progress`/`sprint_progress`; shared arithmetic
+  `app/storage/sprint_progress.py`; DynamoDB `_sprint_task_pubids` + `_batch_get_tasks(projection, deadline)` split
+  out of `_sprint_task_items` (SPRINT-8 behaviour unchanged).
+- **Implementer/test-engineer/documentation roles done by this feature-runner** (the five gates ran as separate agents).
+- **Gates.** Round 1 on `23531d2`: security, reviewer, reliability and performance APPROVE (reviewer P2s on the
+  contract: sprint dates, an `other` bucket; reliability P2s: per-route throttle, read deadline); data-reviewer
+  CHANGES-REQUESTED (P1: DynamoDB missed a task moved into an earlier-read sprint mid-read; P2: own counts 0 for a
+  sprint retargeted mid-read). Round 2 on `26d29fa`: **all five APPROVE**. Close-out commit fixes two doc examples
+  (reviewer P3).
+- **Deferred (to file):** raise `af20e062` to P1 (measured ~2,244 RCU per call at 2,000 tasks / 20 sprints, ~1.06 per
+  task, 2x the design estimate, all on one partition; pointers-only would be ~17x cheaper); a read cap counted from
+  pointers (T2, both backends); `?milestone=false` opt-out on sprint progress (T3); the 30/min budget can still put
+  ~1,120 RCU/s per person on one project partition (lower it or add a per-project budget); wire
+  `PROGRESS_RATELIMIT_*` in `app/config.py`; one shared deadline for `sprint_progress` and `own()` plus a per-attempt
+  check; fetch leftover ids on the last pointer pass instead of 503 under steady writes; 503-path tests; drift tests
+  for a missing pointer.
+- **Consumer surface.** `AGENTS_API.md` → pre-existing "Milestones — versioned, unlike epics" section: new bullet
+  "**Progress (SPRINT-10):** `GET /milestones/{key}/progress` ..." and paragraph "**Read progress (SPRINT-10).**";
+  the pre-existing Sprints recipe line now points to it.
+- **Tests.** `tests/test_sprint_progress_api.py` (new) and `tests/test_sprints_api.py::test_progress_routes_confinement`;
+  narrow run on `26d29fa`: 221 passed, 4 skipped (both backends). Full suite: task completion note.

@@ -1237,9 +1237,9 @@ class StorageBackend(Protocol):
     # * ``start_sprint``: ``planned -> active``. At most ONE active-or-closing
     #   iteration per project, also under a race: the loser gets
     #   ``sprint_active_exists`` naming the active sprint. ``cancel_sprint``:
-    #   ``planned -> cancelled`` (members move with SPRINT-5/9). Either on
-    #   another state: ``sprint_not_planned``; on the backlog:
-    #   ``sprint_is_backlog``.
+    #   ``planned -> cancelled`` (SPRINT-9: its unfinished tasks move like a
+    #   close). Either on another state: ``sprint_not_planned``; on the
+    #   backlog: ``sprint_is_backlog``.
     # * Every mutation bumps ``version``; a stale ``expected_version`` is
     #   ``VersionConflict``. Without it DynamoDB may 503 after its retries.
     # * ``update_milestone`` to ``closed`` is refused with
@@ -1262,8 +1262,35 @@ class StorageBackend(Protocol):
                       expected_version: str | None = None) -> SprintDTO: ...
     def start_sprint(self, slug: str, ident: str,
                      expected_version: str | None = None) -> SprintDTO: ...
+    # --- progress (SPRINT-10) -------------------------------------------------
+    # Shared rules: ``app/storage/sprint_progress.py`` (H-S1 A, H-S2 A).
+    # ``milestone_progress``: ``MilestoneProgressDTO`` over every sprint that
+    # targets the milestone (404 ``Milestone not found.``). ``sprint_progress``:
+    # ``SprintProgressDTO``, the sprint's own counts plus its milestone's
+    # progress (``None`` for the backlog); 404 ``Sprint not found.``. Computed
+    # on read, strongly consistent on both backends (never a GSI).
+    def milestone_progress(self, slug: str, ident: str): ...
+    def sprint_progress(self, slug: str, ident: str): ...
+
+    # --- close / cancel with carry-over (SPRINT-9) ---------------------------
+    # Shared rules (one decision path for both backends):
+    # ``app/storage/sprint_close.py``. ``close_sprint``: ``active -> closing ->
+    # closed``; ``cancel_sprint``: ``planned -> cancelled``; both then move every
+    # NON-terminal task to ``carry_over_to`` (or the H-S10 default) in chunks,
+    # each move guarded on the task still being in the sprint, bumping its
+    # version, writing its history interval (``carried_over`` /
+    # ``sprint_cancelled``) and change entry; an epic with a carried task joins
+    # the target. Returns ``sprint_close.CloseResult``; ``complete=False`` means
+    # the time budget ran out (or ``max_chunks``, for tests) and the same call
+    # resumes. A failed chunk is rolled back alone: what was carried is kept.
+    # DynamoDB deletes ``SPACTIVE`` in the transaction that sets ``closed``.
+    # Postgres maps a deadlock / lock timeout to ``BackendUnavailable``.
+    def close_sprint(self, slug: str, ident: str, carry_over_to=None,
+                     expected_version: str | None = None, *,
+                     max_chunks: int | None = None): ...
     def cancel_sprint(self, slug: str, ident: str,
-                      expected_version: str | None = None) -> SprintDTO: ...
+                      expected_version: str | None = None, *, carry_over_to=None,
+                      max_chunks: int | None = None): ...
 
     # --- sprint membership of tasks (SPRINT-5) ------------------------------
     # Shared rules: ``app/storage/sprint_membership.py``. ``create_task`` and

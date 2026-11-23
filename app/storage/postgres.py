@@ -103,6 +103,8 @@ from . import clients as CL
 from . import locks as L
 from . import milestones as MS
 from . import sprints as SP
+from . import sprint_close as SC_
+from . import sprint_progress as SPG
 from . import sprint_membership as SM
 from . import rates as RT
 from . import reopen as RO
@@ -1426,6 +1428,14 @@ class PostgresBackend:
 
     def create_epic(self, slug: str, data: dict, *,
                     client_change_allowed: bool = True) -> EpicDTO:
+        # SPRINT-9 (data P1 / reliability NEW-1): an initial ``sprints`` list
+        # joins under the bounded lock wait, so a timeout or deadlock is a
+        # retry-safe 503 here too, never a 500.
+        return self._sprint_join_txn(self._create_epic, slug, data,
+                                     client_change_allowed=client_change_allowed)
+
+    def _create_epic(self, slug: str, data: dict, *,
+                     client_change_allowed: bool = True) -> EpicDTO:
         project = self._project(slug)
         existing = db.session.execute(
             sa.select(Epic).where(
@@ -1806,14 +1816,16 @@ class PostgresBackend:
     def _join_sprint_row(self, project: Project, slug: str, ref: str, *,
                          ensure: bool = True) -> Sprint:
         """The sprint ``ref`` names, locked FOR SHARE until the caller commits
-        (a cancel/close takes FOR UPDATE, so it waits for this transaction and
-        this one sees its committed state). ``backlog`` creates the backlog
+        (a cancel/close takes FOR NO KEY UPDATE, which conflicts with FOR SHARE,
+        so it waits for this transaction and this one sees its committed
+        state). SPRINT-9: a bounded lock wait (5 s, then a retry-safe 503). ``backlog`` creates the backlog
         sprint on first use in its OWN short transaction (idempotent): callers
         must therefore take no lock and write nothing before this call, and
         re-read the project afterwards (``_project_after_join``).
         ``ensure=False``: the caller already ensured it (never commits)."""
         if ensure and SM.wants_backlog(ref):
             self.ensure_backlog_sprint(slug)
+        db.session.execute(sa.text("SET LOCAL lock_timeout = '5s'"))
         conds = [Sprint.key == ref] if MS.key_ok(ref) else []
         if MS.public_id_ok(ref):
             conds.append(Sprint.public_id == ref)
@@ -1961,8 +1973,30 @@ class PostgresBackend:
         db.session.commit()
         return ListPage(items=[_membership_dto(r, sprint.public_id) for r in rows], total=total)
 
+    @staticmethod
+    def _sprint_join_txn(fn, *args, **kwargs):
+        """SPRINT-9 (SPRINT-5 reliability note): a task create/PATCH or epic
+        create that joins a sprint holds it FOR SHARE, so a deadlock or lock timeout against
+        a concurrent close or delete is a retry-safe 503 (rolled back, nothing
+        written), as for the epic add/remove paths."""
+        try:
+            return fn(*args, **kwargs)
+        except OperationalError as exc:
+            db.session.rollback()
+            code = getattr(exc.orig, "sqlstate", None) or getattr(exc.orig, "pgcode", None)
+            if code in ("40P01", "40001", "55P03"):
+                raise BackendUnavailable(
+                    "The write was blocked by concurrent writes; nothing was "
+                    "written, retry.") from None
+            raise
+
     def create_task(self, slug: str, data: dict, *,
                     client_change_allowed: bool = True) -> TaskDTO:
+        return self._sprint_join_txn(self._create_task, slug, data,
+                                     client_change_allowed=client_change_allowed)
+
+    def _create_task(self, slug: str, data: dict, *,
+                     client_change_allowed: bool = True) -> TaskDTO:
         project = self._project(slug)
         data = dict(data)
         tags = data.pop("tags", [])
@@ -2063,6 +2097,14 @@ class PostgresBackend:
                     expected_version: str | None, *, agent: str | None = None,
                     require_owner: bool = False,
                     client_change_allowed: bool = True) -> TaskDTO:
+        return self._sprint_join_txn(
+            self._update_task, slug, ident, patch, expected_version, agent=agent,
+            require_owner=require_owner, client_change_allowed=client_change_allowed)
+
+    def _update_task(self, slug: str, ident: str, patch: dict,
+                     expected_version: str | None, *, agent: str | None = None,
+                     require_owner: bool = False,
+                     client_change_allowed: bool = True) -> TaskDTO:
         project = self._project(slug)
         data = dict(patch)
         # SPRINT-5: the target sprint is resolved (404) and locked FOR SHARE
@@ -4213,7 +4255,9 @@ class PostgresBackend:
                 .where(Sprint.project_id == project_id, sa.or_(*conds))
                 .order_by(sa.case((Sprint.key == ident, 0), else_=1)).limit(1))
         if for_update:
-            stmt = (stmt.with_for_update(of=Sprint)
+            # FOR NO KEY UPDATE (SPRINT-9): conflicts with a join's FOR SHARE,
+            # but not with the FOR KEY SHARE of a task move's FK check.
+            stmt = (stmt.with_for_update(of=Sprint, key_share=True)
                     .execution_options(populate_existing=True))
         row = db.session.execute(stmt).scalar_one_or_none()
         if row is None:
@@ -4379,16 +4423,95 @@ class PostgresBackend:
             return current.milestone_key
         return self._sprint_mutate(slug, ident, expected_version, apply)
 
+    # ----- progress (SPRINT-10) ----------------------------------------- #
+    # Shared rules: app/storage/sprint_progress.py. ONE grouped statement per
+    # milestone (sprints LEFT JOIN their current tasks), so the sprint list
+    # and the counts come from one snapshot.
+    def _milestone_progress(self, project: Project, m: Milestone):
+        rows = db.session.execute(
+            sa.select(Sprint, Task.status, sa.func.count(Task.id))
+            .outerjoin(Task, sa.and_(Task.sprint_id == Sprint.id,
+                                     Task.project_id == project.id))
+            .where(Sprint.project_id == project.id, Sprint.milestone_id == m.id)
+            .group_by(Sprint.id, Task.status)).all()
+        sprints = {}
+        tally = []
+        for sp, status, n in rows:
+            sprints[sp.id] = self._sprint_dto(sp, m.key)
+            if status is not None:
+                tally.append((sp.key, status.value, n))
+        return SPG.build_milestone(self._milestone_dto(m), list(sprints.values()), tally)
+
+    def milestone_progress(self, slug: str, ident: str):
+        project = self._project(T.require_slug(slug))
+        out = self._milestone_progress(project, self._milestone_row(project.id, ident))
+        db.session.commit()
+        return out
+
+    def sprint_progress(self, slug: str, ident: str):
+        project = self._project(T.require_slug(slug))
+        row = self._sprint_row(project.id, ident)
+
+        def own():
+            pairs = db.session.execute(
+                sa.select(Task.status, sa.func.count(Task.id))
+                .where(Task.sprint_id == row.id, Task.project_id == project.id)
+                .group_by(Task.status)).all()
+            return [(st.value, n) for st, n in pairs]
+        m = (db.session.get(Milestone, row.milestone_id)
+             if row.milestone_id is not None else None)
+        if m is not None and m.project_id == project.id:
+            out = SPG.build_sprint(self._sprint_dto(row, m.key), own,
+                                   self._milestone_progress(project, m))
+        else:
+            out = SPG.build_sprint(self._sprint_dto(row, None), own, None)
+        db.session.commit()
+        return out
+
+    # ----- sprint close / cancel with carry-over (SPRINT-9) ------------- #
+    # Shared rules: app/storage/sprint_close.py (``run`` decides; ``_PgSweep``
+    # does the writes). Lock order in EVERY transaction here: the swept sprint
+    # FOR NO KEY UPDATE (so the FOR KEY SHARE a task move's FK check takes on it
+    # never waits on it), then the target FOR SHARE, then the chunk's tasks by
+    # id (FOR NO KEY UPDATE on ``sprint_id = :swept``, which READ COMMITTED
+    # re-evaluates, so a task that moved out meanwhile is skipped; NO KEY
+    # rather than the note's FOR UPDATE because no key changes, and it still
+    # conflicts with every task writer's FOR UPDATE), then their
+    # epics by id, and only then the change counter (record_change). A join
+    # takes the target FOR SHARE first too, so the two never wait in a cycle.
+    # Every transaction sets ``lock_timeout = 5s``. A deadlock or lock
+    # timeout rolls back that one transaction and is a retry-safe 503: the
+    # request is resumable.
+    def close_sprint(self, slug: str, ident: str, carry_over_to=None,
+                     expected_version: str | None = None, *,
+                     max_chunks: int | None = None) -> SC_.CloseResult:
+        return self._sweep_sprint(slug, ident, SC_.CLOSE, carry_over_to,
+                                  expected_version, max_chunks)
+
     def cancel_sprint(self, slug: str, ident: str,
-                      expected_version: str | None = None) -> SprintDTO:
-        def apply(row, current, project):
-            if current.kind == SP.KIND_BACKLOG:
-                raise SP.backlog_immutable()
-            if current.state != SP.PLANNED:
-                raise SP.not_planned("cancelled")
-            row.state = SP.CANCELLED
-            return current.milestone_key
-        return self._sprint_mutate(slug, ident, expected_version, apply)
+                      expected_version: str | None = None, *, carry_over_to=None,
+                      max_chunks: int | None = None) -> SC_.CloseResult:
+        return self._sweep_sprint(slug, ident, SC_.CANCEL, carry_over_to,
+                                  expected_version, max_chunks)
+
+    def _sweep_sprint(self, slug, ident, action, carry_over_to, expected_version,
+                      max_chunks) -> SC_.CloseResult:
+        ref = SC_.parse_target(carry_over_to)
+        try:
+            ops = _PgSweep(self, slug, ident, action)
+            return SC_.run(ops, action=action, ref=ref, expected_version=expected_version,
+                           budget=SC_.Budget(max_chunks=max_chunks))
+        except OperationalError as exc:
+            db.session.rollback()
+            code = getattr(exc.orig, "sqlstate", None) or getattr(exc.orig, "pgcode", None)
+            if code in ("40P01", "40001", "55P03"):
+                raise BackendUnavailable(
+                    "The sprint close was blocked by concurrent writes; what was "
+                    "carried so far is kept. Re-send the same request.") from None
+            raise
+        except Exception:
+            db.session.rollback()
+            raise
 
     # ----- rates (BILLING-2) ---------------------------------------------
     # Contract: the "rates (BILLING-2)" block in base.py; shared rules:
@@ -5066,3 +5189,222 @@ class _RenderTask:
         self.position = t.position
         self.epic_key = epic_key
         self.tag_keys = [tag.key for tag in t.tags]
+
+
+class _PgSweep:
+    """SPRINT-9: the Postgres operations ``sprint_close.run`` drives (see the
+    lock-order note above ``PostgresBackend.close_sprint``). Every method is
+    its own short transaction; the sprint is pinned by row id once."""
+
+    _OPEN = tuple(s for s in TaskStatus if s not in TERMINAL_STATUSES)
+
+    def __init__(self, be: "PostgresBackend", slug: str, ident: str, action: str):
+        self.be, self.slug, self.action = be, slug, action
+        project = be._project(T.require_slug(slug))
+        self.project_id = project.id
+        self.sid = be._sprint_row(project.id, ident).id
+        db.session.commit()
+
+    def _project(self) -> Project:
+        """The pinned project row (by id: a slug reused meanwhile is never
+        followed; security P3-4)."""
+        project = db.session.get(Project, self.project_id)
+        if project is None:
+            db.session.rollback()
+            raise NotFound(f"Project '{self.slug}' not found.")
+        return project
+
+    def _dto(self, row: Sprint) -> SprintDTO:
+        return self.be._sprint_dto(row, self.be._milestone_key_of(row.milestone_id))
+
+    def _lock_swept(self) -> Sprint:
+        """The swept sprint FOR NO KEY UPDATE: the FIRST lock of every sweep
+        transaction, so it also sets the bounded lock wait (reliability P2-2)."""
+        db.session.execute(sa.text("SET LOCAL lock_timeout = '5s'"))
+        stmt = (sa.select(Sprint).where(Sprint.id == self.sid)
+                .with_for_update(key_share=True))
+        row = db.session.execute(
+            stmt.execution_options(populate_existing=True)).scalar_one_or_none()
+        if row is None:  # the project was deleted meanwhile
+            db.session.rollback()
+            raise SP.not_found()
+        return row
+
+    def _lock_target(self, target) -> Sprint | None:
+        """The target FOR SHARE, or None when it is gone or no longer open."""
+        row = db.session.execute(
+            sa.select(Sprint).where(Sprint.project_id == self.project_id,
+                                    Sprint.public_id == target.public_id)
+            .with_for_update(read=True)
+            .execution_options(populate_existing=True)).scalar_one_or_none()
+        if row is None or not SC_.joinable(self._dto(row)):
+            return None
+        return row
+
+    def _unfinished(self):
+        return sa.exists().where(Task.sprint_id == self.sid, Task.status.in_(self._OPEN))
+
+    # --- the ops ``sprint_close.run`` calls -------------------------------
+    def read(self) -> SprintDTO:
+        row = db.session.get(Sprint, self.sid, populate_existing=True)
+        if row is None:
+            db.session.rollback()
+            raise SP.not_found()
+        dto = self._dto(row)
+        db.session.commit()
+        return dto
+
+    def resolve(self, ref) -> SprintDTO:
+        if SM.wants_backlog(ref):
+            self.be.ensure_backlog_sprint(self.slug)
+        try:
+            row = self.be._sprint_row(self.project_id, ref)
+        except NotFound:
+            db.session.rollback()
+            raise SC_.unknown_target() from None
+        dto = self._dto(row)
+        db.session.commit()
+        return dto
+
+    def sprints(self) -> list[SprintDTO]:
+        out = self.be.list_sprints(self.slug)
+        db.session.commit()
+        return out
+
+    def has_unfinished(self, cur) -> bool:
+        found = db.session.execute(sa.select(self._unfinished())).scalar()
+        db.session.commit()
+        return bool(found)
+
+    def _transition(self, row: Sprint, **fields) -> SprintDTO:
+        for k, v in fields.items():
+            setattr(row, k, v)
+        row.version += 1
+        row.updated_at = utcnow()
+        db.session.flush()
+        dto = self._dto(row)
+        db.session.commit()
+        return dto
+
+    def begin(self, cur, expected_version, target) -> SprintDTO:
+        row = self._lock_swept()
+        start = SP.ACTIVE if self.action == SC_.CLOSE else SP.PLANNED
+        if row.state != start:
+            db.session.rollback()
+            raise SC_.Restart()
+        SP.check_version(row.version, expected_version)
+        if target is None:
+            # Atomic with the transition: a join waits on this row lock.
+            if db.session.execute(sa.select(self._unfinished())).scalar():
+                db.session.rollback()
+                raise SC_.target_required()
+        elif self._lock_target(target) is None:
+            db.session.rollback()
+            raise SC_.Restart()
+        return self._transition(row, state=SC_.sweeping_state(self.action),
+                                carry_over_to=target.key if target is not None else None)
+
+    def retarget(self, cur, target) -> SprintDTO:
+        row = self._lock_swept()
+        if row.state != SC_.sweeping_state(self.action) or row.version != cur.version:
+            db.session.rollback()
+            raise SC_.Restart()
+        if self._lock_target(target) is None:
+            db.session.rollback()
+            raise SC_.Restart()
+        return self._transition(row, carry_over_to=target.key)
+
+    def sweep(self, cur, target, budget) -> "SC_.SweepOutcome":
+        out = SC_.SweepOutcome()
+        while True:
+            moved = self._chunk(cur, target, budget)
+            if moved is SC_.NEEDS_TARGET:
+                out.needs_target = True
+                return out
+            if moved is SC_.OUT_OF_BUDGET:
+                out.out_of_budget = True
+                return out
+            if moved == 0:
+                return out
+            out.moved += moved
+
+    def _chunk(self, cur, target, budget):
+        """Move up to ``CHUNK`` unfinished tasks in ONE transaction. Returns the
+        number moved, ``NEEDS_TARGET`` when there is work but no target, or
+        ``OUT_OF_BUDGET`` when there is work but the budget is spent (checked
+        only once work is known to remain, as DynamoDB does: data P1-1)."""
+        swept = self._lock_swept()
+        if swept.state != SC_.sweeping_state(self.action) or (
+                target is not None and swept.carry_over_to != target.key):
+            db.session.rollback()
+            raise SC_.Restart()
+        to = None
+        if target is not None:
+            to = self._lock_target(target)
+            if to is None:
+                db.session.rollback()
+                raise SC_.Restart()
+        tasks = db.session.execute(
+            sa.select(Task)
+            .where(Task.project_id == self.project_id, Task.sprint_id == self.sid,
+                   Task.status.in_(self._OPEN))
+            .order_by(Task.id).limit(SC_.CHUNK)
+            .with_for_update(key_share=True)
+            .execution_options(populate_existing=True)).scalars().all()
+        if not tasks:
+            db.session.commit()
+            return 0
+        if to is None:
+            db.session.rollback()
+            return SC_.NEEDS_TARGET
+        if not budget.take():
+            db.session.rollback()
+            return SC_.OUT_OF_BUDGET
+        epic_ids = sorted({t.epic_id for t in tasks if t.epic_id is not None})
+        epics = db.session.execute(
+            sa.select(Epic).where(Epic.id.in_(epic_ids)).order_by(Epic.id)
+            .with_for_update(key_share=True)
+            .execution_options(populate_existing=True)).scalars().all() if epic_ids else []
+        project = self._project()
+        reason = SC_.reason(self.action)
+        for t in tasks:
+            self.be._move_task_sprint(project, t, to, reason)
+            t.version += 1
+        joined = []
+        now = utcnow()
+        for e in epics:
+            added = db.session.execute(
+                pg_insert(EpicSprint).values(epic_id=e.id, sprint_id=to.id, joined_at=now)
+                .on_conflict_do_nothing().returning(EpicSprint.epic_id)).scalar_one_or_none()
+            if added is not None:
+                joined.append(e)
+        db.session.flush()
+        for t in tasks:
+            record_change(self.project_id, "task", t.public_id, "upsert",
+                          version=t.version, snapshot=task_snapshot(_task_dto(t)))
+        for e in joined:
+            db.session.expire(e, ["sprints"])
+            record_change(self.project_id, "epic", e.public_id, "upsert",
+                          snapshot=epic_snapshot(_epic_dto(e)))
+        db.session.commit()
+        return len(tasks)
+
+    def finish(self, cur) -> SprintDTO:
+        row = self._lock_swept()
+        if row.state != SP.CLOSING or row.version != cur.version:
+            db.session.rollback()
+            raise SC_.Restart()
+        # Narrows, but cannot close, the reopen window: a reopen takes no lock
+        # on the sprint, so one committing after this check lands in the
+        # closed sprint, as on DynamoDB (reliability P3-1).
+        if db.session.execute(sa.select(self._unfinished())).scalar():
+            db.session.rollback()
+            raise SC_.Restart()
+        return self._transition(row, state=SP.CLOSED, closed_at=utcnow())
+
+    def stayed(self, cur) -> tuple[int, int]:
+        rows = db.session.execute(
+            sa.select(Task.status, sa.func.count())
+            .where(Task.sprint_id == self.sid).group_by(Task.status)).all()
+        db.session.commit()
+        return SC_.tally((s.value, n) for s, n in rows)

@@ -189,7 +189,7 @@ def test_concurrent_starts_of_one_sprint_agree_across_backends(app, project, if_
 def test_cancel(app, project):
     _ms(app)
     _sp(app)
-    c = _call(app, "cancel_sprint", SLUG, "S1")
+    c = _call(app, "cancel_sprint", SLUG, "S1").sprint
     assert (c.state, c.version) == ("cancelled", 2)
     for action in ("cancel_sprint", "start_sprint"):
         with pytest.raises(SP.SprintConflict) as ei:
