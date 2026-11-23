@@ -187,6 +187,13 @@ resource "aws_lambda_function" "app" {
       # spec-server members first, so no lockout.
       PROJECT_ISOLATION_ENFORCED = "true"
 
+      # 9e76b046 — the agent-marker rollout switch (app/config.py). Flipped ONLY
+      # here, by a reviewed plan/apply, after the backfill gate in infra/README.md
+      # ("Agent marker rollout"). Never with `aws lambda update-function-configuration
+      # --environment`: that replaces the whole map (an outage), and any flip
+      # outside Terraform is reverted by the next apply.
+      AUTH_REQUIRE_AGENT_GROUP = var.auth_require_agent_group ? "true" : "false"
+
       # HA-7 — public request->approve signup queue (signups.tf). The public
       # POST /api/v1/signup enqueues to SQS; GET /api/v1/validate + the admin
       # signups bridge read/write the signups table; the per-IP limiter uses the

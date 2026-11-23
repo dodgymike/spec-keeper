@@ -168,3 +168,76 @@ def test_safe_err_redacts_the_password_and_survives_empty_stderr(monkeypatch):
     # A non-zero exit with empty stderr must not raise IndexError: that would
     # abort the loop before the secret write and lose every user created so far.
     assert ea._safe_err(subprocess.CompletedProcess([], 1, "", "")) == ""
+
+
+# --------------------------------------------------------------------------- #
+# 9e76b046: every NEW agent also joins the spec-agents marker
+# --------------------------------------------------------------------------- #
+def _fake_aws(marker_exists=True, marker_error="ResourceNotFoundException"):
+    """A stand-in for the module's ``aws()`` (the fresh module copy, never a
+    shared object): just enough cognito-idp and secretsmanager."""
+    import json as _json
+    state = {"groups": {}, "secret": None, "calls": []}
+
+    def aws(*args):
+        state["calls"].append(args)
+        ok = subprocess.CompletedProcess(args, 0, "", "")
+        if args[:2] == ("secretsmanager", "get-secret-value"):
+            return subprocess.CompletedProcess(args, 0, _json.dumps({"users": {}}), "")
+        if args[:2] == ("secretsmanager", "put-secret-value"):
+            state["secret"] = _json.loads(args[args.index("--secret-string") + 1])
+            return ok
+        user = args[args.index("--username") + 1] if "--username" in args else None
+        if args[1] == "admin-add-user-to-group":
+            grp = args[args.index("--group-name") + 1]
+            if grp == "spec-agents" and not marker_exists:
+                return subprocess.CompletedProcess(
+                    args, 254, "", f"An error occurred ({marker_error})")
+            state["groups"].setdefault(user, []).append(grp)
+            return ok
+        if args[1] == "admin-list-groups-for-user":
+            return subprocess.CompletedProcess(
+                args, 0, _json.dumps(state["groups"].get(user, [])), "")
+        return ok  # admin-create-user, admin-set-user-password
+    return aws, state
+
+
+def test_new_agent_joins_the_agent_marker(monkeypatch):
+    ea = load(monkeypatch, POOL_ID="eu-west-1_TESTPOOL")
+    aws, state = _fake_aws()
+    monkeypatch.setattr(ea, "aws", aws)
+    monkeypatch.setattr(sys, "argv", ["enrol_agents.py", "feature-runner"])
+    assert ea.main() == 0
+    user = f"feature-runner@{ea.DOMAIN}"
+    assert sorted(state["groups"][user]) == ["spec-agents", "spec-writers"]
+    # The secret still records the single CAPABILITY group (the marker grants nothing).
+    assert state["secret"]["users"]["feature-runner"]["groups"] == ["spec-writers"]
+
+
+def test_missing_marker_group_does_not_fail_enrolment(monkeypatch, capsys):
+    """Rollout order: the script may run before the group's Terraform is applied."""
+    ea = load(monkeypatch, POOL_ID="eu-west-1_TESTPOOL")
+    aws, state = _fake_aws(marker_exists=False)
+    monkeypatch.setattr(ea, "aws", aws)
+    monkeypatch.setattr(sys, "argv", ["enrol_agents.py", "feature-runner"])
+    assert ea.main() == 0
+    assert state["groups"][f"feature-runner@{ea.DOMAIN}"] == ["spec-writers"]
+    assert "backfill_agents.py --apply" in capsys.readouterr().out
+
+
+def test_guard_rejects_an_agent_marker_naming_a_permission_group():
+    r = _run({"AUTH_GROUP_AGENT": "spec-writers"}, "backlog-triage")
+    assert r.returncode == 2, r.stderr
+    assert "AUTH_GROUP_AGENT" in r.stderr
+
+
+def test_other_marker_add_errors_fail_the_enrolment(monkeypatch, capsys):
+    """Only a missing group is tolerated; a throttle on the marker add is a
+    FAIL and nothing is written to the secret (it is the record)."""
+    ea = load(monkeypatch, POOL_ID="eu-west-1_TESTPOOL")
+    aws, state = _fake_aws(marker_exists=False, marker_error="TooManyRequestsException")
+    monkeypatch.setattr(ea, "aws", aws)
+    monkeypatch.setattr(sys, "argv", ["enrol_agents.py", "feature-runner"])
+    assert ea.main() == 1
+    assert state["secret"] is None
+    assert "add-to-group spec-agents" in capsys.readouterr().out

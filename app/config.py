@@ -398,6 +398,20 @@ class Config:
     # (app.helpers.caller_is_client). Must differ from the permission groups and
     # AUTH_GROUP_HUMAN (boot refuses otherwise). Blank -> the default.
     AUTH_GROUP_CLIENT = (os.environ.get("AUTH_GROUP_CLIENT") or "").strip() or "spec-clients"
+    # The positive AGENT marker (9e76b046, decision 2026-11-21). Grants NO
+    # permission (not in the group->permission map); it only answers "is the
+    # verified caller an agent?" for agent-run telemetry writes
+    # (app.helpers.require_agent_writer). Joined by scripts/enrol_agents.py, the
+    # enrolment redeem, and scripts/backfill_agents.py for existing agents. Must
+    # differ from the permission groups, AUTH_GROUP_HUMAN and AUTH_GROUP_CLIENT
+    # (boot refuses otherwise). Blank -> the default.
+    AUTH_GROUP_AGENT = (os.environ.get("AUTH_GROUP_AGENT") or "").strip() or "spec-agents"
+    # Rollout switch for the agent marker. OFF (the default) while the group may
+    # not exist yet or is not yet backfilled: a verified writer that is neither
+    # human nor client and does NOT carry AUTH_GROUP_AGENT still writes telemetry
+    # (the TELEM-2 negative rule) and a WARNING is logged. ON once
+    # scripts/backfill_agents.py --apply has run: such a caller gets 403.
+    AUTH_REQUIRE_AGENT_GROUP = _bool("AUTH_REQUIRE_AGENT_GROUP", False)
 
     # --- Admin user-lifecycle API (HA-5) --------------------------------
     # Cognito user pool the admin endpoints (GET/POST /api/v1/admin/users...)

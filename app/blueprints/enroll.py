@@ -437,7 +437,7 @@ def _provision(cfg, client, pool_id, *, agent_name: str, project_slug: str, role
     immutable ``sub`` comes off the AdminCreateUser response (or AdminGetUser on an
     existing user). Returns ``(username_alias, password, sub)``. NEVER logs the
     password."""
-    from botocore.exceptions import ClientError
+    from botocore.exceptions import BotoCoreError, ClientError
 
     username = _provisioned_username(cfg, agent_name=agent_name, project_slug=project_slug)
     write_group = cfg.get("AUTH_GROUP_WRITE", "spec-writers")
@@ -475,6 +475,28 @@ def _provision(cfg, client, pool_id, *, agent_name: str, project_slug: str, role
     client.admin_add_user_to_group(
         UserPoolId=pool_id, Username=username, GroupName=write_group
     )
+    # 9e76b046: the positive agent marker (grants nothing; agent-run telemetry
+    # writes require it once AUTH_REQUIRE_AGENT_GROUP is on). BEST-EFFORT: the
+    # token is already burned, so failing the redeem over a group that grants
+    # nothing would strand a user nobody holds the password of (reliability F3).
+    # A missing group (its Terraform may be applied after this code ships) or
+    # any other Cognito error leaves the agent unmarked and logged; the next
+    # scripts/backfill_agents.py --apply marks it.
+    from ..helpers import agent_group
+    try:
+        client.admin_add_user_to_group(
+            UserPoolId=pool_id, Username=username, GroupName=agent_group(cfg)
+        )
+    except (ClientError, BotoCoreError) as exc:
+        code = (exc.response.get("Error", {}).get("Code") if isinstance(exc, ClientError)
+                else None) or type(exc).__name__
+        missing = code == "ResourceNotFoundException"
+        # ERROR once the marker is required: the new agent's telemetry 403s.
+        level = logging.ERROR if (cfg.get("AUTH_REQUIRE_AGENT_GROUP") or not missing) \
+            else logging.WARNING
+        current_app.logger.log(
+            level, "enroll: agent marker group %r not added (%s); the new agent is "
+            "unmarked until scripts/backfill_agents.py --apply", agent_group(cfg), code)
 
     # Single project membership at the enrolled role (idempotent upsert). The
     # sub is the server-resolved Cognito identity, never a client-supplied value.
