@@ -1064,3 +1064,47 @@ def test_a_planted_transcript_path_never_stops_the_sweep_cleanup(tmp_path):
     metrics.sweep(SID, time.monotonic() + 5)
     assert not [f for f in os.listdir(os.path.join(d, "runs"))
                 if f.startswith("00000000-0000-4000-8000-00000000f") and f.endswith(".json")]
+
+
+def test_a_resume_time_at_or_before_the_last_stop_is_ignored():
+    """Mutation: dropping the `at <= last stop` guard in Bindings._note_resumed."""
+    st = _store()
+    ctx = "araceresume00001"
+    t0 = time.time() - 10 ** 5
+    st.adopt(ctx, "Explore", at=t0)
+    st.mark_stopped(ctx, at=t0 + 100)
+    st.adopt(ctx, "Explore", at=t0 + 50, note_active=True)    # a hook that raced the stop
+    st.adopt(ctx, "Explore", at=t0 + 100, note_active=True)   # exactly at the stop
+    s = st.snapshot()["seen"][ctx]
+    assert not s.get("resumes")
+    assert [k for k, _, _ in metrics._segments(st.snapshot()["seen"], ctx)] == [0]
+    st.adopt(ctx, "Explore", at=t0 + 200, note_active=True)   # a real resume still counts
+    assert st.snapshot()["seen"][ctx]["resumes"] == [t0 + 200]
+
+
+def test_every_kept_segment_keeps_its_own_resume_time_past_the_fold(monkeypatch):
+    """Mutation: capping resumes at MAX_STOPS instead of MAX_STOPS + 1 (the segment right after the fold loses its)."""
+    monkeypatch.setattr(binding, "MAX_STOPS", 3)
+    st = _store()
+    ctx = "aresumecap00001"
+    gap = 2 * metrics.SEGMENT_LOOKBACK            # longer than the lookback, so the fallback start is the resume's
+    t0 = time.time() - 10 ** 6
+    st.adopt(ctx, "Explore", at=t0)
+    for i in range(6):
+        if i:
+            st.adopt(ctx, "Explore", at=t0 + gap * i, note_active=True)   # no first_after: the fallback path
+        st.mark_stopped(ctx, at=t0 + gap * i + 100)
+    st.adopt(ctx, "Explore", at=t0 + gap * 6, note_active=True)
+    for k, lo, _hi in metrics._segments(st.snapshot()["seen"], ctx):
+        if k:
+            assert lo == t0 + gap * k - metrics.SEGMENT_LOOKBACK, k
+
+
+def test_meta_update_reports_when_it_had_to_drop_a_closed_run(monkeypatch):
+    """Mutation: Meta.update always returning True."""
+    monkeypatch.setattr(metrics, "MAX_META_BYTES", 4096)
+    m = metrics.Meta(os.environ["CLAUDE_PLUGIN_DATA"], SID)
+    assert m.update({str(uuid.UUID(int=1)): {"bytes": 1}}, {}) is True
+    big = {str(uuid.UUID(int=i)): {"terminal": True} for i in range(300)}
+    assert m.update(big, {}, keep=set(big)) is False
+    assert os.path.getsize(m.path) <= 4096
