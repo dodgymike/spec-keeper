@@ -6560,3 +6560,32 @@ project. Existing settings migrate so nothing visible changes.
   are all in `app/telemetry.py`, so the two backends cannot differ there.
 - **Who decided.** The CCPLUGIN lane runner (feature-runner), as technical choices within H-P2/H-P3/H-P4. Gates:
   listed in `AGENT_LOG.md`.
+
+## 2026-11-24 — CCPLUGIN-39 (589d7689): bound open subagent segments by an activity window
+
+- **Context.** An open subagent segment (no `SubagentStop` after its start or last resume: killed, interrupted, or
+  still running) fanned out to every later binding of the session. 100 open tails x 2,000 bindings planned about
+  200,000 child runs in 4-7 s, past the 3 s watchdog, so the session posted nothing.
+- **Decision (human, 2026-11-24, the "activity window" option).** An open segment fans out only to the parent
+  bindings active up to `OPEN_SEGMENT_GRACE_SECONDS` (30 minutes) after its last observed activity. The same load now
+  plans about 2,000 runs in about 0.06 s.
+- **Interpretation (the implementer's reading, open to the human).** The window is the parent bindings that overlap
+  [segment start, last activity + grace). The literal reading, [last activity, last activity + grace], would drop the
+  usage of bindings that were active while the tail worked and closed before its last activity.
+- **Why mtime is the activity signal.** A row is written at or after its own timestamp, so the transcript's mtime is
+  never earlier than the last row. Last activity is the latest of that mtime, the segment start, its sighting, first
+  row and resumes, and its own bindings. The hook re-reads the mtimes after parsing and re-plans if one moved, so a
+  row written during the parse is not left outside the window.
+- **Terminal rules.**
+  - The run that reaches the bound stays OPEN, not terminal, so later activity extends the same run.
+  - A child whose parent binding closed after the bound ends at that close, with the same status as before.
+  - An unattributed stretch that reaches the bound stays open; the server's reaper closes it.
+- **Write reserve.** The time guard reserves the closing run-record write in proportion to its size:
+  `META_WRITE_SECONDS` (0.15 s) plus record bytes over `META_WRITE_BYTES_PER_SECOND` (4 MB/s, half the slowest
+  measured rate). A 5 MB record (60k closed and 12k open runs) reserves about 1.5 s. `Meta.update` serialises the
+  record once (it was three times).
+- **`SubagentStop` on interrupt or kill: untested, not faked.** It needs a real Claude Code session; CCPLUGIN-21's
+  end-to-end proof and CCPLUGIN-23's hook spike follow-up can measure it. Either way the design is safe: with no
+  `SubagentStop` the segment stays open and the activity window bounds it.
+- **Who decided.** The human chose the option; the feature-runner made the technical reading above. Gates are in
+  `AGENT_LOG.md`.
