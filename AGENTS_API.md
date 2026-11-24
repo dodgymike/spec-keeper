@@ -848,6 +848,7 @@ the caller posts them.
 | **Pick exactly one task** | `POST /projects/{slug}/tasks/claim-next` |
 | Keep a long claim alive (heartbeat) | `POST /projects/{slug}/tasks/{id}/renew` |
 | Report your run's telemetry (duration, tokens, errors) | `POST /projects/{slug}/agent-runs` (or `/agent-runs/batch`) — see "Report agent-run telemetry" |
+| Read your own run back (`seq`, `status`); list or summarise runs (people only) | `GET /projects/{slug}/agent-runs/{run_id}/ack` (agents); `GET /projects/{slug}/agent-runs`, `.../{run_id}`, `.../summary` (human members) — see "Read runs and the summary (CCPLUGIN-12/13)" |
 | Restate / inspect a task | `GET /projects/{slug}/tasks/{id}` (returns `ETag`) |
 | Record a discovered follow-up | `POST /projects/{slug}/tasks` |
 | Reserve a migration/table/queue number | `POST /projects/{slug}/reservations` |
@@ -1004,8 +1005,9 @@ curl -s -H 'Content-Type: application/json' \
 ### Report agent-run telemetry (agent-run v1)
 
 `POST /projects/{slug}/agent-runs` records one run's duration, token usage and errors; it is
-separate from the task lease above (it does not renew anything). Contract: `agent-run/1`. The read
-routes (list, detail, summary) come with CCPLUGIN-12/13; today these routes only write.
+separate from the task lease above (it does not renew anything). Contract: `agent-run/1`. The write
+routes are below; the read routes (list, detail, ack, summary) are under "Read runs and the summary
+(CCPLUGIN-12/13)" at the end of this section.
 
 *Producer: the spec-keeper Claude Code plugin (CCPLUGIN-9).* In a project that opts in with
 `.claude/speckeeper.json`, the plugin's hooks (task events, `Stop`, `SubagentStop`, `SessionEnd`) build these
@@ -1100,6 +1102,91 @@ curl -s -X POST "$B/projects/$SLUG/agent-runs" -H "Authorization: Bearer $TOKEN"
   | 401 or 403 on the whole request | Stop sending and keep the spool: the token expired (re-mint it) or the agent lost `write` on the project. |
 
   The spec-keeper Claude Code plugin's sender implements this table (`plugins/spec-keeper/lib/speckeeper/spool.py`); a 401/403 pauses that project's sending for 10 minutes and keeps the spool, it retries a whole-request 404 slowly instead of dropping it, because a deleted project and a server without the route look the same, and a whole-request 413 is split and resent when it covers several runs, or retried slowly when it covers one, because only an edge in front of the server can refuse a run the plugin accepted (at most 64 KiB).
+
+#### Read runs and the summary (CCPLUGIN-12/13)
+
+Four read routes. The list, detail and summary are for **people**, not agents. An agent reads only its
+own run's `seq` and `status`, through `ack`.
+
+```bash
+# list, newest first (started_at, then run_id, both descending)
+curl -s -D- "$B/projects/$SLUG/agent-runs?model=<model>&from=2026-11-01T00:00:00Z&to=2026-12-01T00:00:00Z&limit=50" \
+  -H "Authorization: Bearer $TOKEN"
+# one run, with events and producer
+curl -s "$B/projects/$SLUG/agent-runs/<run_id>" -H "Authorization: Bearer $TOKEN"
+# an agent's read-back of its OWN run
+curl -s "$B/projects/$SLUG/agent-runs/<run_id>/ack" -H "Authorization: Bearer $TOKEN"
+# -> 200 {"run_id": "...", "seq": 3, "status": "running"}
+# summary
+curl -s "$B/projects/$SLUG/agent-runs/summary?group_by=epic&from=2026-11-01T00:00:00Z&to=2026-12-01T00:00:00Z" \
+  -H "Authorization: Bearer $TOKEN"
+```
+
+- **`GET /projects/{slug}/agent-runs`** returns a bare JSON array of runs. Filters:
+  - `task`: the full task public_id (an 8-character prefix is a 422).
+  - `epic`: the epic the run's task is in NOW, not when the run was written.
+  - `agent`: the run's `agent_label`.
+  - `model`: a model id; matches runs that used it in any price class.
+  - `from` and `to`: on `started_at`, half-open `[from, to)`, ISO 8601 with an offset.
+  - `limit` 1-200 (default 50) and `offset` 0-5,000 (default 0).
+- **Paging.** The response carries `X-Has-More` and, when more exist, a `Link` header (`rel="next"`)
+  that keeps your filters. Follow `Link` until `X-Has-More` is `false`. Never compute the next offset
+  as `offset + limit`.
+  - **Only the newest 5,000 runs of a query can be paged.** A page reads every run before it, so a walk
+    past 5,000 runs (or a selective `agent`/`model`/`epic` filter that has to skip that many) ends in
+    422 `too_many_runs`. Narrow `to` (or `from`) and page again.
+  - **De-duplicate by `run_id`.** Paging is by offset over a newest-first list that keeps growing: a
+    run posted between two pages, or a late post with an older `started_at` (producers spool, and
+    `started_at` may be up to 72 hours back), shifts later pages, so a row can repeat or, under a late
+    post, be skipped. For a stable read, fix `to` more than 72 hours in the past (a late post can
+    carry a `started_at` up to 72 hours back).
+- **`GET /projects/{slug}/agent-runs/{run_id}`** is the same run view plus `events` and `producer`. A
+  missing run, a malformed id and a run in another project are all 404 `Agent run not found.`
+- **`GET /projects/{slug}/agent-runs/{run_id}/ack`** is for agents only (the writer gate: a human gets
+  403, a client 404). It returns `{run_id, seq, status}` as stored, for the caller's OWN run. Another
+  principal's run gets the same 404 as a missing run.
+- **`GET /projects/{slug}/agent-runs/summary?group_by=task|epic|agent|model|day`** aggregates the runs
+  that started in `[from, to)`. `group_by` is required; `day` is the UTC date of `started_at`. The body
+  is `{group_by, from, to, runs_read, rows, totals}`. Each row has `key`, `runs`, `wall_seconds`,
+  `active_seconds`, `human_prompts`, `marked_corrections`, `interrupts`, `tool_denials`, `errors`
+  (`tool_errors` summed over tools, `api_errors`, `refusals`, `test_failures`, `hook_errors`,
+  `spool_dropped`) and `models`. With billing it also has `human_wait_seconds`, `tokens` (summed counts
+  per model; a count that is zero is left out) and `cost`.
+  - A null `key` is the unattributed row: no task, no epic, no `agent_label`, or no usage. `totals` has
+    no `key`.
+  - `human_prompts` counts DISTINCT prompt ids per row, so parallel runs sharing one prompt count it
+    once. `marked_corrections` counts the distinct prompts marked with `/spec-keeper:correction`.
+  - With `group_by=model` a run counts in each model it used, so those rows do not add up to `totals`.
+    Every other grouping partitions the runs, and its rows do.
+  - `runs_read` is how many runs were read for the answer.
+- **Who can read (H-P3).** Human project members only. The gate is `helpers.require_run_reader`.
+  - An agent, or shared `API_KEYS` mode, gets **403** with a fixed message:
+    `Agent-run reads are for people on the project. An agent reads its own run with GET .../agent-runs/{run_id}/ack.`
+  - A client token gets the unknown-URL 404. A non-member gets the missing-project 404.
+- **Money keys need billing on the project.** Without it these keys are ABSENT, not null:
+  - on a run: `agent_sub`, `human_wait_seconds`, `usage`, `producer_cost`, `prompt`, `cost`;
+  - on a summary row and `totals`: `human_wait_seconds`, `tokens`, `cost`.
+
+  They are published in the OpenAPI document as `x-money: true`. A run still carries its durations,
+  counts, `models`, `human` (prompt count, `marked_corrections`, interrupts, tool denials) and
+  `errors`. Prompt ids and prompt text are never returned; text storage is CCPLUGIN-11.
+- **Cost** is `{costs: {<currency>: <integer minor units>}, unpriced: [<price class>, ...]}`. Each run is
+  priced at its own `started_at` from the model price table. A class with no price in force is listed
+  in `unpriced`, never counted as 0, and currencies never mix. Cost is computed only for billing
+  readers, from one read of the price table per request. Sums are exact and rounded half-even ONCE per
+  row, so a row's cost is not the sum of rounded run costs.
+- **Errors.**
+  - **422** `code=too_many_runs`: the request would read over 5,000 runs, or a summary body would pass
+    the response cap. It is never a partial result. Narrow `from`/`to` (or add `task`).
+  - **503** with `Retry-After: 5`: the backend was throttled or unavailable, or the read used up its
+    10-second budget. Retry after the delay; nothing was changed.
+  - **422** on a bad query, for example a `from` without a UTC offset, `from >= to`, an unknown
+    `group_by`, or `limit` outside 1-200.
+  - **404** `Agent run not found.` on the detail and ack routes.
+- **Eventual consistency.** On DynamoDB a run posted a moment ago may not be listed or counted yet.
+- **Wait time is billing-only, but not secret from staff.** `human_wait_seconds` is hidden without
+  billing, yet `wall_seconds - active_seconds` (and the `blocked`/`unblocked` event times on the
+  detail view) give staff an upper bound on it. The marking hides the exact figure only.
 
 ## Complete a task (definition-of-done)
 

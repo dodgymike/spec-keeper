@@ -224,6 +224,34 @@ def canonical_json(v):
     return None if v is None else json.dumps(v, sort_keys=True, separators=(",", ":"))
 
 
+#: The ONLY fields a summary run read keeps (CCPLUGIN-13; performance gate: on
+#: DynamoDB the parse cost scales with the attribute count, 27 -> 11 attributes
+#: is ~2.4x cheaper per item). ``telemetry._Acc``/``_keys``/``_run_costs`` read
+#: nothing else; a new field they read must be added here.
+SUMMARY_READ = ("run_id", "task_id", "started_at", "agent_label", "wall_seconds",
+                "active_seconds", "human_wait_seconds", "usage", "human", "errors")
+#: ...expressed as what the read leaves out (``iter_agent_runs(omit=...)``).
+SUMMARY_OMIT = tuple(f for f in READ_FIELDS if f not in SUMMARY_READ)
+#: The fields a LIST run read leaves out (CCPLUGIN-12): a list row never shows
+#: them (the detail view reads the whole run by key).
+LIST_OMIT = ("events", "producer")
+#: Wall-clock budget of one agent-run READ request (list, detail, summary,
+#: ack): under the 15 s Lambda timeout, so a throttled read is a retryable 503
+#: ``deadline``, never an API Gateway 5xx. Checked before every storage call
+#: (``check_deadline``), as the batch write does.
+READ_DEADLINE_S = 10.0
+#: Most seconds one read may sleep backing off throttled BatchGetItem keys.
+READ_SLEEP_BUDGET_S = 3.0
+
+
+def too_many_runs(cap: int):
+    """The 422 ``too_many_runs`` of a read past ``cap`` index entries."""
+    from .errors import RunReadTooLarge
+    return RunReadTooLarge(
+        f"This would read more than {cap} agent runs. Narrow the from/to range "
+        "(or add a task filter).")
+
+
 _TS_FIELDS = ("started_at", "first_received_at", "last_received_at", "ended_at",
               "last_activity_at")
 
@@ -251,6 +279,14 @@ def read_view(row: dict) -> dict:
 def set_deadline(monotonic_at: float | None) -> None:
     from flask import g
     g.agent_run_deadline = monotonic_at
+
+
+def current_deadline() -> float | None:
+    """The request's run deadline (``time.monotonic`` seconds), or None."""
+    from flask import g, has_app_context
+    if not has_app_context():
+        return None
+    return getattr(g, "agent_run_deadline", None)
 
 
 def check_deadline() -> None:

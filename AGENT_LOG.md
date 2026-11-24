@@ -15911,3 +15911,104 @@ project to `enforced` may still need `reconcile_epic_markers.py --apply` first, 
   nit for CCPLUGIN-40: assert the segment list is non-empty in
   `test_every_kept_segment_keeps_its_own_resume_time_past_the_fold`.
 - Code only: not merged to main, not deployed. CCPLUGIN-12/13 not started.
+
+## 2026-11-24 — feature-runner: TELEM-4 deterministic money assertion in the model-prices replay test (task 5d24bbf7-a167-4e85-8e56-b32af383f69e)
+
+- **Branch** `agent/telem-4-flaky-5d24bbf7`, worktree `/mnt/sdb4/claude-tmp/worktrees/ccplugin-12` (this close-out
+  commit from `/mnt/sdb4/claude-tmp/worktrees/ccplugin-12-t4`), stacked on `agent/ccplugin-9-hooks-563ca0b3` @
+  `36ccb75` (CCPLUGIN-9 not yet on `main`; `main` @ `ce56244` is its ancestor). Commits: `e678420` (fix), `e635709`
+  (gate round 1 fix). Never rebased.
+- **Change:** `tests/test_model_prices_post.py::test_a_replay_through_storage_with_the_http_serializer_withholds_money`
+  asserted the substring `"100"` never occurs in a stringified replay body that holds random UUIDs (flaky: seen in the
+  CCPLUGIN-9 full run). It now walks the body structurally: no money key (`currency`, `per_mtok_minor`,
+  `per_request_minor`) at any depth, with JSON-encoded string leaves decoded and walked; the posted amount 139 absent
+  as an int or float leaf and as a whole number in the body text (a regex no hex run can match); `"USD"` absent from
+  the body text (a uuid4 is hex, so that substring check was never the flaky half). Test-only.
+- **Chain:** spec-keeper moved TELEM-4 todo → in_progress (owner `feature-runner`, owner PATCH); feature-runner
+  implemented; reviewer and security gated (both required by the brief). No documentation gate: no consumer-facing
+  surface (a test assertion only).
+- **Gate verdicts (final sha `e635709`):**
+  - reviewer: r1 CHANGES-REQUESTED `e678420` (dropping the `"USD"` substring check lost coverage: a `"139 USD"`
+    label leak passed; the amount checked only as an int leaf); **r2 APPROVED `e635709`** (label mutation now fails;
+    fuzzed 500,000 synthetic bodies, 0 false hits; the file passed 4 times on both backends).
+  - security: r1 CHANGES-REQUESTED `e678420` (P1 currency tripwire weaker: money in a JSON string, "USD" in a longer
+    string or as a key; P2 amount int-only); **r2 APPROVED `e635709`** (7 mutants, every one fails on both backends;
+    informational P2: a JSON string with leading whitespace is not decoded; not taken).
+- **Mutation checks** (archive copies, never the worktree): no-op `withhold_money` fails it; `amt: 139` under a renamed
+  key fails it; `label = "139 USD"` and a JSON-encoded `per_mtok_minor` string fail it (2 failed each, both backends).
+- **Tests:** `tests/test_model_prices_post.py` 73 passed, 2 skipped (both backends). Full suite, unsharded, both
+  backends (own Postgres `cc12-pg` :55912 per-run database, own DynamoDB Local `cc12-ddb2` `-inMemory -sharedDb`
+  :8913, 3-hour cap) on `e635709`: **8224 passed, 464 skipped, 0 failed** (1:03:24). A full run on `e678420` was
+  stopped when the gates superseded it.
+- **Consumer surface:** none. A test assertion changed; no route, field, status code, parameter or flag.
+- **Reserved:** nothing. No migration.
+- Code only: not merged to `main`, not deployed.
+
+## 2026-11-24 — feature-runner: CCPLUGIN-12/13 agent-run read API and telemetry summary (tasks 2a50237a-84b8-46f8-852c-ab4b934db7f2, a46566c4-bbd7-49d2-9317-2476a7b2e41c)
+
+- **Branch** `agent/ccplugin-12-13-run-reads-2a50237a`, worktree `/mnt/sdb4/claude-tmp/worktrees/ccplugin-12`, stacked on
+  `agent/telem-4-flaky-5d24bbf7` @ `e635709`. Commits: `0fd7340` (feature), `df4e3f6`, `c92fe7f`, `15b7904` (gate rounds
+  1-3 fixes), `e479338` (a merge of the TELEM-4 tip `c6f5ef3`, which carries `main` @ `86f796b` with CCPLUGIN-9 landed;
+  no content change beyond TELEM-4's AGENT_LOG entry). Never rebased. **Deviation from "one logical commit per task":** the
+  two tasks are one change (12 is the reads, 13 the summary on the same storage surface), and the gates went four rounds
+  under a no-rebase brief, so the fixes are separate commits; treat `e635709..<this close-out>` as the change.
+- **Chain:** spec-keeper moved both tasks blocked → in_progress (owner `feature-runner`; blockers TELEM-2 and CCPLUGIN-1
+  both done); feature-runner implemented; documentation wrote the `AGENTS_API.md` subsection; reviewer, security,
+  data-reviewer, reliability-reviewer and performance-reviewer gated every round, each re-verifying its own
+  CHANGES-REQUESTED and the final edit. spec-keeper completes both tasks and files the follow-ups.
+- **Surface added:**
+  - `GET /projects/{slug}/agent-runs` (filters `task`, `epic`, `agent`, `model`, `from`, `to`; `limit` 1-200, `offset` 0-5,000;
+    bare array with `Link`/`X-Has-More`), `GET .../agent-runs/{run_id}` (detail: `events`, `producer`),
+    `GET .../agent-runs/{run_id}/ack` (an agent's own `{run_id, seq, status}`),
+    `GET .../agent-runs/summary?group_by=task|epic|agent|model|day&from&to`.
+  - Gate `helpers.require_run_reader` (human project members; agents and shared API_KEYS 403 with
+    `helpers.RUN_READ_HUMANS_ONLY`; clients the confinement 404; non-members the missing-project 404).
+  - Money fields (`x-money`, absent without billing): on a run `agent_sub`, `human_wait_seconds`, `usage`, `producer_cost`,
+    `prompt`, `cost`; on a summary row `human_wait_seconds`, `tokens`, `cost`.
+  - Errors: 422 `too_many_runs` (`storage.errors.RunReadTooLarge`, over 5,000 index entries or the response cap), 503 with
+    `Retry-After: 5` (backend fault or the 10 s read deadline), 404 `Agent run not found.`.
+  - Storage (both adapters): `iter_agent_runs(slug, *, task_id, start, end, chunk, omit, max_rows, skip, precount)` and
+    `agent_run_task_epics(slug, task_ids, *, check_project)`. Helpers: `model_prices.PriceBook`, `class_cost_exact`,
+    `round_exact`; `agent_runs.LIST_OMIT`/`SUMMARY_READ`/`READ_DEADLINE_S`/`too_many_runs`; `app/telemetry.py` (new).
+  - No migration, no reservation: the reads use the existing `ix_agent_runs_started`/`ix_agent_runs_task` (Postgres,
+    EXPLAIN-verified by data-reviewer) and the `RUNIDX#` pointers on GSI4/GSI1 (DynamoDB).
+- **Gate verdicts (final sha `15b7904` for every gate):**
+  - reviewer: r1 APPROVED `0fd7340` (P2s: deep walk ends in 422, agent_sub grouping, 5,000 vs 20,000, unused book param,
+    tests); r2 APPROVED `df4e3f6` (P3 skip>max_rows parity); r3 CHANGES-REQUESTED `c92fe7f` (P1 epic hold-until-100
+    turned a served page into 422); **r4 APPROVED `15b7904`**.
+  - security: r1 APPROVED `0fd7340` (P2 human-wait upper bound, untyped outputs, epic filter); r2 APPROVED `df4e3f6`;
+    r3 APPROVED `c92fe7f` (P3 epic lookup by slug); **r4 APPROVED `15b7904`** (sentinel probe on every path).
+  - data-reviewer: r1 APPROVED `0fd7340` (P2 stale pointers uncounted, list read events, task-epic incarnation,
+    offset drift); r2 CHANGES-REQUESTED `df4e3f6` (P1 parity: Postgres refused skip>max_rows up front); r3
+    CHANGES-REQUESTED `c92fe7f` (P1 epic hold read past a full page; P2 lookups with no epic filter; P2 get_epic
+    consistency); **r4 APPROVED `15b7904`** (reference matrix 331 passed, old-vs-new differential, wire-format path
+    value- and type-identical).
+  - reliability-reviewer: r1 CHANGES-REQUESTED `0fd7340` (no read time budget: throttled backoff 36-75 s vs a 15 s
+    Lambda; list read events; paging docs; foreign pointers uncounted; summary over-read; no Retry-After); r2 APPROVED
+    `df4e3f6` (P3s); r3 CHANGES-REQUESTED `c92fe7f` (P2 epic batching regression; P3 deadline before get_epic);
+    **r4 APPROVED `15b7904`**.
+  - performance-reviewer: r1 CHANGES-REQUESTED `0fd7340` (P0 filtered list 11-13 s at the 512 MB CPU share; P1 summary
+    10 s; P1 over-bound summary read everything first; P1 deep offset read every skipped run); r2 CHANGES-REQUESTED
+    `df4e3f6` (epic list 8.8 s, summary 8.0 s); r3 CHANGES-REQUESTED `c92fe7f` (lookups with no epic filter, epic
+    early stop, DynamoDB summary 7.66 s); **r4 APPROVED `15b7904`** (worst DynamoDB 6.89 s, Postgres 4.60 s at
+    `--cpus 0.29`, 3.1 s headroom to the 10 s deadline; pricing one storage call per request, 0 per-run price reads).
+  - Gate disagreement, resolved: performance asked whether a deadline hit on a CPU-bound scan should be 422 rather than
+    503; reliability ruled 503 (a deadline cannot tell throttle from CPU), kept.
+- **Process note:** every gate and every mutation/bench ran in an archive copy (`/mnt/sdb4/claude-tmp/cc12/arch-<sha>`),
+  each gate on its own DynamoDB Local port (:8914-:8918); the full suites on :8913. Nothing ran in the worktree.
+- **Tests:** `tests/test_agent_runs_read.py` + `tests/test_telemetry_summary.py` (new) + `tests/test_agent_runs.py`:
+  241 passed, 4 skipped (both backends). Full suite, unsharded, both backends (own Postgres `cc12-pg` :55912 per-run
+  database, own DynamoDB Local `cc12-ddb2` `-inMemory -sharedDb` :8913, 3-hour cap) on `15b7904`: **8352 passed, 466 skipped, 0 failed** (54:39; `tests/plugin` included).
+  Full runs on earlier shas were not taken (each round superseded the sha before its gates returned).
+- **Consumer surface:** `AGENTS_API.md` → existing section "Report agent-run telemetry (agent-run v1)": the new subsection
+  "Read runs and the summary (CCPLUGIN-12/13)" beneath it, the section intro's line pointing at it, and in the existing
+  recipe table, the row "Read your own run back (`seq`, `status`); list or summarise runs (people only)" directly after
+  "Report your run's telemetry". Also the route docstrings and schema descriptions (OpenAPI).
+- **Decisions:** `DECISIONS.md` entry "2026-11-24 — CCPLUGIN-12/13 (2a50237a, a46566c4)".
+- **Reserved:** nothing. No migration.
+- **Follow-ups filed:** CCPLUGIN-44 `ff933c2a-22ad-46a2-86c1-68af5c18e82f` (P2, billing-only agent_sub grouping), CCPLUGIN-45
+  `e1b5308f-638d-47a0-851b-da98e3b23588` (P2, eventually consistent run reads, reliability's conditions), CCPLUGIN-46
+  `0ba245c6-19b2-4406-8eef-28e8fbb92d40` (P2, fill-rule backoff, duplicate META read in get_epic, summary CPU), CCPLUGIN-47
+  `2f3aaf19-2746-430c-9319-0021c2af53be` (P2, keyset cursor), CCPLUGIN-48 `422a0759-6baf-4bf3-8ae3-b62a348dbbbb` (P2 infra,
+  alarms on the read path), CCPLUGIN-49 `35b35d0b-cc94-4215-8032-255b461fcab2` (P3, small hardening items).
+- Code only: not merged to `main`, not deployed. CCPLUGIN-39 not started (see the report).

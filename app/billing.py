@@ -412,7 +412,11 @@ def price_agent_run(storage, run: dict) -> dict:
     only a billing-gated schema may serialise it, and never an event, a note or
     an idempotency replay body.
 
-    Returns ``{"costs": {currency: minor}, "unpriced": [price classes]}``."""
+    Returns ``{"costs": {currency: minor}, "unpriced": [price classes]}``.
+
+    One indexed read per class: to price MANY runs, load a
+    ``model_prices.PriceBook`` once instead (CCPLUGIN-12/13, ``app/telemetry.py``);
+    its answers are identical."""
     from .storage import model_prices as MP
 
     at = run["started_at"]

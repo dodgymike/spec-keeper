@@ -1852,6 +1852,43 @@ class StorageBackend(Protocol):
     # parsed, timestamps aware UTC), or None. For CCPLUGIN-12 reads and tests.
     def get_agent_run(self, slug: str, run_id: str) -> dict | None: ...        # NotFound (project)
 
+    # --- agent-run reads (CCPLUGIN-12/13) -------------------------------
+    # The project's runs NEWEST FIRST -- ``(started_at DESC, run_id DESC)``,
+    # identical on both backends -- with ``start <= started_at < end`` (either
+    # bound optional) and, with ``task_id``, that task's runs only. One indexed
+    # range read per chunk, never a Scan: Postgres ``ix_agent_runs_started`` /
+    # ``ix_agent_runs_task`` keyset pages; DynamoDB the ``RUNIDX#`` pointers on
+    # GSI4 (date) / GSI1 (task) then a ConsistentRead BatchGetItem of the RUN#
+    # items, pointers and runs of another incarnation of the slug dropped.
+    # Yields lists of at most ``chunk`` (1-1000) ``get_agent_run``-shaped dicts (lazily:
+    # stop iterating and nothing more is read). The project is resolved before
+    # the first yield (NotFound raised by the call). ``omit`` names fields left
+    # out of the read (None in the dicts; ``agent_runs.LIST_OMIT`` /
+    # ``SUMMARY_OMIT``; ``run_id`` and ``started_at`` are always read). ``max_rows``: at most that many INDEX ENTRIES are read
+    # (DynamoDB pointers, including any of another incarnation of the slug that
+    # are then dropped; Postgres rows); the runs within it are yielded first,
+    # and a further pull when more entries exist raises
+    # ``agent_runs.too_many_runs`` (422), never a silent partial read.
+    # ``agent_runs.check_deadline`` runs before every storage call (503
+    # ``deadline`` past the request's read budget). ``skip``: pass over that
+    # many of the project's entries without reading their runs (they count
+    # toward ``max_rows``). ``precount``: count the entries (at most
+    # ``max_rows + 1``, index only) and refuse before any run is read. GSI
+    # reads are eventually consistent: a run posted a moment ago may not be
+    # listed yet. Parity caveat: a DynamoDB pointer whose run is missing (only
+    # after a crashed delete) counts toward ``skip``/``max_rows`` and yields
+    # nothing; Postgres has no such entry.
+    def iter_agent_runs(self, slug: str, *, task_id: str | None = None,
+                        start: datetime | None = None, end: datetime | None = None,
+                        chunk: int = 100, omit=(), max_rows: int | None = None,
+                        skip: int = 0, precount: bool = False): ...           # NotFound (project)
+    # ``{task_id: epic key or None}`` for each id given that names a LIVE task
+    # of the project (its epic NOW); ids of missing or deleted tasks are absent.
+    # ``check_project=False`` skips the project read (a caller that already
+    # resolved it this request): an unknown slug then maps nothing.
+    def agent_run_task_epics(self, slug: str, task_ids, *,
+                             check_project: bool = True) -> dict: ...         # NotFound (project)
+
     # --- agent-run reaper (TELEM-3) -------------------------------------
     # Close the project's OPEN runs whose server-owned ``last_received_at`` is
     # before ``cutoff``: status ``aborted``, ``source=reaped``, ``ended_at`` =
