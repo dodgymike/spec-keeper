@@ -14,6 +14,8 @@ Runs on every backend in ``TEST_BACKENDS``.
 """
 from __future__ import annotations
 
+import json
+import re
 import threading
 import uuid
 
@@ -476,13 +478,18 @@ def test_a_replay_through_storage_with_the_http_serializer_withholds_money(env, 
     # 5d24bbf7: check the money fields structurally, at any depth, not by substring over a body that
     # also carries random UUIDs (a "100" inside a public_id made the old substring check flaky).
     assert not set(MONEY_KEYS) & keys, out.replay_body
-    # ... and the amount (139) and currency must not survive under some other key name either.
-    assert 100 + 39 not in {v for v in leaves if isinstance(v, int) and not isinstance(v, bool)}, out.replay_body
-    assert "USD" not in {v for v in leaves if isinstance(v, str)}, out.replay_body
+    # ... and the amount (139) and currency must not survive under some other key name either: as a
+    # number of any type, inside a string, or as a key. "USD" is safe as a substring (a uuid4 is hex
+    # and no fixture string holds a U or S); 139 only as a whole number, never inside a hex run.
+    assert 100 + 39 not in {v for v in leaves if isinstance(v, (int, float)) and not isinstance(v, bool)}, \
+        out.replay_body
+    blob = json.dumps(out.replay_body, default=str)
+    assert "USD" not in blob, out.replay_body
+    assert not re.search(r"(?<![0-9A-Fa-f])139(?:\.0+)?(?![0-9A-Fa-f])", blob), out.replay_body
 
 
 def _walk(obj, keys=None, leaves=None):
-    """Every dict key and every scalar leaf anywhere in a JSON-shaped value."""
+    """Every dict key and every scalar leaf anywhere in a JSON-shaped value, JSON strings decoded."""
     keys = set() if keys is None else keys
     leaves = [] if leaves is None else leaves
     if isinstance(obj, dict):
@@ -492,6 +499,13 @@ def _walk(obj, keys=None, leaves=None):
     elif isinstance(obj, (list, tuple)):
         for v in obj:
             _walk(v, keys, leaves)
+    elif isinstance(obj, str) and obj[:1] in ("{", "["):
+        try:
+            inner = json.loads(obj)            # money hidden in a JSON-encoded string is still money
+        except ValueError:
+            leaves.append(obj)
+        else:
+            _walk(inner, keys, leaves)
     else:
         leaves.append(obj)
     return keys, leaves
