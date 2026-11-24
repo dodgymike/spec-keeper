@@ -72,8 +72,8 @@ SWEEP_SESSIONS = 2
 SWEEP_MIN_LEFT_SECONDS = 2.0
 SWEEP_RECENT_SECONDS = 60.0         # a session whose own hooks ran this recently is live: not swept
 META_MAX_AGE_SECONDS = 7 * 24 * 3600  # the spool's MAX_AGE_SECONDS: older sessions are forgotten
-MAX_META_RUNS = 12000               # ~3.2 MiB of open records (~270 B each); closed runs are kept to two keys
-MAX_META_BYTES = 4 * 1024 * 1024
+MAX_META_RUNS = 60000               # open and closed; closed runs are an id each in "done"
+MAX_META_BYTES = 8 * 1024 * 1024
 MAX_EVENTS = 64
 STOP_SLACK_SECONDS = 2.0            # rows of a subagent are written by the time its SubagentStop fires; a margin
 #: A terminal run whose file never reads to the end (an unknown spelling, a persistent skip, a rewrite that lowered
@@ -83,10 +83,10 @@ MAX_RUNS_FINAL = 64                 # SessionEnd and the sweep post more per cal
 META_WRITE_SECONDS = 0.15           # reserved after the loop for the run record and the sidecar
 SHARD_RESTORE_BYTES_PER_SECOND = 10e6  # a conservative restore rate (performance gate measured ~25 MB/s idle)
 SWEEP_SCAN = 20                     # meta files loaded per sweep, newest first
-RESUME_LOOKBACK = 1800.0            # a resumed subagent's work before the hook that saw it resumed
-IDLE_SEGMENT_LOOKBACK = 6 * 3600.0  # a resumed segment no hook saw (no tool call), before its own stop
+SEGMENT_LOOKBACK = 6 * 3600.0       # fallback only: a resumed segment whose first row after the stop cannot be read
 UNKNOWN_START_LOOKBACK = 3600.0     # a missed SubagentStart whose first row cannot be read
 FIRST_ROW_BYTES = 64 * 1024
+_TS_FIELD = re.compile(rb'"timestamp"\s*:\s*"([0-9T:.+Z-]{10,40})"')
 MAX_COUNT = 10 ** 12                # the server's per-count cap (_RUN_MAX_COUNT)
 MAX_USAGE_CLASSES = 32
 MAX_TOOL_ERROR_KEYS = 64
@@ -252,9 +252,10 @@ def _segments(seen, ctx) -> list[tuple[int, float, float]]:
 
     * the first segment starts at the SubagentStart sighting; for a late first sighting (``start`` false), at the
       subagent's first row (``first``), else ``UNKNOWN_START_LOOKBACK`` before the sighting or first stop;
-    * a segment after a stop starts no earlier than ``RESUME_LOOKBACK`` before the hook that saw it resumed
-      (``resumes``), or, when no hook saw the resume (it ran no tool), ``IDLE_SEGMENT_LOOKBACK`` before its own stop;
-      the idle gap in between is never planned (performance gate);
+    * a segment after a stop starts at the first row written after that stop's byte offset (``seg_starts``, measured
+      once by the hook that saw the resume, or at the next stop when none did), so the idle gap is never planned and
+      no work is cut off (reliability and performance gates, round 4); only when that row cannot be read does it fall
+      back to ``SEGMENT_LOOKBACK`` before the resume hook, or before its own stop;
     * the open segment after the last stop exists only once a hook saw the resume.
 
     A run of a stopped segment no longer changes when human prompts land in main later (performance gate)."""
@@ -276,12 +277,18 @@ def _segments(seen, ctx) -> list[tuple[int, float, float]]:
     folded = s.get("folded") if isinstance(s.get("folded"), int) and not isinstance(s.get("folded"), bool) else 0
     prev = float(s["fold_at"]) if folded and _finite(s.get("fold_at")) else None
 
+    starts = s.get("seg_starts") if isinstance(s.get("seg_starts"), dict) else {}
+
     def after(prev, nxt):
-        """The start of the segment that follows the stop ``prev`` (``nxt``: its own stop, or None if open)."""
+        """The start of the segment that follows the stop ``prev`` (``nxt``: its own stop, or None if open): the
+        MEASURED time of the first row written after that stop (``seg_starts``), else a bounded lookback from the
+        hook that saw the resume, or from its own stop."""
+        m = starts.get(repr(prev))
+        if _finite(m):
+            return max(prev + STOP_SLACK_SECONDS, float(m))
         r = next((t for t in resumes if t > prev and (nxt is None or t < nxt)), None)
-        if r is not None:
-            return max(prev + STOP_SLACK_SECONDS, r - RESUME_LOOKBACK)
-        return max(prev + STOP_SLACK_SECONDS, nxt - IDLE_SEGMENT_LOOKBACK)
+        ref = r if r is not None else nxt
+        return max(prev + STOP_SLACK_SECONDS, ref - SEGMENT_LOOKBACK)
 
     out = []
     for i, t in enumerate(stops):
@@ -297,14 +304,16 @@ def _segments(seen, ctx) -> list[tuple[int, float, float]]:
     return out
 
 
-def first_row_ts(path: str) -> float | None:
-    """The timestamp of the first row of a transcript (up to ``FIRST_ROW_BYTES`` read), or None."""
+def first_row_ts(path: str, offset: int = 0) -> float | None:
+    """The timestamp of the first row of a transcript at or after byte ``offset`` (up to ``FIRST_ROW_BYTES`` read),
+    or None. A first line longer than the read (a big prompt) still gives its ``timestamp`` field by a prefix match."""
     from speckeeper.transcript import parse_timestamp
     try:
-        data, _ = _read_region(path, 0, FIRST_ROW_BYTES)
-    except (OSError, ValueError):
+        data, _ = _read_region(path, max(0, int(offset)), FIRST_ROW_BYTES)
+    except (OSError, ValueError, TypeError):
         return None
-    for line in data.split(b"\n")[:-1][:20]:
+    lines = data.split(b"\n")
+    for line in lines[:-1][:20]:
         try:
             row = json.loads(line)
         except ValueError:
@@ -312,7 +321,8 @@ def first_row_ts(path: str) -> float | None:
         t = parse_timestamp(row.get("timestamp")) if isinstance(row, dict) else None
         if t is not None:
             return t
-    return None
+    m = _TS_FIELD.search(lines[0]) if lines else None
+    return parse_timestamp(m.group(1).decode("ascii")) if m else None
 
 
 def plan(doc: dict, session: str) -> list[Run]:
@@ -405,15 +415,21 @@ def plan(doc: dict, session: str) -> list[Run]:
             order.append(b["run_id"])
     closers: dict[str, tuple[list, list]] = {}
 
-    def closed_near(ctx, t):
-        """Bindings of ``ctx`` (and its parent) that closed within the slack of ``t``: bisection, not a scan per run
-        (performance gate: the scan was runs x bindings, 3 s at 2,000 bindings)."""
-        if ctx not in closers:
-            cl = sorted((b["unbound_at"], i, b) for i, b in enumerate(by_ctx.get(ctx, []) + _all_parent(by_ctx, seen, ctx))
-                        if b["unbound_at"] is not None)
-            closers[ctx] = ([e[0] for e in cl], [e[2] for e in cl])
-        ends, bs_ = closers[ctx]
+    def _near(key, t):
+        """Bindings of the context ``key`` that closed within the slack of ``t``. One sorted index per CONTEXT'S OWN
+        list, shared by every child that looks its parent up (performance gate round 4: an index per child re-sorted
+        the parent's 2,000 bindings 3,505 times)."""
+        if key not in closers:
+            cl = sorted((b["unbound_at"], i, b) for i, b in enumerate(by_ctx.get(key, [])) if b["unbound_at"] is not None)
+            closers[key] = ([e[0] for e in cl], [e[2] for e in cl])
+        ends, bs_ = closers[key]
         return bs_[bisect.bisect_left(ends, t - STOP_SLACK_SECONDS):bisect.bisect_right(ends, t + STOP_SLACK_SECONDS)]
+
+    def closed_near(ctx, t):
+        if ctx == MAIN:
+            return _near(MAIN, t)
+        p = seen.get(ctx, {}).get("parent", MAIN) if isinstance(seen.get(ctx), dict) else MAIN
+        return _near(ctx, t) + _near(p if isinstance(p, str) else MAIN, t)
 
     out = []
     for rid in order:
@@ -668,8 +684,9 @@ def build_body(run: Run, facts: dict, *, terminal: bool, consumed: int, session:
 class Meta:
     """``<data dir>/runs/<session>.json``: what this session's hooks reported, read-modified-written under
     ``fsutil.locked``. ``{"v": 1, "transcript", "api", "project", "updated", "open", "clean", "swept_sig",
-    "runs": {run_id: {"posted", "bytes", "prompts", "events", "terminal", "attempts", "prompt", "dropped0",
-    "dropped_delta"}}}``. Local only; the prompt entry is a hash."""
+    "done": [closed run ids, oldest first], "runs": {run_id: {"posted", "bytes", "prompts", "events", "attempts",
+    "prompt", "dropped0", "dropped_delta"}}}``. Local only; the prompt entry is a hash. A closed run is only its id in
+    ``done`` (about 40 bytes), and ``load`` presents it as ``{"terminal": True}``."""
 
     def __init__(self, data_dir: str, session: str):
         self.dir = os.path.join(data_dir, "runs")
@@ -681,58 +698,72 @@ class Meta:
         exists = os.path.lexists(self.path)
         d = _read_json(self.path, MAX_META_BYTES) if exists else None
         if not (isinstance(d, dict) and d.get("v") == 1 and isinstance(d.get("runs"), dict)
-                and all(isinstance(v, dict) for v in d["runs"].values())):
+                and all(isinstance(v, dict) for v in d["runs"].values())
+                and isinstance(d.get("done", []), list) and all(isinstance(x, str) for x in d.get("done", []))):
             if exists:
                 _log("metrics", "meta-reset")  # unreadable, corrupt or over the cap: never silent
-            d = {"v": 1, "runs": {}}
+            d = {"v": 1, "runs": {}, "done": []}
+        d.setdefault("done", [])
+        for rid in d["done"]:
+            d["runs"][rid] = {"terminal": True}
         return d
 
-    def update(self, changes: dict, fields: dict, keep=()) -> None:
+    def update(self, changes: dict, fields: dict, keep=()) -> bool:
         """Merge ``changes`` (``run_id -> entry``): ``posted``, ``bytes``, ``prompts``, ``events``, ``attempts`` and
         ``dropped_delta`` keep the larger value (a hook finishing late never moves them back), ``terminal`` once true
-        stays true, ``prompt``/``dropped0`` keep the first value."""
+        stays true (the run moves to ``done``), ``prompt``/``dropped0`` keep the first value.
+
+        It always writes a record ``load`` accepts. Over the count or byte bound it drops, in order, records of runs
+        no longer planned, then never-posted marks, then the OLDEST closed ids even of planned runs (such a run is
+        then posted once more, and the spool drains the server's 409 for it). Returns False when it had to drop a
+        planned closed run, so the caller does not report the call clean."""
         from speckeeper.fsutil import atomic_write, locked
         with locked(self.path):
             d = self.load()
-            runs = d["runs"]
+            runs, done = d["runs"], d["done"]
             for rid, e in changes.items():
                 cur = runs.setdefault(rid, {})
+                if cur.get("terminal"):
+                    continue
                 for k in ("posted", "bytes", "prompts", "events", "attempts", "dropped_delta"):
                     if k in e and e[k] is not None:
                         old = cur.get(k)
                         cur[k] = e[k] if not _finite(old) else max(old, e[k])
-                cur["terminal"] = bool(cur.get("terminal")) or bool(e.get("terminal"))
                 for k in ("prompt", "dropped0"):
                     if k in e and k not in cur:
                         cur[k] = e[k]
-                if cur["terminal"]:  # nothing else of a closed run is needed again: keep the record small
-                    runs[rid] = {"terminal": True, "posted": cur.get("posted", 0)}
+                if e.get("terminal"):
+                    runs[rid] = {"terminal": True}
+                    done.append(rid)
             d.update(fields)
-            if len(runs) > MAX_META_RUNS:
-                # Never forget a run the current plan still has: it would look never posted and be re-posted on every
-                # hook (performance gate round 2). Terminal runs first, oldest first; then never-posted marks.
-                keep = set(keep)
-                old = sorted((v.get("posted", 0) or 0, k) for k, v in runs.items() if v.get("terminal") and k not in keep)
-                old += sorted((0, k) for k, v in runs.items()
-                              if not v.get("terminal") and not v.get("posted") and k not in keep)
-                for _, k in old[:len(runs) - MAX_META_RUNS]:
+            keep, ok, limit = set(keep), True, MAX_META_BYTES * 9 // 10  # always under what load() accepts
+
+            def size():
+                open_ = {k: v for k, v in runs.items() if not v.get("terminal")}
+                return len(json.dumps(dict(d, runs=open_), separators=(",", ":")).encode("utf-8")), open_
+
+            if len(runs) > MAX_META_RUNS or size()[0] > limit:
+                for k in [k for k in runs if k not in keep]:
                     runs.pop(k, None)
-                if len(runs) > MAX_META_RUNS:
-                    _log("metrics", "meta-cap")
-            raw = json.dumps(d, separators=(",", ":")).encode("utf-8")
-            if len(raw) > MAX_META_BYTES * 9 // 10:
-                # never write a record load() would refuse (it would reset, and every run would be re-posted): drop
-                # never-posted marks, then closed runs, outside the plan; if that is not enough, the plan itself is
-                # too big and the cap is logged (performance and reliability gates, round 3)
-                keep = set(keep)
-                for k in [k for k, v in runs.items() if k not in keep and not v.get("posted")] + \
-                        [k for k, v in runs.items() if k not in keep and v.get("terminal")]:
-                    runs.pop(k, None)
-                raw = json.dumps(d, separators=(",", ":")).encode("utf-8")
-                if len(raw) > MAX_META_BYTES * 9 // 10:
+                done[:] = [k for k in done if k in runs]
+            while size()[0] > limit:
+                marks = [k for k, v in runs.items() if not v.get("terminal") and not v.get("posted")]
+                if marks:
+                    for k in marks[: max(1, len(marks) // 2)]:
+                        runs.pop(k, None)
+                elif done:
+                    for k in done[: max(1, len(done) // 4)]:
+                        runs.pop(k, None)
+                    done[:] = done[max(1, len(done) // 4):]
+                    ok = False
                     _log("metrics", "meta-bytes")
-                    return
-            atomic_write(self.path, raw)
+                else:
+                    _log("metrics", "meta-bytes")
+                    ok = False
+                    break
+            _, open_ = size()
+            atomic_write(self.path, json.dumps(dict(d, runs=open_), separators=(",", ":")).encode("utf-8"))
+            return ok
 
 
 # ------------------------------------------------------------------------------------------------ report
@@ -928,11 +959,11 @@ def _report(event, session, main, cfg, deadline_at, data_dir, event_runs, contex
     if not sweeping:  # a sweep never makes a dead session look live (it would never age out)
         fields.update(transcript=main, api=cfg.api, project=cfg.project, updated=now)
     try:
-        meta_store.update(changes, fields, keep={r.run_id for r in runs})
+        wrote_all = meta_store.update(changes, fields, keep={r.run_id for r in runs})
     except OSError as exc:
         _log(event, "meta:" + type(exc).__name__)
         return queued  # spooled; without the record a later hook re-posts it (a frozen terminal drains, spool.py)
-    if not failed and not skipped:
+    if not failed and not skipped and wrote_all:
         out["clean"] = True
         try:
             transcript.mark_reported(sp_path, ss)
@@ -969,7 +1000,7 @@ def _forget(d: str, sid: str, now: float) -> None:
         try:
             if p is not None and now - os.lstat(p).st_mtime <= META_MAX_AGE_SECONDS:
                 try:  # still live: touched, so it leaves the oldest-expired window (reliability gate round 3)
-                    os.utime(os.path.join(d, "runs", sid + ".json"))
+                    os.utime(os.path.join(d, "runs", sid + ".json"), follow_symlinks=False)
                 except OSError:
                     pass
                 return

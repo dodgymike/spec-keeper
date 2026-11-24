@@ -980,18 +980,66 @@ def test_a_missed_subagent_start_never_makes_planning_quadratic(tmp_path):
 
 
 def test_a_resumed_subagent_does_not_get_a_run_per_binding_of_its_idle_gap(tmp_path):
-    """Performance round 3 P1-1: the segment after a resume starts near the resume, not at the old stop."""
+    """Performance round 3/4: the segment after a resume starts at the first row written after the stop (measured),
+    not at the old stop and not a fixed lookback, so the idle gap's bindings get no child runs."""
+    s = Session(tmp_path)
+    ctx = "aidle000000000001"
     st = _store()
     t0 = time.time() - 10 ** 6
-    st.adopt("aidle000000000001", "Explore", at=t0)
-    st.mark_stopped("aidle000000000001", at=t0 + 10)
+    st.adopt(ctx, "Explore", at=t0)
+    s.msg(ctx, t0 + 5)
+    f = s.file(ctx)
+    st.mark_stopped(ctx, at=t0 + 10, size=os.path.getsize(f))
     for i in range(300):  # main works through 300 tasks while the subagent sits stopped
         task = str(uuid.UUID(int=0xC000 + i))
         st.apply("main", {"event": "started", "task": task}, at=t0 + 1000 * (i + 1))
         st.apply("main", {"event": "completed", "task": task}, at=t0 + 1000 * (i + 1) + 900)
-    st.adopt("aidle000000000001", "Explore", at=t0 + 1000 * 300 + 100, note_active=True)  # resumed
+    s.msg(ctx, t0 + 1000 * 300 + 50)  # resumed: its first row
+    st.adopt(ctx, "Explore", at=t0 + 1000 * 300 + 100, note_active=True,
+             first_after=lambda off: metrics.first_row_ts(f, off))
     children = [r for r in metrics.plan(st.snapshot(), SID) if r.kind == "child"]
     assert len(children) <= 3
+
+
+def test_long_work_before_the_first_tool_call_after_a_resume_is_kept(tmp_path):
+    """Reliability round 4 P2: the resume is only SEEN at its first Bash call; rows written well before that
+    (45 minutes of other work here) still belong to the resumed segment."""
+    s = Session(tmp_path)
+    ctx = "alongwork00000001"
+    t0 = time.time() - 600
+    st = _store()
+    st.apply("main", {"event": "started", "task": T_MAIN}, at=t0)
+    st.adopt(ctx, "Explore", at=t0 + 1)
+    s.msg(ctx, t0 + 5, inp=5)
+    hooks.on_subagent_stop(s.payload("SubagentStop", agent_id=ctx, agent_type="Explore",
+                                     agent_transcript_path=s.file(ctx)), CFG)   # stops now
+    t1 = time.time() + 60
+    for i in range(10):
+        s.msg(ctx, t1 + 300 * i, inp=1000)   # resumed: 45 minutes of non-Bash work before its first Bash call
+    os.utime(s.file(ctx), (t1 + 2700, t1 + 2700))  # its mtime is its last row's time, as in a real session
+    hooks.on_post_tool_use(s.payload("PostToolUse", agent_id=ctx, agent_type="Explore",
+                                     tool_response={"stdout": ""}), CFG)   # the first Bash call
+    _report(s, force=True)
+    assert sorted(_sum_usage([b]) for b in _bodies().values() if b["parent_run_id"]) == [5, 10000]
+
+
+def test_segment_starts_never_move_across_a_fold_with_long_idle_gaps(tmp_path, monkeypatch):
+    """Reviewer round 4 P2: with gaps longer than any lookback, every (k, start) stays put across the resume that
+    follows a fold."""
+    monkeypatch.setattr(binding, "MAX_STOPS", 3)
+    st = _store()
+    ctx = "afoldgap000000001"
+    t0 = time.time() - 10 ** 6
+    st.adopt(ctx, "Explore", at=t0)
+    seen = []
+    for i in range(6):
+        if i:
+            st.adopt(ctx, "Explore", at=t0 + 20000 * i, note_active=True)   # resumed after a 5 h gap
+        st.mark_stopped(ctx, at=t0 + 20000 * i + 100)
+        seen.append({k: (lo, hi) for k, lo, hi in metrics._segments(st.snapshot()["seen"], ctx)})
+    for before, after in zip(seen, seen[1:]):
+        for k in set(before) & set(after):
+            assert before[k] == after[k], k
 
 
 def test_the_run_record_is_never_written_past_what_load_accepts(tmp_path, monkeypatch):

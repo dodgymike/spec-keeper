@@ -242,6 +242,23 @@ def _ts_ok(v) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
 
 
+def _note_segment_start(s: dict, stop: float, first_after) -> None:
+    """Record ``seg_starts[repr(stop)]``: the time of the first row after ``stop``'s byte offset, read once."""
+    starts = s.get("seg_starts") if isinstance(s.get("seg_starts"), dict) else {}
+    offs = s.get("stop_bytes") if isinstance(s.get("stop_bytes"), dict) else {}
+    key = repr(stop)
+    off = offs.get(key)
+    if key in starts or first_after is None or not isinstance(off, int) or isinstance(off, bool):
+        return
+    try:
+        t = first_after(off)
+    except Exception:  # noqa: BLE001 - a hint only: the lookback fallback still bounds the segment
+        t = None
+    if _ts_ok(t) and t > stop - 60:
+        starts[key] = float(t)
+        s["seg_starts"] = starts
+
+
 def _resumed_needed(s) -> bool:
     """True when a seen context has stopped and no hook has marked it active since its last stop."""
     stops = s.get("stops") if isinstance(s, dict) and isinstance(s.get("stops"), list) else []
@@ -383,7 +400,8 @@ class Bindings:
             return touched
 
     def adopt(self, context: str, agent_type: str | None, at: float | None = None,
-              parent: str = MAIN, note_active: bool = False, start: bool = True, first=None) -> list[dict]:
+              parent: str = MAIN, note_active: bool = False, start: bool = True, first=None,
+              first_after=None) -> list[dict]:
         """``context`` is seen. At its FIRST sighting only, a context of ``agent_type`` with no binding of its own
         (open or closed) adopts the waiting binding for that agent, if exactly ONE is waiting and it was made
         before this sighting. Later sightings never adopt (a worker that finished its task must not take a claim
@@ -395,7 +413,7 @@ class Bindings:
         seen0 = self._load().get("seen", {}).get(context)  # lock-free: atomic_write means a whole old or new file
         if seen0 is not None:
             if note_active and _resumed_needed(seen0):
-                self._note_resumed(context, at)
+                self._note_resumed(context, at, first_after)
             return []
         with locked(self.path):
             d = self._load(may_reset=True)
@@ -509,18 +527,28 @@ class Bindings:
                 self._save(d)
             return n
 
-    def _note_resumed(self, context: str, at: float) -> None:
-        """A stopped subagent fired a hook again (CCPLUGIN-9): it was resumed, so its runs get a new open segment."""
+    def _note_resumed(self, context: str, at: float, first_after=None) -> None:
+        """A stopped subagent fired a hook again (CCPLUGIN-9): it was resumed, so its runs get a new open segment. The
+        segment's START is measured, not guessed: ``first_after(offset)`` gives the time of the first row written after
+        the last stop's byte offset (``seg_starts``). A resume time at or before the last stop is a race with that stop
+        and is ignored (reviewer and reliability gates)."""
         from speckeeper.fsutil import locked
         with locked(self.path):
             d = self._load(may_reset=True)
             s = d.get("seen", {}).get(context)
-            if isinstance(s, dict) and _resumed_needed(s):
-                rs = [t for t in s.get("resumes", []) if _ts_ok(t)] if isinstance(s.get("resumes"), list) else []
-                s["resumes"] = (rs + [at])[-MAX_STOPS:]  # one per stop: the start of that segment's work is bounded by it
-                self._save(d)
+            if not (isinstance(s, dict) and _resumed_needed(s)):
+                return
+            stops = [t for t in s.get("stops", []) if _ts_ok(t)] if isinstance(s.get("stops"), list) else []
+            if stops and at <= stops[-1]:
+                return
+            rs = [t for t in s.get("resumes", []) if _ts_ok(t)] if isinstance(s.get("resumes"), list) else []
+            # one per kept stop plus the open segment's: never fewer than the segments that can need one
+            s["resumes"] = (rs + [at])[-(MAX_STOPS + 1):]
+            if stops:
+                _note_segment_start(s, stops[-1], first_after)
+            self._save(d)
 
-    def mark_stopped(self, context: str, at: float | None = None, first=None) -> None:
+    def mark_stopped(self, context: str, at: float | None = None, first=None, size=None, first_after=None) -> None:
         """At SubagentStop (CCPLUGIN-9): append when ``context`` stopped to ``seen[context]["stops"]``, so its runs end
         there instead of staying open while the session lives, and a RESUMED subagent's later work is a new segment
         (a new child run), never lost. A context never seen gets ``at: None``, ``start: False`` and, when known,
@@ -541,8 +569,14 @@ class Bindings:
                     seen[context]["first"] = float(f)
             s = seen[context]
             stops = [t for t in s.get("stops", []) if _ts_ok(t)] if isinstance(s.get("stops"), list) else []
+            if stops and first_after is not None:
+                _note_segment_start(s, stops[-1], first_after)  # a resume no hook saw: measured at its stop
             if not stops or at > stops[-1]:
                 stops.append(at)
+                if isinstance(size, int) and not isinstance(size, bool) and size >= 0:
+                    offs = s.get("stop_bytes") if isinstance(s.get("stop_bytes"), dict) else {}
+                    offs[repr(at)] = size  # where this stop left the file: the next segment's rows start after it
+                    s["stop_bytes"] = offs
             over = len(stops) - MAX_STOPS
             if over > 0:
                 folded = s.get("folded", 0) if isinstance(s.get("folded"), int) and not isinstance(
@@ -551,6 +585,10 @@ class Bindings:
                 stops = stops[over:]
                 if isinstance(s.get("resumes"), list):
                     s["resumes"] = [t for t in s["resumes"] if _ts_ok(t) and t > s["fold_at"]]
+                for key in ("stop_bytes", "seg_starts"):  # keep only the kept stops and the newest folded one
+                    if isinstance(s.get(key), dict):
+                        keepk = {repr(t) for t in stops} | {repr(s["fold_at"])}
+                        s[key] = {k: v for k, v in s[key].items() if k in keepk}
             s["stops"] = stops
             self._save(d)
 

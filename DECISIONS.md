@@ -6451,10 +6451,13 @@ project. Existing settings migrate so nothing visible changes.
   segment after the last stop exists only once a hook saw the subagent active again (`seen[ctx]["resumed"]`).
   Every segment start is BOUNDED, never open-ended (an open start overlapped every parent binding and made planning
   quadratic): the first segment starts at the SubagentStart sighting, or for a late first sighting at the subagent's
-  first row (read once, `seen.first`), else an hour before; a segment after a stop starts no earlier than 30 minutes
-  before the hook that saw the resume (`seen.resumes`), or, for a resume no hook saw, 6 hours before its own stop.
-  Accepted limit: a resumed subagent that works longer than those lookbacks before its first hook loses the earlier
-  rows. Past 64 stops the oldest fold into `folded`/`fold_at`, so segment numbers (and run ids) never shift. A file the parser has not reached yet is never taken for an empty one.
+  first row (read once, `seen.first`), else an hour before; a segment after a stop starts at the MEASURED time of
+  the first row written after that stop's byte offset (`seen.stop_bytes`, `seen.seg_starts`), read once by the hook
+  that sees the resume or, for a resume no hook saw, at the next stop. A fixed lookback (6 hours) is only the
+  fallback when that row cannot be read. This settles a disagreement between gates: reliability wanted a long
+  lookback (a resume is only seen at its first Bash call, so 30 minutes cut off work), performance a short one (each
+  parent binding inside the window is a child run); measuring the start satisfies both. Past 64 stops the oldest
+  fold into `folded`/`fold_at`, so segment numbers (and run ids) never shift. A file the parser has not reached yet is never taken for an empty one.
   Planning uses a sweep line and bisection over the overlapping parent bindings: 2,000 bindings plan well under
   0.3 s (the first cut was quadratic: 200 bindings took 3.3 s). A child's status is `aborted` only when the binding
   that closed AT its end was aborted.
@@ -6464,6 +6467,8 @@ project. Existing settings migrate so nothing visible changes.
   did not change since a clean sweep, and deletes records and parser state untouched for 7 days (never while the
   session's binding store or transcript was written within those 7 days; the record is deleted last). A run that was
   due but not handled keeps its session open for the sweep. The run record never forgets a run the current plan still
-  has, and keeps a closed run as two keys.
+  has unless it must; a closed run is just its id in `done`. It is always written under what `load` accepts: over
+  the bound it drops unplanned records, then never-posted marks, then the oldest closed ids (that run is posted once
+  more and the spool drains its 409), and the call is then not reported clean.
 - **Who decided.** The CCPLUGIN lane runner (feature-runner), as technical design choices within H-P1…H-P11. Gates:
   listed in `AGENT_LOG.md`.

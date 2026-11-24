@@ -66,8 +66,9 @@ plugins/spec-keeper/
       its segment's stop or when the parent binding closes, so a resumed subagent's later work is a new child run. The
       open segment after the last stop exists only once a hook saw the subagent active again. Every segment start is
       bounded: the `SubagentStart` sighting, else for a late first sighting the subagent's first row (else an hour
-      before). A segment after a stop starts no earlier than 30 minutes before the hook that saw the resume, or 6 hours
-      before its own stop if no hook saw it; past 64 stops the oldest fold, so run ids never shift.
+      before). A segment after a stop starts at the time of the first row written after that stop's byte offset, read
+      once by the hook that sees the resume or, if none did, at the next stop (a 6 hour lookback is only the fallback
+      when that row cannot be read); past 64 stops the oldest fold, so run ids never shift.
     - *Selection.* A run is due when its own file or the human prompts inside its own windows moved, or it must post
       (first sighting, an event, its end). At most 8 runs per hook, 64 at `SessionEnd` and in the sweep. A terminal
       run whose file never reads to the end is posted terminal after 30 tries.
