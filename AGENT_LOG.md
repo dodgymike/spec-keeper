@@ -15739,3 +15739,48 @@ default credentials were used, after checking them against `$AWS_ACCOUNT_ID` in 
 **Still open:** the wave 28 items. These are the two reconcile runs (human), `scripts/backfill_client_markers.py`
 (human), the `spec-agents` rollout (9e76b046), the reaper decision and the wave 24 items. On DynamoDB, switching a real
 project to `enforced` may still need `reconcile_epic_markers.py --apply` first, if that project predates the markers.
+
+## 2026-11-24 — feature-runner: CCPLUGIN-10 durable telemetry spool and detached batched sender (task 955947b7-cb36-4987-9351-d2a339bf52e0)
+
+- **Branch** `agent/ccplugin-10-outbox-955947b7`, worktree `/mnt/sdb4/claude-tmp/worktrees/ccplugin-9`, from `main` @
+  `e660e5d`. One feature commit, amended through the gate rounds: **`33dbb30`** (`87c2448` → `5be90d5` → `d5b1f2f` →
+  `33dbb30`), then a merge of `main` @ `296a239` (wave 29 AGENT_LOG record only, no code), then this log-only commit.
+- **Chain:** spec-keeper moved CCPLUGIN-10 blocked → in_progress, owner `feature-runner` (owner PATCH, so no lease);
+  feature-runner implemented; test-engineer added 20 tests; documentation wrote the README/AGENTS_API lines; reviewer,
+  security and reliability-reviewer gated (plugin task: data-reviewer and performance-reviewer not required, no server
+  or storage code changed).
+- **Changed:** `plugins/spec-keeper/lib/speckeeper/spool.py` (new), `cli.py` (hidden `spool-send` verb), `hooks.py`
+  (SessionStart kicks the sender), `tests/plugin/test_spool.py` (new), `DECISIONS.md`, `plugins/spec-keeper/README.md`,
+  `AGENTS_API.md`.
+- **Gate verdicts (final sha `33dbb30` for every gate):**
+  - test-engineer: APPROVED `87c2448` (75 passed both backends); its tests were only extended by later rounds.
+  - reviewer: r1 CHANGES-REQUESTED `87c2448` (P1: batches measured compact, sent with spaces, so a full batch drew a
+    whole 413 and every run was dropped); r2 APPROVED `5be90d5`; r3 CHANGES-REQUESTED `d5b1f2f` (a new test spawned a
+    real sender against the developer's data dir, vacuous assert; AGENTS_API lacked the 413 note); **r4 APPROVED
+    `33dbb30`**.
+  - security: r1 APPROVED `87c2448` with P2s (env proxies, spool-root check, loopback check); r2 APPROVED `5be90d5`;
+    r3 CHANGES-REQUESTED `d5b1f2f` (same test-isolation finding); **r4 APPROVED `33dbb30`**.
+  - reliability-reviewer: r1 CHANGES-REQUESTED `87c2448` (P1: settle unlinked before saving `acked`, so a kill -9
+    between them let a lower seq back in; plus nine P2s); r2 CHANGES-REQUESTED `5be90d5` (N1: a newer state of a
+    backed-off run was not due, so put_and_kick never started a sender); r3 APPROVED `d5b1f2f`; **r4 APPROVED
+    `33dbb30`** (delta was tests and docs only).
+- **Tests:** `tests/plugin/test_spool.py` 98 passed on postgres+dynamodb; `tests/plugin` 2261 passed, 1 skipped. Full
+  suite on `33dbb30`, unsharded, both backends (own Postgres `cc9-pg`, own DynamoDB Local `cc9-ddb` `-inMemory
+  -sharedDb` on :8791, 3-hour cap): **8096 passed, 464 skipped, 0 failed** (55:36). Mutation checks: the stdio tests
+  fail if the sender inherits stdout or stderr or skips `setsid`; the write-ahead, wire-size and N1 tests each fail
+  with their fix reverted.
+- **Consumer surface:** `AGENTS_API.md` → "Report agent-run telemetry (agent-run v1)", directly under the existing
+  "What a sender does with each answer (spool table)" table, the line beginning "The spec-keeper Claude Code plugin's
+  sender implements this table". `plugins/spec-keeper/README.md` → existing section "`lib/speckeeper/` — the library",
+  new subsection "`spool.py` — the telemetry outbox and detached sender (CCPLUGIN-10)", and the `spool-send` line in
+  the existing CLI subsection's verb list.
+- **Deliberate departures (DECISIONS.md, 2026-11-23 CCPLUGIN-10 entry):** no inline 2 s send from hooks, only the
+  detached sender (accepted by reviewer and reliability); a whole-request 404 and a single-run whole-request 413 are
+  slow retries, not drops (the per-run rows of the spool table are unchanged).
+- **Reserved:** `task-key-CCPLUGIN` 33, 34, 35, 36 (by spec-keeper for the follow-ups). No migration number.
+- **Follow-ups filed:** CCPLUGIN-33 `69ba4753-8354-4492-a842-68411dcf91a5` (P2, sender identity from the kicking
+  repo's env; token minting without proxies), CCPLUGIN-34 `0dd5c9f9-fe02-44a5-b90d-11ecc1d590c6` (P2, pre-existing CLI
+  proxy exposure), CCPLUGIN-35 `b9d56ed0-daef-4265-a42a-3b94640c2031` (P3, never-answering server backoff, drop
+  over-count, state.json dir fsync), CCPLUGIN-36 `53d87429-c164-4311-aa17-0b90fee45ab9` (P3, spool table rows). Notes
+  on CCPLUGIN-9 (hooks must call `put_and_kick`) and CCPLUGIN-31 (the spool's own bounded lock and temp sweep).
+- Code only: not merged to main, not deployed.

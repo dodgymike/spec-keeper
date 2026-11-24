@@ -371,7 +371,11 @@ speckeeper [--agent SLUG] lock acquire <resource> [--ttl S] [--note-file F]
 speckeeper [--agent SLUG] lock renew <resource> --fence N [--ttl S]
 speckeeper [--agent SLUG] lock release <resource> --fence N
 speckeeper whoami | version
+speckeeper spool-send                                      # internal: the detached telemetry sender, started by hooks
 ```
+
+`spool-send` is not for people or models to run: `SessionStart` starts it (see the spool section below). It never
+prints and always exits 0.
 
 `reserve` also takes `--idempotency-key`, and `release` takes `--if-match '"vN"'` (re-send a release that got 503 with the SAME `If-Match`, AGENTS_API.md
 → "Optimistic locking"). `claim-next` sends a fresh `Idempotency-Key` and prints it as `idempotency_key`, on
@@ -453,6 +457,53 @@ lease held by someone else, or a stale fence, is a 409 (exit 4), and `gate` arri
 - **Storage and run ids.** Bindings live in `$CLAUDE_PLUGIN_DATA/bindings/<session>.json` (0600), read-modified-written
   under `flock`. `run_id = uuid5(NS, "<session>|<context>|<task>|<nth binding>")` is deterministic, so a re-fired hook
   reproduces it. The binder never touches the network and never writes to stdout.
+
+### `spool.py` — the telemetry outbox and detached sender (CCPLUGIN-10)
+
+A hook never talks to the network. It puts the run's current cumulative agent-run v1 summary into a local spool, and
+a detached sender posts it to `POST /projects/{slug}/agent-runs/batch` (AGENTS_API.md → "Report agent-run telemetry").
+
+- **Where.** `${CLAUDE_PLUGIN_DATA}/spool/` (mode 0700); with no `CLAUDE_PLUGIN_DATA`, `~/.local/state/speckeeper/spool`
+  (or under `$XDG_STATE_HOME`). One `<run_id>.json` per run, written atomically (temp file, fsync, rename), plus
+  `state.json` (each run's backoff, tied to the `seq` it was for; acknowledged seqs; the dropped counter; paused
+  targets) and two lock files. The root must be a real directory owned by you (a symlink is refused); `state.json` is
+  written before any entry file is removed, so a crash between the two never lets a lower `seq` back in.
+- **API.** A hook calls `spool.put_and_kick(api, project, body)`: `Spool().put` queues the state, then, in the same
+  hook, `spool.kick()` starts the sender if a queued run is due (not backed off or paused) and no sender is running.
+  Kicking in the same hook matters: a terminal state queued at `Stop`/`SessionEnd` is sent now, not at the next
+  session. `put` returns True when the spool holds that state (or
+  an equal `seq`, the same state), and False when it refused it (a lower or already-acknowledged `seq`, an invalid or
+  over-64 KiB body, or the cap). It raises `OSError`/`TimeoutError` only when the store cannot be written. A caller
+  calls `transcript.mark_reported` only after `put` succeeded, so a failed write is re-reported next time.
+- **Coalescing.** One file per run id holds only the newest state. A state is kept only if its `seq` is higher than
+  both the queued one and the highest one the server acknowledged: `seq` only goes up. A send removes a file only if
+  it still holds the `seq` that was sent.
+- **Cap.** At most 512 runs. A new run past the cap drops the oldest non-terminal run. Only when every queued run is
+  terminal does the oldest terminal run go, and a new non-terminal run is then dropped instead. Each drop adds one to
+  a counter that the hooks report as `errors.spool_dropped`. A run unsent for 7 days is dropped and counted too.
+- **The sender.** `speckeeper spool-send` runs in a new session (`setsid`) with stdin, stdout and stderr on
+  `/dev/null`, so the hook that started it returns at once. One runs at a time (a non-blocking lock). It works for at
+  most 120 s (a hard alarm ends it 60 s later even inside a slow request), sending due runs in batches of at most 25 runs
+  and 240 KiB measured exactly as the client sends them (the server's cap is 256 KiB), grouped by API and project,
+  batches holding a terminal run first. Environment proxies are ignored. Answers follow the spool table in
+  AGENTS_API.md, with these refinements:
+  - 200/201 drains the run; a network failure, 429, 5xx, a per-run 503 or a Cloudflare WAF page retries with
+    jittered exponential backoff (`Retry-After` honoured);
+  - a per-run 404, 409, 413 or 422, a per-run 500 `internal`, or a whole-request 4xx not listed here drops it;
+  - a whole-request 404 retries slowly (15 min), because a deleted project and a server that does not have the route
+    yet look the same (a deleted project's runs expire after 7 days, counted);
+  - a whole-request 413 on several runs splits the batch and resends the halves (the sender's own sizing fault); on
+    one run it retries slowly, because only an edge in front of the server can refuse a run the spool accepted;
+  - a 401 (after one re-mint), a 403 or no usable credentials pauses that API and project for 10 minutes and keeps its
+    runs; other projects keep sending.
+- **Token and origin.** A token goes only to an approved origin (CCPLUGIN-6), as for the CLI. An unapproved loopback
+  `http` API (checked by the sender itself, not only by the caller) is the auth-off local stack and is used without one. Any other API is never sent to: its runs are kept
+  and backed off.
+- **Local log.** The hook log gets codes and counts only (`bad_entry`, `drop:cap`, `drop:422`, `pause:403`,
+  `retry:503`, `retry:404`, `retry:413`, `retry:waf`, `split:413`, `sent:ok=3`, `skip:origin`, `kick:<ExceptionName>`,
+  `sender_error:<ExceptionName>`), never a path, a body or a message.
+- **Trust.** The model runs as you and can write the spool. A planted entry can only make the sender post a run body
+  to an approved origin as this agent, which it could do anyway. Telemetry is attribution, never authorization.
 
 ## Tests
 

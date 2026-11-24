@@ -1,6 +1,7 @@
 """The ``speckeeper`` command line (CCPLUGIN-5 skeleton + CCPLUGIN-7 task verbs).
 
     speckeeper hook <Event>                        (Claude Code hooks; never fails, never prints)
+    speckeeper spool-send                          (the detached telemetry sender a hook starts; never prints)
     speckeeper version
     speckeeper whoami
     speckeeper claim-next [--epic E] [--sprint active|backlog|none|KEY] [--priority-max P1] [--lease-ttl S]
@@ -328,6 +329,9 @@ def main(argv: list[str]) -> int:
     if argv[:1] == ["hook"]:
         from speckeeper import hooks
         return hooks.main(argv[1:])
+    if argv[:1] == ["spool-send"]:  # the detached telemetry sender a hook starts (spool.kick); never prints
+        from speckeeper import spool
+        return spool.sender_main()
     if argv[:1] in (["version"], ["--version"]):
         sys.stdout.write(f"speckeeper {__version__}\n")  # the CCPLUGIN-5 contract: one plain line
         return 0

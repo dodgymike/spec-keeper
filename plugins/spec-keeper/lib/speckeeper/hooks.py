@@ -224,6 +224,17 @@ def on_session_start_all(payload: dict, cfg) -> None:
             if not store.counts().get(f"{binding.MAIN}|{task}") and not any(
                     b["context"] == binding.MAIN and b["task"] == task for b in store.all()):
                 store.apply(binding.MAIN, {"event": "bound", "task": task}, source="explicit")
+    _flush_spool()
+
+
+def _flush_spool() -> None:
+    """Start the detached telemetry sender when the spool holds runs (CCPLUGIN-10). It never waits for the network:
+    the sender runs in its own session with its stdio on /dev/null, so this hook returns at once (H-4)."""
+    from speckeeper import spool
+    try:
+        spool.kick()
+    except (OSError, TimeoutError) as e:
+        log("SessionStart", "spool:" + type(e).__name__)
 
 
 HANDLERS = {"SessionStart": on_session_start_all, "PostToolUse": on_post_tool_use,
