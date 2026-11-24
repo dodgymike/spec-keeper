@@ -472,3 +472,285 @@ def test_a_subagent_that_was_idle_through_the_parent_binding_gets_no_child_run(t
     s.msg("main", t0 + 1)
     _report(s, force=True)
     assert [b["parent_run_id"] for b in _bodies().values()] == [None]
+
+
+# ------------------------------------------------------------------------------- negative / edge cases (test gate)
+def test_more_than_64_events_keep_the_newest_and_a_monotonic_seq(tmp_path):
+    s = Session(tmp_path)
+    t0 = time.time() - 600
+    st = _store()
+    st.apply("main", {"event": "started", "task": T_MAIN}, at=t0)
+    s.msg("main", t0 + 1)
+    _report(s)
+    (seq1,) = [b["seq"] for b in _bodies().values()]
+    for i in range(35):
+        st.apply("main", {"event": "blocked", "task": T_MAIN}, at=t0 + 10 + 2 * i)
+        (b,) = st.apply("main", {"event": "unblocked", "task": T_MAIN}, at=t0 + 11 + 2 * i)
+    _report(s, "PostToolUse", event_runs={b["run_id"]}, force=True)
+    (body,) = _bodies().values()
+    assert len(body["events"]) <= metrics.MAX_EVENTS and body["events"][-1]["event"] == "unblocked"
+    assert body["seq"] > seq1 and len({e["event_id"] for e in body["events"]}) == len(body["events"])
+    first = dict(body)
+    _report(s, "PostToolUse", event_runs={b["run_id"]}, force=True)  # re-fired with 70+ events on file: identical
+    assert list(_bodies().values()) == [first] and len(first["events"]) == metrics.MAX_EVENTS
+
+
+def test_a_shard_error_mid_run_posts_the_earlier_runs_and_never_marks_reported(tmp_path, monkeypatch):
+    s = Session(tmp_path)
+    t0 = time.time() - 600
+    st = _store()
+    st.apply("main", {"event": "started", "task": T_MAIN}, at=t0)
+    st.apply("agentA", {"event": "bound", "task": T_A}, at=t0)
+    s.msg("main", t0 + 5, inp=1)
+    s.msg("agentA", t0 + 6, inp=2)
+    real_merged, marked = transcript.SessionState.merged, []
+
+    def merged(self, files, *a, **k):
+        if files and str(files[0]).endswith("agent-agentA.jsonl"):
+            raise OSError("/synthetic/secret/shard")
+        return real_merged(self, files, *a, **k)
+    with monkeypatch.context() as m:
+        m.setattr(transcript.SessionState, "merged", merged)
+        m.setattr(transcript, "mark_reported", lambda *a: marked.append(a) or True)
+        n = _report(s, force=True)
+    assert marked == [] and n == len(_sp().run_ids()) and n < 2
+    assert "secret" not in open(os.path.join(os.environ["CLAUDE_PLUGIN_DATA"], "log")).read()
+    _report(s, force=True)  # the shard is back: the next hook completes the set
+    assert {b["task_id"] for b in _bodies().values()} == {T_MAIN, T_A}
+
+
+def test_concurrent_hooks_of_one_session_lose_nothing_and_match_a_serial_run(tmp_path):
+    import shutil
+    import threading
+    s = Session(tmp_path)
+    t0 = time.time() - 600
+    st = _store()
+    st.apply("main", {"event": "started", "task": T_MAIN}, at=t0)
+    st.apply("agentA", {"event": "bound", "task": T_A}, at=t0)
+    for i in range(10):
+        s.msg("main", t0 + 5 + i, inp=3)
+        s.msg("agentA", t0 + 5 + i, inp=5)
+    errors, gate = [], threading.Barrier(6)
+
+    def hook():
+        try:
+            gate.wait(5)
+            _report(s, force=True)
+        except BaseException as e:  # noqa: BLE001
+            errors.append(e)
+    ts = [threading.Thread(target=hook) for _ in range(6)]
+    [t.start() for t in ts]
+    [t.join(30) for t in ts]
+    assert errors == []
+    got = _bodies()
+    assert len(got) == 2 and {b["task_id"] for b in got.values()} == {T_MAIN, T_A}
+    assert sorted(_sum_usage([b]) for b in got.values()) == [30, 50]  # never doubled, never lost
+    d = os.environ["CLAUDE_PLUGIN_DATA"]
+    for sub in ("runs", "spool", "transcripts"):
+        shutil.rmtree(os.path.join(d, sub), ignore_errors=True)
+    _report(s, force=True)
+    assert _bodies() == got  # same bodies and seqs as one serial hook
+
+
+def test_a_blocked_event_posts_without_new_bytes_and_a_terminal_run_stays_frozen_on_replay(tmp_path):
+    s = Session(tmp_path)
+    t0 = time.time() - 600
+    st = _store()
+    st.apply("main", {"event": "started", "task": T_MAIN}, at=t0)
+    s.msg("main", t0 + 5)
+    st.apply("main", {"event": "completed", "task": T_MAIN}, at=t0 + 6)
+    _report(s, force=True)
+    (done,) = _bodies().values()
+    assert done["status"] == "completed" and done["seq"] % 2 == 1
+    s.msg("main", t0 + 7)           # later bytes never reopen or re-post a terminal run
+    assert _report(s, force=True) == 0
+    assert list(_bodies().values()) == [done]
+
+
+# ------------------------------------------------------------------------------- round 2 (gate findings)
+def test_a_child_run_survives_its_subagent_binding_a_task_of_its_own(tmp_path):
+    """Reviewer P1-1: the subagent's own binding only cuts a gap in its child run; nothing is lost."""
+    s = Session(tmp_path)
+    t0 = time.time() - 600
+    st = _store()
+    st.apply("main", {"event": "started", "task": T_MAIN}, at=t0)
+    st.adopt("aworker00000000002", "Explore", at=t0 + 1)
+    s.msg("aworker00000000002", t0 + 5, inp=100)            # child of T_MAIN
+    _report(s, force=True)
+    st.apply("aworker00000000002", {"event": "bound", "task": T_A}, at=t0 + 20)
+    s.msg("aworker00000000002", t0 + 25, inp=1000)          # its own task
+    st.apply("aworker00000000002", {"event": "completed", "task": T_A}, at=t0 + 30)
+    _report(s, force=True)
+    s.msg("aworker00000000002", t0 + 35, inp=10000)         # child of T_MAIN again
+    s.msg("main", t0 + 36, inp=1)
+    _report(s, "SessionEnd", force=True, final=True, unthrottled=True)
+    bodies = list(_bodies().values())
+    child = [b for b in bodies if b["parent_run_id"]]
+    assert len(child) == 1 and _sum_usage(child) == 10100 and child[0]["status"] == "aborted"
+    assert _sum_usage(bodies) == 11101
+
+
+def test_seq_keeps_rising_past_the_event_caps(tmp_path):
+    """Reviewer P1-2: past 64 body events and past the store's 200-event trim, an event with no new bytes still
+    raises seq, and the ids of events already sent never move."""
+    s = Session(tmp_path)
+    t0 = time.time() - 6000
+    st = _store()
+    (b,) = st.apply("main", {"event": "started", "task": T_MAIN}, at=t0)
+    s.msg("main", t0 + 1)
+    for i in range(210):
+        st.apply("main", {"event": "blocked" if i % 2 else "unblocked", "task": T_MAIN}, at=t0 + 2 + i)
+    _report(s, force=True)
+    (first,) = _bodies().values()
+    ids = {e["at"]: e["event_id"] for e in first["events"]}
+    st.apply("main", {"event": "blocked", "task": T_MAIN}, at=t0 + 400)
+    _report(s, "Stop")  # no event_runs: an event however applied is a must
+    (body,) = _bodies().values()
+    assert body["seq"] > first["seq"] and body["status"] == "blocked" and len(body["events"]) == metrics.MAX_EVENTS
+    assert all(ids[e["at"]] == e["event_id"] for e in body["events"] if e["at"] in ids)
+
+
+def test_many_runs_all_drain_and_the_fast_path_arms(tmp_path):
+    """Performance P0-1: with far more runs than one hook may post, every run is posted within a bounded number of
+    hooks, a human prompt outside a stopped child's window never re-posts it, and the sidecar is armed at the end."""
+    s = Session(tmp_path)
+    t0 = time.time() - 6000
+    st = _store()
+    st.apply("main", {"event": "started", "task": T_MAIN}, at=t0)
+    n = 30
+    for i in range(n):
+        ctx = "asub%014d" % i
+        st.adopt(ctx, "Explore", at=t0 + 10 * i)
+        s.msg(ctx, t0 + 10 * i + 1, inp=1)
+        st.mark_stopped(ctx, at=t0 + 10 * i + 2)
+    s.msg("main", t0 + 999, inp=1)
+    for _ in range(n // metrics.MAX_RUNS_PER_CALL + 2):
+        _report(s, unthrottled=True)
+    bodies = _bodies()
+    assert len(bodies) == n + 1 and all(b["status"] == "completed" for b in bodies.values() if b["parent_run_id"])
+    assert _sum_usage(bodies.values()) == n + 1
+    seqs = {k: b["seq"] for k, b in bodies.items()}
+    s.human(t0 + 1000)  # after every child stopped: only the main run's body changes
+    _report(s, unthrottled=True)
+    changed = [k for k, b in _bodies().items() if b["seq"] != seqs[k]]
+    assert len(changed) == 1 and _bodies()[changed[0]]["parent_run_id"] is None
+    _report(s, unthrottled=True)
+    assert os.path.exists(metrics.state_path(os.environ["CLAUDE_PLUGIN_DATA"], SID) + transcript.STAT_SUFFIX)
+
+
+def test_plan_is_linear_in_bindings_times_subagents(tmp_path):
+    """Reliability P1-1: 200 sequential main bindings with one stopped subagent each plans 400 runs, quickly."""
+    st = _store()
+    t0 = time.time() - 100000
+    for i in range(200):
+        task = str(uuid.UUID(int=0x9000 + i))
+        st.apply("main", {"event": "started", "task": task}, at=t0 + 100 * i)
+        st.adopt("asub%014d" % i, "Explore", at=t0 + 100 * i + 1)
+        st.mark_stopped("asub%014d" % i, at=t0 + 100 * i + 50)
+        st.apply("main", {"event": "completed", "task": task}, at=t0 + 100 * i + 90)
+    doc = st.snapshot()
+    t = time.monotonic()
+    runs = metrics.plan(doc, SID)
+    took = time.monotonic() - t
+    assert len(runs) == 400 and took < 0.5, (len(runs), took)
+
+
+def test_a_terminal_run_that_never_completes_is_posted_terminal_after_bounded_tries(tmp_path):
+    s = Session(tmp_path)
+    t0 = time.time() - 600
+    st = _store()
+    st.apply("main", {"event": "started", "task": T_MAIN}, at=t0)
+    s.msg("main", t0 + 5)
+    s.msg("main", t0 + 6, newline=False)  # never finished
+    st.apply("main", {"event": "completed", "task": T_MAIN}, at=t0 + 7)
+    for _ in range(metrics.MAX_TERMINAL_ATTEMPTS + 1):
+        _report(s, force=True)
+    (body,) = _bodies().values()
+    assert body["status"] == "completed"
+    _report(s, force=True)
+    assert len(_sp().run_ids()) == 1
+
+
+def test_two_unbound_subagents_under_a_bound_main_sum_to_the_total(tmp_path):
+    s = Session(tmp_path)
+    t0 = time.time() - 600
+    st = _store()
+    st.apply("main", {"event": "started", "task": T_MAIN}, at=t0)
+    for ctx, inp in (("asubaaaaaaaaaaaaa", 300), ("asubbbbbbbbbbbbbb", 4000)):
+        st.adopt(ctx, "Explore", at=t0 + 1)
+        s.msg(ctx, t0 + 2, inp=inp, splits=2)
+    s.msg("main", t0 + 3, inp=20, splits=3)
+    _report(s, "SessionEnd", force=True, final=True, unthrottled=True)
+    bodies = list(_bodies().values())
+    total = _totals([s.file("main"), s.file("asubaaaaaaaaaaaaa"), s.file("asubbbbbbbbbbbbbb")])
+    assert len(bodies) == 3 and _sum_usage(bodies) == sum(u["input"] for u in total.values()) == 4320
+    assert sorted(_sum_usage([b]) for b in bodies if b["parent_run_id"]) == [300, 4000]
+
+
+def test_only_resume_reopens_aborted_tasks(tmp_path):
+    s = Session(tmp_path)
+    st = _store()
+    st.apply("main", {"event": "started", "task": T_MAIN}, at=time.time() - 60)
+    st.abort_open()
+    for source in ("startup", "clear", "compact", "fork"):
+        hooks.on_session_start_all(s.payload("SessionStart", source=source), CFG)
+    assert not [b for b in st.all() if b["unbound_at"] is None]
+
+
+def _killed(tmp_path, sid, inp, age=3600):
+    k = Session(tmp_path, sid)
+    t0 = time.time() - age
+    _store(sid).apply("main", {"event": "started", "task": T_MAIN}, at=t0)
+    k.msg("main", t0 + 5, inp=inp)
+    metrics.report("Stop", sid, k.main, CFG, time.monotonic() + 3, now=time.time() - 120)
+    k.msg("main", t0 + 9, inp=inp)
+    return k
+
+
+def test_the_sweep_rotates_past_sessions_with_nothing_new(tmp_path):
+    sids = ["00000000-0000-4000-8000-00000000d00%d" % i for i in range(4)]
+    for i, sid in enumerate(sids):
+        _killed(tmp_path, sid, inp=10 ** i)
+    me = Session(tmp_path)
+    for _ in range(2):
+        hooks.on_session_start_all(me.payload("SessionStart", source="startup"), CFG)
+    assert sorted(_sum_usage([b]) for b in _bodies().values()) == [2, 20, 200, 2000]
+
+
+def test_the_sweep_survives_a_planted_session_and_forgets_expired_ones(tmp_path):
+    d = os.environ["CLAUDE_PLUGIN_DATA"]
+    bad = "00000000-0000-4000-8000-00000000e001"
+    _killed(tmp_path, bad, inp=1)
+    p = os.path.join(d, "bindings", bad + ".json")
+    doc = json.load(open(p))
+    doc["bindings"][0]["bound_at"] = float("nan")  # json writes NaN; a planted, non-finite time
+    open(p, "w").write(json.dumps(doc))
+    _killed(tmp_path, OTHER, inp=5)
+    old = "00000000-0000-4000-8000-00000000e002"
+    _killed(tmp_path, old, inp=7)
+    past = time.time() - metrics.META_MAX_AGE_SECONDS - 10
+    os.utime(os.path.join(d, "runs", old + ".json"), (past, past))
+    me = Session(tmp_path)
+    hooks.on_session_start_all(me.payload("SessionStart", source="startup"), CFG)
+    assert 10 in [_sum_usage([b]) for b in _bodies().values()]   # the good session was swept
+    assert not os.path.exists(os.path.join(d, "runs", old + ".json"))
+    assert not os.path.exists(os.path.join(d, "transcripts", old + ".state"))
+
+
+def test_a_symlinked_transcript_of_a_planted_session_is_never_read(tmp_path):
+    d = os.environ["CLAUDE_PLUGIN_DATA"]
+    k = _killed(tmp_path, OTHER, inp=5)
+    secret = tmp_path / "secret.jsonl"
+    os.replace(k.main, secret)
+    os.symlink(secret, k.main)
+    me = Session(tmp_path)
+    before = {r: b["seq"] for r, b in _bodies().items()}
+    hooks.on_session_start_all(me.payload("SessionStart", source="startup"), CFG)
+    assert {r: b["seq"] for r, b in _bodies().items()} == before and d
+
+
+def test_labels_are_rechecked_where_the_body_is_built():
+    st = transcript.TranscriptState()
+    st.messages = {"m1": [100.0, "/home/someone/model", [1, 0, 0, 0, 0, 0, 0, 0], "123456789012", "fast", False]}
+    (key,) = metrics._usage(st, [[0.0, metrics.INF]])
+    assert key == "other|fast|other|base"

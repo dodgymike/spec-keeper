@@ -18,8 +18,8 @@ added to a subagent's run, so a child's usage is never counted in its parent and
 half-open windows ``[start, end)``, so a message at a boundary goes to exactly one run. Human prompts come from the
 main file's index copy (``SessionState.human``), and count toward every run open at the time (§6.2).
 
-**seq** is ``2 x (bytes of the run's file consumed + human prompts counted + events sent + spool drops since the run
-began) + 1 when terminal``. Every term only grows, so ``seq`` is monotonic, and every term is a fact of the persisted
+**seq** is ``2 x (bytes of the run's file consumed + human prompts counted + events its binding ever had + spool
+drops since the run began) + 1 when terminal``. Every term only grows, so ``seq`` is monotonic, and every term is a fact of the persisted
 state, so a re-fired hook with nothing new rebuilds the identical body and ``seq`` (the spool and the server treat an
 equal ``seq`` as a no-op). The bytes term alone (the deep-dive's formula) would leave a ``blocked`` event or a new
 human prompt in main without a higher ``seq``, and the spool would keep the older body; the extra terms are what make
@@ -30,6 +30,16 @@ or its derived stretch ended. Its terminal body is posted only when its file was
 (``complete``): until then it is posted non-terminal, without the terminal event, and retried by every later hook of
 the session (and by the next SessionStart's sweep). Once a terminal body is queued the run is never posted again (the
 server freezes it).
+
+**Subagents end at their stop.** ``SubagentStop`` records the stop (``Bindings.mark_stopped``), and a subagent's
+runs are clipped to its lifetime: a child run ends at its subagent's stop or when its parent binding closes, never
+because the subagent bound a task of its own in between (that only cuts a gap).
+
+**Selection.** A run is due when its own facts moved (its file's offset in the index, or the human prompts inside its
+own windows), or it must post (first sighting, an event, its end). Named contexts and events go first, then other
+musts, then never-posted runs, then the longest unposted; at most ``MAX_RUNS_PER_CALL`` per hook (``MAX_RUNS_FINAL``
+at SessionEnd and in the sweep), each only while the time guard allows. A terminal run whose file never reads to the
+end is posted terminal after ``MAX_TERMINAL_ATTEMPTS`` tries.
 
 **Throttle.** At most one post per run per ``THROTTLE_SECONDS``, except on a task event, a terminal state, a
 ``SubagentStop`` of the run's context, a ``Stop`` with no background task left, ``SessionEnd`` and the sweep.
@@ -45,8 +55,10 @@ hashed and is never stored, logged or sent. Nothing here writes to stdout.
 """
 from __future__ import annotations
 
+import bisect
 import hashlib
 import json
+import math
 import os
 import re
 import time
@@ -61,8 +73,16 @@ SWEEP_MIN_LEFT_SECONDS = 2.0
 SWEEP_RECENT_SECONDS = 60.0         # a session whose own hooks ran this recently is live: not swept
 META_MAX_AGE_SECONDS = 7 * 24 * 3600  # the spool's MAX_AGE_SECONDS: older sessions are forgotten
 MAX_META_RUNS = 2000
-MAX_META_BYTES = 1024 * 1024
+MAX_META_BYTES = 4 * 1024 * 1024
 MAX_EVENTS = 64
+STOP_SLACK_SECONDS = 2.0            # rows of a subagent are written by the time its SubagentStop fires; a margin
+#: A terminal run whose file never reads to the end (an unknown spelling, a persistent skip, a rewrite that lowered
+#: its seq) is posted terminal anyway after this many tries, best effort (reliability gate P2-4).
+MAX_TERMINAL_ATTEMPTS = 30
+MAX_RUNS_FINAL = 32                 # SessionEnd and the sweep post more per call, still under the time guard
+META_WRITE_SECONDS = 0.15           # reserved after the loop for the run record and the sidecar
+SHARD_RESTORE_BYTES_PER_SECOND = 10e6  # a conservative restore rate (performance gate measured ~25 MB/s idle)
+SWEEP_SCAN = 20                     # meta files loaded per sweep, newest first
 MAX_COUNT = 10 ** 12                # the server's per-count cap (_RUN_MAX_COUNT)
 MAX_USAGE_CLASSES = 32
 MAX_TOOL_ERROR_KEYS = 64
@@ -124,13 +144,14 @@ def state_path(data_dir: str, session: str) -> str:
 # ------------------------------------------------------------------------------------------------ plan
 class Run:
     __slots__ = ("run_id", "kind", "context", "task", "parent_run_id", "binding", "agent", "windows", "status",
-                 "ended_at", "events", "source")
+                 "ended_at", "events", "source", "event_total")
 
     def __init__(self, run_id, kind, context, task=None, parent_run_id=None, binding=None, agent=None):
         self.run_id, self.kind, self.context, self.task = run_id, kind, context, task
         self.parent_run_id, self.binding, self.agent = parent_run_id, binding, agent
         self.windows: list[list[float]] = []
         self.status, self.ended_at, self.events, self.source = "running", None, [], "cli"
+        self.event_total = 0
 
     @property
     def terminal(self) -> bool:
@@ -141,6 +162,10 @@ class Run:
         if self.windows:
             return self.windows[0][0]
         return float(self.binding["bound_at"])  # a binding wholly inside an overlap still reports its events
+
+
+def _finite(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
 
 
 def _open_at(bs, t):
@@ -165,26 +190,42 @@ def _status_of(b) -> str:
 
 
 def _events_of(run: Run, b) -> list[dict]:
+    """The binding's task events as contract events. ``event_id`` hashes the event's index in the binding's WHOLE
+    history (``events_dropped`` counts what the store trimmed), so an id never moves when old events are trimmed."""
+    base = int(b.get("events_dropped", 0) or 0)
     out = []
-    for e in b["events"]:
+    for i, e in enumerate(b["events"]):
         ev = RUN_EVENTS.get(e.get("event"))
-        at = e.get("at")
-        if ev is None or ev in TERMINAL or not isinstance(at, (int, float)) or isinstance(at, bool):
+        if ev is None or ev in TERMINAL or not _finite(e.get("at")):
             continue
-        out.append((ev, float(at)))
+        out.append((base + i, ev, float(e["at"])))
     if run.terminal:
-        out.append((run.status, run.ended_at))
-    ids = [hashlib.sha256(("%s|%d|%s|%r" % (run.run_id, i, ev, at)).encode()).hexdigest()[:32]
-           for i, (ev, at) in enumerate(out)]
-    evs = [{"event": ev, "at": at, "event_id": i} for (ev, at), i in zip(out, ids)]
+        out.append((base + len(b["events"]), run.status, run.ended_at))
+    evs = [{"event": ev, "at": at,
+            "event_id": hashlib.sha256(("%s|%d|%s" % (run.run_id, i, ev)).encode()).hexdigest()[:32]}
+           for i, ev, at in out]
     return evs[-MAX_EVENTS:]
 
 
+def _lifetime(seen, ctx) -> tuple[float, float]:
+    """``[first sighting, stop + slack)`` of a subagent context (``-inf``/``inf`` when unknown). A run of a stopped
+    subagent ends at its stop, so later human prompts in main no longer change its body (performance gate)."""
+    s = seen.get(ctx) if isinstance(seen.get(ctx), dict) else {}
+    a = float(s["at"]) if _finite(s.get("at")) else -INF
+    z = float(s["stopped"]) + STOP_SLACK_SECONDS if _finite(s.get("stopped")) else INF
+    return a, max(a, z)
+
+
 def plan(doc: dict, session: str) -> list[Run]:
-    """The runs of one session from its binding store (see the module docstring). Deterministic for one store."""
+    """The runs of one session from its binding store (see the module docstring). Deterministic for one store.
+
+    A subagent context's time is clipped to its lifetime (``Bindings.mark_stopped``), and only the parent bindings
+    overlapping that lifetime are considered, so the cost is linear in contexts x overlapping bindings, not in
+    contexts x every binding of the session (reliability gate: quadratic at 200 bindings)."""
     from speckeeper.binding import AWAITING, MAIN, NS_SPECKEEPER, SESSION
     bs = [b for b in doc.get("bindings", []) if b.get("run_id") and b["context"] not in (AWAITING, SESSION)
-          and _CTX.fullmatch(b["context"])]
+          and _CTX.fullmatch(b["context"]) and _finite(b.get("bound_at"))
+          and (b.get("unbound_at") is None or _finite(b["unbound_at"]))]
     seen = doc.get("seen", {}) if isinstance(doc.get("seen"), dict) else {}
     by_ctx: dict[str, list] = {}
     for b in bs:
@@ -205,19 +246,28 @@ def plan(doc: dict, session: str) -> list[Run]:
             r.windows[-1][1] = b
         else:
             r.windows.append([a, b])
-        return r
 
+    main_bs = by_ctx.get(MAIN, [])
     for ctx in contexts:
         own = by_ctx.get(ctx, [])
-        parent = None
-        if ctx != MAIN:
+        if ctx == MAIN:
+            lo, hi, parent = -INF, INF, None
+        else:
+            lo, hi = _lifetime(seen, ctx)
             p = seen.get(ctx, {}).get("parent", MAIN) if isinstance(seen.get(ctx), dict) else MAIN
-            parent = by_ctx.get(p if isinstance(p, str) else MAIN, [])
+            parent = [b for b in (by_ctx.get(p, []) if isinstance(p, str) else main_bs)
+                      if b["bound_at"] < hi and (b["unbound_at"] is None or b["unbound_at"] > lo)]
+            if not own and not parent:
+                continue
         pts = sorted({b["bound_at"] for b in own + (parent or [])}
                      | {b["unbound_at"] for b in own + (parent or []) if b["unbound_at"] is not None})
+        if ctx != MAIN:
+            pts = sorted({min(max(t, lo), hi) for t in pts if t < hi} | ({lo} if lo > -INF else set()))
         stretch = None  # start of the current unattributed stretch
         for i, a in enumerate(pts):
-            z = pts[i + 1] if i + 1 < len(pts) else INF
+            z = pts[i + 1] if i + 1 < len(pts) else hi
+            if a >= hi or a >= z:
+                continue
             mine = _open_at(own, a)
             if len(mine) == 1:
                 stretch = None
@@ -231,7 +281,7 @@ def plan(doc: dict, session: str) -> list[Run]:
                 pb = theirs[0]
                 rid = str(uuid.uuid5(NS_SPECKEEPER, "%s|%s|child|%s" % (session, ctx, pb["run_id"])))
                 take(rid, lambda rid=rid, pb=pb: Run(rid, "child", ctx, pb["task"], parent_run_id=pb["run_id"],
-                                                     agent=_seen_agent(seen, ctx)), a, z)
+                                                     binding=pb, agent=_seen_agent(seen, ctx)), a, z)
                 continue
             if len(mine) > 1 or len(theirs) > 1:
                 if stretch is None:
@@ -255,13 +305,19 @@ def plan(doc: dict, session: str) -> list[Run]:
             if r.terminal:
                 r.ended_at = float(b["unbound_at"])
             r.events = _events_of(r, b)
+            # durable: counts every event the binding ever had, so it only grows (reviewer gate P1-2)
+            r.event_total = int(b.get("events_dropped", 0) or 0) + len(b["events"])
         else:
             end = r.windows[-1][1]
-            if end != INF:
+            # A child run ends when the parent binding that defines it closes, or when its subagent stops; a stretch
+            # of its own binding in between only cuts a gap (reviewer gate P1-1). An unattributed stretch ends with it.
+            parent_closed = r.kind == "child" and r.binding["unbound_at"] is not None
+            stopped = r.context != MAIN and _lifetime(seen, r.context)[1] < INF
+            if r.kind == "unattributed" and end != INF or parent_closed or stopped:
                 closing = [b for b in by_ctx.get(r.context, []) + _all_parent(by_ctx, seen, r.context)
-                           if b["unbound_at"] == end]
+                           if b["unbound_at"] is not None and b["unbound_at"] >= end - STOP_SLACK_SECONDS]
                 r.status = "aborted" if any(_closing_status(b) == "aborted" for b in closing) else "completed"
-                r.ended_at = end
+                r.ended_at = end if end != INF else float(r.binding["unbound_at"])
             r.events = []
         out.append(r)
     return out
@@ -362,6 +418,7 @@ def _c(n) -> int:
 
 def _usage(ts_state, windows) -> dict:
     """Usage by price class ``<model>|<speed>|<tier>|<context>`` over the half-open windows."""
+    from speckeeper import transcript as _tr
     from speckeeper.transcript import USAGE_FIELDS
     nf = len(USAGE_FIELDS)
     i_in, i_cr = USAGE_FIELDS.index("input"), USAGE_FIELDS.index("cache_read")
@@ -371,7 +428,9 @@ def _usage(ts_state, windows) -> dict:
         if t is None or not any(a <= t < b for a, b in windows):
             continue
         ctx = "long" if f[i_in] + f[i_cr] + f[i_w5] + f[i_w1] > LONG_CONTEXT_TOKENS else "base"
-        key = "%s|%s|%s|%s" % (model, "fast" if speed == "fast" else "normal", tier, ctx)
+        # re-checked here, not only at parse time: a restored state is type-checked only (security gate P2-1)
+        key = "%s|%s|%s|%s" % (_tr._model(model), "fast" if speed == "fast" else "normal",
+                               _tr._label(tier, "unknown"), ctx)
         a = acc.setdefault(key, [[0] * nf, 0])
         for k in range(nf):
             a[0][k] += f[k]
@@ -431,7 +490,9 @@ def _summarise(ss, run: Run, file: str, main: str) -> tuple[dict, bool]:
         complete = complete and h["complete"]
         prompt_count += h["prompt_count"]
         prompt_ids += [p for p in h["prompt_ids"] if p not in prompt_ids]
-    tool_errors = {k: _c(n) for k, n in tool_errors.items() if _TOOL.fullmatch(k)}
+    from speckeeper.transcript import _LONG_DIGITS, _tool
+    tool_errors = {k: _c(n) for k, n in tool_errors.items() if _TOOL.fullmatch(k) and _tool(k) == k
+                   and not _LONG_DIGITS.search(k)}
     if len(tool_errors) > MAX_TOOL_ERROR_KEYS:
         tool_errors = dict(sorted(tool_errors.items(), key=lambda kv: -kv[1])[:MAX_TOOL_ERROR_KEYS])
     return {"usage": _usage(merged, run.windows), "wall": wall, "active": active, "human_wait": human_wait,
@@ -448,15 +509,19 @@ def build_body(run: Run, facts: dict, *, terminal: bool, consumed: int, session:
     status = run.status if terminal or run.status in ("running", "blocked") else "running"
     events = [e for e in run.events if terminal or e["event"] not in TERMINAL]
     producer = {"name": PRODUCER, "version": __version__}
-    if isinstance(facts.get("cc_version"), str) and _VERSION.fullmatch(facts["cc_version"]):
+    from speckeeper.spool import canonical_run_id
+    from speckeeper.transcript import _LONG_DIGITS
+    if isinstance(facts.get("cc_version"), str) and _VERSION.fullmatch(facts["cc_version"]) \
+            and not _LONG_DIGITS.search(facts["cc_version"]):
         producer["cc_version"] = facts["cc_version"]
     body = {
         "contract": "agent-run/1",
         "run_id": run.run_id,
-        "seq": 2 * (consumed + facts["prompt_count"] + len(events) + dropped) + (1 if terminal else 0),
+        "seq": 2 * (consumed + facts["prompt_count"] + run.event_total + dropped) + (1 if terminal else 0),
         "task_id": run.task if isinstance(run.task, str) and _UUID.fullmatch(run.task) else None,
-        "parent_run_id": run.parent_run_id,
-        "agent_label": run.agent if isinstance(run.agent, str) and _SLUG.fullmatch(run.agent) else None,
+        "parent_run_id": run.parent_run_id if canonical_run_id(run.parent_run_id) else None,
+        "agent_label": run.agent if isinstance(run.agent, str) and _SLUG.fullmatch(run.agent)
+        and not _LONG_DIGITS.search(run.agent) else None,
         "binding_source": run.source,
         "producer": producer,
         "session_ref": hashlib.sha256(session.encode("utf-8")).hexdigest(),
@@ -482,8 +547,9 @@ def build_body(run: Run, facts: dict, *, terminal: bool, consumed: int, session:
 # ------------------------------------------------------------------------------------------------ run store
 class Meta:
     """``<data dir>/runs/<session>.json``: what this session's hooks reported, read-modified-written under
-    ``fsutil.locked``. ``{"v": 1, "transcript", "api", "project", "updated", "open", "main_prompts",
-    "runs": {run_id: {"posted", "bytes", "terminal", "prompt", "dropped0"}}}``. Local only; the prompt entry is a hash."""
+    ``fsutil.locked``. ``{"v": 1, "transcript", "api", "project", "updated", "open", "clean", "swept_sig",
+    "runs": {run_id: {"posted", "bytes", "prompts", "events", "terminal", "attempts", "prompt", "dropped0",
+    "dropped_delta"}}}``. Local only; the prompt entry is a hash."""
 
     def __init__(self, data_dir: str, session: str):
         self.dir = os.path.join(data_dir, "runs")
@@ -492,43 +558,74 @@ class Meta:
 
     def load(self) -> dict:
         from speckeeper.binding import _read_json
-        d = _read_json(self.path, MAX_META_BYTES) if os.path.lexists(self.path) else None
+        exists = os.path.lexists(self.path)
+        d = _read_json(self.path, MAX_META_BYTES) if exists else None
         if not (isinstance(d, dict) and d.get("v") == 1 and isinstance(d.get("runs"), dict)
                 and all(isinstance(v, dict) for v in d["runs"].values())):
+            if exists:
+                _log("metrics", "meta-reset")  # unreadable, corrupt or over the cap: never silent
             d = {"v": 1, "runs": {}}
         return d
 
     def update(self, changes: dict, fields: dict) -> None:
-        """Merge ``changes`` (``run_id -> entry``) into the store: ``posted`` keeps the latest, ``terminal`` once
-        true stays true, ``prompt``/``dropped0`` keep the first value."""
+        """Merge ``changes`` (``run_id -> entry``): ``posted``, ``bytes``, ``prompts``, ``events``, ``attempts`` and
+        ``dropped_delta`` keep the larger value (a hook finishing late never moves them back), ``terminal`` once true
+        stays true, ``prompt``/``dropped0`` keep the first value."""
         from speckeeper.fsutil import atomic_write, locked
         with locked(self.path):
             d = self.load()
             runs = d["runs"]
             for rid, e in changes.items():
                 cur = runs.setdefault(rid, {})
-                if "posted" in e:
-                    cur["posted"] = max(float(cur.get("posted", 0) or 0), e["posted"])
-                if "bytes" in e:
-                    cur["bytes"] = e["bytes"]
+                for k in ("posted", "bytes", "prompts", "events", "attempts", "dropped_delta"):
+                    if k in e and e[k] is not None:
+                        old = cur.get(k)
+                        cur[k] = e[k] if not _finite(old) else max(old, e[k])
                 cur["terminal"] = bool(cur.get("terminal")) or bool(e.get("terminal"))
                 for k in ("prompt", "dropped0"):
                     if k in e and k not in cur:
                         cur[k] = e[k]
             d.update(fields)
             if len(runs) > MAX_META_RUNS:
-                old = sorted((v.get("posted", 0), k) for k, v in runs.items() if v.get("terminal"))
+                # terminal runs first, oldest first; then derived runs that were never posted (bytes-only marks)
+                old = sorted((v.get("posted", 0) or 0, k) for k, v in runs.items() if v.get("terminal"))
+                old += sorted((0, k) for k, v in runs.items() if not v.get("terminal") and not v.get("posted"))
                 for _, k in old[:len(runs) - MAX_META_RUNS]:
                     runs.pop(k, None)
+                if len(runs) > MAX_META_RUNS:
+                    _log("metrics", "meta-cap")
             atomic_write(self.path, json.dumps(d, separators=(",", ":")).encode("utf-8"))
 
 
 # ------------------------------------------------------------------------------------------------ report
 def report(event: str, session: str, main: str, cfg, deadline_at: float, *, data_dir: str | None = None,
            event_runs=(), contexts=(), force: bool = False, final: bool = False, unthrottled: bool = False,
-           priority=None, now: float | None = None, spool=None, sweeping: bool = False) -> int:
-    """Post what is new for the session's runs (module docstring). Never raises OSError/TimeoutError: those are
-    logged by code and the hook ends cleanly. Returns the number of bodies queued."""
+           priority=None, now: float | None = None, spool=None, sweeping: bool = False,
+           outcome: dict | None = None) -> int:
+    """Post what is new for the session's runs (module docstring). Returns the number of bodies queued and never
+    raises for a file or data error: it is logged by code and the hook ends cleanly. ``outcome["clean"]`` says
+    whether everything due was handled (nothing throttled, deferred or failed)."""
+    out = outcome if outcome is not None else {}
+    out["clean"] = False
+    try:
+        return _report(event, session, main, cfg, deadline_at, data_dir, set(event_runs), set(contexts), force,
+                       final, unthrottled, priority, now, spool, sweeping, out)
+    except (OSError, TimeoutError, ValueError, OverflowError) as e:
+        _log(event, "report:" + type(e).__name__)
+        return 0
+
+
+def _shard_cost(sp_path: str, f: str) -> float:
+    from speckeeper import transcript
+    try:
+        size = os.lstat(os.path.join(sp_path + transcript.SHARDS_SUFFIX, transcript._shard_name(f))).st_size
+    except OSError:
+        return 0.0
+    return size / SHARD_RESTORE_BYTES_PER_SECOND
+
+
+def _report(event, session, main, cfg, deadline_at, data_dir, event_runs, contexts, force, final, unthrottled,
+            priority, now, spool, sweeping, out) -> int:
     from speckeeper import binding, spool as spool_mod, transcript
     from speckeeper.fsutil import data_dir as _dd
     d = data_dir or _dd()
@@ -538,20 +635,27 @@ def report(event: str, session: str, main: str, cfg, deadline_at: float, *, data
         store.abort_open(now)
     runs = plan(store.snapshot(), session)
     if not runs:
+        out["clean"] = True
         return 0
     meta_store = Meta(d, session)
     meta = meta_store.load()
     reported = meta["runs"]
-    event_runs, contexts = set(event_runs), set(contexts)
     pending = [r for r in runs if not reported.get(r.run_id, {}).get("terminal")]
     if not pending:
+        out["clean"] = True
         return 0  # every run of the session is terminal and queued: nothing to parse for
-    # A binding's own run must be posted at its first sighting and at its end. A derived run (child, unattributed)
-    # exists for every subagent seen while its parent was bound, so it is posted only once its window has activity,
-    # and its end is a must only if it was ever posted.
+
+    def posted(r):
+        return bool(reported.get(r.run_id, {}).get("posted"))
+
+    # A binding's own run must be posted at its first sighting, on every event (however it was applied: the
+    # orphan and recovery sweeps pass no event_runs) and at its end. A derived run (child, unattributed) exists for
+    # every subagent seen while its parent was bound, so it is posted only once its window has activity, and its
+    # end is a must only if it was ever posted.
     must = {r.run_id for r in pending if r.run_id in event_runs
-            or (r.kind == "own" and (r.terminal or not reported.get(r.run_id, {}).get("posted")))
-            or (r.kind != "own" and r.terminal and reported.get(r.run_id, {}).get("posted"))}
+            or (r.kind == "own" and (r.terminal or not posted(r)
+                                     or r.event_total != reported.get(r.run_id, {}).get("events")))
+            or (r.kind != "own" and r.terminal and posted(r))}
     sp_path = state_path(d, session)
     try:
         ss = transcript.update_state(sp_path, main, deadline_at=deadline_at, force=force or bool(must),
@@ -560,123 +664,215 @@ def report(event: str, session: str, main: str, cfg, deadline_at: float, *, data
         _log(event, "state:" + type(e).__name__)
         return 0
     if ss is None:
+        out["clean"] = True
         return 0  # nothing new since the last result was reported, and no run must be posted
-    main_prompts = len(ss.prompts.get(main, {}))
-    prompts_moved = main_prompts != meta.get("main_prompts")
+    # main's human prompt times from the index copy (no shard restored): a run is due again only when ITS OWN
+    # count moved, never because a prompt landed outside its window (performance gate P0-1, P1-1)
+    pts = sorted(t for t in ss.prompts.get(main, {}).values() if _finite(t))
+
+    def nprompts(r):
+        return sum(bisect.bisect_right(pts, b) - bisect.bisect_right(pts, a) for a, b in r.windows)
+
     todo, skipped = [], False
     for r in pending:
         f = context_file(main, r.context)
+        e = reported.get(r.run_id, {})
+        last = float(e.get("posted", 0) or 0) if _finite(e.get("posted")) else 0.0
         if r.run_id in must:
-            todo.append((0, r))
-        elif ss.offsets.get(f, 0) != reported.get(r.run_id, {}).get("bytes") or prompts_moved:
-            # new facts since its last post (the index's offset, so no shard is restored to find out)
-            if r.kind != "own" and not reported.get(r.run_id, {}).get("posted") and not _touched_since(f, r):
-                continue  # a subagent whose file was last written before this window opened has nothing in it
-            fresh = now - float(reported.get(r.run_id, {}).get("posted", 0) or 0) >= THROTTLE_SECONDS
-            if unthrottled or r.context in contexts or fresh:
-                todo.append((1, r))
-            else:
-                skipped = True  # throttled: its new facts wait, so the fast path must not be armed
-    todo.sort(key=lambda t: t[0])
-    if len(todo) > MAX_RUNS_PER_CALL:
-        todo, skipped = todo[:MAX_RUNS_PER_CALL], True
+            todo.append(((0 if r.run_id in event_runs or r.context in contexts else 1), last, r))
+            continue
+        if ss.offsets.get(f, 0) == e.get("bytes") and nprompts(r) == e.get("prompts"):
+            continue  # nothing of its own changed since its last post (the index's offset: no shard restored)
+        if r.kind != "own" and not posted(r) and not _touched_since(f, r):
+            continue  # a subagent whose file was last written before this window opened has nothing in it
+        if unthrottled or r.context in contexts or now - last >= THROTTLE_SECONDS:
+            todo.append(((0 if r.context in contexts else 2 if not posted(r) else 3), last, r))
+        else:
+            skipped = True  # throttled: its new facts wait, so the fast path must not be armed
+    # named contexts and events first, then other musts, then never posted, then the longest unposted (no starvation)
+    todo.sort(key=lambda t: (t[0], t[1]))
+    cap = MAX_RUNS_FINAL if final or sweeping else MAX_RUNS_PER_CALL
+    if len(todo) > cap:
+        todo, skipped = todo[:cap], True
     try:
         sp = spool or spool_mod.Spool()
         dropped_now = sp.dropped()
     except (OSError, TimeoutError, ValueError) as e:
         _log(event, "spool:" + type(e).__name__)
         return 0
-    changes, queued, failed = {}, 0, False
-    for _, r in todo:
-        if deadline_at - time.monotonic() < MIN_LEFT_SECONDS:
-            skipped = True
-            break
+    changes, queued, failed, slowest = {}, 0, False, 0.0
+    for _, _, r in todo:
         f = context_file(main, r.context)
-        entry = reported.get(r.run_id, {})
+        left = deadline_at - time.monotonic()
+        need = max(MIN_LEFT_SECONDS, slowest) + META_WRITE_SECONDS + (0.0 if f in ss.shards else _shard_cost(sp_path, f))
+        if left < need:
+            skipped = True
+            continue  # a cheaper run later in the list may still fit
+        t0 = time.monotonic()
+        e = reported.get(r.run_id, {})
         try:
             facts, complete = _summarise(ss, r, f, main)
             consumed = ss.consumed(f)
-        except OSError as e:
-            _log(event, "summary:" + type(e).__name__)
+        except OSError as exc:
+            _log(event, "summary:" + type(exc).__name__)
             failed = True
             break
-        if r.terminal and not complete and final and not os.path.lexists(f):
-            complete = True  # a context that never wrote its file: there is nothing left to read
+        n_prompts = nprompts(r)
+        attempts = int(e.get("attempts", 0) or 0) if _finite(e.get("attempts")) else 0
+        if r.terminal and not complete:
+            if final and not os.path.lexists(f):
+                complete = True  # a context that never wrote its file: there is nothing left to read
+            elif attempts + 1 >= MAX_TERMINAL_ATTEMPTS:
+                complete = True  # best effort: this file is not going to read to the end (reliability gate P2-4)
+                _log(event, "terminal-forced")
         terminal = r.terminal and complete
         if r.terminal and not terminal:
             skipped = True  # retried by a later hook
-        if r.kind != "own" and not entry.get("posted") and not facts["usage"] and facts["last"] is None:
-            changes[r.run_id] = {"bytes": consumed}  # nothing in its window yet: looked at again when the file grows
+        if r.kind != "own" and not posted(r) and not facts["usage"] and facts["last"] is None:
+            changes[r.run_id] = {"bytes": consumed, "prompts": n_prompts}  # nothing in its window yet
+            slowest = max(slowest, time.monotonic() - t0)
             continue
-        prompt = entry.get("prompt") if "prompt" in entry else prompt_fingerprint(r, f, main, ss)
-        dropped0 = entry.get("dropped0", dropped_now)
-        if not isinstance(dropped0, int) or dropped0 > dropped_now:
-            dropped0 = dropped_now
+        prompt = e.get("prompt") if "prompt" in e else prompt_fingerprint(r, f, main, ss)
+        d0 = e.get("dropped0", dropped_now)
+        if not isinstance(d0, int) or isinstance(d0, bool):
+            d0 = dropped_now
+        prev = int(e.get("dropped_delta", 0) or 0) if _finite(e.get("dropped_delta")) else 0
+        # never lower: a reset spool counter (state.json lost) must not lower seq (reliability gate P3-6)
+        delta = max(prev, dropped_now - d0)
         body = build_body(r, facts, terminal=terminal, consumed=consumed, session=session,
-                          prompt=prompt if isinstance(prompt, dict) else None, dropped=dropped_now - dropped0)
+                          prompt=prompt if isinstance(prompt, dict) else None, dropped=delta)
         try:
             ok = spool_mod.put_and_kick(cfg.api, cfg.project, body, spool=sp)
-        except (OSError, TimeoutError) as e:
-            _log(event, "spool:" + type(e).__name__)
+        except (OSError, TimeoutError) as exc:
+            _log(event, "spool:" + type(exc).__name__)
             failed = True
             break
+        slowest = max(slowest, time.monotonic() - t0)
         if not ok:
-            skipped = True  # refused (a lower seq after a re-read, or the cap): try again later
+            skipped = True  # refused (a lower seq after a rewrite or a lost shard, or the cap): try again later
+            if r.terminal:
+                if attempts + 1 >= MAX_TERMINAL_ATTEMPTS:
+                    changes[r.run_id] = {"terminal": True}  # give up: the server keeps what it has
+                    _log(event, "terminal-abandoned")
+                else:
+                    changes[r.run_id] = {"attempts": attempts + 1}
             continue
         queued += 1
-        changes[r.run_id] = {"posted": now, "terminal": terminal, "bytes": consumed, "prompt": prompt if prompt else {},
-                             "dropped0": dropped0}
-    still_open = sum(1 for r in pending if not (changes.get(r.run_id, {}).get("terminal")))
+        changes[r.run_id] = {"posted": now, "terminal": terminal, "bytes": consumed, "prompts": n_prompts,
+                             "events": r.event_total, "prompt": prompt if prompt else {}, "dropped0": d0,
+                             "dropped_delta": delta,
+                             "attempts": attempts + 1 if r.terminal and not terminal else attempts}
+    # "open" counts only runs that were posted (or must be) and are not closed yet: a phantom never blocks GC
+    still_open = sum(1 for r in pending if not changes.get(r.run_id, {}).get("terminal")
+                     and (posted(r) or "posted" in changes.get(r.run_id, {}) or r.run_id in must))
+    fields = {"open": still_open}
+    if not sweeping:  # a sweep never makes a dead session look live (it would never age out)
+        fields.update(transcript=main, api=cfg.api, project=cfg.project, updated=now)
     try:
-        fields = {"open": still_open,
-                  "main_prompts": main_prompts if not (skipped or failed) else meta.get("main_prompts")}
-        if not sweeping:  # a sweep never makes a dead session look live (it would never age out)
-            fields.update(transcript=main, api=cfg.api, project=cfg.project, updated=now)
         meta_store.update(changes, fields)
-    except OSError as e:
-        _log(event, "meta:" + type(e).__name__)
-        return queued  # the state is spooled; without the record a later hook re-posts it (equal seq: a no-op)
+    except OSError as exc:
+        _log(event, "meta:" + type(exc).__name__)
+        return queued  # spooled; without the record a later hook re-posts it (a frozen terminal drains, spool.py)
     if not failed and not skipped:
+        out["clean"] = True
         try:
             transcript.mark_reported(sp_path, ss)
-        except OSError as e:
-            _log(event, "mark:" + type(e).__name__)
+        except OSError as exc:
+            _log(event, "mark:" + type(exc).__name__)
     return queued
+
+
+# ------------------------------------------------------------------------------------------------ sweep
+def _signature(main: str):
+    """A cheap fingerprint of a session's transcripts: main's size and mtime, and the subagents directory's mtime
+    (a new file). Two equal signatures mean nothing new to sweep."""
+    out = []
+    for p in (main, os.path.join(main[:-6], "subagents")):
+        try:
+            st = os.lstat(p)
+            out += [st.st_size if p == main else 0, st.st_mtime_ns]
+        except OSError:
+            out += [None, None]
+    return out
+
+
+def _forget(d: str, sid: str) -> None:
+    """Delete an expired session's run record and parser state (never a ``.lock`` file: fsutil.locked)."""
+    import shutil
+    for p in (os.path.join(d, "runs", sid + ".json"), os.path.join(d, "transcripts", sid + ".state"),
+              os.path.join(d, "transcripts", sid + ".state.stat")):
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
+    shards = os.path.join(d, "transcripts", sid + ".state.shards")
+    try:
+        import stat as _stat
+        if _stat.S_ISDIR(os.lstat(shards).st_mode):
+            shutil.rmtree(shards, ignore_errors=True)
+    except OSError:
+        pass
 
 
 def sweep(current: str, deadline_at: float, *, data_dir: str | None = None, now: float | None = None) -> int:
     """At SessionStart: re-parse up to ``SWEEP_SESSIONS`` OTHER sessions that still have runs to report (killed,
-    or ended before their terminal posts were complete), with the target each one saved. Never ends a run."""
+    or ended before their terminal posts were complete), with the target each one saved. Never ends a run.
+
+    Bounded: records untouched for ``META_MAX_AGE_SECONDS`` are deleted with their parser state (a few per call);
+    at most ``SWEEP_SCAN`` of the newest records are read; a session whose transcripts did not change since a clean
+    sweep is skipped, so older sessions get their turn."""
     from speckeeper.config import Config, _API, _SLUG as _CSLUG
     from speckeeper.fsutil import data_dir as _dd
     d = data_dir or _dd()
     now = time.time() if now is None else now
     root = os.path.join(d, "runs")
+    live, expired = [], []
     try:
-        names = os.listdir(root)
+        with os.scandir(root) as it:
+            for e in it:
+                sid = e.name[:-5] if e.name.endswith(".json") else None
+                if not sid or sid == current or not _SID.fullmatch(sid):
+                    continue
+                try:
+                    st = e.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                (expired if now - st.st_mtime > META_MAX_AGE_SECONDS else live).append((st.st_mtime, sid))
     except OSError:
         return 0
+    for _, sid in sorted(expired)[:10]:
+        if deadline_at - time.monotonic() < SWEEP_MIN_LEFT_SECONDS:
+            return 0
+        _forget(d, sid)
     cands = []
-    for name in names:
-        sid = name[:-5] if name.endswith(".json") else None
-        if not sid or sid == current or not _SID.fullmatch(sid):
-            continue
+    for _, sid in sorted(live, reverse=True)[:SWEEP_SCAN]:
+        if deadline_at - time.monotonic() < SWEEP_MIN_LEFT_SECONDS:
+            break
         m = Meta(d, sid).load()
         upd = m.get("updated")
-        if not isinstance(upd, (int, float)) or not m.get("open") or not (
+        if not _finite(upd) or not m.get("open") or not (
                 now - META_MAX_AGE_SECONDS < upd < now - SWEEP_RECENT_SECONDS):
             continue
         api, project, main = m.get("api"), m.get("project"), m.get("transcript")
         if not (isinstance(api, str) and _API.fullmatch(api) and isinstance(project, str)
-                and _CSLUG.fullmatch(project) and isinstance(main, str) and os.path.isabs(main)
-                and os.path.basename(main) == sid + ".jsonl"):
+                and _CSLUG.fullmatch(project) and isinstance(main, str) and "\x00" not in main
+                and os.path.isabs(main) and os.path.basename(main) == sid + ".jsonl"):
             continue
-        cands.append((-upd, sid, Config(project=project, api=api, path=""), main))
-    cands.sort()
+        sig = _signature(main)
+        if m.get("clean") and m.get("swept_sig") == sig:
+            continue  # nothing new since a clean sweep
+        cands.append((sid, Config(project=project, api=api, path=""), main, sig))
+        if len(cands) >= SWEEP_SESSIONS:
+            break
     n = 0
-    for _, sid, cfg, main in cands[:SWEEP_SESSIONS]:
+    for sid, cfg, main, sig in cands:
         if deadline_at - time.monotonic() < SWEEP_MIN_LEFT_SECONDS:
             break
+        res: dict = {}
         n += report("SessionStart", sid, main, cfg, deadline_at, data_dir=d, unthrottled=True, now=now,
-                    sweeping=True)
+                    sweeping=True, outcome=res)
+        try:
+            Meta(d, sid).update({}, {"swept_sig": sig, "clean": bool(res.get("clean"))})
+        except OSError as e:
+            _log("SessionStart", "sweep-meta:" + type(e).__name__)
     return n

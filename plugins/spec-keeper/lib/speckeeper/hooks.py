@@ -227,7 +227,8 @@ def on_stop(payload: dict, cfg) -> None:
 
 
 def on_subagent_stop(payload: dict, cfg) -> None:
-    """SubagentStop (CCPLUGIN-9): post the subagent's runs from its own transcript, unthrottled. The compaction agent
+    """SubagentStop (CCPLUGIN-9): record the stop, then post the subagent's runs from its own transcript, unthrottled
+    (a child run ends at its subagent's stop). The compaction agent
     (``agent_type`` empty, no SubagentStart, its transcript path does not exist) is skipped, never treated as a
     subagent end. The run file is ``agent_transcript_path`` normalised to the spelling the session listing builds."""
     from speckeeper import binding, metrics
@@ -241,7 +242,9 @@ def on_subagent_stop(payload: dict, cfg) -> None:
         return
     if metrics.normalise_agent_transcript(main, ctx, payload.get("agent_transcript_path")) is None:
         log("SubagentStop", "transcript-path")  # not this session's file for agent_id: summarised by its listing
-    binding.Bindings(data_dir(), sid).adopt(ctx, binding.agent_type_of(payload))  # if SubagentStart was missed
+    # its runs end here (not at SessionEnd), so later prompts in main no longer change them. It never ADOPTS a waiting
+    # claim: a finished subagent must not take a claim meant for the next worker (reviewer gate P2-2)
+    binding.Bindings(data_dir(), sid).mark_stopped(ctx)
     _report(payload, cfg, sid, contexts={ctx}, ctx=ctx)
 
 
@@ -270,7 +273,10 @@ def on_session_start_all(payload: dict, cfg) -> None:
     if sid and payload.get("source") == "resume":
         from speckeeper import binding
         from speckeeper.fsutil import data_dir
-        binding.Bindings(data_dir(), sid).reopen_aborted()
+        try:
+            binding.Bindings(data_dir(), sid).reopen_aborted()
+        except OSError as e:  # never let it skip the explicit bind, the spool flush and the sweep below
+            log("SessionStart", "reopen:" + type(e).__name__)
     if task and sid:
         from speckeeper import binding
         from speckeeper.fsutil import data_dir
@@ -284,7 +290,7 @@ def on_session_start_all(payload: dict, cfg) -> None:
     from speckeeper import metrics
     try:
         metrics.sweep(sid or "", _deadline_at)
-    except (OSError, TimeoutError) as e:
+    except (OSError, TimeoutError, ValueError, OverflowError) as e:
         log("SessionStart", "sweep:" + type(e).__name__)
 
 

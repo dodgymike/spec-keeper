@@ -43,6 +43,7 @@ own fields only label.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import secrets
@@ -235,11 +236,17 @@ def recover_claimed(data_dir: str, store: "Bindings", older_than: float = 10.0, 
 
 
 # --------------------------------------------------------------------------------- the binding store
+def _ts_ok(v) -> bool:
+    """A finite, non-boolean number: a planted NaN or Infinity never reaches a run summary (security gate, CCPLUGIN-9)."""
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
 def _valid_binding(b) -> bool:
-    num = (int, float)
     return (isinstance(b, dict) and isinstance(b.get("task"), str) and isinstance(b.get("context"), str)
             and isinstance(b.get("nth"), int) and isinstance(b.get("events"), list)
-            and isinstance(b.get("bound_at"), num) and (b.get("unbound_at") is None or isinstance(b["unbound_at"], num))
+            and _ts_ok(b.get("bound_at")) and (b.get("unbound_at") is None or _ts_ok(b["unbound_at"]))
+            and isinstance(b.get("events_dropped", 0), int)
+            and all(_ts_ok(e.get("at")) for e in b["events"] if isinstance(e, dict))
             and (b.get("agent") is None or isinstance(b["agent"], str)) and isinstance(b.get("source"), str)
             and "unbound_at" in b and (b.get("run_id") is None or isinstance(b.get("run_id"), str)) and "run_id" in b
             and all(isinstance(e, dict) for e in b["events"]))
@@ -292,7 +299,10 @@ class Bindings:
         keep = set(map(id, open_ + (closed[-keep_closed:] if keep_closed else [])))
         d["bindings"] = [b for b in d["bindings"] if id(b) in keep]
         for b in d["bindings"]:
-            b["events"] = b["events"][-MAX_EVENTS_PER_BINDING:]
+            over = len(b["events"]) - MAX_EVENTS_PER_BINDING
+            if over > 0:  # counted, so a run's event total and event ids never move when old events are trimmed
+                b["events_dropped"] = int(b.get("events_dropped", 0) or 0) + over
+                b["events"] = b["events"][-MAX_EVENTS_PER_BINDING:]
         raw = json.dumps(d, separators=(",", ":")).encode()
         while len(raw) > MAX_STORE_BYTES * 3 // 4:  # stay well under the read cap: drop the oldest CLOSED bindings
             closed = [b for b in d["bindings"] if b["unbound_at"] is not None]
@@ -478,6 +488,20 @@ class Bindings:
             if n:
                 self._save(d)
             return n
+
+    def mark_stopped(self, context: str, at: float | None = None) -> None:
+        """At SubagentStop (CCPLUGIN-9): record when ``context`` stopped (``seen[context]["stopped"]``), so its runs end
+        there instead of staying open while the session lives. A context never seen is recorded as seen (it can then
+        never adopt a claim: it has finished). A later stop of a resumed subagent moves the time on."""
+        from speckeeper.fsutil import locked
+        if context in (MAIN, AWAITING, SESSION):
+            return
+        at = time.time() if at is None else float(at)
+        with locked(self.path):
+            d = self._load(may_reset=True)
+            s = d.setdefault("seen", {}).setdefault(context, {"at": at, "parent": MAIN, "agent": None})
+            s["stopped"] = max(float(s.get("stopped") or 0), at) if _ts_ok(s.get("stopped")) else at
+            self._save(d)
 
     def snapshot(self) -> dict:
         """The whole store as last saved (``bindings``, ``seen``, ``nth``), read without the lock."""

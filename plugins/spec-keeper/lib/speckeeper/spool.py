@@ -551,12 +551,16 @@ class Spool:
                 what = "retry"
             elif sc in (200, 201):
                 what = "ok"
+            elif sc == 409 and r.get("code") == "run_frozen" and e.terminal:
+                # a terminal state re-queued after the server froze the run (a hook killed between its spool write
+                # and its own record, CCPLUGIN-9): the run is already closed there, so it is drained, not a drop
+                what = "frozen"
             elif sc in (404, 409, 413, 422) or (sc == 500 and r.get("code") == "internal"):
                 what = "drop"
             else:
                 what = "retry"
             codes[what] = codes.get(what, 0) + 1
-            out.append((e, what, 5.0 if what == "retry" and sc == 503 else None))
+            out.append((e, "ok" if what == "frozen" else what, 5.0 if what == "retry" and sc == 503 else None))
         _log("sent:" + ",".join("%s=%d" % kv for kv in sorted(codes.items())))
         return out, False
 

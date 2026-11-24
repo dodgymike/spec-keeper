@@ -1010,9 +1010,9 @@ routes (list, detail, summary) come with CCPLUGIN-12/13; today these routes only
 *Producer: the spec-keeper Claude Code plugin (CCPLUGIN-9).* In a project that opts in with
 `.claude/speckeeper.json`, the plugin's hooks (task events, `Stop`, `SubagentStop`, `SessionEnd`) build these
 bodies and queue them for its detached sender, which posts them to `/agent-runs/batch`; an agent need not call this
-route itself. Its `seq` is `2 x (bytes of the run's transcript consumed + human prompts + events sent + spool
-drops) + 1` when the body is terminal, so it only grows and a re-fired hook resends an equal `seq` (a no-op). A run
-is posted terminal only once its transcript was read to the end, and `SessionEnd` posts runs still open as
+route itself. Its `seq` is `2 x (bytes of the run's transcript consumed + human prompts + events its binding ever had +
+spool drops) + 1` when the body is terminal, so it only grows and a re-fired hook resends an equal `seq` (a no-op). A
+subagent's runs end at its `SubagentStop`. A run is posted terminal only once its transcript was read to the end, and `SessionEnd` posts runs still open as
 `aborted`. Details: `plugins/spec-keeper/README.md` → "The plugin skeleton" → "H-6".
 
 **Who may call.** Agents only. A `spec-humans` caller gets **403**, a client token gets **404**, shared
@@ -1095,7 +1095,7 @@ curl -s -X POST "$B/projects/$SLUG/agent-runs" -H "Authorization: Bearer $TOKEN"
   |---|---|
   | 200 or 201 (whatever `applied` says) | Success: drain it from the spool. |
   | Network failure, 429, 5xx, or a per-run 503 | Retry with jittered backoff. |
-  | 404, 409, 413, 422, per-run 500 `internal` | Permanent: drop it and log locally. A 409 `run_frozen` means a producer bug. |
+  | 404, 409, 413, 422, per-run 500 `internal` | Permanent: drop it and log locally. A 409 `run_frozen` for an open entry is a counted drop (a producer bug); for a terminal entry the run is already closed, so the plugin drains it without counting a drop. |
   | 401 or 403 on the whole request | Stop sending and keep the spool: the token expired (re-mint it) or the agent lost `write` on the project. |
 
   The spec-keeper Claude Code plugin's sender implements this table (`plugins/spec-keeper/lib/speckeeper/spool.py`); a 401/403 pauses that project's sending for 10 minutes and keeps the spool, it retries a whole-request 404 slowly instead of dropping it, because a deleted project and a server without the route look the same, and a whole-request 413 is split and resent when it covers several runs, or retried slowly when it covers one, because only an edge in front of the server can refuse a run the plugin accepted (at most 64 KiB).

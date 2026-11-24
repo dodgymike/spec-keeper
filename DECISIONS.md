@@ -6419,8 +6419,10 @@ project. Existing settings migrate so nothing visible changes.
   (`parent_run_id`), whose id is `uuid5("<session>|<context>|child|<parent run_id>")`. Usage is counted in half-open
   windows `[start, end)`, so a message sits in exactly one run and the runs of a session sum to its deduped total.
   Every binding still gets a run (for its events) even when none of its time is its own.
-- **seq = 2 × (bytes of the run's own file consumed + human prompts counted + events sent + spool drops since the run
-  began) + 1 when terminal.** The deep-dive's `2 × bytes + terminal` alone would let a `blocked` event, or a human
+- **seq = 2 × (bytes of the run's own file consumed + human prompts counted + events its binding ever had + spool
+  drops since the run began) + 1 when terminal.** The event term counts the binding's whole history
+  (`events_dropped` keeps what the store trimmed), not the 64 events a body carries, so it never stalls (reviewer gate);
+  the spool-drop term is kept non-decreasing across a lost spool state. The deep-dive's `2 × bytes + terminal` alone would let a `blocked` event, or a human
   prompt in main counted by a subagent run, change the body without raising `seq`; the spool and the server would then
   keep the OLDER body. Each added term only grows and is read from persisted state, so `seq` stays monotonic and a
   re-fired hook with nothing new rebuilds the identical body and `seq`. (`shared_prompts` is not sent, because no
@@ -6437,7 +6439,18 @@ project. Existing settings migrate so nothing visible changes.
   freeze that a resumed session could never reopen.
 - **A terminal state is posted only when its file was read to the end** (`complete`). Until then the run is posted
   open, without its terminal event, and every later hook of the session (and the next SessionStart's sweep) retries.
-  Once a terminal body is queued the run is never posted again, so it never draws a `409 run_frozen` that the
-  spool would count as a drop. A child run is closed by its parent binding closing, not by `SubagentStop`.
+  Once a terminal body is queued and recorded the run is never posted again. A hook killed between the spool write and
+  its own record can re-queue the terminal state at a higher `seq`; the spool then gets `409 run_frozen` for a
+  terminal entry and drains it without counting a drop. After `MAX_TERMINAL_ATTEMPTS` (30) tries a run whose file
+  never reads to the end is posted terminal anyway, best effort.
+- **A subagent's runs end at its stop.** `SubagentStop` records the stop in the binding store's `seen`
+  (`Bindings.mark_stopped`) and never adopts a claim. A subagent's runs are clipped to its lifetime, so a child run
+  ends at its subagent's stop or when its parent binding closes (a binding of the subagent's own in between only cuts
+  a gap), and later human prompts in main no longer change it. Planning only considers parent bindings that overlap
+  the lifetime, which keeps it linear (the first cut was quadratic: 200 bindings took 3.3 s).
+- **Selection is per run.** A run is due when its own file offset or the human prompts inside its own windows moved,
+  or it must post; at most 8 per hook (32 at SessionEnd and in the sweep) under a time guard that budgets a cold shard
+  restore and the closing writes. The sweep reads at most 20 of the newest records, skips a session whose transcripts
+  did not change since a clean sweep, and deletes records and parser state untouched for 7 days.
 - **Who decided.** The CCPLUGIN lane runner (feature-runner), as technical design choices within H-P1…H-P11. Gates:
   listed in `AGENT_LOG.md`.

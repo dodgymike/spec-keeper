@@ -57,9 +57,15 @@ plugins/spec-keeper/
     - *Which run.* Per agent context (main or a subagent), time with exactly one open binding goes to that binding's
       run; with several open, to an unattributed run (`task_id` null); a subagent with no binding of its own and a parent
       bound to one task gets a child run (`parent_run_id`). Each run reads only its own transcript file.
-    - *`seq`* is `2 x (bytes of the run's transcript consumed + human prompts counted + events sent + spool drops since
-      the run began)`, plus 1 when the body is terminal. Every term only grows, and a re-fired hook with nothing new
-      rebuilds the same body and `seq` (an equal `seq` is a no-op in the spool and on the server).
+    - *`seq`* is `2 x (bytes of the run's transcript consumed + human prompts counted + events its binding ever had +
+      spool drops since the run began)`, plus 1 when the body is terminal. The events term is durable (it counts
+      trimmed events too). Every term only grows, and a re-fired hook with nothing new rebuilds the same body and
+      `seq` (an equal `seq` is a no-op in the spool and on the server).
+    - *Subagents end at their stop.* `SubagentStop` records the subagent's stop and never adopts a binding. A
+      subagent's runs end at its stop; a child run ends at the subagent's stop or when the parent binding closes.
+    - *Selection.* A run is due when its own file or the human prompts inside its own windows moved, or it must post
+      (first sighting, an event, its end). At most 8 runs per hook, 32 at `SessionEnd` and in the sweep. A terminal
+      run whose file never reads to the end is posted terminal after 30 tries.
     - *Terminal only when complete.* A closed run (`completed`, `released`, or `aborted`) is posted terminal only once its
       file was read to the end; until then it is posted `running` or `blocked` without the terminal event and retried by
       later hooks. After a terminal body is queued the run is not posted again.
@@ -67,7 +73,9 @@ plugins/spec-keeper/
       `SessionEnd` aborted are bound again, each as a new run (the aborted one is frozen on the server).
     - *Killed sessions.* `SessionEnd` does not fire on SIGKILL. Each `SessionStart` flushes the spool and re-parses up to
       two other sessions that still have runs to report (not active in the last 60 s, not older than 7 days) and posts
-      what is new. The sweep never ends a run: the server's reaper closes an open run of a killed session as `aborted`.
+      what is new. The sweep reads at most the 20 newest session records, skips sessions unchanged since a clean sweep,
+      and deletes records and parser state untouched for 7 days. It never ends a run: the server's reaper closes an
+      open run of a killed session as `aborted`.
 - **SessionStart** writes `export SPECKEEPER_SESSION_ID='<id>'` to `$CLAUDE_ENV_FILE`.
   - On Claude Code 2.1.329 each SessionStart hook gets its OWN env file (`…/sessionstart-hook-<n>.sh`), and the
     file does not exist when the hook runs. The hook creates it (`O_EXCL|O_NOFOLLOW`, 0600), or appends only to a
@@ -579,6 +587,8 @@ A hook never talks to the network. It puts the run's current cumulative agent-ru
   AGENTS_API.md, with these refinements:
   - 200/201 drains the run; a network failure, 429, 5xx, a per-run 503 or a Cloudflare WAF page retries with
     jittered exponential backoff (`Retry-After` honoured);
+  - a per-run 409 `run_frozen` for a TERMINAL entry is drained without counting a drop (the run is already closed on
+    the server); for an open entry it is a counted drop;
   - a per-run 404, 409, 413 or 422, a per-run 500 `internal`, or a whole-request 4xx not listed here drops it;
   - a whole-request 404 retries slowly (15 min), because a deleted project and a server that does not have the route
     yet look the same (a deleted project's runs expire after 7 days, counted);
