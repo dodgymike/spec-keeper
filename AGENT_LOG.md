@@ -15673,3 +15673,69 @@ scripts need PITR enabled for `--apply`.
 - The two reconcile runs above (human).
 - `scripts/backfill_client_markers.py` (human): dry run, then `--apply`.
 - Carried over: the `spec-agents` rollout (9e76b046), the reaper decision, and the wave 24 items.
+
+## 2026-11-23 — deploy-coordinator: production wave 29 — `main` @ `e660e5d` → API Lambda only
+
+**Authorisation.** The user's standing instruction ("deploy whenever a batch is ready"), relayed by the orchestrator.
+Pinned to `e660e5d0c623332af07e7eb419adde91b0edfced`. Scope: `-target=aws_lambda_function.app`. The reaper and
+`aws_cognito_user_group.agents` stay excluded. No real project's policy was changed, `SPRINT_POLICY_DEFAULT` was not set,
+the reconcile scripts were not run, and Cloudflare was not touched.
+
+**What shipped (`9a8debb..e660e5d`).** SPRINT-13 (01e415f0): `POST /projects/{slug}/sprint-backfill` and the precondition
+for switching to `enforced`. SPRINT-14 (7c84e449): under `enforced`, task and epic writes with no sprint get 422
+`sprint_required`. SPRINT-16 (5eb5dc73): agent definitions, docs and the plugin's `claim-next --sprint`, none of which
+runs in Lambda. Also the wave 28 record. OpenAPI went **106 → 107 paths**.
+
+**Pre-checks.** `git diff 9a8debb..e660e5d` is empty for `ui/` (so the SPA was skipped), `infra/`, the migrations and
+the requirements files. The new code uses only GSI1 and GSI3 (GSI1..GSI7 are all provisioned) and adds no table and no
+environment variable, so there is no DynamoDB migration step. `SPRINT_POLICY_DEFAULT` is absent from the live Lambda
+environment.
+
+**Pre-state.** API `KOP76BTnxrDJ8nWvfh2vT/dXMIXkTWWis2kFkb3tmU8=` (wave 28, modified 19:33:00Z).
+
+**Build.** `scripts/build_lambda.sh` gave `kbsbe68dnFZXO9JC06dRwACGzVRtUlZM8rOP10kx8Ao=` (32,750,783 bytes). A second
+build into a separate `BUILD_DIR` was byte-identical (`cmp`).
+
+**Terraform.**
+- **Full plan** (`-detailed-exitcode` 2): `1 to add, 2 to change, 0 to destroy`. This is exactly the allowed set: the app
+  `source_code_hash` (`KOP76BTn…` → `kbsbe68d…`, plus the cosmetic `filename`, with no environment change), the reaper
+  `DISABLED -> ENABLED` (excluded) and `agents` (excluded).
+- **API:** `-target=aws_lambda_function.app` `0/1/0`, applied at 23:27:55Z. It read back as `kbsbe68d…`, `Active`/
+  `Successful`, which equals the local zip, so **no hash reconciliation was needed**.
+- **Post-apply full plan:** `-detailed-exitcode` 2, `1 to add, 1 to change, 0 to destroy`: only `agents` and the reaper,
+  both excluded. The app Lambda is clean.
+
+**SEC-DEPLOY-SMOKE (`https://api.spec.elasticninja.com`):** `/readyz` **200**; `/openapi.json` **200**, valid JSON,
+**107** paths including `/api/v1/projects/{slug}/sprint-backfill`; `/api/v1/projects` with no token **401**; with an
+agent token **200**. No 5xx.
+
+**Wave checks** (as `aws-infra`) on the throwaway project `deploy-smoke-w29-4101`, created with `sprint_policy: null`:
+1. A task with no sprint: **201**, `sprint: null`, and no `advisories` key.
+2. `POST /sprint-backfill`: **200** `{"tasks_moved": 1, "epics_moved": 0, "untrackable": 0, "failed": [], "has_more":
+   false}`. The task now shows `sprint: "backlog"`, v2.
+3. `PATCH` the project with `sprint_policy: enforced`: **200** `enforced`. It did **not** return 409
+   `epic_markers_not_ready`.
+4. Under `enforced`, a task with no sprint: **422** `sprint_required` ("... Nothing was written."). A task with
+   `sprint: backlog`: **201**.
+5. `DELETE` **204**, then `GET` **404**. A consistent `Query` on `PK=P#deploy-smoke-w29-4101` found **0** items.
+- An earlier attempt, `deploy-smoke-w29-6472`, ran as `deploy-coordinator`, which is not in the admin group. Project
+  creation returned 403, so nothing was created, and its partition also holds **0** items.
+- **CloudWatch** since 23:27:55Z: **0** lines matching `[ERROR]`, `Traceback`, `Task timed out` or `[WARNING]`.
+  `AWS/Lambda Errors` was 0 across 9 invocations. The only ALARMs in the account are the two unrelated `birdup-*` ones.
+
+**Rollback, if needed:** `update-function-code` with a wave 28 build (`KOP76BTn…`, `main` @ `9a8debb`). No data shape
+changed, so nothing else needs undoing. Any project already switched to `enforced` would simply stop being enforced.
+
+**Data.** No production data was written outside the API. Apart from the targeted apply, the direct AWS calls were
+read-only. The plan and apply outputs, the copied `backend.hcl`/`terraform.tfvars` and `.terraform/` (all of which
+contain the account id) were deleted after use.
+
+**Lease.** `deploy:prod` **fence 51**. `GET /locks` was empty and wave 28's fence 50 had been released. Acquired at
+23:23:41Z with TTL 1800, heartbeat under `setsid`. Released after this record.
+
+**Credential deviation (as in previous waves):** there is no `spec-server-infra` profile on this box. The ambient
+default credentials were used, after checking them against `$AWS_ACCOUNT_ID` in `.env` before any mutation.
+
+**Still open:** the wave 28 items. These are the two reconcile runs (human), `scripts/backfill_client_markers.py`
+(human), the `spec-agents` rollout (9e76b046), the reaper decision and the wave 24 items. On DynamoDB, switching a real
+project to `enforced` may still need `reconcile_epic_markers.py --apply` first, if that project predates the markers.
